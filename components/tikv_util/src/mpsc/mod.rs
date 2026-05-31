@@ -396,17 +396,8 @@ impl LooseMemoryBoundedState {
     }
 
     #[inline]
-    fn low_watermark(&self) -> u64 {
-        (self.cap_bytes / 16).min(self.preferred_chunk_size.saturating_mul(2))
-    }
-
-    #[inline]
     fn refund_flush_threshold(&self) -> u64 {
-        if self.remaining_bytes.load(Ordering::Relaxed) <= self.low_watermark() {
-            1
-        } else {
-            self.preferred_chunk_size
-        }
+        self.preferred_chunk_size
     }
 }
 

@@ -157,6 +157,8 @@ pub struct Config {
     #[online_config(skip)]
     pub notify_memory_limit: AbsoluteOrPercentSize,
     #[online_config(skip)]
+    pub notify_memory_chunk_size: ReadableSize,
+    #[online_config(skip)]
     pub messages_per_tick: usize,
 
     /// Max log gap allowed to propose merge.
@@ -582,7 +584,8 @@ impl Default for Config {
             peer_stale_state_check_interval: ReadableDuration::minutes(5),
             check_leader_lease_interval: ReadableDuration::secs(0),
             notify_capacity: 40960,
-            notify_memory_limit: AbsoluteOrPercentSize::Percent(10.0),
+            notify_memory_limit: AbsoluteOrPercentSize::Percent(5.0),
+            notify_memory_chunk_size: ReadableSize::mb(8),
             messages_per_tick: 4096,
             merge_max_log_gap: 10,
             merge_check_tick_interval: ReadableDuration::secs(2),

@@ -61,7 +61,7 @@ use tikv_util::{
     codec::bytes::encode_bytes,
     config::{Tracker, VersionTrack},
     debug, error, info,
-    mpsc::{LooseMemoryBoundedReceiver, Receiver, Sender},
+    mpsc::{LooseMemoryBoundedReceiver, LooseMemoryBoundedSender, Receiver, Sender},
     store::{find_peer, is_learner},
     sys::{disk, path_in_diff_mount_point, thread::StdThreadBuildWrapper},
     time::{Instant, duration_to_sec},
@@ -88,6 +88,8 @@ const UNREACHABLE_BACKOFF: Duration = Duration::from_secs(10);
 // the threshold, can the raftstore supply service.
 const STORE_CHECK_COMPLETE_APPLY_REGIONS_PERCENT: u64 = 99;
 
+const AVERGAGE_PEER_SENDERS_COUNT: usize = 64;
+
 struct Workers {
     pd_worker: LazyWorker<PdTask>,
     gc_worker: LazyWorker<GcTask>,
@@ -112,19 +114,27 @@ pub struct RaftBatchSystem {
     apply_pool: Option<tikv_util::yatp_pool::FuturePool>,
 }
 
+fn create_peer_notify_channel(
+    conf: &Config,
+) -> (
+    LooseMemoryBoundedSender<(u64, Box<PeerMsg>)>,
+    LooseMemoryBoundedReceiver<(u64, Box<PeerMsg>)>,
+) {
+    let cap_bytes = conf
+        .notify_memory_limit
+        .as_memory_size()
+        .min(usize::MAX as u64) as usize;
+    let notify_memory_chunk_size = conf.notify_memory_chunk_size.0.min(usize::MAX as u64) as usize;
+    let preferred_chunk_size =
+        notify_memory_chunk_size.min(cap_bytes / AVERGAGE_PEER_SENDERS_COUNT);
+    tikv_util::mpsc::loose_memory_bounded(cap_bytes, preferred_chunk_size)
+}
+
 impl RaftBatchSystem {
     pub fn new(engines: &Engines, conf: Arc<VersionTrack<Config>>) -> Self {
         let (store_sender, store_receiver) =
             engines.meta_change_channel.lock().unwrap().take().unwrap();
-        let cap_bytes = conf
-            .value()
-            .notify_memory_limit
-            .as_memory_size()
-            .min(usize::MAX as u64) as usize;
-        let (peer_sender, peer_receiver) = tikv_util::mpsc::loose_memory_bounded(
-            cap_bytes,
-            tikv_util::mpsc::DEFAULT_LOOSE_MEMORY_BOUNDED_PREFERRED_CHUNK_SIZE,
-        );
+        let (peer_sender, peer_receiver) = create_peer_notify_channel(&conf.value());
         let router = RaftRouter::new(peer_sender, store_sender);
         let store_fsm = StoreFsm::new(store_receiver, &conf.value());
         Self {

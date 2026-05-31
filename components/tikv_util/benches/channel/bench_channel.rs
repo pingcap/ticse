@@ -68,87 +68,6 @@ fn bench_util_channel(b: &mut Bencher) {
 }
 
 #[bench]
-fn bench_util_channel_multi_producer(b: &mut Bencher) {
-    const PRODUCERS: usize = 8;
-    const MSGS_PER_PRODUCER: usize = 512;
-
-    let (tx, rx) = mpsc::unbounded();
-
-    // Shared state for coordinating iterations.
-    let start_epoch = Arc::new(AtomicUsize::new(0));
-    let done_cnt = Arc::new(AtomicUsize::new(0));
-    let recv_cnt = Arc::new(AtomicUsize::new(0));
-
-    // Spawn receiver.
-    let receiver_handle = {
-        let recv_cnt = recv_cnt.clone();
-        thread::spawn(move || {
-            while let Ok(_v) = rx.recv() {
-                recv_cnt.fetch_add(1, Ordering::Relaxed);
-            }
-        })
-    };
-
-    // Spawn producers.
-    let mut producer_handles = Vec::with_capacity(PRODUCERS);
-    for producer_id in 0..PRODUCERS {
-        let tx = tx.clone();
-        let start_epoch = start_epoch.clone();
-        let done_cnt = done_cnt.clone();
-        producer_handles.push(thread::spawn(move || {
-            let mut epoch = 0usize;
-            loop {
-                // Wait for next epoch.
-                while start_epoch.load(Ordering::Acquire) == epoch {
-                    thread::yield_now();
-                }
-                epoch = start_epoch.load(Ordering::Acquire);
-                if epoch == usize::MAX {
-                    break;
-                }
-
-                for i in 0..MSGS_PER_PRODUCER {
-                    let v = (producer_id as u64) << 32 | (i as u64);
-                    tx.send(v).unwrap();
-                }
-                done_cnt.fetch_add(1, Ordering::Release);
-            }
-        }));
-    }
-
-    // Each bencher iteration sends PRODUCERS * MSGS_PER_PRODUCER messages.
-    let per_iter_msgs = PRODUCERS * MSGS_PER_PRODUCER;
-    b.iter(|| {
-        done_cnt.store(0, Ordering::Relaxed);
-        let start_recv = recv_cnt.load(Ordering::Relaxed);
-
-        // Start next epoch.
-        let next_epoch = start_epoch.load(Ordering::Relaxed).wrapping_add(1);
-        start_epoch.store(next_epoch, Ordering::Release);
-
-        // Wait all producers finish.
-        while done_cnt.load(Ordering::Acquire) < PRODUCERS {
-            thread::yield_now();
-        }
-
-        // Wait receiver drains this batch.
-        let target = start_recv + per_iter_msgs;
-        while recv_cnt.load(Ordering::Acquire) < target {
-            thread::yield_now();
-        }
-    });
-
-    // Tell background threads to exit and close channel.
-    start_epoch.store(usize::MAX, Ordering::Release);
-    drop(tx);
-
-    for h in producer_handles {
-        h.join().unwrap();
-    }
-    receiver_handle.join().unwrap();
-}
-
-#[bench]
 fn bench_util_loose(b: &mut Bencher) {
     let (tx, rx) = mpsc::loose_bounded(480_000);
 
@@ -203,94 +122,6 @@ fn bench_util_loose_memory_accounted(b: &mut Bencher) {
 
     let n2 = t.join().unwrap();
     assert_eq!(n1, n2);
-}
-
-#[bench]
-fn bench_util_loose_memory_accounted_multi_producer(b: &mut Bencher) {
-    const PRODUCERS: usize = 8;
-    const MSGS_PER_PRODUCER: usize = 512;
-    const BYTES_PER_MSG: usize = 64;
-
-    // Use a very large cap to avoid triggering `Full`.
-    let cap_bytes = PRODUCERS * MSGS_PER_PRODUCER * BYTES_PER_MSG * 4;
-    let (tx, rx) = mpsc::loose_memory_bounded::<u64>(
-        cap_bytes,
-        mpsc::DEFAULT_LOOSE_MEMORY_BOUNDED_PREFERRED_CHUNK_SIZE,
-    );
-
-    // Shared state for coordinating iterations.
-    let start_epoch = Arc::new(AtomicUsize::new(0));
-    let done_cnt = Arc::new(AtomicUsize::new(0));
-    let recv_cnt = Arc::new(AtomicUsize::new(0));
-
-    // Spawn receiver.
-    let receiver_handle = {
-        let recv_cnt = recv_cnt.clone();
-        thread::spawn(move || {
-            while let Ok(_v) = rx.recv() {
-                recv_cnt.fetch_add(1, Ordering::Relaxed);
-            }
-        })
-    };
-
-    // Spawn producers.
-    let mut producer_handles = Vec::with_capacity(PRODUCERS);
-    for producer_id in 0..PRODUCERS {
-        let tx = tx.clone();
-        let start_epoch = start_epoch.clone();
-        let done_cnt = done_cnt.clone();
-        producer_handles.push(thread::spawn(move || {
-            let mut epoch = 0usize;
-            loop {
-                // Wait for next epoch.
-                while start_epoch.load(Ordering::Acquire) == epoch {
-                    thread::yield_now();
-                }
-                epoch = start_epoch.load(Ordering::Acquire);
-                if epoch == usize::MAX {
-                    break;
-                }
-
-                for i in 0..MSGS_PER_PRODUCER {
-                    let v = (producer_id as u64) << 32 | (i as u64);
-                    tx.try_send_accounted(v, BYTES_PER_MSG).unwrap();
-                }
-                done_cnt.fetch_add(1, Ordering::Release);
-            }
-        }));
-    }
-
-    // Each bencher iteration sends PRODUCERS * MSGS_PER_PRODUCER accounted
-    // messages.
-    let per_iter_msgs = PRODUCERS * MSGS_PER_PRODUCER;
-    b.iter(|| {
-        done_cnt.store(0, Ordering::Relaxed);
-        let start_recv = recv_cnt.load(Ordering::Relaxed);
-
-        // Start next epoch.
-        let next_epoch = start_epoch.load(Ordering::Relaxed).wrapping_add(1);
-        start_epoch.store(next_epoch, Ordering::Release);
-
-        // Wait all producers finish.
-        while done_cnt.load(Ordering::Acquire) < PRODUCERS {
-            thread::yield_now();
-        }
-
-        // Wait receiver drains this batch.
-        let target = start_recv + per_iter_msgs;
-        while recv_cnt.load(Ordering::Acquire) < target {
-            thread::yield_now();
-        }
-    });
-
-    // Tell background threads to exit and close channel.
-    start_epoch.store(usize::MAX, Ordering::Release);
-    drop(tx);
-
-    for h in producer_handles {
-        h.join().unwrap();
-    }
-    receiver_handle.join().unwrap();
 }
 
 #[bench]
@@ -351,81 +182,6 @@ fn bench_util_loose_memory_accounted_near_cap(b: &mut Bencher) {
 
     let n2 = t.join().unwrap();
     assert_eq!(n1, n2);
-}
-
-#[bench]
-fn bench_util_loose_memory_accounted_multi_producer_small_chunk(b: &mut Bencher) {
-    const PRODUCERS: usize = 8;
-    const MSGS_PER_PRODUCER: usize = 512;
-    const BYTES_PER_MSG: usize = 64;
-    const PREFERRED_CHUNK_SIZE: usize = BYTES_PER_MSG * 32;
-
-    let cap_bytes = PRODUCERS * MSGS_PER_PRODUCER * BYTES_PER_MSG * 4;
-    let (tx, rx) = mpsc::loose_memory_bounded::<u64>(cap_bytes, PREFERRED_CHUNK_SIZE);
-
-    let start_epoch = Arc::new(AtomicUsize::new(0));
-    let done_cnt = Arc::new(AtomicUsize::new(0));
-    let recv_cnt = Arc::new(AtomicUsize::new(0));
-
-    let receiver_handle = {
-        let recv_cnt = recv_cnt.clone();
-        thread::spawn(move || {
-            while let Ok(_v) = rx.recv() {
-                recv_cnt.fetch_add(1, Ordering::Relaxed);
-            }
-        })
-    };
-
-    let mut producer_handles = Vec::with_capacity(PRODUCERS);
-    for producer_id in 0..PRODUCERS {
-        let tx = tx.clone();
-        let start_epoch = start_epoch.clone();
-        let done_cnt = done_cnt.clone();
-        producer_handles.push(thread::spawn(move || {
-            let mut epoch = 0usize;
-            loop {
-                while start_epoch.load(Ordering::Acquire) == epoch {
-                    thread::yield_now();
-                }
-                epoch = start_epoch.load(Ordering::Acquire);
-                if epoch == usize::MAX {
-                    break;
-                }
-
-                for i in 0..MSGS_PER_PRODUCER {
-                    let v = (producer_id as u64) << 32 | (i as u64);
-                    tx.try_send_accounted(v, BYTES_PER_MSG).unwrap();
-                }
-                done_cnt.fetch_add(1, Ordering::Release);
-            }
-        }));
-    }
-
-    let per_iter_msgs = PRODUCERS * MSGS_PER_PRODUCER;
-    b.iter(|| {
-        done_cnt.store(0, Ordering::Relaxed);
-        let start_recv = recv_cnt.load(Ordering::Relaxed);
-
-        let next_epoch = start_epoch.load(Ordering::Relaxed).wrapping_add(1);
-        start_epoch.store(next_epoch, Ordering::Release);
-
-        while done_cnt.load(Ordering::Acquire) < PRODUCERS {
-            thread::yield_now();
-        }
-
-        let target = start_recv + per_iter_msgs;
-        while recv_cnt.load(Ordering::Acquire) < target {
-            thread::yield_now();
-        }
-    });
-
-    start_epoch.store(usize::MAX, Ordering::Release);
-    drop(tx);
-
-    for h in producer_handles {
-        h.join().unwrap();
-    }
-    receiver_handle.join().unwrap();
 }
 
 #[bench]
@@ -517,4 +273,266 @@ fn bench_receiver_stream_unbounded_nobatch(b: &mut Bencher) {
         }
         rx = Some(rx1);
     })
+}
+
+const MULTI_PRODUCER_PRODUCERS: usize = 32;
+const MULTI_PRODUCER_TOTAL_MSG_BYTES: usize = 1024 * 1024 * 1024;
+const MULTI_PRODUCER_MSG_BYTES_1MB: usize = 1024 * 1024;
+const MULTI_PRODUCER_MSG_BYTES_64KB: usize = 64 * 1024;
+const MULTI_PRODUCER_PREFERRED_CHUNK_SIZE_8MB: usize = 8 * 1024 * 1024;
+const MULTI_PRODUCER_PREFERRED_CHUNK_SIZE_2MB: usize = 2 * 1024 * 1024;
+
+fn multi_producer_msgs_per_producer(bytes_per_msg: usize) -> usize {
+    let bytes_per_producer = MULTI_PRODUCER_TOTAL_MSG_BYTES / MULTI_PRODUCER_PRODUCERS;
+    assert_eq!(MULTI_PRODUCER_TOTAL_MSG_BYTES % MULTI_PRODUCER_PRODUCERS, 0);
+    assert_eq!(bytes_per_producer % bytes_per_msg, 0);
+    bytes_per_producer / bytes_per_msg
+}
+
+fn run_multi_producer_bench<Tx, Rx, SpawnReceiver, SendMsg>(
+    b: &mut Bencher,
+    producers: usize,
+    msgs_per_producer: usize,
+    tx: Tx,
+    rx: Rx,
+    spawn_receiver: SpawnReceiver,
+    send_msg: SendMsg,
+) where
+    Tx: Clone + Send + 'static,
+    Rx: Send + 'static,
+    SpawnReceiver: FnOnce(Rx, Arc<AtomicUsize>) -> thread::JoinHandle<()>,
+    SendMsg: Fn(&Tx, u64) + Copy + Send + 'static,
+{
+    let start_epoch = Arc::new(AtomicUsize::new(0));
+    let done_cnt = Arc::new(AtomicUsize::new(0));
+    let recv_cnt = Arc::new(AtomicUsize::new(0));
+
+    let receiver_handle = spawn_receiver(rx, recv_cnt.clone());
+
+    let mut producer_handles = Vec::with_capacity(producers);
+    for producer_id in 0..producers {
+        let tx = tx.clone();
+        let start_epoch = start_epoch.clone();
+        let done_cnt = done_cnt.clone();
+        producer_handles.push(thread::spawn(move || {
+            let mut epoch = 0usize;
+            loop {
+                while start_epoch.load(Ordering::Acquire) == epoch {
+                    thread::yield_now();
+                }
+                epoch = start_epoch.load(Ordering::Acquire);
+                if epoch == usize::MAX {
+                    break;
+                }
+
+                for msg_idx in 0..msgs_per_producer {
+                    let v = (producer_id as u64) << 32 | (msg_idx as u64);
+                    send_msg(&tx, v);
+                }
+                done_cnt.fetch_add(1, Ordering::Release);
+            }
+        }));
+    }
+
+    let per_iter_msgs = producers * msgs_per_producer;
+    b.iter(|| {
+        done_cnt.store(0, Ordering::Relaxed);
+        let start_recv = recv_cnt.load(Ordering::Relaxed);
+
+        let next_epoch = start_epoch.load(Ordering::Relaxed).wrapping_add(1);
+        start_epoch.store(next_epoch, Ordering::Release);
+
+        while done_cnt.load(Ordering::Acquire) < producers {
+            thread::yield_now();
+        }
+
+        let target = start_recv + per_iter_msgs;
+        while recv_cnt.load(Ordering::Acquire) < target {
+            thread::yield_now();
+        }
+    });
+
+    start_epoch.store(usize::MAX, Ordering::Release);
+    drop(tx);
+
+    for h in producer_handles {
+        h.join().unwrap();
+    }
+    receiver_handle.join().unwrap();
+}
+
+fn try_send_accounted_until_success<T>(
+    tx: &mpsc::LooseMemoryBoundedSender<T>,
+    msg: T,
+    bytes: usize,
+) {
+    let mut msg = msg;
+    loop {
+        match tx.try_send_accounted(msg, bytes) {
+            Ok(()) => return,
+            Err(channel::TrySendError::Full(returned_msg)) => {
+                msg = returned_msg;
+                thread::yield_now();
+            }
+            Err(channel::TrySendError::Disconnected(_)) => {
+                panic!("receiver disconnected during benchmark")
+            }
+        }
+    }
+}
+
+#[bench]
+fn bench_util_channel_multi_producer_1mb(b: &mut Bencher) {
+    let (tx, rx) = mpsc::unbounded::<u64>();
+    run_multi_producer_bench(
+        b,
+        MULTI_PRODUCER_PRODUCERS,
+        multi_producer_msgs_per_producer(MULTI_PRODUCER_MSG_BYTES_1MB),
+        tx,
+        rx,
+        |rx, recv_cnt| {
+            thread::spawn(move || {
+                while let Ok(_msg) = rx.recv() {
+                    let mut count = 1;
+                    while let Ok(_msg) = rx.try_recv() {
+                        count += 1;
+                    }
+                    recv_cnt.fetch_add(count, Ordering::Relaxed);
+                }
+            })
+        },
+        |tx, msg| tx.send(msg).unwrap(),
+    );
+}
+
+#[bench]
+fn bench_util_channel_multi_producer_64kb(b: &mut Bencher) {
+    let (tx, rx) = mpsc::unbounded::<u64>();
+    run_multi_producer_bench(
+        b,
+        MULTI_PRODUCER_PRODUCERS,
+        multi_producer_msgs_per_producer(MULTI_PRODUCER_MSG_BYTES_64KB),
+        tx,
+        rx,
+        |rx, recv_cnt| {
+            thread::spawn(move || {
+                while let Ok(_msg) = rx.recv() {
+                    let mut count = 1;
+                    while let Ok(_msg) = rx.try_recv() {
+                        count += 1;
+                    }
+                    recv_cnt.fetch_add(count, Ordering::Relaxed);
+                }
+            })
+        },
+        |tx, msg| tx.send(msg).unwrap(),
+    );
+}
+
+#[bench]
+fn bench_util_loose_memory_accounted_multi_producer_8mb_chunk_1mb(b: &mut Bencher) {
+    let (tx, rx) = mpsc::loose_memory_bounded::<u64>(
+        MULTI_PRODUCER_TOTAL_MSG_BYTES,
+        MULTI_PRODUCER_PREFERRED_CHUNK_SIZE_8MB,
+    );
+    run_multi_producer_bench(
+        b,
+        MULTI_PRODUCER_PRODUCERS,
+        multi_producer_msgs_per_producer(MULTI_PRODUCER_MSG_BYTES_1MB),
+        tx,
+        rx,
+        |rx, recv_cnt| {
+            thread::spawn(move || {
+                while let Ok(_msg) = rx.recv() {
+                    let mut count = 1;
+                    while let Ok(_msg) = rx.try_recv() {
+                        count += 1;
+                    }
+                    recv_cnt.fetch_add(count, Ordering::Relaxed);
+                }
+            })
+        },
+        |tx, msg| try_send_accounted_until_success(tx, msg, MULTI_PRODUCER_MSG_BYTES_1MB),
+    );
+}
+
+#[bench]
+fn bench_util_loose_memory_accounted_multi_producer_8mb_chunk_64kb(b: &mut Bencher) {
+    let (tx, rx) = mpsc::loose_memory_bounded::<u64>(
+        MULTI_PRODUCER_TOTAL_MSG_BYTES,
+        MULTI_PRODUCER_PREFERRED_CHUNK_SIZE_8MB,
+    );
+    run_multi_producer_bench(
+        b,
+        MULTI_PRODUCER_PRODUCERS,
+        multi_producer_msgs_per_producer(MULTI_PRODUCER_MSG_BYTES_64KB),
+        tx,
+        rx,
+        |rx, recv_cnt| {
+            thread::spawn(move || {
+                while let Ok(_msg) = rx.recv() {
+                    let mut count = 1;
+                    while let Ok(_msg) = rx.try_recv() {
+                        count += 1;
+                    }
+                    recv_cnt.fetch_add(count, Ordering::Relaxed);
+                }
+            })
+        },
+        |tx, msg| try_send_accounted_until_success(tx, msg, MULTI_PRODUCER_MSG_BYTES_64KB),
+    );
+}
+
+#[bench]
+fn bench_util_loose_memory_accounted_multi_producer_2mb_chunk_1mb(b: &mut Bencher) {
+    let (tx, rx) = mpsc::loose_memory_bounded::<u64>(
+        MULTI_PRODUCER_TOTAL_MSG_BYTES,
+        MULTI_PRODUCER_PREFERRED_CHUNK_SIZE_2MB,
+    );
+    run_multi_producer_bench(
+        b,
+        MULTI_PRODUCER_PRODUCERS,
+        multi_producer_msgs_per_producer(MULTI_PRODUCER_MSG_BYTES_1MB),
+        tx,
+        rx,
+        |rx, recv_cnt| {
+            thread::spawn(move || {
+                while let Ok(_msg) = rx.recv() {
+                    let mut count = 1;
+                    while let Ok(_msg) = rx.try_recv() {
+                        count += 1;
+                    }
+                    recv_cnt.fetch_add(count, Ordering::Relaxed);
+                }
+            })
+        },
+        |tx, msg| try_send_accounted_until_success(tx, msg, MULTI_PRODUCER_MSG_BYTES_1MB),
+    );
+}
+
+#[bench]
+fn bench_util_loose_memory_accounted_multi_producer_2mb_chunk_64kb(b: &mut Bencher) {
+    let (tx, rx) = mpsc::loose_memory_bounded::<u64>(
+        MULTI_PRODUCER_TOTAL_MSG_BYTES,
+        MULTI_PRODUCER_PREFERRED_CHUNK_SIZE_2MB,
+    );
+    run_multi_producer_bench(
+        b,
+        MULTI_PRODUCER_PRODUCERS,
+        multi_producer_msgs_per_producer(MULTI_PRODUCER_MSG_BYTES_64KB),
+        tx,
+        rx,
+        |rx, recv_cnt| {
+            thread::spawn(move || {
+                while let Ok(_msg) = rx.recv() {
+                    let mut count = 1;
+                    while let Ok(_msg) = rx.try_recv() {
+                        count += 1;
+                    }
+                    recv_cnt.fetch_add(count, Ordering::Relaxed);
+                }
+            })
+        },
+        |tx, msg| try_send_accounted_until_success(tx, msg, MULTI_PRODUCER_MSG_BYTES_64KB),
+    );
 }
