@@ -486,7 +486,8 @@ mod tests {
         delegate.term = 7;
         store_readers.pin().insert(region_id, Arc::new(delegate));
 
-        let (peer_sender, _peer_receiver) = mpsc::loose_memory_bounded(0);
+        let (peer_sender, _peer_receiver) =
+            mpsc::loose_memory_bounded(0, mpsc::DEFAULT_LOOSE_MEMORY_BOUNDED_PREFERRED_CHUNK_SIZE);
         let (store_sender, _store_receiver) = mpsc::unbounded();
         let router = RaftRouter::new(peer_sender, store_sender);
 

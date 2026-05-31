@@ -125,7 +125,11 @@ fn new_test_peer_fsm(engines: Engines, region: &metapb::Region) -> Result<PeerFs
         crate::store::worker::ReadRunner::new(
             engines.raft.clone(),
             RaftRouter::new(
-                tikv_util::mpsc::loose_memory_bounded(0).0,
+                tikv_util::mpsc::loose_memory_bounded(
+                    0,
+                    tikv_util::mpsc::DEFAULT_LOOSE_MEMORY_BOUNDED_PREFERRED_CHUNK_SIZE,
+                )
+                .0,
                 tikv_util::mpsc::unbounded().0,
             ),
         ),
@@ -157,7 +161,10 @@ fn new_test_raft_ctx(
         pd_scheduler.unwrap_or_else(|| LazyWorker::new("test-pd-worker").scheduler());
     let gc_worker = LazyWorker::new("test-gc-worker");
 
-    let (peer_sender, _) = tikv_util::mpsc::loose_memory_bounded(0);
+    let (peer_sender, _) = tikv_util::mpsc::loose_memory_bounded(
+        0,
+        tikv_util::mpsc::DEFAULT_LOOSE_MEMORY_BOUNDED_PREFERRED_CHUNK_SIZE,
+    );
     let (store_sender, _) = tikv_util::mpsc::unbounded();
     let router = RaftRouter::new(peer_sender, store_sender);
 

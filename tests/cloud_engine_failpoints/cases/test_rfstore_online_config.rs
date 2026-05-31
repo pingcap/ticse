@@ -42,7 +42,8 @@ fn test_loose_memory_bounded_sender_check_interval_failpoint() {
     let _guard =
         FailpointGuard::new().cfg("loose_memory_bounded_sender_check_interval", "return(0)");
 
-    let (tx, _rx) = mpsc::loose_memory_bounded(1);
+    let (tx, _rx) =
+        mpsc::loose_memory_bounded(1, mpsc::DEFAULT_LOOSE_MEMORY_BOUNDED_PREFERRED_CHUNK_SIZE);
     tx.try_send_accounted(1u64, 1).unwrap();
     assert_eq!(tx.try_send_accounted(2, 1), Err(TrySendError::Full(2)));
 }

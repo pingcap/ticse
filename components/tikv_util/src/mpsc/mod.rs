@@ -9,7 +9,7 @@ use std::{
     cell::Cell,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -313,61 +313,29 @@ struct Tracked<T> {
     msg: T,
 }
 
+/// Default refill/refund batch size for `loose_memory_bounded` channels.
+pub const DEFAULT_LOOSE_MEMORY_BOUNDED_PREFERRED_CHUNK_SIZE: usize = 4 * 1024;
+
 struct LooseMemoryBoundedState {
-    sent_bytes: Box<[CachePadded<AtomicU64>]>,
-    released_bytes: CachePadded<AtomicU64>,
+    remaining_bytes: CachePadded<AtomicU64>,
     cap_bytes: u64,
-    next_shard_id: AtomicUsize,
+    preferred_chunk_size: u64,
 }
 
-const LOOSE_MEMORY_BOUNDED_SHARDS: usize = 32;
-
 impl LooseMemoryBoundedState {
-    fn new(cap_bytes: usize) -> Self {
-        let sent_bytes = (0..LOOSE_MEMORY_BOUNDED_SHARDS)
-            .map(|_| CachePadded::new(AtomicU64::new(0)))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+    fn new(cap_bytes: usize, preferred_chunk_size: usize) -> Self {
+        let cap_bytes = cap_bytes as u64;
         Self {
-            sent_bytes,
-            released_bytes: CachePadded::new(AtomicU64::new(0)),
-            cap_bytes: cap_bytes as u64,
-            next_shard_id: AtomicUsize::new(0),
+            remaining_bytes: CachePadded::new(AtomicU64::new(cap_bytes)),
+            cap_bytes,
+            preferred_chunk_size: loose_memory_bounded_preferred_chunk_size(preferred_chunk_size),
         }
-    }
-
-    #[inline]
-    fn alloc_shard_id(&self) -> usize {
-        // Best-effort distribution across senders; relaxed is fine.
-        self.next_shard_id.fetch_add(1, Ordering::Relaxed) % self.sent_bytes.len()
-    }
-
-    #[inline]
-    fn record_sent(&self, shard_id: usize, bytes: usize) {
-        debug_assert!(shard_id < self.sent_bytes.len());
-        if bytes == 0 {
-            return;
-        }
-        self.sent_bytes[shard_id].fetch_add(bytes as u64, Ordering::Relaxed);
-    }
-
-    #[inline]
-    fn record_released(&self, bytes: usize) {
-        if bytes == 0 {
-            return;
-        }
-        self.released_bytes
-            .fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
     #[inline]
     fn inflight_bytes_u64(&self) -> u64 {
-        let released = self.released_bytes.load(Ordering::Relaxed);
-        let mut sent = 0u64;
-        for shard in self.sent_bytes.iter() {
-            sent = sent.wrapping_add(shard.load(Ordering::Relaxed));
-        }
-        sent.wrapping_sub(released)
+        self.cap_bytes
+            .saturating_sub(self.remaining_bytes.load(Ordering::Relaxed))
     }
 
     #[inline]
@@ -379,26 +347,80 @@ impl LooseMemoryBoundedState {
             bytes as usize
         }
     }
+
+    #[inline]
+    fn try_reserve_chunk(&self, bytes: u64) -> Option<u64> {
+        let mut remaining = self.remaining_bytes.load(Ordering::Relaxed);
+        loop {
+            let chunk = if bytes > self.preferred_chunk_size {
+                (remaining >= bytes).then_some(bytes)
+            } else if remaining >= self.preferred_chunk_size {
+                Some(self.preferred_chunk_size)
+            } else if remaining >= bytes {
+                Some(bytes)
+            } else {
+                None
+            }?;
+
+            match self.remaining_bytes.compare_exchange_weak(
+                remaining,
+                remaining - chunk,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(chunk),
+                Err(actual) => remaining = actual,
+            }
+        }
+    }
+
+    #[inline]
+    fn refund_remaining_bytes(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let mut remaining = self.remaining_bytes.load(Ordering::Relaxed);
+        loop {
+            let updated = remaining.saturating_add(bytes).min(self.cap_bytes);
+            debug_assert!(updated <= self.cap_bytes);
+            match self.remaining_bytes.compare_exchange_weak(
+                remaining,
+                updated,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => remaining = actual,
+            }
+        }
+    }
+
+    #[inline]
+    fn low_watermark(&self) -> u64 {
+        (self.cap_bytes / 16).min(self.preferred_chunk_size.saturating_mul(2))
+    }
+
+    #[inline]
+    fn refund_flush_threshold(&self) -> u64 {
+        if self.remaining_bytes.load(Ordering::Relaxed) <= self.low_watermark() {
+            1
+        } else {
+            self.preferred_chunk_size
+        }
+    }
 }
 
 #[inline]
-fn loose_memory_bounded_check_interval() -> usize {
-    fail_point!("loose_memory_bounded_sender_check_interval", |_| 0);
-    CHECK_INTERVAL
-}
-
-#[inline]
-fn rollback_inflight_bytes(state: &LooseMemoryBoundedState, bytes: usize) {
-    // Keep the accounting monotonic: a failed send (or a receive) releases bytes.
-    state.record_released(bytes);
+fn loose_memory_bounded_preferred_chunk_size(preferred_chunk_size: usize) -> u64 {
+    fail_point!("loose_memory_bounded_sender_check_interval", |_| 1u64);
+    preferred_chunk_size.max(1) as u64
 }
 
 /// A sender of an unbounded channel with a loose byte-based admission limit.
 pub struct LooseMemoryBoundedSender<T> {
     sender: Sender<Tracked<T>>,
     state: Arc<LooseMemoryBoundedState>,
-    tried_cnt: AtomicUsize,
-    shard_id: usize,
+    local_credit: CachePadded<AtomicU64>,
 }
 
 impl<T> LooseMemoryBoundedSender<T> {
@@ -428,6 +450,34 @@ impl<T> LooseMemoryBoundedSender<T> {
         self.send(t)
     }
 
+    #[inline]
+    fn try_consume_local_credit(&self, bytes: u64) -> bool {
+        let mut local_credit = self.local_credit.load(Ordering::Relaxed);
+        while local_credit >= bytes {
+            match self.local_credit.compare_exchange_weak(
+                local_credit,
+                local_credit - bytes,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => local_credit = actual,
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn try_refill_local_credit(&self, bytes: u64) -> bool {
+        match self.state.try_reserve_chunk(bytes) {
+            Some(chunk) => {
+                self.local_credit.fetch_add(chunk, Ordering::Relaxed);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Attempts to send a message with caller-provided accounted bytes.
     #[inline]
     pub fn try_send_accounted(&self, t: T, bytes: usize) -> Result<(), TrySendError<T>> {
@@ -437,35 +487,34 @@ impl<T> LooseMemoryBoundedSender<T> {
                 .map_err(|SendError(msg)| TrySendError::Disconnected(msg));
         }
 
-        let check_interval = loose_memory_bounded_check_interval();
-        if (check_interval == 0
-            || self
-                .tried_cnt
-                .fetch_add(1, Ordering::Relaxed)
-                .wrapping_add(1)
-                .is_multiple_of(check_interval))
-            && (self.state.inflight_bytes_u64() >= self.state.cap_bytes)
-        {
-            return if self.sender.is_sender_connected() {
-                Err(TrySendError::Full(t))
-            } else {
-                Err(TrySendError::Disconnected(t))
-            };
+        let bytes = bytes as u64;
+        while !self.try_consume_local_credit(bytes) {
+            if !self.try_refill_local_credit(bytes) {
+                return if self.sender.is_sender_connected() {
+                    Err(TrySendError::Full(t))
+                } else {
+                    Err(TrySendError::Disconnected(t))
+                };
+            }
         }
 
-        // Charge bytes before making the message observable to the receiver, to avoid
-        // transient underflow in `sent - released`.
-        self.state.record_sent(self.shard_id, bytes);
-        match self.sender.send(Tracked { bytes, msg: t }) {
+        match self.sender.send(Tracked {
+            bytes: bytes as usize,
+            msg: t,
+        }) {
             Ok(()) => Ok(()),
             Err(SendError(tracked)) => {
-                rollback_inflight_bytes(&self.state, bytes);
+                self.local_credit.fetch_add(bytes, Ordering::Relaxed);
                 Err(TrySendError::Disconnected(tracked.msg))
             }
         }
     }
 
-    /// Returns the approximate total accounted bytes currently in flight.
+    /// Returns the approximate accounted bytes currently reserved by the
+    /// channel.
+    ///
+    /// This includes queued accounted messages, sender-local reserved credit,
+    /// and receiver-local refunds that have not been flushed yet.
     #[inline]
     pub fn inflight_bytes(&self) -> usize {
         self.state.inflight_bytes_usize()
@@ -496,9 +545,16 @@ impl<T> Clone for LooseMemoryBoundedSender<T> {
         Self {
             sender: self.sender.clone(),
             state: self.state.clone(),
-            tried_cnt: AtomicUsize::new(self.tried_cnt.load(Ordering::Relaxed)),
-            shard_id: self.state.alloc_shard_id(),
+            local_credit: CachePadded::new(AtomicU64::new(0)),
         }
+    }
+}
+
+impl<T> Drop for LooseMemoryBoundedSender<T> {
+    #[inline]
+    fn drop(&mut self) {
+        let local_credit = self.local_credit.swap(0, Ordering::Relaxed);
+        self.state.refund_remaining_bytes(local_credit);
     }
 }
 
@@ -506,6 +562,7 @@ impl<T> Clone for LooseMemoryBoundedSender<T> {
 pub struct LooseMemoryBoundedReceiver<T> {
     receiver: Receiver<Tracked<T>>,
     state: Arc<LooseMemoryBoundedState>,
+    local_refund: Cell<u64>,
 }
 
 impl<T> LooseMemoryBoundedReceiver<T> {
@@ -522,8 +579,23 @@ impl<T> LooseMemoryBoundedReceiver<T> {
     }
 
     #[inline]
+    fn record_refund(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+
+        let pending_refund = self.local_refund.get().saturating_add(bytes as u64);
+        if pending_refund >= self.state.refund_flush_threshold() {
+            self.local_refund.set(0);
+            self.state.refund_remaining_bytes(pending_refund);
+        } else {
+            self.local_refund.set(pending_refund);
+        }
+    }
+
+    #[inline]
     fn take_msg(&self, tracked: Tracked<T>) -> T {
-        rollback_inflight_bytes(&self.state, tracked.bytes);
+        self.record_refund(tracked.bytes);
         tracked.msg
     }
 
@@ -549,7 +621,11 @@ impl<T> LooseMemoryBoundedReceiver<T> {
             .map(|tracked| self.take_msg(tracked))
     }
 
-    /// Returns the approximate total accounted bytes currently in flight.
+    /// Returns the approximate accounted bytes currently reserved by the
+    /// channel.
+    ///
+    /// This includes queued accounted messages, sender-local reserved credit,
+    /// and receiver-local refunds that have not been flushed yet.
     #[inline]
     pub fn inflight_bytes(&self) -> usize {
         self.state.inflight_bytes_usize()
@@ -562,20 +638,41 @@ impl<T> LooseMemoryBoundedReceiver<T> {
     }
 }
 
+impl<T> Drop for LooseMemoryBoundedReceiver<T> {
+    #[inline]
+    fn drop(&mut self) {
+        let local_refund = self.local_refund.get();
+        if local_refund != 0 {
+            self.local_refund.set(0);
+            self.state.refund_remaining_bytes(local_refund);
+        }
+    }
+}
+
 /// Creates an unbounded channel with a loose accounted-byte limit.
+///
+/// `preferred_chunk_size` controls the target size used for sender-side credit
+/// refills and receiver-side refund flushes.
 pub fn loose_memory_bounded<T>(
     cap_bytes: usize,
+    preferred_chunk_size: usize,
 ) -> (LooseMemoryBoundedSender<T>, LooseMemoryBoundedReceiver<T>) {
-    let state = Arc::new(LooseMemoryBoundedState::new(cap_bytes));
+    let state = Arc::new(LooseMemoryBoundedState::new(
+        cap_bytes,
+        preferred_chunk_size,
+    ));
     let (sender, receiver) = unbounded();
     (
         LooseMemoryBoundedSender {
             sender,
             state: state.clone(),
-            tried_cnt: AtomicUsize::new(0),
-            shard_id: state.alloc_shard_id(),
+            local_credit: CachePadded::new(AtomicU64::new(0)),
         },
-        LooseMemoryBoundedReceiver { receiver, state },
+        LooseMemoryBoundedReceiver {
+            receiver,
+            state,
+            local_refund: Cell::new(0),
+        },
     )
 }
 
@@ -812,15 +909,15 @@ mod tests {
 
     #[test]
     fn test_loose_memory_bounded_try_send_accounted() {
-        let (tx, rx) = super::loose_memory_bounded(10);
-        for value in 1..=7 {
+        let (tx, rx) = super::loose_memory_bounded(10, 4);
+        for value in 1..=5 {
             tx.try_send_accounted(value, 2).unwrap();
         }
-        assert_eq!(tx.inflight_bytes(), 14);
+        assert_eq!(tx.inflight_bytes(), 10);
         assert_eq!(tx.cap_bytes(), 10);
-        assert_eq!(tx.try_send_accounted(8, 2), Err(TrySendError::Full(8)));
-        assert_eq!(tx.inflight_bytes(), 14);
-        for value in 1..=7 {
+        assert_eq!(tx.try_send_accounted(6, 2), Err(TrySendError::Full(6)));
+        assert_eq!(tx.inflight_bytes(), 10);
+        for value in 1..=5 {
             assert_eq!(rx.recv(), Ok(value));
         }
         assert_eq!(rx.inflight_bytes(), 0);
@@ -828,7 +925,7 @@ mod tests {
 
     #[test]
     fn test_loose_memory_bounded_receive_decrements_inflight_bytes() {
-        let (tx, rx) = super::loose_memory_bounded(64);
+        let (tx, rx) = super::loose_memory_bounded(64, 1);
         tx.try_send_accounted(1, 10).unwrap();
         tx.try_send_accounted(2, 20).unwrap();
         tx.try_send_accounted(3, 30).unwrap();
@@ -843,8 +940,27 @@ mod tests {
     }
 
     #[test]
+    fn test_loose_memory_bounded_tracks_reserved_bytes() {
+        let (tx, rx) = super::loose_memory_bounded(64, 16);
+        let observer = tx.clone();
+        tx.try_send_accounted(1, 4).unwrap();
+        tx.try_send_accounted(2, 4).unwrap();
+
+        assert_eq!(observer.inflight_bytes(), 16);
+        assert_eq!(rx.recv(), Ok(1));
+        assert_eq!(observer.inflight_bytes(), 16);
+        assert_eq!(rx.recv(), Ok(2));
+        assert_eq!(observer.inflight_bytes(), 16);
+
+        drop(tx);
+        assert_eq!(observer.inflight_bytes(), 8);
+        drop(rx);
+        assert_eq!(observer.inflight_bytes(), 0);
+    }
+
+    #[test]
     fn test_loose_memory_bounded_bypass_accounting() {
-        let (tx, rx) = super::loose_memory_bounded(1);
+        let (tx, rx) = super::loose_memory_bounded(1, 1);
         for value in 0..16 {
             tx.try_send_accounted(value, 0).unwrap();
         }
@@ -853,7 +969,7 @@ mod tests {
             assert_eq!(rx.recv(), Ok(value));
         }
 
-        let (tx, rx) = super::loose_memory_bounded::<u64>(0);
+        let (tx, rx) = super::loose_memory_bounded::<u64>(0, 1);
         for value in 0..16 {
             tx.try_send_accounted(value, 64).unwrap();
         }
@@ -865,13 +981,44 @@ mod tests {
 
     #[test]
     fn test_loose_memory_bounded_disconnect_rolls_back_inflight_bytes() {
-        let (tx, rx) = super::loose_memory_bounded(10);
+        let (tx, rx) = super::loose_memory_bounded(10, 1);
+        let observer = tx.clone();
         drop(rx);
         assert_eq!(
             tx.try_send_accounted(1, 8),
             Err(TrySendError::Disconnected(1))
         );
-        assert_eq!(tx.inflight_bytes(), 0);
+        assert_eq!(observer.inflight_bytes(), 8);
+        drop(tx);
+        assert_eq!(observer.inflight_bytes(), 0);
+    }
+
+    #[test]
+    fn test_loose_memory_bounded_sender_drop_refunds_local_credit() {
+        let (tx, rx) = super::loose_memory_bounded(64, 16);
+        let observer = tx.clone();
+        tx.try_send_accounted(1, 4).unwrap();
+        assert_eq!(observer.inflight_bytes(), 16);
+
+        drop(tx);
+        assert_eq!(observer.inflight_bytes(), 4);
+        assert_eq!(rx.recv(), Ok(1));
+        assert_eq!(observer.inflight_bytes(), 4);
+        drop(rx);
+        assert_eq!(observer.inflight_bytes(), 0);
+    }
+
+    #[test]
+    fn test_loose_memory_bounded_receiver_drop_flushes_pending_refund() {
+        let (tx, rx) = super::loose_memory_bounded(64, 16);
+        let observer = tx.clone();
+        tx.try_send_accounted(1, 4).unwrap();
+        drop(tx);
+
+        assert_eq!(rx.recv(), Ok(1));
+        assert_eq!(observer.inflight_bytes(), 4);
+        drop(rx);
+        assert_eq!(observer.inflight_bytes(), 0);
     }
 
     #[cfg(feature = "failpoints")]
@@ -880,22 +1027,27 @@ mod tests {
         let _guard =
             ScopedFailPoint::new("loose_memory_bounded_sender_check_interval", "return(0)");
 
-        let (tx, _rx) = super::loose_memory_bounded(1);
+        let (tx, _rx) = super::loose_memory_bounded(1, 64);
         tx.try_send_accounted(1, 1).unwrap();
         assert_eq!(tx.try_send_accounted(2, 1), Err(TrySendError::Full(2)));
     }
 
     #[test]
     fn test_loose_memory_bounded_disconnected_beats_full() {
-        let (tx, rx) = super::loose_memory_bounded(1);
-        for value in 0..7 {
-            tx.try_send_accounted(value, 1).unwrap();
-        }
+        let (tx, rx) = super::loose_memory_bounded(1, 1);
+        tx.try_send_accounted(0, 1).unwrap();
         drop(rx);
         assert_eq!(
-            tx.try_send_accounted(7, 1),
-            Err(TrySendError::Disconnected(7))
+            tx.try_send_accounted(1, 1),
+            Err(TrySendError::Disconnected(1))
         );
+    }
+
+    #[test]
+    fn test_loose_memory_bounded_oversize_message_returns_full() {
+        let (tx, _rx) = super::loose_memory_bounded(8, 4);
+        assert_eq!(tx.try_send_accounted(1, 9), Err(TrySendError::Full(1)));
+        assert_eq!(tx.inflight_bytes(), 0);
     }
 
     #[test]
@@ -904,7 +1056,8 @@ mod tests {
         const MSGS_PER_PRODUCER: usize = 10_000;
         const BYTES_PER_MSG: usize = 3;
 
-        let (tx, rx) = super::loose_memory_bounded::<u64>(usize::MAX);
+        let (tx, rx) = super::loose_memory_bounded::<u64>(usize::MAX, 256);
+        let observer = tx.clone();
 
         let barrier = Arc::new(Barrier::new(PRODUCERS + 1));
         let mut handles = Vec::with_capacity(PRODUCERS);
@@ -932,6 +1085,8 @@ mod tests {
             h.join().unwrap();
         }
 
-        assert_eq!(rx.inflight_bytes(), 0);
+        drop(tx);
+        drop(rx);
+        assert_eq!(observer.inflight_bytes(), 0);
     }
 }

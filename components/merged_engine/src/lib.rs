@@ -744,7 +744,8 @@ impl MergedEngine {
             box_try!(Self::destroy_regions_on_startup(&raft, tombstone_regions));
 
         let (store_sender, store_receiver) = mpsc::unbounded();
-        let (peer_sender, peer_receiver) = mpsc::loose_memory_bounded(0);
+        let (peer_sender, peer_receiver) =
+            mpsc::loose_memory_bounded(0, mpsc::DEFAULT_LOOSE_MEMORY_BOUNDED_PREFERRED_CHUNK_SIZE);
         let router = RaftRouter::new(peer_sender, store_sender);
         Ok(Self {
             ctx,

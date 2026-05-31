@@ -976,7 +976,10 @@ mod tests {
         let (mut worker, pool, mut initializer, _rx, _drain) =
             mock_initializer(total_bytes, total_bytes, buffer, None, kv_api, false);
 
-        let (raft_tx, _raft_rx) = tikv_util::mpsc::loose_memory_bounded(0);
+        let (raft_tx, _raft_rx) = tikv_util::mpsc::loose_memory_bounded(
+            0,
+            tikv_util::mpsc::DEFAULT_LOOSE_MEMORY_BOUNDED_PREFERRED_CHUNK_SIZE,
+        );
         let (store_tx, _store_rx) = tikv_util::mpsc::unbounded();
         let raft_router = RaftRouter::new(raft_tx, store_tx);
         let cdc_handle = MockCdcRaftRouter::new(raft_router.clone());

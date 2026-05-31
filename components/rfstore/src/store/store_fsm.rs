@@ -121,7 +121,10 @@ impl RaftBatchSystem {
             .notify_memory_limit
             .as_memory_size()
             .min(usize::MAX as u64) as usize;
-        let (peer_sender, peer_receiver) = tikv_util::mpsc::loose_memory_bounded(cap_bytes);
+        let (peer_sender, peer_receiver) = tikv_util::mpsc::loose_memory_bounded(
+            cap_bytes,
+            tikv_util::mpsc::DEFAULT_LOOSE_MEMORY_BOUNDED_PREFERRED_CHUNK_SIZE,
+        );
         let router = RaftRouter::new(peer_sender, store_sender);
         let store_fsm = StoreFsm::new(store_receiver, &conf.value());
         Self {

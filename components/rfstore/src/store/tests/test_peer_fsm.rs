@@ -242,7 +242,11 @@ fn test_peer_fsm_create() {
         crate::store::worker::ReadRunner::new(
             engines.raft.clone(),
             RaftRouter::new(
-                tikv_util::mpsc::loose_memory_bounded(0).0,
+                tikv_util::mpsc::loose_memory_bounded(
+                    0,
+                    tikv_util::mpsc::DEFAULT_LOOSE_MEMORY_BOUNDED_PREFERRED_CHUNK_SIZE,
+                )
+                .0,
                 tikv_util::mpsc::unbounded().0,
             ),
         ),
@@ -2030,7 +2034,10 @@ fn test_retry_pending_prepare_merge_routes_through_store_fsm() {
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
     // Intercept StoreMsg sent by `Peer::post_apply`.
-    let (peer_sender, _peer_rx) = tikv_util::mpsc::loose_memory_bounded(0);
+    let (peer_sender, _peer_rx) = tikv_util::mpsc::loose_memory_bounded(
+        0,
+        tikv_util::mpsc::DEFAULT_LOOSE_MEMORY_BOUNDED_PREFERRED_CHUNK_SIZE,
+    );
     let (store_sender, store_rx) = tikv_util::mpsc::unbounded();
     raft_ctx.global.router = RaftRouter::new(peer_sender, store_sender);
 

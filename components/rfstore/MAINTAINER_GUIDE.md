@@ -258,7 +258,10 @@ Backpressure points.
 - `DiscardReason::Full` is returned when channels are saturated.
 - The main `RaftRouter` -> raft worker peer queue now uses a loose memory bound for
   `PeerMsg::RaftMessage` payload bytes only, configured by
-  `notify_memory_limit`. Non-raft peer messages stay unaccounted and are never
+  `notify_memory_limit`. Admission uses a global remaining-byte budget plus
+  sender-local credit and receiver-local refund batching, so the exported
+  inflight metric reflects approximate reserved payload bytes rather than exact
+  queue occupancy. Non-raft peer messages stay unaccounted and are never
   rejected by this limiter.
 - Raft worker logs slow loops to surface persistent overload.
 
@@ -273,9 +276,11 @@ rfstore uses typed channels to keep responsibilities clear.
 - A store sender for `StoreMsg`.
 - A peer sender for `(region_id, PeerMsg)`.
 - The peer sender applies byte accounting only to `PeerMsg::RaftMessage` using
-  raft-entry payload bytes. When the accounted in-flight total is over the
-  loose cap, additional raft messages may be dropped at enqueue time while
-  internal progress messages still flow.
+  raft-entry payload bytes. The byte budget is enforced against approximate
+  reserved bytes, so sender-local cached credit and receiver-local pending
+  refunds can temporarily keep the inflight metric above exact queue occupancy.
+  When the reserved total is over the loose cap, additional raft messages may
+  be dropped at enqueue time while internal progress messages still flow.
 
 Store messages (`StoreMsg`).
 - Tick scheduling for store level periodic tasks.

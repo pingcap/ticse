@@ -253,7 +253,10 @@ pub fn spawn_recv_filter(
     recv: tikv_util::mpsc::LooseMemoryBoundedReceiver<(u64, Box<PeerMsg>)>,
     filters: SharedFilters,
 ) -> tikv_util::mpsc::LooseMemoryBoundedReceiver<(u64, Box<PeerMsg>)> {
-    let (tx, rx) = tikv_util::mpsc::loose_memory_bounded(0);
+    let (tx, rx) = tikv_util::mpsc::loose_memory_bounded(
+        0,
+        tikv_util::mpsc::DEFAULT_LOOSE_MEMORY_BOUNDED_PREFERRED_CHUNK_SIZE,
+    );
     use tikv_util::sys::thread::StdThreadBuildWrapper;
     spawn_anonymous_thread_with!(move || {
         while let Ok((id, msg)) = recv.recv() {

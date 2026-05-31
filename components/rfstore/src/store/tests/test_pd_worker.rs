@@ -38,7 +38,10 @@ struct TestPdRunnerSuite {
 
 impl TestPdRunnerSuite {
     fn with_pd_client(pd_client: Arc<dyn PdClient>) -> TestPdRunnerSuite {
-        let (peer_sender, _) = tikv_util::mpsc::loose_memory_bounded(0);
+        let (peer_sender, _) = tikv_util::mpsc::loose_memory_bounded(
+            0,
+            tikv_util::mpsc::DEFAULT_LOOSE_MEMORY_BOUNDED_PREFERRED_CHUNK_SIZE,
+        );
         let (store_sender, _) = tikv_util::mpsc::unbounded();
         let router = RaftRouter::new(peer_sender, store_sender);
 

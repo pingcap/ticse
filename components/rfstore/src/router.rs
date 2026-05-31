@@ -313,14 +313,12 @@ mod tests {
 
     #[test]
     fn test_router_drops_only_accounted_raft_messages() {
-        let (peer_sender, peer_receiver) = tikv_util::mpsc::loose_memory_bounded(1);
+        let (peer_sender, peer_receiver) = tikv_util::mpsc::loose_memory_bounded(1, 1);
         let (store_sender, _store_receiver) = tikv_util::mpsc::unbounded();
         let router = RaftRouter::new(peer_sender, store_sender);
         let dropped_before = RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.get();
 
-        for _ in 0..7 {
-            router.send(1, PeerMsg::RaftMessage(new_raft_message(1, 1)));
-        }
+        router.send(1, PeerMsg::RaftMessage(new_raft_message(1, 1)));
         router.send(1, PeerMsg::RaftMessage(new_raft_message(1, 1)));
         router.send(1, PeerMsg::Tick);
 
@@ -328,13 +326,11 @@ mod tests {
             RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.get(),
             dropped_before + 1
         );
-        assert_eq!(peer_receiver.inflight_bytes(), 7);
-        for _ in 0..7 {
-            assert!(matches!(
-                *peer_receiver.recv().unwrap().1,
-                PeerMsg::RaftMessage(_)
-            ));
-        }
+        assert_eq!(peer_receiver.inflight_bytes(), 1);
+        assert!(matches!(
+            *peer_receiver.recv().unwrap().1,
+            PeerMsg::RaftMessage(_)
+        ));
         assert_eq!(peer_receiver.inflight_bytes(), 0);
         assert!(matches!(*peer_receiver.recv().unwrap().1, PeerMsg::Tick));
         assert!(matches!(peer_receiver.try_recv(), Err(TryRecvError::Empty)));

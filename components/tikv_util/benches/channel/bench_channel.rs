@@ -177,7 +177,10 @@ fn bench_util_loose(b: &mut Bencher) {
 
 #[bench]
 fn bench_util_loose_memory_accounted(b: &mut Bencher) {
-    let (tx, rx) = mpsc::loose_memory_bounded(480_000);
+    let (tx, rx) = mpsc::loose_memory_bounded(
+        480_000,
+        mpsc::DEFAULT_LOOSE_MEMORY_BOUNDED_PREFERRED_CHUNK_SIZE,
+    );
 
     let t = thread::spawn(move || {
         let mut n2: usize = 0;
@@ -210,7 +213,10 @@ fn bench_util_loose_memory_accounted_multi_producer(b: &mut Bencher) {
 
     // Use a very large cap to avoid triggering `Full`.
     let cap_bytes = PRODUCERS * MSGS_PER_PRODUCER * BYTES_PER_MSG * 4;
-    let (tx, rx) = mpsc::loose_memory_bounded::<u64>(cap_bytes);
+    let (tx, rx) = mpsc::loose_memory_bounded::<u64>(
+        cap_bytes,
+        mpsc::DEFAULT_LOOSE_MEMORY_BOUNDED_PREFERRED_CHUNK_SIZE,
+    );
 
     // Shared state for coordinating iterations.
     let start_epoch = Arc::new(AtomicUsize::new(0));
@@ -289,7 +295,10 @@ fn bench_util_loose_memory_accounted_multi_producer(b: &mut Bencher) {
 
 #[bench]
 fn bench_util_loose_memory_unaccounted(b: &mut Bencher) {
-    let (tx, rx) = mpsc::loose_memory_bounded(480_000);
+    let (tx, rx) = mpsc::loose_memory_bounded(
+        480_000,
+        mpsc::DEFAULT_LOOSE_MEMORY_BOUNDED_PREFERRED_CHUNK_SIZE,
+    );
 
     let t = thread::spawn(move || {
         let mut n2: usize = 0;
@@ -312,6 +321,111 @@ fn bench_util_loose_memory_unaccounted(b: &mut Bencher) {
 
     let n2 = t.join().unwrap();
     assert_eq!(n1, n2);
+}
+
+#[bench]
+fn bench_util_loose_memory_accounted_near_cap(b: &mut Bencher) {
+    const BYTES_PER_MSG: usize = 64;
+    const PREFERRED_CHUNK_SIZE: usize = BYTES_PER_MSG * 32;
+    let cap_bytes = PREFERRED_CHUNK_SIZE + BYTES_PER_MSG;
+    let (tx, rx) = mpsc::loose_memory_bounded(cap_bytes, PREFERRED_CHUNK_SIZE);
+
+    let t = thread::spawn(move || {
+        let mut n2: usize = 0;
+        loop {
+            let n = rx.recv().unwrap();
+            if n == 0 {
+                return n2;
+            }
+            n2 += 1;
+        }
+    });
+
+    let mut n1 = 0;
+    b.iter(|| {
+        n1 += 1;
+        while tx.try_send_accounted(1, BYTES_PER_MSG).is_err() {}
+    });
+
+    while tx.try_send_accounted(0, BYTES_PER_MSG).is_err() {}
+
+    let n2 = t.join().unwrap();
+    assert_eq!(n1, n2);
+}
+
+#[bench]
+fn bench_util_loose_memory_accounted_multi_producer_small_chunk(b: &mut Bencher) {
+    const PRODUCERS: usize = 8;
+    const MSGS_PER_PRODUCER: usize = 512;
+    const BYTES_PER_MSG: usize = 64;
+    const PREFERRED_CHUNK_SIZE: usize = BYTES_PER_MSG * 32;
+
+    let cap_bytes = PRODUCERS * MSGS_PER_PRODUCER * BYTES_PER_MSG * 4;
+    let (tx, rx) = mpsc::loose_memory_bounded::<u64>(cap_bytes, PREFERRED_CHUNK_SIZE);
+
+    let start_epoch = Arc::new(AtomicUsize::new(0));
+    let done_cnt = Arc::new(AtomicUsize::new(0));
+    let recv_cnt = Arc::new(AtomicUsize::new(0));
+
+    let receiver_handle = {
+        let recv_cnt = recv_cnt.clone();
+        thread::spawn(move || {
+            while let Ok(_v) = rx.recv() {
+                recv_cnt.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+    };
+
+    let mut producer_handles = Vec::with_capacity(PRODUCERS);
+    for producer_id in 0..PRODUCERS {
+        let tx = tx.clone();
+        let start_epoch = start_epoch.clone();
+        let done_cnt = done_cnt.clone();
+        producer_handles.push(thread::spawn(move || {
+            let mut epoch = 0usize;
+            loop {
+                while start_epoch.load(Ordering::Acquire) == epoch {
+                    thread::yield_now();
+                }
+                epoch = start_epoch.load(Ordering::Acquire);
+                if epoch == usize::MAX {
+                    break;
+                }
+
+                for i in 0..MSGS_PER_PRODUCER {
+                    let v = (producer_id as u64) << 32 | (i as u64);
+                    tx.try_send_accounted(v, BYTES_PER_MSG).unwrap();
+                }
+                done_cnt.fetch_add(1, Ordering::Release);
+            }
+        }));
+    }
+
+    let per_iter_msgs = PRODUCERS * MSGS_PER_PRODUCER;
+    b.iter(|| {
+        done_cnt.store(0, Ordering::Relaxed);
+        let start_recv = recv_cnt.load(Ordering::Relaxed);
+
+        let next_epoch = start_epoch.load(Ordering::Relaxed).wrapping_add(1);
+        start_epoch.store(next_epoch, Ordering::Release);
+
+        while done_cnt.load(Ordering::Acquire) < PRODUCERS {
+            thread::yield_now();
+        }
+
+        let target = start_recv + per_iter_msgs;
+        while recv_cnt.load(Ordering::Acquire) < target {
+            thread::yield_now();
+        }
+    });
+
+    start_epoch.store(usize::MAX, Ordering::Release);
+    drop(tx);
+
+    for h in producer_handles {
+        h.join().unwrap();
+    }
+    receiver_handle.join().unwrap();
 }
 
 #[bench]
