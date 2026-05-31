@@ -311,15 +311,13 @@ impl OwnedAllocated {
     /// Releases a portion of the quota held by this guard immediately and
     /// keeps the remaining bytes owned until a later explicit release or
     /// `Drop`.
-    ///
-    /// If `bytes > self.allocated`, the release saturates at zero: the guard
-    /// releases all remaining bytes and records `allocated = 0`. This avoids
-    /// panics in the Builder alloc/free point pattern where worst-case
-    /// pre-alloc may exceed actual use by a small constant.
     pub fn free(&mut self, bytes: usize) {
-        let to_free = bytes.min(self.allocated);
-        self.from.free(to_free);
-        self.allocated -= to_free;
+        debug_assert!(
+            bytes <= self.allocated,
+            "cannot free more quota than currently held"
+        );
+        self.from.free(bytes);
+        self.allocated -= bytes;
     }
 }
 
@@ -518,37 +516,6 @@ mod tests {
         });
         let in_use = quota.in_use.load(Ordering::Relaxed);
         assert_eq!(in_use, 0);
-    }
-
-    #[test]
-    fn test_owned_allocated_free_saturating() {
-        let quota = Arc::new(MemoryQuota::new(1024 * 1024));
-        let mut guard = OwnedAllocated::new(quota.clone());
-        guard.alloc(1024 * 1024).unwrap();
-        assert_eq!(quota.in_use(), 1024 * 1024);
-
-        guard.free(512 * 1024);
-        assert_eq!(quota.in_use(), 512 * 1024);
-
-        // Free more than currently held — saturates to 0, no panic.
-        guard.free(2 * 1024 * 1024);
-        assert_eq!(quota.in_use(), 0);
-
-        // Subsequent drop releases nothing.
-        drop(guard);
-        assert_eq!(quota.in_use(), 0);
-    }
-
-    #[test]
-    fn test_owned_allocated_free_then_drop() {
-        let quota = Arc::new(MemoryQuota::new(1024 * 1024));
-        {
-            let mut guard = OwnedAllocated::new(quota.clone());
-            guard.alloc(1024 * 1024).unwrap();
-            guard.free(500 * 1024);
-            assert_eq!(quota.in_use(), 1024 * 1024 - 500 * 1024);
-        }
-        assert_eq!(quota.in_use(), 0);
     }
 
     #[test]
