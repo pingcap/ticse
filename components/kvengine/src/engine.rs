@@ -194,9 +194,6 @@ impl Engine {
                 // enforce strict admission, since their pods are the OOM-sensitive
                 // workloads (issue #5205, #4963).
                 Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
-                // tikv-server's local compaction is a rare fallback path; the
-                // wait timeout never matters because the quota is unlimited.
-                std::time::Duration::from_secs(30 * 60),
             ),
             id_allocator,
             managed_safe_ts: AtomicU64::new(0),
