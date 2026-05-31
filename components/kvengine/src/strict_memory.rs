@@ -8,7 +8,7 @@
 //! admission waits on. Mechanics mirror the dedicated-branch PR #5006
 //! `CacheFs` model: caller reserves an `OwnedAllocated` guard from a shared
 //! `MemoryQuota`, downloads bytes, and wraps the result in
-//! `Bytes::from_owner(FileWithQuota { bytes, _quota: guard })`. Every
+//! `Bytes::from_owner(WithQuota { data, _quota: guard })`. Every
 //! `Bytes::clone` shares the same Arc; the last drop releases the quota.
 //!
 //! Two wait policies:
@@ -29,31 +29,21 @@ use tikv_util::memory::{MemoryQuota, OwnedAllocated};
 
 use crate::table::Error;
 
-/// Wraps `Bytes` together with the `OwnedAllocated` guard that reserved the
-/// quota for those bytes. Used via `Bytes::from_owner` so the guard lives as
-/// long as any `Bytes::clone` of the wrapped data.
-pub struct FileWithQuota {
-    pub bytes: Bytes,
+pub type SharedQuota = Arc<MemoryQuota>;
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Wraps a byte payload together with the `OwnedAllocated` guard that reserved
+/// the quota for those bytes. Used via `Bytes::from_owner` so the guard lives
+/// as long as any `Bytes::clone` of the wrapped data. `T` is typically `Bytes`
+/// (file downloads) or `Vec<u8>` (compaction output buffers).
+pub struct WithQuota<T> {
+    pub data: T,
     pub _quota: OwnedAllocated,
 }
 
-impl AsRef<[u8]> for FileWithQuota {
+impl<T: AsRef<[u8]>> AsRef<[u8]> for WithQuota<T> {
     fn as_ref(&self) -> &[u8] {
-        self.bytes.as_ref()
-    }
-}
-
-/// Wraps a `Vec<u8>` together with its `OwnedAllocated` guard. Used to
-/// account caller-allocated upload buffers (compaction output) against the
-/// strict quota for the upload's lifetime.
-pub struct BufWithQuota {
-    pub vec: Vec<u8>,
-    pub _quota: OwnedAllocated,
-}
-
-impl AsRef<[u8]> for BufWithQuota {
-    fn as_ref(&self) -> &[u8] {
-        self.vec.as_ref()
+        self.data.as_ref()
     }
 }
 
@@ -124,10 +114,10 @@ fn next_backoff(prev: Duration, policy: WaitPolicy, remaining: Duration) -> Dura
 /// SlowPatient); callers that need a finer-grained label (e.g.
 /// `compaction_persist_sst`) should use [`reserve_quota_async_labeled`].
 pub async fn reserve_quota_async(
-    quota: &Arc<MemoryQuota>,
+    quota: &SharedQuota,
     size: usize,
     policy: WaitPolicy,
-) -> Result<OwnedAllocated, Error> {
+) -> Result<OwnedAllocated> {
     reserve_quota_async_labeled(quota, size, policy, policy.path_label()).await
 }
 
@@ -136,11 +126,11 @@ pub async fn reserve_quota_async(
 /// (e.g. `compaction_input`, `compaction_persist_sst`,
 /// `compaction_persist_blob`, `compaction_persist_columnar`).
 pub async fn reserve_quota_async_labeled(
-    quota: &Arc<MemoryQuota>,
+    quota: &SharedQuota,
     size: usize,
     policy: WaitPolicy,
     path: &'static str,
-) -> Result<OwnedAllocated, Error> {
+) -> Result<OwnedAllocated> {
     let start = std::time::Instant::now();
     let mut prev = Duration::ZERO;
     loop {
@@ -260,13 +250,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_file_with_quota_clone_drop_releases() {
+    async fn test_with_quota_bytes_clone_drop_releases() {
         let quota = Arc::new(MemoryQuota::new(1024 * 1024));
         let guard = reserve_quota_async(&quota, 512 * 1024, fast(100))
             .await
             .unwrap();
-        let bytes = Bytes::from_owner(FileWithQuota {
-            bytes: Bytes::from(vec![0u8; 512]),
+        let bytes = Bytes::from_owner(WithQuota {
+            data: Bytes::from(vec![0u8; 512]),
             _quota: guard,
         });
         let clone1 = bytes.clone();
@@ -281,13 +271,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_buf_with_quota_drop_releases() {
+    async fn test_with_quota_vec_drop_releases() {
         let quota = Arc::new(MemoryQuota::new(1024 * 1024));
         let guard = reserve_quota_async(&quota, 256 * 1024, fast(100))
             .await
             .unwrap();
-        let wrapped = BufWithQuota {
-            vec: vec![0u8; 256],
+        let wrapped = WithQuota {
+            data: vec![0u8; 256],
             _quota: guard,
         };
         assert_eq!(quota.in_use(), 256 * 1024);

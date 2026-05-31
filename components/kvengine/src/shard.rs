@@ -660,8 +660,8 @@ impl Shard {
                         )
                         .await?;
                         let bytes = fs.read_file(id, typed_opts).await?;
-                        Bytes::from_owner(crate::strict_memory::FileWithQuota {
-                            bytes,
+                        Bytes::from_owner(crate::strict_memory::WithQuota {
+                            data: bytes,
                             _quota: guard,
                         })
                     }

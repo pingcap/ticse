@@ -4,7 +4,7 @@
 //!
 //! Verifies the cross-crate `kvengine::strict_memory` API behavior that
 //! `Shard::prepare_file` relies on: `reserve_quota_async` admission, the
-//! `FileWithQuota` wrap with `Bytes::from_owner` refcount semantics, and that
+//! `WithQuota` wrap with `Bytes::from_owner` refcount semantics, and that
 //! concurrent saturation under `FastFail` produces deterministic timeouts
 //! without leaking quota.
 
@@ -12,7 +12,7 @@ use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use kvengine::{
-    strict_memory::{FileWithQuota, WaitPolicy, reserve_quota_async},
+    strict_memory::{WaitPolicy, WithQuota, reserve_quota_async},
     table::Error as TableError,
 };
 use tikv_util::memory::MemoryQuota;
@@ -37,8 +37,8 @@ async fn test_cop_strict_memory_limit_concurrent_saturation() {
                 Ok(guard) => {
                     // Wrap a payload as the cop-path does, so the guard travels
                     // with the cloned Bytes through Bytes::from_owner.
-                    let bytes = Bytes::from_owner(FileWithQuota {
-                        bytes: Bytes::from(vec![0u8; 1024]),
+                    let bytes = Bytes::from_owner(WithQuota {
+                        data: Bytes::from(vec![0u8; 1024]),
                         _quota: guard,
                     });
                     // Hold the wrapped bytes briefly to simulate downstream
@@ -83,7 +83,7 @@ async fn test_cop_strict_memory_limit_concurrent_saturation() {
     );
 
     // After every task finishes and drops its wrapped Bytes, the quota must
-    // settle back to zero. No leak across the FileWithQuota wrap.
+    // settle back to zero. No leak across the WithQuota wrap.
     assert_eq!(quota.in_use(), 0, "quota leaked after all tasks completed");
 }
 
@@ -95,8 +95,8 @@ async fn test_file_with_quota_clone_keeps_guard_alive() {
     };
 
     let guard = reserve_quota_async(&quota, PER_FILE, policy).await.unwrap();
-    let bytes = Bytes::from_owner(FileWithQuota {
-        bytes: Bytes::from(vec![1u8; 4096]),
+    let bytes = Bytes::from_owner(WithQuota {
+        data: Bytes::from(vec![1u8; 4096]),
         _quota: guard,
     });
     assert_eq!(quota.in_use(), PER_FILE);

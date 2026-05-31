@@ -4357,8 +4357,8 @@ async fn compact_destroy_range(
             // accounted until the spawned `dfs.create` completes.
             let upload_guard =
                 reserve_persist_quota(ctx, buf.len(), "compaction_destroy_range").await?;
-            let bytes = bytes::Bytes::from_owner(crate::strict_memory::BufWithQuota {
-                vec: buf,
+            let bytes = bytes::Bytes::from_owner(crate::strict_memory::WithQuota {
+                data: buf,
                 _quota: upload_guard,
             });
             (bytes, res.smallest, res.biggest, res.meta_offset)
@@ -4651,8 +4651,8 @@ async fn compact_truncate_ts(
             // Reserve strict quota for this truncate_ts output upload.
             let upload_guard =
                 reserve_persist_quota(ctx, buf.len(), "compaction_truncate_ts").await?;
-            let bytes = bytes::Bytes::from_owner(crate::strict_memory::BufWithQuota {
-                vec: buf,
+            let bytes = bytes::Bytes::from_owner(crate::strict_memory::WithQuota {
+                data: buf,
                 _quota: upload_guard,
             });
             (bytes, res.smallest, res.biggest, res.meta_offset)
@@ -4925,8 +4925,8 @@ async fn compact_trim_over_bound(
             // Reserve strict quota for this trim_over_bound output upload.
             let upload_guard =
                 reserve_persist_quota(ctx, buf.len(), "compaction_trim_over_bound").await?;
-            let bytes = bytes::Bytes::from_owner(crate::strict_memory::BufWithQuota {
-                vec: buf,
+            let bytes = bytes::Bytes::from_owner(crate::strict_memory::WithQuota {
+                data: buf,
                 _quota: upload_guard,
             });
             (bytes, res.smallest, res.biggest, res.meta_offset)
@@ -5220,8 +5220,8 @@ fn persist_sst(
     // `strict_sst_memory_quota` until `fs.create` returns (i.e. the S3 PUT
     // has actually consumed the bytes). `Bytes::from_owner` keeps the
     // `OwnedAllocated` alive through every `Bytes::clone`.
-    let bytes = bytes::Bytes::from_owner(crate::strict_memory::BufWithQuota {
-        vec: buf,
+    let bytes = bytes::Bytes::from_owner(crate::strict_memory::WithQuota {
+        data: buf,
         _quota: upload_guard,
     });
     fs.get_runtime().spawn(async move {
@@ -5251,11 +5251,9 @@ fn persist_blob_table(
     let blob_table_create = new_blob_create_pb(id, smallest.to_vec(), biggest.to_vec(), meta_off);
     let fs_clone = fs.clone();
     opts.file_type = FileType::Blob;
-    // `builder.finish()` returns `Bytes` already; wrap it under
-    // `BufWithQuota`-equivalent (`FileWithQuota` reuses the same shape) so
-    // the upload owns the strict-quota guard until ACK.
-    let bytes = bytes::Bytes::from_owner(crate::strict_memory::FileWithQuota {
-        bytes: buf,
+    // Wrap so the upload owns the strict-quota guard until ACK.
+    let bytes = bytes::Bytes::from_owner(crate::strict_memory::WithQuota {
+        data: buf,
         _quota: upload_guard,
     });
     fs.get_runtime().spawn(async move {
@@ -5290,8 +5288,8 @@ fn persist_columnar_file(
         builder.get_snap_version(),
     );
     let fs_clone = fs.clone();
-    let bytes = bytes::Bytes::from_owner(crate::strict_memory::BufWithQuota {
-        vec: buf,
+    let bytes = bytes::Bytes::from_owner(crate::strict_memory::WithQuota {
+        data: buf,
         _quota: upload_guard,
     });
     fs.get_runtime().spawn(async move {
