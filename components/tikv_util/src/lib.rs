@@ -1,14 +1,11 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-#![cfg_attr(test, feature(test))]
 #![feature(thread_id_value)]
 #![feature(box_patterns)]
 #![feature(vec_into_raw_parts)]
 #![feature(alloc_error_hook)]
 #![feature(let_chains)]
-#[cfg(test)]
-extern crate test;
 
 use std::{
     alloc, cmp,

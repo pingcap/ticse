@@ -74,6 +74,7 @@ page_size = "0.4"
 procfs = { version = "0.12", default-features = false }
 
 [dev-dependencies]
+criterion = "0.3"
 gag = { workspace = true }
 panic_hook = { workspace = true }
 protobuf = { workspace = true }
@@ -86,4 +87,9 @@ utime = { workspace = true }
 [[bench]]
 name = "channel"
 path = "benches/channel/mod.rs"
-test = true
+harness = false
+
+[[bench]]
+name = "codec_bytes"
+path = "benches/codec_bytes.rs"
+harness = false
