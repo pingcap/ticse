@@ -25,9 +25,8 @@ use crate::{
     IoContext, WRITE_CF,
     ia::{ia_auto_file::IaAutoFile, ia_file::IaFile, types::FileSegmentIdent},
     metrics::{
-        ENGINE_SST_CRYPT_DURATION_STATIC, ENGINE_SST_FILTER_CACHE_ACCESS,
-        ENGINE_SST_FILTER_CACHE_HIT, ENGINE_SST_FILTER_LOCAL_LOAD,
-        ENGINE_SST_FILTER_LOCAL_LOAD_DURATION, elapsed_secs,
+        ENGINE_SST_CRYPT_DURATION_STATIC, ENGINE_SST_FILTER_CACHE_COUNTER_STATIC,
+        ENGINE_SST_FILTER_LOCAL_LOAD, ENGINE_SST_FILTER_LOCAL_LOAD_DURATION, elapsed_secs,
     },
     next_version, next_version_async,
     table::{
@@ -710,7 +709,7 @@ impl SsTableCore {
     }
 
     fn get_filter(&self) -> Arc<BinaryFuse8> {
-        ENGINE_SST_FILTER_CACHE_ACCESS.inc();
+        ENGINE_SST_FILTER_CACHE_COUNTER_STATIC.access.inc();
         let mut load_duration_secs = None;
         let (filter, outcome) = self
             .filter
@@ -724,7 +723,7 @@ impl SsTableCore {
             .expect("load filter");
         match outcome {
             CacheGetOutcome::Hit => {
-                ENGINE_SST_FILTER_CACHE_HIT.inc();
+                ENGINE_SST_FILTER_CACHE_COUNTER_STATIC.hit.inc();
             }
             CacheGetOutcome::Filled => {
                 ENGINE_SST_FILTER_LOCAL_LOAD.inc();

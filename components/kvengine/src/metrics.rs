@@ -182,6 +182,15 @@ make_auto_flush_static_metric! {
     pub struct SSTCryptDurationVec: LocalHistogram {
         "type" => SSTCryptType,
     }
+
+    pub label_enum SstFilterCacheMetric {
+        access,
+        hit,
+    }
+
+    pub struct SstFilterCacheCounterVec: LocalIntCounter {
+        "type" => SstFilterCacheMetric,
+    }
 }
 
 lazy_static! {
@@ -370,16 +379,14 @@ lazy_static! {
     .unwrap();
     pub static ref ENGINE_CACHE_MISS: IntCounter =
         register_int_counter!("kv_engine_cache_miss", "kv engine cache miss",).unwrap();
-    pub static ref ENGINE_SST_FILTER_CACHE_ACCESS: IntCounter = register_int_counter!(
-        "kv_engine_sst_filter_cache_access_total",
-        "Total number of SST filter cache accesses",
+    pub static ref ENGINE_SST_FILTER_CACHE_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_sst_filter_cache_total",
+        "Total number of SST filter cache events",
+        &["type"]
     )
     .unwrap();
-    pub static ref ENGINE_SST_FILTER_CACHE_HIT: IntCounter = register_int_counter!(
-        "kv_engine_sst_filter_cache_hit_total",
-        "Total number of SST filter cache hits",
-    )
-    .unwrap();
+    pub static ref ENGINE_SST_FILTER_CACHE_COUNTER_STATIC: SstFilterCacheCounterVec =
+        auto_flush_from!(ENGINE_SST_FILTER_CACHE_COUNTER_VEC, SstFilterCacheCounterVec);
     pub static ref ENGINE_SST_FILTER_LOCAL_LOAD: IntCounter = register_int_counter!(
         "kv_engine_sst_filter_local_load_total",
         "Total number of SST filter loads from local table metadata into cache",
