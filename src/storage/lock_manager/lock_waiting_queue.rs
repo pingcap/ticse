@@ -292,31 +292,38 @@ impl<L: LockManager> LockWaitQueues<L> {
         }
 
         if lock_wait_entry.is_lock_upgrade_wait {
-            if let Some(pending_upgrader) = key_state.value().pending_upgrader {
-                let reason = if pending_upgrader.start_ts == lock_wait_entry.parameters.start_ts {
-                    kvrpcpb::LockUpgradeConflictReason::DuplicateInFlight
-                } else {
-                    kvrpcpb::LockUpgradeConflictReason::SecondUpgrader
-                };
-                let key = lock_wait_entry.key.clone().into_raw().unwrap();
-                drop(key_state);
-                let cb = lock_wait_entry.key_cb.unwrap().into_inner();
-                cb(
-                    Err(Self::make_lock_upgrade_conflict_error(
-                        key,
-                        lock_wait_entry.parameters.start_ts,
-                        pending_upgrader.start_ts,
-                        reason,
-                    )
-                    .into()),
-                    true,
-                );
-                return false;
+            let pending_upgrader = key_state.value().pending_upgrader;
+            match pending_upgrader {
+                Some(pending_upgrader) => {
+                    let reason = if pending_upgrader.start_ts == lock_wait_entry.parameters.start_ts
+                    {
+                        kvrpcpb::LockUpgradeConflictReason::DuplicateInFlight
+                    } else {
+                        kvrpcpb::LockUpgradeConflictReason::SecondUpgrader
+                    };
+                    let key = lock_wait_entry.key.clone().into_raw().unwrap();
+                    // Release the queue-map guard before invoking external callback.
+                    drop(key_state);
+                    let cb = lock_wait_entry.key_cb.unwrap().into_inner();
+                    cb(
+                        Err(Self::make_lock_upgrade_conflict_error(
+                            key,
+                            lock_wait_entry.parameters.start_ts,
+                            pending_upgrader.start_ts,
+                            reason,
+                        )
+                        .into()),
+                        true,
+                    );
+                    return false;
+                }
+                None => {
+                    key_state.pending_upgrader = Some(PendingUpgrader {
+                        start_ts: lock_wait_entry.parameters.start_ts,
+                        token: lock_wait_entry.lock_wait_token,
+                    });
+                }
             }
-            key_state.pending_upgrader = Some(PendingUpgrader {
-                start_ts: lock_wait_entry.parameters.start_ts,
-                token: lock_wait_entry.lock_wait_token,
-            });
         }
 
         key_state
