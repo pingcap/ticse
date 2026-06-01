@@ -70,7 +70,7 @@ tidb_query_common = { workspace = true }
 tidb_query_datatype = { workspace = true }
 tikv = { workspace = true }
 tikv-client = { workspace = true }
-tikv_util = { workspace = true }
+tikv_util = { workspace = true, features = ["testexport"] }
 tipb = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

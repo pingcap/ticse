@@ -91,6 +91,7 @@ security = { workspace = true }
 tempfile = { workspace = true }
 test_pd_client = { workspace = true }
 test_util = { workspace = true }
+tikv_util = { workspace = true, features = ["testexport"] }
 
 [lints.rust]
 # The check_leader api is not fully tests and currently not used, so we use a

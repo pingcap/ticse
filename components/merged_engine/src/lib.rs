@@ -745,7 +745,7 @@ impl MergedEngine {
 
         let (store_sender, store_receiver) = mpsc::unbounded();
         let (peer_sender, peer_receiver) =
-            mpsc::loose_memory_bounded(0, mpsc::DEFAULT_LOOSE_MEMORY_BOUNDED_PREFERRED_CHUNK_SIZE);
+            mpsc::loose_memory_bounded(0, 0);
         let router = RaftRouter::new(peer_sender, store_sender);
         Ok(Self {
             ctx,

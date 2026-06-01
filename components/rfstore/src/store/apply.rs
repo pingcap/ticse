@@ -3623,10 +3623,7 @@ pub mod test_util {
     }
 
     pub(crate) fn new_test_apply_ctx(engine: Engine) -> ApplyContext {
-        let (peer_sender, _) = tikv_util::mpsc::loose_memory_bounded(
-            0,
-            tikv_util::mpsc::DEFAULT_LOOSE_MEMORY_BOUNDED_PREFERRED_CHUNK_SIZE,
-        );
+        let (peer_sender, _) = tikv_util::mpsc::loose_memory_bounded_for_test();
         let (store_sender, _) = tikv_util::mpsc::unbounded();
         ApplyContext::new(
             engine,

@@ -250,10 +250,7 @@ impl<C: RaftStoreRouter> RaftStoreRouter for SimulateTransport<C> {
 }
 
 pub fn spawn_recv_filter(recv: RaftRouterReceiver, filters: SharedFilters) -> RaftRouterReceiver {
-    let (tx, rx) = tikv_util::mpsc::loose_memory_bounded(
-        0,
-        tikv_util::mpsc::DEFAULT_LOOSE_MEMORY_BOUNDED_PREFERRED_CHUNK_SIZE,
-    );
+    let (tx, rx) = tikv_util::mpsc::loose_memory_bounded_for_test();
     use tikv_util::sys::thread::StdThreadBuildWrapper;
     spawn_anonymous_thread_with!(move || {
         while let Ok((id, msg)) = recv.recv() {

@@ -667,6 +667,14 @@ pub fn loose_memory_bounded<T>(
     )
 }
 
+/// Creates a loose memory-bounded channel configured for tests.
+#[cfg(any(test, feature = "testexport"))]
+#[inline]
+pub fn loose_memory_bounded_for_test<T>()
+-> (LooseMemoryBoundedSender<T>, LooseMemoryBoundedReceiver<T>) {
+    loose_memory_bounded(0, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
