@@ -79,6 +79,10 @@ const MAX_STORED_ROW_DECODE_BYTES_CAP: u64 = 64 * 1024 * 1024;
 // row. Keep it request-stable, but use a dedicated cap so selection evaluation
 // cannot inherit an unbounded budget from response batching.
 //
+// Note: selection output is not returned to the caller, so it is not bounded by
+// the remaining response budget. It may allocate up to the cap for each row
+// evaluated by the selection predicate.
+//
 // The cap is intentionally aligned with the generic scalar limit to avoid
 // surprising behavior changes for the default coprocessor max response size,
 // while still decoupling selection from very small response budgets.
@@ -9932,9 +9936,11 @@ fn string_output_limit_restores_after_unwind() {
 #[cfg(test)]
 #[test]
 fn string_output_context_restores_after_unwind() {
-    assert_eq!(
-        DB9_STRING_OUTPUT_CONTEXT.with(Cell::get).as_str(),
-        "other",
+    assert!(
+        matches!(
+            DB9_STRING_OUTPUT_CONTEXT.with(Cell::get),
+            Db9StringOutputContext::Other
+        ),
         "unexpected initial context"
     );
 
@@ -9947,7 +9953,10 @@ fn string_output_context_restores_after_unwind() {
     });
 
     assert!(result.is_err());
-    assert_eq!(DB9_STRING_OUTPUT_CONTEXT.with(Cell::get).as_str(), "other");
+    assert!(matches!(
+        DB9_STRING_OUTPUT_CONTEXT.with(Cell::get),
+        Db9StringOutputContext::Other
+    ));
 }
 
 fn push_str_checked(out: &mut String, value: &str) -> Result<()> {
