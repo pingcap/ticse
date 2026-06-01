@@ -1463,6 +1463,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             .lock_wait_queues
             .push_lock_wait(lock_wait_entry, lock_info_pb.clone())
         {
+            // The request never became a queued waiter: it was completed
+            // synchronously during enqueue (for example canceled before
+            // enqueueing, or rejected by immediate lock-upgrade conflict).
+            // The blocked-key callback has already consumed the request, so
+            // registering `wait_for(...)` here would create a stale waiter.
             return;
         }
 
