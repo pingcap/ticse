@@ -1292,12 +1292,18 @@ impl CpuTokenHandle {
     /// # Arguments
     /// * `actual_cpu_us` - Actual CPU time used in microseconds
     pub fn record_actual_usage(&self, actual_cpu_us: u64) {
-        self.actual_used_us.store(actual_cpu_us, Ordering::Release);
+        self.actual_used_us
+            .fetch_max(actual_cpu_us, Ordering::AcqRel);
     }
 
     /// Get allocated tokens
     pub fn allocated(&self) -> u64 {
         self.allocated_us.load(Ordering::Acquire)
+    }
+
+    /// Get the keyspace ID associated with this handle.
+    pub fn keyspace_id(&self) -> u32 {
+        self.keyspace_id
     }
 
     /// Get actual used CPU time

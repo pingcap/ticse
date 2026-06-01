@@ -18,6 +18,7 @@ use tidb_query_common::{
     storage,
     storage::{FindRegionResult, IntervalRange, RegionStorageAccessor},
 };
+use tidb_query_executors::interface::CoprRuntimeBudgetRef;
 use tikv_alloc::trace::MemoryTraceGuard;
 use tipb::{DagRequest, SelectResponse, StreamResponse};
 
@@ -217,6 +218,11 @@ impl RequestHandler for BatchDagHandler {
 
     fn collect_scan_summary(&mut self, dest: &mut ExecSummary) {
         self.runner.collect_scan_summary(dest);
+    }
+
+    fn set_copr_runtime_budget(&mut self, budget: Option<CoprRuntimeBudgetRef>) -> bool {
+        self.runner.set_copr_runtime_budget(budget);
+        true
     }
 
     fn collect_executor_inputs(&self, dest: &mut kvproto::kvrpcpb::ExecutorInputs) {

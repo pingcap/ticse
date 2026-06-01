@@ -22,7 +22,7 @@ use tidb_query_datatype::{
 use tikv_util::{
     deadline::Deadline,
     metrics::{NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC, ThrottleType},
-    quota_limiter::QuotaLimiter,
+    quota_limiter::{CpuObserveFuture, QuotaLimiter},
 };
 use tipb::{
     self, Chunk, DagRequest, EncodeType, ExecType, ExecutorExecutionSummary, FieldType,
@@ -30,7 +30,7 @@ use tipb::{
 };
 
 use super::{
-    interface::{BatchExecIsDrain, BatchExecutor, ExecuteStats, ScanLimiter},
+    interface::{BatchExecIsDrain, BatchExecutor, CoprRuntimeBudgetRef, ExecuteStats, ScanLimiter},
     *,
 };
 
@@ -180,6 +180,9 @@ pub struct BatchExecutorsRunner<SS> {
     max_resp_size: u64,
 
     quota_limiter: Arc<QuotaLimiter>,
+
+    /// Optional runtime CPU budget enforced at DAG batch boundaries.
+    copr_runtime_budget: Option<CoprRuntimeBudgetRef>,
 
     /// Information for intermediate output channels.
     /// For example, the `BatchIndexLookupExecutor` may output the index scan
@@ -812,9 +815,24 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             paging_size,
             max_resp_size,
             quota_limiter,
+            copr_runtime_budget: None,
             intermediate_channels,
             reserved_intermediate_results: None,
             last_streaming_ru_stats: None,
+        })
+    }
+
+    pub fn set_copr_runtime_budget(&mut self, budget: Option<CoprRuntimeBudgetRef>) {
+        self.copr_runtime_budget = budget;
+    }
+
+    fn copr_runtime_batch(
+        &self,
+        cpu_time: std::time::Duration,
+    ) -> Option<(CoprRuntimeBudgetRef, u64)> {
+        self.copr_runtime_budget.as_ref().map(|budget| {
+            let cpu_delta_us = cpu_time.as_micros().min(u64::MAX as u128) as u64;
+            (budget.clone(), cpu_delta_us)
         })
     }
 
@@ -868,25 +886,27 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         loop {
             let mut chunk = Chunk::default();
             let mut sample = self.quota_limiter.new_sample(true);
-            let (drained, record_len, read_bytes_len) = {
-                let (cpu_time, res) = sample
-                    .observe_cpu_async(self.internal_handle_request(
-                        false,
-                        batch_size,
-                        &mut chunk,
-                        &mut intermediate_output_chunks,
-                        &mut warnings,
-                        &mut ctx,
-                    ))
-                    .await;
+            let (drained, record_len, read_bytes_len, batch_cpu_time) = {
+                let (cpu_time, res) = CpuObserveFuture::new(self.internal_handle_request(
+                    false,
+                    batch_size,
+                    &mut chunk,
+                    &mut intermediate_output_chunks,
+                    &mut warnings,
+                    &mut ctx,
+                ))
+                .await;
                 sample.add_cpu_time(cpu_time);
-                res?
+                let (drained, record_len, read_bytes_len) = res?;
+                (drained, record_len, read_bytes_len, cpu_time)
             };
 
             if read_bytes_len > 0 {
                 sample.add_read_bytes(read_bytes_len);
             }
-
+            if let Some((budget, cpu_delta_us)) = self.copr_runtime_batch(batch_cpu_time) {
+                budget.on_batch(cpu_delta_us).await?;
+            }
             let quota_delay = self.quota_limiter.consume_sample(sample, true).await;
             if !quota_delay.is_zero() {
                 NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
@@ -980,16 +1000,22 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         while record_len < self.stream_row_limit && !is_drained {
             let mut current_chunk = Chunk::default();
             // TODO: Streaming coprocessor on TiKV is just not enabled in TiDB now.
-            let (drained, len, _) = self
-                .internal_handle_request(
+            let (drained, len, _read_bytes_len, batch_cpu_time) = {
+                let (cpu_time, res) = CpuObserveFuture::new(self.internal_handle_request(
                     true,
                     batch_size.min(self.stream_row_limit - record_len),
                     &mut current_chunk,
                     &mut [],
                     &mut warnings,
                     &mut ctx,
-                )
-                .await?;
+                ))
+                .await;
+                let (drained, len, read_bytes_len) = res?;
+                (drained, len, read_bytes_len, cpu_time)
+            };
+            if let Some((budget, cpu_delta_us)) = self.copr_runtime_batch(batch_cpu_time) {
+                budget.on_batch(cpu_delta_us).await?;
+            }
             chunk
                 .mut_rows_data()
                 .extend_from_slice(current_chunk.get_rows_data());
@@ -1232,12 +1258,20 @@ fn grow_batch_size(batch_size: &mut usize) {
 
 #[cfg(test)]
 mod tests {
-    use std::{any::type_name, time::Duration};
+    use std::{
+        any::type_name,
+        sync::{
+            Arc,
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
 
     use api_version::ApiV1;
+    use async_trait::async_trait;
     use futures::executor::block_on;
     use kvproto::metapb::Region;
-    use tidb_query_common::execute_stats::ExecSummaryCollectorEnabled;
+    use tidb_query_common::{Result, execute_stats::ExecSummaryCollectorEnabled};
     use tidb_query_datatype::{
         FieldTypeTp,
         codec::{
@@ -1256,7 +1290,7 @@ mod tests {
     use super::*;
     use crate::{
         index_lookup_executor::{AccessorTableTaskIterBuilder, IndexLayout, TableScanParams},
-        interface::WithSummaryCollector,
+        interface::{CoprRuntimeBudget, WithSummaryCollector},
         util::{
             mock_executor::{MockExecutor, MockRegionStorageAccessor, MockStorage},
             scan_executor::field_type_from_column_info,
@@ -1471,6 +1505,33 @@ mod tests {
 
     fn build_n_rows_int_result(base: i64, n: i64) -> BatchExecuteResult {
         build_int_result_for_test((0..n).map(|v| v + base).collect())
+    }
+
+    struct CountingRuntimeBudget {
+        calls: Arc<AtomicUsize>,
+        cpu_us: Arc<AtomicU64>,
+    }
+
+    #[async_trait]
+    impl CoprRuntimeBudget for CountingRuntimeBudget {
+        async fn on_batch(&self, cpu_delta_us: u64) -> Result<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.cpu_us.fetch_add(cpu_delta_us, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn counting_runtime_budget() -> (CoprRuntimeBudgetRef, Arc<AtomicUsize>, Arc<AtomicU64>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cpu_us = Arc::new(AtomicU64::new(0));
+        (
+            Arc::new(CountingRuntimeBudget {
+                calls: calls.clone(),
+                cpu_us: cpu_us.clone(),
+            }),
+            calls,
+            cpu_us,
+        )
     }
 
     #[test]
@@ -2157,6 +2218,45 @@ mod tests {
         let output1 = &resp.get_intermediate_outputs()[1];
         assert_eq!(EncodeType::TypeChunk, output1.get_encode_type());
         assert_eq!(vec![21, 22], output1.get_chunks()[0].get_rows_data());
+    }
+
+    #[test]
+    fn test_copr_runtime_budget_called_per_unary_batch() {
+        let mut runner = build_simple_runner_for_test();
+        let (budget, calls, _cpu_us) = counting_runtime_budget();
+        runner.set_copr_runtime_budget(Some(budget));
+
+        let mut last = build_n_rows_int_result(10, 2);
+        last.is_drained = Ok(BatchExecIsDrain::Drain);
+        runner.out_most_executor = Box::new(MockExecutor::new(
+            vec![FieldTypeTp::Long.into()],
+            vec![build_n_rows_int_result(0, 3), last],
+        ));
+
+        block_on(runner.handle_request()).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_copr_runtime_budget_called_per_streaming_batch() {
+        let mut runner = build_simple_runner_for_test();
+        let (budget, calls, _cpu_us) = counting_runtime_budget();
+        runner.set_copr_runtime_budget(Some(budget));
+        runner.stream_row_limit = 4;
+
+        let mut last = build_n_rows_int_result(10, 2);
+        last.is_drained = Ok(BatchExecIsDrain::Drain);
+        let mut mock_executor = MockExecutor::new(
+            vec![FieldTypeTp::Long.into()],
+            vec![build_n_rows_int_result(0, 2), last],
+        );
+        mock_executor.scanned_range = Some((b"a".to_vec(), b"b".to_vec()).into());
+        runner.out_most_executor = Box::new(mock_executor);
+
+        let (resp, drained) = block_on(runner.handle_streaming_request()).unwrap();
+        assert!(resp.is_some());
+        assert!(drained);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
