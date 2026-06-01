@@ -522,6 +522,12 @@ pub struct TtlCache<T> {
     data: Mutex<Option<Arc<T>>>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CacheGetOutcome {
+    Hit,
+    Filled,
+}
+
 impl<T> Default for TtlCache<T> {
     fn default() -> Self {
         Self {
@@ -544,14 +550,24 @@ impl<T> TtlCache<T> {
         &self,
         init: impl FnOnce() -> std::result::Result<T, E>,
     ) -> std::result::Result<Arc<T>, E> {
+        self.get_with_outcome(init).map(|(value, _)| value)
+    }
+
+    pub fn get_with_outcome<E>(
+        &self,
+        init: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<(Arc<T>, CacheGetOutcome), E> {
         let now_ns = time::precise_time_ns();
         self.access_ns.store(now_ns, Relaxed);
         let mut guard = self.data.lock().unwrap();
-        if guard.is_none() {
+        let outcome = if guard.is_none() {
             let data = init()?;
             *guard = Some(Arc::new(data));
-        }
-        Ok(guard.as_ref().unwrap().clone())
+            CacheGetOutcome::Filled
+        } else {
+            CacheGetOutcome::Hit
+        };
+        Ok((guard.as_ref().unwrap().clone(), outcome))
     }
 
     pub fn expire(&self, dur_secs: u64) {
@@ -665,13 +681,22 @@ impl FdCache {
 
 #[cfg(test)]
 mod tests {
-    use std::{intrinsics::black_box, ops::Deref, time::Duration};
+    use std::{
+        intrinsics::black_box,
+        ops::Deref,
+        sync::{
+            Arc, Barrier,
+            atomic::{AtomicUsize, Ordering},
+        },
+        thread,
+        time::Duration,
+    };
 
     use aligned_vec::{AVec, ConstAlign};
     use bytes::Bytes;
     use rand::Rng;
 
-    use crate::table::file::{MmapData, TtlCache};
+    use crate::table::file::{CacheGetOutcome, MmapData, TtlCache};
 
     #[test]
     fn test_mmap_data_to_aligned() {
@@ -758,6 +783,66 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1500));
         cache.expire(1);
         assert!(!cache.is_loaded());
+    }
+
+    #[test]
+    fn test_ttl_cache_get_with_outcome() {
+        let cache: TtlCache<Vec<u8>> = TtlCache::default();
+        let (data, outcome) = cache
+            .get_with_outcome(|| Ok::<_, ()>(vec![1, 2, 3, 4]))
+            .unwrap();
+        assert_eq!(data.deref(), &[1, 2, 3, 4]);
+        assert_eq!(outcome, CacheGetOutcome::Filled);
+
+        let (data, outcome) = cache
+            .get_with_outcome(|| Ok::<_, ()>(vec![5, 6, 7, 8]))
+            .unwrap();
+        assert_eq!(data.deref(), &[1, 2, 3, 4]);
+        assert_eq!(outcome, CacheGetOutcome::Hit);
+    }
+
+    #[test]
+    fn test_ttl_cache_contention_reports_single_fill() {
+        let cache = Arc::new(TtlCache::<u64>::default());
+        let barrier = Arc::new(Barrier::new(8));
+        let init_count = Arc::new(AtomicUsize::new(0));
+        let fill_count = Arc::new(AtomicUsize::new(0));
+        let hit_count = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+
+        for _ in 0..8 {
+            let cache = cache.clone();
+            let barrier = barrier.clone();
+            let init_count = init_count.clone();
+            let fill_count = fill_count.clone();
+            let hit_count = hit_count.clone();
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                let (_, outcome) = cache
+                    .get_with_outcome(|| {
+                        init_count.fetch_add(1, Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(20));
+                        Ok::<_, ()>(42)
+                    })
+                    .unwrap();
+                match outcome {
+                    CacheGetOutcome::Filled => {
+                        fill_count.fetch_add(1, Ordering::SeqCst);
+                    }
+                    CacheGetOutcome::Hit => {
+                        hit_count.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        assert_eq!(init_count.load(Ordering::SeqCst), 1);
+        assert_eq!(fill_count.load(Ordering::SeqCst), 1);
+        assert_eq!(hit_count.load(Ordering::SeqCst), 7);
     }
 
     #[bench]

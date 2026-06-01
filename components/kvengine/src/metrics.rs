@@ -370,6 +370,27 @@ lazy_static! {
     .unwrap();
     pub static ref ENGINE_CACHE_MISS: IntCounter =
         register_int_counter!("kv_engine_cache_miss", "kv engine cache miss",).unwrap();
+    pub static ref ENGINE_SST_FILTER_CACHE_ACCESS: IntCounter = register_int_counter!(
+        "kv_engine_sst_filter_cache_access_total",
+        "Total number of SST filter cache accesses",
+    )
+    .unwrap();
+    pub static ref ENGINE_SST_FILTER_CACHE_HIT: IntCounter = register_int_counter!(
+        "kv_engine_sst_filter_cache_hit_total",
+        "Total number of SST filter cache hits",
+    )
+    .unwrap();
+    pub static ref ENGINE_SST_FILTER_LOCAL_LOAD: IntCounter = register_int_counter!(
+        "kv_engine_sst_filter_local_load_total",
+        "Total number of SST filter loads from local table metadata into cache",
+    )
+    .unwrap();
+    pub static ref ENGINE_SST_FILTER_LOCAL_LOAD_DURATION: Histogram = register_histogram!(
+        "kv_engine_sst_filter_local_load_duration_seconds",
+        "Bucketed histogram of SST filter load and decode duration",
+        exponential_buckets(0.00005, 1.8, 26).unwrap()
+    )
+    .unwrap();
     pub static ref ENGINE_LEVEL_WRITE_VEC: IntCounterVec = register_int_counter_vec!(
         "kv_engine_level_write_bytes",
         "Write bytes of kvengine of each level",
