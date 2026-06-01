@@ -57,10 +57,12 @@ use raftstore::store::{ReadStats, TxnExt, WriteStats, util, util::ConfChangeKind
 use resource_control::TransferLeaderLimiter;
 use resource_metering::{Collector, RawRecords, RegionCpuRecord};
 use schema::schema::StorageClass;
+use slog::Level;
 use tikv_util::{
     GLOBAL_SERVER_READINESS,
     codec::bytes::decode_bytes,
     debug, defer, error, info,
+    logger::get_log_level,
     metrics::ThreadInfoStatistics,
     store::QueryStats,
     sys::{
@@ -620,7 +622,6 @@ where
     handle: Option<JoinHandle<()>>,
     timer: Option<Sender<bool>>,
     read_stats_sender: Option<SyncSender<ReadStats>>,
-    cpu_stats_sender: Option<SyncSender<Arc<RawRecords>>>,
     collect_store_infos_interval: Duration,
     load_base_split_check_interval: Duration, // Unimplemented!()
     collect_tick_interval: Duration,
@@ -645,7 +646,6 @@ where
             handle: None,
             timer: None,
             read_stats_sender: None,
-            cpu_stats_sender: None,
             collect_store_infos_interval: interval,
             load_base_split_check_interval: cmp::min(
                 DEFAULT_LOAD_BASE_SPLIT_CHECK_INTERVAL,
@@ -704,10 +704,6 @@ where
             mpsc::sync_channel(STATS_CHANNEL_CAPACITY_LIMIT);
         self.read_stats_sender = Some(read_stats_sender);
 
-        let (cpu_stats_sender, _cpu_stats_receiver) =
-            mpsc::sync_channel(STATS_CHANNEL_CAPACITY_LIMIT);
-        self.cpu_stats_sender = Some(cpu_stats_sender);
-
         let reporter = self.reporter.clone();
         let props = tikv_util::thread_group::current_properties();
 
@@ -761,7 +757,6 @@ where
         if let Some(h) = self.handle.take() {
             drop(self.timer.take());
             drop(self.read_stats_sender.take());
-            drop(self.cpu_stats_sender.take());
             if std::thread::current().id() == h.thread().id() {
                 // TODO: Make PD worker shutdown ordering guarantee that
                 // `StatsMonitor::stop` runs before dropping the PD worker pool, so this
@@ -778,15 +773,6 @@ where
         if let Some(sender) = &self.read_stats_sender {
             if sender.try_send(read_stats).is_err() {
                 debug!("send read_stats failed, are we shutting down or channel is full?")
-            }
-        }
-    }
-
-    #[inline]
-    pub fn maybe_send_cpu_stats(&self, cpu_stats: &Arc<RawRecords>) {
-        if let Some(sender) = &self.cpu_stats_sender {
-            if sender.try_send(cpu_stats.clone()).is_err() {
-                debug!("send region cpu info failed, are we shutting down or channel is full?")
             }
         }
     }
@@ -841,6 +827,7 @@ const HOTSPOT_KEY_RATE_THRESHOLD: u64 = 128;
 const HOTSPOT_QUERY_RATE_THRESHOLD: u64 = 128;
 const HOTSPOT_BYTE_RATE_THRESHOLD: u64 = 8 * 1024;
 const HOTSPOT_REPORT_CAPACITY: usize = 1000;
+const HOTSPOT_REPORT_METRICS: usize = 5;
 const UNIFIED_READ_POOL_THREAD: &str = "unified-read";
 // Keep scheduler matching broad for CPU attribution. It matches both
 // `sched-worker-*` and `sched-*` thread families.
@@ -891,6 +878,70 @@ fn should_report_hotspot_read_peer(
         && read_keys < hotspot_key_report_threshold()
         && query_stats.get_read_query_num() < hotspot_query_num_report_threshold()
         && unified_read_cpu_usage < hotspot_cpu_usage_report_threshold())
+}
+
+const STORE_HEARTBEAT_TOPN_LOG_LIMIT: usize = 5;
+const STORE_HEARTBEAT_TOPN_LOG_MIN_CPU: u64 = 10;
+
+#[derive(Debug)]
+struct TopReadCpuPeer {
+    region_id: u64,
+    read_cpu: u64,
+    sched_cpu: u64,
+}
+
+fn should_log_store_heartbeat_top_read_cpu() -> bool {
+    matches!(get_log_level(), Some(Level::Debug) | Some(Level::Trace))
+}
+
+fn log_store_heartbeat_top_read_cpu(
+    store_id: u64,
+    interval_seconds: u64,
+    report_peers: &HashMap<u64, pdpb::PeerStat>,
+) {
+    if report_peers.is_empty() {
+        return;
+    }
+
+    let mut top_peers: Vec<TopReadCpuPeer> = report_peers
+        .values()
+        .map(|stat| TopReadCpuPeer {
+            region_id: stat.get_region_id(),
+            read_cpu: stat.get_cpu_stats().get_unified_read(),
+            sched_cpu: stat.get_cpu_stats().get_scheduler(),
+        })
+        .collect();
+    top_peers.sort_unstable_by(|lhs, rhs| {
+        rhs.read_cpu
+            .cmp(&lhs.read_cpu)
+            .then_with(|| rhs.sched_cpu.cmp(&lhs.sched_cpu))
+            .then_with(|| lhs.region_id.cmp(&rhs.region_id))
+    });
+    if top_peers[0].read_cpu < STORE_HEARTBEAT_TOPN_LOG_MIN_CPU {
+        return;
+    }
+    top_peers.truncate(STORE_HEARTBEAT_TOPN_LOG_LIMIT);
+    let top_peers_max_cpu = top_peers[0].read_cpu;
+    let top_peers_avg_cpu =
+        top_peers.iter().map(|peer| peer.read_cpu).sum::<u64>() / top_peers.len() as u64;
+    let top_peers_p50_cpu = if top_peers.len() % 2 == 1 {
+        top_peers[top_peers.len() / 2].read_cpu
+    } else {
+        let upper = top_peers[(top_peers.len() / 2) - 1].read_cpu;
+        let lower = top_peers[top_peers.len() / 2].read_cpu;
+        (upper + lower) / 2
+    };
+
+    debug!(
+        "store heartbeat top read cpu peers";
+        "store_id" => store_id,
+        "interval_seconds" => interval_seconds,
+        "reported_peers_count" => report_peers.len(),
+        "top_peers_max_cpu" => top_peers_max_cpu,
+        "top_peers_avg_cpu" => top_peers_avg_cpu,
+        "top_peers_p50_cpu" => top_peers_p50_cpu,
+        "top_peers" => ?top_peers,
+    );
 }
 
 #[derive(Default)]
@@ -970,6 +1021,9 @@ fn collect_report_peers_for_store_heartbeat(
         region_peer
             .last_store_report_query_stats
             .fill_query_stats(&region_peer.query_stats);
+        // Store heartbeat still reports read hotspots, so CPU admission only
+        // uses unified-read pool CPU. If store heartbeat later also reports
+        // write hotspots, scheduler CPU should be folded into this check.
         if !should_report_hotspot_read_peer(
             read_bytes,
             read_keys,
@@ -1553,6 +1607,9 @@ impl PdRunner {
                 &mut self.region_cpu_records_since_store_heartbeat,
                 interval_seconds,
             );
+            if should_log_store_heartbeat_top_read_cpu() {
+                log_store_heartbeat_top_read_cpu(self.store_id, interval_seconds, &report_peers);
+            }
 
             let (mut store_unified_read, mut store_scheduler) = (0_u64, 0_u64);
             for record in &self.store_stat.store_cpu_usages {
@@ -1997,8 +2054,6 @@ impl PdRunner {
     // which is the read load portion of the write path.
     // TODO: more accurate CPU consumption of a specified region.
     fn handle_region_cpu_records(&mut self, records: Arc<RawRecords>) {
-        // Send Region CPU info to AutoSplitController inside the stats_monitor.
-        self.stats_monitor.maybe_send_cpu_stats(&records);
         calculate_region_cpu_records(
             self.store_id,
             records.clone(),
@@ -2826,8 +2881,6 @@ fn collect_report_read_peer_stats(
     mut report_read_stats: HashMap<u64, pdpb::PeerStat>,
     mut stats: pdpb::StoreStats,
 ) -> pdpb::StoreStats {
-    const HOTSPOT_REPORT_METRICS: usize = 5;
-
     if report_read_stats.len() < capacity * HOTSPOT_REPORT_METRICS {
         for (_, read_stat) in report_read_stats {
             stats.peer_stats.push(read_stat);
@@ -3121,6 +3174,58 @@ mod tests {
     }
 
     #[test]
+    fn test_collect_report_peers_for_store_heartbeat_clears_orphan_cpu_records() {
+        let mut region_peers = HashMap::default();
+        region_peers.insert(10, PeerStat::default());
+        let mut region_cpu_records = HashMap::default();
+        region_cpu_records.insert(
+            10,
+            RegionCpuRecord {
+                cpu_time_ms: 10,
+                unified_read_cpu_time_ms: 10,
+                scheduler_cpu_time_ms: 5,
+            },
+        );
+        region_cpu_records.insert(
+            20,
+            RegionCpuRecord {
+                cpu_time_ms: 100,
+                unified_read_cpu_time_ms: 100,
+                scheduler_cpu_time_ms: 100,
+            },
+        );
+
+        let report =
+            collect_report_peers_for_store_heartbeat(&mut region_peers, &mut region_cpu_records, 1);
+
+        assert!(region_cpu_records.is_empty());
+        assert_eq!(report.region_unified_read_cpu_time_ms_sum, 10);
+        assert_eq!(report.region_scheduler_cpu_time_ms_sum, 5);
+    }
+
+    #[test]
+    fn test_collect_report_peers_for_store_heartbeat_ignores_untracked_cpu_for_hotspot() {
+        let mut region_peers = HashMap::default();
+        let mut region_cpu_records = HashMap::default();
+        region_cpu_records.insert(
+            10,
+            RegionCpuRecord {
+                cpu_time_ms: 100,
+                unified_read_cpu_time_ms: 100,
+                scheduler_cpu_time_ms: 100,
+            },
+        );
+
+        let report =
+            collect_report_peers_for_store_heartbeat(&mut region_peers, &mut region_cpu_records, 1);
+
+        assert!(region_cpu_records.is_empty());
+        assert!(report.report_peers.is_empty());
+        assert_eq!(report.region_unified_read_cpu_time_ms_sum, 0);
+        assert_eq!(report.region_scheduler_cpu_time_ms_sum, 0);
+    }
+
+    #[test]
     fn test_collect_report_peers_for_store_heartbeat_zero_interval_drains_without_cpu() {
         let mut region_peers = HashMap::default();
         region_peers.insert(
@@ -3149,6 +3254,70 @@ mod tests {
         let peer = report.report_peers.get(&10).unwrap();
         assert_eq!(peer.get_cpu_stats().get_unified_read(), 0);
         assert_eq!(peer.get_cpu_stats().get_scheduler(), 0);
+    }
+
+    #[test]
+    fn test_collect_report_peers_for_store_heartbeat_accumulates_cpu_time_before_rounding() {
+        let mut region_peers = HashMap::default();
+        region_peers.insert(10, PeerStat::default());
+        region_peers.insert(20, PeerStat::default());
+        let mut region_cpu_records = HashMap::default();
+        for region_id in [10, 20] {
+            region_cpu_records.insert(
+                region_id,
+                RegionCpuRecord {
+                    cpu_time_ms: 5,
+                    unified_read_cpu_time_ms: 5,
+                    scheduler_cpu_time_ms: 5,
+                },
+            );
+        }
+
+        let report =
+            collect_report_peers_for_store_heartbeat(&mut region_peers, &mut region_cpu_records, 1);
+
+        assert!(report.report_peers.is_empty());
+        assert_eq!(report.region_unified_read_cpu_time_ms_sum, 10);
+        assert_eq!(report.region_scheduler_cpu_time_ms_sum, 10);
+        assert_eq!(
+            cpu_usage_from_millis(report.region_unified_read_cpu_time_ms_sum, 1),
+            1
+        );
+        assert_eq!(
+            cpu_usage_from_millis(report.region_scheduler_cpu_time_ms_sum, 1),
+            1
+        );
+    }
+
+    #[test]
+    fn test_calculate_region_cpu_usage_converts_pools_independently() {
+        let usage = calculate_region_cpu_usage(
+            RegionCpuRecord {
+                cpu_time_ms: 50,
+                unified_read_cpu_time_ms: 20,
+                scheduler_cpu_time_ms: 30,
+            },
+            1,
+        );
+
+        assert_eq!(usage.unified_read_cpu_usage, 2);
+        assert_eq!(usage.scheduler_cpu_usage, 3);
+    }
+
+    #[test]
+    fn test_should_report_hotspot_read_peer_with_cpu_threshold() {
+        assert!(!should_report_hotspot_read_peer(
+            0,
+            0,
+            &QueryStats::default(),
+            hotspot_cpu_usage_report_threshold() - 1,
+        ));
+        assert!(should_report_hotspot_read_peer(
+            0,
+            0,
+            &QueryStats::default(),
+            hotspot_cpu_usage_report_threshold(),
+        ));
     }
 
     #[test]

@@ -466,8 +466,17 @@ pub fn matches_thread_name_prefix(thread_name: &str, prefix: &str) -> bool {
     if prefix.len() <= LINUX_THREAD_NAME_MAX_LEN {
         return false;
     }
-    // TiKV thread-name prefixes are ASCII constants; byte slicing is safe.
-    thread_name.starts_with(&prefix[..LINUX_THREAD_NAME_MAX_LEN])
+    let truncated_prefix = match prefix.get(..LINUX_THREAD_NAME_MAX_LEN) {
+        Some(prefix) => prefix,
+        None => prefix
+            .char_indices()
+            .map(|(index, _)| index)
+            .take_while(|index| *index <= LINUX_THREAD_NAME_MAX_LEN)
+            .last()
+            .map(|index| &prefix[..index])
+            .unwrap_or(""),
+    };
+    thread_name.starts_with(truncated_prefix)
 }
 
 impl StdThreadBuildWrapper for std::thread::Builder {
@@ -677,6 +686,10 @@ mod tests {
         assert!(!matches_thread_name_prefix(
             "foo-unified-read",
             "unified-read"
+        ));
+        assert!(matches_thread_name_prefix(
+            "abcdefghijklmn",
+            "abcdefghijklmné"
         ));
     }
 
