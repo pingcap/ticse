@@ -594,18 +594,6 @@ impl SsTableCore {
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
     ) -> Result<Bytes> {
-        // Pre-alloc reserve against the process-wide strict SST quota with a
-        // coarse decompression-ratio estimate; cop and compaction share the
-        // same SLOW_PATIENT policy. The guard travels with the returned
-        // `Bytes` via `Bytes::from_owner`, so heap accounting matches every
-        // `Bytes::clone` lifetime.
-        let guard = reserve_quota_async(
-            strict_sst_quota(),
-            length.saturating_mul(5),
-            WaitPolicy::SLOW_PATIENT,
-            "block_load",
-        )
-        .await?;
         let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
         let block = self
             .cache
@@ -615,6 +603,21 @@ impl SsTableCore {
                 fill_cache,
             )
             .await?;
+        // Post-alloc reserve with `block.len()` — exact size, no
+        // decompression-ratio estimate. The block is already on the heap
+        // when we wait, so the SLOW_PATIENT window is briefly over-budget
+        // by `block.len()`; total at saturation is bounded by
+        // (concurrent waiters × max block size). Cop and compaction share
+        // the same policy. The guard travels with the returned `Bytes` via
+        // `Bytes::from_owner`, so heap accounting matches every
+        // `Bytes::clone` lifetime.
+        let guard = reserve_quota_async(
+            strict_sst_quota(),
+            block.len(),
+            WaitPolicy::SLOW_PATIENT,
+            "block_load",
+        )
+        .await?;
         Ok(Bytes::from_owner(WithQuota {
             data: block,
             _quota: guard,
