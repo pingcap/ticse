@@ -81,7 +81,8 @@ const MAX_STORED_ROW_DECODE_BYTES_CAP: u64 = 64 * 1024 * 1024;
 //
 // Note: selection output is not returned to the caller, so it is not bounded by
 // the remaining response budget. It may allocate up to the cap for each row
-// evaluated by the selection predicate.
+// evaluated by the selection predicate, across each string-producing
+// expression.
 //
 // The cap is intentionally aligned with the generic scalar limit to avoid
 // surprising behavior changes for the default coprocessor max response size,
