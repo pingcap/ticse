@@ -239,6 +239,12 @@ pub enum StoreMsg {
         store_id: u64,
     },
     GenerateEngineChangeSet(kvenginepb::ChangeSet, Callback),
+    ProposeEngineChangeSet {
+        region_id: u64,
+        cs: kvenginepb::ChangeSet,
+        expected_region_epoch: Option<metapb::RegionEpoch>,
+        callback: Callback,
+    },
     RaftMessage(kvproto::raft_serverpb::RaftMessage),
     SnapshotReady(u64),
     GetRegionsInRange {

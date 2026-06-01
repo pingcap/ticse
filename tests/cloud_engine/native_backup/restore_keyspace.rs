@@ -10,6 +10,7 @@ use std::{
 
 use api_version::ApiV2;
 use bytes::Bytes;
+use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::broadcast_schema_update_to_all_stores;
 use fail::FailScenario;
 use kvengine::{
@@ -68,7 +69,7 @@ use tokio::runtime::{Handle, Runtime};
 use txn_types::{LockType, TimeStamp, WriteType};
 
 use crate::{
-    TestEncryptionMode, alloc_node_id_vec,
+    TestEncryptionMode, alloc_node_id_vec, create_keyspace_meta,
     native_backup::DummyStepReporter,
     new_security_config,
     transaction::helper::{
@@ -95,6 +96,29 @@ const PRE_BACKUP_DATA_LEN: usize = 84;
 const POST_BACKUP_DATA_LEN: usize = 86;
 const PRE_PITR_DATA_LEN: usize = 88;
 const FINAL_DATA_LEN: usize = 90;
+const TEST_CMEK_ID: &str = "random";
+const TEST_CMEK_VENDOR: &str = "test";
+
+fn enable_test_cmek(pd_client: Arc<dyn PdClient>, keyspace_id: u32) {
+    pd_client
+        .set_keyspace_encryption(
+            keyspace_id,
+            KeyspaceEncryptionConfig {
+                enabled: true,
+                cmek_id: Some(TEST_CMEK_ID.to_owned()),
+                vendor: Some(TEST_CMEK_VENDOR.to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+}
+
+fn assert_test_cmek(pd_client: &dyn PdClient, keyspace_id: u32) {
+    let cfg = pd_client.get_keyspace_encryption(keyspace_id).unwrap();
+    assert!(cfg.enabled);
+    assert_eq!(cfg.cmek_id.as_deref(), Some(TEST_CMEK_ID));
+    assert_eq!(cfg.vendor.as_deref(), Some(TEST_CMEK_VENDOR));
+}
 
 #[test]
 fn test_restore_keyspace() {
@@ -555,6 +579,7 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
     let mut client = cluster.new_client();
+    let runtime = Runtime::new().unwrap();
 
     pd_client.set_tso(TimeStamp::compose(
         chrono::Utc::now().timestamp_millis() as u64,
@@ -563,6 +588,9 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
 
     // Split keyspaces.
     for keyspace_id in 0..KEYSPACE_COUNT as u32 {
+        if keyspace_id != 0 {
+            create_keyspace_meta(&cluster, keyspace_id, &runtime);
+        }
         if options.encryption_mode.is_enabled() {
             pd_client
                 .set_keyspace_encryption(
@@ -589,7 +617,6 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
         client.put_kv(0..BASIC_DATA_COUNT, &i_to_key, i_to_val(BASIC_DATA_LEN));
     }
 
-    let runtime = Runtime::new().unwrap();
     let _enter = runtime.enter();
 
     // Run cases.
@@ -1249,6 +1276,10 @@ fn test_restore_keyspace_with_leftover_pessimistic_lock(#[case] async_commit: bo
             conf.rfengine.target_file_size = ReadableSize::mb(1);
             conf.rfengine.lightweight_backup = true;
             conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(128);
+            // This test verifies restoring leftover pessimistic locks that were
+            // persisted in LOCK_CF. In-memory locks are intentionally cleared
+            // on restore and do not produce the expected WriteType::Lock record.
+            conf.pessimistic_txn.in_memory = false;
         })
         .pd(pd_wrapper)
         .build();
@@ -1577,6 +1608,155 @@ fn test_restore_multiple_keyspaces_uses_rfengine_cache() {
         store_count * 2,
         cache_hits
     );
+
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
+fn test_restore_keyspace_restore_on_restore() {
+    test_util::init_log_for_test();
+    const KEYSPACE_ID: u32 = 1;
+    const SPLIT_KEY: usize = 100;
+    const LEFT_KEY_A: usize = 0;
+    const RIGHT_KEY_C: usize = 200;
+    const RFENGINE_TARGET_FILE_SIZE: usize = 16 * 1024;
+
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_restore_keyspace_");
+    let s3fs = new_dfs_from_config(dfs_config.clone());
+    let reporter = Arc::new(DummyStepReporter::default());
+    let runtime = Runtime::new().unwrap();
+
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, conf: &mut TikvConfig| {
+        conf.dfs = dfs_config.clone();
+        conf.rfengine.target_file_size = ReadableSize::kb(16);
+        conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(128);
+        conf.rfengine.lightweight_backup = true;
+        conf.memory.enable_heap_profiling = false;
+    });
+    cluster.wait_region_replicated(&[], 3);
+
+    let mut client = cluster.new_client();
+    client.split_keyspace(KEYSPACE_ID);
+    let i_to_key = gen_keyspace_key(KEYSPACE_ID);
+
+    let backup_config = backup::BackupConfig {
+        dfs: dfs_config,
+        backup_delay: ReadableDuration::secs(1),
+        skip_keyspace_meta: true,
+        ..Default::default()
+    };
+
+    // Write data a to the left region and create backup A.
+    client.put_kv(
+        LEFT_KEY_A..(LEFT_KEY_A + 1),
+        &i_to_key,
+        i_to_val(BASIC_DATA_LEN),
+    );
+    client.verify_data_with_ref_store();
+    let ref_store_a = client.dump_ref_store();
+
+    wait_all_dfs_workers_healthy(&cluster, "dfs workers healthy before backup A");
+    let backup_a = generate_backup_name();
+    backup::backup_cluster_with_ts(
+        backup_config.clone(),
+        BackupType::Lightweight,
+        backup_a.clone(),
+        cluster.get_pd_client().as_ref(),
+        client.get_ts().into_inner(),
+        None,
+    )
+    .expect("backup::backup_cluster for backup A");
+
+    let restore_config = RestoreConfig::default_for_test();
+    let object_cache = cluster.create_object_cache_randomly();
+    let limiter = cluster.create_restore_limiter_randomly(runtime.handle().clone());
+
+    client.try_split(&i_to_key(SPLIT_KEY), 5).unwrap();
+    cluster.wait_pd_region_min_count(4);
+
+    // Restore to backup A.
+    restore_keyspace::restore_keyspace(
+        KEYSPACE_ID,
+        KEYSPACE_ID,
+        &backup_a,
+        None,
+        s3fs.clone(),
+        restore_config.clone(),
+        cluster.get_pd_client(),
+        None,
+        &runtime,
+        None,
+        None,
+        reporter.clone(),
+        object_cache.clone(),
+        limiter.clone(),
+        None,
+    )
+    .unwrap();
+
+    let verified_cnt = client
+        .verify_data_with_given_ref_store(&ref_store_a, None, &RequestOptions::default())
+        .unwrap();
+    assert_eq!(verified_cnt, (1, 0));
+
+    // Write large data c to the right region to trigger backup snapshot.
+    // Without the backup snapshot, the restore will be rejected because we can not
+    // preprocess restore_shard.
+    for k in RIGHT_KEY_C..(RIGHT_KEY_C + 16) {
+        client.put_kv(
+            std::iter::once(k),
+            &i_to_key,
+            i_to_val(RFENGINE_TARGET_FILE_SIZE),
+        );
+    }
+    let ref_store_c = client.dump_ref_store();
+
+    wait_all_dfs_workers_healthy(&cluster, "dfs workers healthy before backup B");
+    let backup_b = generate_backup_name();
+    backup::backup_cluster_with_ts(
+        backup_config,
+        BackupType::Lightweight,
+        backup_b.clone(),
+        cluster.get_pd_client().as_ref(),
+        client.get_ts().into_inner(),
+        None,
+    )
+    .expect("backup::backup_cluster for backup B");
+
+    // Write more data to verify the restore below.
+    client.put_kv(
+        LEFT_KEY_A + 1..(LEFT_KEY_A + 2),
+        &i_to_key,
+        i_to_val(BASIC_DATA_LEN),
+    );
+    let verified_cnt = client.verify_data_with_ref_store();
+    assert_eq!(verified_cnt, (18, 0));
+
+    // Restore to backup B and verify state c.
+    // The left region just restore to previous restore.
+    restore_keyspace::restore_keyspace(
+        KEYSPACE_ID,
+        KEYSPACE_ID,
+        &backup_b,
+        None,
+        s3fs,
+        restore_config,
+        cluster.get_pd_client(),
+        None,
+        &runtime,
+        None,
+        None,
+        reporter,
+        object_cache,
+        limiter,
+        None,
+    )
+    .unwrap();
+    let verified_cnt = client
+        .verify_data_with_given_ref_store(&ref_store_c, None, &RequestOptions::default())
+        .unwrap();
+    assert_eq!(verified_cnt, (17, 0));
 
     cluster.stop();
     oss.shutdown();
@@ -2252,6 +2432,31 @@ fn test_restore_packed_backup(
     #[values(true)] offline_pack: bool,
     #[values(true, false)] copy_to_elsewhere: bool,
     runtime: Runtime,
+    dfs: TestDfs,
+) {
+    run_test_restore_packed_backup(
+        backup_type,
+        target_keyspace,
+        offline_pack,
+        copy_to_elsewhere,
+        false,
+        runtime,
+        dfs,
+    );
+}
+
+#[rstest]
+fn test_restore_packed_backup_with_cmek(runtime: Runtime, dfs: TestDfs) {
+    run_test_restore_packed_backup(BackupType::Lightweight, 2, true, false, true, runtime, dfs);
+}
+
+fn run_test_restore_packed_backup(
+    backup_type: BackupType,
+    target_keyspace: u32,
+    offline_pack: bool,
+    copy_to_elsewhere: bool,
+    enable_cmek: bool,
+    runtime: Runtime,
     mut dfs: TestDfs,
 ) {
     use uuid::Uuid;
@@ -2261,6 +2466,7 @@ fn test_restore_packed_backup(
         "target_keyspace" => target_keyspace,
         "offline_pack" => offline_pack,
         "copied_to_elsewhere" => copy_to_elsewhere,
+        "enable_cmek" => enable_cmek,
     );
     const KEYSPACE_ID: u32 = 1;
 
@@ -2270,7 +2476,11 @@ fn test_restore_packed_backup(
     let mut s3fs = Arc::new(dfs.s3fs());
     let tmpfs =
         Arc::new(dfs.prefixed_s3fs(&format!("/packed-backup/flush_temp/{}", Uuid::new_v4())));
-    let security_conf = SecurityConfig::default();
+    let security_conf = if enable_cmek {
+        new_security_config()
+    } else {
+        SecurityConfig::default()
+    };
 
     let pd = PdWrapper::new_test(1, &security_conf, None);
     let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(NODES_COUNT), |_, conf| {
@@ -2278,11 +2488,13 @@ fn test_restore_packed_backup(
         conf.rfengine.target_file_size = ReadableSize::mb(512); // To prevent WAL to compact.
         conf.rfengine.wal_chunk_target_file_size = ReadableSize::mb(64);
         conf.rfengine.lightweight_backup = true;
+        conf.raft_store.enable_inner_key_offset = true;
+        conf.security = security_conf.clone();
         conf.kvengine
             .per_keyspace_configs
             .push(KvEnginePerKeyspaceConfig {
                 keyspace: KEYSPACE_ID,
-                enable_blob: true,
+                enable_blob: !enable_cmek,
                 ..Default::default()
             })
     })
@@ -2293,6 +2505,13 @@ fn test_restore_packed_backup(
     cluster.start_tikv_workers(alloc_node_id_vec(1), opt);
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
+    create_keyspace_meta(&cluster, KEYSPACE_ID, &runtime);
+    if target_keyspace != KEYSPACE_ID {
+        create_keyspace_meta(&cluster, target_keyspace, &runtime);
+    }
+    if enable_cmek {
+        enable_test_cmek(cluster.get_pd_client(), KEYSPACE_ID);
+    }
     client.split_keyspace(KEYSPACE_ID);
     client.split_keyspace(target_keyspace);
 
@@ -2389,10 +2608,16 @@ fn test_restore_packed_backup(
             conf.rfengine.target_file_size = ReadableSize::mb(512); // To prevent WAL to compact.
             conf.rfengine.wal_chunk_target_file_size = ReadableSize::mb(64);
             conf.rfengine.lightweight_backup = true;
+            conf.raft_store.enable_inner_key_offset = true;
+            conf.security = security_conf.clone();
         },
     );
     cluster.wait_region_replicated(&[], 3);
     client = cluster.new_client();
+    create_keyspace_meta(&cluster, KEYSPACE_ID, &runtime);
+    if target_keyspace != KEYSPACE_ID {
+        create_keyspace_meta(&cluster, target_keyspace, &runtime);
+    }
     client.split_keyspace(KEYSPACE_ID);
     client.split_keyspace(target_keyspace);
     s3fs = Arc::new(s3fs_mkii);
@@ -2436,6 +2661,9 @@ fn test_restore_packed_backup(
     client
         .verify_data_with_given_ref_store(&ref_store, None, &Default::default())
         .unwrap();
+    if enable_cmek {
+        assert_test_cmek(cluster.get_pd_client().as_ref(), target_keyspace);
+    }
     cluster.stop();
     dfs.oss.shutdown()
 }
@@ -2578,4 +2806,17 @@ fn check_learners(
 fn generate_backup_name() -> String {
     static BACKUP_ID: AtomicUsize = AtomicUsize::new(0);
     format!("{:04}", BACKUP_ID.fetch_add(1, Ordering::Relaxed))
+}
+
+fn wait_all_dfs_workers_healthy(cluster: &ServerCluster, msg: &str) {
+    must_wait(
+        || {
+            cluster
+                .get_nodes()
+                .into_iter()
+                .all(|node_id| cluster.get_rfengine(node_id).is_dfs_worker_healthy())
+        },
+        30,
+        || msg.to_string(),
+    );
 }

@@ -7,11 +7,11 @@ It intentionally skips trivial field lists and one-to-one code mappings.
 
 ## Scope and responsibilities
 
-native_br provides TiKV native backup and restore logic used by the cloud
+native_br provides native backup and restore logic used by the cloud
 storage engine and related tooling.
 It covers:
 - Lightweight (incremental) backup orchestration.
-- Full restore (TiKV + PD metadata) from lightweight backups.
+- Full restore (storage-node + PD metadata) from lightweight backups.
 - Keyspace-level restore with range alignment and region reshaping.
 - WAL capture and replay, including online chunk fallback.
 - Archive packaging of cold backup data for low-cost storage.
@@ -25,7 +25,7 @@ object storage via HTTP and gRPC entrypoints.
 
 ```
         +-----------------+         +------------------+
-        | PD / etcd       |         | TiKV stores      |
+        | PD / etcd       |         | Storage nodes    |
         | (cluster meta)  |         | (rfengine, kv)   |
         +--------+--------+         +--------+---------+
                  |                           |
@@ -43,7 +43,7 @@ object storage via HTTP and gRPC entrypoints.
                  | + keyspace restore HTTP   | /restore-shard
                  |                           v
         +--------+---------+         +-------+---------+
-        | PD / etcd        |         | TiKV stores     |
+        | PD / etcd        |         | Storage nodes   |
         | (restore meta)   |         | (apply snapshot)|
         +------------------+         +-----------------+
 ```
@@ -71,7 +71,7 @@ They are the minimum set you need to keep a correct mental model.
   that bootstrap the raft engine during restore.
 - **WAL chunk**: A compressed segment of WAL with `[start_off, end_off)`.
   WAL chunks are stored per epoch and may be incomplete in the last epoch.
-- **Online WAL chunk**: A tail segment fetched directly from a TiKV store
+- **Online WAL chunk**: A tail segment fetched directly from a CSE node
   when the latest WAL chunks have not reached object storage yet.
 
 ### Topology and range concepts
@@ -101,7 +101,7 @@ The interfaces and failure modes shape many design choices.
   - Used for backing up keyspace metadata (raw key-value pairs).
   - Used for restoring PD state in a fresh cluster.
 
-- **TiKV status HTTP**
+- **Store status HTTP**
   - `/rfengine/backup`: trigger store-side lightweight backup.
   - `/rfengine/wal_chunk`: fetch online WAL chunk (tail of epoch).
   - `/restore-shard`: restore snapshot data to a region.
@@ -190,7 +190,29 @@ native_br intentionally backs up **raw key-value pairs**, not parsed data:
 - Parsing PD's internal formats would require tight coupling to PD versions.
 - Raw KV preserves fidelity and makes restore safe across versions.
 
-Incremental behavior is driven by `meta_revision`:
+The backup path has two collection modes.
+The default mode scans etcd directly.
+When `backup_pd_meta_watch_cache_enabled` is enabled for the worker,
+`BackupRunner` owns a long-lived PD metadata watch cache and asks it for a
+complete snapshot before falling back to the scan path.
+The cache:
+- Bootstraps from the latest backup meta when it has `keyspace_meta` and a
+  non-zero `meta_revision`; otherwise it takes a full etcd snapshot at one
+  fixed revision.
+- Watches all etcd keys on one stream, but applies only put/delete events
+  whose keys are under the same raw prefixes as the scan path.
+- Tracks the resume-safe revision, not merely the response header revision:
+  event batches advance to the maximum delivered event modification revision,
+  while empty progress responses advance to the header revision.
+- Requests watch progress for each backup snapshot request; if progress cannot
+  be proven before the configured timeout, the backup falls back to scanning.
+- Marks itself stale and resyncs on compacted/canceled watch, stream EOF, or
+  stream errors. Stream EOF/errors restart from the local snapshot revision.
+  A compacted watch cannot restart from that old revision, so it first performs
+  an incremental scan with `min_mod_revision` from the local snapshot revision
+  and then watches from the scan revision.
+
+Scan-mode incremental behavior is driven by `meta_revision`:
 - Only keys with modification revision >= last revision are included.
 - Deleted keys are not special-cased because keyspace meta is append-only
   in practice for this deployment model.
@@ -501,7 +523,7 @@ If enabled, the restore process estimates the size of each snapshot
 and uses a limiter to throttle total restore throughput.
 Two estimation paths exist:
 - **Local estimate**: sum sizes from snapshot metadata.
-- **Calibrated estimate**: consult TiKV stores for missing files
+- **Calibrated estimate**: consult CSE nodes for missing files
   when total size exceeds a threshold.
 
 Calibration is designed to be conservative:
@@ -513,7 +535,7 @@ Calibration is designed to be conservative:
 After a successful restore, all referenced SST/metadata files are
 explicitly "retained" in object storage.
 This is a guard against external cleanup policies that might
-otherwise delete files still needed by TiKV.
+otherwise delete files still needed by CSE nodes.
 
 ## WAL collection and replay
 
@@ -679,10 +701,10 @@ It keeps restore throughput under a configured maximum.
 This is intentionally approximate.
 Accuracy is improved by calibration when enabled.
 
-### Calibration from TiKV stores
+### Calibration from CSE nodes
 
 When the total estimated size exceeds a threshold:
-- The restore queries TiKV stores for existing SST files.
+- The restore queries CSE nodes for existing SST files.
 - Only **missing** files are counted toward restore size.
 
 `StoresFiles` caches store responses with a TTL.
