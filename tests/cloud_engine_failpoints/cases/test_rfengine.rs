@@ -11,6 +11,7 @@ use std::{
 };
 
 use api_version::ApiV2;
+use kvengine::dfs::FileType;
 use kvproto::kvrpcpb::Op;
 use rfengine::RFENGINE_DFS_WORKER_HEALTHY_GAUGE;
 use test_cloud_server::{
@@ -42,6 +43,40 @@ fn new_shared_lock_mutation(key: Vec<u8>) -> Mutation {
         op: Op::SharedLock,
         ..Default::default()
     }
+}
+
+fn wait_for_durable_local_sst_files(
+    cluster: &ServerCluster,
+    node_id: u16,
+    key: &[u8],
+    min_meta_sequence: u64,
+    min_local_sst_file_count: usize,
+) {
+    must_wait(
+        || {
+            let Some(shard) = cluster.get_latest_shard_by_key(key) else {
+                return false;
+            };
+            let mut local_sst_files = shard.get_local_sst_files().0;
+            local_sst_files.sort_unstable();
+            local_sst_files.dedup();
+
+            shard.get_meta_sequence() > min_meta_sequence
+                && local_sst_files.len() > min_local_sst_file_count
+                && shard.get_unapplied_pending_files().is_empty()
+                && local_sst_files.iter().all(|file_id| {
+                    cluster
+                        .get_kvengine(node_id)
+                        .read_local_file(*file_id, FileType::Sst, 0, None, true)
+                        .is_ok()
+                })
+        },
+        30,
+        || {
+            "wait for shared-lock shard SST files to become durable before restart timeout"
+                .to_string()
+        },
+    );
 }
 
 #[test]
@@ -323,6 +358,7 @@ fn test_shared_lock_logs_survive_compaction_and_restart() {
     let key = i_to_key(240);
     let pk1 = i_to_key(241);
     let pk2 = i_to_key(242);
+    let key_region_id = client.get_region_id(&key);
 
     let start_ts_1 = client.get_ts();
     let for_update_ts_1 = client.get_ts();
@@ -416,6 +452,12 @@ fn test_shared_lock_logs_survive_compaction_and_restart() {
         )
         .unwrap();
 
+    let shard_before_noise = cluster
+        .get_latest_shard_by_key(&key)
+        .expect("missing key shard before restart noise");
+    let key_meta_sequence_before_noise = shard_before_noise.get_meta_sequence();
+    let key_local_sst_file_count_before_noise = shard_before_noise.get_local_sst_files().0.len();
+
     let compact_count_before_noise = compact_count.load(Ordering::SeqCst);
     let large_value = vec![b'x'; 1024];
     client.put_kv(1000..3000, i_to_key, |_| large_value.clone());
@@ -423,6 +465,19 @@ fn test_shared_lock_logs_survive_compaction_and_restart() {
         || compact_count.load(Ordering::SeqCst) > compact_count_before_noise,
         30,
         || "wait for rfengine compaction after shared-lock traffic timeout".to_string(),
+    );
+
+    cluster.flush_memtable(key_region_id).unwrap();
+    assert!(
+        cluster.wait_for_memtable_flushed(key_region_id, Duration::from_secs(10)),
+        "shared-lock shard memtable should be flushed before restart"
+    );
+    wait_for_durable_local_sst_files(
+        &cluster,
+        node_id,
+        &key,
+        key_meta_sequence_before_noise,
+        key_local_sst_file_count_before_noise,
     );
 
     cluster.restart_node(node_id, Duration::from_secs(0), false, |_, _| {});
