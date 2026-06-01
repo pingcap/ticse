@@ -359,6 +359,7 @@ fn start_server_impl(
     let strict_quota_cap = config.strict_sst_memory_quota.as_memory_size() as usize;
     let strict_sst_memory_quota = Arc::new(tikv_util::memory::MemoryQuota::new(strict_quota_cap));
     kvengine::strict_memory::STRICT_SST_MEMORY_QUOTA_CAPACITY_BYTES.set(strict_quota_cap as i64);
+    kvengine::strict_memory::init_strict_sst_quota(strict_sst_memory_quota.clone());
 
     let ia_ctx = create_ia_ctx(&config, dfs.clone(), thread_pool.handle())
         .expect("create IA context failed");

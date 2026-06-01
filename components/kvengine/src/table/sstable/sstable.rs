@@ -25,6 +25,7 @@ use crate::{
     ia::{ia_auto_file::IaAutoFile, ia_file::IaFile, types::FileSegmentIdent},
     metrics::ENGINE_SST_CRYPT_DURATION_STATIC,
     next_version, next_version_async,
+    strict_memory::{WaitPolicy, WithQuota, reserve_quota_async, strict_sst_quota},
     table::{
         file::{File, TtlCache},
         table::{Iterator, Result},
@@ -593,14 +594,31 @@ impl SsTableCore {
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
     ) -> Result<Bytes> {
+        // Pre-alloc reserve against the process-wide strict SST quota with a
+        // coarse decompression-ratio estimate; cop and compaction share the
+        // same SLOW_PATIENT policy. The guard travels with the returned
+        // `Bytes` via `Bytes::from_owner`, so heap accounting matches every
+        // `Bytes::clone` lifetime.
+        let guard = reserve_quota_async(
+            strict_sst_quota(),
+            length.saturating_mul(5),
+            WaitPolicy::SLOW_PATIENT,
+            "block_load",
+        )
+        .await?;
         let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
-        self.cache
+        let block = self
+            .cache
             .try_get_with_ext_async(
                 cache_key,
                 self.read_block_from_file_async(addr, length, buf, decryption_buf),
                 fill_cache,
             )
-            .await
+            .await?;
+        Ok(Bytes::from_owner(WithQuota {
+            data: block,
+            _quota: guard,
+        }))
     }
 
     #[maybe_async::both]

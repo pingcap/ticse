@@ -16,7 +16,10 @@
 //! - `SlowPatient` — compaction path: long exponential backoff because the
 //!   shard must complete locally; falling back would cause L0 backlog.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use lazy_static::lazy_static;
@@ -31,6 +34,26 @@ use crate::table::Error;
 
 pub type SharedQuota = Arc<MemoryQuota>;
 pub type Result<T> = std::result::Result<T, Error>;
+
+// Process-wide strict SST memory quota. tikv-worker / cop-worker startup calls
+// `init_strict_sst_quota` once; every kvengine SST block read goes through
+// `strict_sst_quota()`. Tests and offline tools that never initialize fall
+// back to an unbounded quota so reservations succeed instantly. Pattern
+// mirrors `pd_client::metrics::STORE_SIZE_METRIC`.
+static STRICT_SST_QUOTA: OnceLock<SharedQuota> = OnceLock::new();
+
+/// Initialize the process-wide strict SST memory quota. Called once at
+/// startup by the cloud worker; subsequent calls are no-ops.
+pub fn init_strict_sst_quota(quota: SharedQuota) {
+    let _ = STRICT_SST_QUOTA.set(quota);
+}
+
+/// Fetch the process-wide strict SST memory quota, lazily initializing an
+/// unbounded quota for tests and offline tools that never called
+/// `init_strict_sst_quota`.
+pub fn strict_sst_quota() -> &'static SharedQuota {
+    STRICT_SST_QUOTA.get_or_init(|| Arc::new(MemoryQuota::new(usize::MAX)))
+}
 
 /// Wraps a byte payload together with the `OwnedAllocated` guard that reserved
 /// the quota for those bytes. Used via `Bytes::from_owner` so the guard lives
