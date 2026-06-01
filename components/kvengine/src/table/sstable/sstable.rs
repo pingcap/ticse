@@ -25,6 +25,7 @@ use crate::{
     ia::{ia_auto_file::IaAutoFile, ia_file::IaFile, types::FileSegmentIdent},
     metrics::ENGINE_SST_CRYPT_DURATION_STATIC,
     next_version, next_version_async,
+    strict_memory::{STRICT_SST_MEMORY_QUOTA_WAIT_TIMEOUT_TOTAL, SharedQuota, WithQuota},
     table::{
         file::{File, TtlCache},
         table::{Iterator, Result},
@@ -100,6 +101,16 @@ impl SsTable {
     ) -> Result<Self> {
         let mut ctx = NewSsTableCtx::default();
         Self::new_with_ctx(file, cache, encryption_key, &mut ctx)
+    }
+
+    /// Mutable access to the inner `SsTableCore` while this `SsTable` is
+    /// uniquely owned (right after construction, before any clone).
+    /// Compaction uses this to attach a strict-quota guard via
+    /// `SsTableCore::set_quota` before the table is shared with iterators.
+    /// Panics if the `Arc` has already been cloned.
+    pub fn core_mut(&mut self) -> &mut SsTableCore {
+        Arc::get_mut(&mut self.core)
+            .expect("SsTable::core_mut: Arc already cloned, cannot mutate core")
     }
 
     pub fn new_with_ctx(
@@ -338,6 +349,12 @@ pub struct SsTableCore {
     // Legacy table has key with keyspace_id prefix,
     // We need to prepend it to perform bloom filter get.
     pub keyspace_id: Option<u32>,
+    /// Strict admission quota for decompressed-block heap. Set by the
+    /// compaction path via `files_to_tables` / `files_to_l0_tables`; left
+    /// `None` on cop-worker readers because the cop path is already gated
+    /// by `Shard::prepare_file`. `read_block_from_file` reserves against
+    /// this quota at the LZ4/ZSTD decompression site (issue #5205 round 4).
+    quota: Option<SharedQuota>,
 }
 
 pub enum SsTableProperty {
@@ -436,8 +453,45 @@ impl SsTableCore {
             encryption_key,
             snap_version,
             keyspace_id,
+            quota: None,
         };
         Ok(core)
+    }
+
+    /// Attach a strict-quota guard to this `SsTableCore`. Subsequent
+    /// `read_block_from_file` calls that hit the LZ4/ZSTD branches reserve
+    /// the decompressed `Vec<u8>` capacity against the quota and wrap the
+    /// resulting `Bytes` so the guard travels with every clone. Called by
+    /// the compaction path only; cop readers leave `quota = None` and
+    /// retain the original allocation behavior.
+    pub fn set_quota(&mut self, quota: SharedQuota) {
+        self.quota = Some(quota);
+    }
+
+    /// Wrap a freshly-decompressed block under the strict SST memory quota
+    /// when one is attached. Post-allocation reserve (fast-fail) — the block
+    /// is already on the heap by the time we check; if the quota is
+    /// saturated, the alloc returns `Err` and we surface
+    /// `Error::MemoryQuotaExceeded` so the caller can abort the compaction
+    /// (kvengine `CompactRunner` retries with its own backoff). When no
+    /// quota is attached (cop path / tests), behavior is unchanged.
+    fn wrap_decompressed_block(&self, block: Vec<u8>) -> Result<Bytes> {
+        match &self.quota {
+            Some(q) => {
+                let mut guard = tikv_util::memory::OwnedAllocated::new(q.clone());
+                if guard.alloc(block.capacity()).is_err() {
+                    STRICT_SST_MEMORY_QUOTA_WAIT_TIMEOUT_TOTAL
+                        .with_label_values(&["compaction_decompress"])
+                        .inc();
+                    return Err(crate::table::Error::MemoryQuotaExceeded);
+                }
+                Ok(Bytes::from_owner(WithQuota {
+                    data: block,
+                    _quota: guard,
+                }))
+            }
+            None => Ok(Bytes::from(block)),
+        }
     }
 
     fn read_footer_and_properties_from_file(
@@ -658,7 +712,7 @@ impl SsTableCore {
             LZ4_COMPRESSION => {
                 let block = lz4::block::decompress(content, None)
                     .table_ctx(self.file.id(), "sst.read_block.lz4_decompress")?;
-                Ok(Bytes::from(block))
+                self.wrap_decompressed_block(block)
             }
             ZSTD_COMPRESSION => {
                 let capacity = unsafe {
@@ -678,7 +732,7 @@ impl SsTableCore {
                     assert_eq!(zstd_sys::ZSTD_isError(result), 0u32);
                     block.set_len(capacity);
                 }
-                Ok(Bytes::from(block))
+                self.wrap_decompressed_block(block)
             }
             _ => panic!("unknown compression type {}", compression_type),
         }
@@ -1945,5 +1999,103 @@ mod tests {
             BlockCache::new(cfg.block_cache_type, 1024, 16),
             BlockCache::Quick(_)
         ));
+    }
+
+    // Build a small LZ4-compressed SST in memory and drive an iterator
+    // through it after attaching a strict-quota guard. Verifies the
+    // round-4 decompress-path wrap: every block read goes through
+    // `wrap_decompressed_block`, the quota in_use rises while blocks are
+    // live, and drops back to zero once the iterator + cache release the
+    // wrapped `Bytes`. Also verifies the cop fallback (`quota = None`)
+    // still works unchanged.
+    #[maybe_async::test]
+    async fn test_decompress_quota_wrap() {
+        use std::sync::Arc;
+
+        use tikv_util::memory::MemoryQuota;
+
+        use crate::strict_memory::SharedQuota;
+
+        let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut sst_builder = Builder::for_test(
+            sst_fid,
+            64, // small block size → many blocks → exercises the loop
+            LZ4_COMPRESSION,
+            0,
+            ChecksumType::default(),
+            None,
+        );
+        for i in 0..256u32 {
+            let k = format!("key{:04}", i);
+            let v = format!("val{:04}", i);
+            let value_buf = Value::encode_buf(0u8, &[0], 0, v.as_bytes());
+            let value = Value::decode(value_buf.as_slice());
+            sst_builder
+                .add(InnerKey::from_inner_buf(k.as_bytes()), &value, None)
+                .unwrap();
+        }
+        let mut buf = Vec::with_capacity(sst_builder.estimated_size());
+        sst_builder.finish(0, &mut buf).unwrap();
+        let sst_file = file::InMemFile::new(sst_fid, buf.into()).await;
+
+        // (a) None-quota path: behavior unchanged.
+        {
+            let t = SsTable::new(Arc::new(sst_file.clone()), new_test_cache(), None).unwrap();
+            let mut it = t.new_iterator(false, true);
+            it.rewind().await;
+            let mut count = 0;
+            while it.valid() {
+                count += 1;
+                next!(it).await;
+            }
+            assert_eq!(count, 256);
+        }
+
+        // (b) Quota-attached path: every decompressed block goes through
+        // `wrap_decompressed_block`. Use a generous cap so the iterate
+        // succeeds; verify quota tracking and release.
+        let quota: SharedQuota = Arc::new(MemoryQuota::new(8 * 1024 * 1024));
+        {
+            let mut t = SsTable::new(Arc::new(sst_file.clone()), new_test_cache(), None).unwrap();
+            t.core_mut().set_quota(quota.clone());
+            let mut it = t.new_iterator(false, true);
+            it.rewind().await;
+            let mut count = 0;
+            while it.valid() {
+                count += 1;
+                next!(it).await;
+            }
+            assert_eq!(count, 256);
+            // Iterator + block cache still hold the wrapped Bytes here.
+            // After drop below, every wrap should release its OwnedAllocated.
+        }
+        assert_eq!(
+            quota.in_use(),
+            0,
+            "all decompressed blocks must release on drop"
+        );
+
+        // (c) Tight quota: reading must surface `MemoryQuotaExceeded`
+        // (post-alloc fast-fail), not panic.
+        let tight: SharedQuota = Arc::new(MemoryQuota::new(64));
+        {
+            let mut t = SsTable::new(Arc::new(sst_file), new_test_cache(), None).unwrap();
+            t.core_mut().set_quota(tight.clone());
+            let mut it = t.new_iterator(false, true);
+            it.rewind().await;
+            // Either the iterator advances zero entries (first block alloc
+            // failed) or hits the failure mid-iteration; both manifest as
+            // an error on the iterator.
+            let mut advanced = 0;
+            while it.valid() && advanced < 256 {
+                advanced += 1;
+                next!(it).await;
+            }
+            assert!(
+                it.error().is_some() || advanced < 256,
+                "tight quota must surface MemoryQuotaExceeded",
+            );
+        }
+        assert_eq!(tight.in_use(), 0);
     }
 }

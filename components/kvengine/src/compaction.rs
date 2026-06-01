@@ -3752,13 +3752,16 @@ async fn load_table_files_from_dfs(
 fn files_to_l0_tables(
     files: Vec<Arc<dyn File>>,
     encryption_key: Option<EncryptionKey>,
+    quota: crate::strict_memory::SharedQuota,
 ) -> Vec<sstable::L0Table> {
     files
         .into_iter()
         .map(|f| {
-            sstable::L0Table::new(f, BlockCache::None, false, encryption_key.clone())
+            let mut t = sstable::L0Table::new(f, BlockCache::None, false, encryption_key.clone())
                 .unwrap()
-                .unwrap()
+                .unwrap();
+            t.set_quota(quota.clone());
+            t
         })
         .collect()
 }
@@ -3766,10 +3769,15 @@ fn files_to_l0_tables(
 fn files_to_tables(
     files: Vec<Arc<dyn File>>,
     encryption_key: Option<EncryptionKey>,
+    quota: crate::strict_memory::SharedQuota,
 ) -> Vec<sstable::SsTable> {
     files
         .into_iter()
-        .map(|f| sstable::SsTable::new(f, BlockCache::None, encryption_key.clone()).unwrap())
+        .map(|f| {
+            let mut t = sstable::SsTable::new(f, BlockCache::None, encryption_key.clone()).unwrap();
+            t.core_mut().set_quota(quota.clone());
+            t
+        })
         .collect()
 }
 
@@ -5601,7 +5609,11 @@ async fn l0_compact(
         ctx.for_restore,
     )
     .await?;
-    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
+    let mut l0_tbls = files_to_l0_tables(
+        l0_files,
+        ctx.encryption_key.clone(),
+        ctx.strict_sst_memory_quota.clone(),
+    );
     l0_tbls.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
     let mut comp = pb::Compaction::new();
     comp.set_top_deletes(l0_compaction.l0_tables.clone());
@@ -5626,7 +5638,11 @@ async fn l0_compact(
             ctx.for_restore,
         )
         .await?;
-        let mut l1_tbls = files_to_tables(l1_files, ctx.encryption_key.clone());
+        let mut l1_tbls = files_to_tables(
+            l1_files,
+            ctx.encryption_key.clone(),
+            ctx.strict_sst_memory_quota.clone(),
+        );
         l1_tbls.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
         let mut iters: Vec<Box<dyn table::Iterator>> = vec![];
         for l0_tbl in &l0_tbls {
@@ -5679,7 +5695,11 @@ async fn l1_plus_compact(
         ctx.for_restore,
     )
     .await?;
-    let mut upper_tables = files_to_tables(upper_files, ctx.encryption_key.clone());
+    let mut upper_tables = files_to_tables(
+        upper_files,
+        ctx.encryption_key.clone(),
+        ctx.strict_sst_memory_quota.clone(),
+    );
     upper_tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
     let lower_files = load_table_files(
         &l1_plus_compaction.lower_level,
@@ -5689,7 +5709,11 @@ async fn l1_plus_compact(
         ctx.for_restore,
     )
     .await?;
-    let mut lower_tables = files_to_tables(lower_files, ctx.encryption_key.clone());
+    let mut lower_tables = files_to_tables(
+        lower_files,
+        ctx.encryption_key.clone(),
+        ctx.strict_sst_memory_quota.clone(),
+    );
     lower_tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
     let upper_iter = Box::new(ConcatIterator::new_with_tables(upper_tables, false, false));
     let lower_iter = Box::new(ConcatIterator::new_with_tables(lower_tables, false, false));
@@ -5742,7 +5766,11 @@ async fn major_compact(
         ctx.for_restore,
     )
     .await?;
-    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
+    let mut l0_tbls = files_to_l0_tables(
+        l0_files,
+        ctx.encryption_key.clone(),
+        ctx.strict_sst_memory_quota.clone(),
+    );
     l0_tbls.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
     l0_tbls.iter().for_each(|tbl| {
         let mut tbl_delete = pb::TableDelete::new();
@@ -5778,7 +5806,11 @@ async fn major_compact(
                     ctx.for_restore,
                 )
                 .await?;
-                let mut tables = files_to_tables(files, ctx.encryption_key.clone());
+                let mut tables = files_to_tables(
+                    files,
+                    ctx.encryption_key.clone(),
+                    ctx.strict_sst_memory_quota.clone(),
+                );
                 tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
                 let level_concat_iter =
                     Box::new(ConcatIterator::new_with_tables(tables, false, false));
@@ -5992,7 +6024,11 @@ async fn columnar_major_compact_for_add_tables(
         ctx.for_restore,
     )
     .await?;
-    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
+    let mut l0_tbls = files_to_l0_tables(
+        l0_files,
+        ctx.encryption_key.clone(),
+        ctx.strict_sst_memory_quota.clone(),
+    );
     l0_tbls.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
     let mut tbls = vec![];
     for l0_tbl in &l0_tbls {
@@ -6009,7 +6045,11 @@ async fn columnar_major_compact_for_add_tables(
             ctx.for_restore,
         )
         .await?;
-        let mut tables = files_to_tables(files, ctx.encryption_key.clone());
+        let mut tables = files_to_tables(
+            files,
+            ctx.encryption_key.clone(),
+            ctx.strict_sst_memory_quota.clone(),
+        );
         tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
         tables.iter().for_each(|tbl| {
             tbls.push(tbl.clone());
@@ -6300,7 +6340,11 @@ async fn convert_row_file_to_columnar_file(
         ctx.for_restore,
     )
     .await?;
-    let l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
+    let l0_tbls = files_to_l0_tables(
+        l0_files,
+        ctx.encryption_key.clone(),
+        ctx.strict_sst_memory_quota.clone(),
+    );
     if columnar_compaction.columnar_table_ids.is_empty() {
         return Ok(ret);
     }

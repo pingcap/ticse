@@ -111,6 +111,18 @@ impl L0Table {
     pub const fn footer_size() -> usize {
         L0_FOOTER_SIZE
     }
+
+    /// Attach a strict-quota guard to every inner `SsTable` cf so the
+    /// compaction iterator's decompression allocations on this L0 are
+    /// accounted (issue #5205 round 4). Must be called before the
+    /// `L0Table` is cloned (i.e. immediately after `L0Table::new`).
+    pub fn set_quota(&mut self, quota: crate::strict_memory::SharedQuota) {
+        let core = std::sync::Arc::get_mut(&mut self.core)
+            .expect("L0Table::set_quota: Arc already cloned, cannot mutate core");
+        for cf in core.cfs.iter_mut().flatten() {
+            cf.core_mut().set_quota(quota.clone());
+        }
+    }
 }
 
 pub struct L0TableCore {
