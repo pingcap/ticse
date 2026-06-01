@@ -131,6 +131,12 @@ impl Ord for LockWaitEntry {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PendingUpgrader {
+    start_ts: TimeStamp,
+    token: LockWaitToken,
+}
+
 pub struct KeyLockWaitState {
     #[allow(dead_code)]
     current_lock: kvrpcpb::LockInfo,
@@ -201,8 +207,7 @@ pub struct KeyLockWaitState {
 
     /// `(id, start_time, delay_duration)`
     delayed_notify_all_state: Option<(u64, Instant, Arc<AtomicU64>)>,
-    pending_upgrader_start_ts: Option<TimeStamp>,
-    pending_upgrader_token: Option<LockWaitToken>,
+    pending_upgrader: Option<PendingUpgrader>,
 }
 
 impl KeyLockWaitState {
@@ -214,8 +219,7 @@ impl KeyLockWaitState {
             last_conflict_start_ts: TimeStamp::zero(),
             last_conflict_commit_ts: TimeStamp::zero(),
             delayed_notify_all_state: None,
-            pending_upgrader_start_ts: None,
-            pending_upgrader_token: None,
+            pending_upgrader: None,
         }
     }
 }
@@ -288,12 +292,8 @@ impl<L: LockManager> LockWaitQueues<L> {
         }
 
         if lock_wait_entry.is_lock_upgrade_wait {
-            if key_state.value().pending_upgrader_token.is_some() {
-                let owner_start_ts = key_state
-                    .value()
-                    .pending_upgrader_start_ts
-                    .unwrap_or(lock_wait_entry.parameters.start_ts);
-                let reason = if owner_start_ts == lock_wait_entry.parameters.start_ts {
+            if let Some(pending_upgrader) = key_state.value().pending_upgrader {
+                let reason = if pending_upgrader.start_ts == lock_wait_entry.parameters.start_ts {
                     kvrpcpb::LockUpgradeConflictReason::DuplicateInFlight
                 } else {
                     kvrpcpb::LockUpgradeConflictReason::SecondUpgrader
@@ -305,7 +305,7 @@ impl<L: LockManager> LockWaitQueues<L> {
                     Err(Self::make_lock_upgrade_conflict_error(
                         key,
                         lock_wait_entry.parameters.start_ts,
-                        owner_start_ts,
+                        pending_upgrader.start_ts,
                         reason,
                     )
                     .into()),
@@ -313,8 +313,10 @@ impl<L: LockManager> LockWaitQueues<L> {
                 );
                 return false;
             }
-            key_state.pending_upgrader_start_ts = Some(lock_wait_entry.parameters.start_ts);
-            key_state.pending_upgrader_token = Some(lock_wait_entry.lock_wait_token);
+            key_state.pending_upgrader = Some(PendingUpgrader {
+                start_ts: lock_wait_entry.parameters.start_ts,
+                token: lock_wait_entry.lock_wait_token,
+            });
         }
 
         key_state
@@ -353,9 +355,12 @@ impl<L: LockManager> LockWaitQueues<L> {
         key_state: &mut KeyLockWaitState,
         lock_wait_token: LockWaitToken,
     ) {
-        if key_state.pending_upgrader_token == Some(lock_wait_token) {
-            key_state.pending_upgrader_start_ts = None;
-            key_state.pending_upgrader_token = None;
+        if key_state
+            .pending_upgrader
+            .as_ref()
+            .is_some_and(|pending| pending.token == lock_wait_token)
+        {
+            key_state.pending_upgrader = None;
         }
     }
 
@@ -790,18 +795,18 @@ impl<L: LockManager> LockWaitQueues<L> {
                     if let Some(mut key_state) = self.inner.queue_map.get_mut(&key) {
                         key_state.current_lock = lock_info;
                         let mut skipped_token = None;
-                        if let (Some(pending_start_ts), Some(pending_token)) = (
-                            key_state.pending_upgrader_start_ts,
-                            key_state.pending_upgrader_token,
-                        ) {
+                        if let Some(pending_upgrader) = key_state.pending_upgrader {
                             if let Some(wakeup_kind) = Self::pending_upgrader_wakeup_kind(
                                 &key_state.current_lock,
-                                pending_start_ts,
+                                pending_upgrader.start_ts,
                             ) {
-                                key_state.pending_upgrader_start_ts = None;
-                                key_state.pending_upgrader_token = None;
-                                skipped_token = Some(pending_token);
-                                pending_wakeups.push((key.clone(), pending_token, wakeup_kind));
+                                key_state.pending_upgrader = None;
+                                skipped_token = Some(pending_upgrader.token);
+                                pending_wakeups.push((
+                                    key.clone(),
+                                    pending_upgrader.token,
+                                    wakeup_kind,
+                                ));
                             }
                         }
                         update_wait_for_events.reserve(key_state.queue.len());
@@ -830,11 +835,10 @@ impl<L: LockManager> LockWaitQueues<L> {
                     was_shared_wrapper: true,
                 } => {
                     if let Some(mut key_state) = self.inner.queue_map.get_mut(&key) {
-                        if let Some(pending_token) = key_state.pending_upgrader_token.take() {
-                            key_state.pending_upgrader_start_ts = None;
+                        if let Some(pending_upgrader) = key_state.pending_upgrader.take() {
                             pending_wakeups.push((
                                 key.clone(),
-                                pending_token,
+                                pending_upgrader.token,
                                 PendingUpgraderWakeupKind::NotFound,
                             ));
                         }
@@ -1163,10 +1167,11 @@ mod tests {
         }
 
         fn pending_upgrader(&self, key: &[u8]) -> Option<(TimeStamp, LockWaitToken)> {
-            self.inner
-                .queue_map
-                .get(&Key::from_raw(key))
-                .and_then(|v| Some((v.pending_upgrader_start_ts?, v.pending_upgrader_token?)))
+            self.inner.queue_map.get(&Key::from_raw(key)).and_then(|v| {
+                v.pending_upgrader
+                    .as_ref()
+                    .map(|pending| (pending.start_ts, pending.token))
+            })
         }
     }
 
