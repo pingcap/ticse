@@ -107,10 +107,7 @@ fn bench_util_loose(c: &mut Criterion) {
 
 fn bench_util_loose_memory_accounted(c: &mut Criterion) {
     c.bench_function("bench_util_loose_memory_accounted", |b| {
-        let (tx, rx) = mpsc::loose_memory_bounded(
-            480_000,
-            mpsc::DEFAULT_LOOSE_MEMORY_BOUNDED_PREFERRED_CHUNK_SIZE,
-        );
+        let (tx, rx) = mpsc::loose_memory_bounded(480_000, 32);
 
         let t = thread::spawn(move || {
             let mut n2: usize = 0;
@@ -138,10 +135,7 @@ fn bench_util_loose_memory_accounted(c: &mut Criterion) {
 
 fn bench_util_loose_memory_unaccounted(c: &mut Criterion) {
     c.bench_function("bench_util_loose_memory_unaccounted", |b| {
-        let (tx, rx) = mpsc::loose_memory_bounded(
-            480_000,
-            mpsc::DEFAULT_LOOSE_MEMORY_BOUNDED_PREFERRED_CHUNK_SIZE,
-        );
+        let (tx, rx) = mpsc::loose_memory_bounded(480_000, 32);
 
         let t = thread::spawn(move || {
             let mut n2: usize = 0;

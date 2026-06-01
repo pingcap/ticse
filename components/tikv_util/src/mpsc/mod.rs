@@ -313,9 +313,6 @@ struct Tracked<T> {
     msg: T,
 }
 
-/// Default refill/refund batch size for `loose_memory_bounded` channels.
-pub const DEFAULT_LOOSE_MEMORY_BOUNDED_PREFERRED_CHUNK_SIZE: usize = 4 * 1024;
-
 struct LooseMemoryBoundedState {
     remaining_bytes: CachePadded<AtomicU64>,
     cap_bytes: u64,
