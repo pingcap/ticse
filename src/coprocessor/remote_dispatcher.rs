@@ -566,6 +566,9 @@ pub(crate) fn try_remote_db9_handler(
 }
 
 pub(crate) fn unsupported_remote_db9_request_reason(db9: &Db9DagRequest) -> Option<&'static str> {
+    // This guard is mirrored by the server-side dispatcher, which falls back
+    // to local execution. The remote worker still keeps the same checks as a
+    // hard fail-closed boundary for malformed or future-regressed callers.
     if db9.has_limit() {
         return Some("remote DB9 cop does not support pushed LIMIT requests");
     }

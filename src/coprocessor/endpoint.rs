@@ -2103,6 +2103,15 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 db9
             };
             if let Some(reason) = unsupported_remote_db9_request_reason(&db9) {
+                warn!(
+                    "remote DB9 cop worker rejected unsupported request";
+                    "reason" => reason,
+                    "keyspace_id" => context.get_keyspace_id(),
+                    "start_ts" => start_ts,
+                    "scan_kind" => ?db9.get_scan().get_kind(),
+                    "has_limit" => db9.has_limit(),
+                    "ranges" => ranges.len(),
+                );
                 return Err(Error::Other(reason.to_owned()));
             }
             let mut req_ctx_inner = ReqContextInner::new(

@@ -48,7 +48,8 @@ mod functions;
 use self::functions::*;
 use crate::{
     coprocessor::{
-        Error, ReqContext, RequestHandler, Result, dag::TikvStorage, scan_limiter::ScanLimiterRef,
+        Error, ReqContext, RequestHandler, Result, dag::TikvStorage,
+        metrics::COPR_DB9_STRING_OUTPUT_LIMIT_EXCEEDED, scan_limiter::ScanLimiterRef,
     },
     storage::{Snapshot, Statistics, Store, txn::CloudStore},
 };
@@ -68,17 +69,17 @@ pub(crate) const DB9_CODEC_VERSION: u32 = 2;
 // Bound per-scalar allocations before the final row response-size check runs.
 //
 // DB9 Cop uses `cop_max_resp_size` as the returned payload cap. However, we
-// intentionally enforce a *minimum* execution budget for:
-// - stored-row decoding, and
-// - selection/predicate intermediate string output.
-//
-// This avoids response-size-dependent semantics (for example, wide physical
-// rows filtered down to a tiny result set) when operators configure a very
-// small `cop_max_resp_size` for transport reasons.
+// intentionally enforce a *minimum* stored-row decode budget. This avoids
+// response-size-dependent semantics for wide physical rows that are filtered
+// down to a tiny result set.
 const DEFAULT_MAX_STRING_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_MIN_STORED_ROW_DECODE_BYTES: u64 = DEFAULT_MAX_STRING_OUTPUT_BYTES as u64;
 const MAX_STORED_ROW_DECODE_BYTES_CAP: u64 = 64 * 1024 * 1024;
-const MAX_SELECTION_STRING_OUTPUT_BYTES_CAP: u64 = 64 * 1024 * 1024;
+// Selection output is intermediate predicate state and can run once per scanned
+// row. Keep it request-stable, but use a dedicated conservative cap instead of
+// inheriting the much larger generic scalar default.
+const DEFAULT_MIN_SELECTION_STRING_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SELECTION_STRING_OUTPUT_BYTES_CAP: u64 = 16 * 1024 * 1024;
 const MAX_TO_CHAR_PATTERN_BYTES: usize = DEFAULT_MAX_STRING_OUTPUT_BYTES;
 const DATE_NEG_INFINITY_DAYS: i32 = i32::MIN;
 const DATE_POS_INFINITY_DAYS: i32 = i32::MAX;
@@ -100,6 +101,8 @@ const DB9_JSONB_TEXT_MAGIC: &[u8] = b"\0db9jb2";
 thread_local! {
     static DB9_STRING_OUTPUT_BYTE_LIMIT: Cell<usize> =
         const { Cell::new(DEFAULT_MAX_STRING_OUTPUT_BYTES) };
+    static DB9_STRING_OUTPUT_CONTEXT: Cell<Db9StringOutputContext> =
+        const { Cell::new(Db9StringOutputContext::Other) };
 }
 
 fn validate_codec_version(codec_version: u32) -> Result<()> {
@@ -120,9 +123,10 @@ fn max_stored_row_decode_bytes_for_response(max_resp_size: u64) -> u64 {
 }
 
 fn stable_selection_output_bytes_for_response(max_resp_size: u64) -> u64 {
-    max_resp_size
-        .max(DEFAULT_MAX_STRING_OUTPUT_BYTES as u64)
-        .min(MAX_SELECTION_STRING_OUTPUT_BYTES_CAP)
+    max_resp_size.clamp(
+        DEFAULT_MIN_SELECTION_STRING_OUTPUT_BYTES,
+        MAX_SELECTION_STRING_OUTPUT_BYTES_CAP,
+    )
 }
 
 fn db9_function_name_supported_by_surface(function_name: &str) -> bool {
@@ -1480,6 +1484,10 @@ fn validate_db9_request_expression_surface(request: &Db9DagRequest) -> Result<()
 
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(test, derive(serde::Serialize))]
+// Stored rows are bincode fixtures, not self-describing records. Keep
+// `StoredValue` variant order stable, append new row-format fields only after
+// existing fields, and let schema projection pad missing columns or ignore
+// extra decoded values.
 struct StoredRow {
     values: Vec<StoredValue>,
 }
@@ -1913,10 +1921,9 @@ fn decode_stored_row(data: &[u8], max_row_bytes: u64) -> Result<StoredRow> {
     }
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
-        // DB9 rows are decoded column-by-column against the current schema below.
-        // Keep suffix-tolerant decoding for serialized rows that may include data
-        // beyond the current reader's row prefix, while the total payload remains
-        // bounded by max_row_bytes above.
+        // Keep suffix-tolerant decoding for future row-format fields appended
+        // after `StoredRow::values`. Column add/drop compatibility is handled
+        // by schema projection after the row has been decoded.
         .allow_trailing_bytes()
         .with_limit(max_row_bytes)
         .with_little_endian()
@@ -2414,10 +2421,15 @@ fn decode_text_wire_value_inner(
             Ok(StoredValue::Json(value.to_owned()))
         }
         Db9TypeKind::Db9TypeKindJsonb => {
-            let parsed: serde_json::Value = serde_json::from_str(value).map_err(|err| {
-                Error::Other(format!("invalid DB9 jsonb literal '{}': {err}", value))
-            })?;
-            Ok(StoredValue::Jsonb(parsed.to_string()))
+            // JSONB is stored in a stable textual form. serde_json has
+            // `preserve_order` enabled in this workspace, so `Value::to_string`
+            // would otherwise leak producer/input key order instead of the
+            // canonical JSONB object ordering expected by upper layers.
+            canonical_jsonb_text_from_str(value)
+                .map(StoredValue::Jsonb)
+                .map_err(|err| {
+                    Error::Other(format!("invalid DB9 jsonb literal '{}': {err}", value))
+                })
         }
         Db9TypeKind::Db9TypeKindArray => {
             if depth >= MAX_ARRAY_RECURSION_DEPTH {
@@ -2466,12 +2478,73 @@ fn decode_stored_numeric_text(value: &str) -> Result<StoredValue> {
     Ok(StoredValue::Numeric(parse_stored_decimal(value)?))
 }
 
+fn canonical_jsonb_text_from_str(value: &str) -> std::result::Result<String, serde_json::Error> {
+    let parsed = serde_json::from_str::<serde_json::Value>(value)?;
+    Ok(canonical_jsonb_text(&parsed))
+}
+
+fn canonical_jsonb_text(value: &serde_json::Value) -> String {
+    let mut out = String::new();
+    write_canonical_jsonb_text(&mut out, value);
+    out
+}
+
+fn write_canonical_jsonb_text(out: &mut String, value: &serde_json::Value) {
+    match value {
+        serde_json::Value::Null => out.push_str("null"),
+        serde_json::Value::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
+        serde_json::Value::Number(value) => out.push_str(&value.to_string()),
+        serde_json::Value::String(value) => {
+            out.push_str(
+                &serde_json::to_string(value)
+                    .expect("serializing a JSON string into a String should not fail"),
+            );
+        }
+        serde_json::Value::Array(values) => {
+            out.push('[');
+            for (index, value) in values.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_canonical_jsonb_text(out, value);
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(values) => {
+            let mut items: Vec<_> = values.iter().collect();
+            // PostgreSQL jsonb uses a deterministic object-key order. It is not
+            // plain insertion order; sort by key length first, then lexically,
+            // so text/binary ingestion paths produce the same DB9 wire value.
+            items.sort_by(|(left_key, _), (right_key, _)| {
+                left_key
+                    .len()
+                    .cmp(&right_key.len())
+                    .then_with(|| left_key.cmp(right_key))
+            });
+
+            out.push('{');
+            for (index, (key, value)) in items.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(
+                    &serde_json::to_string(key)
+                        .expect("serializing a JSON object key into a String should not fail"),
+                );
+                out.push(':');
+                write_canonical_jsonb_text(out, value);
+            }
+            out.push('}');
+        }
+    }
+}
+
 fn encode_jsonb_wire_bytes(value: &str) -> Result<Vec<u8>> {
-    serde_json::from_str::<serde_json::Value>(value)
+    let canonical = canonical_jsonb_text_from_str(value)
         .map_err(|err| Error::Other(format!("invalid DB9 jsonb payload '{value}': {err}")))?;
-    let mut encoded = Vec::with_capacity(DB9_JSONB_TEXT_MAGIC.len() + value.len());
+    let mut encoded = Vec::with_capacity(DB9_JSONB_TEXT_MAGIC.len() + canonical.len());
     encoded.extend_from_slice(DB9_JSONB_TEXT_MAGIC);
-    encoded.extend_from_slice(value.as_bytes());
+    encoded.extend_from_slice(canonical.as_bytes());
     Ok(encoded)
 }
 
@@ -2479,22 +2552,20 @@ fn decode_jsonb_wire_bytes(value: &[u8]) -> Result<String> {
     if let Some(payload) = value.strip_prefix(DB9_JSONB_TEXT_MAGIC) {
         let text = std::str::from_utf8(payload)
             .map_err(|err| Error::Other(format!("invalid DB9 jsonb text payload: {err}")))?;
-        serde_json::from_str::<serde_json::Value>(text)
-            .map_err(|err| Error::Other(format!("invalid DB9 jsonb payload '{text}': {err}")))?;
-        return Ok(text.to_owned());
+        return canonical_jsonb_text_from_str(text)
+            .map_err(|err| Error::Other(format!("invalid DB9 jsonb payload '{text}': {err}")));
     }
 
     if let Some(payload) = value.strip_prefix(DB9_JSONB_BINARY_MAGIC) {
         let parsed: serde_json::Value = rmp_serde::from_slice(payload)
             .map_err(|err| Error::Other(format!("invalid DB9 jsonb binary payload: {err}")))?;
-        return Ok(parsed.to_string());
+        return Ok(canonical_jsonb_text(&parsed));
     }
 
     let text = std::str::from_utf8(value)
         .map_err(|err| Error::Other(format!("invalid DB9 jsonb utf8 payload: {err}")))?;
-    let parsed: serde_json::Value = serde_json::from_str(text)
-        .map_err(|err| Error::Other(format!("invalid DB9 jsonb payload '{text}': {err}")))?;
-    Ok(parsed.to_string())
+    canonical_jsonb_text_from_str(text)
+        .map_err(|err| Error::Other(format!("invalid DB9 jsonb payload '{text}': {err}")))
 }
 
 fn encode_database_data_prefix(db_id: u64) -> Vec<u8> {
@@ -4736,6 +4807,30 @@ fn decode_stored_row_enforces_byte_limit_before_allocating() {
 
 #[cfg(test)]
 #[test]
+fn decode_stored_row_accepts_trailing_bytes_compat_fixture() {
+    #[rustfmt::skip]
+    let fixture = [
+        // StoredRow { values: vec![Int32(7), Text("old")] }
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x02, 0x00, 0x00, 0x00,
+        0x07, 0x00, 0x00, 0x00,
+        0x05, 0x00, 0x00, 0x00,
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        b'o', b'l', b'd',
+        // Future row-format fields may be appended after StoredRow::values.
+        0xdb, 0x09,
+    ];
+
+    let row = decode_stored_row(&fixture, fixture.len() as u64).unwrap();
+
+    assert_eq!(
+        row.values,
+        vec![StoredValue::Int32(7), StoredValue::Text("old".to_owned())]
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn stored_row_decode_limit_honors_response_budget() {
     assert_eq!(
         max_stored_row_decode_bytes_for_response(1024),
@@ -5010,7 +5105,7 @@ fn uuid_and_jsonb_wire_values_use_bytes_payloads() {
     jsonb_wire.set_bytes_value(encode_jsonb_wire_bytes("{\"b\":2,\"a\":1}").unwrap());
     assert_eq!(
         decode_wire_value(&jsonb_wire, &test_db9_type(Db9TypeKind::Db9TypeKindJsonb)).unwrap(),
-        StoredValue::Jsonb("{\"b\":2,\"a\":1}".to_owned())
+        StoredValue::Jsonb("{\"a\":1,\"b\":2}".to_owned())
     );
 }
 
@@ -5019,12 +5114,29 @@ fn uuid_and_jsonb_wire_values_use_bytes_payloads() {
 fn decode_wire_value_accepts_legacy_utf8_jsonb_bytes() {
     let mut jsonb_wire = Db9Value::default();
     jsonb_wire.set_bytes_value(b"{\"b\":2,\"a\":1}".to_vec());
-    let expected_jsonb = serde_json::from_str::<serde_json::Value>("{\"b\":2,\"a\":1}")
-        .unwrap()
-        .to_string();
     assert_eq!(
         decode_wire_value(&jsonb_wire, &test_db9_type(Db9TypeKind::Db9TypeKindJsonb)).unwrap(),
-        StoredValue::Jsonb(expected_jsonb)
+        StoredValue::Jsonb("{\"a\":1,\"b\":2}".to_owned())
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn jsonb_wire_values_use_stable_canonical_key_order() {
+    let mut jsonb_wire = Db9Value::default();
+    jsonb_wire.set_text_value(r#"{"aa":{"bb":2,"a":1},"b":3,"a":4}"#.to_owned());
+
+    assert_eq!(
+        decode_wire_value(&jsonb_wire, &test_db9_type(Db9TypeKind::Db9TypeKindJsonb)).unwrap(),
+        StoredValue::Jsonb(r#"{"a":4,"b":3,"aa":{"a":1,"bb":2}}"#.to_owned())
+    );
+
+    assert_eq!(
+        decode_jsonb_wire_bytes(
+            &encode_jsonb_wire_bytes(r#"{"aa":{"bb":2,"a":1},"b":3,"a":4}"#).unwrap()
+        )
+        .unwrap(),
+        r#"{"a":4,"b":3,"aa":{"a":1,"bb":2}}"#
     );
 }
 
@@ -7865,6 +7977,10 @@ fn selection_eval_uses_stable_request_output_limit() {
 #[test]
 fn selection_output_budget_is_capped_for_oversized_max_resp_size() {
     assert_eq!(
+        stable_selection_output_bytes_for_response(1),
+        DEFAULT_MIN_SELECTION_STRING_OUTPUT_BYTES
+    );
+    assert_eq!(
         stable_selection_output_bytes_for_response(u64::MAX),
         MAX_SELECTION_STRING_OUTPUT_BYTES_CAP
     );
@@ -8550,9 +8666,11 @@ fn row_matches_selection_with_output_limit(
     table: &Db9TableInfo,
     row: &StoredRow,
 ) -> Result<bool> {
-    with_db9_string_output_byte_limit(max_string_output_bytes, || {
-        row_matches_selection(selection, table, row)
-    })
+    with_db9_string_output_byte_limit_for(
+        max_string_output_bytes,
+        Db9StringOutputContext::Selection,
+        || row_matches_selection(selection, table, row),
+    )
 }
 
 fn project_row(request: &Db9DagRequest, row: &StoredRow) -> Result<Db9Row> {
@@ -9770,6 +9888,10 @@ fn parse_timestamp_millis(value: &str) -> Result<i64> {
 fn check_output_byte_size(byte_len: usize) -> Result<()> {
     let limit = DB9_STRING_OUTPUT_BYTE_LIMIT.with(Cell::get);
     if byte_len > limit {
+        let context = DB9_STRING_OUTPUT_CONTEXT.with(Cell::get);
+        COPR_DB9_STRING_OUTPUT_LIMIT_EXCEEDED
+            .with_label_values(&[context.as_str()])
+            .inc();
         return Err(Error::Other("requested length too large".to_owned()));
     }
     Ok(())
@@ -10553,26 +10675,63 @@ fn ensure_db9_response_size_within_limit(response_size: u64, max_resp_size: u64)
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum Db9StringOutputContext {
+    Other,
+    Projection,
+    Selection,
+}
+
+impl Db9StringOutputContext {
+    fn as_str(self) -> &'static str {
+        match self {
+            Db9StringOutputContext::Other => "other",
+            Db9StringOutputContext::Projection => "projection",
+            Db9StringOutputContext::Selection => "selection",
+        }
+    }
+}
+
 struct Db9StringOutputByteLimitGuard<'a> {
-    cell: &'a Cell<usize>,
-    previous: usize,
+    limit_cell: &'a Cell<usize>,
+    previous_limit: usize,
+    context_cell: &'a Cell<Db9StringOutputContext>,
+    previous_context: Db9StringOutputContext,
 }
 
 impl Drop for Db9StringOutputByteLimitGuard<'_> {
     fn drop(&mut self) {
-        self.cell.set(self.previous);
+        self.limit_cell.set(self.previous_limit);
+        self.context_cell.set(self.previous_context);
     }
 }
 
+#[cfg(test)]
 fn with_db9_string_output_byte_limit<T>(
     max_resp_size: u64,
     f: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
+    with_db9_string_output_byte_limit_for(max_resp_size, Db9StringOutputContext::Other, f)
+}
+
+fn with_db9_string_output_byte_limit_for<T>(
+    max_resp_size: u64,
+    context: Db9StringOutputContext,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     let limit = usize::try_from(max_resp_size).unwrap_or(usize::MAX);
-    DB9_STRING_OUTPUT_BYTE_LIMIT.with(|cell| {
-        let previous = cell.replace(limit);
-        let _guard = Db9StringOutputByteLimitGuard { cell, previous };
-        f()
+    DB9_STRING_OUTPUT_BYTE_LIMIT.with(|limit_cell| {
+        DB9_STRING_OUTPUT_CONTEXT.with(|context_cell| {
+            let previous_limit = limit_cell.replace(limit);
+            let previous_context = context_cell.replace(context);
+            let _guard = Db9StringOutputByteLimitGuard {
+                limit_cell,
+                previous_limit,
+                context_cell,
+                previous_context,
+            };
+            f()
+        })
     })
 }
 
@@ -10700,9 +10859,10 @@ where
                 .max_resp_size
                 .saturating_sub(response_size_tracker.total_size(&out));
             // Selection output is intermediate predicate state, not emitted response data.
-            // Keep its limit stable for the whole request so predicate evaluation does not
-            // depend on how full the current response batch already is; projection uses the
-            // remaining response budget because projected bytes are actually returned.
+            // Keep its dedicated limit stable for the whole request so predicate
+            // evaluation does not depend on how full the current response batch
+            // already is; projection uses the remaining response budget because
+            // projected bytes are actually returned.
             let selection_output_budget =
                 stable_selection_output_bytes_for_response(self.max_resp_size);
 
@@ -10718,9 +10878,11 @@ where
                 continue;
             }
 
-            let projected_row = with_db9_string_output_byte_limit(remaining_output_budget, || {
-                project_row(&self.req, &row)
-            })?;
+            let projected_row = with_db9_string_output_byte_limit_for(
+                remaining_output_budget,
+                Db9StringOutputContext::Projection,
+                || project_row(&self.req, &row),
+            )?;
             response_size_tracker.add_row(&projected_row);
             out.mut_rows().push(projected_row);
             let stats = out.mut_stats();
