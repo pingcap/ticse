@@ -16,7 +16,7 @@ use kvproto::{
 use raft::eraftpb::MessageType;
 use rfstore::{
     DiscardReason, Error, Result,
-    router::{LocalReadRouter, RaftStoreRouter},
+    router::{LocalReadRouter, RaftRouterReceiver, RaftStoreRouter},
     store::{
         Callback, CasualMessage, CasualRouter, PeerMsg, ProposalRouter, RaftCommand,
         SignificantMsg, StoreMsg, StoreRouter, Transport,
@@ -249,10 +249,7 @@ impl<C: RaftStoreRouter> RaftStoreRouter for SimulateTransport<C> {
     }
 }
 
-pub fn spawn_recv_filter(
-    recv: tikv_util::mpsc::LooseMemoryBoundedReceiver<(u64, Box<PeerMsg>)>,
-    filters: SharedFilters,
-) -> tikv_util::mpsc::LooseMemoryBoundedReceiver<(u64, Box<PeerMsg>)> {
+pub fn spawn_recv_filter(recv: RaftRouterReceiver, filters: SharedFilters) -> RaftRouterReceiver {
     let (tx, rx) = tikv_util::mpsc::loose_memory_bounded(
         0,
         tikv_util::mpsc::DEFAULT_LOOSE_MEMORY_BOUNDED_PREFERRED_CHUNK_SIZE,

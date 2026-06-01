@@ -33,7 +33,7 @@ use rfengine::WriteBatch;
 use tikv_alloc::TraceEvent;
 use tikv_util::{
     debug, error, info,
-    mpsc::{LooseMemoryBoundedReceiver, Receiver, Sender},
+    mpsc::{Receiver, Sender},
     sys::{SysQuota, thread::StdThreadBuildWrapper},
     time::{Instant, InstantExt, duration_to_sec},
     warn,
@@ -42,7 +42,7 @@ use tikv_util::{
 
 use super::*;
 use crate::{
-    RaftRouter,
+    RaftRouter, RaftRouterReceiver,
     store::metrics::{
         IDLE_PEER_COUNT, RAFT_ROUTER_RAFT_MESSAGE_INFLIGHT_BYTES,
         STORE_PROC_MSGS_DURATION_HISTOGRAM, STORE_RAFT_APPLY_AHEAD_PERSIST_HISTOGRAM,
@@ -274,7 +274,7 @@ pub(crate) struct InboxPeerStat {
 
 pub(crate) struct RaftWorker {
     ctx: StoreContext,
-    receiver: LooseMemoryBoundedReceiver<(u64, Box<PeerMsg>)>,
+    receiver: RaftRouterReceiver,
     router: RaftRouter,
     io_sender: Sender<Option<IoWorkerTask>>,
     last_tick: StdInstant,
@@ -302,7 +302,7 @@ const PEER_INBOX_STATISTIC_COUNT: usize = 5;
 impl RaftWorker {
     pub(crate) fn new(
         ctx: StoreContext,
-        receiver: LooseMemoryBoundedReceiver<(u64, Box<PeerMsg>)>,
+        receiver: RaftRouterReceiver,
         router: RaftRouter,
         io_sender: Sender<Option<IoWorkerTask>>,
         store_fsm: StoreFsm,

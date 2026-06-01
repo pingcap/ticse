@@ -8,7 +8,7 @@ use kvproto::{metapb, raft_cmdpb::RaftCmdRequest, raft_serverpb::RaftMessage};
 use raftstore::store::fsm::ChangeObserver;
 use tikv_util::{
     deadline::Deadline,
-    mpsc::{LooseMemoryBoundedSender, Sender},
+    mpsc::{LooseMemoryBoundedReceiver, LooseMemoryBoundedSender, Sender},
     time::ThreadReadId,
     warn,
 };
@@ -132,17 +132,20 @@ impl RaftStoreRouter for RaftStoreBlackHole {
     fn significant_send(&self, _: u64, _: SignificantMsg) {}
 }
 
+/// Sender type for the peer message channel used by `RaftRouter`.
+pub type RaftRouterSender = LooseMemoryBoundedSender<(u64, Box<PeerMsg>)>;
+
+/// Receiver type for the peer message channel used by `RaftRouter`.
+pub type RaftRouterReceiver = LooseMemoryBoundedReceiver<(u64, Box<PeerMsg>)>;
+
 #[derive(Clone)]
 pub struct RaftRouter {
     pub(crate) store_sender: Sender<StoreMsg>,
-    pub(crate) peer_sender: LooseMemoryBoundedSender<(u64, Box<PeerMsg>)>,
+    pub(crate) peer_sender: RaftRouterSender,
 }
 
 impl RaftRouter {
-    pub fn new(
-        peer_sender: LooseMemoryBoundedSender<(u64, Box<PeerMsg>)>,
-        store_sender: Sender<StoreMsg>,
-    ) -> Self {
+    pub fn new(peer_sender: RaftRouterSender, store_sender: Sender<StoreMsg>) -> Self {
         Self {
             store_sender,
             peer_sender,

@@ -61,7 +61,7 @@ use tikv_util::{
     codec::bytes::encode_bytes,
     config::{Tracker, VersionTrack},
     debug, error, info,
-    mpsc::{LooseMemoryBoundedReceiver, LooseMemoryBoundedSender, Receiver, Sender},
+    mpsc::{Receiver, Sender},
     store::{find_peer, is_learner},
     sys::{disk, path_in_diff_mount_point, thread::StdThreadBuildWrapper},
     time::{Instant, duration_to_sec},
@@ -73,7 +73,7 @@ use trace_event::types::TraceContext;
 
 use super::{Config, *};
 use crate::{
-    RaftRouter, RaftStoreRouter, Result,
+    RaftRouter, RaftRouterReceiver, RaftRouterSender, RaftStoreRouter, Result,
     store::{
         config_manager::RfstoreConfigManager,
         metrics::*,
@@ -107,19 +107,14 @@ pub struct RaftBatchSystem {
     workers: Option<Workers>,
 
     // Change to none after spawn.
-    peer_receiver: Option<LooseMemoryBoundedReceiver<(u64, Box<PeerMsg>)>>,
+    peer_receiver: Option<RaftRouterReceiver>,
     store_fsm: Option<StoreFsm>,
     join_handles: Vec<JoinHandle<()>>,
     io_sender: Option<Sender<Option<IoWorkerTask>>>,
     apply_pool: Option<tikv_util::yatp_pool::FuturePool>,
 }
 
-fn create_peer_notify_channel(
-    conf: &Config,
-) -> (
-    LooseMemoryBoundedSender<(u64, Box<PeerMsg>)>,
-    LooseMemoryBoundedReceiver<(u64, Box<PeerMsg>)>,
-) {
+fn create_peer_notify_channel(conf: &Config) -> (RaftRouterSender, RaftRouterReceiver) {
     let cap_bytes = conf
         .notify_memory_limit
         .as_memory_size()
@@ -774,9 +769,7 @@ impl RaftBatchSystem {
 impl RaftBatchSystem {
     pub fn replace_peer_receiver(
         &mut self,
-        f: impl FnOnce(
-            LooseMemoryBoundedReceiver<(u64, Box<PeerMsg>)>,
-        ) -> LooseMemoryBoundedReceiver<(u64, Box<PeerMsg>)>,
+        f: impl FnOnce(RaftRouterReceiver) -> RaftRouterReceiver,
     ) {
         let peer_receiver = self.peer_receiver.take().unwrap();
         self.peer_receiver = Some(f(peer_receiver));

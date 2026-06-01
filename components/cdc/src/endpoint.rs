@@ -1283,8 +1283,8 @@ pub mod tests {
     use raftstore::store::fsm::ChangeObserver;
     use rfstore::{
         errors::{Error as RfStoreError, Result as RaftStoreResult},
-        router::{CdcRaftRouter, RaftRouter},
-        store::{PeerMsg, ReadDelegate, StoreMeta, StoreMsg},
+        router::{CdcRaftRouter, RaftRouter, RaftRouterReceiver},
+        store::{ReadDelegate, StoreMeta, StoreMsg},
     };
     use test_pd_client::TestPdClient;
     use tikv::server::DEFAULT_CLUSTER_ID;
@@ -1357,7 +1357,7 @@ pub mod tests {
         endpoint: Endpoint<MockCdcRaftRouter, StoreMeta>,
         cdc_handle: MockCdcRaftRouter,
         task_rx: ReceiverWrapper<Task>,
-        raft_rx: tikv_util::mpsc::LooseMemoryBoundedReceiver<(u64, Box<PeerMsg>)>,
+        raft_rx: RaftRouterReceiver,
         #[allow(dead_code)]
         store_rx: tikv_util::mpsc::Receiver<StoreMsg>,
         leader_resolver: Option<LeadershipResolver>,
