@@ -1664,6 +1664,18 @@ impl SnapAccessCore {
         Some(Schema::new(schema_buf))
     }
 
+    fn build_columnar_reader(
+        &self,
+        schema: &Schema,
+        mut readers: Vec<Box<dyn ColumnarReader>>,
+    ) -> Box<dyn ColumnarReader> {
+        if readers.len() == 1 {
+            readers.pop().unwrap()
+        } else {
+            Box::new(ColumnarMergeReader::new(schema.clone(), readers))
+        }
+    }
+
     pub fn new_columnar_mvcc_reader_from_row(
         &self,
         table_id: i64,
@@ -1728,9 +1740,8 @@ impl SnapAccessCore {
             return Err(e.into());
         }
 
-        let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
         Ok(Some(ColumnarMvccReader::new(
-            Box::new(merge_reader),
+            self.build_columnar_reader(&schema, readers),
             &schema,
             read_ts,
         )))
@@ -1792,8 +1803,7 @@ impl SnapAccessCore {
                 }
             }
         }
-        let mut merged_reader: Box<dyn ColumnarReader> =
-            Box::new(ColumnarMergeReader::new(schema_to_read.clone(), readers));
+        let mut merged_reader = self.build_columnar_reader(&schema_to_read, readers);
         // As commented above, if vector distance projection is enabled,
         // we will wrap a VectorDistanceProjector as the outside layer
         // to produce a distance column from the vector column.

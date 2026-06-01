@@ -1414,27 +1414,46 @@ impl ColumnarReader for ColumnarMergeReader {
             if self.heap.is_empty() {
                 return Ok(read_row);
             }
-            let first = &mut self.heap[0];
-            let remain = min(
-                limit - read_row,
-                self.first_batch_end_row_idx - first.row_idx,
-            );
+            let mut need_reheap = false;
+            let mut remove_first = false;
+            {
+                let first = &mut self.heap[0];
+                let remain = min(
+                    limit - read_row,
+                    self.first_batch_end_row_idx - first.row_idx,
+                );
+                let take_whole_block = read_row == 0
+                    && block.length() == 0
+                    && first.row_idx == 0
+                    && remain == first.block.length()
+                    && block.take_all_from(&mut first.block);
 
-            block.append(&first.block, first.row_idx, first.row_idx + remain);
-            first.row_idx += remain;
-            read_row += remain;
-            if first.row_idx == first.block.handles.length() {
-                first.read_block().await?;
-                if !first.valid() {
-                    let removed = self.heap.swap_remove(0);
-                    self.origin_heap.push(removed);
-                    if self.heap.is_empty() {
-                        return Ok(read_row);
+                if take_whole_block {
+                    read_row += remain;
+                    first.read_block().await?;
+                    remove_first = !first.valid();
+                    need_reheap = true;
+                } else {
+                    block.append(&first.block, first.row_idx, first.row_idx + remain);
+                    first.row_idx += remain;
+                    read_row += remain;
+                    if first.row_idx == first.block.handles.length() {
+                        first.read_block().await?;
+                        remove_first = !first.valid();
+                        need_reheap = true;
+                    } else if first.row_idx == self.first_batch_end_row_idx {
+                        need_reheap = true;
                     }
                 }
-                self.down(0);
-                self.update_first_block_end_row_idx();
-            } else if first.row_idx == self.first_batch_end_row_idx {
+            }
+            if remove_first {
+                let removed = self.heap.swap_remove(0);
+                self.origin_heap.push(removed);
+                if self.heap.is_empty() {
+                    return Ok(read_row);
+                }
+            }
+            if need_reheap {
                 self.down(0);
                 self.update_first_block_end_row_idx();
             }
@@ -2634,6 +2653,43 @@ pub mod tests {
         }
     }
 
+    struct SingleBlockReader {
+        schema: Schema,
+        block: Option<Block>,
+    }
+
+    impl SingleBlockReader {
+        fn new(schema: Schema, block: Block) -> Self {
+            Self {
+                schema,
+                block: Some(block),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ColumnarReader for SingleBlockReader {
+        fn schema(&self) -> &Schema {
+            &self.schema
+        }
+
+        async fn seek(&mut self, _handle: &[u8]) -> crate::table::Result<()> {
+            Ok(())
+        }
+
+        async fn read(&mut self, block: &mut Block, _limit: usize) -> crate::table::Result<usize> {
+            block.reset();
+            if let Some(mut data) = self.block.take() {
+                let rows = data.length();
+                let moved = block.take_all_from(&mut data);
+                debug_assert!(moved);
+                Ok(rows)
+            } else {
+                Ok(0)
+            }
+        }
+    }
+
     #[derive(Default, Clone)]
     pub struct RefRow {
         handle: Vec<u8>,
@@ -3446,6 +3502,42 @@ pub mod tests {
         assert_eq!(column.length(), block.handles.length());
         for i in 0..block.handles.length() {
             assert_eq!(column.get_value(i).unwrap(), expected.as_slice());
+        }
+    }
+
+    #[test]
+    fn test_merge_reader_moves_whole_first_block() {
+        init_log_for_test();
+        let schema = new_schema(30, false);
+        let mut src_block = Block::new(&schema);
+
+        for i in 0..4_i64 {
+            src_block.handles.push_value(&i.to_le_bytes());
+            src_block.versions.push_version(100 + i as u64, false);
+            src_block.columns[0].push_value(&(1000 + i).to_le_bytes());
+            src_block.columns[1].push_value(format!("v{}", i).as_bytes());
+        }
+
+        let reader = SingleBlockReader::new(schema.clone(), src_block);
+        let mut merge_reader = ColumnarMergeReader::new(schema.clone(), vec![Box::new(reader)]);
+        block_on(merge_reader.seek(&[])).unwrap();
+
+        let mut out = Block::new(&schema);
+        let rows = block_on(merge_reader.read(&mut out, 16)).unwrap();
+        assert_eq!(rows, 4);
+        assert_eq!(out.length(), 4);
+
+        for i in 0..4 {
+            assert_eq!(out.handles.get_int_handle_value(i), i as i64);
+            assert_eq!(out.versions.get_version(i), 100 + i as u64);
+            assert_eq!(
+                out.columns[0].get_not_null_value(i).get_i64_le(),
+                1000 + i as i64
+            );
+            assert_eq!(
+                out.columns[1].get_not_null_value(i),
+                format!("v{}", i).as_bytes()
+            );
         }
     }
 

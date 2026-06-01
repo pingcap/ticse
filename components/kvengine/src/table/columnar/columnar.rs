@@ -1079,6 +1079,32 @@ impl ColumnBuffer {
         self.fixed_size
     }
 
+    pub(crate) fn can_take_all_from(&self, other: &ColumnBuffer) -> bool {
+        self.length() == 0
+            && self.col_id == other.col_id
+            && self.fixed_size == other.fixed_size
+            && (self.nullable == other.nullable || (self.nullable && !other.nullable))
+    }
+
+    pub(crate) fn take_all_from(&mut self, other: &mut ColumnBuffer) -> bool {
+        if !self.can_take_all_from(other) {
+            return false;
+        }
+
+        let rows = other.length();
+        std::mem::swap(&mut self.data_buf, &mut other.data_buf);
+        if self.fixed_size == 0 {
+            std::mem::swap(&mut self.offsets, &mut other.offsets);
+        }
+        if self.nullable == other.nullable {
+            std::mem::swap(&mut self.nulls, &mut other.nulls);
+        } else {
+            self.nulls.resize(rows, 0);
+        }
+        other.reset();
+        true
+    }
+
     pub(crate) fn append(
         &mut self,
         other: &ColumnBuffer,
@@ -1324,6 +1350,39 @@ impl ColumnBuffer {
         }
     }
 
+    fn append_fixed_width_serialized<const WIDTH: usize, F>(&self, buf: &mut Vec<u8>, mut encode: F)
+    where
+        F: FnMut([u8; 8]) -> [u8; WIDTH],
+    {
+        debug_assert_eq!(self.fixed_size, 8);
+        let start = buf.len();
+        buf.resize(start + self.length() * WIDTH, 0);
+        let out = &mut buf[start..];
+        if self.nullable {
+            for ((src, dst), is_null) in self
+                .data_buf
+                .chunks_exact(8)
+                .zip(out.chunks_exact_mut(WIDTH))
+                .zip(self.nulls.iter())
+            {
+                if *is_null == 1 {
+                    continue;
+                }
+                let src: [u8; 8] = src.try_into().unwrap();
+                dst.copy_from_slice(&encode(src));
+            }
+        } else {
+            for (src, dst) in self
+                .data_buf
+                .chunks_exact(8)
+                .zip(out.chunks_exact_mut(WIDTH))
+            {
+                let src: [u8; 8] = src.try_into().unwrap();
+                dst.copy_from_slice(&encode(src));
+            }
+        }
+    }
+
     // Used by proxy.
     pub fn serialize_for_tiflash(
         &self,
@@ -1382,57 +1441,36 @@ impl ColumnBuffer {
                 }
             }
             FieldTypeTp::Tiny => {
-                for idx in 0..self.length() {
-                    match self.get_value(idx) {
-                        Some(v) => {
-                            if is_unsigned {
-                                let i_val = u64::from_le_bytes(v.try_into().unwrap()) as u8;
-                                buf.extend_from_slice(&i_val.to_le_bytes());
-                            } else {
-                                let i_val = i64::from_le_bytes(v.try_into().unwrap()) as i8;
-                                buf.extend_from_slice(&i_val.to_le_bytes());
-                            }
-                        }
-                        None => {
-                            buf.push(0);
-                        }
-                    }
+                if is_unsigned {
+                    self.append_fixed_width_serialized::<1, _>(buf, |src| {
+                        (u64::from_le_bytes(src) as u8).to_le_bytes()
+                    });
+                } else {
+                    self.append_fixed_width_serialized::<1, _>(buf, |src| {
+                        (i64::from_le_bytes(src) as i8).to_le_bytes()
+                    });
                 }
             }
             FieldTypeTp::Short => {
-                for idx in 0..self.length() {
-                    match self.get_value(idx) {
-                        Some(v) => {
-                            if is_unsigned {
-                                let i_val = u64::from_le_bytes(v.try_into().unwrap()) as u16;
-                                buf.extend_from_slice(&i_val.to_le_bytes());
-                            } else {
-                                let i_val = i64::from_le_bytes(v.try_into().unwrap()) as i16;
-                                buf.extend_from_slice(&i_val.to_le_bytes());
-                            }
-                        }
-                        None => {
-                            buf.extend_from_slice(&[0; 2]);
-                        }
-                    }
+                if is_unsigned {
+                    self.append_fixed_width_serialized::<2, _>(buf, |src| {
+                        (u64::from_le_bytes(src) as u16).to_le_bytes()
+                    });
+                } else {
+                    self.append_fixed_width_serialized::<2, _>(buf, |src| {
+                        (i64::from_le_bytes(src) as i16).to_le_bytes()
+                    });
                 }
             }
             FieldTypeTp::Int24 | FieldTypeTp::Long => {
-                for idx in 0..self.length() {
-                    match self.get_value(idx) {
-                        Some(v) => {
-                            if is_unsigned {
-                                let i_val = u64::from_le_bytes(v.try_into().unwrap()) as u32;
-                                buf.extend_from_slice(&i_val.to_le_bytes());
-                            } else {
-                                let i_val = i64::from_le_bytes(v.try_into().unwrap()) as i32;
-                                buf.extend_from_slice(&i_val.to_le_bytes());
-                            }
-                        }
-                        None => {
-                            buf.extend_from_slice(&[0; 4]);
-                        }
-                    }
+                if is_unsigned {
+                    self.append_fixed_width_serialized::<4, _>(buf, |src| {
+                        (u64::from_le_bytes(src) as u32).to_le_bytes()
+                    });
+                } else {
+                    self.append_fixed_width_serialized::<4, _>(buf, |src| {
+                        (i64::from_le_bytes(src) as i32).to_le_bytes()
+                    });
                 }
             }
             FieldTypeTp::LongLong
@@ -1447,49 +1485,26 @@ impl ColumnBuffer {
                 buf.extend_from_slice(&self.data_buf);
             }
             FieldTypeTp::Enum => {
-                for idx in 0..self.length() {
-                    match self.get_value(idx) {
-                        Some(v) => {
-                            let i_val = u64::from_le_bytes(v.try_into().unwrap());
-                            // In TiFlash, enum16 is used to store enum values, so we need to
-                            // convert the value to u16. In TiDB, enum legally can be to u16::MAX.
-                            let enum_val: u16 = i_val.try_into().unwrap_or_else(|_| {
-                                panic!("enum value {} out of range for tiflash enum16", i_val)
-                            });
-                            buf.extend_from_slice(&enum_val.to_le_bytes());
-                        }
-                        None => {
-                            buf.extend_from_slice(&[0; 2]);
-                        }
-                    }
-                }
+                self.append_fixed_width_serialized::<2, _>(buf, |src| {
+                    let i_val = u64::from_le_bytes(src);
+                    // In TiFlash, enum16 is used to store enum values, so we need to
+                    // convert the value to u16. In TiDB, enum legally can be to u16::MAX.
+                    let enum_val: u16 = i_val.try_into().unwrap_or_else(|_| {
+                        panic!("enum value {} out of range for tiflash enum16", i_val)
+                    });
+                    enum_val.to_le_bytes()
+                });
             }
 
             FieldTypeTp::Float => {
-                for idx in 0..self.length() {
-                    match self.get_value(idx) {
-                        Some(v) => {
-                            let f_val = f64::from_le_bytes(v.try_into().unwrap()) as f32;
-                            buf.extend_from_slice(&f_val.to_le_bytes());
-                        }
-                        None => {
-                            buf.extend_from_slice(&[0; 4]);
-                        }
-                    }
-                }
+                self.append_fixed_width_serialized::<4, _>(buf, |src| {
+                    (f64::from_le_bytes(src) as f32).to_le_bytes()
+                });
             }
             FieldTypeTp::Year => {
-                for idx in 0..self.length() {
-                    match self.get_value(idx) {
-                        Some(v) => {
-                            let i_val = i64::from_le_bytes(v.try_into().unwrap()) as u16;
-                            buf.extend_from_slice(&i_val.to_le_bytes());
-                        }
-                        None => {
-                            buf.extend_from_slice(&[0; 2]);
-                        }
-                    }
-                }
+                self.append_fixed_width_serialized::<2, _>(buf, |src| {
+                    (i64::from_le_bytes(src) as u16).to_le_bytes()
+                });
             }
             FieldTypeTp::Null => {
                 buf.resize(buf.len() + self.length(), 0);
@@ -1600,6 +1615,29 @@ impl Block {
         for (col, other_col) in self.columns.iter_mut().zip(&other.columns) {
             col.append(other_col, row_offset, row_end_offset);
         }
+    }
+
+    pub(crate) fn can_take_all_from(&self, other: &Block) -> bool {
+        self.columns.len() == other.columns.len()
+            && self.handles.can_take_all_from(&other.handles)
+            && self.versions.can_take_all_from(&other.versions)
+            && self
+                .columns
+                .iter()
+                .zip(other.columns.iter())
+                .all(|(col, other_col)| col.can_take_all_from(other_col))
+    }
+
+    pub(crate) fn take_all_from(&mut self, other: &mut Block) -> bool {
+        if !self.can_take_all_from(other) {
+            return false;
+        }
+        debug_assert!(self.handles.take_all_from(&mut other.handles));
+        debug_assert!(self.versions.take_all_from(&mut other.versions));
+        for (col, other_col) in self.columns.iter_mut().zip(other.columns.iter_mut()) {
+            debug_assert!(col.take_all_from(other_col));
+        }
+        true
     }
 
     pub fn length(&self) -> usize {
@@ -2174,6 +2212,22 @@ mod test_serialize_for_tiflash {
     use super::ColumnBuffer;
 
     #[test]
+    fn test_take_all_from_promotes_non_nullable_to_nullable() {
+        let mut src = ColumnBuffer::new(1, 8, false);
+        src.push_value(&11_i64.to_le_bytes());
+        src.push_value(&22_i64.to_le_bytes());
+
+        let mut dst = ColumnBuffer::new(1, 8, true);
+        assert!(dst.take_all_from(&mut src));
+
+        assert_eq!(dst.length(), 2);
+        assert_eq!(dst.get_value(0).unwrap(), 11_i64.to_le_bytes());
+        assert_eq!(dst.get_value(1).unwrap(), 22_i64.to_le_bytes());
+        assert_eq!(dst.nulls, vec![0, 0]);
+        assert_eq!(src.length(), 0);
+    }
+
+    #[test]
     fn test_serialize_for_tiflash_enum_uses_enum16_layout() {
         let mut col = ColumnBuffer::new(1, 8, true);
         col.push_value(&1_u64.to_le_bytes());
@@ -2188,5 +2242,18 @@ mod test_serialize_for_tiflash {
         expected.extend_from_slice(&0_i16.to_le_bytes());
         expected.extend_from_slice(&7_i16.to_le_bytes());
         assert_eq!(buf, expected);
+    }
+
+    #[test]
+    fn test_serialize_for_tiflash_tiny_preserves_null_map() {
+        let mut col = ColumnBuffer::new(1, 8, true);
+        col.push_value(&1_i64.to_le_bytes());
+        col.push_null();
+        col.push_value(&(-2_i64).to_le_bytes());
+
+        let mut buf = Vec::new();
+        col.serialize_for_tiflash(&mut buf, FieldTypeTp::Tiny as i32, false, 0);
+
+        assert_eq!(buf, vec![0, 1, 0, 1, 0, 254]);
     }
 }
