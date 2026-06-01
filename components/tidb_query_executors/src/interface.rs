@@ -5,6 +5,8 @@
 
 //! Batch executor common structures.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 pub use tidb_query_common::execute_stats::{ExecSummaryCollector, ExecuteStats};
 use tidb_query_common::{
@@ -36,6 +38,16 @@ pub trait ScanLimiter: Send + Sync {
     /// Called after a batch is produced with the batch's raw KV byte size.
     async fn on_batch(&self, batch_bytes: usize) -> Result<()>;
 }
+
+/// Reports coprocessor runtime CPU usage at batch boundaries.
+#[async_trait]
+pub trait CoprRuntimeBudget: Send + Sync {
+    /// Called after one DAG batch finishes execution.
+    async fn on_batch(&self, cpu_delta_us: u64) -> Result<()>;
+}
+
+/// Shared coprocessor runtime budget handle.
+pub type CoprRuntimeBudgetRef = Arc<dyn CoprRuntimeBudget>;
 
 /// The interface for pull-based executors. It is similar to the Volcano
 /// Iterator model, but pulls data in batch and stores data by column.
