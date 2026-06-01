@@ -291,37 +291,40 @@ impl<L: LockManager> LockWaitQueues<L> {
             lock_wait_entry.legacy_wake_up_index = Some(key_state.value().legacy_wake_up_index);
         }
 
+        // Shared-lock upgrade waits have a stricter invariant than ordinary waiters:
+        // each key may have at most one pending upgrader. A later upgrader is rejected
+        // immediately as DuplicateInFlight / SecondUpgrader instead of entering the
+        // ordinary wait queue; otherwise it would keep its shared lock while queued
+        // behind the current upgrader and create an unresolvable deadlock.
         if lock_wait_entry.is_lock_upgrade_wait {
             let pending_upgrader = key_state.value().pending_upgrader;
             match pending_upgrader {
-                Some(pending_upgrader) => {
-                    let reason = if pending_upgrader.start_ts == lock_wait_entry.parameters.start_ts
-                    {
-                        kvrpcpb::LockUpgradeConflictReason::DuplicateInFlight
-                    } else {
-                        kvrpcpb::LockUpgradeConflictReason::SecondUpgrader
-                    };
-                    let key = lock_wait_entry.key.clone().into_raw().unwrap();
-                    // Release the queue-map guard before invoking external callback.
-                    drop(key_state);
-                    let cb = lock_wait_entry.key_cb.unwrap().into_inner();
-                    cb(
-                        Err(Self::make_lock_upgrade_conflict_error(
-                            key,
-                            lock_wait_entry.parameters.start_ts,
-                            pending_upgrader.start_ts,
-                            reason,
-                        )
-                        .into()),
-                        true,
-                    );
-                    return false;
-                }
                 None => {
                     key_state.pending_upgrader = Some(PendingUpgrader {
                         start_ts: lock_wait_entry.parameters.start_ts,
                         token: lock_wait_entry.lock_wait_token,
                     });
+                }
+                Some(pending_upgrader) => {
+                    // Release the queue-map guard before invoking external callback.
+                    drop(key_state);
+
+                    let cb = lock_wait_entry.key_cb.unwrap().into_inner();
+                    let err = StorageError::from(TxnError::from(MvccError::from(
+                        MvccErrorInner::LockUpgradeConflict {
+                            start_ts: lock_wait_entry.parameters.start_ts,
+                            owner_start_ts: pending_upgrader.start_ts,
+                            key: lock_wait_entry.key.clone().into_raw().unwrap(),
+                            reason: match pending_upgrader.start_ts
+                                == lock_wait_entry.parameters.start_ts
+                            {
+                                true => kvrpcpb::LockUpgradeConflictReason::DuplicateInFlight,
+                                false => kvrpcpb::LockUpgradeConflictReason::SecondUpgrader,
+                            },
+                        },
+                    )));
+                    cb(Err(err.into()), true);
+                    return false;
                 }
             }
         }
@@ -340,22 +343,6 @@ impl<L: LockManager> LockWaitQueues<L> {
             LOCK_WAIT_QUEUE_ENTRIES_GAUGE_VEC.keys.inc()
         }
         true
-    }
-
-    fn make_lock_upgrade_conflict_error(
-        key: Vec<u8>,
-        start_ts: TimeStamp,
-        owner_start_ts: TimeStamp,
-        reason: kvrpcpb::LockUpgradeConflictReason,
-    ) -> StorageError {
-        StorageError::from(TxnError::from(MvccError::from(
-            MvccErrorInner::LockUpgradeConflict {
-                start_ts,
-                owner_start_ts,
-                key,
-                reason,
-            },
-        )))
     }
 
     fn clear_pending_upgrader_if_matches(
