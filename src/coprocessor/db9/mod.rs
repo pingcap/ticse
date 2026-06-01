@@ -76,10 +76,14 @@ const DEFAULT_MAX_STRING_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_MIN_STORED_ROW_DECODE_BYTES: u64 = DEFAULT_MAX_STRING_OUTPUT_BYTES as u64;
 const MAX_STORED_ROW_DECODE_BYTES_CAP: u64 = 64 * 1024 * 1024;
 // Selection output is intermediate predicate state and can run once per scanned
-// row. Keep it request-stable, but use a dedicated conservative cap instead of
-// inheriting the much larger generic scalar default.
+// row. Keep it request-stable, but use a dedicated cap so selection evaluation
+// cannot inherit an unbounded budget from response batching.
+//
+// The cap is intentionally aligned with the generic scalar limit to avoid
+// surprising behavior changes for the default coprocessor max response size,
+// while still decoupling selection from very small response budgets.
 const DEFAULT_MIN_SELECTION_STRING_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_SELECTION_STRING_OUTPUT_BYTES_CAP: u64 = 16 * 1024 * 1024;
+const MAX_SELECTION_STRING_OUTPUT_BYTES_CAP: u64 = DEFAULT_MAX_STRING_OUTPUT_BYTES as u64;
 const MAX_TO_CHAR_PATTERN_BYTES: usize = DEFAULT_MAX_STRING_OUTPUT_BYTES;
 const DATE_NEG_INFINITY_DAYS: i32 = i32::MIN;
 const DATE_POS_INFINITY_DAYS: i32 = i32::MAX;
@@ -2485,6 +2489,9 @@ fn canonical_jsonb_text_from_str(value: &str) -> std::result::Result<String, ser
 
 fn canonical_jsonb_text(value: &serde_json::Value) -> String {
     let mut out = String::new();
+    // Canonicalization here focuses on deterministic object-key ordering so
+    // different ingestion paths (text vs msgpack) yield the same DB9 wire value.
+    // It is not a full PostgreSQL jsonb formatter (e.g. numeric normalization).
     write_canonical_jsonb_text(&mut out, value);
     out
 }
@@ -9920,6 +9927,27 @@ fn string_output_limit_restores_after_unwind() {
 
     assert!(result.is_err());
     check_output_byte_size(2).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn string_output_context_restores_after_unwind() {
+    assert_eq!(
+        DB9_STRING_OUTPUT_CONTEXT.with(Cell::get).as_str(),
+        "other",
+        "unexpected initial context"
+    );
+
+    let result = std::panic::catch_unwind(|| {
+        let _ = with_db9_string_output_byte_limit_for(
+            1,
+            Db9StringOutputContext::Selection,
+            || -> Result<()> { panic!("intentional string output context unwind test") },
+        );
+    });
+
+    assert!(result.is_err());
+    assert_eq!(DB9_STRING_OUTPUT_CONTEXT.with(Cell::get).as_str(), "other");
 }
 
 fn push_str_checked(out: &mut String, value: &str) -> Result<()> {
