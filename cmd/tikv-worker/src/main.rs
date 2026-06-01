@@ -232,7 +232,10 @@ fn main() {
     let build_timestamp = option_env!("TIKV_BUILD_TIME");
     tikv::log_tikv_info("TiKV worker", build_timestamp);
 
-    info!("config is {:?}", &config);
+    info!(
+        "using config";
+        "config" => serde_json::to_string(&config).unwrap(),
+    );
     config.memory.init();
     cloud_worker::run_cloud_worker(config, config_file_path, pd);
     info!("TiKV worker exit");
