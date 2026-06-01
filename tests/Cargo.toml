@@ -131,7 +131,9 @@ crc64fast = { workspace = true }
 crossbeam = { workspace = true }
 dashmap = { workspace = true }
 encryption = { workspace = true }
+encryption_conf_change = { workspace = true }
 error_code = { workspace = true }
+etcd-client = { workspace = true }
 fail = { workspace = true }
 file_system = { workspace = true }
 futures = { workspace = true }

@@ -1572,8 +1572,17 @@ impl PdClient for RpcClient {
         check_resp_header(resp.get_header())?;
         if let Some(keyspace_meta) = resp.get_keyspaces().first() {
             if let Some(encryption_cfg) = keyspace_meta.get_config().get("encryption") {
-                let cfg: KeyspaceEncryptionConfig =
-                    serde_json::from_str(encryption_cfg).unwrap_or_default();
+                let cfg = KeyspaceEncryptionConfig::from_pd_config_value(encryption_cfg).map_err(
+                    |err| {
+                        Error::Other(
+                            format!(
+                                "invalid PD keyspace encryption config JSON for keyspace {}: {}",
+                                keyspace_id, err
+                            )
+                            .into(),
+                        )
+                    },
+                )?;
                 info!("got keyspace {} encryption config {:?}", keyspace_id, cfg);
                 return Ok(cfg);
             }

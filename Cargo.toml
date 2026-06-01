@@ -552,7 +552,6 @@ getset = { version = "0.1", default-features = true }
 glob = { version = "0.3", default-features = true }
 heck = { version = "0.3", default-features = true }
 hex = { version = "0.4.2", default-features = true }
-hexhex = { version = "1.1.1", default-features = true }
 http = { version = "0.2.9", default-features = true }
 hyper = { version = "0.14.26", features = [
     "full",
@@ -591,7 +590,6 @@ md5 = { version = "0.7.0", default-features = true }
 memmap2 = { version = "0.9.5", default-features = true }
 mimalloc = { version = "0.1.39", default-features = true }
 mime = { version = "0.3.13", default-features = true }
-mnt = { version = "0.3.1", default-features = true }
 mockall = { version = "0.13", default-features = true }
 more-asserts = { version = "0.2", default-features = true }
 mur3 = { version = "0.1", default-features = true }

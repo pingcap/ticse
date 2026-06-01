@@ -1689,16 +1689,16 @@ where
         if !self.req.get_scan().get_require_row_fetch() {
             return Err(Error::Other(INDEX_SCAN_ROW_FETCH_REQUIRED.to_owned()));
         }
-        if self.extra_storage_accessor.is_none() {
-            return Err(Error::Other(
-                "DB9 index scan row fetch requires extra region storage accessor".to_owned(),
-            ));
-        }
         if self.req_ctx.context.get_isolation_level() != kvrpcpb::IsolationLevel::Si
             || self.req_ctx.context.get_stale_read()
             || self.req_ctx.context.get_replica_read()
         {
             return Err(Error::Other(INDEX_SCAN_ROW_FETCH_LOCAL_SI_ONLY.to_owned()));
+        }
+        if self.extra_storage_accessor.is_none() {
+            return Err(Error::Other(
+                "DB9 index scan row fetch requires extra region storage accessor".to_owned(),
+            ));
         }
         find_index_info(&self.req)?;
         Ok(())
