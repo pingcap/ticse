@@ -782,20 +782,22 @@ impl<L: LockManager> LockWaitQueues<L> {
         let mut update_wait_for_events = vec![];
         let mut pending_wakeups = vec![];
 
+        // First collect waiter refreshes and pending-upgrader wakeups from the shared
+        // wrapper state changes, then apply those side effects after the scan.
         for update in updates {
             match update {
                 LockStateUpdate::Present(lock_info) => {
                     let key = Key::from_raw(lock_info.get_key());
                     if let Some(mut key_state) = self.inner.queue_map.get_mut(&key) {
                         key_state.current_lock = lock_info;
-                        let mut skipped_token = None;
+                        let mut token_to_wake = None;
                         if let Some(pending_upgrader) = key_state.pending_upgrader {
                             if let Some(wakeup_kind) = Self::pending_upgrader_wakeup_kind(
                                 &key_state.current_lock,
                                 pending_upgrader.start_ts,
                             ) {
                                 key_state.pending_upgrader = None;
-                                skipped_token = Some(pending_upgrader.token);
+                                token_to_wake = Some(pending_upgrader.token);
                                 pending_wakeups.push((
                                     key.clone(),
                                     pending_upgrader.token,
@@ -805,7 +807,10 @@ impl<L: LockManager> LockWaitQueues<L> {
                         }
                         update_wait_for_events.reserve(key_state.queue.len());
                         for (&token, entry) in key_state.queue.iter() {
-                            if skipped_token == Some(token) {
+                            // This pending upgrader will be removed and finished through
+                            // `pending_wakeups` below, so it should not receive a normal
+                            // wait-for refresh in this pass.
+                            if token_to_wake == Some(token) {
                                 continue;
                             }
                             update_wait_for_events.push(UpdateWaitForEvent {
