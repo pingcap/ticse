@@ -48,11 +48,11 @@ use tempfile::TempDir;
 use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
     client::{
-        ClusterClientOptions, CommitAction, MutateOptions, PrewriteExt, RequestOptions,
-        TxnMutations, TxnWriteMethod,
+        ClusterClient, ClusterClientOptions, CommitAction, MutateOptions, PrewriteExt,
+        RequestOptions, TxnMutations, TxnWriteMethod,
     },
     keyspace::CreateKeyspaceOptions,
-    must_wait,
+    move_region_to_voter_stores, must_wait,
     oss::{ObjectStorageService, prepare_dfs},
     try_wait,
     util::{Mutation, request_major_compaction},
@@ -158,6 +158,190 @@ fn test_restore_archived_keyspace_with_expiration() {
         with_failpoints: true,
         ..Default::default()
     });
+}
+
+#[test]
+fn test_archive_collects_files_from_store_without_keyspace_zero() {
+    test_util::init_log_for_test();
+
+    const ARCHIVE_KEYSPACE_ID: u32 = 1;
+
+    let (_temp_dir, mut oss, dfs_config) =
+        prepare_dfs("test_archive_keyspace_without_keyspace_zero_");
+    let security_config = SecurityConfig::default();
+    let pd_wrapper = PdWrapper::new_test(1, &security_config, None);
+    let mut cluster =
+        ServerClusterBuilder::new(alloc_node_id_vec(6), |_, conf: &mut TikvConfig| {
+            conf.dfs = dfs_config.clone();
+            conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
+            conf.coprocessor.region_split_size = ReadableSize::kb(128);
+            conf.coprocessor.region_bucket_size = ReadableSize::kb(64);
+            conf.rfengine.target_file_size = ReadableSize::kb(512);
+            conf.rfengine.lightweight_backup = true;
+            conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(32);
+        })
+        .pd(pd_wrapper)
+        .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+    cluster.wait_region_replicated(&[], 3);
+
+    let runtime = Runtime::new().unwrap();
+    let pd_client = cluster.get_pd_client();
+    pd_client.disable_default_operator();
+    create_keyspace_meta(&cluster, ARCHIVE_KEYSPACE_ID, &runtime);
+
+    let mut client = cluster.new_client();
+    client.split_keyspaces([0, ARCHIVE_KEYSPACE_ID]);
+    cluster.wait_pd_region_min_count(4);
+    client.clear_region_cache();
+
+    let mut stores = cluster.get_stores();
+    stores.sort_unstable();
+    assert_eq!(stores.len(), 6, "unexpected stores: {:?}", stores);
+    let keyspace_zero_stores = stores[..3].to_vec();
+    let archive_keyspace_stores = stores[3..].to_vec();
+
+    let move_keyspace_regions =
+        |client: &mut ClusterClient, keyspace_id: u32, target_stores: &[u64]| {
+            let (start, end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+            let regions = client.scan_regions(&start, &end).unwrap();
+            assert!(
+                !regions.is_empty(),
+                "keyspace {} should have at least one region",
+                keyspace_id
+            );
+            for region in regions {
+                move_region_to_voter_stores(
+                    &cluster,
+                    &pd_client,
+                    region.id,
+                    target_stores,
+                    target_stores[0],
+                );
+                client.clear_region_cache();
+            }
+        };
+    move_keyspace_regions(&mut client, 0, &keyspace_zero_stores);
+    move_keyspace_regions(&mut client, ARCHIVE_KEYSPACE_ID, &archive_keyspace_stores);
+
+    let archive_keyspace_key = gen_keyspace_key(ARCHIVE_KEYSPACE_ID)(0);
+    let archive_keyspace_region_id = client.get_region_by_key(&archive_keyspace_key).id;
+
+    // Put data after moving peers so the backup records a store that has data
+    // for the archived keyspace but no keyspace 0 shard.
+    client.put_kv(
+        0..BASIC_DATA_COUNT,
+        gen_keyspace_key(0),
+        i_to_val(BASIC_DATA_LEN),
+    );
+    client.put_kv(
+        0..BASIC_DATA_COUNT,
+        gen_keyspace_key(ARCHIVE_KEYSPACE_ID),
+        i_to_val(LONG_DATA_LEN),
+    );
+    cluster.flush_memtable(archive_keyspace_region_id).unwrap();
+    cluster.wait_for_memtable_flushed(archive_keyspace_region_id, Duration::from_secs(10));
+
+    let backup_config = backup::BackupConfig {
+        dfs: dfs_config.clone(),
+        backup_delay: ReadableDuration::secs(1),
+        skip_keyspace_meta: true,
+        ..Default::default()
+    };
+    let backup_ts = client.get_ts().into_inner();
+    let (_, mut backup_meta) = backup::backup_cluster_with_ts(
+        backup_config,
+        BackupType::Lightweight,
+        generate_backup_name(),
+        cluster.get_pd_client().as_ref(),
+        backup_ts,
+        None,
+    )
+    .expect("backup::backup_cluster");
+
+    for node_id in cluster.get_nodes() {
+        runtime.block_on(cluster.get_rfengine(node_id).upload_wal_chunk());
+    }
+
+    // Model the production shape behind the archive bug: a store can have data
+    // for a non-zero keyspace without a keyspace 0 entry in backup metadata.
+    // The test cluster may keep zero-sized entries for empty keyspace 0
+    // regions, so normalize the metadata before exercising archive discovery.
+    for store_id in &archive_keyspace_stores {
+        let store_meta = backup_meta
+            .stores
+            .iter_mut()
+            .find(|store| store.store_id == *store_id)
+            .unwrap_or_else(|| panic!("store {} missing from backup meta", store_id));
+        assert!(
+            store_meta.keyspace_size.contains_key(&ARCHIVE_KEYSPACE_ID),
+            "test setup requires store {} to contain keyspace {}: {:?}",
+            store_id,
+            ARCHIVE_KEYSPACE_ID,
+            store_meta.keyspace_size
+        );
+        store_meta.keyspace_size.remove(&0);
+    }
+
+    let s3fs = new_dfs_from_config(dfs_config.clone());
+    let work_dir = TempDir::new().unwrap();
+    let restore_config = RestoreConfig {
+        security: security_config,
+        lower_memory: true,
+        ..Default::default()
+    };
+    let expected_cluster = restore_keyspace::BackupCluster::new(
+        &backup_meta,
+        work_dir.path().join("expected"),
+        pd_client.clone(),
+        s3fs.clone(),
+        restore_config.clone(),
+        ARCHIVE_KEYSPACE_ID,
+        ARCHIVE_KEYSPACE_ID,
+        backup_ts,
+        false,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        expected_cluster.shards_count() > 0,
+        "test setup should load keyspace {} shards",
+        ARCHIVE_KEYSPACE_ID
+    );
+    drop(expected_cluster);
+
+    let archive_cluster = restore_keyspace::BackupCluster::new(
+        &backup_meta,
+        work_dir.path().join("archive"),
+        pd_client,
+        s3fs,
+        restore_config,
+        0,
+        0,
+        backup_ts,
+        true,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    let archive_has_keyspace_shard = archive_cluster
+        .get_shard(archive_keyspace_region_id)
+        .is_some();
+    drop(archive_cluster);
+
+    cluster.stop();
+    oss.shutdown();
+
+    assert!(
+        archive_has_keyspace_shard,
+        "archive missed keyspace {} region {} from store without keyspace 0",
+        ARCHIVE_KEYSPACE_ID, archive_keyspace_region_id
+    );
 }
 
 struct TestRestoreKeyspaceOptions {
