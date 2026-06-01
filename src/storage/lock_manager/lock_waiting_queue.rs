@@ -254,6 +254,8 @@ impl<L: LockManager> LockWaitQueues<L> {
     /// Enqueues a lock wait entry. The key is indicated by the `key` field of
     /// the `lock_wait_entry`. The caller also needs to provide the
     /// information of the current-holding lock.
+    ///
+    /// Returns whether the entry is actually inserted into the queue.
     pub fn push_lock_wait(
         &self,
         mut lock_wait_entry: Box<LockWaitEntry>,
