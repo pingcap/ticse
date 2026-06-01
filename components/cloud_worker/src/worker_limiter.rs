@@ -54,14 +54,15 @@ impl CoprocessorLimiterConfig {
             return Err("global concurrency factor must be less than 256".into());
         }
         // An upgrade can land a new code default for keyspace that exceeds the
-        // OPS-overridden global. Clamping instead of returning Err lets
-        // cop-worker keep starting; the WARN log flags the cluster so OPS
-        // can set an explicit keyspace override.
+        // OPS-overridden global, or legacy config can still set keyspace <= 0.
+        // Clamping instead of returning Err lets cop-worker keep starting; the
+        // WARN log flags the cluster so OPS can set an explicit keyspace
+        // override.
         if self.keyspace_concurrency_factor > self.global_concurrency_factor
             || self.keyspace_concurrency_factor <= 0.0
         {
             warn!(
-                "keyspace_concurrency_factor exceeds global_concurrency_factor, clamping";
+                "keyspace_concurrency_factor is non-positive or exceeds global_concurrency_factor, clamping";
                 "configured_keyspace" => self.keyspace_concurrency_factor,
                 "global" => self.global_concurrency_factor,
             );
