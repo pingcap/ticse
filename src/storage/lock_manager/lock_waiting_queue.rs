@@ -1165,12 +1165,11 @@ mod tests {
                 .map_or(0, |v| v.queue.len())
         }
 
-        fn pending_upgrader(&self, key: &[u8]) -> Option<(TimeStamp, LockWaitToken)> {
-            self.inner.queue_map.get(&Key::from_raw(key)).and_then(|v| {
-                v.pending_upgrader
-                    .as_ref()
-                    .map(|pending| (pending.start_ts, pending.token))
-            })
+        fn pending_upgrader(&self, key: &[u8]) -> Option<PendingUpgrader> {
+            self.inner
+                .queue_map
+                .get(&Key::from_raw(key))
+                .and_then(|v| v.pending_upgrader)
         }
     }
 
@@ -1598,8 +1597,8 @@ mod tests {
 
         assert_eq!(queues.get_queue_length_of_key(b"k-upgrade"), 1);
         let pending = queues.pending_upgrader(b"k-upgrade").unwrap();
-        assert_eq!(pending.0, 10.into());
-        assert_eq!(pending.1, first.token);
+        assert_eq!(pending.start_ts, 10.into());
+        assert_eq!(pending.token, first.token);
 
         let err = second
             .wait_for_result_timeout(Duration::from_secs(1))
@@ -1628,8 +1627,8 @@ mod tests {
 
         assert_eq!(queues.get_queue_length_of_key(b"k-duplicate"), 1);
         let pending = queues.pending_upgrader(b"k-duplicate").unwrap();
-        assert_eq!(pending.0, 10.into());
-        assert_eq!(pending.1, first.token);
+        assert_eq!(pending.start_ts, 10.into());
+        assert_eq!(pending.token, first.token);
 
         let err = duplicate
             .wait_for_result_timeout(Duration::from_secs(1))
