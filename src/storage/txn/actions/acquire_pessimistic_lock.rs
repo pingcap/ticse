@@ -96,9 +96,10 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
 
     let mut val = None;
     let mut current_shared_locks = None;
-    let mut upgrading_from_self_shared_lock = false;
+    let mut solo_holder_upgrade = false;
     if let Some(lock_or_shared) = reader.load_lock(&key)? {
         match lock_or_shared {
+            // Request hits an ordinary exclusive lock record.
             Either::Left(lock) => {
                 if is_shared_lock_req {
                     return Err(
@@ -122,38 +123,9 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
                 )
                 .await;
             }
-            Either::Right(mut shared_locks) => {
-                if !is_shared_lock_req {
-                    if shared_locks.contains_start_ts(reader.start_ts) {
-                        if shared_locks.len() == 1 {
-                            let sub_lock = shared_locks
-                                .get_lock(&reader.start_ts)
-                                .map_err(crate::storage::mvcc::Error::from)?
-                                .expect("shared lock entry must exist for the current transaction");
-                            if sub_lock.lock_type != LockType::Pessimistic {
-                                return Err(ErrorInner::LockTypeNotMatch {
-                                    start_ts: reader.start_ts,
-                                    key: key.into_raw()?,
-                                    pessimistic: false,
-                                }
-                                .into());
-                            }
-                            upgrading_from_self_shared_lock = true;
-                        } else if !shared_locks.is_shrink_only() {
-                            return Err(ErrorInner::NotInShrinkMode(shared_locks).into());
-                        } else {
-                            return Err(ErrorInner::KeyIsLocked(
-                                shared_locks.into_lock_info(key.into_raw()?),
-                            )
-                            .into());
-                        }
-                    } else {
-                        return Err(ErrorInner::KeyIsLocked(
-                            shared_locks.into_lock_info(key.into_raw()?),
-                        )
-                        .into());
-                    }
-                } else if shared_locks.contains_start_ts(reader.start_ts) {
+            // Shared request hits the SharedLocks
+            Either::Right(shared_locks) if is_shared_lock_req => {
+                if shared_locks.contains_start_ts(reader.start_ts) {
                     return handle_existing_shared_lock(
                         txn,
                         reader,
@@ -176,6 +148,39 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
                     return Err(ErrorInner::KeyIsLocked(lock_info).into());
                 }
                 current_shared_locks = Some(shared_locks);
+            }
+            // Exclusive request hits the SharedLocks (non-upgrade)
+            Either::Right(shared_locks) if !shared_locks.contains_start_ts(reader.start_ts) => {
+                if shared_locks.is_shrink_only() {
+                    let lock_info = shared_locks.into_lock_info(key.into_raw()?);
+                    return Err(ErrorInner::KeyIsLocked(lock_info).into());
+                }
+                return Err(ErrorInner::NotInShrinkMode(shared_locks).into());
+            }
+            // Upgrading request hits the sole-holder SharedLocks
+            Either::Right(mut shared_locks) if shared_locks.len() == 1 => {
+                let sub_lock = shared_locks
+                    .get_lock(&reader.start_ts)
+                    .map_err(crate::storage::mvcc::Error::from)?
+                    .expect("shared lock entry must exist for the current transaction");
+                if sub_lock.lock_type != LockType::Pessimistic {
+                    return Err(ErrorInner::LockTypeNotMatch {
+                        start_ts: reader.start_ts,
+                        key: key.into_raw()?,
+                        pessimistic: false,
+                        is_txn_file: false,
+                    }
+                    .into());
+                }
+                solo_holder_upgrade = true;
+            }
+            // Upgrading request hits the multi-holders SharedLocks
+            Either::Right(shared_locks) => {
+                if shared_locks.is_shrink_only() {
+                    let lock_info = shared_locks.into_lock_info(key.into_raw()?);
+                    return Err(ErrorInner::KeyIsLocked(lock_info).into());
+                }
+                return Err(ErrorInner::NotInShrinkMode(shared_locks).into());
             }
         }
     }
@@ -366,7 +371,7 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
                 .insert_lock(lock.into_lock())
                 .map_err(crate::storage::mvcc::Error::from)?;
             txn.put_shared_locks(key, &shared_locks, is_new);
-        } else if upgrading_from_self_shared_lock {
+        } else if solo_holder_upgrade {
             txn.put_pessimistic_lock_with_shared_lifecycle(key, lock);
         } else {
             txn.put_pessimistic_lock(key, lock);
@@ -2336,6 +2341,37 @@ pub mod tests {
         must_pessimistic_locked(&mut engine, b"k1", 10, 50);
         must_pessimistic_rollback(&mut engine, b"k1", 10, 50);
         must_unlocked(&mut engine, b"k1");
+    }
+
+    #[test]
+    fn test_exclusive_lock_acquire_on_non_shrink_only_shared_wrapper_returns_not_in_shrink_mode() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"k-exclusive-non-shrink-only";
+        write_shared_locks(&engine, key, b"primary", &[(10, 15)], false);
+
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let start_ts: TimeStamp = 20.into();
+        let cm = ConcurrencyManager::new(start_ts);
+        let mut txn = MvccTxn::new(start_ts, cm);
+        let mut reader = SnapshotReader::new(start_ts, snapshot, true);
+        let err = acquire_pessimistic_lock(
+            &mut txn,
+            &mut reader,
+            Key::from_raw(key),
+            b"primary-2",
+            false,
+            3000,
+            20.into(),
+            false,
+            false,
+            TimeStamp::zero(),
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, MvccError(box ErrorInner::NotInShrinkMode(_))));
     }
 
     #[test]
