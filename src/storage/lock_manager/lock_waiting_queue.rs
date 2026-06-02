@@ -228,7 +228,7 @@ pub type DelayedNotifyAllFuture = Pin<Box<dyn Future<Output = Option<Box<LockWai
 
 enum PendingUpgraderWakeupKind {
     Retry,
-    NotFound,
+    SharedLockLost,
 }
 
 pub struct LockWaitQueueInner<L: LockManager> {
@@ -363,7 +363,7 @@ impl<L: LockManager> LockWaitQueues<L> {
         pending_start_ts: TimeStamp,
     ) -> Option<PendingUpgraderWakeupKind> {
         if !lock_info.is_shared_lock() {
-            return Some(PendingUpgraderWakeupKind::NotFound);
+            return Some(PendingUpgraderWakeupKind::SharedLockLost);
         }
         let holders = lock_info.get_shared_lock_infos();
         let holder_count = holders.len();
@@ -371,7 +371,7 @@ impl<L: LockManager> LockWaitQueues<L> {
             .iter()
             .any(|lock| TimeStamp::from(lock.get_lock_version()) == pending_start_ts);
         if !still_holds {
-            Some(PendingUpgraderWakeupKind::NotFound)
+            Some(PendingUpgraderWakeupKind::SharedLockLost)
         } else if holder_count == 1 {
             Some(PendingUpgraderWakeupKind::Retry)
         } else {
@@ -395,7 +395,7 @@ impl<L: LockManager> LockWaitQueues<L> {
                     reason: kvrpcpb::WriteConflictReason::PessimisticRetry,
                 }),
             )),
-            PendingUpgraderWakeupKind::NotFound => StorageError::from(TxnError::from(
+            PendingUpgraderWakeupKind::SharedLockLost => StorageError::from(TxnError::from(
                 MvccError::from(MvccErrorInner::PessimisticLockNotFound {
                     start_ts: lock_wait_entry.parameters.start_ts,
                     key: lock_wait_entry.key.into_raw().unwrap(),
@@ -838,7 +838,7 @@ impl<L: LockManager> LockWaitQueues<L> {
                             pending_wakeups.push((
                                 key.clone(),
                                 pending_upgrader.token,
-                                PendingUpgraderWakeupKind::NotFound,
+                                PendingUpgraderWakeupKind::SharedLockLost,
                             ));
                         }
                     }
