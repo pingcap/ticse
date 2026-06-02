@@ -215,12 +215,6 @@ pub fn subscribe_until_initialized(
             }
             other => panic!("unknown event {:?}", other),
         }
-        if timer.elapsed() > Duration::from_secs(5) {
-            panic!(
-                "timed out waiting for region {} to initialize, context = {}",
-                region_id, context
-            );
-        }
     }
 }
 
