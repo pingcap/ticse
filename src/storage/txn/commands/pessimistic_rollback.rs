@@ -10,7 +10,10 @@ use crate::storage::{
     ProcessResult, Result as StorageResult, Snapshot,
     kv::WriteData,
     lock_manager::LockManager,
-    mvcc::{ErrorInner as MvccErrorInner, MvccTxn, Result as MvccResult, SnapshotReader},
+    mvcc::{
+        ErrorInner as MvccErrorInner, LockStateUpdate, MvccTxn, Result as MvccResult,
+        SnapshotReader,
+    },
     txn::{
         Result,
         commands::{
@@ -115,9 +118,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for PessimisticRo
                                 .remove_lock(&self.start_ts)
                                 .map_err(crate::storage::mvcc::Error::from)?;
                             if shared_locks.is_empty() {
-                                txn.lock_updates.push(
-                                    crate::storage::mvcc::LockStateUpdate::Deleted(key.clone()),
-                                );
+                                txn.lock_updates.push(LockStateUpdate::Deleted(key.clone()));
                                 Ok(txn.unlock_key(key, true, TimeStamp::zero()))
                             } else {
                                 txn.put_shared_locks(key, &shared_locks, false);
