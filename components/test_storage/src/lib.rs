@@ -111,12 +111,6 @@ mod tests {
         let released = txn.unlock_shared_lock_wrapper_for_test(key.clone(), TimeStamp::zero());
         assert!(released.is_some());
         let updates = txn.take_lock_state_updates();
-        assert_eq!(
-            updates,
-            vec![LockStateUpdate::Deleted {
-                key,
-                was_shared_wrapper: true,
-            }]
-        );
+        assert_eq!(updates, vec![LockStateUpdate::SharedWrapperDeleted { key }]);
     }
 }

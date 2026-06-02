@@ -829,10 +829,7 @@ impl<L: LockManager> LockWaitQueues<L> {
                         }
                     }
                 }
-                LockStateUpdate::Deleted {
-                    key,
-                    was_shared_wrapper: true,
-                } => {
+                LockStateUpdate::SharedWrapperDeleted { key } => {
                     if let Some(mut key_state) = self.inner.queue_map.get_mut(&key) {
                         if let Some(pending_upgrader) = key_state.pending_upgrader.take() {
                             pending_wakeups.push((
@@ -843,7 +840,6 @@ impl<L: LockManager> LockWaitQueues<L> {
                         }
                     }
                 }
-                LockStateUpdate::Deleted { .. } => {}
             }
         }
 
@@ -1675,9 +1671,8 @@ mod tests {
         let upgrader = queues.mock_upgrade_wait(b"k-delete", 10, 5);
         let waiter = queues.mock_lock_wait(b"k-delete", 20, 5, false);
 
-        queues.apply_lock_state_updates(vec![LockStateUpdate::Deleted {
+        queues.apply_lock_state_updates(vec![LockStateUpdate::SharedWrapperDeleted {
             key: Key::from_raw(b"k-delete"),
-            was_shared_wrapper: true,
         }]);
 
         let err = upgrader
