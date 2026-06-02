@@ -12,7 +12,10 @@ use raft::eraftpb::ConfChangeType;
 use test_raftstore::*;
 use tikv_util::config::*;
 
-use crate::{CloudTestSuiteBuilder, TestSuite, must_get_equal_kvengine, new_event_feed};
+use crate::{
+    CloudTestSuiteBuilder, TestSuite, get_ready_region, must_get_equal_kvengine, new_event_feed,
+    subscribe_until_initialized,
+};
 
 #[test]
 fn test_stale_resolver() {
@@ -26,8 +29,7 @@ fn test_stale_resolver_impl<F: KvFormat>() {
     fail::cfg(fp, "pause").unwrap();
 
     // Close previous connection and open a new one twice time
-    let region = suite.cluster.get_region(&[]);
-    suite.cluster.wait_region_info_ready(&region);
+    let region = get_ready_region(&mut suite, &[]);
     let req = suite.new_changedata_request(region.get_id());
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region.get_id()));
@@ -139,25 +141,33 @@ fn test_region_error() {
     fail::cfg(deregister_fp, "return").unwrap();
 
     // Split region
-    let region = suite.cluster.get_region(&[]);
+    let region = get_ready_region(&mut suite, &[]);
     suite.cluster.must_split(&region, b"k1");
     // Subscribe source region
-    let source = suite.cluster.get_region(b"k0");
-    suite.cluster.wait_region_info_ready(&source);
+    let source = get_ready_region(&mut suite, b"k0");
     let mut req = suite.new_changedata_request(region.get_id());
     req.region_id = source.get_id();
     req.set_region_epoch(source.get_region_epoch().clone());
-    let (mut source_tx, source_wrap, _source_event) =
+    let (mut source_tx, source_wrap, source_event) =
         new_event_feed(suite.get_region_cdc_client(source.get_id()));
-    block_on(source_tx.send((req.clone(), WriteFlags::default()))).unwrap();
+    subscribe_until_initialized(
+        &mut source_tx,
+        source_event.as_ref(),
+        &req,
+        "test_region_error source subscribe",
+    );
     // Subscribe target region
-    let target = suite.cluster.get_region(b"k2");
-    suite.cluster.wait_region_info_ready(&target);
+    let target = get_ready_region(&mut suite, b"k2");
     req.region_id = target.get_id();
     req.set_region_epoch(target.get_region_epoch().clone());
     let (mut target_tx, target_wrap, target_event) =
         new_event_feed(suite.get_region_cdc_client(target.get_id()));
-    block_on(target_tx.send((req, WriteFlags::default()))).unwrap();
+    subscribe_until_initialized(
+        &mut target_tx,
+        target_event.as_ref(),
+        &req,
+        "test_region_error target subscribe",
+    );
     sleep_ms(200);
 
     suite.cluster.must_merge(source.get_id(), target.get_id());
@@ -218,7 +228,7 @@ fn test_joint_confchange() {
     fail::cfg(deregister_fp, "return").unwrap();
 
     suite.cluster.must_put(b"xkeyk1", b"v1");
-    let region = suite.cluster.get_region(b"xkeyk1");
+    let region = get_ready_region(&mut suite, b"xkeyk1");
     region.peers.iter().map(|p| p.store_id).for_each(|i| {
         must_get_equal_kvengine(
             &suite.cluster.get_engine(i).right().unwrap(),
@@ -228,7 +238,7 @@ fn test_joint_confchange() {
         )
     });
 
-    let region = suite.cluster.get_region(b"k1");
+    let region = get_ready_region(&mut suite, b"k1");
     let peers = region.get_peers();
     assert_eq!(peers.len(), 3);
     suite
@@ -238,7 +248,12 @@ fn test_joint_confchange() {
     let req = suite.new_changedata_request(region.get_id());
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region.get_id()));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_joint_confchange initial subscribe",
+    );
     receive_resolved_ts(&receive_event);
 
     suite.cluster.stop_node(peers[1].get_store_id());
