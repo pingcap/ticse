@@ -59,7 +59,7 @@ impl ReleasedLock {
 #[derive(Debug, Clone, PartialEq)]
 pub enum LockStateUpdate {
     Present(LockInfo),
-    Deleted { key: Key, was_shared_wrapper: bool },
+    SharedWrapperDeleted { key: Key },
 }
 
 /// An abstraction of a locally-transactional MVCC key-value store
@@ -246,10 +246,8 @@ impl MvccTxn {
         commit_ts: TimeStamp,
     ) -> Option<ReleasedLock> {
         self.mark_shared_lock_lifecycle();
-        self.lock_state_updates.push(LockStateUpdate::Deleted {
-            key: key.clone(),
-            was_shared_wrapper: true,
-        });
+        self.lock_state_updates
+            .push(LockStateUpdate::SharedWrapperDeleted { key: key.clone() });
         self.unlock_key(key, true, commit_ts)
     }
 
