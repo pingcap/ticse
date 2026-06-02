@@ -77,7 +77,10 @@ pub struct MvccTxn {
     // (key, lock, remove_pessimistic_lock)
     pub(crate) locks_for_1pc: Vec<(Key, Lock, bool)>,
     pub(crate) new_locks: Vec<LockInfo>,
-    pub(crate) lock_state_updates: Vec<LockStateUpdate>,
+    /// Records lock-key state changes. Currently this is mainly used for
+    /// shared-lock holder set changes, so the scheduler / waiter-manager can
+    /// determine whether the pending upgrader should be woken up.
+    pub(crate) lock_updates: Vec<LockStateUpdate>,
     // `concurrency_manager` is used to set memory locks for prewritten keys.
     // Prewritten locks of async commit transactions should be visible to
     // readers before they are written to the engine.
@@ -108,7 +111,7 @@ impl MvccTxn {
             shared_lock_lifecycle: false,
             locks_for_1pc: Vec::new(),
             new_locks: vec![],
-            lock_state_updates: vec![],
+            lock_updates: vec![],
             concurrency_manager,
             guards: vec![],
             backup_ts: None,
@@ -141,8 +144,8 @@ impl MvccTxn {
         std::mem::take(&mut self.new_locks)
     }
 
-    pub fn take_lock_state_updates(&mut self) -> Vec<LockStateUpdate> {
-        std::mem::take(&mut self.lock_state_updates)
+    pub fn take_lock_updates(&mut self) -> Vec<LockStateUpdate> {
+        std::mem::take(&mut self.lock_updates)
     }
 
     pub fn write_size(&self) -> usize {
@@ -173,7 +176,7 @@ impl MvccTxn {
         lock: PessimisticLock,
     ) {
         self.mark_shared_lock_lifecycle();
-        self.lock_state_updates.push(LockStateUpdate::Present(
+        self.lock_updates.push(LockStateUpdate::Present(
             lock.clone()
                 .into_lock()
                 .into_lock_info(key.to_raw().unwrap()),
@@ -185,7 +188,7 @@ impl MvccTxn {
 
     pub(crate) fn put_shared_locks(&mut self, key: Key, shared_locks: &SharedLocks, is_new: bool) {
         self.mark_shared_lock_lifecycle();
-        self.lock_state_updates.push(LockStateUpdate::Present(
+        self.lock_updates.push(LockStateUpdate::Present(
             shared_locks.clone().into_lock_info(key.to_raw().unwrap()),
         ));
         if is_new {
@@ -223,17 +226,6 @@ impl MvccTxn {
         self.write_size += write.size();
         self.modifies.push(write);
         Some(released)
-    }
-
-    pub fn unlock_shared_lock_wrapper(
-        &mut self,
-        key: Key,
-        commit_ts: TimeStamp,
-    ) -> Option<ReleasedLock> {
-        self.mark_shared_lock_lifecycle();
-        self.lock_state_updates
-            .push(LockStateUpdate::Deleted(key.clone()));
-        self.unlock_key(key, true, commit_ts)
     }
 
     pub(crate) fn put_value(&mut self, key: Key, ts: TimeStamp, value: Value) {
@@ -311,7 +303,7 @@ impl MvccTxn {
         // Reset per-batch shared-lock provenance when the txn state is rebuilt.
         self.shared_lock_lifecycle = false;
         self.locks_for_1pc.clear();
-        self.lock_state_updates.clear();
+        self.lock_updates.clear();
         self.guards.clear();
         self.backup_ts.take();
         self.backup_ts_checked = false;
@@ -1845,7 +1837,7 @@ pub(crate) mod tests {
         );
 
         assert!(txn.has_shared_lock_lifecycle());
-        let updates = txn.take_lock_state_updates();
+        let updates = txn.take_lock_updates();
         assert_eq!(updates.len(), 1);
         match &updates[0] {
             LockStateUpdate::Present(lock_info) => {
@@ -1902,7 +1894,7 @@ pub(crate) mod tests {
 
         let key = Key::from_raw(b"k-shared-upgrade-wait");
         txn.put_shared_locks(key.clone(), &shared_locks, false);
-        let updates = txn.take_lock_state_updates();
+        let updates = txn.take_lock_updates();
         assert_eq!(updates.len(), 1);
         match &updates[0] {
             LockStateUpdate::Present(lock_info) => {
@@ -1912,9 +1904,12 @@ pub(crate) mod tests {
             update => panic!("expected Present update, got {:?}", update),
         }
 
-        let released = txn.unlock_shared_lock_wrapper(key.clone(), TimeStamp::zero());
+        txn.mark_shared_lock_lifecycle();
+        txn.lock_updates.push(LockStateUpdate::Deleted(key.clone()));
+        let released = txn.unlock_key(key.clone(), true, TimeStamp::zero());
         assert!(released.is_some());
-        let updates = txn.take_lock_state_updates();
+        assert!(txn.has_shared_lock_lifecycle());
+        let updates = txn.take_lock_updates();
         assert_eq!(updates, vec![LockStateUpdate::Deleted(key)]);
     }
 }

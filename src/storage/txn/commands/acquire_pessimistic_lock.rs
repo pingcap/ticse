@@ -182,7 +182,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
         }
 
         let new_acquired_locks = txn.take_new_locks();
-        let lock_state_updates = txn.take_lock_state_updates();
+        let lock_updates = txn.take_lock_updates();
         let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let modifies = txn.into_modifies();
 
@@ -230,7 +230,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
             lock_info: encountered_locks,
             released_locks: ReleasedLocks::new(),
             new_acquired_locks,
-            lock_state_updates,
+            lock_updates,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnProposed,
             known_txn_status: vec![],
@@ -421,7 +421,7 @@ mod tests {
         txn.put_shared_locks(Key::from_raw(b"k"), &shared_locks, false);
 
         assert!(txn.has_shared_lock_lifecycle());
-        let updates = txn.take_lock_state_updates();
+        let updates = txn.take_lock_updates();
         assert_eq!(updates.len(), 1);
         match &updates[0] {
             LockStateUpdate::Present(lock_info) => assert!(lock_info.is_shared_lock()),
