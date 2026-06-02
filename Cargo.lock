@@ -10654,7 +10654,6 @@ version = "0.0.1"
 dependencies = [
  "api_version",
  "collections",
- "concurrency_manager",
  "futures 0.3.28",
  "kvproto",
  "pd_client",

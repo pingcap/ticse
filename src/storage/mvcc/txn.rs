@@ -183,25 +183,6 @@ impl MvccTxn {
         self.modifies.push(write);
     }
 
-    #[cfg(any(test, feature = "testexport"))]
-    pub fn put_pessimistic_lock_with_shared_lifecycle_for_test(
-        &mut self,
-        key: Key,
-        lock: PessimisticLock,
-    ) {
-        self.put_pessimistic_lock_with_shared_lifecycle(key, lock);
-    }
-
-    #[cfg(any(test, feature = "testexport"))]
-    pub fn put_shared_locks_for_test(
-        &mut self,
-        key: Key,
-        shared_locks: &SharedLocks,
-        is_new: bool,
-    ) {
-        self.put_shared_locks(key, shared_locks, is_new);
-    }
-
     pub(crate) fn put_shared_locks(&mut self, key: Key, shared_locks: &SharedLocks, is_new: bool) {
         self.mark_shared_lock_lifecycle();
         self.lock_state_updates.push(LockStateUpdate::Present(
@@ -253,15 +234,6 @@ impl MvccTxn {
         self.lock_state_updates
             .push(LockStateUpdate::Deleted(key.clone()));
         self.unlock_key(key, true, commit_ts)
-    }
-
-    #[cfg(any(test, feature = "testexport"))]
-    pub fn unlock_shared_lock_wrapper_for_test(
-        &mut self,
-        key: Key,
-        commit_ts: TimeStamp,
-    ) -> Option<ReleasedLock> {
-        self.unlock_shared_lock_wrapper(key, commit_ts)
     }
 
     pub(crate) fn put_value(&mut self, key: Key, ts: TimeStamp, value: Value) {
@@ -453,7 +425,10 @@ pub(crate) fn make_txn_error(
 #[cfg(test)]
 pub(crate) mod tests {
     use kvproto::kvrpcpb::{AssertionLevel, Context, PrewriteRequestPessimisticAction::*};
-    use txn_types::{SHORT_VALUE_MAX_LEN, TimeStamp, WriteType};
+    use tikv_util::Either;
+    use txn_types::{
+        LockInfoExt, LockType, SHORT_VALUE_MAX_LEN, SharedLocks, TimeStamp, WriteType, parse_lock,
+    };
 
     use super::*;
     use crate::storage::{
@@ -1849,5 +1824,97 @@ pub(crate) mod tests {
         let w = must_written(&mut engine, k2, 10, 20, WriteType::Put);
         assert!(w.has_overlapped_rollback);
         must_prewrite_put_err(&mut engine, k2, v2, k2, 20);
+    }
+
+    #[test]
+    fn test_mvcc_txn_put_pessimistic_lock_with_shared_lifecycle() {
+        let mut txn = MvccTxn::new(50.into(), ConcurrencyManager::new(TimeStamp::zero()));
+        let lock = PessimisticLock {
+            primary: b"pk-shared-upgrade-fast-path".to_vec().into(),
+            start_ts: 50.into(),
+            ttl: 3000,
+            for_update_ts: 60.into(),
+            min_commit_ts: TimeStamp::zero(),
+            last_change_ts: TimeStamp::zero(),
+            versions_to_last_change: 0,
+        };
+
+        txn.put_pessimistic_lock_with_shared_lifecycle(
+            Key::from_raw(b"k-shared-upgrade-fast-path"),
+            lock,
+        );
+
+        assert!(txn.has_shared_lock_lifecycle());
+        let updates = txn.take_lock_state_updates();
+        assert_eq!(updates.len(), 1);
+        match &updates[0] {
+            LockStateUpdate::Present(lock_info) => {
+                assert!(!lock_info.is_shared_lock());
+                assert_eq!(lock_info.get_lock_version(), 50);
+            }
+            update => panic!("expected Present update, got {:?}", update),
+        }
+        let modifies = txn.into_modifies();
+        assert_eq!(modifies.len(), 1);
+        match &modifies[0] {
+            Modify::Put(_, _, value) => match parse_lock(value).unwrap() {
+                Either::Left(lock) => {
+                    assert_eq!(lock.lock_type, LockType::Pessimistic);
+                    assert_eq!(lock.ts, 50.into());
+                    assert_eq!(lock.for_update_ts, 60.into());
+                }
+                Either::Right(shared_locks) => {
+                    panic!("expected ordinary lock bytes, got {:?}", shared_locks)
+                }
+            },
+            modify => panic!("expected lock put, got {:?}", modify),
+        }
+    }
+
+    #[test]
+    fn test_mvcc_txn_shared_lock_wrapper_updates() {
+        let mut txn = MvccTxn::new(60.into(), ConcurrencyManager::new(TimeStamp::zero()));
+        let mut shared_locks = SharedLocks::new();
+        shared_locks
+            .insert_lock(Lock::new(
+                LockType::Pessimistic,
+                b"pk-shared-upgrade-wait".to_vec(),
+                60.into(),
+                3000,
+                None,
+                60.into(),
+                1,
+                TimeStamp::zero(),
+            ))
+            .unwrap();
+        shared_locks
+            .insert_lock(Lock::new(
+                LockType::Pessimistic,
+                b"pk-shared-upgrade-peer".to_vec(),
+                70.into(),
+                3000,
+                None,
+                70.into(),
+                1,
+                TimeStamp::zero(),
+            ))
+            .unwrap();
+
+        let key = Key::from_raw(b"k-shared-upgrade-wait");
+        txn.put_shared_locks(key.clone(), &shared_locks, false);
+        let updates = txn.take_lock_state_updates();
+        assert_eq!(updates.len(), 1);
+        match &updates[0] {
+            LockStateUpdate::Present(lock_info) => {
+                assert!(lock_info.is_shared_lock());
+                assert_eq!(lock_info.get_shared_lock_infos().len(), 2);
+            }
+            update => panic!("expected Present update, got {:?}", update),
+        }
+
+        let released = txn.unlock_shared_lock_wrapper(key.clone(), TimeStamp::zero());
+        assert!(released.is_some());
+        let updates = txn.take_lock_state_updates();
+        assert_eq!(updates, vec![LockStateUpdate::Deleted(key)]);
     }
 }
