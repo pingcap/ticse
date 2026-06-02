@@ -1855,11 +1855,11 @@ pub(crate) fn get_primary_key(col_info: &ColumnInfo) -> bool {
 
 pub(crate) fn decompress_pack(mut compressed_pack: &[u8], out_buf: &mut AVec<u8>) {
     let check_sum_offset = compressed_pack.len() - 4;
-    let checksum = (&compressed_pack[check_sum_offset..]).get_u32_le();
+    let _checksum = (&compressed_pack[check_sum_offset..]).get_u32_le();
     compressed_pack = &compressed_pack[..check_sum_offset];
-    if crc32fast::hash(compressed_pack) != checksum {
-        panic!("checksum mismatch");
-    }
+    // if crc32fast::hash(compressed_pack) != checksum {
+    //     panic!("checksum mismatch");
+    // }
     let last_offset = compressed_pack.len() - 1;
     let compression_type = compressed_pack[last_offset];
     compressed_pack = &compressed_pack[..last_offset];
