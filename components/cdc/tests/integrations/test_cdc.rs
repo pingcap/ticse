@@ -1613,11 +1613,18 @@ fn test_old_value_1pc() {
 
 fn test_old_value_1pc_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
-    let region_id = suite.cluster.get_region(b"").id;
+    let region = suite.cluster.get_region(b"");
+    suite.cluster.wait_region_info_ready(&region);
+    let region_id = region.id;
     let mut req = suite.new_changedata_request(region_id);
     req.set_extra_op(ExtraOp::ReadOldValue);
     let (mut req_tx, _, receive_event) = new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
+    subscribe_until_initialized(
+        &mut req_tx,
+        &receive_event,
+        &req,
+        "test_old_value_1pc initial subscribe",
+    );
 
     // Insert value
     let mut m1 = Mutation::default();
