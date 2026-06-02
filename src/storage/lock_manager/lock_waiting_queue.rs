@@ -96,8 +96,8 @@ pub struct LockWaitEntry {
     pub should_not_exist: bool,
     /// Whether this waiting request is trying to acquire a shared lock.
     pub is_shared_lock: bool,
-    /// Whether this waiting request is a same-key shared-lock upgrade wait.
-    pub is_lock_upgrade_wait: bool,
+    /// Whether this waiting request is a same-key shared-lock upgrade.
+    pub is_lock_upgrade: bool,
     pub lock_wait_token: LockWaitToken,
     pub req_states: Arc<LockWaitContextSharedState>,
     pub legacy_wake_up_index: Option<usize>,
@@ -296,7 +296,7 @@ impl<L: LockManager> LockWaitQueues<L> {
         // immediately as DuplicateInFlight / SecondUpgrader instead of entering the
         // ordinary wait queue; otherwise it would keep its shared lock while queued
         // behind the current upgrader and create an unresolvable deadlock.
-        if lock_wait_entry.is_lock_upgrade_wait {
+        if lock_wait_entry.is_lock_upgrade {
             let pending_upgrader = key_state.value().pending_upgrader;
             match pending_upgrader {
                 None => {
@@ -1002,7 +1002,7 @@ mod tests {
                 parameters,
                 should_not_exist: false,
                 is_shared_lock: false,
-                is_lock_upgrade_wait: false,
+                is_lock_upgrade: false,
                 lock_wait_token: token,
                 req_states: dummy_ctx.get_shared_states().clone(),
                 legacy_wake_up_index: None,
@@ -1074,7 +1074,7 @@ mod tests {
 
             let (mut entry, handle) =
                 self.make_mock_lock_wait_entry(key, start_ts, lock_info_pb.clone());
-            entry.is_lock_upgrade_wait = true;
+            entry.is_lock_upgrade = true;
             self.push_lock_wait(entry, lock_info_pb);
             handle
         }
