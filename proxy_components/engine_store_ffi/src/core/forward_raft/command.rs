@@ -34,15 +34,108 @@ fn push_write_put(write_cmds: &mut Vec<WriteCmd>, raw_key: &[u8], commit_ts: u64
     ));
 }
 
-fn apply_shared_lock_modify(write_cmds: &mut Vec<WriteCmd>, modify: rlog::SharedLockModifyRef<'_>) {
+fn push_lock_put(write_cmds: &mut Vec<WriteCmd>, raw_key: &[u8], value: &[u8]) {
+    write_cmds.push(WriteCmd::new(
+        Key::from_raw(raw_key).into_encoded(),
+        value.to_vec(),
+        WriteCmdType::Put,
+        ColumnFamilyType::Lock,
+    ));
+}
+
+fn push_lock_delete(write_cmds: &mut Vec<WriteCmd>, lock_key: Key) {
+    write_cmds.push(WriteCmd::new(
+        lock_key.into_encoded(),
+        vec![],
+        WriteCmdType::Del,
+        ColumnFamilyType::Lock,
+    ));
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SharedLockModifyAction<'a> {
+    ForwardWritePut {
+        key: &'a [u8],
+        commit_ts: u64,
+        value: &'a [u8],
+    },
+    CommitLock {
+        key: &'a [u8],
+        commit_ts: u64,
+    },
+    PutOrdinaryLock {
+        key: &'a [u8],
+        value: &'a [u8],
+    },
+    DeleteLock {
+        key: &'a [u8],
+    },
+    Ignore,
+}
+
+fn shared_lock_modify_action(modify: rlog::SharedLockModifyRef<'_>) -> SharedLockModifyAction<'_> {
     match modify {
         rlog::SharedLockModifyRef::WritePut {
             key,
             commit_ts,
             value,
+        } => {
+            let write = txn_types::WriteRef::parse(value)
+                .expect("shared-lock WritePut must contain a valid Write CF value");
+            match write.write_type {
+                // Long-value puts rely on the prewrite lock/default state. TiKV
+                // apply replays them through commit_lock, so TiFlash proxy must
+                // do the same instead of forwarding the bare WriteRef.
+                txn_types::WriteType::Put if write.short_value.is_none() => {
+                    SharedLockModifyAction::CommitLock { key, commit_ts }
+                }
+                txn_types::WriteType::Put | txn_types::WriteType::Delete => {
+                    SharedLockModifyAction::ForwardWritePut {
+                        key,
+                        commit_ts,
+                        value,
+                    }
+                }
+                // Lock and rollback records are not row data for TiFlash.
+                txn_types::WriteType::Lock | txn_types::WriteType::Rollback => {
+                    SharedLockModifyAction::Ignore
+                }
+            }
+        }
+        rlog::SharedLockModifyRef::LockPut { key, value } => {
+            if is_shared_lock_value(value) {
+                SharedLockModifyAction::Ignore
+            } else {
+                SharedLockModifyAction::PutOrdinaryLock { key, value }
+            }
+        }
+        rlog::SharedLockModifyRef::LockDelete { key } => SharedLockModifyAction::DeleteLock { key },
+    }
+}
+
+fn apply_shared_lock_modify_action<F>(
+    write_cmds: &mut Vec<WriteCmd>,
+    action: SharedLockModifyAction<'_>,
+    mut commit_lock: F,
+) where
+    F: FnMut(&mut Vec<WriteCmd>, &[u8], u64),
+{
+    match action {
+        SharedLockModifyAction::ForwardWritePut {
+            key,
+            commit_ts,
+            value,
         } => push_write_put(write_cmds, key, commit_ts, value),
-        rlog::SharedLockModifyRef::LockPut { .. }
-        | rlog::SharedLockModifyRef::LockDelete { .. } => {}
+        SharedLockModifyAction::CommitLock { key, commit_ts } => {
+            commit_lock(write_cmds, key, commit_ts)
+        }
+        SharedLockModifyAction::PutOrdinaryLock { key, value } => {
+            push_lock_put(write_cmds, key, value);
+        }
+        SharedLockModifyAction::DeleteLock { key } => {
+            push_lock_delete(write_cmds, Key::from_raw(key));
+        }
+        SharedLockModifyAction::Ignore => {}
     }
 }
 
@@ -346,21 +439,11 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
     }
 
     fn put_lock(write_cmds: &mut Vec<WriteCmd>, raw_key: &[u8], v: &[u8]) {
-        write_cmds.push(WriteCmd::new(
-            Key::from_raw(raw_key).into_encoded(),
-            v.to_vec(),
-            WriteCmdType::Put,
-            ColumnFamilyType::Lock,
-        ));
+        push_lock_put(write_cmds, raw_key, v);
     }
 
     fn del_lock(write_cmds: &mut Vec<WriteCmd>, lock_key: Key) {
-        write_cmds.push(WriteCmd::new(
-            lock_key.into_encoded(),
-            vec![],
-            WriteCmdType::Del,
-            ColumnFamilyType::Lock,
-        ));
+        push_lock_delete(write_cmds, lock_key);
     }
 
     pub fn post_exec_query(
@@ -399,7 +482,14 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             }),
             rlog::TYPE_SHARED_LOCK_MODIFIES => {
                 cl.iterate_shared_lock_modifies(|modify| {
-                    apply_shared_lock_modify(&mut write_cmds, modify);
+                    let action = shared_lock_modify_action(modify);
+                    apply_shared_lock_modify_action(
+                        &mut write_cmds,
+                        action,
+                        |write_cmds, key, commit_ts| {
+                            self.commit_lock(region_id, write_cmds, index, key, commit_ts)
+                        },
+                    );
                 });
             }
             rlog::TYPE_ONE_PC => {
@@ -464,7 +554,14 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                         }
                     }
                     rlog::ResolveLockLogEntry::SharedLockModify(modify) => {
-                        apply_shared_lock_modify(&mut write_cmds, modify);
+                        let action = shared_lock_modify_action(modify);
+                        apply_shared_lock_modify_action(
+                            &mut write_cmds,
+                            action,
+                            |write_cmds, key, commit_ts| {
+                                self.commit_lock(region_id, write_cmds, index, key, commit_ts)
+                            },
+                        );
                     }
                 });
             }
@@ -478,7 +575,14 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             rlog::TYPE_SHARED_LOCK_WRITE_PUT
             | rlog::TYPE_SHARED_LOCK_LOCK_PUT
             | rlog::TYPE_SHARED_LOCK_LOCK_DELETE => {
-                apply_shared_lock_modify(&mut write_cmds, cl.get_shared_lock_modify());
+                let action = shared_lock_modify_action(cl.get_shared_lock_modify());
+                apply_shared_lock_modify_action(
+                    &mut write_cmds,
+                    action,
+                    |write_cmds, key, commit_ts| {
+                        self.commit_lock(region_id, write_cmds, index, key, commit_ts)
+                    },
+                );
             }
 
             _ => panic!("unknown custom log type"),
@@ -711,40 +815,184 @@ fn get_outer_key(key_prefix: &[u8], key: &InnerKey<'_>) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_shared_lock_modify_forwards_only_write_put() {
-        let mut write_cmds = vec![];
-        apply_shared_lock_modify(
-            &mut write_cmds,
-            rlog::SharedLockModifyRef::LockPut {
-                key: b"lock_key",
-                value: b"lock_value",
-            },
-        );
-        apply_shared_lock_modify(
-            &mut write_cmds,
-            rlog::SharedLockModifyRef::LockDelete { key: b"lock_key" },
-        );
-        assert!(write_cmds.is_empty());
+    fn write_bytes(
+        write_type: txn_types::WriteType,
+        start_ts: u64,
+        short_value: Option<&[u8]>,
+    ) -> Vec<u8> {
+        txn_types::Write::new(
+            write_type,
+            TimeStamp::new(start_ts),
+            short_value.map(|v| v.to_vec()),
+        )
+        .as_ref()
+        .to_bytes()
+    }
 
-        apply_shared_lock_modify(
-            &mut write_cmds,
-            rlog::SharedLockModifyRef::WritePut {
+    #[test]
+    fn test_shared_lock_modify_action_preserves_tiflash_apply_semantics() {
+        let short_put = write_bytes(txn_types::WriteType::Put, 7, Some(b"short"));
+        assert_eq!(
+            shared_lock_modify_action(rlog::SharedLockModifyRef::WritePut {
                 key: b"write_key",
                 commit_ts: 42,
-                value: b"write_value",
-            },
+                value: &short_put,
+            }),
+            SharedLockModifyAction::ForwardWritePut {
+                key: b"write_key",
+                commit_ts: 42,
+                value: &short_put,
+            }
         );
 
-        assert_eq!(write_cmds.len(), 1);
+        let long_put = write_bytes(txn_types::WriteType::Put, 7, None);
+        assert_eq!(
+            shared_lock_modify_action(rlog::SharedLockModifyRef::WritePut {
+                key: b"write_key",
+                commit_ts: 42,
+                value: &long_put,
+            }),
+            SharedLockModifyAction::CommitLock {
+                key: b"write_key",
+                commit_ts: 42,
+            }
+        );
+
+        let delete = write_bytes(txn_types::WriteType::Delete, 7, None);
+        assert_eq!(
+            shared_lock_modify_action(rlog::SharedLockModifyRef::WritePut {
+                key: b"write_key",
+                commit_ts: 42,
+                value: &delete,
+            }),
+            SharedLockModifyAction::ForwardWritePut {
+                key: b"write_key",
+                commit_ts: 42,
+                value: &delete,
+            }
+        );
+
+        let lock = write_bytes(txn_types::WriteType::Lock, 7, None);
+        assert_eq!(
+            shared_lock_modify_action(rlog::SharedLockModifyRef::WritePut {
+                key: b"write_key",
+                commit_ts: 42,
+                value: &lock,
+            }),
+            SharedLockModifyAction::Ignore
+        );
+
+        let rollback = write_bytes(txn_types::WriteType::Rollback, 7, None);
+        assert_eq!(
+            shared_lock_modify_action(rlog::SharedLockModifyRef::WritePut {
+                key: b"write_key",
+                commit_ts: 42,
+                value: &rollback,
+            }),
+            SharedLockModifyAction::Ignore
+        );
+
+        assert_eq!(
+            shared_lock_modify_action(rlog::SharedLockModifyRef::LockPut {
+                key: b"shared_lock_key",
+                value: b"Hshared-lock-wrapper",
+            }),
+            SharedLockModifyAction::Ignore
+        );
+
+        assert_eq!(
+            shared_lock_modify_action(rlog::SharedLockModifyRef::LockPut {
+                key: b"ordinary_lock_key",
+                value: b"Pordinary-lock",
+            }),
+            SharedLockModifyAction::PutOrdinaryLock {
+                key: b"ordinary_lock_key",
+                value: b"Pordinary-lock",
+            }
+        );
+
+        assert_eq!(
+            shared_lock_modify_action(rlog::SharedLockModifyRef::LockDelete { key: b"lock_key" }),
+            SharedLockModifyAction::DeleteLock { key: b"lock_key" }
+        );
+    }
+
+    #[test]
+    fn test_apply_shared_lock_modify_action_generates_proxy_write_cmds() {
+        let mut write_cmds = vec![];
+        let mut committed_locks = vec![];
+
+        apply_shared_lock_modify_action(
+            &mut write_cmds,
+            SharedLockModifyAction::CommitLock {
+                key: b"commit_key",
+                commit_ts: 42,
+            },
+            |write_cmds, key, commit_ts| {
+                committed_locks.push((key.to_vec(), commit_ts));
+                push_write_put(write_cmds, key, commit_ts, b"committed_lock_value");
+            },
+        );
+        assert_eq!(committed_locks, vec![(b"commit_key".to_vec(), 42)]);
+
+        apply_shared_lock_modify_action(
+            &mut write_cmds,
+            SharedLockModifyAction::PutOrdinaryLock {
+                key: b"ordinary_lock_key",
+                value: b"ordinary_lock_value",
+            },
+            |_, _, _| unreachable!("ordinary lock put should not commit a lock"),
+        );
+
+        apply_shared_lock_modify_action(
+            &mut write_cmds,
+            SharedLockModifyAction::DeleteLock { key: b"lock_key" },
+            |_, _, _| unreachable!("lock delete should not commit a lock"),
+        );
+
+        let write_value = write_bytes(txn_types::WriteType::Put, 7, Some(b"short"));
+        apply_shared_lock_modify_action(
+            &mut write_cmds,
+            SharedLockModifyAction::ForwardWritePut {
+                key: b"write_key",
+                commit_ts: 42,
+                value: &write_value,
+            },
+            |_, _, _| unreachable!("forwarded write put should not commit a lock"),
+        );
+
+        assert_eq!(write_cmds.len(), 4);
         let cmd = &write_cmds[0];
+        assert_eq!(
+            cmd.key,
+            Key::from_raw(b"commit_key")
+                .append_ts(42.into())
+                .into_encoded()
+        );
+        assert_eq!(cmd.val, b"committed_lock_value");
+        assert_eq!(cmd.cmd_type, WriteCmdType::Put);
+        assert_eq!(cmd.cf, ColumnFamilyType::Write);
+
+        let cmd = &write_cmds[1];
+        assert_eq!(cmd.key, Key::from_raw(b"ordinary_lock_key").into_encoded());
+        assert_eq!(cmd.val, b"ordinary_lock_value");
+        assert_eq!(cmd.cmd_type, WriteCmdType::Put);
+        assert_eq!(cmd.cf, ColumnFamilyType::Lock);
+
+        let cmd = &write_cmds[2];
+        assert_eq!(cmd.key, Key::from_raw(b"lock_key").into_encoded());
+        assert!(cmd.val.is_empty());
+        assert_eq!(cmd.cmd_type, WriteCmdType::Del);
+        assert_eq!(cmd.cf, ColumnFamilyType::Lock);
+
+        let cmd = &write_cmds[3];
         assert_eq!(
             cmd.key,
             Key::from_raw(b"write_key")
                 .append_ts(42.into())
                 .into_encoded()
         );
-        assert_eq!(cmd.val, b"write_value");
+        assert_eq!(cmd.val, write_value);
         assert_eq!(cmd.cmd_type, WriteCmdType::Put);
         assert_eq!(cmd.cf, ColumnFamilyType::Write);
     }
