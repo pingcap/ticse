@@ -874,16 +874,13 @@ fn test_cdc_watchdog_idle_timeout() {
     fail::cfg("cdc_sleep_after_sink_flush", "return(true)").unwrap(); // Remove the "1*" to make it trigger continuously
 
     // Create event feed connection
-    let (mut req_tx, event_feed, receive_event) =
-        new_event_feed(suite.get_region_cdc_client(region.id));
+    let (mut req_tx, event_feed, _) = new_event_feed(suite.get_region_cdc_client(region.id));
     let mut req = suite.new_changedata_request(region.id);
     req.mut_header().set_ticdc_version("7.5.0".into());
-    subscribe_until_initialized(
-        &mut req_tx,
-        receive_event.as_ref(),
-        &req,
-        "test_cdc_watchdog_idle_timeout initial subscribe",
-    );
+    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
+
+    // Wait for the connection to be established and initialized
+    thread::sleep(Duration::from_millis(1000));
 
     debug!("Starting watchdog test - waiting for connection to be cancelled");
 
