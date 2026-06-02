@@ -190,6 +190,7 @@ fn test_merge_impl<F: KvFormat>() {
     suite.cluster.must_split(&region, b"xk1");
     // Subscribe source region
     let source = suite.cluster.get_region(b"xk0");
+    suite.cluster.wait_region_info_ready(&source);
     let mut req = suite.new_changedata_request(region.get_id());
     req.region_id = source.get_id();
     req.set_region_epoch(source.get_region_epoch().clone());
@@ -198,6 +199,7 @@ fn test_merge_impl<F: KvFormat>() {
     block_on(source_tx.send((req.clone(), WriteFlags::default()))).unwrap();
     // Subscribe target region
     let target = suite.cluster.get_region(b"xk2");
+    suite.cluster.wait_region_info_ready(&target);
     req.region_id = target.get_id();
     req.set_region_epoch(target.get_region_epoch().clone());
     let (mut target_tx, target_wrap, target_event) =

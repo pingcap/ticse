@@ -29,7 +29,9 @@ fn test_cdc_double_scan_deregister() {
 
 fn test_cdc_double_scan_deregister_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
-    let region_id = suite.cluster.get_region(b"xkey0").id;
+    let region = suite.cluster.get_region(b"xkey0");
+    suite.cluster.wait_region_info_ready(&region);
+    let region_id = region.id;
     let node_id = suite.cluster.pd_client().get_all_stores(true).unwrap()[0].id;
 
     // If tikv enable ApiV2, txn key needs to start with 'x';
@@ -450,7 +452,20 @@ fn test_old_value_cache_without_downstreams() {
         new_event_feed(suite.get_region_cdc_client(region_id));
     let req = suite.new_changedata_request(region_id);
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    receive_event(false); // Wait until the initialization finishes.
+    let event = receive_event(false);
+    assert_eq!(event.events.len(), 1, "{:?}", event);
+    match event.events[0].event.as_ref().unwrap() {
+        Event_oneof_event::Entries(es) => {
+            assert_eq!(es.entries.len(), 1, "{:?}", es);
+            assert_eq!(
+                es.entries[0].get_type(),
+                EventLogType::Initialized,
+                "{:?}",
+                es
+            );
+        }
+        other => panic!("unknown event {:?}", other),
+    }
 
     // Old value cache will be updated because there is 1 capture.
     suite.must_kv_prewrite(region_id, vec![mutation()], b"xkeykey".to_vec(), 3.into());
