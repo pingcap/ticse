@@ -267,7 +267,7 @@ mod tests {
     use super::*;
     use crate::storage::{
         ProcessResult, TestEngineBuilder,
-        kv::{Engine, SnapContext, Statistics},
+        kv::{Engine, Statistics},
         lock_manager::MockLockManager,
         mvcc::LockStateUpdate,
         txn::{
@@ -311,13 +311,7 @@ mod tests {
         allow_lock_with_conflict: bool,
         is_shared_lock: bool,
     ) -> Result<WriteResult> {
-        let ctx = Context::default();
-        let snapshot = engine
-            .snapshot(SnapContext {
-                pb_ctx: &ctx,
-                ..Default::default()
-            })
-            .unwrap();
+        let snapshot = engine.snapshot(Default::default()).unwrap();
         let lock_mgr = MockLockManager::new();
         let txn_status_cache = TxnStatusCache::new_for_test();
         let mut statistics = Statistics::default();
@@ -334,7 +328,7 @@ mod tests {
             check_existence,
             false,
             allow_lock_with_conflict,
-            ctx,
+            Context::default(),
         )
         .cmd
         .process_write(
@@ -386,6 +380,18 @@ mod tests {
 
         let result = process_acquire_pessimistic_lock(&mut engine, b"k2", 6, false, false).unwrap();
         assert!(!result.to_be_write.extra.shared_lock_lifecycle);
+    }
+
+    #[test]
+    fn test_shrink_only_update_marks_shared_lock_lifecycle() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let result = process_acquire_pessimistic_lock(&mut engine, b"k", 5, false, true).unwrap();
+        engine
+            .write(&Context::default(), result.to_be_write)
+            .unwrap();
+
+        let result = process_acquire_pessimistic_lock(&mut engine, b"k", 6, false, false).unwrap();
+        assert!(result.to_be_write.extra.shared_lock_lifecycle);
     }
 
     #[test]
