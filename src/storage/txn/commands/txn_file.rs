@@ -1294,7 +1294,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
             });
             write_data.backup_ts_checked = txn.take_checked_backup_ts();
         }
-        let lock_state_updates = txn.take_lock_state_updates();
+        let lock_updates = txn.take_lock_updates();
         let result = WriteResult {
             ctx,
             to_be_write: write_data,
@@ -1303,7 +1303,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
             lock_info: vec![],
             released_locks: ReleasedLocks::new(),
             new_acquired_locks: vec![],
-            lock_state_updates,
+            lock_updates,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
             // TODO: fix this

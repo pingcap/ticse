@@ -65,7 +65,7 @@ use crate::storage::{
         lock_wait_context::LockWaitContextSharedState,
     },
     metrics,
-    mvcc::{Lock as MvccLock, ReleasedLock, SnapshotReader},
+    mvcc::{Lock as MvccLock, LockStateUpdate, ReleasedLock, SnapshotReader},
     txn::{
         ProcessResult, Result, commands::txn_file::TxnFileCommand, latch,
         txn_status_cache::TxnStatusCache,
@@ -455,7 +455,7 @@ pub struct WriteResult {
     pub lock_info: Vec<WriteResultLockInfo>,
     pub released_locks: ReleasedLocks,
     pub new_acquired_locks: Vec<LockInfo>,
-    pub lock_state_updates: Vec<crate::storage::mvcc::LockStateUpdate>,
+    pub lock_updates: Vec<LockStateUpdate>,
     pub lock_guards: Vec<KeyHandleGuard>,
     pub response_policy: ResponsePolicy,
     /// The txn status that can be inferred by the successful writing. This will
