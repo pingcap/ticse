@@ -58,8 +58,12 @@ impl ReleasedLock {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum LockStateUpdate {
+    /// The lock wrapper still exists and the waiter manager should refresh its
+    /// current lock view from this `LockInfo`.
     Present(LockInfo),
-    SharedWrapperDeleted { key: Key },
+    /// The lock wrapper on this key was deleted, so waiters depending on the
+    /// shared wrapper should treat it as lost.
+    Deleted(Key),
 }
 
 /// An abstraction of a locally-transactional MVCC key-value store
@@ -247,7 +251,7 @@ impl MvccTxn {
     ) -> Option<ReleasedLock> {
         self.mark_shared_lock_lifecycle();
         self.lock_state_updates
-            .push(LockStateUpdate::SharedWrapperDeleted { key: key.clone() });
+            .push(LockStateUpdate::Deleted(key.clone()));
         self.unlock_key(key, true, commit_ts)
     }
 
