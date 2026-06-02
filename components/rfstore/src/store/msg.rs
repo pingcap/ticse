@@ -36,6 +36,8 @@ use crate::store::{
 
 #[derive(Debug)]
 pub enum PeerMsg {
+    /// Do not construct this variant directly to send raft messages; use
+    /// `send_raft_msg` instead.
     RaftMessage(rspb::RaftMessage),
     RaftCommand(RaftCommand),
     Tick,

@@ -87,8 +87,9 @@ const UNREACHABLE_BACKOFF: Duration = Duration::from_secs(10);
 // Only when the count of regions which finish applying logs exceed
 // the threshold, can the raftstore supply service.
 const STORE_CHECK_COMPLETE_APPLY_REGIONS_PERCENT: u64 = 99;
-
-const AVERGAGE_PEER_SENDERS_COUNT: usize = 64;
+// The minimal number of peer senders to calculate the preferred chunk size of
+// the peer notify channel for safe.
+const MIN_PEER_SENDERS_COUNT: usize = 64;
 
 struct Workers {
     pd_worker: LazyWorker<PdTask>,
@@ -120,8 +121,7 @@ fn create_peer_notify_channel(conf: &Config) -> (RaftRouterSender, RaftRouterRec
         .as_memory_size()
         .min(usize::MAX as u64) as usize;
     let notify_memory_chunk_size = conf.notify_memory_chunk_size.0.min(usize::MAX as u64) as usize;
-    let preferred_chunk_size =
-        notify_memory_chunk_size.min(cap_bytes / AVERGAGE_PEER_SENDERS_COUNT);
+    let preferred_chunk_size = notify_memory_chunk_size.min(cap_bytes / MIN_PEER_SENDERS_COUNT);
     tikv_util::mpsc::loose_memory_bounded(cap_bytes, preferred_chunk_size)
 }
 
@@ -2445,8 +2445,7 @@ impl<'a> StoreMsgHandler<'a> {
                     check_msg_status == CheckMsgStatus::NewPeerFirst,
                 ) {
                     // Peer created, send the message again.
-                    let peer_msg = PeerMsg::RaftMessage(msg);
-                    self.ctx.global.router.send(region_id, peer_msg);
+                    self.ctx.global.router.send_raft_msg(msg);
                     return;
                 }
                 // Can't create peer, see if we should keep this message
@@ -2465,8 +2464,7 @@ impl<'a> StoreMsgHandler<'a> {
 
                 store_meta.pending_msgs.push(msg);
             } else {
-                let peer_msg = PeerMsg::RaftMessage(msg);
-                self.ctx.global.router.send(region_id, peer_msg);
+                self.ctx.global.router.send_raft_msg(msg);
             }
         }
     }
@@ -2822,10 +2820,7 @@ impl<'a> StoreMsgHandler<'a> {
                     .pending_msgs
                     .swap_remove_front(|m| m.get_to_peer() == &meta_peer)
                 {
-                    self.ctx
-                        .global
-                        .router
-                        .send(new_region_id, PeerMsg::RaftMessage(msg));
+                    self.ctx.global.router.send_raft_msg(msg);
                 }
             }
         }

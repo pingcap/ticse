@@ -19,7 +19,6 @@ use crate::{
     store::{
         Callback, CasualMessage, CasualRouter, LocalReader, PeerMsg, ProposalRouter, RaftCommand,
         SignificantMsg, StoreMsg, StoreRouter, metrics::RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL,
-        raft_entry_data_size,
     },
 };
 
@@ -153,27 +152,8 @@ impl RaftRouter {
     }
 
     pub(crate) fn send(&self, id: u64, msg: PeerMsg) {
-        match msg {
-            PeerMsg::RaftMessage(msg) => {
-                let bytes = raft_entry_data_size(msg.get_message().get_entries());
-                match self
-                    .peer_sender
-                    .try_send_accounted((id, Box::new(PeerMsg::RaftMessage(msg))), bytes)
-                {
-                    Ok(()) => {}
-                    Err(TrySendError::Full(_)) => {
-                        RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.inc();
-                    }
-                    Err(TrySendError::Disconnected((_, msg))) => {
-                        warn!("send failed, peer sender disconnected"; "region_id" => id, "msg_type" => msg.type_str())
-                    }
-                }
-            }
-            msg => {
-                if let Err(err) = self.peer_sender.send((id, Box::new(msg))) {
-                    warn!("send failed {:?}", err)
-                }
-            }
+        if let Err(err) = self.peer_sender.send((id, Box::new(msg))) {
+            warn!("send failed {:?}", err)
         }
     }
 
@@ -188,7 +168,19 @@ impl RaftStoreRouter for RaftRouter {
     fn send_raft_msg(&self, msg: RaftMessage) {
         let region_id = msg.get_region_id();
         let raft_msg = PeerMsg::RaftMessage(msg);
-        self.send(region_id, raft_msg);
+        let bytes = raft_msg.size();
+        match self
+            .peer_sender
+            .try_send_accounted((region_id, Box::new(raft_msg)), bytes)
+        {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.inc();
+            }
+            Err(TrySendError::Disconnected((_, msg))) => {
+                warn!("send failed, peer sender disconnected"; "region_id" => region_id, "msg_type" => msg.type_str())
+            }
+        }
     }
 
     fn significant_send(&self, region_id: u64, msg: SignificantMsg) {
@@ -292,7 +284,7 @@ mod tests {
     use raft_proto::eraftpb::{Entry, Message};
 
     use crate::{
-        RaftRouter,
+        RaftRouter, RaftStoreRouter,
         store::{PeerMsg, metrics::RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL},
     };
 
@@ -321,8 +313,8 @@ mod tests {
         let router = RaftRouter::new(peer_sender, store_sender);
         let dropped_before = RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.get();
 
-        router.send(1, PeerMsg::RaftMessage(new_raft_message(1, 1)));
-        router.send(1, PeerMsg::RaftMessage(new_raft_message(1, 1)));
+        router.send_raft_msg(new_raft_message(1, 1));
+        router.send_raft_msg(new_raft_message(1, 1));
         router.send(1, PeerMsg::Tick);
 
         assert_eq!(
