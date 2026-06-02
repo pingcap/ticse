@@ -779,7 +779,7 @@ impl<L: LockManager> LockWaitQueues<L> {
     }
 
     pub fn apply_lock_state_updates(&self, updates: Vec<LockStateUpdate>) {
-        let mut update_wait_for_events = vec![];
+        let mut update_events = vec![];
         let mut pending_wakeups = vec![];
 
         // First collect waiter refreshes and pending-upgrader wakeups from the shared
@@ -805,7 +805,7 @@ impl<L: LockManager> LockWaitQueues<L> {
                                 ));
                             }
                         }
-                        update_wait_for_events.reserve(key_state.queue.len());
+                        update_events.reserve(key_state.queue.len());
                         for (&token, entry) in key_state.queue.iter() {
                             // This pending upgrader will be removed and finished through
                             // `pending_wakeups` below, so it should not receive a normal
@@ -813,7 +813,7 @@ impl<L: LockManager> LockWaitQueues<L> {
                             if token_to_wake == Some(token) {
                                 continue;
                             }
-                            update_wait_for_events.push(UpdateWaitForEvent {
+                            update_events.push(UpdateWaitForEvent {
                                 token,
                                 start_ts: entry.parameters.start_ts,
                                 is_first_lock: entry.parameters.is_first_lock,
@@ -847,8 +847,8 @@ impl<L: LockManager> LockWaitQueues<L> {
             }
         }
 
-        if !update_wait_for_events.is_empty() {
-            self.inner.lock_mgr.update_wait_for(update_wait_for_events);
+        if !update_events.is_empty() {
+            self.inner.lock_mgr.update_wait_for(update_events);
         }
 
         for (key, token, wakeup_kind) in pending_wakeups {
