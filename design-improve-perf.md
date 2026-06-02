@@ -363,12 +363,8 @@ Additional edge conditions to handle explicitly:
       - inflight converges to 0 after draining and dropping all senders.
       - `Disconnected` priority over `Full` remains (see `test_loose_memory_bounded_disconnected_beats_full`).
       - oversize message (`bytes > cap_bytes`) returns `Full`/`Disconnected` deterministically.
-    - The existing failpoint `loose_memory_bounded_sender_check_interval` is currently tied to the
-      shard-scan admission check. Under the budget model, either:
-      - repurpose it to force `preferred_chunk_size = 1` and `flush_threshold = 1` (maximizing slow
-        paths for testing), or
-      - delete the failpoint and adjust tests to use deterministic budget behavior.
-      The preference is to repurpose it to avoid breaking downstream failpoint-based tests.
+    - Use small `preferred_chunk_size` arguments, for example `1`, to force deterministic budget
+      behavior without a failpoint.
 3. Production sanity:
     - Confirm `PeerMsg::RaftMessage` drop metric does not increase at low load.
     - Confirm `notify_memory_limit` default (`AbsoluteOrPercentSize::Percent(10.0)` in

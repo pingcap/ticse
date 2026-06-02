@@ -325,7 +325,7 @@ impl LooseMemoryBoundedState {
         Self {
             remaining_bytes: CachePadded::new(AtomicU64::new(cap_bytes)),
             cap_bytes,
-            preferred_chunk_size: loose_memory_bounded_preferred_chunk_size(preferred_chunk_size),
+            preferred_chunk_size: preferred_chunk_size.max(1) as u64,
         }
     }
 
@@ -396,12 +396,6 @@ impl LooseMemoryBoundedState {
     fn refund_flush_threshold(&self) -> u64 {
         self.preferred_chunk_size
     }
-}
-
-#[inline]
-fn loose_memory_bounded_preferred_chunk_size(preferred_chunk_size: usize) -> u64 {
-    fail_point!("loose_memory_bounded_sender_check_interval", |_| 1u64);
-    preferred_chunk_size.max(1) as u64
 }
 
 /// A sender of an unbounded channel with a loose byte-based admission limit.
@@ -681,28 +675,8 @@ mod tests {
     };
 
     use crossbeam::channel::*;
-    #[cfg(feature = "failpoints")]
-    use fail::{cfg, remove};
 
     use crate::time::Instant;
-
-    #[cfg(feature = "failpoints")]
-    struct ScopedFailPoint(&'static str);
-
-    #[cfg(feature = "failpoints")]
-    impl ScopedFailPoint {
-        fn new(name: &'static str, actions: &str) -> Self {
-            cfg(name, actions).unwrap();
-            Self(name)
-        }
-    }
-
-    #[cfg(feature = "failpoints")]
-    impl Drop for ScopedFailPoint {
-        fn drop(&mut self) {
-            remove(self.0);
-        }
-    }
 
     #[test]
     fn test_bounded() {
@@ -1017,13 +991,9 @@ mod tests {
         assert_eq!(observer.inflight_bytes(), 0);
     }
 
-    #[cfg(feature = "failpoints")]
     #[test]
-    fn test_loose_memory_bounded_failpoint_check_interval() {
-        let _guard =
-            ScopedFailPoint::new("loose_memory_bounded_sender_check_interval", "return(0)");
-
-        let (tx, _rx) = super::loose_memory_bounded(1, 64);
+    fn test_loose_memory_bounded_preferred_chunk_size_argument() {
+        let (tx, _rx) = super::loose_memory_bounded(1, 1);
         tx.try_send_accounted(1, 1).unwrap();
         assert_eq!(tx.try_send_accounted(2, 1), Err(TrySendError::Full(2)));
     }

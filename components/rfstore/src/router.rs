@@ -178,7 +178,7 @@ impl RaftStoreRouter for RaftRouter {
                 RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.inc();
             }
             Err(TrySendError::Disconnected((_, msg))) => {
-                warn!("send failed, peer sender disconnected"; "region_id" => region_id, "msg_type" => msg.type_str())
+                warn!("send failed, peer sender disconnected"; "region_id" => region_id, "msg_type" => msg.type_str());
                 RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.inc();
             }
         }

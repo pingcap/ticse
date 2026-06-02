@@ -162,41 +162,40 @@ Notes:
 * `inflight_bytes` must never underflow. Sender-side rollback and receiver-side decrement should
   debug-assert that the previous value is >= `bytes` (and can defensively clamp to 0 if violated).
 
-#### Admission algorithm and `check_interval`
+#### Admission algorithm and `preferred_chunk_size`
 
-The goal is to avoid an atomic load/compare on every send (similar spirit to the count-based
-`LooseBoundedSender` which calls `len()` only once per interval).
+The goal is to avoid a shared atomic reservation on every small send while still bounding the total
+reserved backlog memory.
 
-* Each sender clone keeps a per-sender `tried_cnt: Cell<usize>`.
-* A constant `CHECK_INTERVAL` (default 8), with a failpoint override
-  `loose_memory_bounded_sender_check_interval` for tests.
+* Each sender clone keeps sender-local reserved credit.
+* `preferred_chunk_size` controls the target size of sender-side credit refills and receiver-side
+  refund flushes. Tests can pass a small value, for example `1`, to exercise the slow path
+  deterministically.
 
 For each `try_send_accounted(t, bytes)`:
 
 1. If `cap_bytes == 0` or `bytes == 0`, bypass accounting and just `send` unaccounted.
 2. Otherwise:
-   * Increment `tried_cnt`.
-   * Only when `tried_cnt >= CHECK_INTERVAL`, read `inflight_bytes` (Relaxed) and compare with
-     `cap_bytes`.
-     * If `inflight_bytes >= cap_bytes`, reject with `TrySendError::Full(t)` **unless** the channel
-       is already disconnected, in which case return `TrySendError::Disconnected(t)`.
-     * If accepted, reset `tried_cnt` to 1.
-3. If accepted, increment `inflight_bytes += bytes` (fetch_add, Relaxed), then send `Tracked { msg:
-   t, bytes }` via the underlying unbounded channel.
-   * If the send fails due to disconnect, roll back the counter (fetch_sub, Relaxed) and return
+   * Consume sender-local credit when enough is available.
+   * Otherwise reserve a shared chunk from the remaining byte budget. Small sends reserve up to
+     `preferred_chunk_size`; oversized sends reserve their exact byte size.
+   * If no shared budget remains, reject with `TrySendError::Full(t)` **unless** the channel is
+     already disconnected, in which case return `TrySendError::Disconnected(t)`.
+3. If accepted, send `Tracked { msg: t, bytes }` via the underlying unbounded channel.
+   * If the send fails due to disconnect, return the consumed bytes to sender-local credit and return
      `TrySendError::Disconnected(t)`.
 
 This is a *loose* bound:
 
-* Between checks, additional raft messages can be admitted even if the counter has passed the cap.
-* Overshoot is bounded by the same factors as count-based `loose_bounded`: each sender clone can
-  admit up to `(CHECK_INTERVAL - 1)` additional accounted messages between checks. In rfstore, the
-  per-message accounted bytes are typically bounded by `raft_max_size_per_msg` (default 1 MiB in
-  `components/rfstore/src/store/config.rs`).
+* Sender-local credit can stay reserved until it is consumed or the sender is dropped.
+* The amount of stranded sender-local credit is bounded by `preferred_chunk_size` per sender clone
+  for normal small messages. In rfstore, the per-message accounted bytes are typically bounded by
+  `raft_max_size_per_msg` (default 1 MiB in `components/rfstore/src/store/config.rs`).
 
   Because `RaftRouter` is cloned widely across rfstore, the number of sender clones can be larger
-  than the number of threads actively sending raft messages. The cap should be sized with this
-  looseness in mind; the goal is to prevent unbounded growth and OOM, not to provide a tight cap.
+  than the number of threads actively sending raft messages. The cap and `preferred_chunk_size`
+  should be sized with this looseness in mind; the goal is to prevent unbounded growth and OOM, not
+  to provide a tight cap.
 
 ### 2) Raft message byte estimation
 
@@ -337,13 +336,13 @@ Unit tests (tikv_util):
     actually received.
   * `bytes == 0` bypasses accounting and never rejects.
   * Disconnect path rolls back inflight bytes.
-  * Failpoint override for `check_interval` works.
+  * Small `preferred_chunk_size` forces deterministic near-cap behavior.
   * When disconnected, `try_send_accounted` returns `Disconnected` (never `Full`).
 
 Integration tests (rfstore):
 
-* Construct a `RaftBatchSystem` with a very small `notify_memory_limit` (and enable the
-  `loose_memory_bounded_sender_check_interval` failpoint to force checking every send). Inject a
+* Construct a `RaftBatchSystem` with a very small `notify_memory_limit` and small
+  `preferred_chunk_size` to force frequent budget refills. Inject a
   burst of `PeerMsg::RaftMessage` with non-empty entries and assert:
   * `rfstore_raft_router_raft_message_dropped_total` increases.
   * `rfstore_raft_router_raft_message_inflight_bytes` stays within a small multiple of the cap.

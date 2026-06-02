@@ -7,7 +7,6 @@ use std::{
 };
 
 use concurrency_manager::ConcurrencyManager;
-use crossbeam::channel::TrySendError;
 use health_controller::HealthController;
 use kvengine::dfs::Dfs;
 use kvproto::metapb;
@@ -28,24 +27,11 @@ use test_rfstore::{
 };
 use tikv_util::{
     config::{ReadableDuration, VersionTrack},
-    mpsc,
     worker::{Builder as WorkerBuilder, LazyWorker},
 };
 
-use crate::cases::FailpointGuard;
-
 const TICK_EVENT_TIMEOUT_MULTIPLIER: u32 = 10;
 const CONFIG_UPDATE_TIMEOUT: Duration = Duration::from_secs(5);
-
-#[test]
-fn test_loose_memory_bounded_sender_check_interval_failpoint() {
-    let _guard =
-        FailpointGuard::new().cfg("loose_memory_bounded_sender_check_interval", "return(0)");
-
-    let (tx, _rx) = mpsc::loose_memory_bounded(1, 1);
-    tx.try_send_accounted(1u64, 1).unwrap();
-    assert_eq!(tx.try_send_accounted(2, 1), Err(TrySendError::Full(2)));
-}
 
 #[test]
 fn test_rfstore_online_config() {
