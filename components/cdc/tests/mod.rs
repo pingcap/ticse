@@ -186,12 +186,16 @@ pub fn subscribe_until_initialized(
     context: &str,
 ) {
     let region_id = req.get_region_id();
+    let request_id = req.get_request_id();
     let timer = Instant::now();
     loop {
         block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
         let mut events = receive_event(false).events.to_vec();
         assert_eq!(events.len(), 1);
-        match events.pop().unwrap().event.unwrap() {
+        let event = events.pop().unwrap();
+        assert_eq!(event.get_region_id(), region_id, "{:?}", event);
+        assert_eq!(event.get_request_id(), request_id, "{:?}", event);
+        match event.event.unwrap() {
             Event_oneof_event::Entries(es) => {
                 assert!(es.entries.len() == 1, "{:?}", es);
                 let e = &es.entries[0];
