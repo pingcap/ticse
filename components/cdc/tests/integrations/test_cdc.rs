@@ -285,66 +285,6 @@ fn test_cdc_basic() {
 }
 
 #[test]
-#[ignore = "Raw KV API not supported in cloud engine"]
-fn test_cdc_rawkv_basic() {
-    let mut suite = TestSuite::new(1, ApiVersion::V2);
-
-    let region_id = 1001;
-    // rawkv
-    let mut req = suite.new_changedata_request(region_id);
-    req.set_kv_api(ChangeDataRequestKvApi::RawKv);
-    let (mut req_tx, _event_feed_wrap, receive_event) =
-        new_event_feed(suite.get_region_cdc_client(region_id));
-    subscribe_until_initialized(
-        &mut req_tx,
-        receive_event.as_ref(),
-        &req,
-        "test_cdc_rawkv_basic initial subscribe",
-    );
-    // Sleep a while to make sure the stream is registered.
-    sleep_ms(1000);
-    // There must be a delegate.
-    let scheduler = suite.endpoints.values().next().unwrap().clone();
-    scheduler
-        .schedule(Task::Validate(Validate::Region(
-            region_id,
-            Box::new(|delegate| {
-                let d = delegate.unwrap();
-                assert_eq!(d.downstreams().len(), 1);
-            }),
-        )))
-        .unwrap();
-
-    // If tikv enable ApiV2, raw key needs to start with 'r';
-    let (k, v) = (b"rkey1".to_vec(), b"value".to_vec());
-    suite.must_kv_put(region_id, k, v);
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1, "{:?}", events);
-
-    match events.pop().unwrap().event.unwrap() {
-        Event_oneof_event::Entries(entries) => {
-            assert_eq!(entries.entries.len(), 1);
-            assert_eq!(entries.entries[0].get_type(), EventLogType::Committed);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
-
-    // boundary case
-    let (k, v) = (b"r\0".to_vec(), b"value".to_vec());
-    suite.must_kv_put(region_id, k, v);
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1, "{:?}", events);
-
-    match events.pop().unwrap().event.unwrap() {
-        Event_oneof_event::Entries(entries) => {
-            assert_eq!(entries.entries.len(), 1);
-            assert_eq!(entries.entries[0].get_type(), EventLogType::Committed);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
-}
-
-#[test]
 fn test_cdc_not_leader() {
     test_kv_format_impl!(test_cdc_not_leader_impl<ApiV2>);
 }
@@ -691,69 +631,6 @@ fn test_cdc_scan_impl<F: KvFormat>() {
         other => panic!("unknown event {:?}", other),
     }
     assert_eq!(events.len(), 1, "{:?}", events);
-    match events.pop().unwrap().event.unwrap() {
-        // Then it outputs Initialized event.
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 1, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
-
-    event_feed_wrap.replace(None);
-    suite.stop();
-}
-
-#[test]
-#[ignore = "RAW KV API wasn't suupported by Test Cloud Enigne."]
-fn test_cdc_rawkv_scan() {
-    let mut suite = TestSuite::new(3, ApiVersion::V2);
-
-    let (k1, v1) = (b"rkey1".to_vec(), b"value1".to_vec());
-    suite.must_kv_put(1, k1, v1);
-
-    let (k2, v2) = (b"rkey2".to_vec(), b"value2".to_vec());
-    suite.must_kv_put(1, k2, v2);
-
-    let ts = block_on(suite.cluster.pd_client().get_tso()).unwrap();
-    suite.flush_causal_timestamp_for_region(1);
-
-    let (k3, v3) = (b"rkey3".to_vec(), b"value3".to_vec());
-    suite.must_kv_put(1, k3.clone(), v3.clone());
-
-    let (k4, v4) = (b"rkey4".to_vec(), b"value4".to_vec());
-    suite.must_kv_put(1, k4.clone(), v4.clone());
-
-    let mut req = suite.new_changedata_request(1);
-    req.set_kv_api(ChangeDataRequestKvApi::RawKv);
-    req.set_checkpoint_ts(ts.into_inner());
-    let (mut req_tx, event_feed_wrap, receive_event) =
-        new_event_feed(suite.get_region_cdc_client(1));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    let mut events = receive_event(false).events.to_vec();
-    if events.len() == 1 {
-        events.extend(receive_event(false).events.into_iter());
-    }
-    assert_eq!(events.len(), 2, "{:?}", events);
-
-    match events.remove(0).event.unwrap() {
-        // Batch size is set to 3.
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 2, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Committed, "{:?}", es);
-            assert_eq!(e.key, k3, "{:?}", es);
-            assert_eq!(e.value, v3, "{:?}", es);
-
-            let e = &es.entries[1];
-            assert_eq!(e.get_type(), EventLogType::Committed, "{:?}", es);
-            assert_eq!(e.key, k4, "{:?}", es);
-            assert_eq!(e.value, v4, "{:?}", es);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
-
     match events.pop().unwrap().event.unwrap() {
         // Then it outputs Initialized event.
         Event_oneof_event::Entries(es) => {
