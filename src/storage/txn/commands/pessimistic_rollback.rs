@@ -115,7 +115,10 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for PessimisticRo
                                 .remove_lock(&self.start_ts)
                                 .map_err(crate::storage::mvcc::Error::from)?;
                             if shared_locks.is_empty() {
-                                Ok(txn.unlock_shared_lock_wrapper(key, TimeStamp::zero()))
+                                txn.lock_updates.push(
+                                    crate::storage::mvcc::LockStateUpdate::Deleted(key.clone()),
+                                );
+                                Ok(txn.unlock_key(key, true, TimeStamp::zero()))
                             } else {
                                 txn.put_shared_locks(key, &shared_locks, false);
                                 Ok(None)
@@ -146,7 +149,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for PessimisticRo
             }
         };
 
-        let lock_state_updates = txn.take_lock_state_updates();
+        let lock_updates = txn.take_lock_updates();
         let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
         write_data.set_req_type(ReqType::PessimisticRollback);
@@ -160,7 +163,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for PessimisticRo
             lock_info: vec![],
             released_locks,
             new_acquired_locks: vec![],
-            lock_state_updates,
+            lock_updates,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
             known_txn_status: vec![],

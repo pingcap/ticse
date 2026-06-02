@@ -794,7 +794,7 @@ impl<K: PrewriteKind> Prewriter<K> {
             // If an error (KeyIsLocked or WriteConflict) occurs before, these lock guards
             // are dropped along with `txn` automatically.
             let lock_guards = txn.take_guards();
-            let lock_state_updates = txn.take_lock_state_updates();
+            let lock_updates = txn.take_lock_updates();
             let backup_ts_checked = txn.take_checked_backup_ts();
             let mut to_be_write = WriteData::new(txn.into_modifies(), extra, backup_ts_checked);
             to_be_write.set_disk_full_opt(self.ctx.get_disk_full_opt());
@@ -807,7 +807,7 @@ impl<K: PrewriteKind> Prewriter<K> {
                 lock_info: vec![],
                 released_locks,
                 new_acquired_locks: vec![],
-                lock_state_updates,
+                lock_updates,
                 lock_guards,
                 response_policy: ResponsePolicy::OnApplied,
                 known_txn_status: if !one_pc_commit_ts.is_zero() {
@@ -825,7 +825,7 @@ impl<K: PrewriteKind> Prewriter<K> {
                     one_pc_commit_ts: TimeStamp::zero(),
                 },
             };
-            let lock_state_updates = txn.take_lock_state_updates();
+            let lock_updates = txn.take_lock_updates();
             WriteResult {
                 ctx: self.ctx,
                 to_be_write: WriteData::default(),
@@ -834,7 +834,7 @@ impl<K: PrewriteKind> Prewriter<K> {
                 lock_info: vec![],
                 released_locks: ReleasedLocks::new(),
                 new_acquired_locks: vec![],
-                lock_state_updates,
+                lock_updates,
                 lock_guards: vec![],
                 response_policy: ResponsePolicy::OnApplied,
                 known_txn_status: vec![],

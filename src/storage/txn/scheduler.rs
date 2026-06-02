@@ -1560,16 +1560,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             .update_lock_wait(new_acquired_locks);
     }
 
-    fn on_lock_state_updates(
-        &self,
-        lock_state_updates: Vec<crate::storage::mvcc::LockStateUpdate>,
-    ) {
-        if lock_state_updates.is_empty() || self.inner.lock_wait_queues.is_empty() {
+    fn on_lock_state_updates(&self, lock_updates: Vec<crate::storage::mvcc::LockStateUpdate>) {
+        if lock_updates.is_empty() || self.inner.lock_wait_queues.is_empty() {
             return;
         }
         self.inner
             .lock_wait_queues
-            .apply_lock_state_updates(lock_state_updates);
+            .apply_lock_state_updates(lock_updates);
     }
 
     fn wake_up_legacy_pessimistic_locks(
@@ -1806,7 +1803,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             lock_info,
             released_locks,
             new_acquired_locks,
-            lock_state_updates,
+            lock_updates,
             lock_guards,
             response_policy,
             known_txn_status,
@@ -1867,8 +1864,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             }
         }
 
-        if !lock_state_updates.is_empty() {
-            scheduler.on_lock_state_updates(lock_state_updates);
+        if !lock_updates.is_empty() {
+            scheduler.on_lock_state_updates(lock_updates);
         }
 
         let woken_up_resumable_entries = if !released_locks.is_empty() {
