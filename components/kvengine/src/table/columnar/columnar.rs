@@ -1350,34 +1350,57 @@ impl ColumnBuffer {
         }
     }
 
-    fn append_fixed_width_serialized<const WIDTH: usize, F>(&self, buf: &mut Vec<u8>, mut encode: F)
-    where
-        F: FnMut([u8; 8]) -> [u8; WIDTH],
+    fn append_fixed_width_serialized<const SRC_WIDTH: usize, const DST_WIDTH: usize, F>(
+        &self,
+        buf: &mut Vec<u8>,
+        mut encode: F,
+    ) where
+        F: FnMut([u8; SRC_WIDTH]) -> [u8; DST_WIDTH],
     {
-        debug_assert_eq!(self.fixed_size, 8);
+        debug_assert!(
+            self.fixed_size == SRC_WIDTH || self.fixed_size == 0,
+            "unexpected fixed_size {} for src width {}",
+            self.fixed_size,
+            SRC_WIDTH
+        );
         let start = buf.len();
-        buf.resize(start + self.length() * WIDTH, 0);
+        buf.resize(start + self.length() * DST_WIDTH, 0);
         let out = &mut buf[start..];
         if self.nullable {
-            for ((src, dst), is_null) in self
-                .data_buf
-                .chunks_exact(8)
-                .zip(out.chunks_exact_mut(WIDTH))
-                .zip(self.nulls.iter())
-            {
-                if *is_null == 1 {
-                    continue;
+            if self.fixed_size == SRC_WIDTH {
+                for ((src, dst), is_null) in self
+                    .data_buf
+                    .chunks_exact(SRC_WIDTH)
+                    .zip(out.chunks_exact_mut(DST_WIDTH))
+                    .zip(self.nulls.iter())
+                {
+                    if *is_null == 1 {
+                        continue;
+                    }
+                    let src: [u8; SRC_WIDTH] = src.try_into().unwrap();
+                    dst.copy_from_slice(&encode(src));
                 }
-                let src: [u8; 8] = src.try_into().unwrap();
-                dst.copy_from_slice(&encode(src));
+            } else {
+                let mut data_offset = 0;
+                for (idx, dst) in out.chunks_exact_mut(DST_WIDTH).enumerate() {
+                    if self.nulls[idx] == 1 {
+                        continue;
+                    }
+                    let src: [u8; SRC_WIDTH] = self.data_buf[data_offset..data_offset + SRC_WIDTH]
+                        .try_into()
+                        .unwrap();
+                    dst.copy_from_slice(&encode(src));
+                    data_offset += SRC_WIDTH;
+                }
+                debug_assert_eq!(data_offset, self.data_buf.len());
             }
         } else {
             for (src, dst) in self
                 .data_buf
-                .chunks_exact(8)
-                .zip(out.chunks_exact_mut(WIDTH))
+                .chunks_exact(SRC_WIDTH)
+                .zip(out.chunks_exact_mut(DST_WIDTH))
             {
-                let src: [u8; 8] = src.try_into().unwrap();
+                let src: [u8; SRC_WIDTH] = src.try_into().unwrap();
                 dst.copy_from_slice(&encode(src));
             }
         }
@@ -1399,25 +1422,13 @@ impl ColumnBuffer {
             buf.extend_from_slice(&self.nulls);
         }
         match tp {
-            FieldTypeTp::NewDecimal => {
-                let null_bytes: &'static [u8] = match column_len {
-                    0..=9 => &[0; 4],
-                    10..=18 => &[0; 8],
-                    19..=38 => &[0; 16],
-                    39..=65 => &[0; 32],
-                    _ => panic!("unsupported precision: {}", column_len),
-                };
-                for idx in 0..self.length() {
-                    match self.get_value(idx) {
-                        Some(v) => {
-                            buf.extend_from_slice(v);
-                        }
-                        None => {
-                            buf.extend_from_slice(null_bytes);
-                        }
-                    }
-                }
-            }
+            FieldTypeTp::NewDecimal => match column_len {
+                0..=9 => self.append_fixed_width_serialized::<4, 4, _>(buf, |src| src),
+                10..=18 => self.append_fixed_width_serialized::<8, 8, _>(buf, |src| src),
+                19..=38 => self.append_fixed_width_serialized::<16, 16, _>(buf, |src| src),
+                39..=65 => self.append_fixed_width_serialized::<32, 32, _>(buf, |src| src),
+                _ => panic!("unsupported precision: {}", column_len),
+            },
             FieldTypeTp::String
             | FieldTypeTp::VarChar
             | FieldTypeTp::VarString
@@ -1442,33 +1453,33 @@ impl ColumnBuffer {
             }
             FieldTypeTp::Tiny => {
                 if is_unsigned {
-                    self.append_fixed_width_serialized::<1, _>(buf, |src| {
+                    self.append_fixed_width_serialized::<8, 1, _>(buf, |src| {
                         (u64::from_le_bytes(src) as u8).to_le_bytes()
                     });
                 } else {
-                    self.append_fixed_width_serialized::<1, _>(buf, |src| {
+                    self.append_fixed_width_serialized::<8, 1, _>(buf, |src| {
                         (i64::from_le_bytes(src) as i8).to_le_bytes()
                     });
                 }
             }
             FieldTypeTp::Short => {
                 if is_unsigned {
-                    self.append_fixed_width_serialized::<2, _>(buf, |src| {
+                    self.append_fixed_width_serialized::<8, 2, _>(buf, |src| {
                         (u64::from_le_bytes(src) as u16).to_le_bytes()
                     });
                 } else {
-                    self.append_fixed_width_serialized::<2, _>(buf, |src| {
+                    self.append_fixed_width_serialized::<8, 2, _>(buf, |src| {
                         (i64::from_le_bytes(src) as i16).to_le_bytes()
                     });
                 }
             }
             FieldTypeTp::Int24 | FieldTypeTp::Long => {
                 if is_unsigned {
-                    self.append_fixed_width_serialized::<4, _>(buf, |src| {
+                    self.append_fixed_width_serialized::<8, 4, _>(buf, |src| {
                         (u64::from_le_bytes(src) as u32).to_le_bytes()
                     });
                 } else {
-                    self.append_fixed_width_serialized::<4, _>(buf, |src| {
+                    self.append_fixed_width_serialized::<8, 4, _>(buf, |src| {
                         (i64::from_le_bytes(src) as i32).to_le_bytes()
                     });
                 }
@@ -1485,7 +1496,7 @@ impl ColumnBuffer {
                 buf.extend_from_slice(&self.data_buf);
             }
             FieldTypeTp::Enum => {
-                self.append_fixed_width_serialized::<2, _>(buf, |src| {
+                self.append_fixed_width_serialized::<8, 2, _>(buf, |src| {
                     let i_val = u64::from_le_bytes(src);
                     // In TiFlash, enum16 is used to store enum values, so we need to
                     // convert the value to u16. In TiDB, enum legally can be to u16::MAX.
@@ -1497,12 +1508,12 @@ impl ColumnBuffer {
             }
 
             FieldTypeTp::Float => {
-                self.append_fixed_width_serialized::<4, _>(buf, |src| {
+                self.append_fixed_width_serialized::<8, 4, _>(buf, |src| {
                     (f64::from_le_bytes(src) as f32).to_le_bytes()
                 });
             }
             FieldTypeTp::Year => {
-                self.append_fixed_width_serialized::<2, _>(buf, |src| {
+                self.append_fixed_width_serialized::<8, 2, _>(buf, |src| {
                     (i64::from_le_bytes(src) as u16).to_le_bytes()
                 });
             }
@@ -2255,5 +2266,22 @@ mod test_serialize_for_tiflash {
         col.serialize_for_tiflash(&mut buf, FieldTypeTp::Tiny as i32, false, 0);
 
         assert_eq!(buf, vec![0, 1, 0, 1, 0, 254]);
+    }
+
+    #[test]
+    fn test_serialize_for_tiflash_decimal_preserves_null_map() {
+        let mut col = ColumnBuffer::new(1, 0, true);
+        col.push_value(&[1; 16]);
+        col.push_null();
+        col.push_value(&[2; 16]);
+
+        let mut buf = Vec::new();
+        col.serialize_for_tiflash(&mut buf, FieldTypeTp::NewDecimal as i32, false, 20);
+
+        let mut expected = vec![0, 1, 0];
+        expected.extend_from_slice(&[1; 16]);
+        expected.extend_from_slice(&[0; 16]);
+        expected.extend_from_slice(&[2; 16]);
+        assert_eq!(buf, expected);
     }
 }
