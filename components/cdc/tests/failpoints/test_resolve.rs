@@ -26,6 +26,7 @@ fn test_stale_resolver_impl<F: KvFormat>() {
 
     // Close previous connection and open a new one twice time
     let region = suite.cluster.get_region(&[]);
+    suite.cluster.wait_region_info_ready(&region);
     let req = suite.new_changedata_request(region.get_id());
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region.get_id()));
@@ -141,6 +142,7 @@ fn test_region_error() {
     suite.cluster.must_split(&region, b"k1");
     // Subscribe source region
     let source = suite.cluster.get_region(b"k0");
+    suite.cluster.wait_region_info_ready(&source);
     let mut req = suite.new_changedata_request(region.get_id());
     req.region_id = source.get_id();
     req.set_region_epoch(source.get_region_epoch().clone());
@@ -149,6 +151,7 @@ fn test_region_error() {
     block_on(source_tx.send((req.clone(), WriteFlags::default()))).unwrap();
     // Subscribe target region
     let target = suite.cluster.get_region(b"k2");
+    suite.cluster.wait_region_info_ready(&target);
     req.region_id = target.get_id();
     req.set_region_epoch(target.get_region_epoch().clone());
     let (mut target_tx, target_wrap, target_event) =
