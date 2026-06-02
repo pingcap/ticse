@@ -16,7 +16,7 @@ use kvengine::{
     table::{
         columnar::ColumnarMetaCache,
         fts::{FtsCache, FtsDeltaCache},
-        sstable::{BlockCache, BlockCacheType},
+        sstable::{BlockCache, BlockCacheType, TableFilterCache},
     },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
 };
@@ -2485,6 +2485,7 @@ impl<'a> DagTest<'a> {
             dfs: cluster.get_dfs().unwrap(),
             master_key,
             block_cache,
+            filter_cache: TableFilterCache::default(),
             vector_index_cache: None,
             columnar_file_cache: None,
             fts_cache: FtsCache::disabled(),

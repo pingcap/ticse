@@ -37,7 +37,7 @@ use kvengine::{
         },
         fts::{FtsCache, FtsDeltaCache},
         schema_file::{Schema, SchemaBuf, build_schema_file},
-        sstable::{BlockCache, BlockCacheType},
+        sstable::{BlockCache, BlockCacheType, TableFilterCache},
     },
 };
 use kvenginepb::ChangeSet;
@@ -675,6 +675,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
         dfs: dfs.clone(),
         master_key,
         block_cache: BlockCache::None,
+        filter_cache: TableFilterCache::default(),
         vector_index_cache: None,
         columnar_file_cache: None,
         fts_cache: FtsCache::disabled(),
@@ -1291,6 +1292,7 @@ fn test_columnar_ia_file() {
         dfs: dfs.clone(),
         master_key,
         block_cache: BlockCache::None,
+        filter_cache: TableFilterCache::default(),
         vector_index_cache: None,
         columnar_file_cache: None,
         fts_cache: FtsCache::disabled(),

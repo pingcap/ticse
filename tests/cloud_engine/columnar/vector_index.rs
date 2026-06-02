@@ -24,7 +24,7 @@ use kvengine::{
         },
         fts::{FtsCache, FtsDeltaCache},
         schema_file::{Schema, SchemaBuf, build_schema_file},
-        sstable::BlockCache,
+        sstable::{BlockCache, TableFilterCache},
         vector_index::{VIRTUAL_DISTANCE_COLUMN_ID, VectorIndexCache, VectorIndexConfig},
     },
 };
@@ -254,6 +254,7 @@ fn test_build_vector_index() {
         dfs: dfs.clone(),
         master_key: kvengine.get_master_key(),
         block_cache: BlockCache::None,
+        filter_cache: TableFilterCache::default(),
         vector_index_cache: Some(vector_index_cache.clone()),
         columnar_file_cache: None,
         fts_cache: FtsCache::disabled(),

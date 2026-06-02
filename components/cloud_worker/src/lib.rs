@@ -44,7 +44,7 @@ use kvengine::{
     table::{
         ChecksumType,
         columnar::ColumnarMetaCache,
-        sstable::{BlockCache, BlockCacheType},
+        sstable::{BlockCache, BlockCacheType, TableFilterCache},
     },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig},
 };
@@ -228,6 +228,7 @@ fn start_server_impl(
         config.cop_block_cache_size.0,
         config.cop_block_size.0 as usize,
     );
+    let table_filter_cache = TableFilterCache::default();
     let columnar_meta_cache = ColumnarMetaCache::default();
 
     let addr = config.addr.parse().expect("Unable to parse socket address");
@@ -434,6 +435,7 @@ fn start_server_impl(
         quota_limiter: Arc::new(QuotaLimiter::default()),
         memory_limiter,
         block_cache,
+        table_filter_cache,
         columnar_meta_cache,
         schema_files: Some(Arc::new(DashMap::new())),
         coprocessor_limiter,

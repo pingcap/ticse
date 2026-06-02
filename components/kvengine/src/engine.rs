@@ -48,7 +48,7 @@ use crate::{
         file::FdCache,
         memtable::{CfTable, CfTableCore},
         schema_file::SchemaFile,
-        sstable::{BlockCache, MAGIC_NUMBER, parse_file_id},
+        sstable::{BlockCache, MAGIC_NUMBER, TableFilterCache, parse_file_id},
         tiny_meta::{MetaPackReader, MetaPackScheduler},
     },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, parse_txn_chunk_id},
@@ -141,6 +141,9 @@ impl Engine {
         } else {
             None
         };
+        let table_filter_cache = TableFilterCache::from_configured_capacity(
+            config.table_filter_cache_capacity.as_memory_size(),
+        );
         let columnar_meta_cache =
             ColumnarMetaCache::new(config.columnar_meta_cache_capacity.as_memory_size());
         let (flush_tx, flush_rx) = mpsc::unbounded();
@@ -176,6 +179,7 @@ impl Engine {
             cache,
             fd_cache,
             value_cache,
+            table_filter_cache,
             columnar_meta_cache: columnar_meta_cache.clone(),
             comp_client: CompactionClient::new(
                 fs.clone(),
@@ -473,6 +477,7 @@ pub struct EngineCore {
     pub(crate) cache: BlockCache,
     pub(crate) fd_cache: FdCache,
     pub(crate) value_cache: Option<ValueCache>,
+    pub(crate) table_filter_cache: TableFilterCache,
     pub(crate) columnar_meta_cache: ColumnarMetaCache,
     pub comp_client: CompactionClient,
     pub(crate) id_allocator: Arc<dyn IdAllocator>,

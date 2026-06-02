@@ -16,6 +16,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use kvenginepb::TableCreate;
+use quick_cache::sync::GuardResult;
 use schema::schema::StorageClass;
 use tikv_util::sys::SysQuota;
 use xorf::{BinaryFuse8, Filter};
@@ -39,8 +40,111 @@ use crate::{
 
 // higher level ttl is longer than lower level.
 const IDX_TTL_LEVELS: [u64; 4] = [60 * 8, 60 * 4, 60 * 2, 60];
-const FILTER_TTL_LEVELS: [u64; 4] = [60 * 2, 60, 30, 15];
 const SMALL_VALUE_SIZE: u64 = 96;
+const TABLE_FILTER_CACHE_SHARDS_PER_CORE: usize = 16;
+const TABLE_FILTER_CACHE_MIN_CAPACITY: u64 = 64 * 1024 * 1024;
+const TABLE_FILTER_CACHE_DEFAULT_RATIO_DENOMINATOR: u64 = 200; // 0.5% of system memory.
+const ESTIMATED_TABLE_FILTER_SIZE: u64 = 16 * 1024;
+const TABLE_FILTER_CACHE_KEY_SIZE: u64 = std::mem::size_of::<TableFilterCacheKey>() as u64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+struct TableFilterCacheKey {
+    file_id: u64,
+    start_off: u64,
+    end_off: u64,
+    filter_size: u64,
+}
+
+impl TableFilterCacheKey {
+    fn new(file_id: u64, start_off: u64, end_off: u64, filter_size: u64) -> Self {
+        Self {
+            file_id,
+            start_off,
+            end_off,
+            filter_size,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TableFilterCacheWeighter;
+
+impl quick_cache::Weighter<TableFilterCacheKey, Arc<BinaryFuse8>> for TableFilterCacheWeighter {
+    fn weight(&self, key: &TableFilterCacheKey, _: &Arc<BinaryFuse8>) -> u64 {
+        key.filter_size + TABLE_FILTER_CACHE_KEY_SIZE
+    }
+}
+
+#[derive(Clone)]
+pub struct TableFilterCache {
+    cache: Arc<
+        quick_cache::sync::Cache<
+            TableFilterCacheKey,
+            Arc<BinaryFuse8>,
+            TableFilterCacheWeighter,
+            quick_cache::DefaultHashBuilder,
+        >,
+    >,
+}
+
+impl Default for TableFilterCache {
+    fn default() -> Self {
+        TableFilterCache::new(default_table_filter_cache_capacity())
+    }
+}
+
+fn default_table_filter_cache_capacity() -> u64 {
+    (SysQuota::memory_limit_in_bytes() / TABLE_FILTER_CACHE_DEFAULT_RATIO_DENOMINATOR)
+        .max(TABLE_FILTER_CACHE_MIN_CAPACITY)
+}
+
+impl TableFilterCache {
+    pub(crate) fn from_configured_capacity(max_capacity: u64) -> Self {
+        Self::new(max_capacity.max(TABLE_FILTER_CACHE_MIN_CAPACITY))
+    }
+
+    pub(crate) fn new(max_capacity: u64) -> Self {
+        let shards =
+            (SysQuota::cpu_cores_quota() as usize).max(1) * TABLE_FILTER_CACHE_SHARDS_PER_CORE;
+        let estimated_items_capacity =
+            (max_capacity / (ESTIMATED_TABLE_FILTER_SIZE + TABLE_FILTER_CACHE_KEY_SIZE)).max(64);
+        let opts = quick_cache::OptionsBuilder::new()
+            .shards(shards)
+            .weight_capacity(max_capacity)
+            .estimated_items_capacity(estimated_items_capacity as usize)
+            .build()
+            .unwrap();
+        let cache = quick_cache::sync::Cache::with_options(
+            opts,
+            TableFilterCacheWeighter,
+            quick_cache::DefaultHashBuilder::default(),
+            quick_cache::sync::DefaultLifecycle::default(),
+        );
+        Self {
+            cache: Arc::new(cache),
+        }
+    }
+
+    fn get_or_insert_with(
+        &self,
+        key: TableFilterCacheKey,
+        init: impl FnOnce() -> Result<Arc<BinaryFuse8>>,
+    ) -> Result<(Arc<BinaryFuse8>, CacheGetOutcome)> {
+        match self.cache.get_value_or_guard(&key, None) {
+            GuardResult::Value(filter) => Ok((filter, CacheGetOutcome::Hit)),
+            GuardResult::Guard(placeholder) => {
+                let filter = init()?;
+                let _ = placeholder.insert(filter.clone());
+                Ok((filter, CacheGetOutcome::Filled))
+            }
+            GuardResult::Timeout => unreachable!(),
+        }
+    }
+
+    fn contains(&self, key: &TableFilterCacheKey) -> bool {
+        self.cache.get(key).is_some()
+    }
+}
 
 /// The SSTable format:
 /// +-------------------+
@@ -321,7 +425,8 @@ impl BoundedDataSet for SsTable {
 pub struct SsTableCore {
     file: Arc<dyn File>,
     cache: BlockCache,
-    filter: TtlCache<BinaryFuse8>,
+    filter_cache: TableFilterCache,
+    filter_cache_key: TableFilterCacheKey,
     start_off: u64,
     end_off: u64,
     footer: Footer,
@@ -418,10 +523,14 @@ impl SsTableCore {
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(smallest_buf.chunk());
         let encryption_key =
             encryption_key.map(|k| k.switch_if_header_mismatch(encryption_ver).unwrap());
+        let filter_cache = ctx.filter_cache.clone();
+        let filter_cache_key =
+            TableFilterCacheKey::new(file.id(), start_off, end_off, footer.aux_index_len() as u64);
         let core = Self {
             file,
             cache,
-            filter: TtlCache::default(),
+            filter_cache,
+            filter_cache_key,
             start_off,
             end_off,
             footer,
@@ -548,7 +657,6 @@ impl SsTableCore {
 
     pub fn expire_cache(&self, level: usize, file_ttl: u64) {
         self.file.expire_open_file(file_ttl);
-        self.filter.expire(FILTER_TTL_LEVELS[level]);
         self.idx.expire(IDX_TTL_LEVELS[level]);
         self.old_idx.expire(IDX_TTL_LEVELS[level]);
     }
@@ -712,13 +820,13 @@ impl SsTableCore {
         ENGINE_SST_FILTER_CACHE_COUNTER_STATIC.access.inc();
         let mut load_duration_secs = None;
         let (filter, outcome) = self
-            .filter
-            .get_with_outcome(|| {
+            .filter_cache
+            .get_or_insert_with(self.filter_cache_key, || {
                 let start = Instant::now();
                 let filter_data = self.read_filter_data_from_file()?;
                 let filter = self.decode_filter(&filter_data)?;
                 load_duration_secs = Some(elapsed_secs(start));
-                Ok::<_, Error>(filter)
+                Ok::<_, Error>(Arc::new(filter))
             })
             .expect("load filter");
         match outcome {
@@ -820,7 +928,7 @@ impl SsTableCore {
     }
 
     pub fn in_mem_filter_size(&self) -> u64 {
-        if self.filter.is_loaded() {
+        if self.filter_cache.contains(&self.filter_cache_key) {
             self.footer.aux_index_len() as u64
         } else {
             0
@@ -1274,6 +1382,7 @@ pub fn new_filename(id: u64, dir: &Path) -> PathBuf {
 pub struct NewSsTableCtx {
     // Input
     pub(crate) tiny_meta: Option<SstTinyMeta>,
+    pub(crate) filter_cache: TableFilterCache,
 
     // Output
     pub(crate) footer_and_properties_data: Option<(Footer, Bytes)>,
@@ -1299,7 +1408,7 @@ pub(crate) mod test_util {
 
     use crate::table::{
         ChecksumType, InnerKey, NO_COMPRESSION, Value, file,
-        sstable::{BlockCache, BlockCacheType, Builder, SsTable},
+        sstable::{BlockCache, BlockCacheType, Builder, NewSsTableCtx, SsTable},
     };
 
     pub(crate) static TEST_ID_ALLOC: std::sync::atomic::AtomicU64 =
@@ -1322,6 +1431,14 @@ pub(crate) mod test_util {
 
     #[maybe_async::both]
     pub(crate) async fn build_test_table_with_kvs(kvs: &Vec<(String, String)>) -> SsTable {
+        build_test_table_with_kvs_and_ctx(kvs, &mut NewSsTableCtx::default()).await
+    }
+
+    #[maybe_async::both]
+    pub(crate) async fn build_test_table_with_kvs_and_ctx(
+        kvs: &Vec<(String, String)>,
+        ctx: &mut NewSsTableCtx,
+    ) -> SsTable {
         let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let mut sst_builder = new_table_builder_for_test(sst_fid);
         let meta = 0u8;
@@ -1338,7 +1455,7 @@ pub(crate) mod test_util {
         sst_builder.finish(0, &mut buf).unwrap();
         let sst_file = file::InMemFile::new(sst_fid, buf.into()).await;
 
-        SsTable::new(Arc::new(sst_file), new_test_cache(), None).unwrap()
+        SsTable::new_with_ctx(Arc::new(sst_file), new_test_cache(), None, ctx).unwrap()
     }
 
     pub(crate) fn new_table_builder_for_test(sst_fid: u64) -> Builder {
@@ -1423,7 +1540,7 @@ pub(crate) mod test_util {
 
 #[cfg(test)]
 mod tests {
-    use std::iter::Iterator as StdIterator;
+    use std::{convert::TryFrom, iter::Iterator as StdIterator};
 
     use bytes::BytesMut;
     use futures::executor::block_on;
@@ -1966,5 +2083,43 @@ mod tests {
             BlockCache::new(cfg.block_cache_type, 1024, 16),
             BlockCache::Quick(_)
         ));
+    }
+
+    #[test]
+    fn test_table_filter_cache_hit_and_fill() {
+        let cache = TableFilterCache::new(4096);
+        let key = TableFilterCacheKey::new(1, 0, 100, 128);
+        let filter = Arc::new(BinaryFuse8::try_from(&vec![1_u64, 2, 3, 4]).unwrap());
+
+        let (_, outcome) = cache
+            .get_or_insert_with(key, || Ok::<_, Error>(filter.clone()))
+            .unwrap();
+        assert_eq!(outcome, CacheGetOutcome::Filled);
+        assert!(cache.contains(&key));
+
+        let (_, outcome) = cache
+            .get_or_insert_with(key, || Ok::<_, Error>(filter.clone()))
+            .unwrap();
+        assert_eq!(outcome, CacheGetOutcome::Hit);
+    }
+
+    #[test]
+    fn test_table_filter_cache_is_bounded() {
+        let cache = TableFilterCache::new(256);
+        let key1 = TableFilterCacheKey::new(1, 0, 100, 128);
+        let key2 = TableFilterCacheKey::new(2, 0, 100, 128);
+        let filter1 = Arc::new(BinaryFuse8::try_from(&vec![1_u64, 2, 3, 4]).unwrap());
+        let filter2 = Arc::new(BinaryFuse8::try_from(&vec![5_u64, 6, 7, 8]).unwrap());
+
+        let (_, outcome) = cache
+            .get_or_insert_with(key1, || Ok::<_, Error>(filter1.clone()))
+            .unwrap();
+        assert_eq!(outcome, CacheGetOutcome::Filled);
+
+        let (_, outcome) = cache
+            .get_or_insert_with(key2, || Ok::<_, Error>(filter2.clone()))
+            .unwrap();
+        assert_eq!(outcome, CacheGetOutcome::Filled);
+        assert!(!(cache.contains(&key1) && cache.contains(&key2)));
     }
 }

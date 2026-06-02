@@ -25,7 +25,7 @@ use kvengine::{
         file::FdCache,
         fts::{FtsCache, FtsDeltaCache},
         schema_file::{Schema, SchemaFile},
-        sstable::BlockCache,
+        sstable::{BlockCache, TableFilterCache},
     },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig},
 };
@@ -436,6 +436,7 @@ async fn request_snapshot_from_shard(
         dfs: ctx.dfs.clone(),
         master_key: master_key.clone(),
         block_cache: BlockCache::None,
+        filter_cache: TableFilterCache::default(),
         vector_index_cache: None,
         columnar_file_cache: None,
         fts_cache: FtsCache::disabled(),

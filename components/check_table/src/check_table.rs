@@ -21,7 +21,7 @@ use kvengine::{
     table::{
         columnar::ColumnarMetaCache,
         fts::{FtsCache, FtsDeltaCache},
-        sstable::BlockCache,
+        sstable::{BlockCache, TableFilterCache},
     },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
 };
@@ -524,6 +524,7 @@ impl BackupReader {
             dfs,
             master_key,
             block_cache: BlockCache::None,
+            filter_cache: TableFilterCache::default(),
             vector_index_cache: None,
             columnar_file_cache: None,
             fts_cache: FtsCache::disabled(),

@@ -27,7 +27,7 @@ use crate::{
         file::File,
         fts::{EDedicatedFile, FtsCache, FtsLevels, PackedFile},
         schema_file::SchemaFile,
-        sstable::{BlockCache, L0Table, NewSsTableCtx, SsTable},
+        sstable::{BlockCache, L0Table, NewSsTableCtx, SsTable, TableFilterCache},
         tiny_meta::{MetaPackScheduler, SstTinyMeta, TypedTinyMeta},
         vector_index::{VectorIndexCache, VectorIndexFile, VectorIndexes},
     },
@@ -127,6 +127,7 @@ impl ChangeSet {
         file: Arc<dyn File>,
         meta: &FileMeta,
         cache: BlockCache,
+        filter_cache: TableFilterCache,
         vector_index_cache: Option<VectorIndexCache>, // For vector index file.
         columnar_file_cache: Option<ColumnarFileCache>,
         fts_cache: FtsCache,
@@ -143,6 +144,7 @@ impl ChangeSet {
                 } else {
                     let mut ctx = NewSsTableCtx {
                         tiny_meta: tiny_meta.into_sst(),
+                        filter_cache,
                         ..Default::default()
                     };
                     let ln_table = SsTable::new_with_ctx(file, cache, encryption_key, &mut ctx)?;

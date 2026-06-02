@@ -181,6 +181,12 @@ pub struct Config {
     #[online_config(skip)]
     pub columnar_meta_cache_capacity: AbsoluteOrPercentSize,
 
+    /// The budget of shared bounded SST table-filter cache.
+    /// The default `0.5%` is conservative; setting it too low can increase
+    /// `local_load` count and filter decode frequency.
+    #[online_config(skip)]
+    pub table_filter_cache_capacity: AbsoluteOrPercentSize,
+
     /// The panic regions threshold of the table to auto blacklist.
     #[online_config(skip)]
     pub table_auto_blacklist_threshold: u64,
@@ -268,6 +274,7 @@ impl Default for Config {
             value_cache_capacity: 0.into(),
             value_cache_double_check: false,
             columnar_meta_cache_capacity: AbsoluteOrPercentSize::Percent(0.2),
+            table_filter_cache_capacity: AbsoluteOrPercentSize::Percent(0.5),
             checksum_type: ChecksumType::Crc32,
             block_cache_type: BlockCacheType::Quick,
             blob_table_build_options: Default::default(),

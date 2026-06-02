@@ -108,6 +108,7 @@ impl EngineCore {
             opts.max_block_cache_size as u64,
             opts.table_builder_options.block_size,
         );
+        let table_filter_cache = table::sstable::TableFilterCache::default();
         let columnar_meta_cache = table::columnar::ColumnarMetaCache::default();
         let fd_cache = FdCache::new(1024);
 
@@ -186,6 +187,7 @@ impl EngineCore {
             dfs_load_limiter,
             fd_cache,
             value_cache: None,
+            table_filter_cache,
             columnar_meta_cache,
             managed_safe_ts: AtomicU64::new(0),
             meta_pack_scheduler: None,
@@ -534,6 +536,7 @@ impl EngineCore {
                     file,
                     fm,
                     self.cache.clone(),
+                    self.table_filter_cache.clone(),
                     None,
                     None,
                     FtsCache::disabled(),
@@ -709,6 +712,7 @@ impl EngineCore {
             file,
             &fm,
             self.cache.clone(),
+            self.table_filter_cache.clone(),
             None,
             None,
             FtsCache::disabled(),
