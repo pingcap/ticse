@@ -56,7 +56,7 @@ The client receives that region error and the test panics because its event loop
 
 ### Test-side assumption
 
-`components/cdc/tests/integrations/test_cdc.rs:test_old_value_1pc_impl`:
+Before the fix in this branch, `components/cdc/tests/integrations/test_cdc.rs:test_old_value_1pc_impl` followed this flow:
 
 - Lines 1615-1619 create a one-node CDC test suite, take `region_id = suite.cluster.get_region(b"").id`, set `ExtraOp::ReadOldValue`, and open an event feed for that region.
 - Line 1620 sends the subscribe request immediately.
@@ -64,7 +64,7 @@ The client receives that region error and the test panics because its event loop
 - Lines 1650-1667 loop until a committed row with `start_ts == 20` is seen and assert `old_value == b"v1"`.
 - Line 1664 panics on every non-`Entries` event, including transient `region_not_found`.
 
-The test never waits for the initial `Initialized` entry and never retries the CDC subscription if the first response is a transient `region_not_found`.
+That pre-fix flow never waited for the initial `Initialized` entry and never retried the CDC subscription if the first response was a transient `region_not_found`.
 
 ### Startup/presplit state in this suite
 
