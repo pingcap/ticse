@@ -74,7 +74,14 @@ pub enum PeerMsg {
 impl PeerMsg {
     pub(crate) fn size(&self) -> usize {
         match self {
-            PeerMsg::RaftMessage(msg) => raft_entry_data_size(msg.get_message().get_entries()),
+            PeerMsg::RaftMessage(msg) => {
+                let entries = msg.get_message().get_entries();
+                let mut size = 0;
+                for entry in entries {
+                    size += entry.data.len();
+                }
+                size
+            }
             PeerMsg::RaftCommand(cmd) => {
                 if cmd.request.has_custom_request() {
                     return cmd.request.get_custom_request().data.len();
@@ -83,7 +90,11 @@ impl PeerMsg {
             }
             PeerMsg::RaftlogFetched(res) => {
                 if let Ok(ents) = &res.logs.ents {
-                    return raft_entry_data_size(ents);
+                    let mut size = 0;
+                    for entry in ents.iter() {
+                        size += entry.data.len();
+                    }
+                    return size;
                 }
                 0
             }
@@ -134,15 +145,6 @@ impl PeerMsg {
             PeerMsg::StoreMsgForWakeUp(_) => 16,
         }
     }
-}
-
-#[inline]
-pub(crate) fn raft_entry_data_size(entries: &[eraftpb::Entry]) -> usize {
-    let mut size = 0;
-    for entry in entries {
-        size += entry.data.len();
-    }
-    size
 }
 
 #[derive(Debug)]

@@ -87,9 +87,9 @@ const UNREACHABLE_BACKOFF: Duration = Duration::from_secs(10);
 // Only when the count of regions which finish applying logs exceed
 // the threshold, can the raftstore supply service.
 const STORE_CHECK_COMPLETE_APPLY_REGIONS_PERCENT: u64 = 99;
-// The minimal number of peer senders to calculate the preferred chunk size of
-// the peer notify channel for safe.
-const MIN_PEER_SENDERS_COUNT: usize = 64;
+// The minimal number of raft router senders to calculate the preferred chunk size of
+// the peer notify channel. Used to avoid too large preferred chunk size.
+const SAFE_MIN_PEER_MSG_SENDERS_COUNT: usize = 64;
 
 struct Workers {
     pd_worker: LazyWorker<PdTask>,
@@ -121,7 +121,7 @@ fn create_peer_notify_channel(conf: &Config) -> (RaftRouterSender, RaftRouterRec
         .as_memory_size()
         .min(usize::MAX as u64) as usize;
     let notify_memory_chunk_size = conf.notify_memory_chunk_size.0.min(usize::MAX as u64) as usize;
-    let preferred_chunk_size = notify_memory_chunk_size.min(cap_bytes / MIN_PEER_SENDERS_COUNT);
+    let preferred_chunk_size = notify_memory_chunk_size.min(cap_bytes / SAFE_MIN_PEER_MSG_SENDERS_COUNT);
     tikv_util::mpsc::loose_memory_bounded(cap_bytes, preferred_chunk_size)
 }
 

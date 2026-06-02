@@ -1170,6 +1170,7 @@ mod tests {
         ### extra config
         raft-log-gc-no-kv-count = 55
         notify-memory-limit = "15%"
+        notify-memory-chunk-size = "8MB"
         startup-peer-per-batch = 16
         startup-batch-region-threshold = 20480
         startup-batch-connected-threshold-percent = 95
@@ -1192,6 +1193,7 @@ mod tests {
             cfg.notify_memory_limit,
             AbsoluteOrPercentSize::Percent(15.0)
         );
+        assert!(cfg.notify_memory_chunk_size.0 == 8 * 1024 * 1024);
         assert_eq!(cfg.startup_peer_per_batch, 16);
         assert_eq!(cfg.startup_batch_region_threshold, 20_480);
         assert_eq!(cfg.startup_batch_connected_threshold_percent, 95);
