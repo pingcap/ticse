@@ -476,7 +476,7 @@ pub struct WriteResultLockInfo {
     /// Whether the pending request is trying to acquire a shared lock.
     pub is_shared_lock_request: bool,
     /// Whether this wait is a shared-holder upgrade on the same key.
-    pub is_lock_upgrade_wait: bool,
+    pub is_lock_upgrade: bool,
     /// If a request is woken up after waiting for some lock, and it encounters
     /// another lock again after resuming, this field will carry the token
     /// that was already allocated before.
@@ -499,7 +499,7 @@ impl WriteResultLockInfo {
             hash: key.gen_hash(),
         };
         let hash_for_latch = latch::Lock::hash(&key);
-        let is_lock_upgrade_wait = !is_shared_lock_request
+        let is_lock_upgrade = !is_shared_lock_request
             && lock_info_pb.is_shared_lock()
             && lock_info_pb
                 .iter_locks()
@@ -512,7 +512,7 @@ impl WriteResultLockInfo {
             parameters,
             hash_for_latch,
             is_shared_lock_request,
-            is_lock_upgrade_wait,
+            is_lock_upgrade,
             lock_wait_token: LockWaitToken(None),
             req_states: None,
         }
