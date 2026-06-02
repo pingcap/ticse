@@ -10,7 +10,7 @@ use pd_client::PdClient;
 use tikv::config::TikvConfig;
 use tikv_util::config::ReadableSize;
 
-use crate::{TestSuite, new_event_feed};
+use crate::{TestSuite, new_event_feed, subscribe_until_initialized};
 
 fn cfg_for_mem_quota(cfg: &mut TikvConfig, memory_quota: usize) {
     TestSuite::cfg_for_cdc(cfg);
@@ -47,21 +47,12 @@ fn test_resolver_track_lock_memory_quota_exceeded() {
     let (mut req_tx, _event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
 
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-
-    let event = receive_event(false);
-    event.events.into_iter().for_each(|e| {
-        match e.event.unwrap() {
-            // Even if there is no write,
-            // it should always outputs an Initialized event.
-            Event_oneof_event::Entries(es) => {
-                assert!(es.entries.len() == 1, "{:?}", es);
-                let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-            }
-            other => panic!("unknown event {:?}", other),
-        }
-    });
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_resolver_track_lock_memory_quota_exceeded initial subscribe",
+    );
 
     // Client must receive messages when there is no congest error.
     let key_size = memory_quota / 2;

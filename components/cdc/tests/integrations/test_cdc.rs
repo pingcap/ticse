@@ -23,7 +23,7 @@ use txn_types::{Key, Lock, LockType, TimeStamp};
 
 use crate::{
     CloudTestSuiteBuilder, TestSuite, configure_for_causal_ts, configure_for_lease_read_cfg,
-    new_event_feed, new_event_feed_v2,
+    get_ready_region, new_event_feed, new_event_feed_v2, subscribe_until_initialized,
 };
 
 fn must_get_stable_region_and_leader(
@@ -54,12 +54,6 @@ fn must_get_stable_region_and_leader(
             leader_after_wait
         );
     }
-}
-
-fn get_ready_region(suite: &mut TestSuite, key: &[u8]) -> kvproto::metapb::Region {
-    let region = suite.cluster.get_region(key);
-    suite.cluster.wait_region_info_ready(&region);
-    region
 }
 
 fn assert_same_peer_identity(actual: &kvproto::metapb::Peer, expected: &kvproto::metapb::Peer) {
@@ -1259,8 +1253,6 @@ fn test_old_value_basic_impl<F: KvFormat>() {
     suite.stop();
 }
 
-// For Copilot: Below are test cases not yet fixed.
-
 #[test]
 fn test_old_value_multi_changefeeds() {
     test_kv_format_impl!(test_old_value_multi_changefeeds_impl<ApiV2>);
@@ -1268,7 +1260,7 @@ fn test_old_value_multi_changefeeds() {
 
 fn test_old_value_multi_changefeeds_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
-    let region = get_ready_region(&mut suite, b"");
+    let region = get_ready_region(&mut suite, b"xk");
     let region_id = region.id;
     let mut req = suite.new_changedata_request(region_id);
     req.set_extra_op(ExtraOp::ReadOldValue);
@@ -1558,8 +1550,7 @@ fn test_old_value_1pc() {
 
 fn test_old_value_1pc_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
-    let region = suite.cluster.get_region(b"");
-    suite.cluster.wait_region_info_ready(&region);
+    let region = get_ready_region(&mut suite, b"xk");
     let region_id = region.id;
     let mut req = suite.new_changedata_request(region_id);
     req.set_extra_op(ExtraOp::ReadOldValue);
@@ -1629,7 +1620,7 @@ fn test_old_value_cache_hit() {
 fn test_old_value_cache_hit_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
     let scheduler = suite.endpoints.values().next().unwrap().clone();
-    let region = get_ready_region(&mut suite, b"");
+    let region = get_ready_region(&mut suite, b"xk");
     let region_id = region.id;
     let mut req = suite.new_changedata_request(region_id);
     req.set_extra_op(ExtraOp::ReadOldValue);
@@ -1965,7 +1956,7 @@ fn test_region_created_replicate() {
         .after_cluster_bootstrapped(|c| c.cluster.get_pd_client().disable_default_operator())
         .build();
 
-    let region = suite.cluster.get_region(&[]);
+    let region = get_ready_region(&mut suite, &[]);
     let leader = suite.cluster.leader_of_region(region.id).unwrap();
     let transfee = region
         .peers
@@ -1989,11 +1980,16 @@ fn test_region_created_replicate() {
         .cluster
         .pd_client()
         .must_add_peer(region.id, new_peer(1, 1));
-    let region = suite.cluster.get_region(&[]);
+    let region = get_ready_region(&mut suite, &[]);
     let req = suite.new_changedata_request(region.id);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region.id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_region_created_replicate initial subscribe",
+    );
     sleep_ms(1000);
     suite.cluster.clear_recv_filters(1);
 
@@ -2289,7 +2285,7 @@ fn test_term_change() {
         .after_cluster_bootstrapped(|c| c.cluster.wait_region_replicated(b"", 3))
         .build();
 
-    let region = suite.cluster.get_region(&[]);
+    let region = get_ready_region(&mut suite, &[]);
     suite.cluster.pd_client().disable_default_operator();
     let mut peers = region.get_peers().to_vec();
     let leader = suite.cluster.leader_of_region(region.id).unwrap();
@@ -2319,11 +2315,16 @@ fn test_term_change() {
         .cluster
         .pd_client()
         .must_remove_peer(region.id, peers[2].clone());
-    let region = suite.cluster.get_region(&[]);
+    let region = get_ready_region(&mut suite, &[]);
     let req = suite.new_changedata_request(region.id);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region.id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_term_change initial subscribe",
+    );
     let mut counter = 0;
     let mut previous_ts = 0;
     loop {
@@ -2405,7 +2406,7 @@ fn test_cdc_write_rollback_when_no_lock() {
 
 fn test_cdc_write_rollback_when_no_lock_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
-    let region = get_ready_region(&mut suite, b"");
+    let region = get_ready_region(&mut suite, b"xk");
     let region_id = region.id;
     let mut req = suite.new_changedata_request(region_id);
     req.set_extra_op(ExtraOp::ReadOldValue);
@@ -2482,11 +2483,16 @@ fn test_resolved_ts_cluster_upgrading() {
     }
     let mut suite = build_testsuite_from_cluster(cluster);
 
-    let region = suite.cluster.get_region(&[]);
+    let region = get_ready_region(&mut suite, &[]);
     let req = suite.new_changedata_request(region.id);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region.id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_resolved_ts_cluster_upgrading initial subscribe",
+    );
     let event = receive_event(true);
     if let Some(resolved_ts) = event.resolved_ts.as_ref() {
         assert!(resolved_ts.regions == vec![region.id]);
@@ -2527,7 +2533,12 @@ fn test_resolved_ts_with_learners() {
     let rid = region.id;
     let req = suite.new_changedata_request(rid);
     let (mut req_tx, _, receive_event) = new_event_feed(suite.get_region_cdc_client(rid));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_resolved_ts_with_learners initial subscribe",
+    );
 
     for _ in 0..10 {
         let event = receive_event(true);
@@ -2964,18 +2975,12 @@ fn test_cdc_partial_subscription() {
     req.checkpoint_ts = cf_tso.into_inner();
     req.set_start_key(Key::from_raw(b"y").into_encoded());
     req.set_end_key(Key::from_raw(b"z").into_encoded());
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-
-    let cdc_event = receive_event(false);
-    'WaitInit: for event in cdc_event.get_events() {
-        for entry in event.get_entries().get_entries() {
-            match entry.get_type() {
-                EventLogType::Prewrite => {}
-                EventLogType::Initialized => break 'WaitInit,
-                _ => unreachable!(),
-            }
-        }
-    }
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_cdc_partial_subscription initial subscribe",
+    );
 
     // Resolved ts may only advance one logical tick per min-ts interval, so
     // partial subscriptions need a wider observation window than the original
@@ -3016,18 +3021,12 @@ fn test_cdc_rollback_prewrites_with_txn_source() {
     req.filter_loop = true;
     req.set_start_key(Key::from_raw(b"xkeya").into_encoded());
     req.set_end_key(Key::from_raw(b"xkeyz").into_encoded());
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-
-    let cdc_event = receive_event(false);
-    'WaitInit: for event in cdc_event.get_events() {
-        for entry in event.get_entries().get_entries() {
-            match entry.get_type() {
-                EventLogType::Prewrite => {}
-                EventLogType::Initialized => break 'WaitInit,
-                _ => unreachable!(),
-            }
-        }
-    }
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_cdc_rollback_prewrites_with_txn_source initial subscribe",
+    );
 
     let start_tso = cf_tso.next();
     let k = b"xkeykey".to_vec();
@@ -3098,18 +3097,12 @@ fn test_cdc_pessimistic_lock_unlock() {
     req.filter_loop = true;
     req.set_start_key(Key::from_raw(b"xkeya").into_encoded());
     req.set_end_key(Key::from_raw(b"xkeyz").into_encoded());
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-
-    let cdc_event = receive_event(false);
-    'WaitInit: for event in cdc_event.get_events() {
-        for entry in event.get_entries().get_entries() {
-            match entry.get_type() {
-                EventLogType::Prewrite => {}
-                EventLogType::Initialized => break 'WaitInit,
-                _ => unreachable!(),
-            }
-        }
-    }
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_cdc_pessimistic_lock_unlock initial subscribe",
+    );
 
     let start_tso = cf_tso.next();
     let k = b"xkeykey".to_vec();

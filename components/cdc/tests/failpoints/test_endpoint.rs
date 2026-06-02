@@ -17,8 +17,8 @@ use tikv_util::{debug, worker::Scheduler};
 use txn_types::Key;
 
 use crate::{
-    ClientReceiver, CloudTestSuiteBuilder, TestSuite, configure_for_lease_read_cfg, new_event_feed,
-    new_event_feed_v2,
+    ClientReceiver, CloudTestSuiteBuilder, TestSuite, configure_for_lease_read_cfg,
+    get_ready_region, new_event_feed, new_event_feed_v2, subscribe_until_initialized,
 };
 
 #[test]
@@ -28,8 +28,7 @@ fn test_cdc_double_scan_deregister() {
 
 fn test_cdc_double_scan_deregister_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
-    let region = suite.cluster.get_region(b"xkey0");
-    suite.cluster.wait_region_info_ready(&region);
+    let region = get_ready_region(&mut suite, b"xkey0");
     let region_id = region.id;
     let node_id = suite.cluster.pd_client().get_all_stores(true).unwrap()[0].id;
 
@@ -103,7 +102,7 @@ fn test_cdc_double_scan_io_error() {
 fn test_cdc_double_scan_io_error_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
 
-    let region_id = suite.cluster.get_region(b"xkey0").id;
+    let region_id = get_ready_region(&mut suite, b"xkey0").id;
     let _node_id = suite.cluster.pd_client().get_all_stores(true).unwrap()[0].id;
     let (k, v) = (b"xkey1".to_vec(), b"value".to_vec());
     // Prewrite
@@ -286,7 +285,7 @@ fn do_test_no_resolved_ts_before_downstream_initialized(version: &str) {
     let mut suite = CloudTestSuiteBuilder::new()
         .after_cluster_bootstrapped(|c| c.get_pd_client().disable_default_operator())
         .build();
-    let region = suite.cluster.get_region(b"");
+    let region = get_ready_region(&mut suite, b"");
 
     let recv_resolved_ts = |event_feed: &ClientReceiver| {
         let mut rx = event_feed.replace(None).unwrap();
@@ -354,7 +353,7 @@ fn test_cdc_observed_before_incremental_scan_snapshot() {
             c.get_pd_client().disable_default_operator();
         })
         .build();
-    let region = suite.cluster.get_region(b"");
+    let region = get_ready_region(&mut suite, b"");
     let region_id = region.id;
     let node_id = suite.cluster.pd_client().get_all_stores(true).unwrap()[0].id;
 
@@ -441,7 +440,7 @@ fn test_old_value_cache_without_downstreams() {
     let mut suite = CloudTestSuiteBuilder::new()
         .cfg_fun(|_, cfg| cfg.storage.check_backup_ts = false)
         .build();
-    let region_id = suite.cluster.get_region(b"xkey0").id;
+    let region_id = get_ready_region(&mut suite, b"xkey0").id;
     let node_id = suite.cluster.pd_client().get_all_stores(true).unwrap()[0].id;
 
     let scheduler = suite.endpoints[&node_id].clone();
@@ -450,21 +449,12 @@ fn test_old_value_cache_without_downstreams() {
     let (mut req_tx, event_feed, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
     let req = suite.new_changedata_request(region_id);
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    let event = receive_event(false);
-    assert_eq!(event.events.len(), 1, "{:?}", event);
-    match event.events[0].event.as_ref().unwrap() {
-        Event_oneof_event::Entries(es) => {
-            assert_eq!(es.entries.len(), 1, "{:?}", es);
-            assert_eq!(
-                es.entries[0].get_type(),
-                EventLogType::Initialized,
-                "{:?}",
-                es
-            );
-        }
-        other => panic!("unknown event {:?}", other),
-    }
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_old_value_cache_without_downstreams initial subscribe",
+    );
 
     // Old value cache will be updated because there is 1 capture.
     suite.must_kv_prewrite(region_id, vec![mutation()], b"xkeykey".to_vec(), 3.into());
@@ -570,14 +560,18 @@ fn test_cdc_stream_multiplexing() {
         .num_nodes(2)
         .after_cluster_bootstrapped(|c| c.get_pd_client().disable_default_operator())
         .build();
-    let rid = suite.cluster.get_region(&[]).id;
+    let rid = get_ready_region(&mut suite, &[]).id;
     let (mut req_tx, _, receive_event) = new_event_feed_v2(suite.get_region_cdc_client(rid));
 
     // Subscribe the region with request_id 1.
     let mut req = suite.new_changedata_request(rid);
     req.request_id = 1;
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    receive_event(false);
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_cdc_stream_multiplexing request 1 subscribe",
+    );
 
     // Subscribe the region with request_id 2.
     fail::cfg("before_post_incremental_scan", "pause").unwrap();
@@ -615,7 +609,7 @@ fn test_cdc_notify_pending_regions() {
         .num_nodes(1)
         .after_cluster_bootstrapped(|c| c.get_pd_client().disable_default_operator())
         .build();
-    let region = suite.cluster.get_region(&[]);
+    let region = get_ready_region(&mut suite, &[]);
     let rid = region.id;
     let (mut req_tx, _, receive_event) = new_event_feed_v2(suite.get_region_cdc_client(rid));
 
@@ -644,7 +638,7 @@ fn test_delegate_fail_during_incremental_scan() {
         })
         .after_cluster_bootstrapped(|c| c.get_pd_client().disable_default_operator())
         .build();
-    let region = suite.cluster.get_region(b"xkey0");
+    let region = get_ready_region(&mut suite, b"xkey0");
     let rid = region.id;
     let cf_tso = block_on(suite.cluster.pd_client().get_tso()).unwrap();
 
@@ -714,7 +708,7 @@ fn test_cdc_pipeline_dml() {
         })
         .after_cluster_bootstrapped(|c| c.get_pd_client().disable_default_operator())
         .build();
-    let region = suite.cluster.get_region(b"xkey0");
+    let region = get_ready_region(&mut suite, b"xkey0");
     let rid = region.id;
 
     let prewrite_tso = block_on(suite.cluster.pd_client().get_tso()).unwrap();
@@ -816,13 +810,13 @@ fn test_cdc_unresolved_region_count_before_finish_scan_lock() {
         .collect();
     for i in 0..region_count - 1 {
         let split_key = &split_keys[i];
-        let target_region = suite.cluster.get_region(split_key);
+        let target_region = get_ready_region(&mut suite, split_key);
         suite.cluster.must_split(&target_region, split_key);
     }
     let mut regions = Vec::with_capacity(region_count);
     for i in 0..region_count {
         let get_key = &get_keys[i];
-        let region = suite.cluster.get_region(get_key);
+        let region = get_ready_region(&mut suite, get_key);
         regions.push(region.clone());
     }
 
@@ -870,7 +864,7 @@ fn test_cdc_watchdog_idle_timeout() {
         .num_nodes(1)
         .after_cluster_bootstrapped(|c| c.get_pd_client().disable_default_operator())
         .build();
-    let region = suite.cluster.get_region(b"");
+    let region = get_ready_region(&mut suite, b"");
 
     // Enable failpoints to control the watchdog behavior
     // cdc_idle_deregister_threshold will make the threshold 20 seconds instead of
@@ -880,13 +874,16 @@ fn test_cdc_watchdog_idle_timeout() {
     fail::cfg("cdc_sleep_after_sink_flush", "return(true)").unwrap(); // Remove the "1*" to make it trigger continuously
 
     // Create event feed connection
-    let (mut req_tx, event_feed, _) = new_event_feed(suite.get_region_cdc_client(region.id));
+    let (mut req_tx, event_feed, receive_event) =
+        new_event_feed(suite.get_region_cdc_client(region.id));
     let mut req = suite.new_changedata_request(region.id);
     req.mut_header().set_ticdc_version("7.5.0".into());
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-
-    // Wait for the connection to be established and initialized
-    thread::sleep(Duration::from_millis(1000));
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_cdc_watchdog_idle_timeout initial subscribe",
+    );
 
     debug!("Starting watchdog test - waiting for connection to be cancelled");
 

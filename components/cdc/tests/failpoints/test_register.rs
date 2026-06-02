@@ -10,7 +10,7 @@ use raft::StateRole;
 use raftstore::coprocessor::{ObserverContext, RoleChange, RoleObserver};
 use test_raftstore::sleep_ms;
 
-use crate::{TestSuite, new_event_feed};
+use crate::{TestSuite, get_ready_region, new_event_feed, subscribe_until_initialized};
 
 #[test]
 fn test_failed_pending_batch() {
@@ -20,7 +20,7 @@ fn test_failed_pending_batch() {
     let fp = "cdc_incremental_scan_start";
     fail::cfg(fp, "pause").unwrap();
 
-    let region = suite.cluster.get_region(&[]);
+    let region = get_ready_region(&mut suite, &[]);
     let mut req = suite.new_changedata_request(region.get_id());
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region.id));
@@ -48,21 +48,11 @@ fn test_failed_pending_batch() {
     }
     // Try to subscribe region again.
     // next-gen: split generates new regions at left side.
-    let region = suite.cluster.get_region(b"xk1");
+    let region = get_ready_region(&mut suite, b"xk1");
     // Ensure it is the previous region.
     assert_eq!(req.get_region_id(), region.get_id());
     req.set_region_epoch(region.get_region_epoch().clone());
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1, "{:?}", events);
-    match events.pop().unwrap().event.unwrap() {
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 1, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
+    subscribe_until_initialized(&mut req_tx, receive_event.as_ref(), &req, "after split");
 
     event_feed_wrap.replace(None);
     suite.stop();
@@ -79,7 +69,7 @@ fn test_region_ready_after_deregister_impl<F: KvFormat>() {
     let fp = "cdc_incremental_scan_start";
     fail::cfg(fp, "pause").unwrap();
 
-    let region = suite.cluster.get_region(b"");
+    let region = get_ready_region(&mut suite, b"");
     let req = suite.new_changedata_request(region.id);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region.id));
@@ -88,7 +78,7 @@ fn test_region_ready_after_deregister_impl<F: KvFormat>() {
     sleep_ms(200);
 
     // Simulate a role change event
-    let region = suite.cluster.get_region(&[]);
+    let region = get_ready_region(&mut suite, &[]);
     let leader = suite.cluster.leader_of_region(region.get_id()).unwrap();
     let mut context = ObserverContext::new(&region);
     suite
@@ -118,7 +108,7 @@ fn test_connections_register_impl<F: KvFormat>() {
 
     let (k, v) = ("xkey1".to_owned(), "value".to_owned());
     // Region info
-    let region = suite.cluster.get_region(&[]);
+    let region = get_ready_region(&mut suite, &[]);
     // Prewrite
     let start_ts = block_on(suite.cluster.pd_client().get_tso()).unwrap();
     let mut mutation = Mutation::default();
@@ -187,22 +177,30 @@ fn test_merge_impl<F: KvFormat>() {
     let region = suite.cluster.get_region(&[]);
     suite.cluster.must_split(&region, b"xk1");
     // Subscribe source region
-    let source = suite.cluster.get_region(b"xk0");
-    suite.cluster.wait_region_info_ready(&source);
+    let source = get_ready_region(&mut suite, b"xk0");
     let mut req = suite.new_changedata_request(region.get_id());
     req.region_id = source.get_id();
     req.set_region_epoch(source.get_region_epoch().clone());
     let (mut source_tx, source_wrap, source_event) =
         new_event_feed(suite.get_region_cdc_client(source.get_id()));
-    block_on(source_tx.send((req.clone(), WriteFlags::default()))).unwrap();
+    subscribe_until_initialized(
+        &mut source_tx,
+        source_event.as_ref(),
+        &req,
+        "test_merge source subscribe",
+    );
     // Subscribe target region
-    let target = suite.cluster.get_region(b"xk2");
-    suite.cluster.wait_region_info_ready(&target);
+    let target = get_ready_region(&mut suite, b"xk2");
     req.region_id = target.get_id();
     req.set_region_epoch(target.get_region_epoch().clone());
     let (mut target_tx, target_wrap, target_event) =
         new_event_feed(suite.get_region_cdc_client(target.get_id()));
-    block_on(target_tx.send((req.clone(), WriteFlags::default()))).unwrap();
+    subscribe_until_initialized(
+        &mut target_tx,
+        target_event.as_ref(),
+        &req,
+        "test_merge target subscribe",
+    );
     sleep_ms(200);
     // Pause before completing commit merge
     let commit_merge_fp = "before_handle_catch_up_logs_for_merge";
@@ -211,31 +209,10 @@ fn test_merge_impl<F: KvFormat>() {
     suite.cluster.try_merge(source.get_id(), target.get_id());
     // Epoch not match after prepare_merge
     let mut events = source_event(false).events.to_vec();
-    if events.len() == 1 {
-        events.extend(source_event(false).events.into_iter());
-    }
-    assert_eq!(events.len(), 2, "{:?}", events);
-    match events.remove(0).event.unwrap() {
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 1, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
+    assert_eq!(events.len(), 1, "{:?}", events);
     match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Error(err) => {
             assert!(err.has_epoch_not_match(), "{:?}", err);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
-    let mut events = target_event(false).events.to_vec();
-    assert_eq!(events.len(), 1, "{:?}", events);
-    match events.pop().unwrap().event.unwrap() {
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 1, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -295,7 +272,7 @@ fn test_deregister_pending_downstream_impl<F: KvFormat>() {
 
     let build_resolver_fp = "before_schedule_resolver_ready";
     fail::cfg(build_resolver_fp, "pause").unwrap();
-    let region = suite.cluster.get_region(b"");
+    let region = get_ready_region(&mut suite, b"");
     let mut req = suite.new_changedata_request(region.id);
     let (mut req_tx1, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region.id));

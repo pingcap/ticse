@@ -12,14 +12,16 @@ use cdc::{CdcObserver, Delegate, Task, Validate, recv_timeout};
 use cloud_server::CdcCreationContext;
 use concurrency_manager::ConcurrencyManager;
 use engine_rocks::RocksEngine;
-use futures::executor::block_on;
+use futures::{SinkExt, executor::block_on};
 use grpcio::{
     CallOption, ChannelBuilder, ClientDuplexReceiver, ClientDuplexSender, ClientUnaryReceiver,
-    Environment, MetadataBuilder,
+    Environment, MetadataBuilder, WriteFlags,
 };
 use kvengine::WRITE_CF;
 use kvproto::{
-    cdcpb::{ChangeDataClient, ChangeDataEvent, ChangeDataRequest},
+    cdcpb::{
+        ChangeDataClient, ChangeDataEvent, ChangeDataRequest, Event_oneof_event, EventLogType,
+    },
     kvrpcpb::{PrewriteRequestPessimisticAction::*, *},
     metapb::RegionEpoch,
     tikvpb::TikvClient,
@@ -167,6 +169,54 @@ fn create_event_feed(
         },
         Box::new(receive_event),
     )
+}
+
+pub fn get_ready_region(suite: &mut TestSuite, key: &[u8]) -> kvproto::metapb::Region {
+    let region = suite.cluster.get_region(key);
+    suite.cluster.wait_region_info_ready(&region);
+    region
+}
+
+/// Retries a CDC subscribe until the stream emits `Initialized`, tolerating
+/// transient `region_not_found` while the region becomes readable.
+pub fn subscribe_until_initialized(
+    req_tx: &mut ClientDuplexSender<ChangeDataRequest>,
+    receive_event: &dyn Fn(bool) -> ChangeDataEvent,
+    req: &ChangeDataRequest,
+    context: &str,
+) {
+    let region_id = req.get_region_id();
+    let timer = Instant::now();
+    loop {
+        block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
+        let mut events = receive_event(false).events.to_vec();
+        assert_eq!(events.len(), 1);
+        match events.pop().unwrap().event.unwrap() {
+            Event_oneof_event::Entries(es) => {
+                assert!(es.entries.len() == 1, "{:?}", es);
+                let e = &es.entries[0];
+                assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+                return;
+            }
+            Event_oneof_event::Error(err) if err.has_region_not_found() => {
+                assert!(
+                    timer.elapsed() <= Duration::from_secs(5),
+                    "timed out waiting for region {} to initialize, context = {}, last error = {:?}",
+                    region_id,
+                    context,
+                    err
+                );
+                sleep_ms(20);
+            }
+            other => panic!("unknown event {:?}", other),
+        }
+        if timer.elapsed() > Duration::from_secs(5) {
+            panic!(
+                "timed out waiting for region {} to initialize, context = {}",
+                region_id, context
+            );
+        }
+    }
 }
 
 pub struct CloudTestSuiteBuilder {
