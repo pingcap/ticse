@@ -351,9 +351,21 @@ fn start_server_impl(
         WorkerType::WriteSst,
     );
 
+    // `memory_upper_threshold` represents the total cop-worker memory budget;
+    // subtract `cop_block_cache_size` so the residual MemoryLimiter cap covers
+    // only dynamic in-flight bytes. Without this, block cache + MemoryLimiter
+    // could sum past pod RSS limit and OOM under cop full-scan / checksum.
     let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
+    let cop_block_cache_size = config.cop_block_cache_size.0;
+    let memory_limiter_cap = memory_upper_threshold.saturating_sub(cop_block_cache_size);
+    info!(
+        "memory limiter cap derived";
+        "memory_upper_threshold" => memory_upper_threshold,
+        "cop_block_cache_size" => cop_block_cache_size,
+        "memory_limiter_cap" => memory_limiter_cap,
+    );
     let memory_limiter = MemoryLimiter::new(
-        memory_upper_threshold,
+        memory_limiter_cap,
         Some(WORKER_MEMORY_LIMITER_CURRENT_USED.clone()),
     );
 
