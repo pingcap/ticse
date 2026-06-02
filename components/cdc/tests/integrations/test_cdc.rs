@@ -536,10 +536,10 @@ fn test_cdc_scan() {
 fn test_cdc_scan_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(3, F::TAG);
     // `presplit_magic_keyspace()` updates PD first and stores apply the split
-    // asynchronously. Query the cluster view instead of taking a one-shot PD
-    // lookup so the test starts from the region that has already become usable.
-    let region = get_ready_region(&mut suite, b"xkey1");
-    let region_id = region.id;
+    // asynchronously. Wait until both the region and leader are stable so the
+    // first prewrite does not race with bootstrap leader changes.
+    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    let region_id = region.get_id();
 
     let (k, v) = (b"xkey1".to_vec(), b"value".to_vec());
     // Prewrite
