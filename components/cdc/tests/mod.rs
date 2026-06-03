@@ -183,31 +183,33 @@ pub fn get_stable_region_and_leader(
     suite: &mut TestSuite,
     key: &[u8],
 ) -> (kvproto::metapb::Region, kvproto::metapb::Peer) {
-    let mut region_after_wait = metapb::Region::default();
-    let mut leader_after_wait = None;
+    let mut last_region = metapb::Region::default();
+    let mut last_leader = None;
     let timer = Instant::now();
     while timer.saturating_elapsed() < Duration::from_secs(10) {
         let region = suite.cluster.get_region(key);
         let Some(leader) = suite.cluster.leader_of_region(region.get_id()) else {
+            last_region = region;
+            last_leader = None;
             sleep_ms(100);
             continue;
         };
         sleep_ms(100);
 
-        region_after_wait = suite.cluster.get_region(key);
-        leader_after_wait = suite.cluster.leader_of_region(region_after_wait.get_id());
-        if region.get_id() == region_after_wait.get_id()
-            && region.get_region_epoch() == region_after_wait.get_region_epoch()
-            && Some(&leader) == leader_after_wait.as_ref()
+        last_region = suite.cluster.get_region(key);
+        last_leader = suite.cluster.leader_of_region(last_region.get_id());
+        if region.get_id() == last_region.get_id()
+            && region.get_region_epoch() == last_region.get_region_epoch()
+            && Some(&leader) == last_leader.as_ref()
         {
-            suite.cluster.wait_region_info_ready(&region_after_wait);
-            return (region_after_wait, leader);
+            suite.cluster.wait_region_info_ready(&last_region);
+            return (last_region, leader);
         }
     }
 
     panic!(
         "timed out waiting for region containing {:?} to stabilize; last region = {:?}, last leader = {:?}",
-        key, region_after_wait, leader_after_wait
+        key, last_region, last_leader
     );
 }
 
