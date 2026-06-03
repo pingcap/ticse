@@ -37483,7 +37483,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Pending and inflight IA to Standard transition regions. Limits are per TiKV process.",
+          "description": "Pending and inflight storage-class transition regions. Limits are per TiKV process.",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -37585,7 +37585,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "IA to Standard Transition Regions",
+          "title": "Storage Class Transition Regions",
           "tooltip": {
             "msResolution": true,
             "shared": true,
@@ -37631,7 +37631,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Rate of IA to Standard transition region completions by result.",
+          "description": "Rate of storage-class transition region completions by result.",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -37718,7 +37718,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "IA to Standard Transition Region Result Rate",
+          "title": "Storage Class Transition Region Result Rate",
           "tooltip": {
             "msResolution": true,
             "shared": true,

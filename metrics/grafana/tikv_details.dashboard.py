@@ -6175,8 +6175,8 @@ def KvEngine() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="IA to Standard Transition Regions",
-                description="Pending and inflight IA to Standard transition regions. Limits are per TiKV process.",
+                title="Storage Class Transition Regions",
+                description="Pending and inflight storage-class transition regions. Limits are per TiKV process.",
                 yaxes=yaxes(left_format=UNITS.SHORT),
                 targets=[
                     target(
@@ -6198,8 +6198,8 @@ def KvEngine() -> RowPanel:
                 ],
             ),
             graph_panel(
-                title="IA to Standard Transition Region Result Rate",
-                description="Rate of IA to Standard transition region completions by result.",
+                title="Storage Class Transition Region Result Rate",
+                description="Rate of storage-class transition region completions by result.",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
                     target(

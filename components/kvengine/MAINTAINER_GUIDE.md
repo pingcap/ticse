@@ -1089,18 +1089,19 @@ Why:
   `kvengine.ia.io-rate-limiter-refill-period`; it defaults to `100ms` and
   is not online configurable.
   Set it to `10ms` to keep the old hard-coded burst window.
-- IA to Standard storage-class materialization has a separate per-process
-  limiter under `kvengine.ia`: `ia-to-standard-transition-max-throughput`
-  caps remote full-file reads, `ia-to-standard-transition-max-regions`
-  bounds concurrent regions, and `ia-to-standard-transition-wait-timeout`
-  is a stuck-region guard for each admitted region. Normal completion is
-  reported back to the rfstore schema worker by the apply side after the
-  storage-class change set is applied. Region admission is owned by the
-  single-threaded rfstore schema worker; kvengine stores the dynamic cap and
-  applies the file-level remote-read limiter. The remote-read limiter is charged
-  at file granularity using DFS file size before the full-file read starts. If
-  the size lookup fails, the transition falls back to unbounded loading for that
-  file instead of failing the whole reload.
+- Storage-class transitions have a separate per-process limiter under
+  `kvengine.ia`: `ia-to-standard-transition-max-regions` bounds concurrent
+  regions, and `ia-to-standard-transition-wait-timeout` is a stuck-region guard
+  for each admitted region. Normal completion is reported back to the rfstore
+  schema worker by the apply side after the storage-class change set is applied.
+  IA to Standard materialization additionally uses
+  `ia-to-standard-transition-max-throughput` to cap remote full-file reads.
+  Region admission is owned by the single-threaded rfstore schema worker;
+  kvengine stores the dynamic cap and applies the file-level remote-read
+  limiter. The remote-read limiter is charged at file granularity using DFS file
+  size before the full-file read starts. If the size lookup fails, the
+  transition falls back to unbounded loading for that file instead of failing the
+  whole reload.
 - Stores a local "meta file" for quick access to table metadata.
 
 Why:
@@ -1181,8 +1182,9 @@ Why:
 - IA has separate remote-read and local-write throughput limiters under `ia`.
   Use those when the goal is to protect online traffic by slowing IA without
   slowing non-IA DFS materialization.
-- IA to Standard transition reads use an extra file-level limiter before DFS load
-  memory is acquired, so throttling does not hold DFS load memory while sleeping.
+- IA to Standard transition reads use an extra file-level limiter before DFS
+  load memory is acquired, so throttling does not hold DFS load memory while
+  sleeping.
 - Currently only S3 backend is supported.
 
 ### 25.3 Low Space Threshold

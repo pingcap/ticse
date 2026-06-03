@@ -11,9 +11,9 @@ use std::{
 use kvengine::{
     STORAGE_CLASS_KEY, SchemaFileMeta, Shard, ShardMeta,
     metrics::{
-        ENGINE_IA_TO_STANDARD_TRANSITION_REGION_FINISHED,
-        ENGINE_IA_TO_STANDARD_TRANSITION_REGION_INFLIGHT,
-        ENGINE_IA_TO_STANDARD_TRANSITION_REGION_PENDING,
+        ENGINE_STORAGE_CLASS_TRANSITION_REGION_FINISHED,
+        ENGINE_STORAGE_CLASS_TRANSITION_REGION_INFLIGHT,
+        ENGINE_STORAGE_CLASS_TRANSITION_REGION_PENDING,
     },
     table::{BoundedDataSet, OwnedInnerKey, schema_file::SchemaFile},
 };
@@ -38,10 +38,10 @@ pub enum SchemaTask {
         region: metapb::Region,
         schema_meta: SchemaFileMeta,
     },
-    IaToStandardTransitionApplied {
+    StorageClassTransitionApplied {
         region_id: u64,
     },
-    IaToStandardTransitionProposeFailed {
+    StorageClassTransitionProposeFailed {
         region_id: u64,
     },
 }
@@ -59,16 +59,13 @@ impl Display for SchemaTask {
                     region.id, schema_meta
                 )
             }
-            SchemaTask::IaToStandardTransitionApplied { region_id } => {
-                write!(
-                    f,
-                    "IA to Standard transition applied for region {region_id}"
-                )
+            SchemaTask::StorageClassTransitionApplied { region_id } => {
+                write!(f, "storage class transition applied for region {region_id}")
             }
-            SchemaTask::IaToStandardTransitionProposeFailed { region_id } => {
+            SchemaTask::StorageClassTransitionProposeFailed { region_id } => {
                 write!(
                     f,
-                    "IA to Standard transition propose failed for region {region_id}"
+                    "storage class transition propose failed for region {region_id}"
                 )
             }
         }
@@ -80,16 +77,15 @@ pub struct SchemaRunner {
     kv: kvengine::Engine,
     router: RaftRouter,
     schema_scheduler: Scheduler<SchemaTask>,
-    ia_to_standard_transiting_regions: HashMap<u64, IaToStandardTransitingRegion>,
-    // Saved IA to Standard schema tasks skipped only because the per-store
+    storage_class_transiting_regions: HashMap<u64, StorageClassTransitingRegion>,
+    // Saved storage-class schema tasks skipped only because the per-store
     // transiting-region cap was full.
-    ia_to_standard_pending_regions: HashMap<u64, IaToStandardPendingRegion>,
+    storage_class_pending_regions: HashMap<u64, StorageClassPendingRegion>,
 }
 
-const STORAGE_CLASS_SYNC_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
-const IA_TO_STANDARD_TRANSITION_STUCK_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+const STORAGE_CLASS_TRANSITION_STUCK_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
-struct IaToStandardTransitingRegion {
+struct StorageClassTransitingRegion {
     tag: PeerTag,
     shard: Arc<Shard>,
     target_sc_spec: StorageClassSpec,
@@ -99,7 +95,7 @@ struct IaToStandardTransitingRegion {
     timeout: Duration,
 }
 
-struct IaToStandardPendingRegion {
+struct StorageClassPendingRegion {
     region: Region,
     schema_meta: SchemaFileMeta,
 }
@@ -109,7 +105,6 @@ enum UpdateStorageClassResult {
     Success,
     Timeout,
     Error,
-    Stale,
 }
 
 impl UpdateStorageClassResult {
@@ -118,7 +113,6 @@ impl UpdateStorageClassResult {
             Self::Success => "success",
             Self::Timeout => "timeout",
             Self::Error => "error",
-            Self::Stale => "stale",
         }
     }
 }
@@ -131,11 +125,11 @@ impl Runnable for SchemaRunner {
                 region,
                 schema_meta,
             } => self.handle_storage_class(region, schema_meta),
-            SchemaTask::IaToStandardTransitionApplied { region_id } => {
-                self.handle_ia_to_standard_transition_applied(region_id)
+            SchemaTask::StorageClassTransitionApplied { region_id } => {
+                self.handle_storage_class_transition_applied(region_id)
             }
-            SchemaTask::IaToStandardTransitionProposeFailed { region_id } => {
-                self.handle_ia_to_standard_transition_propose_failed(region_id)
+            SchemaTask::StorageClassTransitionProposeFailed { region_id } => {
+                self.handle_storage_class_transition_propose_failed(region_id)
             }
         }
     }
@@ -143,20 +137,20 @@ impl Runnable for SchemaRunner {
 
 impl RunnableWithTimer for SchemaRunner {
     fn on_timeout(&mut self) {
-        self.check_ia_to_standard_transiting_regions();
+        self.check_storage_class_transiting_regions();
     }
 
     fn get_interval(&self) -> Duration {
-        IA_TO_STANDARD_TRANSITION_STUCK_CHECK_INTERVAL
+        STORAGE_CLASS_TRANSITION_STUCK_CHECK_INTERVAL
     }
 }
 
 impl Drop for SchemaRunner {
     fn drop(&mut self) {
-        ENGINE_IA_TO_STANDARD_TRANSITION_REGION_INFLIGHT
-            .sub(self.ia_to_standard_transiting_regions.len() as i64);
-        ENGINE_IA_TO_STANDARD_TRANSITION_REGION_PENDING
-            .sub(self.ia_to_standard_pending_regions.len() as i64);
+        ENGINE_STORAGE_CLASS_TRANSITION_REGION_INFLIGHT
+            .sub(self.storage_class_transiting_regions.len() as i64);
+        ENGINE_STORAGE_CLASS_TRANSITION_REGION_PENDING
+            .sub(self.storage_class_pending_regions.len() as i64);
     }
 }
 
@@ -172,8 +166,8 @@ impl SchemaRunner {
             kv,
             router,
             schema_scheduler,
-            ia_to_standard_transiting_regions: HashMap::default(),
-            ia_to_standard_pending_regions: HashMap::default(),
+            storage_class_transiting_regions: HashMap::default(),
+            storage_class_pending_regions: HashMap::default(),
         }
     }
 
@@ -183,9 +177,9 @@ impl SchemaRunner {
     }
 
     fn handle_storage_class(&mut self, region: metapb::Region, schema_meta: SchemaFileMeta) {
-        self.check_ia_to_standard_transiting_regions();
+        self.check_storage_class_transiting_regions();
         if self.handle_storage_class_inner(region, schema_meta) {
-            self.handle_ia_to_standard_pending_regions();
+            self.handle_storage_class_pending_regions();
         }
     }
 
@@ -194,10 +188,10 @@ impl SchemaRunner {
         region: metapb::Region,
         schema_meta: SchemaFileMeta,
     ) -> bool {
-        // Return true when this run frees an IA to Standard transition slot,
+        // Return true when this run frees a storage-class transition slot,
         // so the caller can immediately move one pending region forward.
         let region_id = region.get_id();
-        self.remove_ia_to_standard_pending_region(region_id);
+        self.remove_storage_class_pending_region(region_id);
         let tag = self.peer_tag(&region);
         if let Ok(shard) = self
             .kv
@@ -211,15 +205,15 @@ impl SchemaRunner {
                 return false;
             }
             if self
-                .ia_to_standard_transiting_regions
+                .storage_class_transiting_regions
                 .contains_key(&region_id)
             {
-                // A timed-out IA to Standard proposal can still be applied
-                // later. Do not let a newer schema task, including a reverse
-                // Standard to IA task, advance checked_schema_ver until the old
-                // proposal is observed or times out.
+                // A timed-out storage-class transition proposal can still be
+                // applied later. Do not let a newer schema task advance
+                // checked_schema_ver until the old proposal is observed or
+                // times out.
                 debug!(
-                    "{} handle storage class: skip, IA to Standard transition is unresolved",
+                    "{} handle storage class: skip, storage class transition is unresolved",
                     tag
                 );
                 return false;
@@ -261,80 +255,57 @@ impl SchemaRunner {
 
             if let Some(sc_spec) = expect_sc_spec {
                 let can_transit_to_other_sc = sc_spec.can_transit_to_other_sc();
-                let is_ia_to_standard_transition =
-                    is_ia_to_standard_transition_spec(&shard_sc_spec, &sc_spec);
-                if is_ia_to_standard_transition {
-                    let current = shard.get_storage_class_spec();
-                    if current == sc_spec {
-                        shard.set_checked_schema_ver(schema_version);
-                        if can_transit_to_other_sc {
-                            shard.set_last_transit_storage_class_instant_to_now();
-                        }
-                        info!("{} update shard storage class spec to {:?}", tag, shard.get_storage_class_spec(); "schema_version" => schema_version);
-                        return false;
-                    } else if !schema_file_is_matched_with_meta(
-                        shard.get_schema_file().as_ref(),
-                        &schema_meta,
-                    ) || !is_ia_to_standard_transition_spec(&current, &sc_spec)
-                    {
-                        return false;
-                    }
-                    let transition_limiter = self.kv.transition_limiter();
-                    let max_regions = transition_limiter.max_regions();
-                    if self.ia_to_standard_transiting_regions.len() >= max_regions {
-                        debug!(
-                            "{} handle storage class: skip, transition limiter is full",
-                            tag;
-                            "max_regions" => max_regions,
-                            "inflight_regions" => self.ia_to_standard_transiting_regions.len(),
-                        );
-                        self.add_ia_to_standard_pending_region(region_id, region, schema_meta);
-                        return false;
-                    }
-                    self.add_ia_to_standard_transiting_region(
-                        region_id,
-                        IaToStandardTransitingRegion {
-                            tag,
-                            shard: shard.clone(),
-                            target_sc_spec: sc_spec.clone(),
-                            schema_version,
-                            can_transit_to_other_sc,
-                            start_time: Instant::now_coarse(),
-                            timeout: transition_limiter.wait_timeout(),
-                        },
-                    );
-                    // IA to Standard can spend a long time in remote file
-                    // loading. Submit the proposal and let apply-side
-                    // notification complete the transiting entry. The callback
-                    // is only used to surface proposal errors such as region
-                    // not found, so fake inflight slots do not wait for the
-                    // stuck-timeout.
-                    if !self.propose_ia_to_standard_transition(&tag, &shard, sc_spec) {
-                        self.finish_ia_to_standard_transiting_region(
-                            region_id,
-                            UpdateStorageClassResult::Error,
-                        );
-                        return true;
-                    }
-                    return false;
-                }
-                let update_result = self.update_storage_class(
-                    &tag,
-                    &shard,
-                    sc_spec,
-                    schema_version,
-                    STORAGE_CLASS_SYNC_WAIT_TIMEOUT,
-                );
-                if update_result == UpdateStorageClassResult::Success {
+                let current = shard.get_storage_class_spec();
+                if current == sc_spec {
                     shard.set_checked_schema_ver(schema_version);
                     if can_transit_to_other_sc {
-                        // `update_storage_class` will reload the snap and set the files to target
-                        // storage class.
                         shard.set_last_transit_storage_class_instant_to_now();
                     }
                     info!("{} update shard storage class spec to {:?}", tag, shard.get_storage_class_spec(); "schema_version" => schema_version);
                     return false;
                 }
+                if !schema_file_is_matched_with_meta(shard.get_schema_file().as_ref(), &schema_meta)
+                {
+                    return false;
+                }
+                let transition_limiter = self.kv.transition_limiter();
+                let max_regions = transition_limiter.max_regions();
+                if self.storage_class_transiting_regions.len() >= max_regions {
+                    debug!(
+                        "{} handle storage class: skip, transition limiter is full",
+                        tag;
+                        "max_regions" => max_regions,
+                        "inflight_regions" => self.storage_class_transiting_regions.len(),
+                    );
+                    self.add_storage_class_pending_region(region_id, region, schema_meta);
+                    return false;
+                }
+                self.add_storage_class_transiting_region(
+                    region_id,
+                    StorageClassTransitingRegion {
+                        tag,
+                        shard: shard.clone(),
+                        target_sc_spec: sc_spec.clone(),
+                        schema_version,
+                        can_transit_to_other_sc,
+                        start_time: Instant::now_coarse(),
+                        timeout: transition_limiter.wait_timeout(),
+                    },
+                );
+                // Storage-class transitions can spend a long time in file
+                // materialization. Submit the proposal and let apply-side
+                // notification complete the transiting entry. The callback is
+                // only used to surface proposal errors such as region not
+                // found, so fake inflight slots do not wait for the stuck
+                // timeout.
+                if !self.propose_storage_class_transition(&tag, &shard, sc_spec) {
+                    self.finish_storage_class_transiting_region(
+                        region_id,
+                        UpdateStorageClassResult::Error,
+                    );
+                    return true;
+                }
+                return false;
             } else {
                 debug!("{} handle storage class: skip, no need to update", tag;
                     "schema_meta" => ?schema_meta, "schema_version" => schema_version, "shard.sc_spec" => ?shard_sc_spec);
@@ -347,7 +318,7 @@ impl SchemaRunner {
         false
     }
 
-    fn propose_ia_to_standard_transition(
+    fn propose_storage_class_transition(
         &self,
         tag: &PeerTag,
         shard: &Shard,
@@ -366,15 +337,15 @@ impl SchemaRunner {
             }
             let err = res.response.get_header().get_error();
             warn!(
-                "{} update storage class: IA to Standard propose failed",
+                "{} update storage class: propose failed",
                 tag;
                 "region_id" => region_id,
                 "err" => ?err,
             );
-            let task = SchemaTask::IaToStandardTransitionProposeFailed { region_id };
+            let task = SchemaTask::StorageClassTransitionProposeFailed { region_id };
             if let Err(schedule_err) = schema_scheduler.schedule_force(task) {
                 warn!(
-                    "{} update storage class: failed to schedule IA to Standard propose failure",
+                    "{} update storage class: failed to schedule transition propose failure",
                     tag;
                     "region_id" => region_id,
                     "err" => ?schedule_err,
@@ -413,177 +384,117 @@ impl SchemaRunner {
         self.router.send(shard.id, PeerMsg::CasualMessage(msg));
     }
 
-    fn update_storage_class(
-        &self,
-        tag: &PeerTag,
-        shard: &Shard,
-        spec: StorageClassSpec,
-        schema_version: i64,
-        timeout: Duration,
-    ) -> UpdateStorageClassResult {
-        info!("{} update storage class", tag; "spec" => ?spec, "schema_ver" => schema_version);
-        let mut cs = kvengine::new_change_set(shard.id, shard.ver);
-        cs.set_property_key(STORAGE_CLASS_KEY.to_string());
-        cs.set_property_value(spec.marshal());
-        let (tx, rx) = tikv_util::mpsc::bounded(1);
-        let cb = Callback::write(Box::new(move |res| {
-            let _ = tx.send(res);
-        }));
-        let msg = StoreMsg::GenerateEngineChangeSet(cs, cb);
-        if let Err(e) = self.router.store_sender.send(msg) {
-            error!("{} update storage class: send failed: {:?}", tag, e);
-            return UpdateStorageClassResult::Error;
-        }
-        let begin = Instant::now_coarse();
-        // This synchronous path is kept for non IA-to-Standard transitions.
-        // IA-to-Standard submits the proposal and finishes from async
-        // callback/apply notifications instead.
-        let Ok(res) = rx.recv_timeout(timeout) else {
-            warn!("{} update storage class: wait for propose timeout", tag);
-            return UpdateStorageClassResult::Timeout;
-        };
-        if res.response.get_header().has_error() {
-            let err = res.response.get_header().get_error();
-            warn!("{} update storage class: propose failed: {:?}", tag, err);
-            return UpdateStorageClassResult::Error;
-        }
-
-        // Check whether schema version & storage class is matched.
-        // Note that callback with success does not mean the schema version is updated.
-        // Changesets are applied async.
-        loop {
-            if let Some(schema_file) = shard.get_schema_file() {
-                if schema_version != schema_file.get_version() {
-                    // If the schema version changes, recheck.
-                    return UpdateStorageClassResult::Stale;
-                }
-            }
-            let current = shard.get_storage_class_spec();
-            if current == spec {
-                return UpdateStorageClassResult::Success;
-            }
-            if begin.saturating_elapsed() < timeout {
-                std::thread::sleep(Duration::from_millis(100));
-                continue;
-            }
-
-            warn!("{} update storage class: wait for storage class updated timeout", tag;
-                    "current" => ?current, "expect" => ?spec);
-            break UpdateStorageClassResult::Timeout;
-        }
-    }
-
-    fn add_ia_to_standard_transiting_region(
+    fn add_storage_class_transiting_region(
         &mut self,
         region_id: u64,
-        region: IaToStandardTransitingRegion,
+        region: StorageClassTransitingRegion,
     ) {
         let old = self
-            .ia_to_standard_transiting_regions
+            .storage_class_transiting_regions
             .insert(region_id, region);
         debug_assert!(old.is_none());
         if old.is_none() {
-            ENGINE_IA_TO_STANDARD_TRANSITION_REGION_INFLIGHT.inc();
+            ENGINE_STORAGE_CLASS_TRANSITION_REGION_INFLIGHT.inc();
         }
     }
 
-    fn remove_ia_to_standard_transiting_region(
+    fn remove_storage_class_transiting_region(
         &mut self,
         region_id: u64,
-    ) -> Option<IaToStandardTransitingRegion> {
-        let region = self.ia_to_standard_transiting_regions.remove(&region_id);
+    ) -> Option<StorageClassTransitingRegion> {
+        let region = self.storage_class_transiting_regions.remove(&region_id);
         if region.is_some() {
-            ENGINE_IA_TO_STANDARD_TRANSITION_REGION_INFLIGHT.dec();
+            ENGINE_STORAGE_CLASS_TRANSITION_REGION_INFLIGHT.dec();
         }
         region
     }
 
-    fn add_ia_to_standard_pending_region(
+    fn add_storage_class_pending_region(
         &mut self,
         region_id: u64,
         region: Region,
         schema_meta: SchemaFileMeta,
     ) {
-        let old = self.ia_to_standard_pending_regions.insert(
+        let old = self.storage_class_pending_regions.insert(
             region_id,
-            IaToStandardPendingRegion {
+            StorageClassPendingRegion {
                 region,
                 schema_meta,
             },
         );
         if old.is_none() {
-            ENGINE_IA_TO_STANDARD_TRANSITION_REGION_PENDING.inc();
+            ENGINE_STORAGE_CLASS_TRANSITION_REGION_PENDING.inc();
         }
     }
 
-    fn remove_ia_to_standard_pending_region(
+    fn remove_storage_class_pending_region(
         &mut self,
         region_id: u64,
-    ) -> Option<IaToStandardPendingRegion> {
-        let region = self.ia_to_standard_pending_regions.remove(&region_id);
+    ) -> Option<StorageClassPendingRegion> {
+        let region = self.storage_class_pending_regions.remove(&region_id);
         if region.is_some() {
-            ENGINE_IA_TO_STANDARD_TRANSITION_REGION_PENDING.dec();
+            ENGINE_STORAGE_CLASS_TRANSITION_REGION_PENDING.dec();
         }
         region
     }
 
-    fn check_ia_to_standard_transiting_regions(&mut self) {
+    fn check_storage_class_transiting_regions(&mut self) {
         let finished_regions = self
-            .ia_to_standard_transiting_regions
+            .storage_class_transiting_regions
             .keys()
             .copied()
             .filter_map(|region_id| {
-                self.check_ia_to_standard_transiting_region(region_id)
+                self.check_storage_class_transiting_region(region_id)
                     .map(|result| (region_id, result))
             })
             .collect::<Vec<_>>();
         for (region_id, result) in finished_regions {
-            self.finish_ia_to_standard_transiting_region(region_id, result);
+            self.finish_storage_class_transiting_region(region_id, result);
         }
-        self.handle_ia_to_standard_pending_regions();
+        self.handle_storage_class_pending_regions();
     }
 
-    fn handle_ia_to_standard_transition_applied(&mut self, region_id: u64) {
-        let Some(result) = self.check_ia_to_standard_transiting_region(region_id) else {
+    fn handle_storage_class_transition_applied(&mut self, region_id: u64) {
+        let Some(result) = self.check_storage_class_transiting_region(region_id) else {
             debug!(
-                "ignore IA to Standard transition applied notification";
+                "ignore storage class transition applied notification";
                 "region_id" => region_id,
             );
             return;
         };
-        self.finish_ia_to_standard_transiting_region(region_id, result);
-        self.handle_ia_to_standard_pending_regions();
+        self.finish_storage_class_transiting_region(region_id, result);
+        self.handle_storage_class_pending_regions();
     }
 
-    fn handle_ia_to_standard_transition_propose_failed(&mut self, region_id: u64) {
+    fn handle_storage_class_transition_propose_failed(&mut self, region_id: u64) {
         if !self
-            .ia_to_standard_transiting_regions
+            .storage_class_transiting_regions
             .contains_key(&region_id)
         {
             debug!(
-                "ignore IA to Standard transition propose failure notification";
+                "ignore storage class transition propose failure notification";
                 "region_id" => region_id,
             );
             return;
         }
         let result = self
-            .check_ia_to_standard_transiting_region(region_id)
+            .check_storage_class_transiting_region(region_id)
             .unwrap_or(UpdateStorageClassResult::Error);
-        self.finish_ia_to_standard_transiting_region(region_id, result);
-        self.handle_ia_to_standard_pending_regions();
+        self.finish_storage_class_transiting_region(region_id, result);
+        self.handle_storage_class_pending_regions();
     }
 
-    fn handle_ia_to_standard_pending_regions(&mut self) {
+    fn handle_storage_class_pending_regions(&mut self) {
         loop {
             let transition_limiter = self.kv.transition_limiter();
             let max_regions = transition_limiter.max_regions();
-            if self.ia_to_standard_transiting_regions.len() >= max_regions {
+            if self.storage_class_transiting_regions.len() >= max_regions {
                 return;
             }
-            let Some(region_id) = self.ia_to_standard_pending_regions.keys().next().copied() else {
+            let Some(region_id) = self.storage_class_pending_regions.keys().next().copied() else {
                 return;
             };
-            let Some(pending_region) = self.remove_ia_to_standard_pending_region(region_id) else {
+            let Some(pending_region) = self.remove_storage_class_pending_region(region_id) else {
                 continue;
             };
             // Pending regions are real skipped schema tasks, not only a metric.
@@ -594,11 +505,11 @@ impl SchemaRunner {
         }
     }
 
-    fn check_ia_to_standard_transiting_region(
+    fn check_storage_class_transiting_region(
         &self,
         region_id: u64,
     ) -> Option<UpdateStorageClassResult> {
-        let region = self.ia_to_standard_transiting_regions.get(&region_id)?;
+        let region = self.storage_class_transiting_regions.get(&region_id)?;
         let current = region.shard.get_storage_class_spec();
         if current == region.target_sc_spec {
             return Some(UpdateStorageClassResult::Success);
@@ -613,12 +524,12 @@ impl SchemaRunner {
         None
     }
 
-    fn finish_ia_to_standard_transiting_region(
+    fn finish_storage_class_transiting_region(
         &mut self,
         region_id: u64,
         result: UpdateStorageClassResult,
     ) {
-        let Some(region) = self.remove_ia_to_standard_transiting_region(region_id) else {
+        let Some(region) = self.remove_storage_class_transiting_region(region_id) else {
             return;
         };
         if result == UpdateStorageClassResult::Success {
@@ -629,11 +540,6 @@ impl SchemaRunner {
             info!("{} update storage class: observed target spec", region.tag;
                 "spec" => ?region.target_sc_spec,
                 "schema_version" => region.schema_version,
-            );
-        } else if result == UpdateStorageClassResult::Stale {
-            debug!(
-                "{} update storage class: stop tracking transition, schema is stale",
-                region.tag
             );
         } else if result == UpdateStorageClassResult::Timeout {
             warn!("{} update storage class: stop tracking transition after timeout", region.tag;
@@ -646,17 +552,10 @@ impl SchemaRunner {
                 "schema_version" => region.schema_version,
             );
         }
-        ENGINE_IA_TO_STANDARD_TRANSITION_REGION_FINISHED
+        ENGINE_STORAGE_CLASS_TRANSITION_REGION_FINISHED
             .with_label_values(&[result.as_str()])
             .inc();
     }
-}
-
-fn is_ia_to_standard_transition_spec(
-    current: &StorageClassSpec,
-    target: &StorageClassSpec,
-) -> bool {
-    current.can_be_ia() && !target.can_be_ia()
 }
 
 pub(crate) fn schema_file_is_matched_with_meta(

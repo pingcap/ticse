@@ -20,9 +20,9 @@ use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
     ChangeSet, ENCRYPTION_KEY, ENCRYPTION_META_KEY, EXTRA_CF, Engine, FilePrepareType, LOCK_CF,
-    PendingFileType, PrepareOpts, SnapAccess, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE,
-    TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch, encode_extra_txn_status_key,
-    encryption_key_from_shard_properties, mvcc,
+    PendingFileType, PrepareOpts, STORAGE_CLASS_KEY, SnapAccess, TRIM_OVER_BOUND,
+    TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch,
+    encode_extra_txn_status_key, encryption_key_from_shard_properties, mvcc,
     table::{
         BoundedDataSet, EntryChecker, InnerKey, PessimisticAction, TxnFile,
         memtable::WriteBatchEntry,
@@ -366,7 +366,7 @@ pub(crate) enum ChangeSetType {
 pub(crate) struct ScheduledChangeSet {
     sequence: u64,
     change_set_type: ChangeSetType,
-    transit_from_ia: bool,
+    notify_storage_class_transition: bool,
 }
 
 impl ChangeSetType {
@@ -404,6 +404,10 @@ impl ChangeSetType {
             ChangeSetType::InitialFlush | ChangeSetType::DestroyRange
         )
     }
+}
+
+fn is_storage_class_change_set(cs: &kvenginepb::ChangeSet) -> bool {
+    cs.get_property_key() == STORAGE_CLASS_KEY
 }
 
 impl Applier {
@@ -1884,7 +1888,7 @@ impl Applier {
 
     fn apply_prepared_change_set(&mut self, ctx: &mut ApplyContext) {
         let mut exec_results = VecDeque::<ExecResult>::new();
-        while let Some((cs, transit_from_ia)) = self.take_prepared_change_set() {
+        while let Some((cs, notify_storage_class_transition)) = self.take_prepared_change_set() {
             let seq = cs.sequence;
             let label = change_set_label(&cs.change_set);
             let region_id = cs.shard_id;
@@ -1905,8 +1909,8 @@ impl Applier {
             match result {
                 Ok(()) => {
                     self.handle_apply_change_set_result(ctx, cs_pb, &mut exec_results);
-                    if transit_from_ia {
-                        self.notify_ia_to_standard_transition_applied(ctx, region_id);
+                    if notify_storage_class_transition {
+                        self.notify_storage_class_transition_applied(ctx, region_id);
                     }
                 }
                 Err(err) => warn!(
@@ -1962,15 +1966,15 @@ impl Applier {
         }
     }
 
-    fn notify_ia_to_standard_transition_applied(&self, ctx: &ApplyContext, region_id: u64) {
+    fn notify_storage_class_transition_applied(&self, ctx: &ApplyContext, region_id: u64) {
         let Some(schema_scheduler) = &ctx.schema_scheduler else {
             return;
         };
         if let Err(err) =
-            schema_scheduler.schedule(SchemaTask::IaToStandardTransitionApplied { region_id })
+            schema_scheduler.schedule(SchemaTask::StorageClassTransitionApplied { region_id })
         {
             warn!(
-                "{} failed to notify schema worker that IA to Standard transition applied",
+                "{} failed to notify schema worker that storage class transition applied",
                 self.tag();
                 "region_id" => region_id,
                 "err" => ?err,
@@ -1995,7 +1999,7 @@ impl Applier {
 
             if let Some(cs) = self.prepared_change_sets.remove(&sequence) {
                 self.scheduled_change_sets.pop_front();
-                return Some((cs, scheduled.transit_from_ia));
+                return Some((cs, scheduled.notify_storage_class_transition));
             }
         }
         None
@@ -2093,7 +2097,7 @@ impl Applier {
         self.scheduled_change_sets.push_back(ScheduledChangeSet {
             sequence: cs.sequence,
             change_set_type: cs_tp,
-            transit_from_ia: prepare_type.transit_from_ia(),
+            notify_storage_class_transition: is_storage_class_change_set(&cs),
         });
         let engine = ctx.engine.clone();
         let router = ctx.router.clone().unwrap();

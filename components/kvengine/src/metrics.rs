@@ -497,19 +497,19 @@ lazy_static! {
             &["type"]
         )
         .unwrap();
-    pub static ref ENGINE_IA_TO_STANDARD_TRANSITION_REGION_PENDING: IntGauge = register_int_gauge!(
+    pub static ref ENGINE_STORAGE_CLASS_TRANSITION_REGION_PENDING: IntGauge = register_int_gauge!(
         "kv_engine_ia_to_standard_transition_region_pending",
-        "Number of IA to Standard transition regions waiting for the per-store region permit",
+        "Number of storage-class transition regions waiting for the per-store region permit",
     )
     .unwrap();
-    pub static ref ENGINE_IA_TO_STANDARD_TRANSITION_REGION_INFLIGHT: IntGauge = register_int_gauge!(
+    pub static ref ENGINE_STORAGE_CLASS_TRANSITION_REGION_INFLIGHT: IntGauge = register_int_gauge!(
         "kv_engine_ia_to_standard_transition_region_inflight",
-        "Number of IA to Standard transition regions currently inflight",
+        "Number of storage-class transition regions currently inflight",
     )
     .unwrap();
-    pub static ref ENGINE_IA_TO_STANDARD_TRANSITION_REGION_FINISHED: IntCounterVec = register_int_counter_vec!(
+    pub static ref ENGINE_STORAGE_CLASS_TRANSITION_REGION_FINISHED: IntCounterVec = register_int_counter_vec!(
         "kv_engine_ia_to_standard_transition_region_finished_total",
-        "Counter of IA to Standard transition regions finished by result",
+        "Counter of storage-class transition regions finished by result",
         &["result"],
     )
     .unwrap();

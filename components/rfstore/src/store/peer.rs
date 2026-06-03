@@ -2562,11 +2562,11 @@ impl PreprocessRef<'_> {
             } else {
                 None
             };
-            let ia_to_standard_transition = !cs.get_property_key().is_empty()
+            let transit_from_ia = !cs.get_property_key().is_empty()
                 && cs.get_property_key() == STORAGE_CLASS_KEY
                 && old_sc_spec.can_be_ia()
                 && !new_sc_spec.can_be_ia();
-            let prepare_type = if ia_to_standard_transition {
+            let prepare_type = if transit_from_ia {
                 // The storage-class change itself reloads existing remote IA files
                 // into Standard local files. Later change sets use the shard's
                 // normal target storage class.
