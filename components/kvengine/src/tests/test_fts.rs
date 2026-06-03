@@ -2654,11 +2654,12 @@ fn test_cloud_columnar_reader_fts_scored_and_unscored_multi_range() {
         .build()
         .unwrap();
     let runtime_handle = runtime.handle().clone();
+    let ia_ctx = IaCtx::disabled(&crate::ia::util::IaConfig::default());
 
     let mut reader = CloudColumnarReader::new(
         runtime_handle.clone(),
         snap.clone(),
-        IaCtx::Disabled,
+        ia_ctx.clone(),
         table_id,
         ranges_for_cloud.clone(),
         &scored_schema.columns,
@@ -2713,7 +2714,7 @@ fn test_cloud_columnar_reader_fts_scored_and_unscored_multi_range() {
     let mut reader = CloudColumnarReader::new(
         runtime_handle.clone(),
         snap,
-        IaCtx::Disabled,
+        ia_ctx,
         table_id,
         ranges_for_cloud,
         &noscore_schema.columns,

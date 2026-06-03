@@ -128,6 +128,7 @@ impl EngineCore {
         let fs_clone_2 = fs.clone();
         let cache_clone = cache.clone();
         let txn_file_worker_pool_size = opts.txn_file_worker_pool_size;
+        let ia_ctx = IaCtx::disabled(&opts.ia);
 
         let comp_client = CompactionClient::new(
             fs_clone_1,
@@ -180,7 +181,7 @@ impl EngineCore {
                 txn_chunk_manager::with_pool_size(txn_file_worker_pool_size),
                 txn_chunk_manager::TxnChunkManagerConfig::default(),
             ),
-            ia_ctx: IaCtx::Disabled,
+            ia_ctx,
             files_in_blacklist: Arc::new(HashSet::default()),
             schema_files: Arc::new(DashMap::new()),
             dfs_load_limiter,
@@ -608,7 +609,7 @@ impl EngineCore {
         tag: ShardTag,
         table_meta_file: Option<Arc<dyn File>>,
         current_ts: Option<u64>,
-        transition_limiter: Option<crate::ia::transition::TransitionLimiter>,
+        transition_limiter: crate::ia::transition::TransitionLimiter,
         tx: tikv_util::mpsc::Sender<Result<LoadRemoteResult>>,
     ) {
         let res = async {
@@ -627,9 +628,7 @@ impl EngineCore {
             } else {
                 None
             };
-            if let (Some(total), Some(transition_limiter)) =
-                (transition_file_size, transition_limiter)
-            {
+            if let Some(total) = transition_file_size {
                 transition_limiter.throttle_remote_read(total).await;
             }
             let permit = dfs_load_limiter.acquire_permit().await;

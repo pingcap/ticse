@@ -210,7 +210,7 @@ impl SnapAccess {
         let snap = change_set.get_snapshot();
 
         let mut tables_size = mem_table_data.len();
-        if matches!(ctx.ia_ctx, IaCtx::Disabled) {
+        if matches!(ctx.ia_ctx, IaCtx::Disabled(_)) {
             tables_size += estimate_tables_size_from_snapshot(snap, ctx.prepare_type);
         }
         let mem_limiter_guard = match memory_limiter.acquire(tables_size as u64) {
@@ -4041,7 +4041,7 @@ mod tests {
                 fts_delta_cache: FtsDeltaCache::disabled(),
                 schema_files: None,
                 txn_chunk_manager,
-                ia_ctx: IaCtx::Disabled,
+                ia_ctx: IaCtx::disabled(&Default::default()),
                 prepare_type: PrepareType::All,
                 read_columnar: true,
                 meta_file_cache: new_meta_file_cache(1024),

@@ -83,6 +83,9 @@ impl KvEngineConfigManager {
     }
 
     fn apply_ia_side_effects(&self, side_effects: IaSideEffects) {
+        let transition_limiter = self.ia_ctx.transition_limiter();
+        Self::apply_transition_side_effects(&transition_limiter, &side_effects);
+
         match &self.ia_ctx {
             IaCtx::Enabled(ia_mgr, _) => {
                 if let Some(max_throughput) = side_effects.remote_read_max_throughput {
@@ -91,9 +94,8 @@ impl KvEngineConfigManager {
                 if let Some(max_throughput) = side_effects.local_write_max_throughput {
                     ia_mgr.update_local_write_rate_limit(max_throughput);
                 }
-                Self::apply_transition_side_effects(&ia_mgr.transition_limiter(), &side_effects);
             }
-            IaCtx::Disabled => {
+            IaCtx::Disabled(_) => {
                 if side_effects.remote_read_max_throughput.is_some()
                     || side_effects.local_write_max_throughput.is_some()
                 {
@@ -145,8 +147,9 @@ mod tests {
     fn new_manager(
         cfg: KvEngineConfig,
     ) -> (Arc<VersionTrack<KvEngineConfig>>, KvEngineConfigManager) {
+        let ia_ctx = IaCtx::disabled(&cfg.ia);
         let track = Arc::new(VersionTrack::new(cfg));
-        let mgr = KvEngineConfigManager::new(track.clone(), IaCtx::Disabled);
+        let mgr = KvEngineConfigManager::new(track.clone(), ia_ctx);
         (track, mgr)
     }
 
@@ -264,7 +267,10 @@ mod tests {
     #[test]
     fn test_dispatch_updates_ia_to_standard_transition_config() {
         let cfg = KvEngineConfig::default();
-        let (track, mut manager) = new_manager(cfg);
+        let ia_ctx = IaCtx::disabled(&cfg.ia);
+        let limiter = ia_ctx.transition_limiter();
+        let track = Arc::new(VersionTrack::new(cfg));
+        let mut manager = KvEngineConfigManager::new(track.clone(), ia_ctx);
         let mut ia_change = ConfigChange::new();
         ia_change.insert(
             "ia_to_standard_transition_max_throughput".to_owned(),
@@ -290,6 +296,9 @@ mod tests {
             track.value().ia.ia_to_standard_transition_wait_timeout,
             ReadableDuration::secs(120)
         );
+        assert_eq!(limiter.remote_read_speed_limit(), f64::INFINITY);
+        assert_eq!(limiter.max_regions(), 2);
+        assert_eq!(limiter.wait_timeout(), ReadableDuration::secs(120).0);
     }
 
     #[test]
