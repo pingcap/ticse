@@ -6181,7 +6181,7 @@ def KvEngine() -> RowPanel:
                 targets=[
                     target(
                         expr=expr_sum(
-                            "kv_engine_ia_to_standard_transition_region_pending",
+                            "kv_engine_ia_transition_region_pending",
                             by_labels=[],
                         ),
                         legend_format="pending",
@@ -6189,7 +6189,7 @@ def KvEngine() -> RowPanel:
                     ),
                     target(
                         expr=expr_sum(
-                            "kv_engine_ia_to_standard_transition_region_inflight",
+                            "kv_engine_ia_transition_region_inflight",
                             by_labels=[],
                         ),
                         legend_format="inflight",
@@ -6204,7 +6204,7 @@ def KvEngine() -> RowPanel:
                 targets=[
                     target(
                         expr=expr_sum_rate(
-                            "kv_engine_ia_to_standard_transition_region_finished_total",
+                            "kv_engine_ia_transition_region_finished_total",
                             by_labels=["result"],
                         ),
                         legend_format="{{result}}",
