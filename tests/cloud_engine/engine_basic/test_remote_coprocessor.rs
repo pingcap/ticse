@@ -4,8 +4,10 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::anyhow;
 use async_trait::async_trait;
+use bytes::Bytes;
 use codec::prelude::NumberEncoder;
 use futures::executor::block_on;
+use hyper::StatusCode;
 use kvengine::{
     context::{IaCtx, PrepareType, SnapCtx},
     dfs::S3Fs,
@@ -34,6 +36,7 @@ use tempfile::TempDir;
 use test_cloud_server::{
     client::{ClusterClient, ClusterClientOptions, TxnMutations, TxnWriteMethod},
     oss::{prepare_dfs, ObjectStorageService},
+    tikv_worker_cop_url,
     util::{request_major_compaction, Mutation},
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
 };
@@ -226,6 +229,59 @@ fn test_checksum(#[case] enable_ia: bool) {
         Err(e) => panic!("Checksum failed: {:?}!", e),
     }
     dag_test.check_ia();
+}
+
+// When prepare_file fails with MemoryLimitExceeded (the production path B that
+// fires when CacheFs strict memory quota is exhausted), cop-worker must
+// respond with HTTP 503 SERVICE_UNAVAILABLE so tikv-server's remote_dispatcher
+// retries.
+//
+// The bug: shard.rs::from_change_set collects per-file prepare errors into a
+// Vec<Error>, then wraps the vec via `box_err!`, which produces
+// Error::Other(Box<dyn Error>) and erases the typed MemoryLimitExceeded
+// variant. The HTTP layer in cop-worker matches on
+// Error::MemoryLimitExceeded(_) to decide 503 vs 500; with the type erased it
+// falls through and returns 500. tikv-server then maps non-503 to Error::Other
+// and does NOT retry, so a transient memory pressure event surfaces as a hard
+// failure to the SQL client.
+//
+// This test injects the failpoint, drives a real DAG request over HTTP to
+// cop-worker, and asserts the response status is 503.
+#[test]
+fn test_remote_dag_returns_503_on_memory_limit_exceeded() {
+    test_util::init_log_for_test();
+
+    let product = ProductTable::new();
+    let mut dag_test = DagTest::new(&product);
+    dag_test.insert_rows(50);
+
+    let select_key_ranges = vec![dag_test.get_key_range_all()];
+    let req = DagSelect::from(&product)
+        .output_offsets(Some(vec![0, 1, 2]))
+        .key_ranges(select_key_ranges.clone())
+        .start_ts(dag_test.get_ts())
+        .build();
+    let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges);
+
+    // Build the request body BEFORE activating the failpoint. Encoding the
+    // body requires constructing a SnapAccess locally, which itself hits
+    // prepare_file — if the failpoint were already on, it would short-circuit
+    // here and we'd never reach the cop-worker.
+    let (cop_url, body) = dag_test.build_cop_http_request(snapshot, req);
+
+    fail::cfg("prepare_file_memory_limit_exceeded", "return").unwrap();
+    let (status, body) = dag_test.post_to_cop_worker(&cop_url, body);
+    fail::remove("prepare_file_memory_limit_exceeded");
+
+    let body_str = String::from_utf8_lossy(&body);
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "cop-worker must return 503 when prepare_file fails with \
+         MemoryLimitExceeded so tikv-server retries; got status={}, body={}",
+        status,
+        body_str,
+    );
 }
 
 #[rstest]
@@ -2576,6 +2632,7 @@ pub(crate) struct DagTest<'a> {
     snap_ctx: SnapCtx,
     mem_limiter: MemoryLimiter,
     pub max_handle_duration: Duration,
+    tikv_worker_idx: u16,
 }
 
 impl<'a> DagTest<'a> {
@@ -2595,7 +2652,9 @@ impl<'a> DagTest<'a> {
         })
         .pd(pd)
         .build();
-        cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+        let tikv_worker_ids = alloc_node_id_vec(1);
+        let tikv_worker_idx = tikv_worker_ids[0];
+        cluster.start_tikv_workers(tikv_worker_ids, TikvWorkerOptions::default());
 
         let mut client = cluster.new_client_opt(ClusterClientOptions {
             txn_file_max_chunk_size: Some(1024),
@@ -2637,6 +2696,7 @@ impl<'a> DagTest<'a> {
             mem_limiter,
             extra_region_ranges: vec![],
             max_handle_duration: Duration::from_secs(1),
+            tikv_worker_idx,
         }
     }
 
@@ -2880,6 +2940,75 @@ impl<'a> DagTest<'a> {
             drop(mem_limiter_guard);
             res.map(|mut data| data.consume())
         });
+        self.ctx.rt.block_on(f)
+    }
+
+    /// Builds the HTTP request body that cop-worker expects for a coprocessor
+    /// request. Returns the encoded body alongside the cop-worker URL. Must be
+    /// called BEFORE any failpoint that would intercept SnapAccess construction
+    /// is activated, because this helper itself runs `construct_snapshot`
+    /// locally to encode the snapshot bytes.
+    pub fn build_cop_http_request(
+        &mut self,
+        snapshot: DagTestSnapshot,
+        mut req: Request,
+    ) -> (String, Vec<u8>) {
+        req.mut_context().set_api_version(ApiVersion::V2);
+        let ranges: Vec<(Bytes, Bytes)> = req
+            .get_ranges()
+            .iter()
+            .map(|r| {
+                (
+                    Bytes::copy_from_slice(&r.start),
+                    Bytes::copy_from_slice(&r.end),
+                )
+            })
+            .collect();
+        let start_ts = req.start_ts;
+        let cop_req_bytes = req.write_to_bytes().unwrap();
+        let cop_url = tikv_worker_cop_url(self.tikv_worker_idx);
+
+        let f = async {
+            let (snap_access, _mem_guard) = SnapAccess::construct_snapshot(
+                "test_http",
+                &self.snap_ctx,
+                &snapshot.memtable_rows,
+                &snapshot.cs,
+                self.mem_limiter.clone(),
+            )
+            .await
+            .unwrap();
+            let (_, body) = tikv::coprocessor::remote_dispatcher::encode_remote_request_body(
+                &cop_req_bytes,
+                &ranges,
+                start_ts,
+                &snap_access,
+                false,
+            );
+            body
+        };
+        let body = self.ctx.rt.block_on(f);
+        (cop_url, body)
+    }
+
+    /// POSTs a pre-built body to the cop-worker URL and returns the response
+    /// status and body. Pair with `build_cop_http_request` when a failpoint
+    /// must intercept ONLY the cop-worker's processing, not the local
+    /// SnapAccess construction used to encode the body.
+    pub fn post_to_cop_worker(&self, cop_url: &str, body: Vec<u8>) -> (StatusCode, Vec<u8>) {
+        let f = async {
+            let http_client = hyper::Client::new();
+            let http_req = hyper::Request::builder()
+                .method(hyper::Method::POST)
+                .uri(cop_url)
+                .header(hyper::header::CONTENT_TYPE, "application/octet-stream")
+                .body(hyper::Body::from(body))
+                .unwrap();
+            let resp = http_client.request(http_req).await.unwrap();
+            let status = resp.status();
+            let body_bytes = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+            (status, body_bytes.to_vec())
+        };
         self.ctx.rt.block_on(f)
     }
 

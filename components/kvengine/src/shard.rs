@@ -551,6 +551,13 @@ impl Shard {
         opts: &dfs::Options,
         ia_ctx: &IaCtx,
     ) -> Result<Arc<dyn table::file::File>> {
+        fail::fail_point!("prepare_file_memory_limit_exceeded", |_| {
+            // Simulate the production path B: dfs::Error::MemoryQuotaWaitTimeout
+            // gets converted to kvengine::Error::MemoryLimitExceeded by
+            // From<dfs::Error> in error.rs. The value here mimics a single SST
+            // file size.
+            Err(Error::MemoryLimitExceeded(16256970))
+        });
         match ia_ctx {
             IaCtx::Disabled => {
                 let opts = opts.with_type(fm.file_type);
