@@ -8,6 +8,8 @@ use crate::metrics::{
     ENGINE_IA_IO_THROTTLE_DURATION, ENGINE_IA_IO_THROUGHPUT_BYTES, ENGINE_IA_IO_THROUGHPUT_CAP,
 };
 
+pub(crate) const IA_IO_RATE_LIMITER_REFILL_PERIOD_DEF: Duration = Duration::from_millis(100);
+
 #[must_use]
 pub(crate) struct IaIoCharge {
     limiter: Arc<Limiter>,
@@ -57,16 +59,21 @@ pub(crate) struct IaIoRateLimiter {
 
 impl IaIoRateLimiter {
     pub(crate) fn unlimited() -> Self {
-        Self::new(ReadableSize(0), ReadableSize(0))
+        Self::new(
+            ReadableSize(0),
+            ReadableSize(0),
+            IA_IO_RATE_LIMITER_REFILL_PERIOD_DEF,
+        )
     }
 
     pub(crate) fn new(
         remote_read_max_throughput: ReadableSize,
         local_write_max_throughput: ReadableSize,
+        refill_period: Duration,
     ) -> Self {
         let limiter = Self {
-            remote_read: Self::new_limiter(remote_read_max_throughput),
-            local_write: Self::new_limiter(local_write_max_throughput),
+            remote_read: Self::new_limiter(remote_read_max_throughput, refill_period),
+            local_write: Self::new_limiter(local_write_max_throughput, refill_period),
         };
         limiter.record_remote_read_cap(remote_read_max_throughput);
         limiter.record_local_write_cap(local_write_max_throughput);
@@ -93,31 +100,39 @@ impl IaIoRateLimiter {
     }
 
     pub(crate) async fn throttle_remote_read(&self, bytes: u64) -> IaIoCharge {
-        let duration = self.remote_read.consume_duration(bytes as usize);
+        let limiter = self.remote_read.clone();
+        let duration = limiter.consume_duration(bytes as usize);
+        let charge = IaIoCharge::new(limiter, IaIoType::RemoteRead, bytes);
         if !duration.is_zero() {
             tokio::time::sleep(duration).await;
             ENGINE_IA_IO_THROTTLE_DURATION
                 .remote_read
                 .observe(duration.as_secs_f64());
         }
-        IaIoCharge::new(self.remote_read.clone(), IaIoType::RemoteRead, bytes)
+        charge
     }
 
     pub(crate) fn throttle_local_write(&self, bytes: u64) -> IaIoCharge {
-        let duration = self.local_write.consume_duration(bytes as usize);
+        let limiter = self.local_write.clone();
+        let duration = limiter.consume_duration(bytes as usize);
+        let charge = IaIoCharge::new(limiter, IaIoType::LocalWrite, bytes);
         if !duration.is_zero() {
             std::thread::sleep(duration);
             ENGINE_IA_IO_THROTTLE_DURATION
                 .local_write
                 .observe(duration.as_secs_f64());
         }
-        IaIoCharge::new(self.local_write.clone(), IaIoType::LocalWrite, bytes)
+        charge
     }
 
-    fn new_limiter(max_throughput: ReadableSize) -> Arc<Limiter> {
+    fn new_limiter(max_throughput: ReadableSize, refill_period: Duration) -> Arc<Limiter> {
+        assert!(
+            !refill_period.is_zero(),
+            "IA IO rate limiter refill period must be positive"
+        );
         Arc::new(
             <Limiter>::builder(Self::speed_limit(max_throughput))
-                .refill(Duration::from_millis(10))
+                .refill(refill_period)
                 .build(),
         )
     }
@@ -187,7 +202,11 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let limiter = IaIoRateLimiter::new(ReadableSize::gb(1), ReadableSize::gb(1));
+        let limiter = IaIoRateLimiter::new(
+            ReadableSize::gb(1),
+            ReadableSize::gb(1),
+            Duration::from_millis(10),
+        );
         let bytes = 11 * 1024 * 1024;
 
         assert_eq!(
@@ -249,7 +268,11 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let limiter = IaIoRateLimiter::new(ReadableSize::gb(1), ReadableSize::gb(1));
+        let limiter = IaIoRateLimiter::new(
+            ReadableSize::gb(1),
+            ReadableSize::gb(1),
+            IA_IO_RATE_LIMITER_REFILL_PERIOD_DEF,
+        );
         let bytes = 1024;
         let remote_read_bytes = ENGINE_IA_IO_THROUGHPUT_BYTES.remote_read.get();
         let local_write_bytes = ENGINE_IA_IO_THROUGHPUT_BYTES.local_write.get();
@@ -271,5 +294,20 @@ mod tests {
             ENGINE_IA_IO_THROUGHPUT_BYTES.local_write.get(),
             local_write_bytes
         );
+
+        let throttled_limiter = IaIoRateLimiter::new(
+            ReadableSize::kb(1),
+            ReadableSize::gb(1),
+            Duration::from_millis(10),
+        );
+        runtime.block_on(async {
+            let result = tokio::time::timeout(
+                Duration::from_millis(10),
+                throttled_limiter.throttle_remote_read(1024),
+            )
+            .await;
+            assert!(result.is_err());
+        });
+        assert_eq!(throttled_limiter.remote_read_total_bytes_consumed(), 0);
     }
 }
