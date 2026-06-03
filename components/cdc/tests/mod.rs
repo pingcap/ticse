@@ -183,33 +183,33 @@ pub fn get_stable_region_and_leader(
     suite: &mut TestSuite,
     key: &[u8],
 ) -> (kvproto::metapb::Region, kvproto::metapb::Peer) {
-    let mut last_region = metapb::Region::default();
-    let mut last_leader = None;
+    let mut region = suite.cluster.get_region(key);
+    let mut leader = suite.cluster.leader_of_region(region.get_id());
     let timer = Instant::now();
     while timer.saturating_elapsed() < Duration::from_secs(10) {
-        let region = suite.cluster.get_region(key);
-        let Some(leader) = suite.cluster.leader_of_region(region.get_id()) else {
-            last_region = region;
-            last_leader = None;
+        if let Some(curr_leader) = leader.take() {
             sleep_ms(100);
-            continue;
-        };
-        sleep_ms(100);
-
-        last_region = suite.cluster.get_region(key);
-        last_leader = suite.cluster.leader_of_region(last_region.get_id());
-        if region.get_id() == last_region.get_id()
-            && region.get_region_epoch() == last_region.get_region_epoch()
-            && Some(&leader) == last_leader.as_ref()
-        {
-            suite.cluster.wait_region_info_ready(&last_region);
-            return (last_region, leader);
+            let next_region = suite.cluster.get_region(key);
+            let next_leader = suite.cluster.leader_of_region(next_region.get_id());
+            if region.get_id() == next_region.get_id()
+                && region.get_region_epoch() == next_region.get_region_epoch()
+                && Some(&curr_leader) == next_leader.as_ref()
+            {
+                suite.cluster.wait_region_info_ready(&next_region);
+                return (next_region, curr_leader);
+            }
+            region = next_region;
+            leader = next_leader;
+        } else {
+            sleep_ms(100);
+            region = suite.cluster.get_region(key);
+            leader = suite.cluster.leader_of_region(region.get_id());
         }
     }
 
     panic!(
         "timed out waiting for region containing {:?} to stabilize; last region = {:?}, last leader = {:?}",
-        key, last_region, last_leader
+        key, region, leader
     );
 }
 
