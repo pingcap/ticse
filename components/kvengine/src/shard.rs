@@ -565,6 +565,29 @@ impl Shard {
             }
         }
         if !errors.is_empty() {
+            // Preserve MemoryLimitExceeded only when EVERY per-file prefetch
+            // failed with that variant. Mixed failures fall back to the
+            // generic `box_err!` wrapper — surfacing MemoryLimitExceeded in
+            // the mixed case would hide unrelated non-retryable errors, and
+            // tikv-server would retry indefinitely until the deadline.
+            //
+            // Why this matters: when every file fails with
+            // MemoryLimitExceeded (CacheFs strict-memory-quota exhausted),
+            // wrapping the whole vec via `box_err!` collapses every variant
+            // to Error::Other, which the cop-worker HTTP layer at
+            // server.rs:469 then maps to 500 instead of 503. tikv-server
+            // treats 500 as a hard failure and does NOT retry, turning a
+            // transient memory-pressure event into a client-visible hard
+            // error. Returning the typed variant restores the intended 503
+            // path.
+            if errors
+                .iter()
+                .all(|e| matches!(e, Error::MemoryLimitExceeded(_)))
+            {
+                if let Error::MemoryLimitExceeded(size) = errors[0] {
+                    return Err(Error::MemoryLimitExceeded(size));
+                }
+            }
             return Err(box_err!("errors is not empty: {:?}", errors));
         }
 
@@ -626,6 +649,14 @@ impl Shard {
         ia_ctx: &IaCtx,
         meta_file_cache: Arc<Cache<u64, Arc<dyn table::file::File>, MetaFileCacheWeighter>>,
     ) -> Result<Arc<dyn table::file::File>> {
+        fail::fail_point!("prepare_file_memory_limit_exceeded", |_| {
+            // Simulate the production path: dfs::Error::MemoryQuotaWaitTimeout
+            // gets converted to kvengine::Error::MemoryLimitExceeded by
+            // From<dfs::Error> in error.rs. The exceeded-size payload does
+            // not matter for any downstream consumer (variant tag only), so
+            // use 0 as a sentinel.
+            Err(Error::MemoryLimitExceeded(0))
+        });
         match ia_ctx {
             IaCtx::Disabled(_) => fs
                 .read_file(id, opts.with_type(fm.file_type))
