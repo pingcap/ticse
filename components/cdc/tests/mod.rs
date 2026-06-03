@@ -182,7 +182,7 @@ pub fn get_ready_region(suite: &mut TestSuite, key: &[u8]) -> kvproto::metapb::R
 pub fn get_stable_region_and_leader(
     suite: &mut TestSuite,
     key: &[u8],
-) -> (kvproto::metapb::Region, kvproto::metapb::Peer) {
+) -> (metapb::Region, metapb::Peer) {
     let mut region = suite.cluster.get_region(key);
     let mut leader = suite.cluster.leader_of_region(region.get_id());
     let timer = Instant::now();
