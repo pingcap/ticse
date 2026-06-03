@@ -397,6 +397,19 @@ impl ChangeSetType {
     }
 }
 
+#[inline]
+fn should_skip_duplicated_keyspace_prefix_for_rollback(tag: PeerTag, key: &[u8]) -> bool {
+    if !ApiV2::has_duplicated_keyspace_prefix(key) {
+        return false;
+    }
+    warn!(
+        "{} rollback: skip duplicated keyspace prefix",
+        tag;
+        "key" => %Value::key(key),
+    );
+    true
+}
+
 impl Applier {
     pub(crate) fn new_from_peer(peer: &PeerFsm) -> Self {
         let reg = MsgRegistration::new(&peer.peer);
@@ -722,6 +735,9 @@ impl Applier {
         start_ts: u64,
         delete_lock: bool,
     ) {
+        if should_skip_duplicated_keyspace_prefix_for_rollback(self.tag(), key) {
+            return;
+        }
         if start_ts == 0 {
             // start_ts == 0 means delete_lock only. cloud_server also reuses
             // this existing encoding when a `kv_commit` request needs to clean
@@ -4199,6 +4215,106 @@ mod tests {
         assert!(snap.get(LOCK_CF, &secondary, 0).is_value_empty());
         assert!(snap.get_lock_txn_file(start_ts).is_none());
         assert!(shard.get_property(TXN_FILE_REF).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_apply_skips_duplicated_keyspace_prefix_for_rollback() {
+        ::test_util::init_log_for_test();
+
+        let (engines, _tmp_dir) = new_test_engines();
+        let engine = engines.kv.clone();
+        let start_ts = 10;
+        let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(0xaa);
+        let mut key = keyspace_prefix.clone();
+        key.extend_from_slice(b"table-key");
+        let mut double_prefixed_key = keyspace_prefix.clone();
+        double_prefixed_key.extend_from_slice(&key);
+        let lock = txn_types::Lock::new(
+            LockType::Put,
+            double_prefixed_key.clone(),
+            start_ts.into(),
+            3000,
+            Some(b"value".to_vec()),
+            txn_types::TimeStamp::zero(),
+            1,
+            txn_types::TimeStamp::zero(),
+        )
+        .to_bytes();
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        wb.put(LOCK_CF, &double_prefixed_key, &lock, 0, &[], 0);
+        engine.write(&mut wb, &[]);
+
+        let mut builder = crate::store::rlog::CustomBuilder::new();
+        builder.set_type(crate::store::rlog::CustomRaftLogType::Rollback);
+        builder.append_rollback(&double_prefixed_key, start_ts, true);
+        let req = builder.build();
+        let cl = crate::store::rlog::CustomRaftLog::new_from_data(req.get_data());
+
+        let mut applier = Applier::new_for_test();
+        applier.region.mut_region_epoch().set_version(1);
+
+        let mut ctx = ApplyContext::new(engine.clone(), None, None);
+        ctx.exec_log_index = 7;
+        ctx.exec_log_term = 1;
+        applier
+            .exec_custom_log(&mut ctx, TraceContext::default(), &cl, None)
+            .unwrap();
+
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
+        let rollback_key = mvcc::encode_extra_txn_status_key(&key, start_ts);
+        let double_prefixed_rollback_key =
+            mvcc::encode_extra_txn_status_key(&double_prefixed_key, start_ts);
+        assert!(snap.get(EXTRA_CF, rollback_key.chunk(), 0).is_value_empty());
+        assert!(
+            snap.get(EXTRA_CF, double_prefixed_rollback_key.chunk(), 0)
+                .is_value_empty()
+        );
+        assert_eq!(
+            snap.get(LOCK_CF, &double_prefixed_key, 0).get_value(),
+            lock.as_slice()
+        );
+    }
+
+    #[test]
+    fn test_resolve_lock_skips_duplicated_keyspace_prefix_for_rollback() {
+        ::test_util::init_log_for_test();
+
+        let (engines, _tmp_dir) = new_test_engines();
+        let engine = engines.kv.clone();
+        let start_ts = 10;
+        let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(0xaa);
+        let mut key = keyspace_prefix.clone();
+        key.extend_from_slice(b"table-key");
+        let mut double_prefixed_key = keyspace_prefix.clone();
+        double_prefixed_key.extend_from_slice(&key);
+
+        let mut builder = crate::store::rlog::CustomBuilder::new();
+        builder.set_type(crate::store::rlog::CustomRaftLogType::ResolveLock);
+        builder.append_type(crate::store::rlog::CustomRaftLogType::Rollback);
+        builder.append_rollback(&double_prefixed_key, start_ts, false);
+        let req = builder.build();
+        let cl = crate::store::rlog::CustomRaftLog::new_from_data(req.get_data());
+
+        let mut applier = Applier::new_for_test();
+        applier.region.mut_region_epoch().set_version(1);
+
+        let mut ctx = ApplyContext::new(engine.clone(), None, None);
+        ctx.exec_log_index = 7;
+        ctx.exec_log_term = 1;
+        applier
+            .exec_custom_log(&mut ctx, TraceContext::default(), &cl, None)
+            .unwrap();
+
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
+        let rollback_key = mvcc::encode_extra_txn_status_key(&key, start_ts);
+        let double_prefixed_rollback_key =
+            mvcc::encode_extra_txn_status_key(&double_prefixed_key, start_ts);
+        assert!(snap.get(EXTRA_CF, rollback_key.chunk(), 0).is_value_empty());
+        assert!(
+            snap.get(EXTRA_CF, double_prefixed_rollback_key.chunk(), 0)
+                .is_value_empty()
+        );
     }
 
     #[test]
