@@ -201,7 +201,7 @@ pub fn get_stable_region_and_leader(
             && Some(&leader) == leader_after_wait.as_ref()
         {
             suite.cluster.wait_region_info_ready(&region_after_wait);
-            return (region_after_wait, leader_after_wait.unwrap());
+            return (region_after_wait, leader);
         }
     }
 
