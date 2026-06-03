@@ -628,9 +628,10 @@ impl EngineCore {
             } else {
                 None
             };
-            if let Some(total) = transition_file_size {
-                transition_limiter.throttle_remote_read(total).await;
-            }
+            let transition_remote_read_charge = match transition_file_size {
+                Some(total) => Some(transition_limiter.throttle_remote_read(total).await),
+                None => None,
+            };
             let permit = dfs_load_limiter.acquire_permit().await;
             let memory_guard = if prepare_type.is_local() {
                 let total = match transition_file_size {
@@ -679,6 +680,9 @@ impl EngineCore {
                     .await
                 }
             };
+            if let (true, Some(charge)) = (res.is_ok(), transition_remote_read_charge) {
+                charge.commit();
+            }
             res.map(|prepared| LoadRemoteResult {
                 id,
                 fm,

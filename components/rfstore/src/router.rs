@@ -22,7 +22,7 @@ use crate::{
     Result as RaftStoreResult,
     store::{
         Callback, CasualMessage, CasualRouter, LocalReader, PeerMsg, ProposalRouter, RaftCommand,
-        SignificantMsg, StoreMsg, StoreRouter,
+        SignificantMsg, StoreMsg, StoreRouter, cmd_resp::message_error,
     },
 };
 
@@ -174,10 +174,10 @@ impl RaftRouter {
         if let Err(mpsc::SendError(msg)) = self.store_sender.send(msg) {
             error!("send store engine change set failed"; "region_id" => region_id);
             if let StoreMsg::GenerateEngineChangeSet(_, cb) = msg {
-                cb.invoke_with_response(region_missing_response(
-                    region_id,
-                    "store channel is disconnected",
-                ));
+                cb.invoke_with_response(message_error(format!(
+                    "store channel is disconnected while sending engine change set for region {}",
+                    region_id
+                )));
             }
         }
     }
@@ -219,12 +219,11 @@ mod tests {
 
         let resp = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
         assert!(resp.get_header().has_error());
-        assert_eq!(
+        assert!(
             resp.get_header()
                 .get_error()
-                .get_region_not_found()
-                .get_region_id(),
-            42
+                .get_message()
+                .contains("store channel is disconnected")
         );
     }
 }

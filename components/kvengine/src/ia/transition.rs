@@ -22,10 +22,33 @@ pub struct TransitionLimiter {
     inner: Arc<TransitionLimiterInner>,
 }
 
+#[must_use]
+pub struct TransitionRemoteReadCharge {
+    inner: Arc<TransitionLimiterInner>,
+    bytes: u64,
+    committed: bool,
+}
+
 struct TransitionLimiterInner {
     max_regions: RwLock<usize>,
     remote_read: Limiter,
     wait_timeout: RwLock<Duration>,
+}
+
+impl TransitionRemoteReadCharge {
+    /// Marks the charged remote read as completed.
+    pub fn commit(mut self) {
+        self.committed = true;
+        ENGINE_IA_TO_STANDARD_TRANSITION_REMOTE_READ_BYTES.inc_by(self.bytes);
+    }
+}
+
+impl Drop for TransitionRemoteReadCharge {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.inner.remote_read.unconsume(self.bytes as usize);
+        }
+    }
 }
 
 impl TransitionLimiter {
@@ -46,14 +69,18 @@ impl TransitionLimiter {
     }
 
     /// Throttles one remote file read by the file size known before reading.
-    pub async fn throttle_remote_read(&self, bytes: u64) {
+    pub async fn throttle_remote_read(&self, bytes: u64) -> TransitionRemoteReadCharge {
         let duration = self.inner.remote_read.consume_duration(bytes as usize);
         if !duration.is_zero() {
             tokio::time::sleep(duration).await;
             ENGINE_IA_TO_STANDARD_TRANSITION_REMOTE_READ_THROTTLE_DURATION
                 .inc_by(duration.as_secs_f64());
         }
-        ENGINE_IA_TO_STANDARD_TRANSITION_REMOTE_READ_BYTES.inc_by(bytes);
+        TransitionRemoteReadCharge {
+            inner: self.inner.clone(),
+            bytes,
+            committed: false,
+        }
     }
 
     /// Updates the per-store remote-read throughput cap. `0` means unlimited.
@@ -116,6 +143,11 @@ impl TransitionLimiter {
     pub(crate) fn remote_read_speed_limit(&self) -> f64 {
         self.inner.remote_read.speed_limit()
     }
+
+    #[cfg(test)]
+    pub(crate) fn remote_read_total_bytes_consumed(&self) -> usize {
+        self.inner.remote_read.total_bytes_consumed()
+    }
 }
 
 fn speed_limit(max_throughput: ReadableSize) -> f64 {
@@ -141,5 +173,19 @@ mod tests {
         assert_eq!(limiter.remote_read_speed_limit(), f64::INFINITY);
         assert_eq!(limiter.max_regions(), 2);
         assert_eq!(limiter.wait_timeout(), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn test_transition_remote_read_charge_unconsumes_until_committed() {
+        let limiter = TransitionLimiter::new(ReadableSize(0), 4, Duration::from_secs(60));
+
+        let charge = futures::executor::block_on(limiter.throttle_remote_read(1024));
+        assert_eq!(limiter.remote_read_total_bytes_consumed(), 1024);
+        drop(charge);
+        assert_eq!(limiter.remote_read_total_bytes_consumed(), 0);
+
+        let charge = futures::executor::block_on(limiter.throttle_remote_read(2048));
+        charge.commit();
+        assert_eq!(limiter.remote_read_total_bytes_consumed(), 2048);
     }
 }

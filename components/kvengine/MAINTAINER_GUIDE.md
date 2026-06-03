@@ -1185,6 +1185,9 @@ Why:
 - IA to Standard transition reads use an extra file-level limiter before DFS
   load memory is acquired, so throttling does not hold DFS load memory while
   sleeping.
+- The transition limiter returns a remote-read charge. Commit the charge only
+  after the remote load succeeds; dropping an uncommitted charge refunds the
+  consumed limiter bytes.
 - Currently only S3 backend is supported.
 
 ### 25.3 Low Space Threshold
