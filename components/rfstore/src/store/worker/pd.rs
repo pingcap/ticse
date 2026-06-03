@@ -64,7 +64,7 @@ use protobuf::Message;
 use raft::{StateRole, eraftpb::ConfChangeType};
 use raftstore::store::{ReadStats, TxnExt, WriteStats, util, util::ConfChangeKind};
 use resource_control::TransferLeaderLimiter;
-use resource_metering::{Collector, RawRecords, RegionCpuRecord};
+use resource_metering::{Collector, CollectorGuard, CollectorRegHandle, RawRecords, RegionCpuRecord};
 use slog::Level;
 use tikv_util::{
     GLOBAL_SERVER_READINESS,
@@ -731,6 +731,7 @@ where
     inspect_raft_latency_interval: Duration, // for raft mount path
     inspect_kvdb_latency_interval: Duration, // for kvdb mount path
     inspect_network_interval: Duration,
+    region_cpu_records_collector: Option<CollectorGuard>,
 }
 
 impl<T> StatsMonitor<T>
@@ -767,12 +768,13 @@ where
             inspect_raft_latency_interval,
             inspect_kvdb_latency_interval,
             inspect_network_interval,
+            region_cpu_records_collector: None,
         }
     }
 
     // Collecting thread information and obtaining qps informations.
     // They run together in the same thread by taking module at different intervals.
-    pub fn start(&mut self) -> Result<(), std::io::Error> {
+    pub fn start(&mut self, collector_reg_handle: CollectorRegHandle) -> Result<(), std::io::Error> {
         if self.collect_tick_interval
             < cmp::min(
                 get_minimal_inspect_tick_interval(
@@ -788,6 +790,9 @@ where
             );
             return Ok(());
         }
+        let region_cpu_records_collector =
+            collector_reg_handle.register(Box::new(self.reporter.clone()), false);
+        info!("registered region cpu records collector for rfstore");
         let mut timer_cnt = 0; // to run functions with different intervals in a loop
         let tick_interval = self.collect_tick_interval;
         let collect_store_infos_interval =
@@ -849,6 +854,7 @@ where
             })?;
 
         self.handle = Some(h);
+        self.region_cpu_records_collector = Some(region_cpu_records_collector);
         Ok(())
     }
 
@@ -875,6 +881,7 @@ where
                 error!("join stats collector failed"; "err" => ?e);
             }
         }
+        self.region_cpu_records_collector.take();
     }
 
     #[inline]
@@ -1194,6 +1201,7 @@ impl PdRunner {
         skip_storage_size_metrics_threshold: u64,
         enable_safe_point_v2: bool,
         health_controller: HealthController,
+        collector_reg_handle: CollectorRegHandle,
     ) -> PdRunner {
         // Initialize the `StoreStat` with the sepecified inpsecting threshold for CPU
         // usage, which is used to lower down the bias when updating `SlowScore`.
@@ -1209,7 +1217,7 @@ impl PdRunner {
             cfg.inspect_network_interval.0,
             WrappedScheduler(scheduler.clone()),
         );
-        if let Err(e) = stats_monitor.start() {
+        if let Err(e) = stats_monitor.start(collector_reg_handle) {
             error!("failed to start stats collector, error = {:?}", e);
         }
 
