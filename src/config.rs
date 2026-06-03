@@ -4403,6 +4403,14 @@ mod tests {
         assert_eq!(local_write_max_throughput, ReadableSize::mb(64));
 
         cfg_controller
+            .update_config("kvengine.ia.io-rate-limiter-refill-period", "0ms")
+            .unwrap_err();
+
+        cfg_controller
+            .update_config("kvengine.ia.io-rate-limiter-refill-period", "200ms")
+            .unwrap_err();
+
+        cfg_controller
             .update_config("kvengine.ia.mem-cap", "1GB")
             .unwrap_err();
     }
