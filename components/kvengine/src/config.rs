@@ -348,6 +348,9 @@ impl Config {
                 return Err(format!("duplicate keyspace {}", cfg.keyspace).into());
             }
         }
+        if self.ia.io_rate_limiter_refill_period.0.is_zero() {
+            return Err("ia.io-rate-limiter-refill-period must be positive".into());
+        }
         Ok(())
     }
 
