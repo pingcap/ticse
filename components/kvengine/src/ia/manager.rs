@@ -31,6 +31,7 @@ use crate::{
     ia::{
         flow_control::IaIoRateLimiter,
         queue::S3FifoHandle,
+        transition::IaToStandardTransitionLimiter,
         types::{
             FileSegmentData, FileSegmentIdent, FileSegmentPosition, GuardMap, LocalSegmentMap,
             SegmentHandle, TableMetaInfo,
@@ -221,6 +222,9 @@ pub struct IaManagerOptions {
     pub remote_read_max_throughput: ReadableSize,
     pub local_write_max_throughput: ReadableSize,
     pub io_rate_limiter_refill_period: Duration,
+    pub ia_to_standard_transition_max_throughput: ReadableSize,
+    pub ia_to_standard_transition_max_regions: usize,
+    pub ia_to_standard_transition_wait_timeout: Duration,
 }
 
 impl IaManagerOptions {
@@ -278,6 +282,11 @@ impl IaManager {
             opts.local_write_max_throughput,
             opts.io_rate_limiter_refill_period,
         );
+        let ia_to_standard_transition_limiter = IaToStandardTransitionLimiter::new(
+            opts.ia_to_standard_transition_max_throughput,
+            opts.ia_to_standard_transition_max_regions,
+            opts.ia_to_standard_transition_wait_timeout,
+        );
         let main_store = new_local_store(
             opts.main_queue.paths.clone(),
             opts.fd_cache_capacity,
@@ -324,6 +333,7 @@ impl IaManager {
             local_segment_memory_limiter,
             local_segment_memory_cap,
             io_limiter,
+            ia_to_standard_transition_limiter,
             last_persist_manifest_time: AtomicI64::new(Instant::now_coarse().second()),
             sync_read_counter: Arc::new(()),
         });
@@ -355,6 +365,7 @@ pub struct IaManagerCore {
     local_segment_memory_limiter: Arc<Semaphore>,
     local_segment_memory_cap: i64,
     io_limiter: IaIoRateLimiter,
+    ia_to_standard_transition_limiter: IaToStandardTransitionLimiter,
 
     last_persist_manifest_time: AtomicI64,
 
@@ -841,6 +852,11 @@ impl IaManagerCore {
     pub fn update_local_write_rate_limit(&self, local_write_max_throughput: ReadableSize) {
         self.io_limiter
             .update_local_write(local_write_max_throughput);
+    }
+
+    /// Returns the per-store limiter used by IA to Standard materialization.
+    pub fn ia_to_standard_transition_limiter(&self) -> IaToStandardTransitionLimiter {
+        self.ia_to_standard_transition_limiter.clone()
     }
 
     #[inline]

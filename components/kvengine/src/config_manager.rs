@@ -15,6 +15,8 @@ use crate::{
 pub struct KvEngineConfigManager {
     config: Arc<VersionTrack<KvEngineConfig>>,
     ia_ctx: IaCtx,
+    // IA disabled still needs to materialize historical IA/AutoIA shards back
+    // to Standard. Enabled IA updates the limiter owned by `IaManager`.
     ia_to_standard_transition_limiter: IaToStandardTransitionLimiter,
 }
 
@@ -102,6 +104,10 @@ impl KvEngineConfigManager {
                 if let Some(max_throughput) = side_effects.local_write_max_throughput {
                     ia_mgr.update_local_write_rate_limit(max_throughput);
                 }
+                Self::apply_ia_to_standard_transition_side_effects(
+                    &ia_mgr.ia_to_standard_transition_limiter(),
+                    &side_effects,
+                );
             }
             IaCtx::Disabled => {
                 if side_effects.remote_read_max_throughput.is_some()
@@ -109,19 +115,26 @@ impl KvEngineConfigManager {
                 {
                     warn!("skip updating IA IO rate limiter because IA is disabled");
                 }
+                Self::apply_ia_to_standard_transition_side_effects(
+                    &self.ia_to_standard_transition_limiter,
+                    &side_effects,
+                );
             }
         }
+    }
+
+    fn apply_ia_to_standard_transition_side_effects(
+        limiter: &IaToStandardTransitionLimiter,
+        side_effects: &IaSideEffects,
+    ) {
         if let Some(max_throughput) = side_effects.ia_to_standard_transition_max_throughput {
-            self.ia_to_standard_transition_limiter
-                .update_max_throughput(max_throughput);
+            limiter.update_max_throughput(max_throughput);
         }
         if let Some(max_regions) = side_effects.ia_to_standard_transition_max_regions {
-            self.ia_to_standard_transition_limiter
-                .update_max_regions(max_regions);
+            limiter.update_max_regions(max_regions);
         }
         if let Some(wait_timeout) = side_effects.ia_to_standard_transition_wait_timeout {
-            self.ia_to_standard_transition_limiter
-                .update_wait_timeout(wait_timeout.0);
+            limiter.update_wait_timeout(wait_timeout.0);
         }
     }
 }

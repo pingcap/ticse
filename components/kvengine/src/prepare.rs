@@ -181,7 +181,7 @@ impl EngineCore {
                 txn_chunk_manager::TxnChunkManagerConfig::default(),
             ),
             ia_ctx: IaCtx::Disabled,
-            ia_to_standard_transition_limiter:
+            ia_to_standard_transition_fallback_limiter:
                 crate::ia::transition::IaToStandardTransitionLimiter::new(
                     tikv_util::config::ReadableSize::mb(100),
                     4,
@@ -584,7 +584,7 @@ impl EngineCore {
                     tag,
                     table_meta_file,
                     current_ts,
-                    self.ia_to_standard_transition_limiter.clone(),
+                    self.ia_to_standard_transition_limiter(),
                     tx,
                 ),
                 runtime,

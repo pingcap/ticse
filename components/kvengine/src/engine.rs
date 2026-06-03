@@ -212,7 +212,7 @@ impl Engine {
             encryption_key_manager,
             txn_chunk_mgr,
             ia_ctx,
-            ia_to_standard_transition_limiter: IaToStandardTransitionLimiter::new(
+            ia_to_standard_transition_fallback_limiter: IaToStandardTransitionLimiter::new(
                 config.ia.ia_to_standard_transition_max_throughput,
                 config.ia.ia_to_standard_transition_max_regions,
                 config.ia.ia_to_standard_transition_wait_timeout.0,
@@ -496,7 +496,7 @@ pub struct EngineCore {
     pub(crate) encryption_key_manager: Arc<EncryptionKeyManager>,
     pub(crate) txn_chunk_mgr: TxnChunkManager,
     pub(crate) ia_ctx: IaCtx,
-    pub(crate) ia_to_standard_transition_limiter: IaToStandardTransitionLimiter,
+    pub(crate) ia_to_standard_transition_fallback_limiter: IaToStandardTransitionLimiter,
     pub(crate) files_in_blacklist: Arc<HashSet<u64>>,
     pub(crate) schema_files: Arc<DashMap<u64, SchemaFile>>,
     pub(crate) dfs_load_limiter: DfsLoadLimiter,
@@ -1356,7 +1356,10 @@ impl EngineCore {
     /// Returns the per-store limiter used by IA to Standard storage-class
     /// materialization.
     pub fn ia_to_standard_transition_limiter(&self) -> IaToStandardTransitionLimiter {
-        self.ia_to_standard_transition_limiter.clone()
+        match &self.ia_ctx {
+            IaCtx::Enabled(ia_mgr, _) => ia_mgr.ia_to_standard_transition_limiter(),
+            IaCtx::Disabled => self.ia_to_standard_transition_fallback_limiter.clone(),
+        }
     }
 
     pub fn get_txn_chunk_manager(&self) -> TxnChunkManager {
