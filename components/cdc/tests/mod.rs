@@ -24,7 +24,7 @@ use kvproto::{
         ChangeDataClient, ChangeDataEvent, ChangeDataRequest, Event_oneof_event, EventLogType,
     },
     kvrpcpb::{PrewriteRequestPessimisticAction::*, *},
-    metapb::RegionEpoch,
+    metapb::{self, RegionEpoch},
     tikvpb::TikvClient,
 };
 use online_config::OnlineConfig;
@@ -38,7 +38,9 @@ use tikv::config::{CdcConfig, TikvConfig};
 use tikv_util::{
     Either, HandyRwLock,
     config::ReadableDuration,
-    debug, warn,
+    debug,
+    time::InstantExt,
+    warn,
     worker::{Runnable, Scheduler},
 };
 use txn_types::TimeStamp;
@@ -181,30 +183,31 @@ pub fn get_stable_region_and_leader(
     suite: &mut TestSuite,
     key: &[u8],
 ) -> (kvproto::metapb::Region, kvproto::metapb::Peer) {
+    let mut region_after_wait = metapb::Region::default();
+    let mut leader_after_wait = None;
     let timer = Instant::now();
-    loop {
+    while timer.saturating_elapsed() < Duration::from_secs(10) {
         let region = suite.cluster.get_region(key);
-        let leader = suite.cluster.leader_of_region(region.get_id()).unwrap();
+        suite.cluster.wait_region_info_ready(&region);
+        let Some(leader) = suite.cluster.leader_of_region(region.get_id()) else {
+            sleep_ms(100);
+            continue;
+        };
         sleep_ms(100);
 
-        let region_after_wait = suite.cluster.get_region(key);
-        let leader_after_wait = suite
-            .cluster
-            .leader_of_region(region_after_wait.get_id())
-            .unwrap();
-        if region.get_id() == region_after_wait.get_id() && leader == leader_after_wait {
-            suite.cluster.wait_region_info_ready(&region_after_wait);
-            return (region_after_wait, leader_after_wait);
+        region_after_wait = suite.cluster.get_region(key);
+        leader_after_wait = suite.cluster.leader_of_region(region_after_wait.get_id());
+        if region.get_id() == region_after_wait.get_id()
+            && Some(&leader) == leader_after_wait.as_ref()
+        {
+            return (region_after_wait, leader_after_wait.unwrap());
         }
-
-        assert!(
-            timer.elapsed() <= Duration::from_secs(5),
-            "timed out waiting for region containing {:?} to stabilize; last region = {:?}, last leader = {:?}",
-            key,
-            region_after_wait,
-            leader_after_wait
-        );
     }
+
+    panic!(
+        "timed out waiting for region containing {:?} to stabilize; last region = {:?}, last leader = {:?}",
+        key, region_after_wait, leader_after_wait
+    );
 }
 
 /// Retries a CDC subscribe until the stream emits `Initialized`, tolerating
