@@ -1,5 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 // #[PerformanceCriticalPath]
 macro_rules! ctx {
     () => {
@@ -127,14 +127,9 @@ macro_rules! ts {
 
 macro_rules! tag {
     ($tag:ident) => {
+        #[inline]
         fn tag(&self) -> crate::storage::metrics::CommandKind {
             crate::storage::metrics::CommandKind::$tag
-        }
-
-        fn incr_cmd_metric(&self) {
-            crate::storage::metrics::KV_COMMAND_COUNTER_VEC_STATIC
-                .$tag
-                .inc();
         }
     };
 }
@@ -164,7 +159,7 @@ macro_rules! gen_lock {
     (empty) => {
         fn gen_lock(&self) -> crate::storage::txn::latch::Lock {
             let keyspace_id = self.ctx.get_keyspace_id();
-            crate::storage::txn::latch::Lock::new::<Vec<&Key>>(
+            crate::storage::txn::latch::Lock::new::<Vec<&::txn_types::Key>>(
                 keyspace_id,
                 vec![],
                 Some(self.deadline()),

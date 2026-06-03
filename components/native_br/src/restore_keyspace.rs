@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::{
     borrow::Cow,
@@ -15,7 +15,10 @@ use std::{
 
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::Bytes;
-use cloud_encryption::{EncryptionKey, EncryptionKeyManager, MasterKey};
+use cloud_encryption::{
+    EncryptionKey, EncryptionKeyManager, KeyspaceEncryptionConfig, MasterKey,
+    master_key_encryption_context,
+};
 use cloud_server::{RestoreShardResponse, TikvServer};
 use collections::{HashMap, HashMapExt, HashSet};
 pub use engine_traits::ObjectCache;
@@ -35,7 +38,11 @@ use kvengine::{
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
 use pb::{PackedBackup, VectorIndex};
-use pd_client::{PdClient, pd_control::PdControl, util::get_all_stores_except_tiflash};
+use pd_client::{
+    PdClient,
+    pd_control::{KEYSPACE_CONFIG_ENCRYPTION_KEY, PdControl},
+    util::get_all_stores_except_tiflash,
+};
 use protobuf::Message;
 use raft::eraftpb;
 use rand::seq::SliceRandom;
@@ -250,6 +257,80 @@ pub fn load_norm_backup_meta(
             Err(Error::DfsError(err))
         }
     }
+}
+
+async fn patch_target_keyspace_encryption_from_exported_meta(
+    pd_client: Arc<dyn PdClient>,
+    source_keyspace_id: u32,
+    target_keyspace_id: u32,
+    exported_encryption_meta: Option<&[u8]>,
+) -> Result<bool> {
+    let Some(exported_encryption_meta) = exported_encryption_meta else {
+        info!(
+            "skip patching keyspace encryption config because backup has no exported ENCRYPTION_META_KEY";
+            "source_keyspace_id" => source_keyspace_id,
+            "target_keyspace_id" => target_keyspace_id,
+        );
+        return Ok(false);
+    };
+    let mut meta = pb::EncryptionMeta::default();
+    meta.merge_from_bytes(exported_encryption_meta)
+        .map_err(|err| {
+            Error::Other(box_err!(
+                "failed to parse exported ENCRYPTION_META_KEY: {}",
+                err
+            ))
+        })?;
+    let master_key = meta.get_master_key();
+    let encryption_config = KeyspaceEncryptionConfig::enabled(
+        (!master_key.get_cmek_id().is_empty()).then(|| master_key.get_cmek_id().into()),
+        (!master_key.get_vendor().is_empty()).then(|| master_key.get_vendor().into()),
+        (!master_key.get_region().is_empty()).then(|| master_key.get_region().into()),
+        (!master_key.get_endpoint().is_empty()).then(|| master_key.get_endpoint().into()),
+        master_key_encryption_context(master_key),
+    );
+
+    let mut config = std::collections::HashMap::new();
+    config.insert(
+        KEYSPACE_CONFIG_ENCRYPTION_KEY.to_owned(),
+        Some(encryption_config.to_pd_config_value().map_err(|err| {
+            Error::Other(box_err!(
+                "failed to serialize keyspace encryption config: {}",
+                err
+            ))
+        })?),
+    );
+    pd_client
+        .patch_keyspace_config(target_keyspace_id, config)
+        .await?;
+    info!(
+        "patched target keyspace encryption config from exported ENCRYPTION_META_KEY";
+        "source_keyspace_id" => source_keyspace_id,
+        "target_keyspace_id" => target_keyspace_id,
+    );
+    Ok(true)
+}
+
+fn sync_target_keyspace_encryption_config(
+    runtime: &Runtime,
+    pd_client: Arc<dyn PdClient>,
+    cluster: &BackupCluster,
+) -> Result<()> {
+    // Keep the target keyspace's PD encryption config aligned with the restored
+    // ENCRYPTION_META_KEY.
+    let exported_encryption_meta = cluster.get_keyspace_exported_encryption_meta();
+    if runtime.block_on(patch_target_keyspace_encryption_from_exported_meta(
+        pd_client,
+        cluster.keyspace_id,
+        cluster.target_keyspace_id,
+        exported_encryption_meta.as_deref(),
+    ))? {
+        step!(
+            "Patched target keyspace {} encryption config from exported ENCRYPTION_META_KEY",
+            cluster.target_keyspace_id
+        );
+    }
+    Ok(())
 }
 
 pub fn restore_keyspace(
@@ -547,6 +628,8 @@ pub fn prepare_and_restore_cluster(
             step!("Keyspace {keyspace_tag} retain {file_cnt} files successfully");
         }
     }
+
+    sync_target_keyspace_encryption_config(runtime, cluster.pd_client.clone(), cluster)?;
 
     let restore_ret = RestoredKeyspace {
         keyspace_id: cluster.keyspace_id,
@@ -964,7 +1047,10 @@ impl BackupCluster {
 
         for store in &cluster_meta.stores {
             let store_id = store.get_store_id();
-            if !store.keyspace_size.is_empty() && !store.keyspace_size.contains_key(&keyspace_id) {
+            if !archiving
+                && !store.keyspace_size.is_empty()
+                && !store.keyspace_size.contains_key(&keyspace_id)
+            {
                 info!(
                     "Keyspace {} skip store {} which has no data",
                     cluster.tag(),
@@ -1369,10 +1455,12 @@ impl BackupCluster {
                 self.pd_client.get_security_mgr(),
             )?;
 
+            let shard_meta = &self.get_sorted_shard(0).meta;
             let encryption_key = encryption_key_from_shard_properties(
-                &self.get_sorted_shard(0).meta.get_properties_pb(),
+                &shard_meta.get_properties_pb(),
                 kv_engine.get_encryption_key_manager(),
                 &kv_engine.get_master_key(),
+                Some(shard_meta.range.keyspace_id),
             );
             // Move shards to meta_applier to apply meta change in `flush_mem_table`.
             // Move back after flush finished.
@@ -1511,6 +1599,7 @@ impl BackupCluster {
             if region_id == 0 {
                 continue;
             }
+            tikv_util::set_current_region_thread_local(region_id);
             let meta = match load_raft_engine_meta(rf, peer_id) {
                 Some(meta) => meta,
                 None => {
@@ -1549,6 +1638,7 @@ impl BackupCluster {
             if region_id == 0 {
                 continue;
             }
+            tikv_util::set_current_region_thread_local(region_id);
             let meta = match load_raft_engine_meta(rf, peer_id) {
                 Some(meta) => meta,
                 None => {
@@ -1576,18 +1666,18 @@ impl BackupCluster {
         store_id: u64,
         region_id: u64,
         peer_id: u64,
-        mut meta: kvenginepb::ChangeSet,
+        meta: kvenginepb::ChangeSet,
     ) -> Result<BackupShard> {
-        // Fix backups before pull/1732 in which the `data_sequence` in meta is not
-        // correct.
-        if meta.has_parent() {
-            meta.mut_snapshot().data_sequence = meta.sequence;
-        }
-
+        let tag = ShardTag::new(store_id, IdVer::from_change_set(&meta));
         let snap = meta.get_snapshot();
         let raft_last_index = rf.get_last_index(peer_id);
         let need_flush_mem_table = raft_last_index.is_some_and(|last_idx| {
-            assert!(last_idx >= snap.get_data_sequence());
+            if last_idx < snap.get_data_sequence() {
+                warn!("{} create_backup_shard: last_index < data_sequence", tag;
+                    "peer_id" => peer_id, "last_idx" => last_idx, "meta" => ?meta,
+                    "truncated_index" => rf.get_truncated_index(peer_id),
+                );
+            }
             last_idx > snap.get_data_sequence()
         });
         let need_initial_flush = meta.has_parent();
@@ -1595,8 +1685,8 @@ impl BackupCluster {
         let raft_state = load_peer_raft_state(rf, peer_id, meta.shard_ver).ok_or_else(|| -> Error {
             let states = rf.get_peer_all_states(peer_id, false);
             error!(
-                "failed to load peer raft state, store_id: {}, region_id: {}, peer_id: {}, state: {:?}",
-                store_id, region_id, peer_id, states
+                "{} failed to load peer raft state, store_id: {}, region_id: {}, peer_id: {}, state: {:?}",
+                tag, store_id, region_id, peer_id, states
             );
 
             box_err!("failed to load peer raft state, store_id: {}, region_id: {} peer_id: {}",
@@ -1613,8 +1703,8 @@ impl BackupCluster {
             raft_state,
         };
         debug!(
-            "create_backup_shard: raft_last_index {:?}, {:?}",
-            raft_last_index, shard
+            "{} create_backup_shard: raft_last_index {:?}, {:?}",
+            tag, raft_last_index, shard
         );
         Ok(shard)
     }
@@ -1920,6 +2010,7 @@ impl BackupCluster {
         let mut has_new_peer = false;
         let mut ver_changed = vec![];
         for (&id_ver, shard) in leader_shards.iter_mut() {
+            tikv_util::set_current_region_thread_local(shard.region_id);
             // Preprocess if needed.
             if shard.raft_state.get_commit() > shard.raft_state.get_last_preprocessed_index() {
                 info!(
@@ -2881,6 +2972,7 @@ impl BackupCluster {
                     snap.get_properties(),
                     encryption_manager.clone(),
                     &master_key,
+                    Some(shard.meta.range.keyspace_id),
                 );
                 let tag = ShardTag::new(store_id, IdVer::from_change_set(meta));
                 let peer_tag =

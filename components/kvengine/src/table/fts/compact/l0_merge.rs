@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{
     cmp::{Ordering, Reverse},
@@ -281,7 +281,7 @@ fn check_lps_can_merge(lps: &[EPackedFileLp]) -> Result<()> {
                 first_lp.props().get_is_int_handle(),
                 lp.props().get_is_int_handle(),
                 idx,
-                hexhex::hex(lp.lp_key().as_ref()),
+                hex::encode(lp.lp_key().as_ref()),
                 lp.props().get_table_id()
             );
         }
@@ -291,14 +291,14 @@ fn check_lps_can_merge(lps: &[EPackedFileLp]) -> Result<()> {
                 first_lp.props().get_table_id(),
                 lp.props().get_table_id(),
                 idx,
-                hexhex::hex(lp.lp_key().as_ref())
+                hex::encode(lp.lp_key().as_ref())
             );
         }
         if lp.lp_key() != first_lp.lp_key() {
             bail!(
                 "Expected lp_key={} for all LPs, but found lp_key={} at index {} (table_id: {})",
-                hexhex::hex(first_lp.lp_key().as_ref()),
-                hexhex::hex(lp.lp_key().as_ref()),
+                hex::encode(first_lp.lp_key().as_ref()),
+                hex::encode(lp.lp_key().as_ref()),
                 idx,
                 lp.props().get_table_id()
             );

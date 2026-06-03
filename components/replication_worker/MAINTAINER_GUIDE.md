@@ -3,12 +3,12 @@
 ## Scope and assumptions
 - This document describes replication_worker internals that are not obvious from
   reading the code directly.
-- It assumes you already know TiKV, TiCDC, and PD at a high level.
+- It assumes you already know distributed KV serving, TiCDC, and PD at a high level.
 - It focuses on design intent, ordering guarantees, and failure handling.
 - It avoids restating trivial structs, configs, or API schemas.
 
 ## Why replication_worker exists
-- It provides a CDC-compatible event stream without running full TiKV Raft.
+- It provides a CDC-compatible event stream without running a full storage-node Raft stack.
 - It reconstructs committed state by replaying WAL from upstream stores into a
   local merged_engine instance.
 - It exposes a TiCDC-like gRPC endpoint and proxies TiCDC HTTP API requests.
@@ -19,7 +19,7 @@
 - The synthetic store is the merged_engine, which replays Raft logs gathered
   from multiple upstream stores.
 - CDC clients (TiCDC) connect to replication_worker directly and never talk to
-  upstream TiKV stores.
+  upstream CSE nodes.
 - The worker also fakes enough PD state (store and region heartbeats) for the
   replication PD (rep-pd) to accept region metadata.
 
@@ -75,7 +75,8 @@
 - It creates a gRPC server exposing `ChangeData` and `Tikv` services.
 - It initializes `CdcApplyObserver` and wires it into the merged_engine apply
   pipeline.
-- It constructs `ServiceSafepointManager` with existing keyspaces and feeds.
+- It constructs `ServiceSafepointManager` with existing keyspaces and lets it do
+  an immediate TiCDC sync to reconstruct safepoint state.
 - It intentionally delays starting the WAL fetch pipeline (including target
   fetching) until `run()` so that the runtime is ready.
 
@@ -140,7 +141,13 @@
 
 ### Remove keyspace flow
 - The scheduler receives `DELETE /cdc/keyspace` and sends `CdcMsg::RemoveKeyspace`.
-- The worker rejects removal if any changefeeds remain in the keyspace state.
+- The scheduler queries TiCDC with `GET /api/v2/changefeeds` before
+  scheduling removal.
+  - If TiCDC still reports changefeeds, removal is rejected unless `force=true`.
+  - If the TiCDC query itself fails, removal is rejected unless `force=true`.
+- The TiCDC check is a best-effort guard only; a concurrent add-changefeed can
+  still race after the list call and before local teardown, which is acceptable
+  for now.
 - It unregisters the keyspace from safepoint management.
 - It removes all regions from merged_engine and drops the keyspace manifest
   state.
@@ -148,7 +155,10 @@
 
 ### Keyspace state persistence
 - Keyspace states are stored in the merged_engine manifest as opaque bytes.
-- On restart, these states rebuild keyspace services and active feeds.
+- Persisted state only carries keyspace service discovery/configuration data
+  (`pd_url`, `cdc_addr`, StatefulSet names).
+- Changefeed existence is **not** persisted locally; TiCDC is the source of
+  truth and safepoint state is rebuilt from TiCDC on startup.
 - The code treats missing keyspaces as a clean slate and ignores dangling
   regions that are not in the manifest.
 
@@ -445,18 +455,19 @@
 - If the user passes a non-zero `start_ts` greater than `last_update_ts`, the
   request is rejected to prevent gaps.
 
-### Why the request body is persisted
-- `KeyspaceStates.feeds` stores the original request body per changefeed ID.
-- If TiCDC retries a create request, the worker reuses the stored body to avoid
-  divergent parameters.
-- This also allows the worker to rebuild changefeed state after restart.
+### Create request handling after local feed persistence removal
+- `replication_worker` still validates/adjusts `start_ts` and ensures the
+  short-lived per-changefeed PD safepoint before dispatching create requests.
+- The worker does **not** persist the request body or changefeed ID locally.
+- After the TiCDC create request finishes, the worker triggers a best-effort
+  safepoint refresh for that keyspace so TiCDC-backed state is observed quickly.
 
 ### Changefeed deletion
-- The scheduler forwards the delete request to TiCDC and then removes local
-  state via `CdcMsg::RemoveTask`.
-- The local deletion is idempotent; repeated deletes are treated as success.
-- Safepoint state is updated when the changefeed is removed from local state,
-  and the manifest is persisted afterward.
+- The scheduler forwards the delete request to TiCDC and then sends
+  `CdcMsg::RemoveTask`.
+- `RemoveTask` no longer mutates manifest state; it triggers a best-effort
+  safepoint refresh for the keyspace.
+- Repeated deletes are still treated as success by TiCDC/worker flow.
 
 ## HTTP scheduler behavior
 - Requests under `/cdc/` are translated to TiCDC paths by stripping the
@@ -506,10 +517,14 @@
 - The safepoint is not removed later, trading cleanup for operational safety.
 
 ### Periodic TiCDC sync
-- A timer task fetches changefeed lists from each keyspace TiCDC.
+- A timer task fetches changefeed lists from each keyspace TiCDC using
+  `GET /api/v2/changefeeds`.
+- The safepoint manager also schedules an immediate sync on startup and a
+  best-effort per-keyspace refresh after create/delete operations.
 - For active feeds, it updates the keyspace service safepoint to the minimal
   checkpoint_ts and extends the TTL.
-- This keeps GC aligned with the slowest changefeed.
+- If TiCDC reports no GC-blocking feeds, the keyspace safepoint is removed.
+- If TiCDC cannot be queried, the existing keyspace safepoint is left unchanged.
 
 ### Expired changefeeds
 - Feeds whose checkpoint_ts is older than GC TTL are considered expired.

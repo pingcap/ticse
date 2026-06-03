@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     cmp::{self, Ordering as CmpOrdering},
@@ -14,11 +15,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+use anyhow::Context;
 use api_version::{
     ApiV2,
     api_v2::{is_one_or_multi_whole_keyspace_range, is_whole_keyspace_range},
 };
-use cloud_encryption::{EncryptionMethod, KeyspaceEncryptionConfig, MasterKey, MasterKeyConfig};
+use cloud_encryption::{
+    EncryptionMethod, KeyspaceEncryptionConfig, MasterKey, MasterKeyConfig,
+    set_master_key_encryption_context,
+};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use fail::fail_point;
@@ -32,7 +37,6 @@ use health_controller::{
     reporters::{Config as ReporterConfig, RfStoreReporter},
 };
 use kvengine::{
-    Shard,
     table::{DataBound, InnerKey},
     table_id::get_table_id_from_data_bound,
 };
@@ -49,14 +53,18 @@ use kvproto::{
     raft_serverpb::RaftMessage,
     replication_modepb::RegionReplicationStatus,
 };
-use pd_client::{BucketStat, PdClient, RegionStat, merge_bucket_stats, metrics::*};
+use pd_client::{
+    BucketStat, PdClient, RegionStat,
+    keyspace::to_keyspace_name,
+    merge_bucket_stats,
+    metrics::{store_size_gauge_vec, store_size_uses_keyspace_name, *},
+};
 use prometheus::local::LocalHistogram;
 use protobuf::Message;
 use raft::{StateRole, eraftpb::ConfChangeType};
 use raftstore::store::{ReadStats, TxnExt, WriteStats, util, util::ConfChangeKind};
 use resource_control::TransferLeaderLimiter;
 use resource_metering::{Collector, RawRecords, RegionCpuRecord};
-use schema::schema::StorageClass;
 use slog::Level;
 use tikv_util::{
     GLOBAL_SERVER_READINESS,
@@ -128,7 +136,7 @@ pub struct HeartbeatTask {
     pub approximate_size: u64,
     pub approximate_keys: u64,
     pub approximate_kv_size: u64,
-    pub approximate_ia_kv_size: Option<u64>,
+    pub approximate_ia_kv_size: u64,
     pub approximate_columnar_size: u64,
     pub approximate_columnar_kv_size: u64,
     pub replication_status: Option<RegionReplicationStatus>,
@@ -201,6 +209,100 @@ pub enum PdTask {
 struct PeerCmpReadStat {
     pub region_id: u64,
     pub report_stat: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct StorageSizeMetricValues {
+    used_standard: u64,
+    used_ia: u64,
+    tiflash_used_standard: u64,
+}
+
+impl StorageSizeMetricValues {
+    fn from_region_report(
+        standard_kv_size: Option<u64>,
+        ia_kv_size: Option<u64>,
+        columnar_kv_size: Option<u64>,
+    ) -> Self {
+        Self {
+            used_standard: standard_kv_size.unwrap_or_default(),
+            used_ia: ia_kv_size.unwrap_or_default(),
+            tiflash_used_standard: columnar_kv_size.unwrap_or_default(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.used_standard == 0 && self.used_ia == 0 && self.tiflash_used_standard == 0
+    }
+
+    fn accumulate(&mut self, other: &Self) {
+        self.used_standard = self.used_standard.saturating_add(other.used_standard);
+        self.used_ia = self.used_ia.saturating_add(other.used_ia);
+        self.tiflash_used_standard = self
+            .tiflash_used_standard
+            .saturating_add(other.tiflash_used_standard);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RegionStorageSizeMetric {
+    keyspace_id: u32,
+    values: StorageSizeMetricValues,
+}
+
+fn upsert_region_storage_size_metric_cache(
+    region_storage_size_metrics: &mut HashMap<u64, RegionStorageSizeMetric>,
+    region_id: u64,
+    region_metric: RegionStorageSizeMetric,
+) {
+    if region_metric.values.is_empty() {
+        region_storage_size_metrics.remove(&region_id);
+    } else {
+        region_storage_size_metrics.insert(region_id, region_metric);
+    }
+}
+
+fn add_keyspace_storage_size_metric(
+    keyspace_storage_size_metrics: &mut HashMap<u32, StorageSizeMetricValues>,
+    keyspace_id: u32,
+    values: &StorageSizeMetricValues,
+) {
+    if values.is_empty() {
+        return;
+    }
+
+    keyspace_storage_size_metrics
+        .entry(keyspace_id)
+        .or_default()
+        .accumulate(values);
+}
+
+fn subtract_keyspace_storage_size_metric(
+    keyspace_storage_size_metrics: &mut HashMap<u32, StorageSizeMetricValues>,
+    keyspace_id: u32,
+    values: &StorageSizeMetricValues,
+) {
+    if values.is_empty() {
+        return;
+    }
+
+    let Some(aggregated_values) = keyspace_storage_size_metrics.get_mut(&keyspace_id) else {
+        debug_assert!(
+            false,
+            "missing keyspace aggregate for region storage size metric"
+        );
+        return;
+    };
+    aggregated_values.used_standard = aggregated_values
+        .used_standard
+        .saturating_sub(values.used_standard);
+    aggregated_values.used_ia = aggregated_values.used_ia.saturating_sub(values.used_ia);
+    aggregated_values.tiflash_used_standard = aggregated_values
+        .tiflash_used_standard
+        .saturating_sub(values.tiflash_used_standard);
+    if aggregated_values.is_empty() {
+        keyspace_storage_size_metrics.remove(&keyspace_id);
+    }
 }
 
 impl Ord for PeerCmpReadStat {
@@ -319,7 +421,7 @@ pub struct PeerStat {
     pub approximate_keys: u64,
     pub approximate_size: u64,
     pub approximate_kv_size: u64,
-    pub approximate_ia_kv_size: Option<u64>,
+    pub approximate_ia_kv_size: u64,
     pub approximate_columnar_size: u64,
     pub approximate_columnar_kv_size: u64,
     pub role: StateRole,
@@ -622,6 +724,7 @@ where
     handle: Option<JoinHandle<()>>,
     timer: Option<Sender<bool>>,
     read_stats_sender: Option<SyncSender<ReadStats>>,
+    cpu_stats_sender: Option<SyncSender<Arc<RawRecords>>>,
     collect_store_infos_interval: Duration,
     load_base_split_check_interval: Duration, // Unimplemented!()
     collect_tick_interval: Duration,
@@ -646,6 +749,7 @@ where
             handle: None,
             timer: None,
             read_stats_sender: None,
+            cpu_stats_sender: None,
             collect_store_infos_interval: interval,
             load_base_split_check_interval: cmp::min(
                 DEFAULT_LOAD_BASE_SPLIT_CHECK_INTERVAL,
@@ -704,6 +808,10 @@ where
             mpsc::sync_channel(STATS_CHANNEL_CAPACITY_LIMIT);
         self.read_stats_sender = Some(read_stats_sender);
 
+        let (cpu_stats_sender, _cpu_stats_receiver) =
+            mpsc::sync_channel(STATS_CHANNEL_CAPACITY_LIMIT);
+        self.cpu_stats_sender = Some(cpu_stats_sender);
+
         let reporter = self.reporter.clone();
         let props = tikv_util::thread_group::current_properties();
 
@@ -757,6 +865,7 @@ where
         if let Some(h) = self.handle.take() {
             drop(self.timer.take());
             drop(self.read_stats_sender.take());
+            drop(self.cpu_stats_sender.take());
             if std::thread::current().id() == h.thread().id() {
                 // TODO: Make PD worker shutdown ordering guarantee that
                 // `StatsMonitor::stop` runs before dropping the PD worker pool, so this
@@ -776,6 +885,15 @@ where
             }
         }
     }
+
+    #[inline]
+    pub fn maybe_send_cpu_stats(&self, cpu_stats: &Arc<RawRecords>) {
+        if let Some(sender) = &self.cpu_stats_sender {
+            if sender.try_send(cpu_stats.clone()).is_err() {
+                debug!("send region cpu info failed, are we shutting down or channel is full?")
+            }
+        }
+    }
 }
 
 pub struct PdRunner {
@@ -783,6 +901,8 @@ pub struct PdRunner {
     pd_client: Arc<dyn PdClient>,
     router: RaftRouter,
     region_peers: HashMap<u64, PeerStat>,
+    region_storage_size_metrics: HashMap<u64, RegionStorageSizeMetric>,
+    keyspace_storage_size_metrics: HashMap<u32, StorageSizeMetricValues>,
     region_map: RegionMap,
     region_buckets: HashMap<u64, ReportBucket>,
     store_heartbeat_interval: Duration,
@@ -821,6 +941,8 @@ pub struct PdRunner {
     _health_controller: HealthController,
 
     split_validator: SplitValidator,
+
+    ia_kv_size_discount: f64,
 }
 
 const HOTSPOT_KEY_RATE_THRESHOLD: u64 = 128;
@@ -1105,6 +1227,8 @@ impl PdRunner {
             store_heartbeat_interval,
             is_hb_receiver_scheduled: false,
             region_peers: HashMap::default(),
+            region_storage_size_metrics: HashMap::default(),
+            keyspace_storage_size_metrics: HashMap::default(),
             region_map: Default::default(),
             region_buckets: HashMap::default(),
             store_stat, // Use the initialized one.
@@ -1131,6 +1255,8 @@ impl PdRunner {
             _health_controller: health_controller,
 
             split_validator: SplitValidator::new(),
+
+            ia_kv_size_discount: cfg.ia_kv_size_discount,
         }
     }
 
@@ -1278,7 +1404,10 @@ impl PdRunner {
                     {
                         Ok(metas) => metas,
                         Err(err) => {
-                            warn!("failed to prepare/persist CMEK encryption metas"; "err" => ?err);
+                            warn!(
+                                "failed to prepare/persist CMEK encryption metas";
+                                "err" => format_args!("{:#}", err),
+                            );
                             return;
                         }
                     };
@@ -1397,21 +1526,24 @@ impl PdRunner {
             None
         };
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key());
-        let shard = self.kv.get_shard(region.get_id());
         if !skip_storage_size_metric {
-            // `approximate_ia_kv_size = Some(_)` corresponds to
-            // `ia_kv_size_discount == 0.0`; otherwise peer_fsm already discounted the
-            // total kv size and cleared the IA split to keep legacy reporting.
-            PdRunner::set_storage_size_metric(
+            let mut ia_kv_size = region_stat.approximate_ia_kv_size;
+            let standard_kv_size = region_stat.approximate_kv_size.saturating_sub(ia_kv_size);
+
+            // `ia_kv_size_discount == 0.0` means "do not discount IA".
+            if ia_kv_size > 0 && self.ia_kv_size_discount != 0.0 {
+                ia_kv_size = (ia_kv_size as f64 * self.ia_kv_size_discount) as u64;
+            }
+
+            self.update_region_storage_size_metric(
                 region.id,
                 keyspace_id,
-                Some(region_stat.approximate_kv_size),
-                region_stat.approximate_ia_kv_size,
+                Some(standard_kv_size),
+                Some(ia_kv_size),
                 columnar_kv_size,
-                shard,
             );
         } else {
-            PdRunner::set_storage_size_metric(region.id, keyspace_id, None, None, None, shard);
+            self.update_region_storage_size_metric(region.id, keyspace_id, None, None, None);
         }
 
         let changed = self
@@ -1459,127 +1591,181 @@ impl PdRunner {
         self.remote.spawn(f);
     }
 
-    pub fn set_storage_size_metric(
+    pub fn set_region_storage_size_metric(
         region_id: u64,
         keyspace_id: Option<u32>,
-        kv_size: Option<u64>,
-        ia_kv_size: Option<u64>,
-        columnar_kv_size: Option<u64>,
-        shard: Option<Arc<Shard>>,
+        standard_kv_size: u64,
+        ia_kv_size: u64,
+        columnar_kv_size: u64,
     ) {
         let Some(keyspace_id) = keyspace_id else {
             return;
         };
 
+        // The third label is keyspace_id (legacy, always available) or
+        // keyspace_name (resolved through PD; skip on cache miss so we don't
+        // emit a misleading empty label).
+        enum KeyspaceLabel {
+            Name(Arc<String>),
+            Id(String),
+        }
+        let label = if store_size_uses_keyspace_name() {
+            let Some(name) = to_keyspace_name(keyspace_id) else {
+                return;
+            };
+            KeyspaceLabel::Name(name)
+        } else {
+            KeyspaceLabel::Id(keyspace_id.to_string())
+        };
+        let keyspace_label_str = match &label {
+            KeyspaceLabel::Name(n) => n.as_str(),
+            KeyspaceLabel::Id(s) => s.as_str(),
+        };
+
         let region_id_string = region_id.to_string();
         let region_id_str = region_id_string.as_str();
-        let keyspace_id_string = keyspace_id.to_string();
-        let keyspace_id_str = keyspace_id_string.as_str();
+        let metric = store_size_gauge_vec();
 
-        match kv_size {
-            None => {
-                for storage_class in ["standard", "ia"] {
-                    let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
-                        "used",
+        let report_size = |size: u64, type_label: &str, storage_class_label: &str| {
+            if size > 0 {
+                metric
+                    .with_label_values(&[
+                        type_label,
                         region_id_str,
-                        keyspace_id_str,
-                        storage_class,
-                    ]);
-                    let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
-                        "tiflash_used",
-                        region_id_str,
-                        keyspace_id_str,
-                        storage_class,
-                    ]);
-                }
+                        keyspace_label_str,
+                        storage_class_label,
+                    ])
+                    .set(size as i64);
+            } else {
+                let _ = metric.remove_label_values(&[
+                    type_label,
+                    region_id_str,
+                    keyspace_label_str,
+                    storage_class_label,
+                ]);
             }
-            Some(size) => {
-                debug!(
-                    "update STORE_SIZE_GAUGE_VEC";
-                    "region_id_str" => region_id_str,
-                    "keyspace_id_str" => keyspace_id_str,
-                    "kv_size"=> size,
-                    "ia_kv_size" => ia_kv_size,
-                    "columnar_kv_size" => columnar_kv_size,
-                );
-                let storage_class = shard
-                    .as_ref()
-                    .map(|shard| match shard.get_storage_class_spec().default_tier {
-                        StorageClass::Ia => "ia",
-                        _ => "standard",
-                    })
-                    .unwrap_or("standard");
-                let other_storage_class = if storage_class == "ia" {
-                    "standard"
-                } else {
-                    "ia"
-                };
+        };
 
-                match ia_kv_size {
-                    Some(ia_kv_size) => {
-                        // `Some(ia_kv_size)` means `ia_kv_size_discount == 0.0` split-reporting
-                        // mode, so report both standard and IA sizes.
-                        let standard_kv_size = size.saturating_sub(ia_kv_size);
-                        STORE_SIZE_GAUGE_VEC
-                            .with_label_values(&[
-                                "used",
-                                region_id_str,
-                                keyspace_id_str,
-                                "standard",
-                            ])
-                            .set(standard_kv_size as i64);
-                        STORE_SIZE_GAUGE_VEC
-                            .with_label_values(&["used", region_id_str, keyspace_id_str, "ia"])
-                            .set(ia_kv_size as i64);
-                    }
-                    None => {
-                        STORE_SIZE_GAUGE_VEC
-                            .with_label_values(&[
-                                "used",
-                                region_id_str,
-                                keyspace_id_str,
-                                storage_class,
-                            ])
-                            .set(size as i64);
-                        let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
-                            "used",
-                            region_id_str,
-                            keyspace_id_str,
-                            other_storage_class,
-                        ]);
-                    }
-                }
+        debug!(
+            "update STORE_SIZE_GAUGE_VEC";
+            "region_id_str" => region_id_str,
+            "keyspace_label" => keyspace_label_str,
+            "standard_kv_size" => standard_kv_size,
+            "ia_kv_size" => ia_kv_size,
+            "columnar_kv_size" => columnar_kv_size,
+        );
+        report_size(standard_kv_size, "used", "standard");
+        report_size(ia_kv_size, "used", "ia");
+        report_size(columnar_kv_size, "tiflash_used", "");
+    }
 
-                match columnar_kv_size {
-                    Some(size) => {
-                        STORE_SIZE_GAUGE_VEC
-                            .with_label_values(&[
-                                "tiflash_used",
-                                region_id_str,
-                                keyspace_id_str,
-                                storage_class,
-                            ])
-                            .set(size as i64);
-                        let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
-                            "tiflash_used",
-                            region_id_str,
-                            keyspace_id_str,
-                            other_storage_class,
-                        ]);
-                    }
-                    None => {
-                        for storage_class in ["standard", "ia"] {
-                            let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
-                                "tiflash_used",
-                                region_id_str,
-                                keyspace_id_str,
-                                storage_class,
-                            ]);
-                        }
-                    }
-                }
+    fn apply_keyspace_storage_size_metric_values(
+        keyspace_id: u32,
+        values: &StorageSizeMetricValues,
+    ) {
+        let keyspace_id_string = keyspace_id.to_string();
+        for (metric_type, storage_class, value) in [
+            ("used", "standard", values.used_standard),
+            ("used", "ia", values.used_ia),
+            ("tiflash_used", "", values.tiflash_used_standard),
+        ] {
+            if value > 0 {
+                KEYSPACE_SIZE_GAUGE_VEC
+                    .with_label_values(&[metric_type, keyspace_id_string.as_str(), storage_class])
+                    .set(value as i64);
+            } else {
+                let _ = KEYSPACE_SIZE_GAUGE_VEC.remove_label_values(&[
+                    metric_type,
+                    keyspace_id_string.as_str(),
+                    storage_class,
+                ]);
             }
         }
+    }
+
+    fn update_keyspace_storage_size_metric(&self, keyspace_id: u32) {
+        let values = self.keyspace_storage_size_metrics.get(&keyspace_id);
+        Self::apply_keyspace_storage_size_metric_values(
+            keyspace_id,
+            values.unwrap_or(&StorageSizeMetricValues::default()),
+        );
+    }
+
+    fn update_region_storage_size_metric(
+        &mut self,
+        region_id: u64,
+        keyspace_id: Option<u32>,
+        standard_kv_size: Option<u64>,
+        ia_kv_size: Option<u64>,
+        columnar_kv_size: Option<u64>,
+    ) {
+        let previous = self.region_storage_size_metrics.remove(&region_id);
+        let previous_keyspace_id = previous.as_ref().map(|metric| metric.keyspace_id);
+
+        if let Some(previous) = &previous {
+            subtract_keyspace_storage_size_metric(
+                &mut self.keyspace_storage_size_metrics,
+                previous.keyspace_id,
+                &previous.values,
+            );
+            if keyspace_id != Some(previous.keyspace_id) {
+                Self::set_region_storage_size_metric(
+                    region_id,
+                    Some(previous.keyspace_id),
+                    0,
+                    0,
+                    0,
+                );
+            }
+        }
+
+        let Some(keyspace_id) = keyspace_id else {
+            if let Some(previous_keyspace_id) = previous_keyspace_id {
+                self.update_keyspace_storage_size_metric(previous_keyspace_id);
+            }
+            return;
+        };
+
+        debug!(
+            "update STORE_SIZE_GAUGE_VEC";
+            "region_id" => region_id,
+            "keyspace_id" => keyspace_id,
+            "standard_kv_size" => standard_kv_size,
+            "ia_kv_size" => ia_kv_size,
+            "columnar_kv_size" => columnar_kv_size,
+        );
+
+        let values = StorageSizeMetricValues::from_region_report(
+            standard_kv_size,
+            ia_kv_size,
+            columnar_kv_size,
+        );
+        Self::set_region_storage_size_metric(
+            region_id,
+            Some(keyspace_id),
+            values.used_standard,
+            values.used_ia,
+            values.tiflash_used_standard,
+        );
+        add_keyspace_storage_size_metric(
+            &mut self.keyspace_storage_size_metrics,
+            keyspace_id,
+            &values,
+        );
+        upsert_region_storage_size_metric_cache(
+            &mut self.region_storage_size_metrics,
+            region_id,
+            RegionStorageSizeMetric {
+                keyspace_id,
+                values,
+            },
+        );
+        if previous_keyspace_id
+            .is_some_and(|previous_keyspace_id| previous_keyspace_id != keyspace_id)
+        {
+            self.update_keyspace_storage_size_metric(previous_keyspace_id.unwrap());
+        }
+        self.update_keyspace_storage_size_metric(keyspace_id);
     }
 
     fn handle_store_heartbeat(
@@ -2054,6 +2240,8 @@ impl PdRunner {
     // which is the read load portion of the write path.
     // TODO: more accurate CPU consumption of a specified region.
     fn handle_region_cpu_records(&mut self, records: Arc<RawRecords>) {
+        // Send Region CPU info to AutoSplitController inside the stats_monitor.
+        self.stats_monitor.maybe_send_cpu_stats(&records);
         calculate_region_cpu_records(
             self.store_id,
             records.clone(),
@@ -2079,7 +2267,7 @@ impl PdRunner {
             let tag = PeerTag::new(self.store_id, RegionIdVer::new(region_id, 0));
             info!("remove peer statistic record in pd"; "region" => tag)
         }
-        Self::set_storage_size_metric(region_id, keyspace_id, None, None, None, None);
+        self.update_region_storage_size_metric(region_id, keyspace_id, None, None, None);
     }
 
     fn handle_store_infos(
@@ -2358,7 +2546,7 @@ impl PdRunner {
         if role != StateRole::Leader {
             peer_stat.down_peers.clear();
             peer_stat.pending_peers.clear();
-            Self::set_storage_size_metric(region_id, keyspace_id, None, None, None, None)
+            self.update_region_storage_size_metric(region_id, keyspace_id, None, None, None)
         }
     }
 
@@ -2453,6 +2641,20 @@ fn mixed_batch_split_encryption_intents(
         .map(|(keyspace_id, _)| *keyspace_id)
         .collect::<Vec<_>>();
     Some((legacy_keyspaces, meta_keyspaces))
+}
+
+#[cfg(test)]
+fn aggregate_keyspace_storage_size_metrics<'a>(
+    region_metrics: impl Iterator<Item = &'a RegionStorageSizeMetric>,
+) -> HashMap<u32, StorageSizeMetricValues> {
+    let mut aggregated_metrics = HashMap::<u32, StorageSizeMetricValues>::default();
+    for region_metric in region_metrics {
+        aggregated_metrics
+            .entry(region_metric.keyspace_id)
+            .or_default()
+            .accumulate(&region_metric.values);
+    }
+    aggregated_metrics
 }
 
 impl Runnable for PdRunner {
@@ -2963,7 +3165,7 @@ pub async fn prepare_and_persist_encryption_metas(
     pd: &Arc<dyn PdClient>,
     dfs: Arc<dyn kvengine::dfs::Dfs>,
     encryption_cfgs: &[(u32, KeyspaceEncryptionConfig)],
-) -> Result<Vec<EncryptionMeta>, String> {
+) -> anyhow::Result<Vec<EncryptionMeta>> {
     if encryption_cfgs.is_empty() {
         return Ok(Vec::new());
     }
@@ -2972,14 +3174,15 @@ pub async fn prepare_and_persist_encryption_metas(
         encryption_cfgs
     );
     let count = encryption_cfgs.len();
-    let mut encryption_metas = Vec::with_capacity(count);
+    // Get one TSO for each encryption meta file, which will be used as its file ID.
     let tso = pd
         .batch_get_tso(count as u32)
         .await
-        .map_err(|err| format!("failed to get tso for encryption keys: {}", err))?;
+        .context("failed to get tso for encryption keys")?;
     let first_file_id = tso.into_inner() - count as u64 + 1;
     let rt = dfs.get_runtime();
 
+    let mut encryption_metas = Vec::with_capacity(count);
     // Callers only pass keyspaces that already resolved to metadata mode.
     for (idx, (keyspace_id, cfg)) in encryption_cfgs.iter().enumerate() {
         let file_id = first_file_id + idx as u64;
@@ -2990,23 +3193,24 @@ pub async fn prepare_and_persist_encryption_metas(
     for encryption_meta in &encryption_metas {
         let mut opts = kvengine::dfs::Options::default();
         opts.file_type = kvengine::dfs::FileType::EncryptionDict;
-        let file_id = encryption_meta.current.as_ref().unwrap().get_file_id();
-        let content = encryption_meta.write_to_bytes().unwrap();
+        let file_id = encryption_meta
+            .current
+            .as_ref()
+            .context("encryption meta missing current epoch")?
+            .get_file_id();
+        let content = encryption_meta
+            .write_to_bytes()
+            .context("failed to serialize encryption meta")?;
         let dfs_clone = dfs.clone();
-        let write_res =
-            rt.spawn(async move { dfs_clone.create(file_id, content.into(), opts).await });
-        match write_res.await {
-            Ok(Ok(())) => info!("persisted CMEK encryption meta file in S3"; "file_id" => file_id),
-            Ok(Err(err)) => {
-                return Err(format!("failed to create file in S3: {}", err));
-            }
-            Err(err) => {
-                return Err(format!(
-                    "failed Tokio join error when writing to S3: {}",
-                    err
-                ));
-            }
-        }
+        rt.spawn(async move { dfs_clone.create(file_id, content.into(), opts).await })
+            .await
+            .context("tokio join error when writing to S3")?
+            .with_context(|| format!("failed to create file in S3, file_id={}", file_id))?;
+        info!(
+            "persisted CMEK encryption meta file in S3";
+            "file_id" => file_id,
+            "keyspace_id" => encryption_meta.keyspace_id,
+        );
     }
 
     Ok(encryption_metas)
@@ -3017,78 +3221,72 @@ pub async fn build_encryption_meta(
     file_id: u64,
     cfg: &KeyspaceEncryptionConfig,
     rt: &tokio::runtime::Runtime,
-) -> Result<EncryptionMeta, String> {
+) -> anyhow::Result<EncryptionMeta> {
     let master_key_config = MasterKeyConfig {
         key_id: cfg.cmek_id.clone().unwrap_or_default(),
         vendor: cfg.vendor.clone().unwrap_or_default(),
         endpoint: cfg.endpoint.clone().unwrap_or_default(),
         region: cfg.region.clone().unwrap_or_default(),
         cipher_text: "".into(),
+        encryption_context: cfg.encryption_context.clone(),
     };
     let config_for_spawn = master_key_config.clone();
-    match rt
+    let (master_key, encrypted_master_key) = rt
         .spawn(async move { config_for_spawn.generate_new_master_key().await })
         .await
-    {
-        Ok(Ok((master_key, encrypted_master_key))) => {
-            info!(
-                "generated CMEK master key for keyspace";
-                "keyspace_id" => keyspace_id,
-            );
+        .context("tokio join error during master key generation")?
+        .with_context(|| format!("failed to generate master key, keyspace_id={}", keyspace_id))?;
+    info!(
+        "generated CMEK master key for keyspace";
+        "keyspace_id" => keyspace_id,
+    );
 
-            let data_key_id = cloud_encryption::generate_data_key_id();
-            let data_key = master_key
-                .generate_encryption_key_v2()
-                .with_key_id(data_key_id)
-                .map_err(|err| {
-                    format!(
-                        "failed to attach data key id for keyspace {}: {}",
-                        keyspace_id, err
-                    )
-                })?;
-            let encrypted_data_key = data_key.export();
+    let data_key_id = cloud_encryption::generate_data_key_id();
+    let data_key = master_key
+        .generate_encryption_key_v2()
+        .with_key_id(data_key_id)
+        .with_context(|| format!("failed to attach data key id for keyspace {}", keyspace_id))?;
+    let encrypted_data_key = data_key.export();
 
-            let mut encryption_meta = EncryptionMeta::default();
-            encryption_meta.keyspace_id = keyspace_id;
-            encryption_meta.mut_current().set_file_id(file_id);
-            encryption_meta.mut_current().set_data_key_id(data_key_id);
-            encryption_meta
-                .mut_current()
-                .set_created_at(UnixSecs::now().into_inner());
+    let mut encryption_meta = EncryptionMeta::default();
+    encryption_meta.keyspace_id = keyspace_id;
+    // Current encryption epoch
+    encryption_meta.mut_current().set_file_id(file_id);
+    encryption_meta.mut_current().set_data_key_id(data_key_id);
+    encryption_meta
+        .mut_current()
+        .set_created_at(UnixSecs::now().into_inner());
+    // Master key
+    let mut master_key_pb = kvenginepb::MasterKey::default();
+    master_key_pb.set_cmek_id(master_key_config.key_id.clone());
+    master_key_pb.set_vendor(master_key_config.vendor.clone());
+    master_key_pb.set_region(master_key_config.region.clone());
+    master_key_pb.set_endpoint(master_key_config.endpoint.clone());
+    master_key_pb.set_ciphertext(encrypted_master_key.to_vec());
+    set_master_key_encryption_context(&mut master_key_pb, &master_key_config.encryption_context);
+    encryption_meta.set_master_key(master_key_pb);
+    // Data key map.
+    let mut data_key_pb = kvenginepb::DataKey::new();
+    data_key_pb.set_ciphertext(encrypted_data_key);
+    encryption_meta
+        .mut_data_keys()
+        .insert(data_key_id, data_key_pb);
 
-            let mut master_key_pb = kvenginepb::MasterKey::default();
-            master_key_pb.set_cmek_id(master_key_config.key_id.clone());
-            master_key_pb.set_vendor(master_key_config.vendor.clone());
-            master_key_pb.set_region(master_key_config.region.clone());
-            master_key_pb.set_endpoint(master_key_config.endpoint.clone());
-            master_key_pb.set_ciphertext(encrypted_master_key.to_vec());
-            encryption_meta.set_master_key(master_key_pb);
-
-            let mut data_key_pb = kvenginepb::DataKey::new();
-            data_key_pb.set_ciphertext(encrypted_data_key);
-            encryption_meta
-                .mut_data_keys()
-                .insert(data_key_id, data_key_pb);
-
-            Ok(encryption_meta)
-        }
-        Ok(Err(err)) => Err(format!(
-            "failed to generate master key, keyspace_id={} {}",
-            keyspace_id, err
-        )),
-        Err(err) => Err(format!(
-            "tokio join error during master key generation: {}",
-            err
-        )),
-    }
+    Ok(encryption_meta)
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use cloud_encryption::KmsVendor;
+    use cloud_encryption::{KmsVendor, master_key_encryption_context};
+    use futures::executor::block_on;
+    use kvengine::dfs::Dfs;
+    use pd_client::PdClient;
+    use protobuf::Message;
     use resource_metering::{RawRecord, TagInfos, ThreadPoolType};
+    use security::SecurityConfig;
+    use test_pd_client::PdWrapper;
 
     use super::*;
 
@@ -3389,6 +3587,79 @@ mod tests {
         assert!(store_heartbeat_cpu_records.is_empty());
     }
 
+    fn new_sample_cfg() -> KeyspaceEncryptionConfig {
+        let mut encryption_context = std::collections::BTreeMap::new();
+        encryption_context.insert("ExternalId".to_string(), "customer-42".to_string());
+        encryption_context.insert("tenant".to_string(), "acme".to_string());
+        KeyspaceEncryptionConfig::enabled(
+            Some("random".to_string()),
+            Some("test".to_string()),
+            None,
+            None,
+            encryption_context,
+        )
+    }
+
+    #[test]
+    fn test_build_encryption_meta() {
+        let keyspace_id = 1;
+        let file_id = 2;
+
+        let cfg = new_sample_cfg();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let meta = rt
+            .block_on(build_encryption_meta(keyspace_id, file_id, &cfg, &rt))
+            .expect("build meta");
+        assert_eq!(meta.get_keyspace_id(), keyspace_id);
+        assert_eq!(meta.get_current().get_file_id(), file_id);
+        assert_eq!(
+            meta.get_master_key().get_cmek_id(),
+            cfg.cmek_id.as_ref().unwrap()
+        );
+        assert_eq!(
+            meta.get_master_key().get_vendor(),
+            cfg.vendor.as_ref().unwrap()
+        );
+        assert_eq!(
+            master_key_encryption_context(meta.get_master_key()),
+            cfg.encryption_context
+        );
+        assert!(!meta.get_data_keys().is_empty());
+    }
+
+    #[test]
+    fn test_prepare_and_persist_encryption_metas() {
+        test_util::init_log_for_test();
+        let dfs: Arc<dyn Dfs> = Arc::new(kvengine::dfs::InMemFs::new());
+        let pd_client: Arc<dyn PdClient> = PdWrapper::new_test(1, &SecurityConfig::default(), None)
+            .test_client()
+            .unwrap();
+        let metas = block_on(prepare_and_persist_encryption_metas(
+            &pd_client,
+            dfs.clone(),
+            &[
+                (123 /* keyspace_id */, new_sample_cfg()),
+                (456 /* keyspace_id */, new_sample_cfg()),
+            ],
+        ))
+        .unwrap();
+
+        for meta in &metas {
+            assert!(meta.get_keyspace_id() > 0);
+            assert!(!meta.get_data_keys().is_empty());
+            let opts = kvengine::dfs::Options {
+                file_type: kvengine::dfs::FileType::EncryptionDict,
+                ..Default::default()
+            };
+            let dfs = dfs.clone();
+            let meta_bytes_s3 = dfs
+                .get_runtime()
+                .block_on(dfs.read_file(meta.get_current().get_file_id(), opts))
+                .unwrap();
+            assert_eq!(meta.write_to_bytes().unwrap(), meta_bytes_s3);
+        }
+    }
+
     #[test]
     fn test_batch_split_rejects_mixed_encryption_intents() {
         // Simulate a batch split that spans multiple keyspaces with mixed intents:
@@ -3485,6 +3756,179 @@ mod tests {
         assert_eq!(
             resolve_encryption_method(11, &cfg, None, &master_key).unwrap(),
             Some(EncryptionMethod::Metadata)
+        );
+    }
+
+    #[test]
+    fn test_storage_size_metric_values_from_region_report() {
+        let values = StorageSizeMetricValues::from_region_report(Some(60), Some(40), Some(30));
+        assert!(!values.is_empty());
+        assert_eq!(
+            values,
+            StorageSizeMetricValues {
+                used_standard: 60,
+                used_ia: 40,
+                tiflash_used_standard: 30,
+            }
+        );
+
+        let values = StorageSizeMetricValues::from_region_report(Some(80), None, Some(20));
+        assert!(!values.is_empty());
+        assert_eq!(
+            values,
+            StorageSizeMetricValues {
+                used_standard: 80,
+                used_ia: 0,
+                tiflash_used_standard: 20,
+            }
+        );
+
+        assert!(StorageSizeMetricValues::default().is_empty());
+    }
+
+    #[test]
+    fn test_aggregate_keyspace_storage_size_metrics() {
+        let region_metrics = [
+            RegionStorageSizeMetric {
+                keyspace_id: 7,
+                values: StorageSizeMetricValues {
+                    used_standard: 10,
+                    used_ia: 5,
+                    tiflash_used_standard: 3,
+                },
+            },
+            RegionStorageSizeMetric {
+                keyspace_id: 7,
+                values: StorageSizeMetricValues {
+                    used_standard: 8,
+                    used_ia: 0,
+                    tiflash_used_standard: 2,
+                },
+            },
+            RegionStorageSizeMetric {
+                keyspace_id: 9,
+                values: StorageSizeMetricValues {
+                    used_standard: 0,
+                    used_ia: 11,
+                    tiflash_used_standard: 0,
+                },
+            },
+        ];
+
+        let aggregated = aggregate_keyspace_storage_size_metrics(region_metrics.iter());
+        assert_eq!(
+            aggregated.get(&7),
+            Some(&StorageSizeMetricValues {
+                used_standard: 18,
+                used_ia: 5,
+                tiflash_used_standard: 5,
+            })
+        );
+        assert_eq!(
+            aggregated.get(&9),
+            Some(&StorageSizeMetricValues {
+                used_standard: 0,
+                used_ia: 11,
+                tiflash_used_standard: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn test_incremental_keyspace_storage_size_metrics_match_full_aggregation() {
+        let region_metrics = [
+            RegionStorageSizeMetric {
+                keyspace_id: 7,
+                values: StorageSizeMetricValues {
+                    used_standard: 10,
+                    used_ia: 5,
+                    tiflash_used_standard: 3,
+                },
+            },
+            RegionStorageSizeMetric {
+                keyspace_id: 7,
+                values: StorageSizeMetricValues {
+                    used_standard: 8,
+                    used_ia: 0,
+                    tiflash_used_standard: 2,
+                },
+            },
+            RegionStorageSizeMetric {
+                keyspace_id: 9,
+                values: StorageSizeMetricValues {
+                    used_standard: 0,
+                    used_ia: 11,
+                    tiflash_used_standard: 0,
+                },
+            },
+        ];
+        let expected = aggregate_keyspace_storage_size_metrics(region_metrics.iter());
+
+        let mut aggregated_metrics = HashMap::<u32, StorageSizeMetricValues>::default();
+        for region_metric in &region_metrics {
+            add_keyspace_storage_size_metric(
+                &mut aggregated_metrics,
+                region_metric.keyspace_id,
+                &region_metric.values,
+            );
+        }
+
+        assert_eq!(aggregated_metrics, expected);
+    }
+
+    #[test]
+    fn test_incremental_keyspace_storage_size_metrics_remove_last_region() {
+        let values = StorageSizeMetricValues {
+            used_standard: 10,
+            used_ia: 0,
+            tiflash_used_standard: 0,
+        };
+        let mut aggregated_metrics = HashMap::<u32, StorageSizeMetricValues>::default();
+
+        add_keyspace_storage_size_metric(&mut aggregated_metrics, 7, &values);
+        assert_eq!(aggregated_metrics.get(&7), Some(&values));
+
+        subtract_keyspace_storage_size_metric(&mut aggregated_metrics, 7, &values);
+        assert!(!aggregated_metrics.contains_key(&7));
+    }
+
+    #[test]
+    fn test_apply_keyspace_storage_size_metric_uses_dedicated_metric() {
+        let keyspace_id = 700_001;
+        let values = StorageSizeMetricValues {
+            used_standard: 123,
+            used_ia: 45,
+            tiflash_used_standard: 67,
+        };
+
+        PdRunner::apply_keyspace_storage_size_metric_values(
+            keyspace_id,
+            &StorageSizeMetricValues::default(),
+        );
+        PdRunner::apply_keyspace_storage_size_metric_values(keyspace_id, &values);
+
+        assert_eq!(
+            KEYSPACE_SIZE_GAUGE_VEC
+                .with_label_values(&["used", "700001", "standard"])
+                .get(),
+            123
+        );
+        assert_eq!(
+            KEYSPACE_SIZE_GAUGE_VEC
+                .with_label_values(&["used", "700001", "ia"])
+                .get(),
+            45
+        );
+        assert_eq!(
+            KEYSPACE_SIZE_GAUGE_VEC
+                .with_label_values(&["tiflash_used", "700001", ""])
+                .get(),
+            67
+        );
+
+        PdRunner::apply_keyspace_storage_size_metric_values(
+            keyspace_id,
+            &StorageSizeMetricValues::default(),
         );
     }
 }

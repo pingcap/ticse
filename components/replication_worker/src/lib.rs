@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 #![feature(let_chains)]
 
@@ -63,9 +63,10 @@ use tikv_client::{
     backoff::OPTIMISTIC_BACKOFF, transaction::ProtoLockInfo as TxnLockInfo,
 };
 use tikv_util::{
-    box_err, box_try, config::ReadableDuration, debug, error, info, memory::MemoryQuota, warn,
+    Either, box_err, box_try, config::ReadableDuration, debug, error, info, memory::MemoryQuota,
+    warn,
 };
-use txn_types::{Lock, LockType, TimeStamp};
+use txn_types::{LockType, TimeStamp};
 pub use wal::WalConfig;
 pub use worker::{LazyLoadConfig, ReplicationWorker};
 
@@ -205,6 +206,10 @@ impl Default for SafepointConfig {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct KeyspaceStates {
+    /// Compatibility-only field kept so rollback binaries can still deserialize
+    /// manifest state written by newer binaries. Runtime changefeed state comes
+    /// from TiCDC instead of this local manifest.
+    #[serde(default)]
     pub(crate) feeds: HashMap<String, String>,
     pub(crate) pd_url: String,
     pub(crate) cdc_addr: String,
@@ -291,6 +296,9 @@ pub enum CdcMsg {
         body: Bytes,
         cb: Box<dyn FnOnce(Result<(StatusCode, Bytes)>) + Send>,
     },
+    SyncSafepointKeyspace {
+        keyspace_id: u32,
+    },
     OpenConn(cdc::Conn),
     Register {
         request: ChangeDataRequest,
@@ -348,7 +356,6 @@ pub enum CdcMsg {
     },
     RemoveKeyspace {
         keyspace_id: u32,
-        force: bool,
         cb: Box<dyn FnOnce(Result<()>) + Send>,
     },
     GetKeyspaces {
@@ -719,14 +726,17 @@ impl ReplicationService {
                 lock_iter.next();
                 continue;
             }
-            let lock = box_try!(Lock::parse(lock_iter.val()).map_err(|e| {
+            let lock_or_shared = box_try!(txn_types::parse_lock(lock_iter.val()).map_err(|e| {
                 debug_assert!(false, "failed to parse lock: {:?}", e);
                 e
             }));
-            // Only Put/Delete locks need to be resolved.
-            if lock.ts <= max_version && matches!(lock.lock_type, LockType::Put | LockType::Delete)
-            {
-                locks.push(lock.into_lock_info(key));
+            if let Either::Left(lock) = lock_or_shared {
+                // Only Put/Delete locks need to be resolved.
+                if lock.ts <= max_version
+                    && matches!(lock.lock_type, LockType::Put | LockType::Delete)
+                {
+                    locks.push(lock.into_lock_info(key));
+                }
             }
             lock_iter.next();
         }
@@ -1113,5 +1123,79 @@ fn convert_lock_info(mut lock: kvproto::kvrpcpb::LockInfo) -> TxnLockInfo {
         secondaries: lock.take_secondaries().into_iter().collect(),
         duration_to_last_update_ms: lock.get_duration_to_last_update_ms(),
         is_txn_file: lock.get_is_txn_file(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::KeyspaceStates;
+
+    #[test]
+    fn test_keyspace_states_deserialize_legacy_feeds_for_compat() {
+        let states: KeyspaceStates = serde_json::from_str(
+            r#"{
+                "feeds": {"cf-1": "{\"changefeed_id\":\"cf-1\"}"},
+                "pd_url": "http://127.0.0.1:2379",
+                "cdc_addr": "127.0.0.1:8300",
+                "pd_sts_name": "pd-0",
+                "cdc_sts_name": "cdc-0"
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(states.feeds.len(), 1);
+        assert_eq!(
+            states.feeds.get("cf-1").unwrap(),
+            "{\"changefeed_id\":\"cf-1\"}"
+        );
+        assert_eq!(states.pd_url, "http://127.0.0.1:2379");
+        assert_eq!(states.cdc_addr, "127.0.0.1:8300");
+        assert_eq!(states.pd_sts_name, "pd-0");
+        assert_eq!(states.cdc_sts_name, "cdc-0");
+    }
+
+    #[test]
+    fn test_keyspace_states_deserialize_missing_feeds_defaults_empty() {
+        let states: KeyspaceStates = serde_json::from_str(
+            r#"{
+                "pd_url": "http://127.0.0.1:2379",
+                "cdc_addr": "127.0.0.1:8300",
+                "pd_sts_name": "pd-0",
+                "cdc_sts_name": "cdc-0"
+            }"#,
+        )
+        .unwrap();
+
+        assert!(states.feeds.is_empty());
+        assert_eq!(states.pd_url, "http://127.0.0.1:2379");
+        assert_eq!(states.cdc_addr, "127.0.0.1:8300");
+        assert_eq!(states.pd_sts_name, "pd-0");
+        assert_eq!(states.cdc_sts_name, "cdc-0");
+    }
+
+    #[test]
+    fn test_keyspace_states_serialize_includes_legacy_feeds_for_rollback() {
+        let states = KeyspaceStates {
+            pd_url: "http://127.0.0.1:2379".to_owned(),
+            cdc_addr: "127.0.0.1:8300".to_owned(),
+            pd_sts_name: "pd-0".to_owned(),
+            cdc_sts_name: "cdc-0".to_owned(),
+            ..Default::default()
+        };
+
+        let encoded = states.marshal();
+        let value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+
+        assert_eq!(value.get("feeds"), Some(&serde_json::json!({})));
+        assert_eq!(
+            value.get("pd_url"),
+            Some(&serde_json::json!("http://127.0.0.1:2379"))
+        );
+        assert_eq!(
+            value.get("cdc_addr"),
+            Some(&serde_json::json!("127.0.0.1:8300"))
+        );
+        assert_eq!(value.get("pd_sts_name"), Some(&serde_json::json!("pd-0")));
+        assert_eq!(value.get("cdc_sts_name"), Some(&serde_json::json!("cdc-0")));
     }
 }

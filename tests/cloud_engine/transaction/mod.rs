@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 #[macro_use]
 mod util;
@@ -7,10 +7,13 @@ mod commit;
 mod extra_cf_compat;
 pub mod helper;
 mod ia;
+mod in_memory_pessimistic_lock;
 mod old_value;
 mod optimistic_2pc;
 mod pessimistic;
 mod resolve_lock;
+mod shared_lock_matrix;
+mod shared_lock_scan;
 mod txn;
 mod txn_file;
 mod write_conflict;

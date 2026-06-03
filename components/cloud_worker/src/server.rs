@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::{error::Error as StdError, future::Future, sync::Arc, time::Duration};
 
@@ -39,6 +39,7 @@ use pd_client::PdClient;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
 use replication_worker::ReplicationScheduler;
+use resource_metering::{FutureExt, ResourceTagFactory};
 use rfstore::store::{PdIdAllocator, RegionSnapshot};
 use security::HttpClient;
 use tikv::{
@@ -106,6 +107,8 @@ pub(crate) struct Context {
     pub http_client: Arc<HttpClient>,
     pub remote_cache_ttl: Duration,
     pub write_sst_manager: WriteSstManager,
+    pub resource_tag_factory: ResourceTagFactory,
+    pub rsmeter_pubsub_service: resource_metering::PubSubService,
 }
 
 impl Context {
@@ -371,13 +374,25 @@ async fn execute_remote_compaction(
     };
 
     let encryption_key = if !comp_req.exported_encryption_meta.is_empty() {
-        Some(
-            cloud_encryption::current_data_key_from_encryption_meta_bytes(
-                ctx.encryption_key_manager.clone(),
-                &comp_req.exported_encryption_meta,
-            )
-            .unwrap(),
-        )
+        match cloud_encryption::current_data_key_from_encryption_meta_bytes(
+            ctx.encryption_key_manager.clone(),
+            &comp_req.exported_encryption_meta,
+            Some(comp_req.keyspace_id()),
+        ) {
+            Ok(key) => Some(key),
+            Err(e) => {
+                warn!(
+                    "failed to parse exported encryption meta in remote compaction request";
+                    "tag" => comp_req.get_tag(),
+                    "keyspace_id" => comp_req.keyspace_id(),
+                    "err" => %e,
+                );
+                return Ok(hyper::Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(format!("invalid exported encryption meta: {}", e).into())
+                    .unwrap());
+            }
+        }
     } else if !comp_req.exported_encryption_key.is_empty() {
         Some(
             master_key
@@ -550,6 +565,7 @@ async fn handle_remote_coprocessor(
         tokio::time::timeout(timeout, ctx.coprocessor_limiter.acquire_permit(keyspace_id)).await;
     match res {
         Ok(Some(_permit)) => {
+            let resource_tag = ctx.resource_tag_factory.new_tag(cop_req.get_context());
             handle_remote_coprocessor_internal(
                 ctx,
                 cop_req,
@@ -563,6 +579,7 @@ async fn handle_remote_coprocessor(
                 tag,
                 accept_pb,
             )
+            .in_resource_metering_tag(resource_tag)
             .await
         }
         Ok(None) => {

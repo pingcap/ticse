@@ -1,5 +1,5 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 //! Prometheus metrics for storage functionality.
 
 use std::{cell::RefCell, mem, sync::Arc, time::Duration};
@@ -174,6 +174,8 @@ make_auto_flush_static_metric! {
         check_secondary_locks,
         scan_lock,
         resolve_lock,
+        resolve_lock_async,
+        resolve_lock_background,
         resolve_lock_lite,
         delete_range,
         pause,
@@ -259,6 +261,34 @@ make_auto_flush_static_metric! {
         full,
     }
 
+    pub label_enum AsyncResolveLockDispatchResult {
+        ok,
+        err_full,
+        err_closed,
+    }
+
+    pub label_enum AsyncResolveLockDequeueType {
+        reason_txn_count,
+        reason_min_wait,
+        reason_inflight_finished,
+        reason_max_wait,
+    }
+
+    pub label_enum AsyncResolveLockBgScheduleType {
+        task,
+        task_failed,
+        txn,
+        task_dropped,
+        inflight_expired,
+        inflight_missing,
+    }
+
+    pub label_enum AsyncResolveLockInqueueType {
+        dedup,
+        merged,
+        inserted,
+    }
+
     pub struct CommandScanDetails: LocalIntCounter {
         "req" => CommandKind,
         "cf" => GcKeysCF,
@@ -324,6 +354,22 @@ make_auto_flush_static_metric! {
         "result" => InMemoryPessimisticLockingResult,
     }
 
+    pub struct AsyncResolveLockDispatchCounterVec: LocalIntCounter {
+        "result" => AsyncResolveLockDispatchResult,
+    }
+
+    pub struct AsyncResolveLockDequeueCounterVec: LocalIntCounter {
+        "type" => AsyncResolveLockDequeueType,
+    }
+
+    pub struct AsyncResolveLockBgScheduleCounterVec: LocalIntCounter {
+        "type" => AsyncResolveLockBgScheduleType,
+    }
+
+    pub struct AsyncResolveLockInqueueCounterVec: LocalIntCounter {
+        "type" => AsyncResolveLockInqueueType,
+    }
+
     pub label_enum TxnFileStage {
         prepare,
     }
@@ -377,6 +423,15 @@ make_static_metric! {
             allocated,
         }
     }
+
+    pub struct AsyncResolveLockQueueSizeGauge: IntGauge {
+        "type" => {
+            pending_batch,
+            pending_txn,
+            inflight_batch,
+            blocked_batch,
+        },
+    }
 }
 
 lazy_static! {
@@ -398,6 +453,57 @@ lazy_static! {
     };
     pub static ref SCHED_STAGE_COUNTER_VEC: SchedStageCounterVec =
         auto_flush_from!(SCHED_STAGE_COUNTER, SchedStageCounterVec);
+    pub static ref ASYNC_RESOLVE_LOCK_DISPATCH_COUNTER_VEC: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_scheduler_async_resolve_lock_dispatch_total",
+            "Total number of async resolve lock task dispatch attempts by result.",
+            &["result"]
+        )
+        .unwrap();
+    pub static ref ASYNC_RESOLVE_LOCK_DISPATCH_COUNTER_VEC_STATIC: AsyncResolveLockDispatchCounterVec = auto_flush_from!(
+        ASYNC_RESOLVE_LOCK_DISPATCH_COUNTER_VEC,
+        AsyncResolveLockDispatchCounterVec
+    );
+    pub static ref ASYNC_RESOLVE_LOCK_DEQUEUE_COUNTER_VEC: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_scheduler_async_resolve_lock_dequeue_total",
+            "Total number of async resolve lock batches dequeued from pending queue by type.",
+            &["type"]
+        )
+        .unwrap();
+    pub static ref ASYNC_RESOLVE_LOCK_DEQUEUE_COUNTER_VEC_STATIC: AsyncResolveLockDequeueCounterVec = auto_flush_from!(
+        ASYNC_RESOLVE_LOCK_DEQUEUE_COUNTER_VEC,
+        AsyncResolveLockDequeueCounterVec
+    );
+    pub static ref ASYNC_RESOLVE_LOCK_BG_SCHEDULE_COUNTER_VEC: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_scheduler_async_resolve_lock_bg_schedule_total",
+            "Total number of async resolve lock background scheduled tasks, scheduled txn statuses, dropped tasks, and inflight cleanup events by type.",
+            &["type"]
+        )
+        .unwrap();
+    pub static ref ASYNC_RESOLVE_LOCK_BG_SCHEDULE_COUNTER_VEC_STATIC: AsyncResolveLockBgScheduleCounterVec = auto_flush_from!(
+        ASYNC_RESOLVE_LOCK_BG_SCHEDULE_COUNTER_VEC,
+        AsyncResolveLockBgScheduleCounterVec
+    );
+    pub static ref ASYNC_RESOLVE_LOCK_INQUEUE_COUNTER_VEC: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_scheduler_async_resolve_lock_inqueue_total",
+            "Total number of async resolve lock task inqueue results.",
+            &["type"]
+        )
+        .unwrap();
+    pub static ref ASYNC_RESOLVE_LOCK_INQUEUE_COUNTER_VEC_STATIC: AsyncResolveLockInqueueCounterVec = auto_flush_from!(
+        ASYNC_RESOLVE_LOCK_INQUEUE_COUNTER_VEC,
+        AsyncResolveLockInqueueCounterVec
+    );
+    pub static ref ASYNC_RESOLVE_LOCK_QUEUE_SIZE_GAUGE_VEC: AsyncResolveLockQueueSizeGauge = register_static_int_gauge_vec!(
+        AsyncResolveLockQueueSizeGauge,
+        "tikv_scheduler_async_resolve_lock_queue_size",
+        "Current async resolve lock queue size by type.",
+        &["type"]
+    )
+    .unwrap();
     pub static ref SCHED_WRITING_BYTES_GAUGE: IntGauge = register_int_gauge!(
         "tikv_scheduler_writing_bytes",
         "Total number of writing kv."

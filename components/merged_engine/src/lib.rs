@@ -1,4 +1,5 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
+
 #![feature(let_chains)]
 #![feature(box_patterns)]
 
@@ -7,6 +8,8 @@ mod error;
 mod manifest;
 mod metrics;
 mod preprocessor;
+#[cfg(test)]
+mod test_util;
 mod unsafe_recover;
 mod util;
 
@@ -653,7 +656,34 @@ impl MergedEngine {
                 panic!("{} no region progress", processor.tag());
             });
             let mut recover_pre_ctx = recover_txn_file_locks_ctx.as_ref();
-            box_try!(processor.recover(&mut recover_pre_ctx, progress));
+
+            if let Some(shard_meta) = processor.shard_meta() {
+                let persisted_idx = shard_meta.data_persisted_log_index();
+                progress.persist_progress.reset(persisted_idx);
+
+                // Recover parent first.
+                if let Some(parent) = shard_meta.parent.as_deref() {
+                    let mut parent_processor = Preprocessor::from_shard_meta(
+                        &raft,
+                        merged_store_id,
+                        parent.clone(),
+                        &ctx.master_key,
+                        ctx.encryption_key_manager.clone(),
+                    );
+                    box_try!(parent_processor.recover(
+                        &mut recover_pre_ctx,
+                        progress,
+                        shard_meta.data_sequence
+                    ));
+                }
+
+                box_try!(processor.recover(
+                    &mut recover_pre_ctx,
+                    progress,
+                    progress.synced_index.saturating_add(1)
+                ));
+            }
+
             if progress.data_persisted_log_index()
                 > raft
                     .get_truncated_index(region_id)
@@ -795,14 +825,14 @@ impl MergedEngine {
         host.on_region_changed(region, event, StateRole::Leader);
     }
 
-    pub fn set_keyspace_states(&mut self, keyspace_id: u32, states: Bytes) -> Result<()> {
+    pub fn set_keyspace_states(&mut self, keyspace_id: u32, states: Bytes) {
         let old = self
             .manifest
             .set_keyspace_states(keyspace_id, states.clone());
         if old == Some(states.clone()) {
-            return Ok(()); // no change
+            return; // no change
         }
-        self.manifest.persist()
+        self.manifest.persist().expect("persist manifest failed");
     }
 
     pub fn remove_keyspace(&mut self, keyspace_id: u32) {
@@ -811,6 +841,7 @@ impl MergedEngine {
             self.appliers.remove(&shard_id);
         }
         self.manifest.keyspace_states.remove(&keyspace_id);
+        self.manifest.persist().expect("persist manifest failed");
     }
 
     pub fn get_keyspaces(&self) -> Vec<u32> {
