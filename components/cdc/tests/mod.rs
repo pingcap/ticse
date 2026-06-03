@@ -198,8 +198,10 @@ pub fn get_stable_region_and_leader(
         region_after_wait = suite.cluster.get_region(key);
         leader_after_wait = suite.cluster.leader_of_region(region_after_wait.get_id());
         if region.get_id() == region_after_wait.get_id()
+            && region.get_region_epoch() == region_after_wait.get_region_epoch()
             && Some(&leader) == leader_after_wait.as_ref()
         {
+            suite.cluster.wait_region_info_ready(&region_after_wait);
             return (region_after_wait, leader_after_wait.unwrap());
         }
     }
