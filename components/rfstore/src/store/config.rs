@@ -31,6 +31,14 @@ use time::Duration as TimeDuration;
 /// - Example (OSS defaults): `256 × 4096`.
 const MAX_BATCH_SIZE_PER_TICK: usize = 256 * 4096;
 
+/// Default chunk size for (peer) message notify channel. This is a balance
+/// between too small (frequently acquire credit from global state) and too
+/// large (waste capacity). A chunk size will lead to about 128 times global
+/// atomic operations for 512MB throughput, and at most 256MB capacity waste for
+/// 64 senders. Both are acceptable (on a instance of 64GB memory, the capacity
+/// defaults to 3.2GB (5%)).
+const NOTIFY_MEMORY_CHUNK_SIZE_DEF: ReadableSize = ReadableSize::mb(4);
+
 with_prefix!(prefix_apply "apply-");
 with_prefix!(prefix_store "store-");
 
@@ -585,7 +593,7 @@ impl Default for Config {
             check_leader_lease_interval: ReadableDuration::secs(0),
             notify_capacity: 40960,
             notify_memory_limit: AbsoluteOrPercentSize::Percent(5.0),
-            notify_memory_chunk_size: ReadableSize::mb(8),
+            notify_memory_chunk_size: NOTIFY_MEMORY_CHUNK_SIZE_DEF,
             messages_per_tick: 4096,
             merge_max_log_gap: 10,
             merge_check_tick_interval: ReadableDuration::secs(2),

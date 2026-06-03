@@ -201,6 +201,7 @@ fn test_serde_custom_tikv_config() {
         pd_store_heartbeat_tick_interval: ReadableDuration::secs(12),
         notify_capacity: 12_345,
         notify_memory_limit: AbsoluteOrPercentSize::Percent(15.0),
+        notify_memory_chunk_size: ReadableSize::mb(16),
         snap_mgr_gc_tick_interval: ReadableDuration::minutes(12),
         snap_gc_timeout: ReadableDuration::hours(12),
         messages_per_tick: 12_345,

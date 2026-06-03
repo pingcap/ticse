@@ -88,7 +88,7 @@ const UNREACHABLE_BACKOFF: Duration = Duration::from_secs(10);
 // the threshold, can the raftstore supply service.
 const STORE_CHECK_COMPLETE_APPLY_REGIONS_PERCENT: u64 = 99;
 // The minimal number of raft router senders to calculate the preferred chunk
-// size of the peer notify channel. Used to avoid too large preferred chunk
+// size for the peer notify channel. Used to prevent too large preferred chunk
 // size.
 const SAFE_MIN_PEER_MSG_SENDERS_COUNT: usize = 64;
 

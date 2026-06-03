@@ -4,13 +4,20 @@
 mod bench_channel;
 mod bench_multi_producer;
 
-use criterion::{criterion_group, criterion_main};
+use std::time::Duration;
 
-criterion_group!(channel_benches, bench_channel::bench_channel);
-criterion_group!(
-    receiver_stream_benches,
-    bench_channel::bench_receiver_stream
-);
+use criterion::{Criterion, criterion_group, criterion_main};
+
+criterion_group! {
+    name = channel_benches;
+    config = Criterion::default().measurement_time(Duration::from_secs(10));
+    targets = bench_channel::bench_channel
+}
+criterion_group! {
+    name = receiver_stream_benches;
+    config = Criterion::default().measurement_time(Duration::from_secs(10));
+    targets = bench_channel::bench_receiver_stream
+}
 criterion_group!(
     multi_producer_benches,
     bench_multi_producer::bench_multi_producer

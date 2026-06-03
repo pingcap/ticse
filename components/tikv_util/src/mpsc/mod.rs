@@ -349,14 +349,17 @@ impl LooseMemoryBoundedState {
     fn try_reserve_chunk(&self, bytes: u64) -> Option<u64> {
         let mut remaining = self.remaining_bytes.load(Ordering::Relaxed);
         loop {
+            #[allow(clippy::collapsible_if)]
             let chunk = if bytes > self.preferred_chunk_size {
                 (remaining >= bytes).then_some(bytes)
-            } else if remaining >= self.preferred_chunk_size {
-                Some(self.preferred_chunk_size)
-            } else if remaining >= bytes {
-                Some(bytes)
             } else {
-                None
+                if remaining >= self.preferred_chunk_size {
+                    Some(self.preferred_chunk_size)
+                } else if remaining >= bytes {
+                    Some(bytes)
+                } else {
+                    None
+                }
             }?;
 
             match self.remaining_bytes.compare_exchange_weak(
@@ -376,20 +379,8 @@ impl LooseMemoryBoundedState {
         if bytes == 0 {
             return;
         }
-        let mut remaining = self.remaining_bytes.load(Ordering::Relaxed);
-        loop {
-            let updated = remaining.saturating_add(bytes).min(self.cap_bytes);
-            debug_assert!(updated <= self.cap_bytes);
-            match self.remaining_bytes.compare_exchange_weak(
-                remaining,
-                updated,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return,
-                Err(actual) => remaining = actual,
-            }
-        }
+        let updated = self.remaining_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        debug_assert!(updated <= self.cap_bytes);
     }
 
     #[inline]
