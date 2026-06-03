@@ -1301,6 +1301,21 @@ impl CpuTokenHandle {
         self.allocated_us.load(Ordering::Acquire)
     }
 
+    /// Get the largest additional runtime allocation that can succeed in one
+    /// token-bucket attempt.
+    pub fn max_single_runtime_allocation_us(&self) -> u64 {
+        let mut max_allocation_us = self.global_bucket.capacity();
+        if !self.is_burst.load(Ordering::Acquire) {
+            if let Some(ref bucket) = self.keyspace_bucket {
+                max_allocation_us = max_allocation_us.min(bucket.capacity());
+            }
+        }
+        if let Some(ref bucket) = self.low_priority_bucket {
+            max_allocation_us = max_allocation_us.min(bucket.capacity());
+        }
+        max_allocation_us.max(1)
+    }
+
     /// Get the keyspace ID associated with this handle.
     pub fn keyspace_id(&self) -> u32 {
         self.keyspace_id
@@ -2030,42 +2045,61 @@ impl CpuThrottleManager {
             false
         };
 
-        // 0. Skip throttle for keyspaces without configured quotas
+        // 0. Skip throttle for keyspaces without configured quotas. In tenant
+        // cap mode, a concurrent idle cleanup can remove the auto-created quota
+        // after we marked the cap active; recreate it instead of falling back to
+        // skip_throttle/global-only.
         if !self.keyspace_quotas.contains_key(&keyspace_id) {
-            CPU_THROTTLE_ALLOCATIONS
-                .with_label_values(&["skip_no_quota"])
-                .inc();
-            return Ok((
-                CpuTokenHandle {
-                    keyspace_id,
-                    allocated_us: AtomicU64::new(0),
-                    keyspace_allocated_us: AtomicU64::new(0),
-                    global_allocated_us: AtomicU64::new(0),
-                    actual_used_us: AtomicU64::new(0),
-                    global_bucket: self.global_bucket.clone(),
-                    keyspace_bucket: None,
-                    low_priority_bucket: None,
-                    keyspace_inflight_allocated_us: None,
-                    low_priority_allocated_us: AtomicU64::new(0),
-                    low_priority_inflight_allocated_us: None,
-                    is_burst: AtomicBool::new(false),
-                    request_deadline,
-                    skip_throttle: true,
-                    keyspace_burst_allowed,
-                    cpu_usage_monitor: None,
-                    config: None,
-                    adaptive_estimator: None,
-                    burst_usage_token: None,
-                    burst_usage_tracker: None,
-                    last_dynamic_burst_log: self.last_dynamic_burst_log.clone(),
-                    last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
-                },
-                false,
-            ));
+            let tenant_cap_recreated =
+                tenant_cap_active && self.ensure_tenant_cap_bucket(keyspace_id, Instant::now());
+            if !tenant_cap_recreated {
+                CPU_THROTTLE_ALLOCATIONS
+                    .with_label_values(&["skip_no_quota"])
+                    .inc();
+                return Ok((
+                    CpuTokenHandle {
+                        keyspace_id,
+                        allocated_us: AtomicU64::new(0),
+                        keyspace_allocated_us: AtomicU64::new(0),
+                        global_allocated_us: AtomicU64::new(0),
+                        actual_used_us: AtomicU64::new(0),
+                        global_bucket: self.global_bucket.clone(),
+                        keyspace_bucket: None,
+                        low_priority_bucket: None,
+                        keyspace_inflight_allocated_us: None,
+                        low_priority_allocated_us: AtomicU64::new(0),
+                        low_priority_inflight_allocated_us: None,
+                        is_burst: AtomicBool::new(false),
+                        request_deadline,
+                        skip_throttle: true,
+                        keyspace_burst_allowed,
+                        cpu_usage_monitor: None,
+                        config: None,
+                        adaptive_estimator: None,
+                        burst_usage_token: None,
+                        burst_usage_tracker: None,
+                        last_dynamic_burst_log: self.last_dynamic_burst_log.clone(),
+                        last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
+                    },
+                    false,
+                ));
+            }
         }
 
         // 1. Try to allocate from keyspace bucket first (hard isolation by default)
-        if let Some(bucket) = self.keyspace_buckets.get(&keyspace_id) {
+        let mut keyspace_bucket = self
+            .keyspace_buckets
+            .get(&keyspace_id)
+            .map(|bucket| bucket.value().clone());
+        if keyspace_bucket.is_none() && tenant_cap_active {
+            self.ensure_tenant_cap_bucket(keyspace_id, Instant::now());
+            keyspace_bucket = self
+                .keyspace_buckets
+                .get(&keyspace_id)
+                .map(|bucket| bucket.value().clone());
+        }
+
+        if let Some(bucket) = keyspace_bucket {
             if bucket.try_allocate(estimated_cpu_us) {
                 // Normal mode: keyspace allocation succeeded
                 let mut global_tracked_us = 0;
@@ -2394,6 +2428,11 @@ impl CpuThrottleManager {
                 }
                 Err(ThrottleError::KeyspaceCpuExhaustedNoBurst)
             }
+        } else if tenant_cap_active && self.tenant_cap_quota_us().is_some() {
+            CPU_THROTTLE_ALLOCATIONS
+                .with_label_values(&["tenant_cap_exhausted"])
+                .inc();
+            Err(ThrottleError::KeyspaceCpuExhaustedNoBurst)
         } else {
             self.try_allocate_global_only(keyspace_id, estimated_cpu_us, request_deadline)
         }
@@ -3554,6 +3593,40 @@ mod tests {
         assert_eq!(manager.keyspace_available(42), None);
         let handle = manager.try_allocate(43, 1_000, deadline).unwrap();
         assert!(handle.skip_throttle);
+    }
+
+    #[test]
+    fn test_tenant_cap_recreates_missing_bucket_before_global_fallback() {
+        let mut config = CpuThrottleConfig::default();
+        config.enforce_global_limit = true;
+        config.tenant_max_cpu_ratio = 0.4;
+        config.enable_pd_service_limit = false;
+        config.enable_burst = false;
+        config.enable_fair_allocation = false;
+        config.enable_dynamic_adjustment = false;
+        config.low_priority_dag_global_enabled = false;
+
+        let manager = CpuThrottleManager::new(config, 100_000, std::collections::HashMap::new());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let expected_quota = (SysQuota::cpu_cores_quota().max(1.0) * 0.4 * 100.0 * 1000.0) as u64;
+
+        let handle = manager.try_allocate(42, 1_000, deadline).unwrap();
+        assert!(!handle.skip_throttle);
+        drop(handle);
+
+        // Simulate a cleanup race after tenant cap is observed active: the
+        // quota map still has the keyspace, but the bucket disappeared before
+        // the request reaches the keyspace allocation path.
+        manager.keyspace_buckets.remove(&42);
+        assert!(manager.keyspace_quotas.contains_key(&42));
+        assert_eq!(manager.keyspace_available(42), None);
+
+        let handle = manager.try_allocate(42, 1_000, deadline).unwrap();
+        assert!(!handle.skip_throttle);
+        assert!(handle.keyspace_bucket.is_some());
+        assert_eq!(handle.keyspace_allocated_us.load(Ordering::Acquire), 1_000);
+        assert_eq!(handle.global_allocated_us.load(Ordering::Acquire), 1_000);
+        assert_eq!(manager.keyspace_available(42), Some(expected_quota - 1_000));
     }
 
     #[test]
