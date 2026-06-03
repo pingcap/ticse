@@ -16,8 +16,8 @@ use tikv_util::mpsc;
 pub fn bench_multi_producer(c: &mut Criterion) {
     bench_util_channel_multi_producer_1mb(c);
     bench_util_channel_multi_producer_64kb(c);
-    bench_util_loose_memory_accounted_multi_producer_8mb_chunk_1mb(c);
-    bench_util_loose_memory_accounted_multi_producer_8mb_chunk_64kb(c);
+    bench_util_loose_memory_accounted_multi_producer_4mb_chunk_1mb(c);
+    bench_util_loose_memory_accounted_multi_producer_4mb_chunk_64kb(c);
     bench_util_loose_memory_accounted_multi_producer_2mb_chunk_1mb(c);
     bench_util_loose_memory_accounted_multi_producer_2mb_chunk_64kb(c);
 }
@@ -26,7 +26,7 @@ const MULTI_PRODUCER_PRODUCERS: usize = 32;
 const MULTI_PRODUCER_TOTAL_MSG_BYTES: usize = 1024 * 1024 * 1024;
 const MULTI_PRODUCER_MSG_BYTES_1MB: usize = 1024 * 1024;
 const MULTI_PRODUCER_MSG_BYTES_64KB: usize = 64 * 1024;
-const MULTI_PRODUCER_PREFERRED_CHUNK_SIZE_8MB: usize = 8 * 1024 * 1024;
+const MULTI_PRODUCER_PREFERRED_CHUNK_SIZE_4MB: usize = 4 * 1024 * 1024;
 const MULTI_PRODUCER_PREFERRED_CHUNK_SIZE_2MB: usize = 2 * 1024 * 1024;
 
 fn multi_producer_msgs_per_producer(bytes_per_msg: usize) -> usize {
@@ -178,13 +178,13 @@ fn bench_util_channel_multi_producer_64kb(c: &mut Criterion) {
     });
 }
 
-fn bench_util_loose_memory_accounted_multi_producer_8mb_chunk_1mb(c: &mut Criterion) {
+fn bench_util_loose_memory_accounted_multi_producer_4mb_chunk_1mb(c: &mut Criterion) {
     c.bench_function(
         "bench_util_loose_memory_accounted_multi_producer_8mb_chunk_1mb",
         |b| {
             let (tx, rx) = mpsc::loose_memory_bounded::<u64>(
                 MULTI_PRODUCER_TOTAL_MSG_BYTES,
-                MULTI_PRODUCER_PREFERRED_CHUNK_SIZE_8MB,
+                MULTI_PRODUCER_PREFERRED_CHUNK_SIZE_4MB,
             );
             run_multi_producer_bench(
                 b,
@@ -209,13 +209,13 @@ fn bench_util_loose_memory_accounted_multi_producer_8mb_chunk_1mb(c: &mut Criter
     );
 }
 
-fn bench_util_loose_memory_accounted_multi_producer_8mb_chunk_64kb(c: &mut Criterion) {
+fn bench_util_loose_memory_accounted_multi_producer_4mb_chunk_64kb(c: &mut Criterion) {
     c.bench_function(
         "bench_util_loose_memory_accounted_multi_producer_8mb_chunk_64kb",
         |b| {
             let (tx, rx) = mpsc::loose_memory_bounded::<u64>(
                 MULTI_PRODUCER_TOTAL_MSG_BYTES,
-                MULTI_PRODUCER_PREFERRED_CHUNK_SIZE_8MB,
+                MULTI_PRODUCER_PREFERRED_CHUNK_SIZE_4MB,
             );
             run_multi_producer_bench(
                 b,
