@@ -220,6 +220,7 @@ pub struct IaManagerOptions {
 
     pub remote_read_max_throughput: ReadableSize,
     pub local_write_max_throughput: ReadableSize,
+    pub io_rate_limiter_refill_period: Duration,
 }
 
 impl IaManagerOptions {
@@ -275,6 +276,7 @@ impl IaManager {
         let io_limiter = IaIoRateLimiter::new(
             opts.remote_read_max_throughput,
             opts.local_write_max_throughput,
+            opts.io_rate_limiter_refill_period,
         );
         let main_store = new_local_store(
             opts.main_queue.paths.clone(),
