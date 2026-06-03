@@ -1022,6 +1022,7 @@ impl RemoteDagDispatcher {
                 &self.bypass_locks,
                 self.req.start_ts,
                 &mut stats,
+                None,
             )?;
         }
         Ok(())

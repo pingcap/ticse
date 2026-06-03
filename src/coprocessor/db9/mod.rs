@@ -1859,7 +1859,7 @@ fn fetch_row_from_store<S: Store>(
         .as_ref()
         .map(|snap| encode_snapshot_scoped_txn_raw_key(snap.get_start_key(), table_row_key))
         .unwrap_or_else(|| table_row_key.to_vec());
-    let row_bytes = store.incremental_get(&Key::from_raw(&snapshot_row_key))?;
+    let row_bytes = store.incremental_get(&Key::from_raw(&snapshot_row_key), false)?;
     Ok((snapshot_row_key, row_bytes))
 }
 

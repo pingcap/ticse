@@ -120,9 +120,11 @@ impl<S: Store> Storage for TikvStorage<S> {
         // TODO: Default CF does not need to be accessed if KeyOnly.
         // TODO: No need to check newer ts data if self.scanner has met newer ts data.
         let key = range.0;
+        let check_has_newer_ts_data =
+            self.met_newer_ts_data_backlog == NewerTsCheckState::NotMetYet;
         let value = self
             .store
-            .incremental_get(&Key::from_raw(&key))
+            .incremental_get(&Key::from_raw(&key), check_has_newer_ts_data)
             .await
             .map_err(Error::from)?;
         Ok(value.map(move |v| (key, v)))
