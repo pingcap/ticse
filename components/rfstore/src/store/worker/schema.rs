@@ -263,7 +263,6 @@ impl SchemaRunner {
                 let can_transit_to_other_sc = sc_spec.can_transit_to_other_sc();
                 let is_ia_to_standard_transition =
                     is_ia_to_standard_transition_spec(&shard_sc_spec, &sc_spec);
-                let transition_limiter = self.kv.ia_to_standard_transition_limiter();
                 if is_ia_to_standard_transition {
                     let current = shard.get_storage_class_spec();
                     if current == sc_spec {
@@ -280,43 +279,49 @@ impl SchemaRunner {
                     {
                         return false;
                     }
-                    let max_regions = transition_limiter.max_regions();
-                    if self.ia_to_standard_transiting_regions.len() >= max_regions {
-                        debug!(
-                            "{} handle storage class: skip, IA to Standard transition limiter is full",
-                            tag;
-                            "max_regions" => max_regions,
-                            "inflight_regions" => self.ia_to_standard_transiting_regions.len(),
+                    if let Some(transition_limiter) = self.kv.transition_limiter() {
+                        let max_regions = transition_limiter.max_regions();
+                        if self.ia_to_standard_transiting_regions.len() >= max_regions {
+                            debug!(
+                                "{} handle storage class: skip, transition limiter is full",
+                                tag;
+                                "max_regions" => max_regions,
+                                "inflight_regions" => self.ia_to_standard_transiting_regions.len(),
+                            );
+                            self.add_ia_to_standard_pending_region(region_id, region, schema_meta);
+                            return false;
+                        }
+                        self.add_ia_to_standard_transiting_region(
+                            region_id,
+                            IaToStandardTransitingRegion {
+                                tag,
+                                shard: shard.clone(),
+                                target_sc_spec: sc_spec.clone(),
+                                schema_version,
+                                can_transit_to_other_sc,
+                                start_time: Instant::now_coarse(),
+                                timeout: transition_limiter.wait_timeout(),
+                            },
                         );
-                        self.add_ia_to_standard_pending_region(region_id, region, schema_meta);
+                        // IA to Standard can spend a long time in remote file
+                        // loading. Submit the proposal and let apply-side
+                        // notification complete the transiting entry. The callback
+                        // is only used to surface proposal errors such as region
+                        // not found, so fake inflight slots do not wait for the
+                        // stuck-timeout.
+                        if !self.propose_ia_to_standard_transition(&tag, &shard, sc_spec) {
+                            self.finish_ia_to_standard_transiting_region(
+                                region_id,
+                                UpdateStorageClassResult::Error,
+                            );
+                            return true;
+                        }
                         return false;
                     }
-                    self.add_ia_to_standard_transiting_region(
-                        region_id,
-                        IaToStandardTransitingRegion {
-                            tag,
-                            shard: shard.clone(),
-                            target_sc_spec: sc_spec.clone(),
-                            schema_version,
-                            can_transit_to_other_sc,
-                            start_time: Instant::now_coarse(),
-                            timeout: transition_limiter.wait_timeout(),
-                        },
+                    debug!(
+                        "{} handle storage class: transition limiter is disabled, use synchronous update",
+                        tag
                     );
-                    // IA to Standard can spend a long time in remote file
-                    // loading. Submit the proposal and let apply-side
-                    // notification complete the transiting entry. The callback
-                    // is only used to surface proposal errors such as region
-                    // not found, so fake inflight slots do not wait for the
-                    // stuck-timeout.
-                    if !self.propose_ia_to_standard_transition(&tag, &shard, sc_spec) {
-                        self.finish_ia_to_standard_transiting_region(
-                            region_id,
-                            UpdateStorageClassResult::Error,
-                        );
-                        return true;
-                    }
-                    return false;
                 }
                 let update_result = self.update_storage_class(
                     &tag,
@@ -575,7 +580,10 @@ impl SchemaRunner {
 
     fn handle_ia_to_standard_pending_regions(&mut self) {
         loop {
-            let max_regions = self.kv.ia_to_standard_transition_limiter().max_regions();
+            let Some(transition_limiter) = self.kv.transition_limiter() else {
+                return;
+            };
+            let max_regions = transition_limiter.max_regions();
             if self.ia_to_standard_transiting_regions.len() >= max_regions {
                 return;
             }

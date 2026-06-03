@@ -322,9 +322,9 @@ const IA_DYNAMIC_CACHE_CAPACITY_DEF: bool = false;
 const IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF: f64 = 0.2; // 20%
 const IA_REMOTE_READ_MAX_THROUGHPUT_DEF: ReadableSize = ReadableSize::mb(500);
 const IA_LOCAL_WRITE_MAX_THROUGHPUT_DEF: ReadableSize = ReadableSize::mb(500);
-const IA_TO_STANDARD_TRANSITION_MAX_THROUGHPUT_DEF: ReadableSize = ReadableSize::mb(100);
-const IA_TO_STANDARD_TRANSITION_MAX_REGIONS_DEF: usize = 4;
-const IA_TO_STANDARD_TRANSITION_WAIT_TIMEOUT_DEF: Duration = Duration::from_secs(10 * 60);
+const TRANSITION_MAX_THROUGHPUT_DEF: ReadableSize = ReadableSize::mb(100);
+const TRANSITION_MAX_REGIONS_DEF: usize = 4;
+const TRANSITION_WAIT_TIMEOUT_DEF: Duration = Duration::from_secs(10 * 60);
 
 const MAIN_QUEUE_CAPACITY_FACTOR: i64 = 10; // Main queue is 10x larger than small queue.
 
@@ -432,9 +432,9 @@ pub struct IaManagerOptionsBuilder {
     remote_read_max_throughput: Option<ReadableSize>,
     local_write_max_throughput: Option<ReadableSize>,
     io_rate_limiter_refill_period: Option<Duration>,
-    ia_to_standard_transition_max_throughput: Option<ReadableSize>,
-    ia_to_standard_transition_max_regions: Option<usize>,
-    ia_to_standard_transition_wait_timeout: Option<Duration>,
+    transition_max_throughput: Option<ReadableSize>,
+    transition_max_regions: Option<usize>,
+    transition_wait_timeout: Option<Duration>,
 }
 
 impl IaManagerOptionsBuilder {
@@ -501,15 +501,15 @@ impl IaManagerOptionsBuilder {
         self
     }
 
-    pub fn ia_to_standard_transition(
+    pub fn transition_limiter(
         mut self,
         max_throughput: ReadableSize,
         max_regions: usize,
         wait_timeout: Duration,
     ) -> Self {
-        self.ia_to_standard_transition_max_throughput = Some(max_throughput);
-        self.ia_to_standard_transition_max_regions = Some(max_regions);
-        self.ia_to_standard_transition_wait_timeout = Some(wait_timeout);
+        self.transition_max_throughput = Some(max_throughput);
+        self.transition_max_regions = Some(max_regions);
+        self.transition_wait_timeout = Some(wait_timeout);
         self
     }
 
@@ -543,18 +543,18 @@ impl IaManagerOptionsBuilder {
                 "IA IO rate limiter refill period must be positive".to_string(),
             ));
         }
-        let ia_to_standard_transition_max_regions = self
-            .ia_to_standard_transition_max_regions
-            .unwrap_or(IA_TO_STANDARD_TRANSITION_MAX_REGIONS_DEF);
-        if ia_to_standard_transition_max_regions == 0 {
+        let transition_max_regions = self
+            .transition_max_regions
+            .unwrap_or(TRANSITION_MAX_REGIONS_DEF);
+        if transition_max_regions == 0 {
             return Err(Error::IaMgr(
                 "IA to Standard transition max regions must be positive".to_string(),
             ));
         }
-        let ia_to_standard_transition_wait_timeout = self
-            .ia_to_standard_transition_wait_timeout
-            .unwrap_or(IA_TO_STANDARD_TRANSITION_WAIT_TIMEOUT_DEF);
-        if ia_to_standard_transition_wait_timeout.is_zero() {
+        let transition_wait_timeout = self
+            .transition_wait_timeout
+            .unwrap_or(TRANSITION_WAIT_TIMEOUT_DEF);
+        if transition_wait_timeout.is_zero() {
             return Err(Error::IaMgr(
                 "IA to Standard transition wait timeout must be positive".to_string(),
             ));
@@ -583,11 +583,11 @@ impl IaManagerOptionsBuilder {
                 .local_write_max_throughput
                 .unwrap_or(IA_LOCAL_WRITE_MAX_THROUGHPUT_DEF),
             io_rate_limiter_refill_period,
-            ia_to_standard_transition_max_throughput: self
-                .ia_to_standard_transition_max_throughput
-                .unwrap_or(IA_TO_STANDARD_TRANSITION_MAX_THROUGHPUT_DEF),
-            ia_to_standard_transition_max_regions,
-            ia_to_standard_transition_wait_timeout,
+            transition_max_throughput: self
+                .transition_max_throughput
+                .unwrap_or(TRANSITION_MAX_THROUGHPUT_DEF),
+            transition_max_regions,
+            transition_wait_timeout,
         };
         let cap = self.capacity.take().unwrap_or_default();
         cap.build_options(&mut options)?;
@@ -659,11 +659,9 @@ impl Default for IaConfig {
             remote_read_max_throughput: IA_REMOTE_READ_MAX_THROUGHPUT_DEF,
             local_write_max_throughput: IA_LOCAL_WRITE_MAX_THROUGHPUT_DEF,
             io_rate_limiter_refill_period: ReadableDuration(IA_IO_RATE_LIMITER_REFILL_PERIOD_DEF),
-            ia_to_standard_transition_max_throughput: IA_TO_STANDARD_TRANSITION_MAX_THROUGHPUT_DEF,
-            ia_to_standard_transition_max_regions: IA_TO_STANDARD_TRANSITION_MAX_REGIONS_DEF,
-            ia_to_standard_transition_wait_timeout: ReadableDuration(
-                IA_TO_STANDARD_TRANSITION_WAIT_TIMEOUT_DEF,
-            ),
+            ia_to_standard_transition_max_throughput: TRANSITION_MAX_THROUGHPUT_DEF,
+            ia_to_standard_transition_max_regions: TRANSITION_MAX_REGIONS_DEF,
+            ia_to_standard_transition_wait_timeout: ReadableDuration(TRANSITION_WAIT_TIMEOUT_DEF),
         }
     }
 }
@@ -693,7 +691,7 @@ impl IaConfig {
             .remote_read_max_throughput(self.remote_read_max_throughput)
             .local_write_max_throughput(self.local_write_max_throughput)
             .io_rate_limiter_refill_period(self.io_rate_limiter_refill_period.0)
-            .ia_to_standard_transition(
+            .transition_limiter(
                 self.ia_to_standard_transition_max_throughput,
                 self.ia_to_standard_transition_max_regions,
                 self.ia_to_standard_transition_wait_timeout.0,
@@ -865,16 +863,10 @@ mod tests {
             IA_IO_RATE_LIMITER_REFILL_PERIOD_DEF
         );
         assert_eq!(
-            options.ia_to_standard_transition_max_throughput,
-            IA_TO_STANDARD_TRANSITION_MAX_THROUGHPUT_DEF
+            options.transition_max_throughput,
+            TRANSITION_MAX_THROUGHPUT_DEF
         );
-        assert_eq!(
-            options.ia_to_standard_transition_max_regions,
-            IA_TO_STANDARD_TRANSITION_MAX_REGIONS_DEF
-        );
-        assert_eq!(
-            options.ia_to_standard_transition_wait_timeout,
-            IA_TO_STANDARD_TRANSITION_WAIT_TIMEOUT_DEF
-        );
+        assert_eq!(options.transition_max_regions, TRANSITION_MAX_REGIONS_DEF);
+        assert_eq!(options.transition_wait_timeout, TRANSITION_WAIT_TIMEOUT_DEF);
     }
 }

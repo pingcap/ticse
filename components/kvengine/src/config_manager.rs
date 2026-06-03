@@ -8,38 +8,25 @@ use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, Resu
 use slog_global::warn;
 use tikv_util::config::{ReadableDuration, ReadableSize, VersionTrack};
 
-use crate::{
-    config::Config as KvEngineConfig, context::IaCtx, ia::transition::IaToStandardTransitionLimiter,
-};
+use crate::{config::Config as KvEngineConfig, context::IaCtx, ia::transition::TransitionLimiter};
 
 pub struct KvEngineConfigManager {
     config: Arc<VersionTrack<KvEngineConfig>>,
     ia_ctx: IaCtx,
-    // IA disabled still needs to materialize historical IA/AutoIA shards back
-    // to Standard. Enabled IA updates the limiter owned by `IaManager`.
-    ia_to_standard_transition_limiter: IaToStandardTransitionLimiter,
 }
 
 #[derive(Default)]
 struct IaSideEffects {
     remote_read_max_throughput: Option<ReadableSize>,
     local_write_max_throughput: Option<ReadableSize>,
-    ia_to_standard_transition_max_throughput: Option<ReadableSize>,
-    ia_to_standard_transition_max_regions: Option<usize>,
-    ia_to_standard_transition_wait_timeout: Option<ReadableDuration>,
+    transition_max_throughput: Option<ReadableSize>,
+    transition_max_regions: Option<usize>,
+    transition_wait_timeout: Option<ReadableDuration>,
 }
 
 impl KvEngineConfigManager {
-    pub fn new(
-        config: Arc<VersionTrack<KvEngineConfig>>,
-        ia_ctx: IaCtx,
-        ia_to_standard_transition_limiter: IaToStandardTransitionLimiter,
-    ) -> Self {
-        Self {
-            config,
-            ia_ctx,
-            ia_to_standard_transition_limiter,
-        }
+    pub fn new(config: Arc<VersionTrack<KvEngineConfig>>, ia_ctx: IaCtx) -> Self {
+        Self { config, ia_ctx }
     }
 
     fn collect_ia_side_effects(change: &ConfigChange) -> CfgResult<Option<IaSideEffects>> {
@@ -53,13 +40,13 @@ impl KvEngineConfigManager {
         let local_write_max_throughput = ia_change
             .remove("local_write_max_throughput")
             .map(ReadableSize::from);
-        let ia_to_standard_transition_max_throughput = ia_change
+        let transition_max_throughput = ia_change
             .remove("ia_to_standard_transition_max_throughput")
             .map(ReadableSize::from);
-        let ia_to_standard_transition_max_regions = ia_change
+        let transition_max_regions = ia_change
             .remove("ia_to_standard_transition_max_regions")
             .map(usize::from);
-        let ia_to_standard_transition_wait_timeout = ia_change
+        let transition_wait_timeout = ia_change
             .remove("ia_to_standard_transition_wait_timeout")
             .map(ReadableDuration::from);
         if !ia_change.is_empty() {
@@ -69,14 +56,14 @@ impl KvEngineConfigManager {
             )
             .into());
         }
-        if ia_to_standard_transition_max_regions == Some(0) {
+        if transition_max_regions == Some(0) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "kvengine.ia.ia-to-standard-transition-max-regions should be >= 1",
             )
             .into());
         }
-        if ia_to_standard_transition_wait_timeout
+        if transition_wait_timeout
             .as_ref()
             .is_some_and(|timeout| timeout.0.is_zero())
         {
@@ -89,9 +76,9 @@ impl KvEngineConfigManager {
         Ok(Some(IaSideEffects {
             remote_read_max_throughput,
             local_write_max_throughput,
-            ia_to_standard_transition_max_throughput,
-            ia_to_standard_transition_max_regions,
-            ia_to_standard_transition_wait_timeout,
+            transition_max_throughput,
+            transition_max_regions,
+            transition_wait_timeout,
         }))
     }
 
@@ -104,10 +91,7 @@ impl KvEngineConfigManager {
                 if let Some(max_throughput) = side_effects.local_write_max_throughput {
                     ia_mgr.update_local_write_rate_limit(max_throughput);
                 }
-                Self::apply_ia_to_standard_transition_side_effects(
-                    &ia_mgr.ia_to_standard_transition_limiter(),
-                    &side_effects,
-                );
+                Self::apply_transition_side_effects(&ia_mgr.transition_limiter(), &side_effects);
             }
             IaCtx::Disabled => {
                 if side_effects.remote_read_max_throughput.is_some()
@@ -115,25 +99,18 @@ impl KvEngineConfigManager {
                 {
                     warn!("skip updating IA IO rate limiter because IA is disabled");
                 }
-                Self::apply_ia_to_standard_transition_side_effects(
-                    &self.ia_to_standard_transition_limiter,
-                    &side_effects,
-                );
             }
         }
     }
 
-    fn apply_ia_to_standard_transition_side_effects(
-        limiter: &IaToStandardTransitionLimiter,
-        side_effects: &IaSideEffects,
-    ) {
-        if let Some(max_throughput) = side_effects.ia_to_standard_transition_max_throughput {
+    fn apply_transition_side_effects(limiter: &TransitionLimiter, side_effects: &IaSideEffects) {
+        if let Some(max_throughput) = side_effects.transition_max_throughput {
             limiter.update_max_throughput(max_throughput);
         }
-        if let Some(max_regions) = side_effects.ia_to_standard_transition_max_regions {
+        if let Some(max_regions) = side_effects.transition_max_regions {
             limiter.update_max_regions(max_regions);
         }
-        if let Some(wait_timeout) = side_effects.ia_to_standard_transition_wait_timeout {
+        if let Some(wait_timeout) = side_effects.transition_wait_timeout {
             limiter.update_wait_timeout(wait_timeout.0);
         }
     }
@@ -160,8 +137,6 @@ impl ConfigManager for KvEngineConfigManager {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use online_config::{ConfigChange, ConfigValue, OnlineConfig};
     use tikv_util::config::ReadableDuration;
 
@@ -169,16 +144,10 @@ mod tests {
 
     fn new_manager(
         cfg: KvEngineConfig,
-    ) -> (
-        Arc<VersionTrack<KvEngineConfig>>,
-        KvEngineConfigManager,
-        IaToStandardTransitionLimiter,
-    ) {
+    ) -> (Arc<VersionTrack<KvEngineConfig>>, KvEngineConfigManager) {
         let track = Arc::new(VersionTrack::new(cfg));
-        let limiter =
-            IaToStandardTransitionLimiter::new(ReadableSize::mb(100), 4, Duration::from_secs(60));
-        let mgr = KvEngineConfigManager::new(track.clone(), IaCtx::Disabled, limiter.clone());
-        (track, mgr, limiter)
+        let mgr = KvEngineConfigManager::new(track.clone(), IaCtx::Disabled);
+        (track, mgr)
     }
 
     fn change_ia(ia_change: ConfigChange) -> ConfigChange {
@@ -190,7 +159,7 @@ mod tests {
     #[test]
     fn test_dispatch_applies_online_fields_to_snapshot() {
         let cfg = KvEngineConfig::default();
-        let (track, mut mgr, _) = new_manager(cfg.clone());
+        let (track, mut mgr) = new_manager(cfg.clone());
 
         // Build a ConfigChange by diffing two configs. This catches drift
         // between the fields the OnlineConfig derive emits and what the
@@ -225,7 +194,7 @@ mod tests {
         cfg.remote_coprocessor_addr = "init".into();
         cfg.remote_coprocessor_min_blocks_size = 1;
         cfg.remote_coprocessor_num_ranges = 2;
-        let (track, mut mgr, _) = new_manager(cfg);
+        let (track, mut mgr) = new_manager(cfg);
 
         let mut change = ConfigChange::new();
         change.insert(
@@ -244,7 +213,7 @@ mod tests {
     #[test]
     fn test_dispatch_empty_change_is_noop() {
         let cfg = KvEngineConfig::default();
-        let (track, mut mgr, _) = new_manager(cfg.clone());
+        let (track, mut mgr) = new_manager(cfg.clone());
 
         mgr.dispatch(ConfigChange::new()).unwrap();
         assert_eq!(track.value().remote_worker_addr, cfg.remote_worker_addr);
@@ -253,7 +222,7 @@ mod tests {
     #[test]
     fn test_dispatch_rejects_unknown_ia_subkey() {
         let cfg = KvEngineConfig::default();
-        let (track, mut mgr, _) = new_manager(cfg.clone());
+        let (track, mut mgr) = new_manager(cfg.clone());
         let snapshot_before = track.value().clone();
 
         let mut ia_change = ConfigChange::new();
@@ -277,7 +246,7 @@ mod tests {
     #[test]
     fn test_dispatch_rejects_non_online_ia_field() {
         let cfg = KvEngineConfig::default();
-        let (track, mut mgr, _) = new_manager(cfg.clone());
+        let (track, mut mgr) = new_manager(cfg.clone());
         let snapshot_before = track.value().clone();
 
         let mut ia_change = ConfigChange::new();
@@ -293,9 +262,9 @@ mod tests {
     }
 
     #[test]
-    fn test_dispatch_updates_ia_to_standard_transition_limiter() {
+    fn test_dispatch_updates_ia_to_standard_transition_config() {
         let cfg = KvEngineConfig::default();
-        let (track, mut manager, limiter) = new_manager(cfg);
+        let (track, mut manager) = new_manager(cfg);
         let mut ia_change = ConfigChange::new();
         ia_change.insert(
             "ia_to_standard_transition_max_throughput".to_owned(),
@@ -312,9 +281,6 @@ mod tests {
 
         manager.dispatch(change_ia(ia_change)).unwrap();
 
-        assert_eq!(limiter.remote_read_speed_limit(), f64::INFINITY);
-        assert_eq!(limiter.max_regions(), 2);
-        assert_eq!(limiter.wait_timeout(), Duration::from_secs(120));
         assert_eq!(
             track.value().ia.ia_to_standard_transition_max_throughput,
             ReadableSize(0)
@@ -329,7 +295,7 @@ mod tests {
     #[test]
     fn test_dispatch_rejects_invalid_ia_to_standard_transition_config() {
         let cfg = KvEngineConfig::default();
-        let (track, mut manager, limiter) = new_manager(cfg.clone());
+        let (track, mut manager) = new_manager(cfg.clone());
         let snapshot_before = track.value().clone();
         let mut ia_change = ConfigChange::new();
         ia_change.insert(
@@ -342,7 +308,6 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("ia-to-standard-transition-max-regions"));
-        assert_eq!(limiter.max_regions(), 4);
         assert_eq!(*track.value(), snapshot_before);
 
         let mut ia_change = ConfigChange::new();
@@ -355,7 +320,6 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("ia-to-standard-transition-wait-timeout"));
-        assert_eq!(limiter.wait_timeout(), Duration::from_secs(60));
         assert_eq!(*track.value(), snapshot_before);
     }
 }

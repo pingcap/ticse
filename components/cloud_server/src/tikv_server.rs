@@ -1061,7 +1061,6 @@ impl TikvServer {
         let kvengine_config_manager = Box::new(KvEngineConfigManager::new(
             kvengine_config,
             self.raw_engines.kv.ia_ctx().clone(),
-            self.raw_engines.kv.ia_to_standard_transition_limiter(),
         ));
 
         // Create server

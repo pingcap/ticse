@@ -181,12 +181,6 @@ impl EngineCore {
                 txn_chunk_manager::TxnChunkManagerConfig::default(),
             ),
             ia_ctx: IaCtx::Disabled,
-            ia_to_standard_transition_fallback_limiter:
-                crate::ia::transition::IaToStandardTransitionLimiter::new(
-                    tikv_util::config::ReadableSize::mb(100),
-                    4,
-                    std::time::Duration::from_secs(60 * 60),
-                ),
             files_in_blacklist: Arc::new(HashSet::default()),
             schema_files: Arc::new(DashMap::new()),
             dfs_load_limiter,
@@ -584,7 +578,7 @@ impl EngineCore {
                     tag,
                     table_meta_file,
                     current_ts,
-                    self.ia_to_standard_transition_limiter(),
+                    self.transition_limiter(),
                     tx,
                 ),
                 runtime,
@@ -614,7 +608,7 @@ impl EngineCore {
         tag: ShardTag,
         table_meta_file: Option<Arc<dyn File>>,
         current_ts: Option<u64>,
-        ia_to_standard_transition_limiter: crate::ia::transition::IaToStandardTransitionLimiter,
+        transition_limiter: Option<crate::ia::transition::TransitionLimiter>,
         tx: tikv_util::mpsc::Sender<Result<LoadRemoteResult>>,
     ) {
         let res = async {
@@ -633,10 +627,10 @@ impl EngineCore {
             } else {
                 None
             };
-            if let Some(total) = transition_file_size {
-                ia_to_standard_transition_limiter
-                    .throttle_remote_read(total)
-                    .await;
+            if let (Some(total), Some(transition_limiter)) =
+                (transition_file_size, transition_limiter)
+            {
+                transition_limiter.throttle_remote_read(total).await;
             }
             let permit = dfs_load_limiter.acquire_permit().await;
             let memory_guard = if prepare_type.is_local() {

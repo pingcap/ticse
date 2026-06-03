@@ -12,30 +12,30 @@ use crate::metrics::{
     ENGINE_IA_TO_STANDARD_TRANSITION_REMOTE_READ_THROTTLE_DURATION,
 };
 
-/// Per-store limiter for IA to Standard storage-class materialization.
+/// Per-store limiter for storage-class transition materialization.
 ///
 /// The schema worker owns region admission because it is single threaded. This
 /// limiter stores the dynamic region cap and paces full-file loads from DFS at
 /// file granularity.
 #[derive(Clone)]
-pub struct IaToStandardTransitionLimiter {
-    inner: Arc<IaToStandardTransitionLimiterInner>,
+pub struct TransitionLimiter {
+    inner: Arc<TransitionLimiterInner>,
 }
 
-struct IaToStandardTransitionLimiterInner {
+struct TransitionLimiterInner {
     max_regions: RwLock<usize>,
     remote_read: Limiter,
     wait_timeout: RwLock<Duration>,
 }
 
-impl IaToStandardTransitionLimiter {
+impl TransitionLimiter {
     /// Creates a limiter with a per-store remote-read cap, region cap, and
     /// per-region wait timeout.
     pub fn new(max_throughput: ReadableSize, max_regions: usize, wait_timeout: Duration) -> Self {
         assert!(max_regions > 0, "max regions must be positive");
         assert!(!wait_timeout.is_zero(), "wait timeout must be positive");
         Self {
-            inner: Arc::new(IaToStandardTransitionLimiterInner {
+            inner: Arc::new(TransitionLimiterInner {
                 max_regions: RwLock::new(max_regions),
                 remote_read: <Limiter>::builder(speed_limit(max_throughput))
                     .refill(Duration::from_millis(10))
@@ -131,9 +131,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_ia_to_standard_transition_dynamic_updates() {
-        let limiter =
-            IaToStandardTransitionLimiter::new(ReadableSize::mb(100), 4, Duration::from_secs(60));
+    fn test_transition_limiter_dynamic_updates() {
+        let limiter = TransitionLimiter::new(ReadableSize::mb(100), 4, Duration::from_secs(60));
 
         limiter.update_max_throughput(ReadableSize(0));
         limiter.update_max_regions(2);

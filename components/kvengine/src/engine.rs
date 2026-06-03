@@ -38,7 +38,7 @@ use crate::{
     apply::ChangeSet,
     config::PerKeyspaceConfig,
     context::{IaCtx, PrepareType},
-    ia::{manager::IaManager, transition::IaToStandardTransitionLimiter},
+    ia::manager::IaManager,
     limiter::{DfsLoadLimiter, StoreLimiter},
     meta::ShardMeta,
     metrics::{ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
@@ -212,11 +212,6 @@ impl Engine {
             encryption_key_manager,
             txn_chunk_mgr,
             ia_ctx,
-            ia_to_standard_transition_fallback_limiter: IaToStandardTransitionLimiter::new(
-                config.ia.ia_to_standard_transition_max_throughput,
-                config.ia.ia_to_standard_transition_max_regions,
-                config.ia.ia_to_standard_transition_wait_timeout.0,
-            ),
             schema_files: Arc::new(DashMap::new()),
             dfs_load_limiter,
             available_space_bytes: AtomicU64::new(u64::MAX),
@@ -496,7 +491,6 @@ pub struct EngineCore {
     pub(crate) encryption_key_manager: Arc<EncryptionKeyManager>,
     pub(crate) txn_chunk_mgr: TxnChunkManager,
     pub(crate) ia_ctx: IaCtx,
-    pub(crate) ia_to_standard_transition_fallback_limiter: IaToStandardTransitionLimiter,
     pub(crate) files_in_blacklist: Arc<HashSet<u64>>,
     pub(crate) schema_files: Arc<DashMap<u64, SchemaFile>>,
     pub(crate) dfs_load_limiter: DfsLoadLimiter,
@@ -1353,12 +1347,12 @@ impl EngineCore {
         &self.ia_ctx
     }
 
-    /// Returns the per-store limiter used by IA to Standard storage-class
+    /// Returns the per-store limiter used by storage-class transition
     /// materialization.
-    pub fn ia_to_standard_transition_limiter(&self) -> IaToStandardTransitionLimiter {
+    pub fn transition_limiter(&self) -> Option<crate::ia::transition::TransitionLimiter> {
         match &self.ia_ctx {
-            IaCtx::Enabled(ia_mgr, _) => ia_mgr.ia_to_standard_transition_limiter(),
-            IaCtx::Disabled => self.ia_to_standard_transition_fallback_limiter.clone(),
+            IaCtx::Enabled(ia_mgr, _) => Some(ia_mgr.transition_limiter()),
+            IaCtx::Disabled => None,
         }
     }
 
