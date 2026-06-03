@@ -12,6 +12,7 @@ pub mod limiter;
 pub mod lock;
 pub mod metrics;
 pub mod packing;
+pub mod pd_meta;
 pub mod restore;
 pub mod restore_keyspace;
 pub mod rfengine_cache;

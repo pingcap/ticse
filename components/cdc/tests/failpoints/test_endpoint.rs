@@ -17,8 +17,8 @@ use tikv_util::{debug, worker::Scheduler};
 use txn_types::Key;
 
 use crate::{
-    ClientReceiver, CloudTestSuiteBuilder, TestSuite, configure_for_lease_read_cfg, new_event_feed,
-    new_event_feed_v2,
+    ClientReceiver, CloudTestSuiteBuilder, TestSuite, configure_for_lease_read_cfg,
+    get_ready_region, new_event_feed, new_event_feed_v2, subscribe_until_initialized,
 };
 
 #[test]
@@ -28,7 +28,8 @@ fn test_cdc_double_scan_deregister() {
 
 fn test_cdc_double_scan_deregister_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
-    let region_id = suite.cluster.get_region(b"xkey0").id;
+    let region = get_ready_region(&mut suite, b"xkey0");
+    let region_id = region.id;
     let node_id = suite.cluster.pd_client().get_all_stores(true).unwrap()[0].id;
 
     // If tikv enable ApiV2, txn key needs to start with 'x';
@@ -101,7 +102,7 @@ fn test_cdc_double_scan_io_error() {
 fn test_cdc_double_scan_io_error_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
 
-    let region_id = suite.cluster.get_region(b"xkey0").id;
+    let region_id = get_ready_region(&mut suite, b"xkey0").id;
     let _node_id = suite.cluster.pd_client().get_all_stores(true).unwrap()[0].id;
     let (k, v) = (b"xkey1".to_vec(), b"value".to_vec());
     // Prewrite
@@ -284,7 +285,7 @@ fn do_test_no_resolved_ts_before_downstream_initialized(version: &str) {
     let mut suite = CloudTestSuiteBuilder::new()
         .after_cluster_bootstrapped(|c| c.get_pd_client().disable_default_operator())
         .build();
-    let region = suite.cluster.get_region(b"");
+    let region = get_ready_region(&mut suite, b"");
 
     let recv_resolved_ts = |event_feed: &ClientReceiver| {
         let mut rx = event_feed.replace(None).unwrap();
@@ -352,7 +353,7 @@ fn test_cdc_observed_before_incremental_scan_snapshot() {
             c.get_pd_client().disable_default_operator();
         })
         .build();
-    let region = suite.cluster.get_region(b"");
+    let region = get_ready_region(&mut suite, b"");
     let region_id = region.id;
     let node_id = suite.cluster.pd_client().get_all_stores(true).unwrap()[0].id;
 
@@ -439,7 +440,7 @@ fn test_old_value_cache_without_downstreams() {
     let mut suite = CloudTestSuiteBuilder::new()
         .cfg_fun(|_, cfg| cfg.storage.check_backup_ts = false)
         .build();
-    let region_id = suite.cluster.get_region(b"xkey0").id;
+    let region_id = get_ready_region(&mut suite, b"xkey0").id;
     let node_id = suite.cluster.pd_client().get_all_stores(true).unwrap()[0].id;
 
     let scheduler = suite.endpoints[&node_id].clone();
@@ -448,8 +449,12 @@ fn test_old_value_cache_without_downstreams() {
     let (mut req_tx, event_feed, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
     let req = suite.new_changedata_request(region_id);
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    receive_event(false); // Wait until the initialization finishes.
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_old_value_cache_without_downstreams initial subscribe",
+    );
 
     // Old value cache will be updated because there is 1 capture.
     suite.must_kv_prewrite(region_id, vec![mutation()], b"xkeykey".to_vec(), 3.into());
@@ -469,84 +474,6 @@ fn test_old_value_cache_without_downstreams() {
     fail::remove("cdc_flush_old_value_metrics");
 }
 
-#[test]
-#[ignore = "raw kv api not supported yet in Cloud Engine"]
-#[cfg(NO_NEXT_GEN_COMPATIBLE)]
-fn test_cdc_rawkv_resolved_ts() {
-    let mut suite = TestSuite::new(1, ApiVersion::V2);
-    let cluster = &suite.cluster;
-
-    let region = cluster.get_region(b"");
-    let region_id = region.get_id();
-    let leader = region.get_peers()[0].clone();
-    let node_id = leader.get_id();
-    let ts_provider = cluster.sim.rl().get_causal_ts_provider(node_id).unwrap();
-
-    let env = Arc::new(Environment::new(1));
-    let channel =
-        ChannelBuilder::new(env).connect(&cluster.sim.rl().get_addr(leader.get_store_id()));
-    let client = TikvClient::new(channel);
-
-    let mut req = suite.new_changedata_request(region_id);
-    req.set_kv_api(ChangeDataRequestKvApi::RawKv);
-    let (mut req_tx, _event_feed_wrap, receive_event) =
-        new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-
-    let event = receive_event(false);
-    event
-        .events
-        .into_iter()
-        .for_each(|e| match e.event.unwrap() {
-            Event_oneof_event::Entries(es) => {
-                assert!(es.entries.len() == 1, "{:?}", es);
-                let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-            }
-            other => panic!("unknown event {:?}", other),
-        });
-    // Sleep a while to make sure the stream is registered.
-    sleep_ms(1000);
-
-    let mut ctx = Context::default();
-    ctx.set_region_id(region.get_id());
-    ctx.set_region_epoch(region.get_region_epoch().clone());
-    ctx.set_peer(leader);
-    ctx.set_api_version(ApiVersion::V2);
-    let mut put_req = RawPutRequest::default();
-    put_req.set_context(ctx);
-    put_req.key = b"rk3".to_vec();
-    put_req.value = b"v3".to_vec();
-
-    let pause_write_fp = "raftkv_async_write";
-    fail::cfg(pause_write_fp, "pause").unwrap();
-    let ts = block_on(ts_provider.async_get_ts()).unwrap();
-    let handle = thread::spawn(move || {
-        let _ = client.raw_put(&put_req).unwrap();
-    });
-
-    sleep_ms(100);
-
-    let event = receive_event(true).resolved_ts.unwrap();
-    assert!(
-        ts.next() >= TimeStamp::from(event.ts),
-        "{} {}",
-        ts,
-        TimeStamp::from(event.ts)
-    );
-    // Receive again to make sure resolved ts <= ongoing request's ts.
-    let event = receive_event(true).resolved_ts.unwrap();
-    assert!(
-        ts.next() >= TimeStamp::from(event.ts),
-        "{} {}",
-        ts,
-        TimeStamp::from(event.ts)
-    );
-
-    fail::remove(pause_write_fp);
-    handle.join().unwrap();
-}
-
 // Test one region can be subscribed multiple times in one stream with different
 // `request_id`s.
 #[test]
@@ -555,14 +482,18 @@ fn test_cdc_stream_multiplexing() {
         .num_nodes(2)
         .after_cluster_bootstrapped(|c| c.get_pd_client().disable_default_operator())
         .build();
-    let rid = suite.cluster.get_region(&[]).id;
+    let rid = get_ready_region(&mut suite, &[]).id;
     let (mut req_tx, _, receive_event) = new_event_feed_v2(suite.get_region_cdc_client(rid));
 
     // Subscribe the region with request_id 1.
     let mut req = suite.new_changedata_request(rid);
     req.request_id = 1;
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    receive_event(false);
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_cdc_stream_multiplexing request 1 subscribe",
+    );
 
     // Subscribe the region with request_id 2.
     fail::cfg("before_post_incremental_scan", "pause").unwrap();
@@ -600,7 +531,7 @@ fn test_cdc_notify_pending_regions() {
         .num_nodes(1)
         .after_cluster_bootstrapped(|c| c.get_pd_client().disable_default_operator())
         .build();
-    let region = suite.cluster.get_region(&[]);
+    let region = get_ready_region(&mut suite, &[]);
     let rid = region.id;
     let (mut req_tx, _, receive_event) = new_event_feed_v2(suite.get_region_cdc_client(rid));
 
@@ -629,7 +560,7 @@ fn test_delegate_fail_during_incremental_scan() {
         })
         .after_cluster_bootstrapped(|c| c.get_pd_client().disable_default_operator())
         .build();
-    let region = suite.cluster.get_region(b"xkey0");
+    let region = get_ready_region(&mut suite, b"xkey0");
     let rid = region.id;
     let cf_tso = block_on(suite.cluster.pd_client().get_tso()).unwrap();
 
@@ -699,7 +630,7 @@ fn test_cdc_pipeline_dml() {
         })
         .after_cluster_bootstrapped(|c| c.get_pd_client().disable_default_operator())
         .build();
-    let region = suite.cluster.get_region(b"xkey0");
+    let region = get_ready_region(&mut suite, b"xkey0");
     let rid = region.id;
 
     let prewrite_tso = block_on(suite.cluster.pd_client().get_tso()).unwrap();
@@ -801,13 +732,13 @@ fn test_cdc_unresolved_region_count_before_finish_scan_lock() {
         .collect();
     for i in 0..region_count - 1 {
         let split_key = &split_keys[i];
-        let target_region = suite.cluster.get_region(split_key);
+        let target_region = get_ready_region(&mut suite, split_key);
         suite.cluster.must_split(&target_region, split_key);
     }
     let mut regions = Vec::with_capacity(region_count);
     for i in 0..region_count {
         let get_key = &get_keys[i];
-        let region = suite.cluster.get_region(get_key);
+        let region = get_ready_region(&mut suite, get_key);
         regions.push(region.clone());
     }
 
@@ -855,7 +786,7 @@ fn test_cdc_watchdog_idle_timeout() {
         .num_nodes(1)
         .after_cluster_bootstrapped(|c| c.get_pd_client().disable_default_operator())
         .build();
-    let region = suite.cluster.get_region(b"");
+    let region = get_ready_region(&mut suite, b"");
 
     // Enable failpoints to control the watchdog behavior
     // cdc_idle_deregister_threshold will make the threshold 20 seconds instead of

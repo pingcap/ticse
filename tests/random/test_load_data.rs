@@ -49,7 +49,7 @@ pub(crate) fn spawn_load_data(
         ));
         let dfs = kvengine::dfs::new_dfs_from_config(dfs_conf);
         let master_key = runtime.block_on(security_config.new_master_key());
-
+        let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
         let start_time = Instant::now();
         let mut last_time = start_time;
         while let Some(remaining) = remaining_timeout(start_time, timeout) {
@@ -70,6 +70,7 @@ pub(crate) fn spawn_load_data(
                 &keyspace_manager,
                 &mut rng,
                 master_key.clone(),
+                encryption_key_manager.clone(),
                 load_data_config.clone(),
                 task_timeout,
             );
@@ -97,6 +98,7 @@ fn do_load_data(
     keyspace_manager: &KeyspaceManager,
     rng: &mut ThreadRng,
     master_key: MasterKey,
+    encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
     config: LoadDataConfig,
     task_timeout: Duration,
 ) -> bool /* success */ {
@@ -142,6 +144,7 @@ fn do_load_data(
         pd: pd_client.clone(),
         runtime: runtime.clone(),
         master_key,
+        encryption_key_manager,
     };
     let (scheduler, worker_handle) = init_task(config, load_data_ctx, start_ts, commit_ts);
     info!(

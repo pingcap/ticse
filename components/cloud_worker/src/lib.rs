@@ -1,6 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod common;
+mod encryption;
 mod error;
 mod load_data;
 pub mod local_gc;
@@ -144,6 +145,7 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
             .build()
             .unwrap(),
     ));
+    let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
     let running_ctl = RunningController::default();
     let (server, ctx, svc_handles) = start_server(
         config,
@@ -152,6 +154,7 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
         hyper_runtime.clone(),
         pd,
         &running_ctl,
+        encryption_key_manager,
     );
     let (close_tx, close_rx) = tokio::sync::oneshot::channel();
     if cfg!(unix) {
@@ -187,6 +190,7 @@ fn start_server(
     hyper_runtime: Arc<AsyncSafeRuntime>,
     pd: Arc<dyn PdClient>,
     running_ctl: &RunningController,
+    encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 ) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
     tikv_util::init_task_local_sync(|| {
         start_server_impl(
@@ -196,6 +200,7 @@ fn start_server(
             hyper_runtime,
             pd,
             running_ctl,
+            encryption_key_manager,
         )
     })
 }
@@ -207,6 +212,7 @@ fn start_server_impl(
     hyper_runtime: Arc<AsyncSafeRuntime>,
     pd: Arc<dyn PdClient>,
     running_ctl: &RunningController,
+    encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 ) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
     apply_redact_info_log(&config.security);
     let dfs_config = config.dfs.clone();
@@ -284,6 +290,7 @@ fn start_server_impl(
         worker_scaler_opt,
         config.worker_scaler.clone(),
         load_data_config,
+        encryption_key_manager.clone(),
     ));
 
     let native_br_data_dir = PathBuf::from(&config.data_dir).join("native_br");
@@ -370,6 +377,7 @@ fn start_server_impl(
             config.security.clone(),
             config.replication_worker.clone(),
             thread_pool.clone(),
+            encryption_key_manager.clone(),
         )
         .map(|mut replication_worker| {
             let scheduler = replication_worker.scheduler();
@@ -407,6 +415,7 @@ fn start_server_impl(
         rep_scheduler,
         txn_chunk_handler,
         master_key,
+        encryption_key_manager,
         quota_limiter: Arc::new(QuotaLimiter::default()),
         memory_limiter,
         block_cache,
@@ -598,6 +607,7 @@ pub struct CloudWorker {
     close_tx: oneshot::Sender<()>,
     close_rx: Option<oneshot::Receiver<()>>,
     running_ctl: RunningController,
+    encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 }
 
 impl CloudWorker {
@@ -624,6 +634,7 @@ impl CloudWorker {
                 .unwrap(),
         ));
         let (close_tx, close_rx) = oneshot::channel();
+        let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
         CloudWorker {
             config,
             config_file_path,
@@ -636,6 +647,7 @@ impl CloudWorker {
             close_tx,
             close_rx: Some(close_rx),
             running_ctl: RunningController::default(),
+            encryption_key_manager,
         }
     }
 
@@ -653,6 +665,7 @@ impl CloudWorker {
             self.hyper_runtime.clone(),
             self.pd.clone(),
             &self.running_ctl,
+            self.encryption_key_manager.clone(),
         );
         let addr = self.addr().to_string();
         info!("{} cloud_worker server start", addr; "config" => ?self.config);
@@ -1003,6 +1016,10 @@ impl Config {
             backup_delay: self.native_br.backup_delay,
             backup_ts_wait_timeout: self.native_br.backup_ts_wait_timeout,
             backup_ts_ttl: self.native_br.backup_ts_ttl,
+            backup_pd_meta_watch_cache_enabled: self.native_br.backup_pd_meta_watch_cache_enabled,
+            backup_pd_meta_watch_cache_progress_timeout: self
+                .native_br
+                .backup_pd_meta_watch_cache_progress_timeout,
             #[cfg(feature = "testexport")]
             skip_keyspace_meta: self.native_br.backup_skip_keyspace_meta,
         }
