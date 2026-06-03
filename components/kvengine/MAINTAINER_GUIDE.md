@@ -1085,6 +1085,10 @@ Why:
   `kvengine.ia.remote-read-max-throughput` and
   `kvengine.ia.local-write-max-throughput`. Each cap is per TiKV process,
   defaults to `500MiB/s`, and can be set to `0` for unlimited throughput.
+  The shared limiter refill period is configured at startup through
+  `kvengine.ia.io-rate-limiter-refill-period`; it defaults to `100ms` and
+  is not online configurable.
+  Set it to `10ms` to keep the old hard-coded burst window.
 - Stores a local "meta file" for quick access to table metadata.
 
 Why:
