@@ -180,7 +180,7 @@ fn bench_util_channel_multi_producer_64kb(c: &mut Criterion) {
 
 fn bench_util_loose_memory_accounted_multi_producer_4mb_chunk_1mb(c: &mut Criterion) {
     c.bench_function(
-        "bench_util_loose_memory_accounted_multi_producer_8mb_chunk_1mb",
+        "bench_util_loose_memory_accounted_multi_producer: 4MB chunk, 1MB message",
         |b| {
             let (tx, rx) = mpsc::loose_memory_bounded::<u64>(
                 MULTI_PRODUCER_TOTAL_MSG_BYTES,
@@ -211,7 +211,7 @@ fn bench_util_loose_memory_accounted_multi_producer_4mb_chunk_1mb(c: &mut Criter
 
 fn bench_util_loose_memory_accounted_multi_producer_4mb_chunk_64kb(c: &mut Criterion) {
     c.bench_function(
-        "bench_util_loose_memory_accounted_multi_producer_8mb_chunk_64kb",
+        "bench_util_loose_memory_accounted_multi_producer: 4MB chunk, 64KB message",
         |b| {
             let (tx, rx) = mpsc::loose_memory_bounded::<u64>(
                 MULTI_PRODUCER_TOTAL_MSG_BYTES,
@@ -242,7 +242,7 @@ fn bench_util_loose_memory_accounted_multi_producer_4mb_chunk_64kb(c: &mut Crite
 
 fn bench_util_loose_memory_accounted_multi_producer_2mb_chunk_1mb(c: &mut Criterion) {
     c.bench_function(
-        "bench_util_loose_memory_accounted_multi_producer_2mb_chunk_1mb",
+        "bench_util_loose_memory_accounted_multi_producer: 2MB chunk, 1MB message",
         |b| {
             let (tx, rx) = mpsc::loose_memory_bounded::<u64>(
                 MULTI_PRODUCER_TOTAL_MSG_BYTES,
@@ -273,7 +273,7 @@ fn bench_util_loose_memory_accounted_multi_producer_2mb_chunk_1mb(c: &mut Criter
 
 fn bench_util_loose_memory_accounted_multi_producer_2mb_chunk_64kb(c: &mut Criterion) {
     c.bench_function(
-        "bench_util_loose_memory_accounted_multi_producer_2mb_chunk_64kb",
+        "bench_util_loose_memory_accounted_multi_producer: 2MB chunk, 64KB message",
         |b| {
             let (tx, rx) = mpsc::loose_memory_bounded::<u64>(
                 MULTI_PRODUCER_TOTAL_MSG_BYTES,
