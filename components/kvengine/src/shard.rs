@@ -482,6 +482,19 @@ impl Shard {
             }
         }
         if !errors.is_empty() {
+            // Preserve MemoryLimitExceeded when any per-file prefetch ran out
+            // of CacheFs strict-memory-quota budget. Wrapping the whole vec
+            // via `box_err!` collapses every variant to Error::Other, which
+            // the cop-worker HTTP layer then maps to 500 instead of 503 —
+            // tikv-server treats 500 as a hard failure and does NOT retry,
+            // turning a transient memory-pressure event into a client-visible
+            // hard error.
+            if let Some(size) = errors.iter().find_map(|e| match e {
+                Error::MemoryLimitExceeded(size) => Some(*size),
+                _ => None,
+            }) {
+                return Err(Error::MemoryLimitExceeded(size));
+            }
             return Err(box_err!("errors is not empty: {:?}", errors));
         }
 
