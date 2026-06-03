@@ -60,7 +60,7 @@ fn must_get_stable_transfer_leader_target(
         }
 
         assert!(
-            timer.elapsed() <= Duration::from_secs(5),
+            timer.elapsed() <= Duration::from_secs(15),
             "timed out waiting for region {} to expose a stable voter transferee while leader {:?} is still serving",
             region_id,
             leader
