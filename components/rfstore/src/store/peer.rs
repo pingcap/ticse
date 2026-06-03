@@ -2114,8 +2114,9 @@ impl Peer {
                 cs: change_set,
                 encryption_key: self.encryption_key.clone(),
                 reload_snap: None,
-                prepare_type: FilePrepareType::Local, // reset by snapshot
-                ia_to_standard_transition: false,
+                prepare_type: FilePrepareType::Local {
+                    transit_from_ia: false,
+                }, // reset by snapshot
             });
         }
     }
@@ -2539,7 +2540,7 @@ impl PreprocessRef<'_> {
             }
             self.preprocess_restore_shard(ctx, entry, &mut cs);
         }
-        let (reload_snap, prepare_type, ia_to_standard_transition) = {
+        let (reload_snap, prepare_type) = {
             let shard_meta = self.mut_shard_meta();
             let old_sc_spec = shard_meta.get_storage_class_spec();
             shard_meta.apply_change_set(&cs);
@@ -2561,11 +2562,20 @@ impl PreprocessRef<'_> {
             } else {
                 None
             };
-            let prepare_type = FilePrepareType::from_shard_meta(shard_meta);
             let ia_to_standard_transition = !cs.get_property_key().is_empty()
                 && cs.get_property_key() == STORAGE_CLASS_KEY
                 && old_sc_spec.can_be_ia()
                 && !new_sc_spec.can_be_ia();
+            let prepare_type = if ia_to_standard_transition {
+                // The storage-class change itself reloads existing remote IA files
+                // into Standard local files. Later change sets use the shard's
+                // normal target storage class.
+                FilePrepareType::Local {
+                    transit_from_ia: true,
+                }
+            } else {
+                FilePrepareType::from_shard_meta(shard_meta)
+            };
             if ctx.cfg.enable_kv_engine_meta_diff {
                 write_engine_meta_diff(
                     ctx.raft,
@@ -2578,7 +2588,7 @@ impl PreprocessRef<'_> {
             } else {
                 write_engine_meta(ctx.raft_wb, peer_id, shard_meta);
             }
-            (reload_snap, prepare_type, ia_to_standard_transition)
+            (reload_snap, prepare_type)
         };
         // If encryption meta is updated, update the in-memory encryption key
         // immediately at the preprocess stage.
@@ -2637,7 +2647,6 @@ impl PreprocessRef<'_> {
             encryption_key,
             reload_snap,
             prepare_type,
-            ia_to_standard_transition,
         });
         PreprocessResult::Ok
     }

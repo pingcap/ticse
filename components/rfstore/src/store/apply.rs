@@ -366,7 +366,7 @@ pub(crate) enum ChangeSetType {
 pub(crate) struct ScheduledChangeSet {
     sequence: u64,
     change_set_type: ChangeSetType,
-    ia_to_standard_transition: bool,
+    transit_from_ia: bool,
 }
 
 impl ChangeSetType {
@@ -1884,7 +1884,7 @@ impl Applier {
 
     fn apply_prepared_change_set(&mut self, ctx: &mut ApplyContext) {
         let mut exec_results = VecDeque::<ExecResult>::new();
-        while let Some((cs, ia_to_standard_transition)) = self.take_prepared_change_set() {
+        while let Some((cs, transit_from_ia)) = self.take_prepared_change_set() {
             let seq = cs.sequence;
             let label = change_set_label(&cs.change_set);
             let region_id = cs.shard_id;
@@ -1905,7 +1905,7 @@ impl Applier {
             match result {
                 Ok(()) => {
                     self.handle_apply_change_set_result(ctx, cs_pb, &mut exec_results);
-                    if ia_to_standard_transition {
+                    if transit_from_ia {
                         self.notify_ia_to_standard_transition_applied(ctx, region_id);
                     }
                 }
@@ -1995,7 +1995,7 @@ impl Applier {
 
             if let Some(cs) = self.prepared_change_sets.remove(&sequence) {
                 self.scheduled_change_sets.pop_front();
-                return Some((cs, scheduled.ia_to_standard_transition));
+                return Some((cs, scheduled.transit_from_ia));
             }
         }
         None
@@ -2082,7 +2082,6 @@ impl Applier {
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
         prepare_type: FilePrepareType,
-        ia_to_standard_transition: bool,
     ) {
         if cs.has_ingest_files() {
             self.paused_apply_queue
@@ -2094,7 +2093,7 @@ impl Applier {
         self.scheduled_change_sets.push_back(ScheduledChangeSet {
             sequence: cs.sequence,
             change_set_type: cs_tp,
-            ia_to_standard_transition,
+            transit_from_ia: prepare_type.transit_from_ia(),
         });
         let engine = ctx.engine.clone();
         let router = ctx.router.clone().unwrap();
@@ -2108,7 +2107,6 @@ impl Applier {
                 PrepareOpts {
                     use_direct_io: !is_leader,
                     prepare_type,
-                    ia_to_standard_transition,
                     reload_snap,
                     encryption_key,
                     ..Default::default()
@@ -2189,7 +2187,9 @@ impl Applier {
                 source,
                 PrepareOpts {
                     use_direct_io: !is_leader,
-                    prepare_type: FilePrepareType::Local, // reset by snapshot
+                    prepare_type: FilePrepareType::Local {
+                        transit_from_ia: false,
+                    }, // reset by snapshot
                     encryption_key,
                     ..Default::default()
                 },
@@ -2511,16 +2511,8 @@ impl Applier {
                 encryption_key,
                 reload_snap,
                 prepare_type,
-                ia_to_standard_transition,
             } => {
-                self.handle_prepare_change_set(
-                    ctx,
-                    cs,
-                    encryption_key,
-                    reload_snap,
-                    prepare_type,
-                    ia_to_standard_transition,
-                );
+                self.handle_prepare_change_set(ctx, cs, encryption_key, reload_snap, prepare_type);
             }
             ApplyMsg::ApplyChangeSet(cs) => {
                 self.handle_apply_change_set(ctx, cs);

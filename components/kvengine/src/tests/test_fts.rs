@@ -1965,7 +1965,9 @@ fn test_fts_split_merge() {
         .prepare_change_set(
             source_cs,
             PrepareOpts {
-                prepare_type: FilePrepareType::Local,
+                prepare_type: FilePrepareType::Local {
+                    transit_from_ia: false,
+                },
                 ..Default::default()
             },
         )
@@ -2231,7 +2233,9 @@ fn test_fts_merge_keeps_source_unindexed_columnar_l0_pending() {
         .prepare_change_set(
             source_cs,
             PrepareOpts {
-                prepare_type: FilePrepareType::Local,
+                prepare_type: FilePrepareType::Local {
+                    transit_from_ia: false,
+                },
                 ..Default::default()
             },
         )

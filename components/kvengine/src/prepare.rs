@@ -57,7 +57,6 @@ use crate::{
 pub struct PrepareOpts<'a> {
     pub use_direct_io: bool,
     pub prepare_type: FilePrepareType,
-    pub ia_to_standard_transition: bool,
     // The snap contains the current files that need to be reloaded.
     pub reload_snap: Option<kvenginepb::Snapshot>,
     pub table_filter: Option<LoadTableFilterFn>,
@@ -209,7 +208,6 @@ impl EngineCore {
         let PrepareOpts {
             use_direct_io,
             prepare_type,
-            ia_to_standard_transition,
             reload_snap,
             table_filter,
             encryption_key,
@@ -408,7 +406,6 @@ impl EngineCore {
             &mut cs,
             use_direct_io,
             prepare_type,
-            ia_to_standard_transition,
             encryption_key.clone(),
             meta_pack_reader,
         )?;
@@ -475,7 +472,6 @@ impl EngineCore {
         cs: &mut ChangeSet,
         use_direct_io: bool,
         shard_prepare_type: FilePrepareType,
-        ia_to_standard_transition: bool,
         encryption_key: Option<EncryptionKey>,
         meta_pack_reader: Option<&MetaPackReader>,
     ) -> Result<()> {
@@ -483,7 +479,7 @@ impl EngineCore {
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(ids.len());
         let runtime = self.fs.get_runtime().handle();
         let opts = dfs::Options::default().with_shard(shard_id, shard_ver);
-        let current_ts: Option<u64> = matches!(shard_prepare_type, FilePrepareType::AutoIa(_))
+        let current_ts: Option<u64> = matches!(&shard_prepare_type, FilePrepareType::AutoIa(_))
             .then(|| TimeStamp::now().into_inner());
         let available_permits = self.dfs_load_limiter.available_permits();
         let mut join_set = tokio::task::JoinSet::new();
@@ -493,7 +489,9 @@ impl EngineCore {
             let prepare_type = if self.ia_ctx.is_enabled() {
                 shard_prepare_type.convert_for_prepare_table(fm, self.opts.ia.force_ia)
             } else {
-                FilePrepareType::Local
+                FilePrepareType::Local {
+                    transit_from_ia: shard_prepare_type.transit_from_ia(),
+                }
             };
 
             let tiny_meta = meta_pack_reader
@@ -508,7 +506,7 @@ impl EngineCore {
             // Try open local file first.
             let mut table_meta_file = None;
             let file: Option<Arc<dyn File>> = match &prepare_type {
-                FilePrepareType::Local => {
+                FilePrepareType::Local { .. } => {
                     // TODO: support tiny meta.
                     self.open_local_file(id, fm.file_type, None).ok().map(|f| {
                         PREPARE_COUNTER_VEC.local_files.inc();
@@ -586,7 +584,6 @@ impl EngineCore {
                     tag,
                     table_meta_file,
                     current_ts,
-                    ia_to_standard_transition,
                     self.ia_to_standard_transition_limiter.clone(),
                     tx,
                 ),
@@ -617,14 +614,11 @@ impl EngineCore {
         tag: ShardTag,
         table_meta_file: Option<Arc<dyn File>>,
         current_ts: Option<u64>,
-        ia_to_standard_transition: bool,
         ia_to_standard_transition_limiter: crate::ia::transition::IaToStandardTransitionLimiter,
         tx: tikv_util::mpsc::Sender<Result<LoadRemoteResult>>,
     ) {
         let res = async {
-            let is_transition_local_load =
-                ia_to_standard_transition && matches!(&prepare_type, FilePrepareType::Local);
-            let transition_file_size = if is_transition_local_load {
+            let transition_file_size = if prepare_type.transit_from_ia() {
                 match fs.size(id, opts.with_type(fm.file_type)).await {
                     Ok(total) => Some(total),
                     Err(err) => {
@@ -645,7 +639,7 @@ impl EngineCore {
                     .await;
             }
             let permit = dfs_load_limiter.acquire_permit().await;
-            let memory_guard = if matches!(&prepare_type, FilePrepareType::Local) {
+            let memory_guard = if prepare_type.is_local() {
                 let total = match transition_file_size {
                     Some(total) => Some(total),
                     None => match fs.size(id, opts.with_type(fm.file_type)).await {
@@ -668,7 +662,7 @@ impl EngineCore {
                 None
             };
             let res = match prepare_type {
-                FilePrepareType::Local => {
+                FilePrepareType::Local { .. } => {
                     Self::load_remote_table(id, fm.file_type, opts, fs.as_ref())
                         .await
                         .map(|local_data| PreparedFileResult::Local { local_data })
@@ -791,8 +785,9 @@ impl EngineCore {
             &load_tables,
             &mut cs,
             use_direct_io,
-            FilePrepareType::Local,
-            false,
+            FilePrepareType::Local {
+                transit_from_ia: false,
+            },
             shard.get_encryption_key(),
             None,
         )?;
@@ -1456,12 +1451,19 @@ fn remove_corrupted_local_file(path: &std::path::Path, file_id: u64, err: &str) 
     );
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub enum FilePrepareType {
-    #[default]
-    Local,
+    Local { transit_from_ia: bool },
     Ia,
     AutoIa(StorageClassSpec),
+}
+
+impl Default for FilePrepareType {
+    fn default() -> Self {
+        Self::Local {
+            transit_from_ia: false,
+        }
+    }
 }
 
 impl FilePrepareType {
@@ -1471,7 +1473,9 @@ impl FilePrepareType {
         } else if sc_spec.can_be_ia() {
             Self::AutoIa(sc_spec)
         } else {
-            Self::Local
+            Self::Local {
+                transit_from_ia: false,
+            }
         }
     }
 
@@ -1486,7 +1490,20 @@ impl FilePrepareType {
     }
 
     pub fn not_local(&self) -> bool {
-        !matches!(self, Self::Local)
+        !self.is_local()
+    }
+
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Local { .. })
+    }
+
+    pub fn transit_from_ia(&self) -> bool {
+        matches!(
+            self,
+            Self::Local {
+                transit_from_ia: true
+            }
+        )
     }
 
     pub fn convert_for_prepare_table(&self, fm: &FileMeta, force_ia: bool) -> Self {
@@ -1502,7 +1519,9 @@ impl FilePrepareType {
             FileType::VectorIndex => Self::Ia,
             FileType::FtsPackedFile => Self::Ia,
             FileType::FtsDedicatedFile => Self::Ia,
-            _ => Self::Local,
+            _ => Self::Local {
+                transit_from_ia: self.transit_from_ia(),
+            },
         }
     }
 }
@@ -1639,10 +1658,11 @@ mod tests {
                             &file_ids,
                             &mut cs,
                             false, // use_direct_io
-                            FilePrepareType::Local,
-                            false, // ia_to_standard_transition
-                            None,  // encryption_key
-                            None,  // meta_pack_reader
+                            FilePrepareType::Local {
+                                transit_from_ia: false,
+                            },
+                            None, // encryption_key
+                            None, // meta_pack_reader
                         )
                     })
                 })

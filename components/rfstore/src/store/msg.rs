@@ -170,7 +170,6 @@ pub(crate) enum ApplyMsg {
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
         prepare_type: FilePrepareType,
-        ia_to_standard_transition: bool,
     },
     PrepareMerge,
     PrepareCommitMerge {
