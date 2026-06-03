@@ -15,10 +15,6 @@ path = "junit.xml"
 filter = 'package(tests) and binary(cloud_engine) and test(/^cdc::unsafe_recover_clear::/)'
 test-group = 'unsafe-recover-clear'
 
-[[profile.ci.overrides]]
-filter = 'test(transaction::ia) | test(ia_file::test_read) | test(test_native_br::test_backup_pessimistic_lock)'
-retries = 3
-
 [profile.random]
 retries = 0
 fail-fast = false
