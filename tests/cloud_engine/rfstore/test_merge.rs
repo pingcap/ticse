@@ -410,9 +410,10 @@ fn test_node_merge_dist_isolation() {
     // right region: 1(leader) I 2 3
     // I means isolation.
     cluster.add_send_filter(IsolationFilterFactory::new(1));
-    pd_client.must_merge(left.get_id(), right.get_id());
+    pd_client.merge_region(left.get_id(), right.get_id());
     cluster.must_put(b"k4", b"v4");
     cluster.clear_send_filters();
+    pd_client.check_merged_timeout(left.get_id(), Duration::from_secs(30));
     must_get_equal(&cluster.get_engine(1), right.id, b"k4", b"v4");
 
     let region = pd_client.get_region(b"k1").unwrap();

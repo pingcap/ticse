@@ -17,7 +17,7 @@ use kvenginepb::ChangeSet;
 use kvproto::{
     metapb,
     raft_cmdpb::{CustomRequest, RaftCmdRequest},
-    raft_serverpb::{self, PeerState, RegionLocalState},
+    raft_serverpb::{self, RegionLocalState},
 };
 use protobuf::Message;
 use raft_proto::eraftpb;
@@ -435,22 +435,6 @@ impl kvengine::MetaIterator for RecoverHandler {
                     self.rf_engine.add_dependent(parent.shard_id, region_id);
                     parent.shard_id
                 });
-
-                if region_local_state.get_state() == PeerState::Tombstone {
-                    info!(
-                        "{} recover: cleanup tombstone peer, region {:?}",
-                        tag,
-                        region_local_state.get_region()
-                    );
-                    destroy_peer(
-                        region_local_state,
-                        region_id,
-                        peer_id,
-                        cs.shard_ver,
-                        parent_id,
-                    );
-                    continue;
-                }
 
                 // Check if the store exists in the region peers. The peer may be already
                 // removed in region local state, but not destroyed yet. It's safe to destroy
