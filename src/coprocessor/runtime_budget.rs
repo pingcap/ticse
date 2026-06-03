@@ -49,11 +49,11 @@ impl CoprRuntimeBudget for CpuTokenRuntimeBudget {
             }
 
             let additional_needed_us = target_cpu_us - allocated_us;
-            let allocation_us = if per_allocation_us > 0 {
-                per_allocation_us.min(additional_needed_us)
-            } else {
-                additional_needed_us
-            };
+            let allocation_us = runtime_allocation_us(
+                additional_needed_us,
+                per_allocation_us,
+                self.token_handle.max_single_runtime_allocation_us(),
+            );
 
             match self
                 .token_handle
@@ -94,6 +94,39 @@ impl CoprRuntimeBudget for CpuTokenRuntimeBudget {
     }
 }
 
+fn runtime_allocation_us(
+    additional_needed_us: u64,
+    per_allocation_us: u64,
+    max_allocation_us: u64,
+) -> u64 {
+    let allocation_us = if per_allocation_us > 0 {
+        additional_needed_us.max(per_allocation_us)
+    } else {
+        additional_needed_us
+    };
+    allocation_us.min(max_allocation_us.max(1))
+}
+
 fn cpu_throttled(message: impl Into<String>) -> tidb_query_common::Error {
     StorageError::from(Error::CpuThrottled(message.into())).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::runtime_allocation_us;
+
+    #[test]
+    fn test_runtime_allocation_covers_deficit_in_one_chunk() {
+        assert_eq!(runtime_allocation_us(8_000, 2_000, 20_000), 8_000);
+    }
+
+    #[test]
+    fn test_runtime_allocation_preserves_min_chunk() {
+        assert_eq!(runtime_allocation_us(500, 2_000, 20_000), 2_000);
+    }
+
+    #[test]
+    fn test_runtime_allocation_caps_single_bucket_attempt() {
+        assert_eq!(runtime_allocation_us(30_000, 2_000, 10_000), 10_000);
+    }
 }
