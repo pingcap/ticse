@@ -24,38 +24,9 @@ use txn_types::{Key, Lock, LockType, TimeStamp};
 
 use crate::{
     CloudTestSuiteBuilder, TestSuite, configure_for_causal_ts, configure_for_lease_read_cfg,
-    get_ready_region, new_event_feed, new_event_feed_v2, subscribe_until_initialized,
+    get_ready_region, get_stable_region_and_leader, new_event_feed, new_event_feed_v2,
+    subscribe_until_initialized,
 };
-
-fn must_get_stable_region_and_leader(
-    suite: &mut TestSuite,
-    key: &[u8],
-) -> (kvproto::metapb::Region, kvproto::metapb::Peer) {
-    let timer = Instant::now();
-    loop {
-        let region = suite.cluster.get_region(key);
-        let leader = suite.cluster.leader_of_region(region.get_id()).unwrap();
-        sleep_ms(100);
-
-        let region_after_wait = suite.cluster.get_region(key);
-        let leader_after_wait = suite
-            .cluster
-            .leader_of_region(region_after_wait.get_id())
-            .unwrap();
-        if region.get_id() == region_after_wait.get_id() && leader == leader_after_wait {
-            suite.cluster.wait_region_info_ready(&region_after_wait);
-            return (region_after_wait, leader_after_wait);
-        }
-
-        assert!(
-            timer.elapsed() <= Duration::from_secs(5),
-            "timed out waiting for region containing {:?} to stabilize; last region = {:?}, last leader = {:?}",
-            key,
-            region_after_wait,
-            leader_after_wait
-        );
-    }
-}
 
 fn assert_same_peer_identity(actual: &kvproto::metapb::Peer, expected: &kvproto::metapb::Peer) {
     assert_eq!(actual.get_id(), expected.get_id());
@@ -74,7 +45,7 @@ fn must_get_stable_transfer_leader_target(
 ) -> kvproto::metapb::Peer {
     let timer = Instant::now();
     loop {
-        let (region, current_leader) = must_get_stable_region_and_leader(suite, key);
+        let (region, current_leader) = get_stable_region_and_leader(suite, key);
         if region.get_id() == region_id && is_same_peer_identity(&current_leader, leader) {
             if let Some(peer) = region
                 .get_peers()
@@ -102,7 +73,7 @@ fn must_get_stable_transfer_leader_target(
 fn test_cdc_basic() {
     let mut suite = TestSuite::new(1, ApiVersion::V2);
 
-    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey0");
+    let region = get_ready_region(&mut suite, b"xkey0");
     let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
@@ -297,7 +268,7 @@ fn test_cdc_not_leader_impl<F: KvFormat>() {
     // Wait until the chosen region and its leader stop changing, otherwise the
     // initial subscription can fail with bootstrap-time `NotLeader` before this
     // test performs its own explicit leader transfer.
-    let (region, leader) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    let (region, leader) = get_stable_region_and_leader(&mut suite, b"xkey1");
     let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
@@ -390,7 +361,7 @@ fn test_cdc_not_leader_impl<F: KvFormat>() {
     // serve CDC initialization on that node. Wait until the same region/leader
     // stays stable before opening a new stream to the new leader.
     let (region_after_transfer, leader_after_transfer) =
-        must_get_stable_region_and_leader(&mut suite, b"xkey1");
+        get_stable_region_and_leader(&mut suite, b"xkey1");
     assert_eq!(region_after_transfer.get_id(), region_id);
     assert_same_peer_identity(&leader_after_transfer, &peer);
 
@@ -469,7 +440,7 @@ fn test_cdc_stale_epoch_after_region_ready_impl<F: KvFormat>() {
     // Like `test_cdc_not_leader`, avoid the left-most pre-split region. This
     // case wants a region that is already ready so a zero epoch is rejected as
     // stale, not one that is still finishing leader election after bootstrap.
-    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    let region = get_ready_region(&mut suite, b"xkey1");
     let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
@@ -501,7 +472,7 @@ fn test_cdc_stale_epoch_after_region_ready_impl<F: KvFormat>() {
     // response is returned. Reconnect through the current stable leader before
     // retrying with the real epoch, otherwise the old stream can race into a
     // transient `NotLeader`.
-    let (stable_region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    let stable_region = get_ready_region(&mut suite, b"xkey1");
     assert_eq!(stable_region.get_id(), region_id);
     req.set_region_epoch(suite.get_context(region_id).take_region_epoch());
     let (mut req_tx, resp_rx) = suite.get_region_cdc_client(region_id).event_feed().unwrap();
@@ -657,7 +628,7 @@ fn test_cdc_tso_failure_impl<F: KvFormat>() {
     // The left-most bootstrap region is still settling after the magic keyspace
     // split. Pick a stable `xkey` region so this case only validates resolved-ts
     // progress under TSO failures.
-    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    let region = get_ready_region(&mut suite, b"xkey1");
     let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
@@ -796,7 +767,7 @@ fn test_duplicate_subscribe_impl<F: KvFormat>() {
     // This test only cares about duplicate registration semantics, so avoid the
     // bootstrap region that may still be electing right after the magic keyspace
     // split and would turn the first subscribe into an unrelated `NotLeader`.
-    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    let region = get_ready_region(&mut suite, b"xkey1");
     let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =

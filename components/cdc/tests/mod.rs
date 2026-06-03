@@ -173,9 +173,38 @@ fn create_event_feed(
 }
 
 pub fn get_ready_region(suite: &mut TestSuite, key: &[u8]) -> kvproto::metapb::Region {
-    let region = suite.cluster.get_region(key);
-    suite.cluster.wait_region_info_ready(&region);
+    let (region, _leader) = get_stable_region_and_leader(suite, key);
     region
+}
+
+pub fn get_stable_region_and_leader(
+    suite: &mut TestSuite,
+    key: &[u8],
+) -> (kvproto::metapb::Region, kvproto::metapb::Peer) {
+    let timer = Instant::now();
+    loop {
+        let region = suite.cluster.get_region(key);
+        let leader = suite.cluster.leader_of_region(region.get_id()).unwrap();
+        sleep_ms(100);
+
+        let region_after_wait = suite.cluster.get_region(key);
+        let leader_after_wait = suite
+            .cluster
+            .leader_of_region(region_after_wait.get_id())
+            .unwrap();
+        if region.get_id() == region_after_wait.get_id() && leader == leader_after_wait {
+            suite.cluster.wait_region_info_ready(&region_after_wait);
+            return (region_after_wait, leader_after_wait);
+        }
+
+        assert!(
+            timer.elapsed() <= Duration::from_secs(5),
+            "timed out waiting for region containing {:?} to stabilize; last region = {:?}, last leader = {:?}",
+            key,
+            region_after_wait,
+            leader_after_wait
+        );
+    }
 }
 
 /// Retries a CDC subscribe until the stream emits `Initialized`, tolerating
