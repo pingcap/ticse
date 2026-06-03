@@ -188,7 +188,6 @@ pub fn get_stable_region_and_leader(
     let timer = Instant::now();
     while timer.saturating_elapsed() < Duration::from_secs(10) {
         let region = suite.cluster.get_region(key);
-        suite.cluster.wait_region_info_ready(&region);
         let Some(leader) = suite.cluster.leader_of_region(region.get_id()) else {
             sleep_ms(100);
             continue;
