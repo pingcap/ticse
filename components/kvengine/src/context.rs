@@ -8,7 +8,7 @@ use quick_cache::sync::Cache;
 
 use crate::{
     dfs,
-    ia::manager::IaManager,
+    ia::{manager::IaManager, transition::TransitionLimiter, util::IaConfig},
     table::{
         columnar::{ColumnarFileCache, ColumnarMetaCache},
         file::File,
@@ -68,12 +68,27 @@ pub enum PrepareType {
 
 #[derive(Clone)]
 pub enum IaCtx {
-    Disabled,
+    Disabled(TransitionLimiter),
     Enabled(IaManager, Arc<Vec<PathBuf>>), // (manager, meta_paths)
 }
 
 impl IaCtx {
+    pub fn disabled(ia_config: &IaConfig) -> Self {
+        Self::Disabled(TransitionLimiter::new(
+            ia_config.ia_to_standard_transition_max_throughput,
+            ia_config.ia_to_standard_transition_max_regions,
+            ia_config.ia_to_standard_transition_wait_timeout.0,
+        ))
+    }
+
     pub fn is_enabled(&self) -> bool {
         matches!(self, Self::Enabled(..))
+    }
+
+    pub fn transition_limiter(&self) -> TransitionLimiter {
+        match self {
+            Self::Disabled(limiter) => limiter.clone(),
+            Self::Enabled(ia_mgr, _) => ia_mgr.transition_limiter(),
+        }
     }
 }
