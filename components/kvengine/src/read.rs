@@ -2702,4 +2702,77 @@ mod tests {
         prop_assert_eq!(count, ref_store.len());
         Ok(())
     }
+
+    // Regression for shard.rs::from_change_set: when every per-file prefetch
+    // fails with MemoryLimitExceeded, `construct_snapshot` must surface the
+    // typed variant. Collapsing it via `box_err!` to `Error::Other` makes
+    // cop-worker return 500 instead of 503, and tikv-server does not retry
+    // 500 — turning a transient memory-pressure event into a hard error.
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn test_construct_snapshot_preserves_memory_limit_exceeded() {
+        use tikv_util::defer;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+
+        let dfs: Arc<dyn crate::dfs::Dfs> = Arc::new(InMemFs::new());
+        let txn_chunk_manager = TxnChunkManager::new(
+            None,
+            dfs.clone(),
+            BlockCache::None,
+            with_pool_size(2),
+            TxnChunkManagerConfig::default(),
+        );
+        let master_key = MasterKey::new(&[1u8; 32]);
+        let enc_key_mgr = Arc::new(EncryptionKeyManager::new());
+        let snap_ctx = SnapCtx {
+            dfs,
+            master_key,
+            block_cache: BlockCache::None,
+            schema_files: None,
+            txn_chunk_manager,
+            ia_ctx: IaCtx::Disabled,
+            prepare_type: PrepareType::All,
+            read_columnar: true,
+            encryption_key_manager: enc_key_mgr,
+        };
+
+        // Build a minimal ChangeSet with one l0_create so that prepare_file
+        // gets invoked for at least one file id. The failpoint short-circuits
+        // prepare_file before it touches the dfs, so the file_id does not
+        // need to refer to a real file.
+        let mut snap_pb = kvenginepb::Snapshot::default();
+        let mut l0 = kvenginepb::L0Create::default();
+        l0.set_id(1);
+        snap_pb.mut_l0_creates().push(l0);
+        let mut cs = kvenginepb::ChangeSet::default();
+        cs.set_shard_id(1);
+        cs.set_shard_ver(1);
+        cs.set_snapshot(snap_pb);
+        let snap_bin = cs.write_to_bytes().unwrap();
+
+        fail::cfg("prepare_file_memory_limit_exceeded", "return").unwrap();
+        // Always remove the failpoint, even if the assertion panics, so the
+        // injected fault does not leak into other tests sharing the binary.
+        defer! { fail::remove("prepare_file_memory_limit_exceeded") }
+        let result = block_on(SnapAccess::construct_snapshot(
+            "test",
+            &snap_ctx,
+            &[],
+            &snap_bin,
+            MemoryLimiter::new(u64::MAX, None),
+        ));
+
+        match result {
+            Ok(_) => panic!("construct_snapshot must fail when prepare_file fails"),
+            Err(crate::Error::MemoryLimitExceeded(_)) => {}
+            Err(err) => panic!(
+                "cop-worker maps Error::MemoryLimitExceeded to HTTP 503 (retryable); \
+                 any other variant maps to 500 (terminal), masking the retry path. \
+                 Got: {:?}",
+                err,
+            ),
+        }
+    }
 }
