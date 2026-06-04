@@ -488,6 +488,13 @@ impl EngineCore {
                     transit_from_ia: shard_prepare_type.transit_from_ia(),
                 }
             };
+            (|| {
+                fail_point!(
+                    "before_load_ia_to_standard_transition_file",
+                    prepare_type.transit_from_ia(),
+                    |_| {}
+                );
+            })();
 
             let tiny_meta = meta_pack_reader
                 .as_ref()
