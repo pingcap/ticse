@@ -3,53 +3,119 @@
 //! Kvengine online config manager.
 
 use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResult};
-use tikv_util::config::ReadableSize;
+use slog_global::warn;
+use tikv_util::config::{ReadableDuration, ReadableSize};
 
-use crate::context::IaCtx;
+use crate::{context::IaCtx, ia::transition::TransitionLimiter};
 
 pub struct KvEngineConfigManager {
     ia_ctx: IaCtx,
+}
+
+#[derive(Default)]
+struct IaSideEffects {
+    remote_read_max_throughput: Option<ReadableSize>,
+    local_write_max_throughput: Option<ReadableSize>,
+    transition_max_throughput: Option<ReadableSize>,
+    transition_max_regions: Option<usize>,
+    transition_wait_timeout: Option<ReadableDuration>,
 }
 
 impl KvEngineConfigManager {
     pub fn new(ia_ctx: IaCtx) -> Self {
         Self { ia_ctx }
     }
+
+    fn collect_ia_side_effects(mut ia_change: ConfigChange) -> CfgResult<IaSideEffects> {
+        let remote_read_max_throughput = ia_change
+            .remove("remote_read_max_throughput")
+            .map(ReadableSize::from);
+        let local_write_max_throughput = ia_change
+            .remove("local_write_max_throughput")
+            .map(ReadableSize::from);
+        let transition_max_throughput = ia_change
+            .remove("ia_to_standard_transition_max_throughput")
+            .map(ReadableSize::from);
+        let transition_max_regions = ia_change
+            .remove("ia_to_standard_transition_max_regions")
+            .map(usize::from);
+        let transition_wait_timeout = ia_change
+            .remove("ia_to_standard_transition_wait_timeout")
+            .map(ReadableDuration::from);
+        if !ia_change.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unsupported kvengine.ia online config: {ia_change:?}"),
+            )
+            .into());
+        }
+        if transition_max_regions == Some(0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "kvengine.ia.ia-to-standard-transition-max-regions should be >= 1",
+            )
+            .into());
+        }
+        if transition_wait_timeout
+            .as_ref()
+            .is_some_and(|timeout| timeout.0.is_zero())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "kvengine.ia.ia-to-standard-transition-wait-timeout should be > 0",
+            )
+            .into());
+        }
+        Ok(IaSideEffects {
+            remote_read_max_throughput,
+            local_write_max_throughput,
+            transition_max_throughput,
+            transition_max_regions,
+            transition_wait_timeout,
+        })
+    }
+
+    fn apply_ia_side_effects(&self, side_effects: IaSideEffects) {
+        let transition_limiter = self.ia_ctx.transition_limiter();
+        Self::apply_transition_side_effects(&transition_limiter, &side_effects);
+
+        match &self.ia_ctx {
+            IaCtx::Enabled(ia_mgr, _) => {
+                if let Some(max_throughput) = side_effects.remote_read_max_throughput {
+                    ia_mgr.update_remote_read_rate_limit(max_throughput);
+                }
+                if let Some(max_throughput) = side_effects.local_write_max_throughput {
+                    ia_mgr.update_local_write_rate_limit(max_throughput);
+                }
+            }
+            IaCtx::Disabled(_) => {
+                if side_effects.remote_read_max_throughput.is_some()
+                    || side_effects.local_write_max_throughput.is_some()
+                {
+                    warn!("skip updating IA IO rate limiter because IA is disabled");
+                }
+            }
+        }
+    }
+
+    fn apply_transition_side_effects(limiter: &TransitionLimiter, side_effects: &IaSideEffects) {
+        if let Some(max_throughput) = side_effects.transition_max_throughput {
+            limiter.update_max_throughput(max_throughput);
+        }
+        if let Some(max_regions) = side_effects.transition_max_regions {
+            limiter.update_max_regions(max_regions);
+        }
+        if let Some(wait_timeout) = side_effects.transition_wait_timeout {
+            limiter.update_wait_timeout(wait_timeout.0);
+        }
+    }
 }
 
 impl ConfigManager for KvEngineConfigManager {
     fn dispatch(&mut self, mut change: ConfigChange) -> CfgResult<()> {
-        if let Some(ConfigValue::Module(mut ia_change)) = change.remove("ia") {
-            let remote_read_max_throughput = ia_change
-                .remove("remote_read_max_throughput")
-                .map(ReadableSize::from);
-            let local_write_max_throughput = ia_change
-                .remove("local_write_max_throughput")
-                .map(ReadableSize::from);
-            if !ia_change.is_empty() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("unsupported kvengine.ia online config: {ia_change:?}"),
-                )
-                .into());
-            }
-
-            match &self.ia_ctx {
-                IaCtx::Enabled(ia_mgr, _) => {
-                    if let Some(max_throughput) = remote_read_max_throughput {
-                        ia_mgr.update_remote_read_rate_limit(max_throughput);
-                    }
-                    if let Some(max_throughput) = local_write_max_throughput {
-                        ia_mgr.update_local_write_rate_limit(max_throughput);
-                    }
-                }
-                IaCtx::Disabled => {
-                    if remote_read_max_throughput.is_some() || local_write_max_throughput.is_some()
-                    {
-                        warn!("skip updating IA IO rate limiter because IA is disabled");
-                    }
-                }
-            }
+        if let Some(ConfigValue::Module(ia_change)) = change.remove("ia") {
+            let side_effects = Self::collect_ia_side_effects(ia_change)?;
+            self.apply_ia_side_effects(side_effects);
         }
         if !change.is_empty() {
             return Err(std::io::Error::new(
@@ -59,5 +125,114 @@ impl ConfigManager for KvEngineConfigManager {
             .into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use online_config::{ConfigChange, ConfigValue};
+    use tikv_util::config::{ReadableDuration, ReadableSize};
+
+    use super::*;
+    use crate::{config::Config as KvEngineConfig, context::IaCtx};
+
+    fn change_ia(ia_change: ConfigChange) -> ConfigChange {
+        let mut change = ConfigChange::new();
+        change.insert("ia".to_owned(), ConfigValue::Module(ia_change));
+        change
+    }
+
+    #[test]
+    fn test_dispatch_updates_ia_to_standard_transition_config() {
+        let cfg = KvEngineConfig::default();
+        let ia_ctx = IaCtx::disabled(&cfg.ia);
+        let limiter = ia_ctx.transition_limiter();
+        let mut manager = KvEngineConfigManager::new(ia_ctx);
+        let mut ia_change = ConfigChange::new();
+        ia_change.insert(
+            "ia_to_standard_transition_max_throughput".to_owned(),
+            ConfigValue::Size(0),
+        );
+        ia_change.insert(
+            "ia_to_standard_transition_max_regions".to_owned(),
+            ConfigValue::Usize(2),
+        );
+        ia_change.insert(
+            "ia_to_standard_transition_wait_timeout".to_owned(),
+            ConfigValue::Duration(120_000),
+        );
+
+        manager.dispatch(change_ia(ia_change)).unwrap();
+
+        assert_eq!(limiter.remote_read_speed_limit(), f64::INFINITY);
+        assert_eq!(limiter.max_regions(), 2);
+        assert_eq!(limiter.wait_timeout(), ReadableDuration::secs(120).0);
+    }
+
+    #[test]
+    fn test_dispatch_rejects_invalid_ia_to_standard_transition_config() {
+        let cfg = KvEngineConfig::default();
+        let mut manager = KvEngineConfigManager::new(IaCtx::disabled(&cfg.ia));
+        let mut ia_change = ConfigChange::new();
+        ia_change.insert(
+            "ia_to_standard_transition_max_regions".to_owned(),
+            ConfigValue::Usize(0),
+        );
+
+        let err = manager
+            .dispatch(change_ia(ia_change))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ia-to-standard-transition-max-regions"));
+
+        let mut ia_change = ConfigChange::new();
+        ia_change.insert(
+            "ia_to_standard_transition_wait_timeout".to_owned(),
+            ConfigValue::Duration(0),
+        );
+        let err = manager
+            .dispatch(change_ia(ia_change))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ia-to-standard-transition-wait-timeout"));
+    }
+
+    #[test]
+    fn test_dispatch_rejects_unknown_ia_subkey() {
+        let cfg = KvEngineConfig::default();
+        let mut manager = KvEngineConfigManager::new(IaCtx::disabled(&cfg.ia));
+        let mut ia_change = ConfigChange::new();
+        ia_change.insert(
+            "remote_read_max_throughput".to_string(),
+            ConfigValue::Size(99),
+        );
+        ia_change.insert("unknown_field".to_string(), ConfigValue::Size(1));
+
+        let err = manager.dispatch(change_ia(ia_change)).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown_field"),
+            "expected reject for unknown ia subkey, got: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_dispatch_updates_transition_rate_limit_when_ia_is_disabled() {
+        let cfg = KvEngineConfig::default();
+        let ia_ctx = IaCtx::disabled(&cfg.ia);
+        let limiter = ia_ctx.transition_limiter();
+        let mut manager = KvEngineConfigManager::new(ia_ctx);
+        let mut ia_change = ConfigChange::new();
+        ia_change.insert(
+            "ia_to_standard_transition_max_throughput".to_owned(),
+            ConfigValue::Size(ReadableSize::mb(1).0),
+        );
+
+        manager.dispatch(change_ia(ia_change)).unwrap();
+
+        assert_eq!(
+            limiter.remote_read_speed_limit(),
+            ReadableSize::mb(1).0 as f64
+        );
     }
 }

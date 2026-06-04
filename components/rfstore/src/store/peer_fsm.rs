@@ -2503,7 +2503,7 @@ impl<'a> PeerMsgHandler<'a> {
                 warn!("{} failed to propose engine change set", tag; "err" => ?err_msg, "cs" => ?cs);
                 if err_msg.contains("raft: proposal dropped") {
                     // Proposal may dropped due to leader transfer in progress.
-                    router.send_store(StoreMsg::GenerateEngineChangeSet(cs, cb));
+                    router.send_store_engine_change_set(cs, cb);
                 } else {
                     // Reset the state of flush worker or compactor.
                     kv.meta_committed(&cs, true);

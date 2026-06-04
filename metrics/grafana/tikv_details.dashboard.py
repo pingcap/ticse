@@ -6079,6 +6079,82 @@ def KvEngine() -> RowPanel:
         ]
     )
     layout.row(
+        [
+            graph_panel(
+                title="Storage Class Transition Regions",
+                description="Pending and inflight storage-class transition regions. Limits are per TiKV process.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_ia_transition_region_pending",
+                            by_labels=[],
+                        ),
+                        legend_format="pending",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_ia_transition_region_inflight",
+                            by_labels=[],
+                        ),
+                        legend_format="inflight",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Storage Class Transition Region Result Rate",
+                description="Rate of storage-class transition region completions by result.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_ia_transition_region_finished_total",
+                            by_labels=["result"],
+                        ),
+                        legend_format="{{result}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="IA to Standard Remote Read Throughput",
+                description="Remote read bytes admitted by the IA to Standard transition limiter. Bytes are based on DFS file size before each remote read starts.",
+                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_ia_to_standard_transition_remote_read_bytes_total",
+                            by_labels=[],
+                        ),
+                        legend_format="admitted",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="IA to Standard Remote Read Throttle Duration",
+                description="Rate of time spent throttling IA to Standard transition remote reads.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_ia_to_standard_transition_remote_read_throttle_duration_seconds",
+                            by_labels=[],
+                        ),
+                        legend_format="throttled",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
         heatmap_panel_graph_panel_histogram_quantile_pairs(
             heatmap_title="IA Segmenet Read Duration",
             heatmap_description="The time taken by KvEngine to complete read a IA segment",
