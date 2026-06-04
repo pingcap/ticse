@@ -21,6 +21,8 @@ mod test_split_region;
 mod test_transaction;
 mod test_trim_over_bound;
 
+mod test_storage_class;
+
 mod test_local_file_gc;
 mod test_sst_io_error;
 
