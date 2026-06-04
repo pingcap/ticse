@@ -148,8 +148,10 @@ fn test_dispatch_change_kvengine() {
     cfg.validate().unwrap();
     let cfg_controller = ConfigController::new(cfg);
 
-    let track = Arc::new(VersionTrack::new(KvEngineConfig::default()));
-    let mgr = KvEngineConfigManager::new(track.clone(), IaCtx::Disabled);
+    let kvengine_config = KvEngineConfig::default();
+    let ia_ctx = IaCtx::disabled(&kvengine_config.ia);
+    let track = Arc::new(VersionTrack::new(kvengine_config));
+    let mgr = KvEngineConfigManager::new(track.clone(), ia_ctx);
     cfg_controller.register(Module::Kvengine, Box::new(mgr));
 
     // Each of the 5 online fields routes through `/config` end-to-end into

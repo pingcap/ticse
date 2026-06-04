@@ -617,7 +617,7 @@ fn create_ia_ctx(
             .map_err(|err| format!("create meta path failed: {err:?}"))?;
         Ok(IaCtx::Enabled(ia_mgr, Arc::new(vec![meta_path])))
     } else {
-        Ok(IaCtx::Disabled)
+        Ok(IaCtx::disabled(&config.ia))
     }
 }
 
