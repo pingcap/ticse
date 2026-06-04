@@ -22,7 +22,7 @@ use schema::schema::StorageClassSpec;
 use tikv_util::{
     Either,
     codec::bytes::encode_bytes,
-    debug, error, info,
+    debug, info,
     time::Instant,
     warn,
     worker::{Runnable, RunnableWithTimer, Scheduler},
@@ -30,7 +30,7 @@ use tikv_util::{
 
 use crate::{
     RaftRouter,
-    store::{Callback, CasualMessage, PeerMsg, PeerTag, RegionIdVer, StoreMsg},
+    store::{Callback, CasualMessage, PeerMsg, PeerTag, RegionIdVer},
 };
 
 pub enum SchemaTask {
@@ -294,17 +294,11 @@ impl SchemaRunner {
                 );
                 // Storage-class transitions can spend a long time in file
                 // materialization. Submit the proposal and let apply-side
-                // notification complete the transiting entry. The callback is
-                // only used to surface proposal errors such as region not
-                // found, so fake inflight slots do not wait for the stuck
+                // notification complete the transiting entry. Local send
+                // failures and later proposal errors both flow through the
+                // callback, so fake inflight slots do not wait for the stuck
                 // timeout.
-                if !self.propose_storage_class_transition(&tag, &shard, sc_spec) {
-                    self.finish_storage_class_transiting_region(
-                        region_id,
-                        UpdateStorageClassResult::Error,
-                    );
-                    return true;
-                }
+                self.propose_storage_class_transition(&tag, &shard, sc_spec);
                 return false;
             } else {
                 debug!("{} handle storage class: skip, no need to update", tag;
@@ -323,7 +317,7 @@ impl SchemaRunner {
         tag: &PeerTag,
         shard: &Shard,
         spec: StorageClassSpec,
-    ) -> bool {
+    ) {
         info!("{} update storage class", tag; "spec" => ?spec);
         let mut cs = kvengine::new_change_set(shard.id, shard.ver);
         cs.set_property_key(STORAGE_CLASS_KEY.to_string());
@@ -352,12 +346,7 @@ impl SchemaRunner {
                 );
             }
         }));
-        let msg = StoreMsg::GenerateEngineChangeSet(cs, cb);
-        if let Err(e) = self.router.store_sender.send(msg) {
-            error!("{} update storage class: send failed: {:?}", tag, e);
-            return false;
-        }
-        true
+        self.router.send_store_engine_change_set(cs, cb);
     }
 
     fn split_regions_for_tables(
