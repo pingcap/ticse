@@ -25,6 +25,7 @@ nortcheck = ["engine_rocks/nortcheck"]
 [dependencies]
 api_version = { workspace = true }
 async-stream = { workspace = true }
+async-trait = { workspace = true }
 backtrace = { workspace = true }
 backup = { workspace = true }
 builtin_dfs = { workspace = true }
@@ -53,6 +54,7 @@ grpcio = { workspace = true }
 grpcio-health = { workspace = true }
 health_controller = { workspace = true }
 hex = { workspace = true }
+http = { workspace = true }
 hyper = { workspace = true }
 hyper-rustls = { workspace = true }
 itertools = { workspace = true }

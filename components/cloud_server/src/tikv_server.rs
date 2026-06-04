@@ -195,6 +195,12 @@ pub struct TikvServer {
     dfs: Arc<dyn Dfs>,
     causal_ts_provider: Option<Arc<CausalTsProviderImpl>>, // used for cdc
 
+    // Set by the binary entry point (`cmd/tikv-server`) when
+    // `disable-tikv-worker = true`. Hosts `/write_sst`, `/txn_chunk`, and the
+    // schema-manager push loop in-process. See
+    // `cloud_server::embedded_worker` for the contract.
+    embedded_worker: Option<crate::embedded_worker::EmbeddedWorkerHandle>,
+
     #[cfg(feature = "testexport")]
     pub test_export: TestExport,
 }
@@ -519,10 +525,20 @@ impl TikvServer {
             resource_controller,
             dfs,
             causal_ts_provider,
+            embedded_worker: None,
 
             #[cfg(feature = "testexport")]
             test_export: TestExport::default(),
         }
+    }
+
+    /// Attach an `EmbeddedWorker` implementation. Must be called after
+    /// `setup()` / `new()` and before `run()` so the worker handle is in
+    /// place when the status server starts. The binary entry point uses
+    /// this to plumb in a `cloud_worker`-backed implementation when
+    /// `disable-tikv-worker = true`.
+    pub fn set_embedded_worker(&mut self, worker: crate::embedded_worker::EmbeddedWorkerHandle) {
+        self.embedded_worker = Some(worker);
     }
 
     pub fn run(&mut self) {
@@ -546,6 +562,15 @@ impl TikvServer {
         self.init_cgroup_monitor();
         self.run_server(server_config);
         self.run_status_server();
+        // Start the embedded schema-manager push loop after the status
+        // server is up so that `/schema_file` (the receiver endpoint that
+        // the loop pushes to) is already accepting traffic. The
+        // implementation is expected to be idempotent and to honor
+        // operator-driven gating (typically StatefulSet-ordinal based, so
+        // only `tikv-server-0` actually runs the loop).
+        if let Some(worker) = self.embedded_worker.as_ref() {
+            worker.start_schema_manager();
+        }
         spawn_auto_dump_observer(
             AUTO_DUMP_METRIC_COMPONENT_CLOUD_SERVER,
             self.config.memory_profile_auto_dump.clone(),
@@ -1378,6 +1403,12 @@ impl TikvServer {
                     return;
                 }
             };
+            // When `disable-tikv-worker` is on, plumb the in-process worker
+            // implementation into the status server so `/write_sst` and
+            // `/txn_chunk` are dispatched locally instead of returning 404.
+            if let Some(worker) = self.embedded_worker.clone() {
+                status_server.set_embedded_worker(worker);
+            }
             // Start the status server.
             if let Err(e) = status_server.start(self.config.server.status_addr.clone()) {
                 error_unknown!(%e; "failed to bind addr for status service");

@@ -227,6 +227,12 @@ pub struct StatusServer {
     concurrency_manager: ConcurrencyManager,
     pd_client: Arc<dyn PdClient>,
     region_info_accessor: RegionInfoAccessor,
+    // When `disable-tikv-worker` is on, this is `Some` and routes
+    // `/write_sst` and `/txn_chunk` are dispatched into it. When
+    // tikv-server runs alongside a dedicated tikv-worker pod, this is
+    // `None` and the same paths fall through to `404 Not Found` (the
+    // external callers send those requests to the worker pod).
+    embedded_worker: Option<crate::embedded_worker::EmbeddedWorkerHandle>,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -278,7 +284,16 @@ impl StatusServer {
             concurrency_manager,
             pd_client,
             region_info_accessor,
+            embedded_worker: None,
         })
+    }
+
+    /// Attach an `EmbeddedWorker` implementation. Must be called before
+    /// `start()` to take effect. Used by the binary entry point when
+    /// `disable-tikv-worker = true` so that `/write_sst` and `/txn_chunk`
+    /// are dispatched into the in-process worker.
+    pub fn set_embedded_worker(&mut self, worker: crate::embedded_worker::EmbeddedWorkerHandle) {
+        self.embedded_worker = Some(worker);
     }
 
     fn load_raft_state(rf: &RfEngine, peer_id: u64, ver: u64) -> Option<RaftState> {
@@ -3435,6 +3450,7 @@ impl StatusServer {
             region_info_accessor: self.region_info_accessor.clone(),
             pd_client: self.pd_client.clone(),
             encryption_conf_change_mgr,
+            embedded_worker: self.embedded_worker.clone(),
         });
         // Start to serve.
         let server = builder.serve(make_service_fn(move |conn: &C| {
@@ -3590,6 +3606,34 @@ impl StatusServer {
                             (Method::POST, path) if path.starts_with("/flush") => {
                                 Self::flush(req, &ctx.router, &ctx.kvengine).await
                             }
+                            (Method::PUT, "/write_sst") => {
+                                match &ctx.embedded_worker {
+                                    Some(w) => w.handle_write_sst(req).await,
+                                    None => Ok(make_response(
+                                        StatusCode::NOT_FOUND,
+                                        "Not Found: tikv-worker is not embedded in this tikv-server. Set `disable-tikv-worker = true` and provide an embedded worker to host this endpoint.",
+                                    )),
+                                }
+                            }
+                            (Method::GET | Method::POST, "/txn_chunk") => {
+                                match &ctx.embedded_worker {
+                                    Some(w) => {
+                                        let (parts, body) = req.into_parts();
+                                        let body = match hyper::body::to_bytes(body).await {
+                                            Ok(b) => b,
+                                            Err(e) => return Ok(make_response(
+                                                StatusCode::BAD_REQUEST,
+                                                format!("failed to read body: {e}"),
+                                            )),
+                                        };
+                                        w.handle_txn_chunk(parts, body).await
+                                    }
+                                    None => Ok(make_response(
+                                        StatusCode::NOT_FOUND,
+                                        "Not Found: tikv-worker is not embedded in this tikv-server. Set `disable-tikv-worker = true` and provide an embedded worker to host this endpoint.",
+                                    )),
+                                }
+                            }
                             (Method::POST, path) if path.starts_with("/schema_file") => {
                                 Self::handle_schema_file(req, &ctx.router, &ctx.kvengine).await
                             }
@@ -3729,6 +3773,9 @@ struct StatusContext {
     region_info_accessor: RegionInfoAccessor,
     pd_client: Arc<dyn PdClient>,
     encryption_conf_change_mgr: EncryptionConfChangeManager,
+    // Some when `disable-tikv-worker` is on; routes `/write_sst` and
+    // `/txn_chunk` are dispatched into it. See `crate::embedded_worker`.
+    embedded_worker: Option<crate::embedded_worker::EmbeddedWorkerHandle>,
 }
 
 // To unify TLS/Plain connection usage in start_serve function

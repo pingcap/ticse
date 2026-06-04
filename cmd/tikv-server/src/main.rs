@@ -234,6 +234,16 @@ fn main() {
     }
 
     let mut tikv = TikvServer::new(config);
+    // TODO(disable-tikv-worker): when `config.disable_tikv_worker` is true,
+    // construct a `cloud_worker`-backed `EmbeddedWorker` implementation and
+    // call `tikv.set_embedded_worker(...)` here before `tikv.run()`.
+    //
+    // The wiring requires this binary to depend on `cloud_worker` and to
+    // build a slim worker context (DFS, PdClient, SecurityManager,
+    // SchemaManagerConfig, etc.) using the resources `TikvServer` already
+    // initialized. That plumbing is intentionally deferred to a follow-up
+    // commit so this change can be reviewed as a pure cloud_server-side
+    // refactor. See PR description for the migration plan.
     tikv.run();
     signal_handler::wait_for_signal();
     tikv.stop();
