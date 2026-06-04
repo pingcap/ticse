@@ -8,8 +8,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc,
-        mpsc::{Sender, SyncSender},
+        mpsc::{self, Receiver, Sender, SyncSender},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -64,7 +63,7 @@ use protobuf::Message;
 use raft::{StateRole, eraftpb::ConfChangeType};
 use raftstore::store::{ReadStats, TxnExt, WriteStats, util, util::ConfChangeKind};
 use resource_control::TransferLeaderLimiter;
-use resource_metering::{Collector, RawRecords};
+use resource_metering::{Collector, CollectorGuard, CollectorRegHandle, RawRecords};
 use tikv_util::{
     GLOBAL_SERVER_READINESS,
     codec::bytes::decode_bytes,
@@ -86,10 +85,10 @@ use yatp::Remote;
 use crate::{
     RaftRouter, RaftStoreRouter,
     store::{
-        Callback, CasualMessage, Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag,
-        RegionIdVer, RegionMap, SplitValidator, StoreInfo, StoreMsg,
+        AutoSplitController, Callback, CasualMessage, Config as RfStoreConfig, CpuUtilCollector,
+        PeerMsg, PeerTag, RegionIdVer, RegionMap, SplitValidator, StoreInfo, StoreMsg,
         encode_split_flag_encryption_keys, encode_split_flag_encryption_metas, raw_end_key,
-        raw_start_key,
+        raw_start_key, worker::split_controller::AutoSplitControllerContext,
     },
 };
 
@@ -765,7 +764,12 @@ where
 
     // Collecting thread information and obtaining qps informations.
     // They run together in the same thread by taking module at different intervals.
-    pub fn start(&mut self) -> Result<(), std::io::Error> {
+    pub fn start(
+        &mut self,
+        mut auto_split_controller: AutoSplitController,
+        collector_reg_handle: CollectorRegHandle,
+        split_validator: SplitValidator,
+    ) -> Result<(), std::io::Error> {
         if self.collect_tick_interval
             < cmp::min(
                 get_minimal_inspect_tick_interval(
@@ -785,7 +789,7 @@ where
         let tick_interval = self.collect_tick_interval;
         let collect_store_infos_interval =
             interval_to_tick_count(self.collect_store_infos_interval, tick_interval);
-        let _load_base_split_check_interval =
+        let load_base_split_check_interval =
             interval_to_tick_count(self.load_base_split_check_interval, tick_interval);
         let update_raftdisk_latency_stats_interval =
             interval_to_tick_count(self.inspect_raft_latency_interval, tick_interval);
@@ -797,11 +801,11 @@ where
         let (timer_tx, timer_rx) = mpsc::channel();
         self.timer = Some(timer_tx);
 
-        let (read_stats_sender, _read_stats_receiver) =
+        let (read_stats_sender, read_stats_receiver) =
             mpsc::sync_channel(STATS_CHANNEL_CAPACITY_LIMIT);
         self.read_stats_sender = Some(read_stats_sender);
 
-        let (cpu_stats_sender, _cpu_stats_receiver) =
+        let (cpu_stats_sender, cpu_stats_receiver) =
             mpsc::sync_channel(STATS_CHANNEL_CAPACITY_LIMIT);
         self.cpu_stats_sender = Some(cpu_stats_sender);
 
@@ -819,6 +823,20 @@ where
                 // Create different `ThreadInfoStatistics` for different purposes to
                 // make sure the record won't be disturbed.
                 let mut collect_store_infos_thread_stats = ThreadInfoStatistics::new();
+                let mut load_base_split_thread_stats = ThreadInfoStatistics::new();
+                let mut region_cpu_records_collector = None;
+                let mut auto_split_controller_ctx =
+                    AutoSplitControllerContext::new(STATS_CHANNEL_CAPACITY_LIMIT);
+                // Register the region CPU records collector.
+                if auto_split_controller.cfg.enable_load_based_split
+                    && auto_split_controller
+                        .cfg
+                        .region_cpu_overload_threshold_ratio
+                        > 0.0
+                {
+                    region_cpu_records_collector =
+                        Some(collector_reg_handle.register(Box::new(reporter.clone()), false));
+                }
                 while let Err(mpsc::RecvTimeoutError::Timeout) =
                     timer_rx.recv_timeout(tick_interval)
                 {
@@ -826,6 +844,19 @@ where
                         StatsMonitor::collect_store_infos(
                             &mut collect_store_infos_thread_stats,
                             &reporter,
+                        );
+                    }
+                    if is_enable_tick(timer_cnt, load_base_split_check_interval) {
+                        StatsMonitor::load_base_split(
+                            &mut auto_split_controller,
+                            &mut auto_split_controller_ctx,
+                            &read_stats_receiver,
+                            &cpu_stats_receiver,
+                            &mut load_base_split_thread_stats,
+                            &reporter,
+                            &collector_reg_handle,
+                            &mut region_cpu_records_collector,
+                            &split_validator,
                         );
                     }
                     if is_enable_tick(timer_cnt, update_raftdisk_latency_stats_interval) {
@@ -852,6 +883,19 @@ where
         let write_io_rates = convert_record_pairs(thread_stats.get_write_io_rates());
 
         reporter.report_store_infos(cpu_usages, read_io_rates, write_io_rates);
+    }
+
+    pub fn load_base_split(
+        _auto_split_controller: &mut AutoSplitController,
+        _auto_split_controller_ctx: &mut AutoSplitControllerContext,
+        _read_stats_receiver: &Receiver<ReadStats>,
+        _cpu_stats_receiver: &Receiver<Arc<RawRecords>>,
+        _thread_stats: &mut ThreadInfoStatistics,
+        _reporter: &T,
+        _collector_reg_handle: &CollectorRegHandle,
+        _region_cpu_records_collector: &mut Option<CollectorGuard>,
+        _split_validator: &SplitValidator,
+    ) {
     }
 
     pub fn stop(&mut self) {
@@ -973,6 +1017,8 @@ impl PdRunner {
         pd_client: Arc<dyn PdClient>,
         router: RaftRouter,
         scheduler: Scheduler<PdTask>,
+        auto_split_controller: AutoSplitController,
+        collector_reg_handle: CollectorRegHandle,
         concurrency_manager: ConcurrencyManager,
         remote: Remote<yatp::task::future::TaskCell>,
         background_worker_remote: Remote<yatp::task::future::TaskCell>,
@@ -997,7 +1043,12 @@ impl PdRunner {
             cfg.inspect_network_interval.0,
             WrappedScheduler(scheduler.clone()),
         );
-        if let Err(e) = stats_monitor.start() {
+        let split_validator = SplitValidator::new();
+        if let Err(e) = stats_monitor.start(
+            auto_split_controller,
+            collector_reg_handle,
+            split_validator.clone(),
+        ) {
             error!("failed to start stats collector, error = {:?}", e);
         }
 
