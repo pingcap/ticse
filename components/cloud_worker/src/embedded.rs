@@ -6,8 +6,8 @@
 //! `cloud_server` defines the [`EmbeddedWorker`] trait. This module provides
 //! a `cloud_worker`-backed implementation for `/write_sst` only. Other
 //! tikv-worker endpoints (txn_chunk, schema-manager push loop, BR, CDC,
-//! LOAD DATA INTO, remote compaction) are out of scope and continue to run
-//! on dedicated worker pods.
+//! LOAD DATA INTO, remote compaction) keep running on dedicated worker
+//! pods.
 
 use std::sync::Arc;
 
@@ -27,12 +27,12 @@ use crate::{
 /// that tikv-server constructs when `disable-tikv-worker = true`.
 ///
 /// Limiter sizing is not exposed: the embedded path uses the upstream
-/// `WriteSstLimiterConfig` defaults so the deployment behaves the same as
-/// a small tikv-worker pod.
+/// `WriteSstLimiterConfig` defaults so behavior tracks a small tikv-worker
+/// pod.
 pub struct EmbeddedWorkerConfig {
     /// Cluster id used to validate incoming `/write_sst` requests.
     pub cluster_id: u64,
-    /// SST builder block size. Matches `kvengine` cop block size.
+    /// SST builder block size. Matches kvengine's table builder block size.
     pub block_size: usize,
     /// Compression level for SST builder.
     pub compression_lvl: i32,
@@ -40,17 +40,20 @@ pub struct EmbeddedWorkerConfig {
     pub checksum_type: ChecksumType,
 }
 
-/// Shared state that backs the embedded worker.
+/// Shared state that backs the embedded `/write_sst` handler.
+///
+/// `ctx` is the same slim struct that the standalone path passes to
+/// `handle_write_sst`; holding it directly avoids rebuilding the field set
+/// on every request.
+///
+/// `runtime_handle` points at kvengine's DFS runtime (already used by the
+/// rest of tikv-server for storage I/O). Hyper requests arrive on the
+/// status server's small pool (defaults to 2 threads); spawning here moves
+/// the multi-MB SST build off that pool so concurrent `IMPORT INTO`
+/// requests do not starve health checks and other status endpoints.
 struct EmbeddedWorkerImpl {
-    cluster_id: u64,
-    write_sst_manager: Arc<WriteSstManager>,
-    pd: Arc<dyn PdClient>,
-    dfs: Arc<dyn Dfs>,
-    master_key: MasterKey,
-    encryption_key_manager: Arc<EncryptionKeyManager>,
-    block_size: usize,
-    compression_lvl: i32,
-    checksum_type: ChecksumType,
+    ctx: Arc<WriteSstCtx>,
+    runtime_handle: tokio::runtime::Handle,
 }
 
 /// Build an `EmbeddedWorker` implementation backed by `cloud_worker`'s
@@ -66,7 +69,7 @@ pub fn build_embedded_worker(
     let limiter_cfg = WriteSstLimiterConfig::default();
     let write_sst_limiter = WorkerLimiter::new(
         limiter_cfg.global_concurrency_factor,
-        // keyspace_concurrency_factor is not used by write_sst; mirror
+        // keyspace_concurrency_factor is unused by write_sst; mirror
         // `start_server_impl` which passes a large constant here so the
         // per-keyspace semaphore never throttles.
         1_000_000.0,
@@ -78,33 +81,37 @@ pub fn build_embedded_worker(
     );
     let write_sst_manager = Arc::new(WriteSstManager::new(pd.clone(), write_sst_limiter));
 
-    Arc::new(EmbeddedWorkerImpl {
+    let runtime_handle = dfs.get_runtime().handle().clone();
+
+    let ctx = Arc::new(WriteSstCtx {
         cluster_id: cfg.cluster_id,
         write_sst_manager,
         pd,
         dfs,
-        master_key,
         encryption_key_manager,
+        master_key,
         block_size: cfg.block_size,
         compression_lvl: cfg.compression_lvl,
         checksum_type: cfg.checksum_type,
+    });
+
+    Arc::new(EmbeddedWorkerImpl {
+        ctx,
+        runtime_handle,
     })
 }
 
 #[async_trait]
 impl EmbeddedWorker for EmbeddedWorkerImpl {
     async fn handle_write_sst(&self, req: Request<Body>) -> hyper::Result<Response<Body>> {
-        let slim = WriteSstCtx {
-            cluster_id: self.cluster_id,
-            write_sst_manager: self.write_sst_manager.clone(),
-            pd: self.pd.clone(),
-            dfs: self.dfs.clone(),
-            encryption_key_manager: self.encryption_key_manager.clone(),
-            master_key: self.master_key.clone(),
-            block_size: self.block_size,
-            compression_lvl: self.compression_lvl,
-            checksum_type: self.checksum_type,
-        };
-        handle_write_sst(&slim, req).await
+        let ctx = self.ctx.clone();
+        let join = self
+            .runtime_handle
+            .spawn(async move { handle_write_sst(&ctx, req).await });
+        // The spawn target is kvengine's long-lived DFS runtime; a JoinError
+        // here means the runtime was shut down or the task panicked, both of
+        // which are process-fatal conditions worth surfacing.
+        join.await
+            .expect("embedded /write_sst task failed on kvengine runtime")
     }
 }

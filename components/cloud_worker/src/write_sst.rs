@@ -199,8 +199,7 @@ pub async fn handle_write_sst(ctx: &WriteSstCtx, req: Request<Body>) -> Result<R
 
                     builder = Some(Builder::new(
                         file_id,
-                        ctx.block_size, /* it's from `config.cop_block_size` which is the same
-                                         * as TiKV's */
+                        ctx.block_size,
                         compression,
                         ctx.compression_lvl,
                         ctx.checksum_type,

@@ -248,27 +248,23 @@ fn main() {
 ///
 /// Values are pulled from `TikvServer`'s already-initialized state so the
 /// embedded `/write_sst` manager sees exactly the same encryption material,
-/// DFS handle, and kvengine block size as the rest of tikv-server.
+/// DFS handle, and kvengine SST build options as the rest of tikv-server.
 fn build_disable_tikv_worker_handle(tikv: &TikvServer) -> cloud_server::EmbeddedWorkerHandle {
-    let cfg = tikv.config();
     let cluster_id = tikv
         .pd_client()
         .get_cluster_id()
         .expect("failed to read cluster_id from PD");
-    let block_size = tikv.kv_engine().opts.table_builder_options.block_size;
-    let compression_lvl = cfg
-        .dfs
-        .zstd_compression_level
-        .parse()
-        .expect("invalid zstd compression level");
+    let table_opts = &tikv.kv_engine().opts.table_builder_options;
 
     let embedded_cfg = EmbeddedWorkerConfig {
         cluster_id,
-        block_size,
-        compression_lvl,
-        // kvengine's default checksum matches what cloud_worker uses for
-        // SSTs. See `cloud_worker::Config::default`.
-        checksum_type: kvengine::table::ChecksumType::default(),
+        block_size: table_opts.block_size,
+        compression_lvl: table_opts.compression_lvl,
+        // Match the standalone tikv-worker default (`cloud_worker::Config`
+        // sets `checksum_type = Crc32`). Keeping the two paths on the same
+        // CRC family avoids operational surprises if a cluster later
+        // migrates between embedded and standalone deployments.
+        checksum_type: kvengine::table::ChecksumType::Crc32,
     };
 
     build_embedded_worker(

@@ -2681,12 +2681,11 @@ pub struct TikvConfig {
     pub memory_profile_auto_dump: MemoryProfileAutoDumpConfig,
 
     /// When true, tikv-server hosts the subset of tikv-worker functionality
-    /// that is not otherwise reachable on tikv-server. This PR adds
-    /// `/write_sst` only (called by vanilla TiDB for `IMPORT INTO` and
-    /// online `CREATE INDEX`). Used by tiers that want to drop the
-    /// dedicated tikv-worker pod. BR / CDC / LOAD DATA stay on their own
-    /// pods and are out of scope of this flag. Start-only; not
-    /// online-tunable.
+    /// that has no fallback path on tikv-server. Today that is `/write_sst`
+    /// (called by vanilla TiDB for `IMPORT INTO` and online `CREATE
+    /// INDEX`). Used by tiers that want to drop the dedicated tikv-worker
+    /// pod. BR / CDC / LOAD DATA stay on their own pods and are out of
+    /// scope of this flag. Start-only; not online-tunable.
     #[online_config(skip)]
     pub disable_tikv_worker: bool,
 }

@@ -3604,13 +3604,19 @@ impl StatusServer {
                             (Method::POST, path) if path.starts_with("/flush") => {
                                 Self::flush(req, &ctx.router, &ctx.kvengine).await
                             }
-                            (Method::PUT, "/write_sst") => match &ctx.embedded_worker {
-                                Some(w) => w.handle_write_sst(req).await,
-                                None => Ok(make_response(
-                                    StatusCode::NOT_FOUND,
-                                    "Not Found: tikv-worker is not embedded in this tikv-server. Set `disable-tikv-worker = true` and provide an embedded worker to host this endpoint.",
-                                )),
-                            },
+                            // Match any method on `/write_sst` when an embedded worker
+                            // is attached; the handler returns 405 for non-PUT,
+                            // matching the standalone tikv-worker behavior. When no
+                            // embedded worker is attached, the guard fails and the
+                            // request falls through to the generic 404 path below,
+                            // preserving the pre-PR response body.
+                            (_, "/write_sst") if ctx.embedded_worker.is_some() => {
+                                ctx.embedded_worker
+                                    .as_ref()
+                                    .unwrap()
+                                    .handle_write_sst(req)
+                                    .await
+                            }
                             (Method::POST, path) if path.starts_with("/schema_file") => {
                                 Self::handle_schema_file(req, &ctx.router, &ctx.kvengine).await
                             }

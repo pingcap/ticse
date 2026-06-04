@@ -4,10 +4,10 @@
 //!
 //! When `TikvConfig::disable_tikv_worker = true`, tikv-server hosts the
 //! subset of tikv-worker functionality that has no other fallback path on
-//! tikv-server. This PR adds `/write_sst` only (called by vanilla TiDB for
+//! tikv-server. Today that is `/write_sst` (called by vanilla TiDB for
 //! `IMPORT INTO` and online `CREATE INDEX`). Other tikv-worker endpoints
-//! (txn_chunk, schema-manager push loop, BR, CDC, LOAD DATA INTO) are out
-//! of scope and continue to run on dedicated worker pods.
+//! (txn_chunk, schema-manager push loop, BR, CDC, LOAD DATA INTO) keep
+//! running on dedicated worker pods.
 //!
 //! The actual handler implementation lives in the `cloud_worker` crate.
 //! `cloud_worker` already depends on `cloud_server`, so the dependency goes
