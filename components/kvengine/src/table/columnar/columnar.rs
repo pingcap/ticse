@@ -17,8 +17,8 @@ use crate::{
         columnar::{
             ColumnarFileCache, PROP_KEY_ESTIMATED_KV_SIZE,
             builder::{
-                ENCODING_TYPE_NONE, PACK_FORMAT, PROP_KEY_BIGGEST, PROP_KEY_MAX_VERSION,
-                PROP_KEY_SMALLEST, PROP_KEY_SNAP_VERSION, TableOffsets,
+                ENCODING_TYPE_NONE, PACK_FORMAT, PROP_KEY_BIGGEST, PROP_KEY_HANDLE_PACK_STATS,
+                PROP_KEY_MAX_VERSION, PROP_KEY_SMALLEST, PROP_KEY_SNAP_VERSION, TableOffsets,
             },
             columnar_meta_cache::ColumnarMetaCache,
         },
@@ -140,6 +140,62 @@ impl HandleIndex {
         };
         if idx == 0 { 0 } else { idx - 1 }
     }
+
+    pub(crate) fn get_not_null_value(&self, idx: usize) -> &[u8] {
+        self.buf.get_not_null_value(idx)
+    }
+
+    pub(crate) fn get_int_handle_value(&self, idx: usize) -> i64 {
+        self.buf.get_int_handle_value(idx)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HandlePackStat {
+    pub(crate) min_version: u64,
+    pub(crate) max_version: u64,
+    pub(crate) distinct_handle_count: u32,
+    pub(crate) deleted_rows: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HandlePackReadMode {
+    FullVisible,
+    FullInvisible,
+    Mixed,
+}
+
+pub(crate) fn parse_handle_pack_stats(compressed: &[u8]) -> Vec<HandlePackStat> {
+    let mut uncompressed = avec![];
+    decompress_pack(compressed, &mut uncompressed);
+    let mut buf = uncompressed.as_slice();
+    let stats_len = buf.get_u32_le() as usize;
+    let mut stats = Vec::with_capacity(stats_len);
+    for _ in 0..stats_len {
+        stats.push(HandlePackStat {
+            min_version: buf.get_u64_le(),
+            max_version: buf.get_u64_le(),
+            distinct_handle_count: buf.get_u32_le(),
+            deleted_rows: buf.get_u32_le(),
+        });
+    }
+    stats
+}
+
+pub(crate) fn build_handle_pack_stats(
+    stats: &[HandlePackStat],
+    uncompressed_buf: &mut Vec<u8>,
+    compressed_buf: &mut Vec<u8>,
+) -> Vec<u8> {
+    uncompressed_buf.clear();
+    uncompressed_buf.put_u32_le(stats.len() as u32);
+    for stat in stats {
+        uncompressed_buf.put_u64_le(stat.min_version);
+        uncompressed_buf.put_u64_le(stat.max_version);
+        uncompressed_buf.put_u32_le(stat.distinct_handle_count);
+        uncompressed_buf.put_u32_le(stat.deleted_rows);
+    }
+    compress_pack(uncompressed_buf, compressed_buf)
 }
 
 pub(crate) struct TableMeta {
@@ -149,6 +205,7 @@ pub(crate) struct TableMeta {
     pub(crate) handle_column: Arc<ColumnMeta>,
     pub(crate) version_column: Arc<ColumnMeta>,
     pub(crate) columns: HashMap<i32, Arc<ColumnMeta>>,
+    pub(crate) handle_pack_stats: Option<Vec<HandlePackStat>>,
 }
 
 impl TableMeta {
@@ -189,8 +246,17 @@ impl TableMeta {
         size -= compressed_handle_idx_buf.len();
         handle_index_buf.parse(&uncompressed_buf);
         let handle_index = HandleIndex::new(handle_index_buf);
-        let _table_props_len = buf.get_u32_le() as usize;
-        let _properties = &buf[.._table_props_len];
+        let table_props_len = buf.get_u32_le() as usize;
+        let properties = &buf[..table_props_len];
+        let mut handle_pack_stats = None;
+        let mut prop_remain = properties;
+        while !prop_remain.is_empty() {
+            let (key, val, remain) = parse_prop_data(prop_remain);
+            if key == PROP_KEY_HANDLE_PACK_STATS {
+                handle_pack_stats = Some(parse_handle_pack_stats(val));
+            }
+            prop_remain = remain;
+        }
         Self {
             table_id,
             size: size as u64,
@@ -198,6 +264,7 @@ impl TableMeta {
             handle_column: Arc::new(handle_column),
             version_column: Arc::new(version_column),
             columns,
+            handle_pack_stats,
         }
     }
 
@@ -205,6 +272,40 @@ impl TableMeta {
         self.handle_index
             .buf
             .get_not_null_value(self.handle_index.buf.length() - 1)
+    }
+
+    pub(crate) fn classify_handle_pack(&self, pack_idx: usize, read_ts: u64) -> HandlePackReadMode {
+        let Some(stats) = self.handle_pack_stats.as_ref() else {
+            return HandlePackReadMode::Mixed;
+        };
+        let Some(stat) = stats.get(pack_idx).copied() else {
+            return HandlePackReadMode::Mixed;
+        };
+        if stat.min_version > read_ts {
+            return HandlePackReadMode::FullInvisible;
+        }
+        let row_count = self.handle_pack_row_count(pack_idx) as u32;
+        if stat.max_version <= read_ts
+            && stat.deleted_rows == 0
+            && stat.distinct_handle_count == row_count
+        {
+            HandlePackReadMode::FullVisible
+        } else {
+            HandlePackReadMode::Mixed
+        }
+    }
+
+    pub(crate) fn handle_pack_row_count(&self, pack_idx: usize) -> usize {
+        let ((_, row_start), (_, row_end)) = self.handle_column.get_pack_offset(pack_idx);
+        (row_end - row_start) as usize
+    }
+
+    pub(crate) fn handle_pack_end_exclusive(&self, pack_idx: usize) -> &[u8] {
+        self.handle_index.get_not_null_value(pack_idx + 1)
+    }
+
+    pub(crate) fn handle_pack_end_exclusive_int(&self, pack_idx: usize) -> i64 {
+        self.handle_index.get_int_handle_value(pack_idx + 1)
     }
 }
 
