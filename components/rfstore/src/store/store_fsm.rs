@@ -1358,7 +1358,7 @@ impl StartupBatchAdvanceReason {
     }
 }
 
-pub(crate) struct RaftContext {
+pub struct RaftContext {
     pub(crate) global: GlobalContext,
     pub(crate) apply_msgs: ApplyMsgs,
     pub(crate) persist_readies: Vec<PersistReady>,

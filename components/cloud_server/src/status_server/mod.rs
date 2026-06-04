@@ -831,7 +831,7 @@ impl StatusServer {
             );
 
         let (cb, fut) = paired_future_callback();
-        let callback = Callback::read(Box::new(move |res| {
+        let callback = Callback::read(Box::new(move |res, _| {
             cb(res);
         }));
         router.send_casual_msg(

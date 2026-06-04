@@ -240,7 +240,6 @@ impl<T: RaftStoreRouter> CdcHandle for CdcRaftRouter<T> {
                 cmd: change_observer,
                 region_epoch,
                 callback,
-                can_apply: false,
             },
         );
         Ok(())

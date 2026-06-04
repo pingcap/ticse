@@ -191,7 +191,7 @@ impl<T: 'static + CdcHandle> ScannerPool<T> {
                     task.region.id,
                     task.region.get_region_epoch().clone(),
                     change_cmd,
-                    Callback::read(Box::new(cb)),
+                    Callback::read(Box::new(move |resp, _| cb(resp))),
                 )
                 .map_err(|e| Error::Other(box_err!("{:?}", e)))?;
             let mut resp = box_try!(fut.await);

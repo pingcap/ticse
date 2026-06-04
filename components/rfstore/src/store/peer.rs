@@ -3322,11 +3322,14 @@ impl Peer {
                 response.mut_read_index().set_locked(*locked);
                 let mut cmd_resp = RaftCmdResponse::default();
                 cmd_resp.mut_responses().push(response);
-                cb.invoke_read(ReadResponse {
-                    response: cmd_resp,
-                    snapshot: None,
-                    txn_extra_op: TxnExtraOp::Noop,
-                });
+                cb.invoke_read_with_raft_index(
+                    ReadResponse {
+                        response: cmd_resp,
+                        snapshot: None,
+                        txn_extra_op: TxnExtraOp::Noop,
+                    },
+                    ctx,
+                );
                 continue;
             }
             if !replica_read {

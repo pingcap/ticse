@@ -1771,7 +1771,7 @@ impl<T: Simulator> Cluster<T> {
                 store_id,
                 None,
                 req,
-                Callback::read(Box::new(move |resp| tx.send(resp).unwrap())),
+                Callback::read(Box::new(move |resp, _| tx.send(resp).unwrap())),
             );
 
             let resp = rx.recv().unwrap();

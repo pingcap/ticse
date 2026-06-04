@@ -144,7 +144,7 @@ pub fn make_cb(cmd: &RaftCmdRequest) -> (Callback, future::Receiver<RaftCmdRespo
     let (tx, rx) = future::bounded(1, future::WakePolicy::Immediately);
     let mut detector = CallbackLeakDetector::default();
     let cb = if is_read {
-        Callback::read(Box::new(move |resp: ReadResponse| {
+        Callback::read(Box::new(move |resp: ReadResponse, _| {
             detector.called = true;
             // we don't care error actually.
             let _ = tx.send(resp.response);
@@ -317,7 +317,7 @@ pub fn async_read_on_peer<T: Simulator>(
     );
     request.mut_header().set_peer(peer);
     let (tx, mut rx) = future::bounded(1, future::WakePolicy::Immediately);
-    let cb = Callback::read(Box::new(move |resp| drop(tx.send(resp.response))));
+    let cb = Callback::read(Box::new(move |resp, _| drop(tx.send(resp.response))));
     cluster.sim.wl().async_read(node_id, None, request, cb);
     Box::pin(async move {
         let fut = rx.next();

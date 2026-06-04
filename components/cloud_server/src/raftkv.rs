@@ -610,7 +610,7 @@ impl Engine for RaftKv {
             self.reader.read(
                 ctx.read_id,
                 cmd,
-                StoreCallback::read(Box::new(move |resp| {
+                StoreCallback::read(Box::new(move |resp, _| {
                     let res = on_read_result(resp).map_err(Error::into);
                     if res.is_ok() {
                         let elapse = begin_instant.saturating_elapsed_secs();

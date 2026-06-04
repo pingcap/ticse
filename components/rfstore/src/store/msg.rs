@@ -30,8 +30,8 @@ use tracker::{TrackerToken, get_tls_tracker_token};
 
 use super::{Peer, PeerInbox, RaftApplyState};
 use crate::store::{
-    ApplyMetrics, ExecResult, Proposal, RegionIdVer, RegionSnapshot, TrimOverBoundParameter,
-    util::KeysInfoFormatter,
+    ApplyMetrics, ExecResult, Proposal, RaftContext, RegionIdVer, RegionSnapshot,
+    TrimOverBoundParameter, util::KeysInfoFormatter,
 };
 
 #[derive(Debug)]
@@ -453,7 +453,7 @@ pub struct WriteResponse {
     pub key_errors: Option<Vec<kvproto::kvrpcpb::KeyError>>,
 }
 
-pub type ReadCallback = Box<dyn FnOnce(ReadResponse) + Send>;
+pub type ReadCallback = Box<dyn FnOnce(ReadResponse, Option<&mut RaftContext>) + Send>;
 pub type WriteCallback = Box<dyn FnOnce(WriteResponse) + Send>;
 pub type ExtCallback = Box<dyn FnOnce() + Send>;
 
@@ -529,7 +529,7 @@ impl Callback {
                     snapshot: None,
                     txn_extra_op: TxnExtraOp::Noop,
                 };
-                cb(resp);
+                cb(resp, None);
             }
             Callback::Write { cb, .. } => {
                 let resp = WriteResponse {
@@ -567,7 +567,14 @@ impl Callback {
 
     pub fn invoke_read(self, args: ReadResponse) {
         match self {
-            Callback::Read { cb, .. } => cb(args),
+            Callback::Read { cb, .. } => cb(args, None),
+            other => panic!("expect Callback::Read(..), got {:?}", other),
+        }
+    }
+
+    pub fn invoke_read_with_raft_index(self, args: ReadResponse, ctx: &mut RaftContext) {
+        match self {
+            Callback::Read { cb, .. } => cb(args, Some(ctx)),
             other => panic!("expect Callback::Read(..), got {:?}", other),
         }
     }
@@ -622,7 +629,6 @@ pub enum SignificantMsg {
         cmd: ChangeObserver,
         region_epoch: metapb::RegionEpoch,
         callback: Callback,
-        can_apply: bool,
     },
     LeaderCallback(Callback),
 }
