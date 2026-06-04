@@ -927,6 +927,20 @@ mod tests {
         );
     }
 
+    /// Legacy cop-pod config: `manager-type` is absent entirely. The
+    /// `#[serde(default)]` on `IaConfig` plus `IaManagerType`'s
+    /// `#[default] DiskBased` must give the same `manager_type` value
+    /// the field would have under explicit `manager-type = "disk-based"`.
+    /// This pins the backward-compat claim made in
+    /// `test_ia_manager_type_default_and_serde`'s doc comment.
+    #[test]
+    fn test_ia_config_legacy_config_defaults_to_disk_based() {
+        let legacy: IaConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.manager_type, IaManagerType::DiskBased);
+        let explicit: IaConfig = serde_json::from_str(r#"{"manager-type":"disk-based"}"#).unwrap();
+        assert_eq!(legacy.manager_type, explicit.manager_type);
+    }
+
     /// `IaConfig::to_manager_options_with_capacity` is the new entry
     /// point used by the worker startup path (`MemoryOnly` pods skip
     /// `MemoryAndDiskCap`). Verify it threads the supplied capacity
