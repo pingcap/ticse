@@ -4403,6 +4403,14 @@ mod tests {
         assert_eq!(local_write_max_throughput, ReadableSize::mb(64));
 
         cfg_controller
+            .update_config("kvengine.ia.io-rate-limiter-refill-period", "0ms")
+            .unwrap_err();
+
+        cfg_controller
+            .update_config("kvengine.ia.io-rate-limiter-refill-period", "200ms")
+            .unwrap_err();
+
+        cfg_controller
             .update_config("kvengine.ia.mem-cap", "1GB")
             .unwrap_err();
     }
@@ -4626,6 +4634,45 @@ mod tests {
         cfg.server.raft_msg_max_batch_size = 32;
         assert_eq!(cfg_controller.get_current(), cfg);
         check_cfg(&cfg);
+    }
+
+    #[test]
+    fn test_change_coprocessor_endpoint_config() {
+        use crossbeam::channel;
+
+        pub struct TestConfigManager(channel::Sender<ConfigChange>);
+        impl ConfigManager for TestConfigManager {
+            fn dispatch(&mut self, change: ConfigChange) -> online_config::Result<()> {
+                self.0.send(change).unwrap();
+                Ok(())
+            }
+        }
+
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.validate().unwrap();
+        let cfg_controller = ConfigController::new(cfg.clone());
+        let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
+
+        let (cop_tx, cop_rx) = channel::unbounded();
+        let cop_manager = TestConfigManager(cop_tx);
+        cfg_controller.register(
+            Module::Server,
+            Box::new(ServerConfigManager::new(
+                version_tracker.clone(),
+                ResourceQuota::new(None),
+                Box::new(cop_manager),
+            )),
+        );
+
+        cfg_controller
+            .update_config("server.end-point-memory-quota", "32MB")
+            .unwrap();
+        let mut change = cop_rx.try_recv().unwrap();
+        let quota = change.remove("end_point_memory_quota").unwrap();
+        let cap: ReadableSize = quota.into();
+        assert_eq!(cap, ReadableSize::mb(32));
+        cfg.server.end_point_memory_quota = ReadableSize::mb(32);
+        assert_eq!(cfg_controller.get_current(), cfg);
     }
 
     #[test]

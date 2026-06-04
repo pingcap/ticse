@@ -15,7 +15,10 @@ use std::{
 
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes};
-use cloud_encryption::{EncryptionKey, MasterKey};
+use cloud_encryption::{
+    EncryptionKey, EncryptionKeyManager, EncryptionMethod, MasterKey,
+    current_data_key_from_encryption_meta_bytes,
+};
 use kvenginepb::{self as pb, TxnFileRef};
 use quick_cache::sync::Cache;
 use rand::Rng;
@@ -154,7 +157,7 @@ pub struct Shard {
 
     pub(crate) compaction_priority: RwLock<Option<CompactionPriority>>,
 
-    pub(crate) encryption_key: Option<EncryptionKey>,
+    pub(crate) encryption_key: RwLock<Option<EncryptionKey>>,
 
     // outdated_schema_ver is used to record the last schema outdated error in convert L0 to
     // columnar if the schema is not updated, we skip retrying the convert.
@@ -205,6 +208,7 @@ pub const TXN_FILE_REF: &str = "_txn_file_ref";
 // during flush.
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
 pub const ENCRYPTION_KEY: &str = "_encryption";
+pub const ENCRYPTION_META_KEY: &str = "_encryption_meta";
 pub const STORAGE_CLASS_KEY: &str = "_storage_class";
 
 // Note: TERM_KEY should not be flushed during initial flush, to keep
@@ -269,9 +273,18 @@ impl Shard {
         inner_key_off: usize,
         opt: Arc<Options>,
         master_key: &MasterKey,
+        encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Self {
-        let encryption_key = get_shard_property(ENCRYPTION_KEY, props)
-            .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+        let encryption_key = encryption_key_from_shard_properties(
+            props,
+            encryption_key_manager.clone(),
+            master_key,
+            Some(range.keyspace_id),
+        );
+        if let Some(encryption_key) = &encryption_key {
+            let _ = encryption_key_manager
+                .register_current_key_for_shard(props.shard_id, encryption_key.clone());
+        }
         let limiter = RegionLimiter::new(
             opt.flow_control.region_memtable_limiter_options(),
             opt.flow_control.region_l0table_limiter_options(),
@@ -308,7 +321,7 @@ impl Shard {
             meta_seq: Default::default(),
             write_sequence: Default::default(),
             compaction_priority: RwLock::new(None),
-            encryption_key,
+            encryption_key: encryption_key.into(),
             outdated_schema_ver: Default::default(),
             checked_schema_ver: Default::default(),
             last_transit_storage_class_instant_sec: AtomicI64::new(now.second()),
@@ -345,6 +358,7 @@ impl Shard {
         cs: &pb::ChangeSet,
         opt: Arc<Options>,
         master_key: &MasterKey,
+        encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Self {
         let snap = cs.get_snapshot();
         let range = ShardRange::from_snap(snap);
@@ -356,6 +370,7 @@ impl Shard {
             snap.inner_key_off as usize,
             opt,
             master_key,
+            encryption_key_manager,
         );
         if !cs.has_parent() {
             store_bool(&shard.initial_flushed, true);
@@ -441,10 +456,11 @@ impl Shard {
             if !write_cf_only {
                 lock_txn_file_refs = collect_snap_lock_txn_file_refs(snap);
             }
-            box_try!(
-                get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-                    .map(|v| ctx.master_key.decrypt_encryption_key(&v))
-                    .transpose()
+            encryption_key_from_shard_properties(
+                snap.get_properties(),
+                ctx.encryption_key_manager.clone(),
+                &ctx.master_key,
+                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
             )
         } else {
             None
@@ -507,7 +523,7 @@ impl Shard {
             let ia_ctx = if fm.can_use_ia() || fm.is_l0_sst_with_size() {
                 ctx.ia_ctx.clone()
             } else {
-                IaCtx::Disabled
+                IaCtx::Disabled(ctx.ia_ctx.transition_limiter())
             };
             let meta_file_cache = ctx.meta_file_cache.clone();
             runtime.spawn(async move {
@@ -576,7 +592,13 @@ impl Shard {
         let mut opts = Options::default();
         opts.read_columnar = ctx.read_columnar;
 
-        let mut shard = Shard::new_for_ingest(0, &cs, Arc::new(opts), &ctx.master_key);
+        let mut shard = Shard::new_for_ingest(
+            0,
+            &cs,
+            Arc::new(opts),
+            &ctx.master_key,
+            ctx.encryption_key_manager.clone(),
+        );
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_mem_tbls(mem_tbls);
         create_snapshot_tables(
@@ -605,7 +627,7 @@ impl Shard {
         meta_file_cache: Arc<Cache<u64, Arc<dyn table::file::File>, MetaFileCacheWeighter>>,
     ) -> Result<Arc<dyn table::file::File>> {
         match ia_ctx {
-            IaCtx::Disabled => fs
+            IaCtx::Disabled(_) => fs
                 .read_file(id, opts.with_type(fm.file_type))
                 .await
                 .map(|data| Arc::new(InMemFile::new(id, data)) as _)
@@ -2291,11 +2313,15 @@ impl Shard {
     }
 
     pub fn get_encryption_key(&self) -> Option<EncryptionKey> {
-        self.encryption_key.clone()
+        self.encryption_key.read().unwrap().clone()
+    }
+
+    pub fn set_encryption_key(&self, encryption_key: Option<EncryptionKey>) {
+        *self.encryption_key.write().unwrap() = encryption_key;
     }
 
     pub fn is_encrypted(&self) -> bool {
-        self.encryption_key.is_some()
+        self.encryption_key.read().unwrap().is_some()
     }
 
     // When recover is called multiple times, the write_sequence may be smaller than
@@ -2433,6 +2459,48 @@ impl Shard {
             }
         }
     }
+}
+
+/// Returns the encryption key for a shard from its properties.
+/// - `ENCRYPTION_META_KEY` is the additive CMEK format.
+/// - `ENCRYPTION_KEY` is the legacy exported-key format.
+///
+/// If both properties exist unexpectedly, prefer `ENCRYPTION_META_KEY` and
+/// warn so the shard can keep running while operators investigate. This path
+/// does not treat the process latch as authoritative; it just prefers metadata
+/// first and otherwise falls back to the legacy key.
+pub fn encryption_key_from_shard_properties(
+    props: &kvenginepb::Properties,
+    encryption_key_manager: Arc<EncryptionKeyManager>,
+    legacy_master_key: &MasterKey,
+    keyspace_id: Option<u32>,
+) -> Option<EncryptionKey> {
+    let encryption_meta = get_shard_property(ENCRYPTION_META_KEY, props);
+    let legacy_key = get_shard_property(ENCRYPTION_KEY, props);
+
+    if encryption_meta.is_some() && legacy_key.is_some() {
+        warn!(
+            "shard carries both encryption property formats, prefer ENCRYPTION_META_KEY";
+            "shard_id" => props.shard_id,
+            "preferred" => ENCRYPTION_META_KEY,
+            "ignored" => ENCRYPTION_KEY,
+        );
+    }
+
+    let (mode, value) = encryption_meta
+        .map(|value| (EncryptionMethod::Metadata, value))
+        .or_else(|| legacy_key.map(|value| (EncryptionMethod::Legacy, value)))?;
+    encryption_key_manager.set_mode_if_unset(mode);
+
+    Some(match mode {
+        EncryptionMethod::Metadata => {
+            current_data_key_from_encryption_meta_bytes(encryption_key_manager, &value, keyspace_id)
+                .expect("failed to get key from ENCRYPTION_META_KEY")
+        }
+        EncryptionMethod::Legacy => legacy_master_key
+            .decrypt_encryption_key(&value)
+            .expect("failed to get key from ENCRYPTION_KEY"),
+    })
 }
 
 impl BoundedDataSet for Shard {
@@ -4102,6 +4170,8 @@ impl fmt::Debug for ShardRange {
 
 #[cfg(test)]
 mod tests {
+    use protobuf::Message;
+
     use super::*;
 
     #[test]
@@ -4232,6 +4302,47 @@ mod tests {
             assert!(!del_prefix.cover_prefix(InnerKey::from_outer_key("0000200".as_bytes(),)));
             assert!(!del_prefix.cover_prefix(InnerKey::from_outer_key("0000300".as_bytes(),)));
         }
+    }
+
+    #[test]
+    fn test_encryption_key_from_shard_properties_prefers_meta_when_mixed() {
+        let master_key = MasterKey::new(&[7; 32]);
+        let legacy_key = master_key.generate_encryption_key();
+        let data_key = master_key
+            .generate_encryption_key_v2()
+            .with_key_id(1)
+            .unwrap();
+
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.set_keyspace_id(11);
+        meta.mut_current().set_data_key_id(1);
+        let mut master_key_pb = kvenginepb::MasterKey::default();
+        master_key_pb.set_vendor("test".into());
+        master_key_pb.set_cmek_id("cmek-11".into());
+        master_key_pb.set_ciphertext(master_key.export().to_vec());
+        meta.set_master_key(master_key_pb);
+        let mut data_key_pb = kvenginepb::DataKey::default();
+        data_key_pb.set_ciphertext(data_key.export());
+        meta.mut_data_keys().insert(1, data_key_pb);
+
+        let mut props = kvenginepb::Properties::default();
+        props.shard_id = 42;
+        props.mut_keys().push(ENCRYPTION_KEY.to_string());
+        props.mut_values().push(legacy_key.export());
+        props.mut_keys().push(ENCRYPTION_META_KEY.to_string());
+        props.mut_values().push(meta.write_to_bytes().unwrap());
+
+        let encryption_key = encryption_key_from_shard_properties(
+            &props,
+            Arc::new(EncryptionKeyManager::new()),
+            &master_key,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            encryption_key.get_type(),
+            cloud_encryption::KEY_TYPE_AES_256_CTR
+        );
     }
 
     #[test]

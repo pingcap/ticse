@@ -1,13 +1,11 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
 // #[PerformanceCriticalPath]
-use std::{marker::PhantomData, ops::Bound};
+use std::{marker::PhantomData, num::NonZeroU64, ops::Bound, sync::Arc};
 
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
-use kvproto::{
-    errorpb::{self, EpochNotMatch, StaleCommand},
-    kvrpcpb::Context,
-};
+use kvproto::kvrpcpb::Context;
+use raftstore::store::TxnExt;
 use tikv_kv::{SEEK_BOUND, SnapshotExt};
 use tikv_util::Either;
 use txn_types::{
@@ -20,7 +18,10 @@ use crate::storage::{
     },
     mvcc::{
         ErrorInner, Result, default_not_found_error,
-        reader::{OverlappedWrite, TxnCommitRecord, cloud_reader::CloudReader},
+        reader::{
+            OverlappedWrite, TxnCommitRecord,
+            cloud_reader::{CloudReader, InMemoryLockContext},
+        },
     },
 };
 
@@ -37,26 +38,44 @@ use crate::storage::{
 pub struct SnapshotReader<S> {
     pub start_ts: TimeStamp,
     pub cloud_reader: CloudReader,
+    /// In-memory pessimistic locks are stored on the raft peer extension.
+    ///
+    /// CloudReader owns only the kvengine snapshot, so SnapshotReader keeps the
+    /// peer extension metadata needed to check the in-memory lock table before
+    /// reading persisted LOCK_CF records.
+    txn_ext: Option<Arc<TxnExt>>,
+    term: u64,
+    version: u64,
     _phantom: PhantomData<S>,
 }
 
 impl<S: EngineSnapshot> SnapshotReader<S> {
     pub fn new(start_ts: TimeStamp, snapshot: S, fill_cache: bool) -> Self {
+        let txn_ext = snapshot.ext().get_txn_ext().cloned();
+        let term = snapshot.ext().get_term().map_or(0, NonZeroU64::get);
         let snap = snapshot.get_kvengine_snap().unwrap();
         let cloud_reader = CloudReader::new(snap.clone(), fill_cache);
         SnapshotReader {
             start_ts,
             cloud_reader,
+            txn_ext,
+            term,
+            version: 0,
             _phantom: PhantomData,
         }
     }
 
     pub fn new_with_ctx(start_ts: TimeStamp, snapshot: S, ctx: &Context) -> Self {
+        let txn_ext = snapshot.ext().get_txn_ext().cloned();
+        let term = snapshot.ext().get_term().map_or(0, NonZeroU64::get);
         let snap = snapshot.get_kvengine_snap().unwrap();
         let cloud_reader = CloudReader::new(snap.clone(), !ctx.get_not_fill_cache());
         SnapshotReader {
             start_ts,
             cloud_reader,
+            txn_ext,
+            term,
+            version: ctx.get_region_epoch().get_version(),
             _phantom: PhantomData,
         }
     }
@@ -71,7 +90,33 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
 
     #[inline(always)]
     pub fn load_lock(&mut self, key: &Key) -> Result<Option<LockOrSharedLocks>> {
+        if let Some(pessimistic_lock) = self.load_in_memory_pessimistic_lock(key)? {
+            return Ok(Some(Either::Left(pessimistic_lock)));
+        }
         self.cloud_reader.load_lock(key)
+    }
+
+    /// Loads an in-memory pessimistic lock for the given key. Returns a
+    /// StaleCommand / EpochNotMatch error if the snapshot is from a different
+    /// leader term or region epoch than the current lock table.
+    fn load_in_memory_pessimistic_lock(&self, key: &Key) -> Result<Option<Lock>> {
+        self.txn_ext
+            .as_ref()
+            .and_then(|txn_ext| {
+                let locks = txn_ext.pessimistic_locks.read();
+                if let Err(e) = locks.check_term_version_status(self.term, self.version) {
+                    return Some(Err(KvError::from(e).into()));
+                }
+
+                locks.get(key).map(|(lock, _deleted)| {
+                    // For write commands that are executed in serial, it should be impossible
+                    // to read a deleted lock.
+                    // For read commands in the scheduler, it should read the lock marked deleted
+                    // because the lock is not actually deleted from the underlying storage.
+                    Ok(lock.to_lock())
+                })
+            })
+            .transpose()
     }
 
     #[maybe_async::both]
@@ -163,6 +208,14 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
         self.cloud_reader.seek_ts(ts)
     }
 
+    /// Scans locks from both storage and in-memory pessimistic locks.
+    ///
+    /// This method scans locks from two sources:
+    /// 1. Storage locks (persisted in LOCK_CF)
+    /// 2. In-memory pessimistic locks (for pipelined pessimistic locking)
+    ///
+    /// The results are merged and sorted by key, with in-memory locks taking
+    /// precedence over storage locks for the same key.
     pub fn scan_locks<F>(
         &mut self,
         start: Option<&Key>,
@@ -173,7 +226,13 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
     where
         F: Fn(&Lock) -> bool,
     {
-        self.cloud_reader.scan_locks(start, end, filter, limit)
+        let in_memory_ctx = self.txn_ext.as_ref().map(|txn_ext| InMemoryLockContext {
+            txn_ext: txn_ext.clone(),
+            term: self.term,
+            version: self.version,
+        });
+        self.cloud_reader
+            .scan_locks(in_memory_ctx, start, end, filter, limit)
     }
 }
 
@@ -203,7 +262,6 @@ pub struct MvccReader<S: EngineSnapshot> {
     // The term and the epoch version when the snapshot is created. They will be zero
     // if the two properties are not available.
     term: u64,
-    #[allow(dead_code)]
     version: u64,
 }
 
@@ -309,26 +367,17 @@ impl<S: EngineSnapshot> MvccReader<S> {
         Ok(res)
     }
 
+    // Kept for forward compatibility: production callers go through SnapshotReader,
+    // but a direct MvccReader caller carrying term/version must still get
+    // StaleCommand / EpochNotMatch on a mismatched lock table.
     fn load_in_memory_pessimistic_lock(&self, key: &Key) -> Result<Option<Lock>> {
         self.snapshot
             .ext()
             .get_txn_ext()
             .and_then(|txn_ext| {
-                // If the term or region version has changed, do not read the lock table.
-                // Instead, just return a StaleCommand or EpochNotMatch error, so the
-                // client will not receive a false error because the lock table has been
-                // cleared.
                 let locks = txn_ext.pessimistic_locks.read();
-                if self.term != 0 && locks.term != self.term {
-                    let mut err = errorpb::Error::default();
-                    err.set_stale_command(StaleCommand::default());
-                    return Some(Err(KvError::from(err).into()));
-                }
-                if self.version != 0 && locks.version != self.version {
-                    let mut err = errorpb::Error::default();
-                    // We don't know the current regions. Just return an empty EpochNotMatch error.
-                    err.set_epoch_not_match(EpochNotMatch::default());
-                    return Some(Err(KvError::from(err).into()));
+                if let Err(e) = locks.check_term_version_status(self.term, self.version) {
+                    return Some(Err(KvError::from(e).into()));
                 }
 
                 locks.get(key).map(|(lock, _)| {

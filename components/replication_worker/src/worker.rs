@@ -180,6 +180,7 @@ impl ReplicationWorker {
         security: SecurityConfig,
         config: ReplicationWorkerConfig,
         runtime: Arc<AsyncSafeRuntime>,
+        encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
     ) -> Result<Self> {
         let data_dir = PathBuf::from(data_dir);
         let merged_engine_dir = data_dir.join("merged_engine");
@@ -197,6 +198,7 @@ impl ReplicationWorker {
             config: config.merged_engine.clone(),
             master_key,
             force_stop: force_stop.clone(),
+            encryption_key_manager,
         };
         let http_client = ctx
             .pd
@@ -294,6 +296,7 @@ impl ReplicationWorker {
         let mut apply_ctx = ApplyContext::new(
             merged_engine.get_kv(),
             Some(merged_engine.get_router()),
+            None,
             None,
         );
         let (tx, rx) = tikv_util::mpsc::unbounded();
