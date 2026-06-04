@@ -6,8 +6,6 @@ use std::time::Instant;
 use lazy_static::lazy_static;
 use prometheus::*;
 use prometheus_static_metric::*;
-use raftstore::store::{DEFAULT_HALF_SPLIT_SCAN_BUDGET, get_half_split_scan_budget};
-
 use crate::*;
 
 pub fn flush_engine_properties(kv_engine: &Engine, _name: &str) {
@@ -677,19 +675,10 @@ lazy_static! {
         "Number of metas in meta packer",
     )
     .unwrap();
-    pub static ref HALF_SPLIT_RANGE_SCAN_BUCKETS: Vec<f64> = exponential_buckets(
-        1.0,
-        2.0,
-        get_half_split_scan_budget()
-            .max(DEFAULT_HALF_SPLIT_SCAN_BUDGET)
-            .ilog2() as usize
-            + 2
-    )
-    .unwrap();
-    pub static ref HALF_SPLIT_RANGE_KEY_SCAN_HISTOGRAM: Histogram = register_histogram!(
-        "kv_engine_half_split_range_scans",
-        "Number of keys scanned when half-splitting key ranges",
-        HALF_SPLIT_RANGE_SCAN_BUCKETS.clone()
+    pub static ref HALF_SPLIT_TABLES_HISTOGRAM: Histogram = register_histogram!(
+        "kv_engine_half_split_tables",
+        "Number of SSTables examined when finding a half-split key",
+        exponential_buckets(1.0, 2.0, 20).unwrap()
     )
     .unwrap();
 }

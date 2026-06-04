@@ -959,6 +959,102 @@ impl Shard {
             .map(|k| txn_types::Key::from_raw(&k))
     }
 
+    /// Find a half-split key by approximating cumulative KV size using
+    /// per-table `kv_size` metadata, without iterating any keys.
+    pub fn approx_split(&self, start_key: &[u8], end_key: &[u8]) -> Option<txn_types::Key> {
+        let data = self.get_data();
+        let shard_bound = data.data_bound();
+
+        // Collect (first_key, kv_size) for each WRITE_CF table in key order.
+        // Both Ln tables and L0 tables contribute candidates.
+        let mut candidates: Vec<(Bytes, u64)> = Vec::new();
+        let mut num_tables: usize = 0;
+
+        // Ln tables: use each table's smallest key.
+        let write_cf = data.get_cf(WRITE_CF);
+        for lvl in &write_cf.levels {
+            for tbl in lvl.tables.iter() {
+                if tbl.entries == 0 {
+                    continue;
+                }
+                let key = self.to_outer_key(tbl.smallest());
+                let size = if shard_bound.contains_bound(tbl.data_bound()) {
+                    tbl.kv_size
+                } else {
+                    tbl.kv_size / 2
+                };
+                candidates.push((key, size));
+                num_tables += 1;
+            }
+        }
+
+        // L0 tables: use block boundary keys for large tables, smallest key for
+        // small ones, consistent with get_candidate_inner_keys.
+        let max_table_size = self.opt.table_builder_options.max_table_size;
+        for l0 in data.l0_tbls.iter() {
+            let Some(tbl) = l0.get_cf(WRITE_CF) else {
+                continue;
+            };
+            if tbl.entries == 0 {
+                continue;
+            }
+            num_tables += 1;
+            let tbl_size = if shard_bound.contains_bound(tbl.data_bound()) {
+                tbl.kv_size
+            } else {
+                tbl.kv_size / 2
+            };
+            if tbl.size() < max_table_size as u64 {
+                // Small table: one candidate at the table start.
+                let key = self.to_outer_key(tbl.smallest());
+                candidates.push((key, tbl_size));
+            } else {
+                // Large table: sample block boundaries, distribute kv_size evenly
+                // across blocks.
+                let idx = tbl.load_index();
+                let num_blocks = idx.num_blocks();
+                if num_blocks == 0 {
+                    continue;
+                }
+                let per_block = tbl_size / num_blocks as u64;
+                for i in 0..num_blocks {
+                    let block_key = idx.clone_block_key(i);
+                    let key = self.to_outer_key(block_key.as_ref());
+                    candidates.push((key, per_block));
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            return None;
+        }
+
+        // Filter to requested range and sort by key.
+        candidates.retain(|(k, _)| k.as_ref() > start_key && (end_key.is_empty() || k.as_ref() < end_key));
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+        if candidates.is_empty() {
+            return None;
+        }
+
+        // Find the candidate where cumulative kv_size crosses the halfway point.
+        let total: u64 = candidates.iter().map(|(_, s)| *s).sum();
+        let half = total / 2;
+        let mut cumulative: u64 = 0;
+        let mut split_key = None;
+        for (key, size) in &candidates {
+            cumulative += *size;
+            if cumulative >= half {
+                split_key = Some(key.clone());
+                break;
+            }
+        }
+
+        HALF_SPLIT_TABLES_HISTOGRAM.observe(num_tables as f64);
+
+        split_key.map(|k| txn_types::Key::from_raw(&k))
+    }
+
     pub fn get_property(&self, key: &str) -> Option<Bytes> {
         self.properties.get(key)
     }

@@ -2,10 +2,7 @@ use std::{fmt::Display, sync::Arc};
 
 use kvengine::Shard;
 use kvproto::{kvrpcpb::KeyRange, metapb::RegionEpoch};
-use raftstore::store::{
-    get_half_split_scan_budget,
-    worker_metrics::{CHECK_SPLIT_COUNTER, CHECK_SPLIT_HISTOGRAM},
-};
+use raftstore::store::worker_metrics::{CHECK_SPLIT_COUNTER, CHECK_SPLIT_HISTOGRAM};
 use tikv_util::worker::Runnable;
 
 use crate::RaftRouter;
@@ -61,13 +58,13 @@ impl Runnable for Runner {
                 let _timer = CHECK_SPLIT_HISTOGRAM.start_coarse_timer();
                 if let Some(split_key) = shard
                     .bucket_split(bucket_size, &key_range.start_key, &key_range.end_key)
-                    .or({
-                        let scan_budget = get_half_split_scan_budget();
-                        shard.new_snap_access().scan_split(key_range, scan_budget)
+                    .or_else(|| {
+                        shard.approx_split(&key_range.start_key, &key_range.end_key)
                     })
                 {
                     self.router
-                        .ask_load_split(region_id, region_epoch, split_key)
+                        .ask_load_split(region_id, region_epoch, split_key);
+                    CHECK_SPLIT_COUNTER.success.inc()
                 } else {
                     CHECK_SPLIT_COUNTER.ignore.inc()
                 }
