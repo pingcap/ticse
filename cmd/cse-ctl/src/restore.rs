@@ -75,6 +75,9 @@ pub struct RestoreTikvArgs {
     /// cases.
     #[clap(long, default_value = "0")]
     pub new_store_id_delta: u64,
+    /// Warn instead of panic when the generated new store id already exists.
+    #[clap(long)]
+    pub skip_check_store_id: bool,
     /// WAL target file size.
     #[clap(long, default_value = "512MB")]
     pub wal_target_size: ReadableSize,
@@ -269,6 +272,7 @@ fn execute_restore_tikv(args: RestoreTikvArgs) {
         args.name,
         args.store_id,
         args.new_store_id_delta,
+        args.skip_check_store_id,
         &args.path,
     );
 }
@@ -639,5 +643,63 @@ fn warning_prompt(message: &str, expected: &str) -> bool {
     } else {
         println!("exit.");
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use clap::Parser;
+
+    use super::Commands::Tikv;
+
+    #[test]
+    fn test_cli_parses_restore_tikv_skip_check_store_id() {
+        let cli = crate::Cli::parse_from([
+            "cse-ctl",
+            "restore",
+            "tikv",
+            "--name",
+            "backup-name",
+            "--path",
+            "/tmp/restore-raft",
+            "--store-id",
+            "42",
+        ]);
+        let args = match cli.command {
+            crate::Commands::Restore(cmd) => match cmd.command {
+                Tikv(args) => args,
+                _ => panic!("expected restore tikv command"),
+            },
+            _ => panic!("expected restore command"),
+        };
+        assert_eq!(args.config, PathBuf::from(""));
+        assert_eq!(args.name, "backup-name");
+        assert_eq!(args.path, "/tmp/restore-raft");
+        assert_eq!(args.store_id, 42);
+        assert_eq!(args.new_store_id_delta, 0);
+        assert!(!args.skip_check_store_id);
+
+        let cli = crate::Cli::parse_from([
+            "cse-ctl",
+            "restore",
+            "tikv",
+            "--name",
+            "backup-name",
+            "--path",
+            "/tmp/restore-raft",
+            "--store-id",
+            "42",
+            "--skip-check-store-id",
+        ]);
+        let args = match cli.command {
+            crate::Commands::Restore(cmd) => match cmd.command {
+                Tikv(args) => args,
+                _ => panic!("expected restore tikv command"),
+            },
+            _ => panic!("expected restore command"),
+        };
+        assert!(args.skip_check_store_id);
     }
 }

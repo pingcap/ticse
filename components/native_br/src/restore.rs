@@ -65,6 +65,7 @@ pub fn restore_tikv(
     name: String,
     store_id: u64,
     new_store_id_delta: u64,
+    skip_check_store_id: bool,
     path: &str,
 ) {
     let tag = format!("restore_tikv:{store_id}");
@@ -93,7 +94,14 @@ pub fn restore_tikv(
         match check_store_id_exists(dfs_clone.as_ref(), new_store_id) {
             Ok(false) => {}
             Ok(true) => {
-                panic!("new store id {} already exists", new_store_id);
+                if skip_check_store_id {
+                    warn!(
+                        "new store id {} for store id {} already exists",
+                        new_store_id, store.store_id
+                    );
+                } else {
+                    panic!("new store id {} already exists", new_store_id);
+                }
             }
             Err(e) => {
                 panic!("check store id failed: {}", e);
