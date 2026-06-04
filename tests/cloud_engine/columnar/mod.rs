@@ -354,7 +354,13 @@ fn test_covert_row_to_columnar_with_ia() {
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            schema.table_id,
+            &schema.columns,
+            None,
+            ts,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(columnar_reader.set_int_handle_range(0, Some(190))).unwrap();
@@ -500,7 +506,13 @@ fn test_sst_and_columnar_with_ia() {
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            schema.table_id,
+            &schema.columns,
+            None,
+            ts,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(columnar_reader.set_int_handle_range(0, Some(190))).unwrap();
@@ -940,7 +952,13 @@ fn test_region_merge_with_columnar() {
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            schema.table_id,
+            &schema.columns,
+            None,
+            ts,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(columnar_reader.set_int_handle_range(0, Some(190))).unwrap();
@@ -1081,7 +1099,13 @@ fn test_region_merge_with_unconverted_l0() {
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            schema.table_id,
+            &schema.columns,
+            None,
+            ts,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(columnar_reader.set_int_handle_range(400, Some(600))).unwrap();
@@ -1319,7 +1343,13 @@ fn test_columnar_ia_file() {
     assert!(schema_files.contains_key(&schema_file_id));
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            schema.table_id,
+            &schema.columns,
+            None,
+            ts,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(columnar_reader.set_unbounded_handle_range()).unwrap();
@@ -1599,7 +1629,13 @@ fn test_l0_to_columnar_schema_refresh_on_nullable_change() {
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(table_id, &schema_nullable.columns, None, ts, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            table_id,
+            &schema_nullable.columns,
+            None,
+            ts,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(columnar_reader.set_unbounded_handle_range()).unwrap();
@@ -1771,7 +1807,13 @@ fn test_l0_to_columnar_on_skipped_column_in_row() {
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(table_id, &schema_nullable.columns, None, ts, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            table_id,
+            &schema_nullable.columns,
+            None,
+            ts,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(columnar_reader.set_unbounded_handle_range()).unwrap();
@@ -1824,7 +1866,13 @@ fn test_columnar_scan_with_filter() {
         .set_columns(schema.columns.clone().into());
     let scan_ctx = TableScanCtx::new(table_scan, vec![expr]);
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, Some(&scan_ctx), ts, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            schema.table_id,
+            &schema.columns,
+            Some(&scan_ctx),
+            ts,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(columnar_reader.set_unbounded_handle_range()).unwrap();

@@ -56,9 +56,9 @@ use crate::{
         },
         columnar::{
             Block, ColumnarConcatReader, ColumnarFile, ColumnarFilterReader, ColumnarMergeReader,
-            ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader, ColumnarTableReader,
-            GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID, RowMvccReader,
-            decode_exclusive_end_int_handle, filter::TableScanCtx,
+            ColumnarMvccReader, ColumnarPackCleanReader, ColumnarReader, ColumnarRowTableReader,
+            ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID, RowMvccReader,
+            VERSION_COL_ID, decode_exclusive_end_int_handle, filter::TableScanCtx,
         },
         fts::{
             FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache,
@@ -1745,7 +1745,35 @@ impl SnapAccessCore {
         scan_ctx: Option<&TableScanCtx>,
         read_ts: u64,
         ann_query: Option<Arc<AnnQueryInfo>>,
-    ) -> Result<Option<ColumnarMvccReader>> {
+    ) -> Result<Option<Box<dyn ColumnarFilterReader>>> {
+        self.new_columnar_mvcc_reader_impl(table_id, columns, scan_ctx, read_ts, ann_query, true)
+    }
+
+    /// Construct a columnar MVCC reader without pack clean read.
+    ///
+    /// Use this when the caller depends on the internal handle column in
+    /// returned blocks, because pack clean read intentionally skips handle
+    /// packs and fills internal placeholder handles.
+    pub fn new_columnar_mvcc_reader_without_pack_clean_read(
+        &self,
+        table_id: i64,
+        columns: &[ColumnInfo],
+        scan_ctx: Option<&TableScanCtx>,
+        read_ts: u64,
+        ann_query: Option<Arc<AnnQueryInfo>>,
+    ) -> Result<Option<Box<dyn ColumnarFilterReader>>> {
+        self.new_columnar_mvcc_reader_impl(table_id, columns, scan_ctx, read_ts, ann_query, false)
+    }
+
+    fn new_columnar_mvcc_reader_impl(
+        &self,
+        table_id: i64,
+        columns: &[ColumnInfo],
+        scan_ctx: Option<&TableScanCtx>,
+        read_ts: u64,
+        ann_query: Option<Arc<AnnQueryInfo>>,
+        allow_pack_clean_read: bool,
+    ) -> Result<Option<Box<dyn ColumnarFilterReader>>> {
         // If vector distance projection is enabled, a virtual distance column is
         // included in the schema (which is what TiDB expects the storage layer to
         // return) and there is no vector column in the schema. In this case, we
@@ -1760,7 +1788,12 @@ impl SnapAccessCore {
         let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
             return Ok(None);
         };
-        let filter_op = scan_ctx.map(|ctx| ctx.to_filter_operator());
+        let has_filter = scan_ctx_has_filter(scan_ctx);
+        let filter_op = if has_filter {
+            scan_ctx.map(|ctx| ctx.to_filter_operator())
+        } else {
+            None
+        };
 
         let schema_to_read = if has_vector_distance_proj {
             VectorDistanceProjector::generate_inner_schema(&schema, ann_query.as_ref().unwrap())?
@@ -1768,6 +1801,37 @@ impl SnapAccessCore {
             schema.clone()
         };
         let mut readers = self.collect_column_row_readers(&schema_to_read, read_ts)?;
+        let has_non_l2_columnar = self.data.col_levels.levels.iter().any(|columnar_level| {
+            columnar_level.level != 2
+                && columnar_level
+                    .files
+                    .iter()
+                    .any(|file| file.has_table(schema_to_read.table_id))
+        });
+        if readers.is_empty()
+            && !has_non_l2_columnar
+            && !has_filter
+            && ann_query.is_none()
+            && allow_pack_clean_read
+            && columns_allow_pack_clean_read(columns)
+        {
+            let l2_files = self
+                .data
+                .col_levels
+                .levels
+                .iter()
+                .find(|columnar_level| columnar_level.level == 2)
+                .map(|columnar_level| columnar_level.files.as_slice())
+                .unwrap_or(&[]);
+            if l2_files_allow_pack_clean_read(l2_files, &schema_to_read, read_ts) {
+                return Ok(Some(Box::new(ColumnarPackCleanReader::new(
+                    l2_files,
+                    schema_to_read,
+                    read_ts,
+                    self.encryption_key.clone(),
+                ))));
+            }
+        }
         for columnar_level in &self.data.col_levels.levels {
             if columnar_level.level == 2 {
                 let concat_reader = ColumnarConcatReader::new(
@@ -1806,7 +1870,7 @@ impl SnapAccessCore {
         }
 
         let mvcc_reader = ColumnarMvccReader::new(merged_reader, &schema, read_ts);
-        Ok(Some(mvcc_reader))
+        Ok(Some(Box::new(mvcc_reader)))
     }
 
     fn collect_column_row_readers(
@@ -2685,6 +2749,66 @@ pub struct TableCtx {
     pub ranges: Vec<tipb::KeyRange>,
 }
 
+fn columns_allow_pack_clean_read(columns: &[ColumnInfo]) -> bool {
+    columns.iter().all(|col| {
+        !col.get_pk_handle()
+            && col.get_column_id() != HANDLE_COL_ID as i64
+            && col.get_column_id() != VERSION_COL_ID as i64
+    })
+}
+
+fn scan_ctx_has_filter(scan_ctx: Option<&TableScanCtx>) -> bool {
+    scan_ctx.map(|ctx| !ctx.is_empty_filter()).unwrap_or(false)
+}
+
+fn l2_files_allow_pack_clean_read(files: &[ColumnarFile], schema: &Schema, read_ts: u64) -> bool {
+    let mut bounds = vec![];
+    for file in files {
+        if !file.has_table(schema.table_id) {
+            continue;
+        }
+        let Ok(table_meta) = file.try_get_table(schema.table_id) else {
+            return false;
+        };
+        if table_meta.handle_index.buf.length() <= table_meta.handle_column.pack_offsets.num_packs()
+        {
+            return false;
+        }
+        if !table_meta.has_pack_mvcc_stats()
+            || table_meta
+                .max_version
+                .unwrap_or_else(|| file.get_max_version())
+                > read_ts
+        {
+            return false;
+        }
+        let start = table_meta.handle_index.buf.get_not_null_value(0).to_vec();
+        let end = table_meta
+            .handle_index
+            .buf
+            .get_not_null_value(table_meta.handle_index.buf.length() - 1)
+            .to_vec();
+        bounds.push((start, end));
+    }
+    if bounds.is_empty() {
+        return false;
+    }
+    if schema.is_common_handle() {
+        bounds.sort_by(|(lhs, _), (rhs, _)| lhs.cmp(rhs));
+        return bounds.windows(2).all(|pair| pair[0].1 <= pair[1].0);
+    }
+
+    bounds.sort_by_key(|(start, _)| {
+        let mut start = start.as_slice();
+        start.get_i64_le()
+    });
+    bounds.windows(2).all(|pair| {
+        let mut prev_end = pair[0].1.as_slice();
+        let mut next_start = pair[1].0.as_slice();
+        prev_end.get_i64_le() <= next_start.get_i64_le()
+    })
+}
+
 /// CloudColumnarReaders coordinates reading columnar data from multiple tables,
 /// dispatching per-table work onto worker threads to leverage CPU parallelism.
 pub struct CloudColumnarReaders {
@@ -3361,30 +3485,26 @@ impl CloudColumnarReader {
                 Box::new(reader)
             } else {
                 warn!("no vector index reader available, use columnar reader instead");
-                Box::new(
-                    snap_access
-                        .new_columnar_mvcc_reader(
-                            table_id,
-                            columns,
-                            Some(scan_ctx),
-                            start_ts,
-                            Some(Arc::clone(&ann_query)),
-                        )?
-                        .ok_or(crate::Error::Other(
-                            "no vector index reader available after fallback"
-                                .to_string()
-                                .into(),
-                        ))?,
-                )
+                snap_access
+                    .new_columnar_mvcc_reader(
+                        table_id,
+                        columns,
+                        Some(scan_ctx),
+                        start_ts,
+                        Some(Arc::clone(&ann_query)),
+                    )?
+                    .ok_or(crate::Error::Other(
+                        "no vector index reader available after fallback"
+                            .to_string()
+                            .into(),
+                    ))?
             }
         } else {
-            Box::new(
-                snap_access
-                    .new_columnar_mvcc_reader(table_id, columns, Some(scan_ctx), start_ts, None)?
-                    .ok_or(crate::Error::Other(
-                        "no columnar available".to_string().into(),
-                    ))?,
-            )
+            snap_access
+                .new_columnar_mvcc_reader(table_id, columns, Some(scan_ctx), start_ts, None)?
+                .ok_or(crate::Error::Other(
+                    "no columnar available".to_string().into(),
+                ))?
         };
         let schema_file = snap_access.get_schema_file().unwrap();
         let table_schema = schema_file.get_table(table_id).unwrap();
@@ -3745,6 +3865,20 @@ mod tests {
         dk.set_ciphertext(data_key.export());
         meta.mut_data_keys().insert(data_key_id, dk);
         meta
+    }
+
+    #[test]
+    fn test_scan_ctx_has_filter_ignores_empty_scan_ctx() {
+        assert!(!super::scan_ctx_has_filter(None));
+
+        let empty_scan_ctx = crate::table::columnar::filter::TableScanCtx::default();
+        assert!(!super::scan_ctx_has_filter(Some(&empty_scan_ctx)));
+
+        let non_empty_scan_ctx = crate::table::columnar::filter::TableScanCtx::new(
+            tipb::Executor::default(),
+            vec![tipb::Expr::default()],
+        );
+        assert!(super::scan_ctx_has_filter(Some(&non_empty_scan_ctx)));
     }
 
     #[test]

@@ -794,6 +794,51 @@ pub struct ColumnarMvccReader {
     prev_common_handle: Vec<u8>,
 }
 
+async fn prefetch_ia_remote_segments_by_idents(
+    tag: &str,
+    ia_mgr: &IaManager,
+    keyspace_id: u32,
+    timeout: Duration,
+    idents: Vec<FileSegmentIdent>,
+    total_segments: usize,
+) -> crate::table::Result<Option<f64>> {
+    if idents.is_empty() || total_segments == 0 {
+        // No need to prefetch, return 1.0 cache hit.
+        return Ok(Some(1.0));
+    }
+
+    let _enter = ia_mgr.enter_runtime();
+    let mut tasks = vec![];
+    let deadline = Deadline::from_now(timeout);
+    let prefetch_segments = idents.len();
+    for ident in idents {
+        let mgr = ia_mgr.clone();
+        let task = async move {
+            mgr.prefetch_segment(ident, FileType::Columnar, keyspace_id, deadline, None)
+                .await
+        };
+        tasks.push(tokio::spawn(task));
+    }
+
+    match tokio::time::timeout_at(deadline.to_tokio_instant(), try_join_all(tasks)).await {
+        Ok(res) => {
+            let res = res.map_err(|err| -> crate::table::Error {
+                crate::table::Error::Other(format!("{} prefetch segment failed: {:?}", tag, err))
+            })?;
+            res.into_iter().collect::<crate::table::Result<()>>()?;
+            let cache_hit =
+                total_segments.saturating_sub(prefetch_segments) as f64 / total_segments as f64;
+            info!("{} prefetch ia remote segments", tag;
+                "prefetch_segments" => prefetch_segments, "cache_hit" => cache_hit);
+            Ok(Some(cache_hit))
+        }
+        Err(_) => Err(crate::table::Error::DeadlineExceeded(format!(
+            "{} prefetch ia remote segments timeout",
+            tag
+        ))),
+    }
+}
+
 impl ColumnarMvccReader {
     pub fn new(src: Box<dyn ColumnarReader>, schema: &Schema, read_ts: u64) -> ColumnarMvccReader {
         ColumnarMvccReader {
@@ -848,43 +893,15 @@ impl ColumnarFilterReader for ColumnarMvccReader {
         timeout: Duration,
     ) -> crate::table::Result<Option<f64>> {
         let (idents, total_segments) = self.src.get_remote_segments()?;
-        if idents.is_empty() {
-            // No need to prefetch, return 1.0 cache hit.
-            return Ok(Some(1.0));
-        }
-
-        let _enter = ia_mgr.enter_runtime();
-        let mut tasks = vec![];
-        let deadline = Deadline::from_now(timeout);
-        let prefetch_segments = idents.len();
-        for ident in idents {
-            let mgr = ia_mgr.clone();
-            let task = async move {
-                mgr.prefetch_segment(ident, FileType::Columnar, keyspace_id, deadline, None)
-                    .await
-            };
-            tasks.push(tokio::spawn(task));
-        }
-
-        match tokio::time::timeout_at(deadline.to_tokio_instant(), try_join_all(tasks)).await {
-            Ok(res) => {
-                let res = res.map_err(|err| -> crate::table::Error {
-                    crate::table::Error::Other(format!(
-                        "{} prefetch segment failed: {:?}",
-                        tag, err
-                    ))
-                })?;
-                res.into_iter().collect::<crate::table::Result<()>>()?;
-                let cache_hit = (total_segments - prefetch_segments) as f64 / total_segments as f64;
-                info!("{} prefetch ia remote segments", tag;
-                    "prefetch_segments" => prefetch_segments, "cache_hit" => cache_hit);
-                Ok(Some(cache_hit))
-            }
-            Err(_) => Err(crate::table::Error::DeadlineExceeded(format!(
-                "{} prefetch ia remote segments timeout",
-                tag
-            ))),
-        }
+        prefetch_ia_remote_segments_by_idents(
+            tag,
+            ia_mgr,
+            keyspace_id,
+            timeout,
+            idents,
+            total_segments,
+        )
+        .await
     }
 
     async fn try_read_block(
@@ -2513,6 +2530,491 @@ impl ColumnarReader for ColumnarConcatReader {
     }
 }
 
+pub(crate) struct ColumnarPackCleanReader {
+    schema: Schema,
+    files: Vec<ColumnarFile>,
+    read_ts: u64,
+    encryption_key: Option<EncryptionKey>,
+    segments: Vec<ColumnarPackReadSegment>,
+    segment_idx: usize,
+}
+
+enum ColumnarPackReadSegment {
+    Clean(ColumnarCleanTableReader),
+    Normal(ColumnarMvccReader),
+}
+
+impl ColumnarPackCleanReader {
+    pub(crate) fn new(
+        files: &[ColumnarFile],
+        schema: Schema,
+        read_ts: u64,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Self {
+        let files = files
+            .iter()
+            .filter(|file| file.has_table(schema.table_id))
+            .cloned()
+            .collect();
+        Self {
+            schema,
+            files,
+            read_ts,
+            encryption_key,
+            segments: vec![],
+            segment_idx: 0,
+        }
+    }
+
+    fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
+        let mut seg_idents = vec![];
+        let mut seg_count = 0;
+        for file in &self.files {
+            let table_meta = file.try_get_table(self.schema.table_id)?;
+            let file_reader = file.get_file();
+            let mut ranges = vec![];
+            for col in &self.schema.columns {
+                let col_id = col.get_column_id() as i32;
+                if let Some(col_meta) = table_meta.columns.get(&col_id) {
+                    let (start_off, _) = col_meta.pack_offsets.get(0);
+                    ranges.push((start_off as u64, start_off as u64 + 1));
+                }
+            }
+            let (idents, count) = file_reader.get_remote_segments(&ranges)?;
+            seg_idents.extend(idents);
+            seg_count += count;
+        }
+        Ok((seg_idents, seg_count))
+    }
+
+    fn pack_end_handle<'a>(table_meta: &'a TableMeta, pack_idx: usize) -> Option<&'a [u8]> {
+        (pack_idx + 1 < table_meta.handle_index.buf.length())
+            .then(|| table_meta.handle_index.buf.get_not_null_value(pack_idx + 1))
+    }
+
+    fn build_clean_segment(
+        file: &ColumnarFile,
+        table_meta: Arc<TableMeta>,
+        schema: &Schema,
+        encryption_key: Option<EncryptionKey>,
+        pack_idx: usize,
+    ) -> table::Result<ColumnarPackReadSegment> {
+        let (row_start, row_end) = table_meta.pack_row_range(pack_idx);
+        let reader = ColumnarCleanTableReader::new(
+            file,
+            table_meta,
+            schema.clone(),
+            row_start,
+            row_end,
+            encryption_key,
+        )?;
+        Ok(ColumnarPackReadSegment::Clean(reader))
+    }
+
+    async fn build_normal_int_segment(
+        file: &ColumnarFile,
+        schema: &Schema,
+        read_ts: u64,
+        encryption_key: Option<EncryptionKey>,
+        start_handle: i64,
+        end_handle: Option<i64>,
+    ) -> table::Result<ColumnarPackReadSegment> {
+        let table_reader = ColumnarTableReader::new(file, schema.clone(), None, encryption_key)?;
+        let mut mvcc_reader = ColumnarMvccReader::new(Box::new(table_reader), schema, read_ts);
+        mvcc_reader
+            .set_int_handle_range(start_handle, end_handle)
+            .await?;
+        Ok(ColumnarPackReadSegment::Normal(mvcc_reader))
+    }
+
+    async fn build_normal_common_segment(
+        file: &ColumnarFile,
+        schema: &Schema,
+        read_ts: u64,
+        encryption_key: Option<EncryptionKey>,
+        start_handle: &[u8],
+        end_handle: &[u8],
+    ) -> table::Result<ColumnarPackReadSegment> {
+        let table_reader = ColumnarTableReader::new(file, schema.clone(), None, encryption_key)?;
+        let mut mvcc_reader = ColumnarMvccReader::new(Box::new(table_reader), schema, read_ts);
+        mvcc_reader
+            .set_handle_range(start_handle, end_handle)
+            .await?;
+        Ok(ColumnarPackReadSegment::Normal(mvcc_reader))
+    }
+
+    async fn build_int_segments(
+        files: Vec<ColumnarFile>,
+        schema: Schema,
+        read_ts: u64,
+        encryption_key: Option<EncryptionKey>,
+        start_handle: i64,
+        end_handle: Option<i64>,
+    ) -> table::Result<Vec<ColumnarPackReadSegment>> {
+        let mut segments = vec![];
+        for file in &files {
+            let table_meta = file.try_get_table(schema.table_id)?;
+            for pack_idx in 0..table_meta.handle_column.pack_offsets.num_packs() {
+                let mut pack_start = table_meta.handle_index.buf.get_not_null_value(pack_idx);
+                let pack_start = pack_start.get_i64_le();
+                let pack_end = Self::pack_end_handle(&table_meta, pack_idx)
+                    .map(|mut handle| handle.get_i64_le());
+                if !int_ranges_overlap(start_handle, end_handle, pack_start, pack_end) {
+                    continue;
+                }
+                let full_pack =
+                    int_range_covers_pack(start_handle, end_handle, pack_start, pack_end);
+                if full_pack
+                    && table_meta
+                        .max_version
+                        .unwrap_or_else(|| file.get_max_version())
+                        <= read_ts
+                    && table_meta.is_pack_clean_for_read(pack_idx)
+                {
+                    segments.push(Self::build_clean_segment(
+                        file,
+                        table_meta.clone(),
+                        &schema,
+                        encryption_key.clone(),
+                        pack_idx,
+                    )?);
+                    continue;
+                }
+
+                let segment_start = start_handle.max(pack_start);
+                let segment_end = min_int_handle_end(end_handle, pack_end);
+                if int_handle_range_is_empty(segment_start, segment_end) {
+                    continue;
+                }
+                segments.push(
+                    Self::build_normal_int_segment(
+                        file,
+                        &schema,
+                        read_ts,
+                        encryption_key.clone(),
+                        segment_start,
+                        segment_end,
+                    )
+                    .await?,
+                );
+            }
+        }
+        Ok(segments)
+    }
+
+    async fn build_common_segments(
+        files: Vec<ColumnarFile>,
+        schema: Schema,
+        read_ts: u64,
+        encryption_key: Option<EncryptionKey>,
+        start_handle: &[u8],
+        end_handle: &[u8],
+    ) -> table::Result<Vec<ColumnarPackReadSegment>> {
+        let mut segments = vec![];
+        for file in &files {
+            let table_meta = file.try_get_table(schema.table_id)?;
+            for pack_idx in 0..table_meta.handle_column.pack_offsets.num_packs() {
+                let pack_start = table_meta.handle_index.buf.get_not_null_value(pack_idx);
+                let pack_end = Self::pack_end_handle(&table_meta, pack_idx)
+                    .unwrap_or(GLOBAL_COMMON_HANDLE_END);
+                if start_handle >= pack_end || end_handle <= pack_start {
+                    continue;
+                }
+                let full_pack = start_handle <= pack_start && pack_end <= end_handle;
+                if full_pack
+                    && table_meta
+                        .max_version
+                        .unwrap_or_else(|| file.get_max_version())
+                        <= read_ts
+                    && table_meta.is_pack_clean_for_read(pack_idx)
+                {
+                    segments.push(Self::build_clean_segment(
+                        file,
+                        table_meta.clone(),
+                        &schema,
+                        encryption_key.clone(),
+                        pack_idx,
+                    )?);
+                    continue;
+                }
+
+                let segment_start = std::cmp::max(start_handle, pack_start);
+                let segment_end = std::cmp::min(end_handle, pack_end);
+                if segment_start >= segment_end {
+                    continue;
+                }
+                segments.push(
+                    Self::build_normal_common_segment(
+                        file,
+                        &schema,
+                        read_ts,
+                        encryption_key.clone(),
+                        segment_start,
+                        segment_end,
+                    )
+                    .await?,
+                );
+            }
+        }
+        Ok(segments)
+    }
+}
+
+#[async_trait]
+impl ColumnarFilterReader for ColumnarPackCleanReader {
+    async fn set_handle_range(
+        &mut self,
+        start_handle: &[u8],
+        end_handle: &[u8],
+    ) -> crate::table::Result<()> {
+        self.segments = Self::build_common_segments(
+            self.files.clone(),
+            self.schema.clone(),
+            self.read_ts,
+            self.encryption_key.clone(),
+            start_handle,
+            end_handle,
+        )
+        .await?;
+        self.segment_idx = 0;
+        Ok(())
+    }
+
+    async fn set_int_handle_range(
+        &mut self,
+        start_handle: i64,
+        end_handle: Option<i64>,
+    ) -> crate::table::Result<()> {
+        self.segments = Self::build_int_segments(
+            self.files.clone(),
+            self.schema.clone(),
+            self.read_ts,
+            self.encryption_key.clone(),
+            start_handle,
+            end_handle,
+        )
+        .await?;
+        self.segment_idx = 0;
+        Ok(())
+    }
+
+    fn get_schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    fn reset(&mut self) {
+        self.segments.clear();
+        self.segment_idx = 0;
+    }
+
+    async fn prefetch_ia_remote_segments(
+        &mut self,
+        tag: &str,
+        ia_mgr: &IaManager,
+        keyspace_id: u32,
+        timeout: Duration,
+    ) -> crate::table::Result<Option<f64>> {
+        let (idents, total_segments) = self.get_remote_segments()?;
+        prefetch_ia_remote_segments_by_idents(
+            tag,
+            ia_mgr,
+            keyspace_id,
+            timeout,
+            idents,
+            total_segments,
+        )
+        .await
+    }
+
+    async fn try_read_block(
+        &mut self,
+        block: &mut Block,
+        limit: usize,
+    ) -> crate::table::Result<(usize, bool)> {
+        block.reset();
+        if limit == 0 {
+            return Ok((0, true));
+        }
+        let mut total_read_rows = 0;
+        let mut segment_block = Block::new(&self.schema);
+        while self.segment_idx < self.segments.len() {
+            let remaining_limit = limit - total_read_rows;
+            let (read_rows, drained) = match &mut self.segments[self.segment_idx] {
+                ColumnarPackReadSegment::Clean(reader) => {
+                    reader.read(block, remaining_limit).await?
+                }
+                ColumnarPackReadSegment::Normal(reader) => {
+                    segment_block.reset();
+                    let (read_rows, drained) = reader
+                        .try_read_block(&mut segment_block, remaining_limit)
+                        .await?;
+                    if read_rows > 0 {
+                        block.append(&segment_block, 0, read_rows);
+                    }
+                    (read_rows, drained)
+                }
+            };
+            if read_rows > 0 {
+                total_read_rows += read_rows;
+                if drained {
+                    self.segment_idx += 1;
+                }
+                if total_read_rows == limit {
+                    return Ok((total_read_rows, false));
+                }
+                continue;
+            }
+            if drained {
+                self.segment_idx += 1;
+                continue;
+            }
+            return Ok((total_read_rows, false));
+        }
+        Ok((total_read_rows, total_read_rows == 0))
+    }
+}
+
+struct ColumnarCleanTableReader {
+    schema: Schema,
+    row_start: usize,
+    row_end: usize,
+    row_idx: usize,
+    columns_readers: Vec<ColumnarColumnReader>,
+    inited: bool,
+}
+
+impl ColumnarCleanTableReader {
+    fn new(
+        columnar_file: &ColumnarFile,
+        table_meta: Arc<TableMeta>,
+        schema: Schema,
+        row_start: usize,
+        row_end: usize,
+        encryption_key: Option<EncryptionKey>,
+    ) -> table::Result<Self> {
+        let file = columnar_file.get_file();
+        let encryption_ver = columnar_file.get_encryption_ver();
+        let columns_readers = schema
+            .columns
+            .iter()
+            .map(|col| {
+                let col_id = col.get_column_id() as i32;
+                if let Some(col_meta) = table_meta.columns.get(&col_id) {
+                    ColumnarColumnReader::new(
+                        file.clone(),
+                        col_meta.clone(),
+                        false,
+                        encryption_key.clone(),
+                        encryption_ver,
+                        None,
+                    )
+                } else {
+                    let col_meta = ColumnMeta::new(col.clone(), false);
+                    ColumnarColumnReader::new(
+                        file.clone(),
+                        Arc::new(col_meta),
+                        true,
+                        encryption_key.clone(),
+                        encryption_ver,
+                        None,
+                    )
+                }
+            })
+            .collect::<table::Result<Vec<_>>>()?;
+        Ok(Self {
+            schema,
+            row_start,
+            row_end,
+            row_idx: row_start,
+            columns_readers,
+            inited: false,
+        })
+    }
+
+    async fn read(
+        &mut self,
+        block: &mut Block,
+        limit: usize,
+    ) -> table::Result<(usize /* read_rows */, bool /* drained */)> {
+        if self.row_idx >= self.row_end || limit == 0 {
+            return Ok((0, true));
+        }
+        if !self.inited {
+            for col_reader in &mut self.columns_readers {
+                col_reader.set_row_idx(self.row_start).await?;
+            }
+            self.inited = true;
+        }
+        let read_rows = min(limit, self.row_end - self.row_idx);
+        append_dummy_handle_versions(&self.schema, block, read_rows);
+        for (idx, col_reader) in self.columns_readers.iter_mut().enumerate() {
+            let (col_read_rows, col_is_skipped, _) =
+                col_reader.read(&mut block.columns[idx], read_rows).await?;
+            if col_read_rows != read_rows || col_is_skipped {
+                return Err(table::Error::Other(format!(
+                    "clean columnar read got unexpected column rows: col_id={}, read={}, expected={}, skipped={}",
+                    block.columns[idx].col_id(),
+                    col_read_rows,
+                    read_rows,
+                    col_is_skipped,
+                )));
+            }
+        }
+        self.row_idx += read_rows;
+        Ok((read_rows, self.row_idx >= self.row_end))
+    }
+}
+
+fn append_dummy_handle_versions(schema: &Schema, block: &mut Block, rows: usize) {
+    let int_zero = 0_i64.to_le_bytes();
+    for _ in 0..rows {
+        if schema.is_common_handle() {
+            block.handles.push_value(&[]);
+        } else {
+            block.handles.push_value(&int_zero);
+        }
+        block.versions.push_version(0, false);
+    }
+}
+
+fn int_ranges_overlap(
+    start_handle: i64,
+    end_handle: Option<i64>,
+    pack_start: i64,
+    pack_end: Option<i64>,
+) -> bool {
+    let start_before_pack_end = pack_end.map(|end| start_handle < end).unwrap_or(true);
+    let end_after_pack_start = end_handle.map(|end| end > pack_start).unwrap_or(true);
+    start_before_pack_end && end_after_pack_start
+}
+
+fn int_range_covers_pack(
+    start_handle: i64,
+    end_handle: Option<i64>,
+    pack_start: i64,
+    pack_end: Option<i64>,
+) -> bool {
+    start_handle <= pack_start
+        && match (pack_end, end_handle) {
+            (_, None) => true,
+            (Some(pack_end), Some(end_handle)) => pack_end <= end_handle,
+            (None, Some(_)) => false,
+        }
+}
+
+fn min_int_handle_end(lhs: Option<i64>, rhs: Option<i64>) -> Option<i64> {
+    match (lhs, rhs) {
+        (Some(lhs), Some(rhs)) => Some(lhs.min(rhs)),
+        (Some(lhs), None) => Some(lhs),
+        (None, Some(rhs)) => Some(rhs),
+        (None, None) => None,
+    }
+}
+
+fn int_handle_range_is_empty(start_handle: i64, end_handle: Option<i64>) -> bool {
+    end_handle.map(|end| start_handle >= end).unwrap_or(false)
+}
+
 pub fn decode_decimal_as_int(col_info: &ColumnInfo, decimal: &Decimal) -> Vec<u8> {
     let mut buf = vec![];
     let mut decimal_str = decimal.to_string();
@@ -2541,14 +3043,15 @@ pub use tests::MockColumnarFilterReader;
 
 #[cfg(test)]
 pub mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
+    use bytes::Bytes;
     use futures::executor::block_on;
     use proptest::{arbitrary::any, proptest};
     use rand::Rng;
     use rstest::rstest;
-    use schema::schema::StorageClassSpec;
+    use schema::schema::{StorageClass, StorageClassSpec};
     use test_util::init_log_for_test;
     use tidb_query_datatype::{
         Collation::Utf8Mb4GeneralCi,
@@ -2565,7 +3068,7 @@ pub mod tests {
         UserMeta, WRITE_CF,
         table::{
             columnar::{
-                ColumnarMetaCache,
+                ColumnarMetaCache, PACK_HAS_DELETE, PACK_HAS_MULTI_VERSION,
                 builder::{
                     ColumnarFileBuilder, ColumnarTableBuildOptions, ColumnarTableBuilder,
                     new_common_handle_column_info, new_int_handle_column_info,
@@ -2574,7 +3077,7 @@ pub mod tests {
                 columnar::ColumnarFile,
                 reader::{ColumnarMvccReader, ColumnarReader, ColumnarTableReader},
             },
-            file::{File, InMemFile},
+            file::{File, FileMmapGuard, InMemFile, MmapData},
             memtable::{CfTable, WriteBatch},
             schema_file::{SchemaBuf, SchemaBufBuilder},
         },
@@ -2739,6 +3242,81 @@ pub mod tests {
             vec![],
         );
         Schema::new(schema_buf_builder.build())
+    }
+
+    #[derive(Clone)]
+    struct CountingFile {
+        inner: Arc<dyn File>,
+        reads: Arc<Mutex<Vec<(u64, usize)>>>,
+    }
+
+    impl CountingFile {
+        fn new(inner: Arc<dyn File>) -> Self {
+            Self {
+                inner,
+                reads: Arc::new(Mutex::new(vec![])),
+            }
+        }
+
+        fn clear_reads(&self) {
+            self.reads.lock().unwrap().clear();
+        }
+
+        fn reads(&self) -> Vec<(u64, usize)> {
+            self.reads.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl File for CountingFile {
+        fn id(&self) -> u64 {
+            self.inner.id()
+        }
+
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+
+        fn is_sync(&self) -> bool {
+            self.inner.is_sync()
+        }
+
+        fn read(&self, off: u64, length: usize) -> table::Result<Bytes> {
+            self.inner.read(off, length)
+        }
+
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {
+            self.reads.lock().unwrap().push((offset, buf.len()));
+            self.inner.read_at(buf, offset)
+        }
+
+        fn read_table_meta(&self, off: u64, length: usize) -> table::Result<Bytes> {
+            self.inner.read_table_meta(off, length)
+        }
+
+        fn mmap(&self) -> table::Result<MmapData> {
+            self.inner.mmap()
+        }
+
+        fn mmap2(&self) -> table::Result<Bytes> {
+            self.inner.mmap2()
+        }
+
+        async fn mmap_range(
+            &self,
+            offset: u64,
+            length: usize,
+        ) -> table::Result<(Bytes, FileMmapGuard)> {
+            self.inner.mmap_range(offset, length).await
+        }
+
+        fn storage_class(&self) -> StorageClass {
+            self.inner.storage_class()
+        }
+
+        fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+            self
+        }
     }
 
     fn encode_test_row(columns: Vec<Column>) -> Vec<u8> {
@@ -2947,6 +3525,74 @@ pub mod tests {
         format!("{:08x}", i).into_bytes()
     }
 
+    fn build_columnar_file_from_block(
+        file_id: u64,
+        schema: &Schema,
+        block: &Block,
+        pack_max_row_count: usize,
+        level: u32,
+    ) -> Arc<dyn File> {
+        let mut file_builder = ColumnarFileBuilder::new(file_id, Some(100.into()), None);
+        let mut opts = ColumnarTableBuildOptions::default();
+        opts.pack_max_row_count = pack_max_row_count;
+        opts.pack_max_size = 1024 * 1024;
+        let mut table_builder =
+            ColumnarTableBuilder::new(schema.clone(), opts, None, file_id, level);
+        let mut offset = 0;
+        while offset < block.length() {
+            let next_offset = table_builder.append_block(block, offset);
+            assert!(next_offset > offset);
+            offset = next_offset;
+        }
+        file_builder.add_table(table_builder);
+        let (file_data, _) = file_builder.build();
+        Arc::new(InMemFile::new(file_id, file_data.into()))
+    }
+
+    fn build_clean_block(schema: &Schema, start: i32, end: i32, version: u64) -> Block {
+        let mut block = Block::new(schema);
+        for i in start..end {
+            if schema.is_common_handle() {
+                block.handles.push_value(&i_to_common_handle(i));
+            } else {
+                block.handles.push_value(&(i as i64).to_le_bytes());
+            }
+            block.versions.push_version(version, false);
+            block.columns[0].push_value(&(i as i64).to_le_bytes());
+            block.columns[1].push_value(format!("v{i}").as_bytes());
+        }
+        block
+    }
+
+    fn column_pack_ranges(col_meta: &ColumnMeta) -> Vec<(u64, u64)> {
+        (0..col_meta.pack_offsets.num_packs())
+            .map(|pack_idx| {
+                let ((start, _), (end, _)) = col_meta.get_pack_offset(pack_idx);
+                (start as u64, end as u64)
+            })
+            .collect()
+    }
+
+    fn read_overlaps(read: (u64, usize), ranges: &[(u64, u64)]) -> bool {
+        let (read_start, len) = read;
+        let read_end = read_start + len as u64;
+        ranges
+            .iter()
+            .any(|&(start, end)| read_start < end && start < read_end)
+    }
+
+    fn assert_handle_version_read(
+        reads: &[(u64, usize)],
+        handle_ranges: &[(u64, u64)],
+        version_ranges: &[(u64, u64)],
+        expected: bool,
+    ) {
+        let got = reads
+            .iter()
+            .any(|&read| read_overlaps(read, handle_ranges) || read_overlaps(read, version_ranges));
+        assert_eq!(got, expected, "reads: {reads:?}");
+    }
+
     #[test]
     fn test_columnar_builder() {
         init_log_for_test();
@@ -2963,6 +3609,197 @@ pub mod tests {
             block_on(reader.read(&mut block, 100)).unwrap();
             verify_with_ref_rows(&block, &ref_rows);
         }
+    }
+
+    #[test]
+    fn test_pack_mvcc_stats_written_and_parsed() {
+        init_log_for_test();
+        let schema = new_schema(1, false);
+        let block = build_clean_block(&schema, 0, 10, 100);
+        let file = build_columnar_file_from_block(10, &schema, &block, 4, 2);
+        let columnar_file = ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
+        let table_meta = columnar_file.get_table(schema.table_id);
+        let stats = table_meta.pack_mvcc_stats.as_ref().unwrap();
+        assert_eq!(stats.flags(), &[0, 0, 0]);
+        assert_eq!(table_meta.max_version, Some(100));
+    }
+
+    #[test]
+    fn test_pack_mvcc_stats_marks_delete_and_multi_version() {
+        init_log_for_test();
+        let schema = new_schema(1, false);
+        let mut block = Block::new(&schema);
+        for (handle, version, is_delete) in
+            [(1_i64, 100_u64, false), (1, 90, false), (2, 100, true)]
+        {
+            block.handles.push_value(&handle.to_le_bytes());
+            block.versions.push_version(version, is_delete);
+            block.columns[0].push_value(&handle.to_le_bytes());
+            if is_delete {
+                block.columns[1].push_null();
+            } else {
+                block.columns[1].push_value(format!("v{handle}_{version}").as_bytes());
+            }
+        }
+        let file = build_columnar_file_from_block(11, &schema, &block, 8, 2);
+        let columnar_file = ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
+        let table_meta = columnar_file.get_table(schema.table_id);
+        let stats = table_meta.pack_mvcc_stats.as_ref().unwrap();
+        assert_eq!(stats.flags(), &[PACK_HAS_DELETE | PACK_HAS_MULTI_VERSION]);
+    }
+
+    #[rstest]
+    #[case::int_handle(false)]
+    #[case::common_handle(true)]
+    fn test_pack_clean_reader_skips_handle_and_version_packs(#[case] common_handle: bool) {
+        init_log_for_test();
+        let schema = new_schema(1, common_handle);
+        let block = build_clean_block(&schema, 0, 12, 100);
+        let file = build_columnar_file_from_block(12, &schema, &block, 4, 2);
+        let counting_file = CountingFile::new(file);
+        let columnar_file = ColumnarFile::open(
+            Arc::new(counting_file.clone()),
+            None,
+            ColumnarMetaCache::default(),
+        )
+        .unwrap();
+        let table_meta = columnar_file.get_table(schema.table_id);
+        let handle_ranges = column_pack_ranges(&table_meta.handle_column);
+        let version_ranges = column_pack_ranges(&table_meta.version_column);
+        counting_file.clear_reads();
+
+        let mut reader = ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None);
+        block_on(reader.set_unbounded_handle_range()).unwrap();
+        let out = block_on(reader.read_all());
+
+        assert_eq!(out.length(), 12);
+        for i in 0..12 {
+            assert_eq!(out.columns[0].get_value(i).unwrap().get_i64_le(), i as i64);
+            assert_eq!(
+                out.columns[1].get_value(i).unwrap(),
+                format!("v{i}").as_bytes()
+            );
+        }
+        assert_handle_version_read(
+            &counting_file.reads(),
+            &handle_ranges,
+            &version_ranges,
+            false,
+        );
+    }
+
+    #[test]
+    fn test_pack_clean_reader_falls_back_when_read_ts_is_too_old() {
+        init_log_for_test();
+        let schema = new_schema(1, false);
+        let block = build_clean_block(&schema, 0, 4, 100);
+        let file = build_columnar_file_from_block(13, &schema, &block, 4, 2);
+        let counting_file = CountingFile::new(file);
+        let columnar_file = ColumnarFile::open(
+            Arc::new(counting_file.clone()),
+            None,
+            ColumnarMetaCache::default(),
+        )
+        .unwrap();
+        let table_meta = columnar_file.get_table(schema.table_id);
+        let handle_ranges = column_pack_ranges(&table_meta.handle_column);
+        let version_ranges = column_pack_ranges(&table_meta.version_column);
+        counting_file.clear_reads();
+
+        let mut reader = ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 50, None);
+        block_on(reader.set_unbounded_handle_range()).unwrap();
+        let out = block_on(reader.read_all());
+
+        assert_eq!(out.length(), 0);
+        assert_handle_version_read(
+            &counting_file.reads(),
+            &handle_ranges,
+            &version_ranges,
+            true,
+        );
+    }
+
+    #[test]
+    fn test_pack_clean_reader_falls_back_for_dirty_pack() {
+        init_log_for_test();
+        let schema = new_schema(1, false);
+        let mut block = Block::new(&schema);
+        for (handle, version, is_delete, value) in [
+            (1_i64, 100_u64, false, Some(b"new".as_slice())),
+            (1, 90, false, Some(b"old".as_slice())),
+            (2, 100, true, None),
+            (3, 100, false, Some(b"live".as_slice())),
+        ] {
+            block.handles.push_value(&handle.to_le_bytes());
+            block.versions.push_version(version, is_delete);
+            block.columns[0].push_value(&handle.to_le_bytes());
+            if let Some(value) = value {
+                block.columns[1].push_value(value);
+            } else {
+                block.columns[1].push_null();
+            }
+        }
+        let file = build_columnar_file_from_block(14, &schema, &block, 8, 2);
+        let counting_file = CountingFile::new(file);
+        let columnar_file = ColumnarFile::open(
+            Arc::new(counting_file.clone()),
+            None,
+            ColumnarMetaCache::default(),
+        )
+        .unwrap();
+        let table_meta = columnar_file.get_table(schema.table_id);
+        let handle_ranges = column_pack_ranges(&table_meta.handle_column);
+        let version_ranges = column_pack_ranges(&table_meta.version_column);
+        counting_file.clear_reads();
+
+        let mut reader = ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None);
+        block_on(reader.set_unbounded_handle_range()).unwrap();
+        let out = block_on(reader.read_all());
+
+        assert_eq!(out.length(), 2);
+        assert_eq!(out.handles.get_int_handle_value(0), 1);
+        assert_eq!(out.columns[1].get_value(0).unwrap(), b"new");
+        assert_eq!(out.handles.get_int_handle_value(1), 3);
+        assert_eq!(out.columns[1].get_value(1).unwrap(), b"live");
+        assert_handle_version_read(
+            &counting_file.reads(),
+            &handle_ranges,
+            &version_ranges,
+            true,
+        );
+    }
+
+    #[test]
+    fn test_pack_clean_reader_falls_back_for_boundary_pack() {
+        init_log_for_test();
+        let schema = new_schema(1, false);
+        let block = build_clean_block(&schema, 0, 4, 100);
+        let file = build_columnar_file_from_block(15, &schema, &block, 4, 2);
+        let counting_file = CountingFile::new(file);
+        let columnar_file = ColumnarFile::open(
+            Arc::new(counting_file.clone()),
+            None,
+            ColumnarMetaCache::default(),
+        )
+        .unwrap();
+        let table_meta = columnar_file.get_table(schema.table_id);
+        let handle_ranges = column_pack_ranges(&table_meta.handle_column);
+        let version_ranges = column_pack_ranges(&table_meta.version_column);
+        counting_file.clear_reads();
+
+        let mut reader = ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None);
+        block_on(reader.set_int_handle_range(1, Some(3))).unwrap();
+        let out = block_on(reader.read_all());
+
+        assert_eq!(out.length(), 2);
+        assert_eq!(out.handles.get_int_handle_value(0), 1);
+        assert_eq!(out.handles.get_int_handle_value(1), 2);
+        assert_handle_version_read(
+            &counting_file.reads(),
+            &handle_ranges,
+            &version_ranges,
+            true,
+        );
     }
 
     fn new_mvcc_reader(

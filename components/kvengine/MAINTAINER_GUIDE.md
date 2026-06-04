@@ -783,6 +783,16 @@ Why:
 - Each pack is a compressed batch of values.
 - Special columns exist for handle and MVCC version.
 - Metadata section maps tables and columns to pack offsets.
+- Table metadata can carry pack-level MVCC flags for delete markers and
+  repeated handles. Readers must ignore missing or malformed flags and fall
+  back to the normal handle/version path.
+- Pack clean read is only valid for L2 scans that do not need merge, do not
+  project handle/version, and fully cover clean packs with a visible table/file
+  max version.
+- Dummy handle/version buffers used by clean read are internal row-count
+  placeholders. They must never be passed into MVCC filtering or returned for
+  projected handle/version columns. Callers that use internal block handles for
+  scan progress must disable pack clean read.
 
 Why:
 

@@ -418,7 +418,7 @@ fn build_columnar_scanner_internal(
         let scan_ctx = TableScanCtx::new(executor, vec![]);
 
         return Ok(snap
-            .new_columnar_mvcc_reader(
+            .new_columnar_mvcc_reader_without_pack_clean_read(
                 table_id,
                 table_scan.get_columns(),
                 Some(&scan_ctx),
@@ -427,7 +427,7 @@ fn build_columnar_scanner_internal(
             )?
             .map(|r| {
                 ColumnarScanner::new(
-                    Box::new(r),
+                    r,
                     get_output_offsets(table_scan),
                     keyspace_id,
                     key_range.start.clone(),
@@ -465,7 +465,7 @@ fn build_columnar_scanner_internal(
     }
 
     // If vector index reader is not available, use columnar MVCC reader.
-    match snap.new_columnar_mvcc_reader(
+    match snap.new_columnar_mvcc_reader_without_pack_clean_read(
         table_id,
         table_scan.get_columns(),
         None,
@@ -473,7 +473,7 @@ fn build_columnar_scanner_internal(
         Some(Arc::clone(&ann_query)),
     )? {
         Some(r) => Ok(Some(ColumnarScanner::new(
-            Box::new(r),
+            r,
             get_output_offsets(table_scan),
             keyspace_id,
             key_range.start.clone(),

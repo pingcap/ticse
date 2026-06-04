@@ -32,6 +32,10 @@ use crate::{
 
 pub const HANDLE_COL_ID: i32 = -1;
 pub(crate) const VERSION_COL_ID: i32 = -1024;
+pub(crate) const PROP_KEY_PACK_MVCC_STATS: &[u8] = b"pack_mvcc_stats_v1";
+pub(crate) const PACK_HAS_DELETE: u8 = 1 << 0;
+pub(crate) const PACK_HAS_MULTI_VERSION: u8 = 1 << 1;
+const PACK_MVCC_STATS_VERSION: u8 = 1;
 
 pub const COLUMNAR_MAGIC: u32 = 0xc01e32ae;
 
@@ -149,6 +153,8 @@ pub(crate) struct TableMeta {
     pub(crate) handle_column: Arc<ColumnMeta>,
     pub(crate) version_column: Arc<ColumnMeta>,
     pub(crate) columns: HashMap<i32, Arc<ColumnMeta>>,
+    pub(crate) max_version: Option<u64>,
+    pub(crate) pack_mvcc_stats: Option<PackMvccStats>,
 }
 
 impl TableMeta {
@@ -189,8 +195,21 @@ impl TableMeta {
         size -= compressed_handle_idx_buf.len();
         handle_index_buf.parse(&uncompressed_buf);
         let handle_index = HandleIndex::new(handle_index_buf);
-        let _table_props_len = buf.get_u32_le() as usize;
-        let _properties = &buf[.._table_props_len];
+        let table_props_len = buf.get_u32_le() as usize;
+        let properties = &buf[..table_props_len];
+        let mut prop_remain = properties;
+        let mut max_version = None;
+        let mut pack_mvcc_stats = None;
+        while !prop_remain.is_empty() {
+            let (key, val, remain) = parse_prop_data(prop_remain);
+            if key == PROP_KEY_MAX_VERSION {
+                let mut val = val;
+                max_version = Some(val.get_u64_le());
+            } else if key == PROP_KEY_PACK_MVCC_STATS {
+                pack_mvcc_stats = PackMvccStats::parse(val, handle_column.pack_offsets.num_packs());
+            }
+            prop_remain = remain;
+        }
         Self {
             table_id,
             size: size as u64,
@@ -198,6 +217,8 @@ impl TableMeta {
             handle_column: Arc::new(handle_column),
             version_column: Arc::new(version_column),
             columns,
+            max_version,
+            pack_mvcc_stats,
         }
     }
 
@@ -205,6 +226,71 @@ impl TableMeta {
         self.handle_index
             .buf
             .get_not_null_value(self.handle_index.buf.length() - 1)
+    }
+
+    pub(crate) fn pack_row_range(&self, pack_idx: usize) -> (usize, usize) {
+        let (_, row_start) = self.handle_column.pack_offsets.get(pack_idx);
+        let (_, row_end) = self.handle_column.pack_offsets.get(pack_idx + 1);
+        (row_start as usize, row_end as usize)
+    }
+
+    pub(crate) fn is_pack_clean_for_read(&self, pack_idx: usize) -> bool {
+        self.pack_mvcc_stats
+            .as_ref()
+            .map(|stats| stats.is_clean(pack_idx))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn has_pack_mvcc_stats(&self) -> bool {
+        self.pack_mvcc_stats.is_some()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PackMvccStats {
+    flags: Vec<u8>,
+}
+
+impl PackMvccStats {
+    pub(crate) fn new(flags: Vec<u8>) -> Self {
+        Self { flags }
+    }
+
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(1 + 4 + self.flags.len());
+        buf.put_u8(PACK_MVCC_STATS_VERSION);
+        buf.put_u32_le(self.flags.len() as u32);
+        buf.extend_from_slice(&self.flags);
+        buf
+    }
+
+    pub(crate) fn parse(mut buf: &[u8], expected_num_packs: usize) -> Option<Self> {
+        if buf.len() < 5 {
+            return None;
+        }
+        let version = buf.get_u8();
+        if version != PACK_MVCC_STATS_VERSION {
+            return None;
+        }
+        let num_packs = buf.get_u32_le() as usize;
+        if num_packs != expected_num_packs || buf.len() != num_packs {
+            return None;
+        }
+        Some(Self {
+            flags: buf.to_vec(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flags(&self) -> &[u8] {
+        &self.flags
+    }
+
+    pub(crate) fn is_clean(&self, pack_idx: usize) -> bool {
+        self.flags
+            .get(pack_idx)
+            .map(|flag| flag & (PACK_HAS_DELETE | PACK_HAS_MULTI_VERSION) == 0)
+            .unwrap_or(false)
     }
 }
 

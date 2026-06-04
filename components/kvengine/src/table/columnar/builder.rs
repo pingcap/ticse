@@ -14,6 +14,7 @@ use crate::table::{
     ChecksumType, LZ4_COMPRESSION, SnapVersion, add_property,
     columnar::columnar::{
         Block, COLUMNAR_MAGIC, ColumnBuffer, ColumnMeta, ColumnarFileFooter, HANDLE_COL_ID,
+        PACK_HAS_DELETE, PACK_HAS_MULTI_VERSION, PROP_KEY_PACK_MVCC_STATS, PackMvccStats,
         VERSION_COL_ID, compress_pack, get_unsigned,
     },
     schema_file::Schema,
@@ -300,6 +301,54 @@ pub struct ColumnarTableBuilder {
     file_id: u64, // Used for encryption
     need_min_max: bool,
     del_marks: Vec<u8>,
+    pack_mvcc_stats_builder: PackMvccStatsBuilder,
+}
+
+struct PackMvccStatsBuilder {
+    flags: Vec<u8>,
+    current_flags: u8,
+    last_handle: Vec<u8>,
+    current_rows: usize,
+}
+
+impl PackMvccStatsBuilder {
+    fn new() -> Self {
+        Self {
+            flags: vec![],
+            current_flags: 0,
+            last_handle: vec![],
+            current_rows: 0,
+        }
+    }
+
+    fn append(&mut self, block: &Block, start_offset: usize, end_offset: usize) {
+        for row_idx in start_offset..end_offset {
+            let handle = block.handles.get_not_null_value(row_idx);
+            if self.current_rows > 0 && self.last_handle == handle {
+                self.current_flags |= PACK_HAS_MULTI_VERSION;
+            }
+            if block.versions.is_null(row_idx) {
+                self.current_flags |= PACK_HAS_DELETE;
+            }
+            self.last_handle.clear();
+            self.last_handle.extend_from_slice(handle);
+            self.current_rows += 1;
+        }
+    }
+
+    fn finish_pack(&mut self) {
+        if self.current_rows == 0 {
+            return;
+        }
+        self.flags.push(self.current_flags);
+        self.current_flags = 0;
+        self.last_handle.clear();
+        self.current_rows = 0;
+    }
+
+    fn build(&self) -> PackMvccStats {
+        PackMvccStats::new(self.flags.clone())
+    }
 }
 
 #[allow(dead_code)]
@@ -346,6 +395,7 @@ impl ColumnarTableBuilder {
             file_id,
             need_min_max,
             del_marks: vec![],
+            pack_mvcc_stats_builder: PackMvccStatsBuilder::new(),
         }
     }
 
@@ -353,6 +403,11 @@ impl ColumnarTableBuilder {
         let (end_offset, finish_pack) =
             self.handle_builder
                 .append_handle(&block.handles, start_offset, block.length());
+        self.pack_mvcc_stats_builder
+            .append(block, start_offset, end_offset);
+        if finish_pack {
+            self.pack_mvcc_stats_builder.finish_pack();
+        }
         self.version_builder
             .append(&block.versions, None, finish_pack, start_offset, end_offset);
         if self.need_min_max {
@@ -377,6 +432,7 @@ impl ColumnarTableBuilder {
 
     fn finish_pack(&mut self) {
         self.handle_builder.finish_pack(None);
+        self.pack_mvcc_stats_builder.finish_pack();
         self.version_builder.finish_pack(None);
         for col_builder in &mut self.column_builders {
             col_builder.finish_pack(Some(&self.del_marks));
@@ -385,6 +441,7 @@ impl ColumnarTableBuilder {
 
     fn finish_table(&mut self) {
         self.handle_builder.finish_pack(None);
+        self.pack_mvcc_stats_builder.finish_pack();
         // handle index add the handle next to the max handle
         // to avoid out of range seek load the last pack.
         if self.handle_builder.col_meta.fixed_size > 0 {
@@ -412,6 +469,12 @@ impl ColumnarTableBuilder {
             &mut self.properties,
             PROP_KEY_MAX_VERSION,
             &self.max_version.to_le_bytes(),
+        );
+        let pack_mvcc_stats = self.pack_mvcc_stats_builder.build();
+        add_property(
+            &mut self.properties,
+            PROP_KEY_PACK_MVCC_STATS,
+            &pack_mvcc_stats.encode(),
         );
     }
 
