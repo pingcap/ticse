@@ -112,6 +112,7 @@ use tikv_util::{
         thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
     },
     thread_group::GroupProperties,
+    thread_name_prefix::GRPC_SERVER_THREAD,
     time::{Duration, Instant, Monitor},
     worker::{Builder as WorkerBuilder, LazyWorker, Worker},
 };
@@ -122,7 +123,7 @@ use crate::{
     node::*,
     raftkv::*,
     resolve,
-    server::{GRPC_THREAD_PREFIX, Server},
+    server::Server,
     service::{DiagnosticsService, ImportSstService},
     setup::{initial_logger, initial_metric, validate_and_persist_config},
     status_server::StatusServer,
@@ -268,7 +269,7 @@ impl TikvServer {
         let env = Arc::new(
             EnvBuilder::new()
                 .cq_count(config.server.grpc_concurrency)
-                .name_prefix(thd_name!(GRPC_THREAD_PREFIX))
+                .name_prefix(thd_name!(GRPC_SERVER_THREAD))
                 .after_start(move || {
                     tikv_util::thread_group::set_properties(props.clone());
                     // SAFETY: we will call `remove_thread_memory_accessor` at before_stop.
