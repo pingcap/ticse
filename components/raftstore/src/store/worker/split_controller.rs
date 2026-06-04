@@ -203,6 +203,6 @@ impl WriteStats {
 #[allow(dead_code)]
 #[derive(PartialEq, Debug)]
 pub enum SplitConfigChange {
-    _Noop,
-    _UpdateRegionCpuCollector(bool),
+    Noop,
+    UpdateRegionCpuCollector(bool),
 }
