@@ -870,7 +870,7 @@ pub struct Config {
     /// When this budget is reached, new downloads wait with backoff; if the
     /// wait budget is exhausted, the request fails with HTTP 503 so TiKV
     /// retries elsewhere. Must be >= `cop_cache_size`. Accepts "10GiB" or
-    /// "65%".
+    /// "80%".
     ///
     /// Coverage: the quota only tracks reads whose caller provides a size
     /// hint (SST downloads on the cop-worker path). Reads without a size
@@ -961,10 +961,10 @@ impl Default for Config {
             cop_addr: String::from("0.0.0.0:9500"),
             // CacheFs is the only large resident memory consumer on cop worker.
             // Default: cache-size 50% of pod memory (moka weight cap),
-            // strict-memory-quota 65% of pod memory (hard RSS budget including
-            // evicted-but-held bytes). Remaining 35% for gRPC, jemalloc, runtime.
+            // strict-memory-quota 80% of pod memory (hard RSS budget including
+            // evicted-but-held bytes). Remaining 20% for gRPC, jemalloc, runtime.
             cop_cache_size: AbsoluteOrPercentSize::Percent(50.0),
-            cop_cache_strict_memory_quota: AbsoluteOrPercentSize::Percent(65.0),
+            cop_cache_strict_memory_quota: AbsoluteOrPercentSize::Percent(80.0),
             cop_cache_memory_quota_wait_timeout: ReadableDuration::secs(2),
             cop_block_cache_size: ReadableSize::default(),
             cop_block_cache_type: BlockCacheType::Moka,
@@ -1036,7 +1036,7 @@ impl Config {
         if strict_memory_quota < cache_size {
             // Raise to cop-cache-size and warn instead of rejecting startup.
             // This keeps upgrades safe when the existing cop-cache-size is
-            // above the new cop-cache-strict-memory-quota default (65%).
+            // above the new cop-cache-strict-memory-quota default (80%).
             warn!(
                 "cop-cache-strict-memory-quota ({}) < cop-cache-size ({}); \
                  raising strict limit to match cache size. \
@@ -1091,7 +1091,7 @@ mod tests {
         assert_eq!(cfg.cop_cache_size.as_memory_size(), total_mem / 2);
         assert_eq!(
             cfg.cop_cache_strict_memory_quota.as_memory_size(),
-            (total_mem as f64 * 0.65) as u64
+            (total_mem as f64 * 0.80) as u64
         );
     }
 
@@ -1137,9 +1137,9 @@ mod tests {
     #[test]
     fn test_cop_cache_size_backward_compat() {
         // Legacy config without cop-cache-strict-memory-quota — serde(default)
-        // fills in 65%. If cop-cache-size is above 65%, validate() clamps the
+        // fills in 80%. If cop-cache-size is above 80%, validate() clamps the
         // strict limit up to cop-cache-size so upgrade does not fail.
-        let toml = r#"cop-cache-size = "80%""#;
+        let toml = r#"cop-cache-size = "90%""#;
         let mut cfg: Config = toml::from_str(toml).unwrap();
         cfg.validate().unwrap();
         assert_eq!(
