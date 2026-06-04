@@ -365,24 +365,14 @@ mod tests {
         let mut duplicated = prefix.clone();
         duplicated.extend_from_slice(&prefix);
         duplicated.extend_from_slice(b"table-key");
-        assert!(
-            reject_duplicated_keyspace_prefix_for_missing_lock_rollback(&Key::from_raw(
-                &duplicated
-            ))
-            .is_err()
-        );
+        reject_duplicated_keyspace_prefix_for_missing_lock_rollback(&Key::from_raw(&duplicated))
+            .unwrap_err();
 
         let mut single = prefix;
         single.extend_from_slice(b"table-key");
-        assert!(
-            reject_duplicated_keyspace_prefix_for_missing_lock_rollback(&Key::from_raw(&single))
-                .is_ok()
-        );
-        assert!(
-            reject_duplicated_keyspace_prefix_for_missing_lock_rollback(&Key::from_raw(
-                b"table-key"
-            ))
-            .is_ok()
-        );
+        reject_duplicated_keyspace_prefix_for_missing_lock_rollback(&Key::from_raw(&single))
+            .unwrap();
+        reject_duplicated_keyspace_prefix_for_missing_lock_rollback(&Key::from_raw(b"table-key"))
+            .unwrap();
     }
 }
