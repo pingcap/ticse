@@ -547,35 +547,30 @@ impl TikvServer {
         self.embedded_worker = Some(worker);
     }
 
-    // Accessors used by the binary entry point when building a
-    // `cloud_worker`-backed `EmbeddedWorker` for `disable-tikv-worker` mode.
-
-    /// Read-only access to the resolved `TikvConfig`.
-    pub fn config(&self) -> &TikvConfig {
-        &self.config
+    /// `true` when the operator opted into `disable-tikv-worker` mode. The
+    /// binary entry point uses this to decide whether to build an
+    /// `EmbeddedWorker`.
+    pub fn is_tikv_worker_disabled(&self) -> bool {
+        self.config.disable_tikv_worker
     }
 
-    /// DFS handle shared with the KV engine.
-    pub fn dfs(&self) -> &Arc<dyn Dfs> {
-        &self.dfs
+    // Owned clones below match the existing `get_*` accessor convention in
+    // this file. Used by the binary entry point when assembling a
+    // `cloud_worker`-backed `EmbeddedWorker`.
+
+    pub fn get_dfs(&self) -> Arc<dyn Dfs> {
+        self.dfs.clone()
     }
 
-    /// PD client shared with the KV engine.
-    pub fn pd_client(&self) -> &Arc<dyn PdClient> {
-        &self.pd_client
+    pub fn get_pd_client(&self) -> Arc<dyn PdClient> {
+        self.pd_client.clone()
     }
 
-    /// The decrypted master key. Held on the struct so the embedded-mode
+    /// Decrypted master key. Held on the struct so the embedded-mode
     /// `WriteSstManager` can encrypt SST files with the same key the rest
     /// of tikv-server uses.
-    pub fn master_key(&self) -> &MasterKey {
-        &self.master_key
-    }
-
-    /// KV engine handle. Used by the embedded-mode builder to extract the
-    /// encryption key manager (already owned by kvengine).
-    pub fn kv_engine(&self) -> &kvengine::Engine {
-        &self.raw_engines.kv
+    pub fn get_master_key(&self) -> MasterKey {
+        self.master_key.clone()
     }
 
     pub fn run(&mut self) {

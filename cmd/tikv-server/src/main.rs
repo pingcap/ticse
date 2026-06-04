@@ -235,7 +235,7 @@ fn main() {
     }
 
     let mut tikv = TikvServer::new(config);
-    if tikv.config().disable_tikv_worker {
+    if tikv.is_tikv_worker_disabled() {
         let embedded = build_disable_tikv_worker_handle(&tikv);
         tikv.set_embedded_worker(embedded);
     }
@@ -250,11 +250,12 @@ fn main() {
 /// embedded `/write_sst` manager sees exactly the same encryption material,
 /// DFS handle, and kvengine SST build options as the rest of tikv-server.
 fn build_disable_tikv_worker_handle(tikv: &TikvServer) -> cloud_server::EmbeddedWorkerHandle {
-    let cluster_id = tikv
-        .pd_client()
+    let pd = tikv.get_pd_client();
+    let cluster_id = pd
         .get_cluster_id()
         .expect("failed to read cluster_id from PD");
-    let table_opts = &tikv.kv_engine().opts.table_builder_options;
+    let kv_engine = tikv.get_kv_engine();
+    let table_opts = &kv_engine.opts.table_builder_options;
 
     let embedded_cfg = EmbeddedWorkerConfig {
         cluster_id,
@@ -269,9 +270,9 @@ fn build_disable_tikv_worker_handle(tikv: &TikvServer) -> cloud_server::Embedded
 
     build_embedded_worker(
         embedded_cfg,
-        tikv.pd_client().clone(),
-        tikv.dfs().clone(),
-        tikv.kv_engine().get_encryption_key_manager(),
-        tikv.master_key().clone(),
+        pd,
+        tikv.get_dfs(),
+        kv_engine.get_encryption_key_manager(),
+        tikv.get_master_key(),
     )
 }

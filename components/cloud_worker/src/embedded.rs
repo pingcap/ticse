@@ -105,9 +105,15 @@ pub fn build_embedded_worker(
 impl EmbeddedWorker for EmbeddedWorkerImpl {
     async fn handle_write_sst(&self, req: Request<Body>) -> hyper::Result<Response<Body>> {
         let ctx = self.ctx.clone();
+        // Wrap the spawned task with `init_task_local` to mirror what
+        // `cloud_worker::server::spawn_and_await` does for the standalone
+        // path, so any future work that reads task-local state (panic
+        // hook region id, etc.) behaves the same in both deployments.
         let join = self
             .runtime_handle
-            .spawn(async move { handle_write_sst(&ctx, req).await });
+            .spawn(tikv_util::init_task_local(async move {
+                handle_write_sst(&ctx, req).await
+            }));
         // The spawn target is kvengine's long-lived DFS runtime; a JoinError
         // here means the runtime was shut down or the task panicked, both of
         // which are process-fatal conditions worth surfacing.
