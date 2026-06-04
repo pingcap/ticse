@@ -98,6 +98,10 @@ pub trait Simulator {
     fn clear_send_filters(&mut self, node_id: u64);
     fn add_recv_filter(&mut self, node_id: u64, filter: Box<dyn Filter>);
     fn clear_recv_filters(&mut self, node_id: u64);
+    // Hook to register coprocessor observers (e.g. RoleObserver) on each node
+    // before the raft store starts. Used by tests that need to watch in-process
+    // state transitions deterministically rather than via wire-level filters.
+    // Mirrors the upstream tikv `test_raftstore::node` extension point.
     fn post_create_coprocessor_host(
         &mut self,
         op: Box<dyn Fn(u64, &mut raftstore::coprocessor::CoprocessorHost) + Send + Sync>,

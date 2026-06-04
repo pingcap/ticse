@@ -165,13 +165,16 @@ fn test_restore_keyspace_throughput_limit() {
     // Condition 1: disable requesting store files (no calibration), so metric is
     // based on local estimation and should still reflect a meaningful restore.
     // The exact estimate can legitimately drift upward when restore produces IA
-    // files or a more fragmented local layout, so keep only the lower bound.
+    // files or a more fragmented local layout, so the upper bound is loose (10x)
+    // to absorb that drift while still catching gross regressions.
     let delta_not_calibrated = restore_once_with_threshold(u64::MAX);
     assert!(
-        delta_not_calibrated >= TARGET_RESTORED_BYTES / 2,
-        "restored metric delta too small, delta={}, expected at least~{}",
+        delta_not_calibrated >= TARGET_RESTORED_BYTES / 2
+            && delta_not_calibrated <= TARGET_RESTORED_BYTES * 10,
+        "restored metric delta out of range, delta={}, expected ~[{},{}]",
         delta_not_calibrated,
-        TARGET_RESTORED_BYTES
+        TARGET_RESTORED_BYTES / 2,
+        TARGET_RESTORED_BYTES * 10,
     );
 
     // Condition 2: enable requesting store files for calibration. Recent
