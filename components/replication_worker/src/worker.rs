@@ -298,6 +298,7 @@ impl ReplicationWorker {
             merged_engine.get_kv(),
             Some(merged_engine.get_router()),
             None,
+            None,
         );
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let apply_observer =
