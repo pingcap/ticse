@@ -205,6 +205,11 @@ GC worker thread.
 Schema worker thread.
 - `SchemaRunner` checks schema files and storage class metadata.
 - It can request region splits or storage class updates.
+- Storage-class transition completion is normally event driven: after apply
+  finishes the storage-class change set, the apply side notifies
+  `SchemaRunner`; proposal callback errors also notify the runner so false
+  inflight entries are removed. The runner's timer is only a low-frequency
+  stuck-transition guard.
 
 Rationale for this layout.
 - Raft loops must stay fast and are isolated from IO and heavy background work.
@@ -936,6 +941,18 @@ Storage class update flow.
 - A change set is built with `STORAGE_CLASS_KEY` property.
 - The proposal is sent to the leader via `StoreMsg::GenerateEngineChangeSet`.
 - On apply, kvengine reloads files for the target storage class.
+- Storage-class updates are admitted by the single-threaded schema worker before
+  proposing. Split requests do not consume this region cap. If the cap is full,
+  the schema task records the full pending region context. The worker does not
+  wait for proposal callbacks after submit; callback errors such as missing
+  regions schedule `SchemaTask::StorageClassTransitionProposeFailed` so fake
+  inflight entries are removed immediately. When apply finishes an admitted
+  storage-class change, the apply side schedules
+  `SchemaTask::StorageClassTransitionApplied`; the schema worker confirms the
+  target spec, removes the transiting entry, and immediately drains pending
+  regions. The worker keeps a local transiting-region map, so duplicate tasks
+  for the same region are skipped. A low-frequency timer remains only as a
+  stuck-slot guard and removes entries when the configured wait timeout expires.
 
 Why schema checks live in rfstore.
 - Schema overlap can require region splits at the Raft layer.

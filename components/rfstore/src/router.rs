@@ -2,15 +2,25 @@
 
 use std::sync::{Arc, Mutex};
 
-use kvproto::{metapb, raft_cmdpb::RaftCmdRequest, raft_serverpb::RaftMessage};
+use kvproto::{
+    errorpb, metapb,
+    raft_cmdpb::{RaftCmdRequest, RaftCmdResponse},
+    raft_serverpb::RaftMessage,
+};
 use raftstore::store::fsm::ChangeObserver;
-use tikv_util::{deadline::Deadline, mpsc::Sender, time::ThreadReadId, warn};
+use tikv_util::{
+    deadline::Deadline,
+    error,
+    mpsc::{self, Sender},
+    time::ThreadReadId,
+    warn,
+};
 
 use crate::{
     Result as RaftStoreResult,
     store::{
         Callback, CasualMessage, CasualRouter, LocalReader, PeerMsg, ProposalRouter, RaftCommand,
-        SignificantMsg, StoreMsg, StoreRouter,
+        SignificantMsg, StoreMsg, StoreRouter, cmd_resp::message_error,
     },
 };
 
@@ -137,10 +147,76 @@ impl RaftRouter {
         }
     }
 
+    pub(crate) fn send_engine_change_set(&self, id: u64, cs: kvenginepb::ChangeSet, cb: Callback) {
+        let msg = PeerMsg::GenerateEngineChangeSet(cs, cb);
+        if let Err(mpsc::SendError((region_id, msg))) = self.peer_sender.send((id, Box::new(msg))) {
+            error!("send engine change set failed"; "region_id" => region_id);
+            if let PeerMsg::GenerateEngineChangeSet(_, cb) = *msg {
+                cb.invoke_with_response(region_missing_response(
+                    region_id,
+                    "peer channel is disconnected",
+                ));
+            }
+        }
+    }
+
+    pub(crate) fn send_store_engine_change_set(&self, cs: kvenginepb::ChangeSet, cb: Callback) {
+        let region_id = cs.get_shard_id();
+        let msg = StoreMsg::GenerateEngineChangeSet(cs, cb);
+        if let Err(mpsc::SendError(msg)) = self.store_sender.send(msg) {
+            error!("send store engine change set failed"; "region_id" => region_id);
+            if let StoreMsg::GenerateEngineChangeSet(_, cb) = msg {
+                cb.invoke_with_response(message_error(format!(
+                    "store channel is disconnected while sending engine change set for region {}",
+                    region_id
+                )));
+            }
+        }
+    }
+
     pub(crate) fn send_store(&self, msg: StoreMsg) {
         if let Err(err) = self.store_sender.send(msg) {
             warn!("send store failed {:?}", err)
         }
+    }
+}
+
+pub(crate) fn region_missing_response(region_id: u64, reason: &str) -> RaftCmdResponse {
+    let mut resp = RaftCmdResponse::default();
+    let mut err = errorpb::Error::default();
+    err.set_message(format!("region {} is missing: {}", region_id, reason));
+    err.mut_region_not_found().set_region_id(region_id);
+    resp.mut_header().set_error(err);
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_send_store_engine_change_set_reports_send_failure() {
+        let (peer_sender, _peer_receiver) = mpsc::unbounded();
+        let (store_sender, store_receiver) = mpsc::unbounded();
+        drop(store_receiver);
+        let router = RaftRouter::new(peer_sender, store_sender);
+        let mut cs = kvenginepb::ChangeSet::default();
+        cs.set_shard_id(42);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cb = Callback::write(Box::new(move |res| {
+            tx.send(res.response).unwrap();
+        }));
+
+        router.send_store_engine_change_set(cs, cb);
+
+        let resp = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+        assert!(resp.get_header().has_error());
+        assert!(
+            resp.get_header()
+                .get_error()
+                .get_message()
+                .contains("store channel is disconnected")
+        );
     }
 }
 
@@ -241,13 +317,5 @@ impl<T: RaftStoreRouter> CdcHandle for CdcRaftRouter<T> {
         self.0
             .significant_send(region_id, SignificantMsg::LeaderCallback(callback));
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn test_run() {
-        println!("run")
     }
 }

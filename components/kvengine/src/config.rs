@@ -280,6 +280,12 @@ impl Config {
         if self.ia.io_rate_limiter_refill_period.0.is_zero() {
             return Err("ia.io-rate-limiter-refill-period must be positive".into());
         }
+        if self.ia.ia_to_standard_transition_max_regions == 0 {
+            return Err("kvengine.ia.ia-to-standard-transition-max-regions should be >= 1".into());
+        }
+        if self.ia.ia_to_standard_transition_wait_timeout.0.is_zero() {
+            return Err("kvengine.ia.ia-to-standard-transition-wait-timeout should be > 0".into());
+        }
         Ok(())
     }
 
@@ -289,5 +295,22 @@ impl Config {
             map.insert(cfg.keyspace, cfg.clone());
         }
         map
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_rejects_invalid_ia_to_standard_transition_config() {
+        let mut cfg = Config::default();
+        cfg.ia.ia_to_standard_transition_max_regions = 0;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("ia-to-standard-transition-max-regions"));
+
+        let mut cfg = Config::default();
+        cfg.ia.ia_to_standard_transition_wait_timeout = ReadableDuration::secs(0);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("ia-to-standard-transition-wait-timeout"));
     }
 }

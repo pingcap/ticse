@@ -652,7 +652,12 @@ impl RaftWorker {
             PeerMsg::ApplyResult(_) => {}
             PeerMsg::CasualMessage(_) => {}
             PeerMsg::SignificantMsg(_) => {}
-            PeerMsg::GenerateEngineChangeSet(..) => {}
+            PeerMsg::GenerateEngineChangeSet(_, cb) => {
+                cb.invoke_with_response(crate::router::region_missing_response(
+                    region_id,
+                    "peer is missing",
+                ));
+            }
             PeerMsg::ApplySnapshotResult(_) => {}
             PeerMsg::PrepareChangeSetResult(..) => {}
             PeerMsg::Persisted(_) => {}

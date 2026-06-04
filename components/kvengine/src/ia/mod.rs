@@ -20,5 +20,6 @@ pub mod ia_auto_file;
 pub mod ia_file;
 pub mod manager;
 mod queue;
+pub mod transition;
 pub mod types;
 pub mod util;
