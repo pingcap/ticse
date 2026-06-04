@@ -21,6 +21,8 @@ cloud-azure = ["tikv/cloud-azure"]
 [dependencies]
 clap = "2.32"
 cloud_server = { workspace = true }
+cloud_worker = { workspace = true }
+kvengine = { workspace = true }
 serde_json = { workspace = true }
 # TiKV default features include "jemalloc" and many others, we prefer disable
 # them here and enable these features explicitly.

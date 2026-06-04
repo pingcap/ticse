@@ -4,14 +4,15 @@ use std::{collections::HashMap, sync::Arc};
 
 use api_version::ApiV2;
 use bytes::{Buf, Bytes, BytesMut};
+use cloud_encryption::{EncryptionKeyManager, MasterKey};
 use cloud_server::status_server::SstMeta;
 use futures::StreamExt;
 use http::StatusCode;
 use hyper::{Body, Request, Response, Result};
 use kvengine::{
     UserMeta,
-    dfs::Options,
-    table::{InnerKey, Value, sstable::Builder},
+    dfs::{Dfs, Options},
+    table::{ChecksumType, InnerKey, Value, sstable::Builder},
 };
 use pd_client::PdClient;
 use rfstore::store::util::PdIdAllocator;
@@ -22,6 +23,22 @@ use url::form_urlencoded;
 
 use crate::{common::make_response, encryption, worker_limiter::WorkerLimiter};
 
+/// Slim set of dependencies that `/write_sst` actually uses. Kept separate
+/// from `crate::server::Context` so the handler is callable from both:
+/// - tikv-worker's `cloud_worker::server::start` (standalone worker pod)
+/// - tikv-server's embedded-worker mode (`disable-tikv-worker = true`)
+pub struct WriteSstCtx {
+    pub cluster_id: u64,
+    pub write_sst_manager: Arc<WriteSstManager>,
+    pub pd: Arc<dyn PdClient>,
+    pub dfs: Arc<dyn Dfs>,
+    pub encryption_key_manager: Arc<EncryptionKeyManager>,
+    pub master_key: MasterKey,
+    pub block_size: usize,
+    pub compression_lvl: i32,
+    pub checksum_type: ChecksumType,
+}
+
 /// Handle the /write_sst HTTP endpoint for chunked SST file writing and
 /// building. TiDB calls this API to write kv pairs, returns the SST filename in
 /// JSON.
@@ -30,10 +47,7 @@ use crate::{common::make_response, encryption, worker_limiter::WorkerLimiter};
 ///   - Chunk encoding: key_len(2) + key + val_len(4) + value
 ///   - Only Write CF, key is with keyspace, value is plain after sql encoded
 ///   - Returns: {"filename": "..."} or {"error": "..."}
-pub async fn handle_write_sst(
-    ctx: Arc<crate::server::Context>,
-    req: Request<Body>,
-) -> Result<Response<Body>> {
+pub async fn handle_write_sst(ctx: &WriteSstCtx, req: Request<Body>) -> Result<Response<Body>> {
     let method = req.method().clone();
     let uri = req.uri();
     let query = uri.query().unwrap_or("");

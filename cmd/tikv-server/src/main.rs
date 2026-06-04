@@ -11,6 +11,7 @@ use cloud_server::{
     setup::{ensure_no_unrecognized_config, validate_and_persist_config},
     signal_handler,
 };
+use cloud_worker::{EmbeddedWorkerConfig, build_embedded_worker};
 use serde_json::{Map, Value};
 use tikv::config::{TikvConfig, to_flatten_config_info};
 
@@ -234,7 +235,47 @@ fn main() {
     }
 
     let mut tikv = TikvServer::new(config);
+    if tikv.config().disable_tikv_worker {
+        let embedded = build_disable_tikv_worker_handle(&tikv);
+        tikv.set_embedded_worker(embedded);
+    }
     tikv.run();
     signal_handler::wait_for_signal();
     tikv.stop();
+}
+
+/// Build the in-process `EmbeddedWorker` for `disable-tikv-worker` mode.
+///
+/// Values are pulled from `TikvServer`'s already-initialized state so the
+/// embedded `/write_sst` manager sees exactly the same encryption material,
+/// DFS handle, and kvengine block size as the rest of tikv-server.
+fn build_disable_tikv_worker_handle(tikv: &TikvServer) -> cloud_server::EmbeddedWorkerHandle {
+    let cfg = tikv.config();
+    let cluster_id = tikv
+        .pd_client()
+        .get_cluster_id()
+        .expect("failed to read cluster_id from PD");
+    let block_size = tikv.kv_engine().opts.table_builder_options.block_size;
+    let compression_lvl = cfg
+        .dfs
+        .zstd_compression_level
+        .parse()
+        .expect("invalid zstd compression level");
+
+    let embedded_cfg = EmbeddedWorkerConfig {
+        cluster_id,
+        block_size,
+        compression_lvl,
+        // kvengine's default checksum matches what cloud_worker uses for
+        // SSTs. See `cloud_worker::Config::default`.
+        checksum_type: kvengine::table::ChecksumType::default(),
+    };
+
+    build_embedded_worker(
+        embedded_cfg,
+        tikv.pd_client().clone(),
+        tikv.dfs().clone(),
+        tikv.kv_engine().get_encryption_key_manager(),
+        tikv.master_key().clone(),
+    )
 }

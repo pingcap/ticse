@@ -195,6 +195,17 @@ pub struct TikvServer {
     dfs: Arc<dyn Dfs>,
     causal_ts_provider: Option<Arc<CausalTsProviderImpl>>, // used for cdc
 
+    // Kept on the struct so embedded-worker mode can hand the master key to
+    // the in-process `/write_sst` manager without re-deriving it from the
+    // security config (the derivation requires `block_on`, which is awkward
+    // at the binary entry point).
+    master_key: MasterKey,
+
+    // Set by the binary entry point (`cmd/tikv-server`) when
+    // `disable-tikv-worker = true`. Hosts `/write_sst` in-process. See
+    // `cloud_server::embedded_worker` for the contract.
+    embedded_worker: Option<crate::embedded_worker::EmbeddedWorkerHandle>,
+
     #[cfg(feature = "testexport")]
     pub test_export: TestExport,
 }
@@ -339,7 +350,7 @@ impl TikvServer {
             dfs.clone(),
             io_rate_limiter.clone(),
             store_limiter,
-            master_key,
+            master_key.clone(),
             security_mgr.clone(),
         );
 
@@ -519,10 +530,52 @@ impl TikvServer {
             resource_controller,
             dfs,
             causal_ts_provider,
+            master_key,
+            embedded_worker: None,
 
             #[cfg(feature = "testexport")]
             test_export: TestExport::default(),
         }
+    }
+
+    /// Attach an `EmbeddedWorker` implementation. Must be called between
+    /// `new()` and `run()` so the worker handle is in place when the
+    /// status server starts. The binary entry point uses this to plumb in
+    /// a `cloud_worker`-backed implementation when
+    /// `disable-tikv-worker = true`.
+    pub fn set_embedded_worker(&mut self, worker: crate::embedded_worker::EmbeddedWorkerHandle) {
+        self.embedded_worker = Some(worker);
+    }
+
+    // Accessors used by the binary entry point when building a
+    // `cloud_worker`-backed `EmbeddedWorker` for `disable-tikv-worker` mode.
+
+    /// Read-only access to the resolved `TikvConfig`.
+    pub fn config(&self) -> &TikvConfig {
+        &self.config
+    }
+
+    /// DFS handle shared with the KV engine.
+    pub fn dfs(&self) -> &Arc<dyn Dfs> {
+        &self.dfs
+    }
+
+    /// PD client shared with the KV engine.
+    pub fn pd_client(&self) -> &Arc<dyn PdClient> {
+        &self.pd_client
+    }
+
+    /// The decrypted master key. Held on the struct so the embedded-mode
+    /// `WriteSstManager` can encrypt SST files with the same key the rest
+    /// of tikv-server uses.
+    pub fn master_key(&self) -> &MasterKey {
+        &self.master_key
+    }
+
+    /// KV engine handle. Used by the embedded-mode builder to extract the
+    /// encryption key manager (already owned by kvengine).
+    pub fn kv_engine(&self) -> &kvengine::Engine {
+        &self.raw_engines.kv
     }
 
     pub fn run(&mut self) {
@@ -1378,6 +1431,12 @@ impl TikvServer {
                     return;
                 }
             };
+            // When `disable-tikv-worker` is on, plumb the in-process worker
+            // into the status server so `/write_sst` is dispatched locally
+            // instead of returning 404.
+            if let Some(worker) = self.embedded_worker.clone() {
+                status_server.set_embedded_worker(worker);
+            }
             // Start the status server.
             if let Err(e) = status_server.start(self.config.server.status_addr.clone()) {
                 error_unknown!(%e; "failed to bind addr for status service");

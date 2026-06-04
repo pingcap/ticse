@@ -25,6 +25,7 @@ nortcheck = ["engine_rocks/nortcheck"]
 [dependencies]
 api_version = { workspace = true }
 async-stream = { workspace = true }
+async-trait = { workspace = true }
 backtrace = { workspace = true }
 backup = { workspace = true }
 builtin_dfs = { workspace = true }

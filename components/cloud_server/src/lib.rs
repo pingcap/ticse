@@ -26,6 +26,7 @@ pub mod server;
 pub mod service;
 pub mod signal_handler;
 pub use raftkv::*;
+pub mod embedded_worker;
 mod memory;
 #[cfg(feature = "testexport")]
 pub mod mock_kv_engine;
@@ -36,6 +37,7 @@ mod tikv_server;
 mod transport;
 mod txn_file_lock_resolver;
 
+pub use embedded_worker::{EmbeddedWorker, EmbeddedWorkerHandle};
 pub use status_server::{
     RestoreShardResponse, StatusServer, TrackWalProgressRequest, TruncateTsConfig,
 };

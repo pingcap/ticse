@@ -1954,6 +1954,7 @@ version = "0.0.1"
 dependencies = [
  "api_version",
  "async-stream 0.2.0",
+ "async-trait",
  "backtrace",
  "backup",
  "builtin_dfs",
@@ -10926,6 +10927,8 @@ dependencies = [
  "cc",
  "clap 2.34.0",
  "cloud_server",
+ "cloud_worker",
+ "kvengine",
  "serde_json",
  "tikv",
  "time 0.1.43",
