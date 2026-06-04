@@ -506,6 +506,23 @@ fn columnar_input_file_meta(t: &ColumnarFile, level: u8) -> FileMeta {
     }
 }
 
+/// Build a `FileMeta` for an FTS packed input file (L0 or L1). Goes
+/// through `FileMeta::from_fts_l*_file` so the on-disk PB shape and the
+/// in-memory `FileMeta` shape stay in sync.
+fn fts_packed_input_file_meta(t: &PackedFile, level: u8) -> FileMeta {
+    let info = t.build_info();
+    match level {
+        0 => FileMeta::from_fts_l0_file(&info),
+        1 => FileMeta::from_fts_l1_file(&info),
+        _ => unreachable!("FTS packed files only exist at L0/L1, got L{level}"),
+    }
+}
+
+/// Build a `FileMeta` for an FTS dedicated input file (L2).
+fn fts_dedicated_input_file_meta(t: &EDedicatedFile) -> FileMeta {
+    FileMeta::from_fts_l2_file(&t.build_info())
+}
+
 impl CompactionRequest {
     pub fn inner_start(&self) -> InnerKey<'_> {
         InnerKey::from_outer_key(&self.outer_start)
@@ -2836,18 +2853,27 @@ impl Engine {
         };
 
         let mut total_size: u64 = levels.l0().iter().map(|file| file.file().size()).sum();
+        // FileMeta entries for `CompactionRequest::input_files`. FTS
+        // packed inputs (L0 + selected L1) are IA-eligible on the worker.
+        let mut input_metas: Vec<(u64, FileMeta)> = vec![];
+        for file in levels.l0() {
+            input_metas.push((file.id(), fts_packed_input_file_meta(file, 0)));
+        }
         if !plan.l1_file_ids.is_empty() {
             let l1_set: HashSet<u64> = plan.l1_file_ids.iter().copied().collect();
-            total_size += levels
-                .l1()
-                .iter()
-                .filter(|file| l1_set.contains(&file.id()))
-                .map(|file| file.file().size())
-                .sum::<u64>();
+            for file in levels.l1() {
+                if l1_set.contains(&file.id()) {
+                    total_size += file.file().size();
+                    input_metas.push((file.id(), fts_packed_input_file_meta(file, 1)));
+                }
+            }
         }
 
         let mut req = self.new_compact_request_with_shard(shard);
         req.input_size = total_size;
+        for (id, file_meta) in input_metas {
+            req.add_input_file(id, file_meta);
+        }
 
         info!(
             "{} trigger FTS L0 compact", tag;
@@ -2876,18 +2902,18 @@ impl Engine {
 
         let file_id_set: HashSet<u64> = file_ids.iter().copied().collect();
         let shard_data = shard.get_data();
-        let total_size = shard_data
-            .fts_levels
-            .l2()
-            .get(&lp_key)
-            .map(|files| {
-                files
-                    .iter()
-                    .filter(|file| file_id_set.contains(&file.id()))
-                    .map(|file| file.file().size())
-                    .sum()
-            })
-            .unwrap_or(0);
+        // FileMeta entries for `CompactionRequest::input_files`. FTS L2
+        // dedicated inputs are IA-eligible on the worker.
+        let mut input_metas: Vec<(u64, FileMeta)> = vec![];
+        let mut total_size: u64 = 0;
+        if let Some(files) = shard_data.fts_levels.l2().get(&lp_key) {
+            for file in files {
+                if file_id_set.contains(&file.id()) {
+                    total_size += file.file().size();
+                    input_metas.push((file.id(), fts_dedicated_input_file_meta(file)));
+                }
+            }
+        }
         drop(shard_data);
 
         let plan = FtsCompactL2Update {
@@ -2899,6 +2925,9 @@ impl Engine {
 
         let mut req = self.new_compact_request_with_shard(shard);
         req.input_size = total_size;
+        for (id, file_meta) in input_metas {
+            req.add_input_file(id, file_meta);
+        }
         req.compaction_tp = CompactionType::FtsCompactL2(plan.clone());
 
         info!(
@@ -2918,7 +2947,7 @@ impl Engine {
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
 
-        let (file_ids, total_size) = {
+        let (file_ids, total_size, input_metas) = {
             let shard_data = shard.get_data();
             let files = shard_data.fts_levels.l2().get(&lp_key)?;
             if files.is_empty() {
@@ -2936,7 +2965,13 @@ impl Engine {
 
             let file_ids = files.iter().map(|f| f.id()).collect::<Vec<u64>>();
             let total_size = files.iter().map(|f| f.file().size()).sum::<u64>();
-            (file_ids, total_size)
+            // FileMeta entries for `CompactionRequest::input_files`. FTS
+            // L2 dedicated inputs are IA-eligible on the worker.
+            let input_metas: Vec<(u64, FileMeta)> = files
+                .iter()
+                .map(|f| (f.id(), fts_dedicated_input_file_meta(f)))
+                .collect();
+            (file_ids, total_size, input_metas)
         };
 
         if file_ids.is_empty() {
@@ -2952,6 +2987,9 @@ impl Engine {
 
         let mut req = self.new_compact_request_with_shard(shard);
         req.input_size = total_size;
+        for (id, file_meta) in input_metas {
+            req.add_input_file(id, file_meta);
+        }
         req.compaction_tp = CompactionType::FtsCompactL2(plan.clone());
 
         info!(
