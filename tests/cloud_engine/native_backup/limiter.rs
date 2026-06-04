@@ -168,13 +168,12 @@ fn test_restore_keyspace_throughput_limit() {
     // files or a more fragmented local layout, so the upper bound is loose (10x)
     // to absorb that drift while still catching gross regressions.
     let delta_not_calibrated = restore_once_with_threshold(u64::MAX);
+    let expected = (TARGET_RESTORED_BYTES / 2)..=(TARGET_RESTORED_BYTES * 10);
     assert!(
-        delta_not_calibrated >= TARGET_RESTORED_BYTES / 2
-            && delta_not_calibrated <= TARGET_RESTORED_BYTES * 10,
-        "restored metric delta out of range, delta={}, expected ~[{},{}]",
+        expected.contains(&delta_not_calibrated),
+        "restored metric delta out of range, delta={}, expected ~{:?}",
         delta_not_calibrated,
-        TARGET_RESTORED_BYTES / 2,
-        TARGET_RESTORED_BYTES * 10,
+        expected,
     );
 
     // Condition 2: enable requesting store files for calibration. Recent
