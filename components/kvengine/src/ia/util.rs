@@ -901,4 +901,55 @@ mod tests {
         assert_eq!(options.transition_max_regions, TRANSITION_MAX_REGIONS_DEF);
         assert_eq!(options.transition_wait_timeout, TRANSITION_WAIT_TIMEOUT_DEF);
     }
+
+    /// `IaManagerType::default()` must be `DiskBased` so legacy cop-pod
+    /// TOML configs (which omit `manager-type`) deserialize unchanged.
+    /// The kebab-case JSON form is what the worker config uses on the
+    /// wire.
+    #[test]
+    fn test_ia_manager_type_default_and_serde() {
+        assert_eq!(IaManagerType::default(), IaManagerType::DiskBased);
+        assert_eq!(
+            serde_json::from_str::<IaManagerType>("\"disk-based\"").unwrap(),
+            IaManagerType::DiskBased
+        );
+        assert_eq!(
+            serde_json::from_str::<IaManagerType>("\"memory-only\"").unwrap(),
+            IaManagerType::MemoryOnly
+        );
+        assert_eq!(
+            serde_json::to_string(&IaManagerType::DiskBased).unwrap(),
+            "\"disk-based\""
+        );
+        assert_eq!(
+            serde_json::to_string(&IaManagerType::MemoryOnly).unwrap(),
+            "\"memory-only\""
+        );
+    }
+
+    /// `IaConfig::to_manager_options_with_capacity` is the new entry
+    /// point used by the worker startup path (`MemoryOnly` pods skip
+    /// `MemoryAndDiskCap`). Verify it threads the supplied capacity
+    /// through `IaCapacity::build_options`: MemoryCap leaves
+    /// `main_queue.paths` empty (so the `LocalStore` factory at
+    /// `new_local_store` selects `LocalMemoryStore`); MemoryAndDiskCap
+    /// fills it with the supplied dirs.
+    #[test]
+    fn test_to_manager_options_with_capacity() {
+        let cfg = IaConfig::default();
+        let mem_only = cfg
+            .to_manager_options_with_capacity(IaCapacity::MemoryCap(1024.into()))
+            .unwrap();
+        assert!(
+            mem_only.main_queue.paths.is_empty(),
+            "MemoryCap must leave main_queue.paths empty so the LocalStore factory picks LocalMemoryStore"
+        );
+        assert!(mem_only.small_queue.paths.is_empty());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let disk_based = cfg
+            .to_manager_options(vec![tmp.path().to_path_buf()])
+            .unwrap();
+        assert_eq!(disk_based.main_queue.paths, vec![tmp.path().to_path_buf()]);
+    }
 }

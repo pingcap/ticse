@@ -18,7 +18,7 @@ use hyper::{
     service::{make_service_fn, service_fn},
 };
 use kvengine::{
-    CURRENT_COMPACTOR_VERSION, CompactionCtx, CompactionRequest, CompactionType,
+    CURRENT_COMPACTOR_VERSION, CompactionCtx, CompactionRequest, CompactionType, FileMeta,
     INCOMPATIBLE_COMPACTOR_ERROR_CODE, IdAllocator, SnapAccess,
     compaction::remote_compaction_can_use_ia,
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
@@ -247,6 +247,23 @@ where
     }
 }
 
+/// Per-file size approximation used by the compaction memory budget.
+///
+/// `FileMeta` carries no `size` field on the wire (we deliberately avoid
+/// adding one because it would grow `ShardMeta` persistence). For L0 SST
+/// inputs we use the manifest-known `l0_size`; for L1+ SST and Blob
+/// inputs we use `table_meta_off`, which is the byte offset of the
+/// meta-tail region — so it understates the true file size by the
+/// meta-tail length (~0.1-0.5%). That is well within the worker's safety
+/// margin and is documented in the plan (§5).
+fn file_approximate_size(file_meta: &FileMeta) -> u64 {
+    if file_meta.is_l0_sst_with_size() {
+        file_meta.l0_size as u64
+    } else {
+        file_meta.table_meta_off as u64
+    }
+}
+
 async fn handle_compaction(
     ctx: Arc<Context>,
     req: Request<Body>,
@@ -364,10 +381,10 @@ async fn execute_remote_compaction(
     //
     // Eligibility uses the SAME predicate as the worker dispatch in
     // `load_table_files` / `load_blob_tables`, so the budget can never
-    // under-reserve. Per-file size is approximated via `FileMeta`'s
-    // `l0_size` or `table_meta_off`; the latter understates true size by
-    // the meta-tail length (~0.1-0.5%) — well within the worker safety
-    // margin.
+    // under-reserve. Per-file size comes from `file_approximate_size`
+    // (`l0_size` for L0, `table_meta_off` for L1+/Blob); the latter
+    // understates true size by the meta-tail length (~0.1-0.5%) — well
+    // within the worker safety margin.
     //
     // When `input_files` is empty (legacy server with no IA metadata) this
     // formula collapses to the historical `input_size * 2`.
@@ -375,13 +392,7 @@ async fn execute_remote_compaction(
         .input_files
         .values()
         .filter(|file_meta| remote_compaction_can_use_ia(file_meta))
-        .map(|file_meta| {
-            if file_meta.is_l0_sst_with_size() {
-                file_meta.l0_size as u64
-            } else {
-                file_meta.table_meta_off as u64
-            }
-        })
+        .map(file_approximate_size)
         .sum();
     let non_ia_input = comp_req.input_size.saturating_sub(ia_subtracted);
     let request_size = comp_req.input_size.saturating_add(non_ia_input);

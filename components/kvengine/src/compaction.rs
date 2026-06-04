@@ -3923,7 +3923,10 @@ async fn load_table_files_from_dfs_with_ia(
     let mut tasks = Vec::with_capacity(tbl_ids.len());
     for &id in tbl_ids {
         let afs = fs.clone();
-        let ia_branch = match (ia_ctx, input_files.get(&id)) {
+        // `ia_dispatch` is `Some(...)` when this id is eligible for IA
+        // and the worker has IA enabled; otherwise we fall through to
+        // the legacy `InMemFile` whole-file download.
+        let ia_dispatch = match (ia_ctx, input_files.get(&id)) {
             (IaCtx::Enabled(ia_mgr, _), Some(file_meta))
                 if remote_compaction_can_use_ia(file_meta) =>
             {
@@ -3932,7 +3935,7 @@ async fn load_table_files_from_dfs_with_ia(
             _ => None,
         };
         let task = fs.get_runtime().spawn(async move {
-            match ia_branch {
+            match ia_dispatch {
                 Some((ia_mgr, file_meta)) => {
                     let meta_bytes = IaFile::prepare_table_meta_in_memory(
                         id,
@@ -3951,23 +3954,23 @@ async fn load_table_files_from_dfs_with_ia(
                             box_err!("load_table_files_from_dfs_with_ia open ia_file: {:?}", e)
                         },
                     )?;
-                    Ok::<_, Error>((id, Arc::new(ia_file) as Arc<dyn File>))
+                    Ok::<_, Error>(Arc::new(ia_file) as Arc<dyn File>)
                 }
                 None => {
                     let data = afs.read_file(id, opts).await.map_err(Error::DfsError)?;
-                    Ok((id, Arc::new(InMemFile::new(id, data)) as Arc<dyn File>))
+                    Ok(Arc::new(InMemFile::new(id, data)) as Arc<dyn File>)
                 }
             }
         });
         tasks.push(task);
     }
-    let results: Vec<(u64, Arc<dyn File>)> = try_join_all(tasks)
+    // `try_join_all` preserves spawn order, so the output is already in
+    // `tbl_ids` order — no HashMap re-index needed.
+    let files: Vec<Arc<dyn File>> = try_join_all(tasks)
         .await
         .map_err(|e| -> Error { box_err!("load_table_files_from_dfs_with_ia: {:?}", e) })?
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
-    let by_id: HashMap<u64, Arc<dyn File>> = results.into_iter().collect();
-    let files: Vec<Arc<dyn File>> = tbl_ids.iter().map(|id| by_id[id].clone()).collect();
     debug_assert_eq!(files.len(), tbl_ids.len());
     Ok(files)
 }
@@ -4024,7 +4027,7 @@ async fn load_blob_tables(
     let mut tasks = Vec::with_capacity(blob_table_ids.len());
     for &id in blob_table_ids {
         let afs = fs.clone();
-        let ia_branch = match (ia_ctx, input_files.get(&id)) {
+        let ia_dispatch = match (ia_ctx, input_files.get(&id)) {
             (IaCtx::Enabled(ia_mgr, _), Some(file_meta))
                 if remote_compaction_can_use_ia(file_meta) =>
             {
@@ -4033,7 +4036,7 @@ async fn load_blob_tables(
             _ => None,
         };
         let task = fs.get_runtime().spawn(async move {
-            match ia_branch {
+            match ia_dispatch {
                 Some((ia_mgr, file_meta)) => {
                     let blob_opts = opts.with_type(FileType::Blob);
                     let meta_bytes = IaFile::prepare_table_meta_in_memory(
@@ -8431,6 +8434,63 @@ mod tests {
             let bt = map.get(&id).expect("blob table missing");
             assert!(bt.is_sync(), "id {id}: preloaded blob tables are sync");
         }
+    }
+
+    /// `blob_input_file_meta` fills `file_type = Blob` and copies
+    /// `meta_offset` from the BlobTable. Combined with the truth table
+    /// this is what makes the worker route the blob through IA.
+    #[test]
+    fn test_blob_input_file_meta() {
+        use crate::table::{InnerKey, NO_COMPRESSION, Value, blobtable::builder::BlobTableBuilder};
+        const BLOB_BLOCK_SIZE: u32 = 32 * 1024;
+        let mut builder = BlobTableBuilder::new(7, NO_COMPRESSION, 0, 0, BLOB_BLOCK_SIZE, None);
+        let encoded = Value::encode_buf(0, &[0], 0, b"x");
+        builder
+            .add(
+                InnerKey::from_inner_buf(b"k"),
+                &Value::decode(encoded.as_slice()),
+            )
+            .unwrap();
+        let bt = BlobTable::from_bytes(builder.finish()).unwrap();
+        let file_meta = blob_input_file_meta(&bt);
+        assert_eq!(file_meta.file_type, FileType::Blob);
+        assert_eq!(file_meta.table_meta_off, bt.meta_offset());
+        assert_eq!(file_meta.cf, 0);
+        assert_eq!(file_meta.level, 0);
+        assert_eq!(file_meta.l0_size, 0);
+        // Sanity: the produced meta must pass the dispatch predicate so
+        // the worker actually routes this blob through IA.
+        assert!(remote_compaction_can_use_ia(&file_meta));
+    }
+
+    /// `sst_input_file_meta` copies `cf` / `level` from the caller's
+    /// loop scope and pulls `smallest` / `biggest` / `meta_offset` from
+    /// the SsTable. We feed a tiny built SST and verify the output meta
+    /// passes the dispatch predicate at WRITE_CF L1+.
+    #[test]
+    fn test_sst_input_file_meta() {
+        use crate::table::{
+            ChecksumType, InnerKey, NO_COMPRESSION, Value,
+            file::InMemFile,
+            sstable::{BlockCache, builder::Builder},
+        };
+        let mut builder = Builder::new(11, 4096, NO_COMPRESSION, 0, ChecksumType::default(), None);
+        let key = b"some-key";
+        let value = Value::decode(Value::encode_buf(0, &[0], 1, b"v").as_slice());
+        builder
+            .add(InnerKey::from_inner_buf(key), &value, None)
+            .unwrap();
+        let mut buf = Vec::with_capacity(builder.estimated_size());
+        builder.finish(0, &mut buf).unwrap();
+        let file = Arc::new(InMemFile::new(11, Bytes::from(buf)));
+        let sst = SsTable::new(file, BlockCache::None, None).unwrap();
+        let file_meta = sst_input_file_meta(&sst, WRITE_CF as i8, 2);
+        assert_eq!(file_meta.file_type, FileType::Sst);
+        assert_eq!(file_meta.cf, WRITE_CF as i8);
+        assert_eq!(file_meta.level, 2);
+        assert_eq!(file_meta.table_meta_off, sst.meta_offset());
+        assert_eq!(file_meta.l0_size, 0);
+        assert!(remote_compaction_can_use_ia(&file_meta));
     }
 
     /// `add_input_file` overwrites prior entry for the same id (last write

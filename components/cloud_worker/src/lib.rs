@@ -1193,4 +1193,53 @@ mod tests {
         let cfg: Config = toml::from_str(toml).unwrap();
         assert_eq!(cfg.cop_block_cache_size, ReadableSize::gb(1));
     }
+
+    /// `is_ia_enabled` is the gate that decides whether `create_ia_ctx`
+    /// returns `Enabled` or `Disabled`. V1 splits the predicate into
+    /// two branches depending on `IaConfig.manager_type`; this pins
+    /// every transition so a future config refactor cannot silently
+    /// re-enable IA on a misconfigured pod or disable it on a
+    /// correctly-configured cop pod.
+    #[test]
+    fn test_is_ia_enabled_truth_table() {
+        // `mem_cap == 0` short-circuits in either mode.
+        let mut cfg = Config::default();
+        cfg.ia.mem_cap = 0.into();
+        cfg.ia.disk_cap = 1024.into();
+        cfg.ia.manager_type = IaManagerType::DiskBased;
+        cfg.addr = "127.0.0.1:0".into();
+        cfg.data_dir = "/tmp/x".into();
+        assert!(!cfg.is_ia_enabled(), "mem_cap == 0 must disable IA");
+        cfg.ia.manager_type = IaManagerType::MemoryOnly;
+        assert!(
+            !cfg.is_ia_enabled(),
+            "mem_cap == 0 must disable IA even on MemoryOnly"
+        );
+
+        // DiskBased: requires cop, data_dir, mem_cap, disk_cap all set.
+        let mut cfg = Config::default();
+        cfg.ia.mem_cap = 1024.into();
+        cfg.ia.disk_cap = 1024.into();
+        cfg.ia.manager_type = IaManagerType::DiskBased;
+        assert!(
+            !cfg.is_ia_enabled(),
+            "DiskBased needs cop addr and data_dir"
+        );
+        cfg.addr = "127.0.0.1:0".into();
+        assert!(!cfg.is_ia_enabled(), "DiskBased still needs data_dir");
+        cfg.data_dir = "/tmp/x".into();
+        assert!(cfg.is_ia_enabled(), "DiskBased ready");
+        cfg.ia.disk_cap = 0.into();
+        assert!(!cfg.is_ia_enabled(), "DiskBased needs disk_cap > 0");
+
+        // MemoryOnly: only mem_cap > 0 is required; addr / data_dir /
+        // disk_cap are ignored.
+        let mut cfg = Config::default();
+        cfg.ia.mem_cap = 1024.into();
+        cfg.ia.manager_type = IaManagerType::MemoryOnly;
+        assert!(
+            cfg.is_ia_enabled(),
+            "MemoryOnly needs only mem_cap > 0, no cop / data_dir / disk_cap"
+        );
+    }
 }
