@@ -74,7 +74,7 @@ impl Ord for KeyEntry {
     }
 }
 
-struct MergedIterator<I> {
+pub struct MergedIterator<I> {
     iters: Vec<(CfName, I)>,
     heap: BinaryHeap<KeyEntry>,
 }
@@ -83,7 +83,7 @@ impl<I> MergedIterator<I>
 where
     I: Iterator,
 {
-    fn new<E: KvEngine>(
+    pub fn new<E: KvEngine>(
         db: &E,
         cfs: &[CfName],
         start_key: &[u8],
@@ -113,7 +113,7 @@ where
         Ok(MergedIterator { iters, heap })
     }
 
-    fn next(&mut self) -> Option<KeyEntry> {
+    pub fn next(&mut self) -> Option<KeyEntry> {
         let pos = match self.heap.peek() {
             None => return None,
             Some(e) => e.pos,

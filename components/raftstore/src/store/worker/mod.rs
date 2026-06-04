@@ -12,7 +12,7 @@ mod raftlog_gc;
 mod read;
 mod refresh_config;
 mod region;
-mod split_check;
+pub mod split_check;
 mod split_config;
 mod split_controller;
 

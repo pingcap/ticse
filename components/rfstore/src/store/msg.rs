@@ -19,6 +19,7 @@ use raft_proto::eraftpb;
 use raftstore::store::{
     fsm::ChangeObserver,
     local_metrics::{RaftMetrics, TimeTracker},
+    Bucket, BucketRange,
 };
 use smallvec::{smallvec, SmallVec};
 use strum::{EnumCount, EnumVariantNames};
@@ -750,7 +751,24 @@ pub enum CasualMessage {
         callback: Callback,
     },
     ClearColumnar,
+    RefreshRegionBuckets {
+        region_epoch: metapb::RegionEpoch,
+        buckets: Vec<Bucket>,
+        bucket_ranges: Option<Vec<BucketRange>>,
+        cb: Callback,
+    },
     TriggerRefreshShardStates,
+
+    /// Approximate size of target region. This message can only be sent by
+    /// split-check thread.
+    RegionApproximateSize {
+        size: u64,
+    },
+
+    /// Approximate key count of target region.
+    RegionApproximateKeys {
+        keys: u64,
+    },
 }
 
 impl fmt::Debug for CasualMessage {
@@ -798,8 +816,21 @@ impl fmt::Debug for CasualMessage {
             CasualMessage::ClearColumnar => {
                 write!(fmt, "clear columnar",)
             }
+            CasualMessage::RefreshRegionBuckets { region_epoch, .. } => {
+                write!(
+                    fmt,
+                    "refresh region buckets version={}",
+                    region_epoch.version
+                )
+            }
             CasualMessage::TriggerRefreshShardStates => {
                 write!(fmt, "trigger refresh shard states")
+            }
+            CasualMessage::RegionApproximateSize { size } => {
+                write!(fmt, "Region's approximate size [size: {:?}]", size)
+            }
+            CasualMessage::RegionApproximateKeys { keys } => {
+                write!(fmt, "Region's approximate keys [keys: {:?}]", keys)
             }
         }
     }

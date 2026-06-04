@@ -7,6 +7,7 @@ mod metrics;
 mod pd;
 mod read;
 pub mod schema;
+pub mod split_check;
 mod split_validator;
 
 pub use self::{

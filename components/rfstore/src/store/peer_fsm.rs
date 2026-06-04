@@ -31,12 +31,16 @@ use kvproto::{
     raft_serverpb::{ExtraMessageType, PeerState, RaftMessage},
 };
 use parking_lot::RwLockWriteGuard;
+use pd_client::{new_bucket_stats, BucketMeta, BucketStat};
 use protobuf::Message;
 use raft::{self, eraftpb::MessageType, GetEntriesContext, Storage};
 use raft_proto::eraftpb;
-use raftstore::store::{
-    fsm::{new_read_index_request, ChangeObserver},
-    util, LocksStatus,
+use raftstore::{
+    coprocessor::RegionChangeEvent,
+    store::{
+        fsm::{new_read_index_request, ChangeObserver},
+        util, BucketRange, LocksStatus,
+    },
 };
 use schema::schema::StorageClass;
 use strum::{EnumCount, VariantNames};
@@ -73,9 +77,9 @@ use crate::{
         util::KeysInfoFormatter,
         ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, CustomRaftLogType, Engines,
         MsgApplyResult, MsgRegistration, PdTask, PeerMsg, PersistReady, RaftApplyState,
-        RaftCommand, RaftContext, ReadIndexContext, SignificantMsg, SnapState, StoreMeta, StoreMsg,
-        Ticker, TrimOverBoundParameter, PEER_TICK_CHECK_LONG, PEER_TICK_MAINTENANCE,
-        PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC,
+        RaftCommand, RaftContext, ReadIndexContext, ReadProgress, SignificantMsg, SnapState,
+        StoreMeta, StoreMsg, Ticker, TrimOverBoundParameter, PEER_TICK_CHECK_LONG,
+        PEER_TICK_MAINTENANCE, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC,
         PEER_TICK_REACTIVATE_MEMORY_LOCK, PEER_TICK_SPLIT_CHECK, RAFT_INIT_LOG_INDEX,
     },
     DiscardReason, Error, RaftStoreRouter, Result, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG,
@@ -332,7 +336,21 @@ impl<'a> PeerMsgHandler<'a> {
                 callback,
             } => self.on_check_leader(shard_ver, callback),
             CasualMessage::ClearColumnar => self.on_clear_columnar(),
+            CasualMessage::RefreshRegionBuckets {
+                region_epoch,
+                buckets,
+                bucket_ranges,
+                cb,
+            } => {
+                self.on_refresh_region_buckets(region_epoch, buckets, bucket_ranges, None, cb);
+            }
             CasualMessage::TriggerRefreshShardStates => self.on_trigger_refresh_shard_states(),
+            CasualMessage::RegionApproximateSize { size } => {
+                self.on_approximate_region_size(size);
+            }
+            CasualMessage::RegionApproximateKeys { keys } => {
+                self.on_approximate_region_keys(keys);
+            }
         }
     }
 
@@ -1501,6 +1519,57 @@ impl<'a> PeerMsgHandler<'a> {
         });
     }
 
+    // generate bucket range list to run split-check (to further split buckets)
+    #[allow(dead_code)]
+    fn gen_bucket_range_for_update(&self) -> Option<Vec<BucketRange>> {
+        if !self.ctx.cfg.enable_region_bucket {
+            return None;
+        }
+        let region_buckets = self.fsm.peer.buckets.as_ref()?;
+        let stats = &region_buckets.stats;
+        let keys = &region_buckets.meta.keys;
+
+        let empty_last_keys = vec![];
+        let empty_last_stats = metapb::BucketStats::default();
+        let (last_keys, last_stats, stats_reset) = self
+            .fsm
+            .peer
+            .last_region_buckets
+            .as_ref()
+            .map(|b| {
+                (
+                    &b.meta.keys,
+                    &b.stats,
+                    region_buckets.create_time != b.create_time,
+                )
+            })
+            .unwrap_or((&empty_last_keys, &empty_last_stats, false));
+
+        let mut bucket_ranges = vec![];
+        let mut j = 0;
+        assert_eq!(keys.len(), stats.write_bytes.len() + 1);
+        for i in 0..stats.write_bytes.len() {
+            let mut diff_in_bytes = stats.write_bytes[i];
+            while j < last_keys.len() && keys[i] > last_keys[j] {
+                j += 1;
+            }
+            if j < last_keys.len() && keys[i] == last_keys[j] {
+                if !stats_reset {
+                    diff_in_bytes -= last_stats.write_bytes[j];
+                }
+                j += 1;
+            }
+
+            // if the bucket's write_bytes exceed half of the configured region_bucket_size,
+            // add it to the bucket_ranges for checking update
+            let bucket_update_diff_size_threshold = self.ctx.cfg.region_bucket_size.0 / 2;
+            if diff_in_bytes >= bucket_update_diff_size_threshold {
+                bucket_ranges.push(BucketRange(keys[i].clone(), keys[i + 1].clone()));
+            }
+        }
+        Some(bucket_ranges)
+    }
+
     pub(crate) fn on_schedule_half_split_region(
         &mut self,
         region_epoch: RegionEpoch,
@@ -1563,6 +1632,19 @@ impl<'a> PeerMsgHandler<'a> {
                 "peer_id" => self.fsm.peer_id(),
             );
         }
+    }
+
+    fn on_approximate_region_size(&mut self, size: u64) {
+        self.peer.peer_stat.approximate_size = size;
+        self.ticker.schedule(PEER_TICK_SPLIT_CHECK);
+        self.ticker.schedule(PEER_TICK_PD_HEARTBEAT);
+        fail::fail_point!("on_approximate_region_size");
+    }
+
+    fn on_approximate_region_keys(&mut self, keys: u64) {
+        self.peer.peer_stat.approximate_keys = keys;
+        self.ticker.schedule(PEER_TICK_SPLIT_CHECK);
+        self.ticker.schedule(PEER_TICK_PD_HEARTBEAT);
     }
 
     fn on_split_region_check_tick(&mut self) -> bool /* should_split */ {
@@ -2248,6 +2330,166 @@ impl<'a> PeerMsgHandler<'a> {
             }
         }));
         self.propose_raft_command(cmd, TraceContext::default(), cb, None);
+    }
+
+    fn on_refresh_region_buckets(
+        &mut self,
+        region_epoch: kvproto::metapb::RegionEpoch,
+        mut buckets: Vec<raftstore::store::Bucket>,
+        bucket_ranges: Option<Vec<raftstore::store::BucketRange>>,
+        store_meta: Option<&mut crate::store::StoreMeta>,
+        _cb: Callback,
+    ) {
+        // bucket version layout
+        //   term       logical counter
+        // |-----------|-----------|
+        //  high bits     low bits
+        // term: given 10s election timeout, the 32 bit means 1362 year running time
+        let gen_bucket_version = |term, current_version| {
+            let current_version_term = current_version >> 32;
+            let bucket_version: u64 = if current_version_term == term {
+                current_version + 1
+            } else {
+                if term > u32::MAX.into() {
+                    error!(
+                        "unexpected term {} more than u32::MAX. Bucket version will be backward.",
+                        term
+                    );
+                }
+                term << 32
+            };
+            bucket_version
+        };
+
+        let region = self.fsm.peer.region();
+        if util::is_epoch_stale(&region_epoch, region.get_region_epoch()) {
+            info!(
+                "receive a stale refresh region bucket message";
+                "region_id" => self.fsm.region_id(),
+                "peer_id" => self.fsm.peer_id(),
+                "epoch" => ?region_epoch,
+                "current_epoch" => ?region.get_region_epoch(),
+            );
+
+            return;
+        }
+
+        let mut current_version = self
+            .fsm
+            .peer
+            .buckets
+            .as_ref()
+            .map(|b| b.meta.version)
+            .unwrap_or_default();
+        if current_version == 0 {
+            current_version = self
+                .fsm
+                .peer
+                .last_region_buckets
+                .as_ref()
+                .map(|b| b.meta.version)
+                .unwrap_or_default();
+        }
+        let mut region_buckets: BucketStat;
+        if let Some(bucket_ranges) = bucket_ranges {
+            assert_eq!(buckets.len(), bucket_ranges.len());
+            let mut i = 0;
+            region_buckets = self.fsm.peer.buckets.clone().unwrap();
+            let mut meta = (*region_buckets.meta).clone();
+            if !buckets.is_empty() {
+                meta.version = gen_bucket_version(self.fsm.peer.term(), current_version);
+            }
+            meta.region_epoch = region_epoch;
+            for (bucket, bucket_range) in buckets.into_iter().zip(bucket_ranges) {
+                while i < meta.keys.len() && meta.keys[i] != bucket_range.0 {
+                    i += 1;
+                }
+                assert!(i != meta.keys.len());
+                // the bucket size is small and does not have split keys,
+                // then it should be merged with its left neighbor
+                let region_bucket_merge_size = self
+                    .ctx
+                    .global
+                    .coprocessor_host
+                    .cfg
+                    .region_bucket_merge_size_ratio
+                    * (self.ctx.global.coprocessor_host.cfg.region_bucket_size.0 as f64);
+                if bucket.keys.is_empty() && bucket.size <= (region_bucket_merge_size as u64) {
+                    meta.sizes[i] = bucket.size;
+                    // i is not the last entry (which is end key)
+                    assert!(i < meta.keys.len() - 1);
+                    // the region has more than one bucket
+                    // and the left neighbor + current bucket size is not very big
+                    if meta.keys.len() > 2
+                        && i != 0
+                        && meta.sizes[i - 1] + bucket.size
+                            < self.ctx.global.coprocessor_host.cfg.region_bucket_size.0 * 2
+                    {
+                        // bucket is too small
+                        region_buckets.left_merge(i);
+                        meta.left_merge(i);
+                        continue;
+                    }
+                } else {
+                    // update size
+                    meta.sizes[i] = bucket.size / (bucket.keys.len() + 1) as u64;
+                    // insert new bucket keys (split the original bucket)
+                    for bucket_key in bucket.keys {
+                        i += 1;
+                        region_buckets.split(i);
+                        meta.split(i, bucket_key);
+                    }
+                }
+                i += 1;
+            }
+            region_buckets.meta = Arc::new(meta);
+        } else {
+            debug!(
+                "refresh_region_buckets re-generates buckets";
+                "region_id" => self.fsm.region_id(),
+            );
+            assert_eq!(buckets.len(), 1);
+            let bucket_keys = buckets.pop().unwrap().keys;
+            let bucket_count = bucket_keys.len() + 1;
+
+            let mut meta = BucketMeta {
+                region_id: self.fsm.region_id(),
+                region_epoch,
+                version: gen_bucket_version(self.fsm.peer.term(), current_version),
+                keys: bucket_keys,
+                sizes: vec![
+                    self.ctx.global.coprocessor_host.cfg.region_bucket_size.0;
+                    bucket_count
+                ],
+            };
+            meta.keys.insert(0, region.get_start_key().to_vec());
+            meta.keys.push(region.get_end_key().to_vec());
+
+            let stats = new_bucket_stats(&meta);
+            region_buckets = BucketStat::new(Arc::new(meta), stats);
+        }
+
+        let buckets_count = region_buckets.meta.keys.len() - 1;
+        self.ctx.global.coprocessor_host.on_region_changed(
+            region,
+            RegionChangeEvent::UpdateBuckets(buckets_count),
+            self.fsm.peer.get_role(),
+        );
+        let old_region_buckets = self.fsm.peer.buckets.replace(region_buckets);
+        self.fsm.peer.last_region_buckets = old_region_buckets;
+        if let Some(store_meta) = store_meta {
+            if let Some(mut reader) = store_meta.readers.get_mut(&self.fsm.region_id()) {
+                reader.update(ReadProgress::region_buckets(
+                    self.fsm.peer.buckets.as_ref().unwrap().meta.clone(),
+                ));
+            }
+        }
+        debug!(
+            "finished on_refresh_region_buckets";
+            "region_id" => self.fsm.region_id(),
+            "buckets count" => buckets_count,
+            "buckets size" => ?self.fsm.peer.buckets.as_ref().unwrap().meta.sizes,
+        );
     }
 
     fn on_trigger_refresh_shard_states(&mut self) {
