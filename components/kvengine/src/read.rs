@@ -1810,7 +1810,6 @@ impl SnapAccessCore {
         });
         if readers.is_empty()
             && !has_non_l2_columnar
-            && !has_filter
             && ann_query.is_none()
             && allow_pack_clean_read
             && columns_allow_pack_clean_read(columns)
@@ -1829,6 +1828,7 @@ impl SnapAccessCore {
                     schema_to_read,
                     read_ts,
                     self.encryption_key.clone(),
+                    filter_op.clone(),
                 ))));
             }
         }

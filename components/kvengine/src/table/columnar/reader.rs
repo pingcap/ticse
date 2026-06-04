@@ -2535,6 +2535,7 @@ pub(crate) struct ColumnarPackCleanReader {
     files: Vec<ColumnarFile>,
     read_ts: u64,
     encryption_key: Option<EncryptionKey>,
+    filter_op: Option<FilterOperator>,
     segments: Vec<ColumnarPackReadSegment>,
     segment_idx: usize,
 }
@@ -2544,12 +2545,23 @@ enum ColumnarPackReadSegment {
     Normal(ColumnarMvccReader),
 }
 
+fn pack_filter_result(
+    filter_op: Option<&FilterOperator>,
+    table_meta: &TableMeta,
+    pack_idx: usize,
+) -> FilterOpResult {
+    filter_op
+        .map(|op| op.rough_check_pack(pack_idx, table_meta))
+        .unwrap_or(FilterOpResult::Some)
+}
+
 impl ColumnarPackCleanReader {
     pub(crate) fn new(
         files: &[ColumnarFile],
         schema: Schema,
         read_ts: u64,
         encryption_key: Option<EncryptionKey>,
+        filter_op: Option<FilterOperator>,
     ) -> Self {
         let files = files
             .iter()
@@ -2561,6 +2573,7 @@ impl ColumnarPackCleanReader {
             files,
             read_ts,
             encryption_key,
+            filter_op,
             segments: vec![],
             segment_idx: 0,
         }
@@ -2587,7 +2600,7 @@ impl ColumnarPackCleanReader {
         Ok((seg_idents, seg_count))
     }
 
-    fn pack_end_handle<'a>(table_meta: &'a TableMeta, pack_idx: usize) -> Option<&'a [u8]> {
+    fn pack_end_handle(table_meta: &TableMeta, pack_idx: usize) -> Option<&[u8]> {
         (pack_idx + 1 < table_meta.handle_index.buf.length())
             .then(|| table_meta.handle_index.buf.get_not_null_value(pack_idx + 1))
     }
@@ -2616,10 +2629,12 @@ impl ColumnarPackCleanReader {
         schema: &Schema,
         read_ts: u64,
         encryption_key: Option<EncryptionKey>,
+        filter_op: Option<FilterOperator>,
         start_handle: i64,
         end_handle: Option<i64>,
     ) -> table::Result<ColumnarPackReadSegment> {
-        let table_reader = ColumnarTableReader::new(file, schema.clone(), None, encryption_key)?;
+        let table_reader =
+            ColumnarTableReader::new(file, schema.clone(), filter_op, encryption_key)?;
         let mut mvcc_reader = ColumnarMvccReader::new(Box::new(table_reader), schema, read_ts);
         mvcc_reader
             .set_int_handle_range(start_handle, end_handle)
@@ -2632,10 +2647,12 @@ impl ColumnarPackCleanReader {
         schema: &Schema,
         read_ts: u64,
         encryption_key: Option<EncryptionKey>,
+        filter_op: Option<FilterOperator>,
         start_handle: &[u8],
         end_handle: &[u8],
     ) -> table::Result<ColumnarPackReadSegment> {
-        let table_reader = ColumnarTableReader::new(file, schema.clone(), None, encryption_key)?;
+        let table_reader =
+            ColumnarTableReader::new(file, schema.clone(), filter_op, encryption_key)?;
         let mut mvcc_reader = ColumnarMvccReader::new(Box::new(table_reader), schema, read_ts);
         mvcc_reader
             .set_handle_range(start_handle, end_handle)
@@ -2648,6 +2665,7 @@ impl ColumnarPackCleanReader {
         schema: Schema,
         read_ts: u64,
         encryption_key: Option<EncryptionKey>,
+        filter_op: Option<FilterOperator>,
         start_handle: i64,
         end_handle: Option<i64>,
     ) -> table::Result<Vec<ColumnarPackReadSegment>> {
@@ -2660,6 +2678,11 @@ impl ColumnarPackCleanReader {
                 let pack_end = Self::pack_end_handle(&table_meta, pack_idx)
                     .map(|mut handle| handle.get_i64_le());
                 if !int_ranges_overlap(start_handle, end_handle, pack_start, pack_end) {
+                    continue;
+                }
+                if pack_filter_result(filter_op.as_ref(), &table_meta, pack_idx)
+                    == FilterOpResult::None
+                {
                     continue;
                 }
                 let full_pack =
@@ -2692,6 +2715,7 @@ impl ColumnarPackCleanReader {
                         &schema,
                         read_ts,
                         encryption_key.clone(),
+                        filter_op.clone(),
                         segment_start,
                         segment_end,
                     )
@@ -2707,6 +2731,7 @@ impl ColumnarPackCleanReader {
         schema: Schema,
         read_ts: u64,
         encryption_key: Option<EncryptionKey>,
+        filter_op: Option<FilterOperator>,
         start_handle: &[u8],
         end_handle: &[u8],
     ) -> table::Result<Vec<ColumnarPackReadSegment>> {
@@ -2718,6 +2743,11 @@ impl ColumnarPackCleanReader {
                 let pack_end = Self::pack_end_handle(&table_meta, pack_idx)
                     .unwrap_or(GLOBAL_COMMON_HANDLE_END);
                 if start_handle >= pack_end || end_handle <= pack_start {
+                    continue;
+                }
+                if pack_filter_result(filter_op.as_ref(), &table_meta, pack_idx)
+                    == FilterOpResult::None
+                {
                     continue;
                 }
                 let full_pack = start_handle <= pack_start && pack_end <= end_handle;
@@ -2749,6 +2779,7 @@ impl ColumnarPackCleanReader {
                         &schema,
                         read_ts,
                         encryption_key.clone(),
+                        filter_op.clone(),
                         segment_start,
                         segment_end,
                     )
@@ -2772,6 +2803,7 @@ impl ColumnarFilterReader for ColumnarPackCleanReader {
             self.schema.clone(),
             self.read_ts,
             self.encryption_key.clone(),
+            self.filter_op.clone(),
             start_handle,
             end_handle,
         )
@@ -2790,6 +2822,7 @@ impl ColumnarFilterReader for ColumnarPackCleanReader {
             self.schema.clone(),
             self.read_ts,
             self.encryption_key.clone(),
+            self.filter_op.clone(),
             start_handle,
             end_handle,
         )
@@ -3047,6 +3080,7 @@ pub mod tests {
 
     use async_trait::async_trait;
     use bytes::Bytes;
+    use codec::number::NumberEncoder;
     use futures::executor::block_on;
     use proptest::{arbitrary::any, proptest};
     use rand::Rng;
@@ -3055,7 +3089,7 @@ pub mod tests {
     use test_util::init_log_for_test;
     use tidb_query_datatype::{
         Collation::Utf8Mb4GeneralCi,
-        FieldTypeTp,
+        FieldTypeAccessor, FieldTypeTp,
         codec::{
             mysql::DecimalEncoder,
             row::v2::encoder_for_test::{Column, RowEncoder},
@@ -3075,6 +3109,7 @@ pub mod tests {
                     new_version_column_info,
                 },
                 columnar::ColumnarFile,
+                filter::TableScanCtx,
                 reader::{ColumnarMvccReader, ColumnarReader, ColumnarTableReader},
             },
             file::{File, FileMmapGuard, InMemFile, MmapData},
@@ -3593,6 +3628,46 @@ pub mod tests {
         assert_eq!(got, expected, "reads: {reads:?}");
     }
 
+    fn build_less_than_filter(schema: &Schema, col_id: i64, val: i64) -> FilterOperator {
+        let col_offset = schema
+            .columns
+            .iter()
+            .position(|col| col.get_column_id() == col_id)
+            .unwrap() as i64;
+
+        let mut col = tipb::Expr::default();
+        col.set_tp(tipb::ExprType::ColumnRef);
+        col.mut_val().write_i64(col_offset).unwrap();
+        col.mut_field_type()
+            .as_mut_accessor()
+            .set_tp(FieldTypeTp::LongLong);
+
+        let mut value = tipb::Expr::default();
+        value.set_tp(tipb::ExprType::Int64);
+        let mut buf = Vec::with_capacity(8);
+        buf.write_i64(val).unwrap();
+        value.set_val(buf);
+        value
+            .mut_field_type()
+            .as_mut_accessor()
+            .set_tp(FieldTypeTp::LongLong);
+
+        let mut cond = tipb::Expr::default();
+        cond.set_tp(tipb::ExprType::ScalarFunc);
+        cond.set_sig(tipb::ScalarFuncSig::LtInt);
+        cond.mut_field_type()
+            .as_mut_accessor()
+            .set_tp(FieldTypeTp::LongLong);
+        cond.mut_children().push(col);
+        cond.mut_children().push(value);
+
+        let mut table_scan = tipb::Executor::default();
+        table_scan
+            .mut_tbl_scan()
+            .set_columns(schema.columns.clone().into());
+        TableScanCtx::new(table_scan, vec![cond]).to_filter_operator()
+    }
+
     #[test]
     fn test_columnar_builder() {
         init_log_for_test();
@@ -3668,12 +3743,58 @@ pub mod tests {
         let version_ranges = column_pack_ranges(&table_meta.version_column);
         counting_file.clear_reads();
 
-        let mut reader = ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None);
+        let mut reader =
+            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None);
         block_on(reader.set_unbounded_handle_range()).unwrap();
         let out = block_on(reader.read_all());
 
         assert_eq!(out.length(), 12);
         for i in 0..12 {
+            assert_eq!(out.columns[0].get_value(i).unwrap().get_i64_le(), i as i64);
+            assert_eq!(
+                out.columns[1].get_value(i).unwrap(),
+                format!("v{i}").as_bytes()
+            );
+        }
+        assert_handle_version_read(
+            &counting_file.reads(),
+            &handle_ranges,
+            &version_ranges,
+            false,
+        );
+    }
+
+    #[test]
+    fn test_pack_clean_reader_applies_filter_pack_pruning() {
+        init_log_for_test();
+        let schema = new_schema(1, false);
+        let block = build_clean_block(&schema, 0, 12, 100);
+        let file = build_columnar_file_from_block(16, &schema, &block, 4, 2);
+        let counting_file = CountingFile::new(file);
+        let columnar_file = ColumnarFile::open(
+            Arc::new(counting_file.clone()),
+            None,
+            ColumnarMetaCache::default(),
+        )
+        .unwrap();
+        let table_meta = columnar_file.get_table(schema.table_id);
+        let handle_ranges = column_pack_ranges(&table_meta.handle_column);
+        let version_ranges = column_pack_ranges(&table_meta.version_column);
+        let filter_op = build_less_than_filter(&schema, 1, 4);
+        counting_file.clear_reads();
+
+        let mut reader = ColumnarPackCleanReader::new(
+            &[columnar_file],
+            schema.clone(),
+            200,
+            None,
+            Some(filter_op),
+        );
+        block_on(reader.set_unbounded_handle_range()).unwrap();
+        let out = block_on(reader.read_all());
+
+        assert_eq!(out.length(), 4);
+        for i in 0..4 {
             assert_eq!(out.columns[0].get_value(i).unwrap().get_i64_le(), i as i64);
             assert_eq!(
                 out.columns[1].get_value(i).unwrap(),
@@ -3706,7 +3827,8 @@ pub mod tests {
         let version_ranges = column_pack_ranges(&table_meta.version_column);
         counting_file.clear_reads();
 
-        let mut reader = ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 50, None);
+        let mut reader =
+            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 50, None, None);
         block_on(reader.set_unbounded_handle_range()).unwrap();
         let out = block_on(reader.read_all());
 
@@ -3752,7 +3874,8 @@ pub mod tests {
         let version_ranges = column_pack_ranges(&table_meta.version_column);
         counting_file.clear_reads();
 
-        let mut reader = ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None);
+        let mut reader =
+            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None);
         block_on(reader.set_unbounded_handle_range()).unwrap();
         let out = block_on(reader.read_all());
 
@@ -3787,7 +3910,8 @@ pub mod tests {
         let version_ranges = column_pack_ranges(&table_meta.version_column);
         counting_file.clear_reads();
 
-        let mut reader = ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None);
+        let mut reader =
+            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None);
         block_on(reader.set_int_handle_range(1, Some(3))).unwrap();
         let out = block_on(reader.read_all());
 

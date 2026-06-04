@@ -32,8 +32,8 @@ use kvengine::{
     table::{
         columnar,
         columnar::{
-            ColumnarFilterReader, ColumnarMetaCache, filter::TableScanCtx,
-            new_int_handle_column_info, new_version_column_info,
+            ColumnarMetaCache, filter::TableScanCtx, new_int_handle_column_info,
+            new_version_column_info,
         },
         fts::{FtsCache, FtsDeltaCache},
         schema_file::{Schema, SchemaBuf, build_schema_file},
