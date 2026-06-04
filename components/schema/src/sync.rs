@@ -50,6 +50,23 @@ pub struct SchemaSyncResult {
     pub is_full_sync: bool,
 }
 
+/// A planned schema sync action for one keyspace at a specific snapshot.
+#[derive(Debug)]
+pub enum SchemaSyncPlan {
+    /// No schema rebuild work is needed. `schema_version == 0` means the
+    /// keyspace schema meta is absent.
+    Noop { schema_version: i64 },
+    /// Apply a bounded set of incremental schema changes.
+    Incremental {
+        schema_version: i64,
+        table_infos: Vec<TableInfo>,
+        removed_table_ids: Vec<i64>,
+    },
+    /// Rebuild the full schema map from the snapshot without materializing the
+    /// full result in this layer.
+    FullSync { schema_version: i64 },
+}
+
 // Get schema version from meta.
 pub async fn get_schema_version(
     kv_getter: Arc<dyn KvGetter>,
@@ -77,13 +94,41 @@ pub async fn sync_schema(
     cur_version: Option<i64>,
     start_ts: TimeStamp,
 ) -> Result<SchemaSyncResult, String> {
+    match plan_schema_sync(kv_getter.clone(), keyspace_id, cur_version, start_ts).await? {
+        SchemaSyncPlan::Noop { schema_version } => Ok(SchemaSyncResult {
+            schema_version,
+            ..Default::default()
+        }),
+        SchemaSyncPlan::Incremental {
+            schema_version,
+            table_infos,
+            removed_table_ids,
+        } => Ok(SchemaSyncResult {
+            schema_version,
+            table_infos,
+            removed_table_ids,
+            is_full_sync: false,
+        }),
+        SchemaSyncPlan::FullSync { schema_version } => {
+            sync_all_schemas(kv_scanner, keyspace_id, schema_version, start_ts).await
+        }
+    }
+}
+
+/// Plan schema synchronization work for one keyspace at a specific snapshot.
+pub async fn plan_schema_sync(
+    kv_getter: Arc<dyn KvGetter>,
+    keyspace_id: u32,
+    cur_version: Option<i64>,
+    start_ts: TimeStamp,
+) -> Result<SchemaSyncPlan, String> {
     // Get schema version key from meta.
     let schema_version_data = kv_getter
         .get(&schema_version_key(keyspace_id), start_ts)
         .await?;
     // This is a empty keyspace.
     if schema_version_data.is_none() {
-        return Ok(SchemaSyncResult::default());
+        return Ok(SchemaSyncPlan::Noop { schema_version: 0 });
     }
     let schema_version = String::from_utf8(schema_version_data.unwrap())
         .unwrap()
@@ -91,10 +136,7 @@ pub async fn sync_schema(
         .unwrap();
     if let Some(cur_version) = cur_version {
         if cur_version == schema_version {
-            return Ok(SchemaSyncResult {
-                schema_version,
-                ..Default::default()
-            });
+            return Ok(SchemaSyncPlan::Noop { schema_version });
         }
         let mut table_infos = HashMap::new();
         let mut removed_table_ids = HashSet::new();
@@ -102,13 +144,27 @@ pub async fn sync_schema(
             debug_assert!(false, "{} {} {}", keyspace_id, cur_version, schema_version);
             warn!("{}: sync_schema: current version > schema meta, need full sync", keyspace_id;
                 "cur_ver" => cur_version, "schema_ver" => schema_version);
-            return sync_all_schemas(kv_getter, kv_scanner, keyspace_id, schema_version, start_ts)
-                .await;
+            return Ok(SchemaSyncPlan::FullSync {
+                schema_version: full_sync_schema_version(
+                    kv_getter,
+                    keyspace_id,
+                    schema_version,
+                    start_ts,
+                )
+                .await?,
+            });
         } else if cur_version + MAX_DIFF_VERSION < schema_version {
             info!("{}: sync_schema: diff too large, need full sync", keyspace_id;
                 "cur_ver" => cur_version, "schema_ver" => schema_version);
-            return sync_all_schemas(kv_getter, kv_scanner, keyspace_id, schema_version, start_ts)
-                .await;
+            return Ok(SchemaSyncPlan::FullSync {
+                schema_version: full_sync_schema_version(
+                    kv_getter,
+                    keyspace_id,
+                    schema_version,
+                    start_ts,
+                )
+                .await?,
+            });
         }
 
         debug!(
@@ -132,14 +188,15 @@ pub async fn sync_schema(
         }
         for diff in schema_diffs {
             if diff.regenerate_schema_map {
-                return sync_all_schemas(
-                    kv_getter,
-                    kv_scanner,
-                    keyspace_id,
-                    schema_version,
-                    start_ts,
-                )
-                .await;
+                return Ok(SchemaSyncPlan::FullSync {
+                    schema_version: full_sync_schema_version(
+                        kv_getter,
+                        keyspace_id,
+                        schema_version,
+                        start_ts,
+                    )
+                    .await?,
+                });
             }
             collect_removed_table_ids(&diff, &mut removed_table_ids);
 
@@ -191,15 +248,63 @@ pub async fn sync_schema(
 
         let mut table_infos = table_infos.into_values().collect::<Vec<_>>();
         table_infos.sort_by_key(|ti| ti.id);
-        Ok(SchemaSyncResult {
+        Ok(SchemaSyncPlan::Incremental {
             schema_version: last_diff_ver,
             table_infos,
             removed_table_ids,
-            is_full_sync: false,
         })
     } else {
-        sync_all_schemas(kv_getter, kv_scanner, keyspace_id, schema_version, start_ts).await
+        Ok(SchemaSyncPlan::FullSync {
+            schema_version: full_sync_schema_version(
+                kv_getter,
+                keyspace_id,
+                schema_version,
+                start_ts,
+            )
+            .await?,
+        })
     }
+}
+
+async fn full_sync_schema_version(
+    kv_getter: Arc<dyn KvGetter>,
+    keyspace_id: u32,
+    schema_version: i64,
+    start_ts: TimeStamp,
+) -> Result<i64, String> {
+    // Check the latest schema diff exists, if not, use the previous schema version.
+    // In TiDB, the schema version key and schema diff key are not persisted in the
+    // same transaction. If we return `schema_version` directly, the last schema
+    // diff key will be missed.
+    let latest_schema_diff_exists =
+        schema_diff_key_exists(kv_getter, keyspace_id, schema_version, start_ts).await?;
+    Ok(if latest_schema_diff_exists {
+        schema_version
+    } else {
+        schema_version - 1
+    })
+}
+
+async fn sync_all_schemas(
+    kv_scanner: Arc<dyn KvScanner>,
+    keyspace_id: u32,
+    schema_version: i64,
+    start_ts: TimeStamp,
+) -> Result<SchemaSyncResult, String> {
+    let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    let db_infos = load_schema(kv_scanner, &keyspace_prefix, start_ts).await?;
+
+    let mut table_infos = db_infos
+        .into_iter()
+        .flat_map(|db_info| db_info.tables)
+        .collect::<Vec<_>>();
+    table_infos.sort_by_key(|ti| ti.id);
+    Ok(SchemaSyncResult {
+        schema_version,
+        table_infos,
+        removed_table_ids: vec![],
+        is_full_sync: true,
+    })
 }
 
 fn diff_table_targets(diff: &SchemaDiff) -> Vec<(i64, i64)> {
@@ -230,40 +335,6 @@ fn collect_removed_table_ids(diff: &SchemaDiff, removed_table_ids: &mut HashSet<
             }
         }
     }
-}
-
-async fn sync_all_schemas(
-    kv_getter: Arc<dyn KvGetter>,
-    kv_scanner: Arc<dyn KvScanner>,
-    keyspace_id: u32,
-    schema_version: i64,
-    start_ts: TimeStamp,
-) -> Result<SchemaSyncResult, String> {
-    let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
-    let db_infos = load_schema(kv_scanner, &keyspace_prefix, start_ts).await?;
-
-    // Check the latest schema diff exists, if not, use the previous schema version.
-    // In TiDB, the schema version key and schema diff key are not persisted in the
-    // same transaction. If we return `schema_version` directly, the last schema
-    // diff key will be missed.
-    let latest_schema_diff_exists =
-        schema_diff_key_exists(kv_getter.clone(), keyspace_id, schema_version, start_ts).await?;
-    let schema_version = if latest_schema_diff_exists {
-        schema_version
-    } else {
-        schema_version - 1
-    };
-    let mut table_infos = db_infos
-        .into_iter()
-        .flat_map(|db_info| db_info.tables)
-        .collect::<Vec<_>>();
-    table_infos.sort_by_key(|ti| ti.id);
-    Ok(SchemaSyncResult {
-        schema_version,
-        table_infos,
-        removed_table_ids: vec![],
-        is_full_sync: true,
-    })
 }
 
 async fn get_schema_diff(
@@ -416,6 +487,36 @@ mod tests {
             id,
             state: STATE_PUBLIC,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_plan_schema_sync_requests_full_sync_without_materializing_tables() {
+        let keyspace_id = 44;
+        let mut kv = MockKv::default();
+        kv.data
+            .insert(schema_version_key(keyspace_id), b"10".to_vec());
+        kv.data.insert(
+            schema_diff_key(keyspace_id, 9),
+            serde_json::to_vec(&SchemaDiff {
+                version: 9,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+
+        let kv = Arc::new(kv);
+        let plan = block_on(plan_schema_sync(
+            kv,
+            keyspace_id,
+            None,
+            TimeStamp::default(),
+        ))
+        .unwrap();
+
+        match plan {
+            SchemaSyncPlan::FullSync { schema_version } => assert_eq!(schema_version, 9),
+            other => panic!("expected full sync plan, got {other:?}"),
         }
     }
 

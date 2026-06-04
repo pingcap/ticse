@@ -928,7 +928,9 @@ Why clear on restore:
 - If the version matches `checked_version`,
   the keyspace is considered up-to-date.
 - If local file is missing, full schema sync is forced.
-- `sync_schema` fetches incremental changes when possible.
+- Incremental sync fetches bounded schema diffs when possible.
+- Full sync is rebuilt from the snapshot in batched scans instead of
+  materializing all table metas in one large in-memory collection.
 
 Why use `checked_version`:
 - If a schema file already includes recent changes,
@@ -942,15 +944,23 @@ A new schema file is built when:
 - An existing schema file needs removals for tables
   that no longer require schema entries.
 
-Steps:
-1. Convert each table info to schema entries.
+Incremental sync steps:
+1. Convert changed table infos to schema entries.
 2. Remove tables that no longer require schema entries.
 3. Merge with previous schema file contents.
 4. Serialize into schema file format.
 
+Full sync steps:
+1. Scan DB and table metas in batches from one snapshot.
+2. Convert only required tables to schema entries while scanning.
+3. Compare against the local schema file to detect whether content changed.
+4. Rebuild the schema file from scratch for that snapshot.
+
 Key rationale:
-- Schema files are incremental but must remain self-contained.
-- Removing obsolete tables prevents stale metadata use.
+- Incremental rebuilds stay cheap for small diffs.
+- Batched full sync avoids a large transient `Vec<TableInfo>` for
+  keyspaces with huge table counts.
+- Rebuilding full sync from scratch naturally drops obsolete tables.
 
 ### Upload and broadcast
 
