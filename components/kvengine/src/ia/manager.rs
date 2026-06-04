@@ -335,7 +335,7 @@ impl IaManager {
             io_limiter,
             transition_limiter,
             last_persist_manifest_time: AtomicI64::new(Instant::now_coarse().second()),
-            sync_read_counter: Arc::new(()),
+            sync_read_sem: Arc::new(Semaphore::new(opts.sync_read_concurrency)),
         });
 
         let mgr = Self { core };
@@ -369,7 +369,13 @@ pub struct IaManagerCore {
 
     last_persist_manifest_time: AtomicI64,
 
-    sync_read_counter: Arc<()>,
+    /// Backs `acquire_sync_read`. Was an `Arc<()>` whose strong-count
+    /// served as a soft cap and returned `Err` once the cap was hit;
+    /// that fail-fast pushed the panic to whichever caller (e.g.
+    /// `iterator.rs:608` `assert!(self.err.is_none(), ...)`) was
+    /// unprepared to receive an error. A real semaphore blocks the
+    /// caller until a permit is free, restoring backpressure end to end.
+    sync_read_sem: Arc<Semaphore>,
 }
 
 impl IaManagerCore {
@@ -823,16 +829,25 @@ impl IaManagerCore {
         }
     }
 
-    pub(crate) fn acquire_sync_read(&self) -> Result<(Arc<()>, Duration)> {
+    /// Wait for a sync-read permit, then return it together with the
+    /// configured read timeout. The previous implementation used
+    /// `Arc::strong_count` as a soft cap and failed fast with
+    /// `"sync read limit exceeded"` once the cap was hit; callers
+    /// (`IaFile::read` → `read_block_from_file` → `next_version`)
+    /// translated that `Err` into a panic via `assert!`, defeating
+    /// the cap's purpose. Awaiting the semaphore queues the read
+    /// instead, giving compaction real backpressure.
+    pub(crate) async fn acquire_sync_read(&self) -> Result<(OwnedSemaphorePermit, Duration)> {
         if self.opts.disable_sync_read {
             return Err(Error::IaMgr("sync read disabled".to_string()));
         }
-        let guard = self.sync_read_counter.clone();
-        if Arc::strong_count(&guard) > self.opts.sync_read_concurrency + 1 {
-            Err(Error::IaMgr("sync read limit exceeded".to_string()))
-        } else {
-            Ok((guard, self.opts.sync_read_timeout))
-        }
+        let permit = self
+            .sync_read_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|err| Error::IaMgr(format!("acquire sync read permit: {:?}", err)))?;
+        Ok((permit, self.opts.sync_read_timeout))
     }
 
     pub fn update_io_rate_limits(

@@ -604,46 +604,52 @@ impl File for IaFile {
     fn read(&self, off: u64, length: usize) -> Result<Bytes> {
         // V1 compaction-IA drives many more sync IaFile reads through
         // this path (per-block SsTable iteration inside compaction
-        // merge). `acquire_sync_read` is hit far more often than
-        // before, when sync reads were only driven by user-facing cop
-        // traffic; once `Arc::strong_count(sync_read_counter)` passes
-        // `sync_read_concurrency`, this gate refuses further reads.
-        //
-        // Panicking on a transient permit-exhausted error brings the
-        // whole worker down (observed: 10 crashes under 14 Major × 3
-        // TiKV × concurrent INSERT loops). Propagate as an ordinary
-        // error so the compaction job fails and the server retries —
-        // that path already exists and restores backpressure.
-        let (_guard, timeout): (Arc<()>, _) = self.mgr.acquire_sync_read().map_err(|err| {
-            warn!("acquire sync read failed";
-                    "id" => self.id(), "off" => off, "len" => length, "err" => ?err);
-            Error::IaMgr(format!("{} acquire sync read failed: {:?}", self.id(), err))
-        })?;
+        // merge). Under high concurrency the `sync_read_sem` runs out
+        // of permits — but caller chains like `next_version` ->
+        // `seek_old_block` end in `assert!(self.err.is_none(), ...)`
+        // (`iterator.rs:608`), so a fail-fast `Err` here just
+        // relocates the panic. Instead, await the semaphore: the read
+        // is queued, and only fails on its own read timeout. That
+        // timeout fires far less often than the permit-exhausted
+        // gate and is already retried by the server.
         let this = self.clone();
-        let timed = tokio::task::block_in_place(move || {
+        let mgr = self.mgr.clone();
+        let mgr_runtime = self.mgr.runtime_handle();
+        let id = self.id();
+        let res = tokio::task::block_in_place(move || {
             let task = async move {
-                let res = tokio::time::timeout(timeout, this.read_async(off, length)).await;
-                drop(_guard);
+                // `OwnedSemaphorePermit` is RAII — drop releases it.
+                // `read_timeout` covers ONLY the DFS read itself, not
+                // the permit wait (which is bounded by the queue
+                // length, not by a deadline).
+                let (_permit, read_timeout) = mgr.acquire_sync_read().await.map_err(|err| {
+                    warn!("acquire sync read failed";
+                            "id" => id, "off" => off, "len" => length, "err" => ?err);
+                    Error::IaMgr(format!("{} acquire sync read failed: {:?}", id, err))
+                })?;
+                let res = tokio::time::timeout(read_timeout, this.read_async(off, length))
+                    .await
+                    .map_err(|elapsed| {
+                        warn!("sync read IA file timeout";
+                        "id" => id, "off" => off, "len" => length, "elapsed" => ?elapsed);
+                        Error::IaMgr(format!("{} sync read timeout: {:?}", id, elapsed))
+                    })?;
+                drop(_permit);
                 res
             };
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.block_on(task)
             } else {
-                self.mgr.runtime_handle().block_on(task)
+                mgr_runtime.block_on(task)
             }
         });
-        // Same reasoning as the acquire path above: a `tokio::time::timeout`
-        // expiry must not panic the worker. Bubble up to the caller as
-        // an ordinary `IaMgr` error; compaction will fail and retry.
-        let res = timed.map_err(|elapsed| {
-            warn!("sync read IA file timeout";
-                "id" => self.id(), "off" => off, "len" => length, "elapsed" => ?elapsed);
-            Error::IaMgr(format!("{} sync read timeout: {:?}", self.id(), elapsed))
-        })?;
 
-        ENGINE_IA_SYNC_READ_COUNTER.inc();
-        let bt = backtrace::Backtrace::new();
-        warn!("sync read IA file"; "id" => self.id(), "off" => off, "len" => length, "bt" => ?bt);
+        if res.is_ok() {
+            ENGINE_IA_SYNC_READ_COUNTER.inc();
+            let bt = backtrace::Backtrace::new();
+            warn!("sync read IA file";
+                "id" => id, "off" => off, "len" => length, "bt" => ?bt);
+        }
         res
     }
 
