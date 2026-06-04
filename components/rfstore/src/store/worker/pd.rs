@@ -64,7 +64,9 @@ use protobuf::Message;
 use raft::{StateRole, eraftpb::ConfChangeType};
 use raftstore::store::{ReadStats, TxnExt, WriteStats, util, util::ConfChangeKind};
 use resource_control::TransferLeaderLimiter;
-use resource_metering::{Collector, CollectorGuard, CollectorRegHandle, RawRecords, RegionCpuRecord};
+use resource_metering::{
+    Collector, CollectorGuard, CollectorRegHandle, RawRecords, RegionCpuRecord,
+};
 use slog::Level;
 use tikv_util::{
     GLOBAL_SERVER_READINESS,
@@ -774,7 +776,10 @@ where
 
     // Collecting thread information and obtaining qps informations.
     // They run together in the same thread by taking module at different intervals.
-    pub fn start(&mut self, collector_reg_handle: CollectorRegHandle) -> Result<(), std::io::Error> {
+    pub fn start(
+        &mut self,
+        collector_reg_handle: CollectorRegHandle,
+    ) -> Result<(), std::io::Error> {
         if self.collect_tick_interval
             < cmp::min(
                 get_minimal_inspect_tick_interval(
