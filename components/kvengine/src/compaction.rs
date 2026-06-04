@@ -8436,6 +8436,95 @@ mod tests {
         }
     }
 
+    /// The 3-predicate guard in `load_table_files_from_dfs_with_ia`:
+    ///
+    /// ```ignore
+    /// (IaCtx::Enabled(_), Some(file_meta))
+    ///     if remote_compaction_can_use_ia(file_meta) => Some(...)
+    /// _ => None
+    /// ```
+    ///
+    /// Disabled + populated map is covered by
+    /// `test_load_table_files_dispatch_disabled_falls_through` above.
+    /// This test pins the third corner: even with an `IaCtx::Enabled`
+    /// IaManager, an INELIGIBLE `FileMeta` (L0 SST here) MUST still
+    /// take the `None` arm and produce an `InMemFile`. Constructing a
+    /// real `IaManager` against `InMemFs` (memory-only capacity) makes
+    /// the test self-contained without needing a full engine fixture.
+    #[test]
+    fn test_load_table_files_dispatch_enabled_ineligible_falls_through() {
+        use crate::{
+            dfs::{Dfs, InMemFs},
+            ia::{
+                manager::IaManager,
+                util::{IaCapacity, IaManagerOptionsBuilder},
+            },
+        };
+
+        let dfs = Arc::new(InMemFs::new());
+        let rt = dfs.get_runtime().handle().clone();
+        // Seed a file.
+        let payload = Bytes::from_static(b"legacy-payload");
+        rt.block_on(dfs.create(99, payload.clone(), dfs::Options::default()))
+            .unwrap();
+        // Build a memory-only IaManager — capacity stays in RAM via
+        // `LocalMemoryStore` (the `new_local_store` factory picks it
+        // when both queue paths are empty).
+        let ia_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::MemoryCap(4096.into()))
+            .segment_size(4096)
+            .build()
+            .unwrap();
+        let ia_mgr = IaManager::new(
+            options,
+            dfs.clone() as Arc<dyn dfs::Dfs>,
+            None,
+            ia_rt.handle().clone().into(),
+        )
+        .unwrap();
+        let ia_ctx = IaCtx::Enabled(ia_mgr, Arc::new(vec![]));
+
+        // L0 SST is V1-ineligible (`remote_compaction_can_use_ia` returns
+        // false for level == 0). The guard MUST short-circuit to `None`
+        // even though `IaCtx::Enabled` matches.
+        let mut input_files = HashMap::new();
+        input_files.insert(
+            99,
+            FileMeta {
+                cf: 0,
+                level: 0,
+                file_type: FileType::Sst,
+                smallest: Bytes::new(),
+                biggest: Bytes::new(),
+                l0_size: payload.len() as u32,
+                table_meta_off: 0,
+                snap_version: None,
+            },
+        );
+
+        let files = rt
+            .block_on(load_table_files_from_dfs_with_ia(
+                &[99],
+                dfs.clone() as Arc<dyn dfs::Dfs>,
+                dfs::Options::default().with_type(FileType::Sst),
+                &ia_ctx,
+                &input_files,
+            ))
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].id(), 99);
+        // The fall-through fetches the whole file as `InMemFile`. Reading
+        // the full payload back round-trips the seeded bytes — IaFile
+        // would have read a meta-range only and would not match here.
+        let got = files[0].read(0, payload.len()).unwrap();
+        assert_eq!(got.as_ref(), payload.as_ref());
+    }
+
     /// `blob_input_file_meta` fills `file_type = Blob` and copies
     /// `meta_offset` from the BlobTable. Combined with the truth table
     /// this is what makes the worker route the blob through IA.
