@@ -490,49 +490,77 @@ pub fn build_schema_file(
     tables: Vec<Schema>,
     restore_version: u64,
 ) -> Vec<u8> {
-    let mut data = Vec::new();
-    data.put_u32_le(keyspace_id);
-    data.put_i64_le(schema_version);
-    data.put_u64_le(restore_version);
+    let mut builder = SchemaFileBuilder::new(keyspace_id, schema_version, restore_version);
     for schema in &tables {
-        let mut schema_pb = kvenginepb::Schema::default();
-        schema
-            .get_storage_class_spec()
-            .apply_to_schema_pb(&mut schema_pb);
-        schema_pb.table_id = schema.table_id;
-        schema_pb.max_col_id = schema.max_col_id;
-        if schema.with_columnar() {
-            let mut columns = Vec::with_capacity(schema.columns.len() + 1);
-            columns.extend_from_slice(&schema.columns);
-            columns.push(schema.handle_column.clone());
-            for col in &columns {
-                schema_pb.mut_columns().push(col.write_to_bytes().unwrap());
-            }
-            schema_pb.set_pk_col_ids(schema.pk_col_ids.clone());
-            for vec_idx in &schema.vector_indexes {
-                schema_pb.mut_vector_indexes().push(vec_idx.to_pb());
-            }
-            for fts_idx in &schema.fulltext_indexes {
-                schema_pb.mut_fulltext_indexes().push(fts_idx.clone());
-            }
-        }
-        if let Some(partitions) = &schema.partitions {
-            for (id, sc_spec) in partitions {
-                let mut partition_pb = kvenginepb::Partition::default();
-                sc_spec.apply_to_partition_pb(&mut partition_pb);
-                partition_pb.set_id(*id);
-                schema_pb.mut_partitions().push(partition_pb);
-            }
-        }
-        let schema_pb_data = schema_pb.write_to_bytes().unwrap();
-        data.put_u32_le(schema_pb_data.len() as u32);
-        data.extend_from_slice(&schema_pb_data);
+        builder.push_schema(schema);
     }
-    let mut footer = SchemaFileFooter::new();
-    let checksum_type = ChecksumType::Crc32;
-    footer.checksum = checksum_type.checksum(&data);
-    footer.write_to(&mut data);
-    data
+    builder.finish()
+}
+
+/// Incrementally encodes a schema file without materializing all schemas in a
+/// temporary collection first.
+pub struct SchemaFileBuilder {
+    data: Vec<u8>,
+}
+
+impl SchemaFileBuilder {
+    /// Starts encoding a schema file with the fixed file header.
+    pub fn new(keyspace_id: u32, schema_version: i64, restore_version: u64) -> Self {
+        let mut data = Vec::new();
+        data.put_u32_le(keyspace_id);
+        data.put_i64_le(schema_version);
+        data.put_u64_le(restore_version);
+        Self { data }
+    }
+
+    /// Appends one table schema entry to the in-progress file.
+    pub fn push_schema(&mut self, schema: &Schema) {
+        append_schema_file_schema(&mut self.data, schema);
+    }
+
+    /// Finalizes the encoded schema file and returns the file bytes.
+    pub fn finish(mut self) -> Vec<u8> {
+        let mut footer = SchemaFileFooter::new();
+        let checksum_type = ChecksumType::Crc32;
+        footer.checksum = checksum_type.checksum(&self.data);
+        footer.write_to(&mut self.data);
+        self.data
+    }
+}
+
+fn append_schema_file_schema(data: &mut Vec<u8>, schema: &Schema) {
+    let mut schema_pb = kvenginepb::Schema::default();
+    schema
+        .get_storage_class_spec()
+        .apply_to_schema_pb(&mut schema_pb);
+    schema_pb.table_id = schema.table_id;
+    schema_pb.max_col_id = schema.max_col_id;
+    if schema.with_columnar() {
+        let mut columns = Vec::with_capacity(schema.columns.len() + 1);
+        columns.extend_from_slice(&schema.columns);
+        columns.push(schema.handle_column.clone());
+        for col in &columns {
+            schema_pb.mut_columns().push(col.write_to_bytes().unwrap());
+        }
+        schema_pb.set_pk_col_ids(schema.pk_col_ids.clone());
+        for vec_idx in &schema.vector_indexes {
+            schema_pb.mut_vector_indexes().push(vec_idx.to_pb());
+        }
+        for fts_idx in &schema.fulltext_indexes {
+            schema_pb.mut_fulltext_indexes().push(fts_idx.clone());
+        }
+    }
+    if let Some(partitions) = &schema.partitions {
+        for (id, sc_spec) in partitions {
+            let mut partition_pb = kvenginepb::Partition::default();
+            sc_spec.apply_to_partition_pb(&mut partition_pb);
+            partition_pb.set_id(*id);
+            schema_pb.mut_partitions().push(partition_pb);
+        }
+    }
+    let schema_pb_data = schema_pb.write_to_bytes().unwrap();
+    data.put_u32_le(schema_pb_data.len() as u32);
+    data.extend_from_slice(&schema_pb_data);
 }
 
 #[derive(Default, Clone, Debug, PartialEq)]

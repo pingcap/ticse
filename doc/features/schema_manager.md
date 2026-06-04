@@ -42,6 +42,8 @@ Next, we identify the smallest schema version in the `shard_stats` for this keys
 
 In the `sync_schema` process, we pass the fetched schema version. `sync_schema` collects all schema changes between the current and the latest schema version. If `None` is passed, `sync_schema` loads all schema metas of the keyspace directly.
 
+When a full sync is required, the worker now scans the keyspace schema meta in batches and rebuilds the schema file directly from that snapshot, instead of first materializing the entire keyspace schema as one in-memory table list.
+
 - Retrieve and Process Schema Changes
 
 After retrieving all schema changes for the keyspace, we iterate through all table information. For tables with a TiFlash replica, we convert the column information to TiPB format and merge it with the schemas from the previous schema file. For tables without a TiFlash replica, we record their IDs to remove them from the previous schema file.

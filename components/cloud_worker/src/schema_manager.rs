@@ -29,8 +29,7 @@ use kvengine::{
             new_int_handle_column_info, new_version_column_info,
         },
         file::{File, LocalFile},
-        schema_file,
-        schema_file::{Schema, SchemaBufBuilder, SchemaFile},
+        schema_file::{Schema, SchemaBufBuilder, SchemaFile, SchemaFileBuilder},
     },
 };
 use kvproto::metapb::Store;
@@ -38,9 +37,9 @@ use native_br::common::send_request_to_store_with_retry;
 use pd_client::PdClient;
 use rfstore::store::PdIdAllocator;
 use schema::{
-    SchemaSyncResult,
+    SchemaSyncPlan,
     schema::{
-        ColumnInfo, IndexInfo, StorageClassSpec, TableInfo, VectorIndexInfo,
+        ColumnInfo, DbInfo, IndexInfo, STATE_PUBLIC, StorageClassSpec, TableInfo, VectorIndexInfo,
         convert_column_infos_to_tipb,
     },
 };
@@ -51,7 +50,15 @@ use tikv_client::{
     BoundRange, Key, KvPair, TimestampExt, TransactionClient as TxnClient, TransactionOptions,
     Value,
 };
-use tikv_util::{AsyncSafeRuntime, box_err, config::ReadableDuration, debug, error, info, warn};
+use tikv_util::{
+    AsyncSafeRuntime, box_err,
+    codec::{
+        bytes::{decode_bytes, encode_bytes},
+        number::NumberEncoder,
+    },
+    config::ReadableDuration,
+    debug, error, info, warn,
+};
 use tokio::sync::Semaphore;
 
 use crate::{
@@ -71,6 +78,8 @@ const META_FILE_MAGIC: u32 = 0x5E9EDFF4;
 const META_FILE_FORMAT_VER: u16 = 1;
 const META_FILE_FORMAT_VER_V2: u16 = 2;
 const META_FILE_NAME: &str = "schemas.meta";
+const M_DBS: &[u8] = b"mDBs";
+const M_TABLE_PREFIX: &[u8] = b"Table";
 
 const TIKV_STORE_LABEL_TIER_KEY: &str = "serverless.tidbcloud.com/tier";
 
@@ -79,12 +88,23 @@ const DEFAULT_SCHEMA_FILE_HISTORY_VERSIONS: usize = 3;
 // GC interval for schema files (once per day)
 const SCHEMA_FILE_GC_INTERVAL: ReadableDuration = ReadableDuration::hours(24);
 
-struct SyncedSchemaChanges {
-    schema_version: i64,
-    table_infos: Vec<TableInfo>,
-    removed_table_ids: Vec<i64>,
-    is_full_sync: bool,
-    handle_next_keyspace: bool,
+enum SyncedSchemaChanges {
+    Skip,
+    Incremental {
+        schema_version: i64,
+        table_infos: Vec<TableInfo>,
+        removed_table_ids: Vec<i64>,
+    },
+    FullSync {
+        start_ts: TimeStamp,
+        schema_version: i64,
+    },
+}
+
+enum FullSyncSchemaAction {
+    Skip,
+    DefaultFile,
+    Upload { data: Bytes, schema_count: usize },
 }
 
 #[derive(Clone)]
@@ -718,8 +738,8 @@ impl SchemaManager {
         Ok((local_schema_file, cur_schema_version, false))
     }
 
-    /// Synchronizes schema from TiKV and handles up-to-date cases
-    /// Returns (schema_version, table_infos, handle_next_keyspace)
+    /// Synchronizes schema from TiKV and returns either incremental changes or
+    /// a full-sync rebuild plan.
     async fn sync_schema_and_check_updates(
         &self,
         keyspace_id: u32,
@@ -741,7 +761,6 @@ impl SchemaManager {
             None
         };
 
-        let kv_scanner = Arc::new(self.clone());
         let kv_getter = Arc::new(self.clone());
 
         let start_ts = self.ctx.pd.get_tso().await?;
@@ -757,13 +776,7 @@ impl SchemaManager {
                         keyspace_id
                     );
                     self.remove_keyspace_local_file(keyspace_id)?;
-                    return Ok(SyncedSchemaChanges {
-                        schema_version: 0,
-                        table_infos: vec![],
-                        removed_table_ids: vec![],
-                        is_full_sync: false,
-                        handle_next_keyspace: true,
-                    });
+                    return Ok(SyncedSchemaChanges::Skip);
                 }
                 Ok(schema_version) => schema_version,
                 Err(err) => {
@@ -792,68 +805,75 @@ impl SchemaManager {
                     self.remove_keyspace_local_file(keyspace_id)?;
                 }
             }
-            return Ok(SyncedSchemaChanges {
-                schema_version,
-                table_infos: vec![],
-                removed_table_ids: vec![],
-                is_full_sync: false,
-                handle_next_keyspace: true,
-            });
+            return Ok(SyncedSchemaChanges::Skip);
         }
 
-        let SchemaSyncResult {
-            schema_version,
-            table_infos,
-            removed_table_ids,
-            is_full_sync,
-        } = match schema::sync_schema(
-            kv_getter,
-            kv_scanner,
-            keyspace_id,
-            sync_from_version,
-            start_ts,
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(err) => {
-                error!("{}: sync schema failed, skip", keyspace_id; "err" => ?err);
-                return Err(Error::Other(box_err!("sync schema failed: {:?}", err)));
+        let sync_plan =
+            match schema::plan_schema_sync(kv_getter, keyspace_id, sync_from_version, start_ts)
+                .await
+            {
+                Ok(result) => result,
+                Err(err) => {
+                    error!("{}: sync schema failed, skip", keyspace_id; "err" => ?err);
+                    return Err(Error::Other(box_err!("sync schema failed: {:?}", err)));
+                }
+            };
+        match sync_plan {
+            SchemaSyncPlan::Noop { schema_version } => {
+                if schema_version == 0 {
+                    info!(
+                        "{}: schema version is 0, skip, remove keyspace",
+                        keyspace_id
+                    );
+                    self.remove_keyspace_local_file(keyspace_id)?;
+                    return Ok(SyncedSchemaChanges::Skip);
+                }
+                self.meta_file
+                    .add_checked_version(keyspace_id, schema_version);
+                if let Some(write_sequence) = update_write_sequence {
+                    self.meta_file
+                        .add_write_sequence(keyspace_id, write_sequence);
+                }
+                if local_schema_file.is_none() {
+                    let res = self.meta_file.add_default_file(keyspace_id, schema_version);
+                    if res.is_err() {
+                        self.remove_keyspace_local_file(keyspace_id)?;
+                    }
+                }
+                Ok(SyncedSchemaChanges::Skip)
             }
-        };
-        if schema_version == 0 {
-            info!(
-                "{}: schema version is 0, skip, remove keyspace",
-                keyspace_id
-            );
-            self.remove_keyspace_local_file(keyspace_id)?;
-            return Ok(SyncedSchemaChanges {
-                schema_version: 0,
-                table_infos: vec![],
-                removed_table_ids: vec![],
-                is_full_sync,
-                handle_next_keyspace: true,
-            });
+            SchemaSyncPlan::Incremental {
+                schema_version,
+                table_infos,
+                removed_table_ids,
+            } => {
+                info!(
+                    "{}: sync schema: schema_version: {}, checked_version: {:?}, table_infos: {}, removed_table_ids: {}, full_sync: false",
+                    keyspace_id,
+                    schema_version,
+                    checked_version,
+                    table_infos.len(),
+                    removed_table_ids.len(),
+                );
+                debug!("{}: sync schema", keyspace_id; "schema_ver" => schema_version, "tables" => ?table_infos);
+
+                Ok(SyncedSchemaChanges::Incremental {
+                    schema_version,
+                    table_infos,
+                    removed_table_ids,
+                })
+            }
+            SchemaSyncPlan::FullSync { schema_version } => {
+                info!(
+                    "{}: sync schema: schema_version: {}, checked_version: {:?}, full_sync: true",
+                    keyspace_id, schema_version, checked_version
+                );
+                Ok(SyncedSchemaChanges::FullSync {
+                    start_ts,
+                    schema_version,
+                })
+            }
         }
-
-        info!(
-            "{}: sync schema: schema_version: {}, checked_version: {:?}, table_infos: {}, removed_table_ids: {}, full_sync: {}",
-            keyspace_id,
-            schema_version,
-            checked_version,
-            table_infos.len(),
-            removed_table_ids.len(),
-            is_full_sync
-        );
-        debug!("{}: sync schema", keyspace_id; "schema_ver" => schema_version, "tables" => ?table_infos);
-
-        Ok(SyncedSchemaChanges {
-            schema_version,
-            table_infos,
-            removed_table_ids,
-            is_full_sync,
-            handle_next_keyspace: false,
-        })
     }
 
     /// Checks if schema needs update and prepares schemas for building
@@ -864,7 +884,6 @@ impl SchemaManager {
         local_schema_file: &Option<SchemaFile>,
         table_infos: Vec<TableInfo>,
         removed_table_ids: Vec<i64>,
-        is_full_sync: bool,
         schema_version: i64,
         checked_version: Option<i64>,
         update_write_sequence: Option<u64>,
@@ -872,14 +891,7 @@ impl SchemaManager {
         let old_storage_class_tables = local_schema_file
             .as_ref()
             .map(|schema_file| schema_file.tables_with_storage_class());
-        let mut removed_table_ids = removed_table_ids.into_iter().collect::<HashSet<_>>();
-        if is_full_sync {
-            let live_table_ids = table_infos.iter().map(|ti| ti.id).collect::<HashSet<_>>();
-            if let Some(schema_file) = local_schema_file.as_ref() {
-                removed_table_ids
-                    .extend(stale_schema_ids_for_full_sync(schema_file, &live_table_ids));
-            }
-        }
+        let removed_table_ids = removed_table_ids.into_iter().collect::<HashSet<_>>();
         // If the old specified storage class becomes unspecified, the storage class is
         // removed from the schema file.
         let sc_need_update_schema = table_infos.iter().any(|ti| {
@@ -966,6 +978,146 @@ impl SchemaManager {
         Ok((schemas, false))
     }
 
+    async fn build_full_sync_schema_file(
+        &self,
+        keyspace_id: u32,
+        start_ts: TimeStamp,
+        schema_version: i64,
+        schema_restore_version: u64,
+        local_schema_file: Option<&SchemaFile>,
+    ) -> Result<FullSyncSchemaAction> {
+        let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        let (db_start, db_end) = keyspace_dbs_range(&keyspace_prefix);
+        let mut db_ids = Vec::new();
+        self.scan_snapshot_range(db_start, db_end, start_ts, |key, value| {
+            let db: DbInfo = serde_json::from_slice(value.as_slice()).map_err(|err| {
+                let key = log_wrappers::hex_encode_upper(&key);
+                let val = String::from_utf8_lossy(&value);
+                error!(
+                    "load schema: parse db info failed";
+                    "err" => ?err, "key" => &key, "val" => val.as_ref(),
+                );
+                Error::Other(box_err!("parse db info failed for {}", key))
+            })?;
+            if db.state == STATE_PUBLIC {
+                db_ids.push(db.id);
+            }
+            Ok(())
+        })
+        .await?;
+
+        let mut builder =
+            SchemaFileBuilder::new(keyspace_id, schema_version, schema_restore_version);
+        let old_schema_count = local_schema_file
+            .map(|schema_file| {
+                schema_file
+                    .iter_tables()
+                    .filter(|(_, schema)| !schema.is_sub_partition())
+                    .count()
+            })
+            .unwrap_or_default();
+        let mut new_schema_count = 0usize;
+        let mut schema_changed = local_schema_file.is_none();
+
+        for db_id in db_ids {
+            let table_start = db_tables_start_key(&keyspace_prefix, db_id);
+            let prefix_len = table_start.len();
+            let (table_start, table_end) = range_keys(table_start);
+            self.scan_snapshot_range(table_start, table_end, start_ts, |key, value| {
+                let mut suffix = &key[prefix_len..];
+                let field = decode_bytes(&mut suffix, false).unwrap();
+                if !field.starts_with(M_TABLE_PREFIX) {
+                    return Ok(());
+                }
+                let res: serde_json::Result<TableInfo> = serde_json::from_slice(&value);
+                let table_info = match res {
+                    Ok(tbl) => tbl,
+                    Err(err) => {
+                        let val_str = String::from_utf8_lossy(&value);
+                        warn!("invalid key {:?}, val {} err {:?}", key, val_str, err);
+                        return Ok(());
+                    }
+                };
+                if table_info.state != STATE_PUBLIC || !table_info.with_required_changes() {
+                    return Ok(());
+                }
+
+                let schema = table_info_to_schema(&table_info).map_err(|err| {
+                    error!("convert table info to schema failed";
+                        "err" => ?err, "table" => ?table_info);
+                    err
+                })?;
+                if !schema_changed {
+                    match local_schema_file
+                        .and_then(|schema_file| schema_file.get_table(schema.table_id))
+                    {
+                        Some(existing) if existing == &schema => {}
+                        _ => schema_changed = true,
+                    }
+                }
+                builder.push_schema(&schema);
+                new_schema_count += 1;
+                Ok(())
+            })
+            .await?;
+        }
+
+        if !schema_changed && new_schema_count != old_schema_count {
+            schema_changed = true;
+        }
+        if !schema_changed {
+            return Ok(FullSyncSchemaAction::Skip);
+        }
+        if new_schema_count == 0 && local_schema_file.is_none() {
+            return Ok(FullSyncSchemaAction::DefaultFile);
+        }
+
+        Ok(FullSyncSchemaAction::Upload {
+            data: Bytes::from(builder.finish()),
+            schema_count: new_schema_count,
+        })
+    }
+
+    async fn scan_snapshot_range<F>(
+        &self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        start_ts: TimeStamp,
+        mut on_pair: F,
+    ) -> Result<()>
+    where
+        F: FnMut(Vec<u8>, Vec<u8>) -> Result<()>,
+    {
+        let txn_start_ts = tikv_client::Timestamp::from_version(start_ts.into_inner());
+        let mut snapshot = self
+            .txn_client
+            .snapshot(txn_start_ts, TransactionOptions::new_pessimistic());
+        let mut current_key = start;
+
+        loop {
+            let scan_range: BoundRange = (current_key.clone()..end.clone()).into();
+            let batch: Vec<KvPair> = snapshot
+                .scan(scan_range, self.config.scan_batch_size)
+                .await
+                .map_err(|e| Error::Other(box_err!(e.to_string())))?
+                .collect();
+            let batch_len = batch.len();
+            if batch_len == 0 {
+                break;
+            }
+            current_key = batch.last().unwrap().key().clone().into();
+            current_key.push(0);
+
+            for KvPair(key, val) in batch {
+                on_pair(key.into(), val)?;
+            }
+            if batch_len < self.config.scan_batch_size as usize {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Spawns async task to build and upload schema file
     /// Returns the spawned task count increment
     fn spawn_schema_upload_task(
@@ -983,13 +1135,30 @@ impl SchemaManager {
             .map(|s| s.schema_restore_version)
             .unwrap_or(0);
 
-        // Build schema file with the schema restore version from shard stats.
-        let new_schema_file_data = schema_file::build_schema_file(
+        let mut builder =
+            SchemaFileBuilder::new(keyspace_id, schema_version, schema_restore_version);
+        for schema in &schemas {
+            builder.push_schema(schema);
+        }
+        self.spawn_schema_upload_task_from_data(
             keyspace_id,
             schema_version,
-            schemas,
-            schema_restore_version,
-        );
+            Bytes::from(builder.finish()),
+            stores,
+            tx,
+            runtime,
+        )
+    }
+
+    fn spawn_schema_upload_task_from_data(
+        &self,
+        keyspace_id: u32,
+        schema_version: i64,
+        data: Bytes,
+        stores: &[Store],
+        tx: tikv_util::mpsc::Sender<Result<(u32, u64, i64)>>,
+        runtime: &tokio::runtime::Runtime,
+    ) -> Result<u32> {
         let file_id = *self
             .id_allocator
             .alloc_id(1)
@@ -1004,10 +1173,8 @@ impl SchemaManager {
         let semaphore = self.schema_upload_semaphore.clone();
 
         runtime.spawn(async move {
-            // Acquire semaphore permit to limit concurrency.
             let _permit = semaphore.acquire().await.unwrap();
 
-            let data = Bytes::from(new_schema_file_data.clone());
             let opts = dfs::Options::default().with_type(dfs::FileType::Schema);
             let res: Result<u64> = dfs
                 .create(file_id, data.clone(), opts)
@@ -1025,9 +1192,12 @@ impl SchemaManager {
                     .inc();
                 return;
             }
-            if let Err(err) =
-                write_schema_file_to_local(&self_clone.config.dir, keyspace_id, file_id, data)
-            {
+            if let Err(err) = write_schema_file_to_local(
+                &self_clone.config.dir,
+                keyspace_id,
+                file_id,
+                data.clone(),
+            ) {
                 error!("{}: failed to write schema file to local", keyspace_id;
                     "file_id" => file_id, "schema_ver" => schema_version, "err" => ?err);
                 let _ = tx_clone
@@ -1039,7 +1209,6 @@ impl SchemaManager {
                 return;
             }
 
-            // Callback TiKV to update the new schema file to shard meta.
             info!("{}: broadcast schema update to stores", keyspace_id;
                 "file_id" => file_id, "schema_ver" => schema_version);
             broadcast_schema_update_to_all_stores(
@@ -1053,7 +1222,6 @@ impl SchemaManager {
             let _ = tx_clone
                 .send(Ok((keyspace_id, file_id, schema_version)))
                 .map_err(|err| {
-                    // Should happen only when `refresh_keyspace_schema` is aborted.
                     warn!("{} refresh keyspace schema: send failed: {:?}", keyspace_id, err;
                         "file_id" => file_id, "schema_ver" => schema_version);
                 });
@@ -1211,53 +1379,125 @@ impl SchemaManager {
                     continue;
                 }
             };
-            if synced_changes.handle_next_keyspace {
-                continue;
-            }
 
             // 4. Check schema update requirements
             let checked_version = self
                 .meta_file
                 .get_checked_version(keyspace_id)
                 .or(cur_schema_version);
-            let schema_version = synced_changes.schema_version;
-            let (schemas, handle_next_keyspace) = match self.check_schema_update_requirements(
-                keyspace_id,
-                &local_schema_file,
-                synced_changes.table_infos,
-                synced_changes.removed_table_ids,
-                synced_changes.is_full_sync,
-                schema_version,
-                checked_version,
-                update_write_sequence,
-            ) {
-                Ok((schemas, cont)) => (schemas, cont),
-                Err(err) => {
-                    error!("{}: check schema update requirements failed", keyspace_id; "err" => ?err);
-                    // NOTE: metrics reported in `check_schema_update_requirements`.
-                    continue;
-                }
-            };
-            if handle_next_keyspace {
-                continue;
-            }
+            match synced_changes {
+                SyncedSchemaChanges::Skip => continue,
+                SyncedSchemaChanges::Incremental {
+                    schema_version,
+                    table_infos,
+                    removed_table_ids,
+                } => {
+                    let (schemas, handle_next_keyspace) = match self
+                        .check_schema_update_requirements(
+                            keyspace_id,
+                            &local_schema_file,
+                            table_infos,
+                            removed_table_ids,
+                            schema_version,
+                            checked_version,
+                            update_write_sequence,
+                        ) {
+                        Ok((schemas, cont)) => (schemas, cont),
+                        Err(err) => {
+                            error!("{}: check schema update requirements failed", keyspace_id; "err" => ?err);
+                            continue;
+                        }
+                    };
+                    if handle_next_keyspace {
+                        continue;
+                    }
 
-            // 5. Spawn schema upload task
-            let schemas = schemas.unwrap();
-            match self.spawn_schema_upload_task(
-                keyspace_id,
-                schema_version,
-                schemas,
-                keyspace_shard_stats,
-                stores,
-                tx.clone(),
-                runtime,
-            ) {
-                Ok(task_count) => spawn_task_count += task_count,
-                Err(err) => {
-                    error!("{}: spawn schema upload task failed", keyspace_id; "err" => ?err);
-                    // Note: metrics reported in `spawn_schema_upload_task`.
-                    continue;
+                    let schemas = schemas.unwrap();
+                    match self.spawn_schema_upload_task(
+                        keyspace_id,
+                        schema_version,
+                        schemas,
+                        keyspace_shard_stats,
+                        stores,
+                        tx.clone(),
+                        runtime,
+                    ) {
+                        Ok(task_count) => spawn_task_count += task_count,
+                        Err(err) => {
+                            error!("{}: spawn schema upload task failed", keyspace_id; "err" => ?err);
+                            continue;
+                        }
+                    }
+                }
+                SyncedSchemaChanges::FullSync {
+                    start_ts,
+                    schema_version,
+                } => {
+                    let schema_restore_version = keyspace_shard_stats
+                        .first()
+                        .map(|s| s.schema_restore_version)
+                        .unwrap_or(0);
+                    let full_sync_action = match self
+                        .build_full_sync_schema_file(
+                            keyspace_id,
+                            start_ts,
+                            schema_version,
+                            schema_restore_version,
+                            local_schema_file.as_ref(),
+                        )
+                        .await
+                    {
+                        Ok(action) => action,
+                        Err(err) => {
+                            error!("{}: build full sync schema file failed", keyspace_id; "err" => ?err);
+                            SCHEMA_MANAGER_SYNC_LOOP_ERROR_COUNT
+                                .with_label_values(&["build_full_sync_schema_file"])
+                                .inc();
+                            continue;
+                        }
+                    };
+                    match full_sync_action {
+                        FullSyncSchemaAction::Skip => {
+                            self.meta_file
+                                .add_checked_version(keyspace_id, schema_version);
+                            if let Some(write_sequence) = update_write_sequence {
+                                self.meta_file
+                                    .add_write_sequence(keyspace_id, write_sequence);
+                            }
+                        }
+                        FullSyncSchemaAction::DefaultFile => {
+                            self.meta_file
+                                .add_checked_version(keyspace_id, schema_version);
+                            let res = self.meta_file.add_default_file(keyspace_id, schema_version);
+                            if res.is_err() {
+                                self.remove_keyspace_local_file(keyspace_id)?;
+                            }
+                            if let Some(write_sequence) = update_write_sequence {
+                                self.meta_file
+                                    .add_write_sequence(keyspace_id, write_sequence);
+                            }
+                        }
+                        FullSyncSchemaAction::Upload { data, schema_count } => {
+                            info!("{}: sync schema: rebuild full schema file", keyspace_id;
+                                "schema_ver" => schema_version,
+                                "schema_count" => schema_count,
+                                "cur_schema_ver" => ?checked_version);
+                            match self.spawn_schema_upload_task_from_data(
+                                keyspace_id,
+                                schema_version,
+                                data,
+                                stores,
+                                tx.clone(),
+                                runtime,
+                            ) {
+                                Ok(task_count) => spawn_task_count += task_count,
+                                Err(err) => {
+                                    error!("{}: spawn full sync schema upload task failed", keyspace_id; "err" => ?err);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1878,15 +2118,29 @@ fn merge_schema_diffs(
     base.values().cloned().collect::<Vec<_>>()
 }
 
-fn stale_schema_ids_for_full_sync(
-    schema_file: &SchemaFile,
-    live_table_ids: &HashSet<i64>,
-) -> Vec<i64> {
-    schema_file
-        .export_schemas()
-        .into_keys()
-        .filter(|table_id| !live_table_ids.contains(table_id))
-        .collect()
+fn keyspace_dbs_range(keyspace_prefix: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut start = Vec::with_capacity(keyspace_prefix.len() + M_DBS.len());
+    start.extend_from_slice(keyspace_prefix);
+    start.extend_from_slice(M_DBS);
+    range_keys(start)
+}
+
+fn db_tables_start_key(keyspace_prefix: &[u8], db_id: i64) -> Vec<u8> {
+    let mut db_tables_key = vec![];
+    db_tables_key.extend_from_slice(keyspace_prefix);
+    db_tables_key.push(b'm');
+    let encoded_db_str = encode_bytes(format!("DB:{}", db_id).as_bytes());
+    db_tables_key.extend_from_slice(encoded_db_str.as_slice());
+    db_tables_key.encode_u64(b'h' as u64).unwrap();
+    db_tables_key
+}
+
+fn range_keys(start_key: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+    let mut end_key = start_key.to_vec();
+    let last_idx = end_key.len() - 1;
+    assert!(end_key[last_idx] != 0xff);
+    end_key[last_idx] += 1;
+    (start_key, end_key)
 }
 
 fn build_new_schema(
@@ -2085,11 +2339,7 @@ fn stores_status_addr(stores: &[Store]) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::{HashMap, HashSet},
-        fs,
-        sync::Arc,
-    };
+    use std::{collections::HashMap, fs, sync::Arc};
 
     use bytes::Bytes;
     use kvengine::{
@@ -2097,7 +2347,7 @@ mod tests {
         table::{
             columnar::{new_int_handle_column_info, new_version_column_info},
             file::{InMemFile, LocalFile},
-            schema_file::{SchemaBuf, SchemaFile, build_schema_file},
+            schema_file::{SchemaBuf, SchemaFile, SchemaFileBuilder, build_schema_file},
         },
     };
     use schema::schema::{
@@ -2421,25 +2671,17 @@ mod tests {
     }
 
     #[test]
-    fn test_full_sync_stale_schema_ids_are_removed() {
-        let local_schema_file = open_schema_file(100, 10, &[487]);
-        let live_table_ids = HashSet::from([492]);
+    fn test_schema_file_builder_matches_full_encoder() {
+        let keyspace_id = 100;
+        let schema_version = 10;
+        let schema = table_info_to_schema(&columnar_table_info(492)).unwrap();
 
-        let stale_ids = stale_schema_ids_for_full_sync(&local_schema_file, &live_table_ids);
-        assert_eq!(stale_ids, vec![487]);
+        let mut builder = SchemaFileBuilder::new(keyspace_id, schema_version, 0);
+        builder.push_schema(&schema);
 
-        let schemas = build_new_schema(
-            Some(&local_schema_file),
-            vec![columnar_table_info(492)],
-            stale_ids,
-        )
-        .unwrap()
-        .unwrap();
-
-        let ids = schemas
-            .iter()
-            .map(|schema| schema.table_id)
-            .collect::<Vec<_>>();
-        assert_eq!(ids, vec![492]);
+        assert_eq!(
+            builder.finish(),
+            build_schema_file(keyspace_id, schema_version, vec![schema], 0)
+        );
     }
 }
