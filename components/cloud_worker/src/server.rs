@@ -106,7 +106,7 @@ pub(crate) struct Context {
     pub meta_file_cache: Arc<quick_cache::sync::Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
     pub http_client: Arc<HttpClient>,
     pub remote_cache_ttl: Duration,
-    pub write_sst_manager: WriteSstManager,
+    pub write_sst_manager: Arc<WriteSstManager>,
     pub resource_tag_factory: ResourceTagFactory,
     pub rsmeter_pubsub_service: resource_metering::PubSubService,
 }
@@ -486,10 +486,18 @@ async fn handle_txn_chunk(
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let (parts, body) = req.into_parts();
     let body = hyper::body::to_bytes(body).await?;
-    spawn_and_await(
-        ctx.thread_pool.clone(),
-        txn_chunk::handle_txn_chunk(ctx, parts, body),
-    )
+    let thread_pool = ctx.thread_pool.clone();
+    spawn_and_await(thread_pool, async move {
+        let slim = txn_chunk::TxnChunkCtx {
+            coprocessor_limiter: ctx.coprocessor_limiter.clone(),
+            txn_chunk_handler: ctx.txn_chunk_handler.clone(),
+            pd: ctx.pd.clone(),
+            dfs: ctx.dfs.clone(),
+            encryption_key_manager: ctx.encryption_key_manager.clone(),
+            master_key: ctx.master_key.clone(),
+        };
+        txn_chunk::handle_txn_chunk(&slim, parts, body).await
+    })
     .await
 }
 
@@ -497,10 +505,21 @@ async fn handle_write_sst(
     ctx: Arc<Context>,
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
-    spawn_and_await(
-        ctx.thread_pool.clone(),
-        write_sst::handle_write_sst(ctx, req),
-    )
+    let thread_pool = ctx.thread_pool.clone();
+    spawn_and_await(thread_pool, async move {
+        let slim = write_sst::WriteSstCtx {
+            cluster_id: ctx.cluster_id,
+            write_sst_manager: ctx.write_sst_manager.clone(),
+            pd: ctx.pd.clone(),
+            dfs: ctx.dfs.clone(),
+            encryption_key_manager: ctx.encryption_key_manager.clone(),
+            master_key: ctx.master_key.clone(),
+            block_size: ctx.block_size,
+            compression_lvl: ctx.compression_lvl,
+            checksum_type: ctx.checksum_type,
+        };
+        write_sst::handle_write_sst(&slim, req).await
+    })
     .await
 }
 

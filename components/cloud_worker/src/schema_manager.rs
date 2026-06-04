@@ -474,7 +474,7 @@ impl SchemaManager {
         }
     }
 
-    pub(crate) fn run(&self, runtime: Arc<AsyncSafeRuntime>) {
+    pub fn run(&self, runtime: Arc<AsyncSafeRuntime>) {
         if let Err(e) = self.repair_meta_file_if_needed() {
             error!("repair meta file error: {:?}", e);
         }

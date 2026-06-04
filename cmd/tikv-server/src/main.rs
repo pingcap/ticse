@@ -11,6 +11,7 @@ use cloud_server::{
     setup::{ensure_no_unrecognized_config, validate_and_persist_config},
     signal_handler,
 };
+use cloud_worker::{EmbeddedWorkerConfig, build_embedded_worker, schema_manager};
 use serde_json::{Map, Value};
 use tikv::config::{TikvConfig, to_flatten_config_info};
 
@@ -234,17 +235,68 @@ fn main() {
     }
 
     let mut tikv = TikvServer::new(config);
-    // TODO(disable-tikv-worker): when `config.disable_tikv_worker` is true,
-    // construct a `cloud_worker`-backed `EmbeddedWorker` implementation and
-    // call `tikv.set_embedded_worker(...)` here before `tikv.run()`.
-    //
-    // The wiring requires this binary to depend on `cloud_worker` and to
-    // build a slim worker context (DFS, PdClient, SecurityManager,
-    // SchemaManagerConfig, etc.) using the resources `TikvServer` already
-    // initialized. That plumbing is intentionally deferred to a follow-up
-    // commit so this change can be reviewed as a pure cloud_server-side
-    // refactor. See PR description for the migration plan.
+    if tikv.config().disable_tikv_worker {
+        let embedded = build_disable_tikv_worker_handle(&tikv);
+        tikv.set_embedded_worker(embedded);
+    }
     tikv.run();
     signal_handler::wait_for_signal();
     tikv.stop();
+}
+
+/// Build the in-process `EmbeddedWorker` for `disable-tikv-worker` mode.
+///
+/// The values are pulled from `TikvServer`'s already-initialized state so
+/// the embedded write_sst / txn_chunk / schema-manager managers see exactly
+/// the same encryption material, DFS handle, and kvengine settings as the
+/// rest of tikv-server.
+///
+/// Schema-manager is gated by `schema_manager_enabled` in `TikvConfig`. The
+/// operator is expected to set this to `true` on exactly one StatefulSet
+/// ordinal (typically `tikv-server-0`) so the cluster has a single
+/// broadcaster. The other replicas build an `EmbeddedWorker` whose
+/// `start_schema_manager` is a no-op.
+fn build_disable_tikv_worker_handle(tikv: &TikvServer) -> cloud_server::EmbeddedWorkerHandle {
+    let cfg = tikv.config();
+    let cluster_id = tikv
+        .pd_client()
+        .get_cluster_id()
+        .expect("failed to read cluster_id from PD");
+    let block_size = tikv.kv_engine().opts.table_builder_options.block_size;
+    let compression_lvl = cfg
+        .dfs
+        .zstd_compression_level
+        .parse()
+        .expect("invalid zstd compression level");
+
+    // SchemaManagerConfig defaults match the cloud_worker defaults
+    // (refresh interval, scan batch size, upload concurrency, history
+    // versions). Only the two operator-visible knobs are overridden:
+    // `enabled` from TikvConfig and `dir` derived from the storage data
+    // directory so the on-disk MetaFile lives next to kvengine state.
+    let mut schema_manager_cfg = schema_manager::SchemaManagerConfig::default();
+    schema_manager_cfg.enabled = cfg.schema_manager_enabled;
+    schema_manager_cfg.dir = Path::new(&cfg.storage.data_dir).join("schema-manager");
+
+    let embedded_cfg = EmbeddedWorkerConfig {
+        cluster_id,
+        block_size,
+        compression_lvl,
+        // kvengine's default checksum matches what cloud_worker uses for
+        // SSTs and txn chunks. See `cloud_worker::Config::default`.
+        checksum_type: kvengine::table::ChecksumType::default(),
+        schema_manager: schema_manager_cfg,
+        pd_endpoints: cfg.pd.endpoints.clone(),
+    };
+
+    build_embedded_worker(
+        embedded_cfg,
+        tikv.pd_client().clone(),
+        tikv.dfs().clone(),
+        tikv.kv_engine().get_encryption_key_manager(),
+        tikv.master_key().clone(),
+        tikv.security_mgr().clone(),
+        cfg.security.clone(),
+        tikv.kv_engine().columnar_meta_cache(),
+    )
 }

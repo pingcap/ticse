@@ -164,7 +164,7 @@ pub struct Permit {
 }
 
 #[derive(Clone)]
-pub(crate) struct WorkerLimiter {
+pub struct WorkerLimiter {
     keyspace_concurrency_factor: f64,
     wait_timeout: Duration,
     max_queue_size: u64,
@@ -210,7 +210,7 @@ impl WorkerLimiter {
 impl WorkerLimiter {
     /// Acquire a permit for the given keyspace id.
     /// Returns None if the waiting requests over the max queue size.
-    pub(crate) async fn acquire_permit(&self, keyspace_id: u32) -> Option<Permit> {
+    pub async fn acquire_permit(&self, keyspace_id: u32) -> Option<Permit> {
         let wait_start = Instant::now_coarse();
 
         // Overflow check.

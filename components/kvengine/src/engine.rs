@@ -1339,6 +1339,12 @@ impl EngineCore {
         self.encryption_key_manager.clone()
     }
 
+    /// Clone the columnar meta file cache. Used by tikv-server's
+    /// embedded-worker mode to seed `SchemaMgrContext`.
+    pub fn columnar_meta_cache(&self) -> ColumnarMetaCache {
+        self.columnar_meta_cache.clone()
+    }
+
     pub fn is_ia_enabled(&self) -> bool {
         self.ia_ctx.is_enabled()
     }

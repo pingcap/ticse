@@ -2,6 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 mod common;
+pub mod embedded;
 mod encryption;
 mod error;
 mod load_data;
@@ -9,12 +10,12 @@ pub mod local_gc;
 mod metrics;
 pub mod native_br; // pub for tests.
 mod remote_cop;
-mod schema_manager;
+pub mod schema_manager;
 mod server;
-mod txn_chunk;
-mod worker_limiter;
+pub mod txn_chunk;
+pub mod worker_limiter;
 mod worker_scaler;
-mod write_sst;
+pub mod write_sst;
 
 use std::{
     fmt, fs,
@@ -37,6 +38,7 @@ use ::memory_profile::{
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use cloud_server::fatal;
 use dashmap::DashMap;
+pub use embedded::{EmbeddedWorkerConfig, build_embedded_worker};
 use kvengine::{
     context::{IaCtx, new_meta_file_cache},
     dfs::{DFSConfig, Dfs},
@@ -456,7 +458,7 @@ fn start_server_impl(
         meta_file_cache,
         http_client,
         remote_cache_ttl: config.cop_remote_dfs_cache_ttl.0,
-        write_sst_manager: WriteSstManager::new(pd.clone(), write_sst_limiter),
+        write_sst_manager: Arc::new(WriteSstManager::new(pd.clone(), write_sst_limiter)),
         resource_tag_factory,
         rsmeter_pubsub_service,
     });

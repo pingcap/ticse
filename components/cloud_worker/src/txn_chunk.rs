@@ -3,7 +3,7 @@
 use std::{collections::HashMap, convert::TryFrom, sync::Arc};
 
 use bytes::{Buf, Bytes};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionKeyManager, MasterKey};
 use http::{Response, StatusCode, header, request::Parts};
 use hyper::Body;
 use kvengine::{
@@ -13,13 +13,15 @@ use kvengine::{
         txn_file::TxnChunkBuilder,
     },
 };
+use pd_client::PdClient;
 
 use crate::{
     common::{get_param, make_response},
     encryption,
     error::Result,
-    server::Context,
+    worker_limiter::WorkerLimiter,
 };
+
 pub(crate) const TARGET_BLOCK_SIZE_DEF: usize = 65536; // 64KB
 
 // the initial API version. Use the same value as `TXN_FILE_FORMAT` value.
@@ -41,6 +43,19 @@ fn api_version_to_txn_file_format_version(v: u32) -> u16 {
     }
 }
 
+/// Slim set of dependencies that `/txn_chunk` actually uses. Kept separate
+/// from `crate::server::Context` so the handler is callable from both:
+/// - tikv-worker's `cloud_worker::server::start` (standalone worker pod)
+/// - tikv-server's embedded-worker mode (`disable-tikv-worker = true`)
+pub struct TxnChunkCtx {
+    pub coprocessor_limiter: WorkerLimiter,
+    pub txn_chunk_handler: Arc<TxnChunkHandler>,
+    pub pd: Arc<dyn PdClient>,
+    pub dfs: Arc<dyn Dfs>,
+    pub encryption_key_manager: Arc<EncryptionKeyManager>,
+    pub master_key: MasterKey,
+}
+
 /// Txn Chunk API
 ///
 /// * GET /txn_chunk?keyspace_id=<keyspace_id>: query txn file is available for
@@ -52,8 +67,8 @@ fn api_version_to_txn_file_format_version(v: u32) -> u16 {
 ///   data for creating txn chunk.
 ///
 ///   Return: { "chunk_id": <chunk_id> }
-pub(crate) async fn handle_txn_chunk(
-    ctx: Arc<Context>,
+pub async fn handle_txn_chunk(
+    ctx: &TxnChunkCtx,
     parts: Parts,
     body: Bytes,
 ) -> hyper::Result<Response<Body>> {
@@ -85,7 +100,13 @@ pub(crate) async fn handle_txn_chunk(
     };
     let keyspace_info = match ctx
         .txn_chunk_handler
-        .acquire_keyspace_info(ctx.clone(), keyspace_id)
+        .acquire_keyspace_info(
+            keyspace_id,
+            ctx.pd.clone(),
+            ctx.dfs.clone(),
+            ctx.encryption_key_manager.clone(),
+            &ctx.master_key,
+        )
         .await
     {
         Ok(keyspace_info) => keyspace_info,
@@ -213,26 +234,29 @@ pub(crate) struct KeyspaceInfo {
     encryption_key: Option<EncryptionKey>,
 }
 
-pub(crate) struct TxnChunkHandler {
-    target_block_size: usize,
+pub struct TxnChunkHandler {
+    pub(crate) target_block_size: usize,
 }
 
 impl TxnChunkHandler {
-    pub(crate) fn new(target_block_size: usize) -> Self {
+    pub fn new(target_block_size: usize) -> Self {
         Self { target_block_size }
     }
 
     async fn acquire_keyspace_info(
         &self,
-        ctx: Arc<Context>,
         keyspace_id: u32,
+        pd: Arc<dyn PdClient>,
+        dfs: Arc<dyn Dfs>,
+        encryption_key_manager: Arc<EncryptionKeyManager>,
+        master_key: &MasterKey,
     ) -> Result<KeyspaceInfo> {
         let encryption_key = encryption::load_encryption_key_for_keyspace(
             keyspace_id,
-            ctx.pd.clone(),
-            ctx.dfs.clone(),
-            ctx.encryption_key_manager.clone(),
-            &ctx.master_key,
+            pd,
+            dfs,
+            encryption_key_manager,
+            master_key,
         )
         .await?;
 

@@ -195,6 +195,12 @@ pub struct TikvServer {
     dfs: Arc<dyn Dfs>,
     causal_ts_provider: Option<Arc<CausalTsProviderImpl>>, // used for cdc
 
+    // Kept on the struct so embedded-worker mode can hand the master key to
+    // the in-process write_sst / schema-manager managers without re-deriving
+    // it from the security config (the derivation needs `block_on` which is
+    // awkward at the binary layer).
+    master_key: cloud_encryption::MasterKey,
+
     // Set by the binary entry point (`cmd/tikv-server`) when
     // `disable-tikv-worker = true`. Hosts `/write_sst`, `/txn_chunk`, and the
     // schema-manager push loop in-process. See
@@ -345,7 +351,7 @@ impl TikvServer {
             dfs.clone(),
             io_rate_limiter.clone(),
             store_limiter,
-            master_key,
+            master_key.clone(),
             security_mgr.clone(),
         );
 
@@ -525,6 +531,7 @@ impl TikvServer {
             resource_controller,
             dfs,
             causal_ts_provider,
+            master_key,
             embedded_worker: None,
 
             #[cfg(feature = "testexport")]
@@ -539,6 +546,43 @@ impl TikvServer {
     /// `disable-tikv-worker = true`.
     pub fn set_embedded_worker(&mut self, worker: crate::embedded_worker::EmbeddedWorkerHandle) {
         self.embedded_worker = Some(worker);
+    }
+
+    // Accessors used by the binary entry point when building a
+    // `cloud_worker`-backed `EmbeddedWorker` for `disable-tikv-worker` mode.
+
+    /// Read-only access to the resolved `TikvConfig`.
+    pub fn config(&self) -> &TikvConfig {
+        &self.config
+    }
+
+    /// DFS handle shared with the KV engine.
+    pub fn dfs(&self) -> &Arc<dyn Dfs> {
+        &self.dfs
+    }
+
+    /// PD client shared with the KV engine.
+    pub fn pd_client(&self) -> &Arc<dyn PdClient> {
+        &self.pd_client
+    }
+
+    /// Security manager (used by the schema-manager txn client).
+    pub fn security_mgr(&self) -> &Arc<SecurityManager> {
+        &self.security_mgr
+    }
+
+    /// The decrypted master key. Held on the struct so the embedded-mode
+    /// managers can encrypt SST/txn-chunk files with the same key the rest
+    /// of tikv-server uses.
+    pub fn master_key(&self) -> &cloud_encryption::MasterKey {
+        &self.master_key
+    }
+
+    /// KV engine handle. Used by the embedded-mode builder to extract the
+    /// columnar meta cache and the encryption key manager (both already
+    /// owned by kvengine).
+    pub fn kv_engine(&self) -> &kvengine::Engine {
+        &self.raw_engines.kv
     }
 
     pub fn run(&mut self) {

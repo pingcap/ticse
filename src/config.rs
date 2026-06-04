@@ -2687,6 +2687,14 @@ pub struct TikvConfig {
     /// of scope of this flag. Start-only; not online-tunable.
     #[online_config(skip)]
     pub disable_tikv_worker: bool,
+
+    /// When `disable_tikv_worker = true`, this gates whether this replica
+    /// runs the schema-manager push loop. The operator is expected to set
+    /// this to `true` on exactly one tikv-server replica (typically
+    /// `tikv-server-0` of the StatefulSet) and `false` on the rest. Has no
+    /// effect when `disable_tikv_worker = false`. Start-only.
+    #[online_config(skip)]
+    pub schema_manager_enabled: bool,
 }
 
 impl Default for TikvConfig {
@@ -2736,6 +2744,7 @@ impl Default for TikvConfig {
             resource_control: ResourceControlConfig::default(),
             memory_profile_auto_dump: MemoryProfileAutoDumpConfig::default(),
             disable_tikv_worker: false,
+            schema_manager_enabled: false,
         }
     }
 }
