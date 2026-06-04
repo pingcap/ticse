@@ -433,6 +433,23 @@ impl IaFile {
         align_to_segment(self.id, &self.segment_offsets, start_off, end_off)
     }
 
+    /// Range-read the table-meta region `[table_meta_off, EOF)` of an
+    /// IA-eligible file from DFS. Shared by both the disk-cached cop-side
+    /// `prepare_table_meta` and the memory-only compaction-side
+    /// `prepare_table_meta_in_memory` so the DFS request shape stays in sync.
+    async fn read_table_meta_from_dfs(
+        file_id: u64,
+        ftype: FileType,
+        table_meta_off: u64,
+        opts: &dfs::Options,
+        dfs: &dyn Dfs,
+    ) -> Result<Bytes> {
+        let opts = opts.with_type(ftype).with_start_off(table_meta_off);
+        dfs.read_file(file_id, opts)
+            .await
+            .map_err(|err| Error::IaMgr(format!("{} prepare meta: failed: {:?}", file_id, err)))
+    }
+
     /// Used for remote-cop scene.
     pub async fn prepare_table_meta(
         file_id: u64,
@@ -468,10 +485,9 @@ impl IaFile {
                 Bytes::from(bytes)
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                let opts = opts.with_type(ftype).with_start_off(table_meta_off);
-                let bytes = dfs.read_file(file_id, opts).await.map_err(|err| {
-                    Error::IaMgr(format!("{} prepare meta: failed: {:?}", file_id, err))
-                })?;
+                let bytes =
+                    Self::read_table_meta_from_dfs(file_id, ftype, table_meta_off, opts, dfs)
+                        .await?;
                 let bytes_cloned = bytes.clone();
                 let save_res = runtime.spawn_blocking(move || {
                     Self::save_table_meta(file_id, &local_path, &bytes_cloned)
@@ -491,6 +507,20 @@ impl IaFile {
             }
         };
         Ok(table_meta_data)
+    }
+
+    /// Memory-only counterpart to `prepare_table_meta`. Used by the
+    /// compaction worker, whose `IaManager` runs with `IaCapacity::MemoryCap`
+    /// and has no local-disk meta cache. Range-reads
+    /// `[table_meta_off, EOF)` straight from DFS.
+    pub async fn prepare_table_meta_in_memory(
+        file_id: u64,
+        ftype: FileType,
+        table_meta_off: u64,
+        opts: &dfs::Options,
+        dfs: &dyn Dfs,
+    ) -> Result<Bytes> {
+        Self::read_table_meta_from_dfs(file_id, ftype, table_meta_off, opts, dfs).await
     }
 
     fn save_table_meta(file_id: u64, local_path: &Path, data: &[u8]) -> Result<()> {
@@ -1033,5 +1063,66 @@ mod tests {
         for filename in invalid_cases {
             assert!(parse_table_meta_filename(filename).is_none());
         }
+    }
+
+    /// `prepare_table_meta_in_memory` is the memory-only counterpart of
+    /// `prepare_table_meta` used by the compaction worker. It must
+    /// range-read `[table_meta_off, EOF)` straight from DFS (no local
+    /// cache) and propagate errors. This test fixes the request shape and
+    /// the no-cache property.
+    ///
+    /// Use a plain `#[test]` driving the DFS's own runtime via
+    /// `block_on`: `#[tokio::test]` would create an outer current-thread
+    /// runtime, and dropping `InMemFs`'s embedded multi-thread runtime
+    /// from inside a tokio context panics on shutdown.
+    #[test]
+    fn test_prepare_table_meta_in_memory() {
+        use crate::dfs::{Dfs, InMemFs};
+
+        let dfs = InMemFs::new();
+        let rt = dfs.get_runtime().handle().clone();
+        // Synthetic file: 100 bytes of "header" + a 50-byte "meta" tail.
+        let mut full = Vec::with_capacity(150);
+        full.extend(std::iter::repeat(0xAAu8).take(100));
+        full.extend(std::iter::repeat(0xBBu8).take(50));
+        let file_id = 42;
+        rt.block_on(dfs.create(file_id, full.into(), dfs::Options::default()))
+            .unwrap();
+
+        let opts = dfs::Options::default();
+        // Reads `[100, 150)` — only the meta tail, not the header.
+        let bytes = rt
+            .block_on(IaFile::prepare_table_meta_in_memory(
+                file_id,
+                FileType::Sst,
+                100,
+                &opts,
+                &dfs,
+            ))
+            .unwrap();
+        assert_eq!(bytes.len(), 50);
+        assert!(bytes.iter().all(|&b| b == 0xBB));
+
+        // Reading from offset 0 returns the whole file (boundary).
+        let bytes = rt
+            .block_on(IaFile::prepare_table_meta_in_memory(
+                file_id,
+                FileType::Sst,
+                0,
+                &opts,
+                &dfs,
+            ))
+            .unwrap();
+        assert_eq!(bytes.len(), 150);
+
+        // Missing file surfaces an IaMgr error (no silent fallback).
+        let missing = rt.block_on(IaFile::prepare_table_meta_in_memory(
+            file_id + 1,
+            FileType::Sst,
+            0,
+            &opts,
+            &dfs,
+        ));
+        assert!(matches!(missing, Err(Error::IaMgr(_))));
     }
 }

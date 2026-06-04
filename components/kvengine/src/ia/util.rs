@@ -595,12 +595,34 @@ impl IaManagerOptionsBuilder {
     }
 }
 
+/// Selects the `IaCapacity` shape used by an IA manager at startup.
+///
+/// Production deploys workers by role on physically separate pods; there is
+/// no in-pod competition between workloads, so one `IaManager` per pod is
+/// sufficient. Pod role decides which queue layout the pod's `IaManager`
+/// uses.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum IaManagerType {
+    /// `IaCapacity::MemoryAndDiskCap`. Cop / hybrid pod default; small
+    /// queue lives in memory, main queue spills to local disk. Requires
+    /// `data_dir` and `disk_cap > 0` on the worker.
+    #[default]
+    DiskBased,
+    /// `IaCapacity::MemoryCap`. Compaction / analyze / checksum pod;
+    /// both queues live in memory (`LocalMemoryStore`). `data_dir` and
+    /// `disk_cap` are ignored.
+    MemoryOnly,
+}
+
 /// The config of IA (Infrequent Access) which use memory for small queue and
 /// disk for main queue.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct IaConfig {
+    #[online_config(skip)]
+    pub manager_type: IaManagerType,
     #[online_config(skip)]
     pub mem_cap: AbsoluteOrPercentSize,
     #[online_config(skip)]
@@ -642,6 +664,7 @@ pub struct IaConfig {
 impl Default for IaConfig {
     fn default() -> Self {
         Self {
+            manager_type: IaManagerType::default(),
             mem_cap: Default::default(),
             disk_cap: Default::default(),
             segment_size: IA_SEGMENT_SIZE_DEF,
@@ -667,15 +690,19 @@ impl Default for IaConfig {
 }
 
 impl IaConfig {
-    pub fn to_manager_options(&self, data_paths: Vec<PathBuf>) -> Result<IaManagerOptions> {
-        let cap = IaCapacity::MemoryAndDiskCap(self.mem_cap, data_paths, self.disk_cap);
+    /// Build options around a caller-supplied `IaCapacity`. Used by the
+    /// `MemoryOnly` startup path (no `data_paths`) and any future variant.
+    pub fn to_manager_options_with_capacity(
+        &self,
+        capacity: IaCapacity,
+    ) -> Result<IaManagerOptions> {
         let sync_read_concurrency = if self.disable_sync_read {
             0
         } else {
             SysQuota::cpu_cores_quota() as usize / 2
         };
         IaManagerOptionsBuilder::default()
-            .capacity(cap)
+            .capacity(capacity)
             .segment_size(self.segment_size)
             .freq_update_interval(self.freq_update_interval.0)
             .dfs_concurrency(self.dfs_concurrency, self.dfs_keyspace_concurrency)
@@ -697,6 +724,11 @@ impl IaConfig {
                 self.ia_to_standard_transition_wait_timeout.0,
             )
             .build()
+    }
+
+    pub fn to_manager_options(&self, data_paths: Vec<PathBuf>) -> Result<IaManagerOptions> {
+        let cap = IaCapacity::MemoryAndDiskCap(self.mem_cap, data_paths, self.disk_cap);
+        self.to_manager_options_with_capacity(cap)
     }
 
     pub fn disabled() -> Self {

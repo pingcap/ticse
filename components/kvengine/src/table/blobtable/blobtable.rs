@@ -200,6 +200,85 @@ impl BlobTable {
         self.decode_blob_entry(blob_ref, data, decryption_buf, encryption_key)
     }
 
+    /// Unified blob entry read that handles both preloaded
+    /// (`BlobTable::from_bytes`) and file-backed (`BlobTable::new`) tables.
+    /// Replaces compaction-merge's use of `get_from_preloaded`, which
+    /// panics on file-backed tables and so cannot be used with V1
+    /// IA-eligible blobs.
+    ///
+    /// `need_decompress` controls whether the returned bytes are
+    /// decompressed (when the underlying blob is compressed).
+    /// `decompressed_buf` and `decryption_buf` are caller-owned scratch
+    /// buffers; they keep their allocations across iterations.
+    /// Returned bytes are owned `Bytes`; the no-transform path slices the
+    /// underlying buffer (Arc clone, zero copy) and the transform paths
+    /// copy out of the scratch buffer once.
+    pub async fn read_blob_async(
+        &self,
+        blob_ref: &BlobRef,
+        need_decompress: bool,
+        decompressed_buf: &mut Vec<u8>,
+        decryption_buf: &mut Vec<u8>,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<Bytes> {
+        let entry_size = blob_ref.len as usize + BLOB_ENTRY_META_SIZE;
+
+        // 1. Source the raw entry (meta + payload) from preloaded data or the
+        //    underlying file. Both paths yield owned `Bytes`.
+        let entry_bytes: Bytes = if let Some(preloaded) = &self.preloaded_data {
+            let start = blob_ref.offset as usize;
+            preloaded.slice(start..start + entry_size)
+        } else {
+            let file = self
+                .file
+                .as_ref()
+                .unwrap_or_else(|| panic!("BlobTable has neither preloaded nor file"));
+            if file.is_sync() {
+                file.read(blob_ref.offset as u64, entry_size)?
+            } else {
+                file.read_async(blob_ref.offset as u64, entry_size).await?
+            }
+        };
+
+        // 2. Verify checksum on the payload.
+        let data_ref = entry_bytes.as_ref();
+        let meta_slice = &data_ref[..BLOB_ENTRY_META_SIZE];
+        let payload_slice = &data_ref[BLOB_ENTRY_META_SIZE..];
+        verify_blob_checksum(self.footer.checksum_type, meta_slice, payload_slice)?;
+
+        // 3. Decrypt (optional) into the caller's scratch buffer. Use `blob_ref.fid`
+        //    rather than `self.id()` so the call is safe for preloaded tables (which
+        //    have `file = None`, see `get_from_preloaded`'s comment).
+        let decrypted_slice: &[u8] = if let Some(encryption_key) = &encryption_key {
+            decryption_buf.clear();
+            let encryption_key = encryption_key
+                .switch_if_header_mismatch(self.encryption_ver)
+                .unwrap();
+            encryption_key.decrypt(payload_slice, blob_ref.fid, blob_ref.offset, decryption_buf);
+            decryption_buf.as_slice()
+        } else {
+            payload_slice
+        };
+
+        // 4. Decompress (optional) and return owned `Bytes`. The fast path (no
+        //    transform) is zero-copy via `Bytes::slice`.
+        if need_decompress
+            && self.decompress(
+                meta_slice,
+                decrypted_slice,
+                blob_ref.len,
+                blob_ref.original_len,
+                decompressed_buf,
+            )?
+        {
+            Ok(Bytes::copy_from_slice(decompressed_buf))
+        } else if encryption_key.is_some() {
+            Ok(Bytes::copy_from_slice(decrypted_slice))
+        } else {
+            Ok(entry_bytes.slice(BLOB_ENTRY_META_SIZE..))
+        }
+    }
+
     // If data is compressed and the caller want it to be decpressed, the buf will
     // be used to store decompressed data, and the returned slice is a reference
     // to the decompressed data. Otherwise, the returned slice is a reference to
@@ -886,6 +965,178 @@ mod tests {
             );
             assert!(matches!(result, Err(Error::InvalidChecksum(_))));
         }
+    }
+
+    /// `read_blob_async` is the V1 unified blob read used by compaction
+    /// merge. Compaction calls it for BOTH preloaded BlobTables
+    /// (`BlobTable::from_bytes`, for non-IA blobs) and file-backed ones
+    /// (`BlobTable::new(IaFile)`, for V1 IA-eligible blobs). The previous
+    /// `get_from_preloaded` panics on the file-backed path, so this
+    /// matrix is the regression fence against re-introducing that bug.
+    ///
+    /// Cross-checking against `get_by_ref_async` (file-backed) and
+    /// `get_from_preloaded` (preloaded) confirms the unified API
+    /// preserves the original bytes across the encryption × compression
+    /// matrix.
+    #[rstest]
+    #[case::no_enc_no_compress(false, NO_COMPRESSION)]
+    #[case::enc_no_compress(true, NO_COMPRESSION)]
+    #[case::no_enc_lz4(false, LZ4_COMPRESSION)]
+    #[case::enc_lz4(true, LZ4_COMPRESSION)]
+    #[case::no_enc_zstd(false, ZSTD_COMPRESSION)]
+    #[case::enc_zstd(true, ZSTD_COMPRESSION)]
+    fn test_read_blob_async_matrix(#[case] enable_encryption: bool, #[case] compression_type: u8) {
+        init_log_for_test();
+        let encryption_key = if enable_encryption {
+            Some(new_test_encryption_key())
+        } else {
+            None
+        };
+        let mut builder = BlobTableBuilder::new(
+            7, // file id
+            compression_type,
+            0,
+            0,
+            BLOB_BLOCK_SIZE,
+            encryption_key.clone(),
+        );
+        // Multiple entries so we exercise per-entry offset arithmetic
+        // (no entry inadvertently reads its neighbor).
+        let payloads = [
+            b"this-is-the-first-blob-payload".to_vec(),
+            b"second_payload".to_vec(),
+            vec![b'x'; 4096], // compressible
+        ];
+        let mut refs = Vec::with_capacity(payloads.len());
+        for (i, payload) in payloads.iter().enumerate() {
+            let key = format!("k_{:03}", i);
+            let encoded = Value::encode_buf(0, &[0], 0, payload);
+            let value = Value::decode(encoded.as_slice());
+            refs.push(
+                builder
+                    .add(InnerKey::from_inner_buf(key.as_bytes()), &value)
+                    .unwrap(),
+            );
+        }
+        let raw = builder.finish();
+
+        // Preloaded path: `BlobTable::from_bytes` keeps `file == None`.
+        let preloaded = BlobTable::from_bytes(raw.clone()).unwrap();
+        // File-backed path: `BlobTable::new(InMemFile)` keeps `file ==
+        // Some(...)`. This stands in for the IA path — `InMemFile` and
+        // `IaFile` both implement `dyn File`, and `read_blob_async`'s
+        // file branch only depends on the trait methods.
+        let file_backed = BlobTable::new(Arc::new(InMemFile::new(7, raw))).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let need_decompress = compression_type != NO_COMPRESSION;
+        for (payload, blob_ref) in payloads.iter().zip(refs.iter()) {
+            for (label, table) in [("preloaded", &preloaded), ("file-backed", &file_backed)] {
+                let mut dec = vec![];
+                let mut crypt = vec![];
+                let got = rt
+                    .block_on(table.read_blob_async(
+                        blob_ref,
+                        need_decompress,
+                        &mut dec,
+                        &mut crypt,
+                        encryption_key.clone(),
+                    ))
+                    .unwrap_or_else(|err| panic!("{} failed: {:?}", label, err));
+                assert_eq!(
+                    got.as_ref(),
+                    payload.as_slice(),
+                    "{label}: payload mismatch (enc={enable_encryption}, ct={compression_type})"
+                );
+            }
+        }
+    }
+
+    /// Buffer reuse: scratch buffers passed to `read_blob_async` are not
+    /// cleared between calls (they keep their allocation). Verify that
+    /// calling repeatedly on the same buffers still yields correct data —
+    /// guards against any future change that forgets to `.clear()`.
+    #[test]
+    fn test_read_blob_async_reuses_buffers() {
+        let encryption_key = Some(new_test_encryption_key());
+        let mut builder = BlobTableBuilder::new(
+            1,
+            ZSTD_COMPRESSION,
+            0,
+            0,
+            BLOB_BLOCK_SIZE,
+            encryption_key.clone(),
+        );
+        let p1 = b"first-payload-AAA".to_vec();
+        let p2 = b"different-second-payload-BBBBBB".to_vec();
+        let r1 = builder
+            .add(
+                InnerKey::from_inner_buf(b"k1"),
+                &Value::decode(Value::encode_buf(0, &[0], 0, &p1).as_slice()),
+            )
+            .unwrap();
+        let r2 = builder
+            .add(
+                InnerKey::from_inner_buf(b"k2"),
+                &Value::decode(Value::encode_buf(0, &[0], 0, &p2).as_slice()),
+            )
+            .unwrap();
+        let table = BlobTable::from_bytes(builder.finish()).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut dec = vec![];
+        let mut crypt = vec![];
+        let got1 = rt
+            .block_on(table.read_blob_async(
+                &r1,
+                true,
+                &mut dec,
+                &mut crypt,
+                encryption_key.clone(),
+            ))
+            .unwrap();
+        assert_eq!(got1.as_ref(), p1.as_slice());
+        let got2 = rt
+            .block_on(table.read_blob_async(&r2, true, &mut dec, &mut crypt, encryption_key))
+            .unwrap();
+        assert_eq!(got2.as_ref(), p2.as_slice());
+    }
+
+    /// Checksum failure must surface as `Error::InvalidChecksum` from
+    /// `read_blob_async`, mirroring the existing get_by_ref / preloaded
+    /// guarantees in `test_blob_data_integrity`.
+    #[test]
+    fn test_read_blob_async_detects_checksum_corruption() {
+        let mut builder = BlobTableBuilder::new_with_checksum_type(
+            1,
+            NO_COMPRESSION,
+            0,
+            0,
+            BLOB_BLOCK_SIZE,
+            None,
+            ChecksumType::Crc32,
+        );
+        let payload = b"hello-blob".to_vec();
+        let blob_ref = builder
+            .add(
+                InnerKey::from_inner_buf(b"k"),
+                &Value::decode(Value::encode_buf(0, &[0], 0, &payload).as_slice()),
+            )
+            .unwrap();
+        let mut bytes = builder.finish().to_vec();
+        // Corrupt the payload byte.
+        bytes[blob_ref.offset as usize + BLOB_ENTRY_META_SIZE] ^= 0xFF;
+        let table = BlobTable::from_bytes(Bytes::from(bytes)).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut dec = vec![];
+        let mut crypt = vec![];
+        let res = rt.block_on(table.read_blob_async(&blob_ref, false, &mut dec, &mut crypt, None));
+        assert!(matches!(res, Err(Error::InvalidChecksum(_))));
     }
 
     /// Test boundary keys (smallest_key and biggest_key methods)

@@ -20,6 +20,7 @@ use hyper::{
 use kvengine::{
     CURRENT_COMPACTOR_VERSION, CompactionCtx, CompactionRequest, CompactionType,
     INCOMPATIBLE_COMPACTOR_ERROR_CODE, IdAllocator, SnapAccess,
+    compaction::remote_compaction_can_use_ia,
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs,
     dfs::{DFS_REMOTE_CACHE_ADDR_HEADER, Dfs},
@@ -356,8 +357,34 @@ async fn execute_remote_compaction(
         };
 
     let memory_limiter = ctx.memory_limiter.clone();
-    // The memory usage is 2x input size for both reading and writing.
-    let request_size = comp_req.input_size * 2;
+    // Memory budget = output buffer (~input_size) + the inputs we still keep
+    // RAM-resident (the non-IA ones). IA-eligible inputs are excluded
+    // because the worker fetches them lazily via the IA cache, which is
+    // bounded independently by `ia.mem_cap`.
+    //
+    // Eligibility uses the SAME predicate as the worker dispatch in
+    // `load_table_files` / `load_blob_tables`, so the budget can never
+    // under-reserve. Per-file size is approximated via `FileMeta`'s
+    // `l0_size` or `table_meta_off`; the latter understates true size by
+    // the meta-tail length (~0.1-0.5%) — well within the worker safety
+    // margin.
+    //
+    // When `input_files` is empty (legacy server with no IA metadata) this
+    // formula collapses to the historical `input_size * 2`.
+    let ia_subtracted: u64 = comp_req
+        .input_files
+        .values()
+        .filter(|file_meta| remote_compaction_can_use_ia(file_meta))
+        .map(|file_meta| {
+            if file_meta.is_l0_sst_with_size() {
+                file_meta.l0_size as u64
+            } else {
+                file_meta.table_meta_off as u64
+            }
+        })
+        .sum();
+    let non_ia_input = comp_req.input_size.saturating_sub(ia_subtracted);
+    let request_size = comp_req.input_size.saturating_add(non_ia_input);
     let mem_limiter_guard = match memory_limiter.acquire(request_size) {
         Ok(guard) => guard,
         Err(exceeded_size) => {
@@ -412,6 +439,7 @@ async fn execute_remote_compaction(
         for_restore: false,
         checksum_type,
         columnar_meta_cache: ctx.columnar_meta_cache.clone(),
+        ia_ctx: ctx.ia_ctx.clone(),
     };
 
     let task = thread_pool.spawn(tikv_util::init_task_local(async move {
