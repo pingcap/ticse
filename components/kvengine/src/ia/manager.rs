@@ -316,6 +316,8 @@ impl IaManager {
         let local_segment_memory_limiter =
             Arc::new(Semaphore::new(local_segment_memory_cap as usize));
 
+        // Read these fields before the struct literal moves `opts`.
+        let sync_read_sem = Arc::new(Semaphore::new(opts.sync_read_concurrency));
         let core = Arc::new(IaManagerCore {
             opts,
             fs,
@@ -335,7 +337,7 @@ impl IaManager {
             io_limiter,
             transition_limiter,
             last_persist_manifest_time: AtomicI64::new(Instant::now_coarse().second()),
-            sync_read_sem: Arc::new(Semaphore::new(opts.sync_read_concurrency)),
+            sync_read_sem,
         });
 
         let mgr = Self { core };
