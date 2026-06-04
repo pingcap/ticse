@@ -444,18 +444,6 @@ pub struct CompactionRequest {
     pub input_files: HashMap<u64, FileMeta>,
 }
 
-/// V1 compaction-IA eligibility. Narrower than `FileMeta::can_use_ia()`,
-/// which also accepts Columnar / Vector / FTS — those are V2 candidates.
-/// Reused by both worker dispatch and the worker memory budget so the two
-/// can never disagree.
-pub fn remote_compaction_can_use_ia(file_meta: &FileMeta) -> bool {
-    match file_meta.file_type {
-        FileType::Sst => (file_meta.cf as usize) == WRITE_CF && file_meta.level > 0,
-        FileType::Blob => true,
-        _ => false,
-    }
-}
-
 /// Build a `FileMeta` for an L1+ SST input. The server attaches one entry
 /// per input file to `CompactionRequest::input_files` so the worker can
 /// route IA-eligible files through `IaFile` instead of full download.
@@ -472,10 +460,10 @@ fn sst_input_file_meta(t: &SsTable, cf: i8, level: u8) -> FileMeta {
     }
 }
 
-/// Build a `FileMeta` for an L0 SST input. L0 falls through worker IA
-/// dispatch in V1 (`remote_compaction_can_use_ia` returns false for
-/// `level == 0`); we carry the entry for memory-budget visibility and
-/// V2 readiness.
+/// Build a `FileMeta` for an L0 SST input. L0 SSTs are not IA-eligible
+/// (`FileMeta::can_use_ia` requires `level > 0` for SST), so they fall
+/// through worker dispatch to the legacy whole-file path; we still carry
+/// the entry so the worker memory budget can account for the bytes.
 fn l0_input_file_meta(t: &sstable::L0Table) -> FileMeta {
     FileMeta {
         cf: 0,
@@ -500,6 +488,21 @@ fn blob_input_file_meta(t: &BlobTable) -> FileMeta {
         l0_size: 0,
         table_meta_off: t.meta_offset(),
         snap_version: None,
+    }
+}
+
+/// Build a `FileMeta` for a columnar input file. Used by columnar /
+/// vector-index / FTS compactions that read columnar files as inputs.
+fn columnar_input_file_meta(t: &ColumnarFile, level: u8) -> FileMeta {
+    FileMeta {
+        cf: 0,
+        level,
+        file_type: FileType::Columnar,
+        smallest: Bytes::copy_from_slice(&t.get_smallest()),
+        biggest: Bytes::copy_from_slice(&t.get_biggest()),
+        l0_size: 0,
+        table_meta_off: t.get_meta_offset(),
+        snap_version: t.get_snap_version(),
     }
 }
 
@@ -2545,17 +2548,25 @@ impl Engine {
         let n_col_files = col_file_ids.len();
         let n_fts_indexes = active_tracked_indexes.len();
         let id_set: HashSet<u64> = col_file_ids.iter().copied().collect();
-        let total_size: u64 = data.col_levels.levels[0]
-            .files
-            .iter()
-            .filter(|file| id_set.contains(&file.id()))
-            .map(|file| file.size())
-            .sum();
+        let mut total_size: u64 = 0;
+        // FileMeta entries for `CompactionRequest::input_files`. FTS reads
+        // these columnar L0 files as inputs; they are IA-eligible on the
+        // worker.
+        let mut input_metas: Vec<(u64, FileMeta)> = vec![];
+        for file in data.col_levels.levels[0].files.iter() {
+            if id_set.contains(&file.id()) {
+                total_size += file.size();
+                input_metas.push((file.id(), columnar_input_file_meta(file, 0)));
+            }
+        }
         drop(data);
 
         // Create compaction request
         let mut req = self.new_compact_request_with_shard(shard);
         req.input_size = total_size;
+        for (id, file_meta) in input_metas {
+            req.add_input_file(id, file_meta);
+        }
         req.compaction_tp = CompactionType::FtsCreateL0(FtsCreateL0Update {
             fts_indexes: active_tracked_indexes,
             schema_file_id: schema_file.get_file_id(),
@@ -2603,6 +2614,10 @@ impl Engine {
         // Collect historical columnar files: { L0 <= current_snap_version, L1, L2 }
         let mut col_file_ids = Vec::new();
         let mut total_size = 0;
+        // FileMeta entries for `CompactionRequest::input_files`. FTS reads
+        // these columnar files as inputs; they are IA-eligible on the
+        // worker.
+        let mut input_metas: Vec<(u64, FileMeta)> = vec![];
 
         for col_level in &data.col_levels.levels {
             for col_file in &col_level.files {
@@ -2632,6 +2647,10 @@ impl Engine {
                     if has_relevant_table {
                         col_file_ids.push((col_file.get_file().id(), col_level.level as u32));
                         total_size += col_file.get_file().size();
+                        input_metas.push((
+                            col_file.id(),
+                            columnar_input_file_meta(col_file, col_level.level as u8),
+                        ));
                     }
                 }
             }
@@ -2678,6 +2697,9 @@ impl Engine {
         // Create compaction request
         let mut req = self.new_compact_request_with_shard(shard);
         req.input_size = total_size;
+        for (id, file_meta) in input_metas {
+            req.add_input_file(id, file_meta);
+        }
         req.compaction_tp = CompactionType::FtsAddIndex(FtsAddIndexUpdate {
             fts_indexes_to_add: new_indexes,
             schema_file_id: schema_file.get_file_id(),
@@ -3234,6 +3256,9 @@ impl Engine {
         let mut snap_version = data.col_levels.l2_snap_version;
         let mut total_size = 0;
         let mut all_columnar_ids = vec![];
+        // FileMeta entries for `CompactionRequest::input_files`. Columnar
+        // inputs are IA-eligible on the worker.
+        let mut input_metas: Vec<(u64, FileMeta)> = vec![];
         let vec_index_version = data
             .vector_indexes
             .iter()
@@ -3257,6 +3282,7 @@ impl Engine {
                 }
                 all_columnar_ids.push((level as u32, file.get_file().id()));
                 total_size += file.get_file().size();
+                input_metas.push((file.id(), columnar_input_file_meta(file, level as u8)));
             }
         }
         // columnar_table_ids is sorted.
@@ -3282,6 +3308,9 @@ impl Engine {
         req.input_size = total_size;
         req.compaction_tp = CompactionType::Columnar(columnar_compaction);
         try_set_alloc_ids_for_request!(&mut req, self.id_allocator, num_col_files, num_col_files);
+        for (id, file_meta) in input_metas {
+            req.add_input_file(id, file_meta);
+        }
         info!(
             "{} start columnar major compact from col, num_ids: {}, input_size: {}",
             shard.tag(),
@@ -3328,6 +3357,9 @@ impl Engine {
         let mut total_size = 0;
         let mut l0_tbl_ids = Vec::with_capacity(l0_tbls.len());
         let mut snap_version = SnapVersion::zero();
+        // FileMeta entries for `CompactionRequest::input_files`. Columnar
+        // L0 inputs are IA-eligible on the worker.
+        let mut input_metas: Vec<(u64, FileMeta)> = Vec::with_capacity(l0_tbls.len());
 
         for col in l0_tbls {
             let col_snap_version = col.get_snap_version().unwrap_or_default();
@@ -3343,6 +3375,7 @@ impl Engine {
             snap_version = snap_version.max(col_snap_version);
             l0_tbl_ids.push((0, col.get_file().id()));
             total_size += col.get_file().size();
+            input_metas.push((col.id(), columnar_input_file_meta(col, 0)));
         }
 
         if l0_tbl_ids.is_empty() {
@@ -3362,6 +3395,9 @@ impl Engine {
             l0_tbl_ids.len(),
             estimated_num_files
         );
+        for (id, file_meta) in input_metas {
+            req.add_input_file(id, file_meta);
+        }
         // columnar_table_ids is sorted.
         let columnar_table_ids = data.get_columnar_table_ids_in_schema();
         let col_compaction = ColumnarCompaction {
@@ -3410,6 +3446,9 @@ impl Engine {
         let mut biggest = l1_tbls[0].get_biggest();
         let mut l1_tbl_ids = Vec::with_capacity(l1_tbls.len());
         let mut snap_version = SnapVersion::zero();
+        // FileMeta entries for `CompactionRequest::input_files`. Columnar
+        // L1/L2 inputs are IA-eligible on the worker.
+        let mut input_metas: Vec<(u64, FileMeta)> = vec![];
         for col in l1_tbls {
             if smallest > col.get_smallest() {
                 smallest = col.get_smallest();
@@ -3421,6 +3460,7 @@ impl Engine {
             snap_version = snap_version.max(col_snap_version);
             l1_tbl_ids.push((1, col.get_file().id()));
             total_size += col.get_file().size();
+            input_metas.push((col.id(), columnar_input_file_meta(col, 1)));
         }
 
         let mut l2_tbl_ids = vec![];
@@ -3441,6 +3481,7 @@ impl Engine {
             }
             l2_tbl_ids.push((2, tbl.get_file().id()));
             total_size += tbl.get_file().size();
+            input_metas.push((tbl.id(), columnar_input_file_meta(tbl, 2)));
         }
 
         let mut req = self.new_compact_request_with_shard(shard);
@@ -3453,6 +3494,9 @@ impl Engine {
             l1_tbl_ids.len() + l2_tbl_ids.len(),
             estimated_num_files
         );
+        for (id, file_meta) in input_metas {
+            req.add_input_file(id, file_meta);
+        }
         let schema_file_id = schema_file.get_file_id();
         // columnar_table_ids is sorted.
         let columnar_table_ids = data.get_columnar_table_ids_in_schema();
@@ -3554,6 +3598,10 @@ impl Engine {
                         let f = col_file.get_file();
                         col_file_ids.push((f.id(), col_lvl.level as u32));
                         total_size += f.size();
+                        req.add_input_file(
+                            col_file.id(),
+                            columnar_input_file_meta(col_file, col_lvl.level as u8),
+                        );
                     }
                 }
             }
@@ -3908,7 +3956,7 @@ async fn load_table_files_from_dfs(
 /// An id is routed to IA iff:
 ///   * `ia_ctx` is `Enabled`, AND
 ///   * `input_files` carries a `FileMeta` for it, AND
-///   * that `FileMeta` passes [`remote_compaction_can_use_ia`].
+///   * that `FileMeta` passes [`FileMeta::can_use_ia`].
 ///
 /// Anything else falls through to the legacy full-download. The output
 /// order matches `tbl_ids`. Tasks are spawned on `fs.get_runtime()` to
@@ -3927,9 +3975,7 @@ async fn load_table_files_from_dfs_with_ia(
         // and the worker has IA enabled; otherwise we fall through to
         // the legacy `InMemFile` whole-file download.
         let ia_dispatch = match (ia_ctx, input_files.get(&id)) {
-            (IaCtx::Enabled(ia_mgr, _), Some(file_meta))
-                if remote_compaction_can_use_ia(file_meta) =>
-            {
+            (IaCtx::Enabled(ia_mgr, _), Some(file_meta)) if file_meta.can_use_ia() => {
                 Some((ia_mgr.clone(), file_meta.clone()))
             }
             _ => None,
@@ -4028,9 +4074,7 @@ async fn load_blob_tables(
     for &id in blob_table_ids {
         let afs = fs.clone();
         let ia_dispatch = match (ia_ctx, input_files.get(&id)) {
-            (IaCtx::Enabled(ia_mgr, _), Some(file_meta))
-                if remote_compaction_can_use_ia(file_meta) =>
-            {
+            (IaCtx::Enabled(ia_mgr, _), Some(file_meta)) if file_meta.can_use_ia() => {
                 Some((ia_mgr.clone(), file_meta.clone()))
             }
             _ => None,
@@ -8161,13 +8205,13 @@ mod tests {
         }
     }
 
-    /// `remote_compaction_can_use_ia` is the SINGLE source of truth for V1
+    /// `FileMeta::can_use_ia` is the SINGLE source of truth for
     /// compaction-IA eligibility, used by both worker dispatch (in
     /// `load_table_files_from_dfs_with_ia` / `load_blob_tables`) and the
     /// worker memory budget. Drift between any two would silently
     /// over-subscribe memory; this test pins the predicate.
     #[test]
-    fn test_remote_compaction_can_use_ia_truth_table() {
+    fn test_file_meta_can_use_ia_truth_table() {
         let base = FileMeta {
             cf: WRITE_CF as i8,
             level: 1,
@@ -8179,51 +8223,74 @@ mod tests {
             snap_version: None,
         };
         // Eligible: WRITE_CF SST at L1+.
-        assert!(remote_compaction_can_use_ia(&base));
-        assert!(remote_compaction_can_use_ia(&FileMeta {
-            level: 5,
-            ..base.clone()
-        }));
+        assert!(base.can_use_ia());
+        assert!(
+            FileMeta {
+                level: 5,
+                ..base.clone()
+            }
+            .can_use_ia()
+        );
         // L0 SST falls through.
-        assert!(!remote_compaction_can_use_ia(&FileMeta {
-            level: 0,
-            l0_size: 1024,
-            table_meta_off: 0,
-            ..base.clone()
-        }));
-        // LOCK_CF SST falls through (only WRITE_CF SST is V1).
-        assert!(!remote_compaction_can_use_ia(&FileMeta {
-            cf: LOCK_CF as i8,
-            ..base.clone()
-        }));
+        assert!(
+            !FileMeta {
+                level: 0,
+                l0_size: 1024,
+                table_meta_off: 0,
+                ..base.clone()
+            }
+            .can_use_ia()
+        );
+        // LOCK_CF SST falls through (only WRITE_CF SST is eligible for SST).
+        assert!(
+            !FileMeta {
+                cf: LOCK_CF as i8,
+                ..base.clone()
+            }
+            .can_use_ia()
+        );
         // EXTRA_CF SST falls through.
-        assert!(!remote_compaction_can_use_ia(&FileMeta {
-            cf: EXTRA_CF as i8,
-            ..base.clone()
-        }));
-        // Blob always eligible regardless of cf/level (file_type drives).
-        assert!(remote_compaction_can_use_ia(&FileMeta {
-            file_type: FileType::Blob,
-            cf: 0,
-            level: 0,
-            ..base.clone()
-        }));
-        // V2-deferred types fall through in V1.
+        assert!(
+            !FileMeta {
+                cf: EXTRA_CF as i8,
+                ..base.clone()
+            }
+            .can_use_ia()
+        );
+        // Columnar / VectorIndex / FTS / Blob: eligible regardless of
+        // cf/level — `file_type` drives.
         for ft in [
             FileType::Columnar,
             FileType::VectorIndex,
             FileType::FtsPackedFile,
             FileType::FtsDedicatedFile,
+            FileType::Blob,
+        ] {
+            assert!(
+                FileMeta {
+                    file_type: ft,
+                    cf: 0,
+                    level: 0,
+                    ..base.clone()
+                }
+                .can_use_ia(),
+                "{:?} must be eligible",
+                ft
+            );
+        }
+        // Non-table types stay ineligible.
+        for ft in [
             FileType::Schema,
             FileType::TxnChunk,
             FileType::EncryptionDict,
         ] {
             assert!(
-                !remote_compaction_can_use_ia(&FileMeta {
+                !FileMeta {
                     file_type: ft,
                     ..base.clone()
-                }),
-                "{:?} must fall through in V1",
+                }
+                .can_use_ia(),
+                "{:?} must fall through",
                 ft
             );
         }
@@ -8440,7 +8507,7 @@ mod tests {
     ///
     /// ```ignore
     /// (IaCtx::Enabled(_), Some(file_meta))
-    ///     if remote_compaction_can_use_ia(file_meta) => Some(...)
+    ///     if file_meta.can_use_ia() => Some(...)
     /// _ => None
     /// ```
     ///
@@ -8489,9 +8556,9 @@ mod tests {
         .unwrap();
         let ia_ctx = IaCtx::Enabled(ia_mgr, Arc::new(vec![]));
 
-        // L0 SST is V1-ineligible (`remote_compaction_can_use_ia` returns
-        // false for level == 0). The guard MUST short-circuit to `None`
-        // even though `IaCtx::Enabled` matches.
+        // L0 SST is ineligible (`FileMeta::can_use_ia` returns
+        // false for SST when level == 0). The guard MUST short-circuit to
+        // `None` even though `IaCtx::Enabled` matches.
         let mut input_files = HashMap::new();
         input_files.insert(
             99,
@@ -8549,7 +8616,7 @@ mod tests {
         assert_eq!(file_meta.l0_size, 0);
         // Sanity: the produced meta must pass the dispatch predicate so
         // the worker actually routes this blob through IA.
-        assert!(remote_compaction_can_use_ia(&file_meta));
+        assert!(file_meta.can_use_ia());
     }
 
     /// `sst_input_file_meta` copies `cf` / `level` from the caller's
@@ -8579,7 +8646,7 @@ mod tests {
         assert_eq!(file_meta.level, 2);
         assert_eq!(file_meta.table_meta_off, sst.meta_offset());
         assert_eq!(file_meta.l0_size, 0);
-        assert!(remote_compaction_can_use_ia(&file_meta));
+        assert!(file_meta.can_use_ia());
     }
 
     /// `add_input_file` overwrites prior entry for the same id (last write

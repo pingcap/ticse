@@ -20,7 +20,6 @@ use hyper::{
 use kvengine::{
     CURRENT_COMPACTOR_VERSION, CompactionCtx, CompactionRequest, CompactionType, FileMeta,
     INCOMPATIBLE_COMPACTOR_ERROR_CODE, IdAllocator, SnapAccess,
-    compaction::remote_compaction_can_use_ia,
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs,
     dfs::{DFS_REMOTE_CACHE_ADDR_HEADER, Dfs},
@@ -391,7 +390,7 @@ async fn execute_remote_compaction(
     let ia_subtracted: u64 = comp_req
         .input_files
         .values()
-        .filter(|file_meta| remote_compaction_can_use_ia(file_meta))
+        .filter(|file_meta| file_meta.can_use_ia())
         .map(file_approximate_size)
         .sum();
     let non_ia_input = comp_req.input_size.saturating_sub(ia_subtracted);
