@@ -789,6 +789,9 @@ Why:
 - Pack clean read is only valid for L2 scans that do not need merge, do not
   project handle/version, and fully cover clean packs with a visible table/file
   max version.
+- Pack clean read must materialize segments lazily and release each drained
+  pack segment immediately. Prebuilding the whole scan range can retain one
+  pack buffer per segment and inflate request RSS for large scans.
 - Dummy handle/version buffers used by clean read are internal row-count
   placeholders. They must never be passed into MVCC filtering or returned for
   projected handle/version columns. Callers that use internal block handles for
