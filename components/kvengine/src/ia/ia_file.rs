@@ -602,9 +602,25 @@ impl File for IaFile {
     }
 
     fn read(&self, off: u64, length: usize) -> Result<Bytes> {
-        let (_guard, timeout): (Arc<()>, _) = self.mgr.acquire_sync_read().expect("acquire");
+        // V1 compaction-IA drives many more sync IaFile reads through
+        // this path (per-block SsTable iteration inside compaction
+        // merge). `acquire_sync_read` is hit far more often than
+        // before, when sync reads were only driven by user-facing cop
+        // traffic; once `Arc::strong_count(sync_read_counter)` passes
+        // `sync_read_concurrency`, this gate refuses further reads.
+        //
+        // Panicking on a transient permit-exhausted error brings the
+        // whole worker down (observed: 10 crashes under 14 Major × 3
+        // TiKV × concurrent INSERT loops). Propagate as an ordinary
+        // error so the compaction job fails and the server retries —
+        // that path already exists and restores backpressure.
+        let (_guard, timeout): (Arc<()>, _) = self.mgr.acquire_sync_read().map_err(|err| {
+            warn!("acquire sync read failed";
+                    "id" => self.id(), "off" => off, "len" => length, "err" => ?err);
+            Error::IaMgr(format!("{} acquire sync read failed: {:?}", self.id(), err))
+        })?;
         let this = self.clone();
-        let res = tokio::task::block_in_place(move || {
+        let timed = tokio::task::block_in_place(move || {
             let task = async move {
                 let res = tokio::time::timeout(timeout, this.read_async(off, length)).await;
                 drop(_guard);
@@ -615,8 +631,15 @@ impl File for IaFile {
             } else {
                 self.mgr.runtime_handle().block_on(task)
             }
-        })
-        .expect("timeout");
+        });
+        // Same reasoning as the acquire path above: a `tokio::time::timeout`
+        // expiry must not panic the worker. Bubble up to the caller as
+        // an ordinary `IaMgr` error; compaction will fail and retry.
+        let res = timed.map_err(|elapsed| {
+            warn!("sync read IA file timeout";
+                "id" => self.id(), "off" => off, "len" => length, "elapsed" => ?elapsed);
+            Error::IaMgr(format!("{} sync read timeout: {:?}", self.id(), elapsed))
+        })?;
 
         ENGINE_IA_SYNC_READ_COUNTER.inc();
         let bt = backtrace::Backtrace::new();
