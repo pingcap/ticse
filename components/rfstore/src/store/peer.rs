@@ -2114,7 +2114,9 @@ impl Peer {
                 cs: change_set,
                 encryption_key: self.encryption_key.clone(),
                 reload_snap: None,
-                prepare_type: FilePrepareType::Local, // reset by snapshot
+                prepare_type: FilePrepareType::Local {
+                    transit_from_ia: false,
+                }, // reset by snapshot
             });
         }
     }
@@ -2540,7 +2542,9 @@ impl PreprocessRef<'_> {
         }
         let (reload_snap, prepare_type) = {
             let shard_meta = self.mut_shard_meta();
+            let old_sc_spec = shard_meta.get_storage_class_spec();
             shard_meta.apply_change_set(&cs);
+            let new_sc_spec = shard_meta.get_storage_class_spec();
             info!(
                 "shard meta apply change set {:?}", &cs;
                 "region" => tag,
@@ -2558,7 +2562,20 @@ impl PreprocessRef<'_> {
             } else {
                 None
             };
-            let prepare_type = FilePrepareType::from_shard_meta(shard_meta);
+            let transit_from_ia = !cs.get_property_key().is_empty()
+                && cs.get_property_key() == STORAGE_CLASS_KEY
+                && old_sc_spec.can_be_ia()
+                && !new_sc_spec.can_be_ia();
+            let prepare_type = if transit_from_ia {
+                // The storage-class change itself reloads existing remote IA files
+                // into Standard local files. Later change sets use the shard's
+                // normal target storage class.
+                FilePrepareType::Local {
+                    transit_from_ia: true,
+                }
+            } else {
+                FilePrepareType::from_shard_meta(shard_meta)
+            };
             if ctx.cfg.enable_kv_engine_meta_diff {
                 write_engine_meta_diff(
                     ctx.raft,

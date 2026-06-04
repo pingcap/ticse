@@ -524,7 +524,7 @@ impl Shard {
             let ia_ctx = if fm.can_use_ia() || fm.is_l0_sst_with_size() {
                 ctx.ia_ctx.clone()
             } else {
-                IaCtx::Disabled
+                IaCtx::Disabled(ctx.ia_ctx.transition_limiter())
             };
             let meta_file_cache = ctx.meta_file_cache.clone();
             runtime.spawn(async move {
@@ -628,7 +628,7 @@ impl Shard {
         meta_file_cache: Arc<Cache<u64, Arc<dyn table::file::File>, MetaFileCacheWeighter>>,
     ) -> Result<Arc<dyn table::file::File>> {
         match ia_ctx {
-            IaCtx::Disabled => fs
+            IaCtx::Disabled(_) => fs
                 .read_file(id, opts.with_type(fm.file_type))
                 .await
                 .map(|data| Arc::new(InMemFile::new(id, data)) as _)
