@@ -7,7 +7,7 @@ use std::{path::Path, process};
 
 use clap::{App, Arg, crate_authors};
 use cloud_server::{
-    TikvServer,
+    EmbeddedWorkerHandle, TikvServer,
     setup::{ensure_no_unrecognized_config, validate_and_persist_config},
     signal_handler,
 };
@@ -260,7 +260,7 @@ fn main() {
 /// ordinal (typically `tikv-server-0`) so the cluster has a single
 /// broadcaster. The other replicas build an `EmbeddedWorker` whose
 /// `start_schema_manager` is a no-op.
-fn build_embedded_worker_handle(tikv: &TikvServer) -> cloud_server::EmbeddedWorkerHandle {
+fn build_embedded_worker_handle(tikv: &TikvServer) -> EmbeddedWorkerHandle {
     let cfg = tikv.config();
     let cluster_id = tikv
         .pd_client()

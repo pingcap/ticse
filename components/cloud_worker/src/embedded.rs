@@ -68,8 +68,12 @@ struct EmbeddedWorkerImpl {
     compression_lvl: i32,
     checksum_type: ChecksumType,
 
-    // Slim deps needed by /txn_chunk.
-    coprocessor_limiter: WorkerLimiter,
+    // Slim deps needed by /txn_chunk. Note: this is an admission-control
+    // limiter for /txn_chunk requests only. In cloud_worker the same
+    // WorkerLimiter instance is shared with the coprocessor handler; in
+    // tikv-server's embedded path coprocessor goes through its own
+    // local-fallback dispatcher and never touches this limiter.
+    txn_chunk_limiter: WorkerLimiter,
     txn_chunk_handler: Arc<TxnChunkHandler>,
 
     // Shared by both handlers.
@@ -107,8 +111,13 @@ pub fn build_embedded_worker(
 ) -> EmbeddedWorkerHandle {
     // Limiters: keep upstream defaults. Operators that want tighter sizing
     // can tune via a future config knob; this PR keeps the surface minimal.
+    // Reuse `CoprocessorLimiterConfig` defaults and `WorkerType::Coprocessor`
+    // here to keep the limiter sizing identical to cloud_worker's
+    // standalone tikv-worker pod. Coprocessor traffic itself does NOT flow
+    // through this limiter in embedded mode (tikv-server runs coprocessor
+    // locally via its own dispatcher); the limiter only gates `/txn_chunk`.
     let cop_cfg = CoprocessorLimiterConfig::default();
-    let coprocessor_limiter = WorkerLimiter::new(
+    let txn_chunk_limiter = WorkerLimiter::new(
         cop_cfg.global_concurrency_factor,
         cop_cfg.keyspace_concurrency_factor,
         cop_cfg.vector_index_concurrency_factor,
@@ -162,7 +171,7 @@ pub fn build_embedded_worker(
         block_size: cfg.block_size,
         compression_lvl: cfg.compression_lvl,
         checksum_type: cfg.checksum_type,
-        coprocessor_limiter,
+        txn_chunk_limiter,
         txn_chunk_handler,
         pd,
         dfs,
@@ -191,7 +200,7 @@ impl EmbeddedWorker for EmbeddedWorkerImpl {
 
     async fn handle_txn_chunk(&self, parts: Parts, body: Bytes) -> hyper::Result<Response<Body>> {
         let slim = TxnChunkCtx {
-            coprocessor_limiter: self.coprocessor_limiter.clone(),
+            txn_chunk_limiter: self.txn_chunk_limiter.clone(),
             txn_chunk_handler: self.txn_chunk_handler.clone(),
             pd: self.pd.clone(),
             dfs: self.dfs.clone(),

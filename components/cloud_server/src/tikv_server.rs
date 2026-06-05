@@ -25,6 +25,7 @@ use std::{
     thread,
 };
 
+use EmbeddedWorkerHandle;
 use api_version::{KvFormat, dispatch_api_version};
 use causal_ts::CausalTsProviderImpl;
 use cloud_encryption::MasterKey;
@@ -199,12 +200,12 @@ pub struct TikvServer {
     // the in-process write_sst / schema-manager managers without re-deriving
     // it from the security config (the derivation needs `block_on` which is
     // awkward at the binary layer).
-    master_key: cloud_encryption::MasterKey,
+    master_key: MasterKey,
 
     // Set by the binary entry point (`cmd/tikv-server`) at startup.
     // Hosts `/write_sst`, `/txn_chunk`, and the schema-manager push loop
     // in-process. See `cloud_server::embedded_worker` for the contract.
-    embedded_worker: Option<crate::embedded_worker::EmbeddedWorkerHandle>,
+    embedded_worker: Option<EmbeddedWorkerHandle>,
 
     #[cfg(feature = "testexport")]
     pub test_export: TestExport,
@@ -542,7 +543,7 @@ impl TikvServer {
     /// `setup()` / `new()` and before `run()` so the worker handle is in
     /// place when the status server starts. The binary entry point uses
     /// this to plumb in a `cloud_worker`-backed implementation at startup.
-    pub fn set_embedded_worker(&mut self, worker: crate::embedded_worker::EmbeddedWorkerHandle) {
+    pub fn set_embedded_worker(&mut self, worker: EmbeddedWorkerHandle) {
         self.embedded_worker = Some(worker);
     }
 
@@ -572,7 +573,7 @@ impl TikvServer {
     /// The decrypted master key. Held on the struct so the embedded-mode
     /// managers can encrypt SST/txn-chunk files with the same key the rest
     /// of tikv-server uses.
-    pub fn master_key(&self) -> &cloud_encryption::MasterKey {
+    pub fn master_key(&self) -> &MasterKey {
         &self.master_key
     }
 

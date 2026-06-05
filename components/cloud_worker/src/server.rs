@@ -489,7 +489,7 @@ async fn handle_txn_chunk(
     let thread_pool = ctx.thread_pool.clone();
     spawn_and_await(thread_pool, async move {
         let slim = txn_chunk::TxnChunkCtx {
-            coprocessor_limiter: ctx.coprocessor_limiter.clone(),
+            txn_chunk_limiter: ctx.coprocessor_limiter.clone(),
             txn_chunk_handler: ctx.txn_chunk_handler.clone(),
             pd: ctx.pd.clone(),
             dfs: ctx.dfs.clone(),

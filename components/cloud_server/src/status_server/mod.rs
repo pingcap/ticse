@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 
+use EmbeddedWorkerHandle;
 use api_version::{ApiV2, api_v2::TXN_KEY_PREFIX};
 use builtin_dfs::BuiltinDfsFileMeta;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -230,7 +231,7 @@ pub struct StatusServer {
     // Set by the binary entry point so `/write_sst` and `/txn_chunk` are
     // dispatched into the in-process worker implementation. `None` in tests
     // that construct `StatusServer` directly without an embedded worker.
-    embedded_worker: Option<crate::embedded_worker::EmbeddedWorkerHandle>,
+    embedded_worker: Option<EmbeddedWorkerHandle>,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -290,7 +291,7 @@ impl StatusServer {
     /// `start()` to take effect. The binary entry point calls this so
     /// `/write_sst` and `/txn_chunk` are dispatched into the in-process
     /// worker.
-    pub fn set_embedded_worker(&mut self, worker: crate::embedded_worker::EmbeddedWorkerHandle) {
+    pub fn set_embedded_worker(&mut self, worker: EmbeddedWorkerHandle) {
         self.embedded_worker = Some(worker);
     }
 
@@ -3773,7 +3774,7 @@ struct StatusContext {
     encryption_conf_change_mgr: EncryptionConfChangeManager,
     // Set by the binary entry point; routes `/write_sst` and
     // `/txn_chunk` are dispatched into it. See `crate::embedded_worker`.
-    embedded_worker: Option<crate::embedded_worker::EmbeddedWorkerHandle>,
+    embedded_worker: Option<EmbeddedWorkerHandle>,
 }
 
 // To unify TLS/Plain connection usage in start_serve function

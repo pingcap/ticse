@@ -48,7 +48,11 @@ fn api_version_to_txn_file_format_version(v: u32) -> u16 {
 /// - tikv-worker's `cloud_worker::server::start` (standalone worker pod)
 /// - tikv-server's in-process embedded-worker path
 pub struct TxnChunkCtx {
-    pub coprocessor_limiter: WorkerLimiter,
+    /// Admission limiter for `/txn_chunk` requests. In `cloud_worker` this is
+    /// the same `WorkerLimiter` instance shared with the coprocessor handler;
+    /// in tikv-server's embedded path coprocessor goes through its own
+    /// local-fallback dispatcher, so this limiter only gates `/txn_chunk`.
+    pub txn_chunk_limiter: WorkerLimiter,
     pub txn_chunk_handler: Arc<TxnChunkHandler>,
     pub pd: Arc<dyn PdClient>,
     pub dfs: Arc<dyn Dfs>,
@@ -92,7 +96,7 @@ pub async fn handle_txn_chunk(
         ));
     }
 
-    let Some(_keyspace_permit) = ctx.coprocessor_limiter.acquire_permit(keyspace_id).await else {
+    let Some(_keyspace_permit) = ctx.txn_chunk_limiter.acquire_permit(keyspace_id).await else {
         return Ok(make_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "wait permit queue full",
