@@ -597,6 +597,115 @@ fn test_embedded_worker_txn_chunk_checksum_mismatch_returns_400() {
 }
 
 #[test]
+fn test_embedded_worker_write_sst_missing_keyspace_in_key_returns_400() {
+    // A key that does not carry a keyspace prefix (raw bytes) hits the
+    // `get_u32_keyspace_id_by_key returns None` arm in handle_write_sst
+    // and returns 400 with "missing keyspace_id".
+    let base_dir = tempfile::Builder::new()
+        .prefix("test_embedded_write_sst_no_ks")
+        .tempdir()
+        .unwrap();
+    let (cluster, _oss) = start_cluster(&base_dir, /* with_embedded= */ true, false);
+    let pd_client = cluster.get_pure_pd_client();
+    let cluster_id = pd_client.get_cluster_id().unwrap();
+    let status_addr = cluster.status_addr(*cluster.get_nodes().first().unwrap());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let commit_ts = runtime.block_on(pd_client.get_tso()).unwrap().into_inner();
+
+    // A short raw key with no API-v2 keyspace prefix. The key_len/val_len
+    // framing is valid so the handler parses successfully and then fails
+    // at keyspace extraction.
+    let mut buf = BytesMut::new();
+    let key = b"raw_key";
+    let val = b"v";
+    buf.put_u16_le(key.len() as u16);
+    buf.put_slice(key);
+    buf.put_u32_le(val.len() as u32);
+    buf.put_slice(val);
+    let req = Request::builder()
+        .method(Method::PUT)
+        .uri(format!(
+            "http://{status_addr}/write_sst?cluster_id={cluster_id}&commit_ts={commit_ts}"
+        ))
+        .body(Body::from(buf.freeze()))
+        .unwrap();
+    let (status, body) = send_request(&runtime, req);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let body_str = String::from_utf8(body.to_vec()).unwrap();
+    assert!(
+        body_str.contains("missing keyspace_id"),
+        "unexpected body: {body_str}"
+    );
+}
+
+#[test]
+fn test_embedded_worker_write_sst_multi_keyspace_returns_400() {
+    // Two keys with different keyspace prefixes in the same PUT must
+    // trip the "multiple keyspace_id" arm.
+    let base_dir = tempfile::Builder::new()
+        .prefix("test_embedded_write_sst_multi_ks")
+        .tempdir()
+        .unwrap();
+    let (cluster, _oss) = start_cluster(&base_dir, /* with_embedded= */ true, false);
+    let pd_client = cluster.get_pure_pd_client();
+    let cluster_id = pd_client.get_cluster_id().unwrap();
+    let status_addr = cluster.status_addr(*cluster.get_nodes().first().unwrap());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let commit_ts = runtime.block_on(pd_client.get_tso()).unwrap().into_inner();
+
+    // Two keyspaces, both encoded with the standard helper so they each
+    // carry a valid prefix but with a different keyspace id.
+    let k1 = i_to_key_with_keyspace(7);
+    let k2 = i_to_key_with_keyspace(8);
+    let mut buf = BytesMut::new();
+    for (key, val) in [(k1(0), i_to_val(0)), (k2(0), i_to_val(0))] {
+        buf.put_u16_le(key.len() as u16);
+        buf.put_slice(&key);
+        buf.put_u32_le(val.len() as u32);
+        buf.put_slice(&val);
+    }
+    let req = Request::builder()
+        .method(Method::PUT)
+        .uri(format!(
+            "http://{status_addr}/write_sst?cluster_id={cluster_id}&commit_ts={commit_ts}"
+        ))
+        .body(Body::from(buf.freeze()))
+        .unwrap();
+    let (status, body) = send_request(&runtime, req);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let body_str = String::from_utf8(body.to_vec()).unwrap();
+    assert!(
+        body_str.contains("multiple keyspace_id"),
+        "unexpected body: {body_str}"
+    );
+}
+
+#[test]
+fn test_embedded_worker_txn_chunk_missing_keyspace_query_returns_400() {
+    // /txn_chunk without a keyspace_id query parameter returns 400 with
+    // "missing keyspace id" from the embedded handler.
+    let base_dir = tempfile::Builder::new()
+        .prefix("test_embedded_txn_chunk_no_ks_query")
+        .tempdir()
+        .unwrap();
+    let (cluster, _oss) = start_cluster(&base_dir, /* with_embedded= */ true, false);
+    let status_addr = cluster.status_addr(*cluster.get_nodes().first().unwrap());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{status_addr}/txn_chunk")) // no keyspace_id query
+        .body(Body::from("ignored"))
+        .unwrap();
+    let (status, body) = send_request(&runtime, req);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let body_str = String::from_utf8(body.to_vec()).unwrap();
+    assert!(
+        body_str.contains("missing keyspace id"),
+        "unexpected body: {body_str}"
+    );
+}
+
+#[test]
 fn test_embedded_worker_schema_manager_enabled_starts_loop() {
     // With `schema_manager_enabled = true`, build_embedded_worker_handle
     // constructs a `SchemaManager` and `TikvServer::run()` then calls
