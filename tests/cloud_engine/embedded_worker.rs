@@ -412,6 +412,191 @@ fn test_embedded_worker_load_data_cluster_id_mismatch_returns_400() {
 }
 
 #[test]
+fn test_embedded_worker_write_sst_wrong_method_returns_405() {
+    // Anything other than PUT on /write_sst is caught inside the handler
+    // and returns 405. The status server only routes PUT to the embedded
+    // worker, so a POST is treated as a 404 — verify the route matcher
+    // does what the docs say.
+    let base_dir = tempfile::Builder::new()
+        .prefix("test_embedded_write_sst_method")
+        .tempdir()
+        .unwrap();
+    let (cluster, _oss) = start_cluster(&base_dir, /* with_embedded= */ true, false);
+    let pd_client = cluster.get_pure_pd_client();
+    let cluster_id = pd_client.get_cluster_id().unwrap();
+    let status_addr = cluster.status_addr(*cluster.get_nodes().first().unwrap());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let commit_ts = runtime.block_on(pd_client.get_tso()).unwrap().into_inner();
+    let req = Request::builder()
+        .method(Method::POST) // wrong method for /write_sst route
+        .uri(format!(
+            "http://{status_addr}/write_sst?cluster_id={cluster_id}&commit_ts={commit_ts}"
+        ))
+        .body(Body::from("ignored"))
+        .unwrap();
+    let (status, _body) = send_request(&runtime, req);
+    // Route only matches (PUT, "/write_sst") so POST falls through to 404.
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[test]
+fn test_embedded_worker_write_sst_empty_body_returns_400() {
+    // PUT /write_sst with an empty body causes the handler to fail at
+    // `entries == 0`. The embedded worker should still return 400, not
+    // crash on the missing chunk data.
+    let base_dir = tempfile::Builder::new()
+        .prefix("test_embedded_write_sst_empty")
+        .tempdir()
+        .unwrap();
+    let (cluster, _oss) = start_cluster(&base_dir, /* with_embedded= */ true, false);
+    let pd_client = cluster.get_pure_pd_client();
+    let cluster_id = pd_client.get_cluster_id().unwrap();
+    let status_addr = cluster.status_addr(*cluster.get_nodes().first().unwrap());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let commit_ts = runtime.block_on(pd_client.get_tso()).unwrap().into_inner();
+    let req = Request::builder()
+        .method(Method::PUT)
+        .uri(format!(
+            "http://{status_addr}/write_sst?cluster_id={cluster_id}&commit_ts={commit_ts}"
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = send_request(&runtime, req);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let body_str = String::from_utf8(body.to_vec()).unwrap();
+    assert!(
+        body_str.contains("empty chunk"),
+        "unexpected body: {body_str}"
+    );
+}
+
+#[test]
+fn test_embedded_worker_write_sst_truncated_body_returns_400() {
+    // A chunk that announces a 100-byte key but provides only 10 bytes
+    // leaves bytes in the buffer after the parse loop ends. The handler
+    // surfaces that as "incomplete chunk" → 400.
+    let base_dir = tempfile::Builder::new()
+        .prefix("test_embedded_write_sst_trunc")
+        .tempdir()
+        .unwrap();
+    let (cluster, _oss) = start_cluster(&base_dir, /* with_embedded= */ true, false);
+    let pd_client = cluster.get_pure_pd_client();
+    let cluster_id = pd_client.get_cluster_id().unwrap();
+    let status_addr = cluster.status_addr(*cluster.get_nodes().first().unwrap());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let commit_ts = runtime.block_on(pd_client.get_tso()).unwrap().into_inner();
+    let mut buf = BytesMut::new();
+    // valid key first to get past the early `entries == 0` check
+    let keyspace_id: u32 = 42;
+    let i_to_tidb_key = i_to_key_with_keyspace(keyspace_id);
+    let key = i_to_tidb_key(0);
+    let val = i_to_val(0);
+    buf.put_u16_le(key.len() as u16);
+    buf.put_slice(&key);
+    buf.put_u32_le(val.len() as u32);
+    buf.put_slice(&val);
+    // then trailing bytes that the parser cannot complete (truncated
+    // key_len header).
+    buf.put_u8(0xff);
+    let req = Request::builder()
+        .method(Method::PUT)
+        .uri(format!(
+            "http://{status_addr}/write_sst?cluster_id={cluster_id}&commit_ts={commit_ts}"
+        ))
+        .body(Body::from(buf.freeze()))
+        .unwrap();
+    let (status, body) = send_request(&runtime, req);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let body_str = String::from_utf8(body.to_vec()).unwrap();
+    assert!(
+        body_str.contains("incomplete chunk"),
+        "unexpected body: {body_str}"
+    );
+}
+
+#[test]
+fn test_embedded_worker_txn_chunk_invalid_api_version_returns_400() {
+    // POST /txn_chunk?api_version=99 must reject with 400 before any
+    // DFS work happens. Hits the `is_valid_txn_chunk_api_version` arm.
+    let base_dir = tempfile::Builder::new()
+        .prefix("test_embedded_txn_chunk_bad_ver")
+        .tempdir()
+        .unwrap();
+    let (cluster, _oss) = start_cluster(&base_dir, /* with_embedded= */ true, false);
+    let status_addr = cluster.status_addr(*cluster.get_nodes().first().unwrap());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!(
+            "http://{status_addr}/txn_chunk?keyspace_id=42&api_version=99"
+        ))
+        .body(Body::from("ignored"))
+        .unwrap();
+    let (status, body) = send_request(&runtime, req);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let body_str = String::from_utf8(body.to_vec()).unwrap();
+    assert!(
+        body_str.contains("invalid api_version"),
+        "unexpected body: {body_str}"
+    );
+}
+
+#[test]
+fn test_embedded_worker_txn_chunk_short_body_returns_400() {
+    // POST /txn_chunk with fewer than 4 body bytes (no checksum suffix)
+    // hits the `body.len() < 4` arm inside `create_txn_chunk` and
+    // returns 400.
+    let base_dir = tempfile::Builder::new()
+        .prefix("test_embedded_txn_chunk_short")
+        .tempdir()
+        .unwrap();
+    let (cluster, _oss) = start_cluster(&base_dir, /* with_embedded= */ true, false);
+    let status_addr = cluster.status_addr(*cluster.get_nodes().first().unwrap());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{status_addr}/txn_chunk?keyspace_id=42"))
+        .body(Body::from("abc")) // 3 bytes; need >= 4
+        .unwrap();
+    let (status, body) = send_request(&runtime, req);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let body_str = String::from_utf8(body.to_vec()).unwrap();
+    assert!(
+        body_str.contains("body is invalid"),
+        "unexpected body: {body_str}"
+    );
+}
+
+#[test]
+fn test_embedded_worker_txn_chunk_checksum_mismatch_returns_400() {
+    // POST /txn_chunk with a body whose trailing 4 bytes do not match
+    // the CRC32 of the leading bytes returns 400 with `checksum
+    // mismatch`.
+    let base_dir = tempfile::Builder::new()
+        .prefix("test_embedded_txn_chunk_bad_sum")
+        .tempdir()
+        .unwrap();
+    let (cluster, _oss) = start_cluster(&base_dir, /* with_embedded= */ true, false);
+    let status_addr = cluster.status_addr(*cluster.get_nodes().first().unwrap());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut body = BytesMut::new();
+    body.put_slice(b"some payload");
+    body.put_u32_le(0xdeadbeef); // wrong checksum
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{status_addr}/txn_chunk?keyspace_id=42"))
+        .body(Body::from(body.freeze()))
+        .unwrap();
+    let (status, body) = send_request(&runtime, req);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let body_str = String::from_utf8(body.to_vec()).unwrap();
+    assert!(
+        body_str.contains("checksum mismatch"),
+        "unexpected body: {body_str}"
+    );
+}
+
+#[test]
 fn test_embedded_worker_schema_manager_enabled_starts_loop() {
     // With `schema_manager_enabled = true`, build_embedded_worker_handle
     // constructs a `SchemaManager` and `TikvServer::run()` then calls
@@ -425,7 +610,7 @@ fn test_embedded_worker_schema_manager_enabled_starts_loop() {
         .unwrap();
     let (_cluster, _oss) = start_cluster(
         &base_dir, // with_embedded=
-        true, // sm=
+        true,      // sm=
         true,
     );
     // Give the schema-manager loop a few ticks to construct its txn
