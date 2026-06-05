@@ -1,13 +1,12 @@
 // Copyright 2026 PingCAP, Inc.
 
-//! `EmbeddedWorker` implementation for tikv-server's `disable-tikv-worker`
-//! mode.
+//! `EmbeddedWorker` implementation for tikv-server's in-process worker.
 //!
 //! `cloud_server` defines the [`EmbeddedWorker`] trait. This module provides a
 //! `cloud_worker`-backed implementation that wraps the minimum subset of
-//! managers required for the three endpoints tikv-server has to host when no
-//! dedicated tikv-worker pod is deployed: `/write_sst`, `/txn_chunk`, and the
-//! schema-manager push loop.
+//! managers required for the three endpoints tikv-server hosts in-process so
+//! deployments do not need a dedicated tikv-worker pod: `/write_sst`,
+//! `/txn_chunk`, and the schema-manager push loop.
 //!
 //! BR, CDC, LOAD DATA INTO, remote compaction, and the worker scaler are not
 //! constructed here — they continue to run on their own pods.
@@ -36,7 +35,7 @@ use crate::{
 };
 
 /// Configuration for the cloud_worker-backed `EmbeddedWorker` implementation
-/// that tikv-server constructs when `disable-tikv-worker = true`.
+/// that tikv-server constructs at startup.
 ///
 /// Only the knobs that operators may want to set in production are exposed.
 /// Limiter sizing, txn-chunk block size, and schema-manager polling interval
@@ -85,8 +84,7 @@ struct EmbeddedWorkerImpl {
 }
 
 /// Build an `EmbeddedWorker` implementation backed by `cloud_worker`'s
-/// production managers. Called by `cmd/tikv-server` when `TikvConfig::
-/// disable_tikv_worker = true`.
+/// production managers. Called by `cmd/tikv-server` at startup.
 ///
 /// The caller passes the shared resources tikv-server already initialized
 /// (DFS, PD client, security, encryption, kvengine columnar meta cache) plus

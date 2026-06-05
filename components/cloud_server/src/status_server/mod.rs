@@ -227,11 +227,9 @@ pub struct StatusServer {
     concurrency_manager: ConcurrencyManager,
     pd_client: Arc<dyn PdClient>,
     region_info_accessor: RegionInfoAccessor,
-    // When `disable-tikv-worker` is on, this is `Some` and routes
-    // `/write_sst` and `/txn_chunk` are dispatched into it. When
-    // tikv-server runs alongside a dedicated tikv-worker pod, this is
-    // `None` and the same paths fall through to `404 Not Found` (the
-    // external callers send those requests to the worker pod).
+    // Set by the binary entry point so `/write_sst` and `/txn_chunk` are
+    // dispatched into the in-process worker implementation. `None` in tests
+    // that construct `StatusServer` directly without an embedded worker.
     embedded_worker: Option<crate::embedded_worker::EmbeddedWorkerHandle>,
 }
 
@@ -289,9 +287,9 @@ impl StatusServer {
     }
 
     /// Attach an `EmbeddedWorker` implementation. Must be called before
-    /// `start()` to take effect. Used by the binary entry point when
-    /// `disable-tikv-worker = true` so that `/write_sst` and `/txn_chunk`
-    /// are dispatched into the in-process worker.
+    /// `start()` to take effect. The binary entry point calls this so
+    /// `/write_sst` and `/txn_chunk` are dispatched into the in-process
+    /// worker.
     pub fn set_embedded_worker(&mut self, worker: crate::embedded_worker::EmbeddedWorkerHandle) {
         self.embedded_worker = Some(worker);
     }
@@ -3611,7 +3609,7 @@ impl StatusServer {
                                     Some(w) => w.handle_write_sst(req).await,
                                     None => Ok(make_response(
                                         StatusCode::NOT_FOUND,
-                                        "Not Found: tikv-worker is not embedded in this tikv-server. Set `disable-tikv-worker = true` and provide an embedded worker to host this endpoint.",
+                                        "Not Found: no embedded worker attached.",
                                     )),
                                 }
                             }
@@ -3630,7 +3628,7 @@ impl StatusServer {
                                     }
                                     None => Ok(make_response(
                                         StatusCode::NOT_FOUND,
-                                        "Not Found: tikv-worker is not embedded in this tikv-server. Set `disable-tikv-worker = true` and provide an embedded worker to host this endpoint.",
+                                        "Not Found: no embedded worker attached.",
                                     )),
                                 }
                             }
@@ -3773,7 +3771,7 @@ struct StatusContext {
     region_info_accessor: RegionInfoAccessor,
     pd_client: Arc<dyn PdClient>,
     encryption_conf_change_mgr: EncryptionConfChangeManager,
-    // Some when `disable-tikv-worker` is on; routes `/write_sst` and
+    // Set by the binary entry point; routes `/write_sst` and
     // `/txn_chunk` are dispatched into it. See `crate::embedded_worker`.
     embedded_worker: Option<crate::embedded_worker::EmbeddedWorkerHandle>,
 }

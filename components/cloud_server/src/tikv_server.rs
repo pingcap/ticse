@@ -201,10 +201,9 @@ pub struct TikvServer {
     // awkward at the binary layer).
     master_key: cloud_encryption::MasterKey,
 
-    // Set by the binary entry point (`cmd/tikv-server`) when
-    // `disable-tikv-worker = true`. Hosts `/write_sst`, `/txn_chunk`, and the
-    // schema-manager push loop in-process. See
-    // `cloud_server::embedded_worker` for the contract.
+    // Set by the binary entry point (`cmd/tikv-server`) at startup.
+    // Hosts `/write_sst`, `/txn_chunk`, and the schema-manager push loop
+    // in-process. See `cloud_server::embedded_worker` for the contract.
     embedded_worker: Option<crate::embedded_worker::EmbeddedWorkerHandle>,
 
     #[cfg(feature = "testexport")]
@@ -542,14 +541,13 @@ impl TikvServer {
     /// Attach an `EmbeddedWorker` implementation. Must be called after
     /// `setup()` / `new()` and before `run()` so the worker handle is in
     /// place when the status server starts. The binary entry point uses
-    /// this to plumb in a `cloud_worker`-backed implementation when
-    /// `disable-tikv-worker = true`.
+    /// this to plumb in a `cloud_worker`-backed implementation at startup.
     pub fn set_embedded_worker(&mut self, worker: crate::embedded_worker::EmbeddedWorkerHandle) {
         self.embedded_worker = Some(worker);
     }
 
     // Accessors used by the binary entry point when building a
-    // `cloud_worker`-backed `EmbeddedWorker` for `disable-tikv-worker` mode.
+    // `cloud_worker`-backed `EmbeddedWorker`.
 
     /// Read-only access to the resolved `TikvConfig`.
     pub fn config(&self) -> &TikvConfig {
@@ -1447,9 +1445,8 @@ impl TikvServer {
                     return;
                 }
             };
-            // When `disable-tikv-worker` is on, plumb the in-process worker
-            // implementation into the status server so `/write_sst` and
-            // `/txn_chunk` are dispatched locally instead of returning 404.
+            // Plumb the in-process worker implementation into the status
+            // server so `/write_sst` and `/txn_chunk` are dispatched locally.
             if let Some(worker) = self.embedded_worker.clone() {
                 status_server.set_embedded_worker(worker);
             }

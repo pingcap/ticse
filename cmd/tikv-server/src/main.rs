@@ -235,16 +235,17 @@ fn main() {
     }
 
     let mut tikv = TikvServer::new(config);
-    if tikv.config().disable_tikv_worker {
-        let embedded = build_disable_tikv_worker_handle(&tikv);
-        tikv.set_embedded_worker(embedded);
-    }
+    let embedded = build_embedded_worker_handle(&tikv);
+    tikv.set_embedded_worker(embedded);
     tikv.run();
     signal_handler::wait_for_signal();
     tikv.stop();
 }
 
-/// Build the in-process `EmbeddedWorker` for `disable-tikv-worker` mode.
+/// Build the in-process `EmbeddedWorker` that hosts `/write_sst`,
+/// `/txn_chunk`, and (when enabled) the schema-manager push loop on
+/// tikv-server itself, so deployments do not need a dedicated tikv-worker
+/// pod for these endpoints.
 ///
 /// The values are pulled from `TikvServer`'s already-initialized state so
 /// the embedded write_sst / txn_chunk / schema-manager managers see exactly
@@ -256,7 +257,7 @@ fn main() {
 /// ordinal (typically `tikv-server-0`) so the cluster has a single
 /// broadcaster. The other replicas build an `EmbeddedWorker` whose
 /// `start_schema_manager` is a no-op.
-fn build_disable_tikv_worker_handle(tikv: &TikvServer) -> cloud_server::EmbeddedWorkerHandle {
+fn build_embedded_worker_handle(tikv: &TikvServer) -> cloud_server::EmbeddedWorkerHandle {
     let cfg = tikv.config();
     let cluster_id = tikv
         .pd_client()

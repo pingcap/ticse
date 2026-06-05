@@ -1,10 +1,9 @@
 // Copyright 2026 PingCAP, Inc.
 
-//! Embedded worker integration for disable-tikv-worker mode.
+//! Embedded worker integration.
 //!
-//! When `TikvConfig::disable_tikv_worker = true`, tikv-server hosts the subset
-//! of tikv-worker functionality that has no other fallback path on tikv-server.
-//! Today this is:
+//! tikv-server hosts in-process the subset of tikv-worker functionality that
+//! has no other fallback path on tikv-server. Today this is:
 //!
 //! - `/write_sst` — called by vanilla TiDB for `IMPORT INTO` and online `CREATE
 //!   INDEX`.
@@ -27,7 +26,7 @@ use http::{Request, Response, request::Parts};
 use hyper::Body;
 
 /// A pluggable implementation of the worker-side endpoints that tikv-server
-/// hosts when `disable-tikv-worker` is on.
+/// hosts in-process.
 #[async_trait::async_trait]
 pub trait EmbeddedWorker: Send + Sync + 'static {
     /// Handle a `PUT /write_sst?cluster_id=&commit_ts=&compression=` request.

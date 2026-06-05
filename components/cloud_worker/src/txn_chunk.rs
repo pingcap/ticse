@@ -46,7 +46,7 @@ fn api_version_to_txn_file_format_version(v: u32) -> u16 {
 /// Slim set of dependencies that `/txn_chunk` actually uses. Kept separate
 /// from `crate::server::Context` so the handler is callable from both:
 /// - tikv-worker's `cloud_worker::server::start` (standalone worker pod)
-/// - tikv-server's embedded-worker mode (`disable-tikv-worker = true`)
+/// - tikv-server's in-process embedded-worker path
 pub struct TxnChunkCtx {
     pub coprocessor_limiter: WorkerLimiter,
     pub txn_chunk_handler: Arc<TxnChunkHandler>,

@@ -2680,19 +2680,14 @@ pub struct TikvConfig {
     #[online_config(skip)]
     pub memory_profile_auto_dump: MemoryProfileAutoDumpConfig,
 
-    /// When true, tikv-server hosts the subset of tikv-worker functionality
-    /// that is not otherwise reachable on tikv-server (write_sst, txn_chunk,
-    /// schema-manager). Used by tiers that want to drop the dedicated
-    /// tikv-worker pod. BR/CDC/LOAD DATA stay on their own pods and are out
-    /// of scope of this flag. Start-only; not online-tunable.
-    #[online_config(skip)]
-    pub disable_tikv_worker: bool,
-
-    /// When `disable_tikv_worker = true`, this gates whether this replica
-    /// runs the schema-manager push loop. The operator is expected to set
-    /// this to `true` on exactly one tikv-server replica (typically
-    /// `tikv-server-0` of the StatefulSet) and `false` on the rest. Has no
-    /// effect when `disable_tikv_worker = false`. Start-only.
+    /// Gates whether this replica runs the schema-manager push loop. The
+    /// operator is expected to set this to `true` on exactly one tikv-server
+    /// replica (typically `tikv-server-0` of the StatefulSet) and `false` on
+    /// the rest, so the cluster has a single broadcaster. Start-only.
+    ///
+    /// tikv-server always hosts the `/write_sst` and `/txn_chunk` endpoints
+    /// regardless of this flag — they are stateless per request and safe to
+    /// serve from every replica.
     #[online_config(skip)]
     pub schema_manager_enabled: bool,
 }
@@ -2743,7 +2738,6 @@ impl Default for TikvConfig {
             overload: OverloadConfig::default(),
             resource_control: ResourceControlConfig::default(),
             memory_profile_auto_dump: MemoryProfileAutoDumpConfig::default(),
-            disable_tikv_worker: false,
             schema_manager_enabled: false,
         }
     }

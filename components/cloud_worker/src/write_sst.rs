@@ -26,7 +26,7 @@ use crate::{common::make_response, encryption, worker_limiter::WorkerLimiter};
 /// Slim set of dependencies that `/write_sst` actually uses. Kept separate
 /// from `crate::server::Context` so the handler is callable from both:
 /// - tikv-worker's `cloud_worker::server::start` (standalone worker pod)
-/// - tikv-server's embedded-worker mode (`disable-tikv-worker = true`)
+/// - tikv-server's in-process embedded-worker path
 ///
 /// Both call sites populate this from whichever larger context they own.
 pub struct WriteSstCtx {
