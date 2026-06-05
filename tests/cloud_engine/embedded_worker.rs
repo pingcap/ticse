@@ -13,13 +13,10 @@ use std::{iter::FromIterator, time::Duration};
 
 use bytes::{BufMut, BytesMut};
 use cloud_server::status_server::SstMeta;
-use cloud_worker::{
-    EmbeddedExtras, build_embedded_worker_handle, worker_scaler::WorkerScalerConfig,
-};
+use cloud_worker::build_embedded_worker_handle;
 use http::{Method, Request, StatusCode};
 use hyper::{Body, Client};
 use kvengine::dfs::DFSConfig;
-use load_data::task::LoadDataConfig;
 use serde_json::Value as JsonValue;
 use test_cloud_server::{ServerClusterBuilder, oss::ObjectStorageService};
 use tikv::config::TikvConfig;
@@ -61,14 +58,7 @@ fn start_cluster(
     if with_embedded {
         builder = builder.before_run_server(move |_node_id, server| {
             // Drive the same wiring `cmd/tikv-server` runs in production.
-            // `worker_scaler.run` defaults to false so `WorkerScaler` is
-            // not constructed — that path needs K8s and is exercised by
-            // the platform integration test, not here.
-            let extras = EmbeddedExtras {
-                worker_scaler: WorkerScalerConfig::default(),
-                load_data: LoadDataConfig::default(),
-            };
-            let handle = build_embedded_worker_handle(server, extras);
+            let handle = build_embedded_worker_handle(server);
             server.set_embedded_worker(handle);
         });
     }

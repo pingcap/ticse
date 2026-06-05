@@ -11,7 +11,7 @@ use cloud_server::{
     setup::{ensure_no_unrecognized_config, validate_and_persist_config},
     signal_handler,
 };
-use cloud_worker::{EmbeddedExtras, build_embedded_worker_handle, read_embedded_extras};
+use cloud_worker::build_embedded_worker_handle;
 use serde_json::{Map, Value};
 use tikv::config::{TikvConfig, to_flatten_config_info};
 
@@ -234,19 +234,8 @@ fn main() {
         process::exit(0);
     }
 
-    // The `[worker-scaler]` and `[load-data]` subtables in the same TOML file
-    // are read by `cloud_worker::read_embedded_extras`. They cannot live
-    // inside `TikvConfig` directly because the `tikv` crate cannot depend on
-    // `cloud_worker` (would create a
-    // `tikv → cloud_worker → cloud_server → tikv` cycle). When no config file
-    // was provided on the command line, fall back to `Default`.
-    let embedded_extras = matches
-        .value_of_os("config")
-        .map(|p| read_embedded_extras(Path::new(p)))
-        .unwrap_or_else(|| EmbeddedExtras::default());
-
     let mut tikv = TikvServer::new(config);
-    let embedded = build_embedded_worker_handle(&tikv, embedded_extras);
+    let embedded = build_embedded_worker_handle(&tikv);
     tikv.set_embedded_worker(embedded);
     tikv.run();
     signal_handler::wait_for_signal();
