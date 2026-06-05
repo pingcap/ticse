@@ -73,7 +73,7 @@ use trace_event::types::TraceContext;
 
 use super::{Config, *};
 use crate::{
-    RaftRouter, RaftRouterReceiver, RaftRouterSender, RaftStoreRouter, Result,
+    RaftRouter, RaftRouterReceiver, RaftStoreRouter, Result, raft_router_peer_channel,
     store::{
         config_manager::RfstoreConfigManager,
         metrics::*,
@@ -87,6 +87,7 @@ const UNREACHABLE_BACKOFF: Duration = Duration::from_secs(10);
 // Only when the count of regions which finish applying logs exceed
 // the threshold, can the raftstore supply service.
 const STORE_CHECK_COMPLETE_APPLY_REGIONS_PERCENT: u64 = 99;
+
 struct Workers {
     pd_worker: LazyWorker<PdTask>,
     gc_worker: LazyWorker<GcTask>,
@@ -111,19 +112,11 @@ pub struct RaftBatchSystem {
     apply_pool: Option<tikv_util::yatp_pool::FuturePool>,
 }
 
-fn create_peer_notify_channel(conf: &Config) -> (RaftRouterSender, RaftRouterReceiver) {
-    let cap = conf
-        .notify_memory_limit
-        .as_memory_size()
-        .min(usize::MAX as u64) as usize;
-    tikv_util::mpsc::loose_bounded(cap)
-}
-
 impl RaftBatchSystem {
     pub fn new(engines: &Engines, conf: Arc<VersionTrack<Config>>) -> Self {
         let (store_sender, store_receiver) =
             engines.meta_change_channel.lock().unwrap().take().unwrap();
-        let (peer_sender, peer_receiver) = create_peer_notify_channel(&conf.value());
+        let (peer_sender, peer_receiver) = raft_router_peer_channel(conf.value().notify_capacity);
         let router = RaftRouter::new(peer_sender, store_sender);
         let store_fsm = StoreFsm::new(store_receiver, &conf.value());
         Self {

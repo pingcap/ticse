@@ -11025,7 +11025,6 @@ dependencies = [
  "collections",
  "cpu-time",
  "crc32fast",
- "criterion 0.3.6",
  "crossbeam",
  "derive_more",
  "error_code",

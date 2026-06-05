@@ -143,6 +143,11 @@ pub type RaftRouterSender = LooseBoundedSender<(u64, Box<PeerMsg>)>;
 /// Receiver type for the peer message channel used by `RaftRouter`.
 pub type RaftRouterReceiver = Receiver<(u64, Box<PeerMsg>)>;
 
+#[inline]
+pub fn raft_router_peer_channel(cap: usize) -> (RaftRouterSender, RaftRouterReceiver) {
+    mpsc::loose_bounded(cap)
+}
+
 #[derive(Clone)]
 pub struct RaftRouter {
     pub(crate) store_sender: Sender<StoreMsg>,

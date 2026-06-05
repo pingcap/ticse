@@ -637,4 +637,70 @@ mod tests {
             assert_eq!(decoded, s.as_bytes());
         }
     }
+
+    use test::Bencher;
+
+    #[bench]
+    fn bench_encode(b: &mut Bencher) {
+        let key = [b'x'; 20];
+        b.iter(|| encode_bytes(&key));
+    }
+
+    #[bench]
+    fn bench_decode(b: &mut Bencher) {
+        let key = [b'x'; 10000];
+        let encoded = encode_bytes(&key);
+        b.iter(|| {
+            let encoded = encoded.clone();
+            decode_bytes(&mut encoded.as_slice(), false).unwrap();
+        });
+    }
+
+    #[bench]
+    fn bench_decode_inplace(b: &mut Bencher) {
+        let key = [b'x'; 10000];
+        let encoded = encode_bytes(&key);
+        b.iter(|| {
+            let mut encoded = encoded.clone();
+            decode_bytes_in_place(&mut encoded, false).unwrap();
+        });
+    }
+
+    #[bench]
+    fn bench_decode_small(b: &mut Bencher) {
+        let key = [b'x'; 30];
+        let encoded = encode_bytes(&key);
+        b.iter(|| {
+            let encoded = encoded.clone();
+            decode_bytes(&mut encoded.as_slice(), false).unwrap();
+        });
+    }
+
+    #[bench]
+    fn bench_decode_inplace_small(b: &mut Bencher) {
+        let key = [b'x'; 30];
+        let encoded = encode_bytes(&key);
+        b.iter(|| {
+            let mut encoded = encoded.clone();
+            decode_bytes_in_place(&mut encoded, false).unwrap();
+        });
+    }
+
+    #[bench]
+    fn bench_is_encoded_from(b: &mut Bencher) {
+        let key = [b'x'; 10000];
+        let encoded = encode_bytes(&key);
+        b.iter(|| {
+            assert!(is_encoded_from(&encoded, &key, false));
+        });
+    }
+
+    #[bench]
+    fn bench_is_encoded_from_small(b: &mut Bencher) {
+        let key = [b'x'; 30];
+        let encoded = encode_bytes(&key);
+        b.iter(|| {
+            assert!(is_encoded_from(&encoded, &key, false));
+        });
+    }
 }
