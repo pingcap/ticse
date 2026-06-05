@@ -383,3 +383,127 @@ fn build_embedded_worker_handle(tikv: &TikvServer, extras: EmbeddedExtras) -> Em
         worker_scaler_opt,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use cloud_worker::worker_scaler::WorkerScalerConfig;
+    use load_data::task::LoadDataConfig;
+
+    use super::{EmbeddedExtras, read_embedded_extras};
+
+    fn write_toml(content: &str) -> tempfile::NamedTempFile {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(content.as_bytes()).unwrap();
+        f
+    }
+
+    #[test]
+    fn test_embedded_extras_empty_file_uses_defaults() {
+        let f = write_toml("");
+        let extras = read_embedded_extras(f.path());
+        let default_scaler = WorkerScalerConfig::default();
+        assert_eq!(extras.worker_scaler.run, default_scaler.run);
+        assert_eq!(extras.worker_scaler.namespace, default_scaler.namespace);
+        let default_ld = LoadDataConfig::default();
+        assert_eq!(
+            extras.load_data.kvpairs_worker_num,
+            default_ld.kvpairs_worker_num
+        );
+        assert_eq!(
+            extras.load_data.enable_checkpoint,
+            default_ld.enable_checkpoint
+        );
+    }
+
+    #[test]
+    fn test_embedded_extras_only_unrelated_sections() {
+        // Sections that look like a real tikv-server config should not break
+        // EmbeddedExtras parsing — unknown sections must be silently ignored.
+        let f = write_toml(
+            r#"
+[server]
+addr = "127.0.0.1:20160"
+
+[storage]
+data-dir = "/tmp/tikv"
+
+[kvengine]
+"#,
+        );
+        let extras = read_embedded_extras(f.path());
+        // Defaults still apply when our sections are absent.
+        assert!(!extras.worker_scaler.run);
+        assert!(!extras.load_data.enable_checkpoint);
+    }
+
+    #[test]
+    fn test_embedded_extras_worker_scaler_run_true() {
+        let f = write_toml(
+            r#"
+[worker-scaler]
+run = true
+namespace = "test-ns"
+template-sts-name = "load-data-worker-template"
+"#,
+        );
+        let extras = read_embedded_extras(f.path());
+        assert!(extras.worker_scaler.run);
+        assert_eq!(extras.worker_scaler.namespace, "test-ns");
+        assert_eq!(
+            extras.worker_scaler.template_sts_name,
+            "load-data-worker-template"
+        );
+    }
+
+    #[test]
+    fn test_embedded_extras_load_data_overrides_default() {
+        let f = write_toml(
+            r#"
+[load-data]
+enable-checkpoint = true
+kvpairs-worker-num = 8
+"#,
+        );
+        let extras = read_embedded_extras(f.path());
+        assert!(extras.load_data.enable_checkpoint);
+        assert_eq!(extras.load_data.kvpairs_worker_num, 8);
+    }
+
+    #[test]
+    fn test_embedded_extras_both_sections() {
+        // Both sections present alongside unrelated tikv-server keys.
+        let f = write_toml(
+            r#"
+[server]
+status-addr = "127.0.0.1:20180"
+
+[worker-scaler]
+run = true
+namespace = "ns1"
+
+[load-data]
+enable-checkpoint = true
+
+[storage]
+data-dir = "/data"
+"#,
+        );
+        let extras = read_embedded_extras(f.path());
+        assert!(extras.worker_scaler.run);
+        assert_eq!(extras.worker_scaler.namespace, "ns1");
+        assert!(extras.load_data.enable_checkpoint);
+    }
+
+    #[test]
+    fn test_embedded_extras_default_constructor() {
+        // The `Default` impl is the path taken when no config file is given
+        // (e.g. tests, sample-config printing). It must not panic and must
+        // match the per-field defaults.
+        let extras = EmbeddedExtras::default();
+        let default_scaler = WorkerScalerConfig::default();
+        assert_eq!(extras.worker_scaler.run, default_scaler.run);
+        assert_eq!(extras.worker_scaler.namespace, default_scaler.namespace);
+    }
+}

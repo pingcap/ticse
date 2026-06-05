@@ -5432,4 +5432,39 @@ mod tests {
         assert_eq!(per_keyspace_configs[&2].split_size_factor, 1.0);
         assert!(per_keyspace_configs[&2].enable_blob);
     }
+
+    #[test]
+    fn test_schema_manager_enabled_defaults_off() {
+        // The new flag must default to `false` so existing deployments that
+        // do not set it keep the schema-manager push loop disabled.
+        let cfg = TikvConfig::default();
+        assert!(!cfg.schema_manager_enabled);
+    }
+
+    #[test]
+    fn test_schema_manager_enabled_round_trip() {
+        // Set true, persist to disk, reload, assert preserved.
+        let dir = Builder::new()
+            .prefix("test_schema_manager_enabled")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("tikv.toml");
+        let mut cfg = TikvConfig::default();
+        cfg.schema_manager_enabled = true;
+        cfg.write_to_file(&path).unwrap();
+        let reloaded = TikvConfig::from_file(&path, None).unwrap();
+        assert!(reloaded.schema_manager_enabled);
+    }
+
+    #[test]
+    fn test_schema_manager_enabled_parses_from_kebab_case() {
+        // Operator writes `schema-manager-enabled = true` in TOML
+        // (kebab-case). serde rename ensures it deserializes into the
+        // snake_case Rust field.
+        let content = r#"
+            schema-manager-enabled = true
+        "#;
+        let cfg: TikvConfig = toml::from_str(content).unwrap();
+        assert!(cfg.schema_manager_enabled);
+    }
 }

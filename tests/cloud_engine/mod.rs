@@ -29,6 +29,7 @@ mod cdc;
 mod columnar;
 mod delete_range;
 mod delta_scanner;
+mod embedded_worker;
 mod encryption_meta;
 mod engine_basic;
 mod gc;

@@ -279,3 +279,42 @@ impl EmbeddedWorker for EmbeddedWorkerImpl {
         // SchemaManager::new on the replica that does run it.
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! Struct-level unit tests for the embedded worker configuration.
+    //!
+    //! The factory and trait methods need a live `PdClient`, `Dfs`, and
+    //! `EncryptionKeyManager`; covering those end-to-end is the job of the
+    //! integration tests in `tests/cloud_engine/embedded_worker.rs`. The
+    //! tests here only validate the parts that are pure data: the
+    //! `EmbeddedWorkerConfig` struct fields and their defaults.
+    use kvengine::table::ChecksumType;
+
+    use super::*;
+
+    #[test]
+    fn test_embedded_worker_config_carries_all_fields() {
+        let cfg = EmbeddedWorkerConfig {
+            cluster_id: 42,
+            block_size: 65536,
+            compression_lvl: 3,
+            checksum_type: ChecksumType::Crc32,
+            schema_manager: SchemaManagerConfig::default(),
+            pd_endpoints: vec!["127.0.0.1:2379".into()],
+            worker_scaler: WorkerScalerConfig::default(),
+            load_data: LoadDataConfig::default(),
+            data_dir: std::path::PathBuf::from("/tmp/tikv"),
+        };
+        assert_eq!(cfg.cluster_id, 42);
+        assert_eq!(cfg.block_size, 65536);
+        assert_eq!(cfg.compression_lvl, 3);
+        assert_eq!(cfg.pd_endpoints, vec!["127.0.0.1:2379".to_string()]);
+        assert_eq!(cfg.data_dir.as_os_str(), "/tmp/tikv");
+        // Defaults: schema-manager and worker-scaler both off so the
+        // factory takes the None branches in the integration test.
+        assert!(!cfg.schema_manager.enabled);
+        assert!(!cfg.worker_scaler.run);
+        assert!(!cfg.load_data.enable_checkpoint);
+    }
+}
