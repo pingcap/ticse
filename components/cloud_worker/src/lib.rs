@@ -38,7 +38,10 @@ use ::memory_profile::{
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use cloud_server::fatal;
 use dashmap::DashMap;
-pub use embedded::{EmbeddedWorkerConfig, build_embedded_worker};
+pub use embedded::{
+    EmbeddedExtras, EmbeddedWorkerConfig, build_embedded_worker, build_embedded_worker_handle,
+    read_embedded_extras,
+};
 use kvengine::{
     context::{IaCtx, new_meta_file_cache},
     dfs::{DFSConfig, Dfs},
