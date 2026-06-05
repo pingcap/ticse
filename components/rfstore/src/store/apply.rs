@@ -3685,7 +3685,7 @@ pub mod test_util {
     }
 
     pub(crate) fn new_test_apply_ctx(engine: Engine) -> ApplyContext {
-        let (peer_sender, _) = tikv_util::mpsc::loose_bounded(0);
+        let (peer_sender, _) = crate::raft_router_peer_channel(0);
         let (store_sender, _) = tikv_util::mpsc::unbounded();
         ApplyContext::new(
             engine,

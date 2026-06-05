@@ -349,7 +349,7 @@ mod tests {
 
     #[test]
     fn test_send_store_engine_change_set_reports_send_failure() {
-        let (peer_sender, _peer_receiver) = mpsc::loose_bounded(0);
+        let (peer_sender, _peer_receiver) = raft_router_peer_channel(0);
         let (store_sender, store_receiver) = mpsc::unbounded();
         drop(store_receiver);
         let router = RaftRouter::new(peer_sender, store_sender);
@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn test_router_drops_only_bounded_raft_messages() {
-        let (peer_sender, peer_receiver) = tikv_util::mpsc::loose_bounded(1);
+        let (peer_sender, peer_receiver) = raft_router_peer_channel(1);
         let (store_sender, _store_receiver) = tikv_util::mpsc::unbounded();
         let router = RaftRouter::new(peer_sender, store_sender);
         let dropped_before = RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.get();

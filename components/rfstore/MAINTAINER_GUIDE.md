@@ -263,7 +263,7 @@ Backpressure points.
 - `DiscardReason::Full` is returned when channels are saturated.
 - The main `RaftRouter` -> raft worker peer queue uses a loose message-count
   bound for `PeerMsg::RaftMessage` only, configured from
-  `notify_memory_limit`. Non-raft peer messages bypass this limiter with
+  `notify_capacity`. Non-raft peer messages bypass this limiter with
   `force_send`, so they are not rejected by raft-message backlog pressure.
 - Raft worker logs slow loops to surface persistent overload.
 
