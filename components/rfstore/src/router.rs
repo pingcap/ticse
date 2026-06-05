@@ -220,11 +220,11 @@ impl RaftStoreRouter for RaftRouter {
         match self.peer_sender.try_send((region_id, Box::new(raft_msg))) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
-                RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.inc();
+                RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.full.inc();
             }
             Err(TrySendError::Disconnected((_, msg))) => {
                 warn!("send failed, peer sender disconnected"; "region_id" => region_id, "msg_type" => msg.type_str());
-                RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.inc();
+                RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.disconnected.inc();
             }
         }
     }
@@ -377,14 +377,14 @@ mod tests {
         let (peer_sender, peer_receiver) = raft_router_peer_channel(1);
         let (store_sender, _store_receiver) = tikv_util::mpsc::unbounded();
         let router = RaftRouter::new(peer_sender, store_sender);
-        let dropped_before = RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.get();
+        let dropped_before = RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.full.get();
 
         for _ in 0..10 {
             router.send_raft_msg(new_raft_message(1, 1));
         }
         router.send(1, PeerMsg::Tick);
 
-        assert!(RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.get() > dropped_before);
+        assert!(RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.full.get() > dropped_before);
         while let Ok((_, msg)) = peer_receiver.try_recv() {
             if matches!(*msg, PeerMsg::Tick) {
                 return;

@@ -42,6 +42,13 @@ make_static_metric! {
             applystore_busy,
         },
     }
+
+    pub struct RaftRouterDroppedCounterVec: IntGauge {
+        "type" => {
+            full,
+            disconnected,
+        },
+    }
 }
 
 lazy_static! {
@@ -111,12 +118,6 @@ lazy_static! {
         "rfstore_receive_msgs_size_bytes",
         "Bucketed histogram of receive messages size",
         exponential_buckets(512.0, 2.0, 20).unwrap()
-    )
-    .unwrap();
-
-    pub static ref RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL: IntCounter = register_int_counter!(
-        "rfstore_raft_router_raft_message_dropped_total",
-        "Total raft messages dropped by the bounded raft router peer channel"
     )
     .unwrap();
 
@@ -295,6 +296,15 @@ lazy_static! {
             &["phase"]
         )
         .unwrap();
+
+    pub static ref RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL: RaftRouterDroppedCounterVec =
+        register_static_int_gauge_vec!(
+            RaftRouterDroppedCounterVec,
+            "tikv_rfstore_router_raft_message_dropped_total",
+            "Total raft messages dropped by the bounded raft router peer channel",
+            &["type"]
+        ).unwrap();
+
 }
 
 #[inline]

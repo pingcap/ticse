@@ -226,24 +226,28 @@ impl<T> LooseBoundedSender<T> {
     /// Send a message regardless its capacity limit.
     #[inline]
     pub fn force_send(&self, t: T) -> Result<(), SendError<T>> {
-        self.tried_cnt.fetch_add(1, Ordering::Relaxed);
+        if self.limit > 0 {
+            self.tried_cnt.fetch_add(1, Ordering::Relaxed);
+        }
         self.sender.send(t)
     }
 
     /// Attempts to send a message into the channel without blocking.
     #[inline]
     pub fn try_send(&self, t: T) -> Result<(), TrySendError<T>> {
-        let cnt = self.tried_cnt.load(Ordering::Relaxed);
-        let check_interval = || {
-            fail_point!("loose_bounded_sender_check_interval", |_| 0);
-            CHECK_INTERVAL
-        };
-        if cnt < check_interval() {
-            self.tried_cnt.store(cnt + 1, Ordering::Relaxed);
-        } else if self.limit == 0 || self.len() < self.limit {
-            self.tried_cnt.store(1, Ordering::Relaxed);
-        } else {
-            return Err(TrySendError::Full(t));
+        if self.limit > 0 {
+            let cnt = self.tried_cnt.load(Ordering::Relaxed);
+            let check_interval = || {
+                fail_point!("loose_bounded_sender_check_interval", |_| 0);
+                CHECK_INTERVAL
+            };
+            if cnt < check_interval() {
+                self.tried_cnt.store(cnt + 1, Ordering::Relaxed);
+            } else if self.len() < self.limit {
+                self.tried_cnt.store(1, Ordering::Relaxed);
+            } else {
+                return Err(TrySendError::Full(t));
+            }
         }
 
         match self.sender.send(t) {
