@@ -411,8 +411,9 @@ impl ColumnarTableBuilder {
         self.version_builder
             .append(&block.versions, None, finish_pack, start_offset, end_offset);
         if self.need_min_max {
-            self.del_marks
-                .extend_from_slice(&block.versions.nulls[start_offset..end_offset]);
+            block
+                .versions
+                .append_nulls_to(&mut self.del_marks, start_offset, end_offset);
         }
         for (i, col_buf) in block.columns.iter().enumerate() {
             let col_builder = &mut self.column_builders[i];
@@ -733,12 +734,7 @@ impl ColumnarColumnBuilder {
             let del_marks = &del_marks.unwrap()[offset as usize..self.row_count as usize];
             // If there is any null value and not deleted, we should set has_null to true.
             let has_null = self.pack_buffer.nullable
-                && self
-                    .pack_buffer
-                    .nulls
-                    .iter()
-                    .enumerate()
-                    .any(|(i, &x)| x == 1 && del_marks[i] == 0);
+                && (0..current_length).any(|i| self.pack_buffer.is_null(i) && del_marks[i] == 0);
             min_max.push_has_null(has_null);
             if let Some((min, max)) = self.compute_min_max(del_marks) {
                 min_max.push_value(&min);
@@ -847,26 +843,26 @@ impl ColumnarColumnBuilder {
         &self,
         del_marks: &[u8],
     ) -> Option<(T, T)> {
-        let val_slice: &[T] = bytemuck::cast_slice(&self.pack_buffer.data_buf);
         let mut min_val = None;
         let mut max_val = None;
-        for (i, val) in val_slice.iter().enumerate() {
+        for i in 0..self.pack_buffer.length() {
             let is_deleted = del_marks[i] == 1;
-            let is_null = self.pack_buffer.nullable && self.pack_buffer.nulls[i] == 1;
+            let is_null = self.pack_buffer.nullable && self.pack_buffer.is_null(i);
             // Skip the deleted or null value.
             if is_deleted || is_null {
                 continue;
             }
+            let val = bytemuck::pod_read_unaligned::<T>(self.pack_buffer.get_not_null_value(i));
             if min_val.is_none() {
-                min_val = Some(*val);
-                max_val = Some(*val);
+                min_val = Some(val);
+                max_val = Some(val);
                 continue;
             }
-            if min_val.unwrap() > *val {
-                min_val = Some(*val);
+            if min_val.unwrap() > val {
+                min_val = Some(val);
             }
-            if max_val.unwrap() < *val {
-                max_val = Some(*val);
+            if max_val.unwrap() < val {
+                max_val = Some(val);
             }
         }
         let min_val = min_val?;

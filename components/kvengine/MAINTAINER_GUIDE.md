@@ -792,6 +792,9 @@ Why:
 - Pack clean read must materialize segments lazily and release each drained
   pack segment immediately. Prebuilding the whole scan range can retain one
   pack buffer per segment and inflate request RSS for large scans.
+- Pack clean read reuses one clean reader and one bounded MVCC reader across
+  segments, rebinding them as the scan moves across packs/files instead of
+  constructing a fresh segment reader every time.
 - Dummy handle/version buffers used by clean read are internal row-count
   placeholders. They must never be passed into MVCC filtering or returned for
   projected handle/version columns. Callers that use internal block handles for
