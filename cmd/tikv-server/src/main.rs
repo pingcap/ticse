@@ -247,10 +247,13 @@ fn main() {
 /// tikv-server itself, so deployments do not need a dedicated tikv-worker
 /// pod for these endpoints.
 ///
-/// The values are pulled from `TikvServer`'s already-initialized state so
-/// the embedded write_sst / txn_chunk / schema-manager managers see exactly
-/// the same encryption material, DFS handle, and kvengine settings as the
-/// rest of tikv-server.
+/// Reuses, not reconstructs, the heavy resources `TikvServer` already
+/// owns: the same `Arc<dyn Dfs>`, `Arc<dyn PdClient>`, `MasterKey`,
+/// `Arc<EncryptionKeyManager>`, and kvengine `TableBuilderOptions` (block
+/// size, compression level, checksum type). This matters because the
+/// embedded write_sst handler builds SST files that kvengine reads back —
+/// if the embedded path used a separate encryption key manager or a
+/// different block size, kvengine would fail to decode them.
 ///
 /// Schema-manager is gated by `schema_manager_enabled` in `TikvConfig`. The
 /// operator is expected to set this to `true` on exactly one StatefulSet
