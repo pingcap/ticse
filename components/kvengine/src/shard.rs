@@ -606,7 +606,19 @@ impl Shard {
             IaCtx::Disabled => fs
                 .read_file(id, opts.with_type(fm.file_type))
                 .await
-                .map(|data| Arc::new(InMemFile::new(id, data)) as _)
+                .map(|data| {
+                    // [DEBUG/INVESTIGATION] No-IA path: each whole SST file is fetched from
+                    // DFS/S3 here with no cross-request cache. Count bytes/files by level so the
+                    // read-amplification (whole-file re-download per scan page) is observable.
+                    let level = if fm.get_level() == 0 { "l0" } else { "ln" };
+                    crate::metrics::ENGINE_NIA_WHOLE_FILE_READ_BYTES
+                        .with_label_values(&[level])
+                        .inc_by(data.len() as u64);
+                    crate::metrics::ENGINE_NIA_WHOLE_FILE_READ_TOTAL
+                        .with_label_values(&[level])
+                        .inc();
+                    Arc::new(InMemFile::new(id, data)) as _
+                })
                 .map_err(|err| err.into()),
             IaCtx::Enabled(ia_mgr, data_dirs) => {
                 if fm.can_use_ia() {

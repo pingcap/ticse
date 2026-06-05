@@ -592,6 +592,10 @@ impl SsTableCore {
         buf: &mut Vec<u8>,
         decryption_buf: &mut Vec<u8>,
     ) -> Result<Bytes> {
+        // [DEBUG/INVESTIGATION] Bytes the iterator actually reads as SST blocks. Compare with
+        // ENGINE_NIA_WHOLE_FILE_READ_BYTES (S3 download) to split read-amplification into
+        // within-request file over-inclusion vs cross-page whole-file re-download.
+        crate::metrics::ENGINE_SST_BLOCK_CONSUMED_BYTES.inc_by(length as u64);
         let compression_type = self.footer.compression_type;
         if compression_type == NO_COMPRESSION {
             let mut raw_block = self.file.read(addr.curr_off as u64, length).await?;
