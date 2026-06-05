@@ -1406,7 +1406,7 @@ pub mod tests {
         causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
     ) -> TestEndpointSuite {
         let (task_sched, task_rx) = dummy_scheduler();
-        let (raft_tx, raft_rx) = tikv_util::mpsc::loose_memory_bounded_for_test();
+        let (raft_tx, raft_rx) = tikv_util::mpsc::loose_bounded(0);
         let (store_tx, store_rx) = tikv_util::mpsc::unbounded();
         let raft_router = RaftRouter::new(raft_tx, store_tx);
         let cdc_handle = MockCdcRaftRouter::new(raft_router.clone());

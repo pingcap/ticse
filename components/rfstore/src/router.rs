@@ -13,7 +13,7 @@ use raftstore::store::fsm::ChangeObserver;
 use tikv_util::{
     deadline::Deadline,
     error,
-    mpsc::{self, LooseMemoryBoundedReceiver, LooseMemoryBoundedSender, Sender},
+    mpsc::{self, LooseBoundedSender, Receiver, Sender},
     time::ThreadReadId,
     warn,
 };
@@ -138,10 +138,10 @@ impl RaftStoreRouter for RaftStoreBlackHole {
 }
 
 /// Sender type for the peer message channel used by `RaftRouter`.
-pub type RaftRouterSender = LooseMemoryBoundedSender<(u64, Box<PeerMsg>)>;
+pub type RaftRouterSender = LooseBoundedSender<(u64, Box<PeerMsg>)>;
 
 /// Receiver type for the peer message channel used by `RaftRouter`.
-pub type RaftRouterReceiver = LooseMemoryBoundedReceiver<(u64, Box<PeerMsg>)>;
+pub type RaftRouterReceiver = Receiver<(u64, Box<PeerMsg>)>;
 
 #[derive(Clone)]
 pub struct RaftRouter {
@@ -158,14 +158,16 @@ impl RaftRouter {
     }
 
     pub(crate) fn send(&self, id: u64, msg: PeerMsg) {
-        if let Err(err) = self.peer_sender.send((id, Box::new(msg))) {
+        if let Err(err) = self.peer_sender.force_send((id, Box::new(msg))) {
             warn!("send failed {:?}", err)
         }
     }
 
     pub(crate) fn send_engine_change_set(&self, id: u64, cs: kvenginepb::ChangeSet, cb: Callback) {
         let msg = PeerMsg::GenerateEngineChangeSet(cs, cb);
-        if let Err(mpsc::SendError((region_id, msg))) = self.peer_sender.send((id, Box::new(msg))) {
+        if let Err(mpsc::SendError((region_id, msg))) =
+            self.peer_sender.force_send((id, Box::new(msg)))
+        {
             error!("send engine change set failed"; "region_id" => region_id);
             if let PeerMsg::GenerateEngineChangeSet(_, cb) = *msg {
                 cb.invoke_with_response(region_missing_response(
@@ -210,11 +212,7 @@ impl RaftStoreRouter for RaftRouter {
     fn send_raft_msg(&self, msg: RaftMessage) {
         let region_id = msg.get_region_id();
         let raft_msg = PeerMsg::RaftMessage(msg);
-        let bytes = raft_msg.size();
-        match self
-            .peer_sender
-            .try_send_accounted((region_id, Box::new(raft_msg)), bytes)
-        {
+        match self.peer_sender.try_send((region_id, Box::new(raft_msg))) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.inc();
@@ -322,7 +320,6 @@ impl<T: RaftStoreRouter> CdcHandle for CdcRaftRouter<T> {
 
 #[cfg(test)]
 mod tests {
-    use crossbeam::channel::TryRecvError;
     use kvproto::raft_serverpb::RaftMessage;
     use raft_proto::eraftpb::{Entry, Message};
 
@@ -347,7 +344,7 @@ mod tests {
 
     #[test]
     fn test_send_store_engine_change_set_reports_send_failure() {
-        let (peer_sender, _peer_receiver) = mpsc::loose_memory_bounded_for_test();
+        let (peer_sender, _peer_receiver) = mpsc::loose_bounded(0);
         let (store_sender, store_receiver) = mpsc::unbounded();
         drop(store_receiver);
         let router = RaftRouter::new(peer_sender, store_sender);
@@ -371,27 +368,23 @@ mod tests {
     }
 
     #[test]
-    fn test_router_drops_only_accounted_raft_messages() {
-        let (peer_sender, peer_receiver) = tikv_util::mpsc::loose_memory_bounded(1, 1);
+    fn test_router_drops_only_bounded_raft_messages() {
+        let (peer_sender, peer_receiver) = tikv_util::mpsc::loose_bounded(1);
         let (store_sender, _store_receiver) = tikv_util::mpsc::unbounded();
         let router = RaftRouter::new(peer_sender, store_sender);
         let dropped_before = RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.get();
 
-        router.send_raft_msg(new_raft_message(1, 1));
-        router.send_raft_msg(new_raft_message(1, 1));
+        for _ in 0..10 {
+            router.send_raft_msg(new_raft_message(1, 1));
+        }
         router.send(1, PeerMsg::Tick);
 
-        assert_eq!(
-            RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.get(),
-            dropped_before + 1
-        );
-        assert_eq!(peer_receiver.inflight_bytes(), 1);
-        assert!(matches!(
-            *peer_receiver.recv().unwrap().1,
-            PeerMsg::RaftMessage(_)
-        ));
-        assert_eq!(peer_receiver.inflight_bytes(), 0);
-        assert!(matches!(*peer_receiver.recv().unwrap().1, PeerMsg::Tick));
-        assert!(matches!(peer_receiver.try_recv(), Err(TryRecvError::Empty)));
+        assert!(RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.get() > dropped_before);
+        while let Ok((_, msg)) = peer_receiver.try_recv() {
+            if matches!(*msg, PeerMsg::Tick) {
+                return;
+            }
+        }
+        panic!("forced tick message should bypass the raft message bound");
     }
 }

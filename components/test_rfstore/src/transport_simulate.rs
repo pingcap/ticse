@@ -250,19 +250,19 @@ impl<C: RaftStoreRouter> RaftStoreRouter for SimulateTransport<C> {
 }
 
 pub fn spawn_recv_filter(recv: RaftRouterReceiver, filters: SharedFilters) -> RaftRouterReceiver {
-    let (tx, rx) = tikv_util::mpsc::loose_memory_bounded_for_test();
+    let (tx, rx) = tikv_util::mpsc::loose_bounded(0);
     use tikv_util::sys::thread::StdThreadBuildWrapper;
     spawn_anonymous_thread_with!(move || {
         while let Ok((id, msg)) = recv.recv() {
             if let box PeerMsg::RaftMessage(rm) = msg {
                 let _ = filter_send(&filters, rm, |m| {
-                    if let Err(err) = tx.send((id, Box::new(PeerMsg::RaftMessage(m)))) {
+                    if let Err(err) = tx.force_send((id, Box::new(PeerMsg::RaftMessage(m)))) {
                         warn!("server is gone; dropping filtered message"; "m" => ?err.into_inner());
                     }
                     Ok(())
                 });
             } else {
-                let send_res = tx.send((id, msg));
+                let send_res = tx.force_send((id, msg));
                 if let Err(err) = send_res {
                     warn!("server is gone; dropping message"; "m" => ?err.into_inner());
                 }

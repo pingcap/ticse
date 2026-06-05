@@ -896,11 +896,8 @@ Key rfengine signals:
 Key rfstore signals:
 - Apply worker queue size indicates apply lag.
 - Raft ready batching and persistence timing indicate IO pressure.
-- `rfstore_raft_router_raft_message_inflight_bytes` and
-  `rfstore_raft_router_raft_message_dropped_total` indicate pressure in the
+- `rfstore_raft_router_raft_message_dropped_total` indicates pressure in the
   main router -> raft worker queue when raft-message backlog is being bounded.
-  The inflight gauge reports approximate reserved raft-message payload bytes,
-  not exact queue occupancy.
 
 Key kvengine signals:
 - Flush and compaction queue sizes indicate background IO backpressure.

@@ -12,9 +12,6 @@ pub fn bench_channel(c: &mut Criterion) {
     bench_thread_channel(c);
     bench_util_channel(c);
     bench_util_loose(c);
-    bench_util_loose_memory_accounted(c);
-    bench_util_loose_memory_unaccounted(c);
-    bench_util_loose_memory_accounted_near_cap(c);
     bench_crossbeam_channel(c);
 }
 
@@ -99,93 +96,6 @@ fn bench_util_loose(c: &mut Criterion) {
         });
 
         while tx.try_send(0).is_err() {}
-
-        let n2 = t.join().unwrap();
-        assert_eq!(n1, n2);
-    });
-}
-
-fn bench_util_loose_memory_accounted(c: &mut Criterion) {
-    c.bench_function("bench_util_loose_memory_accounted", |b| {
-        let (tx, rx) = mpsc::loose_memory_bounded(480_000, 32);
-
-        let t = thread::spawn(move || {
-            let mut n2: usize = 0;
-            loop {
-                let n = rx.recv().unwrap();
-                if n == 0 {
-                    return n2;
-                }
-                n2 += 1;
-            }
-        });
-
-        let mut n1 = 0;
-        b.iter(|| {
-            n1 += 1;
-            while tx.try_send_accounted(1, 1).is_err() {}
-        });
-
-        while tx.try_send_accounted(0, 1).is_err() {}
-
-        let n2 = t.join().unwrap();
-        assert_eq!(n1, n2);
-    });
-}
-
-fn bench_util_loose_memory_unaccounted(c: &mut Criterion) {
-    c.bench_function("bench_util_loose_memory_unaccounted", |b| {
-        let (tx, rx) = mpsc::loose_memory_bounded(480_000, 32);
-
-        let t = thread::spawn(move || {
-            let mut n2: usize = 0;
-            loop {
-                let n = rx.recv().unwrap();
-                if n == 0 {
-                    return n2;
-                }
-                n2 += 1;
-            }
-        });
-
-        let mut n1 = 0;
-        b.iter(|| {
-            n1 += 1;
-            tx.try_send_accounted(1, 0).unwrap();
-        });
-
-        tx.try_send_accounted(0, 0).unwrap();
-
-        let n2 = t.join().unwrap();
-        assert_eq!(n1, n2);
-    });
-}
-
-fn bench_util_loose_memory_accounted_near_cap(c: &mut Criterion) {
-    c.bench_function("bench_util_loose_memory_accounted_near_cap", |b| {
-        const BYTES_PER_MSG: usize = 64;
-        const PREFERRED_CHUNK_SIZE: usize = BYTES_PER_MSG * 32;
-        let cap_bytes = PREFERRED_CHUNK_SIZE + BYTES_PER_MSG;
-        let (tx, rx) = mpsc::loose_memory_bounded(cap_bytes, PREFERRED_CHUNK_SIZE);
-
-        let t = thread::spawn(move || {
-            let mut n2: usize = 0;
-            loop {
-                let n = rx.recv().unwrap();
-                if n == 0 {
-                    return n2;
-                }
-                n2 += 1;
-            }
-        });
-
-        let mut n1 = 0;
-        b.iter(|| {
-            n1 += 1;
-            while tx.try_send_accounted(1, BYTES_PER_MSG).is_err() {}
-        });
-
-        while tx.try_send_accounted(0, BYTES_PER_MSG).is_err() {}
 
         let n2 = t.join().unwrap();
         assert_eq!(n1, n2);

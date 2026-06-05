@@ -114,15 +114,9 @@ lazy_static! {
     )
     .unwrap();
 
-    pub static ref RAFT_ROUTER_RAFT_MESSAGE_INFLIGHT_BYTES: IntGauge = register_int_gauge!(
-        "rfstore_raft_router_raft_message_inflight_bytes",
-        "Approximate accounted bytes queued in the raft router peer channel"
-    )
-    .unwrap();
-
     pub static ref RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL: IntCounter = register_int_counter!(
         "rfstore_raft_router_raft_message_dropped_total",
-        "Total accounted raft messages dropped by the raft router peer channel"
+        "Total raft messages dropped by the bounded raft router peer channel"
     )
     .unwrap();
 

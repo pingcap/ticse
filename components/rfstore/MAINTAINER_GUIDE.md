@@ -261,13 +261,10 @@ IO batching.
 Backpressure points.
 - Peer and store channels are bounded by `channel_capacity` or worker specific limits.
 - `DiscardReason::Full` is returned when channels are saturated.
-- The main `RaftRouter` -> raft worker peer queue now uses a loose memory bound for
-  `PeerMsg::RaftMessage` payload bytes only, configured by
-  `notify_memory_limit`. Admission uses a global remaining-byte budget plus
-  sender-local credit and receiver-local refund batching, so the exported
-  inflight metric reflects approximate reserved payload bytes rather than exact
-  queue occupancy. Non-raft peer messages stay unaccounted and are never
-  rejected by this limiter.
+- The main `RaftRouter` -> raft worker peer queue uses a loose message-count
+  bound for `PeerMsg::RaftMessage` only, configured from
+  `notify_memory_limit`. Non-raft peer messages bypass this limiter with
+  `force_send`, so they are not rejected by raft-message backlog pressure.
 - Raft worker logs slow loops to surface persistent overload.
 
 Fairness tradeoffs.
@@ -280,12 +277,9 @@ rfstore uses typed channels to keep responsibilities clear.
 `RaftRouter` contains two senders.
 - A store sender for `StoreMsg`.
 - A peer sender for `(region_id, PeerMsg)`.
-- The peer sender applies byte accounting only to `PeerMsg::RaftMessage` using
-  raft-entry payload bytes. The byte budget is enforced against approximate
-  reserved bytes, so sender-local cached credit and receiver-local pending
-  refunds can temporarily keep the inflight metric above exact queue occupancy.
-  When the reserved total is over the loose cap, additional raft messages may
-  be dropped at enqueue time while internal progress messages still flow.
+- The peer sender applies the loose count cap only to `PeerMsg::RaftMessage`.
+  When the loose cap is reached, additional raft messages may be dropped at
+  enqueue time while internal progress messages still flow through `force_send`.
 
 Store messages (`StoreMsg`).
 - Tick scheduling for store level periodic tasks.
@@ -1049,10 +1043,9 @@ Message drop reasons.
 - Tombstone peers or stale peer ids.
 - Blacklist filters.
 - Paused or full transport channels (backpressure).
-- Accounted raft-message queue pressure in the main router channel. This drop
+- Bounded raft-message queue pressure in the main router channel. This drop
   path is intentionally limited to `PeerMsg::RaftMessage` and should be
-  diagnosed with `rfstore_raft_router_raft_message_inflight_bytes` and
-  `rfstore_raft_router_raft_message_dropped_total`.
+  diagnosed with `rfstore_raft_router_raft_message_dropped_total`.
 
 Why drops are explicit.
 - Raft correctness requires some messages to be ignored rather than processed.

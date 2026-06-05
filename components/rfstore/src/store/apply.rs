@@ -3219,7 +3219,7 @@ impl ApplyContext {
             };
             let region_id = applier.region.get_id();
             let msg = Box::new(PeerMsg::ApplyResult(apply_res));
-            if let Err(err) = router.peer_sender.send((region_id, msg)) {
+            if let Err(err) = router.peer_sender.force_send((region_id, msg)) {
                 warn!("send apply result error {:?}", err);
             }
         }
@@ -3685,7 +3685,7 @@ pub mod test_util {
     }
 
     pub(crate) fn new_test_apply_ctx(engine: Engine) -> ApplyContext {
-        let (peer_sender, _) = tikv_util::mpsc::loose_memory_bounded_for_test();
+        let (peer_sender, _) = tikv_util::mpsc::loose_bounded(0);
         let (store_sender, _) = tikv_util::mpsc::unbounded();
         ApplyContext::new(
             engine,

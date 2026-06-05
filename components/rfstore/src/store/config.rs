@@ -164,6 +164,8 @@ pub struct Config {
     pub notify_capacity: usize,
     #[online_config(skip)]
     pub notify_memory_limit: AbsoluteOrPercentSize,
+    // Legacy compatibility field. The RaftRouter peer channel now uses
+    // `notify_memory_limit` directly as the loose message-count cap.
     #[online_config(skip)]
     pub notify_memory_chunk_size: ReadableSize,
     #[online_config(skip)]
