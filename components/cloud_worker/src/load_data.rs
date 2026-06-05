@@ -89,7 +89,7 @@ impl Drop for InitTaskLockGuard<'_> {
 ///    "ingested-regions": 3}
 ///
 /// 6. clean up task: DELETE /load_data?cluster_id=%d&task_id=%s
-pub(crate) async fn handle_load_data(
+pub async fn handle_load_data(
     manager: Arc<LoadDataManager>,
     parts: Parts,
     body: Bytes,
@@ -324,7 +324,7 @@ pub(crate) async fn handle_load_data(
     }
 }
 
-pub(crate) struct LoadDataManager {
+pub struct LoadDataManager {
     running_tasks: Arc<DashMap<String, LoadTaskScheduler>>,
     task_init_locks: DashMap<String, Arc<Mutex<()>>>,
     config: LoadDataConfig,
@@ -334,7 +334,7 @@ pub(crate) struct LoadDataManager {
 }
 
 impl LoadDataManager {
-    pub(crate) fn new(
+    pub fn new(
         pd: Arc<dyn PdClient>,
         dir: PathBuf,
         dfs: Arc<dyn dfs::Dfs>,

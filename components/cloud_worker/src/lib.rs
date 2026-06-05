@@ -5,7 +5,7 @@ mod common;
 pub mod embedded;
 mod encryption;
 mod error;
-mod load_data;
+pub mod load_data;
 pub mod local_gc;
 mod metrics;
 pub mod native_br; // pub for tests.
@@ -14,7 +14,7 @@ pub mod schema_manager;
 mod server;
 pub mod txn_chunk;
 pub mod worker_limiter;
-mod worker_scaler;
+pub mod worker_scaler;
 pub mod write_sst;
 
 use std::{

@@ -4,33 +4,38 @@
 //!
 //! `cloud_server` defines the [`EmbeddedWorker`] trait. This module provides a
 //! `cloud_worker`-backed implementation that wraps the minimum subset of
-//! managers required for the three endpoints tikv-server hosts in-process so
+//! managers required for the endpoints tikv-server hosts in-process so
 //! deployments do not need a dedicated tikv-worker pod: `/write_sst`,
-//! `/txn_chunk`, and the schema-manager push loop.
+//! `/txn_chunk`, `/load_data`, and the schema-manager push loop.
 //!
-//! BR, CDC, LOAD DATA INTO, remote compaction, and the worker scaler are not
-//! constructed here — they continue to run on their own pods.
+//! BR, CDC, and remote compaction are not constructed here — they continue to
+//! run on their own pods (BR / CDC) or use tikv-server's existing
+//! local-fallback path (remote compaction).
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use cloud_encryption::{EncryptionKeyManager, MasterKey};
 use cloud_server::embedded_worker::{EmbeddedWorker, EmbeddedWorkerHandle};
-use http::{Request, Response, request::Parts};
+use http::{Request, Response, StatusCode, request::Parts};
 use hyper::Body;
 use kvengine::{
     dfs::Dfs,
     table::{ChecksumType, columnar::ColumnarMetaCache},
 };
+use load_data::task::LoadDataConfig;
 use pd_client::PdClient;
 use security::{SecurityConfig, SecurityManager};
 use tikv_util::AsyncSafeRuntime;
 
 use crate::{
+    common::make_response,
+    load_data::{LoadDataManager, handle_load_data},
     schema_manager::{SchemaManager, SchemaManagerConfig, SchemaMgrContext},
     txn_chunk::{TARGET_BLOCK_SIZE_DEF, TxnChunkCtx, TxnChunkHandler, handle_txn_chunk},
     worker_limiter::{CoprocessorLimiterConfig, WorkerLimiter, WorkerType, WriteSstLimiterConfig},
+    worker_scaler::{WorkerScaler, WorkerScalerConfig},
     write_sst::{WriteSstCtx, WriteSstManager, handle_write_sst},
 };
 
@@ -56,6 +61,18 @@ pub struct EmbeddedWorkerConfig {
     /// PD endpoints used by the schema-manager txn client. Same value as
     /// `TikvConfig::pd.endpoints`.
     pub pd_endpoints: Vec<String>,
+    /// `WorkerScaler` configuration for LOAD DATA INTO. Setting `run = true`
+    /// enables LOAD DATA orchestration on this replica; in that case the
+    /// operator must also provide a valid Kubernetes service account,
+    /// namespace, and the StatefulSet template that defines
+    /// load-data-worker pods. When `run = false`, the `/load_data` endpoint
+    /// stays mounted but POST returns 503 because there is no worker pool
+    /// to schedule onto.
+    pub worker_scaler: WorkerScalerConfig,
+    /// LOAD DATA execution config. Defaults match cloud_worker.
+    pub load_data: LoadDataConfig,
+    /// Data directory for LOAD DATA checkpoint files.
+    pub data_dir: PathBuf,
 }
 
 /// Shared state that backs the embedded worker. Held behind `Arc` so the
@@ -76,11 +93,15 @@ struct EmbeddedWorkerImpl {
     txn_chunk_limiter: WorkerLimiter,
     txn_chunk_handler: Arc<TxnChunkHandler>,
 
-    // Shared by both handlers.
+    // Shared by handlers.
     pd: Arc<dyn PdClient>,
     dfs: Arc<dyn Dfs>,
     master_key: MasterKey,
     encryption_key_manager: Arc<EncryptionKeyManager>,
+
+    // Optional LOAD DATA INTO orchestrator. `None` when the operator left
+    // `[worker-scaler] run = false`; in that mode `/load_data` returns 503.
+    load_manager: Option<Arc<LoadDataManager>>,
 
     // Optional schema-manager push loop. `None` on replicas where the
     // operator left `schema_manager.enabled = false`.
@@ -92,13 +113,21 @@ struct EmbeddedWorkerImpl {
 ///
 /// The caller passes the shared resources tikv-server already initialized
 /// (DFS, PD client, security, encryption, kvengine columnar meta cache) plus
-/// an `EmbeddedWorkerConfig` carrying the schema-manager knobs.
+/// an `EmbeddedWorkerConfig` carrying the schema-manager and worker-scaler
+/// knobs.
+///
+/// LOAD DATA INTO orchestration starts only when `cfg.worker_scaler.run` is
+/// true. The caller is responsible for having already constructed the
+/// `WorkerScaler` instance (it requires async K8s API calls and runs on a
+/// long-lived runtime). When `worker_scaler_opt` is `None`, the embedded
+/// worker still mounts `/load_data` but POSTs return 503.
 ///
 /// The returned handle owns the `WriteSstManager`, `TxnChunkHandler`,
-/// limiters, and (when enabled) the `SchemaManager`. Once handed to
-/// `TikvServer::set_embedded_worker`, it lives for the rest of the process
-/// lifetime; the schema-manager push loop starts when `TikvServer::run`
-/// reaches it.
+/// limiters, and (when enabled) the `LoadDataManager` and `SchemaManager`.
+/// Once handed to `TikvServer::set_embedded_worker`, it lives for the rest of
+/// the process lifetime; the schema-manager push loop starts when
+/// `TikvServer::run` reaches it.
+#[allow(clippy::too_many_arguments)]
 pub fn build_embedded_worker(
     cfg: EmbeddedWorkerConfig,
     pd: Arc<dyn PdClient>,
@@ -108,9 +137,8 @@ pub fn build_embedded_worker(
     security_mgr: Arc<SecurityManager>,
     security_config: SecurityConfig,
     columnar_meta_cache: ColumnarMetaCache,
+    worker_scaler_opt: Option<WorkerScaler>,
 ) -> EmbeddedWorkerHandle {
-    // Limiters: keep upstream defaults. Operators that want tighter sizing
-    // can tune via a future config knob; this PR keeps the surface minimal.
     // Reuse `CoprocessorLimiterConfig` defaults and `WorkerType::Coprocessor`
     // here to keep the limiter sizing identical to cloud_worker's
     // standalone tikv-worker pod. Coprocessor traffic itself does NOT flow
@@ -143,6 +171,25 @@ pub fn build_embedded_worker(
 
     let write_sst_manager = Arc::new(WriteSstManager::new(pd.clone(), write_sst_limiter));
     let txn_chunk_handler = Arc::new(TxnChunkHandler::new(TARGET_BLOCK_SIZE_DEF));
+
+    // Build LoadDataManager whenever a WorkerScaler was constructed (i.e. the
+    // operator opted into LOAD DATA orchestration on this pod). The manager
+    // also tries to recover any in-flight checkpointed task on startup.
+    let load_manager = worker_scaler_opt.map(|worker_scaler| {
+        let mgr = Arc::new(LoadDataManager::new(
+            pd.clone(),
+            cfg.data_dir.clone(),
+            dfs.clone(),
+            dfs.get_runtime(),
+            master_key.clone(),
+            Some(worker_scaler),
+            cfg.worker_scaler.clone(),
+            cfg.load_data.clone(),
+            encryption_key_manager.clone(),
+        ));
+        mgr.try_recover_or_clean_tasks_by_checkpoint();
+        mgr
+    });
 
     // Build SchemaManager only when the operator-injected gate says so. Other
     // replicas hold `None` and `start_schema_manager()` is a no-op for them.
@@ -177,6 +224,7 @@ pub fn build_embedded_worker(
         dfs,
         master_key,
         encryption_key_manager,
+        load_manager,
         schema_manager,
     })
 }
@@ -208,6 +256,18 @@ impl EmbeddedWorker for EmbeddedWorkerImpl {
             master_key: self.master_key.clone(),
         };
         handle_txn_chunk(&slim, parts, body).await
+    }
+
+    async fn handle_load_data(&self, parts: Parts, body: Bytes) -> hyper::Result<Response<Body>> {
+        match self.load_manager.as_ref() {
+            Some(mgr) => handle_load_data(mgr.clone(), parts, body).await,
+            None => Ok(make_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "LOAD DATA INTO is not enabled on this replica. Set \
+                 `[worker-scaler] run = true` in tikv-server config and \
+                 provide a valid Kubernetes StatefulSet template.",
+            )),
+        }
     }
 
     fn start_schema_manager(&self) {

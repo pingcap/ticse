@@ -240,7 +240,7 @@ impl WorkerScalerConfig {
 }
 
 #[derive(Clone)]
-pub(crate) struct WorkerScaler {
+pub struct WorkerScaler {
     core: Arc<WorkerScalerCore>,
 }
 
@@ -451,7 +451,7 @@ impl SharedWorkerPod {
 }
 
 impl WorkerScaler {
-    pub(crate) async fn new(
+    pub async fn new(
         cfg: &WorkerScalerConfig,
         cluster_id: u64,
         security_mgr: Arc<SecurityManager>,
@@ -489,7 +489,7 @@ impl WorkerScaler {
         Ok(worker_scaler)
     }
 
-    pub(crate) async fn run(&self) {
+    pub async fn run(&self) {
         info!("worker scaler started");
         let interval = Duration::from_secs(CLEAN_UP_WORKER_TICK_INTERVAL);
         let mut timer = tokio::time::interval(interval);

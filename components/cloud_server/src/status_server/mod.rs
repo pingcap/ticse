@@ -3633,6 +3633,25 @@ impl StatusServer {
                                     )),
                                 }
                             }
+                            (Method::GET | Method::POST | Method::DELETE, "/load_data") => {
+                                match &ctx.embedded_worker {
+                                    Some(w) => {
+                                        let (parts, body) = req.into_parts();
+                                        let body = match hyper::body::to_bytes(body).await {
+                                            Ok(b) => b,
+                                            Err(e) => return Ok(make_response(
+                                                StatusCode::BAD_REQUEST,
+                                                format!("failed to read body: {e}"),
+                                            )),
+                                        };
+                                        w.handle_load_data(parts, body).await
+                                    }
+                                    None => Ok(make_response(
+                                        StatusCode::NOT_FOUND,
+                                        "Not Found: no embedded worker attached.",
+                                    )),
+                                }
+                            }
                             (Method::POST, path) if path.starts_with("/schema_file") => {
                                 Self::handle_schema_file(req, &ctx.router, &ctx.kvengine).await
                             }
