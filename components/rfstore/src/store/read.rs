@@ -277,7 +277,14 @@ pub struct LocalReader {
 
 impl ReadExecutor for LocalReader {
     fn get_snapshot(&self, region_id: u64, region_ver: u64) -> Result<RegionSnapshot> {
-        if let Some(snap) = self.kv_engine.get_snap_access(region_id) {
+        if let Ok(shard) = self.kv_engine.get_shard_with_ver(region_id, region_ver) {
+            // If the shard is not leader shard (already evicted by scheduling), skips this
+            // get snapshot action.
+            if !shard.is_active() {
+                return Err(Error::NotLeader(region_id, None));
+            }
+
+            let snap = shard.new_snap_access();
             if snap.get_version() == region_ver {
                 // LocalReader bypasses raftstore and returns the snapshot directly.
                 // Populate `term` from the cached delegate so storage can do term-based checks
