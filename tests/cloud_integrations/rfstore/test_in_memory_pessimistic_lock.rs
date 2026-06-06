@@ -15,6 +15,8 @@ use txn_types::{Key, PessimisticLock};
 
 #[test]
 fn test_merge_pessimistic_locks_when_gap_is_too_large() {
+    // Migrated from TiKV tests/integrations/raftstore/test_merge.rs:
+    // test_merge_pessimistic_locks_when_gap_is_too_large.
     test_util::init_log_for_test();
     let mut cluster = new_node_cluster(0, 2);
     configure_for_merge(&mut cluster.cfg);
