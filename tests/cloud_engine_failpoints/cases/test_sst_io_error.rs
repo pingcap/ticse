@@ -42,3 +42,39 @@ fn test_set_block_returns_error_on_io_failure() {
         "iterator should carry the I/O error"
     );
 }
+
+#[test]
+fn test_point_get_returns_error_on_filter_io_failure() {
+    let mut builder = Builder::new(1, 4096, NO_COMPRESSION, 0, ChecksumType::default(), None);
+    let key = b"key00";
+    let value_buf = Value::encode_buf(0, &[0], 0, key);
+    builder
+        .add(
+            InnerKey::from_inner_buf(key),
+            &Value::decode(&value_buf),
+            None,
+        )
+        .unwrap();
+    let mut buf = Vec::with_capacity(builder.estimated_size());
+    builder.finish(0, &mut buf);
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let sst_path = tmp_dir.path().join("test.sst");
+    std::fs::write(&sst_path, &buf).unwrap();
+    let local_file = LocalFile::open(1, &sst_path, false).unwrap();
+    let cache = BlockCache::new(BlockCacheType::None, 0, 0);
+    let sst = SsTable::new(Arc::new(local_file), cache, None).unwrap();
+    assert!(sst.filter_size() > 0, "test table should include a filter");
+
+    fail::cfg("local_file_read_io_error", "return").unwrap();
+    let err = sst
+        .get(InnerKey::from_inner_buf(key), u64::MAX, 0, &mut vec![], 1)
+        .unwrap_err();
+    fail::remove("local_file_read_io_error");
+
+    assert!(
+        matches!(err, kvengine::table::Error::Io(_)),
+        "expected I/O error, got {:?}",
+        err
+    );
+}
