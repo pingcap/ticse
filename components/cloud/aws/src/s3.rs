@@ -224,14 +224,9 @@ impl S3Storage {
                 builder = builder.region(Region::new(region.to_string()));
             }
 
-            let credentials_provider: io::Result<AssumeRoleProvider> = block_on(async {
-                let sdk_config =
-                    Self::load_sdk_config(&config, util::new_http_client(), credentials_provider)
-                        .await?;
-                builder = builder.configure(&sdk_config);
-                Ok(builder.build().await)
-            });
-            Self::new_with_creds_client(config, client, credentials_provider?)
+            let credentials_provider: AssumeRoleProvider =
+                block_on(async { builder.build_from_provider(credentials_provider).await });
+            Self::new_with_creds_client(config, client, credentials_provider)
         } else {
             // or just use original cred_provider to access s3.
             Self::new_with_creds_client(config, client, credentials_provider)
