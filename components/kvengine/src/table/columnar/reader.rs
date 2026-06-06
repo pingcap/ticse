@@ -1340,6 +1340,7 @@ pub struct ColumnarRowTableReader {
     check_schema: bool,
     max_col_id: i32,
     encryption_key: Option<EncryptionKey>,
+    blob_buf: Vec<u8>,
     decryption_buf: Vec<u8>,
 }
 
@@ -1375,6 +1376,7 @@ impl ColumnarRowTableReader {
             check_schema,
             max_col_id,
             encryption_key,
+            blob_buf: vec![],
             decryption_buf: vec![],
         }
     }
@@ -1385,6 +1387,28 @@ impl ColumnarRowTableReader {
         } else {
             self.decode_row_columns_v1(block, row_value)
         }
+    }
+
+    fn append_row_value(
+        &self,
+        block: &mut Block,
+        version: u64,
+        row_value: &[u8],
+    ) -> table::Result<()> {
+        let is_deleted = row_value.is_empty();
+        block.versions.push_version(version, is_deleted);
+        if is_deleted {
+            for col in &mut block.columns {
+                if col.nullable {
+                    col.push_null();
+                } else {
+                    col.push_zero();
+                }
+            }
+        } else {
+            self.decode_row_columns(block, row_value)?;
+        }
+        Ok(())
     }
 
     fn decode_row_columns_v1(&self, block: &mut Block, row_value: &[u8]) -> table::Result<()> {
@@ -1687,36 +1711,35 @@ impl ColumnarReader for ColumnarRowTableReader {
             }
             let value = self.iter.value();
             let version = value.version;
-            let mut handle_row_value = |reader: &mut Self, row_value: &[u8]| -> table::Result<()> {
-                let is_deleted = row_value.is_empty();
-                block.versions.push_version(version, is_deleted);
-                if is_deleted {
-                    for col in &mut block.columns {
-                        if col.nullable {
-                            col.push_null();
-                        } else {
-                            col.push_zero();
-                        }
-                    }
-                } else {
-                    reader.decode_row_columns(block, row_value)?;
-                }
-                Ok(())
-            };
             if value.is_blob_ref() {
                 let blob_ref = value.get_blob_ref();
                 let blob_tbl = self.blob_tbls.as_ref().unwrap().get(&blob_ref.fid).unwrap();
-                let row_value = blob_tbl
-                    .get(
-                        &blob_ref,
-                        &mut self.decryption_buf,
-                        self.encryption_key.clone(),
-                    )
-                    .unwrap();
-                handle_row_value(self, &row_value)?
+                let encryption_key = self.encryption_key.clone();
+                let mut blob_buf = std::mem::take(&mut self.blob_buf);
+                let mut decryption_buf = std::mem::take(&mut self.decryption_buf);
+                let row_value = if blob_tbl.is_preloaded() {
+                    blob_tbl
+                        .get_from_preloaded(
+                            &blob_ref,
+                            true,
+                            encryption_key.is_some(),
+                            &mut blob_buf,
+                            &mut decryption_buf,
+                            encryption_key,
+                        )
+                        .unwrap()
+                } else {
+                    blob_buf = blob_tbl
+                        .get(&blob_ref, &mut decryption_buf, encryption_key)
+                        .unwrap();
+                    blob_buf.as_slice()
+                };
+                self.append_row_value(block, version, row_value)?;
+                self.blob_buf = blob_buf;
+                self.decryption_buf = decryption_buf;
             } else {
                 let row_value = value.get_value();
-                handle_row_value(self, row_value)?
+                self.append_row_value(block, version, row_value)?;
             };
             read_rows += 1;
             self.iter.next_all_version();
@@ -1849,7 +1872,7 @@ pub fn decode_decimal_as_int(col_info: &ColumnInfo, decimal: &Decimal) -> Vec<u8
 
 #[cfg(test)]
 pub mod tests {
-    use std::sync::Arc;
+    use std::{collections::HashMap, sync::Arc};
 
     use futures::executor::block_on;
     use proptest::{arbitrary::any, proptest};
@@ -1867,6 +1890,7 @@ pub mod tests {
     use super::*;
     use crate::{
         table::{
+            blobtable::{blobtable::BlobTable, builder::BlobTableBuilder},
             columnar::{
                 builder::{
                     new_common_handle_column_info, new_int_handle_column_info,
@@ -1879,6 +1903,8 @@ pub mod tests {
             },
             file::{File, InMemFile},
             memtable::{CfTable, WriteBatch},
+            sstable::{test_util::new_table_builder_for_test, BlockCache, SsTable},
+            Value, NO_COMPRESSION,
         },
         UserMeta, WRITE_CF,
     };
@@ -2159,6 +2185,83 @@ pub mod tests {
             block_on(reader.read(&mut block, 100)).unwrap();
             verify_with_ref_rows(&block, &ref_rows);
         }
+    }
+
+    #[test]
+    fn test_reader_reads_blob_refs_from_preloaded_blob_tables() {
+        init_log_for_test();
+
+        let schema = new_schema(1, false);
+        let handle = 42i64;
+        let version = 100u64;
+        let sst_fid = 1;
+        let blob_fid = 2;
+        let expected_c1 = b"blob-row-value".to_vec();
+
+        let mut row_value = vec![];
+        let mut eval_ctx = EvalContext::default();
+        row_value
+            .write_row(
+                &mut eval_ctx,
+                vec![
+                    Column::new(1, Some(handle)),
+                    Column::new(2, Some(expected_c1.clone())),
+                ],
+            )
+            .unwrap();
+
+        let row_key = encode_row_key(schema.table_id, handle);
+        let key = InnerKey::from_inner_buf(&row_key);
+
+        let value_buf = Value::encode_buf(0, &[], version, &row_value);
+        let mut value = Value::decode(value_buf.as_slice());
+        value.set_blob_ref();
+
+        let mut blob_builder = BlobTableBuilder::new(blob_fid, NO_COMPRESSION, 0, 0, None);
+        let blob_ref = blob_builder.add(key, &value);
+
+        let mut sst_builder = new_table_builder_for_test(sst_fid);
+        sst_builder.add(key, &value, Some(blob_ref)).unwrap();
+
+        let mut sst_bytes = Vec::with_capacity(sst_builder.estimated_size());
+        sst_builder.finish(0, &mut sst_bytes);
+        let sst = SsTable::new(
+            Arc::new(InMemFile::new(sst_fid, sst_bytes.into())),
+            BlockCache::None,
+            None,
+        )
+        .unwrap();
+
+        let blob_tables = Arc::new(HashMap::from([(
+            blob_fid,
+            BlobTable::from_bytes(blob_builder.finish()).unwrap(),
+        )]));
+        let mut reader = ColumnarRowTableReader::new(
+            schema.clone(),
+            sst.new_iterator(false, true),
+            Some(blob_tables),
+            false,
+            None,
+        );
+
+        block_on(reader.seek(&handle.to_le_bytes())).unwrap();
+        let mut block = Block::new(&schema);
+        let read_rows = block_on(reader.read(&mut block, 1)).unwrap();
+
+        assert_eq!(read_rows, 1);
+        assert_eq!(block.length(), 1);
+        verify_with_ref_rows(
+            &block,
+            &[RefRow {
+                handle: handle.to_le_bytes().to_vec(),
+                is_common_handle: false,
+                version,
+                txn_id: version - 1,
+                is_deleted: false,
+                c0: Some(handle),
+                c1: Some(expected_c1),
+            }],
+        );
     }
 
     fn new_mvcc_reader(
