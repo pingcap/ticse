@@ -8,7 +8,10 @@ use collections::HashMap;
 use kvenginepb::ColumnarCreate;
 use protobuf::Message;
 use schema::schema::StorageClass;
-use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
+use tidb_query_datatype::{
+    codec::table::{encode_common_handle_row_key, encode_row_key},
+    FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
+};
 use tipb::ColumnInfo;
 
 use crate::table::{
@@ -942,6 +945,31 @@ impl ColumnarFile {
         self.core.tables.contains_key(&table_id)
     }
 
+    pub(crate) fn overlaps_table_key_range_with(&self, other: &ColumnarFile) -> bool {
+        let (smaller, larger) = if self.core.tables.len() <= other.core.tables.len() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        for table_id in smaller.core.tables.keys().copied() {
+            if !larger.core.tables.contains_key(&table_id) {
+                continue;
+            }
+            let Some((smallest, biggest)) = self.table_key_bounds(table_id) else {
+                continue;
+            };
+            let Some((other_smallest, other_biggest)) = other.table_key_bounds(table_id) else {
+                continue;
+            };
+            if InnerKey::from_inner_buf(&smallest) < InnerKey::from_inner_buf(&other_biggest)
+                && InnerKey::from_inner_buf(&biggest) >= InnerKey::from_inner_buf(&other_smallest)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn get_file(&self) -> Arc<dyn File> {
         self.core.file.clone()
     }
@@ -1000,6 +1028,28 @@ impl ColumnarFile {
         columnar_create.set_biggest(self.get_biggest().to_vec());
         columnar_create.set_meta_offset(self.get_meta_offset());
         columnar_create
+    }
+
+    fn table_key_bounds(&self, table_id: i64) -> Option<(Vec<u8>, Vec<u8>)> {
+        let table = self.core.tables.get(&table_id)?;
+        let handle_idx = &table.handle_index.buf;
+        let len = handle_idx.length();
+        if len == 0 {
+            return None;
+        }
+        let fixed_size = table.handle_column.fixed_size > 0;
+        let smallest = if fixed_size {
+            encode_row_key(table_id, handle_idx.get_int_handle_value(0))
+        } else {
+            encode_common_handle_row_key(table_id, handle_idx.get_not_null_value(0))
+        };
+        let biggest_idx = len - 1;
+        let biggest = if fixed_size {
+            encode_row_key(table_id, handle_idx.get_int_handle_value(biggest_idx))
+        } else {
+            encode_common_handle_row_key(table_id, handle_idx.get_not_null_value(biggest_idx))
+        };
+        Some((smallest, biggest))
     }
 }
 

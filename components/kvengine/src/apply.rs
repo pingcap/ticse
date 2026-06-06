@@ -691,6 +691,31 @@ impl EngineCore {
         shard.set_property(MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE);
     }
 
+    fn find_overlapping_l2_columnar_create(
+        &self,
+        col_levels: &ColumnarLevels,
+        deletes: &HashSet<u64>,
+        col_files: &HashMap<u64, ColumnarFile>,
+        creates: &[pb::ColumnarCreate],
+    ) -> Option<(u64, u64)> {
+        let l2_files = &col_levels.levels[2].files;
+        for create in creates {
+            if create.get_level() != 2 {
+                continue;
+            }
+            let create_file = col_files.get(&create.get_id()).unwrap();
+            for existed in l2_files {
+                if deletes.contains(&existed.id()) {
+                    continue;
+                }
+                if create_file.overlaps_table_key_range_with(existed) {
+                    return Some((existed.id(), create.get_id()));
+                }
+            }
+        }
+        None
+    }
+
     fn get_tables_from_table_change(
         &self,
         buidler: &mut ShardDataBuilder,
@@ -1137,6 +1162,24 @@ impl EngineCore {
             .iter()
             .map(|del| del.get_id())
             .collect();
+        if col_comp.get_target_level() == 2 {
+            if let Some((existed_file_id, output_file_id)) = self
+                .find_overlapping_l2_columnar_create(
+                    &old_data.col_levels,
+                    &deletes,
+                    &cs.col_files,
+                    col_change.get_columnar_creates(),
+                )
+            {
+                warn!(
+                    "{} skip stale columnar compaction due to overlapping L2 files",
+                    shard.tag();
+                    "existed_file_id" => existed_file_id,
+                    "output_file_id" => output_file_id
+                );
+                return;
+            }
+        }
         new_col_levels.retain(|c| !deletes.contains(&c.get_file().id()));
         for create in col_change.get_columnar_creates() {
             let col_file = cs.col_files.get(&create.get_id()).unwrap().clone();
@@ -1208,6 +1251,26 @@ impl EngineCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        meta::new_change_set,
+        table::columnar::tests::{build_table, new_schema},
+        test_engine::new_test_engine,
+    };
+
+    fn new_columnar_delete(id: u64, level: u32) -> pb::ColumnarDelete {
+        let mut delete = pb::ColumnarDelete::new();
+        delete.set_id(id);
+        delete.set_level(level);
+        delete
+    }
+
+    fn has_level_overlap(files: &[ColumnarFile]) -> bool {
+        let mut files = files.to_vec();
+        files.sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()));
+        files
+            .windows(2)
+            .any(|pair| pair[0].get_biggest() >= pair[1].get_smallest())
+    }
 
     #[test]
     fn test_estimate_tables_size_from_snapshot() {
@@ -1269,6 +1332,116 @@ mod tests {
         assert_eq!(
             estimate_tables_size_from_snapshot(&snap, PrepareType::All),
             10 + 20 + 100 + 200 + 1000 // Vector index sizes (10000 + 20000 + 30000) removed
+        );
+    }
+
+    #[test]
+    fn test_apply_stale_columnar_compaction_skips_overlapping_l2_output() {
+        ::test_util::init_log_for_test();
+
+        let (engine, _apply_tx) = new_test_engine();
+        let shard = engine.get_shard(1).unwrap();
+        let schema = new_schema(42, false);
+
+        let (l1_left_file, _) = build_table(101, &schema, 0, 100, 10);
+        let (l1_right_file, _) = build_table(102, &schema, 100, 200, 10);
+        let (old_l2_file, _) = build_table(103, &schema, 60, 140, 5);
+        let (destroy_range_output_file, _) = build_table(104, &schema, 70, 130, 11);
+        let (stale_compaction_output_file, _) = build_table(105, &schema, 0, 200, 12);
+
+        let l1_left = ColumnarFile::open(l1_left_file).unwrap();
+        let l1_right = ColumnarFile::open(l1_right_file).unwrap();
+        let old_l2 = ColumnarFile::open(old_l2_file).unwrap();
+        let destroy_range_output = ColumnarFile::open(destroy_range_output_file).unwrap();
+        let stale_compaction_output = ColumnarFile::open(stale_compaction_output_file).unwrap();
+
+        let mut col_levels = ColumnarLevels::new();
+        col_levels.add_file(1, l1_left.clone());
+        col_levels.add_file(1, l1_right.clone());
+        col_levels.add_file(2, old_l2.clone());
+        col_levels.sort();
+
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_columnar_levels(col_levels);
+        shard.set_data(builder.build());
+
+        let mut del_prefixes = DeletePrefixes::new_with_keyspace_id(shard.keyspace_id);
+        del_prefixes.merge_prefix_in_place(b"t");
+        let del_prefixes = del_prefixes.marshal();
+        shard.set_property(DEL_PREFIXES_KEY, &del_prefixes);
+
+        let mut destroy_range_pb = new_change_set(shard.id, shard.ver);
+        destroy_range_pb.set_sequence(10);
+        destroy_range_pb.set_property_key(DEL_PREFIXES_KEY.to_string());
+        destroy_range_pb.set_property_value(del_prefixes.clone());
+        let mut destroy_range = pb::TableChange::new();
+        destroy_range
+            .mut_columnar_deletes()
+            .push(new_columnar_delete(old_l2.id(), 2));
+        destroy_range
+            .mut_columnar_creates()
+            .push(destroy_range_output.to_columnar_create(2));
+        destroy_range_pb.set_destroy_range(destroy_range);
+        let mut destroy_range_cs = ChangeSet::new(destroy_range_pb);
+        destroy_range_cs
+            .col_files
+            .insert(destroy_range_output.id(), destroy_range_output.clone());
+
+        let mut stale_compaction_pb = new_change_set(shard.id, shard.ver);
+        stale_compaction_pb.set_sequence(11);
+        let mut stale_compaction = pb::ColumnarCompaction::new();
+        stale_compaction.set_snap_version(10);
+        stale_compaction.set_target_level(2);
+        stale_compaction
+            .mut_columnar_change()
+            .mut_columnar_deletes()
+            .push(new_columnar_delete(l1_left.id(), 1));
+        stale_compaction
+            .mut_columnar_change()
+            .mut_columnar_deletes()
+            .push(new_columnar_delete(l1_right.id(), 1));
+        stale_compaction
+            .mut_columnar_change()
+            .mut_columnar_deletes()
+            .push(new_columnar_delete(old_l2.id(), 2));
+        stale_compaction
+            .mut_columnar_change()
+            .mut_columnar_creates()
+            .push(stale_compaction_output.to_columnar_create(2));
+        stale_compaction_pb.set_columnar_compaction(stale_compaction);
+        let mut stale_compaction_cs = ChangeSet::new(stale_compaction_pb);
+        stale_compaction_cs.col_files.insert(
+            stale_compaction_output.id(),
+            stale_compaction_output.clone(),
+        );
+
+        engine.core.apply_change_set(&destroy_range_cs).unwrap();
+        let after_destroy_range = shard.get_data();
+        assert!(!has_level_overlap(
+            &after_destroy_range.col_levels.levels[2].files
+        ));
+
+        engine.core.apply_change_set(&stale_compaction_cs).unwrap();
+        let after_stale_compaction = shard.get_data();
+        let mut l1_ids: Vec<u64> = after_stale_compaction.col_levels.levels[1]
+            .files
+            .iter()
+            .map(|file| file.id())
+            .collect();
+        let mut l2_ids: Vec<u64> = after_stale_compaction.col_levels.levels[2]
+            .files
+            .iter()
+            .map(|file| file.id())
+            .collect();
+        l1_ids.sort_unstable();
+        l2_ids.sort_unstable();
+
+        assert_eq!(l1_ids, vec![101, 102]);
+        assert_eq!(l2_ids, vec![104]);
+        assert!(
+            !has_level_overlap(&after_stale_compaction.col_levels.levels[2].files),
+            "stale columnar compaction should not leave overlapping L2 files after a newer destroy_range rewrite: {:?}",
+            l2_ids
         );
     }
 }
