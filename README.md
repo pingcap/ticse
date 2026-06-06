@@ -132,6 +132,12 @@ You can see [this manual](./doc/deploy.md) of production-like cluster deployment
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md).
 
+### Cloud credential defaults for local testing
+
+For cloud server and worker startup paths, if `AWS_ACCESS_KEY_ID` or
+`AWS_SECRET_ACCESS_KEY` is missing (or empty), the process now sets them to
+`test` automatically. Existing non-empty environment values are preserved.
+
 ## Client drivers
 
 - [Go](https://github.com/tikv/client-go) (The most stable and widely used)
