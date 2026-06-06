@@ -553,21 +553,52 @@ impl Engine {
                 old_shard.tag(),
                 source
             );
+            let source_columnar_complete = source_snap
+                .get_columnar_creates()
+                .iter()
+                .all(|columnar_create| source.col_files.contains_key(&columnar_create.id));
             let mut columnar_levels = old_data.col_levels.clone();
-            for columnar_create in source_snap.get_columnar_creates() {
-                let col = source.col_files.get(&columnar_create.id).unwrap().clone();
-                columnar_levels.add_file(columnar_create.level as usize, col);
+            if !self.opts.ignore_columnar_table_load {
+                for columnar_create in source_snap.get_columnar_creates() {
+                    if let Some(col) = source.col_files.get(&columnar_create.id) {
+                        columnar_levels.add_file(columnar_create.level as usize, col.clone());
+                    } else {
+                        warn!("{} commit merge skips unloaded columnar file", old_shard.tag();
+                            "file_id" => columnar_create.id,
+                            "source_shard_id" => source.shard_id,
+                            "source_shard_ver" => source.shard_ver,
+                            "source_sequence" => source.sequence);
+                    }
+                }
             }
             columnar_levels.sort();
             let mut vector_indexes = old_data.vector_indexes.clone();
-            for source_vec_index in source_snap.get_vector_indexes() {
-                for source_vec_idx_file_id in source_vec_index.files.iter().map(|f| f.id) {
-                    let vec_idx_file = source
-                        .vec_index_files
-                        .get(&source_vec_idx_file_id)
-                        .unwrap()
-                        .clone();
-                    vector_indexes.add_index_file(vec_idx_file);
+            if !self.opts.ignore_columnar_table_load {
+                for source_vec_index in source_snap.get_vector_indexes() {
+                    let files_result: std::result::Result<Vec<_>, u64> = source_vec_index
+                        .files
+                        .iter()
+                        .map(|f| source.vec_index_files.get(&f.id).cloned().ok_or(f.id))
+                        .collect();
+
+                    match files_result {
+                        Ok(files) => {
+                            for vec_idx_file in files {
+                                vector_indexes.add_index_file(vec_idx_file);
+                            }
+                        }
+                        Err(file_id) => {
+                            warn!("{} commit merge skips vector index with unloaded file", old_shard.tag();
+                                "file_id" => file_id,
+                                "table_id" => source_vec_index.get_table_id(),
+                                "index_id" => source_vec_index.get_index_id(),
+                                "col_id" => source_vec_index.get_col_id(),
+                                "source_shard_id" => source.shard_id,
+                                "source_shard_ver" => source.shard_ver,
+                                "source_sequence" => source.sequence);
+                            continue;
+                        }
+                    }
                 }
             }
             let mut schema_version = old_data.schema_version;
@@ -583,12 +614,25 @@ impl Engine {
                 InnerKey::from_outer_key(source_snap.get_outer_end()),
                 false,
             );
-            let columnar_table_ids = merge_columnar_table_ids(
-                &source_snap.columnar_table_ids,
-                &old_data.columnar_table_ids,
-                source_data_bound,
-                old_data.data_bound(),
-            );
+            let columnar_table_ids = if self.opts.ignore_columnar_table_load
+                || !source_columnar_complete
+            {
+                if !source_columnar_complete {
+                    warn!("{} commit merge skips source columnar table ids due to unloaded columnar files", old_shard.tag();
+                        "source_shard_id" => source.shard_id,
+                        "source_shard_ver" => source.shard_ver,
+                        "source_sequence" => source.sequence,
+                        "columnar_table_ids" => ?source_snap.columnar_table_ids);
+                }
+                old_data.columnar_table_ids.clone()
+            } else {
+                merge_columnar_table_ids(
+                    &source_snap.columnar_table_ids,
+                    &old_data.columnar_table_ids,
+                    source_data_bound,
+                    old_data.data_bound(),
+                )
+            };
             let mut builder = ShardDataBuilder::new(old_data);
             builder.set_range(new_shard.range.clone());
             if clear_target {
@@ -714,6 +758,7 @@ mod tests {
     use std::{iter::Iterator, sync::Arc};
 
     use protobuf::Message;
+    use tempfile::TempDir;
 
     use super::*;
 
@@ -810,5 +855,97 @@ mod tests {
 
         let res = engine.check_merge(2, 1, 3, 1).unwrap();
         assert!(res.inconsistent_encryption_key);
+    }
+
+    #[test]
+    fn test_commit_merge_skips_unloaded_columnar_files() {
+        ::test_util::init_log_for_test();
+
+        let (engine, _apply_tx) = crate::test_engine::new_test_engine_api_v2();
+        let key_builder = engine.key_builder().clone();
+
+        let inner_key_off = engine.get_shard(1).unwrap().get_data().inner_key_off;
+        let master_key = engine.get_master_key();
+        let encryption_key_manager = engine.get_encryption_key_manager();
+
+        let make_shard = |id: u64, start: Vec<u8>, end: Vec<u8>| -> Arc<Shard> {
+            let mut props = pb::Properties::new();
+            props.shard_id = id;
+            let shard = Shard::new(
+                engine.get_engine_id(),
+                &props,
+                1,
+                ShardRange::new(&start, &end),
+                inner_key_off,
+                engine.core.opts.clone(),
+                &master_key,
+                encryption_key_manager.clone(),
+            );
+            store_bool(&shard.active, true);
+            store_bool(&shard.initial_flushed, true);
+            Arc::new(shard)
+        };
+
+        let target = make_shard(
+            2,
+            key_builder.i_to_outer_key(0),
+            key_builder.i_to_outer_key(10),
+        );
+        let mut target_data = ShardDataBuilder::new(target.get_data());
+        target_data.set_columnar_table_ids(vec![11]);
+        target.set_data(target_data.build());
+        engine.insert_shard(target);
+
+        let tmp_dir = TempDir::new().unwrap();
+        let mut opts = Options::default();
+        opts.local_dir = tmp_dir.path().to_path_buf();
+        opts.ignore_columnar_table_load = true;
+        let opts = Arc::new(opts);
+        let prepare_core = EngineCore::new_for_test(
+            Arc::new(crate::dfs::InMemFs::new()),
+            crate::limiter::DfsLoadLimiter::new(&KvEngineConfig::default(), &opts),
+            opts,
+        );
+
+        let mut cs = new_change_set(3, 1);
+        cs.set_sequence(1);
+        let mut snap = pb::Snapshot::new();
+        snap.set_base_version(1);
+        snap.set_data_sequence(1);
+        snap.set_outer_start(key_builder.i_to_outer_key(10));
+        snap.set_outer_end(key_builder.i_to_outer_key(20));
+        snap.set_inner_key_off(inner_key_off as u32);
+        snap.mut_properties().shard_id = 3;
+        snap.set_columnar_table_ids(vec![22]);
+        snap.mut_columnar_creates().push(pb::ColumnarCreate {
+            id: 42,
+            level: 0,
+            ..Default::default()
+        });
+        let mut vec_idx = pb::VectorIndex::default();
+        vec_idx.set_table_id(7);
+        vec_idx.set_index_id(8);
+        vec_idx.set_col_id(9);
+        vec_idx.mut_files().push(pb::VectorIndexFile {
+            id: 43,
+            ..Default::default()
+        });
+        snap.mut_vector_indexes().push(vec_idx);
+        cs.set_snapshot(snap);
+
+        let prepared = prepare_core
+            .prepare_change_set(cs, false, false, None, None, None)
+            .unwrap();
+        assert!(prepared.col_files.is_empty());
+        assert!(prepared.vec_index_files.is_empty());
+        assert_eq!(prepared.get_snapshot().get_columnar_creates().len(), 1);
+        assert_eq!(prepared.get_snapshot().get_vector_indexes().len(), 1);
+
+        engine.commit_merge(2, 1, &prepared, 2).unwrap();
+
+        let merged = engine.get_shard(2).unwrap();
+        assert!(merged.get_all_col_files().is_empty());
+        assert!(merged.get_data().vector_indexes.is_empty());
+        assert_eq!(merged.get_columnar_table_ids(), vec![11]);
     }
 }
