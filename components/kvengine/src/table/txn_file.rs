@@ -651,6 +651,11 @@ impl TxnChunkInner {
         let raw_idx_data = file.read(footer.index_offset as u64, idx_length as usize)?;
         let idx_data =
             Self::validate_and_trim_checksum(file.as_ref(), raw_idx_data, footer.checksum_type)?;
+        if idx_data.len() < 4 {
+            return Err(Error::InvalidChecksum(String::from(
+                "index data is too short",
+            )));
+        }
         let properties_length =
             file.size() as usize - footer.properties_offset as usize - TXN_FILE_CHUNK_FOOTER_SIZE;
         let raw_properties = file.read(footer.properties_offset as u64, properties_length)?;
@@ -711,8 +716,15 @@ impl TxnChunkInner {
         let mut footer = TxnChunkFooter::default();
         let footer_buf = file.read_footer(TxnChunk::footer_size())?;
         footer.unmarshal(&footer_buf);
-        assert_eq!(footer.magic, TXN_FILE_MAGIC);
-        assert_eq!(footer.format_version, TXN_FILE_FORMAT);
+        if footer.magic != TXN_FILE_MAGIC {
+            return Err(Error::InvalidMagicNumber);
+        }
+        if footer.format_version != TXN_FILE_FORMAT {
+            return Err(Error::InvalidFormatVersion {
+                expected: TXN_FILE_FORMAT,
+                got: footer.format_version,
+            });
+        }
         Ok(footer)
     }
 
@@ -816,8 +828,12 @@ impl TxnChunkInner {
             self.file.as_ref(),
             raw_hash_idx_data,
             self.footer.checksum_type,
-        )
-        .unwrap();
+        )?;
+        if hash_idx_data.len() < 4 {
+            return Err(Error::InvalidChecksum(String::from(
+                "hash index data is too short",
+            )));
+        }
         Ok(TxnChunkHashIndex::new(hash_idx_data))
     }
 }
@@ -1844,9 +1860,10 @@ mod tests {
             file::InMemFile,
             sstable::{test_util::get_test_value, BlockCache},
             txn_file::{
-                TxnChunk, TxnChunkBuilder, TxnChunkIterator, OP_CHECK_NOT_EXIST, OP_INSERT, OP_PUT,
+                TxnChunk, TxnChunkBuilder, TxnChunkFooter, TxnChunkIterator, OP_CHECK_NOT_EXIST,
+                OP_INSERT, OP_PUT, TXN_FILE_CHUNK_FOOTER_SIZE,
             },
-            BlockBitmap, ConstraintChecker, DataBound, InnerKey, Iterator, OwnedInnerKey,
+            BlockBitmap, ConstraintChecker, DataBound, Error, InnerKey, Iterator, OwnedInnerKey,
             SkipOpTxnFileIterator, TxnCtx, TxnFile, TxnFileId, TxnFileIterator, OP_DELETE, OP_LOCK,
         },
         tests::generate_encryption_key,
@@ -2050,13 +2067,27 @@ mod tests {
         }
     }
 
-    fn build_txn_chunk<F>(
+    #[test]
+    fn test_txn_chunk_corrupted_hash_index_returns_err() {
+        let mut chunk_data = build_txn_chunk_data(0, 100, 1, |_| OP_PUT, None);
+        let footer_offset = chunk_data.len() - TXN_FILE_CHUNK_FOOTER_SIZE;
+        let mut footer = TxnChunkFooter::default();
+        footer.unmarshal(&chunk_data[footer_offset..]);
+        chunk_data[footer.hash_index_offset as usize] ^= 0x1;
+
+        let chunk_file = Arc::new(InMemFile::new(1, chunk_data.into()));
+        let result = TxnChunk::new(chunk_file, BlockCache::None, None);
+
+        assert!(matches!(result, Err(Error::InvalidChecksum(_))));
+    }
+
+    fn build_txn_chunk_data<F>(
         start: usize,
         end: usize,
         id: u64,
         op_fn: F,
         enc_key: Option<&EncryptionKey>,
-    ) -> TxnChunk
+    ) -> Vec<u8>
     where
         F: Fn(usize) -> u8,
     {
@@ -2070,6 +2101,20 @@ mod tests {
         }
         let mut chunk_data = vec![];
         chunk_builder.finish(&mut chunk_data);
+        chunk_data
+    }
+
+    fn build_txn_chunk<F>(
+        start: usize,
+        end: usize,
+        id: u64,
+        op_fn: F,
+        enc_key: Option<&EncryptionKey>,
+    ) -> TxnChunk
+    where
+        F: Fn(usize) -> u8,
+    {
+        let chunk_data = build_txn_chunk_data(start, end, id, op_fn, enc_key);
         let chunk_file = Arc::new(InMemFile::new(id, chunk_data.into()));
         TxnChunk::new(chunk_file, BlockCache::None, enc_key.cloned()).unwrap()
     }
