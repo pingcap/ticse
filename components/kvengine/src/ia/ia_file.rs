@@ -175,7 +175,7 @@ impl IaFile {
                     (idx_end - idx_start) as usize,
                 )?;
                 let table_meta =
-                    TableMeta::parse(table_offsets.table_ids[i as usize], &table_index_data);
+                    TableMeta::parse(table_offsets.table_ids[i as usize], &table_index_data)?;
                 builder.push_from_columnar_table_meta(&table_meta);
                 builder.push_boundary(table_meta_off + idx_start as u64);
             }

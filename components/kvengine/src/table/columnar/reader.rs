@@ -541,7 +541,7 @@ impl PackLoader {
                     .await?;
             }
         }
-        decompress_pack(&self.compressed_buf, &mut self.uncompressed_buf);
+        decompress_pack(&self.compressed_buf, &mut self.uncompressed_buf)?;
         col_buf.parse(&self.uncompressed_buf);
         Ok(())
     }
