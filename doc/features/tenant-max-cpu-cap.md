@@ -119,7 +119,7 @@ Key points:
 
 ### 3.3 The Critical Change: Eliminating `skip_throttle`
 
-Current code at `cpu_throttle.rs:1892`:  
+Current code at `cpu_throttle.rs:1892`:
 ```rust
 if !self.keyspace_quotas.contains_key(&keyspace_id) {
     return Ok((CpuTokenHandle { skip_throttle: true, ... }, false));

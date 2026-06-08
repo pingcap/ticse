@@ -418,6 +418,12 @@ impl ServiceLimitFetcher {
     }
 
     fn apply_quotas(&self, service_limits: std::collections::HashMap<u32, f64>) {
+        if !self.cpu_throttle_manager.pd_service_limit_enabled()
+            || self.cpu_throttle_manager.tenant_cap_enabled()
+        {
+            return;
+        }
+
         let mut limited_keyspaces = Vec::new();
         for (keyspace_id, limit) in &service_limits {
             if *limit > 0.0 {
