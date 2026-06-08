@@ -47,7 +47,7 @@ pub const KEY_TYPE_AES_256_CTR: u8 = 2;
 const KEY_EXPORTED_SIZE: usize = 1 + 32;
 const ENCRYPTION_DATA_FORMAT: u8 = 1;
 const MAX_DATA_KEY_ID: u32 = 0x00FF_FFFF;
-const CMEK_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const CMEK_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(3 * 60 * 60);
 
 // Next-gen key type that suggests no encryption is used.
 pub const KEY_TYPE_UNENCRYPTED: u8 = 3;
