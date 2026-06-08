@@ -2166,23 +2166,22 @@ impl StatusServer {
                 "failed to get tokio runtime handle",
             ));
         }
-        let cur = ctx.dfs_file_read_inflight.fetch_add(1, Ordering::AcqRel);
         let limit = ctx
             .cfg_controller
             .get_current()
             .server
             .dfs_file_read_concurrency;
-        if cur >= limit {
-            ctx.dfs_file_read_inflight.fetch_sub(1, Ordering::Release);
-            DFS_FILE_READ_SEMAPHORE_REJECTED_TOTAL.inc();
-            warn!("too many concurrent DFS file read requests";
-                "in_flight" => cur + 1, "limit" => limit);
-            return Ok(make_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "too many concurrent DFS file read requests",
-            ));
-        }
-        let _guard = DfsFileReadInflightGuard(&ctx.dfs_file_read_inflight);
+        let _guard = match try_admit_dfs_file_read(&ctx.dfs_file_read_inflight, limit) {
+            Ok(guard) => guard,
+            Err(in_flight) => {
+                warn!("too many concurrent DFS file read requests";
+                    "in_flight" => in_flight, "limit" => limit);
+                return Ok(make_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "too many concurrent DFS file read requests",
+                ));
+            }
+        };
         let start = Instant::now_coarse();
         let handle = handle_res.unwrap();
         let engine = ctx.kvengine.clone();
@@ -3731,6 +3730,27 @@ impl Drop for DfsFileReadInflightGuard<'_> {
     }
 }
 
+/// Atomically reserve one in-flight slot for a /dfs/<file_id> request.
+///
+/// On admission, returns a RAII guard that releases the slot on drop. On
+/// rejection (current in-flight >= `limit`), rolls back the increment,
+/// bumps the rejection counter, and returns the observed in-flight count.
+///
+/// `limit` is passed in so the caller can re-read the live config value on
+/// every request, which is what makes the knob hot-reloadable.
+fn try_admit_dfs_file_read(
+    inflight: &AtomicUsize,
+    limit: usize,
+) -> Result<DfsFileReadInflightGuard<'_>, usize> {
+    let cur = inflight.fetch_add(1, Ordering::AcqRel);
+    if cur >= limit {
+        inflight.fetch_sub(1, Ordering::Release);
+        DFS_FILE_READ_SEMAPHORE_REJECTED_TOTAL.inc();
+        return Err(cur + 1);
+    }
+    Ok(DfsFileReadInflightGuard(inflight))
+}
+
 struct StatusContextInner {
     security_config: Arc<SecurityConfig>,
     cfg_controller: ConfigController,
@@ -4337,9 +4357,19 @@ fn get_first_path_segment(path: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::{
+            Arc, Barrier,
+            atomic::{AtomicUsize, Ordering},
+        },
+        thread,
+    };
+
     use hyper::{Body, Request, header::CONTENT_TYPE};
 
-    use super::get_first_path_segment;
+    use super::{
+        DFS_FILE_READ_SEMAPHORE_REJECTED_TOTAL, get_first_path_segment, try_admit_dfs_file_read,
+    };
     use crate::StatusServer;
 
     #[test]
@@ -4419,6 +4449,172 @@ mod tests {
             resp.headers().get("Content-Disposition").unwrap(),
             "attachment; filename=\"profile.svg\""
         );
+    }
+
+    // Test A: under N > limit concurrent admissions, exactly `limit` succeed
+    // and the rejection counter reflects the remainder.
+    //
+    // T1: spawn N worker threads
+    // T2: each thread races to admit, then parks at a barrier holding any
+    //     guard it acquired (so admitted slots are NOT released early)
+    // T3: barrier releases, every thread drops its guard
+    #[test]
+    fn test_dfs_file_read_admission_static_cap_under_concurrency() {
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let limit = 4usize;
+        let total = 32usize;
+        let admitted_count = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(total));
+        let rejected_before = DFS_FILE_READ_SEMAPHORE_REJECTED_TOTAL.get();
+
+        let mut handles = Vec::with_capacity(total);
+        for _ in 0..total {
+            let inflight = inflight.clone();
+            let admitted_count = admitted_count.clone();
+            let barrier = barrier.clone();
+            handles.push(thread::spawn(move || {
+                // T2
+                let res = try_admit_dfs_file_read(&inflight, limit);
+                if res.is_ok() {
+                    admitted_count.fetch_add(1, Ordering::AcqRel);
+                }
+                // Hold any guard across the barrier so no slot frees up
+                // before all threads have raced.
+                barrier.wait();
+                // T3
+                drop(res);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(admitted_count.load(Ordering::Acquire), limit);
+        assert_eq!(inflight.load(Ordering::Acquire), 0);
+        let rejected_after = DFS_FILE_READ_SEMAPHORE_REJECTED_TOTAL.get();
+        assert_eq!(rejected_after - rejected_before, (total - limit) as u64);
+    }
+
+    // Test B: shrinking the limit at runtime rejects new requests as long as
+    // the held in-flight count is >= the new limit, and accepts again once
+    // the held slots are released.
+    #[test]
+    fn test_dfs_file_read_admission_online_shrink() {
+        let inflight = AtomicUsize::new(0);
+        let rejected_before = DFS_FILE_READ_SEMAPHORE_REJECTED_TOTAL.get();
+
+        let g1 = try_admit_dfs_file_read(&inflight, 4).unwrap();
+        let g2 = try_admit_dfs_file_read(&inflight, 4).unwrap();
+        let g3 = try_admit_dfs_file_read(&inflight, 4).unwrap();
+        let g4 = try_admit_dfs_file_read(&inflight, 4).unwrap();
+        assert_eq!(inflight.load(Ordering::Acquire), 4);
+
+        // Shrink to 2 — already-held slots stay, new request must be rejected
+        // (in_flight 4 >= limit 2).
+        assert_eq!(try_admit_dfs_file_read(&inflight, 2).unwrap_err(), 5);
+        assert_eq!(inflight.load(Ordering::Acquire), 4);
+
+        drop(g1);
+        drop(g2);
+        drop(g3);
+        drop(g4);
+        assert_eq!(inflight.load(Ordering::Acquire), 0);
+
+        let h1 = try_admit_dfs_file_read(&inflight, 2).unwrap();
+        let h2 = try_admit_dfs_file_read(&inflight, 2).unwrap();
+        assert_eq!(try_admit_dfs_file_read(&inflight, 2).unwrap_err(), 3);
+        drop(h1);
+        drop(h2);
+        assert_eq!(inflight.load(Ordering::Acquire), 0);
+        assert_eq!(
+            DFS_FILE_READ_SEMAPHORE_REJECTED_TOTAL.get() - rejected_before,
+            2
+        );
+    }
+
+    // Test C: growing the limit at runtime immediately admits up to the new
+    // ceiling on the next request.
+    #[test]
+    fn test_dfs_file_read_admission_online_grow() {
+        let inflight = AtomicUsize::new(0);
+        let rejected_before = DFS_FILE_READ_SEMAPHORE_REJECTED_TOTAL.get();
+
+        let g1 = try_admit_dfs_file_read(&inflight, 2).unwrap();
+        let g2 = try_admit_dfs_file_read(&inflight, 2).unwrap();
+        assert!(try_admit_dfs_file_read(&inflight, 2).is_err());
+        assert_eq!(inflight.load(Ordering::Acquire), 2);
+
+        let mut more = Vec::with_capacity(6);
+        for _ in 0..6 {
+            more.push(try_admit_dfs_file_read(&inflight, 8).unwrap());
+        }
+        assert_eq!(inflight.load(Ordering::Acquire), 8);
+        assert!(try_admit_dfs_file_read(&inflight, 8).is_err());
+
+        drop(g1);
+        drop(g2);
+        drop(more);
+        assert_eq!(inflight.load(Ordering::Acquire), 0);
+        assert_eq!(
+            DFS_FILE_READ_SEMAPHORE_REJECTED_TOTAL.get() - rejected_before,
+            2
+        );
+    }
+
+    // Test D: under hammered concurrency the guard's Drop impl returns every
+    // admitted slot to the in-flight counter, and the count of simultaneously
+    // held guards never exceeds the configured limit.
+    //
+    // `guards_held` only increments AFTER admission and decrements when the
+    // guard is dropped, so its peak measures the actual admitted-set size
+    // (which the limit bounds), not the transient overshoot from the
+    // fetch_add/fetch_sub rollback on rejection.
+    #[test]
+    fn test_dfs_file_read_inflight_guard_releases_under_concurrency() {
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let guards_held = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let admitted_total = Arc::new(AtomicUsize::new(0));
+        let limit = 8usize;
+        let threads = 32usize;
+        let iters_per_thread = 200usize;
+
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let inflight = inflight.clone();
+            let guards_held = guards_held.clone();
+            let max_seen = max_seen.clone();
+            let admitted_total = admitted_total.clone();
+            handles.push(thread::spawn(move || {
+                for _ in 0..iters_per_thread {
+                    if let Ok(_g) = try_admit_dfs_file_read(&inflight, limit) {
+                        let held = guards_held.fetch_add(1, Ordering::AcqRel) + 1;
+                        max_seen.fetch_max(held, Ordering::AcqRel);
+                        admitted_total.fetch_add(1, Ordering::AcqRel);
+                        thread::yield_now();
+                        guards_held.fetch_sub(1, Ordering::Release);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(
+            inflight.load(Ordering::Acquire),
+            0,
+            "every admitted slot must be released"
+        );
+        assert_eq!(guards_held.load(Ordering::Acquire), 0);
+        let peak = max_seen.load(Ordering::Acquire);
+        assert!(
+            peak <= limit,
+            "admitted-set peak {} exceeded limit {}",
+            peak,
+            limit,
+        );
+        assert!(admitted_total.load(Ordering::Acquire) > 0);
     }
 }
 #[cfg(test)]
