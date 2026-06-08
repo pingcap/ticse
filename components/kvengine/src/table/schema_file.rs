@@ -1,4 +1,4 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2024 PingCAP, Inc.
 
 use std::{
     collections::{BTreeMap, btree_map::Range},
@@ -355,11 +355,8 @@ impl SchemaFile {
     ) -> Either<i64 /* table_id */, Vec<OwnedInnerKey> /* overlapped_keys */> {
         let mut overlapped_keys = Vec::new();
         for (&table_id, schema) in self.core.tables.iter() {
-            if schema.is_partitioned_table() {
-                // Storage class is only set to partitions for partitioned tables.
-                continue;
-            }
-
+            // For partitioned tables, row data uses partition IDs, while global
+            // index data still uses the parent table ID.
             let sc_spec = schema.get_storage_class_spec();
             if !sc_spec.is_specified() {
                 continue;
@@ -453,14 +450,13 @@ impl SchemaFile {
             .tables
             .iter()
             .filter_map(|(&table_id, schema)| {
-                let with_sc_spec = match schema.partitions.as_ref() {
-                    Some(partitions) => {
+                if schema.is_sub_partition() {
+                    return None;
+                }
+                let with_sc_spec = schema.get_storage_class_spec().is_specified()
+                    || schema.partitions.as_ref().is_some_and(|partitions| {
                         partitions.iter().any(|(_, sc_spec)| sc_spec.is_specified())
-                    }
-                    None => {
-                        !schema.is_sub_partition() && schema.get_storage_class_spec().is_specified()
-                    }
-                };
+                    });
                 with_sc_spec.then_some(table_id)
             })
             .collect()
@@ -1577,6 +1573,75 @@ mod tests {
                 start_key: encode_table_key(keyspace_id, 10, false, b"012"),
                 end_key: encode_table_key(keyspace_id, 10, true, b"123"),
                 expect: Either::Left(10),
+            },
+            ScOverlapCase {
+                start_key: encode_table_key(keyspace_id, 21, false, b"012"),
+                end_key: encode_table_key(keyspace_id, 21, true, b"123"),
+                expect: Either::Right(vec![]),
+            },
+            ScOverlapCase {
+                start_key: encode_table_key(keyspace_id, 22, false, b"012"),
+                end_key: encode_table_key(keyspace_id, 22, true, b"123"),
+                expect: Either::Left(22),
+            },
+        ] {
+            let range = DataBound::new(
+                InnerKey::from_outer_key(&case.start_key),
+                InnerKey::from_outer_end_key(&case.end_key),
+                false,
+            );
+            let expect: Either<i64, Vec<OwnedInnerKey>> = match case.expect {
+                Either::Left(table_id) => Either::Left(table_id),
+                Either::Right(ref keys) => Either::Right(
+                    keys.iter()
+                        .map(|key| OwnedInnerKey::new(Bytes::copy_from_slice(key)))
+                        .collect(),
+                ),
+            };
+            assert_eq!(
+                schema_file.overlap_storage_class_tables(range),
+                expect,
+                "{:?}",
+                case
+            );
+        }
+    }
+
+    #[test]
+    fn test_partitioned_global_index_follows_table_storage_class() {
+        let keyspace_id = 1;
+        let schema_version = 1234i64;
+        let partitions = vec![
+            (21, StorageClassSpec::default()),
+            (22, StorageClass::Ia.into()),
+            (23, StorageClassSpec::default()),
+        ];
+        let schema = Schema::new(SchemaBuf::new(
+            20,
+            new_int_handle_column_info(),
+            new_version_column_info(),
+            vec![new_column_info(3, false), new_column_info(4, true)],
+            vec![],
+            4,
+            vec![],
+            vec![],
+            StorageClass::Ia.into(),
+            Some(partitions),
+        ));
+        let data = build_schema_file(keyspace_id, schema_version, vec![schema], 0);
+        let file = Arc::new(InMemFile::new(100, data.into()));
+        let schema_file = SchemaFile::open(file).unwrap();
+
+        assert_eq!(
+            schema_file.tables_with_storage_class(),
+            HashSet::from_iter([20])
+        );
+
+        for case in vec![
+            ScOverlapCase {
+                start_key: encode_table_key(keyspace_id, 20, false, b"012"),
+                end_key: encode_table_key(keyspace_id, 20, false, b"123"),
+                expect: Either::Left(20),
             },
             ScOverlapCase {
                 start_key: encode_table_key(keyspace_id, 21, false, b"012"),

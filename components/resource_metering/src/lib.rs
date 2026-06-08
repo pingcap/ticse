@@ -1,5 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 // TODO(mornyx): crate doc.
 
 #![allow(internal_features)]
@@ -34,6 +34,7 @@ pub use reporter::{
     single_target::{AddressChangeNotifier, SingleTargetDataSink, init_single_target},
 };
 use tikv_util::{
+    memory::HeapSize,
     sys::thread,
     warn,
     worker::{Scheduler, Worker},
@@ -96,6 +97,12 @@ impl ResourceMeteringTag {
 
             Guard
         })
+    }
+}
+
+impl HeapSize for ResourceMeteringTag {
+    fn approximate_heap_size(&self) -> usize {
+        self.infos.approximate_mem_size()
     }
 }
 
@@ -320,6 +327,12 @@ impl TagInfos {
             key_ranges,
             extra_attachment: Arc::new(Vec::from(context.get_resource_group_tag())),
         }
+    }
+}
+
+impl HeapSize for TagInfos {
+    fn approximate_heap_size(&self) -> usize {
+        self.key_ranges.approximate_heap_size() + self.extra_attachment.approximate_heap_size()
     }
 }
 

@@ -1,5 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 // #[PerformanceCriticalPath]
 use collections::HashMap;
 use txn_types::{Key, Lock, ReqType, TimeStamp};
@@ -8,6 +8,7 @@ use crate::storage::{
     ProcessResult, Snapshot,
     kv::WriteData,
     lock_manager::LockManager,
+    metrics::CommandKind,
     mvcc::{
         Error as MvccError, ErrorInner as MvccErrorInner, MAX_TXN_WRITE_SIZE, MvccTxn,
         SnapshotReader,
@@ -53,14 +54,23 @@ command! {
             key_locks: Vec<(Key, Lock)>,
             // Used by file based transaction.
             txn_file_status: HashMap<TimeStamp, TimeStamp>,
+            is_background: bool,
         }
 }
 
 impl CommandExt for ResolveLock {
     ctx!();
-    tag!(resolve_lock);
     request_type!(KvResolveLock);
     property!(is_sys_cmd);
+
+    #[inline]
+    fn tag(&self) -> CommandKind {
+        if self.is_background {
+            CommandKind::resolve_lock_background
+        } else {
+            CommandKind::resolve_lock
+        }
+    }
 
     fn write_bytes(&self) -> usize {
         self.key_locks
@@ -84,6 +94,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
         snapshot: S,
         context: WriteContext<'_, L>,
     ) -> Result<WriteResult> {
+        let is_background = self.is_background;
         let (ctx, txn_status, key_locks) = (self.ctx, self.txn_status, self.key_locks);
 
         let mut txn = MvccTxn::new(TimeStamp::zero(), context.concurrency_manager);
@@ -176,13 +187,16 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
                 deadline: self.deadline,
                 txn_status,
                 scan_key,
+                is_background,
             };
             ProcessResult::NextCommand {
                 cmd: Command::ResolveLockReadPhase(next_cmd),
             }
         };
+        let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
         write_data.set_req_type(ReqType::ResolveLock);
+        write_data.set_shared_lock_lifecycle(shared_lock_lifecycle);
         write_data.set_allowed_on_disk_almost_full();
         Ok(WriteResult {
             ctx,
@@ -191,6 +205,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
             pr,
             lock_info: vec![],
             released_locks,
+            new_acquired_locks: vec![],
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
             known_txn_status,

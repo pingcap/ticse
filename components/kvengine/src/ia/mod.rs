@@ -1,5 +1,4 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Copyright 2024 PingCAP, Inc.
 //! Infrequent Access File & Relevant Components.
 //!
 //! Used for the scene where the data is infrequently accessed. The files are
@@ -14,10 +13,12 @@
 //! See https://github.com/tidbcloud/cloud-storage-engine/issues/1710 for more details.
 
 mod debug;
+mod flow_control;
 pub mod gc;
 pub mod ia_auto_file;
 pub mod ia_file;
 pub mod manager;
 mod queue;
+pub mod transition;
 pub mod types;
 pub mod util;

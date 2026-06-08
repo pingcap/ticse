@@ -278,6 +278,12 @@
 ## latency jittering when apply duration is not stable.
 # enable-async-apply-prewrite = false
 
+## Interval to batch async region-level resolve-lock requests.
+##
+## Set it to 0 to disable the async resolve-lock path. Requests marked with `is_async` will use the
+## ordinary region-level resolve path instead.
+# scheduler-async-resolve-lock-batch-interval = "500ms"
+
 ## Maximum number of live txn-file locks allowed in a region.
 ## New txn-file prewrites that would create a new region lock above this limit return `ServerIsBusy`.
 ## Set to 0 to reject all new txn-file prewrites while still allowing cleanup commands for
@@ -390,6 +396,10 @@
 ## Set to 0 to disable retry.
 ## Default is -1, meaning isize::MAX times.
 # retry-max-count = -1
+
+## Emit `tikv_store_size_bytes` with `keyspace_name` instead of `keyspace_id`.
+## Startup-only; set to true only for Premium deployments.
+# report-store-size-with-keyspace-name = false
 
 [raftstore]
 ## Whether to enable Raft prevote.
@@ -1347,6 +1357,17 @@
 ## Used as initial token allocation for each request.
 # estimated-cpu-per-request-us = 1000
 
+## Enable the low-priority DAG global CPU bucket.
+## When enabled, local unary/batch DAG requests with low priority share one
+## node-local CPU budget in addition to their real keyspace quota.
+## Hot update supported.
+# low-priority-dag-global-enabled = false
+
+## The fraction of the global read CPU budget reserved for low-priority DAG.
+## Range: [0.0, 1.0]. 0 is equivalent to disabling the low-priority bucket.
+## Hot update supported.
+# low-priority-dag-global-ratio = 0.6
+
 ## Keyspace-specific estimated CPU time per request in microseconds.
 ## When adaptive estimation is enabled, these values are used as initial estimates.
 ## Format: "keyspace_id:cpu_us,..."
@@ -1488,7 +1509,7 @@
 ## Enable in-memory pessimistic lock, only effect when processing perssimistic transactions.
 ## Enabling this will improve performance, but slightly increase the transaction failure rate.
 ## It only takes effect when `pessimistic-txn.pipelined` is also set to true.
-# in-memory = true
+# in-memory = false
 
 [gc]
 ## The number of keys to GC in one batch.

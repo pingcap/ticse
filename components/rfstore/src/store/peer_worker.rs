@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     cell::RefCell,
@@ -652,7 +653,12 @@ impl RaftWorker {
             PeerMsg::ApplyResult(_) => {}
             PeerMsg::CasualMessage(_) => {}
             PeerMsg::SignificantMsg(_) => {}
-            PeerMsg::GenerateEngineChangeSet(..) => {}
+            PeerMsg::GenerateEngineChangeSet(_, cb) => {
+                cb.invoke_with_response(crate::router::region_missing_response(
+                    region_id,
+                    "peer is missing",
+                ));
+            }
             PeerMsg::ApplySnapshotResult(_) => {}
             PeerMsg::PrepareChangeSetResult(..) => {}
             PeerMsg::Persisted(_) => {}
@@ -1179,6 +1185,7 @@ impl RaftIdleWorker {
     fn run(&mut self) {
         let mut update_regions = HashSet::new();
         loop {
+            self.ctx.maybe_refresh_raft_config();
             let loop_start = match self.receive_msgs(&mut update_regions) {
                 Ok(start_time) => start_time,
                 Err(_) => return,

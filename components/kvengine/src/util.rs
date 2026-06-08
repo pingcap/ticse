@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::fmt;
 
@@ -9,7 +9,6 @@ use kvproto::kvrpcpb;
 use log_wrappers::Value;
 use protobuf::Message;
 use tikv_util::box_err;
-use txn_types::Lock;
 
 use crate::{
     DEL_PREFIXES_KEY, DeletePrefixes, FtsPendingWork, ShardMeta, ShardTag, UserMeta,
@@ -554,7 +553,7 @@ fn parse_lock_info(
     lock_val_prefix: &[u8],
     raw_key: &[u8],
 ) -> crate::Result<kvrpcpb::LockInfo> {
-    let lock = Lock::parse(lock_val_prefix).map_err(|err| {
+    let lock = txn_types::parse_non_shared_lock(lock_val_prefix).map_err(|err| {
         crate::Error::Other(box_err!(
             "failed to parse lock: start_ts {}, lock_val_prefix {:?}, err {:?}",
             start_ts,

@@ -1,5 +1,4 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Copyright 2024 PingCAP, Inc.
 //! An *Single-Threading* implementation of S3-FIFO algorithm.
 
 use std::{
@@ -311,8 +310,8 @@ impl S3Fifo {
     fn move_item_to_store(&self, ident: FileSegmentIdent) -> Option<FileSegmentData> {
         let segment_data = self.segment_data_ctx.get_segment_data(ident);
         match &segment_data {
-            Some(FileSegmentData::InMem(bytes)) => {
-                self.spawn_save_to_main_store(ident, bytes.clone());
+            Some(FileSegmentData::InMem(data)) => {
+                self.spawn_save_to_main_store(ident, data.bytes().clone());
             }
             Some(FileSegmentData::InStore) => {
                 debug!("move item: skip, already in main store"; "ident" => %ident);
@@ -704,7 +703,13 @@ mod tests {
     }
 
     fn insert_in_mem_segment(ctx: &SegmentDataContext, ident: FileSegmentIdent) {
-        ctx.set_segment_data_for_test(ident, FileSegmentData::InMem(Bytes::from_static(b"x")));
+        let memory_permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .unwrap();
+        ctx.set_segment_data_for_test(
+            ident,
+            FileSegmentData::in_memory(Bytes::from_static(b"x"), memory_permit),
+        );
     }
 
     async fn wait_for_fifo_idle(fifo: &S3FifoHandle) {

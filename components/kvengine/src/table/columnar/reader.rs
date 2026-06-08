@@ -1,4 +1,4 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2024 PingCAP, Inc.
 
 use std::{
     cmp::{Ordering, min},
@@ -1825,6 +1825,7 @@ impl ColumnarRowTableReader {
             FieldTypeTp::Date
             | FieldTypeTp::DateTime
             | FieldTypeTp::Timestamp
+            | FieldTypeTp::NewDate
             | FieldTypeTp::Enum
             | FieldTypeTp::Bit
             | FieldTypeTp::Set => {
@@ -1850,7 +1851,6 @@ impl ColumnarRowTableReader {
                 col_buf.push_value(&decode_decimal_as_int(col_info, &decimal));
             }
             FieldTypeTp::Unspecified
-            | FieldTypeTp::NewDate
             | FieldTypeTp::VarChar
             | FieldTypeTp::Json
             | FieldTypeTp::TinyBlob

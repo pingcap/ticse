@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -533,7 +533,7 @@ impl BackupReader {
             fts_delta_cache: FtsDeltaCache::disabled(),
             schema_files: None,
             txn_chunk_manager,
-            ia_ctx: IaCtx::Disabled,
+            ia_ctx: IaCtx::Disabled(kv.transition_limiter()),
             prepare_type: PrepareType::All,
             read_columnar: true,
             meta_file_cache: new_meta_file_cache(1024),

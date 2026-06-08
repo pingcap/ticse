@@ -1,4 +1,5 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use kvproto::coprocessor as coppb;
 
@@ -87,8 +88,10 @@ pub fn is_prefix_next(key: &[u8], next: &[u8]) -> bool {
 pub fn is_point(range: &coppb::KeyRange, accept_prefix_next_point: bool) -> bool {
     let start = range.get_start();
     let end = range.get_end();
-    if start.len() + 1 == end.len() && end[start.len()] == 0 && end.starts_with(start) {
-        return true;
+    let start_len = start.len();
+    let end_len = end.len();
+    if start_len + 1 == end_len {
+        return end[start_len] == 0 && end.starts_with(start);
     }
     accept_prefix_next_point && is_prefix_next(start, end)
 }
@@ -175,6 +178,10 @@ mod tests {
         test_is_point_case(&[1], &[2], true, true);
         test_is_point_case(&[1], &[1, 0], false, true);
         test_is_point_case(&[1], &[1, 0], true, true);
+        test_is_point_case(&[255], &[255, 0], false, true);
+        test_is_point_case(&[255], &[255, 0], true, true);
+        test_is_point_case(&[255, 255], &[255, 255, 0], false, true);
+        test_is_point_case(&[255, 255], &[255, 255, 0], true, true);
         test_is_point_case(&[1], &[2, 0], false, false);
         test_is_point_case(&[1], &[2, 0], true, false);
     }

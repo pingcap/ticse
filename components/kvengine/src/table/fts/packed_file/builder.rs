@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{convert::TryFrom, io::Write};
 
@@ -6,7 +6,7 @@ use anyhow::{Result, anyhow, bail};
 use bytes::{BufMut, Bytes};
 use clara_fts::TrackedDirectory;
 use collections::HashSet;
-use hexhex::hex;
+use hex::encode;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
 use tidb_query_datatype::codec::table::{append_common_handle_row_key, append_row_key};
@@ -235,8 +235,8 @@ impl<W: Write> PackedFileBuilder<W> {
         if !self.last_lp_key.is_empty() && lp_key <= self.last_lp_key.as_slice() {
             bail!(
                 "LP keys must be added in ascending order. Last: {}, new: {}",
-                hex(&self.last_lp_key),
-                hex(lp_key)
+                encode(&self.last_lp_key),
+                encode(lp_key)
             );
         }
 
@@ -468,7 +468,7 @@ impl<W: Write> PackedFileBuilder<W> {
             Ok(filter) => filter,
             Err(e) => bail!(
                 "Failed to build PK filter for LP {}: {}",
-                hex(&lp.lp_key),
+                encode(&lp.lp_key),
                 e
             ),
         };

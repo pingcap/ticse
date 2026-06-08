@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2024 PingCAP, Inc.
 
 use std::{
     assert_matches::assert_matches,
@@ -32,11 +32,12 @@ use pd_client::PdClient;
 use rstest::rstest;
 use security::{RestfulClient, SecurityConfig, SecurityManager};
 use test_cloud_server::{
-    ServerCluster, ServerClusterBuilder, TikvWorkerOptions, client,
+    MajorCompactionTarget, ServerCluster, ServerClusterBuilder, TikvWorkerOptions, client,
     client::{
         ClusterClient, ClusterClientOptions, CommitAction, Error as ClientError, MutateOptions,
         PrewriteExt, RequestOptions, TxnMutations, TxnWriteMethod,
     },
+    keyspace::CreateKeyspaceOptions,
     must_wait,
     oss::prepare_dfs,
     try_wait,
@@ -415,30 +416,64 @@ fn test_txn_file_pessimistic_commit_cleans_in_memory_locks() {
 }
 
 #[rstest]
-#[case::file_based_large(10, TxnWriteMethod::FileBased, TestEncryptionMode::Disabled, false)]
-#[case::file_based_large_legacy(10, TxnWriteMethod::FileBased, TestEncryptionMode::Legacy, false)]
+#[case::file_based_large(
+    KEYSPACE_ID + 1,
+    10,
+    TxnWriteMethod::FileBased,
+    TestEncryptionMode::Disabled,
+    false
+)]
+#[case::file_based_large_legacy(
+    KEYSPACE_ID + 2,
+    10,
+    TxnWriteMethod::FileBased,
+    TestEncryptionMode::Legacy,
+    false
+)]
 #[case::file_based_large_metadata(
+    KEYSPACE_ID + 3,
     10,
     TxnWriteMethod::FileBased,
     TestEncryptionMode::Metadata,
     false
 )]
 #[case::file_based_large_legacy_pessimistic(
+    KEYSPACE_ID + 4,
     10,
     TxnWriteMethod::FileBased,
     TestEncryptionMode::Legacy,
     true
 )]
-#[case::file_based_small(1, TxnWriteMethod::FileBased, TestEncryptionMode::Disabled, false)]
-#[case::normal_small(1, TxnWriteMethod::Normal, TestEncryptionMode::Disabled, false)]
+#[case::file_based_small(
+    KEYSPACE_ID + 5,
+    1,
+    TxnWriteMethod::FileBased,
+    TestEncryptionMode::Disabled,
+    false
+)]
+#[case::normal_small(
+    KEYSPACE_ID + 6,
+    1,
+    TxnWriteMethod::Normal,
+    TestEncryptionMode::Disabled,
+    false
+)]
 #[case::file_based_small_pessimistic(
+    KEYSPACE_ID + 7,
     1,
     TxnWriteMethod::FileBased,
     TestEncryptionMode::Disabled,
     true
 )]
-#[case::normal_small_pessimistic(1, TxnWriteMethod::Normal, TestEncryptionMode::Disabled, true)]
+#[case::normal_small_pessimistic(
+    KEYSPACE_ID + 8,
+    1,
+    TxnWriteMethod::Normal,
+    TestEncryptionMode::Disabled,
+    true
+)]
 fn test_txn_file_basic(
+    #[case] keyspace_id: u32,
     #[case] size_factor: usize,
     #[case] write_method: TxnWriteMethod,
     #[case] encryption_mode: TestEncryptionMode,
@@ -450,6 +485,7 @@ fn test_txn_file_basic(
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let cluster_id = pd_wrapper.client().get_cluster_id().unwrap();
     info!("test_txn_file_basic";
+        "keyspace_id" => keyspace_id,
         "size_factor" => size_factor,
         "encryption_mode" => ?encryption_mode,
         "write_method" => ?write_method,
@@ -464,7 +500,7 @@ fn test_txn_file_basic(
     cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
     cluster.wait_region_replicated(&[], 3);
 
-    let gen_key = generate_keyspace_key(KEYSPACE_ID);
+    let gen_key = generate_keyspace_key(keyspace_id);
 
     let mut verify_data = {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -496,7 +532,7 @@ fn test_txn_file_basic(
     if encryption_mode.is_enabled() {
         cluster
             .get_pd_client()
-            .set_keyspace_encryption(KEYSPACE_ID, encryption_mode.keyspace_encryption_config())
+            .set_keyspace_encryption(keyspace_id, encryption_mode.keyspace_encryption_config())
             .unwrap();
     }
 
@@ -505,7 +541,7 @@ fn test_txn_file_basic(
         ..Default::default()
     });
 
-    client.split_keyspace(KEYSPACE_ID);
+    client.split_keyspace(keyspace_id);
 
     {
         // To work around that data not existed in ref store will not be checked.
@@ -2429,6 +2465,439 @@ fn test_commit_primary_region() {
     oss.shutdown();
 }
 
+#[test]
+fn test_commit_primary_region_after_merge_reprewrite() {
+    test_util::init_log_for_test();
+    let (_temp_dir, _oss, dfs_config) = prepare_dfs("test");
+
+    let node_ids = alloc_node_id_vec(NODES_COUNT);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let cluster_id = pd_wrapper.client().get_cluster_id().unwrap();
+    let mut cluster = ServerClusterBuilder::new(node_ids.clone(), |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.rfengine.lightweight_backup = true;
+        conf.storage.check_backup_ts = true;
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+    cluster.wait_region_replicated(&[], 3);
+
+    let gen_key = generate_keyspace_key(KEYSPACE_ID);
+    block_on(cluster.keyspace_manager().create_single_keyspace(
+        KEYSPACE_ID,
+        format!("ks{KEYSPACE_ID}"),
+        &CreateKeyspaceOptions::default(),
+        false,
+    ));
+
+    let mut client = cluster.new_client_opt(ClusterClientOptions {
+        txn_file_max_chunk_size: Some(1024),
+        ..Default::default()
+    });
+    client.split_keyspace(KEYSPACE_ID);
+    client.try_split(&gen_key(100), 5).unwrap();
+
+    let dfs = cluster.get_dfs().unwrap();
+    let primary_lock = gen_key(0);
+    let secondary_key = gen_key(100);
+    let start_ts = client.get_ts().into_inner();
+    let primary_chunk_ids = build_txn_files(&dfs, start_ts, 0, 100);
+    let secondary_chunk_ids = build_txn_files_with_first_chunk_id(&dfs, start_ts + 1001, 100, 200);
+    assert_eq!(primary_chunk_ids.len(), 1);
+    assert_eq!(secondary_chunk_ids.len(), 1);
+
+    // Prewrite the primary-side chunk on the source region.
+    prewrite_txn_file_chunk(
+        &mut client,
+        &primary_lock,
+        &primary_lock,
+        start_ts,
+        &primary_chunk_ids,
+        6000,
+    );
+
+    // Prewrite the secondary-side chunk on the target region.
+    prewrite_txn_file_chunk(
+        &mut client,
+        &secondary_key,
+        &primary_lock,
+        start_ts,
+        &secondary_chunk_ids,
+        6000,
+    );
+
+    // Commit the source region first and keep the commit_ts for the later
+    // secondary commit on the merged region.
+    let requested_commit_ts = client.get_ts().into_inner();
+    let (source_region_id, ctx, kv_client) = prepare_region_ctx(&mut client, &primary_lock);
+    let mut commit_req = CommitRequest::new();
+    commit_req.set_context(ctx);
+    commit_req.set_start_version(start_ts);
+    commit_req.set_is_txn_file(true);
+    commit_req.set_commit_version(requested_commit_ts);
+    let commit_resp = kv_client.kv_commit(&commit_req).unwrap();
+    assert!(
+        !commit_resp.has_error() && !commit_resp.has_region_error(),
+        "resp {:?}",
+        commit_resp
+    );
+    let commit_ts = if commit_resp.commit_version == 0 {
+        requested_commit_ts
+    } else {
+        commit_resp.commit_version
+    };
+
+    // Overwrite the committed primary key so the source-region write becomes
+    // GC-able before the merge.
+    let overwrite_commit_ts = client.put_kv(0..1, |_| primary_lock.clone(), |_| i_to_val(1000));
+    assert!(
+        overwrite_commit_ts.into_inner() > commit_ts,
+        "overwrite should commit after the source-region commit"
+    );
+
+    let pd_client = cluster.get_pd_client();
+    let gc_safe_point = client.get_ts().into_inner();
+    assert!(
+        gc_safe_point > start_ts,
+        "gc safe point should advance past start_ts"
+    );
+    block_on(pd_client.advance_txn_safe_point(KEYSPACE_ID, gc_safe_point.into())).unwrap();
+    block_on(pd_client.advance_gc_safe_point(KEYSPACE_ID, gc_safe_point.into())).unwrap();
+    block_on(cluster.update_gc_states_immediately()).unwrap();
+
+    cluster.flush_memtable(source_region_id).unwrap();
+    assert!(
+        cluster.wait_for_memtable_flushed(source_region_id, Duration::from_secs(10)),
+        "memtable not flushed for source region {}",
+        source_region_id
+    );
+    cluster.request_major_compaction(
+        MajorCompactionTarget::Region(source_region_id),
+        false,
+        Duration::from_secs(10),
+    );
+    assert!(
+        try_wait(
+            || {
+                node_ids.iter().all(|&node_id| {
+                    cluster
+                        .get_kvengine(node_id)
+                        .get_shard_stat(source_region_id)
+                        .is_major_compacted()
+                })
+            },
+            10,
+        ),
+        "source region {} was not major compacted",
+        source_region_id
+    );
+
+    // Merge the source region into the secondary-side region after the primary
+    // chunk is committed and compacted away.
+    let ok = client.try_merge_and_wait(&primary_lock, &secondary_key, 5);
+    assert!(ok, "primary region should merge into the secondary region");
+    client.clear_region_cache();
+    assert_eq!(
+        client.get_region_id(&primary_lock),
+        client.get_region_id(&secondary_key),
+        "primary and secondary keys should be in the same merged region"
+    );
+
+    // Re-prewrite the secondary chunk on the merged region after the source-side
+    // write has been compacted away.
+    // In real scenario, TiDB should not send the re-prewrite request.
+    let ok = try_wait(
+        || {
+            let (_, ctx, kv_client) = prepare_region_ctx(&mut client, &secondary_key);
+            let req = build_txn_file_prewrite_req(
+                ctx,
+                primary_lock.clone(),
+                start_ts,
+                secondary_chunk_ids.clone(),
+            );
+            let resp = kv_client.kv_prewrite(&req).unwrap();
+            if resp.has_region_error() {
+                warn!("re-prewrite got region error {:?}", resp.get_region_error());
+                client.clear_region_cache();
+                return false;
+            }
+            assert!(resp.get_errors().is_empty(), "resp {:?}", resp);
+            true
+        },
+        10,
+    );
+    assert!(ok, "re-prewrite failed for key {:?}", secondary_key);
+
+    let backup_ts = client.get_ts().into_inner();
+    assert!(
+        backup_ts > commit_ts,
+        "backup_ts should be newer than commit_ts"
+    );
+    request_lightweight_backup_to_all_stores(&cluster, &node_ids, cluster_id, backup_ts);
+
+    // Commit on the merged region with the old commit_ts.
+    // Before issue/4809 is fixed, this commit will be rejected with
+    // CommitTsExpired.
+    let (_, ctx, kv_client) = prepare_region_ctx(&mut client, &secondary_key);
+    let mut expired_commit_req = CommitRequest::new();
+    expired_commit_req.set_context(ctx);
+    expired_commit_req.set_start_version(start_ts);
+    expired_commit_req.set_is_txn_file(true);
+    expired_commit_req.set_commit_version(commit_ts);
+    let expired_commit_resp = kv_client.kv_commit(&expired_commit_req).unwrap();
+    assert!(
+        !expired_commit_resp.has_region_error(),
+        "resp {:?}",
+        expired_commit_resp
+    );
+    assert!(
+        expired_commit_resp.has_error(),
+        "resp {:?}",
+        expired_commit_resp
+    );
+    assert!(
+        expired_commit_resp
+            .get_error()
+            .get_retryable()
+            .contains("TxnLockNotFound"),
+        "resp {:?}",
+        expired_commit_resp
+    );
+
+    // Before issue/4809 is fixed, this retry will panic for BadFormatLock.
+    let retry_commit_ts = client.get_ts().into_inner();
+    assert!(
+        retry_commit_ts > backup_ts,
+        "retry commit_ts should be newer than backup_ts"
+    );
+    let (_, ctx, kv_client) = prepare_region_ctx(&mut client, &secondary_key);
+    let mut retry_commit_req = CommitRequest::new();
+    retry_commit_req.set_context(ctx);
+    retry_commit_req.set_start_version(start_ts);
+    retry_commit_req.set_is_txn_file(true);
+    retry_commit_req.set_commit_version(retry_commit_ts);
+    let resp = kv_client.kv_commit(&retry_commit_req).unwrap();
+    assert!(
+        resp.get_error().get_retryable().contains("TxnLockNotFound"),
+        "resp {:?}",
+        resp
+    );
+
+    cluster.stop();
+}
+
+#[test]
+fn test_commit_primary_region_after_merge_reprewrite_with_source_rollback() {
+    test_util::init_log_for_test();
+    let (_temp_dir, _oss, dfs_config) = prepare_dfs("test");
+
+    let node_ids = alloc_node_id_vec(NODES_COUNT);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let cluster_id = pd_wrapper.client().get_cluster_id().unwrap();
+    let mut cluster = ServerClusterBuilder::new(node_ids.clone(), |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.rfengine.lightweight_backup = true;
+        conf.storage.check_backup_ts = true;
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+    cluster.wait_region_replicated(&[], 3);
+
+    let gen_key = generate_keyspace_key(KEYSPACE_ID);
+    block_on(cluster.keyspace_manager().create_single_keyspace(
+        KEYSPACE_ID,
+        format!("ks{KEYSPACE_ID}"),
+        &CreateKeyspaceOptions::default(),
+        false,
+    ));
+
+    let mut client = cluster.new_client_opt(ClusterClientOptions {
+        txn_file_max_chunk_size: Some(1024),
+        ..Default::default()
+    });
+    client.split_keyspace(KEYSPACE_ID);
+    client.try_split(&gen_key(100), 5).unwrap();
+
+    let dfs = cluster.get_dfs().unwrap();
+    let primary_lock = gen_key(0);
+    let secondary_key = gen_key(100);
+    let start_ts = client.get_ts().into_inner();
+    let primary_chunk_ids = build_txn_files(&dfs, start_ts, 0, 100);
+    let secondary_chunk_ids = build_txn_files_with_first_chunk_id(&dfs, start_ts + 1001, 100, 200);
+    assert_eq!(primary_chunk_ids.len(), 1);
+    assert_eq!(secondary_chunk_ids.len(), 1);
+
+    // Prewrite the primary-side chunk on the source region.
+    prewrite_txn_file_chunk(
+        &mut client,
+        &primary_lock,
+        &primary_lock,
+        start_ts,
+        &primary_chunk_ids,
+        6000,
+    );
+
+    // Prewrite the secondary-side chunk on the target region.
+    prewrite_txn_file_chunk(
+        &mut client,
+        &secondary_key,
+        &primary_lock,
+        start_ts,
+        &secondary_chunk_ids,
+        6000,
+    );
+
+    // Roll back the source region so the primary lock is removed before merge.
+    let (source_region_id, ctx, kv_client) = prepare_region_ctx(&mut client, &primary_lock);
+    let mut rollback_req = BatchRollbackRequest::new();
+    rollback_req.set_context(ctx);
+    rollback_req.set_is_txn_file(true);
+    rollback_req.set_start_version(start_ts);
+    let rollback_resp = kv_client.kv_batch_rollback(&rollback_req).unwrap();
+    assert!(
+        !rollback_resp.has_error() && !rollback_resp.has_region_error(),
+        "resp {:?}",
+        rollback_resp
+    );
+
+    // Make the rollback record in EXTRA_CF GCed.
+    let pd_client = cluster.get_pd_client();
+    let gc_safe_point = client.get_ts().into_inner();
+    assert!(
+        gc_safe_point > start_ts,
+        "gc safe point should advance past start_ts"
+    );
+    block_on(pd_client.advance_txn_safe_point(KEYSPACE_ID, gc_safe_point.into())).unwrap();
+    block_on(pd_client.advance_gc_safe_point(KEYSPACE_ID, gc_safe_point.into())).unwrap();
+    block_on(cluster.update_gc_states_immediately()).unwrap();
+
+    cluster.flush_memtable(source_region_id).unwrap();
+    assert!(
+        cluster.wait_for_memtable_flushed(source_region_id, Duration::from_secs(10)),
+        "memtable not flushed for source region {}",
+        source_region_id
+    );
+    cluster.request_major_compaction(
+        MajorCompactionTarget::Region(source_region_id),
+        false,
+        Duration::from_secs(10),
+    );
+    assert!(
+        try_wait(
+            || {
+                node_ids.iter().all(|&node_id| {
+                    cluster
+                        .get_kvengine(node_id)
+                        .get_shard_stat(source_region_id)
+                        .is_extra_cf_major_compacted()
+                })
+            },
+            10,
+        ),
+        "source region {} extra cf was not major compacted away",
+        source_region_id
+    );
+
+    // Merge the source region into the secondary-side region after the
+    // source-side rollback has been persisted and compacted away.
+    let ok = client.try_merge_and_wait(&primary_lock, &secondary_key, 5);
+    assert!(ok, "primary region should merge into the secondary region");
+    client.clear_region_cache();
+    assert_eq!(
+        client.get_region_id(&primary_lock),
+        client.get_region_id(&secondary_key),
+        "primary and secondary keys should be in the same merged region"
+    );
+
+    // Re-prewrite the secondary chunk on the merged region after the source-side
+    // rollback has been compacted away.
+    let ok = try_wait(
+        || {
+            let (_, ctx, kv_client) = prepare_region_ctx(&mut client, &secondary_key);
+            let req = build_txn_file_prewrite_req(
+                ctx,
+                primary_lock.clone(),
+                start_ts,
+                secondary_chunk_ids.clone(),
+            );
+            let resp = kv_client.kv_prewrite(&req).unwrap();
+            if resp.has_region_error() {
+                warn!("re-prewrite got region error {:?}", resp.get_region_error());
+                client.clear_region_cache();
+                return false;
+            }
+            assert!(resp.get_errors().is_empty(), "resp {:?}", resp);
+            true
+        },
+        10,
+    );
+    assert!(ok, "re-prewrite failed for key {:?}", secondary_key);
+
+    let commit_ts = client.get_ts().into_inner();
+    assert!(
+        commit_ts > start_ts,
+        "commit_ts should be newer than start_ts"
+    );
+    let backup_ts = client.get_ts().into_inner();
+    assert!(
+        backup_ts > commit_ts,
+        "backup_ts should be newer than commit_ts"
+    );
+    request_lightweight_backup_to_all_stores(&cluster, &node_ids, cluster_id, backup_ts);
+
+    // Commit on the merged region with the old commit_ts.
+    // Before issue/4809 is fixed, this commit will be rejected with
+    // CommitTsExpired.
+    let (_, ctx, kv_client) = prepare_region_ctx(&mut client, &secondary_key);
+    let mut expired_commit_req = CommitRequest::new();
+    expired_commit_req.set_context(ctx);
+    expired_commit_req.set_start_version(start_ts);
+    expired_commit_req.set_is_txn_file(true);
+    expired_commit_req.set_commit_version(commit_ts);
+    let expired_commit_resp = kv_client.kv_commit(&expired_commit_req).unwrap();
+    assert!(
+        !expired_commit_resp.has_region_error(),
+        "resp {:?}",
+        expired_commit_resp
+    );
+    assert!(
+        expired_commit_resp.has_error(),
+        "resp {:?}",
+        expired_commit_resp
+    );
+    assert!(
+        expired_commit_resp
+            .get_error()
+            .get_retryable()
+            .contains("TxnLockNotFound"),
+        "resp {:?}",
+        expired_commit_resp
+    );
+
+    // Before issue/4809 is fixed, this retry will panic for BadFormatLock.
+    let retry_commit_ts = client.get_ts().into_inner();
+    assert!(
+        retry_commit_ts > backup_ts,
+        "retry commit_ts should be newer than backup_ts"
+    );
+    let (_, ctx, kv_client) = prepare_region_ctx(&mut client, &secondary_key);
+    let mut retry_commit_req = CommitRequest::new();
+    retry_commit_req.set_context(ctx);
+    retry_commit_req.set_start_version(start_ts);
+    retry_commit_req.set_is_txn_file(true);
+    retry_commit_req.set_commit_version(retry_commit_ts);
+    let resp = kv_client.kv_commit(&retry_commit_req).unwrap();
+    assert!(
+        resp.get_error().get_retryable().contains("TxnLockNotFound"),
+        "resp {:?}",
+        resp
+    );
+
+    cluster.stop();
+}
+
 fn make_txn_mutations<KeyF, OpF>(
     value: &str,
     start: usize,
@@ -2527,6 +2996,39 @@ fn build_txn_file_prewrite_req(
     req
 }
 
+fn prewrite_txn_file_chunk(
+    client: &mut ClusterClient,
+    request_key: &[u8],
+    primary_lock: &[u8],
+    start_ts: u64,
+    chunk_ids: &[u64],
+    lock_ttl: u64,
+) {
+    let ok = try_wait(
+        || {
+            let (_, ctx, kv_client) = prepare_region_ctx(client, request_key);
+            let mut req = build_txn_file_prewrite_req(
+                ctx,
+                primary_lock.to_vec(),
+                start_ts,
+                chunk_ids.to_vec(),
+            );
+            req.set_lock_ttl(lock_ttl);
+            let resp = kv_client.kv_prewrite(&req).unwrap();
+            assert!(resp.get_errors().is_empty(), "resp {:?}", resp);
+            if resp.has_region_error() {
+                warn!("prewrite got region error {:?}", resp.get_region_error());
+                client.clear_region_cache();
+                false
+            } else {
+                true
+            }
+        },
+        10,
+    );
+    assert!(ok, "prewrite failed for key {:?}", request_key);
+}
+
 fn update_txn_file_lock_limit(status_addr: String, limit: usize) {
     let security_mgr = Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap());
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -2545,6 +3047,52 @@ fn update_txn_file_lock_limit(status_addr: String, limit: usize) {
             .await
             .unwrap();
     });
+}
+
+fn request_lightweight_backup_to_all_stores(
+    cluster: &ServerCluster,
+    node_ids: &[u16],
+    cluster_id: u64,
+    backup_ts: u64,
+) {
+    let body = serde_json::to_vec(&rfengine::BackupConfig {
+        cluster_id,
+        lightweight: true,
+        backup_ts: Some(backup_ts),
+        ..Default::default()
+    })
+    .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let client = hyper::Client::new();
+
+    for &node_id in node_ids {
+        let client = client.clone();
+        let request_body = body.clone();
+        let (status, resp_body) = rt.block_on(async move {
+            let req = hyper::Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "http://{}/rfengine/backup",
+                    cluster.status_addr(node_id)
+                ))
+                .body(hyper::Body::from(request_body))
+                .unwrap();
+            let resp = client.request(req).await.unwrap();
+            let status = resp.status();
+            let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+            (status, body)
+        });
+        assert!(
+            status.is_success(),
+            "backup request failed on node {}: status {:?}, body {}",
+            node_id,
+            status,
+            String::from_utf8_lossy(&resp_body)
+        );
+    }
 }
 
 fn build_txn_files(dfs: &Arc<dyn Dfs>, start_ts: u64, start: usize, end: usize) -> Vec<u64> {

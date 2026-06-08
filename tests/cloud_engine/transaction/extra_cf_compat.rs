@@ -1,3 +1,5 @@
+// Copyright 2026 PingCAP, Inc.
+
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},

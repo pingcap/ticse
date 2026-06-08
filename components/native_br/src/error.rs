@@ -1,4 +1,4 @@
-// Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::sync::Arc;
 
@@ -19,6 +19,26 @@ impl From<Error> for SharedError {
 impl SharedError {
     pub fn inner(&self) -> &Error {
         &self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PdMetaWatchCacheError {
+    #[error("PD meta watch cache is {0}")]
+    State(&'static str),
+    #[error("PD meta watch cache progress request timed out")]
+    ProgressTimeout,
+    #[error("PD meta watch cache is stopped")]
+    Stopped,
+}
+
+impl PdMetaWatchCacheError {
+    pub fn fallback_label(self) -> &'static str {
+        match self {
+            PdMetaWatchCacheError::State(state) => state,
+            PdMetaWatchCacheError::ProgressTimeout => "timeout",
+            PdMetaWatchCacheError::Stopped => "stopped",
+        }
     }
 }
 
@@ -46,6 +66,8 @@ pub enum Error {
     SpitRegionsError(pd_client::Error),
     #[error("Etcd error {0}")]
     EtcdError(etcd_client::Error),
+    #[error("PD meta watch cache error {0}")]
+    PdMetaWatchCache(#[from] PdMetaWatchCacheError),
     #[error("TiKV error {0}")]
     TikvError(tikv_client::Error),
     #[error("KvEngine error {0}")]

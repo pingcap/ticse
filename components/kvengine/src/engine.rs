@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     collections::HashMap,
@@ -1346,6 +1347,12 @@ impl EngineCore {
         &self.ia_ctx
     }
 
+    /// Returns the per-store limiter used by storage-class transition
+    /// materialization.
+    pub fn transition_limiter(&self) -> crate::ia::transition::TransitionLimiter {
+        self.ia_ctx.transition_limiter()
+    }
+
     pub fn get_txn_chunk_manager(&self) -> TxnChunkManager {
         self.txn_chunk_mgr.clone()
     }
@@ -1688,7 +1695,7 @@ fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>, meta_fd_cache: FdCac
         let ia_mgr = IaManager::new(opts, fs, Some(meta_fd_cache), runtime.into()).unwrap();
         IaCtx::Enabled(ia_mgr, Arc::new(meta_paths))
     } else {
-        IaCtx::Disabled
+        IaCtx::disabled(&opts.ia)
     }
 }
 

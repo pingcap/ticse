@@ -70,11 +70,16 @@ For non-refactor tasks:
 ### Naming Symbols
 
 - Choosing the name that needs the least explanation, consider: verb clarity, noun specificity, context
+
+### Testing and Test Cases
+
 - Name tests by behavior and expectation (e.g. `test_restore_keyspace_with_failed_store`).
+- For long integration tests, add brief comments before each major step to explain what the step does.
+- Do not use ordered step numbers in those comments, so they stay easy to maintain when the test flow changes.
 
 ### Performance Requirements
 
-- This project (TiKV) is a high performance KV system. Typical workload expectations (1 node):
+- This project (Cloud Storage Engine) is a high performance KV system. Typical workload expectations (1 node):
   - OLTP point get (Kv Get) QPS: > 10K QPS, < 30ms P99 latency
   - Vector search QPS: > 1K QPS, < 100ms P99 latency
   - FTS QPS: > 5K QPS, < 100ms P99 latency

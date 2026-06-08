@@ -3,15 +3,15 @@ ARG PD_VERSION=v8.5.0
 ARG TIKV_VERSION
 ARG TIFLASH_VERSION=v8.5.0
 
-FROM hub-new.pingcap.net/keyspace/tidb:${TIDB_VERSION} as tidb
-FROM hub-new.pingcap.net/keyspace/pd:${PD_VERSION} as pd
-FROM hub-new.pingcap.net/keyspace/tikv-cse:${TIKV_VERSION} as tikv-server
-FROM hub-new.pingcap.net/keyspace/tiflash:${TIFLASH_VERSION} as tiflash
-FROM hub-new.pingcap.net/kvaas/go-tpc:small-size as go-tpc
-FROM hub-new.pingcap.net/kvaas/minio:latest as minio
-FROM hub-new.pingcap.net/kvaas/mc:latest as mc
+FROM hub.pingcap.net/keyspace/tidb:${TIDB_VERSION} as tidb
+FROM hub.pingcap.net/keyspace/pd:${PD_VERSION} as pd
+FROM hub.pingcap.net/keyspace/tikv-cse:${TIKV_VERSION} as tikv-server
+FROM hub.pingcap.net/keyspace/tiflash:${TIFLASH_VERSION} as tiflash
+FROM hub.pingcap.net/kvaas/go-tpc:small-size as go-tpc
+FROM hub.pingcap.net/kvaas/minio:latest as minio
+FROM hub.pingcap.net/kvaas/mc:latest as mc
 
-FROM hub-new.pingcap.net/kvaas/amazonlinux:2023.5.20241001.1
+FROM hub.pingcap.net/kvaas/amazonlinux:2023.5.20241001.1
 RUN dnf update -y && dnf install -y \
     procps-ng \
     binutils \

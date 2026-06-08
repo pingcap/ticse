@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2024 PingCAP, Inc.
 
 use std::{intrinsics::likely, iter::Iterator as StdIterator, ops::Deref};
 
@@ -59,6 +59,10 @@ impl SkipListExt {
     #[inline]
     pub fn txn_files_size(&self) -> usize {
         self.txn_files.iter().map(|t| t.size()).sum()
+    }
+
+    pub fn skip_list_entries(&self) -> usize {
+        self.skl.entries()
     }
 
     pub fn is_empty(&self) -> bool {
