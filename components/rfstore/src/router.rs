@@ -203,6 +203,12 @@ impl RaftRouter {
             warn!("send store failed {:?}", err)
         }
     }
+
+    pub(crate) fn force_send_raft_msg(&self, msg: RaftMessage) {
+        let region_id = msg.get_region_id();
+        let raft_msg = PeerMsg::RaftMessage(msg);
+        self.send(region_id, raft_msg);
+    }
 }
 
 pub(crate) fn region_missing_response(region_id: u64, reason: &str) -> RaftCmdResponse {

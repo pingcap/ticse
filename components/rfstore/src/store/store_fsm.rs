@@ -2443,7 +2443,9 @@ impl<'a> StoreMsgHandler<'a> {
                     check_msg_status == CheckMsgStatus::NewPeerFirst,
                 ) {
                     // Peer created, send the message again.
-                    self.ctx.global.router.send_raft_msg(msg);
+                    // It is safe to forcedly send this triggering message, as it does not represent
+                    // new un-admitted memory pressure.
+                    self.ctx.global.router.force_send_raft_msg(msg);
                     return;
                 }
                 // Can't create peer, see if we should keep this message
@@ -2462,7 +2464,9 @@ impl<'a> StoreMsgHandler<'a> {
 
                 store_meta.pending_msgs.push(msg);
             } else {
-                self.ctx.global.router.send_raft_msg(msg);
+                // It is safe to forcedly send this triggering message, as it does not represent
+                // new un-admitted memory pressure.
+                self.ctx.global.router.force_send_raft_msg(msg);
             }
         }
     }
@@ -2820,7 +2824,10 @@ impl<'a> StoreMsgHandler<'a> {
                     .pending_msgs
                     .swap_remove_front(|m| m.get_to_peer() == &meta_peer)
                 {
-                    self.ctx.global.router.send_raft_msg(msg);
+                    // It's safe to forcely send since these messages were already admitted and
+                    // stored in pending_msgs.
+                    debug_assert_eq!(new_region_id, msg.get_region_id());
+                    self.ctx.global.router.force_send_raft_msg(msg);
                 }
             }
         }
