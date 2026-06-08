@@ -56,6 +56,7 @@ advertise-addr = "example.com:443"
 status-addr = "example.com:443"
 advertise-status-addr = "example.com:443"
 status-thread-pool-size = 1
+dfs-file-read-concurrency = 32
 max-grpc-send-msg-len = 6291456
 raft-client-grpc-send-msg-buffer = 1263616
 raft-client-queue-size = 1234
