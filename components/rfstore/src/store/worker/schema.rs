@@ -78,8 +78,8 @@ pub struct SchemaRunner {
     router: RaftRouter,
     schema_scheduler: Scheduler<SchemaTask>,
     storage_class_transiting_regions: HashMap<u64, StorageClassTransitingRegion>,
-    // Saved storage-class schema tasks skipped only because the per-store
-    // transiting-region cap was full.
+    // Saved storage-class schema tasks skipped because the per-store
+    // transiting-region cap was full or IA-to-Standard admission saw low space.
     storage_class_pending_regions: HashMap<u64, StorageClassPendingRegion>,
 }
 
@@ -106,6 +106,13 @@ enum UpdateStorageClassResult {
     Timeout,
     Error,
     LowSpace,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandleStorageClassResult {
+    Done,
+    FreedTransitionSlot,
+    KeepPending,
 }
 
 impl UpdateStorageClassResult {
@@ -180,7 +187,12 @@ impl SchemaRunner {
 
     fn handle_storage_class(&mut self, region: metapb::Region, schema_meta: SchemaFileMeta) {
         self.check_storage_class_transiting_regions();
-        if self.handle_storage_class_inner(region, schema_meta) {
+        let region_id = region.get_id();
+        let result = self.handle_storage_class_inner(region, schema_meta);
+        if result != HandleStorageClassResult::KeepPending {
+            self.remove_storage_class_pending_region(region_id);
+        }
+        if result == HandleStorageClassResult::FreedTransitionSlot {
             self.handle_storage_class_pending_regions();
         }
     }
@@ -189,11 +201,8 @@ impl SchemaRunner {
         &mut self,
         region: metapb::Region,
         schema_meta: SchemaFileMeta,
-    ) -> bool {
-        // Return true when this run frees a storage-class transition slot,
-        // so the caller can immediately move one pending region forward.
+    ) -> HandleStorageClassResult {
         let region_id = region.get_id();
-        self.remove_storage_class_pending_region(region_id);
         let tag = self.peer_tag(&region);
         if let Ok(shard) = self
             .kv
@@ -204,7 +213,7 @@ impl SchemaRunner {
             if !schema_file_is_matched_with_meta(schema_file.as_ref(), &schema_meta) {
                 debug!("{} handle storage class: skip, schema file is changed", tag;
                     "schema_meta" => ?schema_meta, "schema_file" => ?schema_file_id);
-                return false;
+                return HandleStorageClassResult::Done;
             }
             if self
                 .storage_class_transiting_regions
@@ -218,12 +227,12 @@ impl SchemaRunner {
                     "{} handle storage class: skip, storage class transition is unresolved",
                     tag
                 );
-                return false;
+                return HandleStorageClassResult::Done;
             }
             if shard_is_matched_with_schema(shard.as_ref(), &schema_meta) {
                 debug!("{} handle storage class: skip, shard is up-to-date", tag;
                     "schema_meta" => ?schema_meta, "checked_ver" => shard.get_checked_schema_ver());
-                return false;
+                return HandleStorageClassResult::Done;
             }
 
             let schema_version = schema_file.as_ref().map_or(0, |x| x.get_version());
@@ -244,7 +253,7 @@ impl SchemaRunner {
                         if !table_inner_keys.is_empty() {
                             // The overlapped keys of tables require exclusive region.
                             self.split_regions_for_tables(&tag, &shard, &region, &table_inner_keys);
-                            return false;
+                            return HandleStorageClassResult::Done;
                         } else if shard_sc_spec.is_specified() {
                             // No table with specified storage class covers this region.
                             expect_sc_spec = Some(StorageClassSpec::default());
@@ -264,11 +273,11 @@ impl SchemaRunner {
                         shard.set_last_transit_storage_class_instant_to_now();
                     }
                     info!("{} update shard storage class spec to {:?}", tag, shard.get_storage_class_spec(); "schema_version" => schema_version);
-                    return false;
+                    return HandleStorageClassResult::Done;
                 }
                 if !schema_file_is_matched_with_meta(shard.get_schema_file().as_ref(), &schema_meta)
                 {
-                    return false;
+                    return HandleStorageClassResult::Done;
                 }
                 let is_ia_to_standard_transition = current.can_be_ia() && !sc_spec.can_be_ia();
                 if is_ia_to_standard_transition && self.kv.is_low_space() {
@@ -283,7 +292,7 @@ impl SchemaRunner {
                     ENGINE_STORAGE_CLASS_TRANSITION_REGION_FINISHED
                         .with_label_values(&[UpdateStorageClassResult::LowSpace.as_str()])
                         .inc();
-                    return false;
+                    return HandleStorageClassResult::KeepPending;
                 }
                 let transition_limiter = self.kv.transition_limiter();
                 let max_regions = transition_limiter.max_regions();
@@ -295,7 +304,7 @@ impl SchemaRunner {
                         "inflight_regions" => self.storage_class_transiting_regions.len(),
                     );
                     self.add_storage_class_pending_region(region_id, region, schema_meta);
-                    return false;
+                    return HandleStorageClassResult::KeepPending;
                 }
                 self.add_storage_class_transiting_region(
                     region_id,
@@ -320,9 +329,9 @@ impl SchemaRunner {
                         region_id,
                         UpdateStorageClassResult::Error,
                     );
-                    return true;
+                    return HandleStorageClassResult::FreedTransitionSlot;
                 }
-                return false;
+                return HandleStorageClassResult::Done;
             } else {
                 debug!("{} handle storage class: skip, no need to update", tag;
                     "schema_meta" => ?schema_meta, "schema_version" => schema_version, "shard.sc_spec" => ?shard_sc_spec);
@@ -332,7 +341,7 @@ impl SchemaRunner {
             info!("{} handle storage class: skip, shard not found/match", tag;
                 "region" => ?region, "schema_meta" => ?schema_meta);
         }
-        false
+        HandleStorageClassResult::Done
     }
 
     fn propose_storage_class_transition(
@@ -511,14 +520,20 @@ impl SchemaRunner {
             let Some(region_id) = self.storage_class_pending_regions.keys().next().copied() else {
                 return;
             };
-            let Some(pending_region) = self.remove_storage_class_pending_region(region_id) else {
+            let Some(pending_region) = self.storage_class_pending_regions.get(&region_id) else {
                 continue;
             };
             // Pending regions are real skipped schema tasks, not only a metric.
             // Once a transition slot is free, run the saved task immediately so
             // progress does not wait for the peer split-check tick to schedule
             // the same region again.
-            self.handle_storage_class_inner(pending_region.region, pending_region.schema_meta);
+            let region = pending_region.region.clone();
+            let schema_meta = pending_region.schema_meta.clone();
+            let result = self.handle_storage_class_inner(region, schema_meta);
+            if result == HandleStorageClassResult::KeepPending {
+                return;
+            }
+            self.remove_storage_class_pending_region(region_id);
         }
     }
 

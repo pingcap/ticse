@@ -975,8 +975,9 @@ Storage class update flow.
   `SchemaTask::StorageClassTransitionApplied`; the schema worker confirms the
   target spec, removes the transiting entry, and immediately drains pending
   regions. IA-to-Standard admission also checks local low-space state before
-  proposing; low-space regions stay pending and are retried by later schema
-  tasks or the timer drain. The worker keeps a local transiting-region map, so
+  proposing. When pending drain sees low space, it leaves the pending entry in
+  place instead of dequeuing it, so later schema tasks or the timer drain retry
+  the same saved context. The worker keeps a local transiting-region map, so
   duplicate tasks for the same region are skipped. A low-frequency timer remains
   both a pending-region retry trigger and a stuck-slot guard that removes entries
   when the configured wait timeout expires.
