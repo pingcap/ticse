@@ -105,6 +105,7 @@ enum UpdateStorageClassResult {
     Success,
     Timeout,
     Error,
+    LowSpace,
 }
 
 impl UpdateStorageClassResult {
@@ -113,6 +114,7 @@ impl UpdateStorageClassResult {
             Self::Success => "success",
             Self::Timeout => "timeout",
             Self::Error => "error",
+            Self::LowSpace => "low_space",
         }
     }
 }
@@ -266,6 +268,21 @@ impl SchemaRunner {
                 }
                 if !schema_file_is_matched_with_meta(shard.get_schema_file().as_ref(), &schema_meta)
                 {
+                    return false;
+                }
+                let is_ia_to_standard_transition = current.can_be_ia() && !sc_spec.can_be_ia();
+                if is_ia_to_standard_transition && self.kv.is_low_space() {
+                    warn!(
+                        "{} handle storage class: skip, low space for IA to Standard transition",
+                        tag;
+                        "available_space" => self.kv.available_space(),
+                        "current_spec" => ?current,
+                        "target_spec" => ?sc_spec,
+                    );
+                    self.add_storage_class_pending_region(region_id, region, schema_meta);
+                    ENGINE_STORAGE_CLASS_TRANSITION_REGION_FINISHED
+                        .with_label_values(&[UpdateStorageClassResult::LowSpace.as_str()])
+                        .inc();
                     return false;
                 }
                 let transition_limiter = self.kv.transition_limiter();
