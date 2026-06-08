@@ -2275,7 +2275,7 @@ mod tests {
             vec![build_error_result_for_test()],
         ));
 
-        assert!(block_on(runner.handle_request()).is_err());
+        let _err = block_on(runner.handle_request()).unwrap_err();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
@@ -2289,7 +2289,7 @@ mod tests {
             vec![build_error_result_for_test()],
         ));
 
-        assert!(block_on(runner.handle_streaming_request()).is_err());
+        let _err = block_on(runner.handle_streaming_request()).unwrap_err();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
