@@ -5119,7 +5119,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git?branch=apiv3#b17ca6f6c011452855be435465a48ebf0b4e45d4"
+source = "git+https://github.com/pingcap/kvproto.git?branch=apiv3#934094768e0f41e66b2a6a7cf4c503b17052a5d8"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -10863,7 +10863,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.4.0"
-source = "git+https://github.com/tikv/client-rust.git?rev=6501047f52f63b86733491d4f9f8ba58f0041417#6501047f52f63b86733491d4f9f8ba58f0041417"
+source = "git+https://github.com/tikv/client-rust.git?rev=acbbb8140c30767c4305cf0e9c1ff8abb98dc7ad#acbbb8140c30767c4305cf0e9c1ff8abb98dc7ad"
 dependencies = [
  "async-recursion 0.3.2",
  "async-trait",
