@@ -545,6 +545,11 @@ impl RaftWorker {
 
     /// return true means channel is disconnected, return outer loop.
     fn receive_msgs(&mut self, inboxes: &mut Inboxes) -> std::result::Result<(), RecvTimeoutError> {
+        fail_point!(
+            "raft_router_before_receive_msgs_store_3",
+            self.ctx.store_id() == 3,
+            |_| Ok(())
+        );
         self.batch_msg_count = 0;
         let res = self.receiver.recv_timeout(Duration::from_millis(10));
         let receive_time = Instant::now_coarse();
