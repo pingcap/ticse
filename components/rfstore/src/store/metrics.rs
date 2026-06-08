@@ -43,7 +43,7 @@ make_static_metric! {
         },
     }
 
-    pub struct RaftRouterDroppedCounterVec: IntGauge {
+    pub struct RaftRouterDroppedCounterVec: IntCounter {
         "type" => {
             full,
             disconnected,
@@ -298,7 +298,7 @@ lazy_static! {
         .unwrap();
 
     pub static ref RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL: RaftRouterDroppedCounterVec =
-        register_static_int_gauge_vec!(
+        register_static_int_counter_vec!(
             RaftRouterDroppedCounterVec,
             "tikv_rfstore_router_raft_message_dropped_total",
             "Total raft messages dropped by the bounded raft router peer channel",
