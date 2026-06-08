@@ -1011,10 +1011,13 @@ impl BlockCacheKey {
 
 const BLOCK_CACHE_KEY_SIZE: usize = std::mem::size_of::<BlockCacheKey>();
 const BLOCK_CACHE_SHARDS_PER_CORE: usize = 64;
+// Account for the `Bytes` handle kept in the cache entry in addition to its
+// payload.
+const BLOCK_CACHE_VALUE_SIZE: usize = std::mem::size_of::<Bytes>();
 
 #[inline]
 fn block_weight(_k: &BlockCacheKey, v: &Bytes) -> usize {
-    BLOCK_CACHE_KEY_SIZE + v.len()
+    BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + v.len()
 }
 
 #[repr(u8)]
@@ -1049,7 +1052,8 @@ impl BlockCache {
                     .shards(block_cache_shards)
                     .weight_capacity(max_capacity)
                     .estimated_items_capacity(
-                        max_capacity as usize / (BLOCK_CACHE_KEY_SIZE + block_size),
+                        max_capacity as usize
+                            / (BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + block_size),
                     )
                     .build()
                     .unwrap();
@@ -1445,6 +1449,19 @@ mod tests {
     fn test_block_cache_set_capacity_rejects_unsupported_modes() {
         let cache = BlockCache::new(BlockCacheType::None, 1024, 16);
         assert!(cache.set_capacity(2048).unwrap_err().contains("disabled"));
+    }
+
+    #[test]
+    fn test_block_weight_counts_bytes_handle() {
+        let key = BlockCacheKey::new(1, 2);
+        let value = Bytes::from_static(b"cached-block");
+        let expected = BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + value.len();
+
+        assert_eq!(block_weight(&key, &value), expected);
+        assert_eq!(
+            quick_cache::Weighter::weight(&BlockWeighter, &key, &value),
+            expected as u64
+        );
     }
 
     #[maybe_async::test]
