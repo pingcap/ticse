@@ -1045,7 +1045,7 @@ Message drop reasons.
 - Paused or full transport channels (backpressure).
 - Bounded raft-message queue pressure in the main router channel. This drop
   path is intentionally limited to `PeerMsg::RaftMessage` and should be
-  diagnosed with `rfstore_raft_router_raft_message_dropped_total`.
+  diagnosed with `tikv_rfstore_router_raft_message_dropped_total`.
 
 Why drops are explicit.
 - Raft correctness requires some messages to be ignored rather than processed.
