@@ -34,6 +34,11 @@ lazy_static! {
     static ref SHARED_THREAD_ARENA_MAP: Mutex<HashMap<String, (u32, u64)>> = Mutex::new(HashMap::new());
 }
 
+// Shared arenas are keyed by thread-name prefix for reuse. Keep a bounded
+// number of idle entries so short-lived prefixes can reuse arenas without
+// allowing the cache to grow without bound.
+const MAX_CACHED_IDLE_SHARED_ARENAS: usize = 64;
+
 /// The struct for tracing the statistic of another thread.
 /// The target pointer should be bound to some TLS of another thread, this
 /// structure is just "peeking" it -- with out modifying.
@@ -154,6 +159,10 @@ pub fn remove_thread_memory_accessor() {
                         *ref_count -= 1;
                     } else {
                         *ref_count = 0;
+                        prune_idle_shared_arenas(
+                            &mut shared_thread_arena_map,
+                            MAX_CACHED_IDLE_SHARED_ARENAS,
+                        );
                     }
                 }
             }
@@ -241,21 +250,20 @@ pub fn iterate_thread_allocation_stats(mut f: impl FnMut(&str, u64, u64)) {
     }
 }
 
-/// Iterate over the allocation stat.
-/// Format of the callback: `(name, allocated, deallocated)`.
+/// Iterate over arena-backed memory stats.
+/// Format of the callback: `(name, resident, mapped, retained)`.
 pub fn iterate_arena_allocation_stats(mut f: impl FnMut(&str, u64, u64, u64)) {
     // Given we have called `epoch::advance()` in `fetch_stats`, we (magically!)
     // skip advancing the epoch here.
-    let shared_arena_map = get_active_shared_arena_stats();
-    let thread_arena_map = THREAD_ARENA_MAP.lock().unwrap();
-    let mut collected = HashMap::<&str, (u64, u64, u64)>::with_capacity(thread_arena_map.len());
-    let mut visited_shared_arenas = HashSet::<u32>::with_capacity(shared_arena_map.len());
-    for (_, (name, index)) in thread_arena_map.iter() {
-        let stats = if let Some(stats) = shared_arena_map.get(index) {
+    let (thread_arenas, active_shared_arenas) = get_arena_stats_snapshot();
+    let mut collected = HashMap::<&str, (u64, u64, u64)>::with_capacity(thread_arenas.len());
+    let mut visited_shared_arenas = HashSet::<u32>::with_capacity(active_shared_arenas.len());
+    for (name, index) in &thread_arenas {
+        let stats = if active_shared_arenas.contains(index) {
             if !visited_shared_arenas.insert(*index) {
                 continue;
             }
-            *stats
+            fetch_arena_stats(*index)
         } else {
             fetch_arena_stats(*index)
         };
@@ -269,18 +277,35 @@ pub fn iterate_arena_allocation_stats(mut f: impl FnMut(&str, u64, u64, u64)) {
     }
 }
 
-/// Returns arena stats for shared arenas that still have active threads.
-fn get_active_shared_arena_stats() -> HashMap<u32, (u64, u64, u64)> {
+/// Returns a consistent snapshot of active thread-arena bindings and the set of
+/// shared arenas that currently have active threads.
+fn get_arena_stats_snapshot() -> (Vec<(String, u32)>, HashSet<u32>) {
     let shared_map = SHARED_THREAD_ARENA_MAP.lock().unwrap();
-    let mut collected = HashMap::<u32, (u64, u64, u64)>::with_capacity(shared_map.len());
+    let thread_arena_map = THREAD_ARENA_MAP.lock().unwrap();
+    let active_shared_arenas = shared_map
+        .values()
+        .filter_map(|(arena_index, ref_count)| (*ref_count > 0).then_some(*arena_index))
+        .collect::<HashSet<_>>();
+    let thread_arenas = thread_arena_map.values().cloned().collect();
+    (thread_arenas, active_shared_arenas)
+}
 
-    for (_, (arena_index, ref_count)) in shared_map.iter() {
-        if *ref_count == 0 {
-            continue;
-        }
-        collected.insert(*arena_index, fetch_arena_stats(*arena_index));
+fn prune_idle_shared_arenas(
+    shared_thread_arena_map: &mut HashMap<String, (u32, u64)>,
+    max_cached_idle_shared_arenas: usize,
+) {
+    let idle_arenas = shared_thread_arena_map
+        .iter()
+        .filter_map(|(thread_name, (_, ref_count))| {
+            (*ref_count == 0).then_some(thread_name.clone())
+        })
+        .collect::<Vec<_>>();
+    let extra_idle_arenas = idle_arenas
+        .len()
+        .saturating_sub(max_cached_idle_shared_arenas);
+    for thread_name in idle_arenas.into_iter().take(extra_idle_arenas) {
+        shared_thread_arena_map.remove(&thread_name);
     }
-    collected
 }
 
 #[allow(clippy::cast_ptr_alignment)]
@@ -298,6 +323,9 @@ extern "C" fn write_cb(printer: *mut c_void, msg: *const c_char) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "mem-profiling")]
+    use std::collections::HashMap;
+
     use crate::{
         add_thread_memory_accessor, imp::THREAD_MEMORY_MAP, remove_thread_memory_accessor,
     };
@@ -519,6 +547,26 @@ mod tests {
             Some((shared_arena, 0))
         );
     }
+
+    #[cfg(feature = "mem-profiling")]
+    #[test]
+    fn test_prune_idle_shared_arenas() {
+        let mut shared_thread_arena_map = HashMap::new();
+        shared_thread_arena_map.insert("active".to_string(), (1, 1));
+        shared_thread_arena_map.insert("idle-1".to_string(), (2, 0));
+        shared_thread_arena_map.insert("idle-2".to_string(), (3, 0));
+        shared_thread_arena_map.insert("idle-3".to_string(), (4, 0));
+        super::prune_idle_shared_arenas(&mut shared_thread_arena_map, 2);
+        assert_eq!(shared_thread_arena_map.len(), 3);
+        assert_eq!(
+            shared_thread_arena_map
+                .values()
+                .filter(|(_, ref_count)| *ref_count == 0)
+                .count(),
+            2
+        );
+        assert_eq!(shared_thread_arena_map.get("active"), Some(&(1, 1)));
+    }
 }
 
 #[cfg(feature = "mem-profiling")]
@@ -644,8 +692,12 @@ mod profiling {
             shared_thread_arena_map.insert(shared_prefix.clone(), (index, 1)); // Initial ref count = 1
             index
         };
-        // Keep one arena-map entry per active thread so shared-arena stats can
-        // reconstruct the total mapped bytes from the per-thread average.
+        super::prune_idle_shared_arenas(
+            &mut shared_thread_arena_map,
+            super::MAX_CACHED_IDLE_SHARED_ARENAS,
+        );
+        // Keep one arena-map entry per active thread so metric collection can
+        // distinguish active shared arenas from idle cached prefixes.
         super::THREAD_ARENA_MAP
             .lock()
             .unwrap()
