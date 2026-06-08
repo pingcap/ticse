@@ -101,6 +101,7 @@ impl CasualRouter for LocalReader {
     }
 }
 
+#[cfg(any(test, feature = "testexport"))]
 impl RaftStoreRouter for LocalReader {
     fn send_raft_msg(&self, msg: RaftMessage) {
         RaftStoreRouter::send_raft_msg(&self.router, msg)
@@ -222,7 +223,7 @@ impl RaftStoreRouter for RaftRouter {
             Err(TrySendError::Full(_)) => {
                 RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.full.inc();
             }
-            Err(TrySendError::Disconnected((_, msg))) => {
+            Err(TrySendError::Disconnected(_)) => {
                 RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL.disconnected.inc();
             }
         }

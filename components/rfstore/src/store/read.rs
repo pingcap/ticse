@@ -1,7 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{num::NonZeroU64, sync::Arc};
+use std::{num::NonZeroU64, ops, sync::Arc};
 
 use crossbeam::atomic::AtomicCell;
 use fail::fail_point;
@@ -249,11 +249,24 @@ impl ReadDelegate {
     }
 }
 
+#[derive(Clone)]
 pub struct LocalReader {
-    store_readers: Arc<papaya::HashMap<u64, Arc<ReadDelegate>>>,
-    pub kv_engine: kvengine::Engine,
+    pub inner: Arc<LocalReaderInner>,
     // A channel to raftstore.
     pub router: RaftRouter,
+}
+
+pub struct LocalReaderInner {
+    store_readers: Arc<papaya::HashMap<u64, Arc<ReadDelegate>>>,
+    pub kv_engine: kvengine::Engine,
+}
+
+impl ops::Deref for LocalReader {
+    type Target = LocalReaderInner;
+
+    fn deref(&self) -> &LocalReaderInner {
+        &self.inner
+    }
 }
 
 impl ReadExecutor for LocalReader {
@@ -286,8 +299,10 @@ impl LocalReader {
         router: RaftRouter,
     ) -> Self {
         LocalReader {
-            store_readers,
-            kv_engine,
+            inner: Arc::new(LocalReaderInner {
+                store_readers,
+                kv_engine,
+            }),
             router,
         }
     }
@@ -448,16 +463,6 @@ impl LocalReader {
     pub fn read(&self, read_id: Option<ThreadReadId>, req: RaftCmdRequest, cb: Callback) {
         self.propose_raft_command(read_id, req, TraceContext::default(), cb);
         maybe_tls_local_read_metrics_flush();
-    }
-}
-
-impl Clone for LocalReader {
-    fn clone(&self) -> Self {
-        LocalReader {
-            store_readers: self.store_readers.clone(),
-            kv_engine: self.kv_engine.clone(),
-            router: self.router.clone(),
-        }
     }
 }
 
