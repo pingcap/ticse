@@ -514,6 +514,16 @@ impl EngineCore {
         self.engine_id.load(Ordering::Acquire)
     }
 
+    pub fn block_cache_capacity(&self) -> Option<u64> {
+        self.cache.capacity()
+    }
+
+    pub fn set_block_cache_capacity(&self, capacity: u64) -> Result<()> {
+        self.cache
+            .set_capacity(capacity)
+            .map_err(|err| box_err!("{}", err))
+    }
+
     // This method is also used by native-br for cluster restore.
     pub fn read_meta(
         meta_iter: &mut impl MetaIterator,

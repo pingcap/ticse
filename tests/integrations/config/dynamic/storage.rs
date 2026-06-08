@@ -37,6 +37,7 @@ fn test_storage_cfg_update_txn_file_lock_limit() {
     cfg_controller.register(
         Module::Storage,
         Box::new(StorageConfigManger::new(
+            storage.get_engine(),
             storage.get_concurrency_manager(),
             Arc::new(IoRateLimiter::new_for_test()),
             scheduler.clone(),
