@@ -228,7 +228,8 @@ impl<T> LooseBoundedSender<T> {
     #[inline]
     pub fn force_send(&self, t: T) -> Result<(), SendError<T>> {
         if self.limit > 0 {
-            self.tried_cnt.set(self.tried_cnt.get() + 1);
+            let cnt = self.tried_cnt.get();
+            self.tried_cnt.set(cnt + 1);
         }
         self.sender.send(t)
     }
@@ -275,7 +276,7 @@ impl<T> Clone for LooseBoundedSender<T> {
     fn clone(&self) -> LooseBoundedSender<T> {
         LooseBoundedSender {
             sender: self.sender.clone(),
-            tried_cnt: Cell::new(self.tried_cnt.get()),
+            tried_cnt: self.tried_cnt.clone(),
             limit: self.limit,
         }
     }
