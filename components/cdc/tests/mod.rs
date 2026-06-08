@@ -23,7 +23,7 @@ use kvproto::{
         ChangeDataClient, ChangeDataEvent, ChangeDataRequest, Event_oneof_event, EventLogType,
     },
     kvrpcpb::{PrewriteRequestPessimisticAction::*, *},
-    metapb::RegionEpoch,
+    metapb::{self, RegionEpoch},
     tikvpb::TikvClient,
 };
 use online_config::OnlineConfig;
@@ -37,7 +37,9 @@ use tikv::config::{CdcConfig, TikvConfig};
 use tikv_util::{
     Either, HandyRwLock,
     config::ReadableDuration,
-    debug, warn,
+    debug,
+    time::InstantExt,
+    warn,
     worker::{Runnable, Scheduler},
 };
 use txn_types::TimeStamp;
@@ -172,9 +174,42 @@ fn create_event_feed(
 }
 
 pub fn get_ready_region(suite: &mut TestSuite, key: &[u8]) -> kvproto::metapb::Region {
-    let region = suite.cluster.get_region(key);
-    suite.cluster.wait_region_info_ready(&region);
+    let (region, _leader) = get_stable_region_and_leader(suite, key);
     region
+}
+
+pub fn get_stable_region_and_leader(
+    suite: &mut TestSuite,
+    key: &[u8],
+) -> (metapb::Region, metapb::Peer) {
+    let mut region = suite.cluster.get_region(key);
+    let mut leader = suite.cluster.leader_of_region(region.get_id());
+    let timer = Instant::now();
+    while timer.saturating_elapsed() < Duration::from_secs(10) {
+        if let Some(curr_leader) = leader.take() {
+            sleep_ms(100);
+            let next_region = suite.cluster.get_region(key);
+            let next_leader = suite.cluster.leader_of_region(next_region.get_id());
+            if region.get_id() == next_region.get_id()
+                && region.get_region_epoch() == next_region.get_region_epoch()
+                && Some(&curr_leader) == next_leader.as_ref()
+            {
+                suite.cluster.wait_region_info_ready(&next_region);
+                return (next_region, curr_leader);
+            }
+            region = next_region;
+            leader = next_leader;
+        } else {
+            sleep_ms(100);
+            region = suite.cluster.get_region(key);
+            leader = suite.cluster.leader_of_region(region.get_id());
+        }
+    }
+
+    panic!(
+        "timed out waiting for region containing {:?} to stabilize; last region = {:?}, last leader = {:?}",
+        key, region, leader
+    );
 }
 
 /// Retries a CDC subscribe until the stream emits `Initialized`, tolerating

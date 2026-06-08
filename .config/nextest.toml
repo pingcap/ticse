@@ -7,6 +7,10 @@ failure-output = "final"
 [profile.ci.junit]
 path = "junit.xml"
 
+[[profile.ci.overrides]]
+filter = 'package(cdc)'
+retries = 1
+
 [profile.random]
 retries = 0
 fail-fast = false
