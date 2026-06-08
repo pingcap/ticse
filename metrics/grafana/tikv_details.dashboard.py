@@ -7844,8 +7844,8 @@ def Memory() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Mapped Allocation per Thread",
-                description=None,
+                title="Mapped Allocation per Thread Group",
+                description="Arena-backed jemalloc mapped bytes attributed by thread name. Shared arenas are reported once per active thread group, not per thread.",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 targets=[
                     target(

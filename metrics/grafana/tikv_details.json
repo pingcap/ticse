@@ -74462,7 +74462,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": null,
+          "description": "Arena-backed jemalloc mapped bytes attributed by thread name. Shared arenas are reported once per active thread group, not per thread.",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -74549,7 +74549,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "Mapped Allocation per Thread",
+          "title": "Mapped Allocation per Thread Group",
           "tooltip": {
             "msResolution": true,
             "shared": true,

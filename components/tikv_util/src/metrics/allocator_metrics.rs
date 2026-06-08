@@ -29,7 +29,7 @@ impl AllocStatsCollector {
         let thread_stats = IntGaugeVec::new(
             Opts::new(
                 "allocator_thread_stats",
-                "The allocation statistic for threads.",
+                "Arena-backed allocator stats attributed by thread name. Shared arenas are reported once per active thread group.",
             )
             .namespace(ns.clone()),
             &["type", "thread_name"],
