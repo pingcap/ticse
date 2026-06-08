@@ -149,7 +149,6 @@ pub struct Config {
 
     /// Maximum concurrent /dfs/<file_id> requests served by the status server.
     /// When exhausted, new requests get 503 and the client falls back.
-    #[online_config(skip)]
     pub dfs_file_read_concurrency: usize,
 
     pub max_grpc_send_msg_len: i32,

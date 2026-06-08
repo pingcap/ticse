@@ -11,7 +11,10 @@ use std::{
     net::SocketAddr,
     ops,
     str::{self, FromStr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -98,10 +101,7 @@ use tikv_util::{
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     runtime::{Builder, Runtime},
-    sync::{
-        Semaphore,
-        oneshot::{self, Receiver, Sender},
-    },
+    sync::oneshot::{self, Receiver, Sender},
     task::JoinSet,
 };
 use txn_types::TsSet;
@@ -2166,17 +2166,23 @@ impl StatusServer {
                 "failed to get tokio runtime handle",
             ));
         }
-        let _permit = match ctx.dfs_file_read_semaphore.try_acquire() {
-            Err(_) => {
-                DFS_FILE_READ_SEMAPHORE_REJECTED_TOTAL.inc();
-                warn!("too many concurrent DFS file read requests");
-                return Ok(make_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "too many concurrent DFS file read requests",
-                ));
-            }
-            Ok(permit) => permit,
-        };
+        let cur = ctx.dfs_file_read_inflight.fetch_add(1, Ordering::AcqRel);
+        let limit = ctx
+            .cfg_controller
+            .get_current()
+            .server
+            .dfs_file_read_concurrency;
+        if cur >= limit {
+            ctx.dfs_file_read_inflight.fetch_sub(1, Ordering::Release);
+            DFS_FILE_READ_SEMAPHORE_REJECTED_TOTAL.inc();
+            warn!("too many concurrent DFS file read requests";
+                "in_flight" => cur + 1, "limit" => limit);
+            return Ok(make_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many concurrent DFS file read requests",
+            ));
+        }
+        let _guard = DfsFileReadInflightGuard(&ctx.dfs_file_read_inflight);
         let start = Instant::now_coarse();
         let handle = handle_res.unwrap();
         let engine = ctx.kvengine.clone();
@@ -3420,18 +3426,13 @@ impl StatusServer {
         let encryption_conf_change_mgr =
             EncryptionConfChangeManager::new(self.pd_client.clone(), owner_check);
 
-        let dfs_file_read_concurrency = self
-            .cfg_controller
-            .get_current()
-            .server
-            .dfs_file_read_concurrency;
         let ctx_inner = StatusContextInner {
             security_config: self.security_config.clone(),
             cfg_controller: self.cfg_controller.clone(),
             kvengine: self.kvengine.clone(),
             rfengine: self.rfengine.clone(),
             concurrency_manager: self.concurrency_manager.clone(),
-            dfs_file_read_semaphore: Semaphore::new(dfs_file_read_concurrency),
+            dfs_file_read_inflight: AtomicUsize::new(0),
             stores_info: Arc::new(StoresInfo::new(self.pd_client.clone())),
             thread_pool: self.thread_pool.handle().clone(),
             region_info_accessor: self.region_info_accessor.clone(),
@@ -3722,13 +3723,21 @@ impl StatusServer {
     }
 }
 
+struct DfsFileReadInflightGuard<'a>(&'a AtomicUsize);
+
+impl Drop for DfsFileReadInflightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 struct StatusContextInner {
     security_config: Arc<SecurityConfig>,
     cfg_controller: ConfigController,
     kvengine: kvengine::Engine,
     rfengine: RfEngine,
     concurrency_manager: ConcurrencyManager,
-    dfs_file_read_semaphore: Semaphore,
+    dfs_file_read_inflight: AtomicUsize,
     stores_info: Arc<StoresInfo>,
     thread_pool: tokio::runtime::Handle,
     region_info_accessor: RegionInfoAccessor,
