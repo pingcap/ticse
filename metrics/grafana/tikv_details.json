@@ -26540,7 +26540,7 @@
               "instant": false,
               "interval": "",
               "intervalFactor": 1,
-              "legendFormat": "{{type}} {{$additional_groupby}}",
+              "legendFormat": "router_{{type}} {{$additional_groupby}}",
               "metric": "",
               "query": "sum(rate(\n    tikv_rfstore_router_raft_message_dropped_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (type, $additional_groupby) ",
               "refId": "",
