@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     cmp,
@@ -130,6 +131,10 @@ impl CfTableCore {
 
     pub fn size(&self) -> u64 {
         self.tbls.iter().map(|t| t.size() as u64).sum()
+    }
+
+    pub fn skip_list_entries(&self) -> usize {
+        self.tbls.iter().map(|t| t.skip_list_entries()).sum()
     }
 
     pub fn skip_list_size(&self) -> usize {

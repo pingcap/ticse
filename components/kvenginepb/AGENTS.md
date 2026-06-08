@@ -1,10 +1,10 @@
 # AGENTS.md
 
-`kvenginepb` sits inside the TiKV workspace (`../..`). Root files `Cargo.toml` and `build.rs` define the crate and wire up code generation; `src/*.proto` are the canonical schemas, while their generated `*.rs` siblings plus `lib.rs` expose the Rust API.
+`kvenginepb` sits inside the Cloud Storage Engine workspace (`../..`). Root files `Cargo.toml` and `build.rs` define the crate and wire up code generation; `src/*.proto` are the canonical schemas, while their generated `*.rs` siblings plus `lib.rs` expose the Rust API.
 
 ## Guidelines
 
-- Never modify generated `.rs` files directly -- change the `.proto`, then rebuild using `cargo build -p kvenginepb` in the TiKV workspace.
+- Never modify generated `.rs` files directly -- change the `.proto`, then rebuild using `cargo build -p kvenginepb` in the Cloud Storage Engine workspace.
 
 - Generated Rust code are very long. Prefer reading from protobuf definition files instead, unless you want to debug generated code.
 

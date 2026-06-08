@@ -1,3 +1,5 @@
+// Copyright 2025 PingCAP, Inc.
+
 use std::{
     fs,
     io::BufRead,

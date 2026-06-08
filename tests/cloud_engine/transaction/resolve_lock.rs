@@ -1,12 +1,18 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::{thread, time::Duration};
 
 use bytes::Bytes;
 use kvproto::kvrpcpb;
-use test_cloud_server::{ServerCluster, client::TxnMutations, util::Mutation};
+use test_cloud_server::{
+    ServerCluster,
+    client::{ClusterClient, PrewriteExt, TxnMutations},
+    util::Mutation,
+};
 use tikv_util::time::Instant;
+use txn_types::WriteType;
 
+use super::helper::*;
 use crate::{alloc_node_id_vec, i_to_key, i_to_val};
 
 #[test]
@@ -81,6 +87,471 @@ fn test_resolve_lock() {
         handle.join().unwrap();
         client.verify_data_with_ref_store();
     }
+
+    cluster.stop();
+}
+
+#[test]
+fn test_resolve_lock_batch_handles_multiple_shared_holders_on_same_key() {
+    test_util::init_log_for_test();
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let key = i_to_key(40);
+    let pk1 = i_to_key(41);
+    let pk2 = i_to_key(42);
+
+    let start_ts_1 = client.get_ts();
+    let for_update_ts_1 = client.get_ts();
+    client
+        .kv_pessimistic_lock(
+            pk1.clone().into(),
+            vec![pk1.clone().into()],
+            start_ts_1,
+            3000,
+            for_update_ts_1,
+            None,
+        )
+        .unwrap();
+    client
+        .kv_shared_pessimistic_lock(
+            pk1.clone().into(),
+            vec![key.clone().into()],
+            start_ts_1,
+            3000,
+            for_update_ts_1,
+            None,
+        )
+        .unwrap();
+    let mut txn_1 = client.begin_transaction(Some(start_ts_1));
+    client
+        .kv_prewrite_ext(
+            pk1.clone().into(),
+            Some(&vec![key.clone().into()]),
+            TxnMutations::from_normal(vec![
+                new_lock_mutation(pk1.clone()),
+                new_shared_lock_mutation(key.clone()),
+            ]),
+            &mut txn_1,
+            PrewriteExt {
+                for_update_ts: for_update_ts_1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let start_ts_2 = client.get_ts();
+    let for_update_ts_2 = client.get_ts();
+    client
+        .kv_pessimistic_lock(
+            pk2.clone().into(),
+            vec![pk2.clone().into()],
+            start_ts_2,
+            3000,
+            for_update_ts_2,
+            None,
+        )
+        .unwrap();
+    client
+        .kv_shared_pessimistic_lock(
+            pk2.clone().into(),
+            vec![key.clone().into()],
+            start_ts_2,
+            3000,
+            for_update_ts_2,
+            None,
+        )
+        .unwrap();
+    let mut txn_2 = client.begin_transaction(Some(start_ts_2));
+    client
+        .kv_prewrite_ext(
+            pk2.clone().into(),
+            Some(&vec![key.clone().into()]),
+            TxnMutations::from_normal(vec![
+                new_lock_mutation(pk2.clone()),
+                new_shared_lock_mutation(key.clone()),
+            ]),
+            &mut txn_2,
+            PrewriteExt {
+                for_update_ts: for_update_ts_2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let commit_ts_1 = client.get_ts();
+    let rollback_ts_2 = txn_types::TimeStamp::zero();
+    client
+        .kv_resolve_lock_batch(
+            &key,
+            &[(start_ts_1, commit_ts_1), (start_ts_2, rollback_ts_2)],
+        )
+        .unwrap();
+
+    must_unlocked(&mut client, &key);
+    must_written_with_properties(&mut client, &key, start_ts_1, commit_ts_1, WriteType::Lock);
+    must_written_with_properties(
+        &mut client,
+        &key,
+        start_ts_2,
+        start_ts_2,
+        WriteType::Rollback,
+    );
+
+    cluster.stop();
+}
+
+#[test]
+fn test_resolve_lock_mixed_put_primary_and_shared_secondary() {
+    test_util::init_log_for_test();
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let primary_key = i_to_key(50);
+    let shared_key = i_to_key(51);
+    let value = vec![b'v'; 512];
+
+    let start_ts = client.get_ts();
+    let for_update_ts = client.get_ts();
+    client
+        .kv_pessimistic_lock(
+            primary_key.clone().into(),
+            vec![primary_key.clone().into()],
+            start_ts,
+            3000,
+            for_update_ts,
+            None,
+        )
+        .unwrap();
+    client
+        .kv_shared_pessimistic_lock(
+            primary_key.clone().into(),
+            vec![shared_key.clone().into()],
+            start_ts,
+            3000,
+            for_update_ts,
+            None,
+        )
+        .unwrap();
+
+    let mut txn = client.begin_transaction(Some(start_ts));
+    client
+        .kv_prewrite_ext(
+            primary_key.clone().into(),
+            Some(&vec![shared_key.clone().into()]),
+            TxnMutations::from_normal(vec![
+                new_put_mutation(primary_key.clone(), value),
+                new_shared_lock_mutation(shared_key.clone()),
+            ]),
+            &mut txn,
+            PrewriteExt {
+                for_update_ts,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let commit_ts = client.get_ts();
+    client
+        .kv_resolve_lock_batch(&primary_key, &[(start_ts, commit_ts)])
+        .unwrap();
+
+    must_unlocked(&mut client, &primary_key);
+    must_unlocked(&mut client, &shared_key);
+    must_written_with_properties(
+        &mut client,
+        &primary_key,
+        start_ts,
+        commit_ts,
+        WriteType::Put,
+    );
+    must_written_with_properties(
+        &mut client,
+        &shared_key,
+        start_ts,
+        commit_ts,
+        WriteType::Lock,
+    );
+
+    cluster.stop();
+}
+
+#[test]
+fn test_resolve_lock_mixed_delete_primary_and_shared_secondary() {
+    test_util::init_log_for_test();
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let primary_key = i_to_key(52);
+    let shared_key = i_to_key(53);
+
+    let start_ts = client.get_ts();
+    let for_update_ts = client.get_ts();
+    client
+        .kv_pessimistic_lock(
+            primary_key.clone().into(),
+            vec![primary_key.clone().into()],
+            start_ts,
+            3000,
+            for_update_ts,
+            None,
+        )
+        .unwrap();
+    client
+        .kv_shared_pessimistic_lock(
+            primary_key.clone().into(),
+            vec![shared_key.clone().into()],
+            start_ts,
+            3000,
+            for_update_ts,
+            None,
+        )
+        .unwrap();
+
+    let mut txn = client.begin_transaction(Some(start_ts));
+    client
+        .kv_prewrite_ext(
+            primary_key.clone().into(),
+            Some(&vec![shared_key.clone().into()]),
+            TxnMutations::from_normal(vec![
+                new_delete_mutation(primary_key.clone()),
+                new_shared_lock_mutation(shared_key.clone()),
+            ]),
+            &mut txn,
+            PrewriteExt {
+                for_update_ts,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let commit_ts = client.get_ts();
+    client
+        .kv_resolve_lock_batch(&primary_key, &[(start_ts, commit_ts)])
+        .unwrap();
+
+    must_unlocked(&mut client, &primary_key);
+    must_unlocked(&mut client, &shared_key);
+    must_written_with_properties(
+        &mut client,
+        &primary_key,
+        start_ts,
+        commit_ts,
+        WriteType::Delete,
+    );
+    must_written_with_properties(
+        &mut client,
+        &shared_key,
+        start_ts,
+        commit_ts,
+        WriteType::Lock,
+    );
+
+    cluster.stop();
+}
+
+fn send_async_region_resolve_lock(
+    client: &mut ClusterClient,
+    representative_key: &[u8],
+    start_ts: u64,
+    commit_ts: Option<u64>,
+) {
+    let region = client.get_region_by_key(representative_key);
+    let ctx = client.new_rpc_ctx(region.id, representative_key).unwrap();
+    let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
+
+    let txn_info = kvrpcpb::TxnInfo {
+        txn: start_ts,
+        status: commit_ts.unwrap_or_default(),
+        ..Default::default()
+    };
+    let mut req = kvrpcpb::ResolveLockRequest::default();
+    req.set_context(ctx);
+    req.set_is_async(true);
+    req.set_txn_infos(vec![txn_info].into());
+
+    let resp = kv_client.kv_resolve_lock(&req).unwrap();
+    assert!(
+        !resp.has_region_error() && !resp.has_error(),
+        "resp {:?}",
+        resp
+    );
+}
+
+fn wait_until_no_locks_in_range(client: &mut ClusterClient, start_key: &[u8], end_key: &[u8]) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let max_ts = client.get_ts();
+        let locks = scan_locks_in_range(client, start_key, end_key, max_ts.into_inner(), 100);
+        if locks.is_empty() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "locks are not cleared before timeout: {:?}",
+            locks
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn scan_locks_in_range(
+    client: &mut ClusterClient,
+    start_key: &[u8],
+    end_key: &[u8],
+    max_ts: u64,
+    limit: u32,
+) -> Vec<kvrpcpb::LockInfo> {
+    let region = client.get_region_by_key(start_key);
+    let ctx = client.new_rpc_ctx(region.id, start_key).unwrap();
+    let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
+
+    let mut req = kvrpcpb::ScanLockRequest::default();
+    req.set_context(ctx);
+    req.set_start_key(start_key.to_vec());
+    req.set_end_key(end_key.to_vec());
+    req.set_max_version(max_ts);
+    req.set_limit(limit);
+
+    let mut resp = kv_client.kv_scan_lock(&req).unwrap();
+    assert!(
+        !resp.has_region_error() && !resp.has_error(),
+        "resp {:?}",
+        resp
+    );
+    resp.take_locks().into_vec()
+}
+
+#[test]
+fn test_async_region_resolve_lock_merges_requests() {
+    test_util::init_log_for_test();
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
+    cluster.wait_region_replicated(&[], 3);
+    let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let key_commit = i_to_key(1);
+    let key_rollback = i_to_key(2);
+    let key_pending = i_to_key(3);
+
+    let start_ts_commit = client.get_ts();
+    let commit_ts = client.get_ts();
+    let commit_txn = TxnMutations::from_normal(vec![Mutation {
+        key: Bytes::from(key_commit.clone()),
+        value: Bytes::from(i_to_val(1)),
+        op: kvrpcpb::Op::Put,
+        assertion: kvrpcpb::Assertion::None,
+    }]);
+    client
+        .kv_prewrite_with_retry(commit_txn.primary(), None, commit_txn, start_ts_commit)
+        .expect("kv_prewrite");
+
+    let start_ts_rollback = client.get_ts();
+    let rollback_txn = TxnMutations::from_normal(vec![Mutation {
+        key: Bytes::from(key_rollback.clone()),
+        value: Bytes::from(i_to_val(2)),
+        op: kvrpcpb::Op::Put,
+        assertion: kvrpcpb::Assertion::None,
+    }]);
+    client
+        .kv_prewrite_with_retry(
+            rollback_txn.primary(),
+            None,
+            rollback_txn,
+            start_ts_rollback,
+        )
+        .expect("kv_prewrite");
+
+    let start_ts_pending = client.get_ts();
+    let pending_txn = TxnMutations::from_normal(vec![Mutation {
+        key: Bytes::from(key_pending.clone()),
+        value: Bytes::from(i_to_val(3)),
+        op: kvrpcpb::Op::Put,
+        assertion: kvrpcpb::Assertion::None,
+    }]);
+    client
+        .kv_prewrite_with_retry(pending_txn.primary(), None, pending_txn, start_ts_pending)
+        .expect("kv_prewrite");
+
+    let max_ts = client.get_ts();
+    let locks = scan_locks_in_range(
+        &mut client,
+        &i_to_key(0),
+        &i_to_key(10),
+        max_ts.into_inner(),
+        100,
+    );
+    assert_eq!(locks.len(), 3, "should find three locks before resolve");
+
+    send_async_region_resolve_lock(
+        &mut client,
+        &key_commit,
+        start_ts_commit.into_inner(),
+        Some(commit_ts.into_inner()),
+    );
+    send_async_region_resolve_lock(
+        &mut client,
+        &key_rollback,
+        start_ts_rollback.into_inner(),
+        None,
+    );
+
+    // `scan_lock` uses a half-open key range [start_key, end_key), so this
+    // waits for the commit and rollback transactions but excludes key_pending.
+    wait_until_no_locks_in_range(&mut client, &i_to_key(0), &i_to_key(3));
+
+    // Verify LOCK CF directly: only the transaction that was not included in
+    // the async resolve requests should still have a lock.
+    let max_ts = client.get_ts();
+    let locks = scan_locks_in_range(
+        &mut client,
+        &i_to_key(0),
+        &i_to_key(10),
+        max_ts.into_inner(),
+        100,
+    );
+    assert_eq!(locks.len(), 1, "only the unresolved txn should remain");
+    assert_eq!(
+        locks[0].get_key(),
+        key_pending,
+        "the remaining lock should be on the txn without resolve request"
+    );
+    assert_eq!(
+        locks[0].get_lock_version(),
+        start_ts_pending.into_inner(),
+        "the remaining lock should belong to the txn without resolve request"
+    );
+
+    // Verify user-visible MVCC results as a supplement to the LOCK CF check
+    // above. `get_key_version` observes committed writes, not remaining locks.
+    assert_eq!(
+        client
+            .get_key_version(&key_commit, u64::MAX)
+            .expect("get committed key should succeed"),
+        Some(i_to_val(1))
+    );
+    assert_eq!(
+        client
+            .get_key_version(&key_rollback, u64::MAX)
+            .expect("get rolled back key should succeed"),
+        None
+    );
+    assert_eq!(
+        client
+            .get_key_version(&key_pending, u64::MAX)
+            .expect("get unresolved key should succeed"),
+        None
+    );
 
     cluster.stop();
 }

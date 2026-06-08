@@ -1,5 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 // #[PerformanceCriticalPath]
 //! Commands used in the transaction system
 #[macro_use]
@@ -17,6 +17,7 @@ pub(crate) mod pessimistic_rollback;
 pub(crate) mod pessimistic_rollback_read_phase;
 pub(crate) mod prewrite;
 pub(crate) mod resolve_lock;
+pub(crate) mod resolve_lock_async;
 pub(crate) mod resolve_lock_lite;
 pub(crate) mod resolve_lock_readphase;
 pub(crate) mod rollback;
@@ -48,10 +49,11 @@ pub use pessimistic_rollback::PessimisticRollback;
 pub use pessimistic_rollback_read_phase::PessimisticRollbackReadPhase;
 pub use prewrite::{Prewrite, PrewritePessimistic, one_pc_commit};
 pub use resolve_lock::{RESOLVE_LOCK_BATCH_SIZE, ResolveLock};
+pub use resolve_lock_async::ResolveLockAsync;
 pub use resolve_lock_lite::ResolveLockLite;
 pub use resolve_lock_readphase::ResolveLockReadPhase;
 pub use rollback::Rollback;
-use tikv_util::deadline::Deadline;
+use tikv_util::{Either, deadline::Deadline};
 use tracker::RequestType;
 pub use txn_heart_beat::TxnHeartBeat;
 use txn_types::{Key, Mutation as TxnMutation, TimeStamp, Value, Write};
@@ -97,6 +99,7 @@ pub enum Command {
     CheckTxnStatus(CheckTxnStatus),
     CheckSecondaryLocks(CheckSecondaryLocks),
     ResolveLockReadPhase(ResolveLockReadPhase),
+    ResolveLockAsync(ResolveLockAsync),
     ResolveLock(ResolveLock),
     ResolveLockLite(ResolveLockLite),
     Pause(Pause),
@@ -222,6 +225,18 @@ impl From<PrewriteRequest> for TypedCommand<PrewriteResult> {
             None
         };
         if for_update_ts == 0 {
+            // Disallow skip_constraint_check for optimistic transactions
+            let mut skip_constraint_check = req.get_skip_constraint_check();
+            if skip_constraint_check {
+                warn!(
+                    "skip_constraint_check is not allowed for optimistic transactions; \
+                     start_ts={}",
+                    req.get_start_version()
+                );
+                // Override the flag to false for optimistic transactions
+                skip_constraint_check = false;
+            }
+
             Prewrite::new(
                 req.take_mutations()
                     .into_iter()
@@ -230,7 +245,7 @@ impl From<PrewriteRequest> for TypedCommand<PrewriteResult> {
                 primary_lock,
                 req.get_start_version().into(),
                 req.get_lock_ttl(),
-                req.get_skip_constraint_check(),
+                skip_constraint_check,
                 req.get_txn_size(),
                 req.get_min_commit_ts().into(),
                 req.get_max_commit_ts().into(),
@@ -287,9 +302,10 @@ impl From<PessimisticLockRequest> for TypedCommand<StorageResult<PessimisticLock
             .take_mutations()
             .into_iter()
             .map(|x| match x.get_op() {
-                Op::PessimisticLock => (
+                Op::PessimisticLock | Op::SharedPessimisticLock => (
                     key_rewriter.encode_txn_key(&ctx, x.get_key()),
                     x.get_assertion() == Assertion::NotExist,
+                    x.get_op() == Op::SharedPessimisticLock,
                 ),
                 _ => panic!("mismatch Op in pessimistic lock mutations"),
             })
@@ -477,10 +493,16 @@ impl From<ResolveLockRequest> for TypedCommand<()> {
                 .map(|info| (info.txn.into(), info.status.into()))
                 .collect()
         };
-        if !txn_file_status.is_empty() {
-            ResolveLock::new(txn_status, None, vec![], txn_file_status, ctx)
+        let is_async_region_level_resolve = req.get_is_async()
+            && resolve_keys.is_empty()
+            && !req.get_is_txn_file()
+            && txn_file_status.is_empty();
+        if is_async_region_level_resolve {
+            ResolveLockAsync::new(txn_status, ctx)
+        } else if !txn_file_status.is_empty() {
+            ResolveLock::new(txn_status, None, vec![], txn_file_status, false, ctx)
         } else if resolve_keys.is_empty() && !req.get_is_txn_file() {
-            ResolveLockReadPhase::new(txn_status, None, ctx)
+            ResolveLockReadPhase::new(txn_status, None, false, ctx)
         } else {
             let start_ts: TimeStamp = req.get_start_version().into();
             assert!(!start_ts.is_zero());
@@ -536,6 +558,7 @@ pub struct WriteResult {
     pub pr: ProcessResult,
     pub lock_info: Vec<WriteResultLockInfo>,
     pub released_locks: ReleasedLocks,
+    pub new_acquired_locks: Vec<LockInfo>,
     pub lock_guards: Vec<KeyHandleGuard>,
     pub response_policy: ResponsePolicy,
     /// The txn status that can be inferred by the successful writing. This will
@@ -553,6 +576,8 @@ pub struct WriteResultLockInfo {
     pub lock_info_pb: LockInfo,
     pub parameters: PessimisticLockParameters,
     pub hash_for_latch: u64,
+    /// Whether the pending request is trying to acquire a shared lock.
+    pub is_shared_lock_request: bool,
     /// If a request is woken up after waiting for some lock, and it encounters
     /// another lock again after resuming, this field will carry the token
     /// that was already allocated before.
@@ -568,6 +593,7 @@ impl WriteResultLockInfo {
         parameters: PessimisticLockParameters,
         key: Key,
         should_not_exist: bool,
+        is_shared_lock_request: bool,
     ) -> Self {
         let lock = lock_manager::LockDigest {
             ts: lock_info_pb.get_lock_version().into(),
@@ -581,6 +607,7 @@ impl WriteResultLockInfo {
             lock_info_pb,
             parameters,
             hash_for_latch,
+            is_shared_lock_request,
             lock_wait_token: LockWaitToken(None),
             req_states: None,
         }
@@ -624,29 +651,21 @@ type LockWritesVals = (
 pub(crate) async fn find_mvcc_infos_by_key<S: Snapshot>(
     reader: &mut SnapshotReader<S>,
     key: &Key,
-    mut ts: TimeStamp,
+    ts: TimeStamp,
 ) -> Result<LockWritesVals> {
-    let mut writes = vec![];
     let mut values = vec![];
-    let lock = reader.load_lock(key)?;
-    if let Some(reader) = reader.cloud_reader.as_mut() {
-        writes = reader.scan_write_for_key(key, ts)?;
-        writes.extend(reader.get_extras(key));
-    } else {
-        loop {
-            let opt = reader.seek_write(key, ts).await?;
-            match opt {
-                Some((commit_ts, write)) => {
-                    writes.push((commit_ts, write));
-                    if commit_ts.is_zero() {
-                        break;
-                    }
-                    ts = commit_ts.prev();
-                }
-                None => break,
-            };
-        }
-    }
+    let lock = reader
+        .load_lock(key)?
+        .and_then(|lock_or_shared| match lock_or_shared {
+            Either::Left(lock) => Some(lock),
+            // This debug surface returns one representative holder for shared locks.
+            Either::Right(mut shared_locks) => {
+                let first_ts = shared_locks.iter_ts().next().cloned();
+                first_ts.and_then(|ts| shared_locks.get_lock(&ts).ok().flatten().cloned())
+            }
+        });
+    let mut writes = reader.cloud_reader.scan_write_for_key(key, ts).await?;
+    writes.extend(reader.cloud_reader.get_extras(key)?);
     for (ts, v) in reader.scan_values_in_default(key)? {
         values.push((ts, v));
     }
@@ -666,7 +685,9 @@ pub trait CommandExt: Display {
 
     fn deadline(&self) -> Deadline;
 
-    fn incr_cmd_metric(&self);
+    fn incr_cmd_metric(&self) {
+        metrics::KV_COMMAND_COUNTER_VEC_STATIC.get(self.tag()).inc();
+    }
 
     fn ts(&self) -> TimeStamp {
         TimeStamp::zero()
@@ -756,6 +777,7 @@ impl Command {
             Command::CheckTxnStatus(t) => t,
             Command::CheckSecondaryLocks(t) => t,
             Command::ResolveLockReadPhase(t) => t,
+            Command::ResolveLockAsync(t) => t,
             Command::ResolveLock(t) => t,
             Command::ResolveLockLite(t) => t,
             Command::Pause(t) => t,
@@ -780,6 +802,7 @@ impl Command {
             Command::CheckTxnStatus(t) => t,
             Command::CheckSecondaryLocks(t) => t,
             Command::ResolveLockReadPhase(t) => t,
+            Command::ResolveLockAsync(t) => t,
             Command::ResolveLock(t) => t,
             Command::ResolveLockLite(t) => t,
             Command::Pause(t) => t,
@@ -797,6 +820,7 @@ impl Command {
     ) -> Result<ProcessResult> {
         match self {
             Command::ResolveLockReadPhase(t) => t.process_read(snapshot, statistics).await,
+            Command::ResolveLockAsync(t) => t.process_read(snapshot, statistics).await,
             Command::MvccByKey(t) => t.process_read(snapshot, statistics).await,
             Command::MvccByStartTs(t) => t.process_read(snapshot, statistics).await,
             Command::PessimisticRollbackReadPhase(t) => t.process_read(snapshot, statistics).await,

@@ -26,6 +26,7 @@ lazy_static = { workspace = true }
 pd_client = { workspace = true }
 prometheus = { workspace = true }
 security = { workspace = true }
+serde_json = { workspace = true }
 slog = { workspace = true }
 slog-global = { workspace = true }
 slog-term = { workspace = true }

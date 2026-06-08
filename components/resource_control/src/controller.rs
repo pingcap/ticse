@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 use std::{sync::Arc, thread};
 
@@ -7,7 +7,7 @@ use tikv_util::{info, mpsc};
 use crate::{
     Config, EventHub, EventPublisher, MAX_BATCH_SIZE, ReadLimiter, ResourceCollector,
     ResourceEvent, ResourceHub, ResourcePublisher, ResourceSubscriber, ResourceType, ResourceUsage,
-    TransferLeaderLimiter,
+    TotalCpuMonitor, TransferLeaderLimiter,
 };
 
 #[derive(Clone)]
@@ -16,6 +16,7 @@ pub struct ResourceController {
     pub(crate) event_hub: EventHub,
     pub(crate) read_limiter: Option<ReadLimiter>,
     pub(crate) transfer_leader_limiter: Option<TransferLeaderLimiter>,
+    pub(crate) total_cpu_monitor: Arc<TotalCpuMonitor>,
     pub(crate) dir: String,
     pub(crate) for_test: bool,
 }
@@ -35,6 +36,7 @@ impl ResourceController {
             event_hub,
             read_limiter: None,
             transfer_leader_limiter: None,
+            total_cpu_monitor: Arc::new(TotalCpuMonitor::default()),
             dir: String::new(),
             for_test: false,
         }
@@ -66,6 +68,10 @@ impl ResourceController {
 
     pub fn get_transfer_leader_limiter(&mut self) -> Option<TransferLeaderLimiter> {
         self.transfer_leader_limiter.clone()
+    }
+
+    pub fn total_cpu_monitor(&self) -> Arc<TotalCpuMonitor> {
+        self.total_cpu_monitor.clone()
     }
 
     pub fn register_subscriber(
@@ -147,6 +153,7 @@ mod tests {
         let mut config = Config::default();
         config.enabled = true;
         config.dry_run = false;
+        config.read_enabled = true;
         config.window_size = ReadableDuration(Duration::from_millis(100));
         config.stats_interval = ReadableDuration(Duration::from_millis(10));
         config.limiter_timeout = ReadableDuration(Duration::from_millis(50));

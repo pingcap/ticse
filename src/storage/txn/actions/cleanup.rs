@@ -1,6 +1,8 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 // #[PerformanceCriticalPath]
+use tikv_util::Either;
+
 use crate::storage::{
     Snapshot, TxnStatus,
     mvcc::{
@@ -9,7 +11,7 @@ use crate::storage::{
     },
     txn::actions::check_txn_status::{
         MissingLockAction, check_txn_status_missing_lock, check_txn_status_missing_lock_async,
-        rollback_lock, rollback_lock_async,
+        rollback_lock, rollback_lock_async, rollback_shared_lock, rollback_shared_lock_async,
     },
 };
 
@@ -32,8 +34,14 @@ pub async fn cleanup<S: Snapshot>(
         crate::storage::mvcc::txn::make_txn_error(err, &key, reader.start_ts).into()
     ));
 
-    match reader.load_lock(&key)? {
-        Some(ref lock) if lock.ts == reader.start_ts => {
+    let lock_state = match txn.get_pending_lock_bytes(&key) {
+        Some(None) => None,
+        Some(Some(bytes)) => Some(txn_types::parse_lock(bytes)?),
+        None => reader.load_lock(&key)?,
+    };
+
+    match lock_state {
+        Some(Either::Left(ref lock)) if lock.ts == reader.start_ts => {
             // If current_ts is not 0, check the Lock's TTL.
             // If the lock is not expired, do not rollback it but report key is locked.
             // If current lock is from txn file, we also reject normal resolve_lock request.
@@ -54,11 +62,37 @@ pub async fn cleanup<S: Snapshot>(
             )
             .await
         }
+        Some(Either::Right(mut shared_locks))
+            if shared_locks.contains_start_ts(reader.start_ts) =>
+        {
+            if !current_ts.is_zero() {
+                let lock = shared_locks
+                    .get_lock(&reader.start_ts)
+                    .map_err(crate::storage::mvcc::Error::from)?
+                    .expect("shared lock entry must exist for current txn");
+                let expire_time = lock.ts.physical() + lock.ttl;
+                if expire_time >= current_ts.physical() {
+                    return Err(ErrorInner::KeyIsLocked(
+                        shared_locks.into_lock_info(key.into_raw()?),
+                    )
+                    .into());
+                }
+            }
+            rollback_shared_lock(
+                txn,
+                reader,
+                key,
+                shared_locks,
+                reader.start_ts,
+                !protect_rollback,
+            )
+            .await
+        }
         l => match check_txn_status_missing_lock(
             txn,
             reader,
             key.clone(),
-            l,
+            l.and_then(|lock_or_shared| lock_or_shared.left()),
             MissingLockAction::rollback_protect(protect_rollback),
             false,
         )
@@ -112,6 +146,63 @@ pub mod tests {
         txn::commands::txn_heart_beat,
         txn::tests::{must_acquire_pessimistic_lock, must_pessimistic_prewrite_put},
     };
+
+    #[cfg(test)]
+    fn write_shared_prewrite_locks<E: Engine>(
+        engine: &E,
+        key: &[u8],
+        primary: &[u8],
+        holders: &[u64],
+    ) {
+        write_shared_prewrite_locks_with_flags(engine, key, primary, holders, false);
+    }
+
+    #[cfg(test)]
+    fn write_shared_prewrite_locks_with_flags<E: Engine>(
+        engine: &E,
+        key: &[u8],
+        primary: &[u8],
+        holders: &[u64],
+        use_async_commit: bool,
+    ) {
+        let mut shared_locks = txn_types::SharedLocks::new();
+        for start_ts in holders {
+            let mut lock = txn_types::Lock::new(
+                txn_types::LockType::Lock,
+                primary.to_vec(),
+                (*start_ts).into(),
+                3000,
+                None,
+                TimeStamp::zero(),
+                1,
+                TimeStamp::zero(),
+            );
+            lock.use_async_commit = use_async_commit;
+            if use_async_commit {
+                lock.secondaries = vec![b"secondary".to_vec()];
+            }
+            shared_locks.insert_lock(lock).unwrap();
+        }
+        write(
+            engine,
+            &Context::default(),
+            tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
+                engine_traits::CF_LOCK,
+                Key::from_raw(key),
+                shared_locks.to_bytes(),
+            )]),
+        );
+    }
+
+    #[cfg(test)]
+    fn must_shared_locks<E: Engine>(engine: &mut E, key: &[u8]) -> txn_types::SharedLocks {
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let mut reader = crate::storage::mvcc::MvccReader::new(snapshot, None, true);
+        match reader.load_lock(&Key::from_raw(key)).unwrap().unwrap() {
+            Either::Right(shared_locks) => shared_locks,
+            Either::Left(lock) => panic!("expected shared locks, got {:?}", lock),
+        }
+    }
 
     pub fn must_succeed<E: Engine>(
         engine: &mut E,
@@ -263,5 +354,62 @@ pub mod tests {
         );
         must_succeed(&mut engine, k, ts(13, 1), ts(120, 0));
         must_get_rollback_protected(&mut engine, k, ts(13, 1), true);
+    }
+
+    #[test]
+    fn test_cleanup_shared_lock_removes_only_matching_holder() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"k-shared-cleanup";
+        let primary = b"primary";
+        write_shared_prewrite_locks(&engine, key, primary, &[10, 20]);
+
+        must_succeed(&mut engine, key, 10, 0);
+        let shared_locks = must_shared_locks(&mut engine, key);
+        assert!(!shared_locks.contains_start_ts(10.into()));
+        assert!(shared_locks.contains_start_ts(20.into()));
+        must_get_rollback_ts(&mut engine, key, 10);
+
+        must_succeed(&mut engine, key, 20, 0);
+        must_unlocked(&mut engine, key);
+        must_get_rollback_ts(&mut engine, key, 20);
+    }
+
+    #[test]
+    fn test_cleanup_rejects_shared_lock_primary() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"k-shared-cleanup-primary";
+        write_shared_prewrite_locks(&engine, key, key, &[10]);
+
+        let err = must_err(&mut engine, key, 10, 0);
+        match err {
+            MvccError(box ErrorInner::Other(err)) => {
+                assert!(
+                    err.to_string()
+                        .contains("shared lock must not be used as transaction primary")
+                );
+            }
+            err => panic!("unexpected error: {:?}", err),
+        }
+    }
+
+    #[test]
+    fn test_cleanup_rejects_async_commit_shared_lock() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"k-shared-cleanup-async";
+        let primary = b"pk-shared-cleanup-async";
+        write_shared_prewrite_locks_with_flags(&engine, key, primary, &[10], true);
+
+        let err = must_err(&mut engine, key, 10, 0);
+        match err {
+            MvccError(box ErrorInner::Other(err)) => {
+                assert!(
+                    err.to_string()
+                        .contains("shared lock must not use async-commit"),
+                    "unexpected error: {:?}",
+                    err
+                );
+            }
+            err => panic!("unexpected error: {:?}", err),
+        }
     }
 }

@@ -1,4 +1,4 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2024 PingCAP, Inc.
 
 use std::{
     iter::FromIterator,
@@ -46,6 +46,24 @@ use crate::{
 };
 
 const COLUMNAR_COMPACTION_WAIT_TIME: usize = 10;
+const COLUMNAR_COMPACTION_IDLE_WAIT_TIME: usize = 30;
+
+fn wait_columnar_compaction_idle(engine: &crate::Engine, shard: &crate::Shard) -> bool {
+    try_wait(
+        || {
+            let compacting = engine.is_shard_compacting(shard.id);
+            let priority = shard.compaction_priority.read().unwrap().clone();
+            info!(
+                "wait columnar compaction idle {} compacting: {:?}, priority: {:?}",
+                shard.tag(),
+                compacting,
+                priority
+            );
+            compacting == Some(false) && priority.is_none()
+        },
+        COLUMNAR_COMPACTION_IDLE_WAIT_TIME,
+    )
+}
 
 #[test]
 fn test_columnar_l0_compaction() {
@@ -454,7 +472,7 @@ fn test_columnar_major_compaction() {
     info!("merge_reader read block with {} rows", merge_reader_counts);
     verify_columnar_with_blocks(&row_block, &block);
 
-    let ok = try_wait(|| shard.compaction_priority.read().unwrap().is_none(), 5);
+    let ok = wait_columnar_compaction_idle(&engine, &shard);
     assert!(ok, "wait other compaction failed");
     assert!(shard.get_data().schema_file.is_some());
 
@@ -744,7 +762,7 @@ fn test_columnar_major_compaction_multiple_tables() {
         .unwrap();
     let schema_file = SchemaFile::open(schema_raw_file_2).unwrap();
 
-    let ok = try_wait(|| shard.compaction_priority.read().unwrap().is_none(), 5);
+    let ok = wait_columnar_compaction_idle(&engine, &shard);
     assert!(ok, "wait other compaction failed");
 
     let mut builder = ShardDataBuilder::new(shard.get_data());
@@ -784,7 +802,7 @@ fn test_columnar_major_compaction_multiple_tables() {
         verify_columnar_for_table(&schema_file, &snap, table_id);
     }
 
-    let ok = try_wait(|| shard.compaction_priority.read().unwrap().is_none(), 5);
+    let ok = wait_columnar_compaction_idle(&engine, &shard);
     assert!(ok, "wait other compaction failed");
 
     // Test manual columnar major compaction.
@@ -799,27 +817,16 @@ fn test_columnar_major_compaction_multiple_tables() {
     engine.trigger_compact(id_ver);
     info!("trigger manual columnar major compaction {}", shard.tag());
     let old_file_ids = HashSet::from_iter(shard.get_all_col_files().iter().cloned());
-    let ok = try_wait(
-        || {
-            let new_file_ids = HashSet::from_iter(shard.get_all_col_files().iter().cloned());
-            info!(
-                "wait manual columnar major compaction {} file_ids: {:?}",
-                shard.tag(),
-                new_file_ids
-            );
-            old_file_ids.difference(&new_file_ids).count() == 0
-        },
-        COLUMNAR_COMPACTION_WAIT_TIME,
-    );
-    assert!(ok);
+    let ok = wait_columnar_compaction_idle(&engine, &shard);
+    assert!(ok, "manual columnar major compaction failed");
+    let new_file_ids = HashSet::from_iter(shard.get_all_col_files().iter().cloned());
+    assert_ne!(old_file_ids, new_file_ids);
     let table_ids = shard.get_data().columnar_table_ids.clone();
     let snap = shard.new_snap_access();
     assert_eq!(table_ids, vec![1, 2, 4, 5]);
     for table_id in table_ids {
         verify_columnar_for_table(&schema_file, &snap, table_id);
     }
-    let ok = try_wait(|| shard.compaction_priority.read().unwrap().is_none(), 5);
-    assert!(ok, "wait other compaction failed");
 
     // Remove columnar compaction.
     let data = shard.get_data();

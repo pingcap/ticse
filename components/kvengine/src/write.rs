@@ -1,8 +1,11 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{cmp, collections::HashMap, iter::Iterator};
 
+use api_version::ActiveLayout;
 use bytes::{Buf, Bytes};
+use cloud_encryption::current_data_key_from_encryption_meta_bytes;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use slog_global::info;
@@ -304,6 +307,38 @@ impl Engine {
                     data = shard.get_data();
                     mem_tbl = data.get_writable_mem_table();
                 }
+                ENCRYPTION_META_KEY => {
+                    if v.is_empty() {
+                        // NOTE: In the normal raft ChangeSet flow, empty encryption meta should
+                        // be rejected at preprocess stage
+                        warn!(
+                            "{} kvengine::write: empty encryption meta bytes, clear current encryption key",
+                            shard.tag()
+                        );
+                        continue;
+                    } else {
+                        match current_data_key_from_encryption_meta_bytes(
+                            self.encryption_key_manager.clone(),
+                            v.chunk(),
+                            Some(shard.range.keyspace_id),
+                        ) {
+                            Ok(key) => {
+                                shard.set_encryption_key(Some(key.clone()));
+                                let _ = self
+                                    .encryption_key_manager
+                                    .register_current_key_for_shard(shard.id, key);
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "{} kvengine::write: failed to update encryption key from encryption meta",
+                                    shard.tag();
+                                    "err" => ?e,
+                                );
+                            }
+                        }
+                    }
+                    shard.properties.set(k.as_str(), v.chunk());
+                }
                 _ => {
                     shard.properties.set(k.as_str(), v.chunk());
                 }
@@ -318,7 +353,11 @@ impl Engine {
             self.refresh_shard_states(&shard);
         }
         store_u64(&shard.write_sequence, wb.sequence);
-        let size = mem_tbl.size();
+        let mut size = mem_tbl.size();
+        let skip_list_entries = mem_tbl.skip_list_entries();
+        if data.prepend_keyspace_id().is_some() {
+            size += (skip_list_entries * ActiveLayout::PREFIX_LEN) as u64;
+        }
         let unpersisted_props_size = mem_tbl.unpersisted_props_size();
 
         #[cfg(feature = "debug-trace-mem-table")]

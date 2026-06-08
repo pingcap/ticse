@@ -1,4 +1,4 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -103,9 +103,7 @@ fn test_merged_engine_once() {
     let mut keyspaces = HashMap::default();
     keyspaces.insert(keyspace_id, Bytes::new());
     merged_engine.load_all_shards(&keyspaces).unwrap();
-    merged_engine
-        .set_keyspace_states(keyspace_id, vec![0].into())
-        .unwrap();
+    merged_engine.set_keyspace_states(keyspace_id, vec![0].into());
     let all_shards = merged_kv.get_all_shard_id_vers();
     assert_eq!(all_shards.len(), 2);
     let mut ref_store = kv_engine_to_ref_store(&merged_kv);
@@ -237,12 +235,19 @@ fn update_merged_engine(
     let security_mgr = pd_client.get_security_mgr();
     let dfs = cluster.get_dfs().unwrap();
     let stores = cluster.get_stores();
+    let target_stores: HashSet<u64> = stores.iter().copied().collect();
     for store_id in stores {
         let store = pd_client.get_store(store_id).unwrap();
-        update_merged_engine_for_store(&security_mgr, merged_engine, &store, dfs.get_runtime());
+        update_merged_engine_for_store(
+            &security_mgr,
+            merged_engine,
+            &store,
+            dfs.get_runtime(),
+            &target_stores,
+        );
     }
     let router = merged_engine.get_router();
-    let mut apply_ctx = ApplyContext::new(merged_engine.get_kv(), Some(router), None);
+    let mut apply_ctx = ApplyContext::new(merged_engine.get_kv(), Some(router), None, None);
     merged_engine.sync_merged(&mut apply_ctx, None).unwrap();
 }
 
@@ -251,6 +256,7 @@ fn update_merged_engine_for_store(
     merged_engine: &mut MergedEngine,
     store: &metapb::Store,
     runtime: &Runtime,
+    target_stores: &HashSet<u64>,
 ) {
     let store_id = store.id;
     let store_progress = merged_engine.get_store_progress(store_id).unwrap();
@@ -283,7 +289,7 @@ fn update_merged_engine_for_store(
                 start_off,
                 end_off,
                 data.reader(),
-                &HashSet::default(),
+                target_stores,
             )
             .unwrap();
         if status == http::StatusCode::PARTIAL_CONTENT {

@@ -1,5 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Copyright 2023 PingCAP, Inc.
 //! Test for test_cloud_server & test_pd_client themselves.
 
 use std::{
@@ -13,7 +12,7 @@ use api_version::ActiveLayout;
 use bstr::ByteSlice;
 use bytes::BytesMut;
 use futures::executor::block_on;
-use hyper::Method;
+use hyper::{Body, Method, Request, StatusCode, Uri};
 use kvengine::dfs;
 use kvproto::{metapb, pdpb};
 use pd_client::{
@@ -129,6 +128,60 @@ fn test_node_id_allocator_rejects_busy_tikv_worker_port() {
         .expect("should find a node id with free test ports");
 
     assert!(!super::are_ports_available_for_node_id(node_id));
+}
+
+#[test]
+fn test_get_encryption_meta_by_region_unencrypted_returns_no_content() {
+    test_util::init_log_for_test();
+
+    let node_ids = alloc_node_id_vec(1);
+    let mut cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
+    cluster.wait_region_replicated(&[], 1);
+
+    let mut client = cluster.new_client();
+    let region = client.get_region_by_key(b"");
+
+    let status_addr = cluster.status_addr(node_ids[0]);
+    let uri: Uri = format!(
+        "http://{}/encryption/get-meta?region_id={}",
+        status_addr, region.id
+    )
+    .parse()
+    .unwrap();
+
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async move {
+        try_wait_result_async(
+            || {
+                let uri = uri.clone();
+                Box::pin(async move {
+                    let req = Request::builder()
+                        .method(Method::GET)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap();
+                    let resp = hyper::Client::new()
+                        .request(req)
+                        .await
+                        .map_err(|e| format!("hyper request failed: {e:?}"))?;
+                    let status = resp.status();
+                    let _ = hyper::body::to_bytes(resp.into_body())
+                        .await
+                        .map_err(|e| format!("read response body failed: {e:?}"))?;
+                    if status == StatusCode::NO_CONTENT {
+                        Ok(())
+                    } else {
+                        Err(format!("expected 204, got {status}"))
+                    }
+                })
+            },
+            10,
+        )
+        .await
+        .unwrap();
+    });
+
+    cluster.stop();
 }
 
 #[rstest::rstest]

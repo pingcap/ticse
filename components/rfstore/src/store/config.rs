@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{path::Path, time::Duration};
 
@@ -240,7 +241,6 @@ pub struct Config {
     // Interval to report min resolved ts, if it is zero, it means disabled.
     pub report_min_resolved_ts_interval: ReadableDuration,
 
-    // TODO: in-memory pessimistic lock is not supported yet.
     /// Interval to check whether to reactivate in-memory pessimistic lock after
     /// being disabled before transferring leader.
     pub reactive_memory_lock_tick_interval: ReadableDuration,

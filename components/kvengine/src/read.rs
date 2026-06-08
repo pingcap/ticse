@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use core::panic;
 use std::{
@@ -37,7 +38,7 @@ use tikv_util::{
 };
 use tipb::{AnnQueryInfo, ColumnInfo, FtsQueryInfo};
 use tokio::runtime::Handle;
-use txn_types::Lock;
+use txn_types::LockOrSharedLocks;
 
 use crate::{
     context::{IaCtx, SnapCtx},
@@ -208,7 +209,7 @@ impl SnapAccess {
         let snap = change_set.get_snapshot();
 
         let mut tables_size = mem_table_data.len();
-        if matches!(ctx.ia_ctx, IaCtx::Disabled) {
+        if matches!(ctx.ia_ctx, IaCtx::Disabled(_)) {
             tables_size += estimate_tables_size_from_snapshot(snap, ctx.prepare_type);
         }
         let mem_limiter_guard = match memory_limiter.acquire(tables_size as u64) {
@@ -225,6 +226,8 @@ impl SnapAccess {
             snap.get_properties(),
             ctx.encryption_key_manager.clone(),
             &ctx.master_key,
+            ActiveLayout::parse_keyspace_identity(snap.get_outer_start())
+                .map(|identity| identity.keyspace_id().get()),
         );
 
         let shard_id = change_set.shard_id;
@@ -457,6 +460,7 @@ impl SnapAccessCore {
             read_ts,
             key,
             val: table::Value::new(),
+            skipped_tombstones: 0,
             inner: self
                 .new_table_iterator(cf, reversed, fill_cache, None)
                 .await,
@@ -500,6 +504,7 @@ impl SnapAccessCore {
             read_ts: self.get_read_ts(cf, read_ts),
             key,
             val: table::Value::new(),
+            skipped_tombstones: 0,
             inner: self
                 .new_table_iterator(cf, reversed, fill_cache, None)
                 .await,
@@ -530,6 +535,7 @@ impl SnapAccessCore {
             read_ts: self.get_read_ts(cf, read_ts),
             key,
             val: table::Value::new(),
+            skipped_tombstones: 0,
             inner: self.new_mem_table_iterator(cf, reversed),
             iter_stats: IterStats::default(),
             is_blob_value_record: false,
@@ -557,6 +563,7 @@ impl SnapAccessCore {
             read_ts: self.get_read_ts(WRITE_CF, None),
             key,
             val: table::Value::new(),
+            skipped_tombstones: 0,
             inner: self.new_delta_write_iterator(since_ts),
             iter_stats: IterStats::default(),
             is_blob_value_record: false,
@@ -943,6 +950,10 @@ impl SnapAccessCore {
         self.data.inner_key_off
     }
 
+    pub fn prepend_keyspace_id(&self) -> Option<u32> {
+        self.data.prepend_keyspace_id()
+    }
+
     pub fn get_tag(&self) -> ShardTag {
         self.tag
     }
@@ -1264,6 +1275,7 @@ impl SnapAccessCore {
             read_ts: start_ts,
             key,
             val: table::Value::new(),
+            skipped_tombstones: 0,
             inner: merge_iter,
             iter_stats: IterStats::default(),
             is_blob_value_record: false,
@@ -1281,7 +1293,7 @@ impl SnapAccessCore {
         let mut mvcc_rows = vec![];
         let mut last_key = vec![];
         for (range_start, range_end) in ranges {
-            mem_iterator.seek(range_start.chunk());
+            mem_iterator.set_range(range_start.clone(), range_end.clone());
             while mem_iterator.valid() {
                 let key = mem_iterator.key().to_vec();
                 if key.as_slice() >= range_end.chunk() {
@@ -1482,7 +1494,10 @@ impl SnapAccessCore {
         }
     }
 
-    pub fn get_txn_file_conflict_lock(&self, txn_file: &TxnFile) -> Option<(Vec<u8>, Lock)> {
+    pub fn get_txn_file_conflict_lock(
+        &self,
+        txn_file: &TxnFile,
+    ) -> Option<(Vec<u8>, LockOrSharedLocks)> {
         if txn_file.is_empty() {
             return None;
         }
@@ -1505,7 +1520,7 @@ impl SnapAccessCore {
                     &other_lock_txn_files,
                 );
                 if lock_val.is_valid() && !lock_val.is_deleted() {
-                    let conflict_lock = Lock::parse(lock_val.get_value()).unwrap();
+                    let conflict_lock = txn_types::parse_lock(lock_val.get_value()).unwrap();
                     // Return outer key.
                     let mut key = self.data.keyspace_prefix().to_vec();
                     key.extend_from_slice(txn_file_key.deref());
@@ -1532,7 +1547,7 @@ impl SnapAccessCore {
                     .1
                     .is_valid()
             {
-                let conflict_lock = Lock::parse(lock_iter_val.get_value()).unwrap();
+                let conflict_lock = txn_types::parse_lock(lock_iter_val.get_value()).unwrap();
                 // Return outer key.
                 let mut key = self.data.keyspace_prefix().to_vec();
                 key.extend_from_slice(lock_iter.key().as_ref());
@@ -2319,6 +2334,7 @@ pub struct Iterator {
     read_ts: u64,
     pub(crate) key: BytesMut,
     val: table::Value,
+    skipped_tombstones: usize,
     pub(crate) inner: Box<dyn table::Iterator>,
     is_blob_value_record: bool,
     iter_stats: IterStats,
@@ -2369,6 +2385,16 @@ impl Iterator {
 
     pub fn valid_for_prefix(&self, prefix: &[u8]) -> bool {
         self.key.starts_with(prefix)
+    }
+
+    /// Returns and clears the number of internal tombstones skipped since the
+    /// previous call.
+    ///
+    /// Call this right after seek/range-positioning or next-style operations so
+    /// the caller can attribute the skipped tombstones to the matching scan
+    /// statistic bucket.
+    pub fn take_skipped_tombstones(&mut self) -> usize {
+        std::mem::take(&mut self.skipped_tombstones)
     }
 
     #[maybe_async::both]
@@ -2450,6 +2476,7 @@ impl Iterator {
                 continue;
             }
             if self.inner.value().is_deleted() {
+                self.skipped_tombstones += 1;
                 next!(self.inner, &mut self.iter_stats).await;
                 continue;
             }
@@ -3658,7 +3685,7 @@ mod tests {
 
     use api_version::ActiveLayout;
     use bytes::{Buf, Bytes};
-    use cloud_encryption::{EncryptionKey, MasterKey};
+    use cloud_encryption::{EncryptionKey, EncryptionKeyManager, MasterKey, MasterKeyConfig};
     use futures::executor::block_on;
     use kvenginepb::TableCreate;
     use proptest::prelude::*;
@@ -3667,8 +3694,8 @@ mod tests {
     use tikv_util::memory::MemoryLimiter;
 
     use crate::{
-        ChangeSet, ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, Shard, ShardRange, SnapAccess, UserMeta,
-        WRITE_CF,
+        ChangeSet, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, Shard, ShardRange, SnapAccess,
+        UserMeta, WRITE_CF,
         apply::create_snapshot_tables,
         context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
         dfs::{self, Dfs, InMemFs},
@@ -3690,6 +3717,36 @@ mod tests {
     };
 
     const KEYSPACE_ID: u32 = 42;
+
+    fn build_encryption_meta_for_test(
+        runtime: &tokio::runtime::Runtime,
+        keyspace_id: u32,
+    ) -> kvenginepb::EncryptionMeta {
+        let mut config = MasterKeyConfig::default();
+        config.vendor = "test".to_owned();
+        let (master_key, master_key_ciphertext) =
+            runtime.block_on(config.generate_new_master_key()).unwrap();
+
+        let data_key_id = cloud_encryption::generate_data_key_id();
+        let data_key = master_key
+            .generate_encryption_key_v2()
+            .with_key_id(data_key_id)
+            .unwrap();
+
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.set_keyspace_id(keyspace_id);
+        let mut mk = kvenginepb::MasterKey::default();
+        mk.vendor = config.vendor;
+        mk.ciphertext = master_key_ciphertext.to_vec();
+        cloud_encryption::set_master_key_encryption_context(&mut mk, &config.encryption_context);
+        meta.set_master_key(mk);
+        meta.mut_current().set_data_key_id(data_key_id);
+
+        let mut dk = kvenginepb::DataKey::new();
+        dk.set_ciphertext(data_key.export());
+        meta.mut_data_keys().insert(data_key_id, dk);
+        meta
+    }
 
     #[test]
     fn test_vector_index_reader_empty_index_fallback() {
@@ -3918,7 +3975,16 @@ mod tests {
             let txn_chunk_manager = TxnChunkManager::new(vec![], dfs.clone(), BlockCache::None, None, with_pool_size(2), TxnChunkManagerConfig::default());
 
             let master_key = MasterKey::new(&[1u8; 32]);
-            let enc_key = enable_enc.then(||master_key.generate_encryption_key());
+            let enc_key_mgr = Arc::new(EncryptionKeyManager::new());
+            let enc_meta = enable_enc.then(|| build_encryption_meta_for_test(&runtime, KEYSPACE_ID));
+            let enc_key = enc_meta.clone().and_then(|m| {
+                cloud_encryption::current_data_key_from_encryption_meta_bytes(
+                    enc_key_mgr.clone(),
+                    &m.write_to_bytes().unwrap(),
+                    Some(KEYSPACE_ID),
+                )
+                .ok()
+            });
 
             let (mem_tbls, ref_store) = make_mem_tables(ops, &kb, dfs.clone(), enc_key.as_ref());
             verify_mem_tables(&mem_tbls, &ref_store, &[(kb.i_to_inner_key(0).as_ref(), kb.i_to_inner_key(MAX_I).as_ref())])?;
@@ -3944,9 +4010,9 @@ mod tests {
                     shard_id,
                     ..Default::default()
                 };
-                if let Some(enc_key) = &enc_key {
-                    props.mut_keys().push(ENCRYPTION_KEY.to_string());
-                    props.mut_values().push(enc_key.export());
+                if let Some(enc_meta) = &enc_meta {
+                    props.mut_keys().push(ENCRYPTION_META_KEY.to_string());
+                    props.mut_values().push(enc_meta.write_to_bytes().unwrap());
                 }
                 let shard = Shard::new(
                     engine_id,
@@ -3979,7 +4045,7 @@ mod tests {
                 fts_delta_cache: FtsDeltaCache::disabled(),
                 schema_files: None,
                 txn_chunk_manager,
-                ia_ctx: IaCtx::Disabled,
+                ia_ctx: IaCtx::disabled(&Default::default()),
                 prepare_type: PrepareType::All,
                 read_columnar: true,
                 meta_file_cache: new_meta_file_cache(1024),
@@ -3989,9 +4055,9 @@ mod tests {
             let mut snap_pb = kvenginepb::Snapshot::default();
             snap_pb.set_inner_key_off(ActiveLayout::PREFIX_LEN as u32);
             let props = snap_pb.mut_properties();
-            if let Some(enc_key) = &enc_key {
-                props.mut_keys().push(ENCRYPTION_KEY.to_string());
-                props.mut_values().push(enc_key.export());
+            if let Some(enc_meta) = &enc_meta {
+                props.mut_keys().push(ENCRYPTION_META_KEY.to_string());
+                props.mut_values().push(enc_meta.write_to_bytes().unwrap());
             }
             let mut cs = kvenginepb::ChangeSet::default();
             cs.set_shard_id(shard_id);

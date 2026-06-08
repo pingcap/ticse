@@ -716,7 +716,7 @@ Fallback behavior:
 
 Why:
 
-- Remote compaction reduces compute pressure on TiKV nodes;
+- Remote compaction reduces compute pressure on CSE nodes;
 - ChangeSet boundary keeps metadata deterministic even when work is remote.
 
 ## 16. Row-Store Compaction Details
@@ -1026,6 +1026,9 @@ Why:
 - `prepare_merge` switches memtables and creates a new shard version.
 - New shard inherits parent id to enable initial flush.
 - Background tasks are cleared to avoid using stale versions.
+- `new_shard_version` must carry forward cached store-usage summaries when it
+  reuses the same persisted files; prepare-merge does not recompute shard stats
+  before the new version becomes visible to store-level usage collection.
 
 ### 22.4 Commit Merge
 
@@ -1073,7 +1076,32 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
-- Enforces memory and disk caps with dynamic capacity.
+- Remote-read memory admission uses the configured small queue cap, plus a
+  fixed concurrent-read buffer with a small segment-size multiplier.
+- IA remote reads and local segment-cache writes have independent byte-rate
+  limiters. They protect object storage and local disk without throttling
+  non-IA DFS loads. In TiKV server, these two limiter fields are online
+  configurable through the `kvengine.ia` config manager:
+  `kvengine.ia.remote-read-max-throughput` and
+  `kvengine.ia.local-write-max-throughput`. Each cap is per TiKV process,
+  defaults to `500MiB/s`, and can be set to `0` for unlimited throughput.
+  The shared limiter refill period is configured at startup through
+  `kvengine.ia.io-rate-limiter-refill-period`; it defaults to `100ms` and
+  is not online configurable.
+  Set it to `10ms` to keep the old hard-coded burst window.
+- Storage-class transitions have a separate per-process limiter under
+  `kvengine.ia`: `ia-to-standard-transition-max-regions` bounds concurrent
+  regions, and `ia-to-standard-transition-wait-timeout` is a stuck-region guard
+  for each admitted region. Normal completion is reported back to the rfstore
+  schema worker by the apply side after the storage-class change set is applied.
+  IA to Standard materialization additionally uses
+  `ia-to-standard-transition-max-throughput` to cap remote full-file reads.
+  Region admission is owned by the single-threaded rfstore schema worker;
+  kvengine stores the dynamic cap and applies the file-level remote-read
+  limiter. The remote-read limiter is charged at file granularity using DFS file
+  size before the full-file read starts. If the size lookup fails, the
+  transition falls back to unbounded loading for that file instead of failing the
+  whole reload.
 - Stores a local "meta file" for quick access to table metadata.
 
 Why:
@@ -1151,6 +1179,15 @@ Why:
   - The limiter is per-DFS-client-instance (shared by all callers using the same
     `Arc<dyn Dfs>`), not globally enforced across the entire process if multiple
     DFS clients are constructed.
+- IA has separate remote-read and local-write throughput limiters under `ia`.
+  Use those when the goal is to protect online traffic by slowing IA without
+  slowing non-IA DFS materialization.
+- IA to Standard transition reads use an extra file-level limiter before DFS
+  load memory is acquired, so throttling does not hold DFS load memory while
+  sleeping.
+- The transition limiter returns a remote-read charge. Commit the charge only
+  after the remote load succeeds; dropping an uncommitted charge refunds the
+  consumed limiter bytes.
 - Currently only S3 backend is supported.
 
 ### 25.3 Low Space Threshold
@@ -1166,6 +1203,12 @@ Why:
 - Value cache hit/fill metrics indicate caching efficiency.
 - IA metrics track sync reads and cache behavior.
 - Stats APIs provide per-shard and per-level size information.
+- `Engine::get_all_shard_stats()` is a full diagnostic walk: it clones shard
+  state and recomputes per-file/per-level stats on demand. Do not use it in
+  periodic heartbeat or metrics paths.
+- Periodic store-usage collection should use the lightweight cached stats path
+  (`collect_store_usage_stats`), which reuses summaries refreshed by
+  `Shard::refresh_states()` and only reads live memtable state on demand.
 
 ### 26.2 Debug Features
 

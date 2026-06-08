@@ -1,4 +1,5 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -2490,7 +2491,7 @@ impl<'a> DagTest<'a> {
             fts_delta_cache: FtsDeltaCache::disabled(),
             schema_files: None,
             txn_chunk_manager,
-            ia_ctx: IaCtx::Disabled,
+            ia_ctx: IaCtx::Disabled(cluster.get_kvengine(node_id).transition_limiter()),
             prepare_type: PrepareType::All,
             read_columnar: true,
             meta_file_cache: new_meta_file_cache(1024 * 1024),
@@ -2791,7 +2792,7 @@ impl<'a> DagTest<'a> {
             std::fs::create_dir_all(&meta_path).unwrap();
             IaCtx::Enabled(ia_mgr, Arc::new(vec![meta_path]))
         } else {
-            IaCtx::Disabled
+            IaCtx::Disabled(self.snap_ctx.ia_ctx.transition_limiter())
         };
         self.snap_ctx.ia_ctx = ia_ctx;
     }

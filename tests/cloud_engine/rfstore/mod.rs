@@ -1,6 +1,7 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 mod test_conf_change;
+mod test_in_memory_pessimistic_lock;
 mod test_joint_consensus;
 mod test_latency;
 mod test_lease_read;

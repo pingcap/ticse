@@ -1,4 +1,5 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     collections::HashMap,
@@ -12,6 +13,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use dashmap::DashMap;
 use futures::{
@@ -23,6 +25,7 @@ use futures::{
     stream::StreamExt,
 };
 use grpcio::{ClientSStreamReceiver, EnvBuilder, Environment, WriteFlags};
+use http::Method;
 use kvproto::{
     keyspacepb,
     keyspacepb_grpc::KeyspaceClient,
@@ -30,7 +33,7 @@ use kvproto::{
     pdpb::{self, EventType, LoadGlobalConfigRequest, Member, WatchGcSafePointV2Response},
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
 };
-use security::{GetSecurityManager, SecurityManager};
+use security::{GetSecurityManager, RestfulClient, SecurityManager};
 use tikv_util::{
     Either, HandyRwLock, box_err, debug, error, info, thd_name,
     time::{Instant, duration_to_sec},
@@ -1569,8 +1572,17 @@ impl PdClient for RpcClient {
         check_resp_header(resp.get_header())?;
         if let Some(keyspace_meta) = resp.get_keyspaces().first() {
             if let Some(encryption_cfg) = keyspace_meta.get_config().get("encryption") {
-                let cfg: KeyspaceEncryptionConfig =
-                    serde_json::from_str(encryption_cfg).unwrap_or_default();
+                let cfg = KeyspaceEncryptionConfig::from_pd_config_value(encryption_cfg).map_err(
+                    |err| {
+                        Error::Other(
+                            format!(
+                                "invalid PD keyspace encryption config JSON for keyspace {}: {}",
+                                keyspace_id, err
+                            )
+                            .into(),
+                        )
+                    },
+                )?;
                 info!("got keyspace {} encryption config {:?}", keyspace_id, cfg);
                 return Ok(cfg);
             }
@@ -1612,6 +1624,63 @@ impl PdClient for RpcClient {
         })?;
         check_resp_header(resp.get_header())?;
         Ok(resp.take_keyspaces().into_vec())
+    }
+
+    fn patch_keyspace_config(
+        &self,
+        keyspace_id: u32,
+        config: HashMap<String, Option<String>>,
+    ) -> PdFuture<()> {
+        let meta = match self.get_all_keyspaces(Some(keyspace_id), Some(1)) {
+            Ok(mut metas) => match metas.pop() {
+                Some(m) if m.get_id() == keyspace_id => Ok(m),
+                Some(m) => Err(Error::Other(box_err!(
+                    "keyspace not found: requested {}, got {}",
+                    keyspace_id,
+                    m.get_id()
+                ))),
+                None => Err(Error::Other(box_err!(
+                    "keyspace not found: {}",
+                    keyspace_id
+                ))),
+            },
+            Err(e) => Err(e),
+        };
+        let meta = match meta {
+            Ok(m) => {
+                if m.get_name().is_empty() {
+                    return Box::pin(async move {
+                        Err(Error::Other(box_err!(
+                            "keyspace name is empty for id {}",
+                            keyspace_id
+                        )))
+                    });
+                }
+                m
+            }
+            Err(e) => return Box::pin(async move { Err(e) }),
+        };
+
+        let name = meta.get_name().to_owned();
+
+        let endpoints: Vec<String> = self.get_leader().get_client_urls().to_vec();
+        let security_mgr = self.get_security_mgr();
+
+        Box::pin(async move {
+            let client = RestfulClient::new("pd_keyspace_config", endpoints, security_mgr)
+                .map_err(|e| Error::Other(Box::new(e)))?;
+            let body = serde_json::to_vec(&serde_json::json!({ "config": config }))
+                .map_err(|e| Error::Other(Box::new(e)))?;
+            let _ = client
+                .request(
+                    format!("pd/api/v2/keyspaces/{}/config", name),
+                    Method::PATCH,
+                    Some(Bytes::from(body)),
+                )
+                .await
+                .map_err(|e| Error::Other(Box::new(e)))?;
+            Ok(())
+        })
     }
 
     /// Get buckets stat by region_id.

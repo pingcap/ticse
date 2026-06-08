@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::{
     fmt, mem, ops,
@@ -27,7 +27,7 @@ use tikv_util::info;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 use crate::{
-    client::{ClusterTxnClient, RefStore, Result},
+    client::{ClusterTxnClient, KvMutateOptions, RefStore, Result},
     table::TableMeta,
     util::{Mutation, TableSchemaOptions, build_schemas},
 };
@@ -666,8 +666,12 @@ impl ClusterKeyspaceClient {
             m.set_value(gen_val(i));
             mutations.push(m)
         }
-        self.kv_mutate(mutations.clone(), Duration::from_secs(30))
-            .await?;
+        self.kv_mutate(
+            mutations.clone(),
+            Duration::from_secs(30),
+            KvMutateOptions::idempotent(),
+        )
+        .await?;
 
         self.keyspace_manager
             .ref_stores()
@@ -692,8 +696,12 @@ impl ClusterKeyspaceClient {
             m.set_key(make_row_key(keyspace_id, table_id, &gen_user_key(i)));
             mutations.push(m)
         }
-        self.kv_mutate(mutations.clone(), Duration::from_secs(30))
-            .await?;
+        self.kv_mutate(
+            mutations.clone(),
+            Duration::from_secs(30),
+            KvMutateOptions::idempotent(),
+        )
+        .await?;
 
         self.keyspace_manager
             .ref_stores()
