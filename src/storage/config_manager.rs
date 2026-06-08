@@ -12,12 +12,13 @@ use tikv_kv::Engine;
 use tikv_util::config::{ReadableDuration, ReadableSize};
 
 use crate::storage::{
-    config::{set_current_extra_cf_scan_mode, ExtraCfScanMode},
+    config::{set_current_extra_cf_scan_mode, BlockCacheConfig, ExtraCfScanMode},
     lock_manager::LockManager,
     TxnScheduler,
 };
 
 pub struct StorageConfigManger<E: Engine, L: LockManager> {
+    engine: E,
     concurrency_manager: ConcurrencyManager,
     io_rate_limiter: Arc<IoRateLimiter>,
     scheduler: TxnScheduler<E, L>,
@@ -27,17 +28,32 @@ pub struct StorageConfigManger<E: Engine, L: LockManager> {
 
 impl<E: Engine, L: LockManager> StorageConfigManger<E, L> {
     pub fn new(
+        engine: E,
         concurrency_manager: ConcurrencyManager,
         io_rate_limiter: Arc<IoRateLimiter>,
         scheduler: TxnScheduler<E, L>,
         use_separated_scheduler_pool: bool,
     ) -> Self {
         StorageConfigManger {
+            engine,
             concurrency_manager,
             io_rate_limiter,
             scheduler,
             use_separated_scheduler_pool,
         }
+    }
+
+    fn set_block_cache_capacity(&self, capacity: ConfigValue) -> CfgResult<()> {
+        let capacity = match capacity {
+            ConfigValue::None => BlockCacheConfig::default_capacity(),
+            capacity => capacity.into(),
+        };
+        let kvengine = self
+            .engine
+            .get_kvengine()
+            .ok_or("storage engine does not expose kvengine block cache")?;
+        kvengine.set_block_cache_capacity(capacity.0)?;
+        Ok(())
     }
 }
 
@@ -48,8 +64,10 @@ unsafe impl<E: Engine, L: LockManager> Sync for StorageConfigManger<E, L> {}
 
 impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManger<E, L> {
     fn dispatch(&mut self, mut change: ConfigChange) -> CfgResult<()> {
-        if let Some(ConfigValue::Module(mut _block_cache)) = change.remove("block_cache") {
-            // TODO: do not support change block-cache.capacity currnetly.
+        if let Some(ConfigValue::Module(mut block_cache)) = change.remove("block_cache") {
+            if let Some(capacity) = block_cache.remove("capacity") {
+                self.set_block_cache_capacity(capacity)?;
+            }
         } else if let Some(ConfigValue::Module(_flow_control)) = change.remove("flow_control") {
             // TODO: support OnlineConfig for kvengine's flow_control
         }
@@ -116,6 +134,7 @@ mod tests {
             .build()
             .unwrap();
         let mut mgr = StorageConfigManger::new(
+            storage.get_engine(),
             storage.get_concurrency_manager(),
             Arc::new(IoRateLimiter::new_for_test()),
             storage.get_scheduler(),

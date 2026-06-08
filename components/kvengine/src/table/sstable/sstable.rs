@@ -1017,6 +1017,24 @@ impl BlockCache {
         }
     }
 
+    pub fn capacity(&self) -> Option<u64> {
+        match self {
+            Self::Quick(cache) => Some(cache.capacity()),
+            Self::Moka(_) | Self::None => None,
+        }
+    }
+
+    pub fn set_capacity(&self, max_capacity: u64) -> std::result::Result<(), &'static str> {
+        match self {
+            Self::Quick(cache) => {
+                cache.set_capacity(max_capacity);
+                Ok(())
+            }
+            Self::Moka(_) => Err("online block cache capacity change requires quick cache"),
+            Self::None => Err("block cache is disabled"),
+        }
+    }
+
     fn report_cache_miss(&self) {
         match self {
             Self::Moka(_) | Self::Quick(_) => crate::metrics::ENGINE_CACHE_MISS.inc_by(1),
@@ -1262,6 +1280,27 @@ mod tests {
 
     use super::{test_util::*, *};
     use crate::{next, next_async, Iterator};
+
+    #[test]
+    fn test_quick_block_cache_set_capacity() {
+        let cache = BlockCache::new(BlockCacheType::Quick, 1024, 16);
+        assert_eq!(cache.capacity(), Some(1024));
+
+        cache.set_capacity(2048).unwrap();
+        assert_eq!(cache.capacity(), Some(2048));
+
+        cache.set_capacity(512).unwrap();
+        assert_eq!(cache.capacity(), Some(512));
+    }
+
+    #[test]
+    fn test_block_cache_set_capacity_rejects_unsupported_modes() {
+        let cache = BlockCache::new(BlockCacheType::Moka, 1024, 16);
+        assert!(cache.set_capacity(2048).unwrap_err().contains("quick"));
+
+        let cache = BlockCache::new(BlockCacheType::None, 1024, 16);
+        assert!(cache.set_capacity(2048).unwrap_err().contains("disabled"));
+    }
 
     #[maybe_async::test]
     async fn test_table_iterator() {
