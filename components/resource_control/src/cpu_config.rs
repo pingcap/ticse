@@ -377,6 +377,18 @@ impl CpuThrottleConfig {
                 self.tenant_max_cpu_ratio
             ));
         }
+        if self.tenant_max_cpu_ratio > 0.0 {
+            let quota_us = Self::compute_tenant_cap_quota_us_for(
+                self.tenant_max_cpu_ratio,
+                self.refill_interval_ms,
+            )
+            .unwrap_or(0);
+            if quota_us == 0 {
+                return Err(
+                    "tenant_max_cpu_ratio is too small, resulting in a 0us quota".to_string(),
+                );
+            }
+        }
 
         if self.tenant_cap_idle_ttl_ms == 0 {
             return Err("tenant_cap_idle_ttl_ms must be greater than 0".to_string());
@@ -664,6 +676,17 @@ mod tests {
         config.enable_dynamic_adjustment = false;
         config.low_priority_dag_global_enabled = true;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_tenant_max_cpu_ratio_rejects_zero_us_quota() {
+        let mut config = CpuThrottleConfig::default();
+        config.tenant_max_cpu_ratio = f64::MIN_POSITIVE;
+        config.enforce_global_limit = true;
+        config.enable_pd_service_limit = false;
+
+        let err = config.validate().unwrap_err();
+        assert!(err.contains("0us quota"));
     }
 
     #[test]

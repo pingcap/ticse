@@ -2056,8 +2056,12 @@ impl CpuThrottleManager {
         let tenant_cap_active = if let Some(quota_us) = self.tenant_cap_quota_us() {
             let now = Instant::now();
             self.maybe_cleanup_tenant_cap_keyspaces(now);
-            self.update_keyspace_quota_inner(keyspace_id, quota_us);
-            self.tenant_cap_keyspaces.insert(keyspace_id);
+            if !self.tenant_cap_keyspaces.contains(&keyspace_id)
+                || !self.keyspace_buckets.contains_key(&keyspace_id)
+            {
+                self.update_keyspace_quota_inner(keyspace_id, quota_us);
+                self.tenant_cap_keyspaces.insert(keyspace_id);
+            }
             self.tenant_cap_keyspace_last_access
                 .insert(keyspace_id, now);
             true
@@ -2831,24 +2835,15 @@ impl CpuThrottleManager {
 
         if quota_us > 0 {
             let now = Instant::now();
-            let existing_keyspaces: std::collections::HashSet<u32> = self
+            let mut keyspaces_to_update: std::collections::HashSet<u32> = self
                 .keyspace_quotas
                 .iter()
                 .map(|entry| *entry.key())
                 .collect();
-            for keyspace_id in existing_keyspaces {
+            keyspaces_to_update.extend(self.tenant_cap_keyspaces.iter().map(|entry| *entry.key()));
+            for keyspace_id in keyspaces_to_update {
                 self.update_keyspace_quota_inner(keyspace_id, quota_us);
                 self.tenant_cap_keyspaces.insert(keyspace_id);
-                self.tenant_cap_keyspace_last_access
-                    .insert(keyspace_id, now);
-            }
-            let keyspaces: Vec<u32> = self
-                .tenant_cap_keyspaces
-                .iter()
-                .map(|entry| *entry.key())
-                .collect();
-            for keyspace_id in keyspaces {
-                self.update_keyspace_quota_inner(keyspace_id, quota_us);
                 self.tenant_cap_keyspace_last_access
                     .insert(keyspace_id, now);
             }
