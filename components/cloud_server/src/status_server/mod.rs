@@ -4542,7 +4542,7 @@ mod tests {
 
         let g1 = try_admit_dfs_file_read(&inflight, 2).unwrap();
         let g2 = try_admit_dfs_file_read(&inflight, 2).unwrap();
-        assert!(try_admit_dfs_file_read(&inflight, 2).is_err());
+        try_admit_dfs_file_read(&inflight, 2).unwrap_err();
         assert_eq!(inflight.load(Ordering::Acquire), 2);
 
         let mut more = Vec::with_capacity(6);
@@ -4550,7 +4550,7 @@ mod tests {
             more.push(try_admit_dfs_file_read(&inflight, 8).unwrap());
         }
         assert_eq!(inflight.load(Ordering::Acquire), 8);
-        assert!(try_admit_dfs_file_read(&inflight, 8).is_err());
+        try_admit_dfs_file_read(&inflight, 8).unwrap_err();
 
         drop(g1);
         drop(g2);
