@@ -160,7 +160,6 @@ resource_metering = { workspace = true }
 rev_lines = "0.2.1"
 rfengine = { path = "components/rfengine" }
 rfstore = { path = "components/rfstore", default-features = false }
-
 seahash = "4.1.0"
 security = { workspace = true }
 semver = "0.11"
@@ -407,6 +406,7 @@ slog = { version = "2.3", features = [
   "max_level_trace",
   "release_max_level_debug",
 ] }
+quick_cache = "0.6.23"
 slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
 snap_recovery = { path = "components/snap_recovery" }
 sst_importer = { path = "components/sst_importer" }
