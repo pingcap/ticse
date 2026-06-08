@@ -886,7 +886,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         loop {
             let mut chunk = Chunk::default();
             let mut sample = self.quota_limiter.new_sample(true);
-            let (drained, record_len, read_bytes_len, batch_cpu_time) = {
+            let (drained, record_len, read_bytes_len) = {
                 let (cpu_time, res) = CpuObserveFuture::new(self.internal_handle_request(
                     false,
                     batch_size,
@@ -897,15 +897,15 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                 ))
                 .await;
                 sample.add_cpu_time(cpu_time);
+                if let Some((budget, cpu_delta_us)) = self.copr_runtime_batch(cpu_time) {
+                    budget.on_batch(cpu_delta_us).await?;
+                }
                 let (drained, record_len, read_bytes_len) = res?;
-                (drained, record_len, read_bytes_len, cpu_time)
+                (drained, record_len, read_bytes_len)
             };
 
             if read_bytes_len > 0 {
                 sample.add_read_bytes(read_bytes_len);
-            }
-            if let Some((budget, cpu_delta_us)) = self.copr_runtime_batch(batch_cpu_time) {
-                budget.on_batch(cpu_delta_us).await?;
             }
             let quota_delay = self.quota_limiter.consume_sample(sample, true).await;
             if !quota_delay.is_zero() {
@@ -1000,7 +1000,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         while record_len < self.stream_row_limit && !is_drained {
             let mut current_chunk = Chunk::default();
             // TODO: Streaming coprocessor on TiKV is just not enabled in TiDB now.
-            let (drained, len, _read_bytes_len, batch_cpu_time) = {
+            let (drained, len, _read_bytes_len) = {
                 let (cpu_time, res) = CpuObserveFuture::new(self.internal_handle_request(
                     true,
                     batch_size.min(self.stream_row_limit - record_len),
@@ -1010,12 +1010,12 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                     &mut ctx,
                 ))
                 .await;
+                if let Some((budget, cpu_delta_us)) = self.copr_runtime_batch(cpu_time) {
+                    budget.on_batch(cpu_delta_us).await?;
+                }
                 let (drained, len, read_bytes_len) = res?;
-                (drained, len, read_bytes_len, cpu_time)
+                (drained, len, read_bytes_len)
             };
-            if let Some((budget, cpu_delta_us)) = self.copr_runtime_batch(batch_cpu_time) {
-                budget.on_batch(cpu_delta_us).await?;
-            }
             chunk
                 .mut_rows_data()
                 .extend_from_slice(current_chunk.get_rows_data());
@@ -1505,6 +1505,12 @@ mod tests {
 
     fn build_n_rows_int_result(base: i64, n: i64) -> BatchExecuteResult {
         build_int_result_for_test((0..n).map(|v| v + base).collect())
+    }
+
+    fn build_error_result_for_test() -> BatchExecuteResult {
+        let mut result = build_simple_result_for_test(vec![]);
+        result.is_drained = Err(other_err!("mock executor error"));
+        result
     }
 
     struct CountingRuntimeBudget {
@@ -2257,6 +2263,34 @@ mod tests {
         assert!(resp.is_some());
         assert!(drained);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_copr_runtime_budget_called_for_unary_error_batch() {
+        let mut runner = build_simple_runner_for_test();
+        let (budget, calls, _cpu_us) = counting_runtime_budget();
+        runner.set_copr_runtime_budget(Some(budget));
+        runner.out_most_executor = Box::new(MockExecutor::new(
+            vec![FieldTypeTp::Long.into()],
+            vec![build_error_result_for_test()],
+        ));
+
+        assert!(block_on(runner.handle_request()).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_copr_runtime_budget_called_for_streaming_error_batch() {
+        let mut runner = build_simple_runner_for_test();
+        let (budget, calls, _cpu_us) = counting_runtime_budget();
+        runner.set_copr_runtime_budget(Some(budget));
+        runner.out_most_executor = Box::new(MockExecutor::new(
+            vec![FieldTypeTp::Long.into()],
+            vec![build_error_result_for_test()],
+        ));
+
+        assert!(block_on(runner.handle_streaming_request()).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

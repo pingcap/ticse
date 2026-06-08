@@ -79,13 +79,15 @@ impl ReadSubscriberData {
         if let Some(ref manager) = self.cpu_throttle_manager {
             let old_cpu = &self.config.cpu_throttle;
             let new_cpu = &new_config.cpu_throttle;
+            let old_tenant_cap_enabled = old_cpu.tenant_max_cpu_ratio > 0.0;
+            let new_tenant_cap_enabled = new_cpu.tenant_max_cpu_ratio > 0.0;
 
             if self.config.debug != new_config.debug {
                 manager.update_debug(new_config.debug);
             }
 
-            if old_cpu.tenant_max_cpu_ratio != new_cpu.tenant_max_cpu_ratio {
-                manager.update_tenant_max_cpu_ratio(new_cpu.tenant_max_cpu_ratio);
+            if old_tenant_cap_enabled && !new_tenant_cap_enabled {
+                manager.update_tenant_max_cpu_ratio(0.0);
             }
 
             if old_cpu.tenant_cap_idle_ttl != new_cpu.tenant_cap_idle_ttl {
@@ -104,6 +106,7 @@ impl ReadSubscriberData {
             if old_cpu.enable_dynamic_adjustment != new_cpu.enable_dynamic_adjustment
                 || old_cpu.high_watermark != new_cpu.high_watermark
                 || old_cpu.low_watermark != new_cpu.low_watermark
+                || old_tenant_cap_enabled != new_tenant_cap_enabled
             {
                 manager.update_dynamic_adjustment(
                     new_cpu.enable_dynamic_adjustment,
@@ -114,6 +117,7 @@ impl ReadSubscriberData {
 
             if old_cpu.low_priority_dag_global_enabled != new_cpu.low_priority_dag_global_enabled
                 || old_cpu.low_priority_dag_global_ratio != new_cpu.low_priority_dag_global_ratio
+                || old_tenant_cap_enabled != new_tenant_cap_enabled
             {
                 manager.update_low_priority_dag_settings(
                     new_cpu.low_priority_dag_global_enabled,
@@ -123,6 +127,7 @@ impl ReadSubscriberData {
 
             if old_cpu.enable_fair_allocation != new_cpu.enable_fair_allocation
                 || old_cpu.fair_allocation_threshold != new_cpu.fair_allocation_threshold
+                || old_tenant_cap_enabled != new_tenant_cap_enabled
             {
                 manager.update_fair_allocation(
                     new_cpu.enable_fair_allocation,
@@ -130,13 +135,25 @@ impl ReadSubscriberData {
                 );
             }
 
-            if old_cpu.enforce_global_limit != new_cpu.enforce_global_limit {
+            if old_cpu.enforce_global_limit != new_cpu.enforce_global_limit
+                || old_tenant_cap_enabled != new_tenant_cap_enabled
+            {
                 manager.update_enforce_global_limit(new_cpu.enforce_global_limit);
+            }
+
+            if old_cpu.enable_pd_service_limit != new_cpu.enable_pd_service_limit
+                || new_tenant_cap_enabled
+            {
+                manager.update_pd_service_limit_enabled(new_cpu.enable_pd_service_limit);
+                if !new_cpu.enable_pd_service_limit {
+                    self.read_limiter.clear_service_limit_fetcher();
+                }
             }
 
             if old_cpu.enable_burst != new_cpu.enable_burst
                 || old_cpu.burst_threshold != new_cpu.burst_threshold
                 || old_cpu.keyspace_burst_enabled != new_cpu.keyspace_burst_enabled
+                || old_tenant_cap_enabled != new_tenant_cap_enabled
             {
                 let keyspace_burst_enabled = CpuThrottleConfig::parse_keyspace_burst_enabled(
                     &new_cpu.keyspace_burst_enabled,
@@ -146,6 +163,10 @@ impl ReadSubscriberData {
                     new_cpu.burst_threshold,
                     keyspace_burst_enabled,
                 );
+            }
+
+            if old_cpu.tenant_max_cpu_ratio != new_cpu.tenant_max_cpu_ratio {
+                manager.update_tenant_max_cpu_ratio(new_cpu.tenant_max_cpu_ratio);
             }
 
             if old_cpu.refill_interval != new_cpu.refill_interval {

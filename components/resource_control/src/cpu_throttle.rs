@@ -1489,6 +1489,8 @@ pub struct CpuThrottleManager {
     burst_threshold_bits: AtomicU64,
     /// Enforce global limit flag
     enforce_global_limit_enabled: AtomicBool,
+    /// Whether PD service_limit updates may manage keyspace quotas.
+    pd_service_limit_enabled: AtomicBool,
     /// Uniform tenant max CPU ratio (f64 bits). 0 disables cap mode.
     tenant_max_cpu_ratio_bits: AtomicU64,
     /// Pre-computed tenant cap quota in microseconds. 0 disables cap mode.
@@ -1629,6 +1631,7 @@ impl CpuThrottleManager {
         let burst_enabled = AtomicBool::new(config.enable_burst);
         let burst_threshold_bits = AtomicU64::new(config.burst_threshold.to_bits());
         let enforce_global_limit_enabled = AtomicBool::new(config.enforce_global_limit);
+        let pd_service_limit_enabled = AtomicBool::new(config.enable_pd_service_limit);
         let tenant_max_cpu_ratio_bits = AtomicU64::new(config.tenant_max_cpu_ratio.to_bits());
         let tenant_cap_quota_us = AtomicU64::new(config.compute_tenant_cap_quota_us().unwrap_or(0));
         let tenant_cap_idle_ttl_ms = AtomicU64::new(config.tenant_cap_idle_ttl_ms.max(1));
@@ -1739,6 +1742,7 @@ impl CpuThrottleManager {
             burst_enabled,
             burst_threshold_bits,
             enforce_global_limit_enabled,
+            pd_service_limit_enabled,
             tenant_max_cpu_ratio_bits,
             tenant_cap_quota_us,
             debug_enabled,
@@ -1813,11 +1817,28 @@ impl CpuThrottleManager {
         if quota_us == 0 { None } else { Some(quota_us) }
     }
 
-    fn mark_tenant_cap_keyspace_access(&self, keyspace_id: u32, now: Instant) {
-        if self.tenant_cap_keyspaces.contains(&keyspace_id) {
-            self.tenant_cap_keyspace_last_access
-                .insert(keyspace_id, now);
-        }
+    pub fn tenant_cap_enabled(&self) -> bool {
+        self.tenant_cap_quota_us().is_some()
+    }
+
+    pub fn pd_service_limit_enabled(&self) -> bool {
+        self.pd_service_limit_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn is_dynamic_adjustment_enabled(&self) -> bool {
+        self.dynamic_adjustment_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn is_fair_allocation_enabled(&self) -> bool {
+        self.fair_allocation_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn is_enforce_global_limit_enabled(&self) -> bool {
+        self.enforce_global_limit_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn is_burst_enabled(&self) -> bool {
+        self.burst_enabled.load(Ordering::Acquire)
     }
 
     fn ensure_tenant_cap_bucket(&self, keyspace_id: u32, now: Instant) -> bool {
@@ -1826,7 +1847,7 @@ impl CpuThrottleManager {
             return false;
         }
 
-        self.update_keyspace_quota(keyspace_id, quota_us);
+        self.update_keyspace_quota_inner(keyspace_id, quota_us);
         self.tenant_cap_keyspaces.insert(keyspace_id);
         self.tenant_cap_keyspace_last_access
             .insert(keyspace_id, now);
@@ -2032,15 +2053,14 @@ impl CpuThrottleManager {
         let fair_allocation_enabled = self.fair_allocation_enabled.load(Ordering::Acquire);
         let fair_allocation_threshold =
             f64::from_bits(self.fair_allocation_threshold_bits.load(Ordering::Acquire));
-        let tenant_cap_active = if self.tenant_cap_quota_us().is_some() {
+        let tenant_cap_active = if let Some(quota_us) = self.tenant_cap_quota_us() {
             let now = Instant::now();
             self.maybe_cleanup_tenant_cap_keyspaces(now);
-            if self.keyspace_quotas.contains_key(&keyspace_id) {
-                self.mark_tenant_cap_keyspace_access(keyspace_id, now);
-                true
-            } else {
-                self.ensure_tenant_cap_bucket(keyspace_id, now)
-            }
+            self.update_keyspace_quota_inner(keyspace_id, quota_us);
+            self.tenant_cap_keyspaces.insert(keyspace_id);
+            self.tenant_cap_keyspace_last_access
+                .insert(keyspace_id, now);
+            true
         } else {
             false
         };
@@ -2798,29 +2818,49 @@ impl CpuThrottleManager {
             .store(enabled, Ordering::Release);
     }
 
+    pub fn update_pd_service_limit_enabled(&self, enabled: bool) {
+        self.pd_service_limit_enabled
+            .store(enabled, Ordering::Release);
+    }
+
     /// Update uniform tenant cap setting (hot update).
     pub fn update_tenant_max_cpu_ratio(&self, ratio: f64) {
         let quota_us =
             CpuThrottleConfig::compute_tenant_cap_quota_us_for(ratio, self.refill_interval_ms)
                 .unwrap_or(0);
 
-        self.tenant_cap_quota_us.store(quota_us, Ordering::Release);
-        self.tenant_max_cpu_ratio_bits
-            .store(ratio.to_bits(), Ordering::Release);
-        CPU_THROTTLE_TENANT_CAP_RATIO.set(ratio);
-
         if quota_us > 0 {
             let now = Instant::now();
+            let existing_keyspaces: std::collections::HashSet<u32> = self
+                .keyspace_quotas
+                .iter()
+                .map(|entry| *entry.key())
+                .collect();
+            for keyspace_id in existing_keyspaces {
+                self.update_keyspace_quota_inner(keyspace_id, quota_us);
+                self.tenant_cap_keyspaces.insert(keyspace_id);
+                self.tenant_cap_keyspace_last_access
+                    .insert(keyspace_id, now);
+            }
             let keyspaces: Vec<u32> = self
                 .tenant_cap_keyspaces
                 .iter()
                 .map(|entry| *entry.key())
                 .collect();
             for keyspace_id in keyspaces {
-                self.ensure_tenant_cap_bucket(keyspace_id, now);
+                self.update_keyspace_quota_inner(keyspace_id, quota_us);
+                self.tenant_cap_keyspace_last_access
+                    .insert(keyspace_id, now);
             }
             CPU_THROTTLE_TENANT_CAP_QUOTA_US.set(clamp_gauge_value(quota_us));
+            CPU_THROTTLE_TENANT_CAP_RATIO.set(ratio);
+            self.tenant_max_cpu_ratio_bits
+                .store(ratio.to_bits(), Ordering::Release);
+            self.tenant_cap_quota_us.store(quota_us, Ordering::Release);
         } else {
+            self.tenant_cap_quota_us.store(0, Ordering::Release);
+            self.tenant_max_cpu_ratio_bits
+                .store(ratio.to_bits(), Ordering::Release);
             let keyspaces: Vec<u32> = self
                 .tenant_cap_keyspaces
                 .iter()
@@ -2832,6 +2872,7 @@ impl CpuThrottleManager {
             self.tenant_cap_keyspaces.clear();
             self.tenant_cap_keyspace_last_access.clear();
             CPU_THROTTLE_TENANT_CAP_QUOTA_US.set(0);
+            CPU_THROTTLE_TENANT_CAP_RATIO.set(ratio);
         }
     }
 
@@ -2938,8 +2979,7 @@ impl CpuThrottleManager {
             .map(|b| b.available())
     }
 
-    /// Add or update keyspace bucket
-    pub fn update_keyspace_quota(&self, keyspace_id: u32, quota_us: u64) {
+    fn update_keyspace_quota_inner(&self, keyspace_id: u32, quota_us: u64) {
         let refill_interval = Duration::from_millis(self.refill_interval_ms.max(1));
         let inflight_us = self
             .keyspace_inflight_allocated_us
@@ -2948,7 +2988,7 @@ impl CpuThrottleManager {
             .unwrap_or(0);
         let bucket = if let Some(entry) = self.keyspace_buckets.get(&keyspace_id) {
             let bucket = entry.value().clone();
-            bucket.update_quota(quota_us, quota_us);
+            bucket.update_quota_reserving_inflight(quota_us, quota_us, inflight_us);
             bucket
         } else {
             let bucket = Arc::new(CpuTokenBucket::new(quota_us, quota_us, refill_interval, 0));
@@ -3005,8 +3045,29 @@ impl CpuThrottleManager {
         update_keyspace_inflight_metrics(keyspace_id, inflight_us, quota_us);
     }
 
+    /// Add or update keyspace bucket.
+    pub fn update_keyspace_quota(&self, keyspace_id: u32, quota_us: u64) {
+        if self.tenant_cap_quota_us().is_some() {
+            tikv_util::warn!(
+                "[CPU throttle] Ignore non-tenant quota update while tenant cap is enabled";
+                "keyspace_id" => keyspace_id,
+                "requested_quota_us" => quota_us,
+            );
+            return;
+        }
+        self.update_keyspace_quota_inner(keyspace_id, quota_us);
+    }
+
     /// Update config-managed keyspace quotas (hot update)
     pub fn update_config_keyspace_quotas(&self, new_quotas: std::collections::HashMap<u32, u64>) {
+        if self.tenant_cap_quota_us().is_some() {
+            tikv_util::warn!(
+                "[CPU throttle] Ignore config keyspace quotas while tenant cap is enabled";
+                "keyspace_count" => new_quotas.len(),
+            );
+            return;
+        }
+
         let new_keyspaces: std::collections::HashSet<u32> = new_quotas.keys().copied().collect();
         let mut to_remove = Vec::new();
 
@@ -3056,10 +3117,15 @@ impl CpuThrottleManager {
             1
         };
 
-        let keyspace_cap = self
-            .keyspace_buckets
-            .get(&keyspace_id)
-            .map(|b| b.capacity() / divisor)
+        let tenant_cap = self
+            .tenant_cap_quota_us()
+            .map(|quota_us| quota_us / divisor);
+        let keyspace_cap = tenant_cap
+            .or_else(|| {
+                self.keyspace_buckets
+                    .get(&keyspace_id)
+                    .map(|b| b.capacity() / divisor)
+            })
             .unwrap_or(u64::MAX);
 
         // Also consider global capacity
@@ -3657,6 +3723,78 @@ mod tests {
         let handle = manager.try_allocate(43, 1_000, deadline).unwrap();
         assert!(!handle.skip_throttle);
         assert_eq!(manager.keyspace_available(43), Some(quota_20 - 1_000));
+    }
+
+    #[test]
+    fn test_tenant_cap_rewrites_existing_non_uniform_quota_on_hot_update() {
+        let mut config = CpuThrottleConfig::default();
+        config.enforce_global_limit = true;
+        config.tenant_max_cpu_ratio = 0.0;
+        config.enable_pd_service_limit = false;
+        config.enable_burst = false;
+        config.enable_fair_allocation = false;
+        config.enable_dynamic_adjustment = false;
+        config.low_priority_dag_global_enabled = false;
+
+        let mut keyspace_quotas = std::collections::HashMap::new();
+        keyspace_quotas.insert(42, 1_000);
+        let manager = CpuThrottleManager::new(config, 100_000, keyspace_quotas);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
+        let quota_40 = (cpu_cores * 0.4 * 100.0 * 1000.0) as u64;
+
+        assert_eq!(manager.keyspace_buckets.get(&42).unwrap().capacity(), 1_000);
+        manager.update_tenant_max_cpu_ratio(0.4);
+        assert_eq!(
+            manager.keyspace_buckets.get(&42).unwrap().capacity(),
+            quota_40
+        );
+        assert!(manager.tenant_cap_keyspaces.contains(&42));
+
+        manager.update_keyspace_quota(42, 2_000);
+        assert_eq!(
+            manager.keyspace_buckets.get(&42).unwrap().capacity(),
+            quota_40
+        );
+
+        let handle = manager.try_allocate(42, 1_000, deadline).unwrap();
+        assert!(!handle.skip_throttle);
+        assert_eq!(handle.keyspace_allocated_us.load(Ordering::Acquire), 1_000);
+        assert_eq!(
+            manager.keyspace_buckets.get(&42).unwrap().capacity(),
+            quota_40
+        );
+    }
+
+    #[test]
+    fn test_tenant_cap_estimate_is_capped_before_bucket_creation() {
+        let mut config = CpuThrottleConfig::default();
+        config.enforce_global_limit = true;
+        config.tenant_max_cpu_ratio = 0.01;
+        config.enable_pd_service_limit = false;
+        config.enable_burst = false;
+        config.enable_fair_allocation = false;
+        config.enable_dynamic_adjustment = false;
+        config.low_priority_dag_global_enabled = false;
+        config.estimated_cpu_per_request_us = u64::MAX;
+        config.enable_runtime_token_management = false;
+
+        let manager =
+            CpuThrottleManager::new(config, 100_000_000, std::collections::HashMap::new());
+        let expected_quota = (SysQuota::cpu_cores_quota().max(1.0) * 0.01 * 100.0 * 1000.0) as u64;
+
+        assert_eq!(manager.keyspace_available(42), None);
+        assert_eq!(manager.get_estimated_cpu_per_request_us(42), expected_quota);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let handle = manager
+            .try_allocate(42, manager.get_estimated_cpu_per_request_us(42), deadline)
+            .unwrap();
+        assert!(!handle.skip_throttle);
+        assert_eq!(
+            handle.keyspace_allocated_us.load(Ordering::Acquire),
+            expected_quota
+        );
     }
 
     #[test]

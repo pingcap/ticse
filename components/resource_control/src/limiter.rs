@@ -150,7 +150,24 @@ impl ReadLimiter {
         *guard = Some(fetcher);
     }
 
+    pub(crate) fn clear_service_limit_fetcher(&self) {
+        let mut guard = self.service_limit_fetcher.write().unwrap();
+        if let Some(fetcher) = guard.take() {
+            fetcher.stop();
+        }
+    }
+
     pub fn register_keyspace_for_service_limit(&self, keyspace_id: u32) {
+        if self
+            .cpu_throttle_manager
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|manager| manager.tenant_cap_enabled())
+            .unwrap_or(false)
+        {
+            return;
+        }
         if let Some(ref fetcher) = *self.service_limit_fetcher.read().unwrap() {
             fetcher.register_keyspace(keyspace_id);
         }
