@@ -75,8 +75,7 @@ use crate::{
         peer::{Peer, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX},
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
-        util as _util,
-        util::KeysInfoFormatter,
+        util::{self as _util, KeysInfoFormatter},
         write_engine_meta, write_engine_meta_diff,
     },
 };
@@ -447,11 +446,20 @@ impl<'a> PeerMsgHandler<'a> {
         can_apply: bool,
     ) {
         if can_apply {
-            self.ctx.apply_msgs.msgs.push(ApplyMsg::Change {
-                cmd,
-                region_epoch,
-                cb,
-            });
+            // Check peer. The leadership may change before this 2nd message, so
+            // we should do a check again.
+            if !self.peer.is_leader() {
+                cb.invoke_with_response(new_error(Error::NotLeader(
+                    self.peer.region_id,
+                    self.fsm.peer.get_peer_from_cache(self.fsm.peer.leader_id()),
+                )));
+            } else {
+                self.ctx.apply_msgs.msgs.push(ApplyMsg::Change {
+                    cmd,
+                    region_epoch,
+                    cb,
+                });
+            }
             return;
         }
 
@@ -2505,7 +2513,7 @@ impl<'a> PeerMsgHandler<'a> {
                 warn!("{} failed to propose engine change set", tag; "err" => ?err_msg, "cs" => ?cs);
                 if err_msg.contains("raft: proposal dropped") {
                     // Proposal may dropped due to leader transfer in progress.
-                    router.send_store(StoreMsg::GenerateEngineChangeSet(cs, cb));
+                    router.send_store_engine_change_set(cs, cb);
                 } else {
                     // Reset the state of flush worker or compactor.
                     kv.meta_committed(&cs, true);

@@ -12,7 +12,7 @@ use kvproto::{cdcpb::*, kvrpcpb::*};
 use pd_client::PdClient;
 use test_raftstore::*;
 
-use crate::{TestSuiteBuilder, new_event_feed};
+use crate::{TestSuiteBuilder, new_event_feed, subscribe_until_initialized};
 
 #[test]
 fn test_cdc_congest() {
@@ -28,20 +28,12 @@ fn test_cdc_congest() {
     let req = suite.new_changedata_request(1);
     let (mut req_tx, _event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(1));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    let event = receive_event(false);
-    event.events.into_iter().for_each(|e| {
-        match e.event.unwrap() {
-            // Even if there is no write,
-            // it should always outputs an Initialized event.
-            Event_oneof_event::Entries(es) => {
-                assert!(es.entries.len() == 1, "{:?}", es);
-                let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-            }
-            other => panic!("unknown event {:?}", other),
-        }
-    });
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_cdc_congest initial subscribe",
+    );
 
     // Client must receive messages when there is no congest error.
     let value_size = memory_quota / 2;

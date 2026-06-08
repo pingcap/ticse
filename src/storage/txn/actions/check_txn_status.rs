@@ -1,6 +1,7 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 // #[PerformanceCriticalPath]
+use api_version::ApiV2;
 use tikv_util::box_err;
 use txn_types::{Key, Lock, SharedLocks, TimeStamp, Write, WriteType};
 
@@ -12,6 +13,21 @@ use crate::storage::{
     },
     txn::commands::{find_mvcc_infos_by_key, find_mvcc_infos_by_key_async},
 };
+
+/// Rejects suspicious rollback keys only after the target lock is confirmed
+/// missing.
+#[inline]
+pub(crate) fn reject_duplicated_keyspace_prefix_for_missing_lock_rollback(key: &Key) -> Result<()> {
+    let raw_key = key.to_raw()?;
+    if ApiV2::has_duplicated_keyspace_prefix(&raw_key) {
+        return Err(ErrorInner::Other(box_err!(
+            "missing-lock rollback key contains duplicated API V2 keyspace prefix: {}",
+            log_wrappers::Value::key(&raw_key)
+        ))
+        .into());
+    }
+    Ok(())
+}
 
 // Check whether there's an overlapped write record, and then perform rollback.
 // The actual behavior to do the rollback differs according to whether there's
@@ -120,6 +136,8 @@ pub async fn check_txn_status_missing_lock(
             if resolving_pessimistic_lock {
                 return Ok(TxnStatus::LockNotExistDoNothing);
             }
+
+            reject_duplicated_keyspace_prefix_for_missing_lock_rollback(&primary_key)?;
 
             let ts = reader.start_ts;
 
@@ -333,5 +351,28 @@ impl MissingLockAction {
         overlapped_write: Option<OverlappedWrite>,
     ) -> Option<Write> {
         make_rollback(ts, !self.collapse_rollback(), overlapped_write)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_reject_duplicated_keyspace_prefix_for_missing_lock_rollback() {
+        let prefix = ApiV2::get_txn_keyspace_prefix(0xaa);
+
+        let mut duplicated = prefix.clone();
+        duplicated.extend_from_slice(&prefix);
+        duplicated.extend_from_slice(b"table-key");
+        reject_duplicated_keyspace_prefix_for_missing_lock_rollback(&Key::from_raw(&duplicated))
+            .unwrap_err();
+
+        let mut single = prefix;
+        single.extend_from_slice(b"table-key");
+        reject_duplicated_keyspace_prefix_for_missing_lock_rollback(&Key::from_raw(&single))
+            .unwrap();
+        reject_duplicated_keyspace_prefix_for_missing_lock_rollback(&Key::from_raw(b"table-key"))
+            .unwrap();
     }
 }
