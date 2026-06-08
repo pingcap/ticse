@@ -21,10 +21,6 @@ use crate::Result;
 
 pub const SPLIT_REGION_MAX_KEYS_DEF: usize = 1024;
 
-// For an average Raft message size of 1KB, 262,144 messages will use 256MB of
-// memory.
-const NOTIFY_CAPACITY_DEF: usize = 262144;
-
 lazy_static! {
     pub static ref CONFIG_RAFTSTORE_GAUGE: prometheus::GaugeVec = register_gauge_vec!(
         "tikv_config_raftstore",
@@ -382,7 +378,7 @@ impl Default for Config {
             region_compact_tombstones_percent: 30,
             pd_heartbeat_tick_interval: ReadableDuration::minutes(1),
             pd_store_heartbeat_tick_interval: ReadableDuration::secs(10),
-            notify_capacity: NOTIFY_CAPACITY_DEF,
+            notify_capacity: 40960,
             snap_mgr_gc_tick_interval: ReadableDuration::minutes(1),
             snap_gc_timeout: ReadableDuration::hours(4),
             messages_per_tick: 4096,
