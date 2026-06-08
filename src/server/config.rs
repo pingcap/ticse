@@ -147,6 +147,11 @@ pub struct Config {
     #[online_config(skip)]
     pub status_thread_pool_size: usize,
 
+    /// Maximum concurrent /dfs/<file_id> requests served by the status server.
+    /// When exhausted, new requests get 503 and the client falls back.
+    #[online_config(skip)]
+    pub dfs_file_read_concurrency: usize,
+
     pub max_grpc_send_msg_len: i32,
 
     // When merge raft messages into a batch message, leave a buffer.
@@ -306,6 +311,7 @@ impl Default for Config {
             status_addr: DEFAULT_STATUS_ADDR.to_owned(),
             advertise_status_addr: DEFAULT_ADVERTISE_LISTENING_ADDR.to_owned(),
             status_thread_pool_size: 2,
+            dfs_file_read_concurrency: 16,
             max_grpc_send_msg_len: DEFAULT_MAX_GRPC_SEND_MSG_LEN,
             raft_client_grpc_send_msg_buffer: 512 * 1024,
             raft_client_queue_size: 16384,
@@ -421,6 +427,9 @@ impl Config {
                 "advertise-status-addr has already been used: {:?}",
                 self.advertise_addr
             ));
+        }
+        if self.dfs_file_read_concurrency == 0 {
+            return Err(box_err!("server.dfs-file-read-concurrency must be > 0"));
         }
         let non_zero_entries = vec![
             (

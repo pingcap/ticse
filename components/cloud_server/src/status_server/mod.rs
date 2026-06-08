@@ -109,8 +109,9 @@ use txn_types::TsSet;
 use crate::{
     server::Result,
     status_server::metrics::{
-        SNAPSHOT_BUILD_DURATION, SNAPSHOT_CACHE_VALIDATION_TOTAL, SNAPSHOT_LOCK_CHECK_DURATION,
-        SNAPSHOT_PAYLOAD_BYTES, STATUS_REQUEST_DURATION,
+        DFS_FILE_READ_SEMAPHORE_REJECTED_TOTAL, SNAPSHOT_BUILD_DURATION,
+        SNAPSHOT_CACHE_VALIDATION_TOTAL, SNAPSHOT_LOCK_CHECK_DURATION, SNAPSHOT_PAYLOAD_BYTES,
+        STATUS_REQUEST_DURATION,
     },
     tikv_util::codec::number::NumberEncoder,
 };
@@ -2141,8 +2142,6 @@ impl StatusServer {
         )
     }
 
-    const DFS_FILE_READ_CONCURRENCY: usize = 64;
-
     async fn handle_dfs_file_read(
         req: Request<Body>,
         ctx: StatusContext,
@@ -2169,6 +2168,7 @@ impl StatusServer {
         }
         let _permit = match ctx.dfs_file_read_semaphore.try_acquire() {
             Err(_) => {
+                DFS_FILE_READ_SEMAPHORE_REJECTED_TOTAL.inc();
                 warn!("too many concurrent DFS file read requests");
                 return Ok(make_response(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -3420,13 +3420,18 @@ impl StatusServer {
         let encryption_conf_change_mgr =
             EncryptionConfChangeManager::new(self.pd_client.clone(), owner_check);
 
+        let dfs_file_read_concurrency = self
+            .cfg_controller
+            .get_current()
+            .server
+            .dfs_file_read_concurrency;
         let ctx_inner = StatusContextInner {
             security_config: self.security_config.clone(),
             cfg_controller: self.cfg_controller.clone(),
             kvengine: self.kvengine.clone(),
             rfengine: self.rfengine.clone(),
             concurrency_manager: self.concurrency_manager.clone(),
-            dfs_file_read_semaphore: Semaphore::new(Self::DFS_FILE_READ_CONCURRENCY),
+            dfs_file_read_semaphore: Semaphore::new(dfs_file_read_concurrency),
             stores_info: Arc::new(StoresInfo::new(self.pd_client.clone())),
             thread_pool: self.thread_pool.handle().clone(),
             region_info_accessor: self.region_info_accessor.clone(),

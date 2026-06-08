@@ -37,4 +37,9 @@ lazy_static! {
         exponential_buckets(256.0, 2.0, 22).unwrap() // 256B ~ 512MiB
     )
     .unwrap();
+    pub static ref DFS_FILE_READ_SEMAPHORE_REJECTED_TOTAL: IntCounter = register_int_counter!(
+        "tikv_status_server_dfs_file_read_semaphore_rejected_total",
+        "Total number of /dfs/<file_id> requests rejected with 503 due to the concurrency semaphore being exhausted"
+    )
+    .unwrap();
 }
