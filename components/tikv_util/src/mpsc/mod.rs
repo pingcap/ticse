@@ -6,9 +6,10 @@
 pub mod future;
 
 use std::{
+    cell::Cell,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, Ordering},
     },
     time::Duration,
 };
@@ -204,7 +205,7 @@ const CHECK_INTERVAL: usize = 8;
 /// A sender of channel that limits the maximun pending messages count loosely.
 pub struct LooseBoundedSender<T> {
     sender: Sender<T>,
-    tried_cnt: AtomicUsize,
+    tried_cnt: Cell<usize>,
     limit: usize,
 }
 
@@ -227,7 +228,7 @@ impl<T> LooseBoundedSender<T> {
     #[inline]
     pub fn force_send(&self, t: T) -> Result<(), SendError<T>> {
         if self.limit > 0 {
-            self.tried_cnt.fetch_add(1, Ordering::Relaxed);
+            self.tried_cnt.set(self.tried_cnt.get() + 1);
         }
         self.sender.send(t)
     }
@@ -236,15 +237,15 @@ impl<T> LooseBoundedSender<T> {
     #[inline]
     pub fn try_send(&self, t: T) -> Result<(), TrySendError<T>> {
         if self.limit > 0 {
-            let cnt = self.tried_cnt.load(Ordering::Relaxed);
+            let cnt = self.tried_cnt.get();
             let check_interval = || {
                 fail_point!("loose_bounded_sender_check_interval", |_| 0);
                 CHECK_INTERVAL
             };
             if cnt < check_interval() {
-                self.tried_cnt.store(cnt + 1, Ordering::Relaxed);
+                self.tried_cnt.set(cnt + 1);
             } else if self.len() < self.limit {
-                self.tried_cnt.store(1, Ordering::Relaxed);
+                self.tried_cnt.set(1);
             } else {
                 return Err(TrySendError::Full(t));
             }
@@ -274,7 +275,7 @@ impl<T> Clone for LooseBoundedSender<T> {
     fn clone(&self) -> LooseBoundedSender<T> {
         LooseBoundedSender {
             sender: self.sender.clone(),
-            tried_cnt: AtomicUsize::new(self.tried_cnt.load(Ordering::Relaxed)),
+            tried_cnt: Cell::new(self.tried_cnt.get()),
             limit: self.limit,
         }
     }
@@ -286,7 +287,7 @@ pub fn loose_bounded<T>(cap: usize) -> (LooseBoundedSender<T>, Receiver<T>) {
     (
         LooseBoundedSender {
             sender,
-            tried_cnt: AtomicUsize::new(0),
+            tried_cnt: Cell::new(0),
             limit: cap,
         },
         receiver,
