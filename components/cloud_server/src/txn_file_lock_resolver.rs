@@ -450,6 +450,11 @@ fn convert_lock_info(mut lock: kvrpcpb::LockInfo) -> ProtoLockInfo {
         use_async_commit: lock.get_use_async_commit(),
         min_commit_ts: lock.get_min_commit_ts(),
         secondaries: lock.take_secondaries().into_iter().collect(),
+        shared_lock_infos: lock
+            .take_shared_lock_infos()
+            .into_iter()
+            .map(convert_lock_info)
+            .collect(),
         duration_to_last_update_ms: lock.get_duration_to_last_update_ms(),
         is_txn_file: lock.get_is_txn_file(),
     }
