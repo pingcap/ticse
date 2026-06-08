@@ -3722,6 +3722,7 @@ impl StatusServer {
     }
 }
 
+#[derive(Debug)]
 struct DfsFileReadInflightGuard<'a>(&'a AtomicUsize);
 
 impl Drop for DfsFileReadInflightGuard<'_> {
