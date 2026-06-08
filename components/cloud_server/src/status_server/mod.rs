@@ -3741,7 +3741,7 @@ impl Drop for DfsFileReadInflightGuard<'_> {
 fn try_admit_dfs_file_read(
     inflight: &AtomicUsize,
     limit: usize,
-) -> Result<DfsFileReadInflightGuard<'_>, usize> {
+) -> std::result::Result<DfsFileReadInflightGuard<'_>, usize> {
     let cur = inflight.fetch_add(1, Ordering::AcqRel);
     if cur >= limit {
         inflight.fetch_sub(1, Ordering::Release);
