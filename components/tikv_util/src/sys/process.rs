@@ -427,7 +427,7 @@ impl ChildSupervisor {
                 }
                 Err(RecvTimeoutError::Timeout) => self.poll_child()?,
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Err(self.stop_after_command_disconnect());
+                    return self.stop_after_command_disconnect();
                 }
             }
         }
@@ -522,15 +522,12 @@ impl ChildSupervisor {
         }
     }
 
-    fn stop_after_command_disconnect(&mut self) -> ProcessFailure {
-        let disconnected = self.failure(ProcessFailureKind::ChannelClosed {
-            op: "receiving supervisor commands",
-        });
+    fn stop_after_command_disconnect(&mut self) -> SupervisorResult<()> {
         if let Err(err) = self.stop_child(StopReason::Destroy) {
             self.force_kill_and_reap_best_effort();
-            return err;
+            return Err(err);
         }
-        disconnected
+        Ok(())
     }
 
     fn force_kill_and_reap_best_effort(&mut self) {
@@ -959,13 +956,7 @@ mod tests {
         let (tx, rx) = mpsc::channel::<SupervisorCmd>();
         drop(tx);
 
-        let err = supervisor.run_loop(rx).unwrap_err();
-        assert_eq!(
-            err.failure,
-            ProcessFailureKind::ChannelClosed {
-                op: "receiving supervisor commands",
-            }
-        );
+        supervisor.run_loop(rx).unwrap();
         assert!(wait_for_exit(&mut supervisor, Duration::from_secs(1)).is_some());
     }
 
