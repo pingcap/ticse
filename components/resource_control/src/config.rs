@@ -244,6 +244,18 @@ impl Config {
                 );
             }
             if self.cpu_throttle.tenant_max_cpu_ratio > 0.0 {
+                let tenant_cap_quota_us =
+                    crate::CpuThrottleConfig::compute_tenant_cap_quota_us_for(
+                        self.cpu_throttle.tenant_max_cpu_ratio,
+                        self.cpu_throttle.refill_interval.as_millis(),
+                    )
+                    .unwrap_or(0);
+                if tenant_cap_quota_us == 0 {
+                    return Err(
+                        "cpu-throttle.tenant-max-cpu-ratio is too small, resulting in a 0us quota"
+                            .into(),
+                    );
+                }
                 if !self.cpu_throttle.enforce_global_limit {
                     return Err(
                         "cpu-throttle.enforce-global-limit must be true when tenant-max-cpu-ratio is enabled"
@@ -411,5 +423,23 @@ impl online_config::ConfigManager for ConfigManager {
             .publish(ResourceEvent::UpdateConfig(new_config.clone()));
         self.current_config = new_config;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_rejects_tiny_positive_tenant_cap_ratio() {
+        let mut config = Config::default();
+        config.enabled = true;
+        config.cpu_throttle.enabled = true;
+        config.cpu_throttle.tenant_max_cpu_ratio = f64::MIN_POSITIVE;
+        config.cpu_throttle.enforce_global_limit = true;
+        config.cpu_throttle.enable_pd_service_limit = false;
+
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("0us quota"));
     }
 }

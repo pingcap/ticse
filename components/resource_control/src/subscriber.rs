@@ -94,15 +94,6 @@ impl ReadSubscriberData {
                 manager.update_tenant_cap_idle_ttl(new_cpu.tenant_cap_idle_ttl.as_millis());
             }
 
-            if old_cpu.keyspace_cpu_quotas != new_cpu.keyspace_cpu_quotas {
-                let refill_interval_ms = manager.refill_interval_ms();
-                let quotas = CpuThrottleConfig::parse_keyspace_quotas(
-                    &new_cpu.keyspace_cpu_quotas,
-                    refill_interval_ms,
-                );
-                manager.update_config_keyspace_quotas(quotas);
-            }
-
             if old_cpu.enable_dynamic_adjustment != new_cpu.enable_dynamic_adjustment
                 || old_cpu.high_watermark != new_cpu.high_watermark
                 || old_cpu.low_watermark != new_cpu.low_watermark
@@ -142,12 +133,11 @@ impl ReadSubscriberData {
             }
 
             if old_cpu.enable_pd_service_limit != new_cpu.enable_pd_service_limit
-                || new_tenant_cap_enabled
+                || old_tenant_cap_enabled != new_tenant_cap_enabled
             {
-                manager.update_pd_service_limit_enabled(new_cpu.enable_pd_service_limit);
-                if !new_cpu.enable_pd_service_limit {
-                    self.read_limiter.clear_service_limit_fetcher();
-                }
+                manager.update_pd_service_limit_enabled(
+                    new_cpu.enable_pd_service_limit && !new_tenant_cap_enabled,
+                );
             }
 
             if old_cpu.enable_burst != new_cpu.enable_burst
@@ -165,8 +155,19 @@ impl ReadSubscriberData {
                 );
             }
 
-            if old_cpu.tenant_max_cpu_ratio != new_cpu.tenant_max_cpu_ratio {
+            if old_cpu.tenant_max_cpu_ratio != new_cpu.tenant_max_cpu_ratio
+                && !(old_tenant_cap_enabled && !new_tenant_cap_enabled)
+            {
                 manager.update_tenant_max_cpu_ratio(new_cpu.tenant_max_cpu_ratio);
+            }
+
+            if old_cpu.keyspace_cpu_quotas != new_cpu.keyspace_cpu_quotas {
+                let refill_interval_ms = manager.refill_interval_ms();
+                let quotas = CpuThrottleConfig::parse_keyspace_quotas(
+                    &new_cpu.keyspace_cpu_quotas,
+                    refill_interval_ms,
+                );
+                manager.update_config_keyspace_quotas(quotas);
             }
 
             if old_cpu.refill_interval != new_cpu.refill_interval {
@@ -653,6 +654,38 @@ mod tests {
                 .with_label_values(&[keyspace_label])
                 .get(),
             refill_after_cpu
+        );
+    }
+
+    #[test]
+    fn test_tenant_cap_hot_update_rewrites_config_quota_before_removal() {
+        let keyspace_id = 991002;
+        let mut old_config = Config::default();
+        old_config.enabled = true;
+        old_config.cpu_throttle.enabled = true;
+        old_config.cpu_throttle.enforce_global_limit = true;
+        old_config.cpu_throttle.enable_pd_service_limit = false;
+        old_config.cpu_throttle.keyspace_cpu_quotas = format!("{keyspace_id}:1000");
+
+        let read_limiter = ReadLimiter::new(old_config.clone());
+        let mut data = ReadSubscriberData::new(read_limiter, old_config.clone());
+        let manager = Arc::new(CpuThrottleManager::new(
+            old_config.to_cpu_throttle_config(),
+            200_000,
+            old_config.to_cpu_throttle_config().keyspace_cpu_us(),
+        ));
+        data.set_cpu_throttle_manager(manager.clone());
+
+        let mut new_config = old_config;
+        new_config.cpu_throttle.keyspace_cpu_quotas.clear();
+        new_config.cpu_throttle.tenant_max_cpu_ratio = 0.4;
+
+        data.update_config(&new_config);
+
+        let expected_quota = (SysQuota::cpu_cores_quota().max(1.0) * 0.4 * 100.0 * 1000.0) as u64;
+        assert_eq!(
+            manager.keyspace_available(keyspace_id),
+            Some(expected_quota)
         );
     }
 
