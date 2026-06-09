@@ -227,25 +227,29 @@ impl<T> LooseBoundedSender<T> {
     /// Send a message regardless its capacity limit.
     #[inline]
     pub fn force_send(&self, t: T) -> Result<(), SendError<T>> {
-        let cnt = self.tried_cnt.get();
-        self.tried_cnt.set(cnt + 1);
+        if self.limit > 0 {
+            let cnt = self.tried_cnt.get();
+            self.tried_cnt.set(cnt + 1);
+        }
         self.sender.send(t)
     }
 
     /// Attempts to send a message into the channel without blocking.
     #[inline]
     pub fn try_send(&self, t: T) -> Result<(), TrySendError<T>> {
-        let cnt = self.tried_cnt.get();
-        let check_interval = || {
-            fail_point!("loose_bounded_sender_check_interval", |_| 0);
-            CHECK_INTERVAL
-        };
-        if cnt < check_interval() {
-            self.tried_cnt.set(cnt + 1);
-        } else if self.len() < self.limit {
-            self.tried_cnt.set(1);
-        } else {
-            return Err(TrySendError::Full(t));
+        if self.limit > 0 {
+            let cnt = self.tried_cnt.get();
+            let check_interval = || {
+                fail_point!("loose_bounded_sender_check_interval", |_| 0);
+                CHECK_INTERVAL
+            };
+            if cnt < check_interval() {
+                self.tried_cnt.set(cnt + 1);
+            } else if self.len() < self.limit {
+                self.tried_cnt.set(1);
+            } else {
+                return Err(TrySendError::Full(t));
+            }
         }
 
         match self.sender.send(t) {
@@ -510,5 +514,16 @@ mod tests {
         assert_eq!(rx.recv(), Ok(10));
         let elapsed = timer.saturating_elapsed();
         assert!(elapsed >= Duration::from_millis(100), "{:?}", elapsed);
+    }
+
+    #[test]
+    fn test_loose_bounded_zero_cap_is_unlimited() {
+        let (tx, rx) = super::loose_bounded(0);
+        for value in 0..16 {
+            tx.try_send(value).unwrap();
+        }
+        for value in 0..16 {
+            assert_eq!(rx.recv(), Ok(value));
+        }
     }
 }
