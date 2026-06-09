@@ -581,6 +581,24 @@ impl Shard {
             }
         }
         if !errors.is_empty() {
+            // Preserve MemoryLimitExceeded only when EVERY per-file prefetch
+            // failed with that variant. Mixed failures fall back to the
+            // generic `box_err!` wrapper — surfacing MemoryLimitExceeded in
+            // the mixed case would hide unrelated non-retryable errors, and
+            // tikv-server would retry indefinitely until the deadline.
+            //
+            // cop-worker server.rs maps `Error::MemoryLimitExceeded(_)` to
+            // HTTP 503 (retryable) and everything else to 500 (terminal).
+            // Collapsing the typed variant via `box_err!` turns transient
+            // strict-file-memory-quota pressure into a hard client failure.
+            if errors
+                .iter()
+                .all(|e| matches!(e, Error::MemoryLimitExceeded(_)))
+            {
+                if let Error::MemoryLimitExceeded(size) = errors[0] {
+                    return Err(Error::MemoryLimitExceeded(size));
+                }
+            }
             return Err(box_err!("errors is not empty: {:?}", errors));
         }
 
@@ -644,6 +662,9 @@ impl Shard {
         strict_file_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
         strict_file_memory_quota_wait_timeout: std::time::Duration,
     ) -> Result<Arc<dyn table::file::File>> {
+        fail::fail_point!("prepare_file_memory_limit_exceeded", |_| {
+            Err(Error::MemoryLimitExceeded(0))
+        });
         match ia_ctx {
             IaCtx::Disabled(_) => {
                 let opts = opts.with_type(fm.file_type);
