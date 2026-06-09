@@ -36,9 +36,7 @@ const LOCAL_TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(90);
 const KEYSPACE_ID: u32 = 1;
 
 // Interval for TiCDC to generate sync points.
-// Depends on CSE branch https://github.com/pingcap/ticdc/pull/4442.
-const SYNC_POINT_INTERVAL_NEWARCH: Duration = Duration::from_secs(5);
-const SYNC_POINT_INTERVAL_DEFAULT: Duration = Duration::from_secs(30);
+const SYNC_POINT_INTERVAL: Duration = Duration::from_secs(30);
 
 // Wait up to WAIT_SYNC_TIMEOUT for replication to sync to current timestamp.
 const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(300);
@@ -73,11 +71,6 @@ fn test_random_replication() {
     switches.rfengine_target_file_size =
         ReadableSize(*[8 << 20, 2 << 20].choose(&mut rng).unwrap());
     info!("switches: {:?}", switches);
-    let sync_point_interval = if switches.rep_cdc_newarch {
-        SYNC_POINT_INTERVAL_NEWARCH
-    } else {
-        SYNC_POINT_INTERVAL_DEFAULT
-    };
 
     // Start local provider in advance.
     let rep_dir_copy = rep_dir.clone();
@@ -268,7 +261,7 @@ fn test_random_replication() {
         start_ts: Some(start_ts),
         replica_config: ChangefeedReplicaConfig {
             enable_sync_point: true,
-            sync_point_interval: format!("{}s", sync_point_interval.as_secs()),
+            sync_point_interval: format!("{}s", SYNC_POINT_INTERVAL.as_secs()),
             ignore_ineligible_table: Some(true),
             ..Default::default()
         },
@@ -331,7 +324,7 @@ fn test_random_replication() {
         upstream,
         downstream,
         check_tables,
-        sync_point_interval,
+        SYNC_POINT_INTERVAL,
         switches.rep_log_level.clone(),
     );
 
@@ -575,7 +568,7 @@ fn test_random_replication() {
         verify_ts,
         WAIT_SYNC_TIMEOUT,
         NO_PROGRESS_TIMEOUT,
-        sync_point_interval,
+        SYNC_POINT_INTERVAL,
     );
 
     let query2 = format!("select id, col_i from {table_name}");
