@@ -24,7 +24,7 @@ use crate::{
         manager::{IaManager, ReadAt},
         types::{FileSegmentIdent, FileSegmentPosition, TABLE_META_LOCAL_FILE_SUFFIX},
     },
-    metrics::{ENGINE_IA_SYNC_READ_COUNTER, PREPARE_COUNTER_VEC},
+    metrics::{ENGINE_IA_PREFETCH_INITIATED, ENGINE_IA_SYNC_READ_COUNTER, PREPARE_COUNTER_VEC},
     new_blob_filename, new_columnar_filename, new_fts_dedicated_filename, new_fts_packed_filename,
     new_sst_filename, new_vector_index_filename,
     table::{
@@ -48,6 +48,10 @@ pub struct IaFile {
     pub(crate) segment_offsets: Vec<u64>,
     pub(crate) table_meta_file: Arc<dyn File>,
     pub(crate) mgr: IaManager,
+    /// Index of the segment for which read-ahead has been scheduled.
+    /// `u64::MAX` means nothing scheduled yet. Shared across clones so
+    /// concurrent iterators on the same file do not re-spawn prefetches.
+    pub(crate) readahead_scheduled_idx: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for IaFile {
@@ -132,6 +136,7 @@ impl IaFile {
             segment_offsets: vec![],
             table_meta_file,
             mgr,
+            readahead_scheduled_idx: new_readahead_state(),
         };
 
         match tiny_meta_opt.and_then(|tiny_meta| tiny_meta.segment_offsets.as_ref()) {
@@ -215,6 +220,7 @@ impl IaFile {
             segment_offsets: vec![],
             table_meta_file: table_meta_file.clone(),
             mgr,
+            readahead_scheduled_idx: new_readahead_state(),
         };
 
         // Generate segment offsets.
@@ -282,6 +288,7 @@ impl IaFile {
             segment_offsets: vec![meta_offset],
             table_meta_file,
             mgr,
+            readahead_scheduled_idx: new_readahead_state(),
         };
 
         debug!("{} ia open for vector: {:?}", id, f);
@@ -312,6 +319,7 @@ impl IaFile {
             segment_offsets: vec![],
             table_meta_file: table_meta_file.clone(),
             mgr,
+            readahead_scheduled_idx: new_readahead_state(),
         };
 
         // A correct table_meta_off must be set before feed into PackedFile, otherwise
@@ -354,6 +362,7 @@ impl IaFile {
             segment_offsets: vec![],
             table_meta_file: table_meta_file.clone(),
             mgr,
+            readahead_scheduled_idx: new_readahead_state(),
         };
 
         // A correct table_meta_off must be set before feed into DedicatedFile,
@@ -395,6 +404,7 @@ impl IaFile {
             segment_offsets: vec![],
             table_meta_file: table_meta_file.clone(),
             mgr,
+            readahead_scheduled_idx: new_readahead_state(),
         };
 
         let table_offsets_data = f.read_table_meta(table_meta_off, footer.index_len())?;
@@ -424,9 +434,68 @@ impl IaFile {
 
         let ident = self.align_to_segment(start_off, end_off)?;
         debug!("{} read range", self.id; "start" => start_off, "end" => end_off, "ident" => %ident);
+        self.schedule_readahead(ident);
         self.mgr
             .read_segment(ident, self.ftype, None, None, &mut read_at, None)
             .await
+    }
+
+    /// Trigger async prefetch of the next 1-2 segments when the iterator
+    /// crosses into a new segment. Compaction merge iterators advance
+    /// monotonically, so by the time the iterator reaches the next segment
+    /// the prefetch is already in cache or in flight, removing the per-segment
+    /// S3 fetch_wait stall from the merge critical path.
+    fn schedule_readahead(&self, cur: FileSegmentIdent) {
+        let n_segments = self.segment_offsets.len().saturating_sub(1);
+        if n_segments <= 1 {
+            return;
+        }
+        let cur_idx = match self.segment_offsets.binary_search(&cur.start_off) {
+            Ok(i) => i,
+            Err(_) => return,
+        };
+        if cur_idx + 1 >= n_segments {
+            return;
+        }
+        // Advance scheduled_idx to cur_idx via CAS. Sentinel u64::MAX means
+        // "never scheduled"; otherwise compare numerically.
+        let prev = self.readahead_scheduled_idx.load(Relaxed);
+        let already_scheduled = prev != u64::MAX && (prev as usize) >= cur_idx;
+        if already_scheduled {
+            return;
+        }
+        if self
+            .readahead_scheduled_idx
+            .compare_exchange(prev, cur_idx as u64, Relaxed, Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let _enter = self.mgr.enter_runtime();
+        let last_next = (cur_idx + 2).min(n_segments - 1);
+        for next_idx in (cur_idx + 1)..=last_next {
+            let next_ident = FileSegmentIdent {
+                file_id: self.id,
+                start_off: self.segment_offsets[next_idx],
+                end_off: self.segment_offsets[next_idx + 1],
+            };
+            if self.mgr.is_segment_cached(next_ident) {
+                continue;
+            }
+            ENGINE_IA_PREFETCH_INITIATED.inc();
+            let mgr = self.mgr.clone();
+            let ftype = self.ftype;
+            tokio::spawn(async move {
+                let mut buf: [u8; 0] = [];
+                let mut read_at = ReadAt::new(buf.as_mut_slice(), next_ident.start_off, false);
+                if let Err(err) = mgr
+                    .read_segment(next_ident, ftype, None, None, &mut read_at, None)
+                    .await
+                {
+                    debug!("ia readahead failed"; "ident" => %next_ident, "err" => ?err);
+                }
+            });
+        }
     }
 
     fn align_to_segment(&self, start_off: u64, end_off: u64) -> Result<FileSegmentIdent> {
@@ -851,6 +920,10 @@ impl SegmentOffsetsBuilder {
     fn finish(self) -> Vec<u64> {
         self.offsets
     }
+}
+
+fn new_readahead_state() -> Arc<AtomicU64> {
+    Arc::new(AtomicU64::new(u64::MAX))
 }
 
 fn align_to_segment(

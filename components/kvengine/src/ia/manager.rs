@@ -41,9 +41,9 @@ use crate::{
     },
     metrics::{
         ENGINE_IA_MAIN_QUEUE_CAPACITY, ENGINE_IA_MANAGER_SEGMENTS_MEMORY_CAPACITY,
-        ENGINE_IA_MANAGER_SEGMENTS_MEMORY_WAIT_DURATION, ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT,
-        ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS, ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM,
-        ENGINE_IA_SMALL_QUEUE_CAPACITY,
+        ENGINE_IA_MANAGER_SEGMENTS_MEMORY_WAIT_DURATION, ENGINE_IA_PREFETCH_HIT,
+        ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT, ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS,
+        ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM, ENGINE_IA_SMALL_QUEUE_CAPACITY,
     },
     table::{Error, Result, file::FdCache},
     try_some,
@@ -483,6 +483,10 @@ impl IaManagerCore {
             if let Some(()) = self.read_segment_from_cache(ident, read_at)? {
                 collect_ia_remote_read_stats.hit();
                 record_compaction_fetch_wait(miss_start.saturating_elapsed());
+                // The first check missed but the second hit: another caller
+                // (typically the read-ahead prefetch) loaded this segment
+                // while we waited on the loading guard.
+                ENGINE_IA_PREFETCH_HIT.inc();
                 // Not necessary to remove ident from `loading_segments`, as there must be
                 // another concurrent request read the segment from remote.
                 return Ok(());

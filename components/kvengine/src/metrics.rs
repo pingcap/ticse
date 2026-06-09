@@ -472,6 +472,16 @@ lazy_static! {
         "Counter of IA remote segment cache miss",
     )
     .unwrap();
+    pub static ref ENGINE_IA_PREFETCH_INITIATED: IntCounter = register_int_counter!(
+        "kv_engine_ia_prefetch_initiated_count",
+        "Counter of IA segment read-ahead prefetch tasks spawned",
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_PREFETCH_HIT: IntCounter = register_int_counter!(
+        "kv_engine_ia_prefetch_hit_count",
+        "Counter of cache misses that found an in-flight or just-completed prefetch",
+    )
+    .unwrap();
     pub static ref ENGINE_IA_IO_THROTTLE_DURATION: IaIoThrottleDurationVec =
         register_static_histogram_vec!(
             IaIoThrottleDurationVec,
