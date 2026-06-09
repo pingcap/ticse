@@ -134,7 +134,19 @@ impl ReadSubscriberData {
 
             if old_cpu.enable_pd_service_limit != new_cpu.enable_pd_service_limit
                 || old_tenant_cap_enabled != new_tenant_cap_enabled
+                || old_cpu.pd_service_limit_fetch_interval
+                    != new_cpu.pd_service_limit_fetch_interval
+                || old_cpu.pd_service_limit_request_timeout
+                    != new_cpu.pd_service_limit_request_timeout
+                || old_cpu.pd_override_config != new_cpu.pd_override_config
+                || old_cpu.keyspace_cpu_quotas != new_cpu.keyspace_cpu_quotas
             {
+                // Push the latest PD config into the resident fetcher *before*
+                // flipping the enabled flag, so the first fetch after a
+                // cap -> PD service_limit transition uses fresh config rather
+                // than startup-time values.
+                self.read_limiter
+                    .reconfigure_service_limit_fetcher(&new_config.to_cpu_throttle_config());
                 manager.update_pd_service_limit_enabled(
                     new_cpu.enable_pd_service_limit && !new_tenant_cap_enabled,
                 );

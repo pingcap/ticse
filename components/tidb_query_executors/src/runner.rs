@@ -885,15 +885,23 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         loop {
             let mut chunk = Chunk::default();
             let mut sample = self.quota_limiter.new_sample(true);
+            // Only observe thread CPU time when either the quota limiter needs
+            // it or a coprocessor runtime budget is installed. With neither
+            // (the default path, e.g. tenant-max-cpu-ratio = 0), skip the
+            // per-batch ThreadTime sampling to avoid a perf regression.
+            let observe_cpu = sample.cpu_limit_enabled() || self.copr_runtime_budget.is_some();
             let (drained, record_len, read_bytes_len) = {
-                let (cpu_time, res) = CpuObserveFuture::new(self.internal_handle_request(
-                    false,
-                    batch_size,
-                    &mut chunk,
-                    &mut intermediate_output_chunks,
-                    &mut warnings,
-                    &mut ctx,
-                ))
+                let (cpu_time, res) = CpuObserveFuture::new_with_enabled(
+                    self.internal_handle_request(
+                        false,
+                        batch_size,
+                        &mut chunk,
+                        &mut intermediate_output_chunks,
+                        &mut warnings,
+                        &mut ctx,
+                    ),
+                    observe_cpu,
+                )
                 .await;
                 sample.add_cpu_time(cpu_time);
                 if let Some((budget, cpu_delta_us)) = self.copr_runtime_batch(cpu_time) {
@@ -999,15 +1007,22 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         while record_len < self.stream_row_limit && !is_drained {
             let mut current_chunk = Chunk::default();
             // TODO: Streaming coprocessor on TiKV is just not enabled in TiDB now.
+            // Streaming only consumes cpu_time for the runtime budget; observe
+            // thread CPU only when a budget is installed, otherwise keep the
+            // zero-overhead default path.
+            let observe_cpu = self.copr_runtime_budget.is_some();
             let (drained, len, _read_bytes_len) = {
-                let (cpu_time, res) = CpuObserveFuture::new(self.internal_handle_request(
-                    true,
-                    batch_size.min(self.stream_row_limit - record_len),
-                    &mut current_chunk,
-                    &mut [],
-                    &mut warnings,
-                    &mut ctx,
-                ))
+                let (cpu_time, res) = CpuObserveFuture::new_with_enabled(
+                    self.internal_handle_request(
+                        true,
+                        batch_size.min(self.stream_row_limit - record_len),
+                        &mut current_chunk,
+                        &mut [],
+                        &mut warnings,
+                        &mut ctx,
+                    ),
+                    observe_cpu,
+                )
                 .await;
                 if let Some((budget, cpu_delta_us)) = self.copr_runtime_batch(cpu_time) {
                     budget.on_batch(cpu_delta_us).await?;

@@ -13,8 +13,8 @@ use dashmap::DashMap;
 use tikv_util::{deadline::DeadlineError, error, info};
 
 use crate::{
-    ACTIVE_KEYSPACE_READ_BYTES, AtomicDuration, AtomicTime, Config, CpuThrottleManager,
-    ServiceLimitFetcher, ThrottleError, TimeUnit, metrics::keyspace_label,
+    ACTIVE_KEYSPACE_READ_BYTES, AtomicDuration, AtomicTime, Config, CpuThrottleConfig,
+    CpuThrottleManager, ServiceLimitFetcher, ThrottleError, TimeUnit, metrics::keyspace_label,
 };
 
 const MIN_WAIT_TIME_INTERVAL: Duration = Duration::from_millis(1);
@@ -148,6 +148,16 @@ impl ReadLimiter {
     pub fn set_service_limit_fetcher(&self, fetcher: Arc<ServiceLimitFetcher>) {
         let mut guard = self.service_limit_fetcher.write().unwrap();
         *guard = Some(fetcher);
+    }
+
+    /// Hot-update the resident service_limit fetcher's configuration, if one is
+    /// installed. Used by config subscription so a fetcher that started dormant
+    /// (e.g. boot in tenant cap mode) picks up the current PD config before it
+    /// is allowed to apply service limits.
+    pub fn reconfigure_service_limit_fetcher(&self, config: &CpuThrottleConfig) {
+        if let Some(ref fetcher) = *self.service_limit_fetcher.read().unwrap() {
+            fetcher.reconfigure(config);
+        }
     }
 
     pub fn register_keyspace_for_service_limit(&self, keyspace_id: u32) {

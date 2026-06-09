@@ -1460,6 +1460,13 @@ pub struct CpuThrottleManager {
     last_tenant_cap_cleanup: Arc<RwLock<Instant>>,
     /// Idle TTL for auto-created tenant cap keyspaces, in milliseconds.
     tenant_cap_idle_ttl_ms: AtomicU64,
+    /// Serializes tenant cap bucket (re)creation against disable/teardown.
+    /// An in-flight allocation that snapshotted a stale quota must not be able
+    /// to resurrect a keyspace bucket after a concurrent disable has torn it
+    /// down: recreation re-loads the quota inside this lock, and disable holds
+    /// the same lock while clearing quota + removing buckets, so the two paths
+    /// cannot interleave.
+    tenant_cap_lifecycle: Mutex<()>,
     /// Per-keyspace inflight allocated tokens (microseconds)
     keyspace_inflight_allocated_us: Arc<DashMap<u32, AtomicU64>>,
     /// Whether the low-priority DAG global bucket is enabled
@@ -1635,6 +1642,7 @@ impl CpuThrottleManager {
         let tenant_max_cpu_ratio_bits = AtomicU64::new(config.tenant_max_cpu_ratio.to_bits());
         let tenant_cap_quota_us = AtomicU64::new(config.compute_tenant_cap_quota_us().unwrap_or(0));
         let tenant_cap_idle_ttl_ms = AtomicU64::new(config.tenant_cap_idle_ttl_ms.max(1));
+        let tenant_cap_lifecycle = Mutex::new(());
         let debug_enabled = AtomicBool::new(config.debug);
 
         let keyspace_estimated_cpu_per_request_us_map =
@@ -1728,6 +1736,7 @@ impl CpuThrottleManager {
             tenant_cap_keyspace_last_access,
             last_tenant_cap_cleanup: Arc::new(RwLock::new(Instant::now())),
             tenant_cap_idle_ttl_ms,
+            tenant_cap_lifecycle,
             keyspace_inflight_allocated_us,
             low_priority_dag_enabled,
             low_priority_dag_ratio_bits,
@@ -1842,6 +1851,12 @@ impl CpuThrottleManager {
     }
 
     fn ensure_tenant_cap_bucket(&self, keyspace_id: u32, now: Instant) -> bool {
+        // Hold the lifecycle lock so a concurrent disable cannot tear down the
+        // bucket between the quota re-load and the insert below. Re-load the
+        // quota *inside* the lock: a request that snapshotted a stale non-zero
+        // quota before a disable ran must observe quota == 0 here and refuse to
+        // resurrect the bucket.
+        let _guard = self.tenant_cap_lifecycle.lock().unwrap();
         let quota_us = self.tenant_cap_quota_us.load(Ordering::Acquire);
         if quota_us == 0 {
             return false;
@@ -1900,6 +1915,9 @@ impl CpuThrottleManager {
             .collect();
 
         for keyspace_id in stale_keyspaces {
+            // Serialize the removal against concurrent recreation / disable so
+            // teardown and (re)creation of the same keyspace cannot interleave.
+            let _guard = self.tenant_cap_lifecycle.lock().unwrap();
             let still_stale = self
                 .tenant_cap_keyspace_last_access
                 .get(&keyspace_id)
@@ -2053,18 +2071,23 @@ impl CpuThrottleManager {
         let fair_allocation_enabled = self.fair_allocation_enabled.load(Ordering::Acquire);
         let fair_allocation_threshold =
             f64::from_bits(self.fair_allocation_threshold_bits.load(Ordering::Acquire));
-        let tenant_cap_active = if let Some(quota_us) = self.tenant_cap_quota_us() {
+        let tenant_cap_active = if self.tenant_cap_quota_us().is_some() {
             let now = Instant::now();
             self.maybe_cleanup_tenant_cap_keyspaces(now);
             if !self.tenant_cap_keyspaces.contains(&keyspace_id)
                 || !self.keyspace_buckets.contains_key(&keyspace_id)
             {
-                self.update_keyspace_quota_inner(keyspace_id, quota_us);
-                self.tenant_cap_keyspaces.insert(keyspace_id);
+                // (Re)create through the lifecycle-locked helper, which
+                // re-loads the quota inside the lock. If a concurrent disable
+                // has already cleared the cap, this returns false and the
+                // request is treated as cap-inactive instead of resurrecting a
+                // bucket on the stale quota.
+                self.ensure_tenant_cap_bucket(keyspace_id, now)
+            } else {
+                self.tenant_cap_keyspace_last_access
+                    .insert(keyspace_id, now);
+                true
             }
-            self.tenant_cap_keyspace_last_access
-                .insert(keyspace_id, now);
-            true
         } else {
             false
         };
@@ -2837,8 +2860,20 @@ impl CpuThrottleManager {
             CpuThrottleConfig::compute_tenant_cap_quota_us_for(ratio, self.refill_interval_ms)
                 .unwrap_or(0);
 
+        // Serialize the whole transition against concurrent bucket
+        // (re)creation in the allocation path. Without this, an in-flight
+        // request that already snapshotted a non-zero quota could reinsert a
+        // keyspace bucket after the disable branch below removed it, leaving
+        // the node throttling on a stale quota after the cap was turned off.
+        let _guard = self.tenant_cap_lifecycle.lock().unwrap();
+
         if quota_us > 0 {
             let now = Instant::now();
+            // Publish the new quota first so any concurrent recreation that
+            // wins the lock after us observes the up-to-date value.
+            self.tenant_cap_quota_us.store(quota_us, Ordering::Release);
+            self.tenant_max_cpu_ratio_bits
+                .store(ratio.to_bits(), Ordering::Release);
             let mut keyspaces_to_update: std::collections::HashSet<u32> = self
                 .keyspace_quotas
                 .iter()
@@ -2853,10 +2888,10 @@ impl CpuThrottleManager {
             }
             CPU_THROTTLE_TENANT_CAP_QUOTA_US.set(clamp_gauge_value(quota_us));
             CPU_THROTTLE_TENANT_CAP_RATIO.set(ratio);
-            self.tenant_max_cpu_ratio_bits
-                .store(ratio.to_bits(), Ordering::Release);
-            self.tenant_cap_quota_us.store(quota_us, Ordering::Release);
         } else {
+            // Clear the quota first: once this store is visible, any recreation
+            // that acquires the lifecycle lock after us re-loads quota == 0 and
+            // refuses to resurrect a bucket.
             self.tenant_cap_quota_us.store(0, Ordering::Release);
             self.tenant_max_cpu_ratio_bits
                 .store(ratio.to_bits(), Ordering::Release);
@@ -3738,6 +3773,119 @@ mod tests {
         assert_eq!(handle.keyspace_allocated_us.load(Ordering::Acquire), 1_000);
         assert_eq!(handle.global_allocated_us.load(Ordering::Acquire), 1_000);
         assert_eq!(manager.keyspace_available(42), Some(expected_quota - 1_000));
+    }
+
+    #[test]
+    fn test_tenant_cap_disable_is_not_resurrected_by_stale_recreate() {
+        // Regression for the hot-disable race: an in-flight request that
+        // snapshotted a non-zero quota must not be able to resurrect a keyspace
+        // bucket after a concurrent disable has cleared the cap. After disable,
+        // `ensure_tenant_cap_bucket` re-loads quota == 0 under the lifecycle
+        // lock and refuses, so no stale bucket/quota is left behind.
+        let mut config = CpuThrottleConfig::default();
+        config.enforce_global_limit = true;
+        config.tenant_max_cpu_ratio = 0.4;
+        config.enable_pd_service_limit = false;
+        config.enable_burst = false;
+        config.enable_fair_allocation = false;
+        config.enable_dynamic_adjustment = false;
+        config.low_priority_dag_global_enabled = false;
+
+        let manager = CpuThrottleManager::new(config, 100_000, std::collections::HashMap::new());
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // Cap active: keyspace 42 gets an auto-created bucket.
+        let handle = manager.try_allocate(42, 1_000, deadline).unwrap();
+        assert!(!handle.skip_throttle);
+        drop(handle);
+        assert!(manager.keyspace_buckets.contains_key(&42));
+
+        // Disable the cap (simulates the hot-update disable path winning).
+        manager.update_tenant_max_cpu_ratio(0.0);
+        assert!(!manager.tenant_cap_enabled());
+        assert!(!manager.keyspace_buckets.contains_key(&42));
+        assert!(!manager.tenant_cap_keyspaces.contains(&42));
+
+        // An in-flight request that had observed the cap active now tries to
+        // (re)create the bucket. With the cap disabled it must refuse rather
+        // than reinsert a bucket on the stale quota.
+        let recreated = manager.ensure_tenant_cap_bucket(42, Instant::now());
+        assert!(!recreated, "disabled cap must not resurrect a bucket");
+        assert!(!manager.keyspace_buckets.contains_key(&42));
+        assert!(!manager.tenant_cap_keyspaces.contains(&42));
+        assert_eq!(manager.keyspace_available(42), None);
+
+        // A fresh request after disable is no longer throttled.
+        let handle = manager.try_allocate(42, 1_000, deadline).unwrap();
+        assert!(handle.skip_throttle);
+    }
+
+    #[test]
+    fn test_tenant_cap_concurrent_disable_and_alloc_leaves_no_stale_bucket() {
+        // Stress the disable/alloc interleaving: repeatedly allocate (which may
+        // auto-create buckets) on one thread while disabling on another. After
+        // both settle with the cap disabled, no keyspace bucket/quota may
+        // survive.
+        use std::sync::Barrier;
+
+        for _ in 0..50 {
+            let mut config = CpuThrottleConfig::default();
+            config.enforce_global_limit = true;
+            config.tenant_max_cpu_ratio = 0.4;
+            config.enable_pd_service_limit = false;
+            config.enable_burst = false;
+            config.enable_fair_allocation = false;
+            config.enable_dynamic_adjustment = false;
+            config.low_priority_dag_global_enabled = false;
+
+            let manager = Arc::new(CpuThrottleManager::new(
+                config,
+                100_000,
+                std::collections::HashMap::new(),
+            ));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let barrier = Arc::new(Barrier::new(2));
+
+            let alloc_mgr = manager.clone();
+            let alloc_barrier = barrier.clone();
+            let alloc = std::thread::spawn(move || {
+                alloc_barrier.wait();
+                for ks in 0..16u32 {
+                    let _ = alloc_mgr.try_allocate(ks, 1_000, deadline);
+                }
+            });
+
+            let disable_mgr = manager.clone();
+            let disable_barrier = barrier.clone();
+            let disable = std::thread::spawn(move || {
+                disable_barrier.wait();
+                disable_mgr.update_tenant_max_cpu_ratio(0.0);
+            });
+
+            alloc.join().unwrap();
+            disable.join().unwrap();
+
+            // Disable was the final lifecycle transition and permanently set
+            // quota = 0, so once both threads have joined no allocation can
+            // have resurrected a bucket: any bucket created before disable's
+            // critical section is in disable's snapshot and removed, and any
+            // recreation after it re-loads quota == 0 and refuses. Assert the
+            // clean steady state directly (no extra cleanup, which would mask a
+            // resurrection bug).
+            assert!(!manager.tenant_cap_enabled());
+            assert_eq!(
+                manager.tenant_cap_keyspaces.len(),
+                0,
+                "no tenant cap keyspace may survive disable"
+            );
+            for ks in 0..16u32 {
+                assert_eq!(
+                    manager.keyspace_available(ks),
+                    None,
+                    "no stale bucket may survive disable for keyspace {ks}"
+                );
+            }
+        }
     }
 
     #[test]
