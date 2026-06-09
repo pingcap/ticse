@@ -4191,7 +4191,8 @@ pub struct CompactionPhaseTimers {
 impl CompactionPhaseTimers {
     fn add(counter: &AtomicU64, d: Duration) {
         // u64 nanos holds ~584 years; any per-phase accumulation fits trivially.
-        let n = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+        // Saturating cast from u128 keeps the call site edition-agnostic.
+        let n = d.as_nanos().min(u64::MAX as u128) as u64;
         counter.fetch_add(n, Ordering::Relaxed);
     }
 
