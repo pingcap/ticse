@@ -17,10 +17,10 @@ use crate::{
         CPU_THROTTLE_ALLOCATIONS, CPU_THROTTLE_BURST_COUNT, CPU_THROTTLE_BURST_TOKENS_USED,
         CPU_THROTTLE_FAIR_ALLOCATIONS, CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE,
         CPU_THROTTLE_GLOBAL_BUCKET_CAPACITY, CPU_THROTTLE_GLOBAL_REFILL_RATE,
-        CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE, CPU_THROTTLE_KEYSPACE_BUCKET_CAPACITY,
-        CPU_THROTTLE_KEYSPACE_DEBT_US, CPU_THROTTLE_KEYSPACE_INFLIGHT_US,
-        CPU_THROTTLE_KEYSPACE_REFILL_RATE, CPU_THROTTLE_LOW_PRIORITY_DAG_ALLOCATIONS,
-        CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_AVAILABLE,
+        CPU_THROTTLE_KEYSPACE_ALLOCATIONS, CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE,
+        CPU_THROTTLE_KEYSPACE_BUCKET_CAPACITY, CPU_THROTTLE_KEYSPACE_DEBT_US,
+        CPU_THROTTLE_KEYSPACE_INFLIGHT_US, CPU_THROTTLE_KEYSPACE_REFILL_RATE,
+        CPU_THROTTLE_LOW_PRIORITY_DAG_ALLOCATIONS, CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_AVAILABLE,
         CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_CAPACITY, CPU_THROTTLE_LOW_PRIORITY_DAG_REFILL_RATE,
         CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS, CPU_TOKEN_RUNTIME_ALLOCATIONS,
         CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM, keyspace_label, remove_keyspace_label,
@@ -112,6 +112,14 @@ fn throttle_error_label(err: &ThrottleError) -> &'static str {
         ThrottleError::KeyspaceCpuExhaustedNoBurst => "keyspace_exhausted_no_burst",
         ThrottleError::RequestTimeout => "request_timeout",
     }
+}
+
+fn record_cpu_throttle_allocation(keyspace_id: u32, result: &'static str) {
+    CPU_THROTTLE_ALLOCATIONS.with_label_values(&[result]).inc();
+    let keyspace_label = keyspace_label(keyspace_id);
+    CPU_THROTTLE_KEYSPACE_ALLOCATIONS
+        .with_label_values(&[keyspace_label.as_ref(), result])
+        .inc();
 }
 
 fn low_priority_dag_quota_us(global_cpu_us: u64, ratio: f64, enabled: bool) -> u64 {
@@ -1795,9 +1803,7 @@ impl CpuThrottleManager {
         request_deadline: Instant,
     ) -> Result<(CpuTokenHandle, bool), ThrottleError> {
         if !self.global_bucket.try_allocate(estimated_cpu_us) {
-            CPU_THROTTLE_ALLOCATIONS
-                .with_label_values(&["global_exhausted"])
-                .inc();
+            record_cpu_throttle_allocation(keyspace_id, "global_exhausted");
 
             let debug_enabled = self.debug_enabled.load(Ordering::Acquire);
             let should_log = if debug_enabled {
@@ -1824,9 +1830,7 @@ impl CpuThrottleManager {
             return Err(ThrottleError::GlobalCpuExhausted);
         }
 
-        CPU_THROTTLE_ALLOCATIONS
-            .with_label_values(&["success"])
-            .inc();
+        record_cpu_throttle_allocation(keyspace_id, "success");
         let handle = CpuTokenHandle {
             keyspace_id,
             allocated_us: AtomicU64::new(estimated_cpu_us),
@@ -1890,9 +1894,7 @@ impl CpuThrottleManager {
 
         // 0. Skip throttle for keyspaces without configured quotas
         if !self.keyspace_quotas.contains_key(&keyspace_id) {
-            CPU_THROTTLE_ALLOCATIONS
-                .with_label_values(&["skip_no_quota"])
-                .inc();
+            record_cpu_throttle_allocation(keyspace_id, "skip_no_quota");
             return Ok((
                 CpuTokenHandle {
                     keyspace_id,
@@ -1931,9 +1933,7 @@ impl CpuThrottleManager {
                     if !self.global_bucket.try_allocate(estimated_cpu_us) {
                         // Global exhausted, rollback keyspace allocation
                         bucket.release(estimated_cpu_us);
-                        CPU_THROTTLE_ALLOCATIONS
-                            .with_label_values(&["global_exhausted"])
-                            .inc();
+                        record_cpu_throttle_allocation(keyspace_id, "global_exhausted");
 
                         let should_log = if debug_enabled {
                             true
@@ -1964,9 +1964,7 @@ impl CpuThrottleManager {
                 }
 
                 // Normal mode: both allocations succeeded (or global check skipped)
-                CPU_THROTTLE_ALLOCATIONS
-                    .with_label_values(&["success"])
-                    .inc();
+                record_cpu_throttle_allocation(keyspace_id, "success");
                 let handle = CpuTokenHandle {
                     keyspace_id,
                     allocated_us: AtomicU64::new(estimated_cpu_us),
@@ -2054,9 +2052,7 @@ impl CpuThrottleManager {
                         self.burst_usage_tracker
                             .release_global(window_id, estimated_cpu_us);
                     }
-                    CPU_THROTTLE_ALLOCATIONS
-                        .with_label_values(&["global_exhausted"])
-                        .inc();
+                    record_cpu_throttle_allocation(keyspace_id, "global_exhausted");
 
                     let should_log = if debug_enabled {
                         true
@@ -2109,9 +2105,7 @@ impl CpuThrottleManager {
                                 }
                                 CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE
                                     .set(clamp_gauge_value(self.global_bucket.available()));
-                                CPU_THROTTLE_ALLOCATIONS
-                                    .with_label_values(&["fair_share_exceeded"])
-                                    .inc();
+                                record_cpu_throttle_allocation(keyspace_id, "fair_share_exceeded");
                                 CPU_THROTTLE_FAIR_ALLOCATIONS
                                     .with_label_values(&[keyspace_label])
                                     .inc();
@@ -2160,9 +2154,7 @@ impl CpuThrottleManager {
                 };
 
                 // Burst mode: keyspace exhausted but burst is allowed
-                CPU_THROTTLE_ALLOCATIONS
-                    .with_label_values(&["success"])
-                    .inc();
+                record_cpu_throttle_allocation(keyspace_id, "success");
                 CPU_THROTTLE_BURST_COUNT
                     .with_label_values(&[keyspace_label])
                     .inc();
@@ -2217,9 +2209,7 @@ impl CpuThrottleManager {
                 Ok((handle, true))
             } else {
                 // Keyspace exhausted and burst not allowed
-                CPU_THROTTLE_ALLOCATIONS
-                    .with_label_values(&["keyspace_exhausted"])
-                    .inc();
+                record_cpu_throttle_allocation(keyspace_id, "keyspace_exhausted");
 
                 let should_log = if debug_enabled {
                     true

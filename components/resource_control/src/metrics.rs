@@ -31,6 +31,13 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref CPU_THROTTLE_KEYSPACE_ALLOCATIONS: IntCounterVec = register_int_counter_vec!(
+        "tikv_cpu_throttle_keyspace_allocations_total",
+        "Total CPU throttle token allocations by keyspace (success or failure)",
+        &["keyspace_id", "result"]
+    )
+    .unwrap();
+
     pub static ref CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS: IntCounterVec = register_int_counter_vec!(
         "tikv_cpu_throttle_refill_rate_adjustments_total",
         "Total refill rate adjustments due to dynamic adjustment",
@@ -270,6 +277,27 @@ lazy_static! {
         &["keyspace_id"]
     )
     .unwrap();
+
+    pub static ref SERVICE_LIMIT_KEYSPACE_FETCH_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_service_limit_keyspace_fetch_total",
+        "Total PD service_limit fetch attempts by keyspace and HTTP status",
+        &["keyspace_id", "status"]
+    )
+    .unwrap();
+
+    pub static ref SERVICE_LIMIT_KEYSPACE_FETCH_ERROR_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_service_limit_keyspace_fetch_error_total",
+        "Total PD service_limit fetch errors by keyspace and reason",
+        &["keyspace_id", "reason"]
+    )
+    .unwrap();
+
+    pub static ref SERVICE_LIMIT_KNOWN_KEYSPACES: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_service_limit_known_keyspaces",
+        "Known keyspaces tracked by the PD service_limit fetcher",
+        &["keyspace_id", "source"]
+    )
+    .unwrap();
 }
 
 pub(crate) fn keyspace_label(keyspace_id: u32) -> Arc<str> {
@@ -285,4 +313,68 @@ pub(crate) fn keyspace_label(keyspace_id: u32) -> Arc<str> {
 
 pub(crate) fn remove_keyspace_label(keyspace_id: u32) {
     KEYSPACE_LABEL_CACHE.remove(&keyspace_id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_keyspace_service_limit_and_cpu_allocation_metrics() {
+        let keyspace_id = 91_001;
+        let keyspace_label = keyspace_label(keyspace_id);
+        let keyspace_label = keyspace_label.as_ref();
+        let _ = SERVICE_LIMIT_KEYSPACE_FETCH_TOTAL.remove_label_values(&[keyspace_label, "200"]);
+        let _ = SERVICE_LIMIT_KEYSPACE_FETCH_ERROR_TOTAL
+            .remove_label_values(&[keyspace_label, "empty_body"]);
+        let _ = SERVICE_LIMIT_KNOWN_KEYSPACES.remove_label_values(&[keyspace_label, "runtime"]);
+        let _ = CPU_THROTTLE_KEYSPACE_ALLOCATIONS
+            .remove_label_values(&[keyspace_label, "keyspace_exhausted"]);
+
+        SERVICE_LIMIT_KEYSPACE_FETCH_TOTAL
+            .with_label_values(&[keyspace_label, "200"])
+            .inc();
+        SERVICE_LIMIT_KEYSPACE_FETCH_ERROR_TOTAL
+            .with_label_values(&[keyspace_label, "empty_body"])
+            .inc();
+        SERVICE_LIMIT_KNOWN_KEYSPACES
+            .with_label_values(&[keyspace_label, "runtime"])
+            .set(1);
+        CPU_THROTTLE_KEYSPACE_ALLOCATIONS
+            .with_label_values(&[keyspace_label, "keyspace_exhausted"])
+            .inc();
+
+        assert_eq!(
+            SERVICE_LIMIT_KEYSPACE_FETCH_TOTAL
+                .with_label_values(&[keyspace_label, "200"])
+                .get(),
+            1
+        );
+        assert_eq!(
+            SERVICE_LIMIT_KEYSPACE_FETCH_ERROR_TOTAL
+                .with_label_values(&[keyspace_label, "empty_body"])
+                .get(),
+            1
+        );
+        assert_eq!(
+            SERVICE_LIMIT_KNOWN_KEYSPACES
+                .with_label_values(&[keyspace_label, "runtime"])
+                .get(),
+            1
+        );
+        assert_eq!(
+            CPU_THROTTLE_KEYSPACE_ALLOCATIONS
+                .with_label_values(&[keyspace_label, "keyspace_exhausted"])
+                .get(),
+            1
+        );
+
+        let _ = SERVICE_LIMIT_KEYSPACE_FETCH_TOTAL.remove_label_values(&[keyspace_label, "200"]);
+        let _ = SERVICE_LIMIT_KEYSPACE_FETCH_ERROR_TOTAL
+            .remove_label_values(&[keyspace_label, "empty_body"]);
+        let _ = SERVICE_LIMIT_KNOWN_KEYSPACES.remove_label_values(&[keyspace_label, "runtime"]);
+        let _ = CPU_THROTTLE_KEYSPACE_ALLOCATIONS
+            .remove_label_values(&[keyspace_label, "keyspace_exhausted"]);
+        remove_keyspace_label(keyspace_id);
+    }
 }

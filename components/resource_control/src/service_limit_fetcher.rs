@@ -21,8 +21,10 @@ use crate::{
     cpu_config::CpuThrottleConfig,
     cpu_throttle::CpuThrottleManager,
     metrics::{
-        SERVICE_LIMIT_FETCH_DURATION, SERVICE_LIMIT_FETCH_TOTAL, SERVICE_LIMIT_KEYSPACE_QUOTA_US,
-        SERVICE_LIMIT_KEYSPACE_VALUE, SERVICE_LIMIT_LAST_SUCCESS_TIMESTAMP, keyspace_label,
+        SERVICE_LIMIT_FETCH_DURATION, SERVICE_LIMIT_FETCH_TOTAL,
+        SERVICE_LIMIT_KEYSPACE_FETCH_ERROR_TOTAL, SERVICE_LIMIT_KEYSPACE_FETCH_TOTAL,
+        SERVICE_LIMIT_KEYSPACE_QUOTA_US, SERVICE_LIMIT_KEYSPACE_VALUE,
+        SERVICE_LIMIT_KNOWN_KEYSPACES, SERVICE_LIMIT_LAST_SUCCESS_TIMESTAMP, keyspace_label,
         remove_keyspace_label,
     },
 };
@@ -114,6 +116,7 @@ impl ServiceLimitFetcher {
 
         for keyspace_id in fetcher.config_keyspaces.iter().copied() {
             fetcher.known_keyspaces.insert(keyspace_id);
+            record_known_keyspace(keyspace_id, "config", 1);
         }
 
         let thread_fetcher = fetcher.clone();
@@ -136,6 +139,7 @@ impl ServiceLimitFetcher {
             );
         }
         self.known_keyspaces.insert(keyspace_id);
+        record_known_keyspace(keyspace_id, "runtime", 1);
     }
 
     pub fn stop(&self) {
@@ -210,6 +214,7 @@ impl ServiceLimitFetcher {
                 Ok(Some(meta)) => meta,
                 Ok(None) => continue,
                 Err(err) => {
+                    record_keyspace_fetch_error(keyspace_id, "meta_error");
                     warn!(
                         "[ServiceLimitFetcher] fetch keyspace meta failed";
                         "keyspace_id" => keyspace_id,
@@ -240,11 +245,14 @@ impl ServiceLimitFetcher {
             );
             match client.get_with_status::<ServiceLimitResponse>(&path).await {
                 Ok((status, resp)) => {
+                    record_keyspace_fetch_status(keyspace_id, status);
                     if status == StatusCode::NOT_FOUND {
+                        record_keyspace_fetch_error(keyspace_id, "not_found");
                         self.on_not_found(keyspace_id);
                         continue;
                     }
                     if !status.is_success() {
+                        record_keyspace_fetch_error(keyspace_id, "http_error");
                         warn!(
                             "[ServiceLimitFetcher] request failed";
                             "keyspace_id" => keyspace_id,
@@ -255,6 +263,7 @@ impl ServiceLimitFetcher {
                     let resp = match resp {
                         Some(resp) => resp,
                         None => {
+                            record_keyspace_fetch_error(keyspace_id, "empty_body");
                             warn!(
                                 "[ServiceLimitFetcher] request failed";
                                 "keyspace_id" => keyspace_id,
@@ -286,6 +295,7 @@ impl ServiceLimitFetcher {
                     }
                 }
                 Err(err) => {
+                    record_keyspace_fetch_error(keyspace_id, "request_error");
                     warn!(
                         "[ServiceLimitFetcher] request failed";
                         "keyspace_id" => keyspace_id,
@@ -414,6 +424,8 @@ impl ServiceLimitFetcher {
         let keyspace_label = keyspace_label.as_ref();
         let _ = SERVICE_LIMIT_KEYSPACE_VALUE.remove_label_values(&[keyspace_label]);
         let _ = SERVICE_LIMIT_KEYSPACE_QUOTA_US.remove_label_values(&[keyspace_label]);
+        let _ = SERVICE_LIMIT_KNOWN_KEYSPACES.remove_label_values(&[keyspace_label, "config"]);
+        let _ = SERVICE_LIMIT_KNOWN_KEYSPACES.remove_label_values(&[keyspace_label, "runtime"]);
         remove_keyspace_label(keyspace_id);
     }
 
@@ -520,4 +532,25 @@ fn clamp_gauge_value(value: u64) -> i64 {
     } else {
         value as i64
     }
+}
+
+fn record_keyspace_fetch_status(keyspace_id: u32, status: StatusCode) {
+    let keyspace_label = keyspace_label(keyspace_id);
+    SERVICE_LIMIT_KEYSPACE_FETCH_TOTAL
+        .with_label_values(&[keyspace_label.as_ref(), status.as_str()])
+        .inc();
+}
+
+fn record_keyspace_fetch_error(keyspace_id: u32, reason: &str) {
+    let keyspace_label = keyspace_label(keyspace_id);
+    SERVICE_LIMIT_KEYSPACE_FETCH_ERROR_TOTAL
+        .with_label_values(&[keyspace_label.as_ref(), reason])
+        .inc();
+}
+
+fn record_known_keyspace(keyspace_id: u32, source: &str, value: i64) {
+    let keyspace_label = keyspace_label(keyspace_id);
+    SERVICE_LIMIT_KNOWN_KEYSPACES
+        .with_label_values(&[keyspace_label.as_ref(), source])
+        .set(value);
 }
