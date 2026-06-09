@@ -2045,11 +2045,11 @@ impl Shard {
         load_bool(&self.compacting)
     }
 
-    /// Check whether to trigger compaction for tombstones.
+    /// Check whether to trigger GC-related compaction.
     ///
     /// Due to high costs of major compaction, the current strategies are
     /// relatively conservative.
-    pub fn check_need_gc_tombstones(&self, gc_safe_point: u64, gc_lock_extra: bool) -> bool {
+    pub fn check_need_gc_compaction(&self, gc_safe_point: u64, gc_lock_extra: bool) -> bool {
         if self.is_compacting()
             || self.get_compaction_priority().is_some()
             || self.pending_ops.read().unwrap().manual_major_compaction

@@ -89,7 +89,7 @@ fn test_compaction_old_data_triggers_when_thresholds_pass() {
     let stats = shard.get_stats();
 
     assert_eq!(stats.old_data_size, table_old_data_size);
-    assert!(shard.check_need_gc_tombstones(100, false));
+    assert!(shard.check_need_gc_compaction(100, false));
 }
 
 #[test]
@@ -103,7 +103,7 @@ fn test_compaction_old_data_does_not_trigger_before_safe_ts() {
     install_write_cf_table(&engine, table, 2);
     let shard = engine.get_shard(1).unwrap();
 
-    assert!(!shard.check_need_gc_tombstones(99, false));
+    assert!(!shard.check_need_gc_compaction(99, false));
 }
 
 #[test]
@@ -117,7 +117,7 @@ fn test_compaction_old_data_does_not_trigger_below_size_threshold() {
     install_write_cf_table(&engine, table, 2);
     let shard = engine.get_shard(1).unwrap();
 
-    assert!(!shard.check_need_gc_tombstones(100, false));
+    assert!(!shard.check_need_gc_compaction(100, false));
 }
 
 #[test]
@@ -131,7 +131,7 @@ fn test_compaction_old_data_does_not_trigger_below_ratio_threshold() {
     install_write_cf_table(&engine, table, 2);
     let shard = engine.get_shard(1).unwrap();
 
-    assert!(!shard.check_need_gc_tombstones(100, false));
+    assert!(!shard.check_need_gc_compaction(100, false));
 }
 
 #[test]
@@ -146,7 +146,7 @@ fn test_compaction_old_data_keeps_tombstone_trigger_effective() {
     install_write_cf_table(&engine, table, 2);
     let shard = engine.get_shard(1).unwrap();
 
-    assert!(shard.check_need_gc_tombstones(100, false));
+    assert!(shard.check_need_gc_compaction(100, false));
 }
 
 #[test]
@@ -198,7 +198,7 @@ fn test_gc_lock_extra_cf() {
     let gc_safe_point = engine
         .get_gc_safe_point(shard.range.keyspace_id)
         .into_inner();
-    assert!(!shard.check_need_gc_tombstones(gc_safe_point, true));
+    assert!(!shard.check_need_gc_compaction(gc_safe_point, true));
 
     // update gc safe point, the lock file should be in pending gc state, the extra
     // cf should be removed.
@@ -222,7 +222,7 @@ fn test_gc_lock_extra_cf() {
     let stats = shard.get_stats();
     assert_eq!(stats.cfs[EXTRA_CF].levels[0].entries, 100);
     assert_eq!(stats.cfs[LOCK_CF].levels[1].entries, 100);
-    assert!(shard.check_need_gc_tombstones(gc_safe_point, true));
+    assert!(shard.check_need_gc_compaction(gc_safe_point, true));
     engine.trigger_compact(shard.id_ver());
     thread::sleep(Duration::from_secs(1));
     let stats = shard.get_stats();
@@ -232,7 +232,7 @@ fn test_gc_lock_extra_cf() {
     assert_eq!(stats.cfs[LOCK_CF].levels[1].entries, 100);
 
     // check again, lock cf doesn't trigger gc.
-    assert!(shard.check_need_gc_tombstones(gc_safe_point, true));
+    assert!(shard.check_need_gc_compaction(gc_safe_point, true));
     engine.trigger_compact(shard.id_ver());
     thread::sleep(Duration::from_secs(1));
     let stats = shard.get_stats();
@@ -244,7 +244,7 @@ fn test_gc_lock_extra_cf() {
     builder.set_persisted_version(SnapVersion::new(100, 103));
     shard.set_data(builder.build());
     shard.refresh_estimated_size_and_entries();
-    assert!(shard.check_need_gc_tombstones(gc_safe_point, true));
+    assert!(shard.check_need_gc_compaction(gc_safe_point, true));
     engine.trigger_compact(shard.id_ver());
     thread::sleep(Duration::from_secs(1));
     let stats = shard.get_stats();
