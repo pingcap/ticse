@@ -147,6 +147,7 @@ impl Runnable for SchemaRunner {
 impl RunnableWithTimer for SchemaRunner {
     fn on_timeout(&mut self) {
         self.check_storage_class_transiting_regions();
+        self.handle_storage_class_pending_regions();
     }
 
     fn get_interval(&self) -> Duration {
@@ -187,6 +188,7 @@ impl SchemaRunner {
 
     fn handle_storage_class(&mut self, region: metapb::Region, schema_meta: SchemaFileMeta) {
         self.check_storage_class_transiting_regions();
+        self.handle_storage_class_pending_regions();
         let region_id = region.get_id();
         let result = self.handle_storage_class_inner(region, schema_meta);
         if result != HandleStorageClassResult::KeepPending {
@@ -477,7 +479,6 @@ impl SchemaRunner {
         for (region_id, result) in finished_regions {
             self.finish_storage_class_transiting_region(region_id, result);
         }
-        self.handle_storage_class_pending_regions();
     }
 
     fn handle_storage_class_transition_applied(&mut self, region_id: u64) {
