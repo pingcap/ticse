@@ -444,6 +444,8 @@ pub struct LevelStatsLite {
     pub lv2plus_max_ts: u64,
     pub lv2plus_tombs: u64,
     pub lv2plus_entries_write_cf: u64,
+    pub lv2plus_data_size: u64,
+    pub lv2plus_old_data_size: u64,
     // The following is for WRITE_CF & EXTRA_CF
     pub max_ts: u64,
     // The following is for Columnar.
@@ -460,6 +462,8 @@ impl LevelStatsLite {
             self.lv2plus_max_ts = cmp::max(self.lv2plus_max_ts, other.lv2plus_max_ts);
             self.lv2plus_tombs += other.lv2plus_tombs;
             self.lv2plus_entries_write_cf += other.lv2plus_entries_write_cf;
+            self.lv2plus_data_size += other.lv2plus_data_size;
+            self.lv2plus_old_data_size += other.lv2plus_old_data_size;
             self.columnar_size += other.columnar_size;
         }
         self.max_ts = max_ts_by_cf(self.max_ts, cf, other.max_ts);
@@ -815,6 +819,8 @@ mod tests {
             lv2plus_max_ts: 50,
             lv2plus_tombs: 1000,
             lv2plus_entries_write_cf: 1500,
+            lv2plus_data_size: 2500,
+            lv2plus_old_data_size: 750,
             max_ts: 100,
             columnar_size: 30000,
         };
@@ -833,6 +839,8 @@ mod tests {
                 lv2plus_max_ts: 60,
                 lv2plus_tombs: 2000,
                 lv2plus_entries_write_cf: 3000,
+                lv2plus_data_size: 5000,
+                lv2plus_old_data_size: 1500,
                 max_ts: 110,
                 columnar_size: 60000,
             }
@@ -851,6 +859,8 @@ mod tests {
                 lv2plus_max_ts: 60,
                 lv2plus_tombs: 2000,            // unchanged
                 lv2plus_entries_write_cf: 3000, // unchanged
+                lv2plus_data_size: 5000,        // unchanged
+                lv2plus_old_data_size: 1500,    // unchanged
                 max_ts: 110,                    // unchanged
                 columnar_size: 60000,
             }
@@ -868,6 +878,8 @@ mod tests {
                 lv2plus_max_ts: 60,             // unchanged
                 lv2plus_tombs: 2000,            // unchanged
                 lv2plus_entries_write_cf: 3000, // unchanged
+                lv2plus_data_size: 5000,        // unchanged
+                lv2plus_old_data_size: 1500,    // unchanged
                 max_ts: 130,
                 columnar_size: 60000,
             }
@@ -886,6 +898,8 @@ mod tests {
                 lv2plus_max_ts: 60,             // unchanged
                 lv2plus_tombs: 2000,            // unchanged
                 lv2plus_entries_write_cf: 3000, // unchanged
+                lv2plus_data_size: 5000,        // unchanged
+                lv2plus_old_data_size: 1500,    // unchanged
                 max_ts: 130,                    // unchanged
                 columnar_size: 70000,
             }
