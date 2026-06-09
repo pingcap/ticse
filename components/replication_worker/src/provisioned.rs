@@ -74,7 +74,7 @@ impl KeyspaceService for KeyspaceProvisionedService {
 
 #[cfg(feature = "testexport")]
 pub mod local_provider {
-    use std::{fmt::Display, fs, path::PathBuf, sync::Arc, thread, time::Duration};
+    use std::{fmt::Display, fs, path::PathBuf, sync::Arc, time::Duration};
 
     use futures::executor::block_on;
     use pd_client::pd_control::PdControl;
@@ -358,7 +358,7 @@ pub mod local_provider {
                 .as_ref()
                 .unwrap_or_else(|| panic!("rep-pd is not started"));
             unwrap_or_panic(pd.request_restart());
-            thread::sleep(Duration::from_secs(1));
+            block_on(self.wait_pd_healthy(Duration::from_secs(10)))?;
             Ok(())
         }
 
