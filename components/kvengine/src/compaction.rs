@@ -8,7 +8,10 @@ use std::{
     iter::Iterator as StdIterator,
     ops::{Deref, Sub},
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -60,7 +63,12 @@ use crate::{
     dfs::FileType,
     ia::{ia_file::IaFile, util::IaConfig},
     meta::FileMeta,
-    metrics::{ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TRIGGER_COUNTER},
+    metrics::{
+        ENGINE_COMPACT_PHASE_FETCH_WAIT_DURATION, ENGINE_COMPACT_PHASE_LOAD_DURATION,
+        ENGINE_COMPACT_PHASE_MERGE_DURATION, ENGINE_COMPACT_PHASE_WRITE_BUILD_DURATION,
+        ENGINE_COMPACT_PHASE_WRITE_UPLOAD_DURATION, ENGINE_COMPACTION_RESULT_COUNTER,
+        ENGINE_COMPACTION_TRIGGER_COUNTER,
+    },
     shard::DeletePrefixes,
     table::{
         BoundedDataSet, ChecksumType, DataBound, InnerKey, OwnedInnerKey, SnapVersion,
@@ -4152,7 +4160,108 @@ impl crate::table::fts::FtsDedSnapVersionAllocator for LocalIdAllocator {
     }
 }
 
+/// Per-compaction phase timers. One instance lives in `COMPACTION_PHASE_TIMERS`
+/// for the duration of a single `local_compact` call and is observed into the
+/// `kv_engine_compact_phase_*_duration_seconds` histograms at the end.
+///
+/// Phase semantics:
+/// - `load`:         time inside `load_table_files` / `load_blob_tables` calls.
+/// - `merge`:        time iterating in `compact_for_cf` (includes inline
+///   `persist_sst` sync work for SST rotations during the loop).
+/// - `write_build`:  time of the final `persist_sst` / `persist_blob_table`
+///   sync work (builder.finish + spawn setup) outside the merge loop. Inline
+///   rotations remain inside `merge`.
+/// - `write_upload`: time waiting on `rx.recv().await` for spawned output SST
+///   uploads to complete after the merge loop ends.
+/// - `fetch_wait`:   cumulative IA cache-miss wait inside `IaFile::read_range`
+///   (a sub-component of `merge`, not additive).
+///
+/// Sum check: `load + merge + write_build + write_upload` should approximate
+/// `tikv_worker_remote_compact_request_duration_seconds` minus the queue wait
+/// (`tikv_worker_limiter_request_wait_duration_seconds{type="compact"}`).
+#[derive(Default)]
+pub struct CompactionPhaseTimers {
+    load_nanos: AtomicU64,
+    merge_nanos: AtomicU64,
+    write_build_nanos: AtomicU64,
+    write_upload_nanos: AtomicU64,
+    fetch_wait_nanos: AtomicU64,
+}
+
+impl CompactionPhaseTimers {
+    fn add(counter: &AtomicU64, d: Duration) {
+        // u64 nanos holds ~584 years; any per-phase accumulation fits trivially.
+        let n = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+        counter.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn record_load(&self, d: Duration) {
+        Self::add(&self.load_nanos, d);
+    }
+
+    pub fn record_merge(&self, d: Duration) {
+        Self::add(&self.merge_nanos, d);
+    }
+
+    pub fn record_write_build(&self, d: Duration) {
+        Self::add(&self.write_build_nanos, d);
+    }
+
+    pub fn record_write_upload(&self, d: Duration) {
+        Self::add(&self.write_upload_nanos, d);
+    }
+
+    pub fn record_fetch_wait(&self, d: Duration) {
+        Self::add(&self.fetch_wait_nanos, d);
+    }
+
+    fn observe(&self) {
+        let to_secs = |c: &AtomicU64| c.load(Ordering::Relaxed) as f64 / 1e9;
+        ENGINE_COMPACT_PHASE_LOAD_DURATION.observe(to_secs(&self.load_nanos));
+        ENGINE_COMPACT_PHASE_MERGE_DURATION.observe(to_secs(&self.merge_nanos));
+        ENGINE_COMPACT_PHASE_WRITE_BUILD_DURATION.observe(to_secs(&self.write_build_nanos));
+        ENGINE_COMPACT_PHASE_WRITE_UPLOAD_DURATION.observe(to_secs(&self.write_upload_nanos));
+        ENGINE_COMPACT_PHASE_FETCH_WAIT_DURATION.observe(to_secs(&self.fetch_wait_nanos));
+    }
+}
+
+tokio::task_local! {
+    pub static COMPACTION_PHASE_TIMERS: Arc<CompactionPhaseTimers>;
+}
+
+/// Accumulate fetch wait into the current compaction's phase timers. Called
+/// from `IaManager::read_segment` on the cache-miss path. Falls through
+/// silently when invoked outside a compaction scope (e.g. coprocessor reads).
+pub fn record_compaction_fetch_wait(d: Duration) {
+    let _ = COMPACTION_PHASE_TIMERS.try_with(|t| t.record_fetch_wait(d));
+}
+
+fn record_compaction_load(d: Duration) {
+    let _ = COMPACTION_PHASE_TIMERS.try_with(|t| t.record_load(d));
+}
+
+fn record_compaction_merge(d: Duration) {
+    let _ = COMPACTION_PHASE_TIMERS.try_with(|t| t.record_merge(d));
+}
+
+fn record_compaction_write_build(d: Duration) {
+    let _ = COMPACTION_PHASE_TIMERS.try_with(|t| t.record_write_build(d));
+}
+
+fn record_compaction_write_upload(d: Duration) {
+    let _ = COMPACTION_PHASE_TIMERS.try_with(|t| t.record_write_upload(d));
+}
+
 pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
+    let timers = Arc::new(CompactionPhaseTimers::default());
+    let result = COMPACTION_PHASE_TIMERS
+        .scope(timers.clone(), local_compact_inner(ctx))
+        .await;
+    timers.observe();
+    result
+}
+
+async fn local_compact_inner(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
     let req = &ctx.req;
     if req.compactor_version != CURRENT_COMPACTOR_VERSION {
         return Err(CompactionNotRetryable(format!(
@@ -5541,6 +5650,7 @@ async fn compact_for_cf(
     //     point.
     //   * Or this function is iterating the LOCK CF.
     let mut skip_same_key = false;
+    let merge_start = Instant::now();
     iter.seek_async(start).await;
     while iter.valid() && iter.key() < end {
         let mut val = iter.value();
@@ -5714,6 +5824,11 @@ async fn compact_for_cf(
         }
         next_all_version_async!(iter);
     }
+    record_compaction_merge(merge_start.saturating_elapsed());
+    // write_build: final synchronous output construction outside the merge loop.
+    // Inline rotations during the loop remain attributed to `merge`; the
+    // dominant single-output case lands entirely here.
+    let build_start = Instant::now();
     if !sst_builder.is_empty() {
         cnt += 1;
         persist_sst(
@@ -5738,6 +5853,11 @@ async fn compact_for_cf(
             );
         }
     }
+    record_compaction_write_build(build_start.saturating_elapsed());
+    // write_upload: wait on spawned DFS create tasks. Uploads launched during
+    // merge may complete in parallel — this measures the tail still pending
+    // when the merge ends.
+    let upload_start = Instant::now();
     let mut errors = vec![];
     let mut sst_creates = vec![];
     let mut blob_table_creates = vec![];
@@ -5752,6 +5872,7 @@ async fn compact_for_cf(
             }
         }
     }
+    record_compaction_write_upload(upload_start.saturating_elapsed());
     if !errors.is_empty() {
         return Err(errors.pop().unwrap().into());
     }
@@ -5766,6 +5887,7 @@ async fn l0_compact(
     let req = &ctx.req;
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
+    let load_start = Instant::now();
     let l0_files = load_table_files(
         &l0_compaction.l0_tables,
         fs.clone(),
@@ -5776,6 +5898,7 @@ async fn l0_compact(
         &ctx.req.input_files,
     )
     .await?;
+    record_compaction_load(load_start.saturating_elapsed());
     let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
     l0_tbls.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
     let mut comp = pb::Compaction::new();
@@ -5793,6 +5916,7 @@ async fn l0_compact(
     let mut all_bt_creates = vec![];
     for cf in 0..NUM_CFS {
         let l1_ids = &l0_compaction.multi_cf_l1_tables[cf];
+        let load_start = Instant::now();
         let l1_files = load_table_files(
             l1_ids,
             fs.clone(),
@@ -5803,6 +5927,7 @@ async fn l0_compact(
             &ctx.req.input_files,
         )
         .await?;
+        record_compaction_load(load_start.saturating_elapsed());
         let mut l1_tbls = files_to_tables(l1_files, ctx.encryption_key.clone());
         l1_tbls.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
         let mut iters: Vec<Box<dyn table::Iterator>> = vec![];
@@ -5849,6 +5974,7 @@ async fn l1_plus_compact(
     let req = &ctx.req;
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
+    let load_start = Instant::now();
     let upper_files = load_table_files(
         &l1_plus_compaction.upper_level,
         fs.clone(),
@@ -5859,8 +5985,10 @@ async fn l1_plus_compact(
         &ctx.req.input_files,
     )
     .await?;
+    record_compaction_load(load_start.saturating_elapsed());
     let mut upper_tables = files_to_tables(upper_files, ctx.encryption_key.clone());
     upper_tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
+    let load_start = Instant::now();
     let lower_files = load_table_files(
         &l1_plus_compaction.lower_level,
         fs.clone(),
@@ -5871,6 +5999,7 @@ async fn l1_plus_compact(
         &ctx.req.input_files,
     )
     .await?;
+    record_compaction_load(load_start.saturating_elapsed());
     let mut lower_tables = files_to_tables(lower_files, ctx.encryption_key.clone());
     lower_tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
     let upper_iter = Box::new(ConcatIterator::new_with_tables(upper_tables, false, false));
@@ -5919,6 +6048,7 @@ async fn major_compact(
     // tables.
     ret.mut_old_blob_tables()
         .extend_from_slice(&major_compaction.blob_tables);
+    let load_start = Instant::now();
     let blob_tables = load_blob_tables(
         fs.clone(),
         &major_compaction.blob_tables,
@@ -5937,6 +6067,7 @@ async fn major_compact(
         &ctx.req.input_files,
     )
     .await?;
+    record_compaction_load(load_start.saturating_elapsed());
     let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
     l0_tbls.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
     l0_tbls.iter().for_each(|tbl| {
@@ -5965,6 +6096,7 @@ async fn major_compact(
                         .mut_table_deletes()
                         .push(tbl_delete);
                 });
+                let load_start = Instant::now();
                 let files = load_table_files(
                     table_ids,
                     fs.clone(),
@@ -5975,6 +6107,7 @@ async fn major_compact(
                     &ctx.req.input_files,
                 )
                 .await?;
+                record_compaction_load(load_start.saturating_elapsed());
                 let mut tables = files_to_tables(files, ctx.encryption_key.clone());
                 tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
                 let level_concat_iter =

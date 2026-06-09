@@ -26,6 +26,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracker::with_tls_tracker;
 
 use crate::{
+    compaction::record_compaction_fetch_wait,
     dfs,
     dfs::{Dfs, FileType},
     ia::{
@@ -472,12 +473,16 @@ impl IaManagerCore {
             return Ok(());
         }
 
+        // Miss path: time the full wait so the per-compaction fetch_wait phase
+        // timer attributes IA backpressure to the merge phase that incurred it.
+        let miss_start = Instant::now();
         let data = {
             let _loading_guard = self.loading_segments.get_locked(ident).await;
 
             // Check cache again. Another thread may have filled the cache.
             if let Some(()) = self.read_segment_from_cache(ident, read_at)? {
                 collect_ia_remote_read_stats.hit();
+                record_compaction_fetch_wait(miss_start.saturating_elapsed());
                 // Not necessary to remove ident from `loading_segments`, as there must be
                 // another concurrent request read the segment from remote.
                 return Ok(());
@@ -499,6 +504,7 @@ impl IaManagerCore {
         self.fifo.read(ident, false)?;
 
         read_at.read_from_segment_bytes(ident, &data);
+        record_compaction_fetch_wait(miss_start.saturating_elapsed());
         collect_ia_remote_read_stats.miss();
         Ok(())
     }

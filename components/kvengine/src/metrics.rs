@@ -595,6 +595,40 @@ lazy_static! {
         "Total number of kvengine compaction with a label of compaction result",
         &["result"]
     ).unwrap();
+    // Per-compaction phase timers. Together they account for the wall-clock of
+    // one local_compact call:
+    //   load + merge + write_build + write_upload ≈ total request duration.
+    //
+    // load:         load_table_files / load_blob_tables (parallel DFS fetch barrier).
+    // merge:        iterator merge loop in compact_for_cf (per CF, accumulated).
+    // write_build:  synchronous output SST build inside persist_sst (builder.finish).
+    // write_upload: wait for spawned output SST uploads to complete after merge.
+    // fetch_wait:   IA cache-miss wait inside IaFile::read_range (subset of merge).
+    pub static ref ENGINE_COMPACT_PHASE_LOAD_DURATION: Histogram = register_histogram!(
+        "kv_engine_compact_phase_load_duration_seconds",
+        "Histogram of compaction load-input-files phase duration",
+        exponential_buckets(0.0005, 2.0, 20).unwrap() // 0.5ms ~ 524s
+    ).unwrap();
+    pub static ref ENGINE_COMPACT_PHASE_MERGE_DURATION: Histogram = register_histogram!(
+        "kv_engine_compact_phase_merge_duration_seconds",
+        "Histogram of compaction merge-iterator phase duration",
+        exponential_buckets(0.0005, 2.0, 20).unwrap()
+    ).unwrap();
+    pub static ref ENGINE_COMPACT_PHASE_WRITE_BUILD_DURATION: Histogram = register_histogram!(
+        "kv_engine_compact_phase_write_build_duration_seconds",
+        "Histogram of compaction in-memory output SST build phase duration",
+        exponential_buckets(0.0005, 2.0, 20).unwrap()
+    ).unwrap();
+    pub static ref ENGINE_COMPACT_PHASE_WRITE_UPLOAD_DURATION: Histogram = register_histogram!(
+        "kv_engine_compact_phase_write_upload_duration_seconds",
+        "Histogram of compaction output SST DFS upload wait phase duration",
+        exponential_buckets(0.0005, 2.0, 20).unwrap()
+    ).unwrap();
+    pub static ref ENGINE_COMPACT_PHASE_FETCH_WAIT_DURATION: Histogram = register_histogram!(
+        "kv_engine_compact_phase_fetch_wait_duration_seconds",
+        "Histogram of cumulative IA cache-miss wait time during one compaction merge",
+        exponential_buckets(0.0005, 2.0, 20).unwrap()
+    ).unwrap();
     pub static ref COLUMNAR_PREFETCH_HISTOGRAM: Histogram = register_histogram!(
         "kv_engine_columnar_prefetch_duration_seconds",
         "Bucketed histogram of columnar prefetch segments duration",
