@@ -2,14 +2,17 @@
 
 //! Kvengine online config manager.
 
+use std::sync::Arc;
+
 use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResult};
 use slog_global::warn;
 use tikv_util::config::{ReadableDuration, ReadableSize};
 
-use crate::{context::IaCtx, ia::transition::TransitionLimiter};
+use crate::{context::IaCtx, ia::transition::TransitionLimiter, options::Options};
 
 pub struct KvEngineConfigManager {
     ia_ctx: IaCtx,
+    opts: Arc<Options>,
 }
 
 #[derive(Default)]
@@ -22,8 +25,8 @@ struct IaSideEffects {
 }
 
 impl KvEngineConfigManager {
-    pub fn new(ia_ctx: IaCtx) -> Self {
-        Self { ia_ctx }
+    pub fn new(ia_ctx: IaCtx, opts: Arc<Options>) -> Self {
+        Self { ia_ctx, opts }
     }
 
     fn collect_ia_side_effects(mut ia_change: ConfigChange) -> CfgResult<IaSideEffects> {
@@ -113,10 +116,27 @@ impl KvEngineConfigManager {
 
 impl ConfigManager for KvEngineConfigManager {
     fn dispatch(&mut self, mut change: ConfigChange) -> CfgResult<()> {
-        if let Some(ConfigValue::Module(ia_change)) = change.remove("ia") {
-            let side_effects = Self::collect_ia_side_effects(ia_change)?;
-            self.apply_ia_side_effects(side_effects);
+        if change.is_empty() {
+            return Ok(());
         }
+        warn!(
+            "kvengine online config changed";
+            "change" => ?change,
+        );
+
+        let ia_side_effects = if let Some(ConfigValue::Module(ia_change)) = change.remove("ia") {
+            Some(Self::collect_ia_side_effects(ia_change)?)
+        } else {
+            None
+        };
+        let compaction_old_data_ratio = change
+            .remove("compaction_old_data_ratio")
+            .map(config_value_to_compaction_old_data_ratio)
+            .transpose()?;
+        let compaction_old_data_size = change
+            .remove("compaction_old_data_size")
+            .map(config_value_to_readable_size)
+            .transpose()?;
         if !change.is_empty() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -124,7 +144,50 @@ impl ConfigManager for KvEngineConfigManager {
             )
             .into());
         }
+
+        if let Some(ratio) = compaction_old_data_ratio {
+            self.opts.set_compaction_old_data_ratio(ratio);
+        }
+        if let Some(size) = compaction_old_data_size {
+            self.opts.set_compaction_old_data_size(size.0);
+        }
+        if let Some(side_effects) = ia_side_effects {
+            self.apply_ia_side_effects(side_effects);
+        }
         Ok(())
+    }
+}
+
+fn validate_compaction_old_data_ratio(ratio: f64) -> CfgResult<f64> {
+    if !ratio.is_finite() || ratio <= 0.0 || ratio > 1.0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "compaction-old-data-ratio must be finite and in (0.0, 1.0]",
+        )
+        .into());
+    }
+    Ok(ratio)
+}
+
+fn config_value_to_compaction_old_data_ratio(value: ConfigValue) -> CfgResult<f64> {
+    match value {
+        ConfigValue::F64(ratio) => validate_compaction_old_data_ratio(ratio),
+        other => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("compaction-old-data-ratio expects f64, got {other:?}"),
+        )
+        .into()),
+    }
+}
+
+fn config_value_to_readable_size(value: ConfigValue) -> CfgResult<ReadableSize> {
+    match value {
+        ConfigValue::Size(size) => Ok(ReadableSize(size)),
+        other => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("compaction-old-data-size expects size, got {other:?}"),
+        )
+        .into()),
     }
 }
 
@@ -136,6 +199,12 @@ mod tests {
     use super::*;
     use crate::{config::Config as KvEngineConfig, context::IaCtx};
 
+    fn new_manager(cfg: &KvEngineConfig) -> (Arc<Options>, KvEngineConfigManager) {
+        let opts = Arc::new(Options::default());
+        let mgr = KvEngineConfigManager::new(IaCtx::disabled(&cfg.ia), opts.clone());
+        (opts, mgr)
+    }
+
     fn change_ia(ia_change: ConfigChange) -> ConfigChange {
         let mut change = ConfigChange::new();
         change.insert("ia".to_owned(), ConfigValue::Module(ia_change));
@@ -143,11 +212,24 @@ mod tests {
     }
 
     #[test]
+    fn test_dispatch_empty_change_is_noop() {
+        let cfg = KvEngineConfig::default();
+        let (opts, mut mgr) = new_manager(&cfg);
+
+        mgr.dispatch(ConfigChange::new()).unwrap();
+        assert_eq!(
+            opts.compaction_old_data_ratio(),
+            cfg.compaction_old_data_ratio
+        );
+    }
+
+    #[test]
     fn test_dispatch_updates_ia_to_standard_transition_config() {
         let cfg = KvEngineConfig::default();
         let ia_ctx = IaCtx::disabled(&cfg.ia);
         let limiter = ia_ctx.transition_limiter();
-        let mut manager = KvEngineConfigManager::new(ia_ctx);
+        let opts = Arc::new(Options::default());
+        let mut manager = KvEngineConfigManager::new(ia_ctx, opts);
         let mut ia_change = ConfigChange::new();
         ia_change.insert(
             "ia_to_standard_transition_max_throughput".to_owned(),
@@ -172,7 +254,7 @@ mod tests {
     #[test]
     fn test_dispatch_rejects_invalid_ia_to_standard_transition_config() {
         let cfg = KvEngineConfig::default();
-        let mut manager = KvEngineConfigManager::new(IaCtx::disabled(&cfg.ia));
+        let (_, mut manager) = new_manager(&cfg);
         let mut ia_change = ConfigChange::new();
         ia_change.insert(
             "ia_to_standard_transition_max_regions".to_owned(),
@@ -200,7 +282,7 @@ mod tests {
     #[test]
     fn test_dispatch_rejects_unknown_ia_subkey() {
         let cfg = KvEngineConfig::default();
-        let mut manager = KvEngineConfigManager::new(IaCtx::disabled(&cfg.ia));
+        let (_, mut manager) = new_manager(&cfg);
         let mut ia_change = ConfigChange::new();
         ia_change.insert(
             "remote_read_max_throughput".to_string(),
@@ -221,7 +303,8 @@ mod tests {
         let cfg = KvEngineConfig::default();
         let ia_ctx = IaCtx::disabled(&cfg.ia);
         let limiter = ia_ctx.transition_limiter();
-        let mut manager = KvEngineConfigManager::new(ia_ctx);
+        let opts = Arc::new(Options::default());
+        let mut manager = KvEngineConfigManager::new(ia_ctx, opts);
         let mut ia_change = ConfigChange::new();
         ia_change.insert(
             "ia_to_standard_transition_max_throughput".to_owned(),
@@ -234,5 +317,41 @@ mod tests {
             limiter.remote_read_speed_limit(),
             ReadableSize::mb(1).0 as f64
         );
+    }
+
+    #[test]
+    fn test_dispatch_updates_compaction_old_data_runtime_options() {
+        let cfg = KvEngineConfig::default();
+        let (opts, mut manager) = new_manager(&cfg);
+        let mut change = ConfigChange::new();
+        change.insert(
+            "compaction_old_data_ratio".to_owned(),
+            ConfigValue::F64(0.5),
+        );
+        change.insert(
+            "compaction_old_data_size".to_owned(),
+            ConfigValue::Size(ReadableSize::mb(128).0),
+        );
+
+        manager.dispatch(change).unwrap();
+
+        assert_eq!(opts.compaction_old_data_ratio(), 0.5);
+        assert_eq!(opts.compaction_old_data_size(), ReadableSize::mb(128).0);
+    }
+
+    #[test]
+    fn test_dispatch_rejects_invalid_compaction_old_data_ratio() {
+        let cfg = KvEngineConfig::default();
+        let (opts, mut manager) = new_manager(&cfg);
+        let ratio_before = opts.compaction_old_data_ratio();
+        let mut change = ConfigChange::new();
+        change.insert(
+            "compaction_old_data_ratio".to_owned(),
+            ConfigValue::F64(f64::NAN),
+        );
+
+        let err = manager.dispatch(change).unwrap_err().to_string();
+        assert!(err.contains("compaction-old-data-ratio"));
+        assert_eq!(opts.compaction_old_data_ratio(), ratio_before);
     }
 }
