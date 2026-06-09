@@ -3946,6 +3946,158 @@ mod tests {
     }
 
     #[test]
+    fn test_db9_index_only_scan_projects_index_key_and_pk_without_row_fetch() {
+        let db_id = 18;
+        let table_id = 47;
+        let index_id = 12;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        let pk_bytes = crate::coprocessor::db9::test_encode_pk_bytes(vec![
+            crate::coprocessor::db9::TestStoredValue::Int64(7),
+        ]);
+        let index_key = crate::coprocessor::db9::test_encode_index_key(
+            db_id,
+            table_id,
+            index_id,
+            vec![crate::coprocessor::db9::TestStoredValue::Text(
+                "alpha".to_owned(),
+            )],
+            Some(&pk_bytes),
+        );
+        put_db9_committed_row(&mut engine, index_key.clone(), vec![0x01], 130, 131);
+
+        let copr = build_db9_test_endpoint(engine.clone());
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("payload", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table().mut_pk_indices().push(0);
+        dag.mut_table()
+            .mut_indexes()
+            .push(db9_index(index_id, "name_idx", &["name"], false));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
+        dag.mut_scan().set_index_id(index_id);
+        dag.mut_scan().set_index_name("name_idx".to_owned());
+        dag.mut_scan().set_require_row_fetch(false);
+        dag.mut_projections().push(db9_named_expr(
+            "id",
+            db9_column_expr(0, "id", Db9TypeKind::Db9TypeKindInt64),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "name",
+            db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText),
+        ));
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(
+                dag,
+                db9_test_scope_raw_key(&engine, index_key.clone()),
+                db9_test_scope_raw_key(
+                    &engine,
+                    crate::coprocessor::db9::test_prefix_end(&index_key),
+                ),
+            ),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+        assert!(!resp.has_region_error());
+
+        let mut db9_resp = Db9SelectResponse::default();
+        db9_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(db9_resp.get_rows().len(), 1);
+        assert_eq!(db9_resp.get_stats().get_scanned_keys(), 1);
+        assert_eq!(db9_resp.get_stats().get_scanned_rows(), 1);
+        assert_eq!(db9_resp.get_stats().get_decoded_rows(), 1);
+        assert_eq!(db9_resp.get_stats().get_returned_rows(), 1);
+        assert_eq!(db9_resp.get_rows()[0].get_values()[0].get_int64_value(), 7);
+        assert_eq!(
+            db9_resp.get_rows()[0].get_values()[1].get_text_value(),
+            "alpha"
+        );
+    }
+
+    #[test]
+    fn test_db9_index_only_scan_rejects_uncovered_projection() {
+        let db_id = 18;
+        let table_id = 48;
+        let index_id = 13;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        let pk_bytes = crate::coprocessor::db9::test_encode_pk_bytes(vec![
+            crate::coprocessor::db9::TestStoredValue::Int64(7),
+        ]);
+        let index_key = crate::coprocessor::db9::test_encode_index_key(
+            db_id,
+            table_id,
+            index_id,
+            vec![crate::coprocessor::db9::TestStoredValue::Text(
+                "alpha".to_owned(),
+            )],
+            Some(&pk_bytes),
+        );
+        put_db9_committed_row(&mut engine, index_key.clone(), vec![0x01], 130, 131);
+
+        let copr = build_db9_test_endpoint(engine.clone());
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("payload", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table().mut_pk_indices().push(0);
+        dag.mut_table()
+            .mut_indexes()
+            .push(db9_index(index_id, "name_idx", &["name"], false));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
+        dag.mut_scan().set_index_id(index_id);
+        dag.mut_scan().set_index_name("name_idx".to_owned());
+        dag.mut_scan().set_require_row_fetch(false);
+        dag.mut_projections().push(db9_named_expr(
+            "payload",
+            db9_column_expr(2, "payload", Db9TypeKind::Db9TypeKindText),
+        ));
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(
+                dag,
+                db9_test_scope_raw_key(&engine, index_key.clone()),
+                db9_test_scope_raw_key(
+                    &engine,
+                    crate::coprocessor::db9::test_prefix_end(&index_key),
+                ),
+            ),
+            None,
+        ));
+        assert!(
+            resp.get_other_error()
+                .contains("DB9 index-only scan references columns not covered"),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+        assert!(resp.get_other_error().contains("payload"));
+    }
+
+    #[test]
     fn test_db9_in_list_scan_fetches_key_suffix_pk_entries() {
         let db_id = 16;
         let table_id = 45;
@@ -4379,7 +4531,7 @@ mod tests {
         let resp = block_on(copr.parse_and_handle_unary_request(req, None));
         assert!(
             resp.get_other_error()
-                .contains("unsupported DB9 codec_version 0, expected 2"),
+                .contains("unsupported DB9 codec_version 0, expected 3"),
             "unexpected other_error: {}",
             resp.get_other_error()
         );

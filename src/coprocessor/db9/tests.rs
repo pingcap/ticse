@@ -230,7 +230,7 @@ fn codec_version_zero_is_rejected() {
     let err = validate_codec_version(0).unwrap_err();
     assert!(
         err.to_string()
-            .contains("unsupported DB9 codec_version 0, expected 2")
+            .contains("unsupported DB9 codec_version 0, expected 3")
     );
     validate_codec_version(DB9_CODEC_VERSION).unwrap();
 }
