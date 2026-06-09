@@ -4251,4 +4251,75 @@ mod tests {
         prop_assert_eq!(count, ref_store.len());
         Ok(())
     }
+
+    // Regression for shard.rs::from_change_set: when every per-file prefetch
+    // fails with MemoryLimitExceeded, the typed variant must survive so
+    // cop-worker returns HTTP 503 (retryable) instead of 500 (terminal).
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn test_construct_snapshot_preserves_memory_limit_exceeded() {
+        use tikv_util::defer;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+
+        let dfs: Arc<dyn crate::dfs::Dfs> = Arc::new(InMemFs::new());
+        let txn_chunk_manager = TxnChunkManager::new(
+            vec![],
+            dfs.clone(),
+            BlockCache::None,
+            None,
+            with_pool_size(2),
+            TxnChunkManagerConfig::default(),
+        );
+        let master_key = MasterKey::new(&[1u8; 32]);
+        let snap_ctx = SnapCtx {
+            dfs,
+            master_key,
+            block_cache: BlockCache::None,
+            vector_index_cache: None,
+            columnar_file_cache: None,
+            fts_cache: FtsCache::disabled(),
+            fts_delta_cache: FtsDeltaCache::disabled(),
+            schema_files: None,
+            txn_chunk_manager,
+            ia_ctx: IaCtx::disabled(&Default::default()),
+            prepare_type: PrepareType::All,
+            read_columnar: true,
+            meta_file_cache: new_meta_file_cache(1024),
+            columnar_meta_cache: ColumnarMetaCache::default(),
+            encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+            strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+            strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
+        };
+
+        let mut snap_pb = kvenginepb::Snapshot::default();
+        let mut l0 = kvenginepb::L0Create::default();
+        l0.set_id(1);
+        snap_pb.mut_l0_creates().push(l0);
+        let mut cs = kvenginepb::ChangeSet::default();
+        cs.set_shard_id(1);
+        cs.set_shard_ver(1);
+        cs.set_snapshot(snap_pb);
+        let snap_bin = cs.write_to_bytes().unwrap();
+
+        fail::cfg("prepare_file_memory_limit_exceeded", "return").unwrap();
+        defer! { fail::remove("prepare_file_memory_limit_exceeded") }
+        let result = block_on(SnapAccess::construct_snapshot(
+            "test",
+            &snap_ctx,
+            &[],
+            &snap_bin,
+            MemoryLimiter::new(u64::MAX, None),
+        ));
+
+        match result {
+            Ok(_) => panic!("construct_snapshot must fail when prepare_file fails"),
+            Err(crate::Error::MemoryLimitExceeded(_)) => {}
+            Err(err) => panic!(
+                "expected Error::MemoryLimitExceeded so cop-worker returns 503; got {:?}",
+                err,
+            ),
+        }
+    }
 }
