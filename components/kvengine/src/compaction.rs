@@ -871,6 +871,17 @@ macro_rules! try_set_alloc_ids_for_request {
 
 const MAX_COMPACTION_EXPAND_SIZE: u64 = 256 * 1024 * 1024;
 
+/// Maximum allowed ratio of lower-level overlap size to seed SST size for
+/// delete-triggered L1Plus compactions. When the seed's next-level overlap is
+/// larger than this multiple of the seed itself, the seed's tombstones are
+/// sparse in the keyspace; compacting would read/write a lot of unrelated
+/// data for little tombstone cleanup, so we skip such seeds.
+///
+/// Hardcoded (not a config) by design: this is an IO safety bound, not a
+/// workload-tunable threshold. `pub(crate)` so `shard.rs` can apply the same
+/// guard during tick-time scanning (defense in depth).
+pub(crate) const MAX_TOMBSTONE_COMPACT_OVERLAP_RATIO: f64 = 50.0;
+
 impl Engine {
     pub fn set_fallback_to_legacy_gc_api(&self, fallback: bool) -> bool {
         self.fallback_to_legacy_gc_api
@@ -2042,7 +2053,6 @@ impl Engine {
             }
             upper_size as f64 / lower_size as f64
         };
-        // First pick one table has max topSize/bottomSize ratio.
         let mut candidate_ratio = 0f64;
         let mut upper_left_idx = 0;
         let mut upper_right_idx = 0;
@@ -2050,70 +2060,141 @@ impl Engine {
         let mut lower_left_idx = 0;
         let mut lower_right_idx = 0;
         let mut lower_size = 0;
+
+        // Prefer a tombstone-heavy seed first; fall back to size-ratio when
+        // none qualifies. Same gates as `Shard::find_tombstone_heavy_level` —
+        // re-checked here to defend against races where the upper level
+        // changed between tick and pick, and so this is the single source of
+        // truth at pick time for any L1Plus trigger (size-driven or
+        // tombstone-driven).
+        let gc_safe_point = self.get_gc_safe_point(shard.keyspace_id).into_inner();
+        let ratio_threshold = self.opts.delete_triggered_compaction_ratio;
+        let mut tombstone_seed_idx: Option<usize> = None;
+        let mut tombstone_seed_tombs_ratio = 0.0_f64;
         for (i, tbl) in upper_level_candidates.iter().enumerate() {
+            if tbl.max_ts > gc_safe_point {
+                continue;
+            }
+            let entries = tbl.entries as u64;
+            if entries == 0 {
+                continue;
+            }
+            let tombs = tbl.tombs as u64;
+            let tombs_ratio = tombs as f64 / entries as f64;
+            if tombs_ratio < ratio_threshold {
+                continue;
+            }
             let (left, right) = tbl.data_bound().get_overlap_data_sets(&lower_level.tables);
-            let new_lower_size: u64 = sum_tbl_size(&lower_level.tables[left..right]);
-            let ratio = calc_ratio(tbl.size(), new_lower_size);
-            if candidate_ratio < ratio {
-                candidate_ratio = ratio;
-                upper_left_idx = i;
-                upper_right_idx = i + 1;
-                upper_size = tbl.size();
-                lower_left_idx = left;
-                lower_right_idx = right;
-                lower_size = new_lower_size;
+            let overlap_size: u64 = lower_level.tables[left..right]
+                .iter()
+                .map(|t| t.size())
+                .sum();
+            let seed_size = tbl.size();
+            if seed_size == 0 {
+                continue;
+            }
+            if (overlap_size as f64 / seed_size as f64) > MAX_TOMBSTONE_COMPACT_OVERLAP_RATIO {
+                continue;
+            }
+            if tombs_ratio > tombstone_seed_tombs_ratio {
+                tombstone_seed_tombs_ratio = tombs_ratio;
+                tombstone_seed_idx = Some(i);
             }
         }
-        if upper_left_idx == upper_right_idx {
-            info!("{} no candidate for l1_plus_compaction", tag);
-            return None;
-        }
-        // Expand to left to include more tops as long as the ratio doesn't decrease and
-        // the total size do not exceed maxCompactionExpandSize.
-        let cur_upper_left_idx = upper_left_idx;
-        for i in (0..cur_upper_left_idx).rev() {
-            let t = &upper_level_candidates[i];
-            let (left, right) = t.data_bound().get_overlap_data_sets(&lower_level.tables);
-            if right < lower_left_idx {
-                // A bottom table is skipped, we can compact in another run.
-                break;
+
+        let trigger_kind: &str;
+        if let Some(seed_i) = tombstone_seed_idx {
+            // Tombstone-driven seed: single SST, no left/right ratio expansion.
+            let tbl = &upper_level_candidates[seed_i];
+            let (left, right) = tbl.data_bound().get_overlap_data_sets(&lower_level.tables);
+            upper_left_idx = seed_i;
+            upper_right_idx = seed_i + 1;
+            upper_size = tbl.size();
+            lower_left_idx = left;
+            lower_right_idx = right;
+            lower_size = sum_tbl_size(&lower_level.tables[left..right]);
+            trigger_kind = "tombstone";
+            info!(
+                "{} pick tombstone seed L{} CF{}",
+                tag, level, cf;
+                "seed_id" => tbl.id(),
+                "tombs" => tbl.tombs,
+                "entries" => tbl.entries,
+                "tombs_ratio" => tombstone_seed_tombs_ratio,
+            );
+        } else {
+            trigger_kind = "size";
+            debug!(
+                "{} no tombstone seed in L{} CF{}, fallback to size-ratio",
+                tag, level, cf;
+                "candidate_count" => upper_level_candidates.len(),
+            );
+            // First pick one table has max topSize/bottomSize ratio.
+            for (i, tbl) in upper_level_candidates.iter().enumerate() {
+                let (left, right) = tbl.data_bound().get_overlap_data_sets(&lower_level.tables);
+                let new_lower_size: u64 = sum_tbl_size(&lower_level.tables[left..right]);
+                let ratio = calc_ratio(tbl.size(), new_lower_size);
+                if candidate_ratio < ratio {
+                    candidate_ratio = ratio;
+                    upper_left_idx = i;
+                    upper_right_idx = i + 1;
+                    upper_size = tbl.size();
+                    lower_left_idx = left;
+                    lower_right_idx = right;
+                    lower_size = new_lower_size;
+                }
             }
-            let new_upper_size = t.size() + upper_size;
-            let new_lower_size =
-                sum_tbl_size(&lower_level.tables[left..lower_left_idx]) + lower_size;
-            let new_ratio = calc_ratio(new_upper_size, new_lower_size);
-            if new_ratio > candidate_ratio {
-                upper_left_idx -= 1;
-                lower_left_idx = left;
-                upper_size = new_upper_size;
-                lower_size = new_lower_size;
-            } else {
-                break;
+            if upper_left_idx == upper_right_idx {
+                info!("{} no candidate for l1_plus_compaction", tag);
+                return None;
             }
-        }
-        // Expand to right to include more tops as long as the ratio doesn't decrease
-        // and the total size do not exceeds maxCompactionExpandSize.
-        let cur_upper_right_idx = upper_right_idx;
-        for i in cur_upper_right_idx..upper_level_candidates.len() {
-            let t = &upper_level_candidates[i];
-            let (left, right) = t.data_bound().get_overlap_data_sets(&lower_level.tables);
-            if left > lower_right_idx {
-                // A bottom table is skipped, we can compact in another run.
-                break;
+            // Expand to left to include more tops as long as the ratio doesn't decrease and
+            // the total size do not exceed maxCompactionExpandSize.
+            let cur_upper_left_idx = upper_left_idx;
+            for i in (0..cur_upper_left_idx).rev() {
+                let t = &upper_level_candidates[i];
+                let (left, right) = t.data_bound().get_overlap_data_sets(&lower_level.tables);
+                if right < lower_left_idx {
+                    // A bottom table is skipped, we can compact in another run.
+                    break;
+                }
+                let new_upper_size = t.size() + upper_size;
+                let new_lower_size =
+                    sum_tbl_size(&lower_level.tables[left..lower_left_idx]) + lower_size;
+                let new_ratio = calc_ratio(new_upper_size, new_lower_size);
+                if new_ratio > candidate_ratio {
+                    upper_left_idx -= 1;
+                    lower_left_idx = left;
+                    upper_size = new_upper_size;
+                    lower_size = new_lower_size;
+                } else {
+                    break;
+                }
             }
-            let new_upper_size = t.size() + upper_size;
-            let new_lower_size =
-                sum_tbl_size(&lower_level.tables[lower_right_idx..right]) + lower_size;
-            let new_ratio = calc_ratio(new_upper_size, new_lower_size);
-            if new_ratio > candidate_ratio
-                && (new_upper_size + new_lower_size) < MAX_COMPACTION_EXPAND_SIZE
-            {
-                upper_right_idx += 1;
-                lower_right_idx = right;
-                upper_size = new_upper_size;
-                lower_size = new_lower_size;
-            } else {
-                break;
+            // Expand to right to include more tops as long as the ratio doesn't decrease
+            // and the total size do not exceeds maxCompactionExpandSize.
+            let cur_upper_right_idx = upper_right_idx;
+            for i in cur_upper_right_idx..upper_level_candidates.len() {
+                let t = &upper_level_candidates[i];
+                let (left, right) = t.data_bound().get_overlap_data_sets(&lower_level.tables);
+                if left > lower_right_idx {
+                    // A bottom table is skipped, we can compact in another run.
+                    break;
+                }
+                let new_upper_size = t.size() + upper_size;
+                let new_lower_size =
+                    sum_tbl_size(&lower_level.tables[lower_right_idx..right]) + lower_size;
+                let new_ratio = calc_ratio(new_upper_size, new_lower_size);
+                if new_ratio > candidate_ratio
+                    && (new_upper_size + new_lower_size) < MAX_COMPACTION_EXPAND_SIZE
+                {
+                    upper_right_idx += 1;
+                    lower_right_idx = right;
+                    upper_size = new_upper_size;
+                    lower_size = new_lower_size;
+                } else {
+                    break;
+                }
             }
         }
         let upper_level_table_ids: Vec<_> = upper_level_candidates[upper_left_idx..upper_right_idx]
@@ -2175,12 +2256,11 @@ impl Engine {
         req.input_size = upper_size + lower_size;
         req.compaction_tp = CompactionType::L1Plus(l1_plus);
         info!(
-            "{} start compact L{} CF{}, num_ids: {}, input_size: {}",
-            tag,
-            level,
-            cf,
-            req.file_ids.len(),
-            upper_size + lower_size,
+            "{} start compact L{} CF{}",
+            tag, level, cf;
+            "num_ids" => req.file_ids.len(),
+            "input_size" => upper_size + lower_size,
+            "trigger" => trigger_kind,
         );
         Some(self.comp_client.compact(req).await)
     }

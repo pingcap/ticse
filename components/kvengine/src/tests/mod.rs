@@ -6,6 +6,7 @@ mod test_fts;
 mod test_gc_lock_extra_cf;
 mod test_ia_auto_file;
 mod test_ia_file;
+mod test_per_file_tombstone;
 mod test_storage_class;
 mod test_txn_file;
 

@@ -59,9 +59,9 @@ use crate::{
         ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, CustomRaftLogType, Engines,
         MsgApplyResult, PEER_TICK_CHECK_LONG, PEER_TICK_MAINTENANCE, PEER_TICK_PD_HEARTBEAT,
         PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_REACTIVATE_MEMORY_LOCK,
-        PEER_TICK_SPLIT_CHECK, PdTask, PeerMsg, PersistReady, RAFT_INIT_LOG_INDEX, RaftApplyState,
-        RaftCommand, RaftContext, ReadIndexContext, SignificantMsg, SnapState, StoreMeta, StoreMsg,
-        Ticker, TrimOverBoundParameter,
+        PEER_TICK_SPLIT_CHECK, PEER_TICK_TOMBSTONE_CHECK, PdTask, PeerMsg, PersistReady,
+        RAFT_INIT_LOG_INDEX, RaftApplyState, RaftCommand, RaftContext, ReadIndexContext,
+        SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker, TrimOverBoundParameter,
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
         ingest::convert_sst,
         load_last_peer_state,
@@ -407,6 +407,9 @@ impl<'a> PeerMsgHandler<'a> {
         if self.ticker.is_on_tick(PEER_TICK_REACTIVATE_MEMORY_LOCK) {
             self.on_reactivate_memory_lock_tick();
         }
+        if self.ticker.is_on_tick(PEER_TICK_TOMBSTONE_CHECK) {
+            self.on_tombstone_check_tick();
+        }
     }
 
     fn start(&mut self) {
@@ -416,6 +419,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.ticker.schedule(PEER_TICK_MAINTENANCE);
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
         self.ticker.schedule(PEER_TICK_CHECK_LONG);
+        self.ticker.schedule(PEER_TICK_TOMBSTONE_CHECK);
         if GLOBAL_SERVER_READINESS
             .startup_peer_activation_completed
             .load(Ordering::Relaxed)
@@ -3361,6 +3365,65 @@ impl<'a> PeerMsgHandler<'a> {
                 kv.trigger_compact(shard.id_ver());
             }
         }
+    }
+
+    fn on_tombstone_check_tick(&mut self) {
+        self.ticker.schedule(PEER_TICK_TOMBSTONE_CHECK);
+        // Leader-only: only leader can propose ChangeSet to raft. Skip
+        // followers early; no metric increment to avoid high-cardinality
+        // counter churn on every follower tick.
+        if !self.peer.is_leader() {
+            return;
+        }
+        let kv = &self.ctx.global.engines.kv;
+        let Some(shard) = kv.get_shard(self.region_id()) else {
+            return;
+        };
+        // Mirror `Shard::check_need_gc_compaction` yield checks:
+        // (1) in-flight compaction, (2) existing priority, (3) pending manual
+        // major compaction. Without (1)/(3) we would set a stale priority that
+        // gets clobbered by refresh after the in-flight work finishes.
+        if shard.is_compacting() {
+            kvengine::metrics::ENGINE_TOMBSTONE_TRIGGER_SKIP_COUNTER
+                .with_label_values(&["compacting"])
+                .inc();
+            return;
+        }
+        if shard.has_compaction_priority() {
+            kvengine::metrics::ENGINE_TOMBSTONE_TRIGGER_SKIP_COUNTER
+                .with_label_values(&["priority_busy"])
+                .inc();
+            return;
+        }
+        if shard.pending_manual_major_compaction_active() {
+            kvengine::metrics::ENGINE_TOMBSTONE_TRIGGER_SKIP_COUNTER
+                .with_label_values(&["pending_manual_major"])
+                .inc();
+            return;
+        }
+        if shard.has_unconverted_l0s() {
+            return;
+        }
+        let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
+        let Some((level, tombs_ratio)) = shard.find_tombstone_heavy_level(gc_safe_point) else {
+            kvengine::metrics::ENGINE_TOMBSTONE_TRIGGER_SKIP_COUNTER
+                .with_label_values(&["no_candidate"])
+                .inc();
+            return;
+        };
+        if !shard.try_set_delete_triggered_compaction_priority(level, tombs_ratio) {
+            // Lost the race: another path set priority between the check and
+            // here. Counted as "priority_busy" for observability symmetry.
+            kvengine::metrics::ENGINE_TOMBSTONE_TRIGGER_SKIP_COUNTER
+                .with_label_values(&["priority_busy"])
+                .inc();
+            return;
+        }
+        kvengine::metrics::ENGINE_TOMBSTONE_TRIGGER_RATIO_HISTOGRAM.observe(tombs_ratio);
+        kvengine::metrics::ENGINE_COMPACTION_TRIGGER_COUNTER
+            .with_label_values(&["l1_plus_tombstone"])
+            .inc();
+        kv.trigger_compact(shard.id_ver());
     }
 
     fn maybe_destroy(&mut self) {

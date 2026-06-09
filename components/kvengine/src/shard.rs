@@ -31,6 +31,7 @@ use tikv_util::{box_err, box_try, time::Instant};
 use txn_types::TimeStamp;
 
 use crate::{
+    compaction::MAX_TOMBSTONE_COMPACT_OVERLAP_RATIO,
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     ia::{
         ia_auto_file::TransitResult, ia_file::IaFile, manager::IaManager, types::FileSegmentIdent,
@@ -2041,7 +2042,14 @@ impl Shard {
         self.compaction_priority.read().unwrap().clone()
     }
 
-    pub(crate) fn is_compacting(&self) -> bool {
+    /// Returns true if any compaction priority is currently set. Public
+    /// counterpart of `get_compaction_priority` for cross-crate yield checks
+    /// that only care about presence.
+    pub fn has_compaction_priority(&self) -> bool {
+        self.compaction_priority.read().unwrap().is_some()
+    }
+
+    pub fn is_compacting(&self) -> bool {
         load_bool(&self.compacting)
     }
 
@@ -2126,6 +2134,111 @@ impl Shard {
         }
 
         false
+    }
+
+    /// Returns true if a manual major compaction is currently pending on this
+    /// shard. Used by callers that need to yield to high-priority work.
+    pub fn pending_manual_major_compaction_active(&self) -> bool {
+        self.pending_ops.read().unwrap().manual_major_compaction != MajorCompactionType::Disable
+    }
+
+    /// Find the level (within WRITE_CF, L1 .. L_{last-1}) that contains an
+    /// SST satisfying all per-file tombstone gates. Returns
+    /// `(level_number, max_tombs_ratio)` where `max_tombs_ratio` is the highest
+    /// tombs_ratio among all hitting SSTs in the chosen level.
+    ///
+    /// Gates (all must hold for a hit):
+    ///   1. `tbl.max_ts <= gc_safe_point` — otherwise merge can't drop the
+    ///      tombstones, compaction is wasted.
+    ///   2. `tombs / entries >= delete_triggered_compaction_ratio` — single
+    ///      tombs_ratio gate; `max_ts` gate already rules out fresh SSTs and
+    ///      the overlap-bloat guard already caps wasted IO, so no absolute
+    ///      count gate is needed.
+    ///   3. lower-level overlap size / seed size `<=
+    ///      MAX_TOMBSTONE_COMPACT_OVERLAP_RATIO` — prevents IO bloat when the
+    ///      seed's next-level overlap is huge relative to the seed.
+    ///
+    /// Across hitting levels, the level with the highest per-SST
+    /// `tombs_ratio` wins. Ties resolved by lowest level number (outer loop
+    /// hits lower levels first and strict `>` keeps the first candidate).
+    ///
+    /// Returns `None` if no level/file satisfies all gates.
+    pub fn find_tombstone_heavy_level(&self, gc_safe_point: u64) -> Option<(usize, f64)> {
+        let data = self.get_data();
+        let scf = data.get_cf(WRITE_CF);
+        let last_level = scf.levels.last()?.level;
+        let ratio_threshold = self.opt.delete_triggered_compaction_ratio;
+        let mut best: Option<(usize, f64)> = None;
+
+        for lh in &scf.levels {
+            if lh.level >= last_level {
+                continue;
+            }
+            let lower_level = scf.get_level(lh.level + 1);
+            let mut level_max_tombs_ratio = 0.0_f64;
+            for tbl in lh.tables.iter() {
+                if tbl.max_ts > gc_safe_point {
+                    continue;
+                }
+                let entries = tbl.entries as u64;
+                if entries == 0 {
+                    continue;
+                }
+                let tombs = tbl.tombs as u64;
+                let tombs_ratio = tombs as f64 / entries as f64;
+                if tombs_ratio < ratio_threshold {
+                    continue;
+                }
+                let (left, right) = tbl.data_bound().get_overlap_data_sets(&lower_level.tables);
+                let overlap_size: u64 = lower_level.tables[left..right]
+                    .iter()
+                    .map(|t| t.size())
+                    .sum();
+                let seed_size = tbl.size();
+                if seed_size == 0 {
+                    continue;
+                }
+                if (overlap_size as f64 / seed_size as f64) > MAX_TOMBSTONE_COMPACT_OVERLAP_RATIO {
+                    continue;
+                }
+                if tombs_ratio > level_max_tombs_ratio {
+                    level_max_tombs_ratio = tombs_ratio;
+                }
+            }
+            if level_max_tombs_ratio > 0.0 && best.map_or(true, |(_, d)| level_max_tombs_ratio > d)
+            {
+                best = Some((lh.level, level_max_tombs_ratio));
+            }
+        }
+        best
+    }
+
+    /// Atomically set per-file tombstone L1Plus priority if no other
+    /// priority is currently set (yield mode).
+    ///
+    /// Returns true if priority was set. Callers should `trigger_compact`
+    /// only when this returns true to avoid double-enqueueing.
+    pub fn try_set_delete_triggered_compaction_priority(
+        &self,
+        level: usize,
+        tombs_ratio: f64,
+    ) -> bool {
+        let mut priority = self.compaction_priority.write().unwrap();
+        if priority.is_some() {
+            return false;
+        }
+        info!(
+            "{} trigger per-file tombstone L1Plus",
+            self.tag();
+            "level" => level,
+            "tombs_ratio" => tombs_ratio,
+        );
+        *priority = Some(CompactionPriority::L1Plus {
+            cf: WRITE_CF as isize,
+            level,
+            score: 1.0 + tombs_ratio,
+        });
+        true
     }
 
     fn check_need_gc_lock_file(&self, safe_ts: u64) -> bool {

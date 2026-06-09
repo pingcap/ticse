@@ -586,6 +586,16 @@ lazy_static! {
         "Total number of kvengine compaction with a label of compaction type triggered",
         &["type"]
     ).unwrap();
+    pub static ref ENGINE_TOMBSTONE_TRIGGER_SKIP_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_tombstone_trigger_skip_counter",
+        "Total number of per-file tombstone trigger checks that did not fire, by skip reason",
+        &["reason"]
+    ).unwrap();
+    pub static ref ENGINE_TOMBSTONE_TRIGGER_RATIO_HISTOGRAM: Histogram = register_histogram!(
+        "kv_engine_tombstone_trigger_ratio",
+        "Distribution of per-SST tombstone-to-entry ratio at the moment a tombstone-driven L1Plus compaction is fired",
+        linear_buckets(0.3, 0.05, 14).unwrap()
+    ).unwrap();
     pub static ref ENGINE_DUPLICATED_CHANGE_SET_COUNTER: IntCounter = register_int_counter!(
         "kv_engine_duplicated_changeset_counter",
         "Total number of kvengine duplicated change set",
