@@ -74,9 +74,7 @@ fn test_random_replication() {
     info!("switches: {:?}", switches);
 
     // Start local provider in advance.
-    let rep_dir = tempfile::Builder::new().prefix("rep_").tempdir().unwrap();
-    let rep_dir = rep_dir.path();
-    let rep_dir_copy = rep_dir.to_path_buf();
+    let rep_dir_copy = rep_dir.clone();
     let rep_log_level = switches.rep_log_level.clone();
     let local_provider_task = runtime.spawn_blocking(move || {
         let mut local_provider =
