@@ -141,19 +141,22 @@ impl ConfigManager for KvEngineConfigManager {
         );
 
         let ia_side_effects = Self::collect_ia_side_effects(&change)?;
-        let (old_data_ratio, old_data_size) = self.config.update(|c| {
+        let update_compaction_old_data_opts = change.contains_key("compaction_old_data_ratio")
+            || change.contains_key("compaction_old_data_size");
+        self.config.update(|c| {
             let mut updated = c.clone();
             updated.update(change)?;
             updated.validate()?;
-            let old_data = (
-                updated.compaction_old_data_ratio,
-                updated.compaction_old_data_size,
-            );
             *c = updated;
-            Ok::<(f64, ReadableSize), Box<dyn std::error::Error>>(old_data)
+            Ok::<(), Box<dyn std::error::Error>>(())
         })?;
-        self.opts.set_compaction_old_data_ratio(old_data_ratio);
-        self.opts.set_compaction_old_data_size(old_data_size.0);
+        if update_compaction_old_data_opts {
+            let cfg = self.config.value();
+            self.opts
+                .set_compaction_old_data_ratio(cfg.compaction_old_data_ratio);
+            self.opts
+                .set_compaction_old_data_size(cfg.compaction_old_data_size.0);
+        }
         if let Some(side_effects) = ia_side_effects {
             self.apply_ia_side_effects(side_effects);
         }
