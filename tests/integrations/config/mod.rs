@@ -225,17 +225,19 @@ fn test_serde_custom_tikv_config() {
         snap_generator_pool_size: 2,
         cleanup_import_sst_interval: ReadableDuration::minutes(12),
         region_max_size: ReadableSize(0),
-        region_split_size: ReadableSize(0),
+        region_split_size: ReadableSize::gb(1),
         local_read_batch_size: 33,
         store_batch_system: BatchSystemConfig {
+            max_batch_size: Some(21),
             pool_size: 5,
+            reschedule_duration: ReadableDuration::secs(2),
             low_priority_pool_size: 6,
-            ..Default::default()
         },
         apply_batch_system: BatchSystemConfig {
+            max_batch_size: Some(22),
             pool_size: 4,
+            reschedule_duration: ReadableDuration::secs(3),
             low_priority_pool_size: 3,
-            ..Default::default()
         },
         store_io_pool_size: 5,
         store_io_notify_capacity: 123456,
@@ -672,11 +674,12 @@ fn test_serde_custom_tikv_config() {
         scheduler_worker_pool_size: 1,
         scheduler_low_priority_worker_pool_size: None,
         scheduler_pending_write_threshold: ReadableSize::kb(123),
-        use_separated_scheduler_pool: false,
+        use_separated_scheduler_pool: true,
         scheduler_use_tokio: false,
         reserve_space: ReadableSize::gb(10),
         reserve_raft_space: ReadableSize::gb(2),
         enable_async_apply_prewrite: true,
+        scheduler_async_resolve_lock_batch_interval: ReadableDuration::secs(1),
         max_txn_file_locks_per_region: 0,
         check_backup_ts: false,
         api_version: 1,
@@ -804,7 +807,9 @@ fn test_serde_custom_tikv_config() {
         wait_for_lock_timeout: ReadableDuration::millis(10),
         wake_up_delay_duration: ReadableDuration::millis(100),
         pipelined: false,
-        in_memory: false,
+        in_memory: true,
+        in_memory_peer_size_limit: ReadableSize::kb(512),
+        in_memory_instance_size_limit: ReadableSize::mb(100),
     };
     value.cdc = CdcConfig {
         enable: true,

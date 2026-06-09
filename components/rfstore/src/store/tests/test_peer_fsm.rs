@@ -1,6 +1,10 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::{collections::HashSet, thread, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    thread,
+    time::Duration,
+};
 
 use kvengine::{
     ShardMeta,
@@ -24,6 +28,7 @@ use kvproto::{
 use protobuf::Message;
 use raft::StateRole::{Follower, Leader};
 use raft_proto::eraftpb::{Entry, EntryType};
+use raftstore::{coprocessor::ObserveHandle, store::fsm::ChangeObserver};
 use tikv_util::{
     codec::bytes::encode_bytes,
     config::ReadableDuration,
@@ -238,7 +243,7 @@ fn test_peer_fsm_create() {
         crate::store::worker::ReadRunner::new(
             engines.raft.clone(),
             RaftRouter::new(
-                tikv_util::mpsc::unbounded().0,
+                crate::raft_router_peer_channel(0).0,
                 tikv_util::mpsc::unbounded().0,
             ),
         ),
@@ -558,12 +563,12 @@ impl tikv_util::worker::Runnable for TestPdRunner {
     }
 }
 
-fn build_encryption_meta_change_request(fsm: &PeerFsm) -> RaftCmdRequest {
+fn build_engine_meta_change_request(fsm: &PeerFsm, property_key: &str) -> RaftCmdRequest {
     let region_id = fsm.peer.region().get_id();
     let ver = fsm.peer.get_store().shard_meta.as_ref().unwrap().ver;
 
     let mut cs = kvengine::new_change_set(region_id, ver);
-    cs.set_property_key(kvengine::ENCRYPTION_META_KEY.to_string());
+    cs.set_property_key(property_key.to_string());
     cs.set_property_value(vec![1, 2, 3]);
 
     let mut req = RaftCmdRequest::default();
@@ -577,6 +582,51 @@ fn build_encryption_meta_change_request(fsm: &PeerFsm) -> RaftCmdRequest {
     custom_builder.set_change_set(&cs);
     req.set_custom_request(custom_builder.build());
     req
+}
+
+fn build_encryption_meta_change_request(fsm: &PeerFsm) -> RaftCmdRequest {
+    build_engine_meta_change_request(fsm, kvengine::ENCRYPTION_META_KEY)
+}
+
+#[test]
+fn test_rotation_encryption_meta_request_checks_conf_ver() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.r.state = Leader;
+
+    let mut req = build_encryption_meta_change_request(&fsm);
+    let current_conf_ver = req.get_header().get_region_epoch().get_conf_ver();
+    req.mut_header()
+        .mut_region_epoch()
+        .set_conf_ver(current_conf_ver + 1);
+
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    assert!(matches!(
+        handler.pre_propose_raft_command(&req).unwrap_err(),
+        Error::EpochNotMatch(_, _)
+    ));
+    // Mark shutdown to avoid panic on CmdEpochChecker drop.
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_non_rotation_engine_meta_request_keeps_default_epoch_behavior() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.r.state = Leader;
+
+    let mut req = build_engine_meta_change_request(&fsm, "test-non-encryption-meta");
+    let current_conf_ver = req.get_header().get_region_epoch().get_conf_ver();
+    req.mut_header()
+        .mut_region_epoch()
+        .set_conf_ver(current_conf_ver + 1);
+
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    handler.pre_propose_raft_command(&req).unwrap();
+    // Mark shutdown to avoid panic on CmdEpochChecker drop.
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
 }
 
 #[test]
@@ -1269,6 +1319,80 @@ fn callback_expect_err_msg(expected_msg: &str) -> Callback {
             err_msg
         );
     }))
+}
+
+#[test]
+fn test_capture_change_can_apply_rejects_follower() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.state = Follower;
+
+    let region_id = fsm.peer.region_id;
+    let region_epoch = fsm.peer.region().get_region_epoch().clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let callback = Callback::read(Box::new(move |resp| {
+        tx.send(resp).unwrap();
+    }));
+    let change_observer = ChangeObserver::from_cdc(region_id, ObserveHandle::new());
+
+    handle_peer_msgs(
+        &mut fsm,
+        &mut raft_ctx,
+        vec![PeerMsg::SignificantMsg(SignificantMsg::CaptureChange {
+            cmd: change_observer,
+            region_epoch,
+            callback,
+            can_apply: true,
+        })],
+    );
+
+    let resp = rx.recv_timeout(TASK_RECV_TIMEOUT).unwrap();
+    assert!(
+        resp.response.get_header().get_error().has_not_leader(),
+        "expected NotLeader error, got: {:?}",
+        resp.response.get_header().get_error()
+    );
+    assert!(raft_ctx.apply_msgs.msgs.is_empty());
+    // Mark shutdown to avoid panic on CmdEpochChecker drop.
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_capture_change_can_apply_enqueues_on_leader() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.state = Leader;
+
+    let region_id = fsm.peer.region_id;
+    let region_epoch = fsm.peer.region().get_region_epoch().clone();
+    let callback = Callback::read(Box::new(|resp| {
+        panic!(
+            "callback should be deferred to apply, got: {:?}",
+            resp.response
+        );
+    }));
+    let change_observer = ChangeObserver::from_cdc(region_id, ObserveHandle::new());
+
+    handle_peer_msgs(
+        &mut fsm,
+        &mut raft_ctx,
+        vec![PeerMsg::SignificantMsg(SignificantMsg::CaptureChange {
+            cmd: change_observer,
+            region_epoch,
+            callback,
+            can_apply: true,
+        })],
+    );
+
+    match raft_ctx.apply_msgs.msgs.pop() {
+        Some(ApplyMsg::Change { .. }) => {}
+        other => panic!("unexpected apply msg: {:?}", other),
+    }
+    assert!(raft_ctx.apply_msgs.msgs.is_empty());
+    // Mark shutdown to avoid panic on CmdEpochChecker drop.
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
 }
 
 #[rstest]
@@ -1976,6 +2100,112 @@ fn test_check_merge_proposal(#[case] cmd_type: AdminCmdType, #[case] is_sibling:
 }
 
 #[test]
+fn test_retry_pending_prepare_merge_routes_through_store_fsm() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+
+    // Intercept StoreMsg sent by `Peer::post_apply`.
+    let (peer_sender, _peer_rx) = crate::raft_router_peer_channel(0);
+    let (store_sender, store_rx) = tikv_util::mpsc::unbounded();
+    raft_ctx.global.router = RaftRouter::new(peer_sender, store_sender);
+
+    // Make this peer a leader so the retry path runs.
+    fsm.peer.raft_group.raft.r.state = Leader;
+
+    let applied_index = fsm.peer.get_store().applied_index();
+    assert!(applied_index > 0);
+    fsm.peer.prepare_merge_fence = applied_index;
+
+    // Construct a (minimal) PrepareMerge request and stash it as pending.
+    let mut admin_req = AdminRequest::default();
+    admin_req.set_cmd_type(AdminCmdType::PrepareMerge);
+    let mut prep = PrepareMergeRequest::default();
+    prep.set_target(metapb::Region::default());
+    admin_req.set_prepare_merge(prep);
+    let mut req = RaftCmdRequest::default();
+    req.mut_header().set_region_id(fsm.peer.region_id);
+    req.mut_header()
+        .set_region_epoch(fsm.peer.region().get_region_epoch().clone());
+    req.mut_header().set_peer(fsm.peer.peer.clone());
+    req.set_admin_request(admin_req);
+    fsm.peer.pending_prepare_merge = Some(req.clone());
+
+    // Apply result that satisfies the fence condition.
+    let apply_result = MsgApplyResult {
+        peer_id: fsm.peer.peer_id(),
+        results: VecDeque::new(),
+        apply_state: RaftApplyState::new(applied_index, fsm.peer.get_store().applied_index_term()),
+        metrics: ApplyMetrics::default(),
+        bucket_stat: None,
+    };
+    fsm.peer.post_apply(&mut raft_ctx, &apply_result);
+
+    // Fence remains set until Store FSM attempts the retry; request is routed to
+    // Store FSM.
+    assert_eq!(fsm.peer.prepare_merge_fence, applied_index);
+    assert!(fsm.peer.pending_prepare_merge.is_none());
+
+    let msg = store_rx
+        .try_recv()
+        .expect("expected a StoreMsg::PrepareMerge");
+    match msg {
+        StoreMsg::PrepareMerge {
+            region_id,
+            req: routed_req,
+            callback,
+        } => {
+            assert_eq!(region_id, fsm.peer.region_id);
+            assert!(matches!(callback, Callback::None));
+            assert_eq!(routed_req, req);
+        }
+        other => panic!("unexpected store msg: {:?}", other),
+    }
+    // Mark shutdown to avoid panic on CmdEpochChecker drop.
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_prepare_merge_fence_allows_engine_meta_initial_flush() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+
+    // Make this peer a leader so proposals are accepted.
+    fsm.peer.raft_group.raft.r.state = Leader;
+
+    // Activate the fence to block normal writes.
+    fsm.peer.prepare_merge_fence = 1;
+
+    // Build an EngineMeta ChangeSet with initial_flush.
+    let mut cs = kvenginepb::ChangeSet::default();
+    cs.mut_initial_flush();
+
+    let mut custom_builder = crate::store::rlog::CustomBuilder::new();
+    custom_builder.set_change_set(&cs);
+
+    let mut req = RaftCmdRequest::default();
+    req.mut_header().set_region_id(fsm.peer.region_id);
+    req.mut_header()
+        .set_region_epoch(fsm.peer.region().get_region_epoch().clone());
+    req.mut_header().set_peer(fsm.peer.peer.clone());
+    req.set_custom_request(custom_builder.build());
+
+    let before = fsm.peer.raft_group.raft.raft_log.last_index();
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    handler.propose_raft_command(req, TraceContext::default(), Callback::None, None);
+    let after = fsm.peer.raft_group.raft.raft_log.last_index();
+
+    assert_eq!(
+        after,
+        before + 1,
+        "EngineMeta(initial_flush) should be allowed under fence"
+    );
+    // Mark shutdown to avoid panic on CmdEpochChecker drop.
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
 fn test_preprocess_change_set_updates_encryption_key_before_apply() {
     ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
@@ -2019,6 +2249,7 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
     let key1 = cloud_encryption::current_data_key_from_encryption_meta_bytes(
         encryption_key_manager,
         &meta1_bytes,
+        None,
     )
     .unwrap();
     fsm.peer.encryption_key = Some(key1.clone());
@@ -2103,6 +2334,7 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
     let key1 = cloud_encryption::current_data_key_from_encryption_meta_bytes(
         encryption_key_manager,
         &meta1_bytes,
+        None,
     )
     .unwrap();
     fsm.peer.encryption_key = Some(key1.clone());

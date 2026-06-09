@@ -1270,6 +1270,8 @@ pub struct NativeBrConfig {
     pub backup_delay: ReadableDuration,
     pub backup_ts_wait_timeout: ReadableDuration,
     pub backup_ts_ttl: ReadableDuration,
+    pub backup_pd_meta_watch_cache_enabled: bool,
+    pub backup_pd_meta_watch_cache_progress_timeout: ReadableDuration,
     #[cfg(feature = "testexport")]
     pub backup_skip_keyspace_meta: bool,
 
@@ -1319,6 +1321,8 @@ impl Default for NativeBrConfig {
             backup_delay: ReadableDuration::ZERO,
             backup_ts_wait_timeout: backup::BACKUP_TS_WAIT_TIMEOUT_DEFAULT,
             backup_ts_ttl: backup::BACKUP_TS_TTL_DEFAULT,
+            backup_pd_meta_watch_cache_enabled: false,
+            backup_pd_meta_watch_cache_progress_timeout: ReadableDuration::secs(2),
             #[cfg(feature = "testexport")]
             backup_skip_keyspace_meta: false,
             backup_tolerate_err: false,

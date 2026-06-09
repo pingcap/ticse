@@ -13,16 +13,18 @@ use cdc::{CdcObserver, Delegate, Task, Validate, recv_timeout};
 use cloud_server::CdcCreationContext;
 use concurrency_manager::ConcurrencyManager;
 use engine_rocks::RocksEngine;
-use futures::executor::block_on;
+use futures::{SinkExt, executor::block_on};
 use grpcio::{
     CallOption, ChannelBuilder, ClientDuplexReceiver, ClientDuplexSender, ClientUnaryReceiver,
-    Environment, MetadataBuilder,
+    Environment, MetadataBuilder, WriteFlags,
 };
 use kvengine::WRITE_CF;
 use kvproto::{
-    cdcpb::{ChangeDataClient, ChangeDataEvent, ChangeDataRequest},
+    cdcpb::{
+        ChangeDataClient, ChangeDataEvent, ChangeDataRequest, Event_oneof_event, EventLogType,
+    },
     kvrpcpb::{PrewriteRequestPessimisticAction::*, *},
-    metapb::RegionEpoch,
+    metapb::{self, RegionEpoch},
     tikvpb::TikvClient,
 };
 use online_config::OnlineConfig;
@@ -36,7 +38,9 @@ use tikv::config::{CdcConfig, TikvConfig};
 use tikv_util::{
     Either, HandyRwLock,
     config::ReadableDuration,
-    debug, warn,
+    debug,
+    time::InstantExt,
+    warn,
     worker::{Runnable, Scheduler},
 };
 use txn_types::TimeStamp;
@@ -168,6 +172,85 @@ fn create_event_feed(
         },
         Box::new(receive_event),
     )
+}
+
+pub fn get_ready_region(suite: &mut TestSuite, key: &[u8]) -> kvproto::metapb::Region {
+    let (region, _leader) = get_stable_region_and_leader(suite, key);
+    region
+}
+
+pub fn get_stable_region_and_leader(
+    suite: &mut TestSuite,
+    key: &[u8],
+) -> (metapb::Region, metapb::Peer) {
+    let mut region = suite.cluster.get_region(key);
+    let mut leader = suite.cluster.leader_of_region(region.get_id());
+    let timer = Instant::now();
+    while timer.saturating_elapsed() < Duration::from_secs(10) {
+        if let Some(curr_leader) = leader.take() {
+            sleep_ms(100);
+            let next_region = suite.cluster.get_region(key);
+            let next_leader = suite.cluster.leader_of_region(next_region.get_id());
+            if region.get_id() == next_region.get_id()
+                && region.get_region_epoch() == next_region.get_region_epoch()
+                && Some(&curr_leader) == next_leader.as_ref()
+            {
+                suite.cluster.wait_region_info_ready(&next_region);
+                return (next_region, curr_leader);
+            }
+            region = next_region;
+            leader = next_leader;
+        } else {
+            sleep_ms(100);
+            region = suite.cluster.get_region(key);
+            leader = suite.cluster.leader_of_region(region.get_id());
+        }
+    }
+
+    panic!(
+        "timed out waiting for region containing {:?} to stabilize; last region = {:?}, last leader = {:?}",
+        key, region, leader
+    );
+}
+
+/// Retries a CDC subscribe until the stream emits `Initialized`, tolerating
+/// transient `region_not_found` while the region becomes readable.
+pub fn subscribe_until_initialized(
+    req_tx: &mut ClientDuplexSender<ChangeDataRequest>,
+    receive_event: &dyn Fn(bool) -> ChangeDataEvent,
+    req: &ChangeDataRequest,
+    context: &str,
+) {
+    let region_id = req.get_region_id();
+    let request_id = req.get_request_id();
+    let timer = Instant::now();
+    loop {
+        block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
+        let mut events = receive_event(false).events.to_vec();
+        assert_eq!(events.len(), 1);
+        let event = events.pop().unwrap();
+        assert_eq!(event.get_region_id(), region_id, "{:?}", event);
+        assert_eq!(event.get_request_id(), request_id, "{:?}", event);
+        match event.event.unwrap() {
+            Event_oneof_event::Entries(es) => {
+                assert!(es.entries.len() == 1, "{:?}", es);
+                let e = &es.entries[0];
+                assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+                return;
+            }
+            Event_oneof_event::Error(err) if err.has_region_not_found() => {
+                assert!(
+                    timer.elapsed() <= Duration::from_secs(5),
+                    "timed out waiting for region {} to initialize, context = {}, last error = {:?}",
+                    region_id,
+                    context,
+                    err
+                );
+                sleep_ms(20);
+            }
+            other => panic!("unknown event {:?}", other),
+        }
+    }
 }
 
 pub struct CloudTestSuiteBuilder {

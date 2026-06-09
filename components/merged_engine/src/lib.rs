@@ -70,7 +70,7 @@ use rfengine::{
 };
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::{
-    RaftRouter,
+    RaftRouter, RaftRouterReceiver, raft_router_peer_channel,
     store::{
         AffectMemtable, Applier, ApplyContext, ApplyMsgs, MetaChangeListener, PdIdAllocator,
         PeerMsg, PeerTag, PreprocessContext, PreprocessRef, PreprocessResult, PreprocessScene,
@@ -543,7 +543,7 @@ pub struct MergedEngine {
     installable_region_bootstraps: HashMap<u64 /* region_id */, InstallableRegionBootstrap>,
     newly_bootstrapped_regions: Vec<u64>,
     pending_merge_states: HashMap<u64 /* source_region_id */, MergeState>,
-    peer_receiver: mpsc::Receiver<(u64, Box<PeerMsg>)>,
+    peer_receiver: RaftRouterReceiver,
     _store_receiver: mpsc::Receiver<StoreMsg>, // applier never send store message.
     router: RaftRouter,
     cop_host: CoprocessorHost,
@@ -744,7 +744,7 @@ impl MergedEngine {
             box_try!(Self::destroy_regions_on_startup(&raft, tombstone_regions));
 
         let (store_sender, store_receiver) = mpsc::unbounded();
-        let (peer_sender, peer_receiver) = mpsc::unbounded();
+        let (peer_sender, peer_receiver) = raft_router_peer_channel(0);
         let router = RaftRouter::new(peer_sender, store_sender);
         Ok(Self {
             ctx,

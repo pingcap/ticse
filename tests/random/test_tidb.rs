@@ -402,6 +402,7 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(500);
         conf.raft_store.local_file_gc_timeout = ReadableDuration::secs(60);
         conf.raft_store.local_file_gc_tick_interval = ReadableDuration::secs(10);
+        conf.raft_store.notify_capacity = 4096; // Small capacity to trigger more eviction.
 
         conf.rocksdb.writecf.block_size = ReadableSize::kb(2);
         conf.rocksdb.writecf.target_file_size_base = KV_TARGET_FILE_SIZE;

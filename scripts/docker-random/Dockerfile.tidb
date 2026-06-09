@@ -4,28 +4,28 @@ ARG TIFLASH_VERSION=v8.5.0
 ARG TICDC_VERSION=latest-newarch
 ARG REP_COMPONENT_VERSION=v8.5.3
 
-FROM hub-new.pingcap.net/keyspace/tidb:${TIDB_VERSION} as tidb
-FROM hub-new.pingcap.net/kvaas/tidb-next-gen:latest as tidb-next-gen
-FROM hub-new.pingcap.net/keyspace/pd:${PD_VERSION} as pd
-FROM hub-new.pingcap.net/keyspace/tiflash:${TIFLASH_VERSION} as tiflash
-FROM hub-new.pingcap.net/kvaas/go-tpc:small-size as go-tpc
-FROM hub-new.pingcap.net/kvaas/ticdc:${TICDC_VERSION} as ticdc
-FROM hub-new.pingcap.net/tikv/pd/image:${REP_COMPONENT_VERSION} as rep-pd
+FROM hub.pingcap.net/keyspace/tidb:${TIDB_VERSION} as tidb
+FROM hub.pingcap.net/kvaas/tidb-next-gen:latest as tidb-next-gen
+FROM hub.pingcap.net/keyspace/pd:${PD_VERSION} as pd
+FROM hub.pingcap.net/keyspace/tiflash:${TIFLASH_VERSION} as tiflash
+FROM hub.pingcap.net/kvaas/go-tpc:small-size as go-tpc
+FROM hub.pingcap.net/kvaas/ticdc:${TICDC_VERSION} as ticdc
+FROM hub.pingcap.net/tikv/pd/image:${REP_COMPONENT_VERSION} as rep-pd
 
 # Hacked tidb-tools image to workaround https://github.com/tidbcloud/cloud-storage-engine/issues/3628
 # Source code: https://github.com/pingcap/tidb-tools/pull/884
-# Original image: hub-new.pingcap.net/pingcap/tidb-tools/image:${REP_COMPONENT_VERSION} as tidb-tools
-FROM hub-new.pingcap.net/kvaas/tidb-tools:latest as tidb-tools
+# Original image: hub.pingcap.net/pingcap/tidb-tools/image:${REP_COMPONENT_VERSION} as tidb-tools
+FROM hub.pingcap.net/kvaas/tidb-tools:latest as tidb-tools
 
 # To sync the external images:
 #   1. brew install skopeo (macOS)
-#   2. skopeo copy --all docker://minio/minio:latest docker://hub-new.pingcap.net/kvaas/minio:latest
-#   3. skopeo copy --all docker://minio/mc:latest docker://hub-new.pingcap.net/kvaas/mc:latest
-#   4. skopeo copy --all docker://amazonlinux:2023.5.20241001.1 docker://hub-new.pingcap.net/kvaas/amazonlinux:2023.5.20241001.1
-FROM hub-new.pingcap.net/kvaas/minio:latest as minio
-FROM hub-new.pingcap.net/kvaas/mc:latest as mc
+#   2. skopeo copy --all docker://minio/minio:latest docker://hub.pingcap.net/kvaas/minio:latest
+#   3. skopeo copy --all docker://minio/mc:latest docker://hub.pingcap.net/kvaas/mc:latest
+#   4. skopeo copy --all docker://amazonlinux:2023.5.20241001.1 docker://hub.pingcap.net/kvaas/amazonlinux:2023.5.20241001.1
+FROM hub.pingcap.net/kvaas/minio:latest as minio
+FROM hub.pingcap.net/kvaas/mc:latest as mc
 
-FROM hub-new.pingcap.net/kvaas/amazonlinux:2023.5.20241001.1
+FROM hub.pingcap.net/kvaas/amazonlinux:2023.5.20241001.1
 RUN dnf update -y && dnf install -y \
     procps-ng \
     binutils \

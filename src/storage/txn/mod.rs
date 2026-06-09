@@ -14,6 +14,7 @@ mod latch;
 mod region_latch;
 mod store;
 
+mod async_batch_resolve_lock;
 #[cfg(feature = "debug-trace-txn-tasks")]
 pub mod debug;
 
@@ -24,6 +25,7 @@ use kvproto::kvrpcpb::LockInfo;
 use thiserror::Error;
 use txn_types::{Key, TimeStamp, Value};
 
+use self::async_batch_resolve_lock::AsyncResolveLockTask;
 pub use self::{
     actions::{
         acquire_pessimistic_lock::{acquire_pessimistic_lock, acquire_pessimistic_lock_async},
@@ -52,6 +54,9 @@ use crate::storage::{
 #[derive(Debug)]
 pub enum ProcessResult {
     Res,
+    AsyncResolveLockTask {
+        task: AsyncResolveLockTask,
+    },
     MultiRes {
         results: Vec<StorageResult<()>>,
     },

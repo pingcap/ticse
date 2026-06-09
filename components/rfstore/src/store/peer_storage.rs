@@ -883,6 +883,7 @@ impl PeerStorage {
             &meta.get_properties_pb(),
             self.engines.kv.get_encryption_key_manager(),
             &self.engines.kv.get_master_key(),
+            Some(meta.range.keyspace_id),
         )
     }
 

@@ -79,7 +79,7 @@ For non-refactor tasks:
 
 ### Performance Requirements
 
-- This project (TiKV) is a high performance KV system. Typical workload expectations (1 node):
+- This project (Cloud Storage Engine) is a high performance KV system. Typical workload expectations (1 node):
   - OLTP point get (Kv Get) QPS: > 10K QPS, < 30ms P99 latency
   - Vector search QPS: > 1K QPS, < 100ms P99 latency
   - FTS QPS: > 5K QPS, < 100ms P99 latency

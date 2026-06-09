@@ -36,6 +36,8 @@ use crate::store::{
 
 #[derive(Debug)]
 pub enum PeerMsg {
+    /// Do not construct this variant directly to send raft messages; use
+    /// `send_raft_msg` or `force_send_raft_msg` instead.
     RaftMessage(rspb::RaftMessage),
     RaftCommand(RaftCommand),
     Tick,
@@ -242,6 +244,7 @@ pub enum StoreMsg {
     ProposeEngineChangeSet {
         region_id: u64,
         cs: kvenginepb::ChangeSet,
+        expected_region_epoch: Option<metapb::RegionEpoch>,
         callback: Callback,
     },
     RaftMessage(kvproto::raft_serverpb::RaftMessage),

@@ -2665,6 +2665,14 @@ def RaftMessage() -> RowPanel:
                         ),
                         additional_groupby=True,
                     ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_rfstore_router_raft_message_dropped_total",
+                            by_labels=["type"],
+                        ),
+                        legend_format="router_{{type}}",
+                        additional_groupby=True,
+                    ),
                 ],
             ),
         ]
@@ -3655,6 +3663,81 @@ def Scheduler() -> RowPanel:
                             "tikv_scheduler_tokio_pool_mean_first_poll_delay_seconds",
                         ),
                         legend_format="mean-tokio",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Async resolve lock queue flow OPS",
+                description="Async resolve lock task dispatch, inqueue, and dequeue throughput.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_scheduler_async_resolve_lock_dispatch_total",
+                            by_labels=["result"],
+                        ),
+                        legend_format="dispatch-{{result}}",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_scheduler_async_resolve_lock_inqueue_total",
+                            by_labels=["type"],
+                        ),
+                        legend_format="inqueue-{{type}}",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_scheduler_async_resolve_lock_dequeue_total",
+                            by_labels=["type"],
+                        ),
+                        legend_format="dequeue-{{type}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Async resolve lock queue size",
+                description="Current size of async resolve lock pending, inflight, and blocked queues.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "tikv_scheduler_async_resolve_lock_queue_size",
+                            by_labels=["type"],
+                        ),
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.half_row(
+        [
+            graph_panel(
+                title="Async resolve lock background schedule QPS",
+                description="Async resolve lock background scheduled task QPS, scheduled txn-status QPS, and dropped task QPS.",
+                yaxes=yaxes(
+                    left_format=UNITS.OPS_PER_SEC, right_format=UNITS.OPS_PER_SEC
+                ),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_scheduler_async_resolve_lock_bg_schedule_total",
+                            by_labels=["type"],
+                        ),
+                        additional_groupby=True,
+                    ),
+                ],
+                series_overrides=[
+                    series_override(
+                        alias="/txn/",
+                        yaxis=2,
                     ),
                 ],
             ),
@@ -6094,6 +6177,82 @@ def KvEngine() -> RowPanel:
                 metric="kv_engine_ia_io_throttle_duration_seconds",
                 by_labels=["type"],
                 hide_count=True,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Storage Class Transition Regions",
+                description="Pending and inflight storage-class transition regions. Limits are per TiKV process.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_ia_transition_region_pending",
+                            by_labels=[],
+                        ),
+                        legend_format="pending",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_ia_transition_region_inflight",
+                            by_labels=[],
+                        ),
+                        legend_format="inflight",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Storage Class Transition Region Result Rate",
+                description="Rate of storage-class transition region completions by result.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_ia_transition_region_finished_total",
+                            by_labels=["result"],
+                        ),
+                        legend_format="{{result}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="IA to Standard Remote Read Throughput",
+                description="Remote read bytes admitted by the IA to Standard transition limiter. Bytes are based on DFS file size before each remote read starts.",
+                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_ia_to_standard_transition_remote_read_bytes_total",
+                            by_labels=[],
+                        ),
+                        legend_format="admitted",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="IA to Standard Remote Read Throttle Duration",
+                description="Rate of time spent throttling IA to Standard transition remote reads.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_ia_to_standard_transition_remote_read_throttle_duration_seconds",
+                            by_labels=[],
+                        ),
+                        legend_format="throttled",
+                        additional_groupby=True,
+                    ),
+                ],
             ),
         ]
     )

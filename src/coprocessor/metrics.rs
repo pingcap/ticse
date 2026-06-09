@@ -193,6 +193,28 @@ lazy_static! {
         "tikv_coprocessor_remote_total_size",
         "Total size of remote coprocessor processed total data",
     ).unwrap();
+    pub static ref COPR_REMOTE_DECISION_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_remote_decision_total",
+        "Total number of remote coprocessor offload decisions",
+        &["result", "reason"],
+    )
+    .unwrap();
+    pub static ref COPR_DB9_STRING_OUTPUT_LIMIT_EXCEEDED: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_db9_string_output_limit_exceeded_total",
+        "Total number of DB9 string output limit errors by evaluation context",
+        &["context"],
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_TOTAL_CPU_RATIO: Gauge = register_gauge!(
+        "tikv_coprocessor_remote_total_cpu_ratio",
+        "Latest observed total CPU ratio used by remote coprocessor load-aware decisions",
+    )
+    .unwrap();
+    pub static ref COPR_DELEGATE_LEGACY_REQUEST_TOTAL: IntCounter = register_int_counter!(
+        "tikv_coprocessor_delegate_legacy_request_total",
+        "Total number of legacy delegate coprocessor requests bypassing the coprocessor memory quota admission path",
+    )
+    .unwrap();
     pub static ref MEM_LOCK_CHECK_HISTOGRAM_VEC: HistogramVec =
         register_histogram_vec!(
             "tikv_coprocessor_mem_lock_check_duration_seconds",
