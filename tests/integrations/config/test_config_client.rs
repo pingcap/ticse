@@ -123,6 +123,63 @@ fn test_dispatch_change() {
 }
 
 #[test]
+fn test_dispatch_change_kvengine() {
+    use kvengine::{
+        KvEngineConfig, Options, config_manager::KvEngineConfigManager, context::IaCtx,
+    };
+
+    let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+    cfg.validate().unwrap();
+    let cfg_controller = ConfigController::new(cfg);
+
+    let kvengine_config = KvEngineConfig::default();
+    let ia_ctx = IaCtx::disabled(&kvengine_config.ia);
+    let opts = Arc::new(Options::default());
+    let mgr = KvEngineConfigManager::new(ia_ctx, opts.clone());
+    cfg_controller.register(Module::Kvengine, Box::new(mgr));
+
+    cfg_controller
+        .update(change("kvengine.compaction-old-data-ratio", "0.5"))
+        .unwrap();
+    assert_eq!(
+        cfg_controller
+            .get_current()
+            .kvengine
+            .compaction_old_data_ratio,
+        0.5
+    );
+    assert_eq!(opts.compaction_old_data_ratio(), 0.5);
+
+    cfg_controller
+        .update(change("kvengine.compaction-old-data-size", "128MB"))
+        .unwrap();
+    assert_eq!(
+        cfg_controller
+            .get_current()
+            .kvengine
+            .compaction_old_data_size
+            .0,
+        128 * 1024 * 1024
+    );
+    assert_eq!(opts.compaction_old_data_size(), 128 * 1024 * 1024);
+
+    // Remote coprocessor fields remain target-branch startup-only config.
+    let err = cfg_controller
+        .update(change("kvengine.remote-worker-addr", "http://worker:1"))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("can not be changed"),
+        "expected reject for skip field, got: {}",
+        err
+    );
+
+    // Unknown sub-key under kvengine is also rejected.
+    cfg_controller
+        .update(change("kvengine.no-such-knob", "1"))
+        .unwrap_err();
+}
+
+#[test]
 fn test_write_update_to_file() {
     let (mut cfg, tmp_dir) = TikvConfig::with_tmp().unwrap();
     cfg.cfg_path = tmp_dir.path().join("cfg_file").to_str().unwrap().to_owned();
