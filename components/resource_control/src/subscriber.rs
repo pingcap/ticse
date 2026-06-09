@@ -155,8 +155,8 @@ impl ReadSubscriberData {
                 );
             }
 
-            if old_cpu.tenant_max_cpu_ratio != new_cpu.tenant_max_cpu_ratio
-                && !(old_tenant_cap_enabled && !new_tenant_cap_enabled)
+            if (new_tenant_cap_enabled || !old_tenant_cap_enabled)
+                && old_cpu.tenant_max_cpu_ratio != new_cpu.tenant_max_cpu_ratio
             {
                 manager.update_tenant_max_cpu_ratio(new_cpu.tenant_max_cpu_ratio);
             }
