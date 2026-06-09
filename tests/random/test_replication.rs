@@ -50,11 +50,11 @@ const NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(180);
 fn test_random_replication() {
     init_logger();
     logger::set_log_level(get_log_level());
-    let prepare_time = Instant::now_coarse();
     let _rep_dir_guard = tempfile::Builder::new().prefix("rep_").tempdir().unwrap();
     let rep_dir = _rep_dir_guard.path().to_path_buf();
     tikv_util::set_panic_hook(false, rep_dir.to_str().unwrap());
 
+    let prepare_time = Instant::now_coarse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(4)

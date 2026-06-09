@@ -1872,7 +1872,7 @@ impl<'a> PeerMsgHandler<'a> {
             .apply_msgs
             .msgs
             .push(ApplyMsg::Maintenance { region_id });
-        self.check_gc_tombstones();
+        self.check_gc_compaction();
     }
 
     fn on_prepare_split_region(
@@ -3350,14 +3350,14 @@ impl<'a> PeerMsgHandler<'a> {
         self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }
 
-    fn check_gc_tombstones(&self) {
+    fn check_gc_compaction(&self) {
         if !self.peer.is_leader() {
             return;
         }
         let kv = &self.ctx.global.engines.kv;
         if let Some(shard) = kv.get_shard(self.region_id()) {
             let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
-            if shard.check_need_gc_tombstones(gc_safe_point, kv.opts.gc_lock_extra_cf) {
+            if shard.check_need_gc_compaction(gc_safe_point, kv.opts.gc_lock_extra_cf) {
                 kv.trigger_compact(shard.id_ver());
             }
         }
