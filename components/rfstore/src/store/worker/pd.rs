@@ -97,7 +97,7 @@ use crate::{
     RaftRouter, RaftStoreRouter,
     store::{
         Callback, CasualMessage, Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag,
-        RegionIdVer, RegionMap, SplitValidator, StoreInfo, StoreMsg,
+        RegionIdVer, RegionMap, SplitSource, SplitValidator, StoreInfo, StoreMsg,
         encode_split_flag_encryption_keys, encode_split_flag_encryption_metas, raw_end_key,
         raw_start_key,
     },
@@ -2194,13 +2194,13 @@ impl PdRunner {
                             region_epoch: epoch,
                             split_keys: split_region.take_keys().into(),
                             callback: Callback::None,
-                            source: "pd".into(),
+                            source: SplitSource::Pd("heartbeat.use_key".to_owned()),
                         }
                     } else {
                         CasualMessage::HalfSplitRegion {
                             region_epoch: epoch,
                             policy: split_region.get_policy(),
-                            source: "pd",
+                            source: SplitSource::Pd("heartbeat.half_split".to_owned()),
                         }
                     };
                     router.send(region_id, PeerMsg::CasualMessage(msg));

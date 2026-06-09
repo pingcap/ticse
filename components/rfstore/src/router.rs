@@ -5,11 +5,12 @@ use std::sync::{Arc, Mutex};
 
 use crossbeam::channel::TrySendError;
 use kvproto::{
-    errorpb, metapb,
+    errorpb,
+    metapb::{self, RegionEpoch},
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse},
     raft_serverpb::RaftMessage,
 };
-use raftstore::store::fsm::ChangeObserver;
+use raftstore::store::{fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT};
 use tikv_util::{
     deadline::Deadline,
     error,
@@ -18,12 +19,13 @@ use tikv_util::{
     warn,
 };
 use trace_event::types::TraceContext;
+use txn_types::Key;
 
 use crate::{
     Result as RaftStoreResult,
     store::{
         Callback, CasualMessage, CasualRouter, LocalReader, PeerMsg, ProposalRouter, RaftCommand,
-        SignificantMsg, StoreMsg, StoreRouter, cmd_resp::message_error,
+        SignificantMsg, SplitSource, StoreMsg, StoreRouter, cmd_resp::message_error,
         metrics::RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL,
     },
 };
@@ -208,6 +210,25 @@ impl RaftRouter {
         let region_id = msg.get_region_id();
         let raft_msg = PeerMsg::RaftMessage(msg);
         self.send(region_id, raft_msg);
+    }
+
+    pub fn ask_load_split(&self, region_id: u64, region_epoch: RegionEpoch, split_key: Key) {
+        Self::send(
+            self,
+            region_id,
+            PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+                region_epoch,
+                split_keys: vec![split_key.into_encoded()],
+                callback: Callback::write(Box::new(move |resp| {
+                    if resp.response.get_header().has_error() {
+                        LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                    } else {
+                        LOAD_BASE_SPLIT_EVENT.split_success.inc();
+                    }
+                })),
+                source: SplitSource::Load,
+            }),
+        )
     }
 }
 

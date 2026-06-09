@@ -1,7 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Debug, sync::Arc, time::Duration};
+use std::{collections::VecDeque, fmt, fmt::Debug, sync::Arc, time::Duration};
 
 use cloud_encryption::EncryptionState;
 use health_controller::{InspectFactor, LatencyInspector};
@@ -630,6 +630,31 @@ pub enum SignificantMsg {
     LeaderCallback(Callback),
 }
 
+/// The initiator of a split request carried in [`CasualMessage::SplitRegion`] /
+/// [`CasualMessage::HalfSplitRegion`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SplitSource {
+    Load,
+    Schema,
+    /// PD-initiated split; carries a label identifying the specific code path
+    /// (e.g. `"heartbeat.use_key"`, `"heartbeat.half_split"`) for logging.
+    Pd(String),
+    /// Direct split request from a gRPC client; carries the peer address for
+    /// logging.
+    Peer(String),
+}
+
+impl fmt::Display for SplitSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SplitSource::Load => f.write_str("load"),
+            SplitSource::Schema => f.write_str("schema"),
+            SplitSource::Pd(label) => write!(f, "pd.{}", label),
+            SplitSource::Peer(peer) => write!(f, "peer.{}", peer),
+        }
+    }
+}
+
 /// Message that will be sent to a peer.
 ///
 /// These messages are not significant and can be dropped occasionally.
@@ -641,14 +666,14 @@ pub enum CasualMessage {
         // TODO: support meta key.
         split_keys: Vec<Vec<u8>>,
         callback: Callback,
-        source: Cow<'static, str>,
+        source: SplitSource,
     },
 
     /// Half split the target region.
     HalfSplitRegion {
         region_epoch: metapb::RegionEpoch,
         policy: pdpb::CheckPolicy,
-        source: &'static str,
+        source: SplitSource,
     },
     DeletePrefix {
         region_version: u64,
