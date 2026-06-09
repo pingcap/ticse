@@ -348,6 +348,7 @@ pub struct Endpoint<E: Engine> {
     concurrency_manager: ConcurrencyManager,
 
     region_info_accessor: Option<RegionInfoAccessor>,
+    db9_region_info_accessor: Option<RegionInfoAccessor>,
 
     resource_tag_factory: ResourceTagFactory,
 
@@ -650,6 +651,7 @@ impl<E: Engine> Endpoint<E> {
             semaphore,
             memory_quota,
             concurrency_manager,
+            db9_region_info_accessor: region_info_accessor.clone(),
             region_info_accessor,
             resource_tag_factory,
             recursion_limit: cfg.end_point_recursion_limit,
@@ -703,6 +705,13 @@ impl<E: Engine> Endpoint<E> {
             self.status_addr.clone(),
         ));
         self.remote_pool = Some(pool);
+    }
+
+    pub fn set_db9_region_info_accessor(
+        &mut self,
+        region_info_accessor: Option<RegionInfoAccessor>,
+    ) {
+        self.db9_region_info_accessor = region_info_accessor;
     }
 
     pub fn set_resource_controller(&mut self, mut controller: ResourceController) {
@@ -927,7 +936,7 @@ impl<E: Engine> Endpoint<E> {
                 let remote_ctx = self.remote_ctx.clone();
                 remote_dispatch_precharge_bytes =
                     estimate_remote_db9_dispatch_extra_bytes(&db9, &req_ctx, remote_ctx.as_ref());
-                let region_info_accessor = self.region_info_accessor.clone();
+                let region_info_accessor = self.db9_region_info_accessor.clone();
                 let concurrency_manager = self.concurrency_manager.clone();
                 builder = Box::new(move |snap, req_ctx| {
                     if let Some(handler) =
@@ -3938,6 +3947,111 @@ mod tests {
         assert_eq!(db9_resp.get_stats().get_scanned_rows(), 1);
         assert_eq!(db9_resp.get_stats().get_decoded_rows(), 1);
         assert_eq!(db9_resp.get_stats().get_returned_rows(), 1);
+        assert_eq!(db9_resp.get_rows()[0].get_values()[0].get_int64_value(), 7);
+        assert_eq!(
+            db9_resp.get_rows()[0].get_values()[1].get_text_value(),
+            "alpha"
+        );
+    }
+
+    #[test]
+    fn test_db9_row_fetch_uses_db9_region_accessor_when_dag_accessor_disabled() {
+        let db_id = 15;
+        let table_id = 44;
+        let index_id = 9;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        let pk_bytes = crate::coprocessor::db9::test_encode_pk_bytes(vec![
+            crate::coprocessor::db9::TestStoredValue::Int64(7),
+        ]);
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &pk_bytes),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(7),
+                crate::coprocessor::db9::TestStoredValue::Text("alpha".to_owned()),
+            ]),
+            120,
+            121,
+        );
+
+        let index_key = crate::coprocessor::db9::test_encode_index_key(
+            db_id,
+            table_id,
+            index_id,
+            vec![crate::coprocessor::db9::TestStoredValue::Text(
+                "alpha".to_owned(),
+            )],
+            None,
+        );
+        put_db9_committed_row(&mut engine, index_key.clone(), pk_bytes, 130, 131);
+
+        let (start_key, end_key) = db9_test_snapshot_range(&engine);
+        let region_info_accessor =
+            RegionInfoAccessor::new_with_regions_for_test(vec![RegionInfo::new(
+                metapb::Region {
+                    id: DB9_TEST_REGION_ID,
+                    start_key,
+                    end_key,
+                    peers: vec![metapb::Peer {
+                        id: DB9_TEST_PEER_ID,
+                        store_id: DB9_TEST_STORE_ID,
+                        ..Default::default()
+                    }]
+                    .into(),
+                    ..Default::default()
+                },
+                StateRole::Leader,
+                0,
+            )]);
+        let mut copr = build_db9_test_endpoint_with_config(
+            engine.clone(),
+            Config::default(),
+            ConcurrencyManager::new(1.into()),
+            None,
+        );
+        copr.set_db9_region_info_accessor(Some(region_info_accessor));
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table().mut_pk_indices().push(0);
+        dag.mut_table()
+            .mut_indexes()
+            .push(db9_index(index_id, "name_idx", &["name"], true));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
+        dag.mut_scan().set_index_id(index_id);
+        dag.mut_scan().set_index_name("name_idx".to_owned());
+        dag.mut_scan().set_require_row_fetch(true);
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(
+                dag,
+                db9_test_scope_raw_key(&engine, index_key.clone()),
+                db9_test_scope_raw_key(
+                    &engine,
+                    crate::coprocessor::db9::test_prefix_end(&index_key),
+                ),
+            ),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+        assert!(!resp.has_region_error());
+
+        let mut db9_resp = Db9SelectResponse::default();
+        db9_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(db9_resp.get_rows().len(), 1);
         assert_eq!(db9_resp.get_rows()[0].get_values()[0].get_int64_value(), 7);
         assert_eq!(
             db9_resp.get_rows()[0].get_values()[1].get_text_value(),
