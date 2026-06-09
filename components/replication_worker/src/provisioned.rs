@@ -191,6 +191,7 @@ pub mod local_provider {
                 "LocalProvider::start called twice",
             );
 
+            // PD -> CDC -> TiDB.
             self.pd = Some(unwrap_or_panic(self.spawn_pd_supervisor()));
             self.cdc = Some(unwrap_or_panic(self.spawn_cdc_supervisor()));
             self.tidb = Some(unwrap_or_panic(self.spawn_tidb_supervisor()));
@@ -330,20 +331,20 @@ pub mod local_provider {
             self.base_port + 4000 + self.keyspace_id as u16
         }
 
-        /// Stops all helper processes in `cdc -> pd -> tidb` order.
+        /// Stops all helper processes in `TiDB -> CDC -> PD` order.
         ///
         /// Any stop-time failure is treated as fatal and panics immediately so
         /// the panic hook can terminate the whole test process.
         pub fn destroy(&mut self) -> Result<()> {
             info!("destroy local provider");
+            if let Some(tidb) = self.tidb.take() {
+                unwrap_or_panic(tidb.stop_and_join(StopReason::Destroy));
+            }
             if let Some(cdc) = self.cdc.take() {
                 unwrap_or_panic(cdc.stop_and_join(StopReason::Destroy));
             }
             if let Some(pd) = self.pd.take() {
                 unwrap_or_panic(pd.stop_and_join(StopReason::Destroy));
-            }
-            if let Some(tidb) = self.tidb.take() {
-                unwrap_or_panic(tidb.stop_and_join(StopReason::Destroy));
             }
             Ok(())
         }
