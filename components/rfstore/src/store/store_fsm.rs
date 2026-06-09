@@ -73,7 +73,7 @@ use trace_event::types::TraceContext;
 
 use super::{Config, *};
 use crate::{
-    RaftRouter, RaftStoreRouter, Result,
+    RaftRouter, RaftRouterReceiver, RaftStoreRouter, Result, raft_router_peer_channel,
     store::{
         config_manager::RfstoreConfigManager,
         metrics::*,
@@ -105,7 +105,7 @@ pub struct RaftBatchSystem {
     workers: Option<Workers>,
 
     // Change to none after spawn.
-    peer_receiver: Option<Receiver<(u64, Box<PeerMsg>)>>,
+    peer_receiver: Option<RaftRouterReceiver>,
     store_fsm: Option<StoreFsm>,
     join_handles: Vec<JoinHandle<()>>,
     io_sender: Option<Sender<Option<IoWorkerTask>>>,
@@ -116,7 +116,7 @@ impl RaftBatchSystem {
     pub fn new(engines: &Engines, conf: Arc<VersionTrack<Config>>) -> Self {
         let (store_sender, store_receiver) =
             engines.meta_change_channel.lock().unwrap().take().unwrap();
-        let (peer_sender, peer_receiver) = tikv_util::mpsc::unbounded();
+        let (peer_sender, peer_receiver) = raft_router_peer_channel(conf.value().notify_capacity);
         let router = RaftRouter::new(peer_sender, store_sender);
         let store_fsm = StoreFsm::new(store_receiver, &conf.value());
         Self {
@@ -767,7 +767,7 @@ impl RaftBatchSystem {
 impl RaftBatchSystem {
     pub fn replace_peer_receiver(
         &mut self,
-        f: impl FnOnce(Receiver<(u64, Box<PeerMsg>)>) -> Receiver<(u64, Box<PeerMsg>)>,
+        f: impl FnOnce(RaftRouterReceiver) -> RaftRouterReceiver,
     ) {
         let peer_receiver = self.peer_receiver.take().unwrap();
         self.peer_receiver = Some(f(peer_receiver));
@@ -2443,8 +2443,9 @@ impl<'a> StoreMsgHandler<'a> {
                     check_msg_status == CheckMsgStatus::NewPeerFirst,
                 ) {
                     // Peer created, send the message again.
-                    let peer_msg = PeerMsg::RaftMessage(msg);
-                    self.ctx.global.router.send(region_id, peer_msg);
+                    // It is safe to forcedly send this triggering message, as it does not represent
+                    // new un-admitted memory pressure.
+                    self.ctx.global.router.force_send_raft_msg(msg);
                     return;
                 }
                 // Can't create peer, see if we should keep this message
@@ -2463,8 +2464,9 @@ impl<'a> StoreMsgHandler<'a> {
 
                 store_meta.pending_msgs.push(msg);
             } else {
-                let peer_msg = PeerMsg::RaftMessage(msg);
-                self.ctx.global.router.send(region_id, peer_msg);
+                // It is safe to forcedly send this triggering message, as it does not represent
+                // new un-admitted memory pressure.
+                self.ctx.global.router.force_send_raft_msg(msg);
             }
         }
     }
@@ -2822,10 +2824,10 @@ impl<'a> StoreMsgHandler<'a> {
                     .pending_msgs
                     .swap_remove_front(|m| m.get_to_peer() == &meta_peer)
                 {
-                    self.ctx
-                        .global
-                        .router
-                        .send(new_region_id, PeerMsg::RaftMessage(msg));
+                    // It's safe to forcely send since these messages were already admitted and
+                    // stored in pending_msgs.
+                    debug_assert_eq!(new_region_id, msg.get_region_id());
+                    self.ctx.global.router.force_send_raft_msg(msg);
                 }
             }
         }

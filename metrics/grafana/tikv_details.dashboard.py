@@ -2665,6 +2665,14 @@ def RaftMessage() -> RowPanel:
                         ),
                         additional_groupby=True,
                     ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_rfstore_router_raft_message_dropped_total",
+                            by_labels=["type"],
+                        ),
+                        legend_format="router_{{type}}",
+                        additional_groupby=True,
+                    ),
                 ],
             ),
         ]

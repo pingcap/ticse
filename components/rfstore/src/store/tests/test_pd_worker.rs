@@ -38,7 +38,7 @@ struct TestPdRunnerSuite {
 
 impl TestPdRunnerSuite {
     fn with_pd_client(pd_client: Arc<dyn PdClient>) -> TestPdRunnerSuite {
-        let (peer_sender, _) = tikv_util::mpsc::unbounded();
+        let (peer_sender, _) = crate::raft_router_peer_channel(0);
         let (store_sender, _) = tikv_util::mpsc::unbounded();
         let router = RaftRouter::new(peer_sender, store_sender);
 
