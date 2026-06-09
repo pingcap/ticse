@@ -2,10 +2,10 @@
 
 > **Status**: Canonical design draft for task #1. Owner: @Codex.
 > **Clarified requirements** (from @debin-jia, 2026-05-26):
-> 1. 只使用现有 CPU throttle 的 **token bucket 能力**；burst、fair allocation、dynamic adjustment 默认**全部关闭**
-> 2. 每个租户**不再**根据 PD service_limit 生成 CPU 资源上限
-> 3. 所有租户**平等**，用一个配置阈值（如 40%）作为统一硬上限，硬上限内自由竞争
-> 4. global bucket 限制节点级别 CPU 总量；per-tenant hard cap 防止单租户打挂节点
+> 1. Use only the existing CPU throttle **token bucket capability**; burst, fair allocation, and dynamic adjustment are all disabled by default.
+> 2. Do **not** derive each tenant's CPU resource limit from PD service_limit.
+> 3. Treat all tenants as **equal**: use one configured threshold (for example, 40%) as the uniform hard cap, and allow free competition within that cap.
+> 4. The global bucket limits node-level total CPU usage, while the per-tenant hard cap prevents any single tenant from overloading the node.
 
 ## 1. Background
 
