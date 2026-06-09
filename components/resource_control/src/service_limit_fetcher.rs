@@ -193,6 +193,10 @@ impl ServiceLimitFetcher {
     }
 
     async fn fetch_and_update(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if !self.can_apply_service_limit() {
+            return Ok(());
+        }
+
         let client = match self.build_rest_client() {
             Some(client) => client,
             None => {
@@ -399,6 +403,17 @@ impl ServiceLimitFetcher {
     }
 
     fn remove_keyspace(&self, keyspace_id: u32) {
+        if !self
+            .cpu_throttle_manager
+            .remove_keyspace_for_pd_service_limit(keyspace_id)
+        {
+            info!(
+                "[ServiceLimitFetcher] skip keyspace removal";
+                "keyspace_id" => keyspace_id,
+            );
+            return;
+        }
+
         info!(
             "[ServiceLimitFetcher] remove keyspace";
             "keyspace_id" => keyspace_id,
@@ -408,7 +423,6 @@ impl ServiceLimitFetcher {
         self.last_log_at.remove(&keyspace_id);
         self.apply_quota_log_at.remove(&keyspace_id);
         self.not_found_states.remove(&keyspace_id);
-        self.cpu_throttle_manager.remove_keyspace(keyspace_id);
 
         let keyspace_label = keyspace_label(keyspace_id);
         let keyspace_label = keyspace_label.as_ref();
@@ -418,9 +432,7 @@ impl ServiceLimitFetcher {
     }
 
     fn apply_quotas(&self, service_limits: std::collections::HashMap<u32, f64>) {
-        if !self.cpu_throttle_manager.pd_service_limit_enabled()
-            || self.cpu_throttle_manager.tenant_cap_enabled()
-        {
+        if !self.can_apply_service_limit() {
             return;
         }
 
@@ -435,15 +447,24 @@ impl ServiceLimitFetcher {
         let global_capacity_us = self.cpu_throttle_manager.global_capacity();
 
         for (keyspace_id, limit) in service_limits {
+            if !self.can_apply_service_limit() {
+                return;
+            }
             if limit <= 0.0
                 && (self.pd_override_config || !self.config_keyspaces.contains(&keyspace_id))
             {
-                self.cpu_throttle_manager.remove_keyspace(keyspace_id);
-                self.last_quota_us.remove(&keyspace_id);
-                let keyspace_label = keyspace_label(keyspace_id);
-                SERVICE_LIMIT_KEYSPACE_QUOTA_US
-                    .with_label_values(&[keyspace_label.as_ref()])
-                    .set(0);
+                if self
+                    .cpu_throttle_manager
+                    .remove_keyspace_for_pd_service_limit(keyspace_id)
+                {
+                    self.last_quota_us.remove(&keyspace_id);
+                    let keyspace_label = keyspace_label(keyspace_id);
+                    SERVICE_LIMIT_KEYSPACE_QUOTA_US
+                        .with_label_values(&[keyspace_label.as_ref()])
+                        .set(0);
+                } else {
+                    return;
+                }
             }
         }
 
@@ -453,6 +474,9 @@ impl ServiceLimitFetcher {
 
         let apply_log_interval = Duration::from_secs(120);
         for (keyspace_id, limit) in limited_keyspaces {
+            if !self.can_apply_service_limit() {
+                return;
+            }
             let ratio = limit / total_limit;
             let mut quota_us = (global_capacity_us as f64 * ratio) as u64;
             if quota_us == 0 {
@@ -461,10 +485,15 @@ impl ServiceLimitFetcher {
 
             let should_update = self.should_update_quota(keyspace_id, quota_us);
             let applied_quota = if should_update {
-                self.cpu_throttle_manager
-                    .update_keyspace_quota(keyspace_id, quota_us);
-                self.last_quota_us.insert(keyspace_id, quota_us);
-                quota_us
+                if self
+                    .cpu_throttle_manager
+                    .update_keyspace_quota_for_pd_service_limit(keyspace_id, quota_us)
+                {
+                    self.last_quota_us.insert(keyspace_id, quota_us);
+                    quota_us
+                } else {
+                    return;
+                }
             } else {
                 self.last_quota_us
                     .get(&keyspace_id)
@@ -493,6 +522,11 @@ impl ServiceLimitFetcher {
                 );
             }
         }
+    }
+
+    fn can_apply_service_limit(&self) -> bool {
+        self.cpu_throttle_manager.pd_service_limit_enabled()
+            && !self.cpu_throttle_manager.tenant_cap_enabled()
     }
 
     fn should_update_quota(&self, keyspace_id: u32, new_quota_us: u64) -> bool {

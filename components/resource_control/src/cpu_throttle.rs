@@ -2827,6 +2827,10 @@ impl CpuThrottleManager {
             .store(enabled, Ordering::Release);
     }
 
+    fn service_limit_can_mutate_keyspace(&self) -> bool {
+        self.pd_service_limit_enabled() && self.tenant_cap_quota_us().is_none()
+    }
+
     /// Update uniform tenant cap setting (hot update).
     pub fn update_tenant_max_cpu_ratio(&self, ratio: f64) {
         let quota_us =
@@ -3055,15 +3059,16 @@ impl CpuThrottleManager {
 
     /// Update config-managed keyspace quotas (hot update)
     pub fn update_config_keyspace_quotas(&self, new_quotas: std::collections::HashMap<u32, u64>) {
+        let new_keyspaces: std::collections::HashSet<u32> = new_quotas.keys().copied().collect();
         if self.tenant_cap_quota_us().is_some() {
             tikv_util::warn!(
                 "[CPU throttle] Ignore config keyspace quotas while tenant cap is enabled";
                 "keyspace_count" => new_quotas.len(),
             );
+            self.replace_config_keyspaces(&new_keyspaces);
             return;
         }
 
-        let new_keyspaces: std::collections::HashSet<u32> = new_quotas.keys().copied().collect();
         let mut to_remove = Vec::new();
 
         for entry in self.config_keyspaces.iter() {
@@ -3082,6 +3087,51 @@ impl CpuThrottleManager {
             self.update_keyspace_quota(keyspace_id, quota_us);
             self.config_keyspaces.insert(keyspace_id);
         }
+    }
+
+    fn replace_config_keyspaces(&self, new_keyspaces: &std::collections::HashSet<u32>) {
+        let mut to_remove = Vec::new();
+        for entry in self.config_keyspaces.iter() {
+            let keyspace_id = *entry.key();
+            if !new_keyspaces.contains(&keyspace_id) {
+                to_remove.push(keyspace_id);
+            }
+        }
+        for keyspace_id in to_remove {
+            self.config_keyspaces.remove(&keyspace_id);
+        }
+        for keyspace_id in new_keyspaces {
+            self.config_keyspaces.insert(*keyspace_id);
+        }
+    }
+
+    pub fn update_keyspace_quota_for_pd_service_limit(
+        &self,
+        keyspace_id: u32,
+        quota_us: u64,
+    ) -> bool {
+        if !self.service_limit_can_mutate_keyspace() {
+            tikv_util::warn!(
+                "[CPU throttle] Ignore PD service_limit quota update while disabled or tenant cap is enabled";
+                "keyspace_id" => keyspace_id,
+                "requested_quota_us" => quota_us,
+            );
+            return false;
+        }
+        self.update_keyspace_quota_inner(keyspace_id, quota_us);
+        true
+    }
+
+    pub fn remove_keyspace_for_pd_service_limit(&self, keyspace_id: u32) -> bool {
+        if !self.service_limit_can_mutate_keyspace() {
+            tikv_util::warn!(
+                "[CPU throttle] Ignore PD service_limit keyspace removal while disabled or tenant cap is enabled";
+                "keyspace_id" => keyspace_id,
+            );
+            return false;
+        }
+        self.remove_keyspace(keyspace_id);
+        true
     }
 
     /// Remove keyspace bucket
@@ -3759,6 +3809,53 @@ mod tests {
             manager.keyspace_buckets.get(&42).unwrap().capacity(),
             quota_40
         );
+    }
+
+    #[test]
+    fn test_config_quota_update_does_not_remove_bucket_in_tenant_cap_mode() {
+        let mut config = CpuThrottleConfig::default();
+        config.enforce_global_limit = true;
+        config.tenant_max_cpu_ratio = 0.0;
+        config.enable_pd_service_limit = false;
+        config.enable_burst = false;
+        config.enable_fair_allocation = false;
+        config.enable_dynamic_adjustment = false;
+        config.low_priority_dag_global_enabled = false;
+
+        let mut keyspace_quotas = std::collections::HashMap::new();
+        keyspace_quotas.insert(42, 1_000);
+        let manager = CpuThrottleManager::new(config, 100_000, keyspace_quotas);
+        let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
+        let quota_40 = (cpu_cores * 0.4 * 100.0 * 1000.0) as u64;
+
+        manager.update_tenant_max_cpu_ratio(0.4);
+        manager.update_config_keyspace_quotas(std::collections::HashMap::new());
+
+        assert_eq!(manager.keyspace_available(42), Some(quota_40));
+        assert!(manager.tenant_cap_keyspaces.contains(&42));
+        assert!(!manager.config_keyspaces.contains(&42));
+    }
+
+    #[test]
+    fn test_pd_service_limit_removal_ignored_in_tenant_cap_mode() {
+        let mut config = CpuThrottleConfig::default();
+        config.enforce_global_limit = true;
+        config.tenant_max_cpu_ratio = 0.4;
+        config.enable_pd_service_limit = false;
+        config.enable_burst = false;
+        config.enable_fair_allocation = false;
+        config.enable_dynamic_adjustment = false;
+        config.low_priority_dag_global_enabled = false;
+
+        let manager = CpuThrottleManager::new(config, 100_000, std::collections::HashMap::new());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let handle = manager.try_allocate(42, 1_000, deadline).unwrap();
+        assert!(!handle.skip_throttle);
+        drop(handle);
+
+        assert!(!manager.remove_keyspace_for_pd_service_limit(42));
+        assert!(manager.keyspace_available(42).is_some());
+        assert!(manager.tenant_cap_keyspaces.contains(&42));
     }
 
     #[test]
