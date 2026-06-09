@@ -1585,14 +1585,14 @@ impl<E: Engine> Endpoint<E> {
         )
         .unwrap_or(task_id);
         let request_deadline = req_ctx.deadline.to_std_instant();
-        let key_ranges: Vec<_> = req_ctx
+        let raw_key_ranges: Vec<_> = req_ctx
             .ranges
             .iter()
             .map(|key_range| (key_range.get_start().to_vec(), key_range.get_end().to_vec()))
             .collect();
         let resource_tag = self
             .resource_tag_factory
-            .new_tag_with_key_ranges(&req_ctx.context, key_ranges);
+            .new_tag_with_key_ranges(&req_ctx.context, raw_key_ranges);
         let mut allocated_bytes = resource_tag.approximate_heap_size();
         // box the tracker so that moving it is cheap.
         let tracker = Box::new(Tracker::new(req_ctx, r.req_tag, self.slow_log_threshold));
@@ -1978,14 +1978,14 @@ impl<E: Engine> Endpoint<E> {
         let (tx, rx) = mpsc::channel::<Result<coppb::Response>>(self.stream_channel_size);
         let priority = req_ctx.context.get_priority();
         let keyspace_id = req_ctx.context.keyspace_id;
-        let key_ranges: Vec<_> = req_ctx
+        let raw_key_ranges: Vec<_> = req_ctx
             .ranges
             .iter()
             .map(|key_range| (key_range.get_start().to_vec(), key_range.get_end().to_vec()))
             .collect();
         let resource_tag = self
             .resource_tag_factory
-            .new_tag_with_key_ranges(&req_ctx.context, key_ranges);
+            .new_tag_with_key_ranges(&req_ctx.context, raw_key_ranges);
         let mut allocated_bytes = resource_tag.approximate_heap_size();
         let task_id = req_ctx.build_task_id();
         let tracker = Box::new(Tracker::new(req_ctx, r.req_tag, self.slow_log_threshold));

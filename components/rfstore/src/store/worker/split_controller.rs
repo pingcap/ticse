@@ -293,18 +293,42 @@ pub struct CpuUsage(f64);
 #[derive(Debug, PartialEq, PartialOrd, Copy, Clone, Default)]
 struct ThreadUsage(f64);
 
-pub struct SplitInfo {
-    pub(crate) region_id: RegionId,
-    pub(crate) split_key: Key,
+pub enum SplitInfo {
+    SplitKey {
+        region_id: RegionId,
+        split_key: Key,
+    },
+    KeyRange {
+        region_id: RegionId,
+        key_range: KeyRange,
+    },
 }
 
 impl SplitInfo {
     // Create a SplitInfo with the given region_id and split_key.
     // This is used to split the region with this specified split key later.
     fn with_split_key(region_id: RegionId, split_key: Key) -> Self {
-        SplitInfo {
+        SplitInfo::SplitKey {
             region_id,
             split_key,
+        }
+    }
+
+    // Create a SplitInfo with the given region_id and key range.
+    // This is used to split the region on half within the specified key range
+    // later.
+    fn with_key_range(region_id: RegionId, key_range: KeyRange) -> Self {
+        SplitInfo::KeyRange {
+            region_id,
+            key_range,
+        }
+    }
+
+    pub(crate) fn region_id(&self) -> RegionId {
+        match self {
+            SplitInfo::SplitKey { region_id, .. } | SplitInfo::KeyRange { region_id, .. } => {
+                *region_id
+            }
         }
     }
 }
@@ -518,7 +542,7 @@ impl AutoSplitController {
                 // overestimate each range.
                 // Such over-estimation is consistent with classical TiKV.
                 // One possible alternative is to divide the CPU time by the number of ranges.
-                tag.key_ranges.iter().for_each(|raw_key_range| {
+                tag.raw_key_ranges.iter().for_each(|raw_key_range| {
                     region_key_range_cpu_time_map
                         .entry((RegionId(tag.region_id), raw_key_range))
                         .and_modify(|cpu_time: &mut CpuTime| {
@@ -756,10 +780,35 @@ impl AutoSplitController {
             }
         }
 
-        // CPU-range candidates require the split-checker stack. Do not emit a
-        // candidate that this PR's PD path cannot execute or count it as ready.
+        // Check if the top CPU usage region could be split.
+        // TODO: avoid unnecessary split by introducing the feedback mechanism from PD.
         if !top_cpu_usage.is_empty() {
-            LOAD_BASE_SPLIT_EVENT.unable_to_split_cpu_top.inc();
+            // Only split the top CPU region when the gRPC poll is not busy.
+            if !is_grpc_poll_busy {
+                // Calculate by using the latest CPU usage.
+                top_cpu_usage.sort_unstable_by(|a, b| {
+                    let cpu_usage_a = self.recorders.get(a).unwrap().cpu_usage;
+                    let cpu_usage_b = self.recorders.get(b).unwrap().cpu_usage;
+                    cpu_usage_b.partial_cmp(&cpu_usage_a).unwrap()
+                });
+                let region_id = top_cpu_usage[0];
+                let recorder = self.recorders.get(&region_id).unwrap();
+                if let Some(key_range) = recorder.hottest_key_range.as_ref() {
+                    split_infos.push(SplitInfo::with_key_range(region_id, key_range.clone()));
+                    LOAD_BASE_SPLIT_EVENT.ready_to_split_cpu_top.inc();
+                    info!("load base split region";
+                        "region_id" => region_id.0,
+                        "start_key" => log_wrappers::Value::key(key_range.get_start_key()),
+                        "end_key" => log_wrappers::Value::key(key_range.get_end_key()),
+                        "cpu_usage" => recorder.cpu_usage.0,
+                    );
+                } else {
+                    LOAD_BASE_SPLIT_EVENT.empty_hottest_key_range.inc();
+                }
+            } else {
+                LOAD_BASE_SPLIT_EVENT.unable_to_split_cpu_top.inc();
+            }
+            // Clean up the rest top CPU usage recorders.
             for region_id in top_cpu_usage {
                 self.recorders.remove(&region_id);
             }
@@ -1060,9 +1109,15 @@ mod tests {
             }
             assert_eq!(split_infos.len(), split_keys.len(), "mode: {:?}", mode);
             for obtain in &split_infos {
+                let SplitInfo::SplitKey {
+                    split_key: obtain, ..
+                } = obtain
+                else {
+                    panic!("unexpected CPU-range split candidate");
+                };
                 let mut equal = false;
                 for expect in &split_keys {
-                    if obtain.split_key.as_encoded() == *expect {
+                    if obtain.as_encoded() == *expect {
                         equal = true;
                         break;
                     }
@@ -1084,7 +1139,7 @@ mod tests {
                 store_id: 0,
                 region_id,
                 peer_id: 0,
-                key_ranges: vec![(key_range.start_key.clone(), key_range.end_key.clone())],
+                raw_key_ranges: vec![(key_range.start_key.clone(), key_range.end_key.clone())],
                 extra_attachment: Arc::new(vec![]),
             });
             raw_records.records.insert(
@@ -1099,9 +1154,10 @@ mod tests {
         Arc::new(raw_records)
     }
 
-    fn check_cpu_range_split_is_deferred(
+    fn check_cpu_range_split(
         qps_stats: Vec<ReadStats>,
         cpu_stats: Vec<Arc<RawRecords>>,
+        expected_key_range: KeyRange,
     ) {
         let mut hub = AutoSplitController::new(SplitConfigManager::default(), 0, 1, None);
         hub.cfg.enable_load_based_split = true;
@@ -1122,7 +1178,17 @@ mod tests {
             if (i + 1) % hub.cfg.detect_times != 0 {
                 continue;
             }
-            assert!(split_infos.is_empty());
+            assert_eq!(split_infos.len(), 1);
+            match &split_infos[0] {
+                SplitInfo::KeyRange {
+                    region_id,
+                    key_range,
+                } => {
+                    assert_eq!(region_id.0, 1);
+                    assert_eq!(key_range, &expected_key_range);
+                }
+                SplitInfo::SplitKey { .. } => panic!("expected CPU-range split candidate"),
+            }
         }
     }
 
@@ -1317,16 +1383,23 @@ mod tests {
             );
         }
 
-        // CPU-range splitting is introduced together with its split-checker
-        // consumer in the next stack entry. This PR must not emit an
-        // unexecutable candidate.
+        // CPU fallback picks the hottest observed raw key range.
         let key_ranges = vec![
             build_key_range(b"a", b"l", false),
             build_key_range(b"a", b"m", false),
         ];
-        check_cpu_range_split_is_deferred(
+        let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ready_before = LOAD_BASE_SPLIT_EVENT.ready_to_split_cpu_top.get();
+        check_cpu_range_split(
             vec![gen_read_stats(1, key_ranges.clone())],
-            vec![gen_cpu_stats(1, key_ranges, vec![100, 200])],
+            vec![gen_cpu_stats(1, key_ranges.clone(), vec![100, 200])],
+            key_ranges[1].clone(),
+        );
+        assert_eq!(
+            LOAD_BASE_SPLIT_EVENT.ready_to_split_cpu_top.get(),
+            ready_before + 1
         );
     }
 
@@ -1781,21 +1854,21 @@ mod tests {
             store_id: 0,
             region_id: 1,
             peer_id: 0,
-            key_ranges: vec![(b"a".to_vec(), b"b".to_vec())],
+            raw_key_ranges: vec![(b"a".to_vec(), b"b".to_vec())],
             extra_attachment: Arc::new(vec![]),
         });
         let cd_key_range_tag = Arc::new(TagInfos {
             store_id: 0,
             region_id: 1,
             peer_id: 0,
-            key_ranges: vec![(b"c".to_vec(), b"d".to_vec())],
+            raw_key_ranges: vec![(b"c".to_vec(), b"d".to_vec())],
             extra_attachment: Arc::new(vec![]),
         });
         let multiple_key_ranges_tag = Arc::new(TagInfos {
             store_id: 0,
             region_id: 1,
             peer_id: 0,
-            key_ranges: vec![
+            raw_key_ranges: vec![
                 (b"a".to_vec(), b"b".to_vec()),
                 (b"c".to_vec(), b"d".to_vec()),
             ],
@@ -1805,7 +1878,7 @@ mod tests {
             store_id: 0,
             region_id: 1,
             peer_id: 0,
-            key_ranges: vec![],
+            raw_key_ranges: vec![],
             extra_attachment: Arc::new(vec![]),
         });
 

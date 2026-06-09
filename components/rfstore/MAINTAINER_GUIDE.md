@@ -1066,7 +1066,8 @@ Flow stats reporting.
   and load-based split. Load split must not register or toggle a second
   collector. Its region and hottest-range calculations use unified-read CPU
   time, and disabling or semantically reconfiguring detection discards queued
-  samples and prior recorder history.
+  samples and prior recorder history. Resource tags provide forward raw
+  outer-key `[start, end)` ranges, with an empty end meaning unbounded.
 - A load-split config or read-pool-size change drains observations already in
   the bounded channels, primes a new thread-CPU baseline, and skips that
   detection tick. A TLS or resource-metering window already in progress can
@@ -1081,9 +1082,10 @@ Flow stats reporting.
   to the Region leader is not implemented. Region refreshes are also performed
   sequentially within one candidate batch, so one slow PD lookup delays later
   candidates in that batch.
-- CPU-range half split candidates are not emitted by this path. They are added
-  together with the load split checker that consumes the recorded hottest key
-  range.
+- CPU-range fallback candidates are routed through the current peer FSM after
+  the PD Region refresh. The peer revalidates leadership and epoch, then the
+  split-check worker asks kvengine for a bucket split within the recorded raw
+  outer-key range.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.

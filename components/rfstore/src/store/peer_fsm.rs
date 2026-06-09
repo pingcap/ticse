@@ -26,7 +26,7 @@ use kvengine::{
 };
 use kvproto::{
     import_sstpb::SwitchMode,
-    kvrpcpb,
+    kvrpcpb::{self, KeyRange},
     metapb::{self, Region, RegionEpoch},
     pdpb::{CheckPolicy, SplitReason},
     raft_cmdpb::{
@@ -39,7 +39,10 @@ use parking_lot::RwLockWriteGuard;
 use protobuf::Message;
 use raft::{self, GetEntriesContext, Storage, eraftpb::MessageType};
 use raft_proto::eraftpb;
-use raftstore::store::{LocksStatus, fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT, util};
+use raftstore::store::{
+    LocksStatus, fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT, util,
+    worker_metrics::CHECK_SPLIT_COUNTER,
+};
 use tikv_util::{
     GLOBAL_SERVER_READINESS, box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
@@ -65,7 +68,7 @@ use crate::{
         PEER_TICK_MAINTENANCE, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC,
         PEER_TICK_REACTIVATE_MEMORY_LOCK, PEER_TICK_SPLIT_CHECK, PdTask, PeerMsg, PersistReady,
         RAFT_INIT_LOG_INDEX, RaftApplyState, RaftCommand, RaftContext, ReadIndexContext,
-        SignificantMsg, SnapState, SplitSource, StoreMeta, StoreMsg, Ticker,
+        SignificantMsg, SnapState, SplitCheckTask, SplitSource, StoreMeta, StoreMsg, Ticker,
         TrimOverBoundParameter,
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
         ingest::convert_sst,
@@ -396,6 +399,12 @@ impl<'a> PeerMsgHandler<'a> {
                 source,
             } => {
                 self.on_schedule_half_split_region(region_epoch, policy, source);
+            }
+            CasualMessage::HalfSplitKeyRange {
+                region_epoch,
+                key_range,
+            } => {
+                self.on_schedule_half_split_key_range(region_epoch, key_range);
             }
             CasualMessage::DeletePrefix {
                 region_version,
@@ -1721,6 +1730,63 @@ impl<'a> PeerMsgHandler<'a> {
                 "tag" => self.peer.tag(),
                 "peer_id" => self.fsm.peer_id(),
             );
+        }
+    }
+
+    pub(crate) fn on_schedule_half_split_key_range(
+        &mut self,
+        region_epoch: RegionEpoch,
+        key_range: KeyRange,
+    ) {
+        info!(
+            "on half split key range";
+            "tag" => self.peer.tag(),
+            "peer_id" => self.fsm.peer_id(),
+            "start_key" => log_wrappers::Value::key(&key_range.start_key),
+            "end_key" => log_wrappers::Value::key(&key_range.end_key),
+        );
+        if !self.fsm.peer.is_leader() {
+            // region on this store is no longer leader, skipped.
+            warn!(
+                "not leader, skip";
+                "tag" => self.peer.tag(),
+                "peer_id" => self.fsm.peer_id(),
+            );
+            return;
+        }
+
+        let region = self.fsm.peer.region();
+        if util::is_epoch_stale(&region_epoch, region.get_region_epoch()) {
+            warn!(
+                "receive a stale halfsplit message";
+                "tag" => self.peer.tag(),
+                "peer_id" => self.fsm.peer_id(),
+            );
+            return;
+        }
+
+        CHECK_SPLIT_COUNTER.all.inc();
+        let region_id = region.get_id();
+        let Some(shard) = self.ctx.global.engines.kv.get_shard(region_id) else {
+            warn!("half split key range: shard not found"; "region_id" => region_id);
+            CHECK_SPLIT_COUNTER.fail.inc();
+            return;
+        };
+
+        let task = SplitCheckTask::SplitCheckTask {
+            region_id,
+            region_epoch,
+            shard,
+            bucket_size: self.ctx.cfg.region_bucket_size.0,
+            key_range,
+        };
+        if let Err(e) = self.ctx.global.split_check_scheduler.schedule(task) {
+            warn!(
+                "half split key range: failed to schedule scan";
+                "region_id" => region_id,
+                "err" => ?e,
+            );
+            CHECK_SPLIT_COUNTER.fail.inc();
         }
     }
 

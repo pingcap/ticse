@@ -2957,11 +2957,7 @@ impl Runnable for PdRunner {
 
                 let f = async move {
                     for split_info in split_infos {
-                        let SplitInfo {
-                            region_id,
-                            split_key,
-                        } = split_info;
-                        let region_id = region_id.into();
+                        let region_id = split_info.region_id().into();
                         let region = match pd_client.get_region_by_id(region_id).await {
                             Ok(Some(region)) => region,
                             Ok(None) => {
@@ -2982,11 +2978,20 @@ impl Runnable for PdRunner {
                                 continue;
                             }
                         };
-                        if !router.ask_load_split(
-                            region_id,
-                            region.get_region_epoch().clone(),
-                            split_key,
-                        ) {
+                        let region_epoch = region.get_region_epoch().clone();
+                        let dispatched = match split_info {
+                            SplitInfo::SplitKey { split_key, .. } => {
+                                router.ask_load_split(region_id, region_epoch, split_key)
+                            }
+                            SplitInfo::KeyRange { key_range, .. } => router.try_send(
+                                region_id,
+                                PeerMsg::CasualMessage(CasualMessage::HalfSplitKeyRange {
+                                    region_epoch,
+                                    key_range,
+                                }),
+                            ),
+                        };
+                        if !dispatched {
                             LOAD_BASE_SPLIT_EVENT.split_failed.inc();
                         }
                     }
@@ -3752,7 +3757,7 @@ mod tests {
             store_id,
             region_id,
             peer_id: region_id + 10,
-            key_ranges: vec![],
+            raw_key_ranges: vec![],
             extra_attachment: Arc::default(),
         })
     }
