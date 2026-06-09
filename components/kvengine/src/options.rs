@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -19,7 +19,8 @@ use self::config::{
 };
 use crate::{
     config::{
-        DEFAULT_BASE_SIZE, DEFAULT_COMPACTION_REQUEST_VERSION, DEFAULT_COMPACTION_TOMBS_COUNT,
+        DEFAULT_BASE_SIZE, DEFAULT_COMPACTION_OLD_DATA_RATIO, DEFAULT_COMPACTION_OLD_DATA_SIZE,
+        DEFAULT_COMPACTION_REQUEST_VERSION, DEFAULT_COMPACTION_TOMBS_COUNT,
         DEFAULT_COMPACTION_TOMBS_RATIO,
     },
     ia::util::IaConfig,
@@ -96,6 +97,8 @@ pub struct Options {
     pub compaction_tombs_ratio: f64,
     /// The number threshold of tombstone entries to trigger compaction.
     pub compaction_tombs_count: u64,
+    compaction_old_data_ratio_bits: AtomicU64,
+    compaction_old_data_size: AtomicU64,
 
     pub flow_control: FlowControlOptions,
 
@@ -152,6 +155,10 @@ impl Default for Options {
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
+            compaction_old_data_ratio_bits: AtomicU64::new(
+                DEFAULT_COMPACTION_OLD_DATA_RATIO.to_bits(),
+            ),
+            compaction_old_data_size: AtomicU64::new(DEFAULT_COMPACTION_OLD_DATA_SIZE.0),
             flow_control: Default::default(),
             txn_file_worker_pool_size: 16,
             ia: Default::default(),
@@ -181,6 +188,23 @@ impl Options {
 
     pub fn set_build_fts_index(&self, switch: bool) -> bool /* previous */ {
         self.build_fts_index.swap(switch, Ordering::Relaxed)
+    }
+
+    pub fn compaction_old_data_ratio(&self) -> f64 {
+        f64::from_bits(self.compaction_old_data_ratio_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn set_compaction_old_data_ratio(&self, ratio: f64) {
+        self.compaction_old_data_ratio_bits
+            .store(ratio.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn compaction_old_data_size(&self) -> u64 {
+        self.compaction_old_data_size.load(Ordering::Relaxed)
+    }
+
+    pub fn set_compaction_old_data_size(&self, size: u64) {
+        self.compaction_old_data_size.store(size, Ordering::Relaxed);
     }
 }
 

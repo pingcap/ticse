@@ -141,7 +141,9 @@ fn test_dispatch_change() {
 fn test_dispatch_change_kvengine() {
     use std::time::Duration;
 
-    use kvengine::{KvEngineConfig, config_manager::KvEngineConfigManager, context::IaCtx};
+    use kvengine::{
+        KvEngineConfig, Options, config_manager::KvEngineConfigManager, context::IaCtx,
+    };
     use tikv_util::config::VersionTrack;
 
     let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
@@ -151,7 +153,7 @@ fn test_dispatch_change_kvengine() {
     let kvengine_config = KvEngineConfig::default();
     let ia_ctx = IaCtx::disabled(&kvengine_config.ia);
     let track = Arc::new(VersionTrack::new(kvengine_config));
-    let mgr = KvEngineConfigManager::new(track.clone(), ia_ctx);
+    let mgr = KvEngineConfigManager::new(track.clone(), ia_ctx, Arc::new(Options::default()));
     cfg_controller.register(Module::Kvengine, Box::new(mgr));
 
     // Each of the 5 online fields routes through `/config` end-to-end into
