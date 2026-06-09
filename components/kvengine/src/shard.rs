@@ -2205,8 +2205,7 @@ impl Shard {
                     level_max_tombs_ratio = tombs_ratio;
                 }
             }
-            if level_max_tombs_ratio > 0.0 && best.map_or(true, |(_, d)| level_max_tombs_ratio > d)
-            {
+            if level_max_tombs_ratio > 0.0 && best.is_none_or(|(_, d)| level_max_tombs_ratio > d) {
                 best = Some((lh.level, level_max_tombs_ratio));
             }
         }

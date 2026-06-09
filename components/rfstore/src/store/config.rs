@@ -1357,7 +1357,8 @@ mod tests {
             err.to_string().contains(
                 "tombstone_check_tick_interval should be at least raft_base_tick_interval"
             ),
-            "unexpected error: {err}"
+            "unexpected error: {}",
+            err
         );
     }
 }
