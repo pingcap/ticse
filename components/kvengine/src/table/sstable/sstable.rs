@@ -758,6 +758,11 @@ impl SsTableCore {
         self.end_off - self.start_off
     }
 
+    /// The compressed size of old-version data blocks in bytes.
+    pub fn old_data_size(&self) -> u64 {
+        self.footer.old_data_len() as u64
+    }
+
     pub fn index_size(&self) -> u64 {
         (self.footer.index_len() + self.footer.old_index_len()) as u64
     }
@@ -1272,7 +1277,7 @@ impl NewSsTableCtx {
 
 #[cfg(test)]
 pub(crate) mod test_util {
-    use std::sync::{Arc, atomic::Ordering};
+    use std::sync::Arc;
 
     use rand::Rng;
 
@@ -1360,7 +1365,7 @@ pub(crate) mod test_util {
     // `kvs` must be sorted by key.
     #[maybe_async::both]
     pub(crate) async fn create_multi_version_sst(kvs: &[(String, String)]) -> (SsTable, usize) {
-        let sst_fid = TEST_ID_ALLOC.fetch_add(1, Ordering::Relaxed) + 1;
+        let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let mut sst_builder = new_table_builder_for_test(sst_fid);
         let mut all_cnt = kvs.len();
         let meta = 0u8;
@@ -1411,6 +1416,28 @@ mod tests {
 
     use super::{test_util::*, *};
     use crate::{Iterator, next, next_async};
+
+    #[maybe_async::test]
+    async fn test_compaction_old_data_sstable_old_data_size_counts_old_version_blocks() {
+        let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut sst_builder = new_table_builder_for_test(sst_fid);
+        let key = InnerKey::from_inner_buf(b"same-key");
+        for version in (1..=3).rev() {
+            let value_buf = Value::encode_buf(0, &[0], version, b"value");
+            sst_builder
+                .add(key, &Value::decode(value_buf.as_slice()), None)
+                .unwrap();
+        }
+        let mut sst_buf = Vec::with_capacity(sst_builder.estimated_size());
+        sst_builder.finish(0, &mut sst_buf).unwrap();
+        let sst_file = Arc::new(file::InMemFile::new(sst_fid, sst_buf.into()).await);
+
+        let table = SsTable::new(sst_file, new_test_cache(), None).unwrap();
+
+        assert_eq!(table.old_entries, 2);
+        assert!(table.old_data_size() > 0);
+        assert_eq!(table.old_data_size(), table.footer().old_data_len() as u64);
+    }
 
     #[maybe_async::test]
     async fn test_table_iterator() {
