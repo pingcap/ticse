@@ -153,11 +153,12 @@ fn test_dispatch_change_kvengine() {
     let kvengine_config = KvEngineConfig::default();
     let ia_ctx = IaCtx::disabled(&kvengine_config.ia);
     let track = Arc::new(VersionTrack::new(kvengine_config));
-    let mgr = KvEngineConfigManager::new(track.clone(), ia_ctx, Arc::new(Options::default()));
+    let opts = Arc::new(Options::default());
+    let mgr = KvEngineConfigManager::new(track.clone(), ia_ctx, opts.clone());
     cfg_controller.register(Module::Kvengine, Box::new(mgr));
 
-    // Each of the 5 online fields routes through `/config` end-to-end into
-    // the snapshot.
+    // Each top-level kvengine online field routes through `/config`
+    // end-to-end into the snapshot and any runtime side effects.
     cfg_controller
         .update(change("kvengine.remote-worker-addr", "http://worker:1"))
         .unwrap();
@@ -191,6 +192,18 @@ fn test_dispatch_change_kvengine() {
         track.value().remote_coprocessor_min_process_duration.0,
         Duration::from_millis(200)
     );
+
+    cfg_controller
+        .update(change("kvengine.compaction-old-data-ratio", "0.5"))
+        .unwrap();
+    assert_eq!(track.value().compaction_old_data_ratio, 0.5);
+    assert_eq!(opts.compaction_old_data_ratio(), 0.5);
+
+    cfg_controller
+        .update(change("kvengine.compaction-old-data-size", "128MB"))
+        .unwrap();
+    assert_eq!(track.value().compaction_old_data_size.0, 128 * 1024 * 1024);
+    assert_eq!(opts.compaction_old_data_size(), 128 * 1024 * 1024);
 
     // Skip-attributed fields are rejected at the ConfigController layer.
     let snapshot_before = track.value().clone();

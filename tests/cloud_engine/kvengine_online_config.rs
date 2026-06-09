@@ -76,7 +76,7 @@ fn test_kvengine_online_config_via_http() {
     let cfg = get_config(status_addr.clone());
     assert_eq!(cfg["kvengine"]["remote-worker-addr"], "");
 
-    // Update the other 4 online fields.
+    // Update the remaining online fields.
     update_config(
         status_addr.clone(),
         "kvengine.remote-coprocessor-addr",
