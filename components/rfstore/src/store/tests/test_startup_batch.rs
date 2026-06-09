@@ -127,7 +127,7 @@ fn test_startup_batch_activates_and_advances_on_connected() {
     let store_meta = Arc::new(Mutex::new(StoreMeta::new(PENDING_MSG_CAP)));
     let mut store_ctx = StoreContext::new(raft_ctx, store_meta, startup_batch_state);
 
-    let (peer_sender, peer_receiver) = tikv_util::mpsc::unbounded();
+    let (peer_sender, peer_receiver) = crate::raft_router_peer_channel(0);
     let (store_sender, _store_receiver) = tikv_util::mpsc::unbounded();
     store_ctx.global.router = RaftRouter::new(peer_sender, store_sender);
 
@@ -286,7 +286,7 @@ fn test_startup_batch_final_batch_waits_for_peer_activation_before_ready() {
     let store_meta = Arc::new(Mutex::new(StoreMeta::new(PENDING_MSG_CAP)));
     let mut store_ctx = StoreContext::new(raft_ctx, store_meta, startup_batch_state);
 
-    let (peer_sender, peer_receiver) = tikv_util::mpsc::unbounded();
+    let (peer_sender, peer_receiver) = crate::raft_router_peer_channel(0);
     let (store_sender, _store_receiver) = tikv_util::mpsc::unbounded();
     store_ctx.global.router = RaftRouter::new(peer_sender, store_sender);
 

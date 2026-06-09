@@ -225,17 +225,19 @@ fn test_serde_custom_tikv_config() {
         snap_generator_pool_size: 2,
         cleanup_import_sst_interval: ReadableDuration::minutes(12),
         region_max_size: ReadableSize(0),
-        region_split_size: ReadableSize(0),
+        region_split_size: ReadableSize::gb(1),
         local_read_batch_size: 33,
         store_batch_system: BatchSystemConfig {
+            max_batch_size: Some(21),
             pool_size: 5,
+            reschedule_duration: ReadableDuration::secs(2),
             low_priority_pool_size: 6,
-            ..Default::default()
         },
         apply_batch_system: BatchSystemConfig {
+            max_batch_size: Some(22),
             pool_size: 4,
+            reschedule_duration: ReadableDuration::secs(3),
             low_priority_pool_size: 3,
-            ..Default::default()
         },
         store_io_pool_size: 5,
         store_io_notify_capacity: 123456,

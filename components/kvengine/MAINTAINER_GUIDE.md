@@ -748,15 +748,22 @@ Why:
 - Can be triggered manually via property.
 - Used for aggressive GC and reclaiming dead versions.
 
-### 16.4 Tombstone-Based GC
+### 16.4 GC Major Compaction Triggers
 
-- Compaction triggers when tombstone ratio or count exceeds thresholds.
-- Tombstone stats are derived from WRITE_CF level 2+.
-- Safe point determines the cutoff for removal.
+- Major compaction may trigger from tombstones or old-version data.
+- Both trigger families use WRITE_CF level 2+ stats and require L2+ `max_ts`
+  to be at or below the GC safe point.
+- Tombstone GC uses tombstone count and tombstone ratio thresholds.
+- Old-version-data GC uses compressed old data block bytes from the SST footer.
+  It requires both `kvengine.compaction-old-data-size` and
+  `kvengine.compaction-old-data-ratio` to pass.
+- `kvengine.compaction-old-data-size = 0B` disables the old-data trigger.
 
 Why:
 
-- Tombstone ratio is a better signal for compaction than size alone.
+- Tombstone ratio captures delete-heavy garbage;
+- Old-version data bytes capture MVCC history that no longer has tombstones
+  but still needs a major compaction to reclaim space.
 
 ### 16.5 Trim And Truncate Operations
 

@@ -8,11 +8,15 @@ use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, Resu
 use slog_global::warn;
 use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize, VersionTrack};
 
-use crate::{config::Config as KvEngineConfig, context::IaCtx, ia::transition::TransitionLimiter};
+use crate::{
+    config::Config as KvEngineConfig, context::IaCtx, ia::transition::TransitionLimiter,
+    options::Options,
+};
 
 pub struct KvEngineConfigManager {
     config: Arc<VersionTrack<KvEngineConfig>>,
     ia_ctx: IaCtx,
+    opts: Arc<Options>,
 }
 
 #[derive(Default)]
@@ -26,8 +30,16 @@ struct IaSideEffects {
 }
 
 impl KvEngineConfigManager {
-    pub fn new(config: Arc<VersionTrack<KvEngineConfig>>, ia_ctx: IaCtx) -> Self {
-        Self { config, ia_ctx }
+    pub fn new(
+        config: Arc<VersionTrack<KvEngineConfig>>,
+        ia_ctx: IaCtx,
+        opts: Arc<Options>,
+    ) -> Self {
+        Self {
+            config,
+            ia_ctx,
+            opts,
+        }
     }
 
     fn collect_ia_side_effects(
@@ -149,16 +161,25 @@ impl ConfigManager for KvEngineConfigManager {
 
         let mut new_config = self.config.value().clone();
         new_config.update(change.clone())?;
+        new_config.validate()?;
 
         let ia_side_effects = Self::collect_ia_side_effects(&change, &new_config)?;
+        let update_compaction_old_data_opts = change.contains_key("compaction_old_data_ratio")
+            || change.contains_key("compaction_old_data_size");
         if let Some(side_effects) = ia_side_effects {
             self.apply_ia_side_effects(side_effects)?;
         }
-
         self.config.update(|config| -> CfgResult<()> {
             *config = new_config;
             Ok(())
         })?;
+        if update_compaction_old_data_opts {
+            let cfg = self.config.value();
+            self.opts
+                .set_compaction_old_data_ratio(cfg.compaction_old_data_ratio);
+            self.opts
+                .set_compaction_old_data_size(cfg.compaction_old_data_size.0);
+        }
         Ok(())
     }
 }
@@ -172,11 +193,16 @@ mod tests {
 
     fn new_manager(
         cfg: KvEngineConfig,
-    ) -> (Arc<VersionTrack<KvEngineConfig>>, KvEngineConfigManager) {
+    ) -> (
+        Arc<VersionTrack<KvEngineConfig>>,
+        Arc<Options>,
+        KvEngineConfigManager,
+    ) {
         let ia_ctx = IaCtx::disabled(&cfg.ia);
         let track = Arc::new(VersionTrack::new(cfg));
-        let mgr = KvEngineConfigManager::new(track.clone(), ia_ctx);
-        (track, mgr)
+        let opts = Arc::new(Options::default());
+        let mgr = KvEngineConfigManager::new(track.clone(), ia_ctx, opts.clone());
+        (track, opts, mgr)
     }
 
     fn change_ia(ia_change: ConfigChange) -> ConfigChange {
@@ -188,7 +214,7 @@ mod tests {
     #[test]
     fn test_dispatch_applies_online_fields_to_snapshot() {
         let cfg = KvEngineConfig::default();
-        let (track, mut mgr) = new_manager(cfg.clone());
+        let (track, _, mut mgr) = new_manager(cfg.clone());
 
         // Build a ConfigChange by diffing two configs. This catches drift
         // between the fields the OnlineConfig derive emits and what the
@@ -223,7 +249,7 @@ mod tests {
         cfg.remote_coprocessor_addr = "init".into();
         cfg.remote_coprocessor_min_blocks_size = 1;
         cfg.remote_coprocessor_num_ranges = 2;
-        let (track, mut mgr) = new_manager(cfg);
+        let (track, _, mut mgr) = new_manager(cfg);
 
         let mut change = ConfigChange::new();
         change.insert(
@@ -242,7 +268,7 @@ mod tests {
     #[test]
     fn test_dispatch_empty_change_is_noop() {
         let cfg = KvEngineConfig::default();
-        let (track, mut mgr) = new_manager(cfg.clone());
+        let (track, _, mut mgr) = new_manager(cfg.clone());
 
         mgr.dispatch(ConfigChange::new()).unwrap();
         assert_eq!(track.value().remote_worker_addr, cfg.remote_worker_addr);
@@ -251,7 +277,7 @@ mod tests {
     #[test]
     fn test_dispatch_rejects_unknown_ia_subkey() {
         let cfg = KvEngineConfig::default();
-        let (track, mut mgr) = new_manager(cfg.clone());
+        let (track, _, mut mgr) = new_manager(cfg.clone());
         let snapshot_before = track.value().clone();
 
         let mut ia_change = ConfigChange::new();
@@ -275,7 +301,7 @@ mod tests {
     #[test]
     fn test_dispatch_rejects_capacity_change_when_ia_disabled() {
         let cfg = KvEngineConfig::default();
-        let (track, mut mgr) = new_manager(cfg.clone());
+        let (track, _, mut mgr) = new_manager(cfg.clone());
         let snapshot_before = track.value().clone();
 
         let mut ia_change = ConfigChange::new();
@@ -298,7 +324,8 @@ mod tests {
         let limiter = ia_ctx.transition_limiter();
         let original_max_regions = limiter.max_regions();
         let track = Arc::new(VersionTrack::new(cfg));
-        let mut manager = KvEngineConfigManager::new(track.clone(), ia_ctx);
+        let opts = Arc::new(Options::default());
+        let mut manager = KvEngineConfigManager::new(track.clone(), ia_ctx, opts);
         let snapshot_before = track.value().clone();
 
         let mut ia_change = ConfigChange::new();
@@ -323,7 +350,8 @@ mod tests {
         let ia_ctx = IaCtx::disabled(&cfg.ia);
         let limiter = ia_ctx.transition_limiter();
         let track = Arc::new(VersionTrack::new(cfg));
-        let mut manager = KvEngineConfigManager::new(track.clone(), ia_ctx);
+        let opts = Arc::new(Options::default());
+        let mut manager = KvEngineConfigManager::new(track.clone(), ia_ctx, opts);
         let mut ia_change = ConfigChange::new();
         ia_change.insert(
             "ia_to_standard_transition_max_throughput".to_owned(),
@@ -357,7 +385,7 @@ mod tests {
     #[test]
     fn test_dispatch_rejects_invalid_ia_to_standard_transition_config() {
         let cfg = KvEngineConfig::default();
-        let (track, mut manager) = new_manager(cfg.clone());
+        let (track, _, mut manager) = new_manager(cfg.clone());
         let snapshot_before = track.value().clone();
         let mut ia_change = ConfigChange::new();
         ia_change.insert(
@@ -383,5 +411,43 @@ mod tests {
             .to_string();
         assert!(err.contains("ia-to-standard-transition-wait-timeout"));
         assert_eq!(*track.value(), snapshot_before);
+    }
+
+    #[test]
+    fn test_dispatch_updates_compaction_old_data_runtime_options() {
+        let cfg = KvEngineConfig::default();
+        let (track, opts, mut manager) = new_manager(cfg.clone());
+        let mut new_cfg = cfg.clone();
+        new_cfg.compaction_old_data_ratio = 0.5;
+        new_cfg.compaction_old_data_size = ReadableSize::mb(128);
+        let change = cfg.diff(&new_cfg);
+
+        manager.dispatch(change).unwrap();
+
+        assert_eq!(track.value().compaction_old_data_ratio, 0.5);
+        assert_eq!(
+            track.value().compaction_old_data_size,
+            ReadableSize::mb(128)
+        );
+        assert_eq!(opts.compaction_old_data_ratio(), 0.5);
+        assert_eq!(opts.compaction_old_data_size(), ReadableSize::mb(128).0);
+    }
+
+    #[test]
+    fn test_dispatch_rejects_invalid_compaction_old_data_ratio() {
+        let cfg = KvEngineConfig::default();
+        let (track, opts, mut manager) = new_manager(cfg.clone());
+        let snapshot_before = track.value().clone();
+        let ratio_before = opts.compaction_old_data_ratio();
+        let mut change = ConfigChange::new();
+        change.insert(
+            "compaction_old_data_ratio".to_owned(),
+            ConfigValue::F64(f64::NAN),
+        );
+
+        let err = manager.dispatch(change).unwrap_err().to_string();
+        assert!(err.contains("compaction-old-data-ratio"));
+        assert_eq!(*track.value(), snapshot_before);
+        assert_eq!(opts.compaction_old_data_ratio(), ratio_before);
     }
 }
