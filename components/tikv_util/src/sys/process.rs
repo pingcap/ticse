@@ -326,8 +326,9 @@ impl ChildSupervisorHandle {
 
     /// Requests a stop and then joins the watcher thread.
     pub fn stop_and_join(self, reason: StopReason) -> SupervisorResult<()> {
-        self.request_stop(reason)?;
-        self.join()
+        let stop_res = self.request_stop(reason);
+        let join_res = self.join();
+        stop_res.and(join_res)
     }
 
     /// Joins the watcher thread after it has already been stopped.
@@ -426,9 +427,7 @@ impl ChildSupervisor {
                 }
                 Err(RecvTimeoutError::Timeout) => self.poll_child()?,
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Err(self.failure(ProcessFailureKind::ChannelClosed {
-                        op: "receiving supervisor commands",
-                    }));
+                    return Err(self.stop_after_command_disconnect());
                 }
             }
         }
@@ -521,6 +520,17 @@ impl ChildSupervisor {
                 status: observe_exit(status),
             }))
         }
+    }
+
+    fn stop_after_command_disconnect(&mut self) -> ProcessFailure {
+        let disconnected = self.failure(ProcessFailureKind::ChannelClosed {
+            op: "receiving supervisor commands",
+        });
+        if let Err(err) = self.stop_child(StopReason::Destroy) {
+            self.force_kill_and_reap_best_effort();
+            return err;
+        }
+        disconnected
     }
 
     fn force_kill_and_reap_best_effort(&mut self) {
@@ -940,6 +950,70 @@ mod tests {
             }
         );
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_run_loop_stops_child_after_command_disconnect() {
+        let (_dir, mut supervisor) =
+            test_supervisor("rep-pd", |ready| graceful_term_script(0, ready));
+        let (tx, rx) = mpsc::channel::<SupervisorCmd>();
+        drop(tx);
+
+        let err = supervisor.run_loop(rx).unwrap_err();
+        assert_eq!(
+            err.failure,
+            ProcessFailureKind::ChannelClosed {
+                op: "receiving supervisor commands",
+            }
+        );
+        assert!(wait_for_exit(&mut supervisor, Duration::from_secs(1)).is_some());
+    }
+
+    #[test]
+    fn test_stop_and_join_preserves_stop_error_after_joining() {
+        let (tx, rx) = mpsc::channel::<SupervisorCmd>();
+        let joined = Arc::new(AtomicU32::new(0));
+        let joined_for_thread = joined.clone();
+        let join = thread::spawn(move || {
+            match rx.recv().unwrap() {
+                SupervisorCmd::Stop { reason, reply } => {
+                    assert_eq!(reason, StopReason::Destroy);
+                    reply
+                        .send(Err(ProcessFailure {
+                            owner: "local provider",
+                            process_name: "rep-pd".to_string(),
+                            pid: Some(42),
+                            log_file: PathBuf::from("/tmp/rep-pd.log"),
+                            failure: ProcessFailureKind::BadStopExit {
+                                reason: StopReason::Destroy,
+                                status: ObservedExit::Code(1),
+                            },
+                        }))
+                        .unwrap();
+                }
+                SupervisorCmd::Restart { .. } => panic!("unexpected restart command"),
+            }
+            thread::sleep(Duration::from_millis(100));
+            joined_for_thread.store(1, Ordering::Relaxed);
+        });
+        let handle = ChildSupervisorHandle {
+            owner: "local provider",
+            process_name: "rep-pd".to_string(),
+            tx,
+            join,
+            log_file: PathBuf::from("/tmp/rep-pd.log"),
+            pid: Arc::new(AtomicU32::new(42)),
+        };
+
+        let err = handle.stop_and_join(StopReason::Destroy).unwrap_err();
+        assert_eq!(
+            err.failure,
+            ProcessFailureKind::BadStopExit {
+                reason: StopReason::Destroy,
+                status: ObservedExit::Code(1),
+            }
+        );
+        assert_eq!(joined.load(Ordering::Relaxed), 1);
     }
 
     #[test]
