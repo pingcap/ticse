@@ -11,11 +11,7 @@ use strum::IntoEnumIterator;
 use tikv_kv::Engine;
 use tikv_util::config::{ReadableDuration, ReadableSize};
 
-use crate::storage::{
-    TxnScheduler,
-    config::BlockCacheConfig,
-    lock_manager::LockManager,
-};
+use crate::storage::{TxnScheduler, config::BlockCacheConfig, lock_manager::LockManager};
 
 pub struct StorageConfigManger<E: Engine, L: LockManager> {
     engine: E,
