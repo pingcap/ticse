@@ -261,6 +261,10 @@ IO batching.
 Backpressure points.
 - Peer and store channels are bounded by `channel_capacity` or worker specific limits.
 - `DiscardReason::Full` is returned when channels are saturated.
+- The main `RaftRouter` -> raft worker peer queue uses a loose message-count
+  bound for `PeerMsg::RaftMessage` only, configured from
+  `notify_capacity`. Non-raft peer messages bypass this limiter with
+  `force_send`, so they are not rejected by raft-message backlog pressure.
 - Raft worker logs slow loops to surface persistent overload.
 
 Fairness tradeoffs.
@@ -273,6 +277,9 @@ rfstore uses typed channels to keep responsibilities clear.
 `RaftRouter` contains two senders.
 - A store sender for `StoreMsg`.
 - A peer sender for `(region_id, PeerMsg)`.
+- The peer sender applies the loose count cap only to `PeerMsg::RaftMessage`.
+  When the loose cap is reached, additional raft messages may be dropped at
+  enqueue time while internal progress messages still flow through `force_send`.
 
 Store messages (`StoreMsg`).
 - Tick scheduling for store level periodic tasks.
@@ -877,7 +884,10 @@ Peer maintenance tick (`PEER_TICK_MAINTENANCE`).
 - Sends `ApplyMsg::Maintenance` to the applier.
 - Shrinks the lock cache to control memory usage.
 - Triggers memtable switching when size thresholds are met.
-- Calls `check_gc_tombstones` to request compaction if safe.
+- Calls `check_gc_compaction` to request compaction if safe.
+- `check_gc_compaction` uses kvengine `is_critical_low_space()` to skip
+  automatic GC compaction when available disk space is below 5% of capacity,
+  avoiding temporary local-file growth while local file GC is still catching up.
 
 Memtable switching rationale.
 - Memtable size is only known on the apply side.
@@ -1036,6 +1046,9 @@ Message drop reasons.
 - Tombstone peers or stale peer ids.
 - Blacklist filters.
 - Paused or full transport channels (backpressure).
+- Bounded raft-message queue pressure in the main router channel. This drop
+  path is intentionally limited to `PeerMsg::RaftMessage` and should be
+  diagnosed with `tikv_rfstore_router_raft_message_dropped_total`.
 
 Why drops are explicit.
 - Raft correctness requires some messages to be ignored rather than processed.

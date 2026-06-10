@@ -1,7 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{num::NonZeroU64, sync::Arc};
+use std::{num::NonZeroU64, ops, sync::Arc};
 
 use crossbeam::atomic::AtomicCell;
 use fail::fail_point;
@@ -249,11 +249,24 @@ impl ReadDelegate {
     }
 }
 
+#[derive(Clone)]
 pub struct LocalReader {
-    store_readers: Arc<papaya::HashMap<u64, Arc<ReadDelegate>>>,
-    pub kv_engine: kvengine::Engine,
+    pub inner: Arc<LocalReaderInner>,
     // A channel to raftstore.
     pub router: RaftRouter,
+}
+
+pub struct LocalReaderInner {
+    store_readers: Arc<papaya::HashMap<u64, Arc<ReadDelegate>>>,
+    pub kv_engine: kvengine::Engine,
+}
+
+impl ops::Deref for LocalReader {
+    type Target = LocalReaderInner;
+
+    fn deref(&self) -> &LocalReaderInner {
+        &self.inner
+    }
 }
 
 impl ReadExecutor for LocalReader {
@@ -286,8 +299,10 @@ impl LocalReader {
         router: RaftRouter,
     ) -> Self {
         LocalReader {
-            store_readers,
-            kv_engine,
+            inner: Arc::new(LocalReaderInner {
+                store_readers,
+                kv_engine,
+            }),
             router,
         }
     }
@@ -451,16 +466,6 @@ impl LocalReader {
     }
 }
 
-impl Clone for LocalReader {
-    fn clone(&self) -> Self {
-        LocalReader {
-            store_readers: self.store_readers.clone(),
-            kv_engine: self.kv_engine.clone(),
-            router: self.router.clone(),
-        }
-    }
-}
-
 #[cfg(all(test, feature = "testexport"))]
 mod tests {
     use std::{num::NonZeroU64, sync::Arc};
@@ -486,7 +491,7 @@ mod tests {
         delegate.term = 7;
         store_readers.pin().insert(region_id, Arc::new(delegate));
 
-        let (peer_sender, _peer_receiver) = mpsc::unbounded();
+        let (peer_sender, _peer_receiver) = crate::raft_router_peer_channel(0);
         let (store_sender, _store_receiver) = mpsc::unbounded();
         let router = RaftRouter::new(peer_sender, store_sender);
 

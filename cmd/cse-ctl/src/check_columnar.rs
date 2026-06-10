@@ -449,6 +449,8 @@ async fn request_snapshot_from_shard(
         read_columnar: true,
         columnar_meta_cache: ctx.columnar_meta_cache.clone(),
         encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+        strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+        strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
     };
     let mut delegate_resp = DelegateResponse::default();
     delegate_resp.merge_from_bytes(resp.as_ref()).unwrap();

@@ -7,7 +7,7 @@ use std::{
 
 use online_config::OnlineConfig;
 use serde::{Deserialize, Serialize};
-use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration};
+use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize};
 
 use crate::{
     ia::util::IaConfig,
@@ -21,6 +21,8 @@ use crate::{
 pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = 3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
+pub(crate) const DEFAULT_COMPACTION_OLD_DATA_RATIO: f64 = 0.3;
+pub(crate) const DEFAULT_COMPACTION_OLD_DATA_SIZE: ReadableSize = ReadableSize::mb(64);
 
 /// The maximum size of a memtable is limited to 128MB. Otherwise it's possible
 /// to use up arena blocks and lead to panic.
@@ -84,6 +86,10 @@ pub struct Config {
     /// The number threshold of tombstone entries to trigger compaction.
     #[online_config(skip)]
     pub compaction_tombs_count: u64,
+    /// The ratio threshold of old-version data bytes to trigger compaction.
+    pub compaction_old_data_ratio: f64,
+    /// The absolute old-version data size threshold to trigger compaction.
+    pub compaction_old_data_size: ReadableSize,
 
     /// The remote worker address to run analyze and checksum requests.
     pub remote_worker_addr: String,
@@ -251,6 +257,8 @@ impl Default for Config {
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
+            compaction_old_data_ratio: DEFAULT_COMPACTION_OLD_DATA_RATIO,
+            compaction_old_data_size: DEFAULT_COMPACTION_OLD_DATA_SIZE,
             table_auto_blacklist_threshold: DEFAULT_TABLE_AUTO_BLACKLIST_THRESHOLD,
             keyspace_auto_blacklist_threshold: DEFAULT_KEYSPACE_AUTO_BLACKLIST_THRESHOLD,
             remote_worker_addr: "".to_string(),
@@ -364,6 +372,12 @@ impl Config {
         if self.ia.ia_to_standard_transition_wait_timeout.0.is_zero() {
             return Err("kvengine.ia.ia-to-standard-transition-wait-timeout should be > 0".into());
         }
+        if !self.compaction_old_data_ratio.is_finite()
+            || self.compaction_old_data_ratio <= 0.0
+            || self.compaction_old_data_ratio > 1.0
+        {
+            return Err("compaction-old-data-ratio must be finite and in (0.0, 1.0]".into());
+        }
         Ok(())
     }
 
@@ -424,6 +438,8 @@ mod tests {
         new_cfg.remote_coprocessor_num_ranges = cfg.remote_coprocessor_num_ranges + 1;
         new_cfg.remote_coprocessor_min_process_duration =
             cfg.remote_coprocessor_min_process_duration + ReadableDuration::millis(1);
+        new_cfg.compaction_old_data_ratio = 0.5;
+        new_cfg.compaction_old_data_size = ReadableSize::mb(128);
         let got: HashSet<String> = cfg.diff(&new_cfg).into_keys().collect();
         let want: HashSet<String> = [
             "remote_worker_addr",
@@ -431,6 +447,8 @@ mod tests {
             "remote_coprocessor_min_blocks_size",
             "remote_coprocessor_num_ranges",
             "remote_coprocessor_min_process_duration",
+            "compaction_old_data_ratio",
+            "compaction_old_data_size",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -449,5 +467,26 @@ mod tests {
         cfg.ia.ia_to_standard_transition_wait_timeout = ReadableDuration::secs(0);
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("ia-to-standard-transition-wait-timeout"));
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_compaction_old_data_ratio() {
+        for invalid_ratio in [0.0, -0.1, 1.1, f64::NAN, f64::INFINITY] {
+            let mut cfg = Config::default();
+            cfg.compaction_old_data_ratio = invalid_ratio;
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("compaction-old-data-ratio"),
+                "unexpected error for {}: {}",
+                invalid_ratio,
+                err
+            );
+        }
+
+        for valid_ratio in [f64::MIN_POSITIVE, 0.3, 1.0] {
+            let mut cfg = Config::default();
+            cfg.compaction_old_data_ratio = valid_ratio;
+            cfg.validate().unwrap();
+        }
     }
 }

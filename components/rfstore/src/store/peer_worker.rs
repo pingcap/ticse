@@ -42,7 +42,7 @@ use tikv_util::{
 
 use super::*;
 use crate::{
-    RaftRouter,
+    RaftRouter, RaftRouterReceiver,
     store::metrics::{
         IDLE_PEER_COUNT, STORE_PROC_MSGS_DURATION_HISTOGRAM,
         STORE_RAFT_APPLY_AHEAD_PERSIST_HISTOGRAM, STORE_RECV_MSGS_COUNT_HISTOGRAM,
@@ -273,7 +273,7 @@ pub(crate) struct InboxPeerStat {
 
 pub(crate) struct RaftWorker {
     ctx: StoreContext,
-    receiver: Receiver<(u64, Box<PeerMsg>)>,
+    receiver: RaftRouterReceiver,
     router: RaftRouter,
     io_sender: Sender<Option<IoWorkerTask>>,
     last_tick: StdInstant,
@@ -301,7 +301,7 @@ const PEER_INBOX_STATISTIC_COUNT: usize = 5;
 impl RaftWorker {
     pub(crate) fn new(
         ctx: StoreContext,
-        receiver: Receiver<(u64, Box<PeerMsg>)>,
+        receiver: RaftRouterReceiver,
         router: RaftRouter,
         io_sender: Sender<Option<IoWorkerTask>>,
         store_fsm: StoreFsm,
@@ -545,6 +545,11 @@ impl RaftWorker {
 
     /// return true means channel is disconnected, return outer loop.
     fn receive_msgs(&mut self, inboxes: &mut Inboxes) -> std::result::Result<(), RecvTimeoutError> {
+        fail_point!(
+            "raft_router_before_receive_msgs_store_3",
+            self.ctx.store_id() == 3,
+            |_| Ok(())
+        );
         self.batch_msg_count = 0;
         let res = self.receiver.recv_timeout(Duration::from_millis(10));
         let receive_time = Instant::now_coarse();

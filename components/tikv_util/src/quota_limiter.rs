@@ -130,6 +130,14 @@ impl<'a> Sample {
     pub fn add_cpu_time(&mut self, time: Duration) {
         self.cpu_time += time;
     }
+
+    /// Whether this sample tracks thread CPU time (i.e. the cputime limiter is
+    /// configured). Callers that need CPU observation for reasons other than
+    /// the quota limiter (e.g. coprocessor runtime budget) can OR this with
+    /// their own condition before deciding to observe.
+    pub fn cpu_limit_enabled(&self) -> bool {
+        self.enable_cpu_limit
+    }
 }
 
 pub struct CpuObserveGuard<'a> {
@@ -164,6 +172,20 @@ impl<F> CpuObserveFuture<F> {
     pub fn new(delegate: F) -> Self {
         CpuObserveFuture {
             enabled: true,
+            total_duration: Duration::ZERO,
+            timer: None,
+            delegate,
+        }
+    }
+
+    /// Create a new CpuObserveFuture that tracks CPU time only when `enabled`
+    /// is true. When false, polling skips `ThreadTime` sampling entirely and
+    /// the observed duration stays zero, matching the zero-overhead default
+    /// path. Use this when CPU observation should be gated on configuration
+    /// (quota limit and/or runtime budget) rather than always on.
+    pub fn new_with_enabled(delegate: F, enabled: bool) -> Self {
+        CpuObserveFuture {
+            enabled,
             total_duration: Duration::ZERO,
             timer: None,
             delegate,

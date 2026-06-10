@@ -199,6 +199,12 @@ lazy_static! {
         &["result", "reason"],
     )
     .unwrap();
+    pub static ref COPR_DB9_STRING_OUTPUT_LIMIT_EXCEEDED: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_db9_string_output_limit_exceeded_total",
+        "Total number of DB9 string output limit errors by evaluation context",
+        &["context"],
+    )
+    .unwrap();
     pub static ref COPR_REMOTE_TOTAL_CPU_RATIO: Gauge = register_gauge!(
         "tikv_coprocessor_remote_total_cpu_ratio",
         "Latest observed total CPU ratio used by remote coprocessor load-aware decisions",
