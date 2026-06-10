@@ -2150,7 +2150,7 @@ impl Shard {
     /// the last level and tombstones are dropped unconditionally. Gates:
     /// `max_ts <= gc_safe_point`, `tombs / entries >=
     /// compaction_tombs_ratio_per_file`, lower-level overlap size /
-    /// seed size `<= compaction_tombs_per_file_max_overlap_ratio`.
+    /// seed size `<= compaction_tombs_max_overlap_ratio_per_file`.
     pub fn find_tombstone_dense_level(&self, gc_safe_point: u64) -> Option<(usize, f64)> {
         // Fast path: no L2+ tombstones at all.
         if self.lv2plus_tombs.load(Ordering::Relaxed) == 0 {
@@ -2194,7 +2194,7 @@ impl Shard {
                 .map(|t| t.size())
                 .sum();
             if (overlap_size as f64 / seed_size as f64)
-                > self.opt.compaction_tombs_per_file_max_overlap_ratio
+                > self.opt.compaction_tombs_max_overlap_ratio_per_file
             {
                 continue;
             }

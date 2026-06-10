@@ -2327,7 +2327,7 @@ impl Engine {
     ) -> Option<L1PlusInputPick> {
         let gc_safe_point = self.get_gc_safe_point(shard.keyspace_id).into_inner();
         let ratio_threshold = self.opts.compaction_tombs_ratio_per_file;
-        let max_overlap_ratio = self.opts.compaction_tombs_per_file_max_overlap_ratio;
+        let max_overlap_ratio = self.opts.compaction_tombs_max_overlap_ratio_per_file;
         let mut best_idx: Option<usize> = None;
         let mut best_ratio = 0.0_f64;
         for (i, tbl) in candidates.iter().enumerate() {

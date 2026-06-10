@@ -21,7 +21,7 @@ use crate::{
     config::{
         DEFAULT_BASE_SIZE, DEFAULT_COMPACTION_OLD_DATA_RATIO, DEFAULT_COMPACTION_OLD_DATA_SIZE,
         DEFAULT_COMPACTION_REQUEST_VERSION, DEFAULT_COMPACTION_TOMBS_COUNT,
-        DEFAULT_COMPACTION_TOMBS_PER_FILE_MAX_OVERLAP_RATIO, DEFAULT_COMPACTION_TOMBS_RATIO,
+        DEFAULT_COMPACTION_TOMBS_MAX_OVERLAP_RATIO_PER_FILE, DEFAULT_COMPACTION_TOMBS_RATIO,
         DEFAULT_COMPACTION_TOMBS_RATIO_PER_FILE,
     },
     ia::util::IaConfig,
@@ -103,7 +103,7 @@ pub struct Options {
     pub compaction_tombs_ratio_per_file: f64,
     /// Skip a candidate SST when its lower-level overlap exceeds this
     /// multiple of its own size.
-    pub compaction_tombs_per_file_max_overlap_ratio: f64,
+    pub compaction_tombs_max_overlap_ratio_per_file: f64,
     compaction_old_data_ratio_bits: AtomicU64,
     compaction_old_data_size: AtomicU64,
 
@@ -163,8 +163,8 @@ impl Default for Options {
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
             compaction_tombs_ratio_per_file: DEFAULT_COMPACTION_TOMBS_RATIO_PER_FILE,
-            compaction_tombs_per_file_max_overlap_ratio:
-                DEFAULT_COMPACTION_TOMBS_PER_FILE_MAX_OVERLAP_RATIO,
+            compaction_tombs_max_overlap_ratio_per_file:
+                DEFAULT_COMPACTION_TOMBS_MAX_OVERLAP_RATIO_PER_FILE,
             compaction_old_data_ratio_bits: AtomicU64::new(
                 DEFAULT_COMPACTION_OLD_DATA_RATIO.to_bits(),
             ),
