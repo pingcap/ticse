@@ -1889,8 +1889,8 @@ impl Engine {
                 if in_closure.contains(&i) || unconverted_l0s.contains(&l0.id()) {
                     continue;
                 }
-                let l0_lo = &l0.smallest();
-                let l0_hi = &l0.biggest();
+                let l0_lo: &[u8] = &l0.smallest();
+                let l0_hi: &[u8] = &l0.biggest();
                 // No overlap: l0_hi < lo or l0_lo > hi.
                 if l0_hi < lo.as_slice() || l0_lo > hi.as_slice() {
                     continue;
@@ -1949,8 +1949,8 @@ impl Engine {
                 if in_closure.contains(&i) || unconverted_l0s.contains(&l0.id()) {
                     continue;
                 }
-                let l0_lo = &l0.smallest();
-                let l0_hi = &l0.biggest();
+                let l0_lo: &[u8] = &l0.smallest();
+                let l0_hi: &[u8] = &l0.biggest();
                 if l0_hi < wider_lo.as_slice() || l0_lo > wider_hi.as_slice() {
                     continue;
                 }
