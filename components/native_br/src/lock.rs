@@ -241,7 +241,7 @@ impl LockResolver {
                             "shared_lock_count" => shared_lock_count,
                         );
                         shared_lock_lifecycle = true;
-                        Self::rollback(&self.tag, &mut mvcc_txn, key)?;
+                        Self::unlock_key(&mut mvcc_txn, key);
                         // Count each removed shared holder here. That is more
                         // fine-grained than "one physical LOCK_CF key = one
                         // lock", but better reflects how many stale shared
@@ -329,6 +329,14 @@ impl LockResolver {
         Ok(())
     }
 
+    fn unlock_key(txn: &mut MvccTxn, key: Key) {
+        txn.unlock_key(
+            key,
+            true,              // unused
+            TimeStamp::zero(), // unused
+        );
+    }
+
     fn rollback(tag: &str, txn: &mut MvccTxn, key: Key, lock: &Lock) -> Result<()> {
         info!("native_br resolve_lock rolling back transaction";
             "key" => %key,
@@ -340,11 +348,7 @@ impl LockResolver {
             "min_commit_ts" => lock.min_commit_ts,
         );
         info!("{} rollback", tag; "key" => ?key);
-        txn.unlock_key(
-            key,
-            true,              // unused
-            TimeStamp::zero(), // unused
-        );
+        Self::unlock_key(txn, key);
         Ok(())
     }
 
