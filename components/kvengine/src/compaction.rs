@@ -308,12 +308,20 @@ impl CompactionClient {
                         }
                     }
                     Err(e) => {
-                        error!(
-                            "{} remote compaction failed: {:?}", tag, e;
-                            "req" => ?req,
-                            "retry" => bo.current_attempts(),
-                            "remote_compactor" => &remote_compactor.remote_url,
-                        );
+                        if matches!(e, RemoteCompactorIsBusy(_)) {
+                            warn!(
+                                "{} remote compactor is busy: {:?}", tag, e;
+                                "retry" => bo.current_attempts(),
+                                "remote_compactor" => &remote_compactor.remote_url,
+                            );
+                        } else {
+                            error!(
+                                "{} remote compaction failed: {:?}", tag, e;
+                                "req" => ?req,
+                                "retry" => bo.current_attempts(),
+                                "remote_compactor" => &remote_compactor.remote_url,
+                            );
+                        }
 
                         let delay = bo.next_delay();
                         if delay.is_ok() {
