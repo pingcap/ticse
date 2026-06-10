@@ -68,8 +68,7 @@ use crate::{
         peer::{Peer, StaleState},
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
-        util as _util,
-        util::KeysInfoFormatter,
+        util::{self as _util, KeysInfoFormatter},
         ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines, MsgApplyResult,
         MsgRegistration, PdTask, PeerMsg, PersistReady, RaftApplyState, RaftCommand, RaftContext,
         ReadIndexContext, SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker,
@@ -391,11 +390,20 @@ impl<'a> PeerMsgHandler<'a> {
         can_apply: bool,
     ) {
         if can_apply {
-            self.ctx.apply_msgs.msgs.push(ApplyMsg::Change {
-                cmd,
-                region_epoch,
-                cb,
-            });
+            // Check peer. The leadership may change before this 2nd message, so
+            // we should do a check again.
+            if !self.peer.is_leader() {
+                cb.invoke_with_response(new_error(Error::NotLeader(
+                    self.peer.region_id,
+                    self.fsm.peer.get_peer_from_cache(self.fsm.peer.leader_id()),
+                )));
+            } else {
+                self.ctx.apply_msgs.msgs.push(ApplyMsg::Change {
+                    cmd,
+                    region_epoch,
+                    cb,
+                });
+            }
             return;
         }
 

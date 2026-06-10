@@ -18,13 +18,19 @@ use kvproto::{
 };
 use protobuf::Message;
 use raft::StateRole::{Follower, Leader};
-use tikv_util::worker::Worker;
+use raftstore::{coprocessor::ObserveHandle, store::fsm::ChangeObserver};
+use tikv_util::{
+    thread_group::{mark_shutdown, set_properties, GroupProperties},
+    worker::Worker,
+};
 
 use super::*;
 use crate::{
     store::{initial_region, *},
     Error, RaftRouter,
 };
+
+const TASK_RECV_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 struct TestConfig {
@@ -54,6 +60,12 @@ fn set_region_epoch(region: &mut metapb::Region, version: u64, conf_ver: u64) {
 
 fn append_peer(region: &mut metapb::Region, store_id: u64, peer_id: u64) {
     region.mut_peers().push(new_peer(store_id, peer_id));
+}
+
+fn handle_peer_msgs(fsm: &mut PeerFsm, raft_ctx: &mut RaftContext, msgs: Vec<PeerMsg>) {
+    let mut msgs = msgs.into_iter().map(Box::new).collect::<Vec<_>>();
+    let mut handler = PeerMsgHandler::new(fsm, raft_ctx);
+    handler.handle_msgs(&mut msgs);
 }
 
 #[test]
@@ -828,6 +840,80 @@ fn callback_expect_err_msg(expected_msg: &str) -> Callback {
             err_msg
         );
     }))
+}
+
+#[test]
+fn test_capture_change_can_apply_rejects_follower() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.state = Follower;
+
+    let region_id = fsm.peer.region_id;
+    let region_epoch = fsm.peer.region().get_region_epoch().clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let callback = Callback::read(Box::new(move |resp| {
+        tx.send(resp).unwrap();
+    }));
+    let change_observer = ChangeObserver::from_cdc(region_id, ObserveHandle::new());
+
+    handle_peer_msgs(
+        &mut fsm,
+        &mut raft_ctx,
+        vec![PeerMsg::SignificantMsg(SignificantMsg::CaptureChange {
+            cmd: change_observer,
+            region_epoch,
+            callback,
+            can_apply: true,
+        })],
+    );
+
+    let resp = rx.recv_timeout(TASK_RECV_TIMEOUT).unwrap();
+    assert!(
+        resp.response.get_header().get_error().has_not_leader(),
+        "expected NotLeader error, got: {:?}",
+        resp.response.get_header().get_error()
+    );
+    assert!(raft_ctx.apply_msgs.msgs.is_empty());
+    // Mark shutdown to avoid panic on CmdEpochChecker drop.
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_capture_change_can_apply_enqueues_on_leader() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.state = Leader;
+
+    let region_id = fsm.peer.region_id;
+    let region_epoch = fsm.peer.region().get_region_epoch().clone();
+    let callback = Callback::read(Box::new(|resp| {
+        panic!(
+            "callback should be deferred to apply, got: {:?}",
+            resp.response
+        );
+    }));
+    let change_observer = ChangeObserver::from_cdc(region_id, ObserveHandle::new());
+
+    handle_peer_msgs(
+        &mut fsm,
+        &mut raft_ctx,
+        vec![PeerMsg::SignificantMsg(SignificantMsg::CaptureChange {
+            cmd: change_observer,
+            region_epoch,
+            callback,
+            can_apply: true,
+        })],
+    );
+
+    match raft_ctx.apply_msgs.msgs.pop() {
+        Some(ApplyMsg::Change { .. }) => {}
+        other => panic!("unexpected apply msg: {:?}", other),
+    }
+    assert!(raft_ctx.apply_msgs.msgs.is_empty());
+    // Mark shutdown to avoid panic on CmdEpochChecker drop.
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
 }
 
 #[rstest]
