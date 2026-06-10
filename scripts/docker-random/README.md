@@ -62,7 +62,7 @@ To use Docker-Random, ensure that Docker is installed on your system. Docker pro
 
     - `--path-with-suffix`: Add git commit and timestamp to the path as suffix. This allows you to invoke another random test without clean up the log & tmp paths.
 
-    - `--test`: This allows you to specify the test case to be run. Currently available test cases are `all`, `with_tidb`, `upgrade`, and `replication`.
+    - `--test`: This allows you to specify the test case to be run. Currently available test cases are `all`, `with_tidb`, `upgrade`, `replication`, and `cdc`.
 
         ```shell
         ./docker-run-random.sh --test all
@@ -115,6 +115,8 @@ To use Docker-Random, ensure that Docker is installed on your system. Docker pro
         ```
 
         This command creates a new container `random-profile`, mounts the necessary volumes, and creates the PDF file.
+
+    - `--cdc-keyspace-count`: Set the number of pre-allocated keyspaces for the `cdc` scenario. The default is `2`.
 
 4. **Analyze the Results**: The logs of failed tests can be found in `scripts/docker-random/error-logs`. You can examine these logs to identify the causes of failure.
 

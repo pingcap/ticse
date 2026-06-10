@@ -81,7 +81,7 @@ const PD_PORT_DEFAULT: u16 = 2379;
 const PD_HEALTHY_TIMEOUT: Duration = Duration::from_secs(30);
 const PD_TSO_SVC_COUNT: usize = 2;
 
-const TIDB_BIN_ENV_KEY: &str = "TIDB_BIN";
+pub(crate) const TIDB_BIN_ENV_KEY: &str = "TIDB_BIN";
 const TIDB_NEXT_GEN_BIN_ENV_KEY: &str = "TIDB_NEXT_GEN_BIN";
 const TIDB_PORT_ENV_KEY: &str = "TIDB_PORT";
 const TIDB_PORT_DEFAULT: u16 = 4000;
@@ -234,6 +234,14 @@ pub(crate) fn prepare_tidb_cluster(
     security_config: &SecurityConfig,
     switches: &Switches,
 ) -> TidbCluster {
+    prepare_tidb_cluster_with_keyspace_count(security_config, switches, INITIAL_KEYSPACE_COUNT)
+}
+
+pub(crate) fn prepare_tidb_cluster_with_keyspace_count(
+    security_config: &SecurityConfig,
+    switches: &Switches,
+    initial_keyspace_count: usize,
+) -> TidbCluster {
     let pd_bin = std::env::var(PD_BIN_ENV_KEY).expect("env PD_BIN is not set");
     let pd_port_base = std::env::var(PD_PORT_ENV_KEY)
         .map(|s| s.parse().unwrap())
@@ -282,7 +290,7 @@ pub(crate) fn prepare_tidb_cluster(
         tidb_port_base,
         tidb_status_port_base,
         tiflash_bin.map(PathBuf::from),
-        INITIAL_KEYSPACE_COUNT as u16,
+        initial_keyspace_count as u16,
         security_config,
         switches.tidb_next_gen,
     );
@@ -500,6 +508,24 @@ pub(crate) fn start_components(
     dfs_config: &DFSConfig,
     runtime: &Runtime,
 ) {
+    start_components_with_keyspace_count(
+        tc,
+        tikv_worker_addr,
+        switches,
+        dfs_config,
+        runtime,
+        INITIAL_KEYSPACE_COUNT,
+    )
+}
+
+pub(crate) fn start_components_with_keyspace_count(
+    tc: &TidbCluster,
+    tikv_worker_addr: String,
+    switches: &Switches,
+    dfs_config: &DFSConfig,
+    runtime: &Runtime,
+    initial_keyspace_count: usize,
+) {
     let mut tasks = vec![];
 
     let start_tidb = {
@@ -509,7 +535,7 @@ pub(crate) fn start_components(
         let gc_lifetime = switches.tidb_gc_lifetime.clone();
         runtime.spawn(async move {
             tc.start_tidb(
-                INITIAL_KEYSPACE_COUNT as u16,
+                initial_keyspace_count as u16,
                 TIDB_HEALTHY_TIMEOUT,
                 TIDB_LOG_LEVEL,
                 StartTidbOptions {
