@@ -39,7 +39,7 @@ use kvproto::{
 };
 use online_config::ConfigManager;
 use overload_protector::{CopTaskStats, OverloadProtector};
-use protobuf::{CodedInputStream, Message, UnknownValueRef};
+use protobuf::{CodedInputStream, Message};
 use raftstore::{RegionInfoAccessor, coprocessor::RegionInfoProvider};
 use resource_control::{
     CPU_THROTTLE_LOW_PRIORITY_DAG_CPU_TOKEN_WAIT_DURATION_HISTOGRAM,
@@ -114,7 +114,6 @@ static LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS: AtomicU64 = AtomicU64::new(0);
 /// Coprocessor runs on the cop-worker is much cheaper than on the tikv-server.
 /// Modify the size to reduce RU consumption.
 const SIZE_DISCOUNT_PERCENT: usize = 50;
-const STORE_BATCH_TASK_BUCKETS_VERSION_FIELD_NUMBER: u32 = 7;
 
 #[inline]
 fn should_log_additional_cpu_token_warn(now_secs: u64) -> bool {
@@ -1458,24 +1457,11 @@ impl<E: Engine> Endpoint<E> {
         new_context.set_region_id(task.get_region_id());
         new_context.set_region_epoch(task.take_region_epoch());
         new_context.set_peer(task.take_peer());
-        let buckets_version = Self::store_batch_task_buckets_version(task);
+        let buckets_version = task.get_buckets_version();
         if buckets_version != 0 {
             new_context.set_buckets_version(buckets_version);
         }
         (new_req, task.get_task_id())
-    }
-
-    fn store_batch_task_buckets_version(task: &coppb::StoreBatchTask) -> u64 {
-        task.get_unknown_fields()
-            .get(STORE_BATCH_TASK_BUCKETS_VERSION_FIELD_NUMBER)
-            .into_iter()
-            .flat_map(|values| values.iter())
-            .filter_map(|value| match value {
-                UnknownValueRef::Varint(value) => Some(value),
-                _ => None,
-            })
-            .last()
-            .unwrap_or(0)
     }
 
     /// The real implementation of handling a stream request.
@@ -4680,8 +4666,7 @@ mod tests {
 
         let mut task = coppb::StoreBatchTask::new();
         task.set_task_id(42);
-        task.mut_unknown_fields()
-            .add_varint(STORE_BATCH_TASK_BUCKETS_VERSION_FIELD_NUMBER, 99);
+        task.set_buckets_version(99);
 
         let (child_req, task_id) =
             Endpoint::<RocksEngine>::make_store_batch_request(&req, &mut task);
