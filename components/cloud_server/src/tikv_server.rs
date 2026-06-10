@@ -455,7 +455,8 @@ impl TikvServer {
         init_keyspace_manager(pd_client.clone(), &pd_config);
         let mut to_stop: Vec<Box<dyn Stop>> = Vec::new();
         if config.resource_control.get_cpu_throttle_enabled()
-            && config.resource_control.cpu_throttle.enable_pd_service_limit
+            && (config.resource_control.cpu_throttle.enable_pd_service_limit
+                || config.resource_control.cpu_throttle.tenant_max_cpu_ratio > 0.0)
         {
             if let Some(read_limiter) = resource_controller.get_read_limiter() {
                 if let Some(manager) = read_limiter.get_cpu_throttle_manager() {
