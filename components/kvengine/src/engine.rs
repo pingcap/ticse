@@ -27,8 +27,11 @@ use fslock;
 use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{
-    HandyRwLock, box_err, mpsc, rolling_retriever::RollingRetriever, spawn_anonymous_thread_with,
-    sys::thread::StdThreadBuildWrapper, time::Instant,
+    HandyRwLock, box_err, mpsc,
+    rolling_retriever::RollingRetriever,
+    spawn_anonymous_thread_with,
+    sys::{disk, thread::StdThreadBuildWrapper},
+    time::Instant,
 };
 use txn_chunk_manager::with_pool_size;
 use txn_types::ClusterGcStates;
@@ -55,6 +58,9 @@ use crate::{
     value_cache::ValueCache,
     *,
 };
+
+const CRITICAL_LOW_SPACE_AVAILABLE_PERCENT: u64 = 5;
+const PERCENT_DENOMINATOR: u64 = 100;
 
 #[derive(Clone)]
 pub struct Engine {
@@ -494,7 +500,7 @@ pub struct EngineCore {
     pub(crate) schema_files: Arc<DashMap<u64, SchemaFile>>,
     pub(crate) dfs_load_limiter: DfsLoadLimiter,
     pub(crate) meta_pack_scheduler: Option<MetaPackScheduler>,
-    pub(crate) available_space_bytes: AtomicU64, // Set during store heartbeat.
+    pub(crate) available_space_bytes: AtomicU64, // Set during store usage update.
     pub(crate) worker_handles: Mutex<Vec<thread::JoinHandle<()>>>,
 }
 
@@ -1374,6 +1380,8 @@ impl EngineCore {
         self.per_keyspace_configs.get(&keyspace_id)
     }
 
+    /// Returns the kvengine available disk space recorded by the latest store
+    /// usage update.
     pub fn available_space(&self) -> u64 {
         self.available_space_bytes.load(Ordering::Relaxed)
     }
@@ -1382,6 +1390,16 @@ impl EngineCore {
         fail::fail_point!("engine_is_low_space", |_| true);
 
         self.available_space() < self.opts.low_space_threshold
+    }
+
+    /// Returns whether kvengine local disk space is critically low.
+    ///
+    /// This is a stronger guard than `is_low_space()`: it only turns true when
+    /// the latest recorded available space is below 5% of capacity.
+    pub fn is_critical_low_space(&self) -> bool {
+        fail::fail_point!("engine_is_critical_low_space", |_| true);
+
+        is_critical_low_space(disk::get_disk_capacity(), self.available_space())
     }
 
     pub fn set_available_space(&self, bytes: u64) {
@@ -1734,6 +1752,14 @@ fn check_safe_collect_all_shards_retry(
     Ok(())
 }
 
+fn is_critical_low_space(capacity: u64, available: u64) -> bool {
+    if capacity == 0 {
+        return false;
+    }
+
+    available * PERCENT_DENOMINATOR < capacity * CRITICAL_LOW_SPACE_AVAILABLE_PERCENT
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1744,6 +1770,14 @@ mod tests {
             parse_file_id_from_path(std::path::Path::new("deadbeefdeadbeef.blob")),
             Some(0xdeadbeefdeadbeef)
         );
+    }
+
+    #[test]
+    fn test_critical_low_space() {
+        assert!(!is_critical_low_space(0, 0));
+        assert!(is_critical_low_space(1000, 49));
+        assert!(!is_critical_low_space(1000, 50));
+        assert!(!is_critical_low_space(1000, 51));
     }
 
     #[test]
