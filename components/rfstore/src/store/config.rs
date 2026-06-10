@@ -511,7 +511,7 @@ pub struct Config {
     /// Interval to check file-level tombstone tombs_ratio on leader peers. Each
     /// tick scans WRITE_CF L1..L_{last-1} SSTs in the shard; on hit, enqueue a
     /// tombstone-driven L1Plus compaction.
-    pub tombstone_check_tick_interval: ReadableDuration,
+    pub tombstone_compaction_check_tick_interval: ReadableDuration,
 
     /// Interval (ms) to update GC safe point (aka update_safe_ts_interval).
     /// Controls how frequently the system advances the global GC timestamp for
@@ -696,7 +696,7 @@ impl Default for Config {
             region_split_keys: SPLIT_SIZE_MB * SPLIT_KEYS_PER_MB,
             split_region_max_keys: SPLIT_REGION_MAX_KEYS_DEF,
             maintenance_tick_interval: ReadableDuration::minutes(1),
-            tombstone_check_tick_interval: ReadableDuration::secs(10),
+            tombstone_compaction_check_tick_interval: ReadableDuration::secs(10),
             update_gc_safe_point_interval: ReadableDuration::secs(60),
             raft_log_gc_no_kv_count: 4,
             min_pending_apply_region_count: 10,
@@ -988,12 +988,14 @@ impl Config {
         // (see `interval_to_tick_count` in `ticker.rs`). Allow it as an
         // incident-mitigation knob; otherwise enforce the
         // `raft_base_tick_interval` floor so the tick can actually fire.
-        let tombstone_check_tick_interval_ms = self.tombstone_check_tick_interval.as_millis();
-        if tombstone_check_tick_interval_ms > 0
-            && tombstone_check_tick_interval_ms < self.raft_base_tick_interval.as_millis()
+        let tombstone_compaction_check_tick_interval_ms =
+            self.tombstone_compaction_check_tick_interval.as_millis();
+        if tombstone_compaction_check_tick_interval_ms > 0
+            && tombstone_compaction_check_tick_interval_ms
+                < self.raft_base_tick_interval.as_millis()
         {
             return Err(box_err!(
-                "tombstone_check_tick_interval should be 0 (disabled) or at least \
+                "tombstone_compaction_check_tick_interval should be 0 (disabled) or at least \
                  raft_base_tick_interval"
             ));
         }
@@ -1346,10 +1348,10 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_rejects_tombstone_check_tick_interval_below_raft_base() {
+    fn test_validate_rejects_tombstone_compaction_check_tick_interval_below_raft_base() {
         let mut cfg = Config::new();
         cfg.raft_base_tick_interval = ReadableDuration::secs(5);
-        cfg.tombstone_check_tick_interval = ReadableDuration::secs(1);
+        cfg.tombstone_compaction_check_tick_interval = ReadableDuration::secs(1);
 
         let err = cfg
             .validate(
@@ -1362,7 +1364,7 @@ mod tests {
 
         assert!(
             err.to_string().contains(
-                "tombstone_check_tick_interval should be 0 (disabled) or at least raft_base_tick_interval"
+                "tombstone_compaction_check_tick_interval should be 0 (disabled) or at least raft_base_tick_interval"
             ),
             "unexpected error: {}",
             err

@@ -2,12 +2,12 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 mod test_columnar;
-mod test_file_level_tombstone;
 mod test_fts;
 mod test_gc_lock_extra_cf;
 mod test_ia_auto_file;
 mod test_ia_file;
 mod test_storage_class;
+mod test_tombstone_triggered_compaction;
 mod test_txn_file;
 
 use std::{collections::HashMap, iter::Iterator, rc::Rc, sync::Arc, thread, time::Duration, vec};

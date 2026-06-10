@@ -432,3 +432,70 @@ fn get_shard_stats(cluster: &ServerCluster, region_id: u64) -> Vec<ShardStats> {
         .map(|id| cluster.get_kvengine(*id).get_shard_stat(region_id))
         .collect::<Vec<_>>()
 }
+
+#[test]
+fn test_tombstone_check_tick_triggers_tombstone_l0_compaction() {
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        // Fire the leader-only tombstone tick fast enough for the test. Must
+        // stay >= raft_base_tick_interval (50ms in tests).
+        conf.raft_store.tombstone_check_tick_interval = ReadableDuration::millis(100);
+    });
+    cluster.wait_pd_region_count(1);
+    let mut client = cluster.new_client();
+    // Put then delete the same keys within one mem-table generation, then
+    // flush once: the single L0 holds both versions (~50% WRITE_CF
+    // tombstones), and a single L0 table never trips the size-driven L0
+    // trigger, so only the tombstone tick can compact it.
+    client.put_kv(0..100, gen_key, gen_val);
+    client.del_kv(0..100, gen_key);
+    let region_id = client.get_region_id(&gen_key(0));
+    cluster.flush_memtable(region_id).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)));
+    let kv = cluster.get_kvengine(node_id);
+    must_wait(
+        || kv.get_shard_stat(region_id).l0_table_count > 0,
+        10,
+        || "flushed L0 table not visible".to_string(),
+    );
+
+    let l0_tombstone_triggers = || {
+        kvengine::metrics::ENGINE_COMPACTION_TRIGGER_COUNTER
+            .with_label_values(&["l0_tombstone"])
+            .get()
+    };
+    let triggers_before = l0_tombstone_triggers();
+
+    // Advance the GC safe point past the delete versions so the tombstone
+    // gates pass, then push it to the engine's gc-states cache.
+    let keyspace_id = kv.get_shard(region_id).unwrap().range.keyspace_id;
+    let gc_safe_point = client.get_ts().into_inner();
+    let pd_client = cluster.get_pd_client();
+    futures::executor::block_on(
+        pd_client.advance_txn_safe_point(keyspace_id, gc_safe_point.into()),
+    )
+    .unwrap();
+    futures::executor::block_on(pd_client.advance_gc_safe_point(keyspace_id, gc_safe_point.into()))
+        .unwrap();
+    futures::executor::block_on(cluster.update_gc_states_immediately()).unwrap();
+
+    // The tombstone tick finds the tombstone-dense L0 seed and fires a
+    // tombstone-driven L0 compaction; with the safe point past the deletes
+    // the rewrite drops both the deleted puts and the tombstones.
+    must_wait(
+        || l0_tombstone_triggers() > triggers_before,
+        10,
+        || "tombstone tick did not fire an L0 tombstone compaction".to_string(),
+    );
+    must_wait(
+        || kv.get_shard_stat(region_id).l0_table_count == 0,
+        10,
+        || {
+            format!(
+                "tombstone-dense L0 not cleared, l0_table_count={}",
+                kv.get_shard_stat(region_id).l0_table_count
+            )
+        },
+    );
+    cluster.stop();
+}

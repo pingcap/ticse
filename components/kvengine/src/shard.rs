@@ -1321,7 +1321,7 @@ impl Shard {
                 let mut lock = self.compaction_priority.write().unwrap();
                 *lock = Some(CompactionPriority::L0 {
                     score,
-                    tombstone_dense_seed: None,
+                    tombstone_dense_file: None,
                 });
                 return;
             }
@@ -1345,7 +1345,7 @@ impl Shard {
             let max_pri = if level_with_highest_score == 0 {
                 CompactionPriority::L0 {
                     score,
-                    tombstone_dense_seed: None,
+                    tombstone_dense_file: None,
                 }
             } else {
                 CompactionPriority::L1Plus {
@@ -1371,7 +1371,7 @@ impl Shard {
                     fail::fail_point!("refresh_compaction_priority_for_l0", |_| {
                         Some(CompactionPriority::L0 {
                             score: 2.0,
-                            tombstone_dense_seed: None,
+                            tombstone_dense_file: None,
                         })
                     });
                 }
@@ -2339,7 +2339,7 @@ impl Shard {
             // Score rationale: see L1Plus tombstone-driven setter above.
             *priority = Some(CompactionPriority::L0 {
                 score: 1.0 + max_tombs_ratio,
-                tombstone_dense_seed: Some(seed_id),
+                tombstone_dense_file: Some(seed_id),
             });
         }
         info!(
