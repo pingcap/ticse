@@ -2143,7 +2143,7 @@ impl Shard {
     }
 
     /// Find the level (within WRITE_CF, L1 .. L_{last-1}) that contains an
-    /// SST satisfying all per-file tombstone gates. Returns
+    /// SST satisfying all file-level tombstone gates. Returns
     /// `(level_number, max_tombs_ratio)` where `max_tombs_ratio` is the highest
     /// tombs_ratio among all hitting SSTs in the chosen level.
     ///
@@ -2158,7 +2158,7 @@ impl Shard {
     ///      MAX_TOMBSTONE_COMPACT_OVERLAP_RATIO` — prevents IO bloat when the
     ///      seed's next-level overlap is huge relative to the seed.
     ///
-    /// Across hitting levels, the level with the highest per-SST
+    /// Across hitting levels, the level with the highest file-level
     /// `tombs_ratio` wins. Ties resolved by lowest level number (outer loop
     /// hits lower levels first and strict `>` keeps the first candidate).
     ///
@@ -2212,7 +2212,7 @@ impl Shard {
         best
     }
 
-    /// Atomically set per-file tombstone L1Plus priority if no other
+    /// Atomically set file-level tombstone L1Plus priority if no other
     /// priority is currently set (yield mode).
     ///
     /// Returns true if priority was set. Callers should `trigger_compact`
@@ -2227,7 +2227,7 @@ impl Shard {
             return false;
         }
         info!(
-            "{} trigger per-file tombstone L1Plus",
+            "{} trigger file-level tombstone L1Plus",
             self.tag();
             "level" => level,
             "tombs_ratio" => tombs_ratio,

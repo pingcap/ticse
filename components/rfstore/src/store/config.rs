@@ -508,7 +508,7 @@ pub struct Config {
     //  - compaction to gc tombstone
     pub maintenance_tick_interval: ReadableDuration,
 
-    /// Interval to check per-file tombstone tombs_ratio on leader peers. Each
+    /// Interval to check file-level tombstone tombs_ratio on leader peers. Each
     /// tick scans WRITE_CF L1..L_{last-1} SSTs in the shard; on hit, enqueue a
     /// tombstone-driven L1Plus compaction.
     pub tombstone_check_tick_interval: ReadableDuration,

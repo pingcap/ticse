@@ -1,6 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Unit tests for the per-file tombstone L1Plus trigger
+//! Unit tests for the file-level tombstone L1Plus trigger
 //! (`Shard::find_tombstone_heavy_level` and
 //! `Shard::try_set_delete_triggered_compaction_priority`).
 
@@ -108,7 +108,7 @@ fn test_tombstone_heavy_level_basic() {
     let shard = engine.get_shard(1).unwrap();
     let (level, tombs_ratio) = shard
         .find_tombstone_heavy_level(200)
-        .expect("expected per-file tombstone hit");
+        .expect("expected file-level tombstone hit");
     assert_eq!(level, 2);
     assert!(
         tombs_ratio >= 0.3,
@@ -161,7 +161,7 @@ fn test_tombstone_heavy_level_picks_highest_tombs_ratio_across_levels() {
     ::test_util::init_log_for_test();
     let engine = new_engine_with_ratio(0.3);
     // WRITE_CF has CF_LEVELS[WRITE_CF]=3 levels (L1, L2, L_last=L3). Use
-    // L1 ~50% and L2 ~100% tombstones; expect L2 to win on per-SST
+    // L1 ~50% and L2 ~100% tombstones; expect L2 to win on file-level
     // tombs_ratio. Place small SSTs at lower levels so each candidate has
     // an overlap target that satisfies the bloat guard.
     let seed_l1 = build_sst_with_tombs(&engine, 140, 0, 200, 50, 2);
@@ -178,7 +178,7 @@ fn test_tombstone_heavy_level_picks_highest_tombs_ratio_across_levels() {
         ],
     );
     let (level, tombs_ratio) = shard.find_tombstone_heavy_level(100).expect("expected hit");
-    assert_eq!(level, 2, "L2 has the higher per-SST tombs_ratio");
+    assert_eq!(level, 2, "L2 has the higher file-level tombs_ratio");
     assert!(tombs_ratio > 0.5);
 }
 
