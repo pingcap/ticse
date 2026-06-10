@@ -374,28 +374,27 @@ async fn execute_remote_compaction(
         };
 
     let memory_limiter = ctx.memory_limiter.clone();
-    // Memory budget = output buffer (~input_size) + the inputs we still keep
-    // RAM-resident (the non-IA ones). IA-eligible inputs are excluded
-    // because the worker fetches them lazily via the IA cache, which is
-    // bounded independently by `ia.mem_cap`.
-    //
-    // Eligibility uses the SAME predicate as the worker dispatch in
-    // `load_table_files` / `load_blob_tables`, so the budget can never
-    // under-reserve. Per-file size comes from `file_approximate_size`
-    // (`l0_size` for L0, `table_meta_off` for L1+/Blob); the latter
-    // understates true size by the meta-tail length (~0.1-0.5%) — well
-    // within the worker safety margin.
-    //
-    // When `input_files` is empty (legacy server with no IA metadata) this
-    // formula collapses to the historical `input_size * 2`.
-    let ia_subtracted: u64 = comp_req
-        .input_files
-        .values()
-        .filter(|file_meta| remote_compaction_can_use_ia(file_meta))
-        .map(file_approximate_size)
-        .sum();
-    let non_ia_input = comp_req.input_size.saturating_sub(ia_subtracted);
-    let request_size = comp_req.input_size.saturating_add(non_ia_input);
+    // Memory budget per request:
+    // - Without IA: the worker loads each input file whole into an `InMemFile` and
+    //   writes a same-sized output buffer, so RAM ~= 2 * input_size.
+    // - With IA: inputs are read lazily through the IA segment cache, which has its
+    //   own global `mem-cap`. Accounting for them here would double-count, so the
+    //   per-request reservation models only the output buffer (~= input_size) plus
+    //   any non-IA input files (e.g. L0 SSTs whose `remote_compaction_can_use_ia`
+    //   returns false). When `input_files` is empty (legacy server with no IA
+    //   metadata) the IA branch collapses to `input_size * 2`.
+    let request_size = if ctx.ia_ctx.is_enabled() {
+        let ia_subtracted: u64 = comp_req
+            .input_files
+            .values()
+            .filter(|file_meta| remote_compaction_can_use_ia(file_meta))
+            .map(file_approximate_size)
+            .sum();
+        let non_ia_input = comp_req.input_size.saturating_sub(ia_subtracted);
+        comp_req.input_size.saturating_add(non_ia_input)
+    } else {
+        comp_req.input_size.saturating_mul(2)
+    };
     let mem_limiter_guard = match memory_limiter.acquire(request_size) {
         Ok(guard) => guard,
         Err(exceeded_size) => {
