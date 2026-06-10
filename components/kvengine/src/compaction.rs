@@ -1922,18 +1922,20 @@ impl Engine {
                 // Left neighbor: rightmost L1 file with biggest < lo. Walking
                 // from the back guarantees we find the closest one quickly.
                 for tbl in lh.tables.iter().rev() {
-                    if (*tbl.biggest()) < lo.as_slice() {
-                        if (*tbl.biggest()) > wider_lo.as_slice() {
-                            wider_lo = (*tbl.biggest()).to_vec();
+                    let tbl_big: &[u8] = &*tbl.biggest();
+                    if tbl_big < lo.as_slice() {
+                        if tbl_big > wider_lo.as_slice() {
+                            wider_lo = tbl_big.to_vec();
                         }
                         break;
                     }
                 }
                 // Right neighbor: leftmost L1 file with smallest > hi.
                 for tbl in lh.tables.iter() {
-                    if (*tbl.smallest()) > hi.as_slice() {
-                        if (*tbl.smallest()) < wider_hi.as_slice() {
-                            wider_hi = (*tbl.smallest()).to_vec();
+                    let tbl_sm: &[u8] = &*tbl.smallest();
+                    if tbl_sm > hi.as_slice() {
+                        if tbl_sm < wider_hi.as_slice() {
+                            wider_hi = tbl_sm.to_vec();
                         }
                         break;
                     }
