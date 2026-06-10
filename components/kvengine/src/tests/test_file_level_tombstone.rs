@@ -2,7 +2,7 @@
 
 //! Unit tests for the file-level tombstone L1Plus trigger
 //! (`Shard::find_tombstone_heavy_level` and
-//! `Shard::try_set_delete_triggered_compaction_priority`).
+//! `Shard::try_set_tombstone_triggered_compaction_priority`).
 
 use std::sync::Arc;
 
@@ -92,7 +92,7 @@ fn install_write_cf_layout(engine: &TestEngine, layout: Vec<(usize, Vec<SsTable>
 fn new_engine_with_ratio(ratio: f64) -> TestEngine {
     let (engine, _) =
         new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
-            opts.delete_triggered_compaction_ratio = ratio;
+            opts.tombstone_triggered_compaction_ratio = ratio;
         });
     engine
 }
@@ -220,7 +220,7 @@ fn test_tombstone_heavy_level_overlap_bloat_skip() {
 }
 
 #[test]
-fn test_try_set_delete_triggered_compaction_priority_yields_if_priority_set() {
+fn test_try_set_tombstone_triggered_compaction_priority_yields_if_priority_set() {
     ::test_util::init_log_for_test();
     let engine = new_engine_with_ratio(0.3);
     let seed = build_sst_with_tombs(&engine, 160, 0, 200, 50, 2);
@@ -228,10 +228,10 @@ fn test_try_set_delete_triggered_compaction_priority_yields_if_priority_set() {
     install_write_cf_layout(&engine, vec![(2, vec![seed]), (3, vec![lower])]);
     let shard = engine.get_shard(1).unwrap();
     // First call wins.
-    assert!(shard.try_set_delete_triggered_compaction_priority(2, 0.5));
+    assert!(shard.try_set_tombstone_triggered_compaction_priority(2, 0.5));
     assert!(shard.has_compaction_priority());
     // Second call yields because priority is already set.
-    assert!(!shard.try_set_delete_triggered_compaction_priority(2, 0.6));
+    assert!(!shard.try_set_tombstone_triggered_compaction_priority(2, 0.6));
 }
 
 #[test]
@@ -322,6 +322,6 @@ fn test_try_set_priority_score_falls_in_expected_range() {
     let engine = new_engine_with_ratio(0.3);
     let shard = engine.get_shard(1).unwrap();
     // Pick a tombs_ratio of 0.5 → score should be 1.5 (1.0 + ratio).
-    assert!(shard.try_set_delete_triggered_compaction_priority(2, 0.5));
+    assert!(shard.try_set_tombstone_triggered_compaction_priority(2, 0.5));
     assert!(shard.has_compaction_priority());
 }

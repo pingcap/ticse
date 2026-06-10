@@ -21,7 +21,7 @@ use crate::{
 pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = 3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
-pub(crate) const DEFAULT_DELETE_TRIGGERED_COMPACTION_RATIO: f64 = 0.3;
+pub(crate) const DEFAULT_TOMBSTONE_TRIGGERED_COMPACTION_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_OLD_DATA_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_OLD_DATA_SIZE: ReadableSize = ReadableSize::mb(64);
 
@@ -89,10 +89,10 @@ pub struct Config {
     pub compaction_tombs_count: u64,
     /// File-level tombstone tombs_ratio that triggers a small L1Plus
     /// compaction targeted at clearing a single tombstone-heavy SST. Used by
-    /// the delete-triggered compaction path, independent of the
+    /// the tombstone-triggered compaction path, independent of the
     /// shard-aggregate `compaction_tombs_ratio` above.
     #[online_config(skip)]
-    pub delete_triggered_compaction_ratio: f64,
+    pub tombstone_triggered_compaction_ratio: f64,
     /// The ratio threshold of old-version data bytes to trigger compaction.
     pub compaction_old_data_ratio: f64,
     /// The absolute old-version data size threshold to trigger compaction.
@@ -258,7 +258,7 @@ impl Default for Config {
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
-            delete_triggered_compaction_ratio: DEFAULT_DELETE_TRIGGERED_COMPACTION_RATIO,
+            tombstone_triggered_compaction_ratio: DEFAULT_TOMBSTONE_TRIGGERED_COMPACTION_RATIO,
             compaction_old_data_ratio: DEFAULT_COMPACTION_OLD_DATA_RATIO,
             compaction_old_data_size: DEFAULT_COMPACTION_OLD_DATA_SIZE,
             table_auto_blacklist_threshold: DEFAULT_TABLE_AUTO_BLACKLIST_THRESHOLD,
@@ -379,16 +379,16 @@ impl Config {
         {
             return Err("compaction-old-data-ratio must be finite and in (0.0, 1.0]".into());
         }
-        // `delete_triggered_compaction_ratio` is the only knob that gates the
+        // `tombstone_triggered_compaction_ratio` is the only knob that gates the
         // tombstone-driven L1Plus trigger (no absolute count gate). Reject
         // values that would silently turn it into either a runaway trigger
         // (`0.0`, `NaN`) or a silent no-op (`> 1.0`, infinity).
-        if !self.delete_triggered_compaction_ratio.is_finite()
-            || self.delete_triggered_compaction_ratio <= 0.0
-            || self.delete_triggered_compaction_ratio > 1.0
+        if !self.tombstone_triggered_compaction_ratio.is_finite()
+            || self.tombstone_triggered_compaction_ratio <= 0.0
+            || self.tombstone_triggered_compaction_ratio > 1.0
         {
             return Err(
-                "delete-triggered-compaction-ratio must be finite and in (0.0, 1.0]".into(),
+                "tombstone-triggered-compaction-ratio must be finite and in (0.0, 1.0]".into(),
             );
         }
         Ok(())
@@ -504,13 +504,13 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_rejects_invalid_delete_triggered_compaction_ratio() {
+    fn test_validate_rejects_invalid_tombstone_triggered_compaction_ratio() {
         for invalid_ratio in [0.0, -0.1, 1.1, f64::NAN, f64::INFINITY] {
             let mut cfg = Config::default();
-            cfg.delete_triggered_compaction_ratio = invalid_ratio;
+            cfg.tombstone_triggered_compaction_ratio = invalid_ratio;
             let err = cfg.validate().unwrap_err().to_string();
             assert!(
-                err.contains("delete-triggered-compaction-ratio"),
+                err.contains("tombstone-triggered-compaction-ratio"),
                 "unexpected error for {}: {}",
                 invalid_ratio,
                 err
@@ -519,7 +519,7 @@ mod tests {
 
         for valid_ratio in [f64::MIN_POSITIVE, 0.3, 1.0] {
             let mut cfg = Config::default();
-            cfg.delete_triggered_compaction_ratio = valid_ratio;
+            cfg.tombstone_triggered_compaction_ratio = valid_ratio;
             cfg.validate().unwrap();
         }
     }

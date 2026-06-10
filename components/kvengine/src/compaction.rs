@@ -872,8 +872,8 @@ macro_rules! try_set_alloc_ids_for_request {
 const MAX_COMPACTION_EXPAND_SIZE: u64 = 256 * 1024 * 1024;
 
 /// Maximum allowed ratio of lower-level overlap size to seed SST size for
-/// delete-triggered L1Plus compactions. When the seed's next-level overlap is
-/// larger than this multiple of the seed itself, the seed's tombstones are
+/// tombstone-triggered L1Plus compactions. When the seed's next-level overlap
+/// is larger than this multiple of the seed itself, the seed's tombstones are
 /// sparse in the keyspace; compacting would read/write a lot of unrelated
 /// data for little tombstone cleanup, so we skip such seeds.
 ///
@@ -2071,7 +2071,7 @@ impl Engine {
             // otherwise become a backdoor low-threshold L1Plus trigger on
             // any level the tick happened to pick.
             let gc_safe_point = self.get_gc_safe_point(shard.keyspace_id).into_inner();
-            let ratio_threshold = self.opts.delete_triggered_compaction_ratio;
+            let ratio_threshold = self.opts.tombstone_triggered_compaction_ratio;
             let mut tombstone_seed_idx: Option<usize> = None;
             let mut tombstone_seed_tombs_ratio = 0.0_f64;
             for (i, tbl) in upper_level_candidates.iter().enumerate() {

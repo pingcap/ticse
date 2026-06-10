@@ -3420,7 +3420,7 @@ impl<'a> PeerMsgHandler<'a> {
                 .inc();
             return;
         };
-        if !shard.try_set_delete_triggered_compaction_priority(level, tombs_ratio) {
+        if !shard.try_set_tombstone_triggered_compaction_priority(level, tombs_ratio) {
             // Lost the race: another path set priority between the check and
             // here. Counted as "priority_busy" for observability symmetry.
             kvengine::metrics::ENGINE_TOMBSTONE_TRIGGER_SKIP_COUNTER

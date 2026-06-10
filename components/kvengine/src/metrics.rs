@@ -595,7 +595,7 @@ lazy_static! {
         "kv_engine_tombstone_trigger_ratio",
         "Distribution of file-level tombstone-to-entry ratio at the moment a tombstone-driven L1Plus compaction is fired",
         // Anchor at 0.0 so the histogram retains resolution if the operator
-        // lowers `delete_triggered_compaction_ratio` below the default 0.3.
+        // lowers `tombstone_triggered_compaction_ratio` below the default 0.3.
         linear_buckets(0.0, 0.05, 21).unwrap()
     ).unwrap();
     pub static ref ENGINE_DUPLICATED_CHANGE_SET_COUNTER: IntCounter = register_int_counter!(

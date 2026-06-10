@@ -2165,7 +2165,7 @@ impl Shard {
     /// Gates (all must hold for a hit):
     ///   1. `tbl.max_ts <= gc_safe_point` — otherwise merge can't drop the
     ///      tombstones, compaction is wasted.
-    ///   2. `tombs / entries >= delete_triggered_compaction_ratio` — single
+    ///   2. `tombs / entries >= tombstone_triggered_compaction_ratio` — single
     ///      tombs_ratio gate; `max_ts` gate already rules out fresh SSTs and
     ///      the overlap-bloat guard already caps wasted IO, so no absolute
     ///      count gate is needed.
@@ -2193,7 +2193,7 @@ impl Shard {
         let target_level = last_level - 1;
         let lh = scf.get_level(target_level);
         let lower_level = scf.get_level(last_level);
-        let ratio_threshold = self.opt.delete_triggered_compaction_ratio;
+        let ratio_threshold = self.opt.tombstone_triggered_compaction_ratio;
         let shard_bound = self.data_bound();
         let mut max_tombs_ratio = 0.0_f64;
         for tbl in lh.tables.iter() {
@@ -2242,7 +2242,7 @@ impl Shard {
     ///
     /// Returns true if priority was set. Callers should `trigger_compact`
     /// only when this returns true to avoid double-enqueueing.
-    pub fn try_set_delete_triggered_compaction_priority(
+    pub fn try_set_tombstone_triggered_compaction_priority(
         &self,
         level: usize,
         tombs_ratio: f64,
