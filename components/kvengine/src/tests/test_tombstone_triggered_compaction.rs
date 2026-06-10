@@ -145,20 +145,6 @@ fn install_layout(
     shard.refresh_estimated_size_and_entries();
 }
 
-fn find_dense_level(engine: &TestEngine, gc_safe_point: u64) -> Option<(usize, f64)> {
-    engine
-        .get_shard(1)
-        .unwrap()
-        .find_tombstone_dense_level(gc_safe_point)
-}
-
-fn find_dense_l0(engine: &TestEngine, gc_safe_point: u64) -> Option<(u64, f64)> {
-    engine
-        .get_shard(1)
-        .unwrap()
-        .find_tombstone_dense_l0(gc_safe_point)
-}
-
 /// Run `Engine::pick_tombstone_l0_input_indices` against shard 1's current
 /// data.
 fn pick_l0_closure(engine: &TestEngine, seed_id: u64, unconverted: &[u64]) -> Option<Vec<usize>> {
@@ -180,8 +166,11 @@ fn test_tombstone_dense_level_basic() {
     let seed = build_sst_with_tombs(&engine, 101, 0, 200, 50, 2);
     let lower = build_sst_with_tombs(&engine, 102, 0, 20, 40, 0);
     install_layout(&engine, vec![], vec![(2, vec![seed]), (3, vec![lower])]);
-    let (level, tombs_ratio) =
-        find_dense_level(&engine, 200).expect("expected file-level tombstone hit");
+    let (level, tombs_ratio) = engine
+        .get_shard(1)
+        .unwrap()
+        .find_tombstone_dense_level(200)
+        .expect("expected file-level tombstone hit");
     assert_eq!(level, 2);
     assert!(
         tombs_ratio >= 0.3,
@@ -197,8 +186,11 @@ fn test_tombstone_dense_level_hits_when_lower_empty() {
     // side skips move-down so the merge actually drops tombstones.
     let seed = build_sst_with_tombs(&engine, 180, 0, 200, 50, 2);
     install_layout(&engine, vec![], vec![(2, vec![seed])]);
-    let (level, tombs_ratio) =
-        find_dense_level(&engine, 200).expect("expected file-level tombstone hit on empty-lower");
+    let (level, tombs_ratio) = engine
+        .get_shard(1)
+        .unwrap()
+        .find_tombstone_dense_level(200)
+        .expect("expected file-level tombstone hit on empty-lower");
     assert_eq!(level, 2);
     assert!(tombs_ratio >= 0.3);
 }
@@ -210,7 +202,13 @@ fn test_tombstone_dense_level_skips_when_max_ts_too_new() {
     let seed = build_sst_with_tombs(&engine, 110, 0, 200, 200, 2);
     let lower = build_sst_with_tombs(&engine, 111, 0, 20, 40, 0);
     install_layout(&engine, vec![], vec![(2, vec![seed]), (3, vec![lower])]);
-    assert!(find_dense_level(&engine, 100).is_none());
+    assert!(
+        engine
+            .get_shard(1)
+            .unwrap()
+            .find_tombstone_dense_level(100)
+            .is_none()
+    );
 }
 
 #[test]
@@ -220,7 +218,13 @@ fn test_tombstone_dense_level_skips_when_ratio_below_threshold() {
     let seed = build_sst_with_tombs(&engine, 120, 0, 400, 50, 4);
     let lower = build_sst_with_tombs(&engine, 121, 0, 20, 40, 0);
     install_layout(&engine, vec![], vec![(2, vec![seed]), (3, vec![lower])]);
-    assert!(find_dense_level(&engine, 100).is_none());
+    assert!(
+        engine
+            .get_shard(1)
+            .unwrap()
+            .find_tombstone_dense_level(100)
+            .is_none()
+    );
 }
 
 #[test]
@@ -231,7 +235,13 @@ fn test_tombstone_dense_level_overlap_bloat_skip() {
     let seed = build_sst_with_tombs(&engine, 150, 0, 60, 50, 2);
     let lower = build_huge_lower_ssts(&engine, 151);
     install_layout(&engine, vec![], vec![(2, vec![seed]), (3, lower)]);
-    assert!(find_dense_level(&engine, 100).is_none());
+    assert!(
+        engine
+            .get_shard(1)
+            .unwrap()
+            .find_tombstone_dense_level(100)
+            .is_none()
+    );
 }
 
 #[test]
@@ -242,7 +252,13 @@ fn test_tombstone_dense_level_skips_when_seed_overlaps_only_with_huge_lower() {
     let seed = build_sst_with_tombs(&engine, 170, 0, 60, 50, 1);
     let lower = build_huge_lower_ssts(&engine, 171);
     install_layout(&engine, vec![], vec![(2, vec![seed]), (3, lower)]);
-    assert!(find_dense_level(&engine, 100).is_none());
+    assert!(
+        engine
+            .get_shard(1)
+            .unwrap()
+            .find_tombstone_dense_level(100)
+            .is_none()
+    );
 }
 
 #[test]
@@ -263,7 +279,11 @@ fn test_tombstone_dense_level_only_scans_last_minus_one() {
             (3, vec![lower_l3a, lower_l3b]),
         ],
     );
-    let (level, tombs_ratio) = find_dense_level(&engine, 100).expect("expected hit");
+    let (level, tombs_ratio) = engine
+        .get_shard(1)
+        .unwrap()
+        .find_tombstone_dense_level(100)
+        .expect("expected hit");
     assert_eq!(level, 2, "only L_last-1 is scanned");
     assert!(tombs_ratio >= 0.3);
 }
@@ -280,7 +300,13 @@ fn test_tombstone_dense_level_skips_l1_only_tombstone_heavy() {
         vec![],
         vec![(1, vec![seed_l1]), (2, vec![lower_l2]), (3, vec![lower_l3])],
     );
-    assert!(find_dense_level(&engine, 100).is_none());
+    assert!(
+        engine
+            .get_shard(1)
+            .unwrap()
+            .find_tombstone_dense_level(100)
+            .is_none()
+    );
 }
 
 #[test]
@@ -297,7 +323,11 @@ fn test_tombstone_dense_level_excludes_last_level() {
     let seed = build_sst_with_tombs(&engine, 130, 0, 200, 50, 2);
     install_layout(&engine, vec![], vec![(last_level, vec![seed])]);
     assert!(
-        find_dense_level(&engine, 100).is_none(),
+        engine
+            .get_shard(1)
+            .unwrap()
+            .find_tombstone_dense_level(100)
+            .is_none(),
         "L_last must be excluded so we never run L1Plus with no next level"
     );
 }
@@ -305,7 +335,13 @@ fn test_tombstone_dense_level_excludes_last_level() {
 #[test]
 fn test_tombstone_dense_level_no_hit_when_layout_empty() {
     let engine = new_engine_with_ratio(0.3);
-    assert!(find_dense_level(&engine, 100).is_none());
+    assert!(
+        engine
+            .get_shard(1)
+            .unwrap()
+            .find_tombstone_dense_level(100)
+            .is_none()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -367,7 +403,11 @@ fn test_tombstone_dense_l0_basic() {
     // 50% tombstones, max_ts <= safe_point.
     let l0 = build_l0_with_tombs(&engine, 201, 0, 200, 50, 2);
     install_layout(&engine, vec![l0], vec![]);
-    let (file_id, ratio) = find_dense_l0(&engine, 100).expect("expected L0 tombstone hit");
+    let (file_id, ratio) = engine
+        .get_shard(1)
+        .unwrap()
+        .find_tombstone_dense_l0(100)
+        .expect("expected L0 tombstone hit");
     assert_eq!(file_id, 201);
     assert!(ratio >= 0.3);
 }
@@ -380,7 +420,11 @@ fn test_tombstone_dense_l0_picks_densest_across_files() {
     let l0_b = build_l0_with_tombs(&engine, 231, 500, 700, 50, 2); // 50%
     let l0_c = build_l0_with_tombs(&engine, 232, 1000, 1200, 50, 1); // 100%
     install_layout(&engine, vec![l0_a, l0_b, l0_c], vec![]);
-    let (file_id, ratio) = find_dense_l0(&engine, 100).expect("expected hit");
+    let (file_id, ratio) = engine
+        .get_shard(1)
+        .unwrap()
+        .find_tombstone_dense_l0(100)
+        .expect("expected hit");
     assert_eq!(file_id, 232);
     assert!(ratio > 0.9);
 }
@@ -391,7 +435,13 @@ fn test_tombstone_dense_l0_skips_when_max_ts_too_new() {
     // max_ts=200 > gc_safe_point=100.
     let l0 = build_l0_with_tombs(&engine, 210, 0, 200, 200, 2);
     install_layout(&engine, vec![l0], vec![]);
-    assert!(find_dense_l0(&engine, 100).is_none());
+    assert!(
+        engine
+            .get_shard(1)
+            .unwrap()
+            .find_tombstone_dense_l0(100)
+            .is_none()
+    );
 }
 
 #[test]
@@ -400,13 +450,25 @@ fn test_tombstone_dense_l0_skips_when_ratio_below_threshold() {
     // 25% tombstones, below the 40% threshold.
     let l0 = build_l0_with_tombs(&engine, 220, 0, 400, 50, 4);
     install_layout(&engine, vec![l0], vec![]);
-    assert!(find_dense_l0(&engine, 100).is_none());
+    assert!(
+        engine
+            .get_shard(1)
+            .unwrap()
+            .find_tombstone_dense_l0(100)
+            .is_none()
+    );
 }
 
 #[test]
 fn test_tombstone_dense_l0_no_hit_when_empty() {
     let engine = new_engine_with_ratio(0.3);
-    assert!(find_dense_l0(&engine, 100).is_none());
+    assert!(
+        engine
+            .get_shard(1)
+            .unwrap()
+            .find_tombstone_dense_l0(100)
+            .is_none()
+    );
 }
 
 #[test]
