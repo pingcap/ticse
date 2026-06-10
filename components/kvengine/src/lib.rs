@@ -21,6 +21,7 @@ pub mod compaction;
 mod concat_iterator;
 pub mod config;
 pub mod config_manager;
+mod disk_sync_progress;
 pub use config::{
     Config as KvEngineConfig, MEM_TABLE_MAX_SIZE as KV_ENGINE_MEM_TABLE_MAX_SIZE,
     PerKeyspaceConfig as KvEnginePerKeyspaceConfig,

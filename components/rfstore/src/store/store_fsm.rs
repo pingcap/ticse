@@ -397,6 +397,15 @@ impl RaftBatchSystem {
             rf_wal_dir.unwrap().to_path_buf(),
             path_in_diff_mount_point(rfdb_dir_str, rf_wal_dir_str)
                 .then(|| rfdb_dir.unwrap().to_path_buf()),
+            engines
+                .kv
+                .local_disk_sync_progress_targets()
+                .into_iter()
+                .filter(|(dir, _)| {
+                    path_in_diff_mount_point(rfdb_dir.unwrap(), dir)
+                        && path_in_diff_mount_point(rf_wal_dir.unwrap(), dir)
+                })
+                .collect(),
             workers.fail_fast_check_worker.clone(),
             last_raft_append_success_at_millis.clone(),
         )?;

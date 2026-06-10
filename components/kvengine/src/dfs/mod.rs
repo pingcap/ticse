@@ -46,6 +46,7 @@ use tokio::runtime::Runtime;
 
 use crate::{
     IoContext,
+    disk_sync_progress::record_local_dir_sync_success,
     table::{
         TxnChunk,
         blobtable::blobtable::BlobTable,
@@ -710,6 +711,7 @@ impl Dfs for LocalFs {
         }
         std::fs::rename(&tmp_file_name, local_file_name)?;
         file_system::sync_dir(&self.dir)?;
+        record_local_dir_sync_success(&self.dir);
         KVENGINE_DFS_THROUGHPUT
             .local
             .put

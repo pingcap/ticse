@@ -20,6 +20,7 @@ use schema::schema::StorageClass;
 use crate::{
     FileMeta, IoContext, dfs,
     dfs::{Dfs, FileType},
+    disk_sync_progress::record_local_dir_sync_success,
     ia::{
         manager::{IaManager, ReadAt},
         types::{FileSegmentIdent, FileSegmentPosition, TABLE_META_LOCAL_FILE_SUFFIX},
@@ -506,6 +507,9 @@ impl IaFile {
         f.write_all(data).table_ctx(file_id, "write_tmp")?;
         f.sync_data().table_ctx(file_id, "sync_tmp")?;
         fs::rename(&tmp_path, local_path).table_ctx(file_id, "rename")?;
+        if let Some(local_dir) = local_path.parent() {
+            record_local_dir_sync_success(local_dir);
+        }
         Ok(())
     }
 

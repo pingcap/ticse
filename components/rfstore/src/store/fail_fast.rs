@@ -35,6 +35,7 @@ const PROBE_PAYLOAD: &[u8] = b"rfstore disk fail fast probe";
 enum ProbeKind {
     RaftWal,
     RaftData,
+    Kv,
 }
 
 impl ProbeKind {
@@ -42,6 +43,7 @@ impl ProbeKind {
         match self {
             Self::RaftWal => "raft_wal",
             Self::RaftData => "raft_data",
+            Self::Kv => "kv",
         }
     }
 
@@ -49,6 +51,7 @@ impl ProbeKind {
         match self {
             Self::RaftWal => ".raft_wal_fail_fast_probe.tmp",
             Self::RaftData => ".raft_data_fail_fast_probe.tmp",
+            Self::Kv => ".kv_fail_fast_probe.tmp",
         }
     }
 
@@ -56,6 +59,7 @@ impl ProbeKind {
         match self {
             Self::RaftWal => "disk_probe_stuck_raft_wal",
             Self::RaftData => "disk_probe_stuck_raft_data",
+            Self::Kv => "disk_probe_stuck_kv",
         }
     }
 
@@ -63,6 +67,7 @@ impl ProbeKind {
         match self {
             Self::RaftWal => "disk_probe_fail_fast_raft_wal",
             Self::RaftData => "disk_probe_fail_fast_raft_data",
+            Self::Kv => "disk_probe_fail_fast_kv",
         }
     }
 }
@@ -237,6 +242,7 @@ impl FailFastMonitor {
         cfg: Arc<VersionTrack<Config>>,
         raft_wal_probe_dir: PathBuf,
         raft_data_probe_dir: Option<PathBuf>,
+        kv_probe_dirs: Vec<(PathBuf, Arc<AtomicU64>)>,
         check_worker: Worker,
         last_raft_append_success_at_millis: Arc<AtomicU64>,
     ) -> std::io::Result<Self> {
@@ -249,6 +255,13 @@ impl FailFastMonitor {
         if let Some(dir) = raft_data_probe_dir {
             targets.push(ProbeTarget::new(ProbeKind::RaftData, dir, None));
         }
+        targets.extend(
+            kv_probe_dirs
+                .into_iter()
+                .map(|(dir, last_sync_success_at_millis)| {
+                    ProbeTarget::new(ProbeKind::Kv, dir, Some(last_sync_success_at_millis))
+                }),
+        );
 
         let (probe_thread_handle, probe_thread_exit_rx) = spawn_probe_thread(
             "rfstore-fail-fast-probe",
@@ -274,7 +287,7 @@ impl FailFastMonitor {
             {
                 logger::panic_after_best_effort_flush(
                     FAIL_FAST_LOG_FLUSH_TIMEOUT,
-                    "fail-fast: rfstore self-killed due to raft disk unavailability",
+                    "fail-fast: rfstore self-killed due to storage disk unavailability",
                 );
             }
         });

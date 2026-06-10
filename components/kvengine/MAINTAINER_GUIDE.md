@@ -1142,11 +1142,18 @@ Why:
 - File ids are allocated by an IdAllocator shared across components.
 - Local directories can be multiple; files are distributed by hash.
 - Global file lock prevents multiple engines from opening the same dir.
+- rfstore fail-fast tracks local-disk forward progress per registered local dir,
+  not as one global kvengine signal.
+- Only sync-backed local write completions are allowed to feed that signal
+  today, mainly `LocalFs::create` and the local-file materialization paths used
+  by prepare and IA helpers.
 
 Why:
 
 - Distribution across dirs reduces single-disk contention;
 - File locking avoids destructive concurrent usage.
+- Per-dir progress avoids letting writes on one mounted disk mask a hang on a
+  different kvengine-mounted disk.
 
 ### 24.3 File Caches
 
