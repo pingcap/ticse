@@ -29,7 +29,7 @@ use tikv::storage::{
     txn::{CloudDeltaScanner, TxnEntry, TxnEntryScanner},
 };
 use tikv_util::{
-    box_err, debug, defer, error, info,
+    Either, box_err, debug, defer, error, info,
     sys::inspector::{ThreadInspector, self_thread_inspector},
     time::{Instant, Limiter},
     warn,
@@ -245,10 +245,24 @@ impl Initializer {
             // should be the whole region span instead of subscribed span,
             // because those locks will be shared between multiple Downstreams.
             let mut reader = CloudReader::new(snap.get_kvengine_snap().unwrap().clone(), false);
-            let (key_locks, has_remain) = reader.scan_locks(None, None, |_| true, 0)?;
+            let (key_locks, has_remain) =
+                reader.scan_locks_from_storage(None, None, |_| true, 0)?;
             assert!(!has_remain);
             let mut locks = BTreeMap::<Key, MiniLock>::new();
-            for (key, lock) in key_locks {
+            for (key, lock_or_shared) in key_locks {
+                let lock = match lock_or_shared {
+                    Either::Left(lock) => lock,
+                    Either::Right(_) => {
+                        // Resolver bootstrap only tracks locks that can delay
+                        // visibility of row-level data changes. Shared-lock
+                        // wrappers are intentionally ignored as a whole:
+                        // neither shared pessimistic nor shared prewrite
+                        // holders carry row values, and shared-lock
+                        // transactions do not use async-commit / 1PC to gate
+                        // CDC commit visibility.
+                        continue;
+                    }
+                };
                 // When `decode_lock`, only consider `Put` and `Delete`
                 if matches!(lock.lock_type, LockType::Put | LockType::Delete) {
                     let mini_lock = MiniLock::new(lock.ts, lock.txn_source);

@@ -205,6 +205,11 @@ GC worker thread.
 Schema worker thread.
 - `SchemaRunner` checks schema files and storage class metadata.
 - It can request region splits or storage class updates.
+- Storage-class transition completion is normally event driven: after apply
+  finishes the storage-class change set, the apply side notifies
+  `SchemaRunner`; proposal callback errors also notify the runner so false
+  inflight entries are removed. The runner's timer is only a low-frequency
+  stuck-transition guard.
 
 Rationale for this layout.
 - Raft loops must stay fast and are isolated from IO and heavy background work.
@@ -572,6 +577,12 @@ Why meta lives in rfengine.
 ## Custom raft log format
 Custom raft logs encode user data operations efficiently.
 They avoid extra lookups and minimize apply overhead.
+The physical header is `type(1) | reserved(1) | entries`; the second byte is
+reserved and currently not validated or negotiated. Rolling-upgrade safety
+therefore relies on the feature gate preventing newly introduced type bytes
+from being emitted before every apply node understands them.
+Type ids are append only once assigned. In particular, type id `11` is
+reserved because older builds used it for `TYPE_TRIGGER_MAJOR_COMPACTION`.
 
 `CustomRaftLogType` highlights.
 - Prewrite and PessimisticLock write to `LOCK_CF`.
@@ -580,6 +591,10 @@ They avoid extra lookups and minimize apply overhead.
 - OnePc combines prewrite and commit semantics.
 - EngineMeta carries kvengine change sets.
 - ResolveLock applies commit or rollback for a batch.
+- SharedLockModifies / SharedLockWritePut / SharedLockLockPut /
+  SharedLockLockDelete encode direct write-CF and lock-CF updates for
+  shared-lock lifecycle requests whose holder-level lock changes cannot be
+  represented by the older compact commit/rollback shortcuts.
 - SwitchMemTable forces memtable switching by size.
 - TriggerTrimOverBound triggers range trimming based on shard bounds.
 - TxnFileRef applies transaction file references.
@@ -588,6 +603,23 @@ Why custom logs exist.
 - MVCC operations are hot and need minimal overhead in apply.
 - The log format is compact and avoids repeated parsing of RaftCmdRequest.
 - It allows per entry direct iteration over payload data.
+- Shared-lock support extends this scheme without abandoning the fast path:
+  normal exclusive commit/rollback still use the existing compact encodings,
+  while shared-lock holder updates fall back to explicit replay records that
+  let apply rewrite a lock blob in place instead of assuming delete-only lock
+  changes.
+- The cloud builder intentionally keeps this provenance batch-level only. For
+  request types whose compact encodings cannot represent shared-lock holder
+  updates, a request marked `shared_lock_lifecycle` is emitted as
+  `SharedLockModifies`; otherwise the older compact encodings remain untouched.
+  Pessimistic-lock acquire uses the same flag to bypass in-memory lock writes,
+  but still replays through the normal pessimistic-lock custom log.
+- Apply therefore has to preserve normal MVCC behavior even when a mixed batch
+  replays an ordinary commit entry through `SharedLockModifies`, especially for
+  long-value `WriteType::Put` records whose default-CF payload already exists.
+  For a given key, any `WritePut` replay item must appear before lock-CF
+  updates in the same custom log so this fallback can still read the original
+  lock state deterministically.
 
 ## Transaction file flow and locks
 Transaction files are handled through the `TxnFileRef` custom log type.
@@ -821,7 +853,7 @@ Peer maintenance tick (`PEER_TICK_MAINTENANCE`).
 - Sends `ApplyMsg::Maintenance` to the applier.
 - Shrinks the lock cache to control memory usage.
 - Triggers memtable switching when size thresholds are met.
-- Calls `check_gc_tombstones` to request compaction if safe.
+- Calls `check_gc_compaction` to request compaction if safe.
 
 Memtable switching rationale.
 - Memtable size is only known on the apply side.
@@ -838,6 +870,24 @@ rfstore integrates with encryption for user data.
 
 Encryption flow.
 - A per shard encryption key can be stored in shard properties.
+- The runtime currently supports two on-disk property formats:
+  - legacy `ENCRYPTION_KEY`
+  - CMEK/keyspace-aware `ENCRYPTION_META_KEY`
+- Mixed-mode metadata is intentionally avoided for now:
+  - shard/snapshot state should carry only one encryption property format
+  - if both properties appear unexpectedly, the runtime prefers
+    `ENCRYPTION_META_KEY` and warns
+  - the process latch is only a best-effort signal for enabling encryption on
+    new keyspaces; read/recovery paths still follow shard properties
+  - that signal comes from loaded shard properties or, at startup, from a
+    real-vendor global master key that seeds legacy mode
+- Split-time admission for still-plain regions is conservative:
+  - explicit CMEK intent comes from keyspace config carrying both `vendor` and
+    `cmek_id`
+  - if the global master key is backed by a real KMS vendor, plain regions are
+    treated as legacy-preferred and split rejects new CMEK intent
+  - if split intent disagrees with the current process latch, the split stops
+    instead of silently switching formats
 - `ProposalContext::ENCRYPTED` marks entries to be encrypted on proposal.
 - Encrypted entries are decrypted in `util::parse_raft_cmd`.
 - Custom logs that are metadata only are not encrypted.
@@ -891,6 +941,18 @@ Storage class update flow.
 - A change set is built with `STORAGE_CLASS_KEY` property.
 - The proposal is sent to the leader via `StoreMsg::GenerateEngineChangeSet`.
 - On apply, kvengine reloads files for the target storage class.
+- Storage-class updates are admitted by the single-threaded schema worker before
+  proposing. Split requests do not consume this region cap. If the cap is full,
+  the schema task records the full pending region context. The worker does not
+  wait for proposal callbacks after submit; callback errors such as missing
+  regions schedule `SchemaTask::StorageClassTransitionProposeFailed` so fake
+  inflight entries are removed immediately. When apply finishes an admitted
+  storage-class change, the apply side schedules
+  `SchemaTask::StorageClassTransitionApplied`; the schema worker confirms the
+  target spec, removes the transiting entry, and immediately drains pending
+  regions. The worker keeps a local transiting-region map, so duplicate tasks
+  for the same region are skipped. A low-frequency timer remains only as a
+  stuck-slot guard and removes entries when the configured wait timeout expires.
 
 Why schema checks live in rfstore.
 - Schema overlap can require region splits at the Raft layer.

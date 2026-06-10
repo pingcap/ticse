@@ -1,10 +1,41 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use kvengine::{EXTRA_CF, LOCK_CF, UserMeta, WRITE_CF};
-use txn_types::{Key, Lock, OldValue, TimeStamp, Value, Write, WriteType};
+use raftstore::store::TxnExt;
+use tikv_util::Either;
+use txn_types::{Key, Lock, LockOrSharedLocks, OldValue, TimeStamp, Value, Write, WriteType};
 
-use crate::storage::mvcc::{Result, TxnCommitRecord, metrics::EXTRA_CF_SCAN_ITERATIONS};
+use crate::storage::{
+    kv::Error as KvError,
+    mvcc::{ErrorInner, Result, TxnCommitRecord, metrics::EXTRA_CF_SCAN_ITERATIONS},
+};
+
+// Context for scanning in-memory pessimistic locks.
+#[derive(Clone)]
+pub struct InMemoryLockContext {
+    pub txn_ext: Arc<TxnExt>,
+    pub term: u64,
+    pub version: u64,
+}
+
+fn validate_extra_key_matches_raw_key(raw_key: &[u8], extra_key: &[u8]) -> Result<()> {
+    if extra_key.len() == raw_key.len() + 8 {
+        return Ok(());
+    }
+
+    Err(ErrorInner::Other(box_err!(
+        "key prefix violation implies possible interleaving in EXTRA CF: expected raw_key({} bytes) + timestamp(8 bytes) = {} bytes, found {} bytes, raw_key: {}, found key: {}",
+        raw_key.len(),
+        raw_key.len() + 8,
+        extra_key.len(),
+        log_wrappers::Value::key(raw_key),
+        log_wrappers::Value::value(extra_key)
+    ))
+    .into())
+}
 
 pub struct CloudReader {
     snapshot: kvengine::SnapAccess,
@@ -176,35 +207,36 @@ impl CloudReader {
         let mut iterations = 0usize;
         // Raw keys can interleave in the EXTRA CF.
         // This loop handles it well by checking the prefix and the length match.
-        // TODO: due to raw_key interleaving, the scan may face critical performance
-        // degradation in extreme cases, e.g., a lot of keys share the same
-        // prefix. We rely on the fix of the interleaving issue to solve this problem.
+        // NOTE: raw keys in EXTRA CF must not interleave. This depends on the
+        // property that all TiDB keys are mem-comparable, i.e. their order won't change
+        // when appending a ts. In other words, no key can be a prefix of
+        // another key.
         while extra_iter.valid() && extra_iter.key().starts_with(&raw_key) {
-            if extra_iter.key().len() == raw_key.len() + 8 {
-                let um = UserMeta::from_slice(extra_iter.user_meta());
-                let record_start_ts = TimeStamp::new(um.start_ts);
-                iterations += 1;
+            validate_extra_key_matches_raw_key(&raw_key, extra_iter.key())?;
 
-                // Priority 1: Check for self-rollback (exact match)
-                // Note: Self-rollback does not necessarily precede newer writes
-                if let Some(target_start_ts) = start_ts
-                    && um.is_rollback()
-                    && record_start_ts == target_start_ts
-                {
+            let um = UserMeta::from_slice(extra_iter.user_meta());
+            let record_start_ts = TimeStamp::new(um.start_ts);
+            iterations += 1;
+
+            // Priority 1: Check for self-rollback (exact match)
+            // Note: Self-rollback does not necessarily precede newer writes
+            if let Some(target_start_ts) = start_ts
+                && um.is_rollback()
+                && record_start_ts == target_start_ts
+            {
+                EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
+                // Cache iterator for potential reuse
+                self.cached_extra_cf_iter = Some(extra_iter);
+                return Ok(Some(um));
+            }
+
+            // Priority 2: Check for newer conflicts (only `Op_Lock` records, not Rollbacks)
+            if let Some(threshold) = max_allowed_write {
+                if !um.is_rollback() && um.commit_ts > threshold.into_inner() {
                     EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
                     // Cache iterator for potential reuse
                     self.cached_extra_cf_iter = Some(extra_iter);
                     return Ok(Some(um));
-                }
-
-                // Priority 2: Check for newer conflicts (only `Op_Lock` records, not Rollbacks)
-                if let Some(threshold) = max_allowed_write {
-                    if !um.is_rollback() && um.commit_ts > threshold.into_inner() {
-                        EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
-                        // Cache iterator for potential reuse
-                        self.cached_extra_cf_iter = Some(extra_iter);
-                        return Ok(Some(um));
-                    }
                 }
             }
             extra_iter.next();
@@ -230,9 +262,13 @@ impl CloudReader {
         })
     }
 
-    pub fn load_lock(&mut self, key: &Key) -> Result<Option<Lock>> {
+    pub fn load_lock(&mut self, key: &Key) -> Result<Option<LockOrSharedLocks>> {
         let raw_key = key.to_raw().unwrap();
-        let item = self.snapshot.get(LOCK_CF, &raw_key, 0);
+        self.load_lock_with_raw_key(&raw_key)
+    }
+
+    pub fn load_lock_with_raw_key(&mut self, raw_key: &[u8]) -> Result<Option<LockOrSharedLocks>> {
+        let item = self.snapshot.get(LOCK_CF, raw_key, 0);
         self.statistics.lock.get += 1;
         self.statistics.lock.flow_stats.read_keys += 1;
         self.statistics.lock.flow_stats.read_bytes += item.value_len();
@@ -241,8 +277,7 @@ impl CloudReader {
         if item.value_len() == 0 {
             return Ok(None);
         }
-        let lock = Lock::parse(item.get_value())?;
-        Ok(Some(lock))
+        Ok(Some(txn_types::parse_lock(item.get_value())?))
     }
 
     #[maybe_async::both]
@@ -358,23 +393,11 @@ impl CloudReader {
         Ok(OldValue::None)
     }
 
-    /// Scan locks that satisfies `filter(lock)` returns true, from the given
-    /// start key `start`. At most `limit` locks will be returned. If
-    /// `limit` is set to `0`, it means unlimited.
-    ///
-    /// The return type is `(locks, is_remain)`. `is_remain` indicates whether
-    /// there MAY be remaining locks that can be scanned.
-    pub fn scan_locks<F>(
+    fn create_lock_iter_on_range(
         &mut self,
         start: Option<&Key>,
         end: Option<&Key>,
-        filter: F,
-        limit: usize,
-    ) -> Result<(Vec<(Key, Lock)>, bool)>
-    where
-        F: Fn(&Lock) -> bool,
-    {
-        let mut locks = vec![];
+    ) -> Result<kvengine::read::Iterator> {
         let mut lock_iter =
             self.snapshot
                 .new_iterator(LOCK_CF, false, false, None, self.fill_cache);
@@ -392,9 +415,50 @@ impl CloudReader {
             self.statistics.lock.seek += 1;
         }
         self.statistics.lock.seek_tombstone += lock_iter.take_skipped_tombstones();
+        Ok(lock_iter)
+    }
+
+    fn lock_or_shared_locks_len(lock_or_shared_locks: &LockOrSharedLocks) -> usize {
+        match lock_or_shared_locks {
+            Either::Left(_) => 1,
+            Either::Right(shared_locks) => shared_locks.len(),
+        }
+    }
+
+    fn truncate_lock_or_shared_locks(lock_or_shared_locks: &mut LockOrSharedLocks, limit: usize) {
+        if let Either::Right(shared_locks) = lock_or_shared_locks {
+            shared_locks.truncate_to(limit);
+        }
+    }
+
+    /// Scan locks that satisfies `filter(lock)` returns true, from the given
+    /// start key `start`. At most `limit` locks will be returned. If
+    /// `limit` is set to `0`, it means unlimited.
+    ///
+    /// Note: This only scans locks persisted in storage (LOCK_CF), not
+    /// in-memory pessimistic locks. Use `SnapshotReader::scan_locks` for
+    /// scanning both.
+    ///
+    /// The return type is `(locks, is_remain)`. `is_remain` indicates whether
+    /// there MAY be remaining locks that can be scanned.
+    pub fn scan_locks_from_storage<F>(
+        &mut self,
+        start: Option<&Key>,
+        end: Option<&Key>,
+        filter: F,
+        limit: usize,
+    ) -> Result<(Vec<(Key, LockOrSharedLocks)>, bool)>
+    where
+        F: Fn(&Lock) -> bool,
+    {
+        let mut locks = vec![];
+        let mut lock_count = 0usize;
+        let mut lock_iter = self.create_lock_iter_on_range(start, end)?;
         let mut is_remain = false;
         while lock_iter.valid() {
             let key = Key::from_raw(lock_iter.key());
+            self.statistics.lock.flow_stats.read_keys += 1;
+            self.statistics.lock.flow_stats.read_bytes += key.len();
             if let Some(end) = end {
                 if key >= *end {
                     is_remain = false;
@@ -402,23 +466,154 @@ impl CloudReader {
                 }
             }
             let val = lock_iter.val();
-            self.statistics.lock.next += 1;
-            self.statistics.lock.flow_stats.read_keys += 1;
             self.statistics.lock.flow_stats.read_bytes += val.len();
-            self.statistics.lock.processed_keys += 1;
-            let lock = Lock::parse(val)?;
-            if filter(&lock) {
-                locks.push((key, lock));
-                if limit > 0 && locks.len() == limit {
-                    is_remain = true;
-                    break;
+            let mut lock_or_shared_locks = txn_types::parse_lock(val)?;
+            match &mut lock_or_shared_locks {
+                Either::Left(lock) => {
+                    if filter(lock) {
+                        lock_count += 1;
+                        locks.push((key, lock_or_shared_locks));
+                    }
+                }
+                Either::Right(shared_locks) => {
+                    shared_locks.filter_shared_locks(|lock| filter(lock))?;
+                    if !shared_locks.is_empty() {
+                        if limit > 0 {
+                            let remaining = limit.saturating_sub(lock_count);
+                            if remaining == 0 {
+                                is_remain = true;
+                                break;
+                            }
+                            if shared_locks.len() > remaining {
+                                shared_locks.truncate_to(remaining);
+                                is_remain = true;
+                            }
+                        }
+                        lock_count += shared_locks.len();
+                        locks.push((key, lock_or_shared_locks));
+                    }
                 }
             }
+            if limit > 0 && lock_count >= limit {
+                is_remain = true;
+                break;
+            }
             lock_iter.next();
+            self.statistics.lock.next += 1;
             self.statistics.lock.next_tombstone += lock_iter.take_skipped_tombstones();
         }
+        self.statistics.lock.processed_keys += lock_count;
         self.statistics.total_size += lock_iter.take_iter_stats().total_size;
         Ok((locks, is_remain))
+    }
+
+    /// Scans locks from both storage and optionally in-memory pessimistic
+    /// locks.
+    pub fn scan_locks<F>(
+        &mut self,
+        in_memory_lock_ctx: Option<InMemoryLockContext>,
+        start: Option<&Key>,
+        end: Option<&Key>,
+        filter: F,
+        limit: usize,
+    ) -> Result<(Vec<(Key, LockOrSharedLocks)>, bool)>
+    where
+        F: Fn(&Lock) -> bool,
+    {
+        let (memory_locks, memory_has_remain) = match in_memory_lock_ctx {
+            Some(ctx) => {
+                let locks = ctx.txn_ext.pessimistic_locks.read();
+                locks
+                    .check_term_version_status(ctx.term, ctx.version)
+                    .map_err(|e| KvError::from(e))?;
+
+                // Pass filter directly to scan_locks to avoid scanning unnecessary locks.
+                // The filter is adapted to work with PessimisticLock by converting to Lock.
+                locks.scan_locks(start, end, |_key, lock| filter(&lock.to_lock()), limit)
+            }
+            None => (Vec::new(), false),
+        };
+
+        if memory_locks.is_empty() {
+            return self.scan_locks_from_storage(start, end, filter, limit);
+        }
+
+        let (storage_locks, storage_has_remain) =
+            self.scan_locks_from_storage(start, end, &filter, limit)?;
+
+        let capacity = if limit == 0 {
+            memory_locks.len().saturating_add(storage_locks.len())
+        } else {
+            limit.min(memory_locks.len().saturating_add(storage_locks.len()))
+        };
+        let mut locks = Vec::with_capacity(capacity);
+        let mut lock_count = 0usize;
+        let mut memory_iter = memory_locks
+            .into_iter()
+            .map(|(key, lock)| (key, Either::Left(lock)))
+            .peekable();
+        let mut storage_iter = storage_locks.into_iter().peekable();
+        let mut memory_pair = memory_iter.next();
+        let mut storage_pair = storage_iter.next();
+
+        let has_remain = loop {
+            let mut next_pair = match (memory_pair.as_ref(), storage_pair.as_ref()) {
+                (Some((memory_key, _)), Some((storage_key, _))) => {
+                    if storage_key <= memory_key {
+                        let next_key = storage_pair.take().unwrap();
+                        storage_pair = storage_iter.next();
+                        next_key
+                    } else {
+                        let next_key = memory_pair.take().unwrap();
+                        memory_pair = memory_iter.next();
+                        next_key
+                    }
+                }
+                (Some(_), None) => {
+                    let next_key = memory_pair.take().unwrap();
+                    memory_pair = memory_iter.next();
+                    next_key
+                }
+                (None, Some(_)) => {
+                    let next_key = storage_pair.take().unwrap();
+                    storage_pair = storage_iter.next();
+                    next_key
+                }
+                (None, None) => break memory_has_remain || storage_has_remain,
+            };
+            // The same key could exist in both memory and storage when there is ongoing
+            // leader transfer, split or merge on this region. In this case, duplicated
+            // keys should be ignored.
+            if locks.last().is_some_and(|(key, _)| key == &next_pair.0) {
+                continue;
+            }
+
+            let next_count = Self::lock_or_shared_locks_len(&next_pair.1);
+            if next_count == 0 {
+                continue;
+            }
+            if limit > 0 {
+                let remaining = limit.saturating_sub(lock_count);
+                if remaining == 0 {
+                    break true;
+                }
+                if next_count > remaining {
+                    Self::truncate_lock_or_shared_locks(&mut next_pair.1, remaining);
+                    locks.push(next_pair);
+                    break true;
+                }
+            }
+
+            lock_count += next_count;
+            locks.push(next_pair);
+            if limit > 0 && lock_count >= limit {
+                break memory_pair.is_some()
+                    || storage_pair.is_some()
+                    || memory_has_remain
+                    || storage_has_remain;
+            }
+        };
+        Ok((locks, has_remain))
     }
 
     /// Returns an arbitrary write that is newer than `ts`, or None if no such
@@ -465,7 +660,7 @@ impl CloudReader {
         Ok(None)
     }
 
-    pub fn get_extras(&mut self, key: &Key) -> Vec<(TimeStamp, Write)> {
+    pub fn get_extras(&mut self, key: &Key) -> Result<Vec<(TimeStamp, Write)>> {
         let raw_key = key.to_raw().unwrap();
         let mut writes = vec![];
         let mut extra_iter = self
@@ -476,18 +671,18 @@ impl CloudReader {
             if !extra_iter.key().starts_with(&raw_key) {
                 break;
             }
-            if extra_iter.key().len() == raw_key.len() + 8 {
-                let um = UserMeta::from_slice(extra_iter.user_meta());
-                let (ts, write_type) = if um.is_rollback() {
-                    (um.start_ts, WriteType::Rollback)
-                } else {
-                    (um.commit_ts, WriteType::Lock)
-                };
-                writes.push((ts.into(), Write::new(write_type, um.start_ts.into(), None)));
-            }
+            validate_extra_key_matches_raw_key(&raw_key, extra_iter.key())?;
+
+            let um = UserMeta::from_slice(extra_iter.user_meta());
+            let (ts, write_type) = if um.is_rollback() {
+                (um.start_ts, WriteType::Rollback)
+            } else {
+                (um.commit_ts, WriteType::Lock)
+            };
+            writes.push((ts.into(), Write::new(write_type, um.start_ts.into(), None)));
             extra_iter.next();
         }
-        writes
+        Ok(writes)
     }
 
     pub fn take_statistics(&mut self) -> tikv_kv::Statistics {

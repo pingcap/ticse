@@ -415,13 +415,14 @@ fn test_apply_observer() {
         &shard_cs,
         kvengine.opts.clone(),
         &kvengine.get_master_key(),
+        kvengine.get_encryption_key_manager(),
     ));
     for i in 0..10 {
         let start = i * 10;
         client.put_kv(start..start + 10, i_to_key, i_to_val);
     }
     let recoverer = rfstore::store::RecoverHandler::new(rfengine.clone());
-    let mut apply_ctx = ApplyContext::new(kvengine.clone(), None, None);
+    let mut apply_ctx = ApplyContext::new(kvengine.clone(), None, None, None);
 
     let (tx, rx) = tikv_util::mpsc::unbounded();
     let runtime = cluster.get_dfs().unwrap().get_runtime().handle().clone();

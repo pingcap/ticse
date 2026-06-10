@@ -10,6 +10,7 @@ use std::{
 };
 
 use dashmap::DashMap;
+use slog_global::warn;
 use tikv_util::{config::ReadableDuration, defer, sys::SysQuota, time::Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
@@ -37,13 +38,12 @@ impl Default for CoprocessorLimiterConfig {
 }
 
 impl CoprocessorLimiterConfig {
-    pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+    pub fn validate(&mut self) -> Result<(), Box<dyn Error>> {
         if !self.global_concurrency_factor.is_finite() || self.global_concurrency_factor <= 0.0 {
             return Err("global concurrency factor must be finite and greater than 0".into());
         }
-        if !self.keyspace_concurrency_factor.is_finite() || self.keyspace_concurrency_factor <= 0.0
-        {
-            return Err("keyspace concurrency factor must be finite and greater than 0".into());
+        if !self.keyspace_concurrency_factor.is_finite() {
+            return Err("keyspace concurrency factor must be finite".into());
         }
         if !self.vector_index_concurrency_factor.is_finite()
             || self.vector_index_concurrency_factor <= 0.0
@@ -53,10 +53,20 @@ impl CoprocessorLimiterConfig {
         if self.global_concurrency_factor > 256.0 {
             return Err("global concurrency factor must be less than 256".into());
         }
-        if self.global_concurrency_factor < self.keyspace_concurrency_factor {
-            return Err(
-                "global concurrency factor must be greater than keyspace concurrency_factor".into(),
+        // An upgrade can land a new code default for keyspace that exceeds the
+        // OPS-overridden global, or legacy config can still set keyspace <= 0.
+        // Clamping instead of returning Err lets cop-worker keep starting; the
+        // WARN log flags the cluster so OPS can set an explicit keyspace
+        // override.
+        if self.keyspace_concurrency_factor > self.global_concurrency_factor
+            || self.keyspace_concurrency_factor <= 0.0
+        {
+            warn!(
+                "keyspace_concurrency_factor is non-positive or exceeds global_concurrency_factor, clamping";
+                "configured_keyspace" => self.keyspace_concurrency_factor,
+                "global" => self.global_concurrency_factor,
             );
+            self.keyspace_concurrency_factor = self.global_concurrency_factor;
         }
         Ok(())
     }
@@ -278,8 +288,63 @@ mod tests {
     use tikv_util::sys::SysQuota;
 
     use crate::worker_limiter::{
-        CompactionLimiterConfig, WorkerLimiter, WorkerType, WriteSstLimiterConfig,
+        CompactionLimiterConfig, CoprocessorLimiterConfig, WorkerLimiter, WorkerType,
+        WriteSstLimiterConfig,
     };
+
+    #[test]
+    fn test_coprocessor_limiter_validate_default_ok() {
+        let mut config = CoprocessorLimiterConfig::default();
+        let before = config.keyspace_concurrency_factor;
+        config.validate().unwrap();
+        assert_eq!(config.keyspace_concurrency_factor, before);
+    }
+
+    #[test]
+    fn test_coprocessor_limiter_validate_clamps_keyspace_above_global() {
+        // Reproduces issue #5172: OPS overrides global=8 but inherits the new keyspace
+        // default from code on upgrade. Old behavior: Err on startup. New
+        // behavior: clamp + log + count.
+        let mut config = CoprocessorLimiterConfig {
+            global_concurrency_factor: 8.0,
+            keyspace_concurrency_factor: 32.0,
+            vector_index_concurrency_factor: 1.0,
+        };
+        config.validate().unwrap();
+        assert_eq!(config.keyspace_concurrency_factor, 8.0);
+    }
+
+    #[test]
+    fn test_coprocessor_limiter_validate_clamp_zero_keyspace_concurrency_factor() {
+        let mut config = CoprocessorLimiterConfig {
+            global_concurrency_factor: 10.0,
+            keyspace_concurrency_factor: 0.0,
+            vector_index_concurrency_factor: 1.0,
+        };
+        config.validate().unwrap();
+        assert_eq!(config.keyspace_concurrency_factor, 10.0);
+    }
+
+    #[test]
+    fn test_coprocessor_limiter_validate_keeps_equal_factors() {
+        let mut config = CoprocessorLimiterConfig {
+            global_concurrency_factor: 8.0,
+            keyspace_concurrency_factor: 8.0,
+            vector_index_concurrency_factor: 1.0,
+        };
+        config.validate().unwrap();
+        assert_eq!(config.keyspace_concurrency_factor, 8.0);
+    }
+
+    #[test]
+    fn test_coprocessor_limiter_validate_rejects_global_over_cap() {
+        let mut config = CoprocessorLimiterConfig {
+            global_concurrency_factor: 300.0,
+            keyspace_concurrency_factor: 32.0,
+            vector_index_concurrency_factor: 1.0,
+        };
+        assert!(config.validate().is_err());
+    }
 
     #[derive(Default)]
     struct ConcurrencyCounter {

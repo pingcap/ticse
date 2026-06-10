@@ -202,6 +202,16 @@ impl TxnFile {
         (0, Value::new())
     }
 
+    pub fn contains_key(&self, key: InnerKey<'_>) -> bool {
+        if self.is_empty() || key < self.txn_ctx.lower_bound() || key >= self.txn_ctx.upper_bound()
+        {
+            return false;
+        }
+        self.chunks
+            .iter()
+            .any(|chunk| chunk.get_value(key).is_some())
+    }
+
     pub fn key_hash_exists(&self, key_hashes: &[u64]) -> bool {
         for chunk in &self.chunks {
             let hash_index = chunk.load_hash_index().unwrap();
@@ -763,13 +773,10 @@ impl TxnChunkInner {
             decryption_buf.resize(length, 0);
             self.file.read_at(decryption_buf, offset)?;
             let mut block = Vec::with_capacity(length + encryption_key.encryption_block_size());
-            encryption_key.decrypt(
-                decryption_buf,
-                self.file.id(),
-                offset as u32,
-                self.encryption_ver,
-                &mut block,
-            );
+            let encryption_key = encryption_key
+                .switch_if_header_mismatch(self.encryption_ver)
+                .unwrap();
+            encryption_key.decrypt(decryption_buf, self.file.id(), offset as u32, &mut block);
             Bytes::from(block)
         } else {
             self.file.read(offset, length)?
@@ -2307,7 +2314,7 @@ mod tests {
             let (_, val) = txn_file.get_value(key.as_ref(), &mut outer_owner);
             if i % 2 == 0 {
                 assert!(val.is_valid());
-                let lock = txn_types::Lock::parse(val.get_value()).unwrap();
+                let lock = txn_types::parse_non_shared_lock(val.get_value()).unwrap();
                 check_lock(&lock, i);
             } else {
                 assert!(!val.is_valid());
@@ -2320,7 +2327,7 @@ mod tests {
             let key = kb.i_to_inner_key(i);
             assert_eq!(iter.key(), key.as_ref());
             let val = iter.value();
-            let lock = txn_types::Lock::parse(val.get_value()).unwrap();
+            let lock = txn_types::parse_non_shared_lock(val.get_value()).unwrap();
             check_lock(&lock, i);
             i += 2;
             iter.next();
@@ -2523,6 +2530,7 @@ mod tests {
 
                     {
                         let (op, got_val) = txn_file.get_value(key.as_ref(), &mut outer_owner);
+                        prop_assert_eq!(txn_file.contains_key(key.as_ref()), got_val.is_valid());
                         if let Some(r) = chunk_ref.get_value(key.as_ref()) {
                             prop_assert!(got_val.is_valid());
                             prop_assert_eq!(got_val.get_value(), r.val.as_bytes());
@@ -2619,6 +2627,27 @@ mod tests {
                 expect
             );
         }
+    }
+
+    #[test]
+    fn test_txn_file_contains_key() {
+        let kb = new_key_builder();
+        let chunk = build_txn_chunk(0, 50, 1);
+        let id = TxnFileId::new(10, 1, 3);
+        let txn_ctx = TxnCtx::new(
+            UserMeta::new(3, 5).to_array().to_vec().into(),
+            Default::default(),
+            3,
+            kb.i_to_inner_key(10).as_ref(),
+            kb.i_to_inner_key(20).as_ref(),
+        );
+        let txn_file = TxnFile::new(id, vec![chunk], txn_ctx).unwrap();
+
+        assert!(txn_file.contains_key(kb.i_to_inner_key(10).as_ref()));
+        assert!(txn_file.contains_key(kb.i_to_inner_key(18).as_ref()));
+        assert!(!txn_file.contains_key(kb.i_to_inner_key(11).as_ref()));
+        assert!(!txn_file.contains_key(kb.i_to_inner_key(8).as_ref()));
+        assert!(!txn_file.contains_key(kb.i_to_inner_key(20).as_ref()));
     }
 
     #[derive(Debug, Clone)]

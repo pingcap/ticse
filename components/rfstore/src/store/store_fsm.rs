@@ -36,7 +36,7 @@ use pd_client::{
     PdClient,
     metrics::{
         STORE_ENGINE_MEM_QUOTA_GAUGE, STORE_ENGINE_MEM_SIZE_GAUGE_VEC, STORE_ENGINE_SIZE_GAUGE_VEC,
-        STORE_SIZE_GAUGE_VEC,
+        store_size_gauge_vec,
     },
 };
 use protobuf::Message;
@@ -47,7 +47,7 @@ use raftstore::{
         split_observer::SplitObserver,
     },
     store::{
-        RegionReadProgressRegistry,
+        LocksStatus, RegionReadProgressRegistry,
         local_metrics::{RaftMetrics, TimeTracker},
         util::{self, is_initial_msg, is_region_initialized},
     },
@@ -231,10 +231,14 @@ impl RaftBatchSystem {
             .pending_capacity(256)
             .create()
             .lazy_build(schema_worker_name);
-        let schema_runner =
-            SchemaRunner::new(meta.get_id(), engines.kv.clone(), self.router.clone());
-        schema_worker.start(schema_runner);
         let schema_scheduler = schema_worker.scheduler();
+        let schema_runner = SchemaRunner::new(
+            meta.get_id(),
+            engines.kv.clone(),
+            self.router.clone(),
+            schema_scheduler.clone(),
+        );
+        schema_worker.start_with_timer(schema_runner);
 
         let read_worker = tikv_util::worker::Worker::new("async-read-worker");
         let read_runner = ReadRunner::new(engines.raft.clone(), self.router.clone());
@@ -332,6 +336,7 @@ impl RaftBatchSystem {
         struct ApplyPoolCtx {
             engine: kvengine::Engine,
             router: RaftRouter,
+            schema_scheduler: Scheduler<SchemaTask>,
             host: CoprocessorHost,
         }
 
@@ -350,6 +355,7 @@ impl RaftBatchSystem {
         let apply_pool_ctx = ApplyPoolCtx {
             engine: ctx.engines.kv.clone(),
             router: ctx.router.clone(),
+            schema_scheduler: ctx.schema_scheduler.clone(),
             host: ctx.coprocessor_host.clone(),
         };
         let apply_pool = tikv_util::yatp_pool::YatpPoolBuilder::new(tikv_util::yatp_pool::DefaultTicker)
@@ -358,7 +364,12 @@ impl RaftBatchSystem {
             .thread_count(1, apply_pool_size, max_apply_pool_size)
             .after_start(move || {
                 tikv_util::thread_group::set_properties(props.clone());
-                let apply_ctx = ApplyContext::new(apply_pool_ctx.engine.clone(), Some(apply_pool_ctx.router.clone()), Some(apply_pool_ctx.host.clone()));
+                let apply_ctx = ApplyContext::new(
+                    apply_pool_ctx.engine.clone(),
+                    Some(apply_pool_ctx.router.clone()),
+                    Some(apply_pool_ctx.schema_scheduler.clone()),
+                    Some(apply_pool_ctx.host.clone()),
+                );
                 APPLY_CTX_STATE.with_borrow_mut(|c| {
                     // this is safe as `after_start` is ensured to be only called once.
                     c.write(apply_ctx);
@@ -627,13 +638,8 @@ impl RaftBatchSystem {
         last_capacity: &mut u64,
         last_available: &mut u64,
     ) {
-        let kv_all_shard_stats = engines.kv.get_all_shard_stats();
-        kvengine::Engine::update_region_huge_table_bytes_metrics(
-            &kv_all_shard_stats,
-            engines.kv.opts.max_mem_table_size,
-        );
-        let kv_engine_stats = engines.kv.get_engine_stats(kv_all_shard_stats);
-        let kv_size = kv_engine_stats.total_data_size;
+        let kv_store_usage_stats = engines.kv.collect_store_usage_stats();
+        let kv_size = kv_store_usage_stats.total_data_size;
         let raft_size = engines.raft.get_engine_stats().disk_size;
         let used_size = kv_size + raft_size;
         if let Some((cur_disk_status, cur_kv_disk_status, raft_disk_status, capacity, available)) =
@@ -676,11 +682,11 @@ impl RaftBatchSystem {
         engines.kv.set_available_space(*last_available);
         engines
             .kv
-            .update_memtables_usage(kv_engine_stats.mem_tables_size);
+            .update_memtables_usage(kv_store_usage_stats.mem_tables_size);
         if let kvengine::context::IaCtx::Enabled(mgr, _) = engines.kv.ia_ctx() {
-            mgr.notify_total_data_size(kv_engine_stats.ia.data_size);
+            mgr.notify_total_data_size(kv_store_usage_stats.ia.data_size);
         }
-        for &id_ver in &kv_engine_stats.ready_destroy_range_shards {
+        for &id_ver in &kv_store_usage_stats.ready_destroy_range_shards {
             if let Ok(shard) = engines.kv.get_shard_with_ver(id_ver.id, id_ver.ver) {
                 if !shard.is_active() {
                     continue;
@@ -694,7 +700,7 @@ impl RaftBatchSystem {
 
         Self::update_store_usage_metrics(
             engines,
-            &kv_engine_stats,
+            &kv_store_usage_stats,
             used_size,
             *last_capacity,
             *last_available,
@@ -703,46 +709,47 @@ impl RaftBatchSystem {
 
     fn update_store_usage_metrics(
         engines: &Engines,
-        kv_engine_stats: &kvengine::EngineStats,
+        kv_store_usage_stats: &kvengine::StoreUsageStats,
         used_size: u64,
         capacity: u64,
         available: u64,
     ) {
-        STORE_SIZE_GAUGE_VEC
+        let metric = store_size_gauge_vec();
+        metric
             .with_label_values(&["capacity", "", "", ""])
             .set(capacity as i64);
-        STORE_SIZE_GAUGE_VEC
+        metric
             .with_label_values(&["available", "", "", ""])
             .set(available as i64);
-        STORE_SIZE_GAUGE_VEC
+        metric
             .with_label_values(&["all_used", "", "", ""])
             .set(used_size as i64);
-        for (cf, level_size) in kv_engine_stats.cf_level_sizes.iter().enumerate() {
+        for (cf, level_size) in kv_store_usage_stats.cf_level_sizes.iter().enumerate() {
             STORE_ENGINE_SIZE_GAUGE_VEC
                 .with_label_values(&["kv", kvengine::CF_NAMES[cf]])
-                .set(level_size.iter().sum::<u64>() as i64);
+                .set(level_size[..kvengine::CF_LEVELS[cf]].iter().sum::<u64>() as i64);
         }
 
         STORE_ENGINE_MEM_QUOTA_GAUGE.set(engines.kv.memtables_quota() as f64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "memtable"])
-            .set(kv_engine_stats.mem_tables_size as i64);
+            .set(kv_store_usage_stats.mem_tables_size as i64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "block_cache"])
             .set(engines.kv.get_cache_size() as i64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "block_index"])
-            .set(kv_engine_stats.in_mem_index_size as i64);
+            .set(kv_store_usage_stats.in_mem_index_size as i64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "table_filter"])
-            .set(kv_engine_stats.in_mem_filter_size as i64);
+            .set(kv_store_usage_stats.in_mem_filter_size as i64);
 
         STORE_ENGINE_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "ia"])
-            .set(kv_engine_stats.ia.data_size as i64);
+            .set(kv_store_usage_stats.ia.data_size as i64);
         STORE_ENGINE_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "ia_kv"])
-            .set(kv_engine_stats.ia.kv_size as i64);
+            .set(kv_store_usage_stats.ia.kv_size as i64);
 
         let rf_engine_stats = engines.raft.get_engine_stats();
         STORE_ENGINE_SIZE_GAUGE_VEC
@@ -1599,7 +1606,16 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::Start { store } => self.start(store),
             StoreMsg::StoreUnreachable { store_id } => self.on_store_unreachable(store_id),
             StoreMsg::GenerateEngineChangeSet(cs, cb) => {
-                self.on_generate_engine_meta_change(cs, cb)
+                self.on_generate_engine_meta_change(cs, cb);
+            }
+            StoreMsg::ProposeEngineChangeSet {
+                region_id,
+                cs,
+                expected_region_epoch,
+                callback,
+            } => {
+                tikv_util::set_current_region_thread_local(region_id);
+                self.on_propose_engine_change_set(region_id, cs, expected_region_epoch, callback);
             }
             StoreMsg::RaftMessage(msg) => {
                 tikv_util::set_current_region_thread_local(msg.region_id);
@@ -2457,10 +2473,61 @@ impl<'a> StoreMsgHandler<'a> {
         // Then send it to the router to create a raft log then propose this log,
         // replicate to followers.
         let id = change_set.get_shard_id();
-        let peer_msg = PeerMsg::GenerateEngineChangeSet(change_set, cb);
-        // If the region is not found, there is no need to handle the engine meta
-        // change, so we can ignore not found error.
-        self.ctx.global.router.send(id, peer_msg);
+        // GenerateEngineChangeSet callers wait for the callback, so delivery
+        // failures must be reported instead of being silently dropped.
+        self.ctx
+            .global
+            .router
+            .send_engine_change_set(id, change_set, cb);
+    }
+
+    fn on_propose_engine_change_set(
+        &mut self,
+        region_id: u64,
+        change_set: kvenginepb::ChangeSet,
+        expected_region_epoch: Option<RegionEpoch>,
+        callback: Callback,
+    ) {
+        if change_set.get_property_key() == kvengine::ENCRYPTION_META_KEY
+            && change_set.get_property_value().is_empty()
+        {
+            let mut resp = kvproto::raft_cmdpb::RaftCmdResponse::default();
+            resp.mut_header().mut_error().set_message(format!(
+                "region {} empty encryption meta is invalid",
+                region_id
+            ));
+            callback.invoke_with_response(resp);
+            return;
+        }
+        let peer = match self.ctx.try_get_peer(region_id) {
+            Some(peer) => peer,
+            None => {
+                callback.invoke_with_response(crate::store::cmd_resp::new_error(
+                    crate::Error::RegionNotFound(region_id, None),
+                ));
+                return;
+            }
+        };
+        let mut peer_fsm = peer.peer_fsm.lock().unwrap();
+
+        let peer_meta = peer_fsm.peer.peer.clone();
+        let region_epoch = expected_region_epoch
+            .unwrap_or_else(|| peer_fsm.peer.region().get_region_epoch().clone());
+        let term = peer_fsm.peer.term();
+
+        let mut req = RaftCmdRequest::default();
+        req.mut_header().set_region_id(region_id);
+        req.mut_header().set_peer(peer_meta);
+        req.mut_header().set_region_epoch(region_epoch);
+        req.mut_header().set_term(term);
+
+        let mut custom_builder = CustomBuilder::new();
+        custom_builder.set_change_set(&change_set);
+        req.set_custom_request(custom_builder.build());
+
+        let raft_ctx = &mut self.ctx.raft_ctx;
+        let mut handler = PeerMsgHandler::new(&mut peer_fsm, raft_ctx);
+        handler.propose_raft_command(req, callback, None);
     }
 
     /// If target peer doesn't exist, create it.
@@ -2577,6 +2644,23 @@ impl<'a> StoreMsgHandler<'a> {
         let derived_peer = self.get_peer(derived.get_id());
         let mut peer_fsm = derived_peer.peer_fsm.lock().unwrap();
         let region_id = derived.get_id();
+
+        // Distribute in-memory pessimistic locks to new split regions.
+        // This must happen before creating new peers so the locks are properly
+        // distributed. The derived region keeps locks in its key range, while
+        // new regions get their respective locks.
+        let region_locks = {
+            let mut pessimistic_locks = peer_fsm.peer.txn_ext.pessimistic_locks.write();
+            // Update version for the derived region to ensure readers using old epoch
+            // will fail with EpochNotMatch.
+            pessimistic_locks.version = derived.get_region_epoch().get_version();
+            // Group locks by their key ranges and distribute to new regions.
+            // Locks that belong to the derived region stay in the original map.
+            pessimistic_locks.group_by_regions(&regions, &derived)
+        };
+
+        fail_point!("on_split_invalidate_locks");
+
         self.ctx.store_meta.lock().unwrap().set_region(
             derived,
             &mut peer_fsm.peer,
@@ -2615,7 +2699,7 @@ impl<'a> StoreMsgHandler<'a> {
         }
 
         let mut new_peers = vec![];
-        for new_region in regions {
+        for (new_region, locks) in regions.into_iter().zip(region_locks) {
             let new_peer_id = get_peer_id_by_store_id(&new_region, self.ctx.store_id()).unwrap();
             let new_region_id = new_region.get_id();
 
@@ -2698,6 +2782,9 @@ impl<'a> StoreMsgHandler<'a> {
             new_peer.peer.need_campaign = is_leader;
 
             if is_leader {
+                // Transfer in-memory pessimistic locks to the new peer.
+                // The locks were grouped by `group_by_regions` earlier.
+                *new_peer.peer.txn_ext.pessimistic_locks.write() = locks;
                 // The new peer is likely to become leader, send a heartbeat immediately to
                 // reduce client query miss.
                 new_peer.peer.heartbeat_pd(self.ctx, true);
@@ -3119,6 +3206,20 @@ impl<'a> StoreMsgHandler<'a> {
                     ExecResult::RestoreShard { cs } => {
                         self.on_restore_shard_result(cs);
                     }
+                    ExecResult::SyncEncryptionMeta { region_id } => {
+                        self.on_sync_encryption_meta_result(region_id);
+                    }
+                    ExecResult::TransferLeader { term } => {
+                        // The new leader has applied the TransferLeader command.
+                        // Send ack message back to the old leader with the context
+                        // to signal that it's safe to proceed with the transfer.
+                        // The message will be sent when handle_raft_ready is called below.
+                        let mut peer_fsm = peer.peer_fsm.lock().unwrap();
+                        // Verify term hasn't changed since the command was proposed
+                        if term == peer_fsm.peer.term() {
+                            peer_fsm.peer.ack_transfer_leader_msg();
+                        }
+                    }
                 }
             }
             {
@@ -3168,6 +3269,15 @@ impl<'a> StoreMsgHandler<'a> {
         let mut store_meta = self.ctx.store_meta.lock().unwrap();
         let mut handler = PeerMsgHandler::new(&mut peer_fsm, raft_ctx);
         handler.propose_raft_command(req, cb, Some(&mut *store_meta));
+        // If the fence is satisfied, clear it after we attempt PrepareMerge.
+        // Even if prechecks fail, don't leave the region stuck rejecting proposals.
+        let applied_index = peer_fsm.peer.get_store().applied_index();
+        if peer_fsm.peer.prepare_merge_fence > 0
+            && applied_index >= peer_fsm.peer.prepare_merge_fence
+        {
+            peer_fsm.peer.prepare_merge_fence = 0;
+            peer_fsm.peer.pending_prepare_merge = None;
+        }
     }
 
     fn on_prepare_merge_result(&mut self, region: Region) {
@@ -3309,6 +3419,20 @@ impl<'a> StoreMsgHandler<'a> {
                 "peer_id" => peer_fsm.peer_id(),
                 "commit_index" => commit,
             );
+            // Clear merge fence on rollback - this is critical to avoid liveness issues.
+            // The fence was set when PrepareMerge started but now the merge is being
+            // rolled back, so we must clear it to allow new proposals.
+            peer_fsm.peer.prepare_merge_fence = 0;
+            peer_fsm.peer.pending_prepare_merge = None;
+
+            // Reset in-memory pessimistic lock status after rollback merge.
+            // The locks were set to MergingRegion status before PrepareMerge.
+            {
+                let mut pessimistic_locks = peer_fsm.peer.txn_ext.pessimistic_locks.write();
+                if pessimistic_locks.status == LocksStatus::MergingRegion {
+                    pessimistic_locks.status = LocksStatus::Normal;
+                }
+            }
             peer_fsm.peer.heartbeat_pd(self.ctx, true);
         }
     }
@@ -3343,6 +3467,15 @@ impl<'a> StoreMsgHandler<'a> {
             tag, region
         );
 
+        {
+            let mut pessimistic_locks = peer_fsm.peer.txn_ext.pessimistic_locks.write();
+            pessimistic_locks.clear();
+            info!(
+                "clear in-memory pessimistic locks in on_restore_shard_result, region {:?}",
+                region
+            );
+        }
+
         let is_leader = peer_fsm.peer.is_leader();
         self.ctx.store_meta.lock().unwrap().set_region(
             region,
@@ -3359,6 +3492,22 @@ impl<'a> StoreMsgHandler<'a> {
                 peer_fsm.peer_id(),
             );
         }
+    }
+
+    fn on_sync_encryption_meta_result(&mut self, region_id: u64) {
+        let peer = match self.ctx.try_get_peer(region_id) {
+            Some(peer) => peer,
+            None => return,
+        };
+        let mut peer_fsm = peer.peer_fsm.lock().unwrap();
+
+        // Reload encryption_key from peer's store
+        peer_fsm.peer.encryption_key = peer_fsm.peer.get_store().get_encryption_key();
+
+        info!(
+            "{} store_fsm::on_sync_encryption_meta_result: encryption_key updated",
+            peer_fsm.peer.tag(),
+        );
     }
 }
 

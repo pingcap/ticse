@@ -681,11 +681,12 @@ fn test_get_snapshot_from_leader_by_status_api() {
         fts_delta_cache: FtsDeltaCache::disabled(),
         schema_files: Some(schema_files.clone()),
         txn_chunk_manager: kvengine.get_txn_chunk_manager(),
-        ia_ctx: IaCtx::Disabled,
+        ia_ctx: IaCtx::Disabled(kvengine.transition_limiter()),
         prepare_type: PrepareType::All,
         read_columnar: true,
         meta_file_cache: new_meta_file_cache(1024 * 1024),
         columnar_meta_cache: ColumnarMetaCache::default(),
+        encryption_key_manager: kvengine.get_encryption_key_manager(),
     };
     let mem_limiter = MemoryLimiter::new(u64::MAX, None);
     let snap_access = dfs
@@ -1301,6 +1302,7 @@ fn test_columnar_ia_file() {
         read_columnar: true,
         meta_file_cache: new_meta_file_cache(1024 * 1024),
         columnar_meta_cache: ColumnarMetaCache::default(),
+        encryption_key_manager: kvengine.get_encryption_key_manager(),
     };
     let mem_limiter = MemoryLimiter::new(u64::MAX, None);
     let snap_access = runtime

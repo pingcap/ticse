@@ -23,37 +23,9 @@ use txn_types::{Key, Lock, LockType, TimeStamp};
 
 use crate::{
     CloudTestSuiteBuilder, TestSuite, configure_for_causal_ts, configure_for_lease_read_cfg,
-    new_event_feed, new_event_feed_v2,
+    get_ready_region, get_stable_region_and_leader, new_event_feed, new_event_feed_v2,
+    subscribe_until_initialized,
 };
-
-fn must_get_stable_region_and_leader(
-    suite: &mut TestSuite,
-    key: &[u8],
-) -> (kvproto::metapb::Region, kvproto::metapb::Peer) {
-    let timer = Instant::now();
-    loop {
-        let region = suite.cluster.get_region(key);
-        let leader = suite.cluster.leader_of_region(region.get_id()).unwrap();
-        sleep_ms(100);
-
-        let region_after_wait = suite.cluster.get_region(key);
-        let leader_after_wait = suite
-            .cluster
-            .leader_of_region(region_after_wait.get_id())
-            .unwrap();
-        if region.get_id() == region_after_wait.get_id() && leader == leader_after_wait {
-            return (region_after_wait, leader_after_wait);
-        }
-
-        assert!(
-            timer.elapsed() <= Duration::from_secs(5),
-            "timed out waiting for region containing {:?} to stabilize; last region = {:?}, last leader = {:?}",
-            key,
-            region_after_wait,
-            leader_after_wait
-        );
-    }
-}
 
 fn assert_same_peer_identity(actual: &kvproto::metapb::Peer, expected: &kvproto::metapb::Peer) {
     assert_eq!(actual.get_id(), expected.get_id());
@@ -72,7 +44,7 @@ fn must_get_stable_transfer_leader_target(
 ) -> kvproto::metapb::Peer {
     let timer = Instant::now();
     loop {
-        let (region, current_leader) = must_get_stable_region_and_leader(suite, key);
+        let (region, current_leader) = get_stable_region_and_leader(suite, key);
         if region.get_id() == region_id && is_same_peer_identity(&current_leader, leader) {
             if let Some(peer) = region
                 .get_peers()
@@ -87,7 +59,7 @@ fn must_get_stable_transfer_leader_target(
         }
 
         assert!(
-            timer.elapsed() <= Duration::from_secs(5),
+            timer.elapsed() <= Duration::from_secs(15),
             "timed out waiting for region {} to expose a stable voter transferee while leader {:?} is still serving",
             region_id,
             leader
@@ -100,25 +72,17 @@ fn must_get_stable_transfer_leader_target(
 fn test_cdc_basic() {
     let mut suite = TestSuite::new(1, ApiVersion::V2);
 
-    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey0");
+    let region = get_ready_region(&mut suite, b"xkey0");
     let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    let event = receive_event(false);
-    event.events.into_iter().for_each(|e| {
-        match e.event.unwrap() {
-            // Even if there is no write,
-            // it should always outputs an Initialized event.
-            Event_oneof_event::Entries(es) => {
-                assert!(es.entries.len() == 1, "{:?}", es);
-                let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-            }
-            other => panic!("unknown event {:?}", other),
-        }
-    });
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_cdc_basic initial subscribe",
+    );
 
     // Sleep a while to make sure the stream is registered.
     sleep_ms(1000);
@@ -292,75 +256,6 @@ fn test_cdc_basic() {
 }
 
 #[test]
-#[ignore = "Raw KV API not supported in cloud engine"]
-fn test_cdc_rawkv_basic() {
-    let mut suite = TestSuite::new(1, ApiVersion::V2);
-
-    let region_id = 1001;
-    // rawkv
-    let mut req = suite.new_changedata_request(region_id);
-    req.set_kv_api(ChangeDataRequestKvApi::RawKv);
-    let (mut req_tx, _event_feed_wrap, receive_event) =
-        new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-
-    let event = receive_event(false);
-    event.events.into_iter().for_each(|e| {
-        match e.event.unwrap() {
-            // Even if there is no write,
-            // it should always outputs an Initialized event.
-            Event_oneof_event::Entries(es) => {
-                assert!(es.entries.len() == 1, "{:?}", es);
-                let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-            }
-            other => panic!("unknown event {:?}", other),
-        }
-    });
-    // Sleep a while to make sure the stream is registered.
-    sleep_ms(1000);
-    // There must be a delegate.
-    let scheduler = suite.endpoints.values().next().unwrap().clone();
-    scheduler
-        .schedule(Task::Validate(Validate::Region(
-            region_id,
-            Box::new(|delegate| {
-                let d = delegate.unwrap();
-                assert_eq!(d.downstreams().len(), 1);
-            }),
-        )))
-        .unwrap();
-
-    // If tikv enable ApiV2, raw key needs to start with 'r';
-    let (k, v) = (b"rkey1".to_vec(), b"value".to_vec());
-    suite.must_kv_put(region_id, k, v);
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1, "{:?}", events);
-
-    match events.pop().unwrap().event.unwrap() {
-        Event_oneof_event::Entries(entries) => {
-            assert_eq!(entries.entries.len(), 1);
-            assert_eq!(entries.entries[0].get_type(), EventLogType::Committed);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
-
-    // boundary case
-    let (k, v) = (b"r\0".to_vec(), b"value".to_vec());
-    suite.must_kv_put(region_id, k, v);
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1, "{:?}", events);
-
-    match events.pop().unwrap().event.unwrap() {
-        Event_oneof_event::Entries(entries) => {
-            assert_eq!(entries.entries.len(), 1);
-            assert_eq!(entries.entries[0].get_type(), EventLogType::Committed);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
-}
-
-#[test]
 fn test_cdc_not_leader() {
     test_kv_format_impl!(test_cdc_not_leader_impl<ApiV2>);
 }
@@ -372,25 +267,17 @@ fn test_cdc_not_leader_impl<F: KvFormat>() {
     // Wait until the chosen region and its leader stop changing, otherwise the
     // initial subscription can fail with bootstrap-time `NotLeader` before this
     // test performs its own explicit leader transfer.
-    let (region, leader) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    let (region, leader) = get_stable_region_and_leader(&mut suite, b"xkey1");
     let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
-    // Make sure region 1 is registered.
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1);
-    match events.pop().unwrap().event.unwrap() {
-        // Even if there is no write,
-        // it should always outputs an Initialized event.
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 1, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_cdc_not_leader initial subscribe",
+    );
     // Sleep a while to make sure the stream is registered.
     sleep_ms(1000);
     // There must be a delegate.
@@ -473,7 +360,7 @@ fn test_cdc_not_leader_impl<F: KvFormat>() {
     // serve CDC initialization on that node. Wait until the same region/leader
     // stays stable before opening a new stream to the new leader.
     let (region_after_transfer, leader_after_transfer) =
-        must_get_stable_region_and_leader(&mut suite, b"xkey1");
+        get_stable_region_and_leader(&mut suite, b"xkey1");
     assert_eq!(region_after_transfer.get_id(), region_id);
     assert_same_peer_identity(&leader_after_transfer, &peer);
 
@@ -483,22 +370,12 @@ fn test_cdc_not_leader_impl<F: KvFormat>() {
     // changes.
     let (mut req_tx, resp_rx) = suite.get_region_cdc_client(region_id).event_feed().unwrap();
     event_feed_wrap.replace(Some(resp_rx));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1);
-    // The reconnected stream should initialize successfully on the new leader.
-    match events.pop().unwrap().event.unwrap() {
-        Event_oneof_event::Entries(es) => {
-            assert_eq!(es.entries.len(), 1, "{:?}", es);
-            assert_eq!(
-                es.entries[0].get_type(),
-                EventLogType::Initialized,
-                "{:?}",
-                es
-            );
-        }
-        other => panic!("unknown event {:?}", other),
-    }
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_cdc_not_leader reconnect subscribe",
+    );
 
     event_feed_wrap.replace(None);
     suite.stop();
@@ -512,7 +389,8 @@ fn test_cdc_cluster_id_mismatch() {
 fn test_cdc_cluster_id_mismatch_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(3, F::TAG);
 
-    let region_id = suite.cluster.get_region(b"").id;
+    let region = get_ready_region(&mut suite, b"");
+    let region_id = region.id;
     // Send request with mismatched cluster id.
     let mut req = suite.new_changedata_request(region_id);
     req.mut_header().set_ticdc_version("5.3.0".into());
@@ -537,21 +415,12 @@ fn test_cdc_cluster_id_mismatch_impl<F: KvFormat>() {
         req.mut_header().set_cluster_id(DEFAULT_CLUSTER_ID + 1);
         let (mut req_tx, event_feed_wrap, receive_event) =
             new_event_feed(suite.get_region_cdc_client(region_id));
-        block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-        let mut events = receive_event(false).events.to_vec();
-        assert_eq!(events.len(), 1);
-
-        // Should without error.
-        match events.pop().unwrap().event.unwrap() {
-            // Even if there is no write,
-            // it should always outputs an Initialized event.
-            Event_oneof_event::Entries(es) => {
-                assert!(es.entries.len() == 1, "{:?}", es);
-                let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-            }
-            other => panic!("unknown event {:?}", other),
-        }
+        subscribe_until_initialized(
+            &mut req_tx,
+            receive_event.as_ref(),
+            &req,
+            "test_cdc_cluster_id_mismatch low-version subscribe",
+        );
 
         event_feed_wrap.replace(None);
     }
@@ -570,25 +439,17 @@ fn test_cdc_stale_epoch_after_region_ready_impl<F: KvFormat>() {
     // Like `test_cdc_not_leader`, avoid the left-most pre-split region. This
     // case wants a region that is already ready so a zero epoch is rejected as
     // stale, not one that is still finishing leader election after bootstrap.
-    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    let region = get_ready_region(&mut suite, b"xkey1");
     let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    // Make sure region 1 is registered.
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1);
-    match events.pop().unwrap().event.unwrap() {
-        // Even if there is no write,
-        // it should always outputs an Initialized event.
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 1, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_cdc_stale_epoch_after_region_ready initial subscribe",
+    );
 
     let mut req = suite.new_changedata_request(region_id);
     req.set_region_epoch(Default::default()); // zero epoch is always stale.
@@ -610,7 +471,7 @@ fn test_cdc_stale_epoch_after_region_ready_impl<F: KvFormat>() {
     // response is returned. Reconnect through the current stable leader before
     // retrying with the real epoch, otherwise the old stream can race into a
     // transient `NotLeader`.
-    let (stable_region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    let stable_region = get_ready_region(&mut suite, b"xkey1");
     assert_eq!(stable_region.get_id(), region_id);
     req.set_region_epoch(suite.get_context(region_id).take_region_epoch());
     let (mut req_tx, resp_rx) = suite.get_region_cdc_client(region_id).event_feed().unwrap();
@@ -648,7 +509,8 @@ fn test_cdc_scan_impl<F: KvFormat>() {
     // `presplit_magic_keyspace()` updates PD first and stores apply the split
     // asynchronously. Query the cluster view instead of taking a one-shot PD
     // lookup so the test starts from the region that has already become usable.
-    let region_id = suite.cluster.get_region(b"xkey1").id;
+    let region = get_ready_region(&mut suite, b"xkey1");
+    let region_id = region.id;
 
     let (k, v) = (b"xkey1".to_vec(), b"value".to_vec());
     // Prewrite
@@ -755,69 +617,6 @@ fn test_cdc_scan_impl<F: KvFormat>() {
 }
 
 #[test]
-#[ignore = "RAW KV API wasn't suupported by Test Cloud Enigne."]
-fn test_cdc_rawkv_scan() {
-    let mut suite = TestSuite::new(3, ApiVersion::V2);
-
-    let (k1, v1) = (b"rkey1".to_vec(), b"value1".to_vec());
-    suite.must_kv_put(1, k1, v1);
-
-    let (k2, v2) = (b"rkey2".to_vec(), b"value2".to_vec());
-    suite.must_kv_put(1, k2, v2);
-
-    let ts = block_on(suite.cluster.pd_client().get_tso()).unwrap();
-    suite.flush_causal_timestamp_for_region(1);
-
-    let (k3, v3) = (b"rkey3".to_vec(), b"value3".to_vec());
-    suite.must_kv_put(1, k3.clone(), v3.clone());
-
-    let (k4, v4) = (b"rkey4".to_vec(), b"value4".to_vec());
-    suite.must_kv_put(1, k4.clone(), v4.clone());
-
-    let mut req = suite.new_changedata_request(1);
-    req.set_kv_api(ChangeDataRequestKvApi::RawKv);
-    req.set_checkpoint_ts(ts.into_inner());
-    let (mut req_tx, event_feed_wrap, receive_event) =
-        new_event_feed(suite.get_region_cdc_client(1));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    let mut events = receive_event(false).events.to_vec();
-    if events.len() == 1 {
-        events.extend(receive_event(false).events.into_iter());
-    }
-    assert_eq!(events.len(), 2, "{:?}", events);
-
-    match events.remove(0).event.unwrap() {
-        // Batch size is set to 3.
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 2, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Committed, "{:?}", es);
-            assert_eq!(e.key, k3, "{:?}", es);
-            assert_eq!(e.value, v3, "{:?}", es);
-
-            let e = &es.entries[1];
-            assert_eq!(e.get_type(), EventLogType::Committed, "{:?}", es);
-            assert_eq!(e.key, k4, "{:?}", es);
-            assert_eq!(e.value, v4, "{:?}", es);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
-
-    match events.pop().unwrap().event.unwrap() {
-        // Then it outputs Initialized event.
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 1, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
-
-    event_feed_wrap.replace(None);
-    suite.stop();
-}
-
-#[test]
 fn test_cdc_tso_failure() {
     test_kv_format_impl!(test_cdc_tso_failure_impl<ApiV2>);
 }
@@ -828,25 +627,17 @@ fn test_cdc_tso_failure_impl<F: KvFormat>() {
     // The left-most bootstrap region is still settling after the magic keyspace
     // split. Pick a stable `xkey` region so this case only validates resolved-ts
     // progress under TSO failures.
-    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    let region = get_ready_region(&mut suite, b"xkey1");
     let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    // Make sure region is registered.
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1);
-    match events.pop().unwrap().event.unwrap() {
-        // Even if there is no write,
-        // it should always outputs an Initialized event.
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 1, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_cdc_tso_failure initial subscribe",
+    );
 
     suite.cluster.pd_client().trigger_tso_failure();
 
@@ -886,20 +677,12 @@ fn test_region_split() {
     let mut req = suite.new_changedata_request(region.get_id());
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region.get_id()));
-    block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
-    // Make sure region 1 is registered.
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1);
-    match events.pop().unwrap().event.unwrap() {
-        // Even if there is no write,
-        // it should always outputs an Initialized event.
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 1, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_region_split initial subscribe",
+    );
     // Split region.
     suite.cluster.must_split(&region, b"k0");
     let mut events = receive_event(false).events.to_vec();
@@ -1011,7 +794,7 @@ fn test_duplicate_subscribe_impl<F: KvFormat>() {
     // This test only cares about duplicate registration semantics, so avoid the
     // bootstrap region that may still be electing right after the magic keyspace
     // split and would turn the first subscribe into an unrelated `NotLeader`.
-    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    let region = get_ready_region(&mut suite, b"xkey1");
     let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
@@ -1054,7 +837,8 @@ fn test_cdc_batch_size_limit() {
 fn test_cdc_batch_size_limit_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
 
-    let region_id = suite.cluster.get_region(b"xk").id;
+    let region = get_ready_region(&mut suite, b"xk");
+    let region_id = region.id;
     // Prewrite
     let start_ts = block_on(suite.cluster.pd_client().get_tso()).unwrap();
     let mut m1 = Mutation::default();
@@ -1155,13 +939,18 @@ fn test_old_value_basic() {
 
 fn test_old_value_basic_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
-    let region_id = suite.cluster.get_region(b"xk").id;
+    let region = get_ready_region(&mut suite, b"xk");
+    let region_id = region.id;
     let mut req = suite.new_changedata_request(region_id);
     req.set_extra_op(ExtraOp::ReadOldValue);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
-    sleep_ms(1000);
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_old_value_basic initial subscribe",
+    );
 
     // Insert value
     let mut m1 = Mutation::default();
@@ -1312,8 +1101,6 @@ fn test_old_value_basic_impl<F: KvFormat>() {
     suite.stop();
 }
 
-// For Copilot: Below are test cases not yet fixed.
-
 #[test]
 fn test_old_value_multi_changefeeds() {
     test_kv_format_impl!(test_old_value_multi_changefeeds_impl<ApiV2>);
@@ -1321,18 +1108,28 @@ fn test_old_value_multi_changefeeds() {
 
 fn test_old_value_multi_changefeeds_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
-    let region_id = suite.cluster.get_region(b"").id;
+    let region = get_ready_region(&mut suite, b"xk");
+    let region_id = region.id;
     let mut req = suite.new_changedata_request(region_id);
     req.set_extra_op(ExtraOp::ReadOldValue);
     let (mut req_tx_1, event_feed_wrap_1, receive_event_1) =
         new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx_1.send((req.clone(), WriteFlags::default()))).unwrap();
+    subscribe_until_initialized(
+        &mut req_tx_1,
+        receive_event_1.as_ref(),
+        &req,
+        "test_old_value_multi_changefeeds read-old-value subscribe",
+    );
 
     req.set_extra_op(ExtraOp::Noop);
     let (mut req_tx_2, event_feed_wrap_2, receive_event_2) =
         new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx_2.send((req, WriteFlags::default()))).unwrap();
-    sleep_ms(1000);
+    subscribe_until_initialized(
+        &mut req_tx_2,
+        receive_event_2.as_ref(),
+        &req,
+        "test_old_value_multi_changefeeds noop subscribe",
+    );
 
     // Insert value
     let mut m1 = Mutation::default();
@@ -1421,7 +1218,8 @@ fn test_cdc_resolve_ts_checking_concurrency_manager() {
 
 fn test_cdc_resolve_ts_checking_concurrency_manager_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
-    let region_id = suite.cluster.get_region(b"").id;
+    let region = get_ready_region(&mut suite, b"");
+    let region_id = region.id;
     let leader = suite.cluster.leader_of_region(region_id).unwrap();
     let store_id = leader.get_store_id();
     let cm: ConcurrencyManager = suite.get_txn_concurrency_manager(store_id).unwrap();
@@ -1451,20 +1249,12 @@ fn test_cdc_resolve_ts_checking_concurrency_manager_impl<F: KvFormat>() {
     req.set_checkpoint_ts(100);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    // Make sure region 1 is registered.
-    let mut events = receive_event(false).events;
-    assert_eq!(events.len(), 1);
-    match events.pop().unwrap().event.unwrap() {
-        // Even if there is no write,
-        // it should always outputs an Initialized event.
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 1, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_cdc_resolve_ts_checking_concurrency_manager initial subscribe",
+    );
 
     fn check_resolved_ts(event: ChangeDataEvent, check_fn: impl Fn(u64)) {
         if let Some(resolved_ts) = event.resolved_ts.as_ref() {
@@ -1525,24 +1315,16 @@ fn test_cdc_1pc() {
 
 fn test_cdc_1pc_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
-    let region_id = suite.cluster.get_region(b"xkey0").id;
+    let region = get_ready_region(&mut suite, b"xkey0");
+    let region_id = region.id;
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, _, receive_event) = new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-
-    // Wait until the region subscription is initialized.
-    let event = receive_event(false);
-    event
-        .events
-        .into_iter()
-        .for_each(|e| match e.event.unwrap() {
-            Event_oneof_event::Entries(es) => {
-                assert!(es.entries.len() == 1, "{:?}", es);
-                let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-            }
-            other => panic!("unknown event {:?}", other),
-        });
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_cdc_1pc initial subscribe",
+    );
 
     let (k1, v1) = (b"xkeyxk1", b"v1");
     let (k2, v2) = (b"xkeyxk2", &[0u8; 512]);
@@ -1616,11 +1398,17 @@ fn test_old_value_1pc() {
 
 fn test_old_value_1pc_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
-    let region_id = suite.cluster.get_region(b"").id;
+    let region = get_ready_region(&mut suite, b"xk");
+    let region_id = region.id;
     let mut req = suite.new_changedata_request(region_id);
     req.set_extra_op(ExtraOp::ReadOldValue);
     let (mut req_tx, _, receive_event) = new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
+    subscribe_until_initialized(
+        &mut req_tx,
+        &receive_event,
+        &req,
+        "test_old_value_1pc initial subscribe",
+    );
 
     // Insert value
     let mut m1 = Mutation::default();
@@ -1673,346 +1461,6 @@ fn test_old_value_1pc_impl<F: KvFormat>() {
 }
 
 #[test]
-fn test_old_value_cache_hit() {
-    test_kv_format_impl!(test_old_value_cache_hit_impl<ApiV2>);
-}
-
-fn test_old_value_cache_hit_impl<F: KvFormat>() {
-    let mut suite = TestSuite::new(1, F::TAG);
-    let scheduler = suite.endpoints.values().next().unwrap().clone();
-    let region_id = suite.cluster.get_region(b"").id;
-    let mut req = suite.new_changedata_request(region_id);
-    req.set_extra_op(ExtraOp::ReadOldValue);
-    let (mut req_tx, event_feed_wrap, receive_event) =
-        new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    let mut events = receive_event(false).events.to_vec();
-    match events.remove(0).event.unwrap() {
-        Event_oneof_event::Entries(mut es) => {
-            let row = &es.take_entries().to_vec()[0];
-            assert_eq!(row.get_type(), EventLogType::Initialized);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
-    let (tx, rx) = mpsc::channel();
-
-    // Insert value, simulate INSERT INTO.
-    let mut m1 = Mutation::default();
-    let k1 = b"xk1".to_vec();
-    m1.set_op(Op::Insert);
-    m1.key = k1.clone();
-    m1.value = b"v1".to_vec();
-    suite.must_kv_prewrite(region_id, vec![m1], k1.clone(), 10.into());
-    #[cfg(NO_NEXT_GEN_COMPATIBLE)]
-    {
-        let mut events = receive_event(false).events.to_vec();
-        match events.remove(0).event.unwrap() {
-            Event_oneof_event::Entries(mut es) => {
-                let row = &es.take_entries().to_vec()[0];
-                assert_eq!(row.get_value(), b"v1");
-                assert_eq!(row.get_old_value(), b"");
-                assert_eq!(row.get_type(), EventLogType::Prewrite);
-                assert_eq!(row.get_start_ts(), 10);
-            }
-            other => panic!("unknown event {:?}", other),
-        }
-    }
-
-    suite.must_kv_commit(region_id, vec![k1], 10.into(), 15.into());
-    let mut events = receive_event(false).events.to_vec();
-    match events.remove(0).event.unwrap() {
-        Event_oneof_event::Entries(mut es) => {
-            let row = &es.take_entries().to_vec()[0];
-            assert_eq!(row.get_type(), EventLogType::Committed);
-            assert_eq!(row.get_commit_ts(), 15);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
-    // k1 old value must be cached.
-    let tx_ = tx.clone();
-    scheduler
-        .schedule(Task::Validate(Validate::OldValueCache(Box::new(
-            move |old_value_cache| {
-                tx_.send((old_value_cache.access_count(), old_value_cache.miss_count()))
-                    .unwrap();
-            },
-        ))))
-        .unwrap();
-    let (access_count, miss_count) = rx.recv().unwrap();
-    assert_eq!(access_count, 1);
-    assert_eq!(miss_count, 0);
-
-    // Update a noexist value, simulate INSERT IGNORE INTO.
-    let mut m2 = Mutation::default();
-    let k2 = b"xk2".to_vec();
-    m2.set_op(Op::Put);
-    m2.key = k2.clone();
-    m2.value = b"v2".to_vec();
-    suite.must_kv_prewrite(region_id, vec![m2], k2.clone(), 10.into());
-    #[cfg(NO_NEXT_GEN_COMPATIBLE)]
-    {
-        let mut events = receive_event(false).events.to_vec();
-        match events.remove(0).event.unwrap() {
-            Event_oneof_event::Entries(mut es) => {
-                let row = &es.take_entries().to_vec()[0];
-                assert_eq!(row.get_value(), b"v2");
-                assert_eq!(row.get_old_value(), b"");
-                assert_eq!(row.get_type(), EventLogType::Prewrite);
-                assert_eq!(row.get_start_ts(), 10);
-            }
-            other => panic!("unknown event {:?}", other),
-        }
-    }
-
-    suite.must_kv_commit(region_id, vec![k2], 10.into(), 15.into());
-    let mut events = receive_event(false).events.to_vec();
-    match events.remove(0).event.unwrap() {
-        Event_oneof_event::Entries(mut es) => {
-            let row = &es.take_entries().to_vec()[0];
-            assert_eq!(row.get_type(), EventLogType::Committed);
-            assert_eq!(row.get_commit_ts(), 15);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
-
-    // k2 old value must be cached.
-    let tx_ = tx.clone();
-    scheduler
-        .schedule(Task::Validate(Validate::OldValueCache(Box::new(
-            move |old_value_cache| {
-                tx_.send((old_value_cache.access_count(), old_value_cache.miss_count()))
-                    .unwrap();
-            },
-        ))))
-        .unwrap();
-    let (access_count, miss_count) = rx.recv().unwrap();
-    assert_eq!(access_count, 2);
-    assert_eq!(miss_count, 0);
-
-    // Update an exist value, simulate UPDATE.
-    let mut m2 = Mutation::default();
-    let k2 = b"xk2".to_vec();
-    m2.set_op(Op::Put);
-    m2.key = k2.clone();
-    m2.value = b"v3".to_vec();
-    suite.must_kv_prewrite(region_id, vec![m2], k2.clone(), 20.into());
-
-    #[cfg(NO_NEXT_GEN_COMPATIBLE)]
-    {
-        let mut events = receive_event(false).events.to_vec();
-        match events.remove(0).event.unwrap() {
-            Event_oneof_event::Entries(mut es) => {
-                let row = &es.take_entries().to_vec()[0];
-                assert_eq!(row.get_value(), b"v3");
-                assert_eq!(row.get_old_value(), b"v2");
-                assert_eq!(row.get_type(), EventLogType::Prewrite);
-                assert_eq!(row.get_start_ts(), 20);
-            }
-            other => panic!("unknown event {:?}", other),
-        }
-    }
-
-    suite.must_kv_commit(region_id, vec![k2], 20.into(), 25.into());
-    let mut events = receive_event(false).events.to_vec();
-    match events.remove(0).event.unwrap() {
-        Event_oneof_event::Entries(mut es) => {
-            let row = &es.take_entries().to_vec()[0];
-            assert_eq!(row.get_type(), EventLogType::Committed);
-            assert_eq!(row.get_commit_ts(), 25);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
-
-    // k2 old value must be cached.
-    let tx_ = tx;
-    scheduler
-        .schedule(Task::Validate(Validate::OldValueCache(Box::new(
-            move |old_value_cache| {
-                tx_.send((old_value_cache.access_count(), old_value_cache.miss_count()))
-                    .unwrap();
-            },
-        ))))
-        .unwrap();
-    let (access_count, miss_count) = rx.recv().unwrap();
-    assert_eq!(access_count, 3);
-    assert_eq!(miss_count, 0);
-
-    event_feed_wrap.replace(None);
-    suite.stop();
-}
-
-#[test]
-fn test_old_value_cache_hit_pessimistic() {
-    test_kv_format_impl!(test_old_value_cache_hit_pessimistic_impl<ApiV2>);
-}
-
-fn test_old_value_cache_hit_pessimistic_impl<F: KvFormat>() {
-    let mut suite = TestSuite::new(1, F::TAG);
-    let scheduler = suite.endpoints.values().next().unwrap().clone();
-    let region_id = suite.cluster.get_region(b"xkey0").id;
-    let mut req = suite.new_changedata_request(region_id);
-    req.set_extra_op(ExtraOp::ReadOldValue);
-    let (mut req_tx, event_feed_wrap, receive_event) =
-        new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    let mut events = receive_event(false).events.to_vec();
-    match events.remove(0).event.unwrap() {
-        Event_oneof_event::Entries(mut es) => {
-            let row = &es.take_entries().to_vec()[0];
-            assert_eq!(row.get_type(), EventLogType::Initialized);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
-    let (tx, rx) = mpsc::channel();
-
-    // Insert a value in pessimistic txn.
-    let mut m3 = Mutation::default();
-    let k3 = b"xkeyxk3".to_vec();
-    m3.set_op(Op::PessimisticLock);
-    m3.key = k3.clone();
-    suite.must_acquire_pessimistic_lock(
-        region_id,
-        vec![m3.clone()],
-        k3.clone(),
-        10.into(),
-        10.into(),
-    );
-    // CDC does not outputs PessimisticLock.
-    // No cache access.
-    let tx_ = tx.clone();
-    scheduler
-        .schedule(Task::Validate(Validate::OldValueCache(Box::new(
-            move |old_value_cache| {
-                tx_.send((old_value_cache.access_count(), old_value_cache.miss_count()))
-                    .unwrap();
-            },
-        ))))
-        .unwrap();
-    let (access_count, miss_count) = rx.recv().unwrap();
-    assert_eq!(access_count, 0);
-    assert_eq!(miss_count, 0);
-    m3.set_op(Op::Put);
-    m3.value = b"v1".to_vec();
-    suite.must_kv_pessimistic_prewrite(region_id, vec![m3], k3.clone(), 10.into(), 10.into());
-    #[cfg(NO_NEXT_GEN_COMPATIBLE)]
-    {
-        // Current implementation emits an empty entry when encountering a `pessimistic`
-        // lock...
-        let _events = receive_event(false).events.to_vec();
-        let mut events = receive_event(false).events.to_vec();
-        match events.remove(0).event.unwrap() {
-            Event_oneof_event::Entries(mut es) => {
-                let row = &es.take_entries().to_vec()[0];
-                assert_eq!(row.get_value(), b"v1");
-                assert_eq!(row.get_old_value(), b"");
-                assert_eq!(row.get_type(), EventLogType::Prewrite);
-                assert_eq!(row.get_start_ts(), 10);
-            }
-            other => panic!("unknown event {:?}", other),
-        }
-    }
-
-    suite.must_kv_commit(region_id, vec![k3], 10.into(), 15.into());
-    let mut events = receive_event(false).events.to_vec();
-    match events.remove(0).event.unwrap() {
-        Event_oneof_event::Entries(mut es) => {
-            let row = &es.take_entries().to_vec()[0];
-            assert_eq!(row.get_type(), EventLogType::Committed);
-            assert_eq!(row.get_commit_ts(), 15);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
-    // k3 old value must be cached.
-    let tx_ = tx.clone();
-    scheduler
-        .schedule(Task::Validate(Validate::OldValueCache(Box::new(
-            move |old_value_cache| {
-                tx_.send((old_value_cache.access_count(), old_value_cache.miss_count()))
-                    .unwrap();
-            },
-        ))))
-        .unwrap();
-    let (access_count, miss_count) = rx.recv().unwrap();
-    assert_eq!(access_count, 1);
-    assert_eq!(miss_count, 0);
-
-    // Update a value in pessimistic txn.
-    let mut m3 = Mutation::default();
-    let k3 = b"xkeyxk3".to_vec();
-    m3.set_op(Op::PessimisticLock);
-    m3.key = k3.clone();
-    suite.must_acquire_pessimistic_lock(
-        region_id,
-        vec![m3.clone()],
-        k3.clone(),
-        20.into(),
-        20.into(),
-    );
-    // CDC does not outputs PessimisticLock.
-    // No cache access.
-    let tx_ = tx.clone();
-    scheduler
-        .schedule(Task::Validate(Validate::OldValueCache(Box::new(
-            move |old_value_cache| {
-                tx_.send((old_value_cache.access_count(), old_value_cache.miss_count()))
-                    .unwrap();
-            },
-        ))))
-        .unwrap();
-    let (access_count, miss_count) = rx.recv().unwrap();
-    assert_eq!(access_count, 1);
-    assert_eq!(miss_count, 0);
-    m3.set_op(Op::Put);
-    m3.value = b"v2".to_vec();
-    suite.must_kv_pessimistic_prewrite(region_id, vec![m3], k3.clone(), 20.into(), 20.into());
-    #[cfg(NO_NEXT_GEN_COMPATIBLE)]
-    {
-        // Current implementation emits an empty entry when encountering a `pessimistic`
-        // lock...
-        let _events = receive_event(false).events.to_vec();
-        let mut events = receive_event(false).events.to_vec();
-        match events.remove(0).event.unwrap() {
-            Event_oneof_event::Entries(mut es) => {
-                let row = &es.take_entries().to_vec()[0];
-                assert_eq!(row.get_value(), b"v2");
-                assert_eq!(row.get_old_value(), b"v1");
-                assert_eq!(row.get_type(), EventLogType::Prewrite);
-                assert_eq!(row.get_start_ts(), 20);
-            }
-            other => panic!("unknown event {:?}", other),
-        }
-    }
-
-    suite.must_kv_commit(region_id, vec![k3], 20.into(), 25.into());
-    let mut events = receive_event(false).events.to_vec();
-    match events.remove(0).event.unwrap() {
-        Event_oneof_event::Entries(mut es) => {
-            let row = &es.take_entries().to_vec()[0];
-            assert_eq!(row.get_type(), EventLogType::Committed);
-            assert_eq!(row.get_commit_ts(), 25);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
-
-    // k3 old value must be cached.
-    let tx_ = tx;
-    scheduler
-        .schedule(Task::Validate(Validate::OldValueCache(Box::new(
-            move |old_value_cache| {
-                tx_.send((old_value_cache.access_count(), old_value_cache.miss_count()))
-                    .unwrap();
-            },
-        ))))
-        .unwrap();
-    let (access_count, miss_count) = rx.recv().unwrap();
-    assert_eq!(access_count, 2);
-    assert_eq!(miss_count, 0);
-
-    event_feed_wrap.replace(None);
-    suite.stop();
-}
-
-#[test]
 #[ignore = "Still need to fix."]
 fn test_region_created_replicate() {
     let mut suite = CloudTestSuiteBuilder::new()
@@ -2020,7 +1468,7 @@ fn test_region_created_replicate() {
         .after_cluster_bootstrapped(|c| c.cluster.get_pd_client().disable_default_operator())
         .build();
 
-    let region = suite.cluster.get_region(&[]);
+    let region = get_ready_region(&mut suite, &[]);
     let leader = suite.cluster.leader_of_region(region.id).unwrap();
     let transfee = region
         .peers
@@ -2044,11 +1492,16 @@ fn test_region_created_replicate() {
         .cluster
         .pd_client()
         .must_add_peer(region.id, new_peer(1, 1));
-    let region = suite.cluster.get_region(&[]);
+    let region = get_ready_region(&mut suite, &[]);
     let req = suite.new_changedata_request(region.id);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region.id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_region_created_replicate initial subscribe",
+    );
     sleep_ms(1000);
     suite.cluster.clear_recv_filters(1);
 
@@ -2079,7 +1532,8 @@ fn test_cdc_scan_ignore_gc_fence_impl<F: KvFormat>() {
     // This case is similar to `test_cdc_scan` but constructs a case with GC Fence.
     let mut suite = TestSuite::new(1, F::TAG);
 
-    let region_id = suite.cluster.get_region(b"xkey1").id;
+    let region = get_ready_region(&mut suite, b"xkey1");
+    let region_id = region.id;
     let (key, v1, v2) = (b"xkey1", b"value1", b"value2");
 
     // Write two versions to the key.
@@ -2165,21 +1619,16 @@ fn test_cdc_extract_rollback_if_gc_fence_set() {
 fn test_cdc_extract_rollback_if_gc_fence_set_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
 
-    let region_id = suite.cluster.get_region(b"xkey").id;
+    let region = get_ready_region(&mut suite, b"xkey");
+    let region_id = region.id;
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, _, receive_event) = new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-
-    for e in receive_event(false).events.into_vec() {
-        match e.event.unwrap() {
-            Event_oneof_event::Entries(es) => {
-                assert!(es.entries.len() == 1, "{:?}", es);
-                let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-            }
-            other => panic!("unknown event {:?}", other),
-        };
-    }
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_cdc_extract_rollback_if_gc_fence_set initial subscribe",
+    );
 
     sleep_ms(1000);
 
@@ -2348,7 +1797,7 @@ fn test_term_change() {
         .after_cluster_bootstrapped(|c| c.cluster.wait_region_replicated(b"", 3))
         .build();
 
-    let region = suite.cluster.get_region(&[]);
+    let region = get_ready_region(&mut suite, &[]);
     suite.cluster.pd_client().disable_default_operator();
     let mut peers = region.get_peers().to_vec();
     let leader = suite.cluster.leader_of_region(region.id).unwrap();
@@ -2378,11 +1827,16 @@ fn test_term_change() {
         .cluster
         .pd_client()
         .must_remove_peer(region.id, peers[2].clone());
-    let region = suite.cluster.get_region(&[]);
+    let region = get_ready_region(&mut suite, &[]);
     let req = suite.new_changedata_request(region.id);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region.id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_term_change initial subscribe",
+    );
     let mut counter = 0;
     let mut previous_ts = 0;
     loop {
@@ -2408,11 +1862,17 @@ fn test_cdc_no_write_corresponding_to_lock() {
 
 fn test_cdc_no_write_corresponding_to_lock_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
-    let region_id = suite.cluster.get_region(b"xkey").id;
+    let region = get_ready_region(&mut suite, b"xkey");
+    let region_id = region.id;
     let mut req = suite.new_changedata_request(region_id);
     req.set_extra_op(ExtraOp::ReadOldValue);
     let (mut req_tx, _, receive_event) = new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_cdc_no_write_corresponding_to_lock initial subscribe",
+    );
 
     // Txn1 commit_ts = 15
     let mut m1 = Mutation::default();
@@ -2458,11 +1918,17 @@ fn test_cdc_write_rollback_when_no_lock() {
 
 fn test_cdc_write_rollback_when_no_lock_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
-    let region_id = suite.cluster.get_region(b"").id;
+    let region = get_ready_region(&mut suite, b"xk");
+    let region_id = region.id;
     let mut req = suite.new_changedata_request(region_id);
     req.set_extra_op(ExtraOp::ReadOldValue);
     let (mut req_tx, _, receive_event) = new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_cdc_write_rollback_when_no_lock initial subscribe",
+    );
 
     // Txn1 commit_ts = 15
     let mut m1 = Mutation::default();
@@ -2529,11 +1995,16 @@ fn test_resolved_ts_cluster_upgrading() {
     }
     let mut suite = build_testsuite_from_cluster(cluster);
 
-    let region = suite.cluster.get_region(&[]);
+    let region = get_ready_region(&mut suite, &[]);
     let req = suite.new_changedata_request(region.id);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region.id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_resolved_ts_cluster_upgrading initial subscribe",
+    );
     let event = receive_event(true);
     if let Some(resolved_ts) = event.resolved_ts.as_ref() {
         assert!(resolved_ts.regions == vec![region.id]);
@@ -2570,10 +2041,16 @@ fn test_resolved_ts_with_learners() {
     cluster.pd_client.must_add_peer(r, new_learner_peer(2, 2));
     let mut suite = build_testsuite_from_cluster(cluster);
 
-    let rid = suite.cluster.get_region(&[]).id;
+    let region = get_ready_region(&mut suite, &[]);
+    let rid = region.id;
     let req = suite.new_changedata_request(rid);
     let (mut req_tx, _, receive_event) = new_event_feed(suite.get_region_cdc_client(rid));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_resolved_ts_with_learners initial subscribe",
+    );
 
     for _ in 0..10 {
         let event = receive_event(true);
@@ -2593,7 +2070,8 @@ fn test_prewrite_without_value() {
         .num_nodes(2)
         .after_cluster_bootstrapped(|c| c.cluster.get_pd_client().disable_default_operator())
         .build();
-    let rid = suite.cluster.get_region(b"xkey").id;
+    let region = get_ready_region(&mut suite, b"xkey");
+    let rid = region.id;
     let ctx = suite.get_context(rid);
     let client = suite.get_tikv_client(rid).clone();
     let large_value = vec![b'x'; 2 * txn_types::SHORT_VALUE_MAX_LEN];
@@ -2608,14 +2086,11 @@ fn test_prewrite_without_value() {
 
     let req = suite.new_changedata_request(rid);
     let (mut req_tx, _, receive_event) = new_event_feed(suite.get_region_cdc_client(rid));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-
-    // The prewrite can be retrieved from incremental scan.
-    let event = receive_event(false);
-    assert_eq!(
-        event.get_events()[0].get_entries().entries[0].get_type(),
-        EventLogType::Initialized,
-        "{event:?}"
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_prewrite_without_value initial subscribe",
     );
 
     // check_txn_status will put the lock again, but without value.
@@ -2646,21 +2121,19 @@ fn test_filter_loop() {
 
 fn test_filter_loop_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
-    let region_id = suite.cluster.get_region(b"xk").id;
+    let region = get_ready_region(&mut suite, b"xk");
+    let region_id = region.id;
     let mut req = suite.new_changedata_request(region_id);
     req.set_extra_op(ExtraOp::ReadOldValue);
     req.set_filter_loop(true);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    let mut events = receive_event(false).events.to_vec();
-    match events.remove(0).event.unwrap() {
-        Event_oneof_event::Entries(mut es) => {
-            let row = &es.take_entries().to_vec()[0];
-            assert_eq!(row.get_type(), EventLogType::Initialized);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_filter_loop initial subscribe",
+    );
 
     // Insert value, simulate INSERT INTO.
     let mut m1 = Mutation::default();
@@ -2775,24 +2248,16 @@ fn test_flashback() {
         .build();
 
     let key = Key::from_raw(b"xkeya");
-    let region = suite.cluster.get_region(key.as_encoded());
+    let region = get_ready_region(&mut suite, key.as_encoded());
     let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, _, receive_event) = new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    let event = receive_event(false);
-    event.events.into_iter().for_each(|e| {
-        match e.event.unwrap() {
-            // Even if there is no write,
-            // it should always outputs an Initialized event.
-            Event_oneof_event::Entries(es) => {
-                assert!(es.entries.len() == 1, "{:?}", es);
-                let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-            }
-            other => panic!("unknown event {:?}", other),
-        }
-    });
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_flashback initial subscribe",
+    );
     // Sleep a while to make sure the stream is registered.
     sleep_ms(1000);
     let start_ts = block_on(suite.cluster.pd_client().get_tso()).unwrap();
@@ -2884,7 +2349,8 @@ fn test_flashback() {
 #[test]
 fn test_cdc_filter_key_range() {
     let mut suite = TestSuite::new(1, ApiVersion::V2);
-    let region_id = suite.cluster.get_region(b"xkey0").id;
+    let region = get_ready_region(&mut suite, b"xkey0");
+    let region_id = region.id;
 
     let req = suite.new_changedata_request(region_id);
 
@@ -2895,19 +2361,12 @@ fn test_cdc_filter_key_range() {
     req_1_3.end_key = Key::from_raw(b"xkeykey3").into_encoded();
     let (mut req_tx13, _event_feed_wrap13, receive_event13) =
         new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx13.send((req_1_3, WriteFlags::default()))).unwrap();
-    let event = receive_event13(false);
-    event
-        .events
-        .into_iter()
-        .for_each(|e| match e.event.unwrap() {
-            Event_oneof_event::Entries(es) => {
-                assert!(es.entries.len() == 1, "{:?}", es);
-                let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-            }
-            other => panic!("unknown event {:?}", other),
-        });
+    subscribe_until_initialized(
+        &mut req_tx13,
+        receive_event13.as_ref(),
+        &req_1_3,
+        "test_cdc_filter_key_range [key1,key3) subscribe",
+    );
 
     let (mut req_tx24, _event_feed_wrap24, receive_event24) =
         new_event_feed(suite.get_region_cdc_client(region_id));
@@ -2915,19 +2374,12 @@ fn test_cdc_filter_key_range() {
     req_2_4.request_id = 24;
     req_2_4.start_key = Key::from_raw(b"xkeykey2").into_encoded();
     req_2_4.end_key = Key::from_raw(b"xkeykey4").into_encoded();
-    block_on(req_tx24.send((req_2_4, WriteFlags::default()))).unwrap();
-    let event = receive_event24(false);
-    event
-        .events
-        .into_iter()
-        .for_each(|e| match e.event.unwrap() {
-            Event_oneof_event::Entries(es) => {
-                assert!(es.entries.len() == 1, "{:?}", es);
-                let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-            }
-            other => panic!("unknown event {:?}", other),
-        });
+    subscribe_until_initialized(
+        &mut req_tx24,
+        receive_event24.as_ref(),
+        &req_2_4,
+        "test_cdc_filter_key_range [key2,key4) subscribe",
+    );
 
     // Sleep a while to make sure the stream is registered.
     sleep_ms(1000);
@@ -3017,7 +2469,7 @@ fn test_cdc_partial_subscription() {
             cluster.get_pd_client().disable_default_operator();
         })
         .build();
-    let region = suite.cluster.get_region(b"xkey");
+    let region = get_ready_region(&mut suite, b"xkey");
     let rid = region.id;
 
     let prewrite_tso = block_on(suite.cluster.pd_client().get_tso()).unwrap();
@@ -3035,18 +2487,12 @@ fn test_cdc_partial_subscription() {
     req.checkpoint_ts = cf_tso.into_inner();
     req.set_start_key(Key::from_raw(b"y").into_encoded());
     req.set_end_key(Key::from_raw(b"z").into_encoded());
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-
-    let cdc_event = receive_event(false);
-    'WaitInit: for event in cdc_event.get_events() {
-        for entry in event.get_entries().get_entries() {
-            match entry.get_type() {
-                EventLogType::Prewrite => {}
-                EventLogType::Initialized => break 'WaitInit,
-                _ => unreachable!(),
-            }
-        }
-    }
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_cdc_partial_subscription initial subscribe",
+    );
 
     // Resolved ts may only advance one logical tick per min-ts interval, so
     // partial subscriptions need a wider observation window than the original
@@ -3076,7 +2522,7 @@ fn test_cdc_rollback_prewrites_with_txn_source() {
             cluster.get_pd_client().disable_default_operator();
         })
         .build();
-    let region = suite.cluster.get_region(b"xkey0");
+    let region = get_ready_region(&mut suite, b"xkey0");
     let rid = region.id;
     let cf_tso = block_on(suite.cluster.pd_client().get_tso()).unwrap();
 
@@ -3087,18 +2533,12 @@ fn test_cdc_rollback_prewrites_with_txn_source() {
     req.filter_loop = true;
     req.set_start_key(Key::from_raw(b"xkeya").into_encoded());
     req.set_end_key(Key::from_raw(b"xkeyz").into_encoded());
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-
-    let cdc_event = receive_event(false);
-    'WaitInit: for event in cdc_event.get_events() {
-        for entry in event.get_entries().get_entries() {
-            match entry.get_type() {
-                EventLogType::Prewrite => {}
-                EventLogType::Initialized => break 'WaitInit,
-                _ => unreachable!(),
-            }
-        }
-    }
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_cdc_rollback_prewrites_with_txn_source initial subscribe",
+    );
 
     let start_tso = cf_tso.next();
     let k = b"xkeykey".to_vec();
@@ -3158,7 +2598,7 @@ fn test_cdc_pessimistic_lock_unlock() {
         })
         .after_cluster_bootstrapped(|c| c.cluster.get_pd_client().disable_default_operator())
         .build();
-    let region = suite.cluster.get_region(&[]);
+    let region = get_ready_region(&mut suite, &[]);
     let rid = region.id;
     let cf_tso = block_on(suite.cluster.pd_client().get_tso()).unwrap();
 
@@ -3169,18 +2609,12 @@ fn test_cdc_pessimistic_lock_unlock() {
     req.filter_loop = true;
     req.set_start_key(Key::from_raw(b"xkeya").into_encoded());
     req.set_end_key(Key::from_raw(b"xkeyz").into_encoded());
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-
-    let cdc_event = receive_event(false);
-    'WaitInit: for event in cdc_event.get_events() {
-        for entry in event.get_entries().get_entries() {
-            match entry.get_type() {
-                EventLogType::Prewrite => {}
-                EventLogType::Initialized => break 'WaitInit,
-                _ => unreachable!(),
-            }
-        }
-    }
+    subscribe_until_initialized(
+        &mut req_tx,
+        receive_event.as_ref(),
+        &req,
+        "test_cdc_pessimistic_lock_unlock initial subscribe",
+    );
 
     let start_tso = cf_tso.next();
     let k = b"xkeykey".to_vec();

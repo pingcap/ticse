@@ -91,6 +91,7 @@ pub(crate) struct Context {
     pub txn_chunk_handler: Arc<TxnChunkHandler>,
     pub pd: Arc<dyn PdClient>,
     pub master_key: MasterKey,
+    pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
     pub quota_limiter: Arc<QuotaLimiter>,
     pub block_cache: BlockCache,
     pub columnar_meta_cache: ColumnarMetaCache,
@@ -138,6 +139,7 @@ impl Context {
             ia_ctx: self.ia_ctx.clone(),
             prepare_type,
             read_columnar: self.read_columnar,
+            encryption_key_manager: self.encryption_key_manager.clone(),
             meta_file_cache: self.meta_file_cache.clone(),
         }
     }
@@ -368,14 +370,34 @@ async fn execute_remote_compaction(
         }
     };
 
-    let encryption_key = if comp_req.exported_encryption_key.is_empty() {
-        None
-    } else {
+    let encryption_key = if !comp_req.exported_encryption_meta.is_empty() {
+        match cloud_encryption::current_data_key_from_encryption_meta_bytes(
+            ctx.encryption_key_manager.clone(),
+            &comp_req.exported_encryption_meta,
+            Some(comp_req.keyspace_id()),
+        ) {
+            Ok(key) => Some(key),
+            Err(e) => {
+                warn!(
+                    "failed to parse exported encryption meta in remote compaction request";
+                    "tag" => comp_req.get_tag(),
+                    "keyspace_id" => comp_req.keyspace_id(),
+                    "err" => %e,
+                );
+                return Ok(hyper::Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(format!("invalid exported encryption meta: {}", e).into())
+                    .unwrap());
+            }
+        }
+    } else if !comp_req.exported_encryption_key.is_empty() {
         Some(
             master_key
                 .decrypt_encryption_key(&comp_req.exported_encryption_key)
                 .unwrap(),
         )
+    } else {
+        None
     };
     let comp_ctx = CompactionCtx {
         req: Arc::new(comp_req),

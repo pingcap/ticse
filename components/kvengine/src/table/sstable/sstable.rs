@@ -22,6 +22,7 @@ use super::{builder::*, iterator::TableIterator};
 use crate::{
     IoContext, WRITE_CF,
     ia::{ia_auto_file::IaAutoFile, ia_file::IaFile, types::FileSegmentIdent},
+    metrics::ENGINE_SST_CRYPT_DURATION_STATIC,
     next_version, next_version_async,
     table::{
         file::{File, TtlCache},
@@ -613,14 +614,20 @@ impl SsTableCore {
         if compression_type == NO_COMPRESSION {
             let mut raw_block = self.file.read(addr.curr_off as u64, length).await?;
             if let Some(encryption_key) = &self.encryption_key {
+                assert_eq!(self.encryption_ver, encryption_key.encryption_header());
+                let timer = tikv_util::time::Instant::now_coarse();
                 let mut block = Vec::with_capacity(length + encryption_key.encryption_block_size());
                 encryption_key.decrypt(
                     raw_block.chunk(),
                     addr.origin_fid,
                     addr.curr_off,
-                    self.encryption_ver,
                     &mut block,
                 );
+                if !encryption_key.is_noop() {
+                    ENGINE_SST_CRYPT_DURATION_STATIC
+                        .decrypt_data_block
+                        .observe(timer.saturating_elapsed().as_secs_f64());
+                }
                 raw_block = Bytes::from(block)
             }
             self.validate_checksum_with_fix(raw_block.chunk())?;
@@ -628,18 +635,19 @@ impl SsTableCore {
         }
         buf.resize(length, 0);
         if let Some(encryption_key) = &self.encryption_key {
+            assert_eq!(self.encryption_ver, encryption_key.encryption_header());
             decryption_buf.resize(length, 0);
             self.file
                 .read_at(decryption_buf, addr.curr_off as u64)
                 .await?;
+            let timer = tikv_util::time::Instant::now_coarse();
             buf.truncate(0);
-            encryption_key.decrypt(
-                decryption_buf,
-                addr.origin_fid,
-                addr.curr_off,
-                self.encryption_ver,
-                buf,
-            );
+            encryption_key.decrypt(decryption_buf, addr.origin_fid, addr.curr_off, buf);
+            if !encryption_key.is_noop() {
+                ENGINE_SST_CRYPT_DURATION_STATIC
+                    .decrypt_data_block
+                    .observe(timer.saturating_elapsed().as_secs_f64());
+            }
         } else {
             self.file.read_at(buf, addr.curr_off as u64).await?;
         }
@@ -747,6 +755,11 @@ impl SsTableCore {
     /// for L0.
     pub fn size(&self) -> u64 {
         self.end_off - self.start_off
+    }
+
+    /// The compressed size of old-version data blocks in bytes.
+    pub fn old_data_size(&self) -> u64 {
+        self.footer.old_data_len() as u64
     }
 
     pub fn index_size(&self) -> u64 {
@@ -1263,7 +1276,7 @@ impl NewSsTableCtx {
 
 #[cfg(test)]
 pub(crate) mod test_util {
-    use std::sync::{Arc, atomic::Ordering};
+    use std::sync::Arc;
 
     use rand::Rng;
 
@@ -1351,7 +1364,7 @@ pub(crate) mod test_util {
     // `kvs` must be sorted by key.
     #[maybe_async::both]
     pub(crate) async fn create_multi_version_sst(kvs: &[(String, String)]) -> (SsTable, usize) {
-        let sst_fid = TEST_ID_ALLOC.fetch_add(1, Ordering::Relaxed) + 1;
+        let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let mut sst_builder = new_table_builder_for_test(sst_fid);
         let mut all_cnt = kvs.len();
         let meta = 0u8;
@@ -1402,6 +1415,28 @@ mod tests {
 
     use super::{test_util::*, *};
     use crate::{Iterator, next, next_async};
+
+    #[maybe_async::test]
+    async fn test_compaction_old_data_sstable_old_data_size_counts_old_version_blocks() {
+        let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut sst_builder = new_table_builder_for_test(sst_fid);
+        let key = InnerKey::from_inner_buf(b"same-key");
+        for version in (1..=3).rev() {
+            let value_buf = Value::encode_buf(0, &[0], version, b"value");
+            sst_builder
+                .add(key, &Value::decode(value_buf.as_slice()), None)
+                .unwrap();
+        }
+        let mut sst_buf = Vec::with_capacity(sst_builder.estimated_size());
+        sst_builder.finish(0, &mut sst_buf).unwrap();
+        let sst_file = Arc::new(file::InMemFile::new(sst_fid, sst_buf.into()).await);
+
+        let table = SsTable::new(sst_file, new_test_cache(), None).unwrap();
+
+        assert_eq!(table.old_entries, 2);
+        assert!(table.old_data_size() > 0);
+        assert_eq!(table.old_data_size(), table.footer().old_data_len() as u64);
+    }
 
     #[maybe_async::test]
     async fn test_table_iterator() {

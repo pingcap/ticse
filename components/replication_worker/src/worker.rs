@@ -60,7 +60,7 @@ use tikv_util::{
     trace, warn, worker,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use txn_types::{LockType, TimeStamp};
+use txn_types::{LockType, TimeStamp, parse_lock};
 
 use crate::{
     CdcMsg, Deregister, Error, KeyspaceService, KeyspaceStates, ReplicationScheduler,
@@ -180,6 +180,7 @@ impl ReplicationWorker {
         security: SecurityConfig,
         config: ReplicationWorkerConfig,
         runtime: Arc<AsyncSafeRuntime>,
+        encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
     ) -> Result<Self> {
         let data_dir = PathBuf::from(data_dir);
         let merged_engine_dir = data_dir.join("merged_engine");
@@ -197,6 +198,7 @@ impl ReplicationWorker {
             config: config.merged_engine.clone(),
             master_key,
             force_stop: force_stop.clone(),
+            encryption_key_manager,
         };
         let http_client = ctx
             .pd
@@ -294,6 +296,7 @@ impl ReplicationWorker {
         let mut apply_ctx = ApplyContext::new(
             merged_engine.get_kv(),
             Some(merged_engine.get_router()),
+            None,
             None,
         );
         let (tx, rx) = tikv_util::mpsc::unbounded();
@@ -2834,7 +2837,13 @@ impl ScanLocksHandler {
                 continue;
             }
             let lock_val = lock_iter.val();
-            let lock = txn_types::Lock::parse(lock_val).unwrap();
+            let lock = match parse_lock(lock_val).unwrap() {
+                tikv_util::Either::Left(lock) => lock,
+                tikv_util::Either::Right(_) => {
+                    lock_iter.next();
+                    continue;
+                }
+            };
             if !matches!(lock.lock_type, LockType::Put | LockType::Delete) {
                 lock_iter.next();
                 continue;

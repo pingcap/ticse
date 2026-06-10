@@ -175,7 +175,7 @@ impl GcRunner {
                 let config = ia_gc_config_for_timeout(timeout);
                 Some(IaGcRunner::new(config, ia_mgr.clone(), meta_paths.clone()))
             }
-            IaCtx::Disabled => None,
+            IaCtx::Disabled(_) => None,
         };
         info!("{} start gc runner", kv.get_engine_id(); "timeout" => ?timeout);
         Self {

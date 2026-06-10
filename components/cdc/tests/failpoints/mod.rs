@@ -6,6 +6,7 @@
 mod test_endpoint;
 mod test_memory_quota;
 mod test_observe;
+mod test_old_value;
 mod test_register;
 mod test_resolve;
 

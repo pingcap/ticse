@@ -54,6 +54,7 @@ use tikv_util::{
     time::Instant,
     warn,
 };
+use txn_types::LockType;
 
 use crate::{
     must_wait_result, try_wait, try_wait_result,
@@ -1294,6 +1295,78 @@ impl ClusterClient {
         Err(last_err)
     }
 
+    pub fn kv_resolve_lock_batch(
+        &mut self,
+        route_key: &[u8],
+        txn_statuses: &[(TimeStamp, TimeStamp)],
+    ) -> Result<()> {
+        let stat_time = Instant::now();
+        let mut last_err: Option<Error> = None;
+        let mut tag = ShardTag::default();
+
+        let mut req = kvrpcpb::ResolveLockRequest::default();
+        let txn_infos = txn_statuses
+            .iter()
+            .map(|(txn, status)| {
+                let mut info = kvrpcpb::TxnInfo::default();
+                info.set_txn(txn.into_inner());
+                info.set_status(status.into_inner());
+                info
+            })
+            .collect::<Vec<_>>();
+        req.set_txn_infos(txn_infos.into());
+
+        while stat_time.saturating_elapsed() < self.opts.req_timeout {
+            let region = self.get_region_by_key(route_key);
+            let ctx = self.new_rpc_ctx(region.id, route_key).unwrap();
+            tag = Self::tag_from_ctx(&ctx);
+            let client = self.get_kv_client(ctx.get_peer().get_store_id());
+            req.set_context(ctx);
+            debug!("{} kv_resolve_lock_batch", tag; "req" => ?req);
+            let result = client.kv_resolve_lock(&req);
+            if result.is_err() {
+                last_err = Some(box_err!(
+                    "{} kv_resolve_lock_batch error: {:?}",
+                    tag,
+                    result.unwrap_err()
+                ));
+                warn!("{:?}", last_err);
+                sleep(Duration::from_millis(100));
+                self.update_cache_by_id(region.id, None);
+                continue;
+            }
+
+            let mut resp = result.unwrap();
+            if resp.has_region_error() {
+                let region_err = resp.take_region_error();
+                last_err = Some(box_err!(
+                    "{} kv_resolve_lock_batch: region_err {:?}",
+                    tag,
+                    region_err
+                ));
+                warn!("{:?}", last_err);
+                if self.handle_retryable_error(&tag, &region_err) {
+                    continue;
+                }
+                if self.handle_region_epoch_not_match_or_not_found(&region_err) {
+                    continue;
+                }
+                return Err(Error::RegionError(region_err));
+            }
+
+            if resp.has_error() {
+                return Err(Error::KeyError(resp.take_error()));
+            }
+
+            return Ok(());
+        }
+
+        let last_err =
+            last_err.unwrap_or_else(|| Error::Other(box_err!("resolve_lock_batch timeout")));
+        error!("{} kv_resolve_lock_batch failed {:?}", tag, last_err);
+        Err(last_err)
+    }
+
     pub fn kv_resolve_lock_for_mutations(
         &mut self,
         start_version: u64,
@@ -1348,6 +1421,18 @@ impl ClusterClient {
         let region: RawRegion = self
             .pd_client
             .get_region(&encode_bytes(key))
+            .unwrap()
+            .into();
+        self.update_cache_by_id(region.id, Some(region.clone()));
+        region
+    }
+
+    pub fn get_region_by_id(&mut self, id: u64) -> RawRegion {
+        if let Some(region) = self.regions.get(&id).cloned() {
+            return region;
+        }
+        let region: RawRegion = block_on(self.pd_client.get_region_by_id(id))
+            .unwrap()
             .unwrap()
             .into();
         self.update_cache_by_id(region.id, Some(region.clone()));
@@ -2287,52 +2372,108 @@ impl ClusterClient {
         Vec<kvrpcpb::PessimisticLockKeyResult>,
         Vec<kvrpcpb::KeyError>,
     )> {
+        self.kv_pessimistic_lock_with_op(
+            primary_key,
+            keys,
+            start_ts,
+            lock_ttl,
+            for_update_ts,
+            wait_timeout,
+            Op::PessimisticLock,
+        )
+    }
+
+    pub fn kv_shared_pessimistic_lock(
+        &mut self,
+        primary_key: Bytes,
+        keys: Vec<Bytes>,
+        start_ts: TimeStamp,
+        lock_ttl: u64,
+        for_update_ts: TimeStamp,
+        wait_timeout: Option<i64>,
+    ) -> Result<(
+        Vec<kvrpcpb::PessimisticLockKeyResult>,
+        Vec<kvrpcpb::KeyError>,
+    )> {
+        self.kv_pessimistic_lock_with_op(
+            primary_key,
+            keys,
+            start_ts,
+            lock_ttl,
+            for_update_ts,
+            wait_timeout,
+            Op::SharedPessimisticLock,
+        )
+    }
+
+    fn kv_pessimistic_lock_with_op(
+        &mut self,
+        primary_key: Bytes,
+        keys: Vec<Bytes>,
+        start_ts: TimeStamp,
+        lock_ttl: u64,
+        for_update_ts: TimeStamp,
+        wait_timeout: Option<i64>,
+        op: Op,
+    ) -> Result<(
+        Vec<kvrpcpb::PessimisticLockKeyResult>,
+        Vec<kvrpcpb::KeyError>,
+    )> {
         if keys.is_empty() {
             return Err(Error::Other(box_err!(
                 "Empty mutations for pessimistic lock"
             )));
         }
 
-        let mutations = keys
+        let mutations: Vec<_> = keys
             .iter()
             .map(|k| Mutation {
-                op: Op::PessimisticLock,
+                op,
                 key: k.clone(),
                 value: vec![].into(),
                 ..Default::default()
             })
             .collect();
+        let timeout = Duration::from_secs(15);
+        let start = Instant::now_coarse();
 
-        let grouped_mutations = self.group_mutations_by_region(mutations);
+        'outer: loop {
+            let grouped_mutations = self.group_mutations_by_region(mutations.clone());
 
-        let mut all_results: Vec<kvrpcpb::PessimisticLockKeyResult> = Vec::new();
-        let mut all_key_errors: Vec<kvrpcpb::KeyError> = Vec::new();
+            let mut all_results: Vec<kvrpcpb::PessimisticLockKeyResult> = Vec::new();
+            let mut all_key_errors: Vec<kvrpcpb::KeyError> = Vec::new();
 
-        for (id_ver, muts_in_region) in grouped_mutations {
-            match self.kv_pessimistic_lock_single_region(
-                id_ver,
-                muts_in_region,
-                &primary_key,
-                start_ts,
-                lock_ttl,
-                for_update_ts,
-                wait_timeout,
-            ) {
-                Ok((results, key_errors)) => {
-                    all_results.extend(results);
-                    all_key_errors.extend(key_errors);
-                }
-                Err(e) => {
-                    error!(
-                        "Pessimistic lock for region {:?} failed with error: {:?}",
-                        id_ver, e
-                    );
-                    return Err(e);
+            for (id_ver, muts_in_region) in grouped_mutations {
+                match self.kv_pessimistic_lock_single_region(
+                    id_ver,
+                    muts_in_region,
+                    &primary_key,
+                    start_ts,
+                    lock_ttl,
+                    for_update_ts,
+                    wait_timeout,
+                    op,
+                ) {
+                    Ok((results, key_errors)) => {
+                        all_results.extend(results);
+                        all_key_errors.extend(key_errors);
+                    }
+                    Err(e) => {
+                        error!(
+                            "Pessimistic lock for region {:?} failed with error: {:?}",
+                            id_ver, e
+                        );
+                        if start.saturating_elapsed() >= timeout {
+                            return Err(e);
+                        } else {
+                            continue 'outer;
+                        }
+                    }
                 }
             }
-        }
 
-        Ok((all_results, all_key_errors))
+            return Ok((all_results, all_key_errors));
+        }
     }
 
     fn kv_pessimistic_lock_single_region(
@@ -2344,6 +2485,7 @@ impl ClusterClient {
         lock_ttl: u64,
         for_update_ts: TimeStamp,
         wait_timeout: Option<i64>,
+        op: Op,
     ) -> Result<(
         Vec<kvrpcpb::PessimisticLockKeyResult>,
         Vec<kvrpcpb::KeyError>,
@@ -2404,13 +2546,14 @@ impl ClusterClient {
                                 .into_iter()
                                 .map(|m| m.get_key().to_vec().into())
                                 .collect();
-                            return self.kv_pessimistic_lock(
+                            return self.kv_pessimistic_lock_with_op(
                                 primary_key.clone(),
                                 keys,
                                 start_ts,
                                 lock_ttl,
                                 for_update_ts,
                                 wait_timeout,
+                                op,
                             );
                         }
                         return Err(Error::RegionError(region_err));
@@ -2430,6 +2573,203 @@ impl ClusterClient {
             region_id, last_err
         );
         Err(last_err.unwrap_or_else(|| Error::Other(box_err!("pessimistic_lock timeout"))))
+    }
+
+    // Helper to assert lock properties
+    pub fn must_locked_with_properties(
+        &mut self,
+        key: &[u8],
+        primary_key: &[u8],
+        expected_start_ts: impl Into<TimeStamp>,
+        expected_lock_type: LockType,
+    ) -> kvrpcpb::MvccLock {
+        let expected_lock_type = match expected_lock_type {
+            LockType::Put => kvrpcpb::Op::Put,
+            LockType::Lock => kvrpcpb::Op::Lock,
+            LockType::Delete => kvrpcpb::Op::Del,
+            LockType::Pessimistic => kvrpcpb::Op::PessimisticLock,
+            LockType::Shared => kvrpcpb::Op::SharedLock,
+        };
+
+        let mut mvcc_info = self
+            .kv_get_mvcc_by_key(key)
+            .expect("kv_get_mvcc_by_key failed")
+            .expect("lock not found");
+        assert!(
+            mvcc_info.has_lock(),
+            "Key {:?} should be locked but is not",
+            key
+        );
+        let lock_info = mvcc_info.take_lock();
+        assert_eq!(
+            lock_info.get_primary(),
+            primary_key,
+            "Lock primary mismatch for key {:?}",
+            key
+        );
+        assert_eq!(
+            lock_info.get_start_ts(),
+            expected_start_ts.into().into_inner(),
+            "Lock start_ts mismatch for key {:?}",
+            key
+        );
+        assert_eq!(
+            lock_info.get_type(),
+            expected_lock_type,
+            "Lock type mismatch for key {:?}",
+            key
+        );
+        lock_info
+    }
+
+    /// Scan locks in a key range with max_ts filter.
+    ///
+    /// Returns locks where lock.ts <= max_ts. This includes both storage locks
+    /// and in-memory pessimistic locks.
+    pub fn kv_scan_lock(
+        &mut self,
+        start_key: &[u8],
+        end_key: &[u8],
+        max_ts: TimeStamp,
+        limit: u32,
+    ) -> Result<Vec<kvrpcpb::LockInfo>> {
+        let start_time = Instant::now();
+        let timeout = Duration::from_secs(15);
+        let mut tag = ShardTag::default();
+        let mut store_id_errors = vec![];
+
+        while start_time.saturating_elapsed() < timeout {
+            let region_id = self.get_region_id(start_key);
+            let ctx = self.new_rpc_ctx(region_id, start_key);
+            if ctx.is_none() {
+                sleep(Duration::from_millis(100));
+                continue;
+            }
+            let ctx = ctx.unwrap();
+            tag = Self::tag_from_ctx(&ctx);
+            let store_id = ctx.get_peer().get_store_id();
+            let client = self.get_kv_client(store_id);
+
+            let mut req = kvrpcpb::ScanLockRequest::default();
+            req.set_context(ctx);
+            req.set_start_key(start_key.to_vec());
+            req.set_end_key(end_key.to_vec());
+            req.set_max_version(max_ts.into_inner());
+            req.set_limit(limit);
+
+            let result = client.kv_scan_lock(&req);
+            if result.is_err() {
+                store_id_errors.push((store_id, format!("{:?}", result.unwrap_err())));
+                sleep(Duration::from_millis(100));
+                self.update_cache_by_id(region_id, None);
+                continue;
+            }
+
+            let mut resp = result.unwrap();
+            if resp.has_region_error() {
+                let region_err = resp.get_region_error();
+                store_id_errors.push((store_id, format!("{:?}", region_err)));
+                if self.handle_retryable_error(&tag, region_err) {
+                    continue;
+                }
+                if self.handle_region_epoch_not_match_or_not_found(region_err) {
+                    continue;
+                }
+                if region_err
+                    .get_message()
+                    .contains("peer is applying snapshot")
+                {
+                    continue;
+                }
+                return Err(box_err!("{} unexpected error {:?}", tag, region_err));
+            }
+
+            if resp.has_error() {
+                let key_err = resp.take_error();
+                return Err(Error::KeyError(key_err));
+            }
+
+            return Ok(resp.take_locks().into());
+        }
+
+        Err(box_err!(
+            "{} failed to scan locks in range [{}, {}), errors {:?}",
+            tag,
+            log_wrappers::hex_encode_upper(start_key),
+            log_wrappers::hex_encode_upper(end_key),
+            store_id_errors
+        ))
+    }
+
+    /// Rollback pessimistic locks for the given keys.
+    ///
+    /// This removes in-memory pessimistic locks without going through the full
+    /// rollback process. Used when a pessimistic transaction decides to abort.
+    pub fn kv_pessimistic_rollback(
+        &mut self,
+        keys: Vec<Vec<u8>>,
+        start_ts: TimeStamp,
+        for_update_ts: TimeStamp,
+    ) -> Result<Vec<kvrpcpb::KeyError>> {
+        if keys.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let start_time = Instant::now();
+        let timeout = Duration::from_secs(15);
+        let mut tag = ShardTag::default();
+        let mut store_id_errors = vec![];
+
+        // Use the first key to find the region
+        let key = &keys[0];
+
+        while start_time.saturating_elapsed() < timeout {
+            let region_id = self.get_region_id(key);
+            let ctx = self.new_rpc_ctx(region_id, key);
+            if ctx.is_none() {
+                sleep(Duration::from_millis(100));
+                continue;
+            }
+            let ctx = ctx.unwrap();
+            tag = Self::tag_from_ctx(&ctx);
+            let store_id = ctx.get_peer().get_store_id();
+            let client = self.get_kv_client(store_id);
+
+            let mut req = kvrpcpb::PessimisticRollbackRequest::default();
+            req.set_context(ctx);
+            req.set_start_version(start_ts.into_inner());
+            req.set_for_update_ts(for_update_ts.into_inner());
+            req.set_keys(keys.clone().into());
+
+            let result = client.kv_pessimistic_rollback(&req);
+            if result.is_err() {
+                store_id_errors.push((store_id, format!("{:?}", result.unwrap_err())));
+                sleep(Duration::from_millis(100));
+                self.update_cache_by_id(region_id, None);
+                continue;
+            }
+
+            let mut resp = result.unwrap();
+            if resp.has_region_error() {
+                let region_err = resp.get_region_error();
+                store_id_errors.push((store_id, format!("{:?}", region_err)));
+                if self.handle_retryable_error(&tag, region_err) {
+                    continue;
+                }
+                if self.handle_region_epoch_not_match_or_not_found(region_err) {
+                    continue;
+                }
+                return Err(box_err!("{} unexpected error {:?}", tag, region_err));
+            }
+
+            return Ok(resp.take_errors().into());
+        }
+
+        Err(box_err!(
+            "{} failed to pessimistic rollback, errors {:?}",
+            tag,
+            store_id_errors
+        ))
     }
 }
 
