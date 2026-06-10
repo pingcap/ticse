@@ -9182,6 +9182,60 @@ def ResourceControl() -> RowPanel:
             ),
         ]
     )
+    # Tenant Max CPU Cap (uniform per-tenant cap mode)
+    layout.row(
+        [
+            graph_panel(
+                title="Tenant CPU Cap Ratio",
+                description="Current uniform per-tenant CPU cap ratio (0 = disabled)",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "tikv_cpu_throttle_tenant_cap_ratio",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{ instance }}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Tenant CPU Cap Quota",
+                description=(
+                    "Computed uniform per-tenant CPU cap quota "
+                    "(microseconds per refill interval; 0 = disabled)"
+                ),
+                yaxes=yaxes(left_format=UNITS.MICRO_SECONDS),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "tikv_cpu_throttle_tenant_cap_quota_us",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{ instance }}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Tenant CPU Cap Exhausted",
+                description=(
+                    "Rate of allocations rejected because the per-tenant CPU "
+                    "cap was exhausted with no burst available"
+                ),
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_cpu_throttle_allocations_total",
+                            label_selectors=['result="tenant_cap_exhausted"'],
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{ instance }}",
+                    ),
+                ],
+            ),
+        ]
+    )
     # CPU Token Wait Duration Metrics
     layout.row(
         [

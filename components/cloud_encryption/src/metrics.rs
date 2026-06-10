@@ -57,4 +57,10 @@ lazy_static! {
         "Cumulative number of keyspaces with encryption enabled that have ever registered",
     )
     .unwrap();
+    pub static ref ENCRYPTION_KEYSPACE_CMEK_HEALTH_CHECK_FAILURE_GAUGE: IntGauge =
+        register_int_gauge!(
+            "tikv_encryption_keyspace_cmek_health_check_failure_count",
+            "Number of active CMEK keyspaces whose current encryption metadata cannot be decrypted",
+        )
+        .unwrap();
 }

@@ -95,6 +95,7 @@ use crate::{
             estimate_remote_db9_dispatch_extra_bytes, try_remote_dag_handler,
             try_remote_db9_handler, unsupported_remote_db9_request_reason,
         },
+        runtime_budget::CpuTokenRuntimeBudget,
         scan_limiter::{ScanLimiterRef, ScanRateLimiter},
         tracker::Tracker,
         *,
@@ -1276,6 +1277,16 @@ impl<E: Engine> Endpoint<E> {
         let region_id = tracker.req_ctx.context.region_id;
         let peer = tracker.req_ctx.context.peer.clone().into_option();
 
+        let runtime_token_config = cpu_token_handle
+            .as_ref()
+            .and_then(|h| h.get_runtime_config().map(|cfg| (h.clone(), cfg)));
+        let has_copr_runtime_budget = if let Some((handle, _)) = runtime_token_config.as_ref() {
+            handler
+                .set_copr_runtime_budget(Some(Arc::new(CpuTokenRuntimeBudget::new(handle.clone()))))
+        } else {
+            false
+        };
+
         let handle_request_future = check_deadline(handler.handle_request(), deadline);
         let handle_request_future = track(handle_request_future, &mut tracker);
 
@@ -1290,11 +1301,22 @@ impl<E: Engine> Endpoint<E> {
             resource_publisher: resource_publisher.clone(),
             resource_debug,
         };
+        let runtime_check_handle = if has_copr_runtime_budget {
+            if resource_debug {
+                info!(
+                    "[CPU throttle] DAG batch-level runtime management enabled for keyspace {}",
+                    keyspace_id
+                );
+            }
+            None
+        } else {
+            cpu_token_handle.as_ref().cloned()
+        };
 
         let (cpu_time, deadline_res) = run_with_cpu_token_check(
             handle_request_future,
             semaphore.as_deref(),
-            cpu_token_handle.as_ref().cloned(),
+            runtime_check_handle,
             resource_debug,
             keyspace_id,
             region_id,
