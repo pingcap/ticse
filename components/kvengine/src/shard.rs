@@ -2116,7 +2116,7 @@ impl Shard {
     /// Returns `None` if no level/file passes every gate. The bottom level
     /// is excluded because L1Plus needs a lower level to merge into; use
     /// `find_tombstone_dense_bottom_file` for that case.
-    pub(crate) fn find_tombstone_dense_level(
+    pub fn find_tombstone_dense_level(
         &self,
         data: &ShardData,
         gc_safe_point: u64,
@@ -2177,7 +2177,7 @@ impl Shard {
     /// Gates: `l0.max_ts() <= gc_safe_point` + `tombs / entries_write_cf >=
     /// ratio_threshold`. There is no overlap-bloat gate for L0; the input
     /// scoping is handled at trigger time by the L0 closure helper.
-    pub(crate) fn find_tombstone_dense_l0(
+    pub fn find_tombstone_dense_l0(
         &self,
         data: &ShardData,
         gc_safe_point: u64,
@@ -2212,7 +2212,7 @@ impl Shard {
     /// lower level. Bottom files are key-range non-overlapping so each
     /// qualifying file can be rewritten independently; the trigger picks one
     /// file per tick.
-    pub(crate) fn find_tombstone_dense_bottom_file(
+    pub fn find_tombstone_dense_bottom_file(
         &self,
         data: &ShardData,
         gc_safe_point: u64,
@@ -2244,7 +2244,7 @@ impl Shard {
     /// priority is currently set (yield mode). Returns `true` if priority
     /// was set. Callers should `trigger_compact` only on `true` so the
     /// priority slot isn't double-enqueued.
-    pub(crate) fn try_set_tombstone_priority(
+    pub fn try_set_tombstone_priority(
         &self,
         kind: TombstoneKind,
         cf: isize,
