@@ -283,7 +283,9 @@ fn test_pending_higher_priority_active_after_del_prefixes() {
     let engine = new_engine_with_ratio(0.3);
     let shard = engine.get_shard(1).unwrap();
     // Add a non-empty delete prefix so the destroy-range guard fires.
-    shard.merge_del_prefix(b"abc");
+    // Payload must be ≥ KEYSPACE_PREFIX_LEN (4 bytes for the test engine's
+    // keyspace_id=1); otherwise `DeletePrefixes::merge_prefix` asserts.
+    shard.merge_del_prefix(b"prefix");
     assert!(shard.pending_higher_priority_active());
 }
 
