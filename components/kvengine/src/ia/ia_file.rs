@@ -440,11 +440,11 @@ impl IaFile {
             .await
     }
 
-    /// Trigger async prefetch of the next 1-2 segments when the iterator
-    /// crosses into a new segment. Compaction merge iterators advance
-    /// monotonically, so by the time the iterator reaches the next segment
-    /// the prefetch is already in cache or in flight, removing the per-segment
-    /// S3 fetch_wait stall from the merge critical path.
+    /// Trigger async prefetch of the next segment when the iterator crosses
+    /// into a new one. Compaction merge iterators advance monotonically, so
+    /// by the time the iterator reaches the next segment the prefetch is
+    /// already in cache or in flight, removing the per-segment S3 fetch_wait
+    /// stall from the merge critical path.
     fn schedule_readahead(&self, cur: FileSegmentIdent) {
         let n_segments = self.segment_offsets.len().saturating_sub(1);
         if n_segments <= 1 {
@@ -454,7 +454,8 @@ impl IaFile {
             Ok(i) => i,
             Err(_) => return,
         };
-        if cur_idx + 1 >= n_segments {
+        let next_idx = cur_idx + 1;
+        if next_idx >= n_segments {
             return;
         }
         // Advance scheduled_idx to cur_idx via CAS. Sentinel u64::MAX means
@@ -471,31 +472,28 @@ impl IaFile {
         {
             return;
         }
-        let _enter = self.mgr.enter_runtime();
-        let last_next = (cur_idx + 2).min(n_segments - 1);
-        for next_idx in (cur_idx + 1)..=last_next {
-            let next_ident = FileSegmentIdent {
-                file_id: self.id,
-                start_off: self.segment_offsets[next_idx],
-                end_off: self.segment_offsets[next_idx + 1],
-            };
-            if self.mgr.is_segment_cached(next_ident) {
-                continue;
-            }
-            ENGINE_IA_PREFETCH_INITIATED.inc();
-            let mgr = self.mgr.clone();
-            let ftype = self.ftype;
-            tokio::spawn(async move {
-                let mut buf: [u8; 0] = [];
-                let mut read_at = ReadAt::new(buf.as_mut_slice(), next_ident.start_off, false);
-                if let Err(err) = mgr
-                    .read_segment(next_ident, ftype, None, None, &mut read_at, None)
-                    .await
-                {
-                    debug!("ia readahead failed"; "ident" => %next_ident, "err" => ?err);
-                }
-            });
+        let next_ident = FileSegmentIdent {
+            file_id: self.id,
+            start_off: self.segment_offsets[next_idx],
+            end_off: self.segment_offsets[next_idx + 1],
+        };
+        if self.mgr.is_segment_cached(next_ident) {
+            return;
         }
+        let _enter = self.mgr.enter_runtime();
+        ENGINE_IA_PREFETCH_INITIATED.inc();
+        let mgr = self.mgr.clone();
+        let ftype = self.ftype;
+        tokio::spawn(async move {
+            let mut buf: [u8; 0] = [];
+            let mut read_at = ReadAt::new(buf.as_mut_slice(), next_ident.start_off, false);
+            if let Err(err) = mgr
+                .read_segment(next_ident, ftype, None, None, &mut read_at, None)
+                .await
+            {
+                debug!("ia readahead failed"; "ident" => %next_ident, "err" => ?err);
+            }
+        });
     }
 
     fn align_to_segment(&self, start_off: u64, end_off: u64) -> Result<FileSegmentIdent> {
