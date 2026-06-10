@@ -531,9 +531,20 @@ impl Shard {
                 IaCtx::Disabled(ctx.ia_ctx.transition_limiter())
             };
             let meta_file_cache = ctx.meta_file_cache.clone();
+            let strict_file_memory_quota = ctx.strict_file_memory_quota.clone();
+            let strict_file_memory_quota_wait_timeout = ctx.strict_file_memory_quota_wait_timeout;
             runtime.spawn(async move {
-                let res =
-                    Self::prepare_file(id, &fm, fs.as_ref(), &opts, &ia_ctx, meta_file_cache).await;
+                let res = Self::prepare_file(
+                    id,
+                    &fm,
+                    fs.as_ref(),
+                    &opts,
+                    &ia_ctx,
+                    meta_file_cache,
+                    strict_file_memory_quota,
+                    strict_file_memory_quota_wait_timeout,
+                )
+                .await;
                 if let Err(err) = tx.send(res.map(|file| (id, fm, file))) {
                     error!("failed to send result"; "tag" => tag, "file_id" => id, "err" => %err);
                 }
@@ -570,6 +581,24 @@ impl Shard {
             }
         }
         if !errors.is_empty() {
+            // Preserve MemoryLimitExceeded only when EVERY per-file prefetch
+            // failed with that variant. Mixed failures fall back to the
+            // generic `box_err!` wrapper — surfacing MemoryLimitExceeded in
+            // the mixed case would hide unrelated non-retryable errors, and
+            // tikv-server would retry indefinitely until the deadline.
+            //
+            // cop-worker server.rs maps `Error::MemoryLimitExceeded(_)` to
+            // HTTP 503 (retryable) and everything else to 500 (terminal).
+            // Collapsing the typed variant via `box_err!` turns transient
+            // strict-file-memory-quota pressure into a hard client failure.
+            if errors
+                .iter()
+                .all(|e| matches!(e, Error::MemoryLimitExceeded(_)))
+            {
+                if let Error::MemoryLimitExceeded(size) = errors[0] {
+                    return Err(Error::MemoryLimitExceeded(size));
+                }
+            }
             return Err(box_err!("errors is not empty: {:?}", errors));
         }
 
@@ -630,13 +659,36 @@ impl Shard {
         opts: &dfs::Options,
         ia_ctx: &IaCtx,
         meta_file_cache: Arc<Cache<u64, Arc<dyn table::file::File>, MetaFileCacheWeighter>>,
+        strict_file_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
+        strict_file_memory_quota_wait_timeout: std::time::Duration,
     ) -> Result<Arc<dyn table::file::File>> {
+        fail::fail_point!("prepare_file_memory_limit_exceeded", |_| {
+            Err(Error::MemoryLimitExceeded(0))
+        });
         match ia_ctx {
-            IaCtx::Disabled(_) => fs
-                .read_file(id, opts.with_type(fm.file_type))
-                .await
-                .map(|data| Arc::new(InMemFile::new(id, data)) as _)
-                .map_err(|err| err.into()),
+            IaCtx::Disabled(_) => {
+                let opts = opts.with_type(fm.file_type);
+                let data = match fm.size_hint_for_download() {
+                    Some(size) => {
+                        let guard = dfs::reserve_quota_async(
+                            &strict_file_memory_quota,
+                            size as usize,
+                            strict_file_memory_quota_wait_timeout,
+                        )
+                        .await?;
+                        let bytes = fs.read_file_with_size_hint(id, size, opts).await?;
+                        Bytes::from_owner(dfs::FileWithQuota {
+                            bytes,
+                            _quota: guard,
+                        })
+                    }
+                    None => {
+                        dfs::STRICT_FILE_MEMORY_QUOTA_NOHINT_FALLBACK.inc();
+                        fs.read_file(id, opts).await?
+                    }
+                };
+                Ok(Arc::new(InMemFile::new(id, data)) as _)
+            }
             IaCtx::Enabled(ia_mgr, data_dirs) => {
                 if fm.can_use_ia() {
                     let file = meta_file_cache
