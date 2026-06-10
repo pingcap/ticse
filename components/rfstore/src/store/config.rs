@@ -1362,7 +1362,7 @@ mod tests {
 
         assert!(
             err.to_string().contains(
-                "tombstone_check_tick_interval should be at least raft_base_tick_interval"
+                "tombstone_check_tick_interval should be 0 (disabled) or at least raft_base_tick_interval"
             ),
             "unexpected error: {}",
             err
