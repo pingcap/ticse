@@ -101,8 +101,7 @@ fn test_find_tombstone_dense_level_picks_dense_seed_below_safe_point() {
     let dense = new_table_with_density(&engine, 201, 0, 6, 4, 50);
     install_write_cf_tables(&engine, vec![(dense, 2)]);
     let shard = engine.get_shard(1).unwrap();
-    let data = shard.get_data();
-    let hit = shard.find_tombstone_dense_level(&data, 100);
+    let hit = shard.find_tombstone_dense_level(100);
     let (level, seed_id, ratio) = hit.expect("expected a tombstone-dense L2 file");
     assert_eq!(level, 2, "tombstone-dense seed should be at L2");
     assert_eq!(seed_id, 201);
@@ -116,9 +115,8 @@ fn test_find_tombstone_dense_level_skips_above_safe_point() {
     let dense = new_table_with_density(&engine, 211, 0, 6, 4, 200);
     install_write_cf_tables(&engine, vec![(dense, 2)]);
     let shard = engine.get_shard(1).unwrap();
-    let data = shard.get_data();
     // gc_safe_point < max_ts: gate 1 fails, picker returns None.
-    let hit = shard.find_tombstone_dense_level(&data, 100);
+    let hit = shard.find_tombstone_dense_level(100);
     assert!(hit.is_none(), "above-safe-point seed must be skipped");
 }
 
@@ -130,8 +128,7 @@ fn test_find_tombstone_dense_level_skips_below_ratio() {
     let sparse = new_table_with_density(&engine, 221, 0, 2, 8, 50);
     install_write_cf_tables(&engine, vec![(sparse, 2)]);
     let shard = engine.get_shard(1).unwrap();
-    let data = shard.get_data();
-    let hit = shard.find_tombstone_dense_level(&data, 100);
+    let hit = shard.find_tombstone_dense_level(100);
     assert!(hit.is_none(), "below-ratio seed must be skipped");
 }
 
@@ -143,10 +140,7 @@ fn test_find_tombstone_dense_level_deepest_first() {
     let l2 = new_table_with_density(&engine, 232, 0, 5, 5, 50);
     install_write_cf_tables(&engine, vec![(l1, 1), (l2, 2)]);
     let shard = engine.get_shard(1).unwrap();
-    let data = shard.get_data();
-    let (level, seed_id, _) = shard
-        .find_tombstone_dense_level(&data, 100)
-        .expect("expected hit");
+    let (level, seed_id, _) = shard.find_tombstone_dense_level(100).expect("expected hit");
     assert_eq!(level, 2, "picker walks deepest-first, L2 wins over L1");
     assert_eq!(seed_id, 232);
 }
@@ -158,8 +152,7 @@ fn test_find_tombstone_dense_level_excludes_bottom() {
     let only_bottom = new_table_with_density(&engine, 241, 0, 6, 4, 50);
     install_write_cf_tables(&engine, vec![(only_bottom, 3)]);
     let shard = engine.get_shard(1).unwrap();
-    let data = shard.get_data();
-    let hit = shard.find_tombstone_dense_level(&data, 100);
+    let hit = shard.find_tombstone_dense_level(100);
     assert!(hit.is_none(), "L1+ walk must exclude the bottom-most level");
 }
 
@@ -170,9 +163,8 @@ fn test_find_tombstone_dense_bottom_picks_dense_file() {
     let dense_bottom = new_table_with_density(&engine, 261, 0, 7, 3, 50);
     install_write_cf_tables(&engine, vec![(dense_bottom, 3)]);
     let shard = engine.get_shard(1).unwrap();
-    let data = shard.get_data();
     let (seed_id, ratio) = shard
-        .find_tombstone_dense_bottom_file(&data, 100)
+        .find_tombstone_dense_bottom_file(100)
         .expect("bottom picker should fire");
     assert_eq!(seed_id, 261);
     assert!(ratio >= 0.3);
@@ -185,8 +177,7 @@ fn test_find_tombstone_dense_bottom_skips_above_safe_point() {
     let dense_bottom = new_table_with_density(&engine, 271, 0, 7, 3, 200);
     install_write_cf_tables(&engine, vec![(dense_bottom, 3)]);
     let shard = engine.get_shard(1).unwrap();
-    let data = shard.get_data();
-    let hit = shard.find_tombstone_dense_bottom_file(&data, 100);
+    let hit = shard.find_tombstone_dense_bottom_file(100);
     assert!(
         hit.is_none(),
         "bottom file with max_ts > gc must be skipped"
@@ -201,9 +192,8 @@ fn test_find_tombstone_dense_bottom_picks_highest_ratio() {
     let extreme = new_table_with_density(&engine, 282, 100, 9, 1, 50);
     install_write_cf_tables(&engine, vec![(modest, 3), (extreme, 3)]);
     let shard = engine.get_shard(1).unwrap();
-    let data = shard.get_data();
     let (seed_id, _) = shard
-        .find_tombstone_dense_bottom_file(&data, 100)
+        .find_tombstone_dense_bottom_file(100)
         .expect("bottom picker should fire");
     assert_eq!(seed_id, 282, "picker prefers the densest bottom file");
 }
@@ -213,8 +203,7 @@ fn test_find_tombstone_dense_l0_empty_l0_returns_none() {
     ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
     let shard = engine.get_shard(1).unwrap();
-    let data = shard.get_data();
-    let hit = shard.find_tombstone_dense_l0(&data, 100);
+    let hit = shard.find_tombstone_dense_l0(100);
     assert!(hit.is_none(), "empty L0 means no hit");
 }
 

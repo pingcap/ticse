@@ -2093,7 +2093,14 @@ impl Shard {
         self.compaction_priority.read().unwrap().clone()
     }
 
-    pub(crate) fn is_compacting(&self) -> bool {
+    /// Cross-crate visible probe for whether the priority slot is occupied.
+    /// `get_compaction_priority` cannot be `pub` because `CompactionPriority`
+    /// is itself `pub(crate)`; this wrapper exposes just the presence bit.
+    pub fn has_compaction_priority(&self) -> bool {
+        self.compaction_priority.read().unwrap().is_some()
+    }
+
+    pub fn is_compacting(&self) -> bool {
         load_bool(&self.compacting)
     }
 
@@ -2116,11 +2123,8 @@ impl Shard {
     /// Returns `None` if no level/file passes every gate. The bottom level
     /// is excluded because L1Plus needs a lower level to merge into; use
     /// `find_tombstone_dense_bottom_file` for that case.
-    pub fn find_tombstone_dense_level(
-        &self,
-        data: &ShardData,
-        gc_safe_point: u64,
-    ) -> Option<(usize, u64, f64)> {
+    pub fn find_tombstone_dense_level(&self, gc_safe_point: u64) -> Option<(usize, u64, f64)> {
+        let data = self.get_data();
         let scf = data.get_cf(WRITE_CF);
         if scf.levels.is_empty() {
             return None;
@@ -2177,11 +2181,8 @@ impl Shard {
     /// Gates: `l0.max_ts() <= gc_safe_point` + `tombs / entries_write_cf >=
     /// ratio_threshold`. There is no overlap-bloat gate for L0; the input
     /// scoping is handled at trigger time by the L0 closure helper.
-    pub fn find_tombstone_dense_l0(
-        &self,
-        data: &ShardData,
-        gc_safe_point: u64,
-    ) -> Option<(u64, f64)> {
+    pub fn find_tombstone_dense_l0(&self, gc_safe_point: u64) -> Option<(u64, f64)> {
+        let data = self.get_data();
         let ratio_threshold = self.opt.tombstone_triggered_compaction_ratio;
         let mut best: Option<(u64, f64)> = None;
         for l0 in &data.l0_tbls {
@@ -2212,11 +2213,8 @@ impl Shard {
     /// lower level. Bottom files are key-range non-overlapping so each
     /// qualifying file can be rewritten independently; the trigger picks one
     /// file per tick.
-    pub fn find_tombstone_dense_bottom_file(
-        &self,
-        data: &ShardData,
-        gc_safe_point: u64,
-    ) -> Option<(u64, f64)> {
+    pub fn find_tombstone_dense_bottom_file(&self, gc_safe_point: u64) -> Option<(u64, f64)> {
+        let data = self.get_data();
         let scf = data.get_cf(WRITE_CF);
         let bottom = scf.levels.last()?;
         let ratio_threshold = self.opt.tombstone_triggered_compaction_ratio;

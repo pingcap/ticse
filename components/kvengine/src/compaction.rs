@@ -495,10 +495,11 @@ pub struct L1PlusCompaction {
 /// is set by the picker (find_tombstone_dense_level / _l0 / _bottom_file) and
 /// consumed by `trigger_tombstone_compaction` to dispatch to the appropriate
 /// input-construction branch.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum TombstoneKind {
     /// L0 tombstone-driven: pick a single dense L0 SST as seed; pull its
     /// transitive L0 overlap closure + L1 overlap.
+    #[default]
     L0,
     /// L1Plus tombstone-driven: at `level`, pick a single dense SST as seed
     /// and merge with the lower level overlap. Output drops to `level + 1`.
@@ -507,12 +508,6 @@ pub enum TombstoneKind {
     /// it in place via the degenerate L1Plus form (empty upper). MVCC GC is
     /// safe because the file is at the bottom level.
     Bottom,
-}
-
-impl Default for TombstoneKind {
-    fn default() -> Self {
-        TombstoneKind::L0
-    }
 }
 
 /// Spec payload for a tombstone-triggered compaction. We reuse the existing
@@ -2296,7 +2291,7 @@ impl Engine {
         sst_config: TableBuilderOptions,
         tag: ShardTag,
     ) -> Option<Result<pb::ChangeSet>> {
-        let (seed_id, tombs_ratio) = shard.find_tombstone_dense_l0(data, gc_safe_point)?;
+        let (seed_id, tombs_ratio) = shard.find_tombstone_dense_l0(gc_safe_point)?;
         if data.l0_tbls.is_empty() {
             return None;
         }
@@ -2514,7 +2509,7 @@ impl Engine {
         sst_config: TableBuilderOptions,
         tag: ShardTag,
     ) -> Option<Result<pb::ChangeSet>> {
-        let (seed_id, tombs_ratio) = shard.find_tombstone_dense_bottom_file(data, gc_safe_point)?;
+        let (seed_id, tombs_ratio) = shard.find_tombstone_dense_bottom_file(gc_safe_point)?;
         let scf = data.get_cf(cf as usize);
         let bottom = scf.levels.last()?;
         let bottom_level = bottom.level;

@@ -3400,20 +3400,19 @@ impl<'a> PeerMsgHandler<'a> {
                 .inc();
             return;
         }
-        if shard.get_compaction_priority().is_some() {
+        if shard.has_compaction_priority() {
             ENGINE_TOMBSTONE_TRIGGER_SKIP_COUNTER
                 .with_label_values(&["priority_busy"])
                 .inc();
             return;
         }
-        let data = shard.get_data();
-        if data.has_unconverted_l0s() {
+        if shard.has_unconverted_l0s() {
             return;
         }
         let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
         // Deepest-first: L1+ main path.
         if let Some((level, _seed_id, tombs_ratio)) =
-            shard.find_tombstone_dense_level(&data, gc_safe_point)
+            shard.find_tombstone_dense_level(gc_safe_point)
         {
             if shard.try_set_tombstone_priority(
                 TombstoneKind::L1Plus { level },
@@ -3430,7 +3429,7 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         // L0 fallback.
-        if let Some((_seed_id, tombs_ratio)) = shard.find_tombstone_dense_l0(&data, gc_safe_point) {
+        if let Some((_seed_id, tombs_ratio)) = shard.find_tombstone_dense_l0(gc_safe_point) {
             if shard.try_set_tombstone_priority(TombstoneKind::L0, -1, tombs_ratio) {
                 ENGINE_TOMBSTONE_TRIGGER_RATIO_HISTOGRAM.observe(tombs_ratio);
                 kv.trigger_compact(shard.id_ver());
@@ -3442,8 +3441,7 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         // Bottom fallback.
-        if let Some((_seed_id, tombs_ratio)) =
-            shard.find_tombstone_dense_bottom_file(&data, gc_safe_point)
+        if let Some((_seed_id, tombs_ratio)) = shard.find_tombstone_dense_bottom_file(gc_safe_point)
         {
             if shard.try_set_tombstone_priority(
                 TombstoneKind::Bottom,
