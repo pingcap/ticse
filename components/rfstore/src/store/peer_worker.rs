@@ -9,7 +9,7 @@ use std::{
     mem::{self, MaybeUninit},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     task::Poll,
     time::{Duration, Instant as StdInstant},
@@ -35,7 +35,7 @@ use tikv_util::{
     debug, error, info,
     mpsc::{Receiver, Sender},
     sys::{SysQuota, thread::StdThreadBuildWrapper},
-    time::{Instant, InstantExt, duration_to_sec},
+    time::{Instant, InstantExt, duration_to_sec, monotonic_raw_now, timespec_to_ns},
     warn,
     yatp_pool::FuturePool,
 };
@@ -911,6 +911,7 @@ pub(crate) struct IoWorker {
     min_write_duration: Duration,
 
     metrics: StoreWriteMetrics,
+    last_raft_append_success_at_millis: Arc<AtomicU64>,
 }
 
 impl IoWorker {
@@ -922,6 +923,7 @@ impl IoWorker {
         min_write_duration: Duration,
         io_notify_capacity: usize,
         waterfall_metrics: bool,
+        last_raft_append_success_at_millis: Arc<AtomicU64>,
     ) -> (Self, Sender<Option<IoWorkerTask>>) {
         let (sender, receiver) = if io_notify_capacity == 0 {
             // Represents that there is no limit for io notification channel.
@@ -939,6 +941,7 @@ impl IoWorker {
                 max_batch_size,
                 min_write_duration,
                 metrics: StoreWriteMetrics::new(waterfall_metrics),
+                last_raft_append_success_at_millis,
             },
             sender,
         )
@@ -1031,6 +1034,10 @@ impl IoWorker {
                 |_| {}
             );
             let write_size = self.engine.persist(wb).unwrap();
+            self.last_raft_append_success_at_millis.fetch_max(
+                timespec_to_ns(monotonic_raw_now()) / 1_000_000,
+                Ordering::Relaxed,
+            );
             after_write = StdInstant::now();
             let write_raft_db_dur = after_write.saturating_duration_since(timer);
             if write_raft_db_dur > Duration::from_millis(40) {

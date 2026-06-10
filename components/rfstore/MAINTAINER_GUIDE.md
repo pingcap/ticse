@@ -1053,6 +1053,9 @@ Message drop reasons.
 Why drops are explicit.
 - Raft correctness requires some messages to be ignored rather than processed.
 - Explicit counters and logs help diagnose unexpected drops.
+- rfstore also treats a stuck rfengine sync-WAL probe as a fatal zombie-store
+  condition. Instead of attempting graceful shutdown, the fail-fast monitor
+  panics so the panic hook can terminate the process promptly.
 
 ## Stale peer handling and membership safety
 rfstore contains logic to avoid resurrecting stale peers.
@@ -1134,11 +1137,16 @@ Slow log signals.
 - `SLOW_LOG_DURATION` is used for raft ready and apply path warnings.
 - IO worker logs slow raft db writes and large batch sizes.
 - Raft worker logs slow batch loops with top slow peers.
+- `tikv_rfstore_disk_probe_duration_seconds` tracks fail-fast probe latency for
+  the raft WAL mount and, when different, the rfengine data mount.
 
 How to use these metrics.
 - A high idle peer count with low throughput can be normal.
 - Repeated slow raft ready logs often indicate expensive preprocessing or IO backpressure.
 - Spikes in lock cache metrics can hint at transaction or lock cleanup issues.
+- Repeated fail-fast veto logs mean the direct disk probe looks bad but recent
+  `rfengine.persist` calls are still completing on the same mount, so the node
+  has not yet crossed the "no forward progress" threshold.
 
 ## Detailed event sequences
 This section provides step by step flows for complex operations.
