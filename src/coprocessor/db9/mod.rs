@@ -1763,13 +1763,7 @@ where
             );
             self.scanner = Some(RangesScanner::new(RangesScannerOptions {
                 storage: TikvStorage::new(store, false),
-                ranges: self
-                    .req_ctx
-                    .ranges
-                    .clone()
-                    .into_iter()
-                    .map(|range| Range::from_pb_range(range, false))
-                    .collect(),
+                ranges: db9_scanner_ranges(&self.req_ctx.ranges, self.req.get_scan().get_desc()),
                 scan_backward_in_range: self.req.get_scan().get_desc(),
                 is_key_only: false,
             }));
@@ -5306,6 +5300,17 @@ where
         self.exec_stats
             .executor_iterations(self.uses_index_row_fetch(), self.req.has_selection())
     }
+}
+
+fn db9_scanner_ranges(req_ranges: &[KeyRange], desc: bool) -> Vec<Range> {
+    let mut key_ranges = req_ranges.to_vec();
+    if desc {
+        key_ranges.reverse();
+    }
+    key_ranges
+        .into_iter()
+        .map(|range| Range::from_pb_range(range, false))
+        .collect()
 }
 
 impl<S: Snapshot, A> Db9DagHandler<S, A>
