@@ -25,12 +25,14 @@ use test_cloud_server::{
     ticdc::{ChangefeedFilter, ChangefeedParams, ChangefeedReplicaConfig},
     tidb::{ConnParams, TidbCluster},
     tpc::Tpc,
+    try_wait_result_async,
 };
 use tikv_util::{
     info,
     sys::process::{ChildSupervisorHandle, ProcessSpawnSpec, StopReason, spawn_supervisor},
     time::Instant,
 };
+use url::Url;
 
 use crate::{
     Running, TPCC_COUNTER,
@@ -43,8 +45,6 @@ use crate::{
     *,
 };
 
-const CDC_KEYSPACE_COUNT_ENV_KEY: &str = "CDC_KEYSPACE_COUNT";
-const CDC_KEYSPACE_COUNT_DEFAULT: usize = 2;
 const CDC_BIN_ENV_KEY: &str = "CDC_BIN";
 const CDC_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 const CHANGEFEED_WAIT_TIMEOUT: Duration = Duration::from_secs(180);
@@ -65,7 +65,10 @@ fn test_random_cdc() {
     tikv_util::set_panic_hook(false, cdc_dir.to_str().unwrap());
 
     let prepare_time = Instant::now_coarse();
-    let keyspace_count = cdc_keyspace_count_from_env();
+    let switches = normalized_cdc_switches();
+    info!("cdc switches"; "switches" => ?switches);
+
+    let keyspace_count = switches.cdc_keyspace_count;
     let test_duration = Duration::from_secs(env_param("TEST_DURATION", TEST_DURATION));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -74,9 +77,6 @@ fn test_random_cdc() {
         .build()
         .unwrap();
     let _guard = runtime.enter();
-
-    let switches = normalized_cdc_switches();
-    info!("cdc switches"; "switches" => ?switches, "keyspace_count" => keyspace_count);
 
     let cdc_bin = std::env::var(CDC_BIN_ENV_KEY).expect("env CDC_BIN is not set");
     validate_cdc_binary(&cdc_bin);
@@ -285,30 +285,9 @@ fn normalized_cdc_switches() -> Switches {
     switches.columnar_switch_on = false;
     switches.jepsen_switch_on = false;
     switches.unique_workload_switch_on = false;
-    switches.remote_cop_min_block_size = 0;
     switches.ia_table_ratio = 0.0;
     switches.tidb_gc_lifetime = "600s".to_string();
     switches
-}
-
-fn cdc_keyspace_count_from_env() -> usize {
-    parse_cdc_keyspace_count(std::env::var(CDC_KEYSPACE_COUNT_ENV_KEY).ok().as_deref())
-}
-
-fn parse_cdc_keyspace_count(value: Option<&str>) -> usize {
-    let count = value
-        .map(|s| {
-            s.parse::<usize>()
-                .expect("CDC_KEYSPACE_COUNT must be an integer")
-        })
-        .unwrap_or(CDC_KEYSPACE_COUNT_DEFAULT);
-    assert!(count >= 1, "CDC_KEYSPACE_COUNT must be at least 1");
-    assert!(
-        count <= u16::MAX as usize,
-        "CDC_KEYSPACE_COUNT must not exceed {}",
-        u16::MAX
-    );
-    count
 }
 
 fn changefeed_id_for_keyspace(keyspace_id: u32) -> String {
@@ -391,12 +370,22 @@ impl CdcServer {
     }
 
     async fn wait_healthy(&self, client: &HttpClient) {
+        let client = client.clone();
         let url = format!("http://{}/api/v2/status", self.addr);
-        must_wait_result(
-            || block_on(dispatch_http(client, Method::GET, &url, None)).map(|_| ()),
+        try_wait_result_async(
+            || {
+                let client = client.clone();
+                let url = url.clone();
+                Box::pin(async move {
+                    dispatch_http(&client, Method::GET, &url, None)
+                        .await
+                        .map(|_| ())
+                })
+            },
             CDC_HEALTHY_TIMEOUT.as_secs() as usize,
-            || format!("wait TiCDC healthy at {url}"),
-        );
+        )
+        .await
+        .unwrap_or_else(|e| panic!("wait TiCDC healthy at {url} failed: {}", e));
     }
 
     fn stop(self) {
@@ -621,40 +610,27 @@ async fn dispatch_http(
     url: &str,
     body: Option<String>,
 ) -> std::result::Result<String, String> {
-    let req = http::Request::builder()
-        .method(method.as_str())
-        .uri(url)
-        .body(body.unwrap_or_default().into())
-        .unwrap();
-    let resp = client
-        .request(req)
-        .await
-        .map_err(|e| format!("{method} {url}: failed to send request: {e}"))?;
-    let status = resp.status();
-    let body = hyper::body::to_bytes(resp.into_body())
-        .await
-        .map_err(|e| format!("{method} {url}: failed to read response body: {e}"))?;
-    let body = String::from_utf8(body.to_vec())
-        .map_err(|e| format!("{method} {url}: invalid utf-8 response: {e}"))?;
-    if status.is_success() {
-        Ok(body)
+    let resp = dispatch_http_raw(client, method.clone(), url, body).await?;
+    if resp.status.is_success() {
+        Ok(resp.body)
     } else {
         Err(format!(
-            "{method} {url}: status {status}, body {}",
-            redact_mysql_uri_userinfo(&body)
+            "{method} {url}: status {}, body {}",
+            resp.status, resp.body
         ))
     }
 }
 
-async fn dispatch_http_allow_not_found(
+async fn dispatch_http_raw(
     client: &HttpClient,
     method: Method,
     url: &str,
+    body: Option<String>,
 ) -> std::result::Result<HttpResponseText, String> {
     let req = http::Request::builder()
         .method(method.as_str())
         .uri(url)
-        .body("".into())
+        .body(body.unwrap_or_default().into())
         .unwrap();
     let resp = client
         .request(req)
@@ -692,9 +668,7 @@ fn validate_keyspace_query_contract(client: &HttpClient, cdc_addr: &str, case: &
     let list = serde_json::from_str::<ChangefeedListResp>(&body).unwrap_or_else(|e| {
         panic!(
             "invalid TiCDC list response from {}: {}, body {}",
-            url,
-            e,
-            redact_mysql_uri_userinfo(&body)
+            url, e, body
         )
     });
     assert_eq!(
@@ -741,8 +715,8 @@ fn create_changefeed(
                             "create changefeed failed: url {url}, keyspace_id {}, keyspace_name {}, body {}, error {}",
                             case.keyspace_id,
                             case.keyspace_name,
-                            redact_mysql_uri_userinfo(&body),
-                            redact_mysql_uri_userinfo(e),
+                            body,
+                            e,
                         );
                     })
             })
@@ -823,7 +797,7 @@ fn wait_changefeed_removed(client: &HttpClient, cdc_addr: &str, case: &CdcKeyspa
         || {
             block_on(async {
                 let url = changefeed_query_url(cdc_addr, case);
-                let resp = dispatch_http_allow_not_found(client, Method::GET, &url).await?;
+                let resp = dispatch_http_raw(client, Method::GET, &url, None).await?;
                 if resp.status == StatusCode::NOT_FOUND || !resp.body.contains(&case.changefeed_id)
                 {
                     Ok(())
@@ -847,27 +821,23 @@ async fn query_changefeed(
 ) -> std::result::Result<ChangefeedInfo, String> {
     let url = changefeed_query_url(cdc_addr, case);
     let body = dispatch_http(client, Method::GET, &url, None).await?;
-    serde_json::from_str::<ChangefeedInfo>(&body).map_err(|e| {
-        format!(
-            "parse changefeed response failed: url {url}, body {}, err {e}",
-            redact_mysql_uri_userinfo(&body)
-        )
-    })
+    serde_json::from_str::<ChangefeedInfo>(&body)
+        .map_err(|e| format!("parse changefeed response failed: url {url}, body {body}, err {e}"))
 }
 
 fn changefeed_list_url(cdc_addr: &str, case: &CdcKeyspaceCase) -> String {
-    format!(
-        "http://{cdc_addr}/api/v2/changefeeds?keyspace={}",
-        percent_encode_url_component(&case.keyspace_name)
-    )
+    let mut url = Url::parse(&format!("http://{cdc_addr}/api/v2/changefeeds")).unwrap();
+    url.query_pairs_mut()
+        .append_pair("keyspace", &case.keyspace_name);
+    url.into()
 }
 
 fn changefeed_query_url(cdc_addr: &str, case: &CdcKeyspaceCase) -> String {
-    format!(
-        "http://{cdc_addr}/api/v2/changefeeds/{}?keyspace={}",
-        percent_encode_url_component(&case.changefeed_id),
-        percent_encode_url_component(&case.keyspace_name)
-    )
+    let mut url = Url::parse(&format!("http://{cdc_addr}/api/v2/changefeeds")).unwrap();
+    url.path_segments_mut().unwrap().push(&case.changefeed_id);
+    url.query_pairs_mut()
+        .append_pair("keyspace", &case.keyspace_name);
+    url.into()
 }
 
 fn unused_local_port() -> u16 {
@@ -878,80 +848,35 @@ fn unused_local_port() -> u16 {
         .port()
 }
 
-fn percent_encode_url_component(value: &str) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                encoded.push(byte as char);
-            }
-            _ => encoded.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    encoded
-}
-
-fn redact_mysql_uri_userinfo(value: &str) -> String {
-    let mut redacted = String::with_capacity(value.len());
-    let mut remaining = value;
-    while let Some(start) = remaining.find("mysql://") {
-        let (prefix, after_prefix) = remaining.split_at(start + "mysql://".len());
-        redacted.push_str(prefix);
-        if let Some(at_pos) = after_prefix.find('@') {
-            let userinfo = &after_prefix[..at_pos];
-            if !userinfo.contains('/') && !userinfo.contains('?') && !userinfo.contains('#') {
-                redacted.push_str("***@");
-                remaining = &after_prefix[at_pos + 1..];
-                continue;
-            }
-        }
-        remaining = after_prefix;
-    }
-    redacted.push_str(remaining);
-    redacted
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_cdc_keyspace_count_default() {
-        assert_eq!(parse_cdc_keyspace_count(None), CDC_KEYSPACE_COUNT_DEFAULT);
-    }
+    fn test_changefeed_urls_escape_path_and_query_components() {
+        let case = CdcKeyspaceCase {
+            keyspace_id: 1,
+            keyspace_name: "ks 1/a".to_string(),
+            upstream_conn: ConnParams {
+                host: "127.0.0.1".to_string(),
+                port: 4000,
+                user: "root".to_string(),
+                password: String::new(),
+            },
+            tpcc_database: "tpcc".to_string(),
+            changefeed_id: "cf 1/a".to_string(),
+            filter_rules: Vec::new(),
+            sync_diff_dir: PathBuf::new(),
+            sync_point_interval: Duration::from_secs(1),
+        };
 
-    #[test]
-    fn test_parse_cdc_keyspace_count_valid() {
-        assert_eq!(parse_cdc_keyspace_count(Some("3")), 3);
-    }
-
-    #[test]
-    #[should_panic(expected = "CDC_KEYSPACE_COUNT must be at least 1")]
-    fn test_parse_cdc_keyspace_count_rejects_zero() {
-        parse_cdc_keyspace_count(Some("0"));
-    }
-
-    #[test]
-    #[should_panic(expected = "CDC_KEYSPACE_COUNT must not exceed")]
-    fn test_parse_cdc_keyspace_count_rejects_too_large() {
-        parse_cdc_keyspace_count(Some("65536"));
-    }
-
-    #[test]
-    fn test_percent_encode_url_component() {
-        assert_eq!(percent_encode_url_component("ks1"), "ks1");
-        assert_eq!(percent_encode_url_component("ks 1/a"), "ks%201%2Fa");
-    }
-
-    #[test]
-    fn test_redact_mysql_uri_userinfo() {
         assert_eq!(
-            redact_mysql_uri_userinfo("sink mysql://root:secret@127.0.0.1:4000/test"),
-            "sink mysql://***@127.0.0.1:4000/test"
+            changefeed_list_url("127.0.0.1:8300", &case),
+            "http://127.0.0.1:8300/api/v2/changefeeds?keyspace=ks+1%2Fa"
         );
         assert_eq!(
-            redact_mysql_uri_userinfo("mysql://127.0.0.1:4000/test"),
-            "mysql://127.0.0.1:4000/test"
+            changefeed_query_url("127.0.0.1:8300", &case),
+            "http://127.0.0.1:8300/api/v2/changefeeds/cf%201%2Fa?keyspace=ks+1%2Fa"
         );
     }
 }

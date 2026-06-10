@@ -1123,10 +1123,12 @@ pub(crate) struct Switches {
     pub enable_columnar_partition_workload: bool,
     pub enable_columnar_fulltext_workload: bool,
     pub enable_blob: bool,
+
     pub rep_log_level: String, // Log level of "rep-" components: "info", "debug".
     pub rep_resolve_locks_fp_ratio: f64,
     pub rep_lazy_load_shards: bool,
     pub rep_cdc_newarch: bool,
+    pub cdc_keyspace_count: usize,
 }
 
 impl Switches {
@@ -1164,12 +1166,15 @@ impl Switches {
         let enable_columnar_fulltext_workload =
             env_switch(ENABLE_COLUMNAR_FULLTEXT_WORKLOAD_ENV_KEY);
         let enable_blob = env_switch_opt("ENABLE_BLOB", 1);
+
         let rep_log_level = env_param("REP_LOG_LEVEL", "info".to_string());
         let rep_resolve_locks_fp_ratio =
             env_param("REP_RESOLVE_LOCKS_FP_RATIO", 0.05f64).clamp(0.0, 1.0);
         let rep_lazy_load_shards =
             rng.gen_bool(env_param("REP_LAZY_LOAD_SHARDS_RATIO", 0.5f64).clamp(0.0, 1.0));
         let rep_cdc_newarch = env_switch_opt("REP_CDC_NEWARCH", 0);
+        let cdc_keyspace_count = env_param("CDC_KEYSPACE_COUNT", 2);
+
         Self {
             for_serverless,
             remote_cop_min_block_size,
@@ -1201,6 +1206,7 @@ impl Switches {
             rep_resolve_locks_fp_ratio,
             rep_lazy_load_shards,
             rep_cdc_newarch,
+            cdc_keyspace_count,
         }
     }
 }
