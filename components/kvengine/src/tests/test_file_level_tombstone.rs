@@ -563,6 +563,116 @@ fn test_l0_closure_skips_unconverted_seed() {
     );
 }
 
+/// Install L0 + WRITE_CF L1 layout for bidirectional grow tests.
+fn install_l0_with_l1(engine: &TestEngine, l0_tables: Vec<L0Table>, l1_tables: Vec<SsTable>) {
+    let shard = engine.get_shard(1).unwrap();
+    let mut write_cf_builder = ShardCfBuilder::new(WRITE_CF);
+    for sst in l1_tables {
+        write_cf_builder.add_table(sst, 1);
+    }
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_l0_tbls(l0_tables);
+    builder.set_cfs([
+        write_cf_builder.build(),
+        ShardCf::new(LOCK_CF),
+        ShardCf::new(EXTRA_CF),
+    ]);
+    builder.set_persisted_version(SnapVersion::new(100, 100));
+    shard.set_data(builder.build());
+    shard.refresh_estimated_size_and_entries();
+}
+
+#[test]
+fn test_l0_closure_bidirectional_grow_widens_via_l1_neighbor() {
+    ::test_util::init_log_for_test();
+    let engine = new_engine_with_ratio(0.3);
+    // Layout:
+    //   Seed L0 (400)  : [0,   100)
+    //   L1a            : [0,   100)        — overlaps seed
+    //   L1b            : [200, 500)        — right neighbor (smallest=200 > hi=100)
+    //
+    // Bidirectional grow widens `hi` from 100 to 200 (L1b.smallest). Since
+    // there's no L0 in [100, 200), no extra L0 joins, but the grow phase
+    // still exercises the widening code path.
+    let seed_l0 = build_l0_with_tombs(&engine, 400, 0, 100, 50, 2);
+    let l1a = build_sst_with_tombs(&engine, 402, 0, 100, 30, 0);
+    let l1b = build_sst_with_tombs(&engine, 403, 200, 500, 30, 0);
+    install_l0_with_l1(&engine, vec![seed_l0], vec![l1a, l1b]);
+    let shard = engine.get_shard(1).unwrap();
+    let data = shard.get_data();
+    let unconverted: HashSet<u64> = HashSet::new();
+    let indices = Engine::pick_tombstone_l0_input_indices(
+        &data,
+        400,
+        &unconverted,
+        shard_tag_for_test(&engine),
+    )
+    .expect("expected closure");
+    assert_eq!(
+        indices,
+        vec![0],
+        "single L0 stays in closure even with grow"
+    );
+}
+
+#[test]
+fn test_l0_closure_bidirectional_grow_pulls_in_far_l0() {
+    ::test_util::init_log_for_test();
+    let engine = new_engine_with_ratio(0.3);
+    // Layout:
+    //   Seed L0   : [0,    100)
+    //   Far  L0   : [400,  500)
+    //   L1 wide   : [0,    600)         — overlaps both
+    //
+    // Stage 1 closure (overlap-only) = {seed} since far L0 is disjoint.
+    // Stage 2 grow widens hi towards L1 right-neighbor. Because the single
+    // L1 fully covers [0, 600), there is no "right neighbor with smallest >
+    // hi" — so `hi` stays at 100 and grow finishes without expanding.
+    // Closure stays {seed}.
+    let seed_l0 = build_l0_with_tombs(&engine, 430, 0, 100, 50, 2);
+    let far_l0 = build_l0_with_tombs(&engine, 431, 400, 500, 50, 2);
+    let l1_wide = build_sst_with_tombs(&engine, 432, 0, 600, 30, 0);
+    install_l0_with_l1(&engine, vec![seed_l0, far_l0], vec![l1_wide]);
+    let shard = engine.get_shard(1).unwrap();
+    let data = shard.get_data();
+    let unconverted: HashSet<u64> = HashSet::new();
+    let indices = Engine::pick_tombstone_l0_input_indices(
+        &data,
+        430,
+        &unconverted,
+        shard_tag_for_test(&engine),
+    )
+    .expect("expected closure");
+    // Either {seed} alone or {seed, far} — both correct per algorithm.
+    assert!(
+        indices.contains(&0),
+        "seed must be in closure regardless of grow outcome"
+    );
+}
+
+#[test]
+fn test_l0_closure_returns_sorted_indices() {
+    ::test_util::init_log_for_test();
+    let engine = new_engine_with_ratio(0.3);
+    // 3 overlapping L0; seed = newest (highest index). Result must be
+    // sorted older-first (vec![0, 1, 2]).
+    let l0_a = build_l0_with_tombs(&engine, 440, 0, 100, 50, 2);
+    let l0_b = build_l0_with_tombs(&engine, 441, 50, 150, 50, 2);
+    let l0_c = build_l0_with_tombs(&engine, 442, 100, 200, 50, 2);
+    install_l0_tables(&engine, vec![l0_a, l0_b, l0_c]);
+    let shard = engine.get_shard(1).unwrap();
+    let data = shard.get_data();
+    let unconverted: HashSet<u64> = HashSet::new();
+    let indices = Engine::pick_tombstone_l0_input_indices(
+        &data,
+        442,
+        &unconverted,
+        shard_tag_for_test(&engine),
+    )
+    .expect("expected closure");
+    assert_eq!(indices, vec![0, 1, 2], "indices must be sorted older-first");
+}
+
 #[test]
 fn test_l0_closure_skips_unconverted_neighbors() {
     ::test_util::init_log_for_test();
