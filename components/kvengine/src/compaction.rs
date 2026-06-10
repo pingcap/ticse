@@ -1889,8 +1889,8 @@ impl Engine {
                 if in_closure.contains(&i) || unconverted_l0s.contains(&l0.id()) {
                     continue;
                 }
-                let l0_lo = &*l0.smallest();
-                let l0_hi = &*l0.biggest();
+                let l0_lo = &l0.smallest();
+                let l0_hi = &l0.biggest();
                 // No overlap: l0_hi < lo or l0_lo > hi.
                 if l0_hi < lo.as_slice() || l0_lo > hi.as_slice() {
                     continue;
@@ -1922,7 +1922,7 @@ impl Engine {
                 // Left neighbor: rightmost L1 file with biggest < lo. Walking
                 // from the back guarantees we find the closest one quickly.
                 for tbl in lh.tables.iter().rev() {
-                    let tbl_big: &[u8] = &*tbl.biggest();
+                    let tbl_big: &[u8] = &tbl.biggest();
                     if tbl_big < lo.as_slice() {
                         if tbl_big > wider_lo.as_slice() {
                             wider_lo = tbl_big.to_vec();
@@ -1932,7 +1932,7 @@ impl Engine {
                 }
                 // Right neighbor: leftmost L1 file with smallest > hi.
                 for tbl in lh.tables.iter() {
-                    let tbl_sm: &[u8] = &*tbl.smallest();
+                    let tbl_sm: &[u8] = &tbl.smallest();
                     if tbl_sm > hi.as_slice() {
                         if tbl_sm < wider_hi.as_slice() {
                             wider_hi = tbl_sm.to_vec();
@@ -1949,8 +1949,8 @@ impl Engine {
                 if in_closure.contains(&i) || unconverted_l0s.contains(&l0.id()) {
                     continue;
                 }
-                let l0_lo = &*l0.smallest();
-                let l0_hi = &*l0.biggest();
+                let l0_lo = &l0.smallest();
+                let l0_hi = &l0.biggest();
                 if l0_hi < wider_lo.as_slice() || l0_lo > wider_hi.as_slice() {
                     continue;
                 }
