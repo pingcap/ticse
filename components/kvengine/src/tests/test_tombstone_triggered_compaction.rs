@@ -1,15 +1,22 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 //! Unit tests for the tombstone-triggered compaction triggers
-//! (`find_tombstone_dense_level` / `find_tombstone_dense_l0`) and the L0
-//! input picker (`pick_tombstone_l0_input_indices`).
+//! (`find_tombstone_dense_level` / `find_tombstone_dense_l0`), the L0 input
+//! picker (`pick_tombstone_l0_input_indices`), and dispatch through
+//! `Engine::compact`.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, atomic::Ordering},
+};
 
 use bytes::Bytes;
+use tikv_util::time::Instant;
+use txn_types::{ClusterGcStates, GcState};
 
 use crate::{
-    EXTRA_CF, Engine, LOCK_CF, WRITE_CF,
+    EXTRA_CF, Engine, LOCK_CF, Shard, WRITE_CF,
+    compaction::CompactionPriority,
     shard::{ShardCf, ShardCfBuilder, ShardDataBuilder},
     table,
     table::{
@@ -125,7 +132,7 @@ fn install_layout(
     engine: &TestEngine,
     l0_tables: Vec<L0Table>,
     write_cf: Vec<(usize, Vec<SsTable>)>,
-) {
+) -> Arc<Shard> {
     let shard = engine.get_shard(1).unwrap();
     let mut write_cf_builder = ShardCfBuilder::new(WRITE_CF);
     for (level, ssts) in write_cf {
@@ -143,6 +150,10 @@ fn install_layout(
     builder.set_persisted_version(SnapVersion::new(100, 100));
     shard.set_data(builder.build());
     shard.refresh_estimated_size_and_entries();
+    // `Engine::compact` bails unless the shard is active and initially
+    // flushed; synthetic layouts must satisfy both.
+    shard.initial_flushed.store(true, Ordering::Release);
+    shard
 }
 
 /// Run `Engine::pick_tombstone_l0_input_indices` against shard 1's current
@@ -152,6 +163,28 @@ fn pick_l0_closure(engine: &TestEngine, seed_id: u64, unconverted: &[u64]) -> Op
     let data = shard.get_data();
     let unconverted: HashSet<u64> = unconverted.iter().cloned().collect();
     Engine::pick_tombstone_l0_input_indices(&data, seed_id, &unconverted, shard.tag())
+}
+
+/// Make `Engine::get_gc_safe_point` return `safe_point` for shard 1's
+/// keyspace.
+fn set_gc_safe_point(engine: &TestEngine, safe_point: u64) {
+    let shard = engine.get_shard(1).unwrap();
+    let keyspace_id = shard.range.keyspace_id;
+    let now = Instant::now();
+    let mut cluster_gc_states = ClusterGcStates::new(HashMap::default(), now);
+    cluster_gc_states.keyspace_gc_states.insert(
+        keyspace_id,
+        GcState::new(keyspace_id, true, safe_point, safe_point, vec![], now),
+    );
+    engine.update_cluster_gc_states_cache(cluster_gc_states);
+}
+
+fn run_compact(
+    engine: &TestEngine,
+    shard: &Arc<Shard>,
+) -> Option<crate::Result<kvenginepb::ChangeSet>> {
+    let runtime = engine.fs.as_ref().get_runtime();
+    runtime.block_on(engine.compact(shard.clone()))
 }
 
 // ---------------------------------------------------------------------------
@@ -572,4 +605,147 @@ fn test_l0_closure_bidirectional_grow_pulls_in_far_l0() {
         indices.contains(&0),
         "seed must be in closure regardless of grow outcome"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch: Engine::compact end to end with tombstone/size-driven priorities
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_compact_dispatch_tombstone_l1plus_rewrites_seed() {
+    let engine = new_engine_with_ratio(0.3);
+    // 50% tombstone seed at L2 with a small L3 overlap, gc-able.
+    let seed = build_sst_with_tombs(&engine, 401, 0, 200, 50, 2);
+    let lower = build_sst_with_tombs(&engine, 402, 0, 20, 40, 0);
+    let shard = install_layout(&engine, vec![], vec![(2, vec![seed]), (3, vec![lower])]);
+    set_gc_safe_point(&engine, 100);
+    let (level, tombs_ratio) = shard
+        .find_tombstone_dense_level(100)
+        .expect("expected tombstone-dense level");
+    assert!(shard.try_set_tombstone_triggered_compaction_priority(level, tombs_ratio));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().contains(&401));
+    assert!(comp.get_bottom_deletes().contains(&402));
+    // Rewritten, not moved down: no output table reuses the seed id.
+    assert!(comp.get_table_creates().iter().all(|t| t.get_id() != 401));
+}
+
+#[test]
+fn test_compact_dispatch_tombstone_l1plus_returns_none_when_seed_gone() {
+    let engine = new_engine_with_ratio(0.3);
+    // 25% tombstones — below the 0.3 threshold, so the pick-time re-check
+    // finds no qualifying seed even though the priority says tombstone-driven
+    // (simulates the seed being compacted away between tick and pick).
+    let upper = build_sst_with_tombs(&engine, 411, 0, 400, 50, 4);
+    let lower = build_sst_with_tombs(&engine, 412, 0, 20, 40, 0);
+    let shard = install_layout(&engine, vec![], vec![(2, vec![upper]), (3, vec![lower])]);
+    set_gc_safe_point(&engine, 100);
+    assert!(shard.try_set_tombstone_triggered_compaction_priority(2, 0.5));
+    assert!(run_compact(&engine, &shard).is_none());
+}
+
+#[test]
+fn test_compact_dispatch_tombstone_l1plus_lower_empty_skips_move_down() {
+    let engine = new_engine_with_ratio(0.3);
+    // All-tombstone seed at L2 with empty L3: move-down must be skipped so
+    // the rewrite drops every tombstone instead of sliding them to L3.
+    let seed = build_sst_with_tombs(&engine, 421, 0, 200, 50, 1);
+    let shard = install_layout(&engine, vec![], vec![(2, vec![seed])]);
+    set_gc_safe_point(&engine, 100);
+    assert!(shard.try_set_tombstone_triggered_compaction_priority(2, 1.0));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().contains(&421));
+    // Everything was a gc-able tombstone, so the rewrite produces nothing.
+    assert!(comp.get_table_creates().is_empty());
+}
+
+#[test]
+fn test_compact_dispatch_size_driven_l1plus_moves_down_when_lower_empty() {
+    let engine = new_engine_with_ratio(0.3);
+    let upper = build_sst_with_tombs(&engine, 431, 0, 200, 50, 0);
+    let shard = install_layout(&engine, vec![], vec![(2, vec![upper])]);
+    {
+        let mut priority = shard.compaction_priority.write().unwrap();
+        *priority = Some(CompactionPriority::L1Plus {
+            cf: WRITE_CF as isize,
+            level: 2,
+            score: 1.5,
+            is_tombstone_driven: false,
+        });
+    }
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    // Size-driven trigger with empty lower overlap keeps the move-down fast
+    // path: the upper table id is preserved in table_creates.
+    assert!(comp.get_top_deletes().contains(&431));
+    assert!(comp.get_table_creates().iter().any(|t| t.get_id() == 431));
+}
+
+#[test]
+fn test_compact_dispatch_tombstone_l0_compacts_seed_closure() {
+    let engine = new_engine_with_ratio(0.3);
+    // A=[0,100) overlaps B=[50,150); C=[5000,5100) is disjoint and must stay
+    // out of the tombstone-driven input set.
+    let l0_a = build_l0_with_tombs(&engine, 501, 0, 100, 50, 2);
+    let l0_b = build_l0_with_tombs(&engine, 502, 50, 150, 50, 2);
+    let l0_c = build_l0_with_tombs(&engine, 503, 5000, 5100, 50, 2);
+    let shard = install_layout(&engine, vec![l0_a, l0_b, l0_c], vec![]);
+    set_gc_safe_point(&engine, 100);
+    let (seed_id, ratio) = shard
+        .find_tombstone_dense_l0(100)
+        .expect("expected tombstone-dense L0");
+    assert!(shard.try_set_tombstone_triggered_l0_priority(seed_id, ratio));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().contains(&501));
+    assert!(comp.get_top_deletes().contains(&502));
+    assert!(!comp.get_top_deletes().contains(&503));
+}
+
+#[test]
+fn test_compact_dispatch_tombstone_l0_returns_none_when_seed_gone() {
+    let engine = new_engine_with_ratio(0.3);
+    let l0 = build_l0_with_tombs(&engine, 511, 0, 100, 50, 2);
+    let shard = install_layout(&engine, vec![l0], vec![]);
+    set_gc_safe_point(&engine, 100);
+    // Seed id 999 no longer exists (compacted away between tick and pick).
+    assert!(shard.try_set_tombstone_triggered_l0_priority(999, 0.5));
+    assert!(run_compact(&engine, &shard).is_none());
+}
+
+#[test]
+fn test_compact_dispatch_size_driven_l0_all_path() {
+    let engine = new_engine_with_ratio(0.3);
+    // Two L0 tables plus an overlapping WRITE_CF L1 table: the L1 overlap
+    // blocks the move-down fast path, so the all-L0 input collection runs and
+    // pulls the L1 table into the compaction.
+    let l0_a = build_l0_with_tombs(&engine, 521, 0, 100, 50, 2);
+    let l0_b = build_l0_with_tombs(&engine, 522, 0, 100, 60, 2);
+    let l1 = build_sst_with_tombs(&engine, 524, 0, 100, 40, 0);
+    let shard = install_layout(&engine, vec![l0_a, l0_b], vec![(1, vec![l1])]);
+    set_gc_safe_point(&engine, 100);
+    {
+        let mut priority = shard.compaction_priority.write().unwrap();
+        *priority = Some(CompactionPriority::L0 {
+            score: 2.0,
+            tombstone_dense_file: None,
+        });
+    }
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().contains(&521));
+    assert!(comp.get_top_deletes().contains(&522));
+    assert!(comp.get_bottom_deletes().contains(&524));
 }
