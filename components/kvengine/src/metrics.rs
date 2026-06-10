@@ -370,6 +370,31 @@ lazy_static! {
     .unwrap();
     pub static ref ENGINE_CACHE_MISS: IntCounter =
         register_int_counter!("kv_engine_cache_miss", "kv engine cache miss",).unwrap();
+    // [DEBUG/INVESTIGATION] Read-amplification probes for the no-IA (IaCtx::Disabled) remote-cop
+    // path. `prepare_file` downloads each whole SST file from DFS/S3 with no cross-request cache;
+    // a paged KeepOrder scan reconstructs the shard snapshot per page and re-downloads the whole
+    // shard's SST set. Compare against `tikv_worker_remote_cop_dag_response_size`:
+    //   whole_file_read_bytes / dag_response_size       ~= total read amplification (expect >>1)
+    //   whole_file_read_bytes / sst_block_consumed_bytes ~= cross-page whole-file re-download vs
+    //                                                        within-request file-set over-inclusion
+    // `level` label separates L0 (never IA-eligible) from Ln to expose file-set over-inclusion.
+    pub static ref ENGINE_NIA_WHOLE_FILE_READ_BYTES: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_nia_whole_file_read_bytes",
+        "Bytes downloaded as whole SST files via the no-IA prepare_file path",
+        &["level"]
+    )
+    .unwrap();
+    pub static ref ENGINE_NIA_WHOLE_FILE_READ_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_nia_whole_file_read_total",
+        "Count of whole SST file downloads via the no-IA prepare_file path",
+        &["level"]
+    )
+    .unwrap();
+    pub static ref ENGINE_SST_BLOCK_CONSUMED_BYTES: IntCounter = register_int_counter!(
+        "kv_engine_sst_block_consumed_bytes",
+        "Bytes of SST blocks actually read/consumed by iterators (uncached read_block_from_file)",
+    )
+    .unwrap();
     pub static ref ENGINE_LEVEL_WRITE_VEC: IntCounterVec = register_int_counter_vec!(
         "kv_engine_level_write_bytes",
         "Write bytes of kvengine of each level",
