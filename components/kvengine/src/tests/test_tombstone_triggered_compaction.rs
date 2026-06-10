@@ -368,31 +368,6 @@ fn test_try_set_priority_score_falls_in_expected_range() {
     assert!(shard.has_compaction_priority());
 }
 
-#[test]
-fn test_pending_higher_priority_active_default_false() {
-    let engine = new_engine_with_ratio(0.3);
-    let shard = engine.get_shard(1).unwrap();
-    assert!(!shard.pending_higher_priority_active());
-}
-
-#[test]
-fn test_pending_higher_priority_active_after_manual_major() {
-    let engine = new_engine_with_ratio(0.3);
-    let shard = engine.get_shard(1).unwrap();
-    shard.set_manual_major_compaction(crate::MANUAL_MAJOR_COMPACTION_ENABLE);
-    assert!(shard.pending_higher_priority_active());
-}
-
-#[test]
-fn test_pending_higher_priority_active_after_del_prefixes() {
-    let engine = new_engine_with_ratio(0.3);
-    let shard = engine.get_shard(1).unwrap();
-    // Payload must be >= KEYSPACE_PREFIX_LEN, otherwise
-    // `DeletePrefixes::merge_prefix` asserts.
-    shard.merge_del_prefix(b"prefix");
-    assert!(shard.pending_higher_priority_active());
-}
-
 // ---------------------------------------------------------------------------
 // L0 trigger: find_tombstone_dense_l0 and priority setter
 // ---------------------------------------------------------------------------

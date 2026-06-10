@@ -2143,17 +2143,6 @@ impl Shard {
         false
     }
 
-    /// True if a pending op (manual major / destroy range / truncate ts /
-    /// trim over bound) is waiting to be promoted by the next
-    /// `refresh_compaction_priority`. The tombstone tick yields to them.
-    pub fn pending_higher_priority_active(&self) -> bool {
-        let pending = self.pending_ops.read().unwrap();
-        pending.manual_major_compaction != MajorCompactionType::Disable
-            || !pending.del_prefixes.is_empty()
-            || pending.truncate_ts.is_some()
-            || pending.trim_over_bound
-    }
-
     /// Find a tombstone-dense SST in WRITE_CF level `last_level - 1`.
     /// Returns `(level_number, max_tombs_ratio)`, or `None` on no hit.
     ///
@@ -2407,6 +2396,10 @@ impl Shard {
 
     pub fn get_trim_over_bound(&self) -> bool {
         self.pending_ops.read().unwrap().trim_over_bound
+    }
+
+    pub fn has_pending_manual_major_compaction(&self) -> bool {
+        self.pending_ops.read().unwrap().manual_major_compaction != MajorCompactionType::Disable
     }
 
     pub fn get_del_prefixes(&self) -> Arc<DeletePrefixes> {

@@ -3388,7 +3388,11 @@ impl<'a> PeerMsgHandler<'a> {
             Some("compacting")
         } else if shard.has_compaction_priority() {
             Some("priority_busy")
-        } else if shard.pending_higher_priority_active() {
+        } else if shard.has_pending_manual_major_compaction()
+            || !shard.get_del_prefixes().is_empty()
+            || shard.get_truncate_ts().is_some()
+            || shard.get_trim_over_bound()
+        {
             Some("pending_higher_priority")
         } else {
             None
