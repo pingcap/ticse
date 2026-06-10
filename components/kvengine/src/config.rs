@@ -22,6 +22,7 @@ pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = 3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
 pub(crate) const DEFAULT_TOMBSTONE_TRIGGERED_COMPACTION_RATIO: f64 = 0.3;
+pub(crate) const DEFAULT_TOMBSTONE_TRIGGERED_COMPACTION_MAX_OVERLAP_RATIO: f64 = 50.0;
 pub(crate) const DEFAULT_COMPACTION_OLD_DATA_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_OLD_DATA_SIZE: ReadableSize = ReadableSize::mb(64);
 
@@ -93,6 +94,13 @@ pub struct Config {
     /// shard-aggregate `compaction_tombs_ratio` above.
     #[online_config(skip)]
     pub tombstone_triggered_compaction_ratio: f64,
+    /// IO safety bound for the tombstone-triggered compaction path: skip a
+    /// candidate SST when its lower-level overlap is larger than this multiple
+    /// of the seed's own size. Prevents reading/writing a lot of unrelated
+    /// data when the seed's tombstones are sparse in the keyspace. Set very
+    /// large to effectively disable the guard.
+    #[online_config(skip)]
+    pub tombstone_triggered_compaction_max_overlap_ratio: f64,
     /// The ratio threshold of old-version data bytes to trigger compaction.
     pub compaction_old_data_ratio: f64,
     /// The absolute old-version data size threshold to trigger compaction.
@@ -259,6 +267,8 @@ impl Default for Config {
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
             tombstone_triggered_compaction_ratio: DEFAULT_TOMBSTONE_TRIGGERED_COMPACTION_RATIO,
+            tombstone_triggered_compaction_max_overlap_ratio:
+                DEFAULT_TOMBSTONE_TRIGGERED_COMPACTION_MAX_OVERLAP_RATIO,
             compaction_old_data_ratio: DEFAULT_COMPACTION_OLD_DATA_RATIO,
             compaction_old_data_size: DEFAULT_COMPACTION_OLD_DATA_SIZE,
             table_auto_blacklist_threshold: DEFAULT_TABLE_AUTO_BLACKLIST_THRESHOLD,
@@ -389,6 +399,20 @@ impl Config {
         {
             return Err(
                 "tombstone-triggered-compaction-ratio must be finite and in (0.0, 1.0]".into(),
+            );
+        }
+        // The overlap-bloat guard ratio must be strictly positive and finite.
+        // `0.0` would skip every candidate (silent no-op); `NaN` / infinity
+        // would either always trip or never trip and short-circuit the safety
+        // bound. There is no real upper bound — operators can set it very
+        // large to effectively disable the guard.
+        if !self
+            .tombstone_triggered_compaction_max_overlap_ratio
+            .is_finite()
+            || self.tombstone_triggered_compaction_max_overlap_ratio <= 0.0
+        {
+            return Err(
+                "tombstone-triggered-compaction-max-overlap-ratio must be finite and > 0.0".into(),
             );
         }
         Ok(())

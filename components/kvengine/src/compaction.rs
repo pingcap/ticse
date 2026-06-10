@@ -871,17 +871,6 @@ macro_rules! try_set_alloc_ids_for_request {
 
 const MAX_COMPACTION_EXPAND_SIZE: u64 = 256 * 1024 * 1024;
 
-/// Maximum allowed ratio of lower-level overlap size to seed SST size for
-/// tombstone-triggered L1Plus compactions. When the seed's next-level overlap
-/// is larger than this multiple of the seed itself, the seed's tombstones are
-/// sparse in the keyspace; compacting would read/write a lot of unrelated
-/// data for little tombstone cleanup, so we skip such seeds.
-///
-/// Hardcoded (not a config) by design: this is an IO safety bound, not a
-/// workload-tunable threshold. `pub(crate)` so `shard.rs` can apply the same
-/// guard during tick-time scanning (defense in depth).
-pub(crate) const MAX_TOMBSTONE_COMPACT_OVERLAP_RATIO: f64 = 50.0;
-
 impl Engine {
     pub fn set_fallback_to_legacy_gc_api(&self, fallback: bool) -> bool {
         self.fallback_to_legacy_gc_api
@@ -1051,11 +1040,20 @@ impl Engine {
             FallbackLocalCompactorDisabled
         )));
         match shard.get_compaction_priority() {
-            Some(CompactionPriority::L0 { .. }) => {
+            Some(CompactionPriority::L0 {
+                tombstone_dense_seed,
+                ..
+            }) => {
+                let label = if tombstone_dense_seed.is_some() {
+                    "l0_tombstone"
+                } else {
+                    "l0"
+                };
                 ENGINE_COMPACTION_TRIGGER_COUNTER
-                    .with_label_values(&["l0"])
+                    .with_label_values(&[label])
                     .inc();
-                self.trigger_l0_compaction(&shard).await
+                self.trigger_l0_compaction(&shard, tombstone_dense_seed)
+                    .await
             }
             Some(CompactionPriority::L1Plus {
                 cf,
@@ -1063,8 +1061,13 @@ impl Engine {
                 is_tombstone_driven,
                 ..
             }) => {
+                let label = if is_tombstone_driven {
+                    "l1_plus_tombstone"
+                } else {
+                    "l1_plus"
+                };
                 ENGINE_COMPACTION_TRIGGER_COUNTER
-                    .with_label_values(&["l1_plus"])
+                    .with_label_values(&[label])
                     .inc();
                 self.trigger_l1_plus_compaction(&shard, cf, level, is_tombstone_driven)
                     .await
@@ -1842,9 +1845,140 @@ impl Engine {
         Ok(Some(cs))
     }
 
+    /// Pick the L0 input set for a tombstone-driven L0 compaction. Returns
+    /// `None` if the seed disappeared or is unconverted (race-safe).
+    ///
+    /// The algorithm has two stages, both bounded so that worst-case IO stays
+    /// within `MAX_COMPACTION_EXPAND_SIZE`:
+    ///
+    /// 1. **Transitive overlap closure**: starting from the seed's `[smallest,
+    ///    biggest]`, iteratively add any L0 table whose range overlaps the
+    ///    current union bounds. Uses union bounds as the overlap proxy —
+    ///    conservative (may over-include, never under-include), which keeps the
+    ///    LSM invariant "any L0 outside the closure does not overlap any file
+    ///    inside" intact.
+    ///
+    /// 2. **Bidirectional grow against L1 neighbors**: widen the bounds to each
+    ///    CF's L1 neighbor edges (the largest L1 file with `biggest < lo` and
+    ///    the smallest L1 file with `smallest > hi`). Reverse-look L0 against
+    ///    the widened bounds; any L0 within is added, bounded by
+    ///    `MAX_COMPACTION_EXPAND_SIZE`. Repeats until no L0 joins.
+    ///
+    /// Returns the L0 indices in older-first order (matches the older-tables-
+    /// compacted-to-L1-first invariant of the size-driven L0 path).
+    pub(crate) fn pick_tombstone_l0_input_indices(
+        data: &ShardData,
+        seed_id: u64,
+        unconverted_l0s: &HashSet<u64>,
+        tag: ShardTag,
+    ) -> Option<Vec<usize>> {
+        let seed_idx = data.l0_tbls.iter().position(|l| l.id() == seed_id)?;
+        if unconverted_l0s.contains(&seed_id) {
+            info!("{} tombstone L0 seed {} is unconverted, skip", tag, seed_id);
+            return None;
+        }
+
+        // Stage 1: transitive overlap closure.
+        let mut in_closure: HashSet<usize> = HashSet::new();
+        in_closure.insert(seed_idx);
+        let mut lo: Vec<u8> = (*data.l0_tbls[seed_idx].smallest()).to_vec();
+        let mut hi: Vec<u8> = (*data.l0_tbls[seed_idx].biggest()).to_vec();
+        loop {
+            let mut added = false;
+            for (i, l0) in data.l0_tbls.iter().enumerate() {
+                if in_closure.contains(&i) || unconverted_l0s.contains(&l0.id()) {
+                    continue;
+                }
+                let l0_lo = &*l0.smallest();
+                let l0_hi = &*l0.biggest();
+                // No overlap: l0_hi < lo or l0_lo > hi.
+                if l0_hi < lo.as_slice() || l0_lo > hi.as_slice() {
+                    continue;
+                }
+                in_closure.insert(i);
+                if l0_lo < lo.as_slice() {
+                    lo = l0_lo.to_vec();
+                }
+                if l0_hi > hi.as_slice() {
+                    hi = l0_hi.to_vec();
+                }
+                added = true;
+            }
+            if !added {
+                break;
+            }
+        }
+
+        // Stage 2: bidirectional grow against L1 neighbors.
+        let mut current_total_size: u64 = in_closure.iter().map(|&i| data.l0_tbls[i].size()).sum();
+        let mut grown = true;
+        while grown {
+            grown = false;
+            // Compute widest possible bounds from L1 neighbors across all CFs.
+            let mut wider_lo = lo.clone();
+            let mut wider_hi = hi.clone();
+            for cf in 0..NUM_CFS {
+                let lh = data.get_cf(cf).get_level(1);
+                // Left neighbor: rightmost L1 file with biggest < lo. Walking
+                // from the back guarantees we find the closest one quickly.
+                for tbl in lh.tables.iter().rev() {
+                    if (*tbl.biggest()) < lo.as_slice() {
+                        if (*tbl.biggest()) > wider_lo.as_slice() {
+                            wider_lo = (*tbl.biggest()).to_vec();
+                        }
+                        break;
+                    }
+                }
+                // Right neighbor: leftmost L1 file with smallest > hi.
+                for tbl in lh.tables.iter() {
+                    if (*tbl.smallest()) > hi.as_slice() {
+                        if (*tbl.smallest()) < wider_hi.as_slice() {
+                            wider_hi = (*tbl.smallest()).to_vec();
+                        }
+                        break;
+                    }
+                }
+            }
+            if wider_lo == lo && wider_hi == hi {
+                break;
+            }
+            // Reverse-look L0 with widened bounds.
+            for (i, l0) in data.l0_tbls.iter().enumerate() {
+                if in_closure.contains(&i) || unconverted_l0s.contains(&l0.id()) {
+                    continue;
+                }
+                let l0_lo = &*l0.smallest();
+                let l0_hi = &*l0.biggest();
+                if l0_hi < wider_lo.as_slice() || l0_lo > wider_hi.as_slice() {
+                    continue;
+                }
+                // Budget check.
+                if current_total_size + l0.size() > MAX_COMPACTION_EXPAND_SIZE {
+                    continue;
+                }
+                in_closure.insert(i);
+                current_total_size += l0.size();
+                if l0_lo < lo.as_slice() {
+                    lo = l0_lo.to_vec();
+                }
+                if l0_hi > hi.as_slice() {
+                    hi = l0_hi.to_vec();
+                }
+                grown = true;
+            }
+        }
+
+        // Older-first ordering matches the size-driven L0 path's invariant
+        // ("older tables compacted to L1 first").
+        let mut indices: Vec<usize> = in_closure.into_iter().collect();
+        indices.sort_unstable();
+        Some(indices)
+    }
+
     pub(crate) async fn trigger_l0_compaction(
         &self,
         shard: &Shard,
+        tombstone_dense_seed: Option<u64>,
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
@@ -1852,32 +1986,55 @@ impl Engine {
             info!("{} zero L0 tables", tag);
             return None;
         }
-        if let Some(res) = self.try_move_down_l0(shard, &data) {
-            info!("{} move down l0", tag);
-            return Some(Ok(res));
-        }
-        let mut req = self.new_compact_request_with_shard(shard);
-        let mut l0_tbls = vec![];
-        let mut multi_cfs_l1_tbls = vec![];
-        let mut total_size = 0;
-        let mut smallest = data.l0_tbls[0].smallest();
-        let mut biggest = data.l0_tbls[0].biggest();
-        let mut estimated_blob_size = 0;
-        let unconverted_l0s: HashSet<u64> = data.get_unconverted_l0s().iter().cloned().collect();
-        // Reversely iterate to ensure that older tables are compacted to L1 first.
-        // When any L0 table will not be compacted, we should stop the iteration.
-        // TODO: continue to choose newer L0 tables which have not overlapping with
-        // older ones.
-        for l0 in data.l0_tbls.iter().rev() {
-            // Skip unconverted l0s.
-            // After region merge there may have l0s with l0.version() <
-            // columnar_snap_version already converted exists and will not be added
-            // to unconverted_l0s. So we need check the unconverted_l0s.
-            if unconverted_l0s.contains(&l0.id()) {
-                info!("{} skip unconverted l0 {}", tag, l0.id());
-                break;
+        // Skip move-down fast path for tombstone-driven trigger: move-down is
+        // metadata-only (no rewrite), so tombstones in the seed would just
+        // slide to L1 unchanged without being dropped.
+        if tombstone_dense_seed.is_none() {
+            if let Some(res) = self.try_move_down_l0(shard, &data) {
+                info!("{} move down l0", tag);
+                return Some(Ok(res));
             }
+        }
+        let unconverted_l0s: HashSet<u64> = data.get_unconverted_l0s().iter().cloned().collect();
 
+        // Decide which L0 tables to compact.
+        let l0_input_indices: Vec<usize> = if let Some(seed_id) = tombstone_dense_seed {
+            match Self::pick_tombstone_l0_input_indices(&data, seed_id, &unconverted_l0s, tag) {
+                Some(indices) => indices,
+                None => return None,
+            }
+        } else {
+            // Existing all-L0 path: newest-first, break on unconverted, then
+            // restore older-first ordering.
+            let mut indices: Vec<usize> = Vec::with_capacity(data.l0_tbls.len());
+            for (i, l0) in data.l0_tbls.iter().enumerate().rev() {
+                if unconverted_l0s.contains(&l0.id()) {
+                    info!("{} skip unconverted l0 {}", tag, l0.id());
+                    break;
+                }
+                indices.push(i);
+            }
+            if indices.is_empty() {
+                info!(
+                    "{} trigger_l0_compaction, none l0 table after filtering",
+                    tag
+                );
+                return None;
+            }
+            indices.reverse();
+            indices
+        };
+
+        let mut req = self.new_compact_request_with_shard(shard);
+        let mut l0_tbls: Vec<u64> = Vec::with_capacity(l0_input_indices.len());
+        let mut multi_cfs_l1_tbls = vec![];
+        let mut total_size = 0u64;
+        let mut estimated_blob_size = 0u64;
+        let first_input = &data.l0_tbls[l0_input_indices[0]];
+        let mut smallest = first_input.smallest();
+        let mut biggest = first_input.biggest();
+        for &i in &l0_input_indices {
+            let l0 = &data.l0_tbls[i];
             if smallest > l0.smallest() {
                 smallest = l0.smallest();
             }
@@ -1885,22 +2042,13 @@ impl Engine {
                 biggest = l0.biggest();
             }
             l0_tbls.push(l0.id());
-            if l0.size() > l0.entries() * self.opts.blob_table_build_options.min_blob_size as u64 {
-                estimated_blob_size += l0.size()
-                    - l0.entries() * self.opts.blob_table_build_options.min_blob_size as u64;
+            let min_blob_size_bytes =
+                l0.entries() * self.opts.blob_table_build_options.min_blob_size as u64;
+            if l0.size() > min_blob_size_bytes {
+                estimated_blob_size += l0.size() - min_blob_size_bytes;
             }
             total_size += l0.size();
         }
-        if l0_tbls.is_empty() {
-            info!(
-                "{} trigger_l0_compaction, none l0 table after filtering",
-                tag
-            );
-            return None;
-        }
-        // Keep the L0 tables in order. It's not necessary (will be sorted again after
-        // `load_table_files`) but for safety.
-        l0_tbls.reverse();
 
         for cf in 0..NUM_CFS {
             let lh = data.get_cf(cf).get_level(1);
@@ -2054,6 +2202,20 @@ impl Engine {
 
         let sum_tbl_size = |tbls: &[sstable::SsTable]| tbls.iter().map(|tbl| tbl.size()).sum();
 
+        let calc_ratio = |upper_size: u64, lower_size: u64| {
+            if lower_size == 0 {
+                return upper_size as f64;
+            }
+            upper_size as f64 / lower_size as f64
+        };
+
+        // Seed selection. Forks on trigger source so that size-driven L1Plus
+        // (size-pressure) keeps its existing semantics — picking the
+        // max-`upper/lower` SST to relieve pressure — and is NOT silently
+        // demoted to a tombstone-density pick that would leave the size
+        // problem unaddressed. The shared expansion at the bottom of the
+        // function still runs for both branches.
+        let mut candidate_ratio = 0f64;
         let mut upper_left_idx;
         let mut upper_right_idx;
         let mut upper_size;
@@ -2061,19 +2223,19 @@ impl Engine {
         let mut lower_right_idx;
         let mut lower_size;
         let trigger_kind: &str;
-
-        if is_tombstone_driven {
+        let tombstone_seed_idx: Option<usize> = if is_tombstone_driven {
             // Tombstone-driven pick: re-check the same gates as
-            // `Shard::find_tombstone_heavy_level` to defend against races
+            // `Shard::find_tombstone_dense_level` to defend against races
             // (the seed may have been compacted away between tick and pick).
-            // On miss, return `None` rather than fall through to size-ratio:
-            // the size-ratio path has no minimum ratio gate and would
-            // otherwise become a backdoor low-threshold L1Plus trigger on
-            // any level the tick happened to pick.
+            // On miss, return None rather than fall through to size-ratio —
+            // size-ratio has no minimum ratio gate, would convert the
+            // tombstone-driven trigger into a low-value size pick, AND would
+            // make the `l1_plus_tombstone` counter at dispatch a lie.
             let gc_safe_point = self.get_gc_safe_point(shard.keyspace_id).into_inner();
             let ratio_threshold = self.opts.tombstone_triggered_compaction_ratio;
-            let mut tombstone_seed_idx: Option<usize> = None;
-            let mut tombstone_seed_tombs_ratio = 0.0_f64;
+            let max_overlap_ratio = self.opts.tombstone_triggered_compaction_max_overlap_ratio;
+            let mut best_idx: Option<usize> = None;
+            let mut best_ratio = 0.0_f64;
             for (i, tbl) in upper_level_candidates.iter().enumerate() {
                 if tbl.max_ts > gc_safe_point {
                     continue;
@@ -2082,13 +2244,10 @@ impl Engine {
                 if entries == 0 {
                     continue;
                 }
-                let tombs = tbl.tombs as u64;
-                let tombs_ratio = tombs as f64 / entries as f64;
+                let tombs_ratio = tbl.tombs as f64 / entries as f64;
                 if tombs_ratio < ratio_threshold {
                     continue;
                 }
-                // Cheap atomic-field gate before the binary-search overlap
-                // computation below.
                 let seed_size = tbl.size();
                 if seed_size == 0 {
                     continue;
@@ -2098,15 +2257,15 @@ impl Engine {
                     .iter()
                     .map(|t| t.size())
                     .sum();
-                if (overlap_size as f64 / seed_size as f64) > MAX_TOMBSTONE_COMPACT_OVERLAP_RATIO {
+                if (overlap_size as f64 / seed_size as f64) > max_overlap_ratio {
                     continue;
                 }
-                if tombs_ratio > tombstone_seed_tombs_ratio {
-                    tombstone_seed_tombs_ratio = tombs_ratio;
-                    tombstone_seed_idx = Some(i);
+                if tombs_ratio > best_ratio {
+                    best_ratio = tombs_ratio;
+                    best_idx = Some(i);
                 }
             }
-            let Some(seed_i) = tombstone_seed_idx else {
+            let Some(seed_i) = best_idx else {
                 debug!(
                     "{} tombstone seed disappeared between tick and pick L{} CF{}",
                     tag, level, cf;
@@ -2122,6 +2281,7 @@ impl Engine {
             lower_left_idx = left;
             lower_right_idx = right;
             lower_size = sum_tbl_size(&lower_level.tables[left..right]);
+            candidate_ratio = calc_ratio(upper_size, lower_size);
             trigger_kind = "tombstone";
             debug!(
                 "{} pick tombstone seed L{} CF{}",
@@ -2129,17 +2289,11 @@ impl Engine {
                 "seed_id" => tbl.id(),
                 "tombs" => tbl.tombs,
                 "entries" => tbl.entries,
-                "tombs_ratio" => tombstone_seed_tombs_ratio,
+                "tombs_ratio" => best_ratio,
             );
+            Some(seed_i)
         } else {
             trigger_kind = "size";
-            let calc_ratio = |upper_size: u64, lower_size: u64| {
-                if lower_size == 0 {
-                    return upper_size as f64;
-                }
-                upper_size as f64 / lower_size as f64
-            };
-            let mut candidate_ratio = 0f64;
             upper_left_idx = 0;
             upper_right_idx = 0;
             upper_size = 0;
@@ -2165,6 +2319,14 @@ impl Engine {
                 info!("{} no candidate for l1_plus_compaction", tag);
                 return None;
             }
+            None
+        };
+
+        // Shared expansion (same ratio + size-cap heuristic for tombstone and
+        // size-driven seeds — Pebble's `grow` philosophy). Picking up
+        // tombstone-dense neighbors via this expansion is intentional: it
+        // collapses 5-10 round multi-tick convergence to 2-3 rounds.
+        {
             // Expand to left to include more tops as long as the ratio doesn't decrease and
             // the total size do not exceed maxCompactionExpandSize.
             let cur_upper_left_idx = upper_left_idx;
@@ -2222,14 +2384,16 @@ impl Engine {
             .iter()
             .map(|t| t.id())
             .collect();
-        // Skip the move-down fast path on the tombstone-driven branch: it
-        // is a metadata-only relocation that leaves tombstones intact, so a
-        // tombstone-heavy L2 seed with empty L3 overlap would just slide
-        // down to L_last with its tombstones and never get picked up again
-        // by the tick (which only scans `last_level - 1`). The full L1Plus
-        // path below rewrites the seed at `level + 1` and drops tombstones
-        // because `has_overlap` is false on this layout.
-        if lower_level_table_ids.is_empty() && cf as usize == WRITE_CF && !is_tombstone_driven {
+        // Skip the move-down fast path when a tombstone-dense seed was picked:
+        // move-down is metadata-only (no rewrite), so a tombstone-dense seed
+        // with empty lower-level overlap would just slide down with its
+        // tombstones intact and never get picked up again (the tick only
+        // scans `last_level - 1`). The full L1Plus path below rewrites at
+        // `level + 1` and drops tombstones because `has_overlap` is false.
+        if lower_level_table_ids.is_empty()
+            && cf as usize == WRITE_CF
+            && tombstone_seed_idx.is_none()
+        {
             info!("move down L{} CF{} for {}", level, cf, tag);
             // Move down. only write CF benefits from this optimization.
             let mut comp = pb::Compaction::new();
@@ -3550,6 +3714,11 @@ impl Engine {
 pub(crate) enum CompactionPriority {
     L0 {
         score: f64,
+        /// When `Some(seed_id)`, the picker scopes L0 input to the seed's
+        /// transitive overlap closure + bidirectional grow against L1
+        /// neighbors. When `None`, the existing "all L0" path runs.
+        #[serde(default)]
+        tombstone_dense_seed: Option<u64>,
     },
     L1Plus {
         cf: isize,
@@ -3560,6 +3729,7 @@ pub(crate) enum CompactionPriority {
         /// if no seed remains at pick time (race-safe). False for the
         /// size-driven L1Plus path that runs the existing top/bottom ratio
         /// expansion.
+        #[serde(default)]
         is_tombstone_driven: bool,
     },
     Major {
@@ -3624,7 +3794,7 @@ pub(crate) enum CompactionPriority {
 impl CompactionPriority {
     pub(crate) fn score(&self) -> f64 {
         match self {
-            CompactionPriority::L0 { score } => *score,
+            CompactionPriority::L0 { score, .. } => *score,
             CompactionPriority::L1Plus { score, .. } => *score,
             CompactionPriority::Major { score, .. } => *score,
             CompactionPriority::DestroyRange => f64::MAX,

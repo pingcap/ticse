@@ -3414,25 +3414,39 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
-        let Some((level, tombs_ratio)) = shard.find_tombstone_heavy_level(gc_safe_point) else {
-            kvengine::metrics::ENGINE_TOMBSTONE_TRIGGER_SKIP_COUNTER
-                .with_label_values(&["no_candidate"])
-                .inc();
-            return;
-        };
-        if !shard.try_set_tombstone_triggered_compaction_priority(level, tombs_ratio) {
-            // Lost the race: another path set priority between the check and
-            // here. Counted as "priority_busy" for observability symmetry.
-            kvengine::metrics::ENGINE_TOMBSTONE_TRIGGER_SKIP_COUNTER
-                .with_label_values(&["priority_busy"])
-                .inc();
+        // Deepest-first: L1+ has more tombstone sediment than L0 (L0 is
+        // short-lived and naturally drained by size-driven triggers). Try
+        // L1+ first; only fall back to L0 when L1+ has no candidate.
+        if let Some((level, tombs_ratio)) = shard.find_tombstone_dense_level(gc_safe_point) {
+            if !shard.try_set_tombstone_triggered_compaction_priority(level, tombs_ratio) {
+                kvengine::metrics::ENGINE_TOMBSTONE_TRIGGER_SKIP_COUNTER
+                    .with_label_values(&["priority_busy"])
+                    .inc();
+                return;
+            }
+            kvengine::metrics::ENGINE_TOMBSTONE_TRIGGER_RATIO_HISTOGRAM.observe(tombs_ratio);
+            // Note: the trigger counter is bumped by Engine::compact dispatch
+            // (label `l1_plus_tombstone` since `is_tombstone_driven=true`),
+            // not here. Bumping here would double-count.
+            kv.trigger_compact(shard.id_ver());
             return;
         }
-        kvengine::metrics::ENGINE_TOMBSTONE_TRIGGER_RATIO_HISTOGRAM.observe(tombs_ratio);
-        kvengine::metrics::ENGINE_COMPACTION_TRIGGER_COUNTER
-            .with_label_values(&["l1_plus_tombstone"])
+        if let Some((seed_id, max_tombs_ratio)) = shard.find_tombstone_dense_l0(gc_safe_point) {
+            if !shard.try_set_tombstone_triggered_l0_priority(seed_id, max_tombs_ratio) {
+                kvengine::metrics::ENGINE_TOMBSTONE_TRIGGER_SKIP_COUNTER
+                    .with_label_values(&["priority_busy"])
+                    .inc();
+                return;
+            }
+            kvengine::metrics::ENGINE_TOMBSTONE_TRIGGER_RATIO_HISTOGRAM.observe(max_tombs_ratio);
+            // Note: trigger counter bumped by Engine::compact dispatch
+            // (label `l0_tombstone` when `tombstone_dense_seed.is_some()`).
+            kv.trigger_compact(shard.id_ver());
+            return;
+        }
+        kvengine::metrics::ENGINE_TOMBSTONE_TRIGGER_SKIP_COUNTER
+            .with_label_values(&["no_candidate"])
             .inc();
-        kv.trigger_compact(shard.id_ver());
     }
 
     fn maybe_destroy(&mut self) {

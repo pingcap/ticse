@@ -31,7 +31,6 @@ use tikv_util::{box_err, box_try, time::Instant};
 use txn_types::TimeStamp;
 
 use crate::{
-    compaction::MAX_TOMBSTONE_COMPACT_OVERLAP_RATIO,
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     ia::{
         ia_auto_file::TransitResult, ia_file::IaFile, manager::IaManager, types::FileSegmentIdent,
@@ -1320,7 +1319,10 @@ impl Shard {
                 // set highest priority for newly split L0.
                 score += 2.0;
                 let mut lock = self.compaction_priority.write().unwrap();
-                *lock = Some(CompactionPriority::L0 { score });
+                *lock = Some(CompactionPriority::L0 {
+                    score,
+                    tombstone_dense_seed: None,
+                });
                 return;
             }
         }
@@ -1341,7 +1343,10 @@ impl Shard {
         }
         let priority = if score > 1.0 {
             let max_pri = if level_with_highest_score == 0 {
-                CompactionPriority::L0 { score }
+                CompactionPriority::L0 {
+                    score,
+                    tombstone_dense_seed: None,
+                }
             } else {
                 CompactionPriority::L1Plus {
                     cf: cf_with_highest_score,
@@ -1364,7 +1369,10 @@ impl Shard {
             let handle_priority_none = || -> Option<CompactionPriority> {
                 if !data.l0_tbls.is_empty() {
                     fail::fail_point!("refresh_compaction_priority_for_l0", |_| {
-                        Some(CompactionPriority::L0 { score: 2.0 })
+                        Some(CompactionPriority::L0 {
+                            score: 2.0,
+                            tombstone_dense_seed: None,
+                        })
                     });
                 }
                 None
@@ -2170,8 +2178,9 @@ impl Shard {
     ///      the overlap-bloat guard already caps wasted IO, so no absolute
     ///      count gate is needed.
     ///   3. lower-level overlap size / seed size `<=
-    ///      MAX_TOMBSTONE_COMPACT_OVERLAP_RATIO` — prevents IO bloat when the
-    ///      seed's next-level overlap is huge relative to the seed.
+    ///      tombstone_triggered_compaction_max_overlap_ratio` — prevents IO
+    ///      bloat when the seed's next-level overlap is huge relative to the
+    ///      seed.
     ///
     /// Tables outside the shard's data bound (parent-side residue post-
     /// split) are skipped because `trigger_l1_plus_compaction` would
@@ -2179,7 +2188,7 @@ impl Shard {
     ///
     /// Returns `None` if no SST satisfies all gates, including the fast
     /// path when the shard's L2+ tombstone counter is zero.
-    pub fn find_tombstone_heavy_level(&self, gc_safe_point: u64) -> Option<(usize, f64)> {
+    pub fn find_tombstone_dense_level(&self, gc_safe_point: u64) -> Option<(usize, f64)> {
         // Fast path: no L2+ tombstones at all → nothing to do this tick.
         if self.lv2plus_tombs.load(Ordering::Relaxed) == 0 {
             return None;
@@ -2223,7 +2232,9 @@ impl Shard {
                 .iter()
                 .map(|t| t.size())
                 .sum();
-            if (overlap_size as f64 / seed_size as f64) > MAX_TOMBSTONE_COMPACT_OVERLAP_RATIO {
+            if (overlap_size as f64 / seed_size as f64)
+                > self.opt.tombstone_triggered_compaction_max_overlap_ratio
+            {
                 continue;
             }
             if tombs_ratio > max_tombs_ratio {
@@ -2252,6 +2263,13 @@ impl Shard {
             if priority.is_some() {
                 return false;
             }
+            // `score = 1.0 + tombs_ratio` falls in [1.3, 2.0] — same range as
+            // size-driven L1Plus (`data_size / expected_size`, normal 1.0-2.0),
+            // so cross-shard worker scheduling treats us as a peer. We rank
+            // above Major (0.3-1.0) because Major is heavier — better to
+            // clear tombstones in a small L1Plus first. Difference vs other
+            // L1Plus / L0 size-driven entries in the same band is intentional
+            // and small.
             *priority = Some(CompactionPriority::L1Plus {
                 cf: WRITE_CF as isize,
                 level,
@@ -2266,6 +2284,69 @@ impl Shard {
             self.tag();
             "level" => level,
             "tombs_ratio" => tombs_ratio,
+        );
+        true
+    }
+
+    /// L0 counterpart of `find_tombstone_dense_level`. Scans L0Tables for any
+    /// whose WRITE_CF tombs/entries ratio crosses
+    /// `tombstone_triggered_compaction_ratio` and whose `max_ts <=
+    /// gc_safe_point`. Returns `(seed_id, ratio)` of the densest qualifying
+    /// L0Table, or `None`.
+    ///
+    /// L0 has no overlap-bloat check: the picker bounds input via the seed's
+    /// transitive overlap closure + bidirectional grow against L1 neighbors,
+    /// capped by `MAX_COMPACTION_EXPAND_SIZE`.
+    pub fn find_tombstone_dense_l0(&self, gc_safe_point: u64) -> Option<(u64, f64)> {
+        let data = self.get_data();
+        let ratio_threshold = self.opt.tombstone_triggered_compaction_ratio;
+        let mut best: Option<(u64, f64)> = None;
+        for l0 in &data.l0_tbls {
+            if l0.max_ts() > gc_safe_point {
+                continue;
+            }
+            let entries = l0.entries_write_cf();
+            if entries == 0 {
+                continue;
+            }
+            let tombs = l0.tombs();
+            let ratio = tombs as f64 / entries as f64;
+            if ratio < ratio_threshold {
+                continue;
+            }
+            if best.is_none_or(|(_, r)| ratio > r) {
+                best = Some((l0.id(), ratio));
+            }
+        }
+        best
+    }
+
+    /// L0 counterpart of `try_set_tombstone_triggered_compaction_priority`.
+    /// Sets `CompactionPriority::L0` carrying `Some(seed_id)`. The picker
+    /// (`trigger_l0_compaction`) detects the seed and scopes L0 input to the
+    /// seed's transitive overlap closure + bidirectional grow against L1
+    /// neighbors. Without `seed_id`, the existing "all L0" path runs.
+    pub fn try_set_tombstone_triggered_l0_priority(
+        &self,
+        seed_id: u64,
+        max_tombs_ratio: f64,
+    ) -> bool {
+        {
+            let mut priority = self.compaction_priority.write().unwrap();
+            if priority.is_some() {
+                return false;
+            }
+            // Score rationale: see L1Plus tombstone-driven setter above.
+            *priority = Some(CompactionPriority::L0 {
+                score: 1.0 + max_tombs_ratio,
+                tombstone_dense_seed: Some(seed_id),
+            });
+        }
+        info!(
+            "{} trigger tombstone-dense L0 compaction",
+            self.tag();
+            "seed_id" => seed_id,
+            "max_tombs_ratio" => max_tombs_ratio,
         );
         true
     }
