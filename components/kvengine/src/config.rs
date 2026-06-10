@@ -23,6 +23,16 @@ pub(crate) const DEFAULT_COMPACTION_TOMBS_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
 pub(crate) const DEFAULT_COMPACTION_OLD_DATA_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_OLD_DATA_SIZE: ReadableSize = ReadableSize::mb(64);
+/// Per-file tombstone ratio threshold for tombstone-triggered compaction.
+/// Independent from `compaction_tombs_ratio` which controls the shard-aggregate
+/// Major path; this gate runs per SST under the new TombstoneCompaction path
+/// (L0 / L1Plus / Bottom).
+pub(crate) const DEFAULT_TOMBSTONE_TRIGGERED_COMPACTION_RATIO: f64 = 0.3;
+/// Maximum lower-level overlap size relative to seed size for
+/// tombstone-triggered L1+ compaction. Prevents tombstone-dense small seeds
+/// from pulling in huge lower-level overlap and producing wasted IO. Bottom
+/// path does not use this gate (no lower level).
+pub(crate) const DEFAULT_TOMBSTONE_TRIGGERED_COMPACTION_MAX_OVERLAP_RATIO: f64 = 50.0;
 
 /// The maximum size of a memtable is limited to 128MB. Otherwise it's possible
 /// to use up arena blocks and lead to panic.
@@ -86,6 +96,19 @@ pub struct Config {
     /// The number threshold of tombstone entries to trigger compaction.
     #[online_config(skip)]
     pub compaction_tombs_count: u64,
+    /// Per-file tombstone ratio threshold for tombstone-triggered compaction.
+    /// When a single SST's `tombs / entries >= threshold` and its `max_ts <=
+    /// gc_safe_point`, a tombstone-triggered compaction is scheduled (L0 /
+    /// L1Plus / Bottom path, dispatched under the TombstoneCompaction
+    /// CompactionType). Set to a value > 1.0 to disable this path entirely.
+    #[online_config(skip)]
+    pub tombstone_triggered_compaction_ratio: f64,
+    /// Cap for `lower_overlap_size / seed.size()` ratio used by tombstone-
+    /// triggered L1Plus path. Files with overlap above this multiple are
+    /// skipped — their tombstones are too sparse to justify the IO. Default
+    /// 50.0 reflects industry experience with remote-compaction tolerance.
+    #[online_config(skip)]
+    pub tombstone_triggered_compaction_max_overlap_ratio: f64,
     /// The ratio threshold of old-version data bytes to trigger compaction.
     pub compaction_old_data_ratio: f64,
     /// The absolute old-version data size threshold to trigger compaction.
@@ -251,6 +274,9 @@ impl Default for Config {
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
+            tombstone_triggered_compaction_ratio: DEFAULT_TOMBSTONE_TRIGGERED_COMPACTION_RATIO,
+            tombstone_triggered_compaction_max_overlap_ratio:
+                DEFAULT_TOMBSTONE_TRIGGERED_COMPACTION_MAX_OVERLAP_RATIO,
             compaction_old_data_ratio: DEFAULT_COMPACTION_OLD_DATA_RATIO,
             compaction_old_data_size: DEFAULT_COMPACTION_OLD_DATA_SIZE,
             table_auto_blacklist_threshold: DEFAULT_TABLE_AUTO_BLACKLIST_THRESHOLD,
@@ -370,6 +396,20 @@ impl Config {
             || self.compaction_old_data_ratio > 1.0
         {
             return Err("compaction-old-data-ratio must be finite and in (0.0, 1.0]".into());
+        }
+        if !self.tombstone_triggered_compaction_ratio.is_finite()
+            || self.tombstone_triggered_compaction_ratio < 0.0
+        {
+            return Err("tombstone-triggered-compaction-ratio must be finite and >= 0.0".into());
+        }
+        if !self
+            .tombstone_triggered_compaction_max_overlap_ratio
+            .is_finite()
+            || self.tombstone_triggered_compaction_max_overlap_ratio <= 0.0
+        {
+            return Err(
+                "tombstone-triggered-compaction-max-overlap-ratio must be finite and > 0.0".into(),
+            );
         }
         Ok(())
     }

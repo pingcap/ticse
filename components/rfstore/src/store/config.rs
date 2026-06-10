@@ -508,6 +508,13 @@ pub struct Config {
     //  - compaction to gc tombstone
     pub maintenance_tick_interval: ReadableDuration,
 
+    /// Interval (ms) for the leader-only per-file tombstone trigger check.
+    /// Each tick scans WRITE_CF L0 / L1..L_{last-1} / L_last SSTs for files
+    /// whose tombstone density crosses the threshold (gated by `max_ts <=
+    /// gc_safe_point`) and enqueues a `TombstoneCompaction` priority on
+    /// the shard. Followers skip the check immediately.
+    pub tombstone_check_tick_interval: ReadableDuration,
+
     /// Interval (ms) to update GC safe point (aka update_safe_ts_interval).
     /// Controls how frequently the system advances the global GC timestamp for
     /// MVCC.
@@ -691,6 +698,7 @@ impl Default for Config {
             region_split_keys: SPLIT_SIZE_MB * SPLIT_KEYS_PER_MB,
             split_region_max_keys: SPLIT_REGION_MAX_KEYS_DEF,
             maintenance_tick_interval: ReadableDuration::minutes(1),
+            tombstone_check_tick_interval: ReadableDuration::secs(10),
             update_gc_safe_point_interval: ReadableDuration::secs(60),
             raft_log_gc_no_kv_count: 4,
             min_pending_apply_region_count: 10,
@@ -1057,6 +1065,9 @@ impl Config {
             }
             if self.maintenance_tick_interval.0 > self.raft_base_tick_interval.0 * 60 {
                 self.maintenance_tick_interval.0 = self.raft_base_tick_interval.0 * 60;
+            }
+            if self.tombstone_check_tick_interval.0 > self.raft_base_tick_interval.0 * 60 {
+                self.tombstone_check_tick_interval.0 = self.raft_base_tick_interval.0 * 60;
             }
             if self.local_file_gc_timeout.0 > self.raft_base_tick_interval.0 * 20 * 30 {
                 self.local_file_gc_timeout.0 = self.raft_base_tick_interval.0 * 20 * 30; // 30s, see `new_test_config`.

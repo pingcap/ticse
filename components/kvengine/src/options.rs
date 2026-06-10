@@ -21,7 +21,8 @@ use crate::{
     config::{
         DEFAULT_BASE_SIZE, DEFAULT_COMPACTION_OLD_DATA_RATIO, DEFAULT_COMPACTION_OLD_DATA_SIZE,
         DEFAULT_COMPACTION_REQUEST_VERSION, DEFAULT_COMPACTION_TOMBS_COUNT,
-        DEFAULT_COMPACTION_TOMBS_RATIO,
+        DEFAULT_COMPACTION_TOMBS_RATIO, DEFAULT_TOMBSTONE_TRIGGERED_COMPACTION_MAX_OVERLAP_RATIO,
+        DEFAULT_TOMBSTONE_TRIGGERED_COMPACTION_RATIO,
     },
     ia::util::IaConfig,
     table::{
@@ -97,6 +98,12 @@ pub struct Options {
     pub compaction_tombs_ratio: f64,
     /// The number threshold of tombstone entries to trigger compaction.
     pub compaction_tombs_count: u64,
+    /// Per-file tombstone ratio threshold for tombstone-triggered compaction.
+    /// See `Config::tombstone_triggered_compaction_ratio`.
+    pub tombstone_triggered_compaction_ratio: f64,
+    /// Lower-overlap-size / seed-size cap for tombstone-triggered L1Plus
+    /// path. See `Config::tombstone_triggered_compaction_max_overlap_ratio`.
+    pub tombstone_triggered_compaction_max_overlap_ratio: f64,
     compaction_old_data_ratio_bits: AtomicU64,
     compaction_old_data_size: AtomicU64,
 
@@ -155,6 +162,9 @@ impl Default for Options {
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
+            tombstone_triggered_compaction_ratio: DEFAULT_TOMBSTONE_TRIGGERED_COMPACTION_RATIO,
+            tombstone_triggered_compaction_max_overlap_ratio:
+                DEFAULT_TOMBSTONE_TRIGGERED_COMPACTION_MAX_OVERLAP_RATIO,
             compaction_old_data_ratio_bits: AtomicU64::new(
                 DEFAULT_COMPACTION_OLD_DATA_RATIO.to_bits(),
             ),

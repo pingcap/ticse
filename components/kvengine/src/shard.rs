@@ -2097,6 +2097,178 @@ impl Shard {
         load_bool(&self.compacting)
     }
 
+    /// Scan WRITE_CF L1..L_{last-1} deepest-first for a tombstone-dense SST.
+    ///
+    /// Returns `(level, file_id, tombs_ratio)` of the first level that yields
+    /// a qualifying SST. Within a level the SST with the highest `tombs_ratio`
+    /// wins. The deepest-first walk concentrates the picker on the layer
+    /// where tombstones have settled the longest; once a deeper level fires
+    /// we stop, so shallower layers wait for the next tick.
+    ///
+    /// Gates (all must hold):
+    /// 1. `tbl.max_ts <= gc_safe_point` — anything above the gate cannot be
+    ///    elided yet, so the compaction would be wasted IO.
+    /// 2. `tombs / entries >= self.opt.tombstone_triggered_compaction_ratio`.
+    /// 3. `overlap_size_on_next_level / seed.size() <=
+    ///    self.opt.tombstone_triggered_compaction_max_overlap_ratio` — caps
+    ///    pathological seeds whose tombstones are sparse in keyspace.
+    ///
+    /// Returns `None` if no level/file passes every gate. The bottom level
+    /// is excluded because L1Plus needs a lower level to merge into; use
+    /// `find_tombstone_dense_bottom_file` for that case.
+    pub(crate) fn find_tombstone_dense_level(
+        &self,
+        data: &ShardData,
+        gc_safe_point: u64,
+    ) -> Option<(usize, u64, f64)> {
+        let scf = data.get_cf(WRITE_CF);
+        if scf.levels.is_empty() {
+            return None;
+        }
+        let last_level = scf.levels.last()?.level;
+        let ratio_threshold = self.opt.tombstone_triggered_compaction_ratio;
+        let max_overlap_ratio = self.opt.tombstone_triggered_compaction_max_overlap_ratio;
+        for lh in scf.levels.iter().rev() {
+            if lh.level >= last_level {
+                continue;
+            }
+            let lower_level = scf.get_level(lh.level + 1);
+            let mut best: Option<(u64, f64)> = None;
+            for tbl in lh.tables.iter() {
+                if tbl.max_ts > gc_safe_point {
+                    continue;
+                }
+                let entries = tbl.entries as u64;
+                if entries == 0 {
+                    continue;
+                }
+                let tombs_ratio = tbl.tombs as f64 / entries as f64;
+                if tombs_ratio < ratio_threshold {
+                    continue;
+                }
+                let seed_size = tbl.size();
+                if seed_size == 0 {
+                    continue;
+                }
+                let (left, right) = tbl.data_bound().get_overlap_data_sets(&lower_level.tables);
+                let overlap_size: u64 = lower_level.tables[left..right]
+                    .iter()
+                    .map(|t| t.size())
+                    .sum();
+                if (overlap_size as f64 / seed_size as f64) > max_overlap_ratio {
+                    continue;
+                }
+                if best.is_none_or(|(_, r)| tombs_ratio > r) {
+                    best = Some((tbl.id(), tombs_ratio));
+                }
+            }
+            if let Some((file_id, ratio)) = best {
+                return Some((lh.level, file_id, ratio));
+            }
+        }
+        None
+    }
+
+    /// Scan L0 tables for a tombstone-dense seed. Returns `(seed_id,
+    /// tombs_ratio)` of the densest qualifying L0Table, or `None`. Tracks
+    /// `tombs / entries_write_cf` because tombstones in CSE only live in
+    /// WRITE_CF.
+    ///
+    /// Gates: `l0.max_ts() <= gc_safe_point` + `tombs / entries_write_cf >=
+    /// ratio_threshold`. There is no overlap-bloat gate for L0; the input
+    /// scoping is handled at trigger time by the L0 closure helper.
+    pub(crate) fn find_tombstone_dense_l0(
+        &self,
+        data: &ShardData,
+        gc_safe_point: u64,
+    ) -> Option<(u64, f64)> {
+        let ratio_threshold = self.opt.tombstone_triggered_compaction_ratio;
+        let mut best: Option<(u64, f64)> = None;
+        for l0 in &data.l0_tbls {
+            if l0.max_ts() > gc_safe_point {
+                continue;
+            }
+            let entries = l0.entries_write_cf();
+            if entries == 0 {
+                continue;
+            }
+            let tombs_ratio = l0.tombs() as f64 / entries as f64;
+            if tombs_ratio < ratio_threshold {
+                continue;
+            }
+            if best.is_none_or(|(_, r)| tombs_ratio > r) {
+                best = Some((l0.id(), tombs_ratio));
+            }
+        }
+        best
+    }
+
+    /// Scan WRITE_CF bottom level for a tombstone-dense SST for in-place
+    /// elision. Returns `(file_id, tombs_ratio)` of the densest qualifying
+    /// SST, or `None`.
+    ///
+    /// Gates: `tbl.max_ts <= gc_safe_point` + `tombs / entries >=
+    /// ratio_threshold`. There is no overlap-bloat gate since there is no
+    /// lower level. Bottom files are key-range non-overlapping so each
+    /// qualifying file can be rewritten independently; the trigger picks one
+    /// file per tick.
+    pub(crate) fn find_tombstone_dense_bottom_file(
+        &self,
+        data: &ShardData,
+        gc_safe_point: u64,
+    ) -> Option<(u64, f64)> {
+        let scf = data.get_cf(WRITE_CF);
+        let bottom = scf.levels.last()?;
+        let ratio_threshold = self.opt.tombstone_triggered_compaction_ratio;
+        let mut best: Option<(u64, f64)> = None;
+        for tbl in bottom.tables.iter() {
+            if tbl.max_ts > gc_safe_point {
+                continue;
+            }
+            let entries = tbl.entries as u64;
+            if entries == 0 {
+                continue;
+            }
+            let tombs_ratio = tbl.tombs as f64 / entries as f64;
+            if tombs_ratio < ratio_threshold {
+                continue;
+            }
+            if best.is_none_or(|(_, r)| tombs_ratio > r) {
+                best = Some((tbl.id(), tombs_ratio));
+            }
+        }
+        best
+    }
+
+    /// Atomically set a tombstone-triggered compaction priority if no other
+    /// priority is currently set (yield mode). Returns `true` if priority
+    /// was set. Callers should `trigger_compact` only on `true` so the
+    /// priority slot isn't double-enqueued.
+    pub(crate) fn try_set_tombstone_priority(
+        &self,
+        kind: TombstoneKind,
+        cf: isize,
+        tombs_ratio: f64,
+    ) -> bool {
+        let mut priority = self.compaction_priority.write().unwrap();
+        if priority.is_some() {
+            return false;
+        }
+        info!(
+            "{} trigger tombstone compaction",
+            self.tag();
+            "kind" => ?kind,
+            "cf" => cf,
+            "tombs_ratio" => tombs_ratio,
+        );
+        *priority = Some(CompactionPriority::TombstoneCompaction {
+            kind,
+            cf,
+            tombs_ratio,
+        });
+        true
+    }
+
     /// Check whether to trigger GC-related compaction.
     ///
     /// Due to high costs of major compaction, the current strategies are
