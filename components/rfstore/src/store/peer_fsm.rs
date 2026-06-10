@@ -3379,10 +3379,19 @@ impl<'a> PeerMsgHandler<'a> {
         let Some(shard) = kv.get_shard(self.region_id()) else {
             return;
         };
+        // Inactive or not-yet-flushed shards: `Engine::compact` will
+        // immediately bail and clobber any priority we set, wasting a
+        // compactor slot. Skip silently — bumping a counter here would just
+        // be noise during recovery / post-restart.
+        if !shard.ready_to_compact() {
+            return;
+        }
         // Mirror `Shard::check_need_gc_compaction` yield checks:
-        // (1) in-flight compaction, (2) existing priority, (3) pending manual
-        // major compaction. Without (1)/(3) we would set a stale priority that
-        // gets clobbered by refresh after the in-flight work finishes.
+        // (1) in-flight compaction, (2) existing priority, (3) any pending
+        // higher-priority op (manual major / destroy range / truncate ts /
+        // trim over bound). Without these we would set a stale priority
+        // that gets clobbered by refresh after the in-flight work finishes,
+        // or worse, delay a customer-visible destroy-range by one L1Plus.
         if shard.is_compacting() {
             kvengine::metrics::ENGINE_TOMBSTONE_TRIGGER_SKIP_COUNTER
                 .with_label_values(&["compacting"])
@@ -3395,9 +3404,9 @@ impl<'a> PeerMsgHandler<'a> {
                 .inc();
             return;
         }
-        if shard.pending_manual_major_compaction_active() {
+        if shard.pending_higher_priority_active() {
             kvengine::metrics::ENGINE_TOMBSTONE_TRIGGER_SKIP_COUNTER
-                .with_label_values(&["pending_manual_major"])
+                .with_label_values(&["pending_higher_priority"])
                 .inc();
             return;
         }

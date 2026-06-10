@@ -984,10 +984,17 @@ impl Config {
             ));
         }
 
-        if self.tombstone_check_tick_interval.as_millis() < self.raft_base_tick_interval.as_millis()
+        // `0` is the well-known "disabled" sentinel used by the ticker
+        // (see `interval_to_tick_count` in `ticker.rs`). Allow it as an
+        // incident-mitigation knob; otherwise enforce the
+        // `raft_base_tick_interval` floor so the tick can actually fire.
+        let tombstone_check_tick_interval_ms = self.tombstone_check_tick_interval.as_millis();
+        if tombstone_check_tick_interval_ms > 0
+            && tombstone_check_tick_interval_ms < self.raft_base_tick_interval.as_millis()
         {
             return Err(box_err!(
-                "tombstone_check_tick_interval should be at least raft_base_tick_interval"
+                "tombstone_check_tick_interval should be 0 (disabled) or at least \
+                 raft_base_tick_interval"
             ));
         }
 

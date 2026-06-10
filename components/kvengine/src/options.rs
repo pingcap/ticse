@@ -97,8 +97,8 @@ pub struct Options {
     pub compaction_tombs_ratio: f64,
     /// The number threshold of tombstone entries to trigger compaction.
     pub compaction_tombs_count: u64,
-    /// Per-file tombstone tombs_ratio that triggers a small L1Plus compaction
-    /// targeted at clearing a single tombstone-heavy SST.
+    /// File-level tombstone tombs_ratio that triggers a small L1Plus
+    /// compaction targeted at clearing a single tombstone-heavy SST.
     pub delete_triggered_compaction_ratio: f64,
     compaction_old_data_ratio_bits: AtomicU64,
     compaction_old_data_size: AtomicU64,

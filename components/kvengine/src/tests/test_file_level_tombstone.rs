@@ -157,29 +157,45 @@ fn test_tombstone_heavy_level_excludes_last_level() {
 }
 
 #[test]
-fn test_tombstone_heavy_level_picks_highest_tombs_ratio_across_levels() {
+fn test_tombstone_heavy_level_only_scans_last_minus_one() {
     ::test_util::init_log_for_test();
     let engine = new_engine_with_ratio(0.3);
-    // WRITE_CF has CF_LEVELS[WRITE_CF]=3 levels (L1, L2, L_last=L3). Use
-    // L1 ~50% and L2 ~100% tombstones; expect L2 to win on file-level
-    // tombs_ratio. Place small SSTs at lower levels so each candidate has
-    // an overlap target that satisfies the bloat guard.
-    let seed_l1 = build_sst_with_tombs(&engine, 140, 0, 200, 50, 2);
-    let seed_l2 = build_sst_with_tombs(&engine, 141, 500, 700, 50, 1);
-    let lower_l2 = build_sst_with_tombs(&engine, 142, 0, 20, 40, 0);
-    let lower_l3 = build_sst_with_tombs(&engine, 143, 500, 520, 40, 0);
+    // WRITE_CF has 3 levels (L1, L2, L_last=L3). Scan scope is L2 only —
+    // L1 candidates are ignored even when they would pass the ratio gate,
+    // because an L1→L2 compaction would not drop the tombstones if L3 has
+    // overlap and the tick would just refire on the next interval.
+    let seed_l1 = build_sst_with_tombs(&engine, 140, 0, 200, 50, 1);
+    let seed_l2 = build_sst_with_tombs(&engine, 141, 500, 700, 50, 2);
+    let lower_l3a = build_sst_with_tombs(&engine, 142, 0, 20, 40, 0);
+    let lower_l3b = build_sst_with_tombs(&engine, 143, 500, 520, 40, 0);
     let shard = engine.get_shard(1).unwrap();
     install_write_cf_layout(
         &engine,
         vec![
             (1, vec![seed_l1]),
-            (2, vec![lower_l2, seed_l2]),
-            (3, vec![lower_l3]),
+            (2, vec![seed_l2]),
+            (3, vec![lower_l3a, lower_l3b]),
         ],
     );
     let (level, tombs_ratio) = shard.find_tombstone_heavy_level(100).expect("expected hit");
-    assert_eq!(level, 2, "L2 has the higher file-level tombs_ratio");
-    assert!(tombs_ratio > 0.5);
+    assert_eq!(level, 2, "only L_last-1 is scanned");
+    assert!(tombs_ratio >= 0.3);
+}
+
+#[test]
+fn test_tombstone_heavy_level_skips_l1_only_tombstone_heavy() {
+    ::test_util::init_log_for_test();
+    let engine = new_engine_with_ratio(0.3);
+    // L1 seed is 100% tombstones but L2 is clean — must NOT pick L1.
+    let seed_l1 = build_sst_with_tombs(&engine, 144, 0, 200, 50, 1);
+    let lower_l2 = build_sst_with_tombs(&engine, 145, 0, 20, 40, 0);
+    let lower_l3 = build_sst_with_tombs(&engine, 146, 0, 20, 40, 0);
+    let shard = engine.get_shard(1).unwrap();
+    install_write_cf_layout(
+        &engine,
+        vec![(1, vec![seed_l1]), (2, vec![lower_l2]), (3, vec![lower_l3])],
+    );
+    assert!(shard.find_tombstone_heavy_level(100).is_none());
 }
 
 #[test]
@@ -219,6 +235,23 @@ fn test_try_set_delete_triggered_compaction_priority_yields_if_priority_set() {
 }
 
 #[test]
+fn test_tombstone_heavy_level_hits_when_lower_empty() {
+    ::test_util::init_log_for_test();
+    let engine = new_engine_with_ratio(0.3);
+    // Canonical scenario: an isolated tombstone-heavy L2 SST with NO L3
+    // overlap. The find step must still pick it; the picker side must skip
+    // the move-down fast path so the merge actually drops tombstones.
+    let seed = build_sst_with_tombs(&engine, 180, 0, 200, 50, 2);
+    install_write_cf_layout(&engine, vec![(2, vec![seed])]);
+    let shard = engine.get_shard(1).unwrap();
+    let (level, tombs_ratio) = shard
+        .find_tombstone_heavy_level(200)
+        .expect("expected file-level tombstone hit on empty-lower layout");
+    assert_eq!(level, 2);
+    assert!(tombs_ratio >= 0.3);
+}
+
+#[test]
 fn test_tombstone_heavy_level_no_hit_when_layout_empty() {
     ::test_util::init_log_for_test();
     let engine = new_engine_with_ratio(0.3);
@@ -228,20 +261,30 @@ fn test_tombstone_heavy_level_no_hit_when_layout_empty() {
 }
 
 #[test]
-fn test_pending_manual_major_compaction_active_default_false() {
+fn test_pending_higher_priority_active_default_false() {
     ::test_util::init_log_for_test();
     let engine = new_engine_with_ratio(0.3);
     let shard = engine.get_shard(1).unwrap();
-    assert!(!shard.pending_manual_major_compaction_active());
+    assert!(!shard.pending_higher_priority_active());
 }
 
 #[test]
-fn test_pending_manual_major_compaction_active_after_set() {
+fn test_pending_higher_priority_active_after_manual_major() {
     ::test_util::init_log_for_test();
     let engine = new_engine_with_ratio(0.3);
     let shard = engine.get_shard(1).unwrap();
     shard.set_manual_major_compaction(crate::MANUAL_MAJOR_COMPACTION_ENABLE);
-    assert!(shard.pending_manual_major_compaction_active());
+    assert!(shard.pending_higher_priority_active());
+}
+
+#[test]
+fn test_pending_higher_priority_active_after_del_prefixes() {
+    ::test_util::init_log_for_test();
+    let engine = new_engine_with_ratio(0.3);
+    let shard = engine.get_shard(1).unwrap();
+    // Add a non-empty delete prefix so the destroy-range guard fires.
+    shard.merge_del_prefix(b"abc");
+    assert!(shard.pending_higher_priority_active());
 }
 
 #[test]
