@@ -2051,9 +2051,7 @@ impl Shard {
         self.compaction_priority.read().unwrap().clone()
     }
 
-    /// Returns true if any compaction priority is currently set. Public
-    /// counterpart of `get_compaction_priority` for cross-crate yield checks
-    /// that only care about presence.
+    /// Returns true if any compaction priority is currently set.
     pub fn has_compaction_priority(&self) -> bool {
         self.compaction_priority.read().unwrap().is_some()
     }
@@ -2145,13 +2143,9 @@ impl Shard {
         false
     }
 
-    /// Returns true if any higher-priority pending op would be set by the
-    /// next `refresh_compaction_priority` — manual major / destroy range /
-    /// truncate ts / trim over bound. The file-level tombstone tick yields
-    /// to all of them, not just manual major: between the user request and
-    /// the priority being set, refresh has not yet promoted these ops to
-    /// `compaction_priority`, so a separate gate is needed to avoid
-    /// preempting them with an L1Plus.
+    /// True if a pending op (manual major / destroy range / truncate ts /
+    /// trim over bound) is waiting to be promoted by the next
+    /// `refresh_compaction_priority`. The tombstone tick yields to them.
     pub fn pending_higher_priority_active(&self) -> bool {
         let pending = self.pending_ops.read().unwrap();
         pending.manual_major_compaction != MajorCompactionType::Disable
@@ -2160,36 +2154,16 @@ impl Shard {
             || pending.trim_over_bound
     }
 
-    /// Find the WRITE_CF level just above last (`last_level - 1`) if it
-    /// contains an SST that satisfies all file-level tombstone gates.
-    /// Returns `(level_number, max_tombs_ratio)`.
+    /// Find a tombstone-dense SST in WRITE_CF level `last_level - 1`.
+    /// Returns `(level_number, max_tombs_ratio)`, or `None` on no hit.
     ///
-    /// Scope is restricted to `last_level - 1` so that the resulting
-    /// compaction has no further level to check for overlap — tombstones
-    /// are dropped unconditionally and the tick doesn't have to refire on
-    /// the same data after a second L2→L3 compaction. For WRITE_CF (3
-    /// levels) this is L2 only.
-    ///
-    /// Gates (all must hold for a hit):
-    ///   1. `tbl.max_ts <= gc_safe_point` — otherwise merge can't drop the
-    ///      tombstones, compaction is wasted.
-    ///   2. `tombs / entries >= tombstone_triggered_compaction_ratio` — single
-    ///      tombs_ratio gate; `max_ts` gate already rules out fresh SSTs and
-    ///      the overlap-bloat guard already caps wasted IO, so no absolute
-    ///      count gate is needed.
-    ///   3. lower-level overlap size / seed size `<=
-    ///      tombstone_triggered_compaction_max_overlap_ratio` — prevents IO
-    ///      bloat when the seed's next-level overlap is huge relative to the
-    ///      seed.
-    ///
-    /// Tables outside the shard's data bound (parent-side residue post-
-    /// split) are skipped because `trigger_l1_plus_compaction` would
-    /// truncate them away during candidate selection anyway.
-    ///
-    /// Returns `None` if no SST satisfies all gates, including the fast
-    /// path when the shard's L2+ tombstone counter is zero.
+    /// Only `last_level - 1` is scanned so the compaction output lands in
+    /// the last level and tombstones are dropped unconditionally. Gates:
+    /// `max_ts <= gc_safe_point`, `tombs / entries >=
+    /// tombstone_triggered_compaction_ratio`, lower-level overlap size /
+    /// seed size `<= tombstone_triggered_compaction_max_overlap_ratio`.
     pub fn find_tombstone_dense_level(&self, gc_safe_point: u64) -> Option<(usize, f64)> {
-        // Fast path: no L2+ tombstones at all → nothing to do this tick.
+        // Fast path: no L2+ tombstones at all.
         if self.lv2plus_tombs.load(Ordering::Relaxed) == 0 {
             return None;
         }
@@ -2221,8 +2195,6 @@ impl Shard {
             if tombs_ratio < ratio_threshold {
                 continue;
             }
-            // Cheap atomic-field gate before the binary-search overlap
-            // computation below.
             let seed_size = tbl.size();
             if seed_size == 0 {
                 continue;
@@ -2248,11 +2220,8 @@ impl Shard {
         }
     }
 
-    /// Atomically set file-level tombstone L1Plus priority if no other
-    /// priority is currently set (yield mode).
-    ///
-    /// Returns true if priority was set. Callers should `trigger_compact`
-    /// only when this returns true to avoid double-enqueueing.
+    /// Set a tombstone-driven L1Plus priority if none is set. Returns true
+    /// if set; callers should `trigger_compact` only then.
     pub fn try_set_tombstone_triggered_compaction_priority(
         &self,
         level: usize,
@@ -2263,13 +2232,8 @@ impl Shard {
             if priority.is_some() {
                 return false;
             }
-            // `score = 1.0 + tombs_ratio` falls in [1.3, 2.0] — same range as
-            // size-driven L1Plus (`data_size / expected_size`, normal 1.0-2.0),
-            // so cross-shard worker scheduling treats us as a peer. We rank
-            // above Major (0.3-1.0) because Major is heavier — better to
-            // clear tombstones in a small L1Plus first. Difference vs other
-            // L1Plus / L0 size-driven entries in the same band is intentional
-            // and small.
+            // `score = 1.0 + tombs_ratio` lands in the same 1.0-2.0 band as
+            // size-driven L1Plus, and above Major (0.3-1.0).
             *priority = Some(CompactionPriority::L1Plus {
                 cf: WRITE_CF as isize,
                 level,
@@ -2277,8 +2241,7 @@ impl Shard {
                 is_tombstone_driven: true,
             });
         }
-        // Emit outside the write lock to avoid coupling our lock with the
-        // logger backend's mutex.
+        // Log outside the write lock.
         info!(
             "{} trigger file-level tombstone L1Plus",
             self.tag();
@@ -2288,15 +2251,9 @@ impl Shard {
         true
     }
 
-    /// L0 counterpart of `find_tombstone_dense_level`. Scans L0Tables for any
-    /// whose WRITE_CF tombs/entries ratio crosses
-    /// `tombstone_triggered_compaction_ratio` and whose `max_ts <=
-    /// gc_safe_point`. Returns `(seed_id, ratio)` of the densest qualifying
-    /// L0Table, or `None`.
-    ///
-    /// L0 has no overlap-bloat check: the picker bounds input via the seed's
-    /// transitive overlap closure + bidirectional grow against L1 neighbors,
-    /// capped by `MAX_COMPACTION_EXPAND_SIZE`.
+    /// L0 counterpart of `find_tombstone_dense_level`. Returns `(file_id,
+    /// ratio)` of the densest qualifying L0Table, or `None`. No overlap
+    /// gate: the picker bounds input by `MAX_COMPACTION_EXPAND_SIZE`.
     pub fn find_tombstone_dense_l0(&self, gc_safe_point: u64) -> Option<(u64, f64)> {
         let data = self.get_data();
         let ratio_threshold = self.opt.tombstone_triggered_compaction_ratio;
@@ -2321,11 +2278,8 @@ impl Shard {
         best
     }
 
-    /// L0 counterpart of `try_set_tombstone_triggered_compaction_priority`.
-    /// Sets `CompactionPriority::L0` carrying `Some(seed_id)`. The picker
-    /// (`trigger_l0_compaction`) detects the seed and scopes L0 input to the
-    /// seed's transitive overlap closure + bidirectional grow against L1
-    /// neighbors. Without `seed_id`, the existing "all L0" path runs.
+    /// L0 counterpart of `try_set_tombstone_triggered_compaction_priority`,
+    /// carrying the dense file's ID for the picker.
     pub fn try_set_tombstone_triggered_l0_priority(
         &self,
         seed_id: u64,

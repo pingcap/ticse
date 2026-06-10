@@ -508,9 +508,8 @@ pub struct Config {
     //  - compaction to gc tombstone
     pub maintenance_tick_interval: ReadableDuration,
 
-    /// Interval to check file-level tombstone tombs_ratio on leader peers. Each
-    /// tick scans WRITE_CF L1..L_{last-1} SSTs in the shard; on hit, enqueue a
-    /// tombstone-driven L1Plus compaction.
+    /// Interval of the leader-side tick that scans for tombstone-dense SSTs
+    /// and enqueues a tombstone-driven compaction.
     pub tombstone_compaction_check_tick_interval: ReadableDuration,
 
     /// Interval (ms) to update GC safe point (aka update_safe_ts_interval).
@@ -984,10 +983,8 @@ impl Config {
             ));
         }
 
-        // `0` is the well-known "disabled" sentinel used by the ticker
-        // (see `interval_to_tick_count` in `ticker.rs`). Allow it as an
-        // incident-mitigation knob; otherwise enforce the
-        // `raft_base_tick_interval` floor so the tick can actually fire.
+        // `0` is the ticker's "disabled" sentinel; otherwise enforce the
+        // `raft_base_tick_interval` floor so the tick can fire.
         let tombstone_compaction_check_tick_interval_ms =
             self.tombstone_compaction_check_tick_interval.as_millis();
         if tombstone_compaction_check_tick_interval_ms > 0

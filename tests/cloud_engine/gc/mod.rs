@@ -439,7 +439,7 @@ fn test_tombstone_check_tick_triggers_tombstone_l0_compaction() {
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
         // Fire the leader-only tombstone tick fast enough for the test. Must
         // stay >= raft_base_tick_interval (50ms in tests).
-        conf.raft_store.tombstone_check_tick_interval = ReadableDuration::millis(100);
+        conf.raft_store.tombstone_compaction_check_tick_interval = ReadableDuration::millis(100);
     });
     cluster.wait_pd_region_count(1);
     let mut client = cluster.new_client();

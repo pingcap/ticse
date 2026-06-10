@@ -3369,9 +3369,7 @@ impl<'a> PeerMsgHandler<'a> {
 
     fn on_tombstone_check_tick(&mut self) {
         self.ticker.schedule(PEER_TICK_TOMBSTONE_COMPACTION_CHECK);
-        // Leader-only: only leader can propose ChangeSet to raft. Skip
-        // followers early; no metric increment to avoid high-cardinality
-        // counter churn on every follower tick.
+        // Only the leader can propose ChangeSet to raft.
         if !self.peer.is_leader() {
             return;
         }
@@ -3379,19 +3377,13 @@ impl<'a> PeerMsgHandler<'a> {
         let Some(shard) = kv.get_shard(self.region_id()) else {
             return;
         };
-        // Inactive or not-yet-flushed shards: `Engine::compact` will
-        // immediately bail and clobber any priority we set, wasting a
-        // compactor slot. Skip silently — bumping a counter here would just
-        // be noise during recovery / post-restart.
+        // `Engine::compact` bails on inactive / not-yet-flushed shards and
+        // clobbers any priority we set.
         if !shard.ready_to_compact() {
             return;
         }
-        // Mirror `Shard::check_need_gc_compaction` yield checks:
-        // (1) in-flight compaction, (2) existing priority, (3) any pending
-        // higher-priority op (manual major / destroy range / truncate ts /
-        // trim over bound). Without these we would set a stale priority
-        // that gets clobbered by refresh after the in-flight work finishes,
-        // or worse, delay a customer-visible destroy-range by one L1Plus.
+        // Yield to in-flight compaction, existing priority, and pending
+        // higher-priority ops (mirrors `Shard::check_need_gc_compaction`).
         let skip_reason = if shard.is_compacting() {
             Some("compacting")
         } else if shard.has_compaction_priority() {
@@ -3411,9 +3403,8 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
-        // Deepest-first: L1+ has more tombstone sediment than L0 (L0 is
-        // short-lived and naturally drained by size-driven triggers). Try
-        // L1+ first; only fall back to L0 when L1+ has no candidate.
+        // Deepest-first: L1+ accumulates tombstone sediment; L0 is drained
+        // by size-driven triggers anyway.
         let set_result =
             if let Some((level, tombs_ratio)) = shard.find_tombstone_dense_level(gc_safe_point) {
                 let set = shard.try_set_tombstone_triggered_compaction_priority(level, tombs_ratio);
@@ -3439,9 +3430,8 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         kvengine::metrics::ENGINE_TOMBSTONE_COMPACTION_TRIGGER_RATIO_HISTOGRAM.observe(tombs_ratio);
-        // Note: the trigger counter is bumped by Engine::compact dispatch
-        // (label `l1_plus_tombstone` / `l0_tombstone`), not here. Bumping
-        // here would double-count.
+        // The trigger counter is bumped at Engine::compact dispatch;
+        // bumping here would double-count.
         kv.trigger_compact(shard.id_ver());
     }
 

@@ -98,12 +98,11 @@ pub struct Options {
     pub compaction_tombs_ratio: f64,
     /// The number threshold of tombstone entries to trigger compaction.
     pub compaction_tombs_count: u64,
-    /// File-level tombstone tombs_ratio that triggers a small L1Plus
-    /// compaction targeted at clearing a single tombstone-heavy SST.
+    /// Per-file tombs/entries ratio that triggers a tombstone-driven
+    /// compaction.
     pub tombstone_triggered_compaction_ratio: f64,
-    /// IO safety bound for the tombstone-triggered compaction path: skip a
-    /// candidate SST when its lower-level overlap is larger than this
-    /// multiple of the seed's own size.
+    /// Skip a candidate SST when its lower-level overlap exceeds this
+    /// multiple of its own size.
     pub tombstone_triggered_compaction_max_overlap_ratio: f64,
     compaction_old_data_ratio_bits: AtomicU64,
     compaction_old_data_size: AtomicU64,

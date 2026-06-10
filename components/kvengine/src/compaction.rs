@@ -1845,16 +1845,10 @@ impl Engine {
         Ok(Some(cs))
     }
 
-    /// Pick the L0 input set for a tombstone-driven L0 compaction. Returns
-    /// `None` if the seed disappeared or is unconverted (race-safe).
-    ///
-    /// The algorithm has two stages, both bounded so that worst-case IO stays
-    /// within `MAX_COMPACTION_EXPAND_SIZE`: the transitive overlap closure
-    /// (`l0_transitive_overlap_closure`) and the bidirectional grow against
-    /// L1 neighbors (`grow_l0_closure_with_l1_neighbors`).
-    ///
-    /// Returns the L0 indices in older-first order (matches the older-tables-
-    /// compacted-to-L1-first invariant of the size-driven L0 path).
+    /// Pick the L0 input set for a tombstone-driven L0 compaction: overlap
+    /// closure + L1-neighbor grow, capped by `MAX_COMPACTION_EXPAND_SIZE`.
+    /// Returns older-first indices, or `None` if the seed disappeared or is
+    /// unconverted (race-safe).
     pub(crate) fn pick_tombstone_l0_input_indices(
         data: &ShardData,
         seed_id: u64,
@@ -1875,21 +1869,16 @@ impl Engine {
             &mut lo,
             &mut hi,
         );
-        // Older-first ordering matches the size-driven L0 path's invariant
-        // ("older tables compacted to L1 first").
+        // Older tables must be compacted to L1 first.
         let mut indices: Vec<usize> = in_closure.into_iter().collect();
         indices.sort_unstable();
         Some(indices)
     }
 
-    /// Stage 1 of `pick_tombstone_l0_input_indices`: starting from the seed's
-    /// `[smallest, biggest]`, iteratively add any L0 table whose range
-    /// overlaps the current union bounds. Uses union bounds as the overlap
-    /// proxy — conservative (may over-include, never under-include), which
-    /// keeps the LSM invariant "any L0 outside the closure does not overlap
-    /// any file inside" intact.
-    ///
-    /// Returns the closure indices and its union bounds `(lo, hi)`.
+    /// Stage 1: iteratively add any L0 overlapping the closure's union
+    /// bounds. Over-includes but never under-includes, so no L0 outside the
+    /// closure overlaps any file inside. Returns the closure indices and
+    /// its union bounds `(lo, hi)`.
     fn l0_transitive_overlap_closure(
         data: &ShardData,
         seed_idx: usize,
@@ -1907,7 +1896,6 @@ impl Engine {
                 }
                 let l0_lo: &[u8] = &l0.smallest();
                 let l0_hi: &[u8] = &l0.biggest();
-                // No overlap: l0_hi < lo or l0_lo > hi.
                 if l0_hi < lo.as_slice() || l0_lo > hi.as_slice() {
                     continue;
                 }
@@ -1927,11 +1915,9 @@ impl Engine {
         (in_closure, lo, hi)
     }
 
-    /// Stage 2 of `pick_tombstone_l0_input_indices`: widen the bounds to each
-    /// CF's L1 neighbor edges (the largest L1 file with `biggest < lo` and
-    /// the smallest L1 file with `smallest > hi`). Reverse-look L0 against
-    /// the widened bounds; any L0 within is added, bounded by
-    /// `MAX_COMPACTION_EXPAND_SIZE`. Repeats until no L0 joins.
+    /// Stage 2: widen the bounds to the nearest L1 neighbor edges, absorb
+    /// any L0 within (capped by `MAX_COMPACTION_EXPAND_SIZE`), repeat until
+    /// no L0 joins.
     fn grow_l0_closure_with_l1_neighbors(
         data: &ShardData,
         unconverted_l0s: &HashSet<u64>,
@@ -1948,8 +1934,7 @@ impl Engine {
             let mut wider_hi = hi.clone();
             for cf in 0..NUM_CFS {
                 let lh = data.get_cf(cf).get_level(1);
-                // Left neighbor: rightmost L1 file with biggest < lo. Walking
-                // from the back guarantees we find the closest one quickly.
+                // Left neighbor: rightmost L1 file with biggest < lo.
                 for tbl in lh.tables.iter().rev() {
                     let tbl_big: &[u8] = &tbl.biggest();
                     if tbl_big < lo.as_slice() {
@@ -1983,7 +1968,6 @@ impl Engine {
                 if l0_hi < wider_lo.as_slice() || l0_lo > wider_hi.as_slice() {
                     continue;
                 }
-                // Budget check.
                 if current_total_size + l0.size() > MAX_COMPACTION_EXPAND_SIZE {
                     continue;
                 }
@@ -2000,11 +1984,8 @@ impl Engine {
         }
     }
 
-    /// Decide which L0 tables to compact. A tombstone-driven trigger
-    /// (`tombstone_dense_file` set) scopes input via
-    /// `pick_tombstone_l0_input_indices`; otherwise the existing all-L0 path
-    /// runs: newest-first, break on unconverted, then restore older-first
-    /// ordering.
+    /// Decide which L0 tables to compact: seed-scoped for tombstone-driven
+    /// triggers, otherwise the existing all-L0 path.
     fn select_l0_input_indices(
         data: &ShardData,
         tombstone_dense_file: Option<u64>,
@@ -2044,9 +2025,8 @@ impl Engine {
             info!("{} zero L0 tables", tag);
             return None;
         }
-        // Skip move-down fast path for tombstone-driven trigger: move-down is
-        // metadata-only (no rewrite), so tombstones in the seed would just
-        // slide to L1 unchanged without being dropped.
+        // Move-down is metadata-only: the seed's tombstones would slide to
+        // L1 undropped, so skip it for tombstone-driven triggers.
         if tombstone_dense_file.is_none() {
             if let Some(res) = self.try_move_down_l0(shard, &data) {
                 info!("{} move down l0", tag);
@@ -2232,12 +2212,8 @@ impl Engine {
             upper_level.tables.clone()
         };
 
-        // Seed selection. Forks on trigger source so that size-driven L1Plus
-        // (size-pressure) keeps its existing semantics — picking the
-        // max-`upper/lower` SST to relieve pressure — and is NOT silently
-        // demoted to a tombstone-density pick that would leave the size
-        // problem unaddressed. The shared expansion below still runs for both
-        // branches.
+        // Fork on trigger source so the size-driven pick keeps its
+        // max-ratio semantics; the shared expansion runs for both.
         let mut pick = if is_tombstone_driven {
             self.pick_tombstone_l1plus_input(
                 shard,
@@ -2273,12 +2249,9 @@ impl Engine {
             .iter()
             .map(|t| t.id())
             .collect();
-        // Skip the move-down fast path when a tombstone-dense seed was picked:
-        // move-down is metadata-only (no rewrite), so a tombstone-dense seed
-        // with empty lower-level overlap would just slide down with its
-        // tombstones intact and never get picked up again (the tick only
-        // scans `last_level - 1`). The full L1Plus path below rewrites at
-        // `level + 1` and drops tombstones because `has_overlap` is false.
+        // Move-down is metadata-only: a tombstone-dense seed would slide
+        // down undropped and never be re-picked (the tick only scans
+        // `last_level - 1`), so skip it for tombstone-driven triggers.
         if lower_level_table_ids.is_empty() && cf as usize == WRITE_CF && !is_tombstone_driven {
             info!("move down L{} CF{} for {}", level, cf, tag);
             // Move down. only write CF benefits from this optimization.
@@ -2339,13 +2312,10 @@ impl Engine {
         Some(self.comp_client.compact(req).await)
     }
 
-    /// Tombstone-driven seed pick for L1Plus. Re-checks the same gates as
-    /// `Shard::find_tombstone_dense_level` to defend against races (the seed
-    /// may have been compacted away between tick and pick). On miss, returns
-    /// `None` rather than fall through to size-ratio — size-ratio has no
-    /// minimum ratio gate, would convert the tombstone-driven trigger into a
-    /// low-value size pick, AND would make the `l1_plus_tombstone` counter at
-    /// dispatch a lie.
+    /// Tombstone-driven seed pick for L1Plus. Re-checks the
+    /// `find_tombstone_dense_level` gates because the seed may have been
+    /// compacted away between tick and pick; on miss returns `None` instead
+    /// of falling through to a low-value size pick.
     fn pick_tombstone_l1plus_input(
         &self,
         shard: &Shard,
@@ -2449,13 +2419,9 @@ impl Engine {
         pick
     }
 
-    /// Shared expansion (same ratio + size-cap heuristic for tombstone and
-    /// size-driven seeds — Pebble's `grow` philosophy). Picking up
-    /// tombstone-dense neighbors via this expansion is intentional: it
-    /// collapses 5-10 round multi-tick convergence to 2-3 rounds.
-    ///
-    /// `pick.ratio` stays fixed at the seed's ratio: each expansion step is
-    /// accepted only when it does not decrease the seed ratio.
+    /// Expand the pick left/right while the upper/lower ratio does not drop
+    /// below the seed's, capped by `MAX_COMPACTION_EXPAND_SIZE`. Also sweeps
+    /// neighboring tombstone-dense files in one round.
     fn expand_l1plus_input(
         pick: &mut L1PlusInputPick,
         candidates: &[sstable::SsTable],
@@ -3768,9 +3734,8 @@ impl Engine {
     }
 }
 
-/// Input window picked for an L1Plus compaction: a contiguous upper-level
-/// candidate range plus its lower-level overlap range, with running sizes and
-/// the seed's upper/lower size ratio used by the expansion heuristic.
+/// L1Plus input window: upper-level candidate range + lower-level overlap
+/// range, with sizes and the seed's upper/lower ratio.
 struct L1PlusInputPick {
     upper_left_idx: usize,
     upper_right_idx: usize,
@@ -3796,9 +3761,8 @@ fn calc_ratio(upper_size: u64, lower_size: u64) -> f64 {
 pub(crate) enum CompactionPriority {
     L0 {
         score: f64,
-        /// When `Some(seed_id)`, the picker scopes L0 input to the seed's
-        /// transitive overlap closure + bidirectional grow against L1
-        /// neighbors. When `None`, the existing "all L0" path runs.
+        /// ID of the tombstone-dense L0 file the picker scopes input from.
+        /// `None` runs the existing all-L0 path.
         #[serde(default)]
         tombstone_dense_file: Option<u64>,
     },
@@ -3806,11 +3770,8 @@ pub(crate) enum CompactionPriority {
         cf: isize,
         score: f64,
         level: usize,
-        /// True when this priority was set by the file-level tombstone tick.
-        /// The picker runs only the tombstone-seed search and returns `None`
-        /// if no seed remains at pick time (race-safe). False for the
-        /// size-driven L1Plus path that runs the existing top/bottom ratio
-        /// expansion.
+        /// True when set by the tombstone tick: the picker runs the
+        /// tombstone-seed search only, `None` if no seed remains.
         #[serde(default)]
         is_tombstone_driven: bool,
     },

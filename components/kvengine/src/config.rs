@@ -88,17 +88,14 @@ pub struct Config {
     /// The number threshold of tombstone entries to trigger compaction.
     #[online_config(skip)]
     pub compaction_tombs_count: u64,
-    /// File-level tombstone tombs_ratio that triggers a small L1Plus
-    /// compaction targeted at clearing a single tombstone-heavy SST. Used by
-    /// the tombstone-triggered compaction path, independent of the
-    /// shard-aggregate `compaction_tombs_ratio` above.
+    /// Per-file tombs/entries ratio that triggers a tombstone-driven
+    /// compaction. Independent of the shard-aggregate
+    /// `compaction_tombs_ratio` above.
     #[online_config(skip)]
     pub tombstone_triggered_compaction_ratio: f64,
-    /// IO safety bound for the tombstone-triggered compaction path: skip a
-    /// candidate SST when its lower-level overlap is larger than this multiple
-    /// of the seed's own size. Prevents reading/writing a lot of unrelated
-    /// data when the seed's tombstones are sparse in the keyspace. Set very
-    /// large to effectively disable the guard.
+    /// Skip a candidate SST when its lower-level overlap exceeds this
+    /// multiple of its own size. Bounds compaction IO; set very large to
+    /// disable.
     #[online_config(skip)]
     pub tombstone_triggered_compaction_max_overlap_ratio: f64,
     /// The ratio threshold of old-version data bytes to trigger compaction.
@@ -389,10 +386,8 @@ impl Config {
         {
             return Err("compaction-old-data-ratio must be finite and in (0.0, 1.0]".into());
         }
-        // `tombstone_triggered_compaction_ratio` is the only knob that gates the
-        // tombstone-driven L1Plus trigger (no absolute count gate). Reject
-        // values that would silently turn it into either a runaway trigger
-        // (`0.0`, `NaN`) or a silent no-op (`> 1.0`, infinity).
+        // Reject values that turn the trigger into a runaway (`0.0`, `NaN`)
+        // or a silent no-op (`> 1.0`, infinity).
         if !self.tombstone_triggered_compaction_ratio.is_finite()
             || self.tombstone_triggered_compaction_ratio <= 0.0
             || self.tombstone_triggered_compaction_ratio > 1.0
@@ -401,11 +396,8 @@ impl Config {
                 "tombstone-triggered-compaction-ratio must be finite and in (0.0, 1.0]".into(),
             );
         }
-        // The overlap-bloat guard ratio must be strictly positive and finite.
-        // `0.0` would skip every candidate (silent no-op); `NaN` / infinity
-        // would either always trip or never trip and short-circuit the safety
-        // bound. There is no real upper bound — operators can set it very
-        // large to effectively disable the guard.
+        // `0.0` would skip every candidate; `NaN` / infinity would break
+        // the guard. No upper bound: very large effectively disables it.
         if !self
             .tombstone_triggered_compaction_max_overlap_ratio
             .is_finite()
