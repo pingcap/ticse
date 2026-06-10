@@ -36,8 +36,8 @@ use crate::{
     Running, TPCC_COUNTER,
     test_tidb::{
         NODES_COUNT, Switches, TIDB_HEALTHY_TIMEOUT, WorkloadStats, check_and_stop_components,
-        get_tidb_conn_params, prepare_cluster, prepare_tidb_cluster_with_keyspace_count,
-        start_components_with_keyspace_count, stop_schedulers, verify_cluster,
+        get_tidb_conn_params, prepare_cluster, prepare_tidb_cluster, start_components,
+        stop_schedulers, verify_cluster,
     },
     test_tpc::check_tpc_binary,
     *,
@@ -85,7 +85,7 @@ fn test_random_cdc() {
 
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("oss_");
     let security_conf = new_security_config();
-    let tc = prepare_tidb_cluster_with_keyspace_count(&security_conf, &switches, keyspace_count);
+    let tc = prepare_tidb_cluster(&security_conf, &switches, keyspace_count);
     let mut cluster = prepare_cluster(
         &dfs_config,
         &security_conf,
@@ -99,7 +99,7 @@ fn test_random_cdc() {
     let keyspace_manager = cluster.keyspace_manager().clone();
 
     let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
-    start_components_with_keyspace_count(
+    start_components(
         &tc,
         tikv_worker_addr,
         &switches,

@@ -33,6 +33,7 @@ use crate::{test_tidb::*, *};
 const TEST_DURATION: Duration = Duration::from_secs(120);
 const LOCAL_TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(90);
 
+const KEYSPACE_COUNT: usize = 1;
 const KEYSPACE_ID: u32 = 1;
 
 // Interval for TiCDC to generate sync points.
@@ -90,7 +91,7 @@ fn test_random_replication() {
 
     let (_temp_dir, oss, dfs_conf) = prepare_dfs("oss_");
     let security_conf = new_security_config();
-    let tc = prepare_tidb_cluster(&security_conf, &switches);
+    let tc = prepare_tidb_cluster(&security_conf, &switches, KEYSPACE_COUNT);
     let mut cluster = prepare_cluster(
         &dfs_conf,
         &security_conf,
@@ -102,7 +103,14 @@ fn test_random_replication() {
     let keyspace_manager = cluster.keyspace_manager().clone();
 
     let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
-    start_components(&tc, tikv_worker_addr, &switches, &dfs_conf, &runtime);
+    start_components(
+        &tc,
+        tikv_worker_addr,
+        &switches,
+        &dfs_conf,
+        &runtime,
+        KEYSPACE_COUNT,
+    );
 
     let pd_client = cluster.get_pure_pd_client();
     let client = cluster.new_client();

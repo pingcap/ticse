@@ -17,29 +17,35 @@ TESTNAME="all"
 TIDB_VERSION="v8.5.3"
 PD_VERSION="v8.5.0"
 TIKV_VERSION=""
+TICDC_VERSION="latest-newarch"
 REBUILD_IMAGE=1
 declare -a RUN_ARGS
 RUN_ARGS=()
 KEEP_TMP_ON_ERROR=0
 MEMORY_PROFILE=0
 
+print_help_option() {
+	printf '  %-*s %s\n' 50 "$1" "$2"
+}
+
 show_help() {
 	echo "Usage: $0 [OPTIONS]"
 	echo "OPTIONS:"
-	echo "  --help                                             Display this message"
-	echo "  --tmp-path     <temporary path>                    Set the path for temporary data generated during testing"
-	echo "  --log-path     <log path>                          Set the path for logs"
-	echo "  --path-with-suffix                                 Add git commit and timestamp to the path as suffix"
-	echo "  --test         <all/with_tidb/upgrade/replication/cdc> Set the name of test case to run"
-	echo "  --tidb-version <v8.5.3/...>                        Set the TiDB version for with_tidb/replication/upgrade image build"
-	echo "  --pd-version   <v8.5.0/...>                        Set the PD version for with_tidb/replication/upgrade image build"
-	echo "  --tikv-version <git_hash>                          Set the version of old TiKV for \"upgrade\" test"
-	echo "  --no-rebuild-image                                 Do NOT rebuild the testing Docker image"
-	echo "  --keep-tmp-on-error                                Keep temporary data on error for debugging"
-	echo "  --memory-profile                                   Enable memory profiling"
-	echo "  --serverless   <0/1>                               Set FOR_SERVERLESS for random tests (default: 1)"
-	echo "  --test-duration 600                                Set the duration of test in seconds"
-	echo "  --cdc-keyspace-count <N>                           Set CDC keyspace count (default: 2)"
+	print_help_option "--help" "Display this message"
+	print_help_option "--tmp-path <temporary path>" "Set the path for temporary data generated during testing"
+	print_help_option "--log-path <log path>" "Set the path for logs"
+	print_help_option "--path-with-suffix" "Add git commit and timestamp to the path as suffix"
+	print_help_option "--test <all/with_tidb/upgrade/replication/cdc>" "Set the name of test case to run"
+	print_help_option "--tidb-version <v8.5.3/...>" "Set the TiDB version for with_tidb/replication/upgrade image build"
+	print_help_option "--pd-version <v8.5.0/...>" "Set the PD version for with_tidb/replication/upgrade image build"
+	print_help_option "--tikv-version <git_hash>" "Set the version of old TiKV for \"upgrade\" test"
+	print_help_option "--ticdc-version <dev/latest-newarch/...>" "Set the TiCDC version for cdc image build"
+	print_help_option "--no-rebuild-image" "Do NOT rebuild the testing Docker image"
+	print_help_option "--keep-tmp-on-error" "Keep temporary data on error for debugging"
+	print_help_option "--memory-profile" "Enable memory profiling"
+	print_help_option "--serverless <0/1>" "Set FOR_SERVERLESS for random tests (default: 1)"
+	print_help_option "--test-duration 600" "Set the duration of test in seconds"
+	print_help_option "--cdc-keyspace-count <N>" "Set CDC keyspace count (default: 2)"
 }
 
 PWD=$(pwd)
@@ -79,6 +85,10 @@ while [[ $# -gt 0 ]]; do
 		;;
 	--tikv-version)
 		TIKV_VERSION="$2"
+		shift
+		;;
+	--ticdc-version)
+		TICDC_VERSION="$2"
 		shift
 		;;
 	--no-rebuild-image)
@@ -220,10 +230,8 @@ if [[ "$TESTNAME" =~ ^(with_tidb|replication|cdc)$ ]]; then
 	TIDB_BUILD_ARGS=(
 		--build-arg TIDB_VERSION="$TIDB_VERSION"
 		--build-arg PD_VERSION="$PD_VERSION"
+		--build-arg TICDC_VERSION="$TICDC_VERSION"
 	)
-	if [ "$TESTNAME" = "cdc" ]; then
-		TIDB_BUILD_ARGS+=(--build-arg TICDC_VERSION=dev)
-	fi
 	docker build "${BUILD_IMAGE_ARGS[@]}" -t random-tidb \
 		"${TIDB_BUILD_ARGS[@]}" \
 		- <Dockerfile.tidb

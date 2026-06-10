@@ -102,8 +102,9 @@ declare -a RUN_ARGS
 RUN_ARGS=(
     "--test" "cdc"
     "--path-with-suffix"
-    "--log-path" "$LOGDIR/cdc-logs"
-    "--tmp-path" "$WORKDIR/cdc-tmp"
+    "--log-path" "$LOGDIR/rep-logs"
+    "--tmp-path" "$WORKDIR/rep-tmp"
+    "--ticdc-version" "dev"
     "--no-tiflash"
     "--no-jepsen"
     "--no-remote-cop"

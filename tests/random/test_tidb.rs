@@ -154,7 +154,7 @@ fn test_random_with_tidb() {
     // Prepare.
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("oss_");
     let security_conf = new_security_config();
-    let tc = prepare_tidb_cluster(&security_conf, &switches);
+    let tc = prepare_tidb_cluster(&security_conf, &switches, INITIAL_KEYSPACE_COUNT);
     let mut cluster = prepare_cluster(
         &dfs_config,
         &security_conf,
@@ -168,7 +168,14 @@ fn test_random_with_tidb() {
     let keyspace_manager = cluster.keyspace_manager().clone();
 
     let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
-    start_components(&tc, tikv_worker_addr, &switches, &dfs_config, &runtime);
+    start_components(
+        &tc,
+        tikv_worker_addr,
+        &switches,
+        &dfs_config,
+        &runtime,
+        INITIAL_KEYSPACE_COUNT,
+    );
     prepare_workloads(&tc, &keyspace_manager, &switches, &runtime);
     let tables = block_on(collect_tables(&tc, &keyspace_manager, &switches));
     let running = Running::new_start();
@@ -231,13 +238,6 @@ fn test_random_with_tidb() {
 }
 
 pub(crate) fn prepare_tidb_cluster(
-    security_config: &SecurityConfig,
-    switches: &Switches,
-) -> TidbCluster {
-    prepare_tidb_cluster_with_keyspace_count(security_config, switches, INITIAL_KEYSPACE_COUNT)
-}
-
-pub(crate) fn prepare_tidb_cluster_with_keyspace_count(
     security_config: &SecurityConfig,
     switches: &Switches,
     initial_keyspace_count: usize,
@@ -502,23 +502,6 @@ pub(crate) fn get_pre_alloc_keyspaces(
 }
 
 pub(crate) fn start_components(
-    tc: &TidbCluster,
-    tikv_worker_addr: String,
-    switches: &Switches,
-    dfs_config: &DFSConfig,
-    runtime: &Runtime,
-) {
-    start_components_with_keyspace_count(
-        tc,
-        tikv_worker_addr,
-        switches,
-        dfs_config,
-        runtime,
-        INITIAL_KEYSPACE_COUNT,
-    )
-}
-
-pub(crate) fn start_components_with_keyspace_count(
     tc: &TidbCluster,
     tikv_worker_addr: String,
     switches: &Switches,
