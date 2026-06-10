@@ -2143,70 +2143,78 @@ impl Shard {
         false
     }
 
-    /// Find a tombstone-dense SST in WRITE_CF level `last_level - 1`.
-    /// Returns `(level_number, max_tombs_ratio)`, or `None` on no hit.
+    /// Find a tombstone-dense SST in WRITE_CF levels `1..=last_level - 1`,
+    /// deepest level first. Returns `(level_number, max_tombs_ratio)`, or
+    /// `None` on no hit.
     ///
-    /// Only `last_level - 1` is scanned so the compaction output lands in
-    /// the last level and tombstones are dropped unconditionally. Gates:
-    /// `max_ts <= gc_safe_point`, `tombs / entries >=
-    /// compaction_tombs_ratio_per_file`, lower-level overlap size /
-    /// seed size `<= compaction_tombs_max_overlap_ratio_per_file`.
+    /// At `last_level - 1` the triggered compaction rewrites into the last
+    /// level and drops tombstones unconditionally. Above that, a hit with no
+    /// lower-level overlap is moved down one level per trigger until it
+    /// reaches `last_level - 1`; with overlap it is rewritten one level
+    /// down. Either way each trigger makes progress without relying on
+    /// size-driven compaction. Gates per file: `max_ts <= gc_safe_point`,
+    /// `tombs / entries >= compaction_tombs_ratio_per_file`, lower-level
+    /// overlap size / seed size `<=
+    /// compaction_tombs_max_overlap_ratio_per_file`.
     pub fn find_tombstone_dense_level(&self, gc_safe_point: u64) -> Option<(usize, f64)> {
-        // Fast path: no L2+ tombstones at all.
-        if self.lv2plus_tombs.load(Ordering::Relaxed) == 0 {
-            return None;
-        }
         let data = self.get_data();
         let scf = data.get_cf(WRITE_CF);
         let last_level = scf.levels.last()?.level;
         if last_level < 2 {
             return None;
         }
-        let target_level = last_level - 1;
-        let lh = scf.get_level(target_level);
-        let lower_level = scf.get_level(last_level);
+        // `lv2plus_tombs` does not cover L1, so a zero counter only narrows
+        // the scan to L1 instead of skipping the tick.
+        let deepest_scan_level = if self.lv2plus_tombs.load(Ordering::Relaxed) == 0 {
+            1
+        } else {
+            last_level - 1
+        };
         let ratio_threshold = self.opt.compaction_tombs_ratio_per_file;
         let shard_bound = self.data_bound();
-        let mut max_tombs_ratio = 0.0_f64;
-        for tbl in lh.tables.iter() {
-            if !shard_bound.contains_bound(tbl.data_bound()) {
-                continue;
+        for target_level in (1..=deepest_scan_level).rev() {
+            let lh = scf.get_level(target_level);
+            let lower_level = scf.get_level(target_level + 1);
+            let mut max_tombs_ratio = 0.0_f64;
+            for tbl in lh.tables.iter() {
+                if !shard_bound.contains_bound(tbl.data_bound()) {
+                    continue;
+                }
+                if tbl.max_ts > gc_safe_point {
+                    continue;
+                }
+                let entries = tbl.entries as u64;
+                if entries == 0 {
+                    continue;
+                }
+                let tombs = tbl.tombs as u64;
+                let tombs_ratio = tombs as f64 / entries as f64;
+                if tombs_ratio < ratio_threshold {
+                    continue;
+                }
+                let seed_size = tbl.size();
+                if seed_size == 0 {
+                    continue;
+                }
+                let (left, right) = tbl.data_bound().get_overlap_data_sets(&lower_level.tables);
+                let overlap_size: u64 = lower_level.tables[left..right]
+                    .iter()
+                    .map(|t| t.size())
+                    .sum();
+                if (overlap_size as f64 / seed_size as f64)
+                    > self.opt.compaction_tombs_max_overlap_ratio_per_file
+                {
+                    continue;
+                }
+                if tombs_ratio > max_tombs_ratio {
+                    max_tombs_ratio = tombs_ratio;
+                }
             }
-            if tbl.max_ts > gc_safe_point {
-                continue;
-            }
-            let entries = tbl.entries as u64;
-            if entries == 0 {
-                continue;
-            }
-            let tombs = tbl.tombs as u64;
-            let tombs_ratio = tombs as f64 / entries as f64;
-            if tombs_ratio < ratio_threshold {
-                continue;
-            }
-            let seed_size = tbl.size();
-            if seed_size == 0 {
-                continue;
-            }
-            let (left, right) = tbl.data_bound().get_overlap_data_sets(&lower_level.tables);
-            let overlap_size: u64 = lower_level.tables[left..right]
-                .iter()
-                .map(|t| t.size())
-                .sum();
-            if (overlap_size as f64 / seed_size as f64)
-                > self.opt.compaction_tombs_max_overlap_ratio_per_file
-            {
-                continue;
-            }
-            if tombs_ratio > max_tombs_ratio {
-                max_tombs_ratio = tombs_ratio;
+            if max_tombs_ratio > 0.0 {
+                return Some((target_level, max_tombs_ratio));
             }
         }
-        if max_tombs_ratio > 0.0 {
-            Some((target_level, max_tombs_ratio))
-        } else {
-            None
-        }
+        None
     }
 
     /// Set a tombstone-driven L1Plus priority if none is set. Returns true

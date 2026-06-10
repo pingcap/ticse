@@ -467,17 +467,24 @@ fn test_tombstone_check_tick_triggers_tombstone_l0_compaction() {
     let triggers_before = l0_tombstone_triggers();
 
     // Advance the GC safe point past the delete versions so the tombstone
-    // gates pass, then push it to the engine's gc-states cache.
+    // gates pass. The default region's keyspace is not registered in the
+    // test PD, so inject the gc-states cache directly into the engine.
     let keyspace_id = kv.get_shard(region_id).unwrap().range.keyspace_id;
     let gc_safe_point = client.get_ts().into_inner();
-    let pd_client = cluster.get_pd_client();
-    futures::executor::block_on(
-        pd_client.advance_txn_safe_point(keyspace_id, gc_safe_point.into()),
-    )
-    .unwrap();
-    futures::executor::block_on(pd_client.advance_gc_safe_point(keyspace_id, gc_safe_point.into()))
-        .unwrap();
-    futures::executor::block_on(cluster.update_gc_states_immediately()).unwrap();
+    let now = Instant::now();
+    let mut gc_states = txn_types::ClusterGcStates::new(HashMap::default(), now);
+    gc_states.keyspace_gc_states.insert(
+        keyspace_id,
+        txn_types::GcState::new(
+            keyspace_id,
+            true,
+            gc_safe_point.into(),
+            gc_safe_point.into(),
+            vec![],
+            now,
+        ),
+    );
+    kv.update_cluster_gc_states_cache(gc_states);
 
     // The tombstone tick finds the tombstone-dense L0 seed and fires a
     // tombstone-driven L0 compaction; with the safe point past the deletes

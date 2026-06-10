@@ -2249,10 +2249,17 @@ impl Engine {
             .iter()
             .map(|t| t.id())
             .collect();
-        // Move-down is metadata-only: a tombstone-dense seed would slide
-        // down undropped and never be re-picked (the tick only scans
-        // `last_level - 1`), so skip it for tombstone-driven triggers.
-        if lower_level_table_ids.is_empty() && cf as usize == WRITE_CF && !is_tombstone_driven {
+        // A tombstone-driven pick above `last_level - 1` takes the
+        // metadata-only move-down: the moved file stays inside the tick's
+        // scan range (levels 1..=last-1) and is re-picked one level lower on
+        // the next trigger. At `last_level - 1` move-down would strand the
+        // tombstones in the last level forever, so rewrite instead to drop
+        // them.
+        let tombstone_move_down_allowed = level + 1 < scf.levels.last().unwrap().level;
+        if lower_level_table_ids.is_empty()
+            && cf as usize == WRITE_CF
+            && (!is_tombstone_driven || tombstone_move_down_allowed)
+        {
             info!("move down L{} CF{} for {}", level, cf, tag);
             // Move down. only write CF benefits from this optimization.
             let mut comp = pb::Compaction::new();

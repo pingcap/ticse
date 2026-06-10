@@ -174,7 +174,14 @@ fn set_gc_safe_point(engine: &TestEngine, safe_point: u64) {
     let mut cluster_gc_states = ClusterGcStates::new(HashMap::default(), now);
     cluster_gc_states.keyspace_gc_states.insert(
         keyspace_id,
-        GcState::new(keyspace_id, true, safe_point, safe_point, vec![], now),
+        GcState::new(
+            keyspace_id,
+            true,
+            safe_point.into(),
+            safe_point.into(),
+            vec![],
+            now,
+        ),
     );
     engine.update_cluster_gc_states_cache(cluster_gc_states);
 }
@@ -295,10 +302,11 @@ fn test_tombstone_dense_level_skips_when_seed_overlaps_only_with_huge_lower() {
 }
 
 #[test]
-fn test_tombstone_dense_level_only_scans_last_minus_one() {
+fn test_tombstone_dense_level_prefers_deepest_level() {
     let engine = new_engine_with_ratio(0.3);
-    // Scan scope is L2 (= L_last-1) only; L1 candidates are ignored even
-    // when they pass the ratio gate.
+    // Dense files at both L1 (100%) and L2 (50%): the deepest level wins
+    // even with a lower ratio, so files closest to the last level are
+    // cleared first.
     let seed_l1 = build_sst_with_tombs(&engine, 140, 0, 200, 50, 1);
     let seed_l2 = build_sst_with_tombs(&engine, 141, 500, 700, 50, 2);
     let lower_l3a = build_sst_with_tombs(&engine, 142, 0, 20, 40, 0);
@@ -317,14 +325,16 @@ fn test_tombstone_dense_level_only_scans_last_minus_one() {
         .unwrap()
         .find_tombstone_dense_level(100)
         .expect("expected hit");
-    assert_eq!(level, 2, "only L_last-1 is scanned");
+    assert_eq!(level, 2, "deepest dense level wins");
     assert!(tombs_ratio >= 0.3);
 }
 
 #[test]
-fn test_tombstone_dense_level_skips_l1_only_tombstone_heavy() {
+fn test_tombstone_dense_level_finds_dense_l1() {
     let engine = new_engine_with_ratio(0.3);
-    // L1 seed is 100% tombstones but L2 is clean — must NOT pick L1.
+    // Dense file at L1 with clean L2/L3: L1 is scanned too (the lv2plus
+    // counter is zero here, narrowing the scan to exactly L1) so the
+    // move-down path can drain it.
     let seed_l1 = build_sst_with_tombs(&engine, 144, 0, 200, 50, 1);
     let lower_l2 = build_sst_with_tombs(&engine, 145, 0, 20, 40, 0);
     let lower_l3 = build_sst_with_tombs(&engine, 146, 0, 20, 40, 0);
@@ -333,13 +343,13 @@ fn test_tombstone_dense_level_skips_l1_only_tombstone_heavy() {
         vec![],
         vec![(1, vec![seed_l1]), (2, vec![lower_l2]), (3, vec![lower_l3])],
     );
-    assert!(
-        engine
-            .get_shard(1)
-            .unwrap()
-            .find_tombstone_dense_level(100)
-            .is_none()
-    );
+    let (level, tombs_ratio) = engine
+        .get_shard(1)
+        .unwrap()
+        .find_tombstone_dense_level(100)
+        .expect("expected L1 hit");
+    assert_eq!(level, 1);
+    assert!(tombs_ratio > 0.9);
 }
 
 #[test]
@@ -693,9 +703,10 @@ fn test_compact_dispatch_size_driven_l1plus_moves_down_when_lower_empty() {
 fn test_compact_dispatch_tombstone_l0_compacts_seed_closure() {
     let engine = new_engine_with_ratio(0.3);
     // A=[0,100) overlaps B=[50,150); C=[5000,5100) is disjoint and must stay
-    // out of the tombstone-driven input set.
+    // out of the tombstone-driven input set. Distinct max_ts per table so
+    // overlapping keys never collide on the same version.
     let l0_a = build_l0_with_tombs(&engine, 501, 0, 100, 50, 2);
-    let l0_b = build_l0_with_tombs(&engine, 502, 50, 150, 50, 2);
+    let l0_b = build_l0_with_tombs(&engine, 502, 50, 150, 60, 2);
     let l0_c = build_l0_with_tombs(&engine, 503, 5000, 5100, 50, 2);
     let shard = install_layout(&engine, vec![l0_a, l0_b, l0_c], vec![]);
     set_gc_safe_point(&engine, 100);
@@ -748,4 +759,56 @@ fn test_compact_dispatch_size_driven_l0_all_path() {
     assert!(comp.get_top_deletes().contains(&521));
     assert!(comp.get_top_deletes().contains(&522));
     assert!(comp.get_bottom_deletes().contains(&524));
+}
+
+#[test]
+fn test_compact_dispatch_tombstone_l1_moves_down_when_l2_empty() {
+    let engine = new_engine_with_ratio(0.3);
+    // Dense L1 seed with empty L2: above last_level-1 the tombstone-driven
+    // trigger takes the metadata-only move-down so the next tick re-picks
+    // the file at L2 for the final dropping rewrite.
+    let seed = build_sst_with_tombs(&engine, 601, 0, 200, 50, 2);
+    let shard = install_layout(&engine, vec![], vec![(1, vec![seed])]);
+    set_gc_safe_point(&engine, 100);
+    let (level, tombs_ratio) = shard
+        .find_tombstone_dense_level(100)
+        .expect("expected L1 hit");
+    assert_eq!(level, 1);
+    assert!(shard.try_set_tombstone_triggered_compaction_priority(level, tombs_ratio));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().contains(&601));
+    // Metadata-only move-down: the same table id is re-created at L2.
+    assert!(
+        comp.get_table_creates()
+            .iter()
+            .any(|t| t.get_id() == 601 && t.get_level() == 2)
+    );
+}
+
+#[test]
+fn test_compact_dispatch_tombstone_l1_with_l2_overlap_rewrites() {
+    let engine = new_engine_with_ratio(0.3);
+    // Dense L1 seed overlapping an L2 file: move-down is impossible, so the
+    // trigger rewrites L1+L2 into L2. L3 is empty, so the rewrite drops the
+    // tombstones right here.
+    let seed = build_sst_with_tombs(&engine, 611, 0, 200, 50, 1);
+    let lower = build_sst_with_tombs(&engine, 612, 0, 20, 40, 0);
+    let shard = install_layout(&engine, vec![], vec![(1, vec![seed]), (2, vec![lower])]);
+    set_gc_safe_point(&engine, 100);
+    let (level, tombs_ratio) = shard
+        .find_tombstone_dense_level(100)
+        .expect("expected L1 hit");
+    assert_eq!(level, 1);
+    assert!(shard.try_set_tombstone_triggered_compaction_priority(level, tombs_ratio));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().contains(&611));
+    assert!(comp.get_bottom_deletes().contains(&612));
+    // Rewritten, not moved down: no output table reuses the seed id.
+    assert!(comp.get_table_creates().iter().all(|t| t.get_id() != 611));
 }
