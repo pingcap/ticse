@@ -2149,8 +2149,8 @@ impl Shard {
     /// Only `last_level - 1` is scanned so the compaction output lands in
     /// the last level and tombstones are dropped unconditionally. Gates:
     /// `max_ts <= gc_safe_point`, `tombs / entries >=
-    /// tombstone_triggered_compaction_ratio`, lower-level overlap size /
-    /// seed size `<= tombstone_triggered_compaction_max_overlap_ratio`.
+    /// compaction_tombs_ratio_per_file`, lower-level overlap size /
+    /// seed size `<= compaction_tombs_per_file_max_overlap_ratio`.
     pub fn find_tombstone_dense_level(&self, gc_safe_point: u64) -> Option<(usize, f64)> {
         // Fast path: no L2+ tombstones at all.
         if self.lv2plus_tombs.load(Ordering::Relaxed) == 0 {
@@ -2165,7 +2165,7 @@ impl Shard {
         let target_level = last_level - 1;
         let lh = scf.get_level(target_level);
         let lower_level = scf.get_level(last_level);
-        let ratio_threshold = self.opt.tombstone_triggered_compaction_ratio;
+        let ratio_threshold = self.opt.compaction_tombs_ratio_per_file;
         let shard_bound = self.data_bound();
         let mut max_tombs_ratio = 0.0_f64;
         for tbl in lh.tables.iter() {
@@ -2194,7 +2194,7 @@ impl Shard {
                 .map(|t| t.size())
                 .sum();
             if (overlap_size as f64 / seed_size as f64)
-                > self.opt.tombstone_triggered_compaction_max_overlap_ratio
+                > self.opt.compaction_tombs_per_file_max_overlap_ratio
             {
                 continue;
             }
@@ -2245,7 +2245,7 @@ impl Shard {
     /// gate: the picker bounds input by `MAX_COMPACTION_EXPAND_SIZE`.
     pub fn find_tombstone_dense_l0(&self, gc_safe_point: u64) -> Option<(u64, f64)> {
         let data = self.get_data();
-        let ratio_threshold = self.opt.tombstone_triggered_compaction_ratio;
+        let ratio_threshold = self.opt.compaction_tombs_ratio_per_file;
         let mut best: Option<(u64, f64)> = None;
         for l0 in &data.l0_tbls {
             if l0.max_ts() > gc_safe_point {
