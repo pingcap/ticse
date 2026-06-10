@@ -127,6 +127,8 @@ Main steps (rough order):
 18. Spawn a background task to record global memory usage and optionally
     auto-dump heap profiles to DFS when memory usage crosses threshold.
 19. Optionally start Prometheus push loop.
+20. Start resource metering recorder, reporter, and the
+    `ResourceMeteringPubSub` service on the worker gRPC endpoint.
 
 Design rationale:
 - `worker-server` runtime is used for CPU and IO-heavy tasks.
@@ -368,6 +370,28 @@ Key log context:
 - prefetch duration
 - processing duration
 - response size
+
+### Resource metering
+
+The HTTP `/coprocessor` path attaches the request's
+`resource_group_tag` to the worker-side resource metering context.
+The worker is a TiKV-side `ResourceUsageAgent` producer; it does not
+produce SQL or plan metadata.
+
+The metered scope intentionally starts after HTTP parsing and limiter
+waiting. It includes:
+- snapshot construction.
+- optional IA prefetch.
+- local coprocessor execution.
+
+The scope intentionally excludes:
+- HTTP request parsing.
+- limiter queue waiting.
+- final reporting of resource records.
+
+`ResourceMeteringPubSub` is registered on `cop_addr`, the existing worker
+gRPC endpoint. It is not exposed on the HTTP `addr`; discovery should use
+the worker gRPC address for TopSQL/resource-metering subscription.
 
 --------------------------------------------------------------------------
 ## Remote Coprocessor (gRPC Delegate Path)
