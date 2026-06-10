@@ -61,7 +61,7 @@ use pd_client::{
 };
 use prometheus::labels;
 use protobuf::Message;
-use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost};
+use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost, store::TxnExt};
 use resource_control::{
     CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
     TotalCpuSubscriber, TransferLeaderLimiter, TransferLeaderSubscriber,
@@ -217,7 +217,7 @@ impl TikvServer {
 
     /// Returns the TxnExt for the given region.
     /// Used for testing in-memory pessimistic locks.
-    pub fn get_txn_ext(&self, region_id: u64) -> Option<std::sync::Arc<raftstore::store::TxnExt>> {
+    pub fn get_txn_ext(&self, region_id: u64) -> Option<std::sync::Arc<TxnExt>> {
         self.raft_kv.as_ref()?.get_txn_ext(region_id)
     }
 }
@@ -1052,7 +1052,6 @@ impl TikvServer {
             Some(self.overload_protector.clone()),
             self.security_mgr.clone(),
         );
-        copr.set_db9_region_info_accessor(Some(self.region_info_accessor.clone()));
         coprocessor::register_keyspace_cpu_metric();
         let kvengine_config: Arc<VersionTrack<KvEngineConfig>> =
             Arc::new(VersionTrack::new(self.config.kvengine.clone()));

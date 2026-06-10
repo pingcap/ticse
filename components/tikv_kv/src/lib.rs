@@ -52,7 +52,10 @@ use kvproto::{
 };
 use lazy_static::lazy_static;
 use pd_client::BucketMeta;
-use raftstore::store::{PessimisticLockPair, TxnExt};
+use raftstore::{
+    RegionInfoAccessor,
+    store::{PessimisticLockPair, TxnExt},
+};
 use thiserror::Error;
 use tikv_util::{deadline::Deadline, escape, time::ThreadReadId, timer::GLOBAL_TIMER_HANDLE};
 pub use tracker::TrackerToken;
@@ -422,6 +425,10 @@ pub trait Engine: Send + Clone + 'static {
     /// Precheck request which has write with it's context.
     fn precheck_write_with_ctx(&self, _ctx: &Context) -> Result<()> {
         Ok(())
+    }
+
+    fn region_info_accessor(&self) -> Option<RegionInfoAccessor> {
+        None
     }
 
     type WriteRes: Stream<Item = WriteEvent> + Unpin + Send + 'static;

@@ -348,7 +348,6 @@ pub struct Endpoint<E: Engine> {
     concurrency_manager: ConcurrencyManager,
 
     region_info_accessor: Option<RegionInfoAccessor>,
-    db9_region_info_accessor: Option<RegionInfoAccessor>,
 
     resource_tag_factory: ResourceTagFactory,
 
@@ -651,7 +650,6 @@ impl<E: Engine> Endpoint<E> {
             semaphore,
             memory_quota,
             concurrency_manager,
-            db9_region_info_accessor: region_info_accessor.clone(),
             region_info_accessor,
             resource_tag_factory,
             recursion_limit: cfg.end_point_recursion_limit,
@@ -705,13 +703,6 @@ impl<E: Engine> Endpoint<E> {
             self.status_addr.clone(),
         ));
         self.remote_pool = Some(pool);
-    }
-
-    pub fn set_db9_region_info_accessor(
-        &mut self,
-        region_info_accessor: Option<RegionInfoAccessor>,
-    ) {
-        self.db9_region_info_accessor = region_info_accessor;
     }
 
     pub fn set_resource_controller(&mut self, mut controller: ResourceController) {
@@ -936,7 +927,6 @@ impl<E: Engine> Endpoint<E> {
                 let remote_ctx = self.remote_ctx.clone();
                 remote_dispatch_precharge_bytes =
                     estimate_remote_db9_dispatch_extra_bytes(&db9, &req_ctx, remote_ctx.as_ref());
-                let region_info_accessor = self.db9_region_info_accessor.clone();
                 let concurrency_manager = self.concurrency_manager.clone();
                 builder = Box::new(move |snap, req_ctx| {
                     if let Some(handler) =
@@ -950,9 +940,13 @@ impl<E: Engine> Endpoint<E> {
                         });
                         return Ok(handler);
                     }
+                    // Safety: request handlers are executed in the read pool, which installs a
+                    // TLS engine before polling tasks.
+                    let region_info_accessor =
+                        unsafe { with_tls_engine(|engine: &mut E| engine.region_info_accessor()) };
                     let extra_storage_accessor = ExtraSnapStoreAccessor::<E>::new(
                         req_ctx.clone(),
-                        region_info_accessor.clone(),
+                        region_info_accessor,
                         concurrency_manager.clone(),
                     );
                     db9::Db9DagHandler::new(
@@ -3260,6 +3254,8 @@ mod tests {
                 StateRole::Leader,
                 0,
             )]);
+        let mut engine = engine;
+        engine.set_region_info_accessor(Some(region_info_accessor.clone()));
         build_db9_test_endpoint_with_config(
             engine,
             Config::default(),
@@ -4004,13 +4000,13 @@ mod tests {
                 StateRole::Leader,
                 0,
             )]);
-        let mut copr = build_db9_test_endpoint_with_config(
+        engine.set_region_info_accessor(Some(region_info_accessor));
+        let copr = build_db9_test_endpoint_with_config(
             engine.clone(),
             Config::default(),
             ConcurrencyManager::new(1.into()),
             None,
         );
-        copr.set_db9_region_info_accessor(Some(region_info_accessor));
 
         let mut dag = Db9DagRequest::default();
         dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);

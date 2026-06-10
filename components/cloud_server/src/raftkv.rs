@@ -404,6 +404,10 @@ impl Engine for RaftKv {
         }
     }
 
+    fn region_info_accessor(&self) -> Option<RegionInfoAccessor> {
+        self.region_info_accessor.clone()
+    }
+
     type WriteRes = impl Stream<Item = WriteEvent> + Send + Unpin;
     fn async_write(
         &self,
