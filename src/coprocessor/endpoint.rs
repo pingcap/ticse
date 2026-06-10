@@ -86,6 +86,7 @@ use crate::{
         interceptors::*,
         metrics::*,
         remote_dispatcher::{RemoteContext, RemoteRequest, try_remote_dag_handler},
+        runtime_budget::CpuTokenRuntimeBudget,
         scan_limiter::{ScanLimiterRef, ScanRateLimiter},
         tracker::Tracker,
         *,
@@ -959,84 +960,107 @@ impl<E: Engine> Endpoint<E> {
         let keyspace_id = tracker.req_ctx.context.keyspace_id;
         let region_id = tracker.req_ctx.context.region_id;
 
+        let runtime_token_config = cpu_token_handle
+            .as_ref()
+            .and_then(|h| h.get_runtime_config().map(|cfg| (h.clone(), cfg)));
+        let has_copr_runtime_budget = if let Some((handle, _)) = runtime_token_config.as_ref() {
+            handler
+                .set_copr_runtime_budget(Some(Arc::new(CpuTokenRuntimeBudget::new(handle.clone()))))
+        } else {
+            false
+        };
+
         let handle_request_future = check_deadline(handler.handle_request(), deadline);
         let handle_request_future = track(handle_request_future, &mut tracker);
 
         // Execute with periodic CPU token checking if enabled, otherwise use simple
         // CpuObserveFuture Determine if runtime token management should be used
-        let runtime_token_config = cpu_token_handle
-            .as_ref()
-            .and_then(|h| h.get_runtime_config().map(|cfg| (h.clone(), cfg)));
-
-        let (cpu_time, deadline_res) =
-            if let Some((handle, (check_interval, threshold, per_allocation_us))) =
-                runtime_token_config
-            {
-                // Runtime token checking ENABLED
-                if resource_debug {
-                    info!(
-                        "[CPU throttle] Token runtime management enabled for keyspace {}",
-                        keyspace_id;
-                        "check_interval_us" => check_interval.as_micros(),
-                        "threshold" => threshold,
-                        "per_allocation_us" => per_allocation_us,
-                    );
-                }
-
-                let check_future = CpuTokenCheckFuture::new(
-                    handle_request_future,
-                    handle.clone(),
-                    check_interval,
-                    threshold,
-                    per_allocation_us,
+        let (cpu_time, deadline_res) = if has_copr_runtime_budget {
+            if resource_debug {
+                info!(
+                    "[CPU throttle] DAG batch-level runtime management enabled for keyspace {}",
+                    keyspace_id
                 );
+            }
 
-                // Execute with or without semaphore
-                let (cpu_time, check_result) = if let Some(semaphore) = &semaphore {
-                    CpuObserveFuture::new(limit_concurrency(
-                        check_future,
-                        semaphore,
-                        LIGHT_TASK_THRESHOLD,
-                    ))
-                    .await
-                } else {
-                    CpuObserveFuture::new(check_future).await
-                };
-
-                // Handle the result from CpuTokenCheckFuture
-                match check_result {
-                    Ok(inner_result) => (cpu_time, inner_result),
-                    Err(CpuTokenError::Timeout) => {
-                        tikv_util::warn!(
-                            "[CPU throttle] Request timeout waiting for CPU tokens";
-                            "keyspace_id" => keyspace_id,
-                            "region_id" => region_id,
-                            "allocated_us" => handle.allocated(),
-                        );
-                        return Err(Error::CpuThrottled(
-                            "[CPU throttle] Request timeout waiting for CPU tokens".to_string(),
-                        ));
-                    }
-                }
-            } else if cpu_token_handle.is_some() {
-                if let Some(semaphore) = &semaphore {
-                    CpuObserveFuture::new(limit_concurrency(
-                        handle_request_future,
-                        semaphore,
-                        LIGHT_TASK_THRESHOLD,
-                    ))
-                    .await
-                } else {
-                    CpuObserveFuture::new(handle_request_future).await
-                }
+            if let Some(semaphore) = &semaphore {
+                CpuObserveFuture::new(limit_concurrency(
+                    handle_request_future,
+                    semaphore,
+                    LIGHT_TASK_THRESHOLD,
+                ))
+                .await
             } else {
-                let deadline_res = if let Some(semaphore) = &semaphore {
-                    limit_concurrency(handle_request_future, semaphore, LIGHT_TASK_THRESHOLD).await
-                } else {
-                    handle_request_future.await
-                };
-                (Duration::ZERO, deadline_res)
+                CpuObserveFuture::new(handle_request_future).await
+            }
+        } else if let Some((handle, (check_interval, threshold, per_allocation_us))) =
+            runtime_token_config
+        {
+            // Runtime token checking ENABLED
+            if resource_debug {
+                info!(
+                    "[CPU throttle] Token runtime management enabled for keyspace {}",
+                    keyspace_id;
+                    "check_interval_us" => check_interval.as_micros(),
+                    "threshold" => threshold,
+                    "per_allocation_us" => per_allocation_us,
+                );
+            }
+
+            let check_future = CpuTokenCheckFuture::new(
+                handle_request_future,
+                handle.clone(),
+                check_interval,
+                threshold,
+                per_allocation_us,
+            );
+
+            // Execute with or without semaphore
+            let (cpu_time, check_result) = if let Some(semaphore) = &semaphore {
+                CpuObserveFuture::new(limit_concurrency(
+                    check_future,
+                    semaphore,
+                    LIGHT_TASK_THRESHOLD,
+                ))
+                .await
+            } else {
+                CpuObserveFuture::new(check_future).await
             };
+
+            // Handle the result from CpuTokenCheckFuture
+            match check_result {
+                Ok(inner_result) => (cpu_time, inner_result),
+                Err(CpuTokenError::Timeout) => {
+                    tikv_util::warn!(
+                        "[CPU throttle] Request timeout waiting for CPU tokens";
+                        "keyspace_id" => keyspace_id,
+                        "region_id" => region_id,
+                        "allocated_us" => handle.allocated(),
+                    );
+                    return Err(Error::CpuThrottled(
+                        "[CPU throttle] Request timeout waiting for CPU tokens".to_string(),
+                    ));
+                }
+            }
+        } else if cpu_token_handle.is_some() {
+            if let Some(semaphore) = &semaphore {
+                CpuObserveFuture::new(limit_concurrency(
+                    handle_request_future,
+                    semaphore,
+                    LIGHT_TASK_THRESHOLD,
+                ))
+                .await
+            } else {
+                CpuObserveFuture::new(handle_request_future).await
+            }
+        } else {
+            let deadline_res = if let Some(semaphore) = &semaphore {
+                limit_concurrency(handle_request_future, semaphore, LIGHT_TASK_THRESHOLD).await
+            } else {
+                handle_request_future.await
+            };
+            (Duration::ZERO, deadline_res)
+        };
 
         // Step 3: Record actual CPU usage using the accurate thread-level measurement
         if let Some(ref handle) = cpu_token_handle {

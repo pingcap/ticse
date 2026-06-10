@@ -17,6 +17,8 @@ use crate::{ResourceEvent, ResourcePublisher, SeverityThreshold, limiter::MAX_WA
 pub struct CpuThrottleSettings {
     pub enabled: bool,
     pub keyspace_cpu_quotas: String,
+    pub tenant_max_cpu_ratio: f64,
+    pub tenant_cap_idle_ttl: ReadableDuration,
     pub estimated_cpu_per_request_us: u64,
     pub low_priority_dag_global_enabled: bool,
     pub low_priority_dag_global_ratio: f64,
@@ -50,6 +52,8 @@ impl Default for CpuThrottleSettings {
         CpuThrottleSettings {
             enabled: false,
             keyspace_cpu_quotas: String::new(),
+            tenant_max_cpu_ratio: 0.0,
+            tenant_cap_idle_ttl: ReadableDuration::minutes(10),
             estimated_cpu_per_request_us: 1000,
             low_priority_dag_global_enabled: false,
             low_priority_dag_global_ratio: 0.6,
@@ -231,6 +235,70 @@ impl Config {
             if self.cpu_throttle.estimated_cpu_per_request_us == 0 {
                 return Err("cpu-throttle.estimated-cpu-per-request-us cannot be 0".into());
             }
+            if !(0.0..=1.0).contains(&self.cpu_throttle.tenant_max_cpu_ratio) {
+                return Err("cpu-throttle.tenant-max-cpu-ratio must be in range [0.0, 1.0]".into());
+            }
+            if self.cpu_throttle.tenant_cap_idle_ttl.0 < Duration::from_millis(1) {
+                return Err(
+                    "cpu-throttle.tenant-cap-idle-ttl cannot be less than 1 milliseconds".into(),
+                );
+            }
+            if self.cpu_throttle.tenant_max_cpu_ratio > 0.0 {
+                let tenant_cap_quota_us =
+                    crate::CpuThrottleConfig::compute_tenant_cap_quota_us_for(
+                        self.cpu_throttle.tenant_max_cpu_ratio,
+                        self.cpu_throttle.refill_interval.as_millis(),
+                    )
+                    .unwrap_or(0);
+                if tenant_cap_quota_us == 0 {
+                    return Err(
+                        "cpu-throttle.tenant-max-cpu-ratio is too small, resulting in a 0us quota"
+                            .into(),
+                    );
+                }
+                if !self.cpu_throttle.enforce_global_limit {
+                    return Err(
+                        "cpu-throttle.enforce-global-limit must be true when tenant-max-cpu-ratio is enabled"
+                            .into(),
+                    );
+                }
+                if !self.cpu_throttle.keyspace_cpu_quotas.is_empty() {
+                    return Err(
+                        "cpu-throttle.keyspace-cpu-quotas must be empty when tenant-max-cpu-ratio is enabled"
+                            .into(),
+                    );
+                }
+                if self.cpu_throttle.enable_pd_service_limit {
+                    return Err(
+                        "cpu-throttle.enable-pd-service-limit must be false when tenant-max-cpu-ratio is enabled"
+                            .into(),
+                    );
+                }
+                if self.cpu_throttle.enable_fair_allocation {
+                    return Err(
+                        "cpu-throttle.enable-fair-allocation must be false when tenant-max-cpu-ratio is enabled"
+                            .into(),
+                    );
+                }
+                if self.cpu_throttle.enable_dynamic_adjustment {
+                    return Err(
+                        "cpu-throttle.enable-dynamic-adjustment must be false when tenant-max-cpu-ratio is enabled"
+                            .into(),
+                    );
+                }
+                if self.cpu_throttle.enable_burst {
+                    return Err(
+                        "cpu-throttle.enable-burst must be false when tenant-max-cpu-ratio is enabled"
+                            .into(),
+                    );
+                }
+                if self.cpu_throttle.low_priority_dag_global_enabled {
+                    return Err(
+                        "cpu-throttle.low-priority-dag-global-enabled must be false when tenant-max-cpu-ratio is enabled"
+                            .into(),
+                    );
+                }
+            }
             if !(0.0..=1.0).contains(&self.cpu_throttle.low_priority_dag_global_ratio) {
                 return Err(
                     "cpu-throttle.low-priority-dag-global-ratio must be in range [0.0, 1.0]".into(),
@@ -285,6 +353,8 @@ impl Config {
         crate::CpuThrottleConfig {
             enabled: self.get_cpu_throttle_enabled(),
             keyspace_cpu_quotas: self.cpu_throttle.keyspace_cpu_quotas.clone(),
+            tenant_max_cpu_ratio: self.cpu_throttle.tenant_max_cpu_ratio,
+            tenant_cap_idle_ttl_ms: self.cpu_throttle.tenant_cap_idle_ttl.as_millis(),
             estimated_cpu_per_request_us: self.cpu_throttle.estimated_cpu_per_request_us,
             low_priority_dag_global_enabled: self.cpu_throttle.low_priority_dag_global_enabled,
             low_priority_dag_global_ratio: self.cpu_throttle.low_priority_dag_global_ratio,
@@ -353,5 +423,23 @@ impl online_config::ConfigManager for ConfigManager {
             .publish(ResourceEvent::UpdateConfig(new_config.clone()));
         self.current_config = new_config;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_rejects_tiny_positive_tenant_cap_ratio() {
+        let mut config = Config::default();
+        config.enabled = true;
+        config.cpu_throttle.enabled = true;
+        config.cpu_throttle.tenant_max_cpu_ratio = f64::MIN_POSITIVE;
+        config.cpu_throttle.enforce_global_limit = true;
+        config.cpu_throttle.enable_pd_service_limit = false;
+
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("0us quota"));
     }
 }
