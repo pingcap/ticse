@@ -4792,10 +4792,10 @@ mod tests {
             )),
         );
         let (_scheduler, receiver) = dummy_scheduler();
-        // TODO: fix the registeration of StorageConfigManger.
+        // TODO: fix the registeration of StorageConfigManager.
         // cfg_controller.register(
         //     Module::Storage,
-        //     Box::new(StorageConfigManger::new(
+        //     Box::new(StorageConfigManager::new(
         //         Arc::new(DummyFactory::new(Some(engine), "".to_string())),
         //         shared,
         //         scheduler,

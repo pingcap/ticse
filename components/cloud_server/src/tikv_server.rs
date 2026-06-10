@@ -87,7 +87,7 @@ use tikv::{
         CPU_CORES_QUOTA_GAUGE, DEFAULT_CLUSTER_ID, GRPC_THREAD_PREFIX, MEMORY_LIMIT_GAUGE,
     },
     storage::{
-        config_manager::StorageConfigManger,
+        config_manager::StorageConfigManager,
         mvcc::MvccConsistencyCheckObserver,
         txn::flow_controller::{FlowController, CLOUD_MIN_THROTTLE_SPEED},
         SCHED_WRITE_FLOW_GAUGE,
@@ -895,7 +895,8 @@ impl TikvServer {
         .unwrap_or_else(|e| fatal!("failed to create raft storage: {}", e));
         cfg_controller.register(
             tikv::config::Module::Storage,
-            Box::new(StorageConfigManger::new(
+            Box::new(StorageConfigManager::new(
+                storage.get_engine(),
                 storage.get_concurrency_manager(),
                 self.io_rate_limiter.clone(),
                 storage.get_scheduler(),

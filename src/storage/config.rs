@@ -419,8 +419,6 @@ impl FlowControlConfig {
 pub struct BlockCacheConfig {
     #[online_config(skip)]
     pub shared: bool,
-    // the capacity for kvengine does not support OnlineConfig currently.
-    #[online_config(skip)]
     pub capacity: Option<ReadableSize>,
     #[online_config(skip)]
     pub num_shard_bits: i32,
@@ -434,10 +432,9 @@ pub struct BlockCacheConfig {
 
 impl Default for BlockCacheConfig {
     fn default() -> BlockCacheConfig {
-        let total_mem = SysQuota::memory_limit_in_bytes();
         BlockCacheConfig {
             shared: true,
-            capacity: Some(ReadableSize(((total_mem as f64) * BLOCK_CACHE_RATE) as u64)),
+            capacity: Some(Self::default_capacity()),
             num_shard_bits: 6,
             strict_capacity_limit: false,
             high_pri_pool_ratio: 0.8,
@@ -447,6 +444,11 @@ impl Default for BlockCacheConfig {
 }
 
 impl BlockCacheConfig {
+    pub fn default_capacity() -> ReadableSize {
+        let total_mem = SysQuota::memory_limit_in_bytes();
+        ReadableSize(((total_mem as f64) * BLOCK_CACHE_RATE) as u64)
+    }
+
     fn adjust_shard_bits(&self, capacity: usize) -> i32 {
         let max_shard_count = capacity / MIN_BLOCK_CACHE_SHARD_SIZE;
         if max_shard_count < (2 << self.num_shard_bits) {
@@ -461,10 +463,7 @@ impl BlockCacheConfig {
             return None;
         }
         let capacity = match self.capacity {
-            None => {
-                let total_mem = SysQuota::memory_limit_in_bytes();
-                ((total_mem as f64) * BLOCK_CACHE_RATE) as usize
-            }
+            None => Self::default_capacity().0 as usize,
             Some(c) => c.0 as usize,
         };
         let mut cache_opts = LRUCacheOptions::new();
