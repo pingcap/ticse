@@ -535,4 +535,25 @@ mod tests {
             cfg.validate().unwrap();
         }
     }
+
+    #[test]
+    fn test_validate_rejects_invalid_compaction_tombs_max_overlap_ratio_per_file() {
+        for invalid_ratio in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut cfg = Config::default();
+            cfg.compaction_tombs_max_overlap_ratio_per_file = invalid_ratio;
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("compaction-tombs-max-overlap-ratio-per-file"),
+                "unexpected error for {}: {}",
+                invalid_ratio,
+                err
+            );
+        }
+
+        for valid_ratio in [f64::MIN_POSITIVE, 50.0, 1e12] {
+            let mut cfg = Config::default();
+            cfg.compaction_tombs_max_overlap_ratio_per_file = valid_ratio;
+            cfg.validate().unwrap();
+        }
+    }
 }

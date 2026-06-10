@@ -812,3 +812,61 @@ fn test_compact_dispatch_tombstone_l1_with_l2_overlap_rewrites() {
     // Rewritten, not moved down: no output table reuses the seed id.
     assert!(comp.get_table_creates().iter().all(|t| t.get_id() != 611));
 }
+
+#[test]
+fn test_compact_dispatch_size_driven_l1plus_expands_to_neighbors() {
+    let engine = new_engine_with_ratio(0.3);
+    // Three L2 tables with the middle one largest and no L3 overlap: the
+    // size-driven pick seeds on the middle table (max upper/lower ratio) and
+    // the shared expansion pulls in both neighbors before the move-down.
+    let left = build_sst_with_tombs(&engine, 621, 0, 50, 50, 0);
+    let mid = build_sst_with_tombs(&engine, 622, 100, 400, 50, 0);
+    let right = build_sst_with_tombs(&engine, 623, 450, 500, 50, 0);
+    let shard = install_layout(&engine, vec![], vec![(2, vec![left, mid, right])]);
+    {
+        let mut priority = shard.compaction_priority.write().unwrap();
+        *priority = Some(CompactionPriority::L1Plus {
+            cf: WRITE_CF as isize,
+            level: 2,
+            score: 1.5,
+            is_tombstone_driven: false,
+        });
+    }
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    for id in [621, 622, 623] {
+        assert!(
+            comp.get_top_deletes().contains(&id),
+            "expansion should include table {}",
+            id
+        );
+    }
+}
+
+#[test]
+fn test_compact_dispatch_tombstone_l1plus_skips_seed_above_safe_point_at_pick() {
+    let engine = new_engine_with_ratio(0.3);
+    // The only candidate's max_ts is above the safe point at pick time (the
+    // safe point can regress between tick and pick): no seed, no compaction.
+    let upper = build_sst_with_tombs(&engine, 631, 0, 200, 300, 2);
+    let lower = build_sst_with_tombs(&engine, 632, 0, 20, 40, 0);
+    let shard = install_layout(&engine, vec![], vec![(2, vec![upper]), (3, vec![lower])]);
+    set_gc_safe_point(&engine, 100);
+    assert!(shard.try_set_tombstone_triggered_compaction_priority(2, 0.5));
+    assert!(run_compact(&engine, &shard).is_none());
+}
+
+#[test]
+fn test_compact_dispatch_tombstone_l1plus_skips_overlap_bloat_at_pick() {
+    let engine = new_engine_with_ratio(0.3);
+    // The seed passes the ratio gate but its L3 overlap dwarfs it: the
+    // pick-time overlap-bloat re-check must bail instead of compacting.
+    let seed = build_sst_with_tombs(&engine, 641, 0, 60, 50, 1);
+    let lower = build_huge_lower_ssts(&engine, 642);
+    let shard = install_layout(&engine, vec![], vec![(2, vec![seed]), (3, lower)]);
+    set_gc_safe_point(&engine, 100);
+    assert!(shard.try_set_tombstone_triggered_compaction_priority(2, 1.0));
+    assert!(run_compact(&engine, &shard).is_none());
+}
