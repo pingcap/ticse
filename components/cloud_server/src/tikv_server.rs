@@ -61,6 +61,8 @@ use pd_client::{
 };
 use prometheus::labels;
 use protobuf::Message;
+#[cfg(feature = "testexport")]
+use raftstore::store::TxnExt;
 use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost};
 use resource_control::{
     CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
