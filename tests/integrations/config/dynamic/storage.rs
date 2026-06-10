@@ -6,7 +6,7 @@ use file_system::IoRateLimiter;
 use tikv::{
     config::*,
     storage::{
-        TestEngineBuilder, TestStorageBuilderApiV1, config_manager::StorageConfigManger,
+        TestEngineBuilder, TestStorageBuilderApiV1, config_manager::StorageConfigManager,
         lock_manager::MockLockManager,
     },
 };
@@ -36,7 +36,7 @@ fn test_storage_cfg_update_txn_file_lock_limit() {
     let cfg_controller = ConfigController::new(cfg);
     cfg_controller.register(
         Module::Storage,
-        Box::new(StorageConfigManger::new(
+        Box::new(StorageConfigManager::new(
             storage.get_engine(),
             storage.get_concurrency_manager(),
             Arc::new(IoRateLimiter::new_for_test()),

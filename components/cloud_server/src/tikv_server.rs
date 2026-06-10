@@ -91,7 +91,7 @@ use tikv::{
     },
     storage::{
         SCHED_WRITE_FLOW_GAUGE,
-        config_manager::StorageConfigManger,
+        config_manager::StorageConfigManager,
         txn::flow_controller::{CLOUD_MIN_THROTTLE_SPEED, FlowController},
     },
     tikv_build_version,
@@ -988,7 +988,7 @@ impl TikvServer {
 
         cfg_controller.register(
             tikv::config::Module::Storage,
-            Box::new(StorageConfigManger::new(
+            Box::new(StorageConfigManager::new(
                 storage.get_engine(),
                 storage.get_concurrency_manager(),
                 self.io_rate_limiter.clone(),
