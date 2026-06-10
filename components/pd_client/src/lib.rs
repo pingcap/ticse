@@ -796,6 +796,14 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    fn get_keyspace_encryption_by_identity(
+        &self,
+        _namespace_id: u32,
+        keyspace_id: u32,
+    ) -> Result<KeyspaceEncryptionConfig> {
+        self.get_keyspace_encryption(keyspace_id)
+    }
+
     fn load_keyspace(&self, _keyspace_name: String) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
         unimplemented!();
     }

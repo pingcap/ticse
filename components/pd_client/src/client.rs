@@ -27,7 +27,7 @@ use futures::{
 use grpcio::{ClientSStreamReceiver, EnvBuilder, Environment, WriteFlags};
 use http::Method;
 use kvproto::{
-    keyspacepb,
+    apipb, keyspacepb,
     keyspacepb_grpc::KeyspaceClient,
     metapb,
     pdpb::{self, EventType, LoadGlobalConfigRequest, Member, WatchGcSafePointV2Response},
@@ -1558,12 +1558,28 @@ impl PdClient for RpcClient {
     }
 
     fn get_keyspace_encryption(&self, keyspace_id: u32) -> Result<KeyspaceEncryptionConfig> {
+        self.get_keyspace_encryption_by_identity(0, keyspace_id)
+    }
+
+    fn get_keyspace_encryption_by_identity(
+        &self,
+        namespace_id: u32,
+        keyspace_id: u32,
+    ) -> Result<KeyspaceEncryptionConfig> {
         let _timer = PD_REQUEST_HISTOGRAM_VEC
             .with_label_values(&["get_all_keyspace"])
             .start_coarse_timer();
         let mut req = keyspacepb::GetAllKeyspacesRequest::default();
         req.set_header(self.header());
-        req.set_start_id(keyspace_id);
+        if namespace_id == 0 {
+            req.set_start_id(keyspace_id);
+        } else {
+            req.set_namespace_id(namespace_id);
+            let mut identity = apipb::KeyspaceIdentity::default();
+            identity.set_namespace_id(namespace_id);
+            identity.set_keyspace_id(keyspace_id);
+            req.set_start_keyspace_identity(identity);
+        }
         req.set_limit(1);
         let resp = sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, option| {
             let keyspace_client = KeyspaceClient::new(client.client.channel().clone());
@@ -1576,14 +1592,17 @@ impl PdClient for RpcClient {
                     |err| {
                         Error::Other(
                             format!(
-                                "invalid PD keyspace encryption config JSON for keyspace {}: {}",
-                                keyspace_id, err
+                                "invalid PD keyspace encryption config JSON for keyspace {}/{}: {}",
+                                namespace_id, keyspace_id, err
                             )
                             .into(),
                         )
                     },
                 )?;
-                info!("got keyspace {} encryption config {:?}", keyspace_id, cfg);
+                info!(
+                    "got keyspace {}/{} encryption config {:?}",
+                    namespace_id, keyspace_id, cfg
+                );
                 return Ok(cfg);
             }
         }
