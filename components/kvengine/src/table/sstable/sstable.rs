@@ -1018,11 +1018,13 @@ const BLOCK_CACHE_KEY_SIZE: usize = std::mem::size_of::<BlockCacheKey>();
 const BLOCK_CACHE_SHARDS_PER_CORE: usize = 64;
 // Account for the `Bytes` handle kept in the cache entry in addition to its
 // payload.
-const BLOCK_CACHE_VALUE_SIZE: usize = std::mem::size_of::<Bytes>();
+const BLOCK_CACHE_VALUE_SIZE: usize = std::mem::size_of::<CacheItem>();
 
 #[inline]
-fn block_weight(_k: &BlockCacheKey, v: &Bytes) -> usize {
-    BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + v.len()
+fn block_weight(_k: &BlockCacheKey, v: &CacheItem) -> usize {
+    BLOCK_CACHE_KEY_SIZE
+        + BLOCK_CACHE_VALUE_SIZE
+        + v.size()
 }
 
 #[repr(u8)]
@@ -1036,10 +1038,27 @@ pub enum BlockCacheType {
 }
 
 #[derive(Clone)]
+enum CacheItem {
+    Block(Bytes),
+    Filter(Arc<BinaryFuse8>),
+}
+
+impl CacheItem {
+    fn size(&self) -> usize {
+        match self {
+            CacheItem::Block(bytes) => bytes.len(),
+            CacheItem::Filter(filter) => {
+                std::mem::size_of::<BinaryFuse8>() + filter.fingerprints.len()
+            },
+        }
+    }
+}
+
+#[derive(Clone)]
 pub enum BlockCache {
     /// Quick cache implementation, which uses a synchronous cache for storing
     /// blocks.
-    Quick(Arc<quick_cache::sync::Cache<BlockCacheKey, Bytes, BlockWeighter>>),
+    Quick(Arc<quick_cache::sync::Cache<BlockCacheKey, CacheItem, BlockWeighter>>),
     /// No caching; all data will be read directly from the source.
     None,
 }
@@ -1076,7 +1095,10 @@ impl BlockCache {
 
     pub fn get(&self, key: &BlockCacheKey) -> Option<Bytes> {
         match self {
-            Self::Quick(cache) => cache.get(key),
+            Self::Quick(cache) => match cache.get(key) {
+                Some(CacheItem::Block(bytes)) => Some(bytes),
+                _ => None,
+            },
             Self::None => None,
         }
     }
@@ -1088,11 +1110,15 @@ impl BlockCache {
     ) -> Result<Bytes> {
         let init = || {
             self.report_cache_miss();
-            init()
+            init().map(CacheItem::Block)
         };
-        match self {
+        let res = match self {
             Self::Quick(cache) => cache.get_or_insert_with(&key, init),
             Self::None => init(),
+        };
+        match res? {
+            CacheItem::Block(bytes) => Ok(bytes),
+            _ => unreachable!(),
         }
     }
 
@@ -1119,11 +1145,15 @@ impl BlockCache {
     ) -> Result<Bytes> {
         let init = async {
             self.report_cache_miss();
-            init.await
+            init.await.map(CacheItem::Block)
         };
-        match self {
+        let res = match self {
             Self::None => init.await,
             Self::Quick(cache) => cache.get_or_insert_async(&key, init).await,
+        };
+        match res? {
+            CacheItem::Block(bytes) => Ok(bytes),
+            _ => unreachable!(),
         }
     }
 
@@ -1183,8 +1213,8 @@ impl BlockCache {
 #[derive(Clone)]
 pub struct BlockWeighter;
 
-impl quick_cache::Weighter<BlockCacheKey, Bytes> for BlockWeighter {
-    fn weight(&self, key: &BlockCacheKey, val: &Bytes) -> u64 {
+impl quick_cache::Weighter<BlockCacheKey, CacheItem> for BlockWeighter {
+    fn weight(&self, key: &BlockCacheKey, val: &CacheItem) -> u64 {
         block_weight(key, val) as u64
     }
 }
@@ -1459,8 +1489,8 @@ mod tests {
     #[test]
     fn test_block_weight_counts_bytes_handle() {
         let key = BlockCacheKey::new(1, 2);
-        let value = Bytes::from_static(b"cached-block");
-        let expected = BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + value.len();
+        let value = CacheItem::Block(Bytes::from_static(b"cached-block"));
+        let expected = BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + value.size();
 
         assert_eq!(block_weight(&key, &value), expected);
         assert_eq!(
