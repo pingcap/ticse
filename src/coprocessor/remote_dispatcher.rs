@@ -3,8 +3,10 @@
 use std::{
     collections::VecDeque,
     fmt::Write,
+    future::Future,
     mem,
     ops::Deref,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicU8, Ordering},
@@ -21,9 +23,10 @@ use kvproto::{
     coprocessor::{KeyRange, Response},
     db9_coprocessor::{Db9DagRequest, Db9ScanKind},
     kvrpcpb::ExecDetailsV2,
+    metapb,
 };
 use protobuf::Message;
-use resource_control::TotalCpuMonitor;
+use resource_control::{CpuTokenHandle, TotalCpuMonitor};
 use security::SecurityManager;
 use tidb_query_common::execute_stats::ExecSummary;
 use tikv_alloc::MemoryTraceGuard;
@@ -55,10 +58,51 @@ const RETRY_MAX_ATTEMPTS: usize = 10;
 const REMOTE_MIN_PAGING_SIZE: u64 = 4096;
 const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
+const COP_WORKER_FAILSAFE_MAX_ATTEMPTS: usize = 5;
 
 const REMOTE_LOAD_STATE_UNDECIDED: u8 = 0;
 const REMOTE_LOAD_STATE_LOCAL_PREFERRED: u8 = 1;
 const REMOTE_LOAD_STATE_REMOTE_ALLOWED: u8 = 2;
+
+#[derive(Clone)]
+pub struct FallbackLocalAdmission {
+    pub(crate) cpu_token_handle: Arc<CpuTokenHandle>,
+    pub(crate) keyspace_id: u32,
+    pub(crate) region_id: u64,
+    pub(crate) peer: Option<metapb::Peer>,
+    pub(crate) estimated_cpu_us: Option<u64>,
+    pub(crate) is_low_priority_dag: bool,
+    pub(crate) resource_publisher: Option<Arc<dyn resource_control::ResourcePublisher>>,
+    pub(crate) resource_debug: bool,
+}
+
+pub(crate) type FallbackAdmissionFuture =
+    Pin<Box<dyn Future<Output = Result<Option<FallbackLocalAdmission>>> + Send>>;
+pub(crate) type FallbackAdmission = Box<dyn FnOnce() -> FallbackAdmissionFuture + Send>;
+
+fn map_remote_http_error(status: StatusCode, msg: String) -> Error {
+    if matches!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::GATEWAY_TIMEOUT
+    ) {
+        Error::RemoteServiceUnavailable(msg)
+    } else {
+        Error::Other(msg)
+    }
+}
+
+pub(crate) fn remote_cop_request_tag(snap: &SnapAccess, req_ctx: &ReqContext) -> String {
+    format!(
+        "ks{}:{}:{}:{}",
+        snap.get_keyspace_id(),
+        snap.get_id(),
+        snap.get_version(),
+        req_ctx.txn_start_ts.into_inner()
+    )
+}
 
 #[derive(Default, Debug)]
 pub struct RemoteRequest {
@@ -98,11 +142,7 @@ pub async fn remote_request(
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
                 if !status.is_success() && !is_pb_resp {
                     let msg = String::from_utf8_lossy(body.chunk()).to_string();
-                    let err = if status == StatusCode::SERVICE_UNAVAILABLE {
-                        Error::RemoteServiceUnavailable(msg)
-                    } else {
-                        Error::Other(msg)
-                    };
+                    let err = map_remote_http_error(status, msg);
                     return Err(err);
                 }
                 Ok(body.to_vec())
@@ -437,7 +477,6 @@ pub(crate) fn try_remote_dag_handler(
     let worker_addr = remote_ctx
         .cop_worker_provider
         .get(snap.get_keyspace_id(), start_ts)?;
-    let keyspace_id = snap.get_keyspace_id();
     let kv_cfg = remote_ctx.kvengine_config.value();
     let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
     for ran in &req_ctx.ranges {
@@ -464,13 +503,7 @@ pub(crate) fn try_remote_dag_handler(
         return None;
     }
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
-    let tag = format!(
-        "ks{}:{}:{}:{}",
-        keyspace_id,
-        snap.get_id(),
-        snap.get_version(),
-        req_ctx.txn_start_ts.into_inner()
-    );
+    let tag = remote_cop_request_tag(&snap, req_ctx);
     info!(
         "{} {} send remote coprocessor blocks_size:{} ranges:{}",
         tag,
@@ -509,7 +542,6 @@ pub(crate) fn try_remote_db9_handler(
     let worker_addr = remote_ctx
         .cop_worker_provider
         .get(snap.get_keyspace_id(), start_ts)?;
-    let keyspace_id = snap.get_keyspace_id();
     let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
     for ran in &req_ctx.ranges {
         let start = Bytes::copy_from_slice(&ran.start);
@@ -536,13 +568,7 @@ pub(crate) fn try_remote_db9_handler(
         return None;
     }
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
-    let tag = format!(
-        "ks{}:{}:{}:{}",
-        keyspace_id,
-        snap.get_id(),
-        snap.get_version(),
-        req_ctx.txn_start_ts.into_inner()
-    );
+    let tag = remote_cop_request_tag(&snap, req_ctx);
     info!(
         "{} send remote db9 coprocessor blocks_size:{} ranges:{}",
         tag,
@@ -726,6 +752,171 @@ pub(crate) fn estimate_remote_db9_dispatch_extra_bytes(
     estimate_remote_dispatch_extra_bytes(req_ctx, db9.compute_size() as usize)
 }
 
+/// Remote-then-local fail-safe wrapper for remote DAG offload.
+pub(crate) struct RemoteThenLocalFallbackDagHandler {
+    remote: Box<dyn RequestHandler>,
+    local: Option<Box<dyn RequestHandler>>,
+    local_builder: Option<Box<dyn FnOnce() -> Result<Box<dyn RequestHandler>> + Send>>,
+    fallback_admission: Option<FallbackAdmission>,
+    remote_tag: String,
+}
+
+impl RemoteThenLocalFallbackDagHandler {
+    pub(crate) fn new(
+        remote: Box<dyn RequestHandler>,
+        local_builder: Box<dyn FnOnce() -> Result<Box<dyn RequestHandler>> + Send>,
+        fallback_admission: Option<FallbackAdmission>,
+        remote_tag: String,
+    ) -> Self {
+        Self {
+            remote,
+            local: None,
+            local_builder: Some(local_builder),
+            fallback_admission,
+            remote_tag,
+        }
+    }
+
+    fn set_tracker_is_remote(is_remote: bool) {
+        ::tracker::with_tls_tracker(|tracker| {
+            tracker.req_info.is_remote = is_remote;
+        });
+    }
+
+    fn build_local(&mut self) -> Result<&mut Box<dyn RequestHandler>> {
+        if self.local.is_none() {
+            let builder = self
+                .local_builder
+                .take()
+                .ok_or_else(|| Error::Other("missing local builder".to_owned()))?;
+            self.local = Some(builder()?);
+        }
+        Ok(self.local.as_mut().unwrap())
+    }
+
+    async fn run_fallback_admission(&mut self) -> Result<Option<FallbackLocalAdmission>> {
+        match self.fallback_admission.take() {
+            Some(admission) => admission().await,
+            None => Ok(None),
+        }
+    }
+
+    async fn handle_local_request(
+        admission: Option<FallbackLocalAdmission>,
+        local: &mut dyn RequestHandler,
+    ) -> Result<MemoryTraceGuard<Response>> {
+        let Some(admission) = admission else {
+            return local.handle_request().await;
+        };
+
+        let cpu_metrics_ctx = crate::coprocessor::endpoint::CpuThrottleMetricsContext {
+            keyspace_id: admission.keyspace_id,
+            region_id: admission.region_id,
+            peer: admission.peer,
+            request_type: ::tracker::RequestType::CoprocessorDag,
+            is_remote: false,
+            is_low_priority_dag: admission.is_low_priority_dag,
+            estimated_cpu_us: admission.estimated_cpu_us,
+            resource_publisher: admission.resource_publisher,
+            resource_debug: admission.resource_debug,
+        };
+        let runtime_check_handle = crate::coprocessor::endpoint::prepare_cpu_token_runtime_check(
+            local,
+            Some(admission.cpu_token_handle.clone()),
+            cpu_metrics_ctx.resource_debug,
+            cpu_metrics_ctx.keyspace_id,
+            cpu_metrics_ctx.region_id,
+        );
+        let (cpu_time, result) = crate::coprocessor::endpoint::run_with_cpu_token_check(
+            local.handle_request(),
+            None,
+            runtime_check_handle,
+            cpu_metrics_ctx.resource_debug,
+            cpu_metrics_ctx.keyspace_id,
+            cpu_metrics_ctx.region_id,
+        )
+        .await?;
+        crate::coprocessor::endpoint::finalize_cpu_throttle_metrics(
+            &cpu_metrics_ctx,
+            &admission.cpu_token_handle,
+            cpu_time,
+        );
+        result
+    }
+}
+
+#[async_trait]
+impl RequestHandler for RemoteThenLocalFallbackDagHandler {
+    async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+        if let Some(local) = self.local.as_mut() {
+            Self::set_tracker_is_remote(false);
+            return local.handle_request().await;
+        }
+
+        match self.remote.handle_request().await {
+            Ok(resp) => Ok(resp),
+            Err(err @ Error::RemoteNetwork(_) | err @ Error::RemoteServiceUnavailable(_)) => {
+                Self::set_tracker_is_remote(false);
+                warn!(
+                    "{} remote cop-worker offload failed; fall back to local",
+                    self.remote_tag;
+                    "err" => ?err
+                );
+                let admission = self.run_fallback_admission().await?;
+                let local = self.build_local()?;
+                Self::handle_local_request(admission, local.as_mut()).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn handle_streaming_request(&mut self) -> Result<(Option<Response>, bool)> {
+        Self::set_tracker_is_remote(false);
+        let local = self.build_local()?;
+        local.handle_streaming_request().await
+    }
+
+    fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
+        if let Some(local) = self.local.as_mut() {
+            local.collect_scan_statistics(dest);
+        } else {
+            self.remote.collect_scan_statistics(dest);
+        }
+    }
+
+    fn collect_scan_summary(&mut self, dest: &mut ExecSummary) {
+        if let Some(local) = self.local.as_mut() {
+            local.collect_scan_summary(dest);
+        } else {
+            self.remote.collect_scan_summary(dest);
+        }
+    }
+
+    fn collect_executor_inputs(&self, dest: &mut kvproto::kvrpcpb::ExecutorInputs) {
+        if let Some(local) = self.local.as_ref() {
+            local.collect_executor_inputs(dest);
+        } else {
+            self.remote.collect_executor_inputs(dest);
+        }
+    }
+
+    fn collect_executor_iterations(&self) -> u64 {
+        if let Some(local) = self.local.as_ref() {
+            local.collect_executor_iterations()
+        } else {
+            self.remote.collect_executor_iterations()
+        }
+    }
+
+    fn set_ru_v2_metrics(&mut self, ru_v2: &mut kvproto::kvrpcpb::Ruv2, resp_bytes: u64) {
+        if let Some(local) = self.local.as_mut() {
+            local.set_ru_v2_metrics(ru_v2, resp_bytes);
+        } else {
+            self.remote.set_ru_v2_metrics(ru_v2, resp_bytes);
+        }
+    }
+}
+
 fn is_index_full_scan(dag: &DagRequest) -> bool {
     let executors = dag.get_executors();
     executors.len() == 1 && executors[0].get_tp() == ExecType::TypeIndexScan
@@ -793,8 +984,12 @@ impl RemoteDagDispatcher {
         );
         let req_body = Bytes::from(req_body);
 
-        let mut backoff = ExponentialBackoff::new(RETRY_BASE_DELAY, RETRY_MAX_DELAY, usize::MAX);
-        loop {
+        let mut backoff = ExponentialBackoff::new(
+            RETRY_BASE_DELAY,
+            RETRY_MAX_DELAY,
+            COP_WORKER_FAILSAFE_MAX_ATTEMPTS.saturating_sub(1),
+        );
+        for attempt in 1..=COP_WORKER_FAILSAFE_MAX_ATTEMPTS {
             match remote_request(
                 &self.remote_ctx,
                 &self.worker_addr,
@@ -809,24 +1004,24 @@ impl RemoteDagDispatcher {
                     let dur_left: Duration =
                         deadline.check().map_err(|_| Error::DeadlineExceeded)?;
 
-                    warn!(
-                        "{} dispatch remote coprocessor error {:?}, attempts {}, {:?} until deadline",
-                        self.tag,
-                        err,
-                        backoff.current_attempts(),
-                        dur_left,
+                    debug!(
+                        "{} dispatch remote coprocessor error {:?}, attempt {}/{}, {:?} until deadline",
+                        self.tag, err, attempt, COP_WORKER_FAILSAFE_MAX_ATTEMPTS, dur_left,
                     );
-                    if let Ok(delay) = backoff.next_delay() {
-                        sleep_async(delay).await;
-                    } else {
-                        // Should not reach here. But still handle the error for safety.
-                        error!("{} dispatch remote coprocessor: retry limit exceeded", self.tag; "backoff" => ?backoff);
+                    if attempt >= COP_WORKER_FAILSAFE_MAX_ATTEMPTS {
                         return Err(err);
+                    }
+                    if let Ok(delay) = backoff.next_delay() {
+                        if dur_left <= delay {
+                            continue;
+                        }
+                        sleep_async(delay).await;
                     }
                 }
                 Err(err) => return Err(err),
             }
         }
+        unreachable!()
     }
 }
 
@@ -1113,7 +1308,13 @@ pub fn decode_remote_cop_request(body: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, thread::sleep};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        thread::sleep,
+    };
 
     use codec::number::NumberEncoder;
     use resource_control::{
@@ -1125,6 +1326,188 @@ mod tests {
     use tipb::{Expr, ScalarFuncSig};
 
     use super::*;
+
+    struct OkRequestHandler {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl RequestHandler for OkRequestHandler {
+        async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(MEMTRACE_ROOT.trace_guard(Response::default(), 0))
+        }
+
+        async fn handle_streaming_request(&mut self) -> Result<(Option<Response>, bool)> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok((Some(Response::default()), false))
+        }
+    }
+
+    struct ErrRequestHandler {
+        calls: Arc<AtomicUsize>,
+        err: Error,
+    }
+
+    #[async_trait]
+    impl RequestHandler for ErrRequestHandler {
+        async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(self.err.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_remote_then_local_fallback_no_local_build_on_success() {
+        let remote_calls = Arc::new(AtomicUsize::new(0));
+        let local_builds = Arc::new(AtomicUsize::new(0));
+        let local_calls = Arc::new(AtomicUsize::new(0));
+
+        let remote = Box::new(OkRequestHandler {
+            calls: remote_calls.clone(),
+        });
+        let local_builder = {
+            let local_builds = local_builds.clone();
+            let local_calls = local_calls.clone();
+            Box::new(move || {
+                local_builds.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(OkRequestHandler { calls: local_calls }) as _)
+            })
+        };
+
+        let mut handler = RemoteThenLocalFallbackDagHandler::new(
+            remote,
+            local_builder,
+            None,
+            "ks1:1:1:1".to_owned(),
+        );
+        handler.handle_request().await.unwrap();
+
+        assert_eq!(remote_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(local_builds.load(Ordering::SeqCst), 0);
+        assert_eq!(local_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_remote_then_local_fallback_caches_local() {
+        let remote_calls = Arc::new(AtomicUsize::new(0));
+        let local_builds = Arc::new(AtomicUsize::new(0));
+        let local_calls = Arc::new(AtomicUsize::new(0));
+
+        let remote = Box::new(ErrRequestHandler {
+            calls: remote_calls.clone(),
+            err: Error::RemoteNetwork("mock network error".to_string()),
+        });
+        let local_builder = {
+            let local_builds = local_builds.clone();
+            let local_calls = local_calls.clone();
+            Box::new(move || {
+                local_builds.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(OkRequestHandler { calls: local_calls }) as _)
+            })
+        };
+
+        let mut handler = RemoteThenLocalFallbackDagHandler::new(
+            remote,
+            local_builder,
+            None,
+            "ks1:1:1:1".to_owned(),
+        );
+        handler.handle_request().await.unwrap();
+
+        assert_eq!(remote_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(local_builds.load(Ordering::SeqCst), 1);
+        assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+
+        handler.handle_request().await.unwrap();
+        assert_eq!(remote_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(local_builds.load(Ordering::SeqCst), 1);
+        assert_eq!(local_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_remote_then_local_fallback_passthrough_other_error() {
+        let remote_calls = Arc::new(AtomicUsize::new(0));
+        let local_builds = Arc::new(AtomicUsize::new(0));
+
+        let remote = Box::new(ErrRequestHandler {
+            calls: remote_calls.clone(),
+            err: Error::Other("mock other error".to_string()),
+        });
+        let local_builder = {
+            let local_builds = local_builds.clone();
+            Box::new(move || {
+                local_builds.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(OkRequestHandler {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                }) as _)
+            })
+        };
+
+        let mut handler = RemoteThenLocalFallbackDagHandler::new(
+            remote,
+            local_builder,
+            None,
+            "ks1:1:1:1".to_owned(),
+        );
+        let err = handler.handle_request().await.unwrap_err();
+        assert!(matches!(err, Error::Other(_)));
+
+        assert_eq!(remote_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(local_builds.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_remote_then_local_fallback_streaming_always_local() {
+        let remote_calls = Arc::new(AtomicUsize::new(0));
+        let local_builds = Arc::new(AtomicUsize::new(0));
+        let local_calls = Arc::new(AtomicUsize::new(0));
+
+        let remote = Box::new(OkRequestHandler {
+            calls: remote_calls.clone(),
+        });
+        let local_builder = {
+            let local_builds = local_builds.clone();
+            let local_calls = local_calls.clone();
+            Box::new(move || {
+                local_builds.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(OkRequestHandler { calls: local_calls }) as _)
+            })
+        };
+
+        let mut handler = RemoteThenLocalFallbackDagHandler::new(
+            remote,
+            local_builder,
+            None,
+            "ks1:1:1:1".to_owned(),
+        );
+        handler.handle_streaming_request().await.unwrap();
+        handler.handle_streaming_request().await.unwrap();
+
+        assert_eq!(remote_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(local_builds.load(Ordering::SeqCst), 1);
+        assert_eq!(local_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_map_remote_http_error() {
+        assert!(matches!(
+            map_remote_http_error(StatusCode::INTERNAL_SERVER_ERROR, "internal".to_owned()),
+            Error::RemoteServiceUnavailable(_)
+        ));
+        assert!(matches!(
+            map_remote_http_error(StatusCode::BAD_GATEWAY, "bad gateway".to_owned()),
+            Error::RemoteServiceUnavailable(_)
+        ));
+        assert!(matches!(
+            map_remote_http_error(StatusCode::GATEWAY_TIMEOUT, "gateway timeout".to_owned()),
+            Error::RemoteServiceUnavailable(_)
+        ));
+        assert!(matches!(
+            map_remote_http_error(StatusCode::BAD_REQUEST, "bad request".to_owned()),
+            Error::Other(_)
+        ));
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn test_kvengine_cfg(
