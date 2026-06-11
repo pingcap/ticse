@@ -486,7 +486,7 @@ fn test_tombstone_check_tick_triggers_tombstone_l0_compaction() {
     );
     kv.update_cluster_gc_states_cache(gc_states);
 
-    // The tombstone tick finds the tombstone-dense L0 candidate and fires a
+    // The tombstone tick finds the tombstone L0 candidate and fires a
     // tombstone-driven L0 compaction; with the safe point past the deletes
     // the rewrite drops both the deleted puts and the tombstones.
     must_wait(
@@ -499,7 +499,7 @@ fn test_tombstone_check_tick_triggers_tombstone_l0_compaction() {
         10,
         || {
             format!(
-                "tombstone-dense L0 not cleared, l0_table_count={}",
+                "tombstone candidate L0 not cleared, l0_table_count={}",
                 kv.get_shard_stat(region_id).l0_table_count
             )
         },

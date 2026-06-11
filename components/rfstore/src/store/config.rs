@@ -508,7 +508,7 @@ pub struct Config {
     //  - compaction to gc tombstone
     pub maintenance_tick_interval: ReadableDuration,
 
-    /// Interval of the leader-side tick that scans for tombstone-dense SSTs
+    /// Interval of the leader-side tick that scans for tombstone candidate SSTs
     /// and enqueues a tombstone-driven compaction.
     pub tombstone_compaction_check_tick_interval: ReadableDuration,
 

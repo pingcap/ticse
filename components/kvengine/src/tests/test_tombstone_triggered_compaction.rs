@@ -267,7 +267,7 @@ fn run_compact(
 // ---------------------------------------------------------------------------
 
 #[test]
-fn test_tombstone_dense_level_basic() {
+fn test_tombstone_candidate_level_basic() {
     let engine = new_engine_with_ratio(0.3);
     // Candidate at L2 with ~50% tombstones, max_ts below safe point.
     let tombstone_candidate = build_sst_with_tombs(&engine, 101, 0, 200, 50, 2);
@@ -291,7 +291,7 @@ fn test_tombstone_dense_level_basic() {
 }
 
 #[test]
-fn test_tombstone_dense_level_hits_when_lower_empty() {
+fn test_tombstone_candidate_level_hits_when_lower_empty() {
     let engine = new_engine_with_ratio(0.3);
     // A tombstone-heavy L2 SST with no L3 overlap must still hit; the picker
     // side skips move-down so the merge actually drops tombstones.
@@ -307,7 +307,7 @@ fn test_tombstone_dense_level_hits_when_lower_empty() {
 }
 
 #[test]
-fn test_tombstone_dense_level_skips_when_max_ts_too_new() {
+fn test_tombstone_candidate_level_skips_when_max_ts_too_new() {
     let engine = new_engine_with_ratio(0.3);
     // max_ts=200 > gc_safe_point=100.
     let tombstone_candidate = build_sst_with_tombs(&engine, 110, 0, 200, 200, 2);
@@ -327,7 +327,7 @@ fn test_tombstone_dense_level_skips_when_max_ts_too_new() {
 }
 
 #[test]
-fn test_tombstone_dense_level_skips_when_ratio_below_threshold() {
+fn test_tombstone_candidate_level_skips_when_ratio_below_threshold() {
     // Demand 40% — candidate has 25% tombstones (tomb_every=4).
     let engine = new_engine_with_ratio(0.4);
     let tombstone_candidate = build_sst_with_tombs(&engine, 120, 0, 400, 50, 4);
@@ -347,7 +347,7 @@ fn test_tombstone_dense_level_skips_when_ratio_below_threshold() {
 }
 
 #[test]
-fn test_tombstone_dense_level_overlap_bloat_skip() {
+fn test_tombstone_candidate_level_overlap_bloat_skip() {
     let engine = new_engine_with_ratio(0.3);
     // Tiny candidate vs huge overlapping lower SSTs exceeds the overlap ratio
     // bound.
@@ -368,7 +368,7 @@ fn test_tombstone_dense_level_overlap_bloat_skip() {
 }
 
 #[test]
-fn test_tombstone_dense_level_skips_when_candidate_overlaps_only_with_huge_lower() {
+fn test_tombstone_candidate_level_skips_when_candidate_overlaps_only_with_huge_lower() {
     let engine = new_engine_with_ratio(0.3);
     // 100% tombstone candidate passes the max_ts and ratio gates, so only the
     // overlap-bloat gate can be the skip reason.
@@ -389,9 +389,9 @@ fn test_tombstone_dense_level_skips_when_candidate_overlaps_only_with_huge_lower
 }
 
 #[test]
-fn test_tombstone_dense_level_prefers_deepest_level() {
+fn test_tombstone_candidate_level_prefers_deepest_level() {
     let engine = new_engine_with_ratio(0.3);
-    // Dense files at both L1 (100%) and L2 (50%): the deepest level wins
+    // Candidates at both L1 (100%) and L2 (50%): the deepest level wins
     // even with a lower ratio, so files closest to the last level are
     // cleared first.
     let tombstone_candidate_l1 = build_sst_with_tombs(&engine, 140, 0, 200, 50, 1);
@@ -412,14 +412,14 @@ fn test_tombstone_dense_level_prefers_deepest_level() {
         .unwrap()
         .find_tombstone_candidate_level(100)
         .expect("expected hit");
-    assert_eq!(level, 2, "deepest dense level wins");
+    assert_eq!(level, 2, "deepest candidate level wins");
     assert!(tombs_ratio >= 0.3);
 }
 
 #[test]
-fn test_tombstone_dense_level_finds_dense_l1() {
+fn test_tombstone_candidate_level_finds_l1_candidate() {
     let engine = new_engine_with_ratio(0.3);
-    // Dense file at L1 with clean L2/L3: L1 is scanned too (the lv2plus
+    // A candidate at L1 with clean L2/L3: L1 is scanned too (the lv2plus
     // counter is zero here, narrowing the scan to exactly L1) so the
     // move-down path can drain it.
     let tombstone_candidate_l1 = build_sst_with_tombs(&engine, 144, 0, 200, 50, 1);
@@ -444,7 +444,7 @@ fn test_tombstone_dense_level_finds_dense_l1() {
 }
 
 #[test]
-fn test_tombstone_dense_level_hits_last_level() {
+fn test_tombstone_candidate_level_hits_last_level() {
     let engine = new_engine_with_ratio(0.3);
     let shard = engine.get_shard(1).unwrap();
     let last_level = shard
@@ -470,9 +470,9 @@ fn test_tombstone_dense_level_hits_last_level() {
 }
 
 #[test]
-fn test_tombstone_dense_level_prefers_last_level_over_l2() {
+fn test_tombstone_candidate_level_prefers_last_level_over_l2() {
     let engine = new_engine_with_ratio(0.3);
-    // Dense files at both L2 (100%) and L3 (50%): deepest-first scanning
+    // Candidates at both L2 (100%) and L3 (50%): deepest-first scanning
     // picks the last level even with a lower ratio.
     let tombstone_candidate_l2 = build_sst_with_tombs(&engine, 135, 500, 700, 50, 1);
     let tombstone_candidate_l3 = build_sst_with_tombs(&engine, 136, 0, 200, 50, 2);
@@ -489,7 +489,7 @@ fn test_tombstone_dense_level_prefers_last_level_over_l2() {
         .unwrap()
         .find_tombstone_candidate_level(100)
         .expect("expected hit");
-    assert_eq!(level, 3, "deepest dense level wins");
+    assert_eq!(level, 3, "deepest candidate level wins");
     assert!(
         tombs_ratio >= 0.3 && tombs_ratio < 0.9,
         "L3 tombstone candidate ratio, not L2's"
@@ -497,7 +497,7 @@ fn test_tombstone_dense_level_prefers_last_level_over_l2() {
 }
 
 #[test]
-fn test_tombstone_dense_level_last_level_still_gated_by_max_ts() {
+fn test_tombstone_candidate_level_last_level_still_gated_by_max_ts() {
     let engine = new_engine_with_ratio(0.3);
     // The in-place rewrite drops tombstones outright, so the gc gate must
     // hold at the last level too: max_ts=200 > gc_safe_point=100.
@@ -513,7 +513,7 @@ fn test_tombstone_dense_level_last_level_still_gated_by_max_ts() {
 }
 
 #[test]
-fn test_tombstone_dense_level_no_hit_when_layout_empty() {
+fn test_tombstone_candidate_level_no_hit_when_layout_empty() {
     let engine = new_engine_with_ratio(0.3);
     assert!(
         engine
@@ -553,7 +553,7 @@ fn test_try_set_priority_score_falls_in_expected_range() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn test_tombstone_dense_l0_basic() {
+fn test_tombstone_candidate_l0_basic() {
     let engine = new_engine_with_ratio(0.3);
     // 50% tombstones, max_ts <= safe_point.
     let l0 = build_l0_with_tombs(&engine, 201, 0, 200, 50, 2);
@@ -568,7 +568,7 @@ fn test_tombstone_dense_l0_basic() {
 }
 
 #[test]
-fn test_tombstone_dense_l0_picks_densest_across_files() {
+fn test_tombstone_candidate_l0_picks_highest_ratio_across_files() {
     let engine = new_engine_with_ratio(0.3);
     // Expect the 100% tomb file (id=232) to win.
     let l0_a = build_l0_with_tombs(&engine, 230, 0, 200, 50, 3); // ~33%
@@ -585,7 +585,7 @@ fn test_tombstone_dense_l0_picks_densest_across_files() {
 }
 
 #[test]
-fn test_tombstone_dense_l0_skips_when_max_ts_too_new() {
+fn test_tombstone_candidate_l0_skips_when_max_ts_too_new() {
     let engine = new_engine_with_ratio(0.3);
     // max_ts=200 > gc_safe_point=100.
     let l0 = build_l0_with_tombs(&engine, 210, 0, 200, 200, 2);
@@ -600,7 +600,7 @@ fn test_tombstone_dense_l0_skips_when_max_ts_too_new() {
 }
 
 #[test]
-fn test_tombstone_dense_l0_skips_when_ratio_below_threshold() {
+fn test_tombstone_candidate_l0_skips_when_ratio_below_threshold() {
     let engine = new_engine_with_ratio(0.4);
     // 25% tombstones, below the 40% threshold.
     let l0 = build_l0_with_tombs(&engine, 220, 0, 400, 50, 4);
@@ -615,11 +615,11 @@ fn test_tombstone_dense_l0_skips_when_ratio_below_threshold() {
 }
 
 #[test]
-fn test_tombstone_dense_l0_overlap_bloat_skip() {
+fn test_tombstone_candidate_l0_overlap_bloat_skip() {
     let engine = new_engine_with_ratio(0.3);
-    // 100% tombstone L0 candidate sitting under a huge L1 file: dense inside the
-    // file but spread thin across the keyspace, so the early merge buys
-    // little scan speedup and would pull all that L1 data in.
+    // 100% tombstone L0 candidate sitting under a huge L1 file: its
+    // tombstones are spread thin across the keyspace, so the early merge
+    // buys little scan speedup and would pull all that L1 data in.
     let l0 = build_l0_with_tombs(&engine, 240, 0, 60, 50, 1);
     let l1 = build_huge_lower_ssts(&engine, 241);
     install_layout(&engine, vec![l0], vec![(1, l1)]);
@@ -633,7 +633,7 @@ fn test_tombstone_dense_l0_overlap_bloat_skip() {
 }
 
 #[test]
-fn test_tombstone_dense_l0_hits_with_small_l1_overlap() {
+fn test_tombstone_candidate_l0_hits_with_small_l1_overlap() {
     let engine = new_engine_with_ratio(0.3);
     // A small L1 overlap stays under the gate: the candidate still hits.
     let l0 = build_l0_with_tombs(&engine, 245, 0, 200, 50, 2);
@@ -649,15 +649,15 @@ fn test_tombstone_dense_l0_hits_with_small_l1_overlap() {
 }
 
 #[test]
-fn test_tombstone_dense_l0_skips_unconverted_candidates() {
+fn test_tombstone_candidate_l0_skips_unconverted_candidates() {
     let engine = new_engine_with_ratio(0.3);
-    // The denser file (100%) is unconverted, so the converted 50% file
+    // The higher-ratio file (100%) is unconverted, so the converted 50% file
     // wins: an unconverted candidate would only make the picker bail every tick
     // until conversion finishes.
-    let dense = build_l0_with_tombs(&engine, 250, 0, 200, 50, 1);
-    let less_dense = build_l0_with_tombs(&engine, 251, 1000, 1200, 50, 2);
-    install_layout(&engine, vec![dense.clone(), less_dense], vec![]);
-    mark_unconverted_l0s(&engine, vec![dense]);
+    let unconverted = build_l0_with_tombs(&engine, 250, 0, 200, 50, 1);
+    let converted = build_l0_with_tombs(&engine, 251, 1000, 1200, 50, 2);
+    install_layout(&engine, vec![unconverted.clone(), converted], vec![]);
+    mark_unconverted_l0s(&engine, vec![unconverted]);
     let (file_id, ratio) = engine
         .get_shard(1)
         .unwrap()
@@ -668,11 +668,11 @@ fn test_tombstone_dense_l0_skips_unconverted_candidates() {
 }
 
 #[test]
-fn test_tombstone_dense_l0_none_when_only_unconverted() {
+fn test_tombstone_candidate_l0_none_when_only_unconverted() {
     let engine = new_engine_with_ratio(0.3);
-    let dense = build_l0_with_tombs(&engine, 255, 0, 200, 50, 1);
-    install_layout(&engine, vec![dense.clone()], vec![]);
-    mark_unconverted_l0s(&engine, vec![dense]);
+    let unconverted = build_l0_with_tombs(&engine, 255, 0, 200, 50, 1);
+    install_layout(&engine, vec![unconverted.clone()], vec![]);
+    mark_unconverted_l0s(&engine, vec![unconverted]);
     assert!(
         engine
             .get_shard(1)
@@ -683,7 +683,7 @@ fn test_tombstone_dense_l0_none_when_only_unconverted() {
 }
 
 #[test]
-fn test_tombstone_dense_l0_no_hit_when_empty() {
+fn test_tombstone_candidate_l0_no_hit_when_empty() {
     let engine = new_engine_with_ratio(0.3);
     assert!(
         engine
@@ -863,7 +863,7 @@ fn test_compact_dispatch_tombstone_l1_plus_rewrites_candidate() {
     set_gc_safe_point(&engine, 100);
     let (level, tombs_ratio) = shard
         .find_tombstone_candidate_level(100)
-        .expect("expected tombstone-dense level");
+        .expect("expected tombstone candidate level");
     assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
@@ -944,7 +944,7 @@ fn test_compact_dispatch_tombstone_l0_compacts_candidate_overlap_set() {
     set_gc_safe_point(&engine, 100);
     let (tombstone_candidate_id, ratio) = shard
         .find_tombstone_candidate_l0(100)
-        .expect("expected tombstone-dense L0");
+        .expect("expected tombstone candidate L0");
     assert!(shard.try_set_tombstone_triggered_l0_priority(tombstone_candidate_id, ratio));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
@@ -969,7 +969,7 @@ fn test_compact_dispatch_tombstone_l0_returns_none_when_candidate_gone() {
 #[test]
 fn test_compact_dispatch_tombstone_l0_moves_down_movable_candidate() {
     let engine = new_engine_with_ratio(0.3);
-    // Write-cf-only dense candidate with empty L1: the L0 rewrite keeps
+    // Write-cf-only tombstone candidate with empty L1: the L0 rewrite keeps
     // every tombstone anyway, so the metadata-only move-down reaches the
     // same end state for free and the L1 trigger picks the file up there.
     let candidate = build_split_l0_with_tombs(&engine, 801, 0, 200, 50, 2);
@@ -977,7 +977,7 @@ fn test_compact_dispatch_tombstone_l0_moves_down_movable_candidate() {
     set_gc_safe_point(&engine, 100);
     let (candidate_id, ratio) = shard
         .find_tombstone_candidate_l0(100)
-        .expect("expected tombstone-dense L0");
+        .expect("expected tombstone candidate L0");
     assert_eq!(candidate_id, 801);
     assert!(shard.try_set_tombstone_triggered_l0_priority(candidate_id, ratio));
     let cs = run_compact(&engine, &shard)
@@ -1005,7 +1005,7 @@ fn test_compact_dispatch_tombstone_l0_l1_overlap_falls_back_to_rewrite() {
     set_gc_safe_point(&engine, 100);
     let (candidate_id, ratio) = shard
         .find_tombstone_candidate_l0(100)
-        .expect("expected tombstone-dense L0");
+        .expect("expected tombstone candidate L0");
     assert_eq!(candidate_id, 811);
     assert!(shard.try_set_tombstone_triggered_l0_priority(candidate_id, ratio));
     let cs = run_compact(&engine, &shard)
@@ -1031,7 +1031,7 @@ fn test_compact_dispatch_tombstone_l0_bystander_move_down_not_adopted() {
     set_gc_safe_point(&engine, 100);
     let (candidate_id, ratio) = shard
         .find_tombstone_candidate_l0(100)
-        .expect("expected tombstone-dense L0");
+        .expect("expected tombstone candidate L0");
     assert_eq!(candidate_id, 821);
     assert!(shard.try_set_tombstone_triggered_l0_priority(candidate_id, ratio));
     let cs = run_compact(&engine, &shard)
@@ -1074,7 +1074,7 @@ fn test_compact_dispatch_size_driven_l0_all_path() {
 #[test]
 fn test_compact_dispatch_tombstone_l1_moves_down_when_l2_empty() {
     let engine = new_engine_with_ratio(0.3);
-    // Dense L1 candidate with empty L2: above last_level-1 the tombstone-driven
+    // An L1 candidate with empty L2: above last_level-1 the tombstone-driven
     // trigger takes the metadata-only move-down so the next tick re-picks
     // the file at L2 for the final dropping rewrite.
     let tombstone_candidate = build_sst_with_tombs(&engine, 601, 0, 200, 50, 2);
@@ -1101,7 +1101,7 @@ fn test_compact_dispatch_tombstone_l1_moves_down_when_l2_empty() {
 #[test]
 fn test_compact_dispatch_tombstone_l1_with_l2_overlap_rewrites() {
     let engine = new_engine_with_ratio(0.3);
-    // Dense L1 candidate overlapping an L2 file: move-down is impossible, so the
+    // An L1 candidate overlapping an L2 file: move-down is impossible, so the
     // trigger rewrites L1+L2 into L2. L3 is empty, so the rewrite drops the
     // tombstones right here.
     let tombstone_candidate = build_sst_with_tombs(&engine, 611, 0, 200, 50, 1);
@@ -1250,11 +1250,11 @@ fn test_compact_dispatch_tombstone_last_level_inplace_drops_all_tombstones() {
 #[test]
 fn test_compact_dispatch_tombstone_last_level_single_candidate_no_expansion() {
     let engine = new_engine_with_ratio(0.3);
-    // Two disjoint dense files at the last level: the in-place pick takes
-    // only the densest candidate; the other file waits for the next tick.
-    let dense = build_sst_with_tombs(&engine, 721, 0, 200, 50, 1); // 100%
-    let less_dense = build_sst_with_tombs(&engine, 722, 1000, 1200, 50, 2); // 50%
-    let shard = install_layout(&engine, vec![], vec![(3, vec![dense, less_dense])]);
+    // Two disjoint candidates at the last level: the in-place pick takes
+    // only the highest-ratio one; the other file waits for the next tick.
+    let picked = build_sst_with_tombs(&engine, 721, 0, 200, 50, 1); // 100%
+    let waiting = build_sst_with_tombs(&engine, 722, 1000, 1200, 50, 2); // 50%
+    let shard = install_layout(&engine, vec![], vec![(3, vec![picked, waiting])]);
     set_gc_safe_point(&engine, 100);
     assert!(shard.try_set_tombstone_triggered_l1_plus_priority(3, 1.0));
     let cs = run_compact(&engine, &shard)

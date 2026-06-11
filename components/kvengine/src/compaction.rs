@@ -3809,7 +3809,7 @@ struct L1PlusInputPick {
 pub(crate) enum CompactionPriority {
     L0 {
         score: f64,
-        /// ID of the tombstone-dense L0 file the picker scopes input from.
+        /// ID of the tombstone candidate L0 file the picker scopes input from.
         /// `None` runs the existing all-L0 path.
         #[serde(default)]
         tombstone_candidate: Option<u64>,

@@ -2143,7 +2143,7 @@ impl Shard {
         false
     }
 
-    /// Find a tombstone-dense SST in WRITE_CF levels `1..=last_level`,
+    /// Find a tombstone candidate SST in WRITE_CF levels `1..=last_level`,
     /// deepest level first. Returns `(level_number, max_tombs_ratio)`, or
     /// `None` on no hit. Gates per file: `max_ts <= gc_safe_point`, tombs
     /// ratio `>= compaction_tombs_ratio_per_file`, and above the last level
@@ -2164,6 +2164,8 @@ impl Shard {
         };
         let ratio_threshold = self.opt.compaction_tombs_ratio_per_file();
         let shard_bound = self.data_bound();
+        // Deeper levels rarely trigger size-driven compaction, so tombstones
+        // pile up there; scan deepest first.
         for target_level in (1..=deepest_scan_level).rev() {
             let lh = scf.get_level(target_level);
             let mut max_tombs_ratio = 0.0_f64;
@@ -2245,10 +2247,11 @@ impl Shard {
     }
 
     /// L0 counterpart of `find_tombstone_candidate_level`. Returns `(file_id,
-    /// ratio)` of the densest qualifying L0Table, or `None`. The L1-overlap
-    /// gate skips files whose tombstones spread thin over lots of L1 data:
-    /// little scan benefit for a large merge. Unconverted L0s never qualify;
-    /// the picker would bail on them every tick until conversion finishes.
+    /// ratio)` of the highest-ratio qualifying L0Table, or `None`. The
+    /// L1-overlap gate skips files whose tombstones spread thin over lots
+    /// of L1 data: little scan benefit for a large merge. Unconverted L0s
+    /// never qualify; the picker would bail on them every tick until
+    /// conversion finishes.
     pub fn find_tombstone_candidate_l0(&self, gc_safe_point: u64) -> Option<(u64, f64)> {
         let data = self.get_data();
         let ratio_threshold = self.opt.compaction_tombs_ratio_per_file();
@@ -2294,7 +2297,7 @@ impl Shard {
     }
 
     /// L0 counterpart of `try_set_tombstone_triggered_l1_plus_priority`,
-    /// carrying the dense file's ID for the picker.
+    /// carrying the candidate file's ID for the picker.
     pub fn try_set_tombstone_triggered_l0_priority(
         &self,
         tombstone_candidate_id: u64,
@@ -2312,7 +2315,7 @@ impl Shard {
             });
         }
         info!(
-            "{} trigger tombstone-dense L0 compaction",
+            "{} trigger tombstone candidate L0 compaction",
             self.tag();
             "tombstone_candidate_id" => tombstone_candidate_id,
             "max_tombs_ratio" => max_tombs_ratio,
