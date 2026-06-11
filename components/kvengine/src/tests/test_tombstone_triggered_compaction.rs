@@ -116,6 +116,53 @@ fn build_l0_with_tombs(
         .unwrap()
 }
 
+/// Build a write-cf-only split L0 (the flush-split shape): a plain SST
+/// stamped with a snap version so its footer carries the split-L0 magic,
+/// which is what makes `try_move_down_l0` consider it.
+fn build_split_l0_with_tombs(
+    engine: &TestEngine,
+    id: u64,
+    begin: usize,
+    end: usize,
+    max_ts: u64,
+    tomb_every: usize,
+) -> L0Table {
+    let block_size = engine.opts.table_builder_options.block_size;
+    let comp_tp = engine.opts.table_builder_options.compression_tps[0];
+    let comp_lvl = engine.opts.table_builder_options.compression_lvl;
+    let mut builder = table::sstable::builder::Builder::new(
+        id,
+        block_size,
+        comp_tp,
+        comp_lvl,
+        ChecksumType::Crc32,
+        None,
+    );
+    builder.set_snap_version(max_ts.into());
+    for i in begin..end {
+        let key = engine.key_builder.i_to_inner_key(i);
+        let is_tomb = tomb_every > 0 && i % tomb_every == 0;
+        let val = if is_tomb {
+            table::Value::new_with_meta_version(BIT_DELETE, max_ts, 0, &[])
+        } else {
+            let payload = key.as_ref().repeat(2);
+            table::Value::new_with_meta_version(0, max_ts, 0, &payload)
+        };
+        builder.add(key.as_ref(), &val, None).unwrap();
+    }
+    let mut data_buf = Vec::new();
+    builder.finish(0, &mut data_buf).unwrap();
+    let data = Bytes::from(data_buf);
+    let opts = crate::dfs::Options::default();
+    let fs = engine.fs.as_ref();
+    let runtime = fs.get_runtime();
+    runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
+    let file = Arc::new(InMemFile::new(id, data));
+    L0Table::new(file, BlockCache::None, true, None)
+        .unwrap()
+        .unwrap()
+}
+
 /// Six large disjoint lower-level SSTs whose total size dwarfs a small
 /// candidate, to trip the overlap-bloat gate.
 fn build_huge_lower_ssts(engine: &TestEngine, base_id: u64) -> Vec<SsTable> {
@@ -917,6 +964,84 @@ fn test_compact_dispatch_tombstone_l0_returns_none_when_candidate_gone() {
     // Candidate id 999 no longer exists (compacted away between tick and pick).
     assert!(shard.try_set_tombstone_triggered_l0_priority(999, 0.5));
     assert!(run_compact(&engine, &shard).is_none());
+}
+
+#[test]
+fn test_compact_dispatch_tombstone_l0_moves_down_movable_candidate() {
+    let engine = new_engine_with_ratio(0.3);
+    // Write-cf-only dense candidate with empty L1: the L0 rewrite keeps
+    // every tombstone anyway, so the metadata-only move-down reaches the
+    // same end state for free and the L1 trigger picks the file up there.
+    let candidate = build_split_l0_with_tombs(&engine, 801, 0, 200, 50, 2);
+    let shard = install_layout(&engine, vec![candidate], vec![]);
+    set_gc_safe_point(&engine, 100);
+    let (candidate_id, ratio) = shard
+        .find_tombstone_dense_l0(100)
+        .expect("expected tombstone-dense L0");
+    assert_eq!(candidate_id, 801);
+    assert!(shard.try_set_tombstone_triggered_l0_priority(candidate_id, ratio));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert_eq!(comp.get_level(), 0);
+    assert!(comp.get_top_deletes().contains(&801));
+    // Metadata-only: the same file id is re-created at L1.
+    assert!(
+        comp.get_table_creates()
+            .iter()
+            .any(|t| t.get_id() == 801 && t.get_level() == 1)
+    );
+}
+
+#[test]
+fn test_compact_dispatch_tombstone_l0_l1_overlap_falls_back_to_rewrite() {
+    let engine = new_engine_with_ratio(0.3);
+    // The split candidate sits on overlapping L1 data: not movable, so the
+    // trigger falls back to the rewrite that merges the L1 overlap in.
+    let candidate = build_split_l0_with_tombs(&engine, 811, 0, 200, 50, 2);
+    let l1 = build_sst_with_tombs(&engine, 812, 0, 20, 40, 0);
+    let shard = install_layout(&engine, vec![candidate], vec![(1, vec![l1])]);
+    set_gc_safe_point(&engine, 100);
+    let (candidate_id, ratio) = shard
+        .find_tombstone_dense_l0(100)
+        .expect("expected tombstone-dense L0");
+    assert_eq!(candidate_id, 811);
+    assert!(shard.try_set_tombstone_triggered_l0_priority(candidate_id, ratio));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().contains(&811));
+    assert!(comp.get_bottom_deletes().contains(&812));
+    // Rewritten, not moved: no output reuses the candidate id.
+    assert!(comp.get_table_creates().iter().all(|t| t.get_id() != 811));
+}
+
+#[test]
+fn test_compact_dispatch_tombstone_l0_bystander_move_down_not_adopted() {
+    let engine = new_engine_with_ratio(0.3);
+    // The candidate is pinned by L1 overlap while a distant split L0 is
+    // movable: the trigger must not spend the round moving the bystander —
+    // the candidate's rewrite runs instead.
+    let candidate = build_split_l0_with_tombs(&engine, 821, 0, 200, 50, 2);
+    let bystander = build_split_l0_with_tombs(&engine, 822, 5000, 5100, 60, 0);
+    let l1 = build_sst_with_tombs(&engine, 823, 0, 20, 40, 0);
+    let shard = install_layout(&engine, vec![candidate, bystander], vec![(1, vec![l1])]);
+    set_gc_safe_point(&engine, 100);
+    let (candidate_id, ratio) = shard
+        .find_tombstone_dense_l0(100)
+        .expect("expected tombstone-dense L0");
+    assert_eq!(candidate_id, 821);
+    assert!(shard.try_set_tombstone_triggered_l0_priority(candidate_id, ratio));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    // Rewrite of the candidate, not a move-down of the bystander.
+    assert!(comp.get_top_deletes().contains(&821));
+    assert!(!comp.get_top_deletes().contains(&822));
+    assert!(comp.get_table_creates().iter().all(|t| t.get_id() != 821));
 }
 
 #[test]

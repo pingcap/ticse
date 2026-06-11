@@ -2017,13 +2017,22 @@ impl Engine {
             info!("{} zero L0 tables", tag);
             return None;
         }
-        // Move-down is metadata-only: the tombstone candidate's tombstones would slide
-        // to L1 undropped, so skip it for tombstone-driven triggers.
-        if tombstone_candidate.is_none() {
-            if let Some(res) = self.try_move_down_l0(shard, &data) {
+        // The L0 rewrite keeps every tombstone anyway (`l0_compact` hardcodes
+        // keep_latest_obsolete_tombstone), so for a movable tombstone
+        // candidate the metadata-only move-down reaches the same end state
+        // for free; the tick scans every level, so the moved file is
+        // re-picked at L1 and keeps descending until the level where its
+        // tombstones actually drop.
+        if let Some(res) = self.try_move_down_l0(shard, &data) {
+            let candidate_moved = tombstone_candidate
+                .is_none_or(|id| res.get_compaction().get_top_deletes().contains(&id));
+            if candidate_moved {
                 info!("{} move down l0", tag);
                 return Some(Ok(res));
             }
+            // The candidate itself is not movable (multi-CF file, older
+            // overlap below, or L1 overlap): drop the metadata-only change
+            // set and run the rewrite on the candidate instead.
         }
         let unconverted_l0s: HashSet<u64> = data.get_unconverted_l0s().iter().cloned().collect();
         let l0_input_indices =
