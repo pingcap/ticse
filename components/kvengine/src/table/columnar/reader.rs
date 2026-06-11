@@ -2653,6 +2653,15 @@ impl ColumnarPackCleanReader {
             let table_meta = file.try_get_table(self.schema.table_id)?;
             let file_reader = file.get_file();
             let mut ranges = vec![];
+            // Prefetching happens before the caller binds an exact handle range,
+            // so we do not yet know whether a later pack will read through the
+            // clean path or fall back to the bounded MVCC reader. Always include
+            // handle/version segments to avoid regressing mixed clean/normal IA
+            // scans, especially for empty projections.
+            let (start_off, _) = table_meta.handle_column.pack_offsets.get(0);
+            ranges.push((start_off as u64, start_off as u64 + 1));
+            let (start_off, _) = table_meta.version_column.pack_offsets.get(0);
+            ranges.push((start_off as u64, start_off as u64 + 1));
             for col in &self.schema.columns {
                 let col_id = col.get_column_id() as i32;
                 if let Some(col_meta) = table_meta.columns.get(&col_id) {
@@ -3376,6 +3385,9 @@ fn append_dummy_handle_versions(schema: &Schema, block: &mut Block, rows: usize)
     if rows == 0 {
         return;
     }
+    // These buffers only preserve row-count/alignment for clean packs. They are
+    // not real MVCC data and must never be used as observable handle/version
+    // output; pack clean read is gated so projected output excludes them.
     let int_zero = 0_i64.to_le_bytes();
     if schema.is_common_handle() {
         block.handles.append_const_value(&[], false, rows);

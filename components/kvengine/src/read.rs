@@ -1808,6 +1808,9 @@ impl SnapAccessCore {
                     .iter()
                     .any(|file| file.has_table(schema_to_read.table_id))
         });
+        // Pack clean read skips real handle/version packs and fills internal
+        // placeholder buffers instead. Only enable it when the projection does
+        // not expose handle, pk_handle or version.
         if readers.is_empty()
             && !has_non_l2_columnar
             && ann_query.is_none()
@@ -3320,6 +3323,10 @@ struct BlockResult {
 impl BlockResult {
     fn new(read_count: usize, reader: &mut CloudColumnarReader) -> Self {
         let schema = reader.schema.clone();
+        // The concurrent cloud-columnar path keeps these buffers in the block
+        // result for existing plumbing. When pack clean read is selected they
+        // may contain internal placeholders, which is safe because that path is
+        // only enabled when the projection excludes handle/pk_handle/version.
         let handle_data = reader.ffi_read_handle();
         let version_data = reader.ffi_read_version();
         let mut columns = HashMap::with_capacity(schema.columns.len());
