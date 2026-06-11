@@ -2025,10 +2025,9 @@ impl Engine {
                 biggest = l0.biggest();
             }
             l0_tbls.push(l0.id());
-            let min_blob_size_bytes =
-                l0.entries() * self.opts.blob_table_build_options.min_blob_size as u64;
-            if l0.size() > min_blob_size_bytes {
-                estimated_blob_size += l0.size() - min_blob_size_bytes;
+            if l0.size() > l0.entries() * self.opts.blob_table_build_options.min_blob_size as u64 {
+                estimated_blob_size += l0.size()
+                    - l0.entries() * self.opts.blob_table_build_options.min_blob_size as u64;
             }
             total_size += l0.size();
         }
