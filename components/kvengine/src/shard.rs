@@ -2249,7 +2249,7 @@ impl Shard {
     /// gate skips files whose tombstones spread thin over lots of L1 data:
     /// little scan benefit for a large merge. Unconverted L0s never qualify;
     /// the picker would bail on them every tick until conversion finishes.
-    pub fn find_tombstone_dense_l0(&self, gc_safe_point: u64) -> Option<(u64, f64)> {
+    pub fn find_tombstone_candidate_l0(&self, gc_safe_point: u64) -> Option<(u64, f64)> {
         let data = self.get_data();
         let ratio_threshold = self.opt.compaction_tombs_ratio_per_file();
         let l1_tables = &data.get_cf(WRITE_CF).get_level(1).tables;

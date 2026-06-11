@@ -3412,7 +3412,7 @@ impl<'a> PeerMsgHandler<'a> {
             let set = shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio);
             Some((set, tombs_ratio))
         } else if let Some((tombstone_candidate_id, max_tombs_ratio)) =
-            shard.find_tombstone_dense_l0(gc_safe_point)
+            shard.find_tombstone_candidate_l0(gc_safe_point)
         {
             let set = shard
                 .try_set_tombstone_triggered_l0_priority(tombstone_candidate_id, max_tombs_ratio);

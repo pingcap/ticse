@@ -1,8 +1,8 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 //! Unit tests for the tombstone-triggered compaction triggers
-//! (`find_tombstone_candidate_level` / `find_tombstone_dense_l0`), the L0 input
-//! picker (`pick_tombstone_l0_input_indices`), and dispatch through
+//! (`find_tombstone_candidate_level` / `find_tombstone_candidate_l0`), the L0
+//! input picker (`pick_tombstone_l0_input_indices`), and dispatch through
 //! `Engine::compact`.
 
 use std::{
@@ -549,7 +549,7 @@ fn test_try_set_priority_score_falls_in_expected_range() {
 }
 
 // ---------------------------------------------------------------------------
-// L0 trigger: find_tombstone_dense_l0 and priority setter
+// L0 trigger: find_tombstone_candidate_l0 and priority setter
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -561,7 +561,7 @@ fn test_tombstone_dense_l0_basic() {
     let (file_id, ratio) = engine
         .get_shard(1)
         .unwrap()
-        .find_tombstone_dense_l0(100)
+        .find_tombstone_candidate_l0(100)
         .expect("expected L0 tombstone hit");
     assert_eq!(file_id, 201);
     assert!(ratio >= 0.3);
@@ -578,7 +578,7 @@ fn test_tombstone_dense_l0_picks_densest_across_files() {
     let (file_id, ratio) = engine
         .get_shard(1)
         .unwrap()
-        .find_tombstone_dense_l0(100)
+        .find_tombstone_candidate_l0(100)
         .expect("expected hit");
     assert_eq!(file_id, 232);
     assert!(ratio > 0.9);
@@ -594,7 +594,7 @@ fn test_tombstone_dense_l0_skips_when_max_ts_too_new() {
         engine
             .get_shard(1)
             .unwrap()
-            .find_tombstone_dense_l0(100)
+            .find_tombstone_candidate_l0(100)
             .is_none()
     );
 }
@@ -609,7 +609,7 @@ fn test_tombstone_dense_l0_skips_when_ratio_below_threshold() {
         engine
             .get_shard(1)
             .unwrap()
-            .find_tombstone_dense_l0(100)
+            .find_tombstone_candidate_l0(100)
             .is_none()
     );
 }
@@ -627,7 +627,7 @@ fn test_tombstone_dense_l0_overlap_bloat_skip() {
         engine
             .get_shard(1)
             .unwrap()
-            .find_tombstone_dense_l0(100)
+            .find_tombstone_candidate_l0(100)
             .is_none()
     );
 }
@@ -642,7 +642,7 @@ fn test_tombstone_dense_l0_hits_with_small_l1_overlap() {
     let (file_id, ratio) = engine
         .get_shard(1)
         .unwrap()
-        .find_tombstone_dense_l0(100)
+        .find_tombstone_candidate_l0(100)
         .expect("expected hit despite small L1 overlap");
     assert_eq!(file_id, 245);
     assert!(ratio >= 0.3);
@@ -661,7 +661,7 @@ fn test_tombstone_dense_l0_skips_unconverted_candidates() {
     let (file_id, ratio) = engine
         .get_shard(1)
         .unwrap()
-        .find_tombstone_dense_l0(100)
+        .find_tombstone_candidate_l0(100)
         .expect("converted candidate should hit");
     assert_eq!(file_id, 251);
     assert!(ratio >= 0.3 && ratio < 0.9, "the 50% converted file wins");
@@ -677,7 +677,7 @@ fn test_tombstone_dense_l0_none_when_only_unconverted() {
         engine
             .get_shard(1)
             .unwrap()
-            .find_tombstone_dense_l0(100)
+            .find_tombstone_candidate_l0(100)
             .is_none()
     );
 }
@@ -689,7 +689,7 @@ fn test_tombstone_dense_l0_no_hit_when_empty() {
         engine
             .get_shard(1)
             .unwrap()
-            .find_tombstone_dense_l0(100)
+            .find_tombstone_candidate_l0(100)
             .is_none()
     );
 }
@@ -943,7 +943,7 @@ fn test_compact_dispatch_tombstone_l0_compacts_candidate_overlap_set() {
     let shard = install_layout(&engine, vec![l0_a, l0_b, l0_c], vec![]);
     set_gc_safe_point(&engine, 100);
     let (tombstone_candidate_id, ratio) = shard
-        .find_tombstone_dense_l0(100)
+        .find_tombstone_candidate_l0(100)
         .expect("expected tombstone-dense L0");
     assert!(shard.try_set_tombstone_triggered_l0_priority(tombstone_candidate_id, ratio));
     let cs = run_compact(&engine, &shard)
@@ -976,7 +976,7 @@ fn test_compact_dispatch_tombstone_l0_moves_down_movable_candidate() {
     let shard = install_layout(&engine, vec![candidate], vec![]);
     set_gc_safe_point(&engine, 100);
     let (candidate_id, ratio) = shard
-        .find_tombstone_dense_l0(100)
+        .find_tombstone_candidate_l0(100)
         .expect("expected tombstone-dense L0");
     assert_eq!(candidate_id, 801);
     assert!(shard.try_set_tombstone_triggered_l0_priority(candidate_id, ratio));
@@ -1004,7 +1004,7 @@ fn test_compact_dispatch_tombstone_l0_l1_overlap_falls_back_to_rewrite() {
     let shard = install_layout(&engine, vec![candidate], vec![(1, vec![l1])]);
     set_gc_safe_point(&engine, 100);
     let (candidate_id, ratio) = shard
-        .find_tombstone_dense_l0(100)
+        .find_tombstone_candidate_l0(100)
         .expect("expected tombstone-dense L0");
     assert_eq!(candidate_id, 811);
     assert!(shard.try_set_tombstone_triggered_l0_priority(candidate_id, ratio));
@@ -1030,7 +1030,7 @@ fn test_compact_dispatch_tombstone_l0_bystander_move_down_not_adopted() {
     let shard = install_layout(&engine, vec![candidate, bystander], vec![(1, vec![l1])]);
     set_gc_safe_point(&engine, 100);
     let (candidate_id, ratio) = shard
-        .find_tombstone_dense_l0(100)
+        .find_tombstone_candidate_l0(100)
         .expect("expected tombstone-dense L0");
     assert_eq!(candidate_id, 821);
     assert!(shard.try_set_tombstone_triggered_l0_priority(candidate_id, ratio));
