@@ -56,10 +56,7 @@ use crate::{
     },
     Iterator, LOCK_CF, WRITE_CF, dfs,
     dfs::FileType,
-    metrics::{
-        ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TRIGGER_COUNTER,
-        ENGINE_TOMBSTONE_COMPACTION_TRIGGER_SKIP_COUNTER,
-    },
+    metrics::{ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TRIGGER_COUNTER},
     shard::DeletePrefixes,
     table::{
         BoundedDataSet, ChecksumType, DataBound, InnerKey, OwnedInnerKey, SnapVersion,
@@ -1881,65 +1878,25 @@ impl Engine {
             );
             return None;
         }
-        let (in_set, lo, hi) =
-            Self::l0_transitive_overlap_set(data, tombstone_candidate_idx, unconverted_l0s);
-        // Every excluded L0 must be disjoint from the set, or compacting the
-        // set into L1 strands that L0's versions of shared keys in L0 and
-        // point reads hit them before the compacted output.
-        for (i, l0) in data.l0_tbls.iter().enumerate() {
-            if in_set.contains(&i) {
-                continue;
-            }
-            let l0_lo: &[u8] = &l0.smallest();
-            let l0_hi: &[u8] = &l0.biggest();
-            if l0_hi < lo.as_slice() || l0_lo > hi.as_slice() {
-                continue;
-            }
-            if unconverted_l0s.contains(&l0.id()) {
-                // Expected while conversion is pending: the unconverted L0
-                // is newer than every set member (conversion drains the
-                // whole list at once, flushes only append newer files), but
-                // defer to the next tick instead of relying on that.
-                info!(
-                    "{} unconverted L0 {} overlaps tombstone overlap set, defer until converted",
-                    tag,
-                    l0.id(),
-                );
-                return None;
-            }
-            // A converted L0 overlapping the set means the transitive
-            // overlap set above is broken — a code bug that would silently
-            // resurrect or reorder versions if we compacted anyway.
-            debug_assert!(
-                false,
-                "L0 {} overlaps tombstone overlap set but was excluded",
-                l0.id()
-            );
-            error!(
-                "{} L0 {} overlaps tombstone overlap set but was excluded, skip compaction",
-                tag,
-                l0.id(),
-            );
-            ENGINE_TOMBSTONE_COMPACTION_TRIGGER_SKIP_COUNTER
-                .with_label_values(&["overlap_set_invariant_violation"])
-                .inc();
-            return None;
-        }
+        let in_set =
+            Self::l0_transitive_overlap_set(data, tombstone_candidate_idx, unconverted_l0s, tag)?;
         // Older tables must be compacted to L1 first.
         let mut indices: Vec<usize> = in_set.into_iter().collect();
         indices.sort_unstable();
         Some(indices)
     }
 
-    /// Stage 1: iteratively add any L0 overlapping the set's union bounds.
-    /// Over-includes but never under-includes, so no L0 outside the set
-    /// overlaps any file inside. Returns the set indices and its union
-    /// bounds `(lo, hi)`.
+    /// Iteratively add any L0 overlapping the set's union bounds:
+    /// over-includes, never under-includes. An unconverted L0 overlapping
+    /// the bounds defers the pick (`None`) — leaving it out would strand
+    /// its versions of shared keys in L0, where point reads hit them
+    /// before the compacted output.
     fn l0_transitive_overlap_set(
         data: &ShardData,
         tombstone_candidate_idx: usize,
         unconverted_l0s: &HashSet<u64>,
-    ) -> (HashSet<usize>, Vec<u8>, Vec<u8>) {
+        tag: ShardTag,
+    ) -> Option<HashSet<usize>> {
         let mut in_set: HashSet<usize> = HashSet::new();
         in_set.insert(tombstone_candidate_idx);
         let mut lo: Vec<u8> = (*data.l0_tbls[tombstone_candidate_idx].smallest()).to_vec();
@@ -1947,13 +1904,21 @@ impl Engine {
         loop {
             let mut added = false;
             for (i, l0) in data.l0_tbls.iter().enumerate() {
-                if in_set.contains(&i) || unconverted_l0s.contains(&l0.id()) {
+                if in_set.contains(&i) {
                     continue;
                 }
                 let l0_lo: &[u8] = &l0.smallest();
                 let l0_hi: &[u8] = &l0.biggest();
                 if l0_hi < lo.as_slice() || l0_lo > hi.as_slice() {
                     continue;
+                }
+                if unconverted_l0s.contains(&l0.id()) {
+                    info!(
+                        "{} unconverted L0 {} overlaps tombstone overlap set, defer until converted",
+                        tag,
+                        l0.id(),
+                    );
+                    return None;
                 }
                 in_set.insert(i);
                 if l0_lo < lo.as_slice() {
@@ -1968,7 +1933,7 @@ impl Engine {
                 break;
             }
         }
-        (in_set, lo, hi)
+        Some(in_set)
     }
 
     /// Decide which L0 tables to compact: candidate-scoped for tombstone-driven
