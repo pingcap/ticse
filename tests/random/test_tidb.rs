@@ -472,6 +472,8 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.storage.check_backup_ts = switches.txn_check_backup_ts;
         conf.gc.enable_safe_point_v2 = true;
 
+        conf.cdc.enable = switches.enable_tikv_cdc;
+
         if switches.remote_cop_min_block_size > 0 {
             let tikv_worker_idx = *tikv_worker_nodes.choose(&mut rng).unwrap();
             let cop_worker_url = tikv_worker_cop_url(tikv_worker_idx);
@@ -612,7 +614,7 @@ pub(crate) fn prepare_workloads(
         .unwrap();
 }
 
-async fn prepare_tidb_variables(
+pub(crate) async fn prepare_tidb_variables(
     tc: &TidbCluster,
     keyspace_manager: &KeyspaceManager,
     switches: &Switches,
@@ -1123,6 +1125,7 @@ pub(crate) struct Switches {
     pub enable_columnar_partition_workload: bool,
     pub enable_columnar_fulltext_workload: bool,
     pub enable_blob: bool,
+    pub enable_tikv_cdc: bool,
 
     pub rep_log_level: String, // Log level of "rep-" components: "info", "debug".
     pub rep_resolve_locks_fp_ratio: f64,
@@ -1166,6 +1169,7 @@ impl Switches {
         let enable_columnar_fulltext_workload =
             env_switch(ENABLE_COLUMNAR_FULLTEXT_WORKLOAD_ENV_KEY);
         let enable_blob = env_switch_opt("ENABLE_BLOB", 1);
+        let enable_tikv_cdc = false;
 
         let rep_log_level = env_param("REP_LOG_LEVEL", "info".to_string());
         let rep_resolve_locks_fp_ratio =
@@ -1202,6 +1206,7 @@ impl Switches {
             enable_columnar_partition_workload,
             enable_columnar_fulltext_workload,
             enable_blob,
+            enable_tikv_cdc,
             rep_log_level,
             rep_resolve_locks_fp_ratio,
             rep_lazy_load_shards,

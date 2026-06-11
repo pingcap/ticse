@@ -102,8 +102,8 @@ declare -a RUN_ARGS
 RUN_ARGS=(
     "--test" "cdc"
     "--path-with-suffix"
-    "--log-path" "$LOGDIR/rep-logs"
-    "--tmp-path" "$WORKDIR/rep-tmp"
+    "--log-path" "$LOGDIR/cdc-logs"
+    "--tmp-path" "$WORKDIR/cdc-tmp"
     "--ticdc-version" "dev"
     "--no-tiflash"
     "--no-jepsen"
@@ -111,6 +111,7 @@ RUN_ARGS=(
     "--async-commit-ratio" "0.0"
     "--ia-table-ratio" "0.0"
     "--oss-chaos-ratio" "0.0"
+    "--no-txn-file" # Enable after CDC supports txn file
 )
 
 if [ "$MEMORY_PROFILE" -eq 1 ]; then

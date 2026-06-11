@@ -34,16 +34,7 @@ use tikv_util::{
 };
 use url::Url;
 
-use crate::{
-    Running, TPCC_COUNTER,
-    test_tidb::{
-        NODES_COUNT, Switches, TIDB_HEALTHY_TIMEOUT, WorkloadStats, check_and_stop_components,
-        get_tidb_conn_params, prepare_cluster, prepare_tidb_cluster, start_components,
-        stop_schedulers, verify_cluster,
-    },
-    test_tpc::check_tpc_binary,
-    *,
-};
+use crate::{Running, TPCC_COUNTER, test_tidb::*, test_tpc::check_tpc_binary, *};
 
 const CDC_BIN_ENV_KEY: &str = "CDC_BIN";
 const CDC_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -107,14 +98,19 @@ fn test_random_cdc() {
         &runtime,
         keyspace_count,
     );
+    runtime.block_on(prepare_tidb_variables(&tc, &keyspace_manager, &switches));
 
-    let downstream =
-        DownstreamTidb::start(cdc_dir.join("downstream"), switches.rep_log_level.clone());
+    let downstream = DownstreamTidb::start(
+        cdc_dir.join("downstream"),
+        cdc_dir.clone(),
+        switches.rep_log_level.clone(),
+    );
     runtime.block_on(downstream.wait_healthy());
     runtime.block_on(downstream.init_gc_safe_point());
 
     let cdc = CdcServer::start(
         cdc_dir.join("cdc"),
+        cdc_dir.join("cdc.log"),
         cdc_bin,
         tc.pd.endpoints(),
         switches.rep_log_level.clone(),
@@ -271,7 +267,7 @@ fn build_keyspace_cases(
                 tpcc_database,
                 changefeed_id,
                 filter_rules,
-                sync_diff_dir: cdc_dir.join("sync_diff").join(format!("ks{keyspace_id}")),
+                sync_diff_dir: cdc_dir.join(format!("sync_diff_ks{keyspace_id}")),
                 sync_point_interval,
             }
         })
@@ -280,6 +276,7 @@ fn build_keyspace_cases(
 
 fn normalized_cdc_switches() -> Switches {
     let mut switches = Switches::from_env();
+    switches.enable_tikv_cdc = true;
     switches.rep_cdc_newarch = true;
     switches.tiflash_switch_on = false;
     switches.columnar_switch_on = false;
@@ -337,6 +334,7 @@ struct CdcServer {
 impl CdcServer {
     fn start(
         data_dir: PathBuf,
+        log_file: PathBuf,
         cdc_bin: String,
         pd_endpoints: Vec<String>,
         log_level: String,
@@ -344,7 +342,17 @@ impl CdcServer {
         fs::create_dir_all(&data_dir).unwrap();
         let port = unused_local_port();
         let addr = format!("127.0.0.1:{port}");
-        let log_file = data_dir.join("cdc.log");
+        let pd_endpoints = pd_endpoints
+            .into_iter()
+            .map(|endpoint| {
+                if endpoint.contains("://") {
+                    endpoint
+                } else {
+                    format!("http://{endpoint}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
         let spec = ProcessSpawnSpec::new(
             "random cdc",
             "cdc",
@@ -356,7 +364,7 @@ impl CdcServer {
                 format!("--log-file={}", log_file.display()),
                 format!("--log-level={log_level}"),
                 format!("--data-dir={}", data_dir.join("data").display()),
-                format!("--pd={}", pd_endpoints.join(",")),
+                format!("--pd={pd_endpoints}"),
                 "--newarch".to_string(),
             ],
             log_file,
@@ -415,20 +423,21 @@ struct DownstreamTidb {
 }
 
 impl DownstreamTidb {
-    fn start(data_dir: PathBuf, log_level: String) -> Self {
+    fn start(data_dir: PathBuf, artifact_dir: PathBuf, log_level: String) -> Self {
         fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&artifact_dir).unwrap();
         let port = unused_local_port();
         let status_port = unused_local_port();
         let tidb_bin =
             std::env::var(crate::test_tidb::TIDB_BIN_ENV_KEY).expect("env TIDB_BIN is not set");
-        let config_file = data_dir.join("downstream-tidb.toml");
+        let config_file = artifact_dir.join("downstream-tidb.toml");
         fs::write(
             &config_file,
             toml::to_string(&LocalTidbConfig::default()).unwrap(),
         )
         .unwrap();
-        let log_file = data_dir.join("downstream-tidb.log");
-        let slow_log_file = data_dir.join("downstream-tidb-slow.log");
+        let log_file = artifact_dir.join("downstream-tidb.log");
+        let slow_log_file = artifact_dir.join("downstream-tidb-slow.log");
         let spec = ProcessSpawnSpec::new(
             "random cdc",
             "downstream-tidb",
@@ -441,7 +450,7 @@ impl DownstreamTidb {
                 format!("--status={status_port}"),
                 format!("--log-file={}", log_file.display()),
                 format!("--log-slow-query={}", slow_log_file.display()),
-                format!("--log-level={log_level}"),
+                format!("-L={log_level}"),
                 format!("--config={}", config_file.display()),
             ],
             log_file,
@@ -663,8 +672,23 @@ struct ChangefeedInfo {
 
 fn validate_keyspace_query_contract(client: &HttpClient, cdc_addr: &str, case: &CdcKeyspaceCase) {
     let url = changefeed_list_url(cdc_addr, case);
-    let body = block_on(dispatch_http(client, Method::GET, &url, None))
-        .unwrap_or_else(|e| panic!("standalone TiCDC keyspace query validation failed: {}", e));
+    let body = must_wait_result(
+        || {
+            block_on(async {
+                dispatch_http(client, Method::GET, &url, None)
+                    .await
+                    .inspect_err(|e| {
+                        assert!(
+                            is_retryable_create_changefeed_error(e),
+                            "standalone TiCDC keyspace query validation failed: {}",
+                            e,
+                        );
+                    })
+            })
+        },
+        CHANGEFEED_WAIT_TIMEOUT.as_secs() as usize,
+        || format!("validate keyspace query contract at {url}"),
+    );
     let list = serde_json::from_str::<ChangefeedListResp>(&body).unwrap_or_else(|e| {
         panic!(
             "invalid TiCDC list response from {}: {}, body {}",

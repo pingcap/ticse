@@ -280,12 +280,14 @@ for i in $(seq -w 1 100000); do
             chmod +r "$TMPDIR"/tc*/*.log || true
             cp "$TMPDIR"/tc*/*.log "$TMPDIR"/tc*/*.toml "$CLUSTER_LOGS" || true
         fi
-        if compgen -G "$TMPDIR/rep*" >/dev/null; then
-            chmod +r "$TMPDIR"/rep*/*.log || true
-            cp "$TMPDIR"/rep*/*.log "$TMPDIR"/rep*/*.toml "$CLUSTER_LOGS" || true
-            chmod +r "$TMPDIR"/rep*/sync_diff/output/*.log || true
-            cp -r "$TMPDIR"/rep*/sync_diff "$CLUSTER_LOGS" || true
-        fi
+        for prefix in rep cdc; do
+            if compgen -G "$TMPDIR/${prefix}*" >/dev/null; then
+                chmod +r "$TMPDIR"/"$prefix"*/*.log || true
+                cp "$TMPDIR"/"$prefix"*/*.log "$TMPDIR"/"$prefix"*/*.toml "$CLUSTER_LOGS" || true
+                chmod +r "$TMPDIR"/"$prefix"*/sync_diff*/output/*.log || true
+                cp -r "$TMPDIR"/"$prefix"*/sync_diff* "$CLUSTER_LOGS" || true
+            fi
+        done
 
         mv "$LOG" "$LOG_PATH"/error-logs/
         if [ "$KEEP_TMP_ON_ERROR" -ne 1 ]; then
