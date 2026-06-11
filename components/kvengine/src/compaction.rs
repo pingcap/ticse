@@ -2172,7 +2172,7 @@ impl Engine {
         if is_last_level_inplace && !is_tombstone_driven {
             // Size-driven priorities never target the last level; bail
             // instead of indexing past the level vector.
-            info!("{} skip size-driven L{} CF{} at last level", tag, level, cf);
+            error!("{} skip size-driven L{} CF{} at last level", tag, level, cf);
             return None;
         }
         let upper_level = &scf.levels[level - 1];
