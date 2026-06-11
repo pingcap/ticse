@@ -1952,8 +1952,16 @@ impl Engine {
                 tag,
             );
         }
+        // Reversely iterate to ensure that older tables are compacted to L1 first.
+        // When any L0 table will not be compacted, we should stop the iteration.
+        // TODO: continue to choose newer L0 tables which have not overlapping with
+        // older ones.
         let mut indices: Vec<usize> = Vec::with_capacity(data.l0_tbls.len());
         for (i, l0) in data.l0_tbls.iter().enumerate().rev() {
+            // Skip unconverted l0s.
+            // After region merge there may have l0s with l0.version() <
+            // columnar_snap_version already converted exists and will not be added
+            // to unconverted_l0s. So we need check the unconverted_l0s.
             if unconverted_l0s.contains(&l0.id()) {
                 info!("{} skip unconverted l0 {}", tag, l0.id());
                 break;
