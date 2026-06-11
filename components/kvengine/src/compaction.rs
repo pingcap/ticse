@@ -2217,11 +2217,9 @@ impl Engine {
         } else {
             "size"
         };
-        // Skip the generic expansion for the in-place pick: with no lower
-        // tables the ratio degenerates to the upper size and grows on every
-        // step, so the leftward loop (which has no size cap) would swallow
-        // the whole level. One dense file per trigger is enough — the tick
-        // re-fires for the rest.
+        // Skip the expansion for the in-place pick: with no lower tables its
+        // ratio test degenerates and would swallow the whole level. One
+        // tombstone candidate per trigger is enough — the tick re-fires.
         if !is_last_level_inplace {
             Self::expand_l1_plus_input(&mut pick, &upper_level_candidates, lower_tables);
         }
