@@ -1847,8 +1847,9 @@ impl Engine {
 
     /// Pick the L0 input set for a tombstone-driven L0 compaction: overlap
     /// closure + L1-neighbor grow, capped by `MAX_COMPACTION_EXPAND_SIZE`.
-    /// Returns older-first indices, or `None` if the seed disappeared or is
-    /// unconverted (race-safe).
+    /// Returns older-first indices, or `None` if the seed disappeared, is
+    /// unconverted, or an unconverted L0 overlaps the closure (race-safe;
+    /// a later tick retries after conversion).
     pub(crate) fn pick_tombstone_l0_input_indices(
         data: &ShardData,
         seed_id: u64,
@@ -1869,6 +1870,30 @@ impl Engine {
             &mut lo,
             &mut hi,
         );
+        // Leaving an overlapping unconverted L0 out of the input is only
+        // sound when it is newer than every closure member: compacting a
+        // newer L0 into L1 while an older overlapping one stays in L0 would
+        // let point reads hit the stale version first. Today the overlap
+        // cannot arise (conversion drains the whole `unconverted_l0s` list
+        // at once, flushes only append newer files, and merged-in files
+        // never overlap local ones), but those rules live far from here —
+        // defer to the next tick instead of relying on them.
+        for l0 in &data.l0_tbls {
+            if !unconverted_l0s.contains(&l0.id()) {
+                continue;
+            }
+            let l0_lo: &[u8] = &l0.smallest();
+            let l0_hi: &[u8] = &l0.biggest();
+            if l0_hi < lo.as_slice() || l0_lo > hi.as_slice() {
+                continue;
+            }
+            info!(
+                "{} unconverted L0 {} overlaps tombstone closure, defer until converted",
+                tag,
+                l0.id(),
+            );
+            return None;
+        }
         // Older tables must be compacted to L1 first.
         let mut indices: Vec<usize> = in_closure.into_iter().collect();
         indices.sort_unstable();

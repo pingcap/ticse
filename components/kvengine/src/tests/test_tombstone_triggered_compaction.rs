@@ -644,13 +644,32 @@ fn test_l0_closure_skips_unconverted_seed() {
 }
 
 #[test]
-fn test_l0_closure_skips_unconverted_neighbors() {
+fn test_l0_closure_defers_when_unconverted_neighbor_overlaps() {
     let engine = new_engine_with_ratio(0.3);
+    // The overlapping neighbor (351) is unconverted. Leaving it out could
+    // strand an older version of a closure key in L0 while the closure
+    // moves a newer one to L1, so the pick must defer to the next tick
+    // instead of compacting around it.
     let l0_a = build_l0_with_tombs(&engine, 350, 0, 100, 50, 2);
-    let l0_b = build_l0_with_tombs(&engine, 351, 50, 150, 50, 2);
+    let l0_b = build_l0_with_tombs(&engine, 351, 50, 150, 60, 2);
     install_layout(&engine, vec![l0_a, l0_b], vec![]);
-    // Overlap neighbor (351) is unconverted.
-    let indices = pick_l0_closure(&engine, 350, &[351]).expect("seed alone should still pass");
+    let indices = pick_l0_closure(&engine, 350, &[351]);
+    assert!(
+        indices.is_none(),
+        "overlapping unconverted neighbor must defer the pick"
+    );
+}
+
+#[test]
+fn test_l0_closure_proceeds_when_unconverted_neighbor_disjoint() {
+    let engine = new_engine_with_ratio(0.3);
+    // A disjoint unconverted L0 holds no versions of any closure key, so
+    // the seed compacts alone.
+    let l0_a = build_l0_with_tombs(&engine, 360, 0, 100, 50, 2);
+    let l0_b = build_l0_with_tombs(&engine, 361, 5000, 5100, 60, 2);
+    install_layout(&engine, vec![l0_a, l0_b], vec![]);
+    let indices =
+        pick_l0_closure(&engine, 360, &[361]).expect("disjoint unconverted must not block");
     assert_eq!(indices, vec![0]);
 }
 
