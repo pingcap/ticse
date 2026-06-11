@@ -1145,8 +1145,11 @@ Why:
 - rfstore fail-fast tracks local-disk forward progress per registered local dir,
   not as one global kvengine signal.
 - Only sync-backed local write completions are allowed to feed that signal
-  today, mainly `LocalFs::create` and the local-file materialization paths used
-  by prepare and IA helpers.
+  today, including `LocalFs::create` and temp-file publish flows used by
+  prepare and IA helpers after `rename + sync_dir`.
+- The signal intentionally represents "same-dir sync-backed kvengine local IO
+  is still making forward progress", not "foreground WriteBatch apply
+  succeeded".
 
 Why:
 

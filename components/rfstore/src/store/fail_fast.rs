@@ -170,8 +170,11 @@ fn spawn_probe_thread(
 
                 for target in &targets {
                     if !run_probe(&stop, target) {
-                        return;
+                        break;
                     }
+                }
+                if stop.load(Ordering::Acquire) {
+                    break;
                 }
 
                 std::thread::sleep(PROBE_INTERVAL);
