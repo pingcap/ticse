@@ -4466,6 +4466,22 @@ impl Peer {
         };
         let propose_index = self.next_proposal_index();
         let data = if ctx.contains(ProposalContext::ENCRYPTED) {
+            let refreshed_encryption_key = match self.encryption_key.as_ref() {
+                Some(encryption_key) if !encryption_key.is_ready() => {
+                    let keyspace_id = self.shard_meta().range.keyspace_id;
+                    Some(encryption_key.ensure_ready().map_err(|e| {
+                        box_err!(
+                            "encryption key is not ready for keyspace {}: {}",
+                            keyspace_id,
+                            e
+                        )
+                    })?)
+                }
+                _ => None,
+            };
+            if let Some(encryption_key) = refreshed_encryption_key {
+                self.encryption_key = Some(encryption_key);
+            }
             let encryption_key = self.encryption_key.as_ref().unwrap();
             let buf = &mut self.encryption_buf;
             buf.truncate(0);

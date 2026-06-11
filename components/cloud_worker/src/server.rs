@@ -378,7 +378,7 @@ async fn execute_remote_compaction(
     };
 
     let encryption_key = if !comp_req.exported_encryption_meta.is_empty() {
-        match cloud_encryption::current_data_key_from_encryption_meta_bytes(
+        match cloud_encryption::current_ready_data_key_from_encryption_meta_bytes(
             ctx.encryption_key_manager.clone(),
             &comp_req.exported_encryption_meta,
             Some(comp_req.keyspace_id()),

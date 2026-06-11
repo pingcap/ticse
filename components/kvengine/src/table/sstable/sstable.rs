@@ -412,8 +412,12 @@ impl SsTableCore {
             }
         }
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(smallest_buf.chunk());
-        let encryption_key =
-            encryption_key.map(|k| k.switch_if_header_mismatch(encryption_ver).unwrap());
+        let encryption_key = encryption_key
+            .map(|k| {
+                k.switch_if_header_mismatch(encryption_ver)
+                    .map_err(|e| Error::Other(format!("failed to switch encryption key: {}", e)))
+            })
+            .transpose()?;
         let core = Self {
             file,
             cache,
@@ -616,6 +620,9 @@ impl SsTableCore {
             let mut raw_block = self.file.read(addr.curr_off as u64, length).await?;
             if let Some(encryption_key) = &self.encryption_key {
                 assert_eq!(self.encryption_ver, encryption_key.encryption_header());
+                let encryption_key = encryption_key
+                    .ensure_ready()
+                    .map_err(|e| Error::Other(format!("encryption key is not ready: {}", e)))?;
                 let timer = tikv_util::time::Instant::now_coarse();
                 let mut block = Vec::with_capacity(length + encryption_key.encryption_block_size());
                 encryption_key.decrypt(
@@ -637,6 +644,9 @@ impl SsTableCore {
         buf.resize(length, 0);
         if let Some(encryption_key) = &self.encryption_key {
             assert_eq!(self.encryption_ver, encryption_key.encryption_header());
+            let encryption_key = encryption_key
+                .ensure_ready()
+                .map_err(|e| Error::Other(format!("encryption key is not ready: {}", e)))?;
             decryption_buf.resize(length, 0);
             self.file
                 .read_at(decryption_buf, addr.curr_off as u64)

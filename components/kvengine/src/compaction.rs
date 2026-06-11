@@ -16,7 +16,8 @@ use api_version::ApiV2;
 use bstr::ByteSlice;
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::{
-    EncryptionKey, EncryptionKeyManager, MasterKey, current_data_key_from_encryption_meta_bytes,
+    EncryptionKey, EncryptionKeyManager, MasterKey,
+    current_ready_data_key_from_encryption_meta_bytes,
 };
 use fail::fail_point;
 use file_system::IoType;
@@ -262,7 +263,7 @@ impl CompactionClient {
     pub(crate) async fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
         let encryption_key = if !req.exported_encryption_meta.is_empty() {
             Some(
-                current_data_key_from_encryption_meta_bytes(
+                current_ready_data_key_from_encryption_meta_bytes(
                     self.encryption_key_manager.clone(),
                     &req.exported_encryption_meta,
                     Some(req.keyspace_id()),
