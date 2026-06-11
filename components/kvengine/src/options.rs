@@ -18,6 +18,7 @@ use self::config::{
 };
 use crate::{
     config::{
+        DEFAULT_COMPACTION_OLD_DATA_RATIO, DEFAULT_COMPACTION_OLD_DATA_SIZE,
         DEFAULT_COMPACTION_REQUEST_VERSION, DEFAULT_COMPACTION_TOMBS_COUNT,
         DEFAULT_COMPACTION_TOMBS_RATIO,
     },
@@ -87,6 +88,10 @@ pub struct Options {
     pub compaction_tombs_ratio: f64,
     /// The number threshold of tombstone entries to trigger compaction.
     pub compaction_tombs_count: u64,
+    /// The ratio threshold of old-version data bytes to trigger compaction.
+    pub compaction_old_data_ratio: f64,
+    /// The absolute old-version data size threshold to trigger compaction.
+    pub compaction_old_data_size: u64,
 
     pub flow_control: FlowControlOptions,
 
@@ -139,6 +144,8 @@ impl Default for Options {
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
+            compaction_old_data_ratio: DEFAULT_COMPACTION_OLD_DATA_RATIO,
+            compaction_old_data_size: DEFAULT_COMPACTION_OLD_DATA_SIZE.0,
             flow_control: Default::default(),
             txn_file_worker_pool_size: 16,
             ia: Default::default(),

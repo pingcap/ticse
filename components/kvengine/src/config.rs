@@ -5,7 +5,7 @@ use std::{
     error::Error,
 };
 
-use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration};
+use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize};
 
 use crate::{
     ia::util::IaConfig,
@@ -18,6 +18,8 @@ use crate::{
 pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = 3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
+pub(crate) const DEFAULT_COMPACTION_OLD_DATA_RATIO: f64 = 0.3;
+pub(crate) const DEFAULT_COMPACTION_OLD_DATA_SIZE: ReadableSize = ReadableSize::mb(64);
 
 /// The maximum size of a memtable is limited to 128MB. Otherwise it's possible
 /// to use up arena blocks and lead to panic.
@@ -71,6 +73,10 @@ pub struct Config {
     pub compaction_tombs_ratio: f64,
     /// The number threshold of tombstone entries to trigger compaction.
     pub compaction_tombs_count: u64,
+    /// The ratio threshold of old-version data bytes to trigger compaction.
+    pub compaction_old_data_ratio: f64,
+    /// The absolute old-version data size threshold to trigger compaction.
+    pub compaction_old_data_size: ReadableSize,
 
     /// The remote worker address to run analyze and checksum requests.
     pub remote_worker_addr: String,
@@ -153,6 +159,8 @@ impl Default for Config {
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
+            compaction_old_data_ratio: DEFAULT_COMPACTION_OLD_DATA_RATIO,
+            compaction_old_data_size: DEFAULT_COMPACTION_OLD_DATA_SIZE,
             table_auto_blacklist_threshold: DEFAULT_TABLE_AUTO_BLACKLIST_THRESHOLD,
             keyspace_auto_blacklist_threshold: DEFAULT_KEYSPACE_AUTO_BLACKLIST_THRESHOLD,
             remote_worker_addr: "".to_string(),
@@ -201,6 +209,12 @@ impl Config {
             if !keyspace_set.insert(cfg.keyspace) {
                 return Err(format!("duplicate keyspace {}", cfg.keyspace).into());
             }
+        }
+        if !self.compaction_old_data_ratio.is_finite()
+            || self.compaction_old_data_ratio <= 0.0
+            || self.compaction_old_data_ratio > 1.0
+        {
+            return Err("compaction-old-data-ratio must be finite and in (0.0, 1.0]".into());
         }
         Ok(())
     }

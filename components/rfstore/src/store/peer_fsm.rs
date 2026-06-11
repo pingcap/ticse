@@ -350,7 +350,7 @@ impl<'a> PeerMsgHandler<'a> {
         if self.ticker.is_on_tick(PEER_TICK_SPLIT_CHECK) {
             let should_split = self.on_split_region_check_tick();
             if !should_split {
-                self.check_gc_tombstones();
+                self.check_gc_compaction();
             }
         }
         if self.ticker.is_on_tick(PEER_TICK_SWITCH_MEM_TABLE_CHECK) {
@@ -2936,14 +2936,19 @@ impl<'a> PeerMsgHandler<'a> {
         self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }
 
-    fn check_gc_tombstones(&self) {
+    fn check_gc_compaction(&self) {
         if !self.peer.is_leader() {
             return;
         }
         let kv = &self.ctx.global.engines.kv;
+        if kv.is_critical_low_space() {
+            debug!("{} skip gc compaction because kvengine disk space is critically low", self.fsm.peer.tag();
+                "available" => kv.available_space());
+            return;
+        }
         if let Some(shard) = kv.get_shard(self.region_id()) {
             let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
-            if shard.check_need_gc_tombstones(gc_safe_point) {
+            if shard.check_need_gc_compaction(gc_safe_point) {
                 kv.trigger_compact(shard.id_ver());
             }
         }
