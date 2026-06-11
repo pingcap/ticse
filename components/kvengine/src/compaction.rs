@@ -1982,13 +1982,10 @@ impl Engine {
             info!("{} zero L0 tables", tag);
             return None;
         }
-        // The L0 rewrite keeps every tombstone anyway (`l0_compact` hardcodes
-        // keep_latest_obsolete_tombstone), so for a movable tombstone
-        // candidate the metadata-only move-down reaches the same end state
-        // for free; the tick scans every level, so the moved file is
-        // re-picked at L1 and keeps descending until the level where its
-        // tombstones actually drop.
         if let Some(res) = self.try_move_down_l0(shard, &data) {
+            // Without the move the L0->L1 compaction keeps every tombstone
+            // (l0_compact hardcodes keep_latest_obsolete_tombstone); after
+            // the move the deeper L1Plus compactions drop them.
             let candidate_moved = tombstone_candidate
                 .is_none_or(|id| res.get_compaction().get_top_deletes().contains(&id));
             if candidate_moved {
