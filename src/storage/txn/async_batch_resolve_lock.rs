@@ -1245,31 +1245,35 @@ mod tests {
     }
 
     fn new_test_req_ctx(region_id: u64) -> Context {
-        Context {
+        new_test_req_ctx_with_keyspace(Context {
             api_version: ApiVersion::V2,
-            keyspace_id: 42,
             keyspace_name: "ks42".to_owned(),
             region_id,
             region_epoch: SingularPtrField::some(region_epoch(2, 3)),
             peer: SingularPtrField::some(peer(1001, 3003)),
             ..Default::default()
-        }
+        })
+    }
+
+    fn new_test_req_ctx_with_keyspace(mut ctx: Context) -> Context {
+        ctx.set_keyspace_id(42);
+        ctx
     }
 
     fn new_test_v3_req_ctx(namespace_id: u32, keyspace_id: u32, region_id: u64) -> Context {
         let mut identity = apipb::KeyspaceIdentity::default();
         identity.set_namespace_id(namespace_id);
         identity.set_keyspace_id(keyspace_id);
-        Context {
+        let mut ctx = Context {
             api_version: ApiVersion::V3,
-            keyspace_id: 0,
-            keyspace_identity: SingularPtrField::some(identity),
             keyspace_name: format!("ns{namespace_id}_ks{keyspace_id}"),
             region_id,
             region_epoch: SingularPtrField::some(region_epoch(2, 3)),
             peer: SingularPtrField::some(peer(1001, 3003)),
             ..Default::default()
-        }
+        };
+        ctx.set_keyspace_identity(identity);
+        ctx
     }
 
     fn ts(ts: u64) -> TimeStamp {
@@ -1357,9 +1361,8 @@ mod tests {
 
     #[test]
     fn test_batch_context_keeps_required_fields_and_normalizes_background_fields() {
-        let ctx = Context {
+        let ctx = new_test_req_ctx_with_keyspace(Context {
             api_version: ApiVersion::V2,
-            keyspace_id: 42,
             keyspace_name: "ks42".to_owned(),
             region_id: 2002,
             region_epoch: SingularPtrField::some(region_epoch(4, 5)),
@@ -1370,7 +1373,7 @@ mod tests {
             not_fill_cache: true,
             request_source: "foreground_resolve_lock".to_owned(),
             ..Default::default()
-        };
+        });
 
         let first_seen = Instant::now();
         let batch = AsyncResolveLockBatch::new(&ctx, txn_status(&[(10, 20)]), first_seen);
@@ -1458,9 +1461,8 @@ mod tests {
         let ctx = new_test_req_ctx(2002);
         let mut batch = AsyncResolveLockBatch::new(&ctx, txn_status(&[(10, 20)]), Instant::now());
 
-        let incoming = Context {
+        let incoming = new_test_req_ctx_with_keyspace(Context {
             api_version: ApiVersion::V2,
-            keyspace_id: 42,
             keyspace_name: "changed".to_owned(),
             region_id: 2002,
             region_epoch: SingularPtrField::some(region_epoch(3, 4)),
@@ -1470,7 +1472,7 @@ mod tests {
             not_fill_cache: false,
             request_source: "foreground_resolve_lock".to_owned(),
             ..Default::default()
-        };
+        });
 
         batch.maybe_update_context(&incoming);
 
@@ -1483,27 +1485,25 @@ mod tests {
         );
         assert_eq!(batch.ctx.get_term(), 0);
 
-        let incomparable = Context {
+        let incomparable = new_test_req_ctx_with_keyspace(Context {
             api_version: ApiVersion::V2,
-            keyspace_id: 42,
             keyspace_name: "changed".to_owned(),
             region_id: 2002,
             region_epoch: SingularPtrField::some(region_epoch(4, 3)),
             peer: SingularPtrField::some(peer(1001, 3003)),
             ..Default::default()
-        };
+        });
         batch.maybe_update_context(&incomparable);
         assert_epoch(batch.ctx.get_region_epoch(), 3, 4);
 
-        let older = Context {
+        let older = new_test_req_ctx_with_keyspace(Context {
             api_version: ApiVersion::V2,
-            keyspace_id: 42,
             keyspace_name: "changed".to_owned(),
             region_id: 2002,
             region_epoch: SingularPtrField::some(region_epoch(3, 3)),
             peer: SingularPtrField::some(peer(1001, 3003)),
             ..Default::default()
-        };
+        });
         batch.maybe_update_context(&older);
         assert_epoch(batch.ctx.get_region_epoch(), 3, 4);
     }
@@ -1533,9 +1533,8 @@ mod tests {
 
     #[test]
     fn test_into_command_builds_resolve_lock_read_phase() {
-        let ctx = Context {
+        let ctx = new_test_req_ctx_with_keyspace(Context {
             api_version: ApiVersion::V2,
-            keyspace_id: 42,
             keyspace_name: "ks42".to_owned(),
             region_id: 2002,
             region_epoch: SingularPtrField::some(region_epoch(3, 4)),
@@ -1545,7 +1544,7 @@ mod tests {
             not_fill_cache: false,
             request_source: "foreground_resolve_lock".to_owned(),
             ..Default::default()
-        };
+        });
         let batch =
             AsyncResolveLockBatch::new(&ctx, txn_status(&[(10, 20), (11, 0)]), Instant::now());
 
@@ -1680,15 +1679,14 @@ mod tests {
 
         // case: inserting the same region with a newer epoch updates the merged batch
         // context.
-        let newer_epoch_ctx = Context {
+        let newer_epoch_ctx = new_test_req_ctx_with_keyspace(Context {
             api_version: ApiVersion::V2,
-            keyspace_id: 42,
             keyspace_name: "ks42".to_owned(),
             region_id: 2002,
             region_epoch: SingularPtrField::some(region_epoch(3, 4)),
             peer: SingularPtrField::some(peer(1001, 3003)),
             ..Default::default()
-        };
+        });
         let (newer_epoch_key, newer_epoch_txn_count, inserted) = {
             let (newer_epoch_key, batch, inserted) = queue
                 .insert_for_batch(&newer_epoch_ctx, txn_status(&[(12, 30)]))
@@ -1707,15 +1705,14 @@ mod tests {
 
         // case: inserting the same region with an older epoch keeps the newer batch
         // context.
-        let older_epoch_ctx = Context {
+        let older_epoch_ctx = new_test_req_ctx_with_keyspace(Context {
             api_version: ApiVersion::V2,
-            keyspace_id: 42,
             keyspace_name: "ks42".to_owned(),
             region_id: 2002,
             region_epoch: SingularPtrField::some(region_epoch(2, 2)),
             peer: SingularPtrField::some(peer(1001, 3003)),
             ..Default::default()
-        };
+        });
         let (older_epoch_key, older_epoch_txn_count, inserted) = {
             let (older_epoch_key, batch, inserted) = queue
                 .insert_for_batch(&older_epoch_ctx, txn_status(&[(13, 0)]))
