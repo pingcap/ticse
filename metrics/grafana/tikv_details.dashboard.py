@@ -2942,6 +2942,173 @@ def LocalReader() -> RowPanel:
     return layout.row_panel
 
 
+def pool_observe_resource_usage_panels(
+    label_selectors: list[str],
+    description_scope: str,
+) -> list[Panel]:
+    by_keyspace = ["keyspace"]
+    return [
+        graph_panel(
+            title="CPU-time by keyspace",
+            description=f"Rate of per-task total poll CPU time in {description_scope}, grouped by keyspace.",
+            yaxes=yaxes(left_format=UNITS.SHORT),
+            targets=[
+                target(
+                    expr=expr_sum_rate(
+                        "tikv_pool_task_poll_cpu_time_seconds_sum",
+                        label_selectors=label_selectors,
+                        by_labels=by_keyspace,
+                    ),
+                    additional_groupby=True,
+                ),
+            ],
+        ),
+        graph_panel(
+            title="Wall-time by keyspace",
+            description=f"Rate of per-task total poll wall time in {description_scope}, grouped by keyspace.",
+            yaxes=yaxes(left_format=UNITS.SHORT),
+            targets=[
+                target(
+                    expr=expr_sum_rate(
+                        "tikv_pool_task_poll_duration_seconds_sum",
+                        label_selectors=label_selectors,
+                        by_labels=by_keyspace,
+                    ),
+                    additional_groupby=True,
+                ),
+            ],
+        ),
+    ]
+
+
+def pool_observe_task_p99_panels(
+    label_selectors: list[str],
+    description_scope: str,
+) -> list[Panel]:
+    by_keyspace = ["keyspace"]
+    return [
+        graph_panel(
+            title="Schedule delay p99 by keyspace",
+            description=f"P99 of per-task total time waiting to be polled in {description_scope}, grouped by keyspace.",
+            yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+            targets=[
+                target(
+                    expr=expr_histogram_quantile(
+                        0.99,
+                        "tikv_pool_task_schedule_delay_seconds",
+                        label_selectors=label_selectors,
+                        by_labels=by_keyspace,
+                    ),
+                    legend_format="p99-{{keyspace}}",
+                    additional_groupby=True,
+                ),
+            ],
+        ),
+        graph_panel(
+            title="CPU-time p99 by keyspace",
+            description=f"P99 of per-task total poll CPU time in {description_scope}, grouped by keyspace.",
+            yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+            targets=[
+                target(
+                    expr=expr_histogram_quantile(
+                        0.99,
+                        "tikv_pool_task_poll_cpu_time_seconds",
+                        label_selectors=label_selectors,
+                        by_labels=by_keyspace,
+                    ),
+                    legend_format="p99-{{keyspace}}",
+                    additional_groupby=True,
+                ),
+            ],
+        ),
+    ]
+
+
+def pool_observe_wall_p99_panels(
+    label_selectors: list[str],
+    description_scope: str,
+) -> list[Panel]:
+    by_keyspace = ["keyspace"]
+    return [
+        graph_panel(
+            title="Wall-time p99 by keyspace",
+            description=f"P99 of per-task total poll wall time in {description_scope}, grouped by keyspace.",
+            yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+            targets=[
+                target(
+                    expr=expr_histogram_quantile(
+                        0.99,
+                        "tikv_pool_task_poll_duration_seconds",
+                        label_selectors=label_selectors,
+                        by_labels=by_keyspace,
+                    ),
+                    legend_format="p99-{{keyspace}}",
+                    additional_groupby=True,
+                ),
+            ],
+        ),
+        graph_panel(
+            title="Slice wall-time p99 by keyspace",
+            description=f"P99 of single poll slice wall time in {description_scope}, grouped by keyspace.",
+            yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+            targets=[
+                target(
+                    expr=expr_histogram_quantile(
+                        0.99,
+                        "tikv_pool_poll_slice_duration_seconds",
+                        label_selectors=label_selectors,
+                        by_labels=by_keyspace,
+                    ),
+                    legend_format="p99-{{keyspace}}",
+                    additional_groupby=True,
+                ),
+            ],
+        ),
+    ]
+
+
+def scheduler_command_pool_observe_p99_panels(
+    label_selectors: list[str],
+) -> list[Panel]:
+    by_keyspace = ["keyspace"]
+    return [
+        graph_panel(
+            title="Pool slice wall-time p99 by keyspace",
+            description="P99 of single poll slice wall time for the scheduler command, grouped by keyspace.",
+            yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+            targets=[
+                target(
+                    expr=expr_histogram_quantile(
+                        0.99,
+                        "tikv_pool_poll_slice_duration_seconds",
+                        label_selectors=label_selectors,
+                        by_labels=by_keyspace,
+                    ),
+                    legend_format="p99-{{keyspace}}",
+                    additional_groupby=True,
+                ),
+            ],
+        ),
+        graph_panel(
+            title="Pool schedule delay p99 by keyspace",
+            description="P99 of per-task total time waiting to be polled for the scheduler command, grouped by keyspace.",
+            yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+            targets=[
+                target(
+                    expr=expr_histogram_quantile(
+                        0.99,
+                        "tikv_pool_task_schedule_delay_seconds",
+                        label_selectors=label_selectors,
+                        by_labels=by_keyspace,
+                    ),
+                    legend_format="p99-{{keyspace}}",
+                    additional_groupby=True,
+                ),
+            ],
+        ),
+    ]
+
+
 def UnifiedReadPool() -> RowPanel:
     layout = Layout(title="Unified Read Pool")
 
@@ -3060,6 +3227,32 @@ def UnifiedReadPool() -> RowPanel:
                 ],
             ),
         ]
+    )
+
+    read_pool_observe_selectors = ['pool=~"unified-read.*"']
+
+    # Row 4: Per-keyspace task resource usage.
+    layout.row(
+        pool_observe_resource_usage_panels(
+            read_pool_observe_selectors,
+            "unified read pool",
+        )
+    )
+
+    # Row 5: Per-keyspace task latency distributions.
+    layout.row(
+        pool_observe_task_p99_panels(
+            read_pool_observe_selectors,
+            "unified read pool",
+        )
+    )
+
+    # Row 6: Per-keyspace task and slice wall-time distributions.
+    layout.row(
+        pool_observe_wall_p99_panels(
+            read_pool_observe_selectors,
+            "unified read pool",
+        )
     )
 
     return layout.row_panel
@@ -3528,6 +3721,7 @@ def SchedulerCommands() -> RowPanel:
             ),
         ]
     )
+    layout.row(scheduler_command_pool_observe_p99_panels(['task_type="$command"']))
     return layout.row_panel
 
 
@@ -3776,6 +3970,32 @@ def SchedulerWorkerPool() -> RowPanel:
                 ],
             ),
         ]
+    )
+
+    scheduler_pool_observe_selectors = ['pool=~"sched-(tokio|yatp)-pool"']
+
+    # Row 4: Per-keyspace task resource usage.
+    layout.row(
+        pool_observe_resource_usage_panels(
+            scheduler_pool_observe_selectors,
+            "scheduler worker pool",
+        )
+    )
+
+    # Row 5: Per-keyspace task latency distributions.
+    layout.row(
+        pool_observe_task_p99_panels(
+            scheduler_pool_observe_selectors,
+            "scheduler worker pool",
+        )
+    )
+
+    # Row 6: Per-keyspace task and slice wall-time distributions.
+    layout.row(
+        pool_observe_wall_p99_panels(
+            scheduler_pool_observe_selectors,
+            "scheduler worker pool",
+        )
     )
 
     return layout.row_panel

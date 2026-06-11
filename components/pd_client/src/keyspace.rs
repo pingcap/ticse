@@ -173,7 +173,7 @@ pub fn init_keyspace_manager(pd_client: Arc<dyn PdClient>, config: &crate::Confi
 ///   thread and then added to the cache.
 pub fn to_keyspace_name(keyspace_id: u32) -> Option<Arc<String>> {
     let manager_guard = KEYSPACE_MANAGER.read().unwrap();
-    let manager = manager_guard.as_ref().unwrap();
+    let manager = manager_guard.as_ref()?;
     manager.get_keyspace_name(keyspace_id)
 }
 

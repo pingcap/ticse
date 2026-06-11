@@ -91,7 +91,7 @@ use crate::{
         tracker::Tracker,
         *,
     },
-    read_pool::ReadPoolHandle,
+    read_pool::{ReadPoolHandle, ReadPoolTaskMeta},
     server::Config,
     storage::{
         self, Engine, Snapshot,
@@ -1276,6 +1276,8 @@ impl<E: Engine> Endpoint<E> {
             future,
             priority,
             task_id,
+            ReadPoolTaskMeta::new("coprocessor", "unary", Some(keyspace_id))
+                .with_resolved_keyspace_name(),
         );
         TrackedFuture::new(async move {
             res?;
@@ -1583,6 +1585,7 @@ impl<E: Engine> Endpoint<E> {
         let req_ctx = r.req_ctx;
         let (tx, rx) = mpsc::channel::<Result<coppb::Response>>(self.stream_channel_size);
         let priority = req_ctx.context.get_priority();
+        let keyspace_id = req_ctx.context.keyspace_id;
         let key_ranges: Vec<_> = req_ctx
             .ranges
             .iter()
@@ -1605,7 +1608,14 @@ impl<E: Engine> Endpoint<E> {
                     warn!("coprocessor stream send error"; "error" => %e);
                 });
 
-        self.read_pool_spawn_with_memory_quota_check(allocated_bytes, future, priority, task_id)?;
+        self.read_pool_spawn_with_memory_quota_check(
+            allocated_bytes,
+            future,
+            priority,
+            task_id,
+            ReadPoolTaskMeta::new("coprocessor", "stream", Some(keyspace_id))
+                .with_resolved_keyspace_name(),
+        )?;
         Ok(rx)
     }
 
@@ -1654,6 +1664,7 @@ impl<E: Engine> Endpoint<E> {
         );
         let check_mem_res = Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx);
         let priority = req_ctx.context.get_priority();
+        let keyspace_id = req_ctx.context.keyspace_id;
         let task_id = req_ctx.build_task_id();
         // Legacy path from
         // https://github.com/tidbcloud/cloud-storage-engine/pull/698,
@@ -1664,7 +1675,7 @@ impl<E: Engine> Endpoint<E> {
         // the coprocessor memory quota.
         let res = self
             .read_pool
-            .spawn_handle(
+            .spawn_handle_with_meta(
                 async move {
                     check_mem_res?;
                     let snapshot =
@@ -1687,6 +1698,8 @@ impl<E: Engine> Endpoint<E> {
                 },
                 priority,
                 task_id,
+                ReadPoolTaskMeta::new("coprocessor", "delegate", Some(keyspace_id))
+                    .with_resolved_keyspace_name(),
             )
             .map_err(|_| Error::MaxPendingTasksExceeded);
         async move {
@@ -1704,6 +1717,7 @@ impl<E: Engine> Endpoint<E> {
         future: F,
         priority: kvrpcpb::CommandPri,
         task_id: u64,
+        meta: ReadPoolTaskMeta,
     ) -> Result<()>
     where
         F: Future<Output = ()> + Send + 'static,
@@ -1716,7 +1730,7 @@ impl<E: Engine> Endpoint<E> {
             drop(owned_quota);
         });
         self.read_pool
-            .spawn(fut, priority, task_id)
+            .spawn_with_meta(fut, priority, task_id, meta)
             .map_err(|_| Error::MaxPendingTasksExceeded)
     }
 }
