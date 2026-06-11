@@ -2,6 +2,7 @@
 // Modifications Copyright 2026 PingCAP, Inc.
 
 use std::{
+    fs,
     fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
@@ -9,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use file_system::sync_dir;
 use tikv_util::time::Instant;
 
 /// Performs one blocking `write + sync_all` probe on the given path.
@@ -22,6 +24,41 @@ pub(crate) fn write_sync_once(path: &Path, payload: &[u8]) -> std::io::Result<Du
     file.write_all(payload)?;
     file.sync_all()?;
     Ok(start.saturating_elapsed())
+}
+
+/// Performs one blocking temp-file publish probe:
+/// `write + sync_data + rename + sync_dir(parent)`.
+pub(crate) fn publish_and_sync_dir_once(
+    path: &Path,
+    tmp_path: &Path,
+    payload: &[u8],
+) -> std::io::Result<Duration> {
+    let start = Instant::now();
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(tmp_path)?;
+    file.write_all(payload)?;
+    file.sync_data()?;
+    fs::rename(tmp_path, path)?;
+    let Some(parent) = path.parent() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("probe path has no parent dir: {}", path.display()),
+        ));
+    };
+    sync_dir(parent)?;
+    Ok(start.saturating_elapsed())
+}
+
+fn publish_tmp_path(path: &Path) -> PathBuf {
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| format!("{ext}.publish_tmp"))
+        .unwrap_or_else(|| "publish_tmp".to_owned());
+    path.with_extension(ext)
 }
 
 #[derive(Debug)]
@@ -77,12 +114,31 @@ impl ProbeState {
 pub(crate) struct ProbeRunner {
     path: PathBuf,
     payload: &'static [u8],
+    mode: ProbeMode,
     state: Arc<Mutex<ProbeState>>,
+}
+
+#[derive(Clone, Debug)]
+enum ProbeMode {
+    WriteSync,
+    PublishAndSyncDir { tmp_path: PathBuf },
 }
 
 impl ProbeRunner {
     pub(crate) fn new(path: PathBuf, payload: &'static [u8]) -> Self {
         Self {
+            path,
+            payload,
+            mode: ProbeMode::WriteSync,
+            state: Arc::new(Mutex::new(ProbeState::new())),
+        }
+    }
+
+    pub(crate) fn new_publish_and_sync_dir(path: PathBuf, payload: &'static [u8]) -> Self {
+        Self {
+            mode: ProbeMode::PublishAndSyncDir {
+                tmp_path: publish_tmp_path(&path),
+            },
             path,
             payload,
             state: Arc::new(Mutex::new(ProbeState::new())),
@@ -94,7 +150,19 @@ impl ProbeRunner {
     }
 
     pub(crate) fn probe_once(&self) -> std::io::Result<Duration> {
-        write_sync_once(self.path(), self.payload)
+        match &self.mode {
+            ProbeMode::WriteSync => write_sync_once(self.path(), self.payload),
+            ProbeMode::PublishAndSyncDir { tmp_path } => {
+                publish_and_sync_dir_once(self.path(), tmp_path, self.payload)
+            }
+        }
+    }
+
+    pub(crate) fn temp_path(&self) -> Option<&Path> {
+        match &self.mode {
+            ProbeMode::WriteSync => None,
+            ProbeMode::PublishAndSyncDir { tmp_path } => Some(tmp_path),
+        }
     }
 
     pub(crate) fn try_start_probe(&self) -> bool {
@@ -139,6 +207,18 @@ mod tests {
         let duration = runner.probe_once().unwrap();
         assert!(duration > Duration::ZERO);
         assert!(runner.path().exists());
+    }
+
+    #[test]
+    fn test_probe_runner_publish_and_sync_dir_once() {
+        let dir = tempdir().unwrap();
+        let runner =
+            ProbeRunner::new_publish_and_sync_dir(dir.path().join("probe.tmp"), b"payload");
+
+        let duration = runner.probe_once().unwrap();
+        assert!(duration > Duration::ZERO);
+        assert!(runner.path().exists());
+        assert!(!runner.temp_path().unwrap().exists());
     }
 
     #[test]

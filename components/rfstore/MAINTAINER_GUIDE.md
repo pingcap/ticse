@@ -1056,8 +1056,9 @@ Why drops are explicit.
 - rfstore also treats a stuck rfengine sync-WAL probe as a fatal zombie-store
   condition.
 - When kvengine local dirs live on mounts independent from rfengine, rfstore
-  also probes those kv dirs separately and only accepts recent sync-backed
-  progress from the same local dir as a veto.
+  also probes those kv dirs separately with a temp-file publish plus
+  `sync_dir` pattern, and only accepts recent sync-backed progress from the
+  same local dir as a veto.
 - Instead of attempting graceful shutdown, the fail-fast monitor panics so the
   panic hook can terminate the process promptly.
 

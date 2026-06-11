@@ -87,7 +87,15 @@ impl ProbeTarget {
     ) -> Self {
         Self {
             kind,
-            probe: ProbeRunner::new(dir.join(kind.probe_filename()), PROBE_PAYLOAD),
+            probe: match kind {
+                ProbeKind::Kv => ProbeRunner::new_publish_and_sync_dir(
+                    dir.join(kind.probe_filename()),
+                    PROBE_PAYLOAD,
+                ),
+                ProbeKind::RaftWal | ProbeKind::RaftData => {
+                    ProbeRunner::new(dir.join(kind.probe_filename()), PROBE_PAYLOAD)
+                }
+            },
             last_sync_success_at_millis,
         }
     }
@@ -325,14 +333,19 @@ impl FailFastMonitor {
 
     fn cleanup_probe_files(&self) {
         for target in &self.targets {
-            if let Err(e) = fs::remove_file(target.probe.path())
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                warn!(
-                    "failed to remove fail-fast probe file";
-                    "err" => ?e,
-                    "path" => %target.probe.path().display(),
-                );
+            for path in [Some(target.probe.path()), target.probe.temp_path()] {
+                let Some(path) = path else {
+                    continue;
+                };
+                if let Err(e) = fs::remove_file(path)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    warn!(
+                        "failed to remove fail-fast probe file";
+                        "err" => ?e,
+                        "path" => %path.display(),
+                    );
+                }
             }
         }
     }
