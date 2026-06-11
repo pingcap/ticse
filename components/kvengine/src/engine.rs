@@ -1398,7 +1398,11 @@ impl EngineCore {
     /// This is a stronger guard than `is_low_space()`: it only turns true when
     /// the latest recorded available space is below 5% of capacity.
     pub fn is_critical_low_space(&self) -> bool {
-        fail::fail_point!("engine_is_critical_low_space", |_| true);
+        // Bare `return` keeps the legacy force-true behavior;
+        // `return(false)` lets tests open the gate on hosts whose real disk
+        // is nearly full.
+        fail::fail_point!("engine_is_critical_low_space", |payload| payload
+            .is_none_or(|s| s.parse().unwrap_or(true)));
 
         is_critical_low_space(disk::get_disk_capacity(), self.available_space())
     }

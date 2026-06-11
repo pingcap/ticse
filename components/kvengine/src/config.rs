@@ -24,15 +24,15 @@ pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
 pub(crate) const DEFAULT_COMPACTION_OLD_DATA_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_OLD_DATA_SIZE: ReadableSize = ReadableSize::mb(64);
 /// Per-file tombstone ratio threshold for tombstone-triggered compaction.
-/// Independent from `compaction_tombs_ratio` which controls the shard-aggregate
-/// Major path; this gate runs per SST under the new TombstoneCompaction path
-/// (L0 / L1Plus / Bottom).
-pub(crate) const DEFAULT_TOMBSTONE_TRIGGERED_COMPACTION_RATIO: f64 = 0.3;
+/// Extends the `compaction_tombs_ratio` / `compaction_tombs_count` family
+/// (which gates the shard-aggregate Major path) with a per-SST gate for the
+/// TombstoneCompaction path (L0 / L1Plus / Bottom).
+pub(crate) const DEFAULT_COMPACTION_TOMBS_RATIO_PER_FILE: f64 = 0.3;
 /// Maximum lower-level overlap size relative to seed size for
 /// tombstone-triggered L1+ compaction. Prevents tombstone-dense small seeds
 /// from pulling in huge lower-level overlap and producing wasted IO. Bottom
 /// path does not use this gate (no lower level).
-pub(crate) const DEFAULT_TOMBSTONE_TRIGGERED_COMPACTION_MAX_OVERLAP_RATIO: f64 = 50.0;
+pub(crate) const DEFAULT_COMPACTION_TOMBS_MAX_OVERLAP_RATIO_PER_FILE: f64 = 50.0;
 
 /// The maximum size of a memtable is limited to 128MB. Otherwise it's possible
 /// to use up arena blocks and lead to panic.
@@ -96,19 +96,20 @@ pub struct Config {
     /// The number threshold of tombstone entries to trigger compaction.
     #[online_config(skip)]
     pub compaction_tombs_count: u64,
-    /// Per-file tombstone ratio threshold for tombstone-triggered compaction.
-    /// When a single SST's `tombs / entries >= threshold` and its `max_ts <=
-    /// gc_safe_point`, a tombstone-triggered compaction is scheduled (L0 /
-    /// L1Plus / Bottom path, dispatched under the TombstoneCompaction
-    /// CompactionType). Set to a value > 1.0 to disable this path entirely.
+    /// Per-file tombs/entries ratio that triggers a tombstone-driven
+    /// compaction (L0 / L1Plus / Bottom path, dispatched under the
+    /// TombstoneCompaction CompactionType). A single SST fires when its
+    /// `tombs / entries >= threshold` and `max_ts <= gc_safe_point`.
+    /// Independent of the shard-aggregate `compaction_tombs_ratio` above.
+    /// Disable the path via
+    /// `raftstore.tombstone-compaction-check-tick-interval = 0`, not here.
     #[online_config(skip)]
-    pub tombstone_triggered_compaction_ratio: f64,
-    /// Cap for `lower_overlap_size / seed.size()` ratio used by tombstone-
-    /// triggered L1Plus path. Files with overlap above this multiple are
-    /// skipped — their tombstones are too sparse to justify the IO. Default
-    /// 50.0 reflects industry experience with remote-compaction tolerance.
+    pub compaction_tombs_ratio_per_file: f64,
+    /// Skip a candidate SST when its lower-level overlap exceeds this
+    /// multiple of its own size — its tombstones are too sparse to justify
+    /// the IO. Bounds compaction IO; set very large to disable.
     #[online_config(skip)]
-    pub tombstone_triggered_compaction_max_overlap_ratio: f64,
+    pub compaction_tombs_max_overlap_ratio_per_file: f64,
     /// The ratio threshold of old-version data bytes to trigger compaction.
     pub compaction_old_data_ratio: f64,
     /// The absolute old-version data size threshold to trigger compaction.
@@ -274,9 +275,9 @@ impl Default for Config {
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
-            tombstone_triggered_compaction_ratio: DEFAULT_TOMBSTONE_TRIGGERED_COMPACTION_RATIO,
-            tombstone_triggered_compaction_max_overlap_ratio:
-                DEFAULT_TOMBSTONE_TRIGGERED_COMPACTION_MAX_OVERLAP_RATIO,
+            compaction_tombs_ratio_per_file: DEFAULT_COMPACTION_TOMBS_RATIO_PER_FILE,
+            compaction_tombs_max_overlap_ratio_per_file:
+                DEFAULT_COMPACTION_TOMBS_MAX_OVERLAP_RATIO_PER_FILE,
             compaction_old_data_ratio: DEFAULT_COMPACTION_OLD_DATA_RATIO,
             compaction_old_data_size: DEFAULT_COMPACTION_OLD_DATA_SIZE,
             table_auto_blacklist_threshold: DEFAULT_TABLE_AUTO_BLACKLIST_THRESHOLD,
@@ -397,18 +398,21 @@ impl Config {
         {
             return Err("compaction-old-data-ratio must be finite and in (0.0, 1.0]".into());
         }
-        if !self.tombstone_triggered_compaction_ratio.is_finite()
-            || self.tombstone_triggered_compaction_ratio < 0.0
+        // Reject values that turn the trigger into a runaway (`0.0`, `NaN`)
+        // or a silent no-op (`> 1.0`, infinity).
+        if !self.compaction_tombs_ratio_per_file.is_finite()
+            || self.compaction_tombs_ratio_per_file <= 0.0
+            || self.compaction_tombs_ratio_per_file > 1.0
         {
-            return Err("tombstone-triggered-compaction-ratio must be finite and >= 0.0".into());
+            return Err("compaction-tombs-ratio-per-file must be finite and in (0.0, 1.0]".into());
         }
-        if !self
-            .tombstone_triggered_compaction_max_overlap_ratio
-            .is_finite()
-            || self.tombstone_triggered_compaction_max_overlap_ratio <= 0.0
+        // `0.0` would skip every candidate; `NaN` / infinity would break
+        // the guard. No upper bound: very large effectively disables it.
+        if !self.compaction_tombs_max_overlap_ratio_per_file.is_finite()
+            || self.compaction_tombs_max_overlap_ratio_per_file <= 0.0
         {
             return Err(
-                "tombstone-triggered-compaction-max-overlap-ratio must be finite and > 0.0".into(),
+                "compaction-tombs-max-overlap-ratio-per-file must be finite and > 0.0".into(),
             );
         }
         Ok(())
@@ -519,6 +523,48 @@ mod tests {
         for valid_ratio in [f64::MIN_POSITIVE, 0.3, 1.0] {
             let mut cfg = Config::default();
             cfg.compaction_old_data_ratio = valid_ratio;
+            cfg.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_compaction_tombs_ratio_per_file() {
+        for invalid_ratio in [0.0, -0.1, 1.1, f64::NAN, f64::INFINITY] {
+            let mut cfg = Config::default();
+            cfg.compaction_tombs_ratio_per_file = invalid_ratio;
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("compaction-tombs-ratio-per-file"),
+                "unexpected error for {}: {}",
+                invalid_ratio,
+                err
+            );
+        }
+
+        for valid_ratio in [f64::MIN_POSITIVE, 0.3, 1.0] {
+            let mut cfg = Config::default();
+            cfg.compaction_tombs_ratio_per_file = valid_ratio;
+            cfg.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_compaction_tombs_max_overlap_ratio_per_file() {
+        for invalid_ratio in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut cfg = Config::default();
+            cfg.compaction_tombs_max_overlap_ratio_per_file = invalid_ratio;
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("compaction-tombs-max-overlap-ratio-per-file"),
+                "unexpected error for {}: {}",
+                invalid_ratio,
+                err
+            );
+        }
+
+        for valid_ratio in [f64::MIN_POSITIVE, 50.0, 1e12] {
+            let mut cfg = Config::default();
+            cfg.compaction_tombs_max_overlap_ratio_per_file = valid_ratio;
             cfg.validate().unwrap();
         }
     }

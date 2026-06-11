@@ -1,6 +1,9 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use api_version::ApiV2;
 use futures::executor::block_on;
@@ -8,8 +11,9 @@ use more_asserts::assert_le;
 use pd_client::PdClient;
 use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, alloc_node_id_vec, keyspace::CreateKeyspaceOptions,
-    util::request_major_compaction,
+    must_wait, util::request_major_compaction,
 };
+use tikv_util::config::ReadableDuration;
 use txn_types::{Key, NULL_KEYSPACE_ID};
 
 #[test]
@@ -174,4 +178,107 @@ fn wait_max_used_gc_safe_point(
         "wait_max_used_gc_safe_point timeout, node_ids: {:?}, region_id: {}",
         node_ids, region_id
     );
+}
+
+#[test]
+fn test_tombstone_check_tick_triggers_tombstone_l0_compaction() {
+    let node_ids = alloc_node_id_vec(1);
+    let node_id = node_ids[0];
+    // The tick's disk guard reads the host's real disk stats; force it open
+    // so the test passes on nearly-full development machines.
+    fail::cfg("engine_is_critical_low_space", "return(false)").unwrap();
+    let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        // Fire the leader-only tombstone tick fast enough for the test. Must
+        // stay >= raft_base_tick_interval (50ms in tests).
+        conf.raft_store.tombstone_compaction_check_tick_interval = ReadableDuration::millis(100);
+    });
+    cluster.wait_pd_region_count(1);
+    let mut client = cluster.new_client();
+    // Put then delete the same keys within one mem-table generation, then
+    // flush once: the single L0 holds both versions (~50% WRITE_CF
+    // tombstones), and a single L0 table never trips the size-driven L0
+    // trigger, so only the tombstone tick can compact it.
+    client.put_kv(0..100, tomb_test_key, tomb_test_val);
+    client.del_kv(0..100, tomb_test_key);
+    let region_id = client.get_region_id(&tomb_test_key(0));
+    cluster.flush_memtable(region_id).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)));
+    let kv = cluster.get_kvengine(node_id);
+    must_wait(
+        || kv.get_shard_stat(region_id).l0_table_count > 0,
+        10,
+        || "flushed L0 table not visible".to_string(),
+    );
+
+    let l0_tombstone_triggers = || {
+        kvengine::metrics::ENGINE_COMPACTION_TRIGGER_COUNTER
+            .with_label_values(&["tombstone_l0"])
+            .get()
+    };
+    let triggers_before = l0_tombstone_triggers();
+
+    // Advance the GC safe point past the delete versions so the tombstone
+    // gates pass. The default region's keyspace is not registered in the
+    // test PD, so inject the gc-states cache directly into the engine.
+    let keyspace_id = kv.get_shard(region_id).unwrap().range.keyspace_id;
+    let gc_safe_point = client.get_ts().into_inner();
+    let now = tikv_util::time::Instant::now();
+    let mut gc_states = txn_types::ClusterGcStates::new(HashMap::default(), now);
+    gc_states.keyspace_gc_states.insert(
+        keyspace_id,
+        txn_types::GcState::new(
+            keyspace_id,
+            true,
+            gc_safe_point.into(),
+            gc_safe_point.into(),
+            vec![],
+            now,
+        ),
+    );
+    kv.update_cluster_gc_states_cache(gc_states);
+
+    // The tombstone tick finds the tombstone-dense L0 seed and fires a
+    // tombstone-driven L0 compaction; with the safe point past the deletes
+    // the rewrite drops both the deleted puts and the tombstones.
+    must_wait(
+        || l0_tombstone_triggers() > triggers_before,
+        10,
+        || "tombstone tick did not fire an L0 tombstone compaction".to_string(),
+    );
+    must_wait(
+        || kv.get_shard_stat(region_id).l0_table_count == 0,
+        10,
+        || {
+            format!(
+                "tombstone-dense L0 not cleared, l0_table_count={}",
+                kv.get_shard_stat(region_id).l0_table_count
+            )
+        },
+    );
+
+    // With a priority parked on the shard, the next tick must yield with a
+    // `priority_busy` skip instead of stacking another trigger.
+    let busy_skips = || {
+        kvengine::metrics::ENGINE_TOMBSTONE_COMPACTION_TRIGGER_SKIP_COUNTER
+            .with_label_values(&["priority_busy"])
+            .get()
+    };
+    let busy_before = busy_skips();
+    let shard = kv.get_shard(region_id).unwrap();
+    assert!(shard.try_set_tombstone_priority(kvengine::TombstoneKind::L0, -1, 1.0));
+    must_wait(
+        || busy_skips() > busy_before,
+        10,
+        || "tick did not record a priority_busy skip".to_string(),
+    );
+    fail::remove("engine_is_critical_low_space");
+    cluster.stop();
+}
+
+fn tomb_test_key(i: usize) -> Vec<u8> {
+    format!("xkey_{:08}", i).into_bytes()
+}
+
+fn tomb_test_val(i: usize) -> Vec<u8> {
+    format!("val_{:08}", i).into_bytes()
 }

@@ -18,7 +18,10 @@ use kvengine::{
     MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR, Shard, TERM_KEY, TombstoneKind, WRITE_CF,
     WRITE_CF_BOTTOM_LEVEL,
     ia::ia_auto_file::report_transitions,
-    metrics::{ENGINE_TOMBSTONE_TRIGGER_RATIO_HISTOGRAM, ENGINE_TOMBSTONE_TRIGGER_SKIP_COUNTER},
+    metrics::{
+        ENGINE_TOMBSTONE_COMPACTION_TRIGGER_RATIO_HISTOGRAM,
+        ENGINE_TOMBSTONE_COMPACTION_TRIGGER_SKIP_COUNTER,
+    },
     table::{DataBound, InnerKey, schema_file::SchemaFile},
     table_id::{has_consistent_tracked_fts_indexes, is_table_boundary_key},
 };
@@ -61,7 +64,7 @@ use crate::{
         ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, CustomRaftLogType, Engines,
         MsgApplyResult, PEER_TICK_CHECK_LONG, PEER_TICK_MAINTENANCE, PEER_TICK_PD_HEARTBEAT,
         PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_REACTIVATE_MEMORY_LOCK,
-        PEER_TICK_SPLIT_CHECK, PEER_TICK_TOMBSTONE_CHECK, PdTask, PeerMsg, PersistReady,
+        PEER_TICK_SPLIT_CHECK, PEER_TICK_TOMBSTONE_COMPACTION_CHECK, PdTask, PeerMsg, PersistReady,
         RAFT_INIT_LOG_INDEX, RaftApplyState, RaftCommand, RaftContext, ReadIndexContext,
         SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker, TrimOverBoundParameter,
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
@@ -409,8 +412,8 @@ impl<'a> PeerMsgHandler<'a> {
         if self.ticker.is_on_tick(PEER_TICK_REACTIVATE_MEMORY_LOCK) {
             self.on_reactivate_memory_lock_tick();
         }
-        if self.ticker.is_on_tick(PEER_TICK_TOMBSTONE_CHECK) {
-            self.on_tombstone_check_tick();
+        if self.ticker.is_on_tick(PEER_TICK_TOMBSTONE_COMPACTION_CHECK) {
+            self.on_tombstone_compaction_check_tick();
         }
     }
 
@@ -421,7 +424,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.ticker.schedule(PEER_TICK_MAINTENANCE);
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
         self.ticker.schedule(PEER_TICK_CHECK_LONG);
-        self.ticker.schedule(PEER_TICK_TOMBSTONE_CHECK);
+        self.ticker.schedule(PEER_TICK_TOMBSTONE_COMPACTION_CHECK);
         if GLOBAL_SERVER_READINESS
             .startup_peer_activation_completed
             .load(Ordering::Relaxed)
@@ -3378,31 +3381,52 @@ impl<'a> PeerMsgHandler<'a> {
     /// `TombstoneCompaction` priority. Walks WRITE_CF deepest-first: L1+
     /// main path (find_tombstone_dense_level) → L0 fallback
     /// (find_tombstone_dense_l0) → bottom-level same-level rewrite
-    /// (find_tombstone_dense_bottom_file). At most one path fires per tick;
-    /// the priority slot's yield mode arbitrates against existing
-    /// priorities. Followers exit early without touching any metric to
-    /// keep the per-tick CPU cost negligible and the metric signal clean.
-    fn on_tombstone_check_tick(&mut self) {
-        self.ticker.schedule(PEER_TICK_TOMBSTONE_CHECK);
+    /// (find_tombstone_dense_bottom_file). Bottom goes last: upstream
+    /// rewrites keep pushing tombstones into the bottom level, so cleaning
+    /// upstream first avoids rewriting a bottom file that is about to
+    /// receive more tombstones. At most one path fires per tick; the
+    /// priority slot's yield mode arbitrates against existing priorities.
+    /// Followers exit early without touching any metric to keep the
+    /// per-tick CPU cost negligible and the metric signal clean.
+    fn on_tombstone_compaction_check_tick(&mut self) {
+        self.ticker.schedule(PEER_TICK_TOMBSTONE_COMPACTION_CHECK);
+        // Only the leader can propose ChangeSet to raft.
         if !self.peer.is_leader() {
             return;
         }
         let kv = &self.ctx.global.engines.kv;
-        if kv.is_critical_low_space() {
-            return;
-        }
         let Some(shard) = kv.get_shard(self.region_id()) else {
             return;
         };
-        if shard.is_compacting() {
-            ENGINE_TOMBSTONE_TRIGGER_SKIP_COUNTER
-                .with_label_values(&["compacting"])
-                .inc();
+        // Engine::compact early-returns on inactive / not-initial-flushed
+        // shards without clearing the priority; parking one there only
+        // wastes the trigger until the next refresh clobbers it.
+        if !shard.ready_to_compact() {
             return;
         }
-        if shard.has_compaction_priority() {
-            ENGINE_TOMBSTONE_TRIGGER_SKIP_COUNTER
-                .with_label_values(&["priority_busy"])
+        // Skip-reason chain. disk_critical: tombstone compaction is optional
+        // background work; don't add write amplification when local disk
+        // space is critically low. The pending-ops arm yields to ops that
+        // refresh_compaction_priority ranks above size/tombstone work
+        // (manual major / destroy range / truncate ts / trim over bound).
+        let skip_reason = if kv.is_critical_low_space() {
+            Some("disk_critical")
+        } else if shard.is_compacting() {
+            Some("compacting")
+        } else if shard.has_compaction_priority() {
+            Some("priority_busy")
+        } else if shard.has_pending_manual_major_compaction()
+            || !shard.get_del_prefixes().is_empty()
+            || shard.get_truncate_ts().is_some()
+            || shard.get_trim_over_bound()
+        {
+            Some("pending_higher_priority")
+        } else {
+            None
+        };
+        if let Some(reason) = skip_reason {
+            ENGINE_TOMBSTONE_COMPACTION_TRIGGER_SKIP_COUNTER
+                .with_label_values(&[reason])
                 .inc();
             return;
         }
@@ -3410,56 +3434,44 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
-        // Deepest-first: L1+ main path.
-        if let Some((level, _seed_id, tombs_ratio)) =
+        let set_result = if let Some((level, tombs_ratio)) =
             shard.find_tombstone_dense_level(gc_safe_point)
         {
-            if shard.try_set_tombstone_priority(
+            let set = shard.try_set_tombstone_priority(
                 TombstoneKind::L1Plus { level },
                 WRITE_CF as isize,
                 tombs_ratio,
-            ) {
-                ENGINE_TOMBSTONE_TRIGGER_RATIO_HISTOGRAM.observe(tombs_ratio);
-                kv.trigger_compact(shard.id_ver());
-            } else {
-                ENGINE_TOMBSTONE_TRIGGER_SKIP_COUNTER
-                    .with_label_values(&["priority_busy"])
-                    .inc();
-            }
-            return;
-        }
-        // L0 fallback.
-        if let Some((_seed_id, tombs_ratio)) = shard.find_tombstone_dense_l0(gc_safe_point) {
-            if shard.try_set_tombstone_priority(TombstoneKind::L0, -1, tombs_ratio) {
-                ENGINE_TOMBSTONE_TRIGGER_RATIO_HISTOGRAM.observe(tombs_ratio);
-                kv.trigger_compact(shard.id_ver());
-            } else {
-                ENGINE_TOMBSTONE_TRIGGER_SKIP_COUNTER
-                    .with_label_values(&["priority_busy"])
-                    .inc();
-            }
-            return;
-        }
-        // Bottom fallback.
-        if let Some((_seed_id, tombs_ratio)) = shard.find_tombstone_dense_bottom_file(gc_safe_point)
+            );
+            Some((set, tombs_ratio))
+        } else if let Some((_seed_id, tombs_ratio)) = shard.find_tombstone_dense_l0(gc_safe_point) {
+            let set = shard.try_set_tombstone_priority(TombstoneKind::L0, -1, tombs_ratio);
+            Some((set, tombs_ratio))
+        } else if let Some((_seed_id, tombs_ratio)) =
+            shard.find_tombstone_dense_bottom_file(gc_safe_point)
         {
-            if shard.try_set_tombstone_priority(
+            let set = shard.try_set_tombstone_priority(
                 TombstoneKind::Bottom,
                 WRITE_CF as isize,
                 tombs_ratio,
-            ) {
-                ENGINE_TOMBSTONE_TRIGGER_RATIO_HISTOGRAM.observe(tombs_ratio);
-                kv.trigger_compact(shard.id_ver());
-            } else {
-                ENGINE_TOMBSTONE_TRIGGER_SKIP_COUNTER
-                    .with_label_values(&["priority_busy"])
-                    .inc();
-            }
+            );
+            Some((set, tombs_ratio))
+        } else {
+            None
+        };
+        let Some((set, tombs_ratio)) = set_result else {
+            ENGINE_TOMBSTONE_COMPACTION_TRIGGER_SKIP_COUNTER
+                .with_label_values(&["no_candidate"])
+                .inc();
+            return;
+        };
+        if !set {
+            ENGINE_TOMBSTONE_COMPACTION_TRIGGER_SKIP_COUNTER
+                .with_label_values(&["priority_busy"])
+                .inc();
             return;
         }
-        ENGINE_TOMBSTONE_TRIGGER_SKIP_COUNTER
-            .with_label_values(&["no_candidate"])
-            .inc();
+        ENGINE_TOMBSTONE_COMPACTION_TRIGGER_RATIO_HISTOGRAM.observe(tombs_ratio);
+        kv.trigger_compact(shard.id_ver());
     }
 
     fn maybe_destroy(&mut self) {

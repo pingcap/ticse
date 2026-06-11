@@ -2106,39 +2106,53 @@ impl Shard {
 
     /// Scan WRITE_CF L1..L_{last-1} deepest-first for a tombstone-dense SST.
     ///
-    /// Returns `(level, file_id, tombs_ratio)` of the first level that yields
-    /// a qualifying SST. Within a level the SST with the highest `tombs_ratio`
-    /// wins. The deepest-first walk concentrates the picker on the layer
-    /// where tombstones have settled the longest; once a deeper level fires
-    /// we stop, so shallower layers wait for the next tick.
+    /// Returns `(level, tombs_ratio)` of the first level that yields a
+    /// qualifying SST; the trigger re-picks the seed at dispatch time, so
+    /// the file id is not reported. Within a level the SST with the highest
+    /// `tombs_ratio` wins. The deepest-first walk concentrates the picker
+    /// on the layer where tombstones have settled the longest; once a
+    /// deeper level fires we stop, so shallower layers wait for the next
+    /// tick.
     ///
     /// Gates (all must hold):
-    /// 1. `tbl.max_ts <= gc_safe_point` — anything above the gate cannot be
+    /// 1. The file lies inside the shard bound — a file shared with the sibling
+    ///    after split carries whole-file stats that do not describe this
+    ///    shard's slice; TrimOverBound dismembers it anyway.
+    /// 2. `tbl.max_ts <= gc_safe_point` — anything above the gate cannot be
     ///    elided yet, so the compaction would be wasted IO.
-    /// 2. `tombs / entries >= self.opt.tombstone_triggered_compaction_ratio`.
-    /// 3. `overlap_size_on_next_level / seed.size() <=
-    ///    self.opt.tombstone_triggered_compaction_max_overlap_ratio` — caps
+    /// 3. `tombs / entries >= self.opt.compaction_tombs_ratio_per_file`.
+    /// 4. `overlap_size_on_next_level / seed.size() <=
+    ///    self.opt.compaction_tombs_max_overlap_ratio_per_file` — caps
     ///    pathological seeds whose tombstones are sparse in keyspace.
     ///
     /// Returns `None` if no level/file passes every gate. The bottom level
     /// is excluded because L1Plus needs a lower level to merge into; use
     /// `find_tombstone_dense_bottom_file` for that case.
-    pub fn find_tombstone_dense_level(&self, gc_safe_point: u64) -> Option<(usize, u64, f64)> {
+    pub fn find_tombstone_dense_level(&self, gc_safe_point: u64) -> Option<(usize, f64)> {
         let data = self.get_data();
         let scf = data.get_cf(WRITE_CF);
-        if scf.levels.is_empty() {
+        let last_level = scf.levels.last()?.level;
+        if last_level < 2 {
             return None;
         }
-        let last_level = scf.levels.last()?.level;
-        let ratio_threshold = self.opt.tombstone_triggered_compaction_ratio;
-        let max_overlap_ratio = self.opt.tombstone_triggered_compaction_max_overlap_ratio;
-        for lh in scf.levels.iter().rev() {
-            if lh.level >= last_level {
-                continue;
-            }
-            let lower_level = scf.get_level(lh.level + 1);
-            let mut best: Option<(u64, f64)> = None;
+        // `lv2plus_tombs` does not cover L1, so a zero counter only narrows
+        // the scan to L1 instead of skipping the walk.
+        let deepest_scan_level = if self.lv2plus_tombs.load(Ordering::Relaxed) == 0 {
+            1
+        } else {
+            last_level - 1
+        };
+        let ratio_threshold = self.opt.compaction_tombs_ratio_per_file;
+        let max_overlap_ratio = self.opt.compaction_tombs_max_overlap_ratio_per_file;
+        let shard_bound = self.data_bound();
+        for target_level in (1..=deepest_scan_level).rev() {
+            let lh = scf.get_level(target_level);
+            let lower_level = scf.get_level(target_level + 1);
+            let mut max_tombs_ratio = 0.0_f64;
             for tbl in lh.tables.iter() {
+                if !shard_bound.contains_bound(tbl.data_bound()) {
+                    continue;
+                }
                 if tbl.max_ts > gc_safe_point {
                     continue;
                 }
@@ -2162,12 +2176,12 @@ impl Shard {
                 if (overlap_size as f64 / seed_size as f64) > max_overlap_ratio {
                     continue;
                 }
-                if best.is_none_or(|(_, r)| tombs_ratio > r) {
-                    best = Some((tbl.id(), tombs_ratio));
+                if tombs_ratio > max_tombs_ratio {
+                    max_tombs_ratio = tombs_ratio;
                 }
             }
-            if let Some((file_id, ratio)) = best {
-                return Some((lh.level, file_id, ratio));
+            if max_tombs_ratio > 0.0 {
+                return Some((target_level, max_tombs_ratio));
             }
         }
         None
@@ -2183,7 +2197,7 @@ impl Shard {
     /// scoping is handled at trigger time by the L0 closure helper.
     pub fn find_tombstone_dense_l0(&self, gc_safe_point: u64) -> Option<(u64, f64)> {
         let data = self.get_data();
-        let ratio_threshold = self.opt.tombstone_triggered_compaction_ratio;
+        let ratio_threshold = self.opt.compaction_tombs_ratio_per_file;
         let mut best: Option<(u64, f64)> = None;
         for l0 in &data.l0_tbls {
             if l0.max_ts() > gc_safe_point {
@@ -2208,18 +2222,27 @@ impl Shard {
     /// elision. Returns `(file_id, tombs_ratio)` of the densest qualifying
     /// SST, or `None`.
     ///
-    /// Gates: `tbl.max_ts <= gc_safe_point` + `tombs / entries >=
-    /// ratio_threshold`. There is no overlap-bloat gate since there is no
-    /// lower level. Bottom files are key-range non-overlapping so each
-    /// qualifying file can be rewritten independently; the trigger picks one
-    /// file per tick.
+    /// Gates: inside the shard bound (see `find_tombstone_dense_level`) +
+    /// `tbl.max_ts <= gc_safe_point` + `tombs / entries >= ratio_threshold`.
+    /// There is no overlap-bloat gate since there is no lower level. Bottom
+    /// files are key-range non-overlapping so each qualifying file can be
+    /// rewritten independently; the trigger picks one file per tick.
     pub fn find_tombstone_dense_bottom_file(&self, gc_safe_point: u64) -> Option<(u64, f64)> {
         let data = self.get_data();
         let scf = data.get_cf(WRITE_CF);
         let bottom = scf.levels.last()?;
-        let ratio_threshold = self.opt.tombstone_triggered_compaction_ratio;
+        // The bottom level sits at L2+ for WRITE_CF, so it is covered by
+        // the `lv2plus_tombs` counter; zero means nothing to elide there.
+        if bottom.level >= 2 && self.lv2plus_tombs.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let ratio_threshold = self.opt.compaction_tombs_ratio_per_file;
+        let shard_bound = self.data_bound();
         let mut best: Option<(u64, f64)> = None;
         for tbl in bottom.tables.iter() {
+            if !shard_bound.contains_bound(tbl.data_bound()) {
+                continue;
+            }
             if tbl.max_ts > gc_safe_point {
                 continue;
             }
@@ -2248,10 +2271,18 @@ impl Shard {
         cf: isize,
         tombs_ratio: f64,
     ) -> bool {
-        let mut priority = self.compaction_priority.write().unwrap();
-        if priority.is_some() {
-            return false;
+        {
+            let mut priority = self.compaction_priority.write().unwrap();
+            if priority.is_some() {
+                return false;
+            }
+            *priority = Some(CompactionPriority::TombstoneCompaction {
+                kind,
+                cf,
+                tombs_ratio,
+            });
         }
+        // Log outside the write lock.
         info!(
             "{} trigger tombstone compaction",
             self.tag();
@@ -2259,11 +2290,6 @@ impl Shard {
             "cf" => cf,
             "tombs_ratio" => tombs_ratio,
         );
-        *priority = Some(CompactionPriority::TombstoneCompaction {
-            kind,
-            cf,
-            tombs_ratio,
-        });
         true
     }
 
@@ -2462,6 +2488,10 @@ impl Shard {
         self.pending_ops.read().unwrap().truncate_ts
     }
 
+    pub fn has_pending_manual_major_compaction(&self) -> bool {
+        self.pending_ops.read().unwrap().manual_major_compaction != MajorCompactionType::Disable
+    }
+
     pub fn get_storage_class_spec(&self) -> StorageClassSpec {
         self.pending_ops.read().unwrap().storage_class_spec.clone()
     }
@@ -2591,7 +2621,7 @@ impl Shard {
         }
     }
 
-    pub(crate) fn ready_to_compact(&self) -> bool {
+    pub fn ready_to_compact(&self) -> bool {
         self.is_active() && self.get_initial_flushed()
     }
 

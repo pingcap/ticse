@@ -508,12 +508,13 @@ pub struct Config {
     //  - compaction to gc tombstone
     pub maintenance_tick_interval: ReadableDuration,
 
-    /// Interval (ms) for the leader-only per-file tombstone trigger check.
-    /// Each tick scans WRITE_CF L0 / L1..L_{last-1} / L_last SSTs for files
+    /// Interval (ms) for the leader-only tombstone compaction check.
+    /// Each tick scans WRITE_CF L1..L_{last-1} / L0 / L_last SSTs for files
     /// whose tombstone density crosses the threshold (gated by `max_ts <=
     /// gc_safe_point`) and enqueues a `TombstoneCompaction` priority on
-    /// the shard. Followers skip the check immediately.
-    pub tombstone_check_tick_interval: ReadableDuration,
+    /// the shard. Followers skip the check immediately. `0` disables the
+    /// check entirely.
+    pub tombstone_compaction_check_tick_interval: ReadableDuration,
 
     /// Interval (ms) to update GC safe point (aka update_safe_ts_interval).
     /// Controls how frequently the system advances the global GC timestamp for
@@ -698,7 +699,7 @@ impl Default for Config {
             region_split_keys: SPLIT_SIZE_MB * SPLIT_KEYS_PER_MB,
             split_region_max_keys: SPLIT_REGION_MAX_KEYS_DEF,
             maintenance_tick_interval: ReadableDuration::minutes(1),
-            tombstone_check_tick_interval: ReadableDuration::secs(10),
+            tombstone_compaction_check_tick_interval: ReadableDuration::secs(10),
             update_gc_safe_point_interval: ReadableDuration::secs(60),
             raft_log_gc_no_kv_count: 4,
             min_pending_apply_region_count: 10,
@@ -986,6 +987,20 @@ impl Config {
             ));
         }
 
+        // `0` is the ticker's "disabled" sentinel; otherwise enforce the
+        // `raft_base_tick_interval` floor so the tick can fire.
+        let tombstone_compaction_check_tick_interval_ms =
+            self.tombstone_compaction_check_tick_interval.as_millis();
+        if tombstone_compaction_check_tick_interval_ms > 0
+            && tombstone_compaction_check_tick_interval_ms
+                < self.raft_base_tick_interval.as_millis()
+        {
+            return Err(box_err!(
+                "tombstone_compaction_check_tick_interval should be 0 (disabled) or at least \
+                 raft_base_tick_interval"
+            ));
+        }
+
         if self.raft_log_gc_threshold < 1 {
             return Err(box_err!(
                 "raft log gc threshold must >= 1, not {}",
@@ -1066,8 +1081,10 @@ impl Config {
             if self.maintenance_tick_interval.0 > self.raft_base_tick_interval.0 * 60 {
                 self.maintenance_tick_interval.0 = self.raft_base_tick_interval.0 * 60;
             }
-            if self.tombstone_check_tick_interval.0 > self.raft_base_tick_interval.0 * 60 {
-                self.tombstone_check_tick_interval.0 = self.raft_base_tick_interval.0 * 60;
+            if self.tombstone_compaction_check_tick_interval.0 > self.raft_base_tick_interval.0 * 60
+            {
+                self.tombstone_compaction_check_tick_interval.0 =
+                    self.raft_base_tick_interval.0 * 60;
             }
             if self.local_file_gc_timeout.0 > self.raft_base_tick_interval.0 * 20 * 30 {
                 self.local_file_gc_timeout.0 = self.raft_base_tick_interval.0 * 20 * 30; // 30s, see `new_test_config`.
@@ -1334,6 +1351,40 @@ mod tests {
             err.to_string()
                 .contains("startup_batch_connected_threshold_percent must be between 1 and 100")
         );
+    }
+
+    #[test]
+    fn test_validate_rejects_tombstone_compaction_check_tick_interval_below_raft_base() {
+        let mut cfg = Config::new();
+        cfg.raft_base_tick_interval = ReadableDuration::secs(5);
+        cfg.tombstone_compaction_check_tick_interval = ReadableDuration::secs(1);
+
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+
+        assert!(
+            err.to_string().contains(
+                "tombstone_compaction_check_tick_interval should be 0 (disabled) or at least raft_base_tick_interval"
+            ),
+            "unexpected error: {}",
+            err
+        );
+
+        // `0` is the disabled sentinel and must pass validation.
+        cfg.tombstone_compaction_check_tick_interval = ReadableDuration::ZERO;
+        cfg.validate(
+            ReadableSize::mb(96),
+            Some(960_000),
+            false,
+            ReadableSize::mb(96),
+        )
+        .unwrap();
     }
 }
 

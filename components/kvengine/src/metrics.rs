@@ -595,30 +595,24 @@ lazy_static! {
         "Total number of kvengine compaction with a label of compaction result",
         &["result"]
     ).unwrap();
-    /// Counter for the actual compaction being executed, broken down by the
-    /// level (l0 / l1_plus / bottom) and kind (size / tombstone). Distinct
-    /// from ENGINE_COMPACTION_TRIGGER_COUNTER which captures the abstract
-    /// trigger reason at dispatch time.
-    pub static ref ENGINE_COMPACTION_EXEC_COUNTER: IntCounterVec = register_int_counter_vec!(
-        "kv_engine_compaction_exec_counter",
-        "Total number of kvengine compactions actually dispatched to a worker, by level and kind",
-        &["level", "kind"]
-    ).unwrap();
     /// Counter for ticks that decided not to fire a tombstone-triggered
-    /// compaction, labelled by reason (compacting / priority_busy /
-    /// pending_manual_major / no_candidate). Used to debug why tombstones
-    /// are not being cleaned even though the ratio gate is exceeded.
-    pub static ref ENGINE_TOMBSTONE_TRIGGER_SKIP_COUNTER: IntCounterVec = register_int_counter_vec!(
-        "kv_engine_tombstone_trigger_skip_counter",
+    /// compaction, labelled by reason (disk_critical / compacting /
+    /// priority_busy / pending_higher_priority / no_candidate). Used to
+    /// debug why tombstones are not being cleaned even though the ratio
+    /// gate is exceeded.
+    pub static ref ENGINE_TOMBSTONE_COMPACTION_TRIGGER_SKIP_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_tombstone_compaction_trigger_skip_counter",
         "Total number of tombstone-triggered compaction checks that did not fire, by skip reason",
         &["reason"]
     ).unwrap();
     /// Distribution of per-SST tombstone-to-entry ratio observed at the
     /// moment a tombstone-triggered compaction is enqueued.
-    pub static ref ENGINE_TOMBSTONE_TRIGGER_RATIO_HISTOGRAM: Histogram = register_histogram!(
-        "kv_engine_tombstone_trigger_ratio",
+    pub static ref ENGINE_TOMBSTONE_COMPACTION_TRIGGER_RATIO_HISTOGRAM: Histogram = register_histogram!(
+        "kv_engine_tombstone_compaction_trigger_ratio",
         "Distribution of per-SST tombstone-to-entry ratio at the moment a tombstone compaction is fired",
-        linear_buckets(0.3, 0.05, 14).unwrap()
+        // Anchor at 0.0 to keep resolution if the ratio threshold is
+        // lowered.
+        linear_buckets(0.0, 0.05, 21).unwrap()
     )
     .unwrap();
     pub static ref COLUMNAR_PREFETCH_HISTOGRAM: Histogram = register_histogram!(
