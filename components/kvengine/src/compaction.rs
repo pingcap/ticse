@@ -2278,7 +2278,7 @@ impl Engine {
         // Fork on trigger source so the size-driven pick keeps its
         // max-ratio semantics; the shared expansion runs for both.
         let mut pick = if is_tombstone_driven {
-            self.pick_tombstone_l1plus_input(
+            self.pick_tombstone_l1_plus_input(
                 shard,
                 &upper_level_candidates,
                 lower_tables,
@@ -2287,7 +2287,7 @@ impl Engine {
                 level,
             )?
         } else {
-            Self::pick_max_ratio_l1plus_input(&upper_level_candidates, lower_tables, tag)?
+            Self::pick_max_ratio_l1_plus_input(&upper_level_candidates, lower_tables, tag)?
         };
         let trigger_kind = if is_tombstone_driven {
             "tombstone"
@@ -2300,7 +2300,7 @@ impl Engine {
         // the whole level. One dense file per trigger is enough — the tick
         // re-fires for the rest.
         if !is_last_level_inplace {
-            Self::expand_l1plus_input(&mut pick, &upper_level_candidates, lower_tables);
+            Self::expand_l1_plus_input(&mut pick, &upper_level_candidates, lower_tables);
         }
         if is_tombstone_driven {
             Self::extend_tombstone_pick_over_boundary_keys(
@@ -2423,7 +2423,7 @@ impl Engine {
     /// `find_tombstone_dense_level` gates because the candidate may have been
     /// compacted away between tick and pick; on miss returns `None` instead
     /// of falling through to a low-value size pick.
-    fn pick_tombstone_l1plus_input(
+    fn pick_tombstone_l1_plus_input(
         &self,
         shard: &Shard,
         candidates: &[sstable::SsTable],
@@ -2496,7 +2496,7 @@ impl Engine {
 
     /// Size-driven seed pick for L1Plus: the upper-level table with max
     /// topSize/bottomSize ratio.
-    fn pick_max_ratio_l1plus_input(
+    fn pick_max_ratio_l1_plus_input(
         candidates: &[sstable::SsTable],
         lower_tables: &[sstable::SsTable],
         tag: ShardTag,
@@ -2529,7 +2529,7 @@ impl Engine {
     /// Expand the pick left/right while the upper/lower ratio does not drop
     /// below the seed's, capped by `MAX_COMPACTION_EXPAND_SIZE`. Also sweeps
     /// neighboring tombstone-dense files in one round.
-    fn expand_l1plus_input(
+    fn expand_l1_plus_input(
         pick: &mut L1PlusInputPick,
         candidates: &[sstable::SsTable],
         lower_tables: &[sstable::SsTable],

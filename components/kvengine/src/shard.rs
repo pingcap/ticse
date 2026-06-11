@@ -2215,7 +2215,7 @@ impl Shard {
 
     /// Set a tombstone-driven L1Plus priority if none is set. Returns true
     /// if set; callers should `trigger_compact` only then.
-    pub fn try_set_tombstone_triggered_compaction_priority(
+    pub fn try_set_tombstone_triggered_l1_plus_priority(
         &self,
         level: usize,
         tombs_ratio: f64,
@@ -2293,7 +2293,7 @@ impl Shard {
         best
     }
 
-    /// L0 counterpart of `try_set_tombstone_triggered_compaction_priority`,
+    /// L0 counterpart of `try_set_tombstone_triggered_l1_plus_priority`,
     /// carrying the dense file's ID for the picker.
     pub fn try_set_tombstone_triggered_l0_priority(
         &self,

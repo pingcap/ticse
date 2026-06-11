@@ -408,7 +408,7 @@ impl<'a> PeerMsgHandler<'a> {
             self.on_reactivate_memory_lock_tick();
         }
         if self.ticker.is_on_tick(PEER_TICK_TOMBSTONE_COMPACTION_CHECK) {
-            self.on_tombstone_check_tick();
+            self.on_tombstone_compaction_check_tick();
         }
     }
 
@@ -3367,7 +3367,7 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    fn on_tombstone_check_tick(&mut self) {
+    fn on_tombstone_compaction_check_tick(&mut self) {
         self.ticker.schedule(PEER_TICK_TOMBSTONE_COMPACTION_CHECK);
         // Only the leader can propose ChangeSet to raft.
         if !self.peer.is_leader() {
@@ -3409,7 +3409,7 @@ impl<'a> PeerMsgHandler<'a> {
         let set_result = if let Some((level, tombs_ratio)) =
             shard.find_tombstone_dense_level(gc_safe_point)
         {
-            let set = shard.try_set_tombstone_triggered_compaction_priority(level, tombs_ratio);
+            let set = shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio);
             Some((set, tombs_ratio))
         } else if let Some((tombstone_candidate_id, max_tombs_ratio)) =
             shard.find_tombstone_dense_l0(gc_safe_point)

@@ -482,14 +482,14 @@ fn test_tombstone_dense_level_no_hit_when_layout_empty() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn test_try_set_tombstone_triggered_compaction_priority_yields_if_priority_set() {
+fn test_try_set_tombstone_triggered_l1_plus_priority_yields_if_priority_set() {
     let engine = new_engine_with_ratio(0.3);
     let shard = engine.get_shard(1).unwrap();
     // First call wins.
-    assert!(shard.try_set_tombstone_triggered_compaction_priority(2, 0.5));
+    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(2, 0.5));
     assert!(shard.has_compaction_priority());
     // Second call yields because priority is already set.
-    assert!(!shard.try_set_tombstone_triggered_compaction_priority(2, 0.6));
+    assert!(!shard.try_set_tombstone_triggered_l1_plus_priority(2, 0.6));
 }
 
 #[test]
@@ -497,7 +497,7 @@ fn test_try_set_priority_score_falls_in_expected_range() {
     let engine = new_engine_with_ratio(0.3);
     let shard = engine.get_shard(1).unwrap();
     // tombs_ratio 0.5 → score 1.5 (1.0 + ratio).
-    assert!(shard.try_set_tombstone_triggered_compaction_priority(2, 0.5));
+    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(2, 0.5));
     assert!(shard.has_compaction_priority());
 }
 
@@ -810,7 +810,7 @@ fn test_l0_overlap_set_bidirectional_grow_pulls_in_far_l0() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn test_compact_dispatch_tombstone_l1plus_rewrites_candidate() {
+fn test_compact_dispatch_tombstone_l1_plus_rewrites_candidate() {
     let engine = new_engine_with_ratio(0.3);
     // 50% tombstone candidate at L2 with a small L3 overlap, gc-able.
     let tombstone_candidate = build_sst_with_tombs(&engine, 401, 0, 200, 50, 2);
@@ -824,7 +824,7 @@ fn test_compact_dispatch_tombstone_l1plus_rewrites_candidate() {
     let (level, tombs_ratio) = shard
         .find_tombstone_dense_level(100)
         .expect("expected tombstone-dense level");
-    assert!(shard.try_set_tombstone_triggered_compaction_priority(level, tombs_ratio));
+    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
         .expect("compaction succeeded");
@@ -836,7 +836,7 @@ fn test_compact_dispatch_tombstone_l1plus_rewrites_candidate() {
 }
 
 #[test]
-fn test_compact_dispatch_tombstone_l1plus_returns_none_when_candidate_gone() {
+fn test_compact_dispatch_tombstone_l1_plus_returns_none_when_candidate_gone() {
     let engine = new_engine_with_ratio(0.3);
     // 25% tombstones — below the 0.3 threshold, so the pick-time re-check
     // finds no qualifying candidate even though the priority says tombstone-driven
@@ -845,19 +845,19 @@ fn test_compact_dispatch_tombstone_l1plus_returns_none_when_candidate_gone() {
     let lower = build_sst_with_tombs(&engine, 412, 0, 20, 40, 0);
     let shard = install_layout(&engine, vec![], vec![(2, vec![upper]), (3, vec![lower])]);
     set_gc_safe_point(&engine, 100);
-    assert!(shard.try_set_tombstone_triggered_compaction_priority(2, 0.5));
+    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(2, 0.5));
     assert!(run_compact(&engine, &shard).is_none());
 }
 
 #[test]
-fn test_compact_dispatch_tombstone_l1plus_lower_empty_skips_move_down() {
+fn test_compact_dispatch_tombstone_l1_plus_lower_empty_skips_move_down() {
     let engine = new_engine_with_ratio(0.3);
     // All-tombstone candidate at L2 with empty L3: move-down must be skipped so
     // the rewrite drops every tombstone instead of sliding them to L3.
     let tombstone_candidate = build_sst_with_tombs(&engine, 421, 0, 200, 50, 1);
     let shard = install_layout(&engine, vec![], vec![(2, vec![tombstone_candidate])]);
     set_gc_safe_point(&engine, 100);
-    assert!(shard.try_set_tombstone_triggered_compaction_priority(2, 1.0));
+    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(2, 1.0));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
         .expect("compaction succeeded");
@@ -868,7 +868,7 @@ fn test_compact_dispatch_tombstone_l1plus_lower_empty_skips_move_down() {
 }
 
 #[test]
-fn test_compact_dispatch_size_driven_l1plus_moves_down_when_lower_empty() {
+fn test_compact_dispatch_size_driven_l1_plus_moves_down_when_lower_empty() {
     let engine = new_engine_with_ratio(0.3);
     let upper = build_sst_with_tombs(&engine, 431, 0, 200, 50, 0);
     let shard = install_layout(&engine, vec![], vec![(2, vec![upper])]);
@@ -966,7 +966,7 @@ fn test_compact_dispatch_tombstone_l1_moves_down_when_l2_empty() {
         .find_tombstone_dense_level(100)
         .expect("expected L1 hit");
     assert_eq!(level, 1);
-    assert!(shard.try_set_tombstone_triggered_compaction_priority(level, tombs_ratio));
+    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
         .expect("compaction succeeded");
@@ -998,7 +998,7 @@ fn test_compact_dispatch_tombstone_l1_with_l2_overlap_rewrites() {
         .find_tombstone_dense_level(100)
         .expect("expected L1 hit");
     assert_eq!(level, 1);
-    assert!(shard.try_set_tombstone_triggered_compaction_priority(level, tombs_ratio));
+    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
         .expect("compaction succeeded");
@@ -1010,7 +1010,7 @@ fn test_compact_dispatch_tombstone_l1_with_l2_overlap_rewrites() {
 }
 
 #[test]
-fn test_compact_dispatch_size_driven_l1plus_expands_to_neighbors() {
+fn test_compact_dispatch_size_driven_l1_plus_expands_to_neighbors() {
     let engine = new_engine_with_ratio(0.3);
     // Three L2 tables with the middle one largest and no L3 overlap: the
     // size-driven pick seeds on the middle table (max upper/lower ratio) and
@@ -1042,7 +1042,7 @@ fn test_compact_dispatch_size_driven_l1plus_expands_to_neighbors() {
 }
 
 #[test]
-fn test_compact_dispatch_tombstone_l1plus_skips_candidate_above_safe_point_at_pick() {
+fn test_compact_dispatch_tombstone_l1_plus_skips_candidate_above_safe_point_at_pick() {
     let engine = new_engine_with_ratio(0.3);
     // The only candidate's max_ts is above the safe point at pick time (the
     // safe point can regress between tick and pick): no candidate, no compaction.
@@ -1050,12 +1050,12 @@ fn test_compact_dispatch_tombstone_l1plus_skips_candidate_above_safe_point_at_pi
     let lower = build_sst_with_tombs(&engine, 632, 0, 20, 40, 0);
     let shard = install_layout(&engine, vec![], vec![(2, vec![upper]), (3, vec![lower])]);
     set_gc_safe_point(&engine, 100);
-    assert!(shard.try_set_tombstone_triggered_compaction_priority(2, 0.5));
+    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(2, 0.5));
     assert!(run_compact(&engine, &shard).is_none());
 }
 
 #[test]
-fn test_compact_dispatch_tombstone_l1plus_skips_overlap_bloat_at_pick() {
+fn test_compact_dispatch_tombstone_l1_plus_skips_overlap_bloat_at_pick() {
     let engine = new_engine_with_ratio(0.3);
     // The candidate passes the ratio gate but its L3 overlap dwarfs it: the
     // pick-time overlap-bloat re-check must bail instead of compacting.
@@ -1067,7 +1067,7 @@ fn test_compact_dispatch_tombstone_l1plus_skips_overlap_bloat_at_pick() {
         vec![(2, vec![tombstone_candidate]), (3, lower)],
     );
     set_gc_safe_point(&engine, 100);
-    assert!(shard.try_set_tombstone_triggered_compaction_priority(2, 1.0));
+    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(2, 1.0));
     assert!(run_compact(&engine, &shard).is_none());
 }
 
@@ -1088,7 +1088,7 @@ fn test_compact_dispatch_tombstone_last_level_inplace_rewrites_candidate() {
         .find_tombstone_dense_level(100)
         .expect("expected last-level hit");
     assert_eq!(level, 3);
-    assert!(shard.try_set_tombstone_triggered_compaction_priority(level, tombs_ratio));
+    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
         .expect("compaction succeeded");
@@ -1119,7 +1119,7 @@ fn test_compact_dispatch_tombstone_last_level_inplace_drops_all_tombstones() {
         .expect("expected last-level hit");
     assert_eq!(level, 3);
     assert!(tombs_ratio > 0.9);
-    assert!(shard.try_set_tombstone_triggered_compaction_priority(level, tombs_ratio));
+    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
         .expect("compaction succeeded");
@@ -1138,7 +1138,7 @@ fn test_compact_dispatch_tombstone_last_level_single_candidate_no_expansion() {
     let less_dense = build_sst_with_tombs(&engine, 722, 1000, 1200, 50, 2); // 50%
     let shard = install_layout(&engine, vec![], vec![(3, vec![dense, less_dense])]);
     set_gc_safe_point(&engine, 100);
-    assert!(shard.try_set_tombstone_triggered_compaction_priority(3, 1.0));
+    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(3, 1.0));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
         .expect("compaction succeeded");
@@ -1158,7 +1158,7 @@ fn test_compact_dispatch_tombstone_last_level_returns_none_when_candidate_gone()
     let tbl = build_sst_with_tombs(&engine, 781, 0, 400, 50, 4);
     let shard = install_layout(&engine, vec![], vec![(3, vec![tbl])]);
     set_gc_safe_point(&engine, 100);
-    assert!(shard.try_set_tombstone_triggered_compaction_priority(3, 0.5));
+    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(3, 0.5));
     assert!(run_compact(&engine, &shard).is_none());
 }
 
@@ -1206,7 +1206,7 @@ fn test_compact_dispatch_tombstone_last_level_boundary_extension_pulls_right_nei
         .find_tombstone_dense_level(100)
         .expect("expected last-level hit");
     assert_eq!(level, 3);
-    assert!(shard.try_set_tombstone_triggered_compaction_priority(level, tombs_ratio));
+    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
         .expect("compaction succeeded");
@@ -1235,7 +1235,7 @@ fn test_compact_dispatch_tombstone_last_level_boundary_extension_pulls_left_neig
         .find_tombstone_dense_level(100)
         .expect("expected last-level hit");
     assert_eq!(level, 3);
-    assert!(shard.try_set_tombstone_triggered_compaction_priority(level, tombs_ratio));
+    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
         .expect("compaction succeeded");
@@ -1270,7 +1270,7 @@ fn test_compact_dispatch_tombstone_l2_boundary_extension_pulls_neighbor_and_its_
         .find_tombstone_dense_level(100)
         .expect("expected L2 hit");
     assert_eq!(level, 2);
-    assert!(shard.try_set_tombstone_triggered_compaction_priority(level, tombs_ratio));
+    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
         .expect("compaction succeeded");
@@ -1303,7 +1303,7 @@ fn test_compact_dispatch_tombstone_l2_boundary_extension_widens_lower_window_lef
         ],
     );
     set_gc_safe_point(&engine, 100);
-    assert!(shard.try_set_tombstone_triggered_compaction_priority(2, 0.5));
+    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(2, 0.5));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
         .expect("compaction succeeded");
