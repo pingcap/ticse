@@ -56,7 +56,10 @@ use crate::{
     },
     Iterator, LOCK_CF, WRITE_CF, dfs,
     dfs::FileType,
-    metrics::{ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TRIGGER_COUNTER},
+    metrics::{
+        ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TRIGGER_COUNTER,
+        ENGINE_TOMBSTONE_COMPACTION_TRIGGER_SKIP_COUNTER,
+    },
     shard::DeletePrefixes,
     table::{
         BoundedDataSet, ChecksumType, DataBound, InnerKey, OwnedInnerKey, SnapVersion,
@@ -1856,8 +1859,8 @@ impl Engine {
         Ok(Some(cs))
     }
 
-    /// Pick the L0 input set for a tombstone-driven L0 compaction: overlap
-    /// set + L1-neighbor grow, capped by `MAX_COMPACTION_EXPAND_SIZE`.
+    /// Pick the L0 input set for a tombstone-driven L0 compaction: the
+    /// candidate's transitive overlap set.
     /// Returns older-first indices, or `None` if the tombstone candidate
     /// disappeared, is unconverted, or an unconverted L0 overlaps the
     /// set (race-safe; a later tick retries after conversion).
@@ -1878,25 +1881,13 @@ impl Engine {
             );
             return None;
         }
-        let (mut in_set, mut lo, mut hi) =
+        let (in_set, lo, hi) =
             Self::l0_transitive_overlap_set(data, tombstone_candidate_idx, unconverted_l0s);
-        Self::grow_l0_overlap_set_with_l1_neighbors(
-            data,
-            unconverted_l0s,
-            &mut in_set,
-            &mut lo,
-            &mut hi,
-        );
-        // Leaving an overlapping unconverted L0 out of the input is only
-        // sound when it is newer than every set member: compacting a
-        // newer L0 into L1 while an older overlapping one stays in L0 would
-        // let point reads hit the stale version first. Today the overlap
-        // cannot arise (conversion drains the whole `unconverted_l0s` list
-        // at once, flushes only append newer files, and merged-in files
-        // never overlap local ones), but those rules live far from here —
-        // defer to the next tick instead of relying on them.
-        for l0 in &data.l0_tbls {
-            if !unconverted_l0s.contains(&l0.id()) {
+        // Every excluded L0 must be disjoint from the set, or compacting the
+        // set into L1 strands that L0's versions of shared keys in L0 and
+        // point reads hit them before the compacted output.
+        for (i, l0) in data.l0_tbls.iter().enumerate() {
+            if in_set.contains(&i) {
                 continue;
             }
             let l0_lo: &[u8] = &l0.smallest();
@@ -1904,11 +1895,34 @@ impl Engine {
             if l0_hi < lo.as_slice() || l0_lo > hi.as_slice() {
                 continue;
             }
-            info!(
-                "{} unconverted L0 {} overlaps tombstone overlap set, defer until converted",
+            if unconverted_l0s.contains(&l0.id()) {
+                // Expected while conversion is pending: the unconverted L0
+                // is newer than every set member (conversion drains the
+                // whole list at once, flushes only append newer files), but
+                // defer to the next tick instead of relying on that.
+                info!(
+                    "{} unconverted L0 {} overlaps tombstone overlap set, defer until converted",
+                    tag,
+                    l0.id(),
+                );
+                return None;
+            }
+            // A converted L0 overlapping the set means the transitive
+            // overlap set above is broken — a code bug that would silently
+            // resurrect or reorder versions if we compacted anyway.
+            debug_assert!(
+                false,
+                "L0 {} overlaps tombstone overlap set but was excluded",
+                l0.id()
+            );
+            error!(
+                "{} L0 {} overlaps tombstone overlap set but was excluded, skip compaction",
                 tag,
                 l0.id(),
             );
+            ENGINE_TOMBSTONE_COMPACTION_TRIGGER_SKIP_COUNTER
+                .with_label_values(&["overlap_set_invariant_violation"])
+                .inc();
             return None;
         }
         // Older tables must be compacted to L1 first.
@@ -1955,75 +1969,6 @@ impl Engine {
             }
         }
         (in_set, lo, hi)
-    }
-
-    /// Stage 2: widen the bounds to the nearest L1 neighbor edges, absorb
-    /// any L0 within (capped by `MAX_COMPACTION_EXPAND_SIZE`), repeat until
-    /// no L0 joins.
-    fn grow_l0_overlap_set_with_l1_neighbors(
-        data: &ShardData,
-        unconverted_l0s: &HashSet<u64>,
-        in_set: &mut HashSet<usize>,
-        lo: &mut Vec<u8>,
-        hi: &mut Vec<u8>,
-    ) {
-        let mut current_total_size: u64 = in_set.iter().map(|&i| data.l0_tbls[i].size()).sum();
-        let mut grown = true;
-        while grown {
-            grown = false;
-            // Compute widest possible bounds from L1 neighbors across all CFs.
-            let mut wider_lo = lo.clone();
-            let mut wider_hi = hi.clone();
-            for cf in 0..NUM_CFS {
-                let lh = data.get_cf(cf).get_level(1);
-                // Left neighbor: rightmost L1 file with biggest < lo.
-                for tbl in lh.tables.iter().rev() {
-                    let tbl_big: &[u8] = &tbl.biggest();
-                    if tbl_big < lo.as_slice() {
-                        if tbl_big > wider_lo.as_slice() {
-                            wider_lo = tbl_big.to_vec();
-                        }
-                        break;
-                    }
-                }
-                // Right neighbor: leftmost L1 file with smallest > hi.
-                for tbl in lh.tables.iter() {
-                    let tbl_sm: &[u8] = &tbl.smallest();
-                    if tbl_sm > hi.as_slice() {
-                        if tbl_sm < wider_hi.as_slice() {
-                            wider_hi = tbl_sm.to_vec();
-                        }
-                        break;
-                    }
-                }
-            }
-            if wider_lo == *lo && wider_hi == *hi {
-                break;
-            }
-            // Reverse-look L0 with widened bounds.
-            for (i, l0) in data.l0_tbls.iter().enumerate() {
-                if in_set.contains(&i) || unconverted_l0s.contains(&l0.id()) {
-                    continue;
-                }
-                let l0_lo: &[u8] = &l0.smallest();
-                let l0_hi: &[u8] = &l0.biggest();
-                if l0_hi < wider_lo.as_slice() || l0_lo > wider_hi.as_slice() {
-                    continue;
-                }
-                if current_total_size + l0.size() > MAX_COMPACTION_EXPAND_SIZE {
-                    continue;
-                }
-                in_set.insert(i);
-                current_total_size += l0.size();
-                if l0_lo < lo.as_slice() {
-                    *lo = l0_lo.to_vec();
-                }
-                if l0_hi > hi.as_slice() {
-                    *hi = l0_hi.to_vec();
-                }
-                grown = true;
-            }
-        }
     }
 
     /// Decide which L0 tables to compact: candidate-scoped for tombstone-driven

@@ -659,8 +659,8 @@ fn test_try_set_tombstone_triggered_l0_priority_yields_if_priority_set() {
 }
 
 // ---------------------------------------------------------------------------
-// L0 input picker: transitive overlap overlap set + bidirectional grow
-// Order: overlap set shapes, then race/skip cases, then grow cases.
+// L0 input picker: the candidate's overlap set, nothing more.
+// Order: overlap set shapes, then race/skip cases, then L1-independence.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -762,11 +762,12 @@ fn test_l0_overlap_set_proceeds_when_unconverted_neighbor_disjoint() {
 }
 
 #[test]
-fn test_l0_overlap_set_bidirectional_grow_widens_via_l1_neighbor() {
+fn test_l0_overlap_set_ignores_l1_layout() {
     let engine = new_engine_with_ratio(0.3);
-    // Candidate L0=[0,100), L1a=[0,100) overlaps it, L1b=[200,500) is the right
-    // neighbor. Grow widens hi to 200 but no L0 lives in [100,200), so the
-    // overlap set stays {candidate}.
+    // Candidate L0=[0,100); L1 files both overlapping ([0,100)) and adjacent
+    // ([200,500)). The L0 input set is decided by L0 overlap only — L1
+    // overlap joins the compaction later via `multi_cfs_l1_tbls`, never by
+    // pulling extra L0s in.
     let tombstone_candidate_l0 = build_l0_with_tombs(&engine, 400, 0, 100, 50, 2);
     let l1a = build_sst_with_tombs(&engine, 402, 0, 100, 30, 0);
     let l1b = build_sst_with_tombs(&engine, 403, 200, 500, 30, 0);
@@ -776,19 +777,15 @@ fn test_l0_overlap_set_bidirectional_grow_widens_via_l1_neighbor() {
         vec![(1, vec![l1a, l1b])],
     );
     let indices = pick_l0_overlap_set(&engine, 400, &[]).expect("expected overlap set");
-    assert_eq!(
-        indices,
-        vec![0],
-        "single L0 stays in overlap set even with grow"
-    );
+    assert_eq!(indices, vec![0]);
 }
 
 #[test]
-fn test_l0_overlap_set_bidirectional_grow_pulls_in_far_l0() {
+fn test_l0_overlap_set_excludes_disjoint_l0_despite_wide_l1() {
     let engine = new_engine_with_ratio(0.3);
     // Candidate L0=[0,100), far L0=[400,500), one L1=[0,600) covering both.
-    // Stage 1 keeps {candidate}; the wide L1 leaves no right neighbor with
-    // smallest > hi, so grow does not expand.
+    // The far L0 shares no key with the candidate, so it stays out even
+    // though the same L1 file overlaps both.
     let tombstone_candidate_l0 = build_l0_with_tombs(&engine, 430, 0, 100, 50, 2);
     let far_l0 = build_l0_with_tombs(&engine, 431, 400, 500, 50, 2);
     let l1_wide = build_sst_with_tombs(&engine, 432, 0, 600, 30, 0);
@@ -798,11 +795,7 @@ fn test_l0_overlap_set_bidirectional_grow_pulls_in_far_l0() {
         vec![(1, vec![l1_wide])],
     );
     let indices = pick_l0_overlap_set(&engine, 430, &[]).expect("expected overlap set");
-    // Either {candidate} alone or {candidate, far} — both correct per algorithm.
-    assert!(
-        indices.contains(&0),
-        "tombstone candidate must be in overlap set regardless of grow outcome"
-    );
+    assert_eq!(indices, vec![0], "disjoint far L0 must stay out of the set");
 }
 
 // ---------------------------------------------------------------------------
