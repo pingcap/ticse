@@ -1321,7 +1321,7 @@ impl Shard {
                 let mut lock = self.compaction_priority.write().unwrap();
                 *lock = Some(CompactionPriority::L0 {
                     score,
-                    tombstone_dense_file: None,
+                    tombstone_candidate: None,
                 });
                 return;
             }
@@ -1345,7 +1345,7 @@ impl Shard {
             let max_pri = if level_with_highest_score == 0 {
                 CompactionPriority::L0 {
                     score,
-                    tombstone_dense_file: None,
+                    tombstone_candidate: None,
                 }
             } else {
                 CompactionPriority::L1Plus {
@@ -1371,7 +1371,7 @@ impl Shard {
                     fail::fail_point!("refresh_compaction_priority_for_l0", |_| {
                         Some(CompactionPriority::L0 {
                             score: 2.0,
-                            tombstone_dense_file: None,
+                            tombstone_candidate: None,
                         })
                     });
                 }
@@ -2145,20 +2145,9 @@ impl Shard {
 
     /// Find a tombstone-dense SST in WRITE_CF levels `1..=last_level`,
     /// deepest level first. Returns `(level_number, max_tombs_ratio)`, or
-    /// `None` on no hit.
-    ///
-    /// At `last_level` the triggered compaction rewrites the file in place
-    /// and drops tombstones outright: with no lower level left, a
-    /// tombstone's only remaining job (masking deeper versions) is gone. At
-    /// `last_level - 1` the rewrite goes into the last level and also drops
-    /// tombstones. Above that, a hit with no lower-level overlap is moved
-    /// down one level per trigger until it reaches `last_level - 1`; with
-    /// overlap it is rewritten one level down. Either way each trigger makes
-    /// progress without relying on size-driven compaction. Gates per file:
-    /// `max_ts <= gc_safe_point`, `tombs / entries >=
-    /// compaction_tombs_ratio_per_file`, and (above the last level)
-    /// lower-level overlap size / seed size `<=
-    /// compaction_tombs_max_overlap_ratio_per_file`.
+    /// `None` on no hit. Gates per file: `max_ts <= gc_safe_point`, tombs
+    /// ratio `>= compaction_tombs_ratio_per_file`, and above the last level
+    /// overlap `<= compaction_tombs_max_overlap_ratio_per_file` of its size.
     pub fn find_tombstone_dense_level(&self, gc_safe_point: u64) -> Option<(usize, f64)> {
         let data = self.get_data();
         let scf = data.get_cf(WRITE_CF);
@@ -2194,8 +2183,8 @@ impl Shard {
                 if tombs_ratio < ratio_threshold {
                     continue;
                 }
-                let seed_size = tbl.size();
-                if seed_size == 0 {
+                let tombstone_candidate_size = tbl.size();
+                if tombstone_candidate_size == 0 {
                     continue;
                 }
                 // The last level rewrites in place with no lower-level
@@ -2207,7 +2196,7 @@ impl Shard {
                         .iter()
                         .map(|t| t.size())
                         .sum();
-                    if (overlap_size as f64 / seed_size as f64)
+                    if (overlap_size as f64 / tombstone_candidate_size as f64)
                         > self.opt.compaction_tombs_max_overlap_ratio_per_file()
                     {
                         continue;
@@ -2256,15 +2245,10 @@ impl Shard {
     }
 
     /// L0 counterpart of `find_tombstone_dense_level`. Returns `(file_id,
-    /// ratio)` of the densest qualifying L0Table, or `None`.
-    ///
-    /// The L1-overlap gate is about benefit as much as cost: a dense file
-    /// whose key range sits over a lot of L1 data spreads its tombstones
-    /// thin across the keyspace, so scans meet few of them per unit of key
-    /// distance and merging them early buys little — while pulling all that
-    /// L1 data into the merge. Unconverted L0s are never seeds: the picker
-    /// would bail on them, burning a trigger round per tick until columnar
-    /// conversion finishes.
+    /// ratio)` of the densest qualifying L0Table, or `None`. The L1-overlap
+    /// gate skips files whose tombstones spread thin over lots of L1 data:
+    /// little scan benefit for a large merge. Unconverted L0s never qualify;
+    /// the picker would bail on them every tick until conversion finishes.
     pub fn find_tombstone_dense_l0(&self, gc_safe_point: u64) -> Option<(u64, f64)> {
         let data = self.get_data();
         let ratio_threshold = self.opt.compaction_tombs_ratio_per_file();
@@ -2291,13 +2275,13 @@ impl Shard {
             if ratio < ratio_threshold {
                 continue;
             }
-            let seed_size = l0.size();
-            if seed_size == 0 {
+            let tombstone_candidate_size = l0.size();
+            if tombstone_candidate_size == 0 {
                 continue;
             }
             let (left, right) = l0.data_bound().get_overlap_data_sets(l1_tables);
             let overlap_size: u64 = l1_tables[left..right].iter().map(|t| t.size()).sum();
-            if (overlap_size as f64 / seed_size as f64)
+            if (overlap_size as f64 / tombstone_candidate_size as f64)
                 > self.opt.compaction_tombs_max_overlap_ratio_per_file()
             {
                 continue;
@@ -2313,7 +2297,7 @@ impl Shard {
     /// carrying the dense file's ID for the picker.
     pub fn try_set_tombstone_triggered_l0_priority(
         &self,
-        seed_id: u64,
+        tombstone_candidate_id: u64,
         max_tombs_ratio: f64,
     ) -> bool {
         {
@@ -2324,13 +2308,13 @@ impl Shard {
             // Score rationale: see L1Plus tombstone-driven setter above.
             *priority = Some(CompactionPriority::L0 {
                 score: 1.0 + max_tombs_ratio,
-                tombstone_dense_file: Some(seed_id),
+                tombstone_candidate: Some(tombstone_candidate_id),
             });
         }
         info!(
             "{} trigger tombstone-dense L0 compaction",
             self.tag();
-            "seed_id" => seed_id,
+            "tombstone_candidate_id" => tombstone_candidate_id,
             "max_tombs_ratio" => max_tombs_ratio,
         );
         true

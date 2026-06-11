@@ -102,10 +102,7 @@ pub struct Options {
     /// compaction. f64 bits in an atomic so online config can update it.
     compaction_tombs_ratio_per_file: AtomicU64,
     /// Skip a candidate when its lower-level overlap exceeds this multiple
-    /// of its own size. Wide overlap means the tombstones are spread thin
-    /// across the keyspace, so scans meet few of them and an early merge
-    /// buys little while pulling all that lower data in. f64 bits in an
-    /// atomic so online config can update it.
+    /// of its own size. f64 bits in an atomic so online config can update it.
     compaction_tombs_max_overlap_ratio_per_file: AtomicU64,
     compaction_old_data_ratio_bits: AtomicU64,
     compaction_old_data_size: AtomicU64,

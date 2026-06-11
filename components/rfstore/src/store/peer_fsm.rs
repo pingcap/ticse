@@ -3406,18 +3406,20 @@ impl<'a> PeerMsgHandler<'a> {
         let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
         // Deepest-first: L1+ accumulates tombstone sediment; L0 is drained
         // by size-driven triggers anyway.
-        let set_result =
-            if let Some((level, tombs_ratio)) = shard.find_tombstone_dense_level(gc_safe_point) {
-                let set = shard.try_set_tombstone_triggered_compaction_priority(level, tombs_ratio);
-                Some((set, tombs_ratio))
-            } else if let Some((seed_id, max_tombs_ratio)) =
-                shard.find_tombstone_dense_l0(gc_safe_point)
-            {
-                let set = shard.try_set_tombstone_triggered_l0_priority(seed_id, max_tombs_ratio);
-                Some((set, max_tombs_ratio))
-            } else {
-                None
-            };
+        let set_result = if let Some((level, tombs_ratio)) =
+            shard.find_tombstone_dense_level(gc_safe_point)
+        {
+            let set = shard.try_set_tombstone_triggered_compaction_priority(level, tombs_ratio);
+            Some((set, tombs_ratio))
+        } else if let Some((tombstone_candidate_id, max_tombs_ratio)) =
+            shard.find_tombstone_dense_l0(gc_safe_point)
+        {
+            let set = shard
+                .try_set_tombstone_triggered_l0_priority(tombstone_candidate_id, max_tombs_ratio);
+            Some((set, max_tombs_ratio))
+        } else {
+            None
+        };
         let Some((set, tombs_ratio)) = set_result else {
             kvengine::metrics::ENGINE_TOMBSTONE_COMPACTION_TRIGGER_SKIP_COUNTER
                 .with_label_values(&["no_candidate"])
