@@ -311,7 +311,7 @@ impl BlackListConfigWithReqTypes {
 
     /// Returns `true` when the blacklist rejects the supplied request.
     pub fn rejects_request(&self, req: &Request) -> bool {
-        self.contains_keyspace_id(req.get_tp(), req.get_context().keyspace_id)
+        self.contains_keyspace_id(req.get_tp(), req.get_context().get_keyspace_id())
     }
 }
 

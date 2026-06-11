@@ -107,12 +107,12 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
                 let res = keyspace_meta.merge_from_bytes(v);
                 if res.is_ok()
                     && keyspace_meta.state == KeyspaceState::Enabled
-                    && !skip_keyspace_ids.contains(&keyspace_meta.id)
+                    && !skip_keyspace_ids.contains(&keyspace_meta.get_id())
                     && params
                         .starts_from_keyspace_id
-                        .is_none_or(|id| keyspace_meta.id >= id)
+                        .is_none_or(|id| keyspace_meta.get_id() >= id)
                 {
-                    all_keyspace_ids.push(keyspace_meta.id);
+                    all_keyspace_ids.push(keyspace_meta.get_id());
                 }
             }
         }

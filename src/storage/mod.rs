@@ -332,9 +332,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let requested_keyspace = match self.api_version {
             ApiVersion::V2
                 if ctx.api_version == ApiVersion::V2
-                    && ctx.keyspace_id != txn_types::NULL_KEYSPACE_ID =>
+                    && ctx.get_keyspace_id() != txn_types::NULL_KEYSPACE_ID =>
             {
-                Some(ctx.keyspace_id)
+                Some(ctx.get_keyspace_id())
             }
             _ => None,
         };
@@ -1634,7 +1634,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         };
 
         let mut cmd: Command = cmd.into();
-        if recovery::check_request_rejected(cmd.ctx().keyspace_id) {
+        if recovery::check_request_rejected(cmd.ctx().get_keyspace_id()) {
             callback(Err(box_err!("rejected in recovery mode")));
             return Ok(());
         }
