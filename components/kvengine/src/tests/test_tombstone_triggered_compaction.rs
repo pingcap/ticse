@@ -392,7 +392,7 @@ fn test_tombstone_candidate_level_prefers_deepest_level() {
         .expect("expected hit");
     assert_eq!(level, 3, "deepest candidate level wins");
     assert!(
-        tombs_ratio >= 0.3 && tombs_ratio < 0.9,
+        (0.3..0.9).contains(&tombs_ratio),
         "the L3 candidate's ratio, not L1/L2's"
     );
 }
@@ -597,7 +597,7 @@ fn test_tombstone_candidate_l0_skips_unconverted_candidates() {
         .find_tombstone_candidate_l0(100)
         .expect("converted candidate should hit");
     assert_eq!(file_id, 251);
-    assert!(ratio >= 0.3 && ratio < 0.9, "the 50% converted file wins");
+    assert!((0.3..0.9).contains(&ratio), "the 50% converted file wins");
 }
 
 #[test]
