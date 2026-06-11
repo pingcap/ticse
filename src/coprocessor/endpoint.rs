@@ -2843,7 +2843,7 @@ mod tests {
         let keyspace_read_limiter = copr
             .read_limiter
             .as_ref()
-            .and_then(|read_limiter| read_limiter.get_limiter(req_ctx.context.keyspace_id));
+            .and_then(|read_limiter| read_limiter.get_limiter(req_ctx.context.get_keyspace_id()));
         run_tracked_unary_request_with_limiters(
             copr,
             engine,
