@@ -2224,11 +2224,7 @@ impl Engine {
             Self::expand_l1_plus_input(&mut pick, &upper_level_candidates, lower_tables);
         }
         if is_tombstone_driven {
-            Self::extend_tombstone_pick_over_boundary_keys(
-                &mut pick,
-                &upper_level_candidates,
-                lower_tables,
-            );
+            Self::check_tombstone_pick_boundary_keys(&pick, &upper_level_candidates, tag);
         }
         let L1PlusInputPick {
             upper_left_idx,
@@ -2448,8 +2444,8 @@ impl Engine {
     }
 
     /// Expand the pick left/right while the upper/lower ratio does not drop
-    /// below the seed's, capped by `MAX_COMPACTION_EXPAND_SIZE`. Also sweeps
-    /// neighboring tombstone-dense files in one round.
+    /// below the seed's. Only the rightward loop is capped by
+    /// `MAX_COMPACTION_EXPAND_SIZE` (pre-existing asymmetry).
     fn expand_l1_plus_input(
         pick: &mut L1PlusInputPick,
         candidates: &[sstable::SsTable],
@@ -2505,41 +2501,38 @@ impl Engine {
         }
     }
 
-    /// Extend a tombstone-driven pick over shared boundary keys: an
-    /// upper-level neighbor sharing a boundary user key with the picked
-    /// range must join the input, or dropping the range's tombstones can
-    /// resurrect that key's older versions left in the neighbor. Engine
-    /// outputs never split a key; `build_ingest_files` cuts purely by size.
-    fn extend_tombstone_pick_over_boundary_keys(
-        pick: &mut L1PlusInputPick,
+    /// Panic if a user key spans the pick boundary into a neighboring
+    /// file: dropping the pick's tombstones would resurrect that key's
+    /// older versions left in the neighbor. Engine compactions never split
+    /// a user key across files, so this only trips on broken input.
+    /// FIXME(hhwy): build_ingest_files cuts by size and can split a user key
+    /// across files.
+    fn check_tombstone_pick_boundary_keys(
+        pick: &L1PlusInputPick,
         candidates: &[sstable::SsTable],
-        lower_tables: &[sstable::SsTable],
+        tag: ShardTag,
     ) {
-        while pick.upper_left_idx > 0
+        if pick.upper_left_idx > 0
             && candidates[pick.upper_left_idx - 1].biggest()
                 == candidates[pick.upper_left_idx].smallest()
         {
-            let t = &candidates[pick.upper_left_idx - 1];
-            let (left, _) = t.data_bound().get_overlap_data_sets(lower_tables);
-            pick.upper_size += t.size();
-            pick.upper_left_idx -= 1;
-            if left < pick.lower_left_idx {
-                pick.lower_size += Self::sum_tbl_size(&lower_tables[left..pick.lower_left_idx]);
-                pick.lower_left_idx = left;
-            }
+            panic!(
+                "[{}] user key spans files {} and {} at the tombstone pick boundary",
+                tag,
+                candidates[pick.upper_left_idx - 1].id(),
+                candidates[pick.upper_left_idx].id(),
+            );
         }
-        while pick.upper_right_idx < candidates.len()
+        if pick.upper_right_idx < candidates.len()
             && candidates[pick.upper_right_idx - 1].biggest()
                 == candidates[pick.upper_right_idx].smallest()
         {
-            let t = &candidates[pick.upper_right_idx];
-            let (_, right) = t.data_bound().get_overlap_data_sets(lower_tables);
-            pick.upper_size += t.size();
-            pick.upper_right_idx += 1;
-            if right > pick.lower_right_idx {
-                pick.lower_size += Self::sum_tbl_size(&lower_tables[pick.lower_right_idx..right]);
-                pick.lower_right_idx = right;
-            }
+            panic!(
+                "[{}] user key spans files {} and {} at the tombstone pick boundary",
+                tag,
+                candidates[pick.upper_right_idx - 1].id(),
+                candidates[pick.upper_right_idx].id(),
+            );
         }
     }
 

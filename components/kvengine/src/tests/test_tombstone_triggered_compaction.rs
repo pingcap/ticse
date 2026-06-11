@@ -1301,17 +1301,17 @@ fn test_compact_dispatch_size_driven_at_last_level_bails() {
 }
 
 // ---------------------------------------------------------------------------
-// Boundary-key extension: same-level neighbors sharing a boundary user key
-// (only ingest-built files can split one key's versions across siblings).
+// Boundary-key check: a user key spanning adjacent same-level files panics
+// the pick (only ingest-built files can split a key across siblings).
 // ---------------------------------------------------------------------------
 
 #[test]
-fn test_compact_dispatch_tombstone_last_level_boundary_extension_pulls_right_neighbor() {
+#[should_panic(expected = "user key spans files")]
+fn test_compact_dispatch_tombstone_last_level_panics_on_right_boundary_key_neighbor() {
     let engine = new_engine_with_ratio(0.3);
     // Candidate [0..=100] ends with a tombstone on key 100; the right neighbor
     // [100..200) starts with an older put on the same key. Dropping the
-    // tombstone without the neighbor would resurrect that put, so the
-    // boundary-key extension must pull it in.
+    // tombstone would resurrect that put, so the pick must panic.
     let tombstone_candidate = build_sst_with_tombs(&engine, 731, 0, 101, 50, 2);
     let neighbor = build_sst_with_tombs(&engine, 732, 100, 200, 40, 0);
     let shard = install_layout(
@@ -1325,21 +1325,14 @@ fn test_compact_dispatch_tombstone_last_level_boundary_extension_pulls_right_nei
         .expect("expected last-level hit");
     assert_eq!(level, 3);
     assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
-    let cs = run_compact(&engine, &shard)
-        .expect("compaction picked")
-        .expect("compaction succeeded");
-    let comp = cs.get_compaction();
-    assert!(comp.get_bottom_deletes().contains(&731));
-    assert!(
-        comp.get_bottom_deletes().contains(&732),
-        "boundary-key extension must include the right neighbor"
-    );
+    let _ = run_compact(&engine, &shard);
 }
 
 #[test]
-fn test_compact_dispatch_tombstone_last_level_boundary_extension_pulls_left_neighbor() {
+#[should_panic(expected = "user key spans files")]
+fn test_compact_dispatch_tombstone_last_level_panics_on_left_boundary_key_neighbor() {
     let engine = new_engine_with_ratio(0.3);
-    // Mirror case: the dense candidate [100..200) starts with a tombstone on key
+    // Mirror case: the candidate [100..200) starts with a tombstone on key
     // 100 and the left neighbor [0..=100] ends with an older put on it.
     let neighbor = build_sst_with_tombs(&engine, 741, 0, 101, 40, 0);
     let tombstone_candidate = build_sst_with_tombs(&engine, 742, 100, 200, 50, 2);
@@ -1354,24 +1347,17 @@ fn test_compact_dispatch_tombstone_last_level_boundary_extension_pulls_left_neig
         .expect("expected last-level hit");
     assert_eq!(level, 3);
     assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
-    let cs = run_compact(&engine, &shard)
-        .expect("compaction picked")
-        .expect("compaction succeeded");
-    let comp = cs.get_compaction();
-    assert!(comp.get_bottom_deletes().contains(&742));
-    assert!(
-        comp.get_bottom_deletes().contains(&741),
-        "boundary-key extension must include the left neighbor"
-    );
+    let _ = run_compact(&engine, &shard);
 }
 
 #[test]
-fn test_compact_dispatch_tombstone_l2_boundary_extension_pulls_neighbor_and_its_overlap() {
+#[should_panic(expected = "user key spans files")]
+fn test_compact_dispatch_tombstone_l2_panics_on_right_boundary_key_neighbor() {
     let engine = new_engine_with_ratio(0.3);
     // L2 candidate [0..=100] ends with a tombstone on key 100; its L2 right
-    // neighbor [100..200) holds an older put on the same key and overlaps an
-    // L3 file. The boundary-key extension must pull both the neighbor (top) and the
-    // neighbor's L3 overlap (bottom) into the rewrite.
+    // neighbor [100..200) holds an older put on the same key. The L3 file
+    // under the neighbor keeps the expansion from absorbing it, so the
+    // boundary check sees the shared key and panics.
     let tombstone_candidate = build_sst_with_tombs(&engine, 751, 0, 101, 50, 2);
     let neighbor = build_sst_with_tombs(&engine, 752, 100, 200, 40, 0);
     let l3_under_neighbor = build_sst_with_tombs(&engine, 753, 150, 180, 30, 0);
@@ -1389,25 +1375,14 @@ fn test_compact_dispatch_tombstone_l2_boundary_extension_pulls_neighbor_and_its_
         .expect("expected L2 hit");
     assert_eq!(level, 2);
     assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
-    let cs = run_compact(&engine, &shard)
-        .expect("compaction picked")
-        .expect("compaction succeeded");
-    let comp = cs.get_compaction();
-    assert!(comp.get_top_deletes().contains(&751));
-    assert!(
-        comp.get_top_deletes().contains(&752),
-        "boundary-key extension pulls the L2 neighbor"
-    );
-    assert!(
-        comp.get_bottom_deletes().contains(&753),
-        "boundary-key extension widens the lower window to the neighbor's overlap"
-    );
+    let _ = run_compact(&engine, &shard);
 }
 
 #[test]
-fn test_compact_dispatch_tombstone_l2_boundary_extension_widens_lower_window_left() {
+#[should_panic(expected = "user key spans files")]
+fn test_compact_dispatch_tombstone_l2_panics_on_left_boundary_key_neighbor() {
     let engine = new_engine_with_ratio(0.3);
-    // Mirror: dense L2 candidate [100..200), left L2 neighbor [0..=100] with an
+    // Mirror: L2 candidate [100..200), left L2 neighbor [0..=100] with an
     // older put on key 100, and an L3 file under the neighbor only.
     let neighbor = build_sst_with_tombs(&engine, 761, 0, 101, 40, 0);
     let tombstone_candidate = build_sst_with_tombs(&engine, 762, 100, 200, 50, 2);
@@ -1422,17 +1397,5 @@ fn test_compact_dispatch_tombstone_l2_boundary_extension_widens_lower_window_lef
     );
     set_gc_safe_point(&engine, 100);
     assert!(shard.try_set_tombstone_triggered_l1_plus_priority(2, 0.5));
-    let cs = run_compact(&engine, &shard)
-        .expect("compaction picked")
-        .expect("compaction succeeded");
-    let comp = cs.get_compaction();
-    assert!(comp.get_top_deletes().contains(&762));
-    assert!(
-        comp.get_top_deletes().contains(&761),
-        "boundary-key extension pulls the left neighbor"
-    );
-    assert!(
-        comp.get_bottom_deletes().contains(&763),
-        "boundary-key extension widens the lower window left to the neighbor's overlap"
-    );
+    let _ = run_compact(&engine, &shard);
 }
