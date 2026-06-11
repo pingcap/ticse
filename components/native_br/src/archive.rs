@@ -261,7 +261,10 @@ impl ArchiveConfig {
 
     pub fn check_data_dir(&mut self) {
         if self.data_dir.is_empty() {
-            let data_dir = tempdir::TempDir::new(ARCHIVE_PATH_PREFIX).unwrap();
+            let data_dir = tempfile::Builder::new()
+                .prefix(ARCHIVE_PATH_PREFIX)
+                .tempdir()
+                .unwrap();
             let data_path = data_dir.path().to_path_buf();
             self.data_dir = data_path.to_str().unwrap().to_string();
         }
