@@ -2143,18 +2143,21 @@ impl Shard {
         false
     }
 
-    /// Find a tombstone-dense SST in WRITE_CF levels `1..=last_level - 1`,
+    /// Find a tombstone-dense SST in WRITE_CF levels `1..=last_level`,
     /// deepest level first. Returns `(level_number, max_tombs_ratio)`, or
     /// `None` on no hit.
     ///
-    /// At `last_level - 1` the triggered compaction rewrites into the last
-    /// level and drops tombstones unconditionally. Above that, a hit with no
-    /// lower-level overlap is moved down one level per trigger until it
-    /// reaches `last_level - 1`; with overlap it is rewritten one level
-    /// down. Either way each trigger makes progress without relying on
-    /// size-driven compaction. Gates per file: `max_ts <= gc_safe_point`,
-    /// `tombs / entries >= compaction_tombs_ratio_per_file`, lower-level
-    /// overlap size / seed size `<=
+    /// At `last_level` the triggered compaction rewrites the file in place
+    /// and drops tombstones outright: with no lower level left, a
+    /// tombstone's only remaining job (masking deeper versions) is gone. At
+    /// `last_level - 1` the rewrite goes into the last level and also drops
+    /// tombstones. Above that, a hit with no lower-level overlap is moved
+    /// down one level per trigger until it reaches `last_level - 1`; with
+    /// overlap it is rewritten one level down. Either way each trigger makes
+    /// progress without relying on size-driven compaction. Gates per file:
+    /// `max_ts <= gc_safe_point`, `tombs / entries >=
+    /// compaction_tombs_ratio_per_file`, and (above the last level)
+    /// lower-level overlap size / seed size `<=
     /// compaction_tombs_max_overlap_ratio_per_file`.
     pub fn find_tombstone_dense_level(&self, gc_safe_point: u64) -> Option<(usize, f64)> {
         let data = self.get_data();
@@ -2168,13 +2171,12 @@ impl Shard {
         let deepest_scan_level = if self.lv2plus_tombs.load(Ordering::Relaxed) == 0 {
             1
         } else {
-            last_level - 1
+            last_level
         };
         let ratio_threshold = self.opt.compaction_tombs_ratio_per_file;
         let shard_bound = self.data_bound();
         for target_level in (1..=deepest_scan_level).rev() {
             let lh = scf.get_level(target_level);
-            let lower_level = scf.get_level(target_level + 1);
             let mut max_tombs_ratio = 0.0_f64;
             for tbl in lh.tables.iter() {
                 if !shard_bound.contains_bound(tbl.data_bound()) {
@@ -2196,15 +2198,20 @@ impl Shard {
                 if seed_size == 0 {
                     continue;
                 }
-                let (left, right) = tbl.data_bound().get_overlap_data_sets(&lower_level.tables);
-                let overlap_size: u64 = lower_level.tables[left..right]
-                    .iter()
-                    .map(|t| t.size())
-                    .sum();
-                if (overlap_size as f64 / seed_size as f64)
-                    > self.opt.compaction_tombs_max_overlap_ratio_per_file
-                {
-                    continue;
+                // The last level rewrites in place with no lower-level
+                // input, so the overlap-bloat gate only applies above it.
+                if target_level < last_level {
+                    let lower_level = scf.get_level(target_level + 1);
+                    let (left, right) = tbl.data_bound().get_overlap_data_sets(&lower_level.tables);
+                    let overlap_size: u64 = lower_level.tables[left..right]
+                        .iter()
+                        .map(|t| t.size())
+                        .sum();
+                    if (overlap_size as f64 / seed_size as f64)
+                        > self.opt.compaction_tombs_max_overlap_ratio_per_file
+                    {
+                        continue;
+                    }
                 }
                 if tombs_ratio > max_tombs_ratio {
                     max_tombs_ratio = tombs_ratio;

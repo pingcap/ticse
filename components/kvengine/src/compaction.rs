@@ -2194,12 +2194,28 @@ impl Engine {
         let tag = shard.tag();
         let data = shard.get_data();
         let scf = data.get_cf(cf as usize);
+        let last_level = scf.levels.last().unwrap().level;
+        // A last-level pick rewrites in place: there is no lower level, so
+        // the pick runs against an empty lower set and the request routes
+        // the picked files through the bottom slot (see the encoding below).
+        let is_last_level_inplace = level == last_level;
+        if is_last_level_inplace && !is_tombstone_driven {
+            // Size-driven priorities never target the last level; bail
+            // instead of indexing past the level vector.
+            info!("{} skip size-driven L{} CF{} at last level", tag, level, cf);
+            return None;
+        }
         let upper_level = &scf.levels[level - 1];
-        let lower_level = &scf.levels[level];
         if upper_level.tables.is_empty() {
             info!("{} no upper level {} table", tag, level - 1);
             return None;
         }
+        let no_lower_tables: [sstable::SsTable; 0] = [];
+        let lower_tables: &[sstable::SsTable] = if is_last_level_inplace {
+            &no_lower_tables
+        } else {
+            &scf.levels[level].tables
+        };
         let shard_bound = shard.data_bound();
         let upper_level_bound = upper_level.get_data_bound().unwrap();
         let upper_level_candidates = if !shard_bound.contains_bound(upper_level_bound) {
@@ -2218,20 +2234,34 @@ impl Engine {
             self.pick_tombstone_l1plus_input(
                 shard,
                 &upper_level_candidates,
-                &lower_level.tables,
+                lower_tables,
                 tag,
                 cf,
                 level,
             )?
         } else {
-            Self::pick_max_ratio_l1plus_input(&upper_level_candidates, &lower_level.tables, tag)?
+            Self::pick_max_ratio_l1plus_input(&upper_level_candidates, lower_tables, tag)?
         };
         let trigger_kind = if is_tombstone_driven {
             "tombstone"
         } else {
             "size"
         };
-        Self::expand_l1plus_input(&mut pick, &upper_level_candidates, &lower_level.tables);
+        // Skip the generic expansion for the in-place pick: with no lower
+        // tables the ratio degenerates to the upper size and grows on every
+        // step, so the leftward loop (which has no size cap) would swallow
+        // the whole level. One dense file per trigger is enough — the tick
+        // re-fires for the rest.
+        if !is_last_level_inplace {
+            Self::expand_l1plus_input(&mut pick, &upper_level_candidates, lower_tables);
+        }
+        if is_tombstone_driven {
+            Self::close_tombstone_pick_over_boundary_keys(
+                &mut pick,
+                &upper_level_candidates,
+                lower_tables,
+            );
+        }
         let L1PlusInputPick {
             upper_left_idx,
             upper_right_idx,
@@ -2245,17 +2275,17 @@ impl Engine {
             .iter()
             .map(|t| t.id())
             .collect();
-        let lower_level_table_ids: Vec<_> = lower_level.tables[lower_left_idx..lower_right_idx]
+        let lower_level_table_ids: Vec<_> = lower_tables[lower_left_idx..lower_right_idx]
             .iter()
             .map(|t| t.id())
             .collect();
         // A tombstone-driven pick above `last_level - 1` takes the
         // metadata-only move-down: the moved file stays inside the tick's
-        // scan range (levels 1..=last-1) and is re-picked one level lower on
-        // the next trigger. At `last_level - 1` move-down would strand the
-        // tombstones in the last level forever, so rewrite instead to drop
-        // them.
-        let tombstone_move_down_allowed = level + 1 < scf.levels.last().unwrap().level;
+        // scan range and is re-picked one level lower on the next trigger.
+        // From `last_level - 1` down, move-down would only defer the drop
+        // to a later last-level in-place rewrite, so rewrite right away to
+        // drop the tombstones in one pass.
+        let tombstone_move_down_allowed = level + 1 < last_level;
         if lower_level_table_ids.is_empty()
             && cf as usize == WRITE_CF
             && (!is_tombstone_driven || tombstone_move_down_allowed)
@@ -2280,7 +2310,7 @@ impl Engine {
         // The range for overlapping check should include both upper level and lower
         // level.
         kr.update(&upper_level_candidates[upper_left_idx..upper_right_idx]);
-        kr.update(&lower_level.tables[lower_left_idx..lower_right_idx]);
+        kr.update(&lower_tables[lower_left_idx..lower_right_idx]);
         for lvl_idx in (level + 1)..scf.levels.len() {
             let lh = &scf.levels[lvl_idx];
             let (left, right) = kr.data_bound().get_overlap_data_sets(&lh.tables);
@@ -2297,13 +2327,24 @@ impl Engine {
             upper_level_table_ids.len() + lower_level_table_ids.len(),
             estimated_num_files
         );
+        // The in-place rewrite reuses the plain L1Plus wire format: an empty
+        // upper set merged with the picked files in the bottom slot makes
+        // the compactor write the output back to the last level
+        // (`level - 1 + 1`) and the apply path delete the inputs from it —
+        // no compactor, apply, or meta changes, and older remote compactors
+        // handle the request as-is.
+        let (req_level, req_upper_ids, req_lower_ids) = if is_last_level_inplace {
+            (level - 1, vec![], upper_level_table_ids)
+        } else {
+            (level, upper_level_table_ids, lower_level_table_ids)
+        };
         let l1_plus: L1PlusCompaction = L1PlusCompaction {
             cf,
-            level,
+            level: req_level,
             gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
             keep_latest_obsolete_tombstone: has_overlap,
-            upper_level: upper_level_table_ids,
-            lower_level: lower_level_table_ids,
+            upper_level: req_upper_ids,
+            lower_level: req_lower_ids,
             sst_config,
         };
         shard.record_max_used_gc_safe_point(l1_plus.gc_safe_point.into());
@@ -2315,6 +2356,7 @@ impl Engine {
             "num_ids" => req.file_ids.len(),
             "input_size" => upper_size + lower_size,
             "trigger" => trigger_kind,
+            "in_place" => is_last_level_inplace,
         );
         Some(self.comp_client.compact(req).await)
     }
@@ -2480,6 +2522,46 @@ impl Engine {
                 pick.lower_size = new_lower_size;
             } else {
                 break;
+            }
+        }
+    }
+
+    /// Force boundary-key closure on a tombstone-driven pick: an upper-level
+    /// neighbor that shares a boundary user key with the picked range must
+    /// join the input, otherwise dropping the range's tombstones can
+    /// resurrect that key's older versions left in the neighbor. Compaction
+    /// outputs never split a key across files (`compact_for_cf` rotates only
+    /// on a new key), but `build_ingest_files` cuts purely by size and can
+    /// land such siblings at any level.
+    fn close_tombstone_pick_over_boundary_keys(
+        pick: &mut L1PlusInputPick,
+        candidates: &[sstable::SsTable],
+        lower_tables: &[sstable::SsTable],
+    ) {
+        while pick.upper_left_idx > 0
+            && candidates[pick.upper_left_idx - 1].biggest()
+                == candidates[pick.upper_left_idx].smallest()
+        {
+            let t = &candidates[pick.upper_left_idx - 1];
+            let (left, _) = t.data_bound().get_overlap_data_sets(lower_tables);
+            pick.upper_size += t.size();
+            pick.upper_left_idx -= 1;
+            if left < pick.lower_left_idx {
+                pick.lower_size += sum_tbl_size(&lower_tables[left..pick.lower_left_idx]);
+                pick.lower_left_idx = left;
+            }
+        }
+        while pick.upper_right_idx < candidates.len()
+            && candidates[pick.upper_right_idx - 1].biggest()
+                == candidates[pick.upper_right_idx].smallest()
+        {
+            let t = &candidates[pick.upper_right_idx];
+            let (_, right) = t.data_bound().get_overlap_data_sets(lower_tables);
+            pick.upper_size += t.size();
+            pick.upper_right_idx += 1;
+            if right > pick.lower_right_idx {
+                pick.lower_size += sum_tbl_size(&lower_tables[pick.lower_right_idx..right]);
+                pick.lower_right_idx = right;
             }
         }
     }

@@ -353,7 +353,7 @@ fn test_tombstone_dense_level_finds_dense_l1() {
 }
 
 #[test]
-fn test_tombstone_dense_level_excludes_last_level() {
+fn test_tombstone_dense_level_hits_last_level() {
     let engine = new_engine_with_ratio(0.3);
     let shard = engine.get_shard(1).unwrap();
     let last_level = shard
@@ -365,13 +365,52 @@ fn test_tombstone_dense_level_excludes_last_level() {
         .level;
     let seed = build_sst_with_tombs(&engine, 130, 0, 200, 50, 2);
     install_layout(&engine, vec![], vec![(last_level, vec![seed])]);
+    let (level, tombs_ratio) = engine
+        .get_shard(1)
+        .unwrap()
+        .find_tombstone_dense_level(100)
+        .expect("expected last-level tombstone hit");
+    assert_eq!(level, last_level, "last level rewrites in place");
+    assert!(tombs_ratio >= 0.3);
+}
+
+#[test]
+fn test_tombstone_dense_level_prefers_last_level_over_l2() {
+    let engine = new_engine_with_ratio(0.3);
+    // Dense files at both L2 (100%) and L3 (50%): deepest-first scanning
+    // picks the last level even with a lower ratio.
+    let seed_l2 = build_sst_with_tombs(&engine, 135, 500, 700, 50, 1);
+    let seed_l3 = build_sst_with_tombs(&engine, 136, 0, 200, 50, 2);
+    install_layout(
+        &engine,
+        vec![],
+        vec![(2, vec![seed_l2]), (3, vec![seed_l3])],
+    );
+    let (level, tombs_ratio) = engine
+        .get_shard(1)
+        .unwrap()
+        .find_tombstone_dense_level(100)
+        .expect("expected hit");
+    assert_eq!(level, 3, "deepest dense level wins");
+    assert!(
+        tombs_ratio >= 0.3 && tombs_ratio < 0.9,
+        "L3 seed ratio, not L2's"
+    );
+}
+
+#[test]
+fn test_tombstone_dense_level_last_level_still_gated_by_max_ts() {
+    let engine = new_engine_with_ratio(0.3);
+    // The in-place rewrite drops tombstones outright, so the gc gate must
+    // hold at the last level too: max_ts=200 > gc_safe_point=100.
+    let seed = build_sst_with_tombs(&engine, 137, 0, 200, 200, 2);
+    install_layout(&engine, vec![], vec![(3, vec![seed])]);
     assert!(
         engine
             .get_shard(1)
             .unwrap()
             .find_tombstone_dense_level(100)
-            .is_none(),
-        "L_last must be excluded so we never run L1Plus with no next level"
+            .is_none()
     );
 }
 
@@ -869,4 +908,238 @@ fn test_compact_dispatch_tombstone_l1plus_skips_overlap_bloat_at_pick() {
     set_gc_safe_point(&engine, 100);
     assert!(shard.try_set_tombstone_triggered_compaction_priority(2, 1.0));
     assert!(run_compact(&engine, &shard).is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch: last-level in-place rewrite
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_compact_dispatch_tombstone_last_level_inplace_rewrites_seed() {
+    let engine = new_engine_with_ratio(0.3);
+    // 50% tombstone seed at the last level: the rewrite reuses the L1Plus
+    // wire format with the seed in the bottom slot so the output lands back
+    // at L3 and older remote compactors handle the request as-is.
+    let seed = build_sst_with_tombs(&engine, 701, 0, 200, 50, 2);
+    let shard = install_layout(&engine, vec![], vec![(3, vec![seed])]);
+    set_gc_safe_point(&engine, 100);
+    let (level, tombs_ratio) = shard
+        .find_tombstone_dense_level(100)
+        .expect("expected last-level hit");
+    assert_eq!(level, 3);
+    assert!(shard.try_set_tombstone_triggered_compaction_priority(level, tombs_ratio));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    // In-place encoding: empty upper slot, seed in the bottom slot, level
+    // encoded as last_level - 1 so the output level is the last level again.
+    assert_eq!(comp.get_level(), 2);
+    assert!(comp.get_top_deletes().is_empty());
+    assert!(comp.get_bottom_deletes().contains(&701));
+    // Rewritten, not moved down: fresh output files stay at the last level.
+    assert!(!comp.get_table_creates().is_empty());
+    for t in comp.get_table_creates() {
+        assert_eq!(t.get_level(), 3);
+        assert_ne!(t.get_id(), 701);
+    }
+}
+
+#[test]
+fn test_compact_dispatch_tombstone_last_level_inplace_drops_all_tombstones() {
+    let engine = new_engine_with_ratio(0.3);
+    // All-tombstone last-level file: with nothing below the last level the
+    // rewrite drops every record and produces no output at all.
+    let seed = build_sst_with_tombs(&engine, 711, 0, 200, 50, 1);
+    let shard = install_layout(&engine, vec![], vec![(3, vec![seed])]);
+    set_gc_safe_point(&engine, 100);
+    let (level, tombs_ratio) = shard
+        .find_tombstone_dense_level(100)
+        .expect("expected last-level hit");
+    assert_eq!(level, 3);
+    assert!(tombs_ratio > 0.9);
+    assert!(shard.try_set_tombstone_triggered_compaction_priority(level, tombs_ratio));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().is_empty());
+    assert!(comp.get_bottom_deletes().contains(&711));
+    assert!(comp.get_table_creates().is_empty());
+}
+
+#[test]
+fn test_compact_dispatch_tombstone_last_level_single_seed_no_expansion() {
+    let engine = new_engine_with_ratio(0.3);
+    // Two disjoint dense files at the last level: the in-place pick takes
+    // only the densest seed; the other file waits for the next tick.
+    let dense = build_sst_with_tombs(&engine, 721, 0, 200, 50, 1); // 100%
+    let less_dense = build_sst_with_tombs(&engine, 722, 1000, 1200, 50, 2); // 50%
+    let shard = install_layout(&engine, vec![], vec![(3, vec![dense, less_dense])]);
+    set_gc_safe_point(&engine, 100);
+    assert!(shard.try_set_tombstone_triggered_compaction_priority(3, 1.0));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_bottom_deletes().contains(&721));
+    assert!(
+        !comp.get_bottom_deletes().contains(&722),
+        "the in-place pick must not run the generic expansion"
+    );
+}
+
+#[test]
+fn test_compact_dispatch_tombstone_last_level_returns_none_when_seed_gone() {
+    let engine = new_engine_with_ratio(0.3);
+    // 25% tombstones — below the 0.3 threshold at pick time (simulates the
+    // seed being compacted away between tick and pick).
+    let tbl = build_sst_with_tombs(&engine, 781, 0, 400, 50, 4);
+    let shard = install_layout(&engine, vec![], vec![(3, vec![tbl])]);
+    set_gc_safe_point(&engine, 100);
+    assert!(shard.try_set_tombstone_triggered_compaction_priority(3, 0.5));
+    assert!(run_compact(&engine, &shard).is_none());
+}
+
+#[test]
+fn test_compact_dispatch_size_driven_at_last_level_bails() {
+    let engine = new_engine_with_ratio(0.3);
+    // Size-driven priorities never legitimately target the last level; a
+    // stale or hand-crafted one must bail instead of panicking on a missing
+    // lower level.
+    let tbl = build_sst_with_tombs(&engine, 771, 0, 200, 50, 0);
+    let shard = install_layout(&engine, vec![], vec![(3, vec![tbl])]);
+    {
+        let mut priority = shard.compaction_priority.write().unwrap();
+        *priority = Some(CompactionPriority::L1Plus {
+            cf: WRITE_CF as isize,
+            level: 3,
+            score: 1.5,
+            is_tombstone_driven: false,
+        });
+    }
+    assert!(run_compact(&engine, &shard).is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Boundary-key closure: same-level neighbors sharing a boundary user key
+// (only ingest-built files can split one key's versions across siblings).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_compact_dispatch_tombstone_last_level_closure_pulls_right_neighbor() {
+    let engine = new_engine_with_ratio(0.3);
+    // Seed [0..=100] ends with a tombstone on key 100; the right neighbor
+    // [100..200) starts with an older put on the same key. Dropping the
+    // tombstone without the neighbor would resurrect that put, so the
+    // closure must pull it in.
+    let seed = build_sst_with_tombs(&engine, 731, 0, 101, 50, 2);
+    let neighbor = build_sst_with_tombs(&engine, 732, 100, 200, 40, 0);
+    let shard = install_layout(&engine, vec![], vec![(3, vec![seed, neighbor])]);
+    set_gc_safe_point(&engine, 100);
+    let (level, tombs_ratio) = shard
+        .find_tombstone_dense_level(100)
+        .expect("expected last-level hit");
+    assert_eq!(level, 3);
+    assert!(shard.try_set_tombstone_triggered_compaction_priority(level, tombs_ratio));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_bottom_deletes().contains(&731));
+    assert!(
+        comp.get_bottom_deletes().contains(&732),
+        "boundary-key closure must include the right neighbor"
+    );
+}
+
+#[test]
+fn test_compact_dispatch_tombstone_last_level_closure_pulls_left_neighbor() {
+    let engine = new_engine_with_ratio(0.3);
+    // Mirror case: the dense seed [100..200) starts with a tombstone on key
+    // 100 and the left neighbor [0..=100] ends with an older put on it.
+    let neighbor = build_sst_with_tombs(&engine, 741, 0, 101, 40, 0);
+    let seed = build_sst_with_tombs(&engine, 742, 100, 200, 50, 2);
+    let shard = install_layout(&engine, vec![], vec![(3, vec![neighbor, seed])]);
+    set_gc_safe_point(&engine, 100);
+    let (level, tombs_ratio) = shard
+        .find_tombstone_dense_level(100)
+        .expect("expected last-level hit");
+    assert_eq!(level, 3);
+    assert!(shard.try_set_tombstone_triggered_compaction_priority(level, tombs_ratio));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_bottom_deletes().contains(&742));
+    assert!(
+        comp.get_bottom_deletes().contains(&741),
+        "boundary-key closure must include the left neighbor"
+    );
+}
+
+#[test]
+fn test_compact_dispatch_tombstone_l2_closure_pulls_neighbor_and_its_overlap() {
+    let engine = new_engine_with_ratio(0.3);
+    // L2 seed [0..=100] ends with a tombstone on key 100; its L2 right
+    // neighbor [100..200) holds an older put on the same key and overlaps an
+    // L3 file. The closure must pull both the neighbor (top) and the
+    // neighbor's L3 overlap (bottom) into the rewrite.
+    let seed = build_sst_with_tombs(&engine, 751, 0, 101, 50, 2);
+    let neighbor = build_sst_with_tombs(&engine, 752, 100, 200, 40, 0);
+    let l3_under_neighbor = build_sst_with_tombs(&engine, 753, 150, 180, 30, 0);
+    let shard = install_layout(
+        &engine,
+        vec![],
+        vec![(2, vec![seed, neighbor]), (3, vec![l3_under_neighbor])],
+    );
+    set_gc_safe_point(&engine, 100);
+    let (level, tombs_ratio) = shard
+        .find_tombstone_dense_level(100)
+        .expect("expected L2 hit");
+    assert_eq!(level, 2);
+    assert!(shard.try_set_tombstone_triggered_compaction_priority(level, tombs_ratio));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().contains(&751));
+    assert!(
+        comp.get_top_deletes().contains(&752),
+        "closure pulls the boundary-key L2 neighbor"
+    );
+    assert!(
+        comp.get_bottom_deletes().contains(&753),
+        "closure extends the lower window to the neighbor's overlap"
+    );
+}
+
+#[test]
+fn test_compact_dispatch_tombstone_l2_closure_left_extends_lower_window() {
+    let engine = new_engine_with_ratio(0.3);
+    // Mirror: dense L2 seed [100..200), left L2 neighbor [0..=100] with an
+    // older put on key 100, and an L3 file under the neighbor only.
+    let neighbor = build_sst_with_tombs(&engine, 761, 0, 101, 40, 0);
+    let seed = build_sst_with_tombs(&engine, 762, 100, 200, 50, 2);
+    let l3_under_neighbor = build_sst_with_tombs(&engine, 763, 10, 50, 30, 0);
+    let shard = install_layout(
+        &engine,
+        vec![],
+        vec![(2, vec![neighbor, seed]), (3, vec![l3_under_neighbor])],
+    );
+    set_gc_safe_point(&engine, 100);
+    assert!(shard.try_set_tombstone_triggered_compaction_priority(2, 0.5));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().contains(&762));
+    assert!(
+        comp.get_top_deletes().contains(&761),
+        "closure pulls the boundary-key left neighbor"
+    );
+    assert!(
+        comp.get_bottom_deletes().contains(&763),
+        "closure extends the lower window left to the neighbor's overlap"
+    );
 }
