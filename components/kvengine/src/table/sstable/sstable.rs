@@ -515,10 +515,15 @@ impl SsTableCore {
     }
 
     fn index_cache_key(&self) -> BlockCacheKey {
+        // Index sections do not have BlockAddress entries. Use the physical
+        // file id plus the absolute index-section offset so normal SSTs, L0
+        // per-CF SST segments, and current/old indexes never collide.
         BlockCacheKey::new(self.id(), self.index_offset())
     }
 
     fn old_index_cache_key(&self) -> BlockCacheKey {
+        // Keep the old-version index under its own section offset. It can be
+        // loaded independently from the current-version index by MVCC reads.
         BlockCacheKey::new(self.id(), self.old_index_offset())
     }
 
@@ -549,8 +554,8 @@ impl SsTableCore {
     pub fn expire_cache(&self, file_ttl: u64) {
         self.file.expire_open_file(file_ttl);
         // Filters and indexes live in the shared block cache. They are evicted
-        // by the cache's weighted capacity together with data blocks, not by
-        // the per-table TTL policy used for indexes.
+        // by weighted capacity together with data blocks, not by the previous
+        // per-table TTL policy.
     }
 
     #[maybe_async::both]
@@ -884,6 +889,7 @@ pub struct Index {
     block_key_offs: Bytes,
     block_addrs: Bytes,
     block_keys: Bytes,
+    encoded_len: usize,
 }
 
 impl Index {
@@ -896,6 +902,7 @@ impl Index {
     }
 
     fn new_with_opts(mut data: Bytes, block_addr_size: usize) -> Result<Self> {
+        let encoded_len = data.len();
         let _checksum = data.get_u32_le();
         assert_eq!(data.get_u32_le(), INDEX_FORMAT_V1);
         let num_blocks = data.get_u32_le() as usize;
@@ -913,6 +920,7 @@ impl Index {
             block_key_offs,
             block_addrs,
             block_keys,
+            encoded_len,
         })
     }
 
@@ -1013,10 +1021,10 @@ impl Index {
     }
 
     fn size(&self) -> usize {
-        self.common_prefix.len()
-            + self.block_key_offs.len()
-            + self.block_addrs.len()
-            + self.block_keys.len()
+        // The four `Bytes` fields are slices of one encoded index block and
+        // keep that whole allocation alive. Count the encoded block once, and
+        // let the caller add `size_of::<Index>()` for the slice handles.
+        self.encoded_len
     }
 }
 
@@ -1084,7 +1092,7 @@ pub struct QuickBlockCache(Arc<QuickBlockCacheInner>);
 #[derive(Clone)]
 pub enum BlockCache {
     /// Quick cache implementation, which uses a synchronous cache for storing
-    /// blocks and filters.
+    /// blocks, filters, and indexes.
     Quick(QuickBlockCache),
     /// No caching; all data will be read directly from the source.
     None,
@@ -1556,6 +1564,16 @@ mod tests {
         BinaryFuse8::try_from(&hashes).unwrap()
     }
 
+    fn new_test_index(encoded_len: usize) -> Index {
+        Index {
+            common_prefix: Bytes::from_static(b"k"),
+            block_key_offs: Bytes::from(vec![0; 4]),
+            block_addrs: Bytes::from(vec![0; BLOCK_ADDR_SIZE]),
+            block_keys: Bytes::from_static(b"k"),
+            encoded_len,
+        }
+    }
+
     #[maybe_async::both]
     async fn build_test_table_with_cache(
         kvs: &Vec<(String, String)>,
@@ -1574,6 +1592,30 @@ mod tests {
             sst_builder
                 .add(InnerKey::from_inner_buf(k.as_bytes()), value, None)
                 .unwrap();
+        }
+
+        let mut buf = Vec::with_capacity(sst_builder.estimated_size());
+        sst_builder.finish(0, &mut buf).unwrap();
+        Arc::new(file::InMemFile::new(sst_fid, buf.into()).await)
+    }
+
+    #[maybe_async::both]
+    async fn build_test_multi_version_table_file(prefix: &str, n: usize) -> Arc<file::InMemFile> {
+        let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut sst_builder = new_table_builder_for_test(sst_fid);
+        for i in 0..n {
+            let key = get_test_key(prefix, i);
+            for version in (1..=2).rev() {
+                let value = format!("{}_{}", get_test_value(i), version);
+                let value_buf = Value::encode_buf(0, &[0], version, value.as_bytes());
+                sst_builder
+                    .add(
+                        InnerKey::from_inner_buf(key.as_bytes()),
+                        &Value::decode(value_buf.as_slice()),
+                        None,
+                    )
+                    .unwrap();
+            }
         }
 
         let mut buf = Vec::with_capacity(sst_builder.estimated_size());
@@ -1626,6 +1668,21 @@ mod tests {
     }
 
     #[test]
+    fn test_block_weight_counts_index_payload() {
+        let encoded_len = 128;
+        let key = BlockCacheKey::new(1, 2);
+        let value = CacheItem::Index(Arc::new(new_test_index(encoded_len)));
+        let expected = BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + value.size();
+
+        assert_eq!(value.size(), std::mem::size_of::<Index>() + encoded_len);
+        assert_eq!(block_weight(&key, &value), expected);
+        assert_eq!(
+            quick_cache::Weighter::weight(&BlockWeighter, &key, &value),
+            expected as u64
+        );
+    }
+
+    #[test]
     fn test_block_cache_filter_item_is_reused() {
         let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 16);
         let key = BlockCacheKey::new(1, 2);
@@ -1655,6 +1712,38 @@ mod tests {
 
         assert!(!cache.contains_filter(&key));
         assert!(!Arc::ptr_eq(&first_filter, &second_filter));
+    }
+
+    #[test]
+    fn test_block_cache_index_item_is_reused() {
+        let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 16);
+        let key = BlockCacheKey::new(1, 2);
+
+        let first_index = cache
+            .try_get_index_with(key, || Ok(new_test_index(128)))
+            .unwrap();
+
+        let second_index = cache
+            .try_get_index_with(key, || panic!("index should be cached"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&first_index, &second_index));
+        assert!(cache.get(&key).is_none());
+    }
+
+    #[test]
+    fn test_block_cache_none_does_not_retain_index_item() {
+        let cache = BlockCache::new(BlockCacheType::None, 1024 * 1024, 16);
+        let key = BlockCacheKey::new(1, 2);
+
+        let first_index = cache
+            .try_get_index_with(key, || Ok(new_test_index(128)))
+            .unwrap();
+        let second_index = cache
+            .try_get_index_with(key, || Ok(new_test_index(128)))
+            .unwrap();
+
+        assert!(!cache.contains_index(&key));
+        assert!(!Arc::ptr_eq(&first_index, &second_index));
     }
 
     #[maybe_async::test]
@@ -1687,6 +1776,47 @@ mod tests {
 
         assert!(!Arc::ptr_eq(&first_filter, &second_filter));
         assert!(first_filter.contains(&farmhash::fingerprint64(b"key0000")));
+    }
+
+    #[maybe_async::test]
+    async fn test_sstable_indexes_are_cached_in_block_cache() {
+        let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 16);
+        let sst_file = build_test_multi_version_table_file("key", 200).await;
+        let table = SsTable::new(sst_file.clone(), cache.clone(), None).unwrap();
+
+        assert_eq!(table.in_mem_index_size(), 0);
+        let index = table.load_index();
+        assert_eq!(table.in_mem_index_size(), table.footer().index_len() as u64);
+        let old_index = table.load_old_index();
+        assert!(old_index.num_blocks() > 0);
+        assert_eq!(table.in_mem_index_size(), table.index_size());
+
+        let reopened = SsTable::new(sst_file, cache, None).unwrap();
+        assert_eq!(reopened.in_mem_index_size(), reopened.index_size());
+        let reopened_index = reopened.load_index();
+        let reopened_old_index = reopened.load_old_index();
+        assert!(Arc::ptr_eq(&index, &reopened_index));
+        assert!(Arc::ptr_eq(&old_index, &reopened_old_index));
+    }
+
+    #[maybe_async::test]
+    async fn test_sstable_indexes_are_not_retained_without_block_cache() {
+        let table = SsTable::new(
+            build_test_multi_version_table_file("key", 200).await,
+            BlockCache::new(BlockCacheType::None, 1024 * 1024, 16),
+            None,
+        )
+        .unwrap();
+
+        let first_index = table.load_index();
+        assert_eq!(table.in_mem_index_size(), 0);
+        let second_index = table.load_index();
+        assert!(!Arc::ptr_eq(&first_index, &second_index));
+
+        let first_old_index = table.load_old_index();
+        assert_eq!(table.in_mem_index_size(), 0);
+        let second_old_index = table.load_old_index();
+        assert!(!Arc::ptr_eq(&first_old_index, &second_old_index));
     }
 
     #[maybe_async::test]
