@@ -2148,7 +2148,7 @@ impl Shard {
     /// `None` on no hit. Gates per file: `max_ts <= gc_safe_point`, tombs
     /// ratio `>= compaction_tombs_ratio_per_file`, and above the last level
     /// overlap `<= compaction_tombs_max_overlap_ratio_per_file` of its size.
-    pub fn find_tombstone_dense_level(&self, gc_safe_point: u64) -> Option<(usize, f64)> {
+    pub fn find_tombstone_candidate_level(&self, gc_safe_point: u64) -> Option<(usize, f64)> {
         let data = self.get_data();
         let scf = data.get_cf(WRITE_CF);
         let last_level = scf.levels.last()?.level;
@@ -2244,7 +2244,7 @@ impl Shard {
         true
     }
 
-    /// L0 counterpart of `find_tombstone_dense_level`. Returns `(file_id,
+    /// L0 counterpart of `find_tombstone_candidate_level`. Returns `(file_id,
     /// ratio)` of the densest qualifying L0Table, or `None`. The L1-overlap
     /// gate skips files whose tombstones spread thin over lots of L1 data:
     /// little scan benefit for a large merge. Unconverted L0s never qualify;

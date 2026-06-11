@@ -1,7 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 //! Unit tests for the tombstone-triggered compaction triggers
-//! (`find_tombstone_dense_level` / `find_tombstone_dense_l0`), the L0 input
+//! (`find_tombstone_candidate_level` / `find_tombstone_dense_l0`), the L0 input
 //! picker (`pick_tombstone_l0_input_indices`), and dispatch through
 //! `Engine::compact`.
 
@@ -262,7 +262,7 @@ fn run_compact(
 }
 
 // ---------------------------------------------------------------------------
-// L1Plus trigger: find_tombstone_dense_level
+// L1Plus trigger: find_tombstone_candidate_level
 // Order: hits, then gate-by-gate skips, then scan-scope rules.
 // ---------------------------------------------------------------------------
 
@@ -280,7 +280,7 @@ fn test_tombstone_dense_level_basic() {
     let (level, tombs_ratio) = engine
         .get_shard(1)
         .unwrap()
-        .find_tombstone_dense_level(200)
+        .find_tombstone_candidate_level(200)
         .expect("expected file-level tombstone hit");
     assert_eq!(level, 2);
     assert!(
@@ -300,7 +300,7 @@ fn test_tombstone_dense_level_hits_when_lower_empty() {
     let (level, tombs_ratio) = engine
         .get_shard(1)
         .unwrap()
-        .find_tombstone_dense_level(200)
+        .find_tombstone_candidate_level(200)
         .expect("expected file-level tombstone hit on empty-lower");
     assert_eq!(level, 2);
     assert!(tombs_ratio >= 0.3);
@@ -321,7 +321,7 @@ fn test_tombstone_dense_level_skips_when_max_ts_too_new() {
         engine
             .get_shard(1)
             .unwrap()
-            .find_tombstone_dense_level(100)
+            .find_tombstone_candidate_level(100)
             .is_none()
     );
 }
@@ -341,7 +341,7 @@ fn test_tombstone_dense_level_skips_when_ratio_below_threshold() {
         engine
             .get_shard(1)
             .unwrap()
-            .find_tombstone_dense_level(100)
+            .find_tombstone_candidate_level(100)
             .is_none()
     );
 }
@@ -362,7 +362,7 @@ fn test_tombstone_dense_level_overlap_bloat_skip() {
         engine
             .get_shard(1)
             .unwrap()
-            .find_tombstone_dense_level(100)
+            .find_tombstone_candidate_level(100)
             .is_none()
     );
 }
@@ -383,7 +383,7 @@ fn test_tombstone_dense_level_skips_when_candidate_overlaps_only_with_huge_lower
         engine
             .get_shard(1)
             .unwrap()
-            .find_tombstone_dense_level(100)
+            .find_tombstone_candidate_level(100)
             .is_none()
     );
 }
@@ -410,7 +410,7 @@ fn test_tombstone_dense_level_prefers_deepest_level() {
     let (level, tombs_ratio) = engine
         .get_shard(1)
         .unwrap()
-        .find_tombstone_dense_level(100)
+        .find_tombstone_candidate_level(100)
         .expect("expected hit");
     assert_eq!(level, 2, "deepest dense level wins");
     assert!(tombs_ratio >= 0.3);
@@ -437,7 +437,7 @@ fn test_tombstone_dense_level_finds_dense_l1() {
     let (level, tombs_ratio) = engine
         .get_shard(1)
         .unwrap()
-        .find_tombstone_dense_level(100)
+        .find_tombstone_candidate_level(100)
         .expect("expected L1 hit");
     assert_eq!(level, 1);
     assert!(tombs_ratio > 0.9);
@@ -463,7 +463,7 @@ fn test_tombstone_dense_level_hits_last_level() {
     let (level, tombs_ratio) = engine
         .get_shard(1)
         .unwrap()
-        .find_tombstone_dense_level(100)
+        .find_tombstone_candidate_level(100)
         .expect("expected last-level tombstone hit");
     assert_eq!(level, last_level, "last level rewrites in place");
     assert!(tombs_ratio >= 0.3);
@@ -487,7 +487,7 @@ fn test_tombstone_dense_level_prefers_last_level_over_l2() {
     let (level, tombs_ratio) = engine
         .get_shard(1)
         .unwrap()
-        .find_tombstone_dense_level(100)
+        .find_tombstone_candidate_level(100)
         .expect("expected hit");
     assert_eq!(level, 3, "deepest dense level wins");
     assert!(
@@ -507,7 +507,7 @@ fn test_tombstone_dense_level_last_level_still_gated_by_max_ts() {
         engine
             .get_shard(1)
             .unwrap()
-            .find_tombstone_dense_level(100)
+            .find_tombstone_candidate_level(100)
             .is_none()
     );
 }
@@ -519,7 +519,7 @@ fn test_tombstone_dense_level_no_hit_when_layout_empty() {
         engine
             .get_shard(1)
             .unwrap()
-            .find_tombstone_dense_level(100)
+            .find_tombstone_candidate_level(100)
             .is_none()
     );
 }
@@ -862,7 +862,7 @@ fn test_compact_dispatch_tombstone_l1_plus_rewrites_candidate() {
     );
     set_gc_safe_point(&engine, 100);
     let (level, tombs_ratio) = shard
-        .find_tombstone_dense_level(100)
+        .find_tombstone_candidate_level(100)
         .expect("expected tombstone-dense level");
     assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
     let cs = run_compact(&engine, &shard)
@@ -1081,7 +1081,7 @@ fn test_compact_dispatch_tombstone_l1_moves_down_when_l2_empty() {
     let shard = install_layout(&engine, vec![], vec![(1, vec![tombstone_candidate])]);
     set_gc_safe_point(&engine, 100);
     let (level, tombs_ratio) = shard
-        .find_tombstone_dense_level(100)
+        .find_tombstone_candidate_level(100)
         .expect("expected L1 hit");
     assert_eq!(level, 1);
     assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
@@ -1113,7 +1113,7 @@ fn test_compact_dispatch_tombstone_l1_with_l2_overlap_rewrites() {
     );
     set_gc_safe_point(&engine, 100);
     let (level, tombs_ratio) = shard
-        .find_tombstone_dense_level(100)
+        .find_tombstone_candidate_level(100)
         .expect("expected L1 hit");
     assert_eq!(level, 1);
     assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
@@ -1203,7 +1203,7 @@ fn test_compact_dispatch_tombstone_last_level_inplace_rewrites_candidate() {
     let shard = install_layout(&engine, vec![], vec![(3, vec![tombstone_candidate])]);
     set_gc_safe_point(&engine, 100);
     let (level, tombs_ratio) = shard
-        .find_tombstone_dense_level(100)
+        .find_tombstone_candidate_level(100)
         .expect("expected last-level hit");
     assert_eq!(level, 3);
     assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
@@ -1233,7 +1233,7 @@ fn test_compact_dispatch_tombstone_last_level_inplace_drops_all_tombstones() {
     let shard = install_layout(&engine, vec![], vec![(3, vec![tombstone_candidate])]);
     set_gc_safe_point(&engine, 100);
     let (level, tombs_ratio) = shard
-        .find_tombstone_dense_level(100)
+        .find_tombstone_candidate_level(100)
         .expect("expected last-level hit");
     assert_eq!(level, 3);
     assert!(tombs_ratio > 0.9);
@@ -1321,7 +1321,7 @@ fn test_compact_dispatch_tombstone_last_level_boundary_extension_pulls_right_nei
     );
     set_gc_safe_point(&engine, 100);
     let (level, tombs_ratio) = shard
-        .find_tombstone_dense_level(100)
+        .find_tombstone_candidate_level(100)
         .expect("expected last-level hit");
     assert_eq!(level, 3);
     assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
@@ -1350,7 +1350,7 @@ fn test_compact_dispatch_tombstone_last_level_boundary_extension_pulls_left_neig
     );
     set_gc_safe_point(&engine, 100);
     let (level, tombs_ratio) = shard
-        .find_tombstone_dense_level(100)
+        .find_tombstone_candidate_level(100)
         .expect("expected last-level hit");
     assert_eq!(level, 3);
     assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
@@ -1385,7 +1385,7 @@ fn test_compact_dispatch_tombstone_l2_boundary_extension_pulls_neighbor_and_its_
     );
     set_gc_safe_point(&engine, 100);
     let (level, tombs_ratio) = shard
-        .find_tombstone_dense_level(100)
+        .find_tombstone_candidate_level(100)
         .expect("expected L2 hit");
     assert_eq!(level, 2);
     assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));

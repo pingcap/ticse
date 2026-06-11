@@ -3407,7 +3407,7 @@ impl<'a> PeerMsgHandler<'a> {
         // Deepest-first: L1+ accumulates tombstone sediment; L0 is drained
         // by size-driven triggers anyway.
         let set_result = if let Some((level, tombs_ratio)) =
-            shard.find_tombstone_dense_level(gc_safe_point)
+            shard.find_tombstone_candidate_level(gc_safe_point)
         {
             let set = shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio);
             Some((set, tombs_ratio))

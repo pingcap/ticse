@@ -2341,9 +2341,9 @@ impl Engine {
     }
 
     /// Tombstone-candidate pick for L1Plus. Re-checks the
-    /// `find_tombstone_dense_level` gates because the candidate may have been
-    /// compacted away between tick and pick; on miss returns `None` instead
-    /// of falling through to a low-value size pick.
+    /// `find_tombstone_candidate_level` gates because the candidate may have
+    /// been compacted away between tick and pick; on miss returns `None`
+    /// instead of falling through to a low-value size pick.
     fn pick_tombstone_l1_plus_input(
         &self,
         shard: &Shard,
