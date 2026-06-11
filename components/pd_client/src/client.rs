@@ -1576,7 +1576,9 @@ impl PdClient for RpcClient {
         if namespace_id == 0 {
             req.set_start_id(keyspace_id);
         } else {
-            req.set_namespace_id(namespace_id);
+            let mut namespace = keyspacepb::NamespaceRef::default();
+            namespace.set_namespace_id(namespace_id);
+            req.set_namespace(namespace);
             let mut identity = apipb::KeyspaceIdentity::default();
             identity.set_namespace_id(namespace_id);
             identity.set_keyspace_id(keyspace_id);
