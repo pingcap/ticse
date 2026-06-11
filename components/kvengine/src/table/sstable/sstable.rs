@@ -35,7 +35,6 @@ use crate::{
 
 // higher level ttl is longer than lower level.
 const IDX_TTL_LEVELS: [u64; 4] = [60 * 8, 60 * 4, 60 * 2, 60];
-const FILTER_TTL_LEVELS: [u64; 4] = [60 * 2, 60, 30, 15];
 const SMALL_VALUE_SIZE: u64 = 96;
 
 /// The SSTable format:
@@ -317,7 +316,6 @@ impl BoundedDataSet for SsTable {
 pub struct SsTableCore {
     file: Arc<dyn File>,
     cache: BlockCache,
-    filter: TtlCache<BinaryFuse8>,
     start_off: u64,
     end_off: u64,
     footer: Footer,
@@ -417,7 +415,6 @@ impl SsTableCore {
         let core = Self {
             file,
             cache,
-            filter: TtlCache::default(),
             start_off,
             end_off,
             footer,
@@ -544,7 +541,9 @@ impl SsTableCore {
 
     pub fn expire_cache(&self, level: usize, file_ttl: u64) {
         self.file.expire_open_file(file_ttl);
-        self.filter.expire(FILTER_TTL_LEVELS[level]);
+        // Filters live in the shared block cache. They are evicted by the
+        // cache's weighted capacity together with data blocks, not by the
+        // per-table TTL policy used for indexes.
         self.idx.expire(IDX_TTL_LEVELS[level]);
         self.old_idx.expire(IDX_TTL_LEVELS[level]);
     }
@@ -705,13 +704,19 @@ impl SsTableCore {
     }
 
     fn get_filter(&self) -> Arc<BinaryFuse8> {
-        self.filter
-            .get(|| {
+        self.cache
+            .try_get_filter_with(self.filter_cache_key(), || {
                 let filter_data = self.read_filter_data_from_file()?;
-                let filter = self.decode_filter(&filter_data)?;
-                Ok::<_, Error>(filter)
+                self.decode_filter(&filter_data)
             })
             .expect("load filter")
+    }
+
+    fn filter_cache_key(&self) -> BlockCacheKey {
+        // The filter section does not have a BlockAddress in the SST index.
+        // The physical file id plus absolute filter-section offset is stable
+        // for both normal SSTs and L0 files that concatenate per-CF SSTs.
+        BlockCacheKey::new(self.id(), self.filter_offset())
     }
 
     fn read_filter_data_from_file(&self) -> Result<Bytes> {
@@ -804,7 +809,7 @@ impl SsTableCore {
     }
 
     pub fn in_mem_filter_size(&self) -> u64 {
-        if self.filter.is_loaded() {
+        if self.cache.contains_filter(&self.filter_cache_key()) {
             self.footer.aux_index_len() as u64
         } else {
             0
@@ -1022,9 +1027,7 @@ const BLOCK_CACHE_VALUE_SIZE: usize = std::mem::size_of::<CacheItem>();
 
 #[inline]
 fn block_weight(_k: &BlockCacheKey, v: &CacheItem) -> usize {
-    BLOCK_CACHE_KEY_SIZE
-        + BLOCK_CACHE_VALUE_SIZE
-        + v.size()
+    BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + v.size()
 }
 
 #[repr(u8)]
@@ -1049,16 +1052,22 @@ impl CacheItem {
             CacheItem::Block(bytes) => bytes.len(),
             CacheItem::Filter(filter) => {
                 std::mem::size_of::<BinaryFuse8>() + filter.fingerprints.len()
-            },
+            }
         }
     }
 }
 
+type QuickBlockCacheInner = quick_cache::sync::Cache<BlockCacheKey, CacheItem, BlockWeighter>;
+
+/// Opaque handle for the quick-cache backed block cache.
+#[derive(Clone)]
+pub struct QuickBlockCache(Arc<QuickBlockCacheInner>);
+
 #[derive(Clone)]
 pub enum BlockCache {
     /// Quick cache implementation, which uses a synchronous cache for storing
-    /// blocks.
-    Quick(Arc<quick_cache::sync::Cache<BlockCacheKey, CacheItem, BlockWeighter>>),
+    /// blocks and filters.
+    Quick(QuickBlockCache),
     /// No caching; all data will be read directly from the source.
     None,
 }
@@ -1087,7 +1096,7 @@ impl BlockCache {
                     quick_cache::DefaultHashBuilder::default(),
                     quick_cache::sync::DefaultLifecycle::default(),
                 );
-                Self::Quick(Arc::new(cache))
+                Self::Quick(QuickBlockCache(Arc::new(cache)))
             }
             BlockCacheType::None => Self::None,
         }
@@ -1095,11 +1104,39 @@ impl BlockCache {
 
     pub fn get(&self, key: &BlockCacheKey) -> Option<Bytes> {
         match self {
-            Self::Quick(cache) => match cache.get(key) {
+            Self::Quick(cache) => match cache.0.get(key) {
                 Some(CacheItem::Block(bytes)) => Some(bytes),
                 _ => None,
             },
             Self::None => None,
+        }
+    }
+
+    fn contains_filter(&self, key: &BlockCacheKey) -> bool {
+        match self {
+            // Store-usage metrics call this path. Use `peek` so metrics
+            // collection observes residency without changing cache hotness.
+            Self::Quick(cache) => matches!(cache.0.peek(key), Some(CacheItem::Filter(_))),
+            Self::None => false,
+        }
+    }
+
+    fn try_get_filter_with(
+        &self,
+        key: BlockCacheKey,
+        init: impl FnOnce() -> Result<BinaryFuse8>,
+    ) -> Result<Arc<BinaryFuse8>> {
+        let init = || {
+            self.report_cache_miss();
+            init().map(|filter| CacheItem::Filter(Arc::new(filter)))
+        };
+        let res = match self {
+            Self::Quick(cache) => cache.0.get_or_insert_with(&key, init),
+            Self::None => init(),
+        };
+        match res? {
+            CacheItem::Filter(filter) => Ok(filter),
+            _ => unreachable!(),
         }
     }
 
@@ -1113,7 +1150,7 @@ impl BlockCache {
             init().map(CacheItem::Block)
         };
         let res = match self {
-            Self::Quick(cache) => cache.get_or_insert_with(&key, init),
+            Self::Quick(cache) => cache.0.get_or_insert_with(&key, init),
             Self::None => init(),
         };
         match res? {
@@ -1149,7 +1186,7 @@ impl BlockCache {
         };
         let res = match self {
             Self::None => init.await,
-            Self::Quick(cache) => cache.get_or_insert_async(&key, init).await,
+            Self::Quick(cache) => cache.0.get_or_insert_async(&key, init).await,
         };
         match res? {
             CacheItem::Block(bytes) => Ok(bytes),
@@ -1175,14 +1212,14 @@ impl BlockCache {
 
     pub fn weighted_size(&self) -> u64 {
         match self {
-            Self::Quick(cache) => cache.weight(),
+            Self::Quick(cache) => cache.0.weight(),
             Self::None => 0,
         }
     }
 
     pub fn capacity(&self) -> Option<u64> {
         match self {
-            Self::Quick(cache) => Some(cache.capacity()),
+            Self::Quick(cache) => Some(cache.0.capacity()),
             Self::None => None,
         }
     }
@@ -1190,7 +1227,7 @@ impl BlockCache {
     pub fn set_capacity(&self, max_capacity: u64) -> std::result::Result<(), &'static str> {
         match self {
             Self::Quick(cache) => {
-                cache.set_capacity(max_capacity);
+                cache.0.set_capacity(max_capacity);
                 Ok(())
             }
             Self::None => Err("block cache is disabled"),
@@ -1458,7 +1495,7 @@ pub(crate) mod test_util {
 
 #[cfg(test)]
 mod tests {
-    use std::iter::Iterator as StdIterator;
+    use std::{convert::TryFrom, iter::Iterator as StdIterator};
 
     use bytes::BytesMut;
     use futures::executor::block_on;
@@ -1467,6 +1504,36 @@ mod tests {
 
     use super::{test_util::*, *};
     use crate::{Iterator, next, next_async};
+
+    fn new_test_filter() -> BinaryFuse8 {
+        let hashes: Vec<u64> = (0..100).collect();
+        BinaryFuse8::try_from(&hashes).unwrap()
+    }
+
+    #[maybe_async::both]
+    async fn build_test_table_with_cache(
+        kvs: &Vec<(String, String)>,
+        cache: BlockCache,
+    ) -> SsTable {
+        SsTable::new(build_test_table_file(kvs).await, cache, None).unwrap()
+    }
+
+    #[maybe_async::both]
+    async fn build_test_table_file(kvs: &Vec<(String, String)>) -> Arc<file::InMemFile> {
+        let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut sst_builder = new_table_builder_for_test(sst_fid);
+        for (k, v) in kvs {
+            let value_buf = Value::encode_buf(0, &[0], 0, v.as_bytes());
+            let value = &mut Value::decode(value_buf.as_slice());
+            sst_builder
+                .add(InnerKey::from_inner_buf(k.as_bytes()), value, None)
+                .unwrap();
+        }
+
+        let mut buf = Vec::with_capacity(sst_builder.estimated_size());
+        sst_builder.finish(0, &mut buf).unwrap();
+        Arc::new(file::InMemFile::new(sst_fid, buf.into()).await)
+    }
 
     #[test]
     fn test_quick_block_cache_set_capacity() {
@@ -1497,6 +1564,83 @@ mod tests {
             quick_cache::Weighter::weight(&BlockWeighter, &key, &value),
             expected as u64
         );
+    }
+
+    #[test]
+    fn test_block_weight_counts_filter_payload() {
+        let key = BlockCacheKey::new(1, 2);
+        let value = CacheItem::Filter(Arc::new(new_test_filter()));
+        let expected = BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + value.size();
+
+        assert_eq!(block_weight(&key, &value), expected);
+        assert_eq!(
+            quick_cache::Weighter::weight(&BlockWeighter, &key, &value),
+            expected as u64
+        );
+    }
+
+    #[test]
+    fn test_block_cache_filter_item_is_reused() {
+        let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 16);
+        let key = BlockCacheKey::new(1, 2);
+
+        let first_filter = cache
+            .try_get_filter_with(key, || Ok(new_test_filter()))
+            .unwrap();
+
+        let second_filter = cache
+            .try_get_filter_with(key, || panic!("filter should be cached"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&first_filter, &second_filter));
+        assert!(cache.get(&key).is_none());
+    }
+
+    #[test]
+    fn test_block_cache_none_does_not_retain_filter_item() {
+        let cache = BlockCache::new(BlockCacheType::None, 1024 * 1024, 16);
+        let key = BlockCacheKey::new(1, 2);
+
+        let first_filter = cache
+            .try_get_filter_with(key, || Ok(new_test_filter()))
+            .unwrap();
+        let second_filter = cache
+            .try_get_filter_with(key, || Ok(new_test_filter()))
+            .unwrap();
+
+        assert!(!cache.contains_filter(&key));
+        assert!(!Arc::ptr_eq(&first_filter, &second_filter));
+    }
+
+    #[maybe_async::test]
+    async fn test_sstable_filter_is_cached_in_block_cache() {
+        let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 16);
+        let sst_file = build_test_table_file(&generate_key_values("key", 200)).await;
+        let table = SsTable::new(sst_file.clone(), cache.clone(), None).unwrap();
+
+        assert_eq!(table.in_mem_filter_size(), 0);
+        let filter = table.get_filter();
+        assert_eq!(table.in_mem_filter_size(), table.filter_size());
+
+        let reopened = SsTable::new(sst_file, cache, None).unwrap();
+        assert_eq!(reopened.in_mem_filter_size(), reopened.filter_size());
+        let reopened_filter = reopened.get_filter();
+        assert!(Arc::ptr_eq(&filter, &reopened_filter));
+    }
+
+    #[maybe_async::test]
+    async fn test_sstable_filter_is_not_retained_without_block_cache() {
+        let table = build_test_table_with_cache(
+            &generate_key_values("key", 200),
+            BlockCache::new(BlockCacheType::None, 1024 * 1024, 16),
+        )
+        .await;
+
+        let first_filter = table.get_filter();
+        assert_eq!(table.in_mem_filter_size(), 0);
+        let second_filter = table.get_filter();
+
+        assert!(!Arc::ptr_eq(&first_filter, &second_filter));
+        assert!(first_filter.contains(&farmhash::fingerprint64(b"key0000")));
     }
 
     #[maybe_async::test]
