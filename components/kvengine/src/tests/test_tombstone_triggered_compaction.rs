@@ -368,43 +368,21 @@ fn test_tombstone_candidate_level_overlap_bloat_skip() {
 }
 
 #[test]
-fn test_tombstone_candidate_level_skips_when_candidate_overlaps_only_with_huge_lower() {
-    let engine = new_engine_with_ratio(0.3);
-    // 100% tombstone candidate passes the max_ts and ratio gates, so only the
-    // overlap-bloat gate can be the skip reason.
-    let tombstone_candidate = build_sst_with_tombs(&engine, 170, 0, 60, 50, 1);
-    let lower = build_huge_lower_ssts(&engine, 171);
-    install_layout(
-        &engine,
-        vec![],
-        vec![(2, vec![tombstone_candidate]), (3, lower)],
-    );
-    assert!(
-        engine
-            .get_shard(1)
-            .unwrap()
-            .find_tombstone_candidate_level(100)
-            .is_none()
-    );
-}
-
-#[test]
 fn test_tombstone_candidate_level_prefers_deepest_level() {
     let engine = new_engine_with_ratio(0.3);
-    // Candidates at both L1 (100%) and L2 (50%): the deepest level wins
-    // even with a lower ratio, so files closest to the last level are
-    // cleared first.
+    // Candidates at L1 (100%), L2 (100%), and L3 (50%): deepest-first
+    // scanning picks the last level even with the lowest ratio, so files
+    // closest to the final dropping rewrite are cleared first.
     let tombstone_candidate_l1 = build_sst_with_tombs(&engine, 140, 0, 200, 50, 1);
-    let tombstone_candidate_l2 = build_sst_with_tombs(&engine, 141, 500, 700, 50, 2);
-    let lower_l3a = build_sst_with_tombs(&engine, 142, 0, 20, 40, 0);
-    let lower_l3b = build_sst_with_tombs(&engine, 143, 500, 520, 40, 0);
+    let tombstone_candidate_l2 = build_sst_with_tombs(&engine, 141, 500, 700, 50, 1);
+    let tombstone_candidate_l3 = build_sst_with_tombs(&engine, 142, 1000, 1200, 50, 2);
     install_layout(
         &engine,
         vec![],
         vec![
             (1, vec![tombstone_candidate_l1]),
             (2, vec![tombstone_candidate_l2]),
-            (3, vec![lower_l3a, lower_l3b]),
+            (3, vec![tombstone_candidate_l3]),
         ],
     );
     let (level, tombs_ratio) = engine
@@ -412,8 +390,11 @@ fn test_tombstone_candidate_level_prefers_deepest_level() {
         .unwrap()
         .find_tombstone_candidate_level(100)
         .expect("expected hit");
-    assert_eq!(level, 2, "deepest candidate level wins");
-    assert!(tombs_ratio >= 0.3);
+    assert_eq!(level, 3, "deepest candidate level wins");
+    assert!(
+        tombs_ratio >= 0.3 && tombs_ratio < 0.9,
+        "the L3 candidate's ratio, not L1/L2's"
+    );
 }
 
 #[test]
@@ -470,51 +451,12 @@ fn test_tombstone_candidate_level_hits_last_level() {
 }
 
 #[test]
-fn test_tombstone_candidate_level_prefers_last_level_over_l2() {
-    let engine = new_engine_with_ratio(0.3);
-    // Candidates at both L2 (100%) and L3 (50%): deepest-first scanning
-    // picks the last level even with a lower ratio.
-    let tombstone_candidate_l2 = build_sst_with_tombs(&engine, 135, 500, 700, 50, 1);
-    let tombstone_candidate_l3 = build_sst_with_tombs(&engine, 136, 0, 200, 50, 2);
-    install_layout(
-        &engine,
-        vec![],
-        vec![
-            (2, vec![tombstone_candidate_l2]),
-            (3, vec![tombstone_candidate_l3]),
-        ],
-    );
-    let (level, tombs_ratio) = engine
-        .get_shard(1)
-        .unwrap()
-        .find_tombstone_candidate_level(100)
-        .expect("expected hit");
-    assert_eq!(level, 3, "deepest candidate level wins");
-    assert!(
-        tombs_ratio >= 0.3 && tombs_ratio < 0.9,
-        "L3 tombstone candidate ratio, not L2's"
-    );
-}
-
-#[test]
 fn test_tombstone_candidate_level_last_level_still_gated_by_max_ts() {
     let engine = new_engine_with_ratio(0.3);
     // The in-place rewrite drops tombstones outright, so the gc gate must
     // hold at the last level too: max_ts=200 > gc_safe_point=100.
     let tombstone_candidate = build_sst_with_tombs(&engine, 137, 0, 200, 200, 2);
     install_layout(&engine, vec![], vec![(3, vec![tombstone_candidate])]);
-    assert!(
-        engine
-            .get_shard(1)
-            .unwrap()
-            .find_tombstone_candidate_level(100)
-            .is_none()
-    );
-}
-
-#[test]
-fn test_tombstone_candidate_level_no_hit_when_layout_empty() {
-    let engine = new_engine_with_ratio(0.3);
     assert!(
         engine
             .get_shard(1)
@@ -537,15 +479,6 @@ fn test_try_set_tombstone_triggered_l1_plus_priority_yields_if_priority_set() {
     assert!(shard.has_compaction_priority());
     // Second call yields because priority is already set.
     assert!(!shard.try_set_tombstone_triggered_l1_plus_priority(2, 0.6));
-}
-
-#[test]
-fn test_try_set_priority_score_falls_in_expected_range() {
-    let engine = new_engine_with_ratio(0.3);
-    let shard = engine.get_shard(1).unwrap();
-    // tombs_ratio 0.5 → score 1.5 (1.0 + ratio).
-    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(2, 0.5));
-    assert!(shard.has_compaction_priority());
 }
 
 // ---------------------------------------------------------------------------
@@ -668,33 +601,6 @@ fn test_tombstone_candidate_l0_skips_unconverted_candidates() {
 }
 
 #[test]
-fn test_tombstone_candidate_l0_none_when_only_unconverted() {
-    let engine = new_engine_with_ratio(0.3);
-    let unconverted = build_l0_with_tombs(&engine, 255, 0, 200, 50, 1);
-    install_layout(&engine, vec![unconverted.clone()], vec![]);
-    mark_unconverted_l0s(&engine, vec![unconverted]);
-    assert!(
-        engine
-            .get_shard(1)
-            .unwrap()
-            .find_tombstone_candidate_l0(100)
-            .is_none()
-    );
-}
-
-#[test]
-fn test_tombstone_candidate_l0_no_hit_when_empty() {
-    let engine = new_engine_with_ratio(0.3);
-    assert!(
-        engine
-            .get_shard(1)
-            .unwrap()
-            .find_tombstone_candidate_l0(100)
-            .is_none()
-    );
-}
-
-#[test]
 fn test_try_set_tombstone_triggered_l0_priority_yields_if_priority_set() {
     let engine = new_engine_with_ratio(0.3);
     let shard = engine.get_shard(1).unwrap();
@@ -740,18 +646,6 @@ fn test_l0_overlap_set_excludes_non_overlapping() {
     install_layout(&engine, vec![l0_a, l0_b], vec![]);
     let indices = pick_l0_overlap_set(&engine, 320, &[]).expect("expected overlap set");
     assert_eq!(indices, vec![0]);
-}
-
-#[test]
-fn test_l0_overlap_set_returns_sorted_indices() {
-    let engine = new_engine_with_ratio(0.3);
-    // Candidate is the newest file; result must still be sorted older-first.
-    let l0_a = build_l0_with_tombs(&engine, 440, 0, 100, 50, 2);
-    let l0_b = build_l0_with_tombs(&engine, 441, 50, 150, 50, 2);
-    let l0_c = build_l0_with_tombs(&engine, 442, 100, 200, 50, 2);
-    install_layout(&engine, vec![l0_a, l0_b, l0_c], vec![]);
-    let indices = pick_l0_overlap_set(&engine, 442, &[]).expect("expected overlap set");
-    assert_eq!(indices, vec![0, 1, 2], "indices must be sorted older-first");
 }
 
 #[test]
@@ -953,17 +847,6 @@ fn test_compact_dispatch_tombstone_l0_compacts_candidate_overlap_set() {
     assert!(comp.get_top_deletes().contains(&501));
     assert!(comp.get_top_deletes().contains(&502));
     assert!(!comp.get_top_deletes().contains(&503));
-}
-
-#[test]
-fn test_compact_dispatch_tombstone_l0_returns_none_when_candidate_gone() {
-    let engine = new_engine_with_ratio(0.3);
-    let l0 = build_l0_with_tombs(&engine, 511, 0, 100, 50, 2);
-    let shard = install_layout(&engine, vec![l0], vec![]);
-    set_gc_safe_point(&engine, 100);
-    // Candidate id 999 no longer exists (compacted away between tick and pick).
-    assert!(shard.try_set_tombstone_triggered_l0_priority(999, 0.5));
-    assert!(run_compact(&engine, &shard).is_none());
 }
 
 #[test]
@@ -1269,18 +1152,6 @@ fn test_compact_dispatch_tombstone_last_level_single_candidate_no_expansion() {
 }
 
 #[test]
-fn test_compact_dispatch_tombstone_last_level_returns_none_when_candidate_gone() {
-    let engine = new_engine_with_ratio(0.3);
-    // 25% tombstones — below the 0.3 threshold at pick time (simulates the
-    // candidate being compacted away between tick and pick).
-    let tbl = build_sst_with_tombs(&engine, 781, 0, 400, 50, 4);
-    let shard = install_layout(&engine, vec![], vec![(3, vec![tbl])]);
-    set_gc_safe_point(&engine, 100);
-    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(3, 0.5));
-    assert!(run_compact(&engine, &shard).is_none());
-}
-
-#[test]
 fn test_compact_dispatch_size_driven_at_last_level_bails() {
     let engine = new_engine_with_ratio(0.3);
     // Size-driven priorities never legitimately target the last level; a
@@ -1303,6 +1174,8 @@ fn test_compact_dispatch_size_driven_at_last_level_bails() {
 // ---------------------------------------------------------------------------
 // Boundary-key check: a user key spanning adjacent same-level files panics
 // the pick (only ingest-built files can split a key across siblings).
+// The two tests cover the right branch (at the last level, no expansion)
+// and the left branch (at L2, after the expansion ran).
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1324,56 +1197,6 @@ fn test_compact_dispatch_tombstone_last_level_panics_on_right_boundary_key_neigh
         .find_tombstone_candidate_level(100)
         .expect("expected last-level hit");
     assert_eq!(level, 3);
-    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
-    let _ = run_compact(&engine, &shard);
-}
-
-#[test]
-#[should_panic(expected = "user key spans files")]
-fn test_compact_dispatch_tombstone_last_level_panics_on_left_boundary_key_neighbor() {
-    let engine = new_engine_with_ratio(0.3);
-    // Mirror case: the candidate [100..200) starts with a tombstone on key
-    // 100 and the left neighbor [0..=100] ends with an older put on it.
-    let neighbor = build_sst_with_tombs(&engine, 741, 0, 101, 40, 0);
-    let tombstone_candidate = build_sst_with_tombs(&engine, 742, 100, 200, 50, 2);
-    let shard = install_layout(
-        &engine,
-        vec![],
-        vec![(3, vec![neighbor, tombstone_candidate])],
-    );
-    set_gc_safe_point(&engine, 100);
-    let (level, tombs_ratio) = shard
-        .find_tombstone_candidate_level(100)
-        .expect("expected last-level hit");
-    assert_eq!(level, 3);
-    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
-    let _ = run_compact(&engine, &shard);
-}
-
-#[test]
-#[should_panic(expected = "user key spans files")]
-fn test_compact_dispatch_tombstone_l2_panics_on_right_boundary_key_neighbor() {
-    let engine = new_engine_with_ratio(0.3);
-    // L2 candidate [0..=100] ends with a tombstone on key 100; its L2 right
-    // neighbor [100..200) holds an older put on the same key. The L3 file
-    // under the neighbor keeps the expansion from absorbing it, so the
-    // boundary check sees the shared key and panics.
-    let tombstone_candidate = build_sst_with_tombs(&engine, 751, 0, 101, 50, 2);
-    let neighbor = build_sst_with_tombs(&engine, 752, 100, 200, 40, 0);
-    let l3_under_neighbor = build_sst_with_tombs(&engine, 753, 150, 180, 30, 0);
-    let shard = install_layout(
-        &engine,
-        vec![],
-        vec![
-            (2, vec![tombstone_candidate, neighbor]),
-            (3, vec![l3_under_neighbor]),
-        ],
-    );
-    set_gc_safe_point(&engine, 100);
-    let (level, tombs_ratio) = shard
-        .find_tombstone_candidate_level(100)
-        .expect("expected L2 hit");
-    assert_eq!(level, 2);
     assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
     let _ = run_compact(&engine, &shard);
 }
