@@ -60,8 +60,7 @@ use crate::{
     *,
 };
 
-const CRITICAL_LOW_SPACE_AVAILABLE_PERCENT: u64 = 5;
-const PERCENT_DENOMINATOR: u64 = 100;
+const CRITICAL_LOW_SPACE_AVAILABLE_RATIO: f64 = 0.05;
 
 #[derive(Clone)]
 pub struct Engine {
@@ -1758,7 +1757,8 @@ fn is_critical_low_space(capacity: u64, available: u64) -> bool {
         return false;
     }
 
-    available * PERCENT_DENOMINATOR < capacity * CRITICAL_LOW_SPACE_AVAILABLE_PERCENT
+    let available_ratio = available as f64 / capacity as f64;
+    available_ratio < CRITICAL_LOW_SPACE_AVAILABLE_RATIO
 }
 
 #[cfg(test)]
@@ -1779,6 +1779,10 @@ mod tests {
         assert!(is_critical_low_space(1000, 49));
         assert!(!is_critical_low_space(1000, 50));
         assert!(!is_critical_low_space(1000, 51));
+        assert!(is_critical_low_space(101, 5));
+        assert!(!is_critical_low_space(101, 6));
+        assert!(!is_critical_low_space(1000, u64::MAX));
+        assert!(!is_critical_low_space(u64::MAX, u64::MAX));
     }
 
     #[test]
