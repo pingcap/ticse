@@ -2262,13 +2262,23 @@ impl Shard {
     /// whose key range sits over a lot of L1 data spreads its tombstones
     /// thin across the keyspace, so scans meet few of them per unit of key
     /// distance and merging them early buys little — while pulling all that
-    /// L1 data into the merge.
+    /// L1 data into the merge. Unconverted L0s are never seeds: the picker
+    /// would bail on them, burning a trigger round per tick until columnar
+    /// conversion finishes.
     pub fn find_tombstone_dense_l0(&self, gc_safe_point: u64) -> Option<(u64, f64)> {
         let data = self.get_data();
         let ratio_threshold = self.opt.compaction_tombs_ratio_per_file();
         let l1_tables = &data.get_cf(WRITE_CF).get_level(1).tables;
         let mut best: Option<(u64, f64)> = None;
         for l0 in &data.l0_tbls {
+            if data
+                .col_levels
+                .unconverted_l0s
+                .iter()
+                .any(|u| u.id() == l0.id())
+            {
+                continue;
+            }
             if l0.max_ts() > gc_safe_point {
                 continue;
             }

@@ -21,6 +21,7 @@ use crate::{
     table,
     table::{
         BIT_DELETE, ChecksumType, SnapVersion,
+        columnar::ColumnarLevels,
         file::InMemFile,
         sstable::{BlockCache, L0Builder, L0Table, SsTable},
     },
@@ -154,6 +155,16 @@ fn install_layout(
     // flushed; synthetic layouts must satisfy both.
     shard.initial_flushed.store(true, Ordering::Release);
     shard
+}
+
+/// Mark the given L0 tables as unconverted in shard 1's data.
+fn mark_unconverted_l0s(engine: &TestEngine, l0s: Vec<L0Table>) {
+    let shard = engine.get_shard(1).unwrap();
+    let mut col_levels = ColumnarLevels::new();
+    col_levels.unconverted_l0s = l0s;
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_columnar_levels(col_levels);
+    shard.set_data(builder.build());
 }
 
 /// Run `Engine::pick_tombstone_l0_input_indices` against shard 1's current
@@ -548,6 +559,40 @@ fn test_tombstone_dense_l0_hits_with_small_l1_overlap() {
         .expect("expected hit despite small L1 overlap");
     assert_eq!(file_id, 245);
     assert!(ratio >= 0.3);
+}
+
+#[test]
+fn test_tombstone_dense_l0_skips_unconverted_seed_candidates() {
+    let engine = new_engine_with_ratio(0.3);
+    // The denser file (100%) is unconverted, so the converted 50% file
+    // wins: an unconverted seed would only make the picker bail every tick
+    // until conversion finishes.
+    let dense = build_l0_with_tombs(&engine, 250, 0, 200, 50, 1);
+    let less_dense = build_l0_with_tombs(&engine, 251, 1000, 1200, 50, 2);
+    install_layout(&engine, vec![dense.clone(), less_dense], vec![]);
+    mark_unconverted_l0s(&engine, vec![dense]);
+    let (file_id, ratio) = engine
+        .get_shard(1)
+        .unwrap()
+        .find_tombstone_dense_l0(100)
+        .expect("converted candidate should hit");
+    assert_eq!(file_id, 251);
+    assert!(ratio >= 0.3 && ratio < 0.9, "the 50% converted file wins");
+}
+
+#[test]
+fn test_tombstone_dense_l0_none_when_only_unconverted() {
+    let engine = new_engine_with_ratio(0.3);
+    let dense = build_l0_with_tombs(&engine, 255, 0, 200, 50, 1);
+    install_layout(&engine, vec![dense.clone()], vec![]);
+    mark_unconverted_l0s(&engine, vec![dense]);
+    assert!(
+        engine
+            .get_shard(1)
+            .unwrap()
+            .find_tombstone_dense_l0(100)
+            .is_none()
+    );
 }
 
 #[test]
