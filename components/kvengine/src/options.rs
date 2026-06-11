@@ -101,8 +101,10 @@ pub struct Options {
     /// Per-file tombs/entries ratio that triggers a tombstone-driven
     /// compaction.
     pub compaction_tombs_ratio_per_file: f64,
-    /// Skip a candidate SST when its lower-level overlap exceeds this
-    /// multiple of its own size.
+    /// Skip a candidate when its lower-level overlap exceeds this multiple
+    /// of its own size. Wide overlap means the tombstones are spread thin
+    /// across the keyspace, so scans meet few of them and an early merge
+    /// buys little while pulling all that lower data in.
     pub compaction_tombs_max_overlap_ratio_per_file: f64,
     compaction_old_data_ratio_bits: AtomicU64,
     compaction_old_data_size: AtomicU64,

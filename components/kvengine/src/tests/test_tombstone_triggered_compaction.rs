@@ -517,6 +517,40 @@ fn test_tombstone_dense_l0_skips_when_ratio_below_threshold() {
 }
 
 #[test]
+fn test_tombstone_dense_l0_overlap_bloat_skip() {
+    let engine = new_engine_with_ratio(0.3);
+    // 100% tombstone L0 seed sitting under a huge L1 file: dense inside the
+    // file but spread thin across the keyspace, so the early merge buys
+    // little scan speedup and would pull all that L1 data in.
+    let l0 = build_l0_with_tombs(&engine, 240, 0, 60, 50, 1);
+    let l1 = build_huge_lower_ssts(&engine, 241);
+    install_layout(&engine, vec![l0], vec![(1, l1)]);
+    assert!(
+        engine
+            .get_shard(1)
+            .unwrap()
+            .find_tombstone_dense_l0(100)
+            .is_none()
+    );
+}
+
+#[test]
+fn test_tombstone_dense_l0_hits_with_small_l1_overlap() {
+    let engine = new_engine_with_ratio(0.3);
+    // A small L1 overlap stays under the gate: the seed still hits.
+    let l0 = build_l0_with_tombs(&engine, 245, 0, 200, 50, 2);
+    let l1 = build_sst_with_tombs(&engine, 246, 0, 20, 40, 0);
+    install_layout(&engine, vec![l0], vec![(1, vec![l1])]);
+    let (file_id, ratio) = engine
+        .get_shard(1)
+        .unwrap()
+        .find_tombstone_dense_l0(100)
+        .expect("expected hit despite small L1 overlap");
+    assert_eq!(file_id, 245);
+    assert!(ratio >= 0.3);
+}
+
+#[test]
 fn test_tombstone_dense_l0_no_hit_when_empty() {
     let engine = new_engine_with_ratio(0.3);
     assert!(

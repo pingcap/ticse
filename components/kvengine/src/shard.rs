@@ -2256,11 +2256,17 @@ impl Shard {
     }
 
     /// L0 counterpart of `find_tombstone_dense_level`. Returns `(file_id,
-    /// ratio)` of the densest qualifying L0Table, or `None`. No overlap
-    /// gate: the picker bounds input by `MAX_COMPACTION_EXPAND_SIZE`.
+    /// ratio)` of the densest qualifying L0Table, or `None`.
+    ///
+    /// The L1-overlap gate is about benefit as much as cost: a dense file
+    /// whose key range sits over a lot of L1 data spreads its tombstones
+    /// thin across the keyspace, so scans meet few of them per unit of key
+    /// distance and merging them early buys little — while pulling all that
+    /// L1 data into the merge.
     pub fn find_tombstone_dense_l0(&self, gc_safe_point: u64) -> Option<(u64, f64)> {
         let data = self.get_data();
         let ratio_threshold = self.opt.compaction_tombs_ratio_per_file;
+        let l1_tables = &data.get_cf(WRITE_CF).get_level(1).tables;
         let mut best: Option<(u64, f64)> = None;
         for l0 in &data.l0_tbls {
             if l0.max_ts() > gc_safe_point {
@@ -2273,6 +2279,17 @@ impl Shard {
             let tombs = l0.tombs();
             let ratio = tombs as f64 / entries as f64;
             if ratio < ratio_threshold {
+                continue;
+            }
+            let seed_size = l0.size();
+            if seed_size == 0 {
+                continue;
+            }
+            let (left, right) = l0.data_bound().get_overlap_data_sets(l1_tables);
+            let overlap_size: u64 = l1_tables[left..right].iter().map(|t| t.size()).sum();
+            if (overlap_size as f64 / seed_size as f64)
+                > self.opt.compaction_tombs_max_overlap_ratio_per_file
+            {
                 continue;
             }
             if best.is_none_or(|(_, r)| ratio > r) {

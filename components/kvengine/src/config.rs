@@ -93,8 +93,10 @@ pub struct Config {
     /// `compaction_tombs_ratio` above.
     #[online_config(skip)]
     pub compaction_tombs_ratio_per_file: f64,
-    /// Skip a candidate SST when its lower-level overlap exceeds this
-    /// multiple of its own size. Bounds compaction IO; set very large to
+    /// Skip a candidate when its lower-level overlap exceeds this multiple
+    /// of its own size. Wide overlap means the tombstones are spread thin
+    /// across the keyspace, so scans meet few of them and an early merge
+    /// buys little while pulling all that lower data in. Set very large to
     /// disable.
     #[online_config(skip)]
     pub compaction_tombs_max_overlap_ratio_per_file: f64,
