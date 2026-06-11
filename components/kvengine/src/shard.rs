@@ -2152,9 +2152,6 @@ impl Shard {
         let data = self.get_data();
         let scf = data.get_cf(WRITE_CF);
         let last_level = scf.levels.last()?.level;
-        if last_level < 2 {
-            return None;
-        }
         // `lv2plus_tombs` does not cover L1, so a zero counter only narrows
         // the scan to L1 instead of skipping the tick.
         let deepest_scan_level = if self.lv2plus_tombs.load(Ordering::Relaxed) == 0 {
@@ -2249,7 +2246,7 @@ impl Shard {
     /// L0 counterpart of `find_tombstone_candidate_level`. Returns `(file_id,
     /// ratio)` of the highest-ratio qualifying L0Table, or `None`. The
     /// L1-overlap gate skips files whose tombstones spread thin over lots
-    /// of L1 data: little scan benefit for a large merge. Unconverted L0s
+    /// of L1 data: little scan benefit for a large compaction. Unconverted L0s
     /// never qualify; the picker would bail on them every tick until
     /// conversion finishes.
     pub fn find_tombstone_candidate_l0(&self, gc_safe_point: u64) -> Option<(u64, f64)> {
