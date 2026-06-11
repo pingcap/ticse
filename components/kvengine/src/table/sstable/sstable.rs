@@ -26,7 +26,7 @@ use crate::{
     metrics::ENGINE_SST_CRYPT_DURATION_STATIC,
     next_version, next_version_async,
     table::{
-        file::{File, TtlCache},
+        file::File,
         table::{Iterator, Result},
         tiny_meta::SstTinyMeta,
         *,
@@ -34,7 +34,6 @@ use crate::{
 };
 
 // higher level ttl is longer than lower level.
-const IDX_TTL_LEVELS: [u64; 4] = [60 * 8, 60 * 4, 60 * 2, 60];
 const SMALL_VALUE_SIZE: u64 = 96;
 
 /// The SSTable format:
@@ -328,8 +327,6 @@ pub struct SsTableCore {
     pub tombs: u32,
     pub kv_size: u64,
     pub in_use_total_blob_size: u64,
-    idx: TtlCache<Index>,
-    old_idx: TtlCache<Index>,
     encryption_key: Option<EncryptionKey>,
     encryption_ver: u32,
     pub snap_version: SnapVersion,
@@ -427,8 +424,6 @@ impl SsTableCore {
             tombs,
             kv_size: kv_size.unwrap_or(size),
             in_use_total_blob_size,
-            idx: TtlCache::default(),
-            old_idx: TtlCache::default(),
             encryption_ver,
             encryption_key,
             snap_version,
@@ -519,6 +514,14 @@ impl SsTableCore {
         self.footer
     }
 
+    fn index_cache_key(&self) -> BlockCacheKey {
+        BlockCacheKey::new(self.id(), self.index_offset())
+    }
+
+    fn old_index_cache_key(&self) -> BlockCacheKey {
+        BlockCacheKey::new(self.id(), self.old_index_offset())
+    }
+
     pub fn init_index(&self, offset: u32, length: usize) -> Result<Index> {
         let idx_data = self
             .file
@@ -528,24 +531,26 @@ impl SsTableCore {
     }
 
     pub fn load_index(&self) -> Arc<Index> {
-        self.idx
-            .get(|| self.init_index(self.footer.index_offset, self.footer.index_len()))
+        self.cache
+            .try_get_index_with(self.index_cache_key(), || {
+                self.init_index(self.footer.index_offset, self.footer.index_len())
+            })
             .expect("load index")
     }
 
     pub fn load_old_index(&self) -> Arc<Index> {
-        self.old_idx
-            .get(|| self.init_index(self.footer.old_index_offset, self.footer.old_index_len()))
+        self.cache
+            .try_get_index_with(self.old_index_cache_key(), || {
+                self.init_index(self.footer.old_index_offset, self.footer.old_index_len())
+            })
             .expect("load old index")
     }
 
-    pub fn expire_cache(&self, level: usize, file_ttl: u64) {
+    pub fn expire_cache(&self, file_ttl: u64) {
         self.file.expire_open_file(file_ttl);
-        // Filters live in the shared block cache. They are evicted by the
-        // cache's weighted capacity together with data blocks, not by the
-        // per-table TTL policy used for indexes.
-        self.idx.expire(IDX_TTL_LEVELS[level]);
-        self.old_idx.expire(IDX_TTL_LEVELS[level]);
+        // Filters and indexes live in the shared block cache. They are evicted
+        // by the cache's weighted capacity together with data blocks, not by
+        // the per-table TTL policy used for indexes.
     }
 
     #[maybe_async::both]
@@ -773,12 +778,12 @@ impl SsTableCore {
     }
 
     pub fn in_mem_index_size(&self) -> u64 {
-        let idx_in_mem = if self.idx.is_loaded() {
+        let idx_in_mem = if self.cache.contains_index(&self.index_cache_key()) {
             self.footer.index_len()
         } else {
             0
         };
-        let old_idx_in_mem = if self.old_idx.is_loaded() {
+        let old_idx_in_mem = if self.cache.contains_index(&self.old_index_cache_key()) {
             self.footer.old_index_len()
         } else {
             0
@@ -798,6 +803,10 @@ impl SsTableCore {
 
     pub fn index_offset(&self) -> u32 {
         self.start_off as u32 + self.footer.index_offset
+    }
+
+    fn old_index_offset(&self) -> u32 {
+        self.start_off as u32 + self.footer.old_index_offset
     }
 
     fn filter_offset(&self) -> u32 {
@@ -1002,6 +1011,13 @@ impl Index {
         buf.extend_from_slice(diff_key);
         OwnedInnerKey::new(buf.freeze())
     }
+
+    fn size(&self) -> usize {
+        self.common_prefix.len()
+            + self.block_key_offs.len()
+            + self.block_addrs.len()
+            + self.block_keys.len()
+    }
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
@@ -1044,6 +1060,7 @@ pub enum BlockCacheType {
 enum CacheItem {
     Block(Bytes),
     Filter(Arc<BinaryFuse8>),
+    Index(Arc<Index>),
 }
 
 impl CacheItem {
@@ -1053,6 +1070,7 @@ impl CacheItem {
             CacheItem::Filter(filter) => {
                 std::mem::size_of::<BinaryFuse8>() + filter.fingerprints.len()
             }
+            CacheItem::Index(index) => std::mem::size_of::<Index>() + index.size(),
         }
     }
 }
@@ -1136,6 +1154,34 @@ impl BlockCache {
         };
         match res? {
             CacheItem::Filter(filter) => Ok(filter),
+            _ => unreachable!(),
+        }
+    }
+
+    fn contains_index(&self, key: &BlockCacheKey) -> bool {
+        match self {
+            // Store-usage metrics call this path. Use `peek` so metrics
+            // collection observes residency without changing cache hotness.
+            Self::Quick(cache) => matches!(cache.0.peek(key), Some(CacheItem::Index(_))),
+            Self::None => false,
+        }
+    }
+
+    fn try_get_index_with(
+        &self,
+        key: BlockCacheKey,
+        init: impl FnOnce() -> Result<Index>,
+    ) -> Result<Arc<Index>> {
+        let init = || {
+            self.report_cache_miss();
+            init().map(|index| CacheItem::Index(Arc::new(index)))
+        };
+        let res = match self {
+            Self::Quick(cache) => cache.0.get_or_insert_with(&key, init),
+            Self::None => init(),
+        };
+        match res? {
+            CacheItem::Index(index) => Ok(index),
             _ => unreachable!(),
         }
     }

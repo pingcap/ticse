@@ -910,7 +910,7 @@ impl super::Shard {
                         l0_keyspace_prefix_tables_counted = true;
                     }
                     if cf == WRITE_CF {
-                        cf_tbl.expire_cache(0, self.opt.file_ttl);
+                        cf_tbl.expire_cache(self.opt.file_ttl);
                     }
 
                     if shard_bound.contains_bound(cf_tbl.data_bound()) {
@@ -955,7 +955,7 @@ impl super::Shard {
                 level_stats.level = l.level;
                 level_stats.num_tables = l.tables.len();
                 for t in l.tables.as_slice() {
-                    t.expire_cache(l.level, self.opt.file_ttl);
+                    t.expire_cache(self.opt.file_ttl);
                     if t.keyspace_id.is_some() {
                         keyspace_prefix_tables += 1;
                     }
