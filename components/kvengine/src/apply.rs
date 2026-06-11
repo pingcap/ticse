@@ -27,7 +27,7 @@ use crate::{
         file::File,
         fts::{EDedicatedFile, FtsCache, FtsLevels, PackedFile},
         schema_file::SchemaFile,
-        sstable::{BlockCache, L0Table, NewSsTableCtx, SsTable},
+        sstable::{BlockCache, L0Table, NewSsTableCtx, SsTable, SstMetaCaches},
         tiny_meta::{MetaPackScheduler, SstTinyMeta, TypedTinyMeta},
         vector_index::{VectorIndexCache, VectorIndexFile, VectorIndexes},
     },
@@ -132,17 +132,25 @@ impl ChangeSet {
         fts_cache: FtsCache,
         encryption_key: Option<EncryptionKey>,
         columnar_meta_cache: ColumnarMetaCache,
+        sst_meta_caches: SstMetaCaches,
         tiny_meta: TypedTinyMeta,
         meta_pack_scheduler: Option<&MetaPackScheduler>,
     ) -> Result<()> {
         match meta.file_type {
             FileType::Sst => {
                 if meta.level == 0 {
-                    let l0_table = L0Table::new(file, cache, false, encryption_key)?;
+                    let l0_table = L0Table::new_with_meta_caches(
+                        file,
+                        cache,
+                        false,
+                        encryption_key,
+                        sst_meta_caches.clone(),
+                    )?;
                     self.l0_tables.insert(id, l0_table.unwrap());
                 } else {
                     let mut ctx = NewSsTableCtx {
                         tiny_meta: tiny_meta.into_sst(),
+                        sst_meta_caches,
                         ..Default::default()
                     };
                     let ln_table = SsTable::new_with_ctx(file, cache, encryption_key, &mut ctx)?;

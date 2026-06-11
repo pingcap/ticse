@@ -102,7 +102,23 @@ impl L0Table {
         write_cf_only: bool,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Option<Self>> {
-        let core = L0TableCore::new(file, cache, write_cf_only, encryption_key)?;
+        Self::new_with_meta_caches(
+            file,
+            cache,
+            write_cf_only,
+            encryption_key,
+            SstMetaCaches::default(),
+        )
+    }
+
+    pub fn new_with_meta_caches(
+        file: Arc<dyn File>,
+        cache: BlockCache,
+        write_cf_only: bool,
+        encryption_key: Option<EncryptionKey>,
+        sst_meta_caches: SstMetaCaches,
+    ) -> Result<Option<Self>> {
+        let core = L0TableCore::new(file, cache, write_cf_only, encryption_key, sst_meta_caches)?;
         Ok(core.map(|core| Self {
             core: Arc::new(core),
         }))
@@ -131,13 +147,14 @@ impl L0TableCore {
         cache: BlockCache,
         write_cf_only: bool,
         encryption_key: Option<EncryptionKey>,
+        sst_meta_caches: SstMetaCaches,
     ) -> Result<Option<Self>> {
         let footer_off = file.size() - L0_FOOTER_SIZE as u64;
         let mut footer = L0Footer::default();
         let footer_buf = file.read_footer(L0_FOOTER_SIZE)?;
         footer.unmarshal(footer_buf.chunk());
         if footer.magic == MAGIC_NUMBER_SPLIT_L0 {
-            return Self::new_write_cf_l0(file, cache, encryption_key);
+            return Self::new_write_cf_l0(file, cache, encryption_key, sst_meta_caches);
         } else if footer.magic != MAGIC_NUMBER {
             return Err(Error::InvalidMagicNumber);
         }
@@ -159,12 +176,13 @@ impl L0TableCore {
             if start_off == end_off || write_cf_only && i != WRITE_CF {
                 continue;
             }
-            let tbl = sstable::SsTable::new_l0_cf(
+            let tbl = sstable::SsTable::new_l0_cf_with_meta_caches(
                 file.clone(),
                 start_off,
                 end_off,
                 cache.clone(),
                 encryption_key.clone(),
+                sst_meta_caches.clone(),
             )?;
             entries += tbl.entries as u64;
             if i == WRITE_CF {
@@ -200,8 +218,13 @@ impl L0TableCore {
         file: Arc<dyn File>,
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
+        sst_meta_caches: SstMetaCaches,
     ) -> Result<Option<Self>> {
-        let tbl = SsTable::new(file.clone(), cache, encryption_key)?;
+        let tbl = {
+            let mut ctx = NewSsTableCtx::default();
+            ctx.sst_meta_caches = sst_meta_caches;
+            SsTable::new_with_ctx(file.clone(), cache, encryption_key, &mut ctx)?
+        };
         let entries = tbl.entries as u64;
         let kv_size = tbl.kv_size;
         let mut footer = L0Footer::default();

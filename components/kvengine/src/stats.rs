@@ -309,6 +309,7 @@ impl super::Engine {
         if let Some(region_huge_l0_table_bytes) = region_huge_l0_table_bytes {
             region_huge_l0_table_bytes.flush();
         }
+        self.maybe_rebalance_cache_budget();
         store_stats
     }
 
