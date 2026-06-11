@@ -1062,7 +1062,18 @@ impl Engine {
                 ..
             }) => {
                 let label = if is_tombstone_driven {
-                    "l1_plus_tombstone"
+                    let last_level = shard
+                        .get_data()
+                        .get_cf(cf as usize)
+                        .levels
+                        .last()
+                        .unwrap()
+                        .level;
+                    if level == last_level {
+                        "l1_plus_tombstone_inplace"
+                    } else {
+                        "l1_plus_tombstone"
+                    }
                 } else {
                     "l1_plus"
                 };
@@ -2400,8 +2411,8 @@ impl Engine {
         level: usize,
     ) -> Option<L1PlusInputPick> {
         let gc_safe_point = self.get_gc_safe_point(shard.keyspace_id).into_inner();
-        let ratio_threshold = self.opts.compaction_tombs_ratio_per_file;
-        let max_overlap_ratio = self.opts.compaction_tombs_max_overlap_ratio_per_file;
+        let ratio_threshold = self.opts.compaction_tombs_ratio_per_file();
+        let max_overlap_ratio = self.opts.compaction_tombs_max_overlap_ratio_per_file();
         let mut best_idx: Option<usize> = None;
         let mut best_ratio = 0.0_f64;
         for (i, tbl) in candidates.iter().enumerate() {

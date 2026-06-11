@@ -3403,9 +3403,6 @@ impl<'a> PeerMsgHandler<'a> {
                 .inc();
             return;
         }
-        if shard.has_unconverted_l0s() {
-            return;
-        }
         let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
         // Deepest-first: L1+ accumulates tombstone sediment; L0 is drained
         // by size-driven triggers anyway.

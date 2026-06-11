@@ -99,13 +99,14 @@ pub struct Options {
     /// The number threshold of tombstone entries to trigger compaction.
     pub compaction_tombs_count: u64,
     /// Per-file tombs/entries ratio that triggers a tombstone-driven
-    /// compaction.
-    pub compaction_tombs_ratio_per_file: f64,
+    /// compaction. f64 bits in an atomic so online config can update it.
+    compaction_tombs_ratio_per_file: AtomicU64,
     /// Skip a candidate when its lower-level overlap exceeds this multiple
     /// of its own size. Wide overlap means the tombstones are spread thin
     /// across the keyspace, so scans meet few of them and an early merge
-    /// buys little while pulling all that lower data in.
-    pub compaction_tombs_max_overlap_ratio_per_file: f64,
+    /// buys little while pulling all that lower data in. f64 bits in an
+    /// atomic so online config can update it.
+    compaction_tombs_max_overlap_ratio_per_file: AtomicU64,
     compaction_old_data_ratio_bits: AtomicU64,
     compaction_old_data_size: AtomicU64,
 
@@ -164,9 +165,12 @@ impl Default for Options {
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
-            compaction_tombs_ratio_per_file: DEFAULT_COMPACTION_TOMBS_RATIO_PER_FILE,
-            compaction_tombs_max_overlap_ratio_per_file:
-                DEFAULT_COMPACTION_TOMBS_MAX_OVERLAP_RATIO_PER_FILE,
+            compaction_tombs_ratio_per_file: AtomicU64::new(
+                DEFAULT_COMPACTION_TOMBS_RATIO_PER_FILE.to_bits(),
+            ),
+            compaction_tombs_max_overlap_ratio_per_file: AtomicU64::new(
+                DEFAULT_COMPACTION_TOMBS_MAX_OVERLAP_RATIO_PER_FILE.to_bits(),
+            ),
             compaction_old_data_ratio_bits: AtomicU64::new(
                 DEFAULT_COMPACTION_OLD_DATA_RATIO.to_bits(),
             ),
@@ -217,6 +221,27 @@ impl Options {
 
     pub fn set_compaction_old_data_size(&self, size: u64) {
         self.compaction_old_data_size.store(size, Ordering::Relaxed);
+    }
+
+    pub fn compaction_tombs_ratio_per_file(&self) -> f64 {
+        f64::from_bits(self.compaction_tombs_ratio_per_file.load(Ordering::Relaxed))
+    }
+
+    pub fn set_compaction_tombs_ratio_per_file(&self, ratio: f64) {
+        self.compaction_tombs_ratio_per_file
+            .store(ratio.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn compaction_tombs_max_overlap_ratio_per_file(&self) -> f64 {
+        f64::from_bits(
+            self.compaction_tombs_max_overlap_ratio_per_file
+                .load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn set_compaction_tombs_max_overlap_ratio_per_file(&self, ratio: f64) {
+        self.compaction_tombs_max_overlap_ratio_per_file
+            .store(ratio.to_bits(), Ordering::Relaxed);
     }
 }
 

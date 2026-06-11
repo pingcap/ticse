@@ -32,7 +32,7 @@ fn new_engine_with_ratio(ratio: f64) -> TestEngine {
     ::test_util::init_log_for_test();
     let (engine, _) =
         new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
-            opts.compaction_tombs_ratio_per_file = ratio;
+            opts.set_compaction_tombs_ratio_per_file(ratio);
         });
     engine
 }

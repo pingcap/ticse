@@ -143,6 +143,8 @@ impl ConfigManager for KvEngineConfigManager {
         let ia_side_effects = Self::collect_ia_side_effects(&change)?;
         let update_compaction_old_data_opts = change.contains_key("compaction_old_data_ratio")
             || change.contains_key("compaction_old_data_size");
+        let update_compaction_tombs_opts = change.contains_key("compaction_tombs_ratio_per_file")
+            || change.contains_key("compaction_tombs_max_overlap_ratio_per_file");
         self.config.update(|c| {
             let mut updated = c.clone();
             updated.update(change)?;
@@ -156,6 +158,14 @@ impl ConfigManager for KvEngineConfigManager {
                 .set_compaction_old_data_ratio(cfg.compaction_old_data_ratio);
             self.opts
                 .set_compaction_old_data_size(cfg.compaction_old_data_size.0);
+        }
+        if update_compaction_tombs_opts {
+            let cfg = self.config.value();
+            self.opts
+                .set_compaction_tombs_ratio_per_file(cfg.compaction_tombs_ratio_per_file);
+            self.opts.set_compaction_tombs_max_overlap_ratio_per_file(
+                cfg.compaction_tombs_max_overlap_ratio_per_file,
+            );
         }
         if let Some(side_effects) = ia_side_effects {
             self.apply_ia_side_effects(side_effects);
@@ -401,5 +411,43 @@ mod tests {
         assert!(err.contains("compaction-old-data-ratio"));
         assert_eq!(*track.value(), snapshot_before);
         assert_eq!(opts.compaction_old_data_ratio(), ratio_before);
+    }
+
+    #[test]
+    fn test_dispatch_updates_compaction_tombs_runtime_options() {
+        let cfg = KvEngineConfig::default();
+        let (track, opts, mut manager) = new_manager(cfg.clone());
+        let mut new_cfg = cfg.clone();
+        new_cfg.compaction_tombs_ratio_per_file = 0.5;
+        new_cfg.compaction_tombs_max_overlap_ratio_per_file = 10.0;
+        let change = cfg.diff(&new_cfg);
+
+        manager.dispatch(change).unwrap();
+
+        assert_eq!(track.value().compaction_tombs_ratio_per_file, 0.5);
+        assert_eq!(
+            track.value().compaction_tombs_max_overlap_ratio_per_file,
+            10.0
+        );
+        assert_eq!(opts.compaction_tombs_ratio_per_file(), 0.5);
+        assert_eq!(opts.compaction_tombs_max_overlap_ratio_per_file(), 10.0);
+    }
+
+    #[test]
+    fn test_dispatch_rejects_invalid_compaction_tombs_ratio_per_file() {
+        let cfg = KvEngineConfig::default();
+        let (track, opts, mut manager) = new_manager(cfg.clone());
+        let snapshot_before = track.value().clone();
+        let ratio_before = opts.compaction_tombs_ratio_per_file();
+        let mut change = ConfigChange::new();
+        change.insert(
+            "compaction_tombs_ratio_per_file".to_owned(),
+            ConfigValue::F64(f64::NAN),
+        );
+
+        let err = manager.dispatch(change).unwrap_err().to_string();
+        assert!(err.contains("compaction-tombs-ratio-per-file"));
+        assert_eq!(*track.value(), snapshot_before);
+        assert_eq!(opts.compaction_tombs_ratio_per_file(), ratio_before);
     }
 }

@@ -91,14 +91,12 @@ pub struct Config {
     /// Per-file tombs/entries ratio that triggers a tombstone-driven
     /// compaction. Independent of the shard-aggregate
     /// `compaction_tombs_ratio` above.
-    #[online_config(skip)]
     pub compaction_tombs_ratio_per_file: f64,
     /// Skip a candidate when its lower-level overlap exceeds this multiple
     /// of its own size. Wide overlap means the tombstones are spread thin
     /// across the keyspace, so scans meet few of them and an early merge
     /// buys little while pulling all that lower data in. Set very large to
     /// disable.
-    #[online_config(skip)]
     pub compaction_tombs_max_overlap_ratio_per_file: f64,
     /// The ratio threshold of old-version data bytes to trigger compaction.
     pub compaction_old_data_ratio: f64,
@@ -467,6 +465,8 @@ mod tests {
             cfg.remote_coprocessor_min_process_duration + ReadableDuration::millis(1);
         new_cfg.compaction_old_data_ratio = 0.5;
         new_cfg.compaction_old_data_size = ReadableSize::mb(128);
+        new_cfg.compaction_tombs_ratio_per_file = 0.5;
+        new_cfg.compaction_tombs_max_overlap_ratio_per_file = 10.0;
         let got: HashSet<String> = cfg.diff(&new_cfg).into_keys().collect();
         let want: HashSet<String> = [
             "remote_worker_addr",
@@ -476,6 +476,8 @@ mod tests {
             "remote_coprocessor_min_process_duration",
             "compaction_old_data_ratio",
             "compaction_old_data_size",
+            "compaction_tombs_ratio_per_file",
+            "compaction_tombs_max_overlap_ratio_per_file",
         ]
         .iter()
         .map(|s| s.to_string())

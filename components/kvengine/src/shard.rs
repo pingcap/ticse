@@ -2173,7 +2173,7 @@ impl Shard {
         } else {
             last_level
         };
-        let ratio_threshold = self.opt.compaction_tombs_ratio_per_file;
+        let ratio_threshold = self.opt.compaction_tombs_ratio_per_file();
         let shard_bound = self.data_bound();
         for target_level in (1..=deepest_scan_level).rev() {
             let lh = scf.get_level(target_level);
@@ -2208,7 +2208,7 @@ impl Shard {
                         .map(|t| t.size())
                         .sum();
                     if (overlap_size as f64 / seed_size as f64)
-                        > self.opt.compaction_tombs_max_overlap_ratio_per_file
+                        > self.opt.compaction_tombs_max_overlap_ratio_per_file()
                     {
                         continue;
                     }
@@ -2265,7 +2265,7 @@ impl Shard {
     /// L1 data into the merge.
     pub fn find_tombstone_dense_l0(&self, gc_safe_point: u64) -> Option<(u64, f64)> {
         let data = self.get_data();
-        let ratio_threshold = self.opt.compaction_tombs_ratio_per_file;
+        let ratio_threshold = self.opt.compaction_tombs_ratio_per_file();
         let l1_tables = &data.get_cf(WRITE_CF).get_level(1).tables;
         let mut best: Option<(u64, f64)> = None;
         for l0 in &data.l0_tbls {
@@ -2288,7 +2288,7 @@ impl Shard {
             let (left, right) = l0.data_bound().get_overlap_data_sets(l1_tables);
             let overlap_size: u64 = l1_tables[left..right].iter().map(|t| t.size()).sum();
             if (overlap_size as f64 / seed_size as f64)
-                > self.opt.compaction_tombs_max_overlap_ratio_per_file
+                > self.opt.compaction_tombs_max_overlap_ratio_per_file()
             {
                 continue;
             }
