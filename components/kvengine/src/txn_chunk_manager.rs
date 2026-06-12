@@ -37,7 +37,7 @@ use crate::{
         file::{FdCache, InMemFile, LocalFile},
         get_local_dir,
         sstable::BlockCache,
-        txn_file::TxnChunk,
+        txn_file::{TxnChunk, TxnHashIndexCache},
     },
 };
 
@@ -57,6 +57,26 @@ impl TxnChunkManager {
         worker_pool: WorkerPool,
         config: TxnChunkManagerConfig,
     ) -> Self {
+        Self::new_with_hash_index_cache(
+            local_paths,
+            dfs,
+            cache,
+            fd_cache,
+            worker_pool,
+            config,
+            TxnHashIndexCache::default(),
+        )
+    }
+
+    pub fn new_with_hash_index_cache(
+        local_paths: Vec<PathBuf>,
+        dfs: Arc<dyn Dfs>,
+        cache: BlockCache,
+        fd_cache: Option<FdCache>,
+        worker_pool: WorkerPool,
+        config: TxnChunkManagerConfig,
+        hash_index_cache: TxnHashIndexCache,
+    ) -> Self {
         info!("create txn chunk manager"; "worker_pool" => ?worker_pool);
         let txn_chunks = Arc::new(DashMap::new());
         if local_paths.is_empty() {
@@ -72,6 +92,7 @@ impl TxnChunkManager {
                 cache,
                 fd_cache,
                 worker_pool,
+                hash_index_cache,
             }),
         };
         manager.init().unwrap();
@@ -129,6 +150,7 @@ pub struct TxnChunkManagerCore {
     // fd_cache is None in tikv-worker
     fd_cache: Option<FdCache>,
     worker_pool: WorkerPool,
+    hash_index_cache: TxnHashIndexCache,
 }
 
 struct TxnChunkEntryData {
@@ -251,7 +273,12 @@ impl TxnChunkManagerCore {
             self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_key)?
         } else {
             let file = InMemFile::new(txn_chunk_id, file_data);
-            TxnChunk::new(Arc::new(file), self.cache.clone(), encryption_key)?
+            TxnChunk::new_with_hash_index_cache(
+                Arc::new(file),
+                self.cache.clone(),
+                encryption_key,
+                self.hash_index_cache.clone(),
+            )?
         };
         *guard = Some(TxnChunkEntryData::new(txn_chunk.clone()));
         Ok(txn_chunk)
@@ -336,7 +363,12 @@ impl TxnChunkManagerCore {
             self.load_txn_chunk(chunk_id, local_file_path, encryption_key)?
         } else {
             let file = InMemFile::new(chunk_id, file_data);
-            TxnChunk::new(Arc::new(file), self.cache.clone(), encryption_key)?
+            TxnChunk::new_with_hash_index_cache(
+                Arc::new(file),
+                self.cache.clone(),
+                encryption_key,
+                self.hash_index_cache.clone(),
+            )?
         };
         *guard = Some(TxnChunkEntryData::new(txn_chunk));
         Ok(())
@@ -349,7 +381,12 @@ impl TxnChunkManagerCore {
         encryption_key: Option<EncryptionKey>,
     ) -> Result<TxnChunk> {
         let file = LocalFile::open_ext(txn_chunk_id, path, None, self.fd_cache.clone(), false)?;
-        let txn_chunk = TxnChunk::new(Arc::new(file), self.cache.clone(), encryption_key)?;
+        let txn_chunk = TxnChunk::new_with_hash_index_cache(
+            Arc::new(file),
+            self.cache.clone(),
+            encryption_key,
+            self.hash_index_cache.clone(),
+        )?;
         Ok(txn_chunk)
     }
 

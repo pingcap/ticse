@@ -128,13 +128,14 @@ enum CacheBudgetType {
 }
 
 pub struct CacheBudgetManager {
-    total_capacity: u64,
-    floors: CacheBudgetAllocation,
+    min_block_capacity: u64,
     state: Mutex<CacheBudgetManagerState>,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct CacheBudgetManagerState {
+    total_capacity: u64,
+    floors: CacheBudgetAllocation,
     allocation: CacheBudgetAllocation,
     last_rebalance_secs: u64,
 }
@@ -158,9 +159,10 @@ impl CacheBudgetManager {
         let floors = Self::build_floors(total_capacity, defaults, min_block_capacity);
         let allocation = Self::build_initial_allocation(total_capacity, floors, defaults);
         Some(Self {
-            total_capacity,
-            floors,
+            min_block_capacity,
             state: Mutex::new(CacheBudgetManagerState {
+                total_capacity,
+                floors,
                 allocation,
                 last_rebalance_secs: 0,
             }),
@@ -239,6 +241,29 @@ impl CacheBudgetManager {
         self.state.lock().unwrap().allocation
     }
 
+    pub fn total_capacity(&self) -> u64 {
+        self.state.lock().unwrap().total_capacity
+    }
+
+    pub fn update_total_capacity(
+        &self,
+        new_total_capacity: u64,
+        block_cache: &BlockCache,
+        filter_cache: &TableFilterCache,
+        index_cache: &TableIndexCache,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        state.total_capacity = new_total_capacity;
+        state.floors =
+            Self::build_floors(new_total_capacity, state.allocation, self.min_block_capacity);
+        state.allocation =
+            Self::build_initial_allocation(new_total_capacity, state.floors, state.allocation);
+        state.last_rebalance_secs = 0;
+        let allocation = state.allocation;
+        drop(state);
+        Self::apply_allocation(allocation, block_cache, filter_cache, index_cache);
+    }
+
     pub fn maybe_rebalance(
         &self,
         observed: CacheBudgetObserved,
@@ -259,7 +284,7 @@ impl CacheBudgetManager {
         let Some(receiver) = Self::pick_receiver(state.allocation, observed) else {
             return;
         };
-        let Some(donor) = Self::pick_donor(state.allocation, self.floors, observed, receiver)
+        let Some(donor) = Self::pick_donor(state.allocation, state.floors, observed, receiver)
         else {
             return;
         };
@@ -268,7 +293,7 @@ impl CacheBudgetManager {
             observed.get(donor),
             CACHE_BUDGET_LOW_UTILIZATION_PERCENT,
         )
-        .max(self.floors.get(donor));
+        .max(state.floors.get(donor));
         let available = state.allocation.get(donor).saturating_sub(donor_target);
         let receiver_target = Self::target_capacity_from_usage(
             observed.get(receiver),
@@ -276,8 +301,9 @@ impl CacheBudgetManager {
         )
         .max(state.allocation.get(receiver));
         let needed = receiver_target.saturating_sub(state.allocation.get(receiver));
-        let step_limit =
-            (self.total_capacity * CACHE_BUDGET_STEP_LIMIT_PERCENT / PERCENT_DENOMINATOR).max(1);
+        let step_limit = (state.total_capacity * CACHE_BUDGET_STEP_LIMIT_PERCENT
+            / PERCENT_DENOMINATOR)
+            .max(1);
         let transfer = available.min(needed).min(step_limit);
         if transfer == 0 {
             return;
@@ -469,7 +495,7 @@ impl Engine {
         let table_filter_cache = TableFilterCache::default();
         let table_index_cache = TableIndexCache::default();
         let cache_budget_manager = CacheBudgetManager::new(
-            config.unified_cache_capacity.as_memory_size(),
+            cache.capacity().unwrap_or(0),
             cache.capacity().unwrap_or(0),
             table_filter_cache.capacity(),
             table_index_cache.capacity(),
@@ -868,7 +894,10 @@ impl EngineCore {
     }
 
     pub fn block_cache_capacity(&self) -> Option<u64> {
-        self.cache.capacity()
+        self.cache_budget_manager
+            .as_ref()
+            .map(CacheBudgetManager::total_capacity)
+            .or_else(|| self.cache.capacity())
     }
 
     pub fn set_block_cache_capacity(&self, mut capacity: u64) -> Result<()> {
@@ -876,9 +905,19 @@ impl EngineCore {
         if capacity < min_capacity {
             capacity = min_capacity;
         }
-        self.cache
-            .set_capacity(capacity)
-            .map_err(|err| box_err!("{}", err))
+        if let Some(manager) = &self.cache_budget_manager {
+            manager.update_total_capacity(
+                capacity,
+                &self.cache,
+                &self.table_filter_cache,
+                &self.table_index_cache,
+            );
+            Ok(())
+        } else {
+            self.cache
+                .set_capacity(capacity)
+                .map_err(|err| box_err!("{}", err))
+        }
     }
 
     // This method is also used by native-br for cluster restore.
