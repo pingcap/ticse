@@ -24,7 +24,8 @@ use crate::{
         CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_CAPACITY, CPU_THROTTLE_LOW_PRIORITY_DAG_REFILL_RATE,
         CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS, CPU_THROTTLE_TENANT_CAP_QUOTA_US,
         CPU_THROTTLE_TENANT_CAP_RATIO, CPU_TOKEN_RUNTIME_ALLOCATIONS,
-        CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM, keyspace_label, remove_keyspace_label,
+        CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM, CPU_TOKEN_TOTAL_WAIT_DURATION_HISTOGRAM,
+        keyspace_label, remove_keyspace_label,
     },
 };
 
@@ -860,6 +861,8 @@ pub struct CpuTokenHandle {
     pub(crate) global_allocated_us: AtomicU64,
     /// Actually used CPU time in microseconds
     pub(crate) actual_used_us: AtomicU64,
+    /// Total runtime CPU token wait time in nanoseconds.
+    pub(crate) runtime_wait_ns: AtomicU64,
     /// Reference to global token bucket
     pub(crate) global_bucket: Arc<CpuTokenBucket>,
     /// Reference to keyspace token bucket (optional)
@@ -902,6 +905,40 @@ impl CpuTokenHandle {
     async fn yatp_sleep(duration: Duration) {
         use tikv_util::retry::sleep_async;
         sleep_async(duration).await;
+    }
+
+    fn duration_as_nanos_u64(duration: Duration) -> u64 {
+        duration.as_nanos().min(u64::MAX as u128) as u64
+    }
+
+    fn record_runtime_wait_duration(&self, duration: Duration) {
+        self.runtime_wait_ns
+            .fetch_add(Self::duration_as_nanos_u64(duration), Ordering::AcqRel);
+    }
+
+    fn observe_runtime_wait_duration(&self, start: Instant, result: &str) {
+        let wait_duration = start.elapsed();
+        let keyspace_label = keyspace_label(self.keyspace_id);
+        CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM
+            .with_label_values(&[keyspace_label.as_ref(), result])
+            .observe(wait_duration.as_secs_f64());
+        CPU_TOKEN_RUNTIME_ALLOCATIONS
+            .with_label_values(&[result])
+            .inc();
+        self.record_runtime_wait_duration(wait_duration);
+    }
+
+    /// Observe total CPU token wait duration for one request.
+    ///
+    /// The total is the initial token allocation wait plus all runtime token
+    /// allocation waits from this handle.
+    pub fn observe_total_wait_duration(&self, initial_wait: Duration, result: &str) {
+        let total_wait_ns = Self::duration_as_nanos_u64(initial_wait)
+            .saturating_add(self.runtime_wait_ns.load(Ordering::Acquire));
+        let keyspace_label = keyspace_label(self.keyspace_id);
+        CPU_TOKEN_TOTAL_WAIT_DURATION_HISTOGRAM
+            .with_label_values(&[keyspace_label.as_ref(), result])
+            .observe(total_wait_ns as f64 / 1_000_000_000.0);
     }
 
     fn try_allocate_low_priority_tokens(&self, amount_us: u64) -> bool {
@@ -1190,8 +1227,6 @@ impl CpuTokenHandle {
     /// failure/timeout
     pub async fn allocate_more_with_wait(&self, additional_us: u64) -> Result<u64, ThrottleError> {
         let start = Instant::now();
-        let keyspace_label = keyspace_label(self.keyspace_id);
-        let keyspace_label = keyspace_label.as_ref();
 
         // Refill immediately first to maximize available tokens
         // This ensures we account for time elapsed since last refill before starting
@@ -1208,12 +1243,7 @@ impl CpuTokenHandle {
 
         let now = Instant::now();
         if now >= self.request_deadline {
-            CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM
-                .with_label_values(&[keyspace_label, "timeout"])
-                .observe(start.elapsed().as_secs_f64());
-            CPU_TOKEN_RUNTIME_ALLOCATIONS
-                .with_label_values(&["timeout"])
-                .inc();
+            self.observe_runtime_wait_duration(start, "timeout");
             return Err(ThrottleError::RequestTimeout);
         }
         let remaining = self.request_deadline - now;
@@ -1225,12 +1255,7 @@ impl CpuTokenHandle {
 
         // 1. Try immediate allocation after refilling
         if self.allocate_more(additional_us) {
-            CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM
-                .with_label_values(&[keyspace_label, "success"])
-                .observe(start.elapsed().as_secs_f64());
-            CPU_TOKEN_RUNTIME_ALLOCATIONS
-                .with_label_values(&["success"])
-                .inc();
+            self.observe_runtime_wait_duration(start, "success");
             return Ok(additional_us);
         }
 
@@ -1241,12 +1266,7 @@ impl CpuTokenHandle {
             // Calculate remaining wait time
             let elapsed = wait_start.elapsed();
             if elapsed >= remaining {
-                CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM
-                    .with_label_values(&[keyspace_label, "timeout"])
-                    .observe(start.elapsed().as_secs_f64());
-                CPU_TOKEN_RUNTIME_ALLOCATIONS
-                    .with_label_values(&["timeout"])
-                    .inc();
+                self.observe_runtime_wait_duration(start, "timeout");
                 return Err(ThrottleError::RequestTimeout);
             }
 
@@ -1265,23 +1285,13 @@ impl CpuTokenHandle {
 
             // Retry allocation
             if self.allocate_more(additional_us) {
-                CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM
-                    .with_label_values(&[keyspace_label, "success"])
-                    .observe(start.elapsed().as_secs_f64());
-                CPU_TOKEN_RUNTIME_ALLOCATIONS
-                    .with_label_values(&["success"])
-                    .inc();
+                self.observe_runtime_wait_duration(start, "success");
                 return Ok(additional_us);
             }
 
             // Check deadline again
             if wait_start.elapsed() >= remaining {
-                CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM
-                    .with_label_values(&[keyspace_label, "timeout"])
-                    .observe(start.elapsed().as_secs_f64());
-                CPU_TOKEN_RUNTIME_ALLOCATIONS
-                    .with_label_values(&["timeout"])
-                    .inc();
+                self.observe_runtime_wait_duration(start, "timeout");
                 return Err(ThrottleError::RequestTimeout);
             }
         }
@@ -2017,6 +2027,7 @@ impl CpuThrottleManager {
             keyspace_allocated_us: AtomicU64::new(0),
             global_allocated_us: AtomicU64::new(estimated_cpu_us),
             actual_used_us: AtomicU64::new(0),
+            runtime_wait_ns: AtomicU64::new(0),
             global_bucket: self.global_bucket.clone(),
             keyspace_bucket: None,
             low_priority_bucket: None,
@@ -2110,6 +2121,7 @@ impl CpuThrottleManager {
                         keyspace_allocated_us: AtomicU64::new(0),
                         global_allocated_us: AtomicU64::new(0),
                         actual_used_us: AtomicU64::new(0),
+                        runtime_wait_ns: AtomicU64::new(0),
                         global_bucket: self.global_bucket.clone(),
                         keyspace_bucket: None,
                         low_priority_bucket: None,
@@ -2196,6 +2208,7 @@ impl CpuThrottleManager {
                     keyspace_allocated_us: AtomicU64::new(estimated_cpu_us),
                     global_allocated_us: AtomicU64::new(global_tracked_us),
                     actual_used_us: AtomicU64::new(0),
+                    runtime_wait_ns: AtomicU64::new(0),
                     global_bucket: self.global_bucket.clone(),
                     keyspace_bucket: Some(bucket.clone()),
                     low_priority_bucket: None,
@@ -2418,6 +2431,7 @@ impl CpuThrottleManager {
                     keyspace_allocated_us: AtomicU64::new(0),
                     global_allocated_us: AtomicU64::new(estimated_cpu_us),
                     actual_used_us: AtomicU64::new(0),
+                    runtime_wait_ns: AtomicU64::new(0),
                     global_bucket: self.global_bucket.clone(),
                     keyspace_bucket: None,
                     low_priority_bucket: None,
@@ -3379,6 +3393,7 @@ mod tests {
                 keyspace_allocated_us: AtomicU64::new(3000),
                 global_allocated_us: AtomicU64::new(3000),
                 actual_used_us: AtomicU64::new(1000), // Only used 1000
+                runtime_wait_ns: AtomicU64::new(0),
                 global_bucket: global_bucket.clone(),
                 keyspace_bucket: Some(keyspace_bucket.clone()),
                 low_priority_bucket: None,
@@ -3442,6 +3457,7 @@ mod tests {
                 keyspace_allocated_us: AtomicU64::new(3000),
                 global_allocated_us: AtomicU64::new(3000),
                 actual_used_us: AtomicU64::new(0),
+                runtime_wait_ns: AtomicU64::new(0),
                 global_bucket: global_bucket.clone(),
                 keyspace_bucket: Some(keyspace_bucket.clone()),
                 low_priority_bucket: None,
@@ -4360,6 +4376,7 @@ mod tests {
             keyspace_allocated_us: AtomicU64::new(0),
             global_allocated_us: AtomicU64::new(0),
             actual_used_us: AtomicU64::new(0),
+            runtime_wait_ns: AtomicU64::new(0),
             global_bucket,
             keyspace_bucket: None,
             low_priority_bucket: None,
@@ -4413,6 +4430,7 @@ mod tests {
                 keyspace_allocated_us: AtomicU64::new(0),
                 global_allocated_us: AtomicU64::new(0),
                 actual_used_us: AtomicU64::new(0),
+                runtime_wait_ns: AtomicU64::new(0),
                 global_bucket: global_bucket.clone(),
                 keyspace_bucket: None,
                 low_priority_bucket: None,
@@ -4498,6 +4516,7 @@ mod tests {
                 keyspace_allocated_us: AtomicU64::new(0),
                 global_allocated_us: AtomicU64::new(0),
                 actual_used_us: AtomicU64::new(0),
+                runtime_wait_ns: AtomicU64::new(0),
                 global_bucket: global_bucket.clone(),
                 keyspace_bucket: Some(keyspace_bucket.clone()),
                 low_priority_bucket: None,

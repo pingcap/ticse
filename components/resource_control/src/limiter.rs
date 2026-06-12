@@ -193,6 +193,7 @@ impl ReadLimiter {
                 keyspace_allocated_us: std::sync::atomic::AtomicU64::new(0),
                 global_allocated_us: std::sync::atomic::AtomicU64::new(0),
                 actual_used_us: std::sync::atomic::AtomicU64::new(0),
+                runtime_wait_ns: std::sync::atomic::AtomicU64::new(0),
                 global_bucket: Arc::new(crate::CpuTokenBucket::new(
                     u64::MAX,
                     u64::MAX,

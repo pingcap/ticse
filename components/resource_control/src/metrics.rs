@@ -192,6 +192,14 @@ lazy_static! {
         )
         .unwrap();
 
+    pub static ref CPU_TOKEN_TOTAL_WAIT_DURATION_HISTOGRAM: HistogramVec =
+        register_histogram_vec!(
+            "tikv_cpu_token_total_wait_duration_seconds",
+            "Histogram of total CPU token wait duration per request",
+            &["keyspace_id", "result"]  // result: success, timeout
+        )
+        .unwrap();
+
     pub static ref CPU_TOKEN_RUNTIME_ALLOCATIONS: IntCounterVec = register_int_counter_vec!(
         "tikv_cpu_token_runtime_allocations_total",
         "Total runtime CPU token allocations",
