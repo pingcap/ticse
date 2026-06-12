@@ -209,7 +209,7 @@ pub enum Resource {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CpuType {
-    ToTal,
+    Total,
     RaftWorker,
     RaftIo,
     Apply,

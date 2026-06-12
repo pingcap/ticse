@@ -64,6 +64,7 @@ use raftstore::{
 };
 use resource_control::{
     CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
+    TotalCpuSubscriber,
 };
 use rfengine::{RfEngine, KV_ENGINE_META_KEY, STORE_IDENT_KEY};
 #[cfg(feature = "testexport")]
@@ -951,6 +952,7 @@ impl TikvServer {
             Some(self.overload_protector.clone()),
             self.security_mgr.clone(),
         );
+        copr.set_resource_controller(self.resource_controller.clone());
         copr.set_remote_url(
             self.config.kvengine.remote_worker_addr.clone(),
             self.config.kvengine.remote_coprocessor_addr.clone(),
@@ -960,8 +962,20 @@ impl TikvServer {
                 .kvengine
                 .remote_coprocessor_min_process_duration
                 .0,
+            self.config.kvengine.remote_coprocessor_load_aware,
+            self.config
+                .kvengine
+                .remote_coprocessor_load_aware_idle_threshold,
+            self.config
+                .kvengine
+                .remote_coprocessor_load_aware_busy_threshold,
+            self.config
+                .kvengine
+                .remote_coprocessor_load_aware_force_blocks_size,
+            self.config
+                .kvengine
+                .remote_coprocessor_load_aware_force_num_ranges,
         );
-        copr.set_resource_controller(self.resource_controller.clone());
         let copr_config_manager = copr.config_manager();
 
         // Create server
@@ -1766,6 +1780,19 @@ impl TikvServer {
         );
         resource_controller
             .register_subscriber(ResourceType::Read, Box::new(read_subscriber.clone()));
+
+        // Total CPU subscriber
+        let total_cpu_subscriber = TotalCpuSubscriber::new(
+            resource_controller.total_cpu_monitor(),
+            config.resource_control.clone(),
+        );
+        resource_controller.register_subscriber(
+            ResourceType::Cpu {
+                cpu_type: CpuType::Total,
+            },
+            Box::new(total_cpu_subscriber),
+        );
+
         resource_controller
     }
 }
