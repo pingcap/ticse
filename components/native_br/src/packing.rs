@@ -102,6 +102,7 @@ fn build_file_size_map(packed: &PackedBackup) -> HashMap<u64, u64> {
 
 pub struct PackContext {
     dfs: Arc<OverlaidFs>,
+    _temp_dir: Option<TempDir>,
 
     cluster_backup: ClusterBackupMeta,
     cluster: BackupCluster,
@@ -316,6 +317,7 @@ impl PackContext {
 
         Ok(Self {
             dfs: overlay_fs,
+            _temp_dir: env._temp_dir,
             cluster_backup: backup_meta,
             cluster,
             keyspace_meta,

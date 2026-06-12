@@ -265,7 +265,7 @@ impl ArchiveConfig {
                 .prefix(ARCHIVE_PATH_PREFIX)
                 .tempdir()
                 .unwrap();
-            let data_path = data_dir.path().to_path_buf();
+            let data_path = data_dir.keep();
             self.data_dir = data_path.to_str().unwrap().to_string();
         }
     }
