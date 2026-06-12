@@ -1059,6 +1059,9 @@ Why drops are explicit.
   also probes those kv dirs separately with a temp-file publish plus
   `sync_dir` pattern, and only accepts recent sync-backed progress from the
   same local dir as a veto.
+- The repeated-failure timeout is measured from the last successful probe. If a
+  target has never completed one, the timeout starts at monitor initialization
+  so a disk that is already broken at startup still reaches fail-fast.
 - Instead of attempting graceful shutdown, the fail-fast monitor panics so the
   panic hook can terminate the process promptly.
 

@@ -72,22 +72,11 @@ impl Drop for LocalDiskSyncProgressRegistration {
 /// Records one successful sync-backed local write for the given registered dir.
 pub fn record_local_dir_sync_success(dir: &Path) {
     let now = current_monotonic_millis();
-    let mut stale_entry_exists = false;
     let registrations = registry().read().unwrap();
     for entry in registrations.iter().filter(|entry| entry.dir == dir) {
         if let Some(last_sync_success_at_millis) = entry.last_sync_success_at_millis.upgrade() {
             last_sync_success_at_millis.fetch_max(now, Ordering::Relaxed);
-        } else {
-            stale_entry_exists = true;
         }
-    }
-    drop(registrations);
-
-    if stale_entry_exists {
-        registry()
-            .write()
-            .unwrap()
-            .retain(|entry| entry.last_sync_success_at_millis.upgrade().is_some());
     }
 }
 

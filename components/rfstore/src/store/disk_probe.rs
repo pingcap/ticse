@@ -72,7 +72,7 @@ impl ProbeState {
     fn new() -> Self {
         Self {
             current_probe_started_at: None,
-            last_success_at: None,
+            last_success_at: Some(Instant::now()),
             failure_count_since_last_success: 0,
         }
     }
@@ -226,6 +226,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let runner = ProbeRunner::new(dir.path().join("probe.tmp"), b"payload");
 
+        assert!(runner.time_since_last_success().is_some());
         assert!(runner.current_probe_elapsed().is_none());
         assert!(runner.try_start_probe());
         assert!(!runner.try_start_probe());
