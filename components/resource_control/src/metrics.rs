@@ -84,6 +84,30 @@ lazy_static! {
         )
         .unwrap();
 
+    pub static ref CPU_THROTTLE_LOW_PRIORITY_DAG_ESTIMATED_CPU_PER_REQUEST_US: IntGaugeVec =
+        register_int_gauge_vec!(
+            "tikv_cpu_throttle_low_priority_dag_estimated_cpu_per_request_us",
+            "Estimated CPU time per low-priority DAG request (microseconds)",
+            &["keyspace_id"]
+        )
+        .unwrap();
+
+    pub static ref CPU_THROTTLE_LOW_PRIORITY_DAG_ESTIMATOR_OBSERVED_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_cpu_throttle_low_priority_dag_estimator_observed_total",
+            "Total CPU samples observed by the low-priority DAG CPU estimator",
+            &["keyspace_id"]
+        )
+        .unwrap();
+
+    pub static ref CPU_THROTTLE_LOW_PRIORITY_DAG_ESTIMATOR_OBSERVED_CPU_US_TOTAL:
+        IntCounterVec = register_int_counter_vec!(
+            "tikv_cpu_throttle_low_priority_dag_estimator_observed_cpu_us_total",
+            "Total CPU time observed by the low-priority DAG CPU estimator (microseconds)",
+            &["keyspace_id"]
+        )
+        .unwrap();
+
     pub static ref CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE: IntGaugeVec =
         register_int_gauge_vec!(
             "tikv_cpu_throttle_keyspace_bucket_available_us",

@@ -21,9 +21,12 @@ use crate::{
         CPU_THROTTLE_KEYSPACE_BUCKET_CAPACITY, CPU_THROTTLE_KEYSPACE_DEBT_US,
         CPU_THROTTLE_KEYSPACE_INFLIGHT_US, CPU_THROTTLE_KEYSPACE_REFILL_RATE,
         CPU_THROTTLE_LOW_PRIORITY_DAG_ALLOCATIONS, CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_AVAILABLE,
-        CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_CAPACITY, CPU_THROTTLE_LOW_PRIORITY_DAG_REFILL_RATE,
-        CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS, CPU_TOKEN_RUNTIME_ALLOCATIONS,
-        CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM,
+        CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_CAPACITY,
+        CPU_THROTTLE_LOW_PRIORITY_DAG_ESTIMATED_CPU_PER_REQUEST_US,
+        CPU_THROTTLE_LOW_PRIORITY_DAG_ESTIMATOR_OBSERVED_CPU_US_TOTAL,
+        CPU_THROTTLE_LOW_PRIORITY_DAG_ESTIMATOR_OBSERVED_TOTAL,
+        CPU_THROTTLE_LOW_PRIORITY_DAG_REFILL_RATE, CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS,
+        CPU_TOKEN_RUNTIME_ALLOCATIONS, CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM,
     },
 };
 
@@ -1306,6 +1309,16 @@ impl Drop for CpuTokenHandle {
         if !self.skip_throttle {
             if let Some(ref estimator) = self.adaptive_estimator {
                 estimator.observe(self.keyspace_id, actual);
+                if self.low_priority_bucket.is_some() && actual > 0 {
+                    let keyspace_label = keyspace_label(self.keyspace_id);
+                    let keyspace_label = keyspace_label.as_ref();
+                    CPU_THROTTLE_LOW_PRIORITY_DAG_ESTIMATOR_OBSERVED_TOTAL
+                        .with_label_values(&[keyspace_label])
+                        .inc();
+                    CPU_THROTTLE_LOW_PRIORITY_DAG_ESTIMATOR_OBSERVED_CPU_US_TOTAL
+                        .with_label_values(&[keyspace_label])
+                        .inc_by(actual);
+                }
             }
         }
         let keyspace_allocated = self.keyspace_allocated_us.load(Ordering::Acquire);
@@ -1419,6 +1432,10 @@ pub struct CpuThrottleManager {
     keyspace_burst_enabled: DashMap<u32, bool>,
     /// Adaptive estimator for per-keyspace estimated CPU time per request
     adaptive_estimator: Option<Arc<AdaptiveEstimator>>,
+    /// Dedicated adaptive estimator for low-priority DAG requests
+    low_priority_dag_adaptive_estimator: Option<Arc<AdaptiveEstimator>>,
+    /// Last published low-priority DAG estimate per keyspace
+    low_priority_dag_estimated_cpu_per_request_us_last_reported: DashMap<u32, AtomicU64>,
     /// Last time "Global CPU exhausted" warning was logged
     last_global_exhausted_log: Arc<RwLock<Instant>>,
     /// Last time "Keyspace CPU exhausted" warning was logged
@@ -1559,8 +1576,19 @@ impl CpuThrottleManager {
         } else {
             None
         };
+        let low_priority_dag_adaptive_estimator =
+            if config.enable_adaptive_estimated_cpu_per_request_us {
+                Some(Arc::new(AdaptiveEstimator::new(
+                    config.estimated_cpu_per_request_us,
+                    config.stats_interval_ms,
+                    keyspace_estimated_cpu_per_request_us_map.clone(),
+                )))
+            } else {
+                None
+            };
         let keyspace_estimated_cpu_per_request_us =
             Arc::new(keyspace_estimated_cpu_per_request_us_map);
+        let low_priority_dag_estimated_cpu_per_request_us_last_reported = DashMap::new();
         let keyspace_burst_enabled = DashMap::new();
         for (keyspace_id, enabled) in
             CpuThrottleConfig::parse_keyspace_burst_enabled(&config.keyspace_burst_enabled)
@@ -1644,8 +1672,10 @@ impl CpuThrottleManager {
             enforce_global_limit_enabled,
             debug_enabled,
             keyspace_estimated_cpu_per_request_us,
+            low_priority_dag_estimated_cpu_per_request_us_last_reported,
             keyspace_burst_enabled,
             adaptive_estimator,
+            low_priority_dag_adaptive_estimator,
             last_global_exhausted_log: Arc::new(RwLock::new(Instant::now())),
             last_keyspace_exhausted_log: Arc::new(RwLock::new(Instant::now())),
             last_burst_activated_log: Arc::new(RwLock::new(Instant::now())),
@@ -2275,6 +2305,7 @@ impl CpuThrottleManager {
                 handle
                     .low_priority_allocated_us
                     .store(estimated_cpu_us, Ordering::Release);
+                handle.adaptive_estimator = self.low_priority_dag_adaptive_estimator.clone();
                 handle.update_available_metrics();
                 CPU_THROTTLE_LOW_PRIORITY_DAG_ALLOCATIONS
                     .with_label_values(&["success"])
@@ -2749,6 +2780,10 @@ impl CpuThrottleManager {
         let _ = CPU_THROTTLE_KEYSPACE_REFILL_RATE.remove_label_values(&[keyspace_label]);
         let _ = CPU_THROTTLE_KEYSPACE_INFLIGHT_US.remove_label_values(&[keyspace_label]);
         let _ = CPU_THROTTLE_KEYSPACE_DEBT_US.remove_label_values(&[keyspace_label]);
+        self.low_priority_dag_estimated_cpu_per_request_us_last_reported
+            .remove(&keyspace_id);
+        let _ = CPU_THROTTLE_LOW_PRIORITY_DAG_ESTIMATED_CPU_PER_REQUEST_US
+            .remove_label_values(&[keyspace_label]);
         remove_keyspace_label(keyspace_id);
     }
 
@@ -2776,6 +2811,26 @@ impl CpuThrottleManager {
         keyspace_cap.min(global_cap).max(1)
     }
 
+    /// Get the capacity cap for low-priority DAG estimated CPU.
+    ///
+    /// Low-priority DAG requests consume their real keyspace/global budget and
+    /// the low-priority DAG class bucket, so the initial estimate must fit in
+    /// both budgets.
+    fn get_low_priority_dag_capacity_cap(&self, keyspace_id: u32) -> u64 {
+        let regular_cap = self.get_capacity_cap(keyspace_id);
+        if !self.low_priority_dag_active() {
+            return regular_cap;
+        }
+
+        let divisor = if self.config.enable_runtime_token_management {
+            10
+        } else {
+            1
+        };
+        let low_priority_cap = self.low_priority_dag_bucket.capacity() / divisor;
+        regular_cap.min(low_priority_cap).max(1)
+    }
+
     /// Get the estimated CPU time per request for a keyspace
     /// Applies cap to prevent estimates from exceeding bucket capacity
     pub fn get_estimated_cpu_per_request_us(&self, keyspace_id: u32) -> u64 {
@@ -2791,6 +2846,54 @@ impl CpuThrottleManager {
         // Cap to prevent exceeding bucket capacity
         let cap = self.get_capacity_cap(keyspace_id);
         estimated.min(cap).max(1) // Ensure > 0
+    }
+
+    /// Get the estimated CPU time per low-priority DAG request for a keyspace.
+    ///
+    /// This uses a dedicated estimator so normal DAG traffic cannot dilute
+    /// low-priority scan estimates.
+    pub fn get_low_priority_dag_estimated_cpu_per_request_us(&self, keyspace_id: u32) -> u64 {
+        let estimated = if let Some(ref estimator) = self.low_priority_dag_adaptive_estimator {
+            estimator.get(keyspace_id)
+        } else {
+            self.keyspace_estimated_cpu_per_request_us
+                .get(&keyspace_id)
+                .copied()
+                .unwrap_or(self.config.estimated_cpu_per_request_us)
+        };
+        // Floor to the default estimate to prevent the adaptive estimate from
+        // drifting too low when some low-priority scans happen to be fast.
+        let estimated = estimated.max(self.config.estimated_cpu_per_request_us);
+        let cap = self.get_low_priority_dag_capacity_cap(keyspace_id);
+        let estimated = estimated.min(cap).max(1);
+
+        let should_publish = match self
+            .low_priority_dag_estimated_cpu_per_request_us_last_reported
+            .get(&keyspace_id)
+        {
+            Some(last_reported) => {
+                if last_reported.load(Ordering::Relaxed) == estimated {
+                    false
+                } else {
+                    last_reported.store(estimated, Ordering::Relaxed);
+                    true
+                }
+            }
+            None => {
+                self.low_priority_dag_estimated_cpu_per_request_us_last_reported
+                    .insert(keyspace_id, AtomicU64::new(estimated));
+                true
+            }
+        };
+
+        if should_publish {
+            let keyspace_label = keyspace_label(keyspace_id);
+            CPU_THROTTLE_LOW_PRIORITY_DAG_ESTIMATED_CPU_PER_REQUEST_US
+                .with_label_values(&[keyspace_label.as_ref()])
+                .set(clamp_gauge_value(estimated));
+        }
+
+        estimated
     }
 }
 
@@ -3047,6 +3150,120 @@ mod tests {
         assert_eq!(
             manager.low_priority_dag_bucket.current_refill_rate(),
             60_000
+        );
+    }
+
+    #[test]
+    fn test_low_priority_dag_estimate_uses_existing_initial_estimate() {
+        let mut config = CpuThrottleConfig::default();
+        config.enable_runtime_token_management = false;
+        config.estimated_cpu_per_request_us = 50_000;
+        config.low_priority_dag_global_enabled = true;
+        config.low_priority_dag_global_ratio = 1.0;
+
+        let mut keyspace_quotas = std::collections::HashMap::new();
+        keyspace_quotas.insert(1, 1_000_000);
+
+        let manager = CpuThrottleManager::new(config, 1_000_000, keyspace_quotas);
+
+        assert_eq!(manager.get_estimated_cpu_per_request_us(1), 50_000);
+        assert_eq!(
+            manager.get_low_priority_dag_estimated_cpu_per_request_us(1),
+            50_000
+        );
+    }
+
+    #[test]
+    fn test_low_priority_dag_estimate_uses_existing_keyspace_override() {
+        let mut config = CpuThrottleConfig::default();
+        config.enable_runtime_token_management = false;
+        config.estimated_cpu_per_request_us = 1_000;
+        config.keyspace_estimated_cpu_per_request_us = "1:50000".to_string();
+        config.low_priority_dag_global_enabled = true;
+        config.low_priority_dag_global_ratio = 1.0;
+
+        let mut keyspace_quotas = std::collections::HashMap::new();
+        keyspace_quotas.insert(1, 1_000_000);
+
+        let manager = CpuThrottleManager::new(config, 1_000_000, keyspace_quotas);
+
+        assert_eq!(manager.get_estimated_cpu_per_request_us(1), 50_000);
+        assert_eq!(
+            manager.get_low_priority_dag_estimated_cpu_per_request_us(1),
+            50_000
+        );
+    }
+
+    #[test]
+    fn test_low_priority_dag_estimate_cap_considers_low_priority_bucket() {
+        let mut config = CpuThrottleConfig::default();
+        config.enable_runtime_token_management = true;
+        config.estimated_cpu_per_request_us = 50_000;
+        config.low_priority_dag_global_enabled = true;
+        config.low_priority_dag_global_ratio = 0.1;
+
+        let mut keyspace_quotas = std::collections::HashMap::new();
+        keyspace_quotas.insert(1, 1_000_000);
+
+        let manager = CpuThrottleManager::new(config, 1_000_000, keyspace_quotas);
+
+        assert_eq!(
+            manager.get_low_priority_dag_estimated_cpu_per_request_us(1),
+            10_000
+        );
+    }
+
+    #[test]
+    fn test_low_priority_dag_capacity_cap_uses_regular_cap_when_bucket_inactive() {
+        let mut config = CpuThrottleConfig::default();
+        config.enable_runtime_token_management = true;
+        config.low_priority_dag_global_enabled = false;
+        config.low_priority_dag_global_ratio = 0.1;
+
+        let mut keyspace_quotas = std::collections::HashMap::new();
+        keyspace_quotas.insert(1, 200_000);
+
+        let manager = CpuThrottleManager::new(config, 1_000_000, keyspace_quotas);
+
+        assert!(!manager.low_priority_dag_active());
+        assert_eq!(manager.get_capacity_cap(1), 20_000);
+        assert_eq!(manager.get_low_priority_dag_capacity_cap(1), 20_000);
+    }
+
+    #[test]
+    fn test_low_priority_dag_estimator_does_not_update_normal_estimator() {
+        let mut config = CpuThrottleConfig::default();
+        config.enable_runtime_token_management = false;
+        config.stats_interval_ms = 1;
+        config.estimated_cpu_per_request_us = 1_000;
+        config.keyspace_estimated_cpu_per_request_us = "1:50000".to_string();
+        config.low_priority_dag_global_enabled = true;
+        config.low_priority_dag_global_ratio = 1.0;
+
+        let mut keyspace_quotas = std::collections::HashMap::new();
+        keyspace_quotas.insert(1, 1_000_000);
+
+        let manager = CpuThrottleManager::new(config, 1_000_000, keyspace_quotas);
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        {
+            let handle = manager
+                .try_allocate_low_priority_dag(1, 50_000, deadline)
+                .unwrap();
+            handle.record_actual_usage(200_000);
+        }
+        thread::sleep(Duration::from_millis(2));
+        {
+            let handle = manager
+                .try_allocate_low_priority_dag(1, 50_000, deadline)
+                .unwrap();
+            handle.record_actual_usage(200_000);
+        }
+
+        assert_eq!(manager.get_estimated_cpu_per_request_us(1), 50_000);
+        assert!(
+            manager.get_low_priority_dag_estimated_cpu_per_request_us(1) > 50_000,
+            "low-priority DAG estimate should adapt independently"
         );
     }
 

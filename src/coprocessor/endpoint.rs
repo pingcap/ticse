@@ -649,15 +649,6 @@ impl<E: Engine> Endpoint<E> {
         tracker.buckets = latest_buckets;
         let buckets_version = tracker.buckets.as_ref().map_or(0, |b| b.version);
 
-        let mut handler = if tracker.req_ctx.cache_match_version.is_some()
-            && tracker.req_ctx.cache_match_version == snapshot.ext().get_data_version()
-        {
-            // Build a cached request handler instead if cache version is matching.
-            CachedRequestHandler::builder()(snapshot, &tracker.req_ctx)?
-        } else {
-            handler_builder(snapshot, &tracker.req_ctx)?
-        };
-
         tracker.on_slow_down();
 
         let (mut request_type, mut is_remote) = (RequestType::Unknown, false);
@@ -737,7 +728,11 @@ impl<E: Engine> Endpoint<E> {
         {
             let keyspace_id = tracker.req_ctx.context.keyspace_id;
             limiter.register_keyspace_for_service_limit(keyspace_id);
-            let estimated_cpu_us = limiter.get_estimated_cpu_per_request_us(keyspace_id);
+            let estimated_cpu_us = if is_low_priority_dag {
+                limiter.get_low_priority_dag_estimated_cpu_per_request_us(keyspace_id)
+            } else {
+                limiter.get_estimated_cpu_per_request_us(keyspace_id)
+            };
             let request_deadline = tracker.req_ctx.deadline.to_std_instant();
             let keyspace_id_str = keyspace_id.to_string();
 
@@ -891,6 +886,15 @@ impl<E: Engine> Endpoint<E> {
                 }
             }
         }
+
+        let mut handler = if tracker.req_ctx.cache_match_version.is_some()
+            && tracker.req_ctx.cache_match_version == snapshot.ext().get_data_version()
+        {
+            // Build a cached request handler instead if cache version is matching.
+            CachedRequestHandler::builder()(snapshot, &tracker.req_ctx)?
+        } else {
+            handler_builder(snapshot, &tracker.req_ctx)?
+        };
 
         tracker.on_begin_all_items();
 
