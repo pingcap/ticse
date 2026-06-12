@@ -81,6 +81,10 @@ impl ProcessStat {
             Ok(0.0)
         }
     }
+
+    pub fn total_cpu_time(&self) -> Duration {
+        self.cpu_time
+    }
 }
 
 #[cfg(target_os = "linux")]
