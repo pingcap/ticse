@@ -9408,6 +9408,41 @@ def ResourceControl() -> RowPanel:
     layout.row(
         [
             graph_panel(
+                title="CPU Token Total Wait Duration (Avg)",
+                description="Average total CPU token wait duration per request, including initial wait and all runtime waits",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_cpu_token_total_wait_duration_seconds",
+                            label_selectors=['keyspace_id=~"$keyspace_id"'],
+                            by_labels=["instance", "keyspace_id", "result"],
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}-{{ result }}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="CPU Token Total Wait Duration (P99)",
+                description="P99 total CPU token wait duration per request, including initial wait and all runtime waits",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_cpu_token_total_wait_duration_seconds",
+                            label_selectors=['keyspace_id=~"$keyspace_id"'],
+                            by_labels=["instance", "keyspace_id", "result"],
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}-{{ result }}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
                 title="Low-Priority DAG Wait Duration",
                 description="Success-path low-priority DAG wait duration split by total wait and keyspace wait",
                 yaxes=yaxes(left_format=UNITS.SECONDS),
