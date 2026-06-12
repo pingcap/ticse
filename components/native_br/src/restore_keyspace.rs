@@ -54,7 +54,7 @@ use rfstore::store::{
 };
 use security::SecurityConfig;
 use slog_global::{debug, error, info, warn};
-use tempfile::{Builder as TempDirBuilder, TempDir};
+use tempfile::Builder as TempDirBuilder;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
 use tikv_util::{
     HandyRwLock, backoff::ExponentialBackoff, box_err, box_try, config::AbsoluteOrPercentSize,

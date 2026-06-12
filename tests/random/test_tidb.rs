@@ -980,12 +980,12 @@ async fn connect_tidb_impl(
     tidb_opts: ConnectTidbOptions,
 ) -> sqlx::MySqlPool {
     let params = get_tidb_conn_params(tc, keyspace_manager, keyspace_id);
-    let mut opts = sqlx::mysql::MySqlConnectOptions::new()
+    let opts = sqlx::mysql::MySqlConnectOptions::new()
         .host(&params.host)
         .port(params.port)
         .username(&params.user)
-        .database("test");
-    opts.log_statements(tidb_opts.statements_log_level)
+        .database("test")
+        .log_statements(tidb_opts.statements_log_level)
         .log_slow_statements(log::LevelFilter::Warn, Duration::from_secs(30));
     sqlx::mysql::MySqlPoolOptions::new()
         .max_connections(100)
