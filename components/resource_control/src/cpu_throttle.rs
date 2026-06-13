@@ -359,18 +359,6 @@ impl BurstUsageTracker {
         elapsed_ms / self.interval_ms
     }
 
-    fn usage_in_window(&self, keyspace_id: u32, window_id: u64) -> u64 {
-        let mut entry = self.usages.entry(keyspace_id).or_insert(BurstUsage {
-            window_id,
-            used_us: 0,
-        });
-        if entry.window_id != window_id {
-            entry.window_id = window_id;
-            entry.used_us = 0;
-        }
-        entry.used_us
-    }
-
     fn add_usage_in_window(&self, keyspace_id: u32, window_id: u64, amount_us: u64) {
         let mut entry = self.usages.entry(keyspace_id).or_insert(BurstUsage {
             window_id,
@@ -381,6 +369,29 @@ impl BurstUsageTracker {
             entry.used_us = 0;
         }
         entry.used_us = entry.used_us.saturating_add(amount_us);
+    }
+
+    fn try_add_usage_in_window(
+        &self,
+        keyspace_id: u32,
+        window_id: u64,
+        amount_us: u64,
+        limit_us: u64,
+    ) -> Result<u64, u64> {
+        let mut entry = self.usages.entry(keyspace_id).or_insert(BurstUsage {
+            window_id,
+            used_us: 0,
+        });
+        if entry.window_id != window_id {
+            entry.window_id = window_id;
+            entry.used_us = 0;
+        }
+        let current = entry.used_us;
+        if current.saturating_add(amount_us) > limit_us {
+            return Err(current);
+        }
+        entry.used_us = current.saturating_add(amount_us);
+        Ok(current)
     }
 
     fn release_usage_in_window(&self, keyspace_id: u32, window_id: u64, amount_us: u64) {
@@ -420,12 +431,72 @@ impl BurstUsageTracker {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct BurstUsageToken {
     keyspace_id: u32,
-    window_id: u64,
-    allocated_us: u64,
+    window_id: AtomicU64,
+    allocated_us: AtomicU64,
+    fair_share_limit_us: Option<u64>,
+    global_capacity_us: u64,
+    active_tenant_count: Option<Arc<AtomicU64>>,
     tracker: Arc<BurstUsageTracker>,
+}
+
+impl BurstUsageToken {
+    fn new(
+        keyspace_id: u32,
+        window_id: u64,
+        allocated_us: u64,
+        fair_share_limit_us: Option<u64>,
+        global_capacity_us: u64,
+        active_tenant_count: Option<Arc<AtomicU64>>,
+        tracker: Arc<BurstUsageTracker>,
+    ) -> Self {
+        Self {
+            keyspace_id,
+            window_id: AtomicU64::new(window_id),
+            allocated_us: AtomicU64::new(allocated_us),
+            fair_share_limit_us,
+            global_capacity_us,
+            active_tenant_count,
+            tracker,
+        }
+    }
+
+    fn reserve_more(&self, amount_us: u64, enforce_limit: bool) -> Result<(), u64> {
+        let window_id = self.tracker.current_window_id();
+        let limit_us = self
+            .active_tenant_count
+            .as_ref()
+            .map(|active_tenant_count| {
+                let active_tenant_count = active_tenant_count.load(Ordering::Acquire).max(1);
+                self.global_capacity_us / active_tenant_count
+            })
+            .or(self.fair_share_limit_us);
+        if let Some(limit_us) = limit_us {
+            if enforce_limit {
+                self.tracker
+                    .try_add_usage_in_window(self.keyspace_id, window_id, amount_us, limit_us)
+                    .map(|_| ())?;
+            } else {
+                self.tracker
+                    .add_usage_in_window(self.keyspace_id, window_id, amount_us);
+            }
+        } else {
+            self.tracker
+                .add_usage_in_window(self.keyspace_id, window_id, amount_us);
+        }
+        self.window_id.store(window_id, Ordering::Release);
+        self.allocated_us.fetch_add(amount_us, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn rollback_more(&self, amount_us: u64) {
+        let window_id = self.window_id.load(Ordering::Acquire);
+        self.tracker
+            .release_usage_in_window(self.keyspace_id, window_id, amount_us);
+        atomic_saturating_sub(&self.allocated_us, amount_us);
+    }
 }
 
 /// Token bucket for CPU throttling
@@ -977,6 +1048,25 @@ impl CpuTokenHandle {
         false
     }
 
+    fn record_runtime_fair_share_exceeded(&self) {
+        CPU_THROTTLE_ALLOCATIONS
+            .with_label_values(&["fair_share_exceeded"])
+            .inc();
+        let keyspace_label = keyspace_label(self.keyspace_id);
+        CPU_THROTTLE_FAIR_ALLOCATIONS
+            .with_label_values(&[keyspace_label.as_ref()])
+            .inc();
+    }
+
+    fn should_enforce_fair_share(&self) -> bool {
+        let (monitor, config) = match (&self.cpu_usage_monitor, &self.config) {
+            (Some(monitor), Some(config)) => (monitor, config),
+            _ => return false,
+        };
+        config.enable_fair_allocation
+            && monitor.read().unwrap().global_usage_ratio >= config.fair_allocation_threshold
+    }
+
     /// Allocate more tokens during execution (non-blocking)
     ///
     /// # Arguments
@@ -1024,6 +1114,22 @@ impl CpuTokenHandle {
                         return self.fail_allocation(additional_us);
                     }
                 };
+            if let Some(ref token) = self.burst_usage_token {
+                if token
+                    .reserve_more(additional_us, self.should_enforce_fair_share())
+                    .is_err()
+                {
+                    self.global_bucket
+                        .release_in_interval(additional_us, interval_window_id);
+                    if let (Some(window_id), Some(ref tracker)) =
+                        (budget_window, &self.burst_usage_tracker)
+                    {
+                        tracker.release_global(window_id, additional_us);
+                    }
+                    self.record_runtime_fair_share_exceeded();
+                    return self.fail_allocation(additional_us);
+                }
+            }
             if !self.global_bucket.try_allocate(additional_us) {
                 // Rollback interval allocation since token allocation failed
                 self.global_bucket
@@ -1032,6 +1138,9 @@ impl CpuTokenHandle {
                     (budget_window, &self.burst_usage_tracker)
                 {
                     tracker.release_global(window_id, additional_us);
+                }
+                if let Some(ref token) = self.burst_usage_token {
+                    token.rollback_more(additional_us);
                 }
                 return self.fail_allocation(additional_us);
             }
@@ -1054,12 +1163,25 @@ impl CpuTokenHandle {
 
             if bucket.try_allocate(additional_us) {
                 // Keyspace allocation succeeded
+                if let Some(ref token) = self.burst_usage_token {
+                    if token
+                        .reserve_more(additional_us, self.should_enforce_fair_share())
+                        .is_err()
+                    {
+                        bucket.release(additional_us);
+                        self.record_runtime_fair_share_exceeded();
+                        return self.fail_allocation(additional_us);
+                    }
+                }
                 let enforce_global = self.config.as_ref().is_some_and(|c| c.enforce_global_limit);
                 let mut global_tracked = false;
                 if enforce_global {
                     if !self.global_bucket.try_allocate(additional_us) {
                         // Global exhausted, rollback keyspace allocation
                         bucket.release(additional_us);
+                        if let Some(ref token) = self.burst_usage_token {
+                            token.rollback_more(additional_us);
+                        }
                         return self.fail_allocation(additional_us);
                     }
                     global_tracked = true;
@@ -1082,17 +1204,11 @@ impl CpuTokenHandle {
             } else {
                 // Keyspace bucket exhausted, try dynamic burst.
                 //
-                // Note: fair-share enforcement (calculate_fair_share) is not
-                // applied here. The handle lacks access to the per-keyspace
-                // quota map required to compute a keyspace's fair share, and
-                // per-keyspace burst usage is not recorded in the
-                // BurstUsageTracker for this runtime allocation. As a result,
-                // in the overlap zone where fair_allocation_threshold <=
-                // global_usage_ratio < burst_threshold, a long-running request
-                // that exhausts its keyspace quota mid-flight may consume more
-                // burst tokens than its proportional fair share for that
-                // interval. This is a known limitation; stricter enforcement
-                // would require passing keyspace quota context into the handle.
+                // Tenant-cap fair allocation creates a usage token in the
+                // normal path, so runtime top-ups continue to enforce the
+                // tenant fair share. Handles created before fair tracking
+                // existed still cannot compute an explicit-quota fair share
+                // when switching to dynamic burst here.
                 if self.can_dynamic_burst() {
                     let mut budget_window = None;
                     if let (Some(ref tracker), Some(ref config)) =
@@ -1403,12 +1519,13 @@ impl Drop for CpuTokenHandle {
         if !self.skip_throttle {
             // Handle burst usage tracking
             if let Some(ref token) = self.burst_usage_token {
-                let used_for_initial = actual.min(token.allocated_us);
-                let unused = token.allocated_us - used_for_initial;
+                let allocated_us = token.allocated_us.load(Ordering::Acquire);
+                let used = actual.min(allocated_us);
+                let unused = allocated_us - used;
                 if unused > 0 {
                     token.tracker.release_usage_in_window(
                         token.keyspace_id,
-                        token.window_id,
+                        token.window_id.load(Ordering::Acquire),
                         unused,
                     );
                 }
@@ -1464,6 +1581,8 @@ pub struct CpuThrottleManager {
     config_keyspaces: DashSet<u32>,
     /// Keyspaces auto-created by uniform tenant cap mode.
     tenant_cap_keyspaces: DashSet<u32>,
+    /// Number of active keyspaces participating in tenant-cap fair allocation.
+    tenant_cap_active_keyspace_count: Arc<AtomicU64>,
     /// Last request time for auto-created tenant cap keyspaces.
     tenant_cap_keyspace_last_access: DashMap<u32, Instant>,
     /// Last time idle tenant cap keyspaces were scanned.
@@ -1628,6 +1747,7 @@ impl CpuThrottleManager {
         let keyspace_quotas = Arc::new(DashMap::new());
         let config_keyspaces = DashSet::new();
         let tenant_cap_keyspaces = DashSet::new();
+        let tenant_cap_active_keyspace_count = Arc::new(AtomicU64::new(0));
         let tenant_cap_keyspace_last_access = DashMap::new();
         for (keyspace_id, quota_us) in &keyspace_cpu_us {
             // quota_us per interval -> millicores
@@ -1743,6 +1863,7 @@ impl CpuThrottleManager {
             keyspace_quotas,
             config_keyspaces,
             tenant_cap_keyspaces,
+            tenant_cap_active_keyspace_count,
             tenant_cap_keyspace_last_access,
             last_tenant_cap_cleanup: Arc::new(RwLock::new(Instant::now())),
             tenant_cap_idle_ttl_ms,
@@ -1820,6 +1941,101 @@ impl CpuThrottleManager {
         Some(fair_share_us)
     }
 
+    fn reserve_tenant_cap_fair_share(
+        &self,
+        keyspace_id: u32,
+        estimated_cpu_us: u64,
+        debug_enabled: bool,
+    ) -> Result<Option<BurstUsageToken>, ThrottleError> {
+        if !self.fair_allocation_enabled.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+
+        let fair_allocation_threshold =
+            f64::from_bits(self.fair_allocation_threshold_bits.load(Ordering::Acquire));
+        let enforce_fair_allocation = {
+            let monitor = self.cpu_usage_monitor.read().unwrap();
+            monitor.global_usage_ratio >= fair_allocation_threshold
+        };
+
+        let global_capacity_us = self.global_bucket.capacity();
+        if global_capacity_us == u64::MAX {
+            return Ok(None);
+        }
+
+        let active_tenant_count = self
+            .tenant_cap_active_keyspace_count
+            .load(Ordering::Acquire)
+            .max(1);
+        let fair_share_us = global_capacity_us / active_tenant_count;
+        let window_id = self.burst_usage_tracker.current_window_id();
+        if !enforce_fair_allocation {
+            self.burst_usage_tracker
+                .add_usage_in_window(keyspace_id, window_id, estimated_cpu_us);
+            return Ok(Some(BurstUsageToken::new(
+                keyspace_id,
+                window_id,
+                estimated_cpu_us,
+                Some(fair_share_us),
+                global_capacity_us,
+                Some(self.tenant_cap_active_keyspace_count.clone()),
+                self.burst_usage_tracker.clone(),
+            )));
+        }
+
+        match self.burst_usage_tracker.try_add_usage_in_window(
+            keyspace_id,
+            window_id,
+            estimated_cpu_us,
+            fair_share_us,
+        ) {
+            Ok(_current_usage_us) => Ok(Some(BurstUsageToken::new(
+                keyspace_id,
+                window_id,
+                estimated_cpu_us,
+                Some(fair_share_us),
+                global_capacity_us,
+                Some(self.tenant_cap_active_keyspace_count.clone()),
+                self.burst_usage_tracker.clone(),
+            ))),
+            Err(current_usage_us) => {
+                CPU_THROTTLE_ALLOCATIONS
+                    .with_label_values(&["fair_share_exceeded"])
+                    .inc();
+                let keyspace_label = keyspace_label(keyspace_id);
+                CPU_THROTTLE_FAIR_ALLOCATIONS
+                    .with_label_values(&[keyspace_label.as_ref()])
+                    .inc();
+
+                let should_log = if debug_enabled {
+                    true
+                } else {
+                    let mut last_log = self.last_fair_share_exceeded_log.write().unwrap();
+                    if last_log.elapsed() >= Duration::from_secs(5) {
+                        *last_log = Instant::now();
+                        true
+                    } else {
+                        false
+                    }
+                };
+
+                if should_log {
+                    tikv_util::warn!(
+                        "[CPU throttle] Tenant cap keyspace exceeded fair share";
+                        "keyspace_id" => keyspace_id,
+                        "fair_share_us" => fair_share_us,
+                        "current_usage_us" => current_usage_us,
+                        "estimated_cpu_us" => estimated_cpu_us,
+                        "active_tenant_count" => active_tenant_count,
+                        "global_capacity_us" => global_capacity_us,
+                    );
+                }
+
+                Err(ThrottleError::KeyspaceFairShareExceeded)
+            }
+        }
+    }
+
     fn is_keyspace_burst_allowed(&self, keyspace_id: u32) -> bool {
         self.keyspace_burst_enabled
             .get(&keyspace_id)
@@ -1873,14 +2089,19 @@ impl CpuThrottleManager {
         }
 
         self.update_keyspace_quota_inner(keyspace_id, quota_us);
-        self.tenant_cap_keyspaces.insert(keyspace_id);
+        if self.tenant_cap_keyspaces.insert(keyspace_id) {
+            self.tenant_cap_active_keyspace_count
+                .fetch_add(1, Ordering::AcqRel);
+        }
         self.tenant_cap_keyspace_last_access
             .insert(keyspace_id, now);
         true
     }
 
     fn remove_tenant_cap_keyspace(&self, keyspace_id: u32) {
-        self.tenant_cap_keyspaces.remove(&keyspace_id);
+        if self.tenant_cap_keyspaces.remove(&keyspace_id).is_some() {
+            atomic_saturating_sub(&self.tenant_cap_active_keyspace_count, 1);
+        }
         self.tenant_cap_keyspace_last_access.remove(&keyspace_id);
         self.remove_keyspace(keyspace_id);
     }
@@ -2162,10 +2383,27 @@ impl CpuThrottleManager {
             if bucket.try_allocate(estimated_cpu_us) {
                 // Normal mode: keyspace allocation succeeded
                 let mut global_tracked_us = 0;
+                let mut fair_share_token = None;
+                if tenant_cap_active {
+                    match self.reserve_tenant_cap_fair_share(
+                        keyspace_id,
+                        estimated_cpu_us,
+                        debug_enabled,
+                    ) {
+                        Ok(token) => fair_share_token = token,
+                        Err(err) => {
+                            bucket.release(estimated_cpu_us);
+                            return Err(err);
+                        }
+                    }
+                }
                 if enforce_global_limit {
                     if !self.global_bucket.try_allocate(estimated_cpu_us) {
                         // Global exhausted, rollback keyspace allocation
                         bucket.release(estimated_cpu_us);
+                        if let Some(ref token) = fair_share_token {
+                            token.rollback_more(estimated_cpu_us);
+                        }
                         CPU_THROTTLE_ALLOCATIONS
                             .with_label_values(&["global_exhausted"])
                             .inc();
@@ -2224,7 +2462,7 @@ impl CpuThrottleManager {
                     cpu_usage_monitor: Some(self.cpu_usage_monitor.clone()),
                     config: Some(self.build_handle_config()),
                     adaptive_estimator: self.adaptive_estimator.clone(),
-                    burst_usage_token: None,
+                    burst_usage_token: fair_share_token,
                     burst_usage_tracker: Some(self.burst_usage_tracker.clone()),
                     last_dynamic_burst_log: self.last_dynamic_burst_log.clone(),
                     last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
@@ -2321,9 +2559,7 @@ impl CpuThrottleManager {
                 // Global allocation succeeded, setup burst with fair allocation check
                 let burst_usage_token = if fair_allocation_enabled {
                     let window_id = self.burst_usage_tracker.current_window_id();
-                    let current_burst_us = self
-                        .burst_usage_tracker
-                        .usage_in_window(keyspace_id, window_id);
+                    let mut fair_share_limit_us = None;
                     let enforce_fair_allocation = {
                         let monitor = self.cpu_usage_monitor.read().unwrap();
                         monitor.global_usage_ratio >= fair_allocation_threshold
@@ -2337,7 +2573,15 @@ impl CpuThrottleManager {
                         if let Some(fair_share_us) =
                             self.calculate_fair_share(keyspace_id, available_cpu_us)
                         {
-                            if current_burst_us.saturating_add(estimated_cpu_us) > fair_share_us {
+                            fair_share_limit_us = Some(fair_share_us);
+                            if let Err(current_burst_us) =
+                                self.burst_usage_tracker.try_add_usage_in_window(
+                                    keyspace_id,
+                                    window_id,
+                                    estimated_cpu_us,
+                                    fair_share_us,
+                                )
+                            {
                                 self.global_bucket.release(estimated_cpu_us);
                                 if let Some(window_id) = burst_budget_window {
                                     self.burst_usage_tracker
@@ -2380,17 +2624,22 @@ impl CpuThrottleManager {
                         }
                     }
 
-                    self.burst_usage_tracker.add_usage_in_window(
+                    if fair_share_limit_us.is_none() {
+                        self.burst_usage_tracker.add_usage_in_window(
+                            keyspace_id,
+                            window_id,
+                            estimated_cpu_us,
+                        );
+                    }
+                    Some(BurstUsageToken::new(
                         keyspace_id,
                         window_id,
                         estimated_cpu_us,
-                    );
-                    Some(BurstUsageToken {
-                        keyspace_id,
-                        window_id,
-                        allocated_us: estimated_cpu_us,
-                        tracker: self.burst_usage_tracker.clone(),
-                    })
+                        fair_share_limit_us,
+                        self.global_bucket.capacity(),
+                        None,
+                        self.burst_usage_tracker.clone(),
+                    ))
                 } else {
                     None
                 };
@@ -2896,7 +3145,10 @@ impl CpuThrottleManager {
             keyspaces_to_update.extend(self.tenant_cap_keyspaces.iter().map(|entry| *entry.key()));
             for keyspace_id in keyspaces_to_update {
                 self.update_keyspace_quota_inner(keyspace_id, quota_us);
-                self.tenant_cap_keyspaces.insert(keyspace_id);
+                if self.tenant_cap_keyspaces.insert(keyspace_id) {
+                    self.tenant_cap_active_keyspace_count
+                        .fetch_add(1, Ordering::AcqRel);
+                }
                 self.tenant_cap_keyspace_last_access
                     .insert(keyspace_id, now);
             }
@@ -2918,6 +3170,8 @@ impl CpuThrottleManager {
                 self.remove_tenant_cap_keyspace(keyspace_id);
             }
             self.tenant_cap_keyspaces.clear();
+            self.tenant_cap_active_keyspace_count
+                .store(0, Ordering::Release);
             self.tenant_cap_keyspace_last_access.clear();
             CPU_THROTTLE_TENANT_CAP_QUOTA_US.set(0);
             CPU_THROTTLE_TENANT_CAP_RATIO.set(ratio);
@@ -4051,6 +4305,70 @@ mod tests {
             handle.keyspace_allocated_us.load(Ordering::Acquire),
             expected_quota
         );
+    }
+
+    #[test]
+    fn test_tenant_cap_fair_allocation_rejects_normal_global_path() {
+        let mut config = CpuThrottleConfig::default();
+        config.enforce_global_limit = true;
+        config.tenant_max_cpu_ratio = 0.4;
+        config.enable_pd_service_limit = false;
+        config.enable_burst = false;
+        config.enable_fair_allocation = true;
+        config.fair_allocation_threshold = 0.7;
+        config.enable_dynamic_adjustment = false;
+        config.low_priority_dag_global_enabled = false;
+        config.enable_runtime_token_management = false;
+
+        let manager = CpuThrottleManager::new(config, 100_000, std::collections::HashMap::new());
+        manager.update_usage(0.8, std::collections::HashMap::new());
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let handle1 = manager.try_allocate(1, 30_000, deadline).unwrap();
+        let handle2 = manager.try_allocate(2, 1_000, deadline).unwrap();
+
+        assert!(matches!(
+            manager.try_allocate(1, 30_000, deadline),
+            Err(ThrottleError::KeyspaceFairShareExceeded)
+        ));
+        assert_eq!(manager.global_available(), 69_000);
+
+        drop(handle2);
+        drop(handle1);
+    }
+
+    #[test]
+    fn test_tenant_cap_fair_allocation_applies_to_runtime_allocation() {
+        let mut config = CpuThrottleConfig::default();
+        config.enforce_global_limit = true;
+        config.tenant_max_cpu_ratio = 0.4;
+        config.enable_pd_service_limit = false;
+        config.enable_burst = false;
+        config.enable_fair_allocation = true;
+        config.fair_allocation_threshold = 0.7;
+        config.enable_dynamic_adjustment = false;
+        config.low_priority_dag_global_enabled = false;
+        config.enable_runtime_token_management = true;
+        config.runtime_check_interval_us = 1_000;
+        config.per_allocation_us = 2_000;
+
+        let manager = CpuThrottleManager::new(config, 100_000, std::collections::HashMap::new());
+        manager.update_usage(0.8, std::collections::HashMap::new());
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let handle1 = manager.try_allocate(1, 30_000, deadline).unwrap();
+        let handle2 = manager.try_allocate(2, 1_000, deadline).unwrap();
+
+        assert!(!handle1.allocate_more(30_000));
+        assert_eq!(
+            handle1.keyspace_allocated_us.load(Ordering::Acquire),
+            30_000
+        );
+        assert_eq!(handle1.global_allocated_us.load(Ordering::Acquire), 30_000);
+        assert_eq!(manager.global_available(), 69_000);
+
+        drop(handle2);
+        drop(handle1);
     }
 
     #[test]

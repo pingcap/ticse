@@ -274,12 +274,6 @@ impl Config {
                             .into(),
                     );
                 }
-                if self.cpu_throttle.enable_fair_allocation {
-                    return Err(
-                        "cpu-throttle.enable-fair-allocation must be false when tenant-max-cpu-ratio is enabled"
-                            .into(),
-                    );
-                }
                 if self.cpu_throttle.enable_dynamic_adjustment {
                     return Err(
                         "cpu-throttle.enable-dynamic-adjustment must be false when tenant-max-cpu-ratio is enabled"
