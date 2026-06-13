@@ -18,6 +18,9 @@ const SYNC_DIFF_INSPECTOR_BIN: &str = "/usr/bin/sync_diff_inspector";
 pub struct SyncDiffInspectorOptions {
     pub use_snapshot: bool,
     pub skip_non_existing_table: bool,
+    /// Optional TiCDC changefeed ID used by sync_diff_inspector to select an
+    /// auto snapshot from the matching syncpoint row.
+    pub syncpoint_changefeed: Option<String>,
     pub log_level: String,
 }
 
@@ -26,6 +29,7 @@ impl Default for SyncDiffInspectorOptions {
         Self {
             use_snapshot: true,
             skip_non_existing_table: false,
+            syncpoint_changefeed: None,
             log_level: "info".to_string(),
         }
     }
@@ -55,6 +59,7 @@ impl SyncDiffInspector {
             task: Task {
                 output_dir: work_dir.join(OUTPUT_DIR).to_string_lossy().to_string(),
                 target_check_tables: tables,
+                syncpoint_changefeed: opts.syncpoint_changefeed,
                 ..Default::default()
             },
             data_sources: DataSources {
@@ -113,6 +118,7 @@ check-struct-only = false
     source-instances = ["upstream"]
     target-instance = "downstream"
     target-check-tables = ["db.*"]
+    syncpoint-changefeed = "ks2/random-cdc-000002-ks2"
 
 [data-sources]
 [data-sources.upstream]
@@ -147,6 +153,8 @@ struct Task {
     source_instances: Vec<String>,
     target_instance: String,
     target_check_tables: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    syncpoint_changefeed: Option<String>,
 }
 
 impl Default for Task {
@@ -156,6 +164,7 @@ impl Default for Task {
             source_instances: vec!["upstream".to_string()],
             target_instance: "downstream".to_string(),
             target_check_tables: vec!["test.*".to_string()],
+            syncpoint_changefeed: None,
         }
     }
 }
@@ -301,6 +310,7 @@ impl SyncDiffer {
         upstream: ConnParams,
         downstream: ConnParams,
         tables: Vec<String>,
+        syncpoint_changefeed: Option<String>,
         compare_interval: Duration,
         log_level: String,
     ) -> Self {
@@ -316,6 +326,7 @@ impl SyncDiffer {
             let skip_non_existing_table = true;
             let opts = SyncDiffInspectorOptions {
                 skip_non_existing_table,
+                syncpoint_changefeed,
                 log_level,
                 ..Default::default()
             };
@@ -640,5 +651,18 @@ Average Speed: 10.556569MB/s
             downstream_snapshot: Some(460427040118800384),
         };
         assert_eq!(summary, expect);
+    }
+
+    #[test]
+    fn test_task_config_serializes_optional_syncpoint_changefeed() {
+        let default_task = toml::to_string(&Task::default()).unwrap();
+        assert!(!default_task.contains("syncpoint-changefeed"));
+
+        let task = Task {
+            syncpoint_changefeed: Some("ks2/random-cdc-000002-ks2".to_string()),
+            ..Default::default()
+        };
+        let task_toml = toml::to_string(&task).unwrap();
+        assert!(task_toml.contains(r#"syncpoint-changefeed = "ks2/random-cdc-000002-ks2""#));
     }
 }

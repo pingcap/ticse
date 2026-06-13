@@ -332,6 +332,7 @@ fn test_random_replication() {
         upstream,
         downstream,
         check_tables,
+        None,
         SYNC_POINT_INTERVAL,
         switches.rep_log_level.clone(),
     );

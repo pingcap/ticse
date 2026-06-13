@@ -143,6 +143,7 @@ fn test_random_cdc() {
             case.upstream_conn.clone(),
             downstream_conn.clone(),
             case.filter_rules.clone(),
+            Some(case.syncpoint_changefeed()),
             case.sync_point_interval,
             switches.rep_log_level.clone(),
         ));
@@ -240,6 +241,12 @@ struct CdcKeyspaceCase {
     filter_rules: Vec<String>,
     sync_diff_dir: PathBuf,
     sync_point_interval: Duration,
+}
+
+impl CdcKeyspaceCase {
+    fn syncpoint_changefeed(&self) -> String {
+        format!("{}/{}", self.keyspace_name, self.changefeed_id)
+    }
 }
 
 fn build_keyspace_cases(
@@ -902,5 +909,26 @@ mod tests {
             changefeed_query_url("127.0.0.1:8300", &case),
             "http://127.0.0.1:8300/api/v2/changefeeds/cf%201%2Fa?keyspace=ks+1%2Fa"
         );
+    }
+
+    #[test]
+    fn test_syncpoint_changefeed_matches_ticdc_display_name() {
+        let case = CdcKeyspaceCase {
+            keyspace_id: 2,
+            keyspace_name: "ks2".to_string(),
+            upstream_conn: ConnParams {
+                host: "127.0.0.1".to_string(),
+                port: 4000,
+                user: "root".to_string(),
+                password: String::new(),
+            },
+            tpcc_database: "tpcc_ks2".to_string(),
+            changefeed_id: "random-cdc-000002-ks2".to_string(),
+            filter_rules: Vec::new(),
+            sync_diff_dir: PathBuf::new(),
+            sync_point_interval: Duration::from_secs(1),
+        };
+
+        assert_eq!(case.syncpoint_changefeed(), "ks2/random-cdc-000002-ks2");
     }
 }
