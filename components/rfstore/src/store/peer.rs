@@ -4470,7 +4470,7 @@ impl Peer {
                 Some(encryption_key) if !encryption_key.is_ready() => {
                     let keyspace_id = self.keyspace_id;
                     Some(encryption_key.ensure_ready().map_err(
-                        |e: cloud_encryption::EncryptionKeyError| {
+                        |e: cloud_encryption::EncryptionKeyError| -> tikv_util::errors::BoxError {
                             box_err!(
                                 "encryption key is not ready for keyspace {}: {}",
                                 keyspace_id,
