@@ -661,19 +661,17 @@ async fn dispatch_http_raw(
     Ok(HttpResponseText { status, body })
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Deserialize)]
 struct ChangefeedListResp {
     total: usize,
-    items: Vec<ChangefeedInfo>,
+    items: Vec<serde_json::Value>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct ChangefeedInfo {
+#[derive(Debug, Deserialize)]
+struct ChangefeedDetailInfo {
     id: String,
     state: String,
-    checkpoint_tso: u64,
+    checkpoint_ts: u64,
     error: Option<serde_json::Value>,
 }
 
@@ -782,7 +780,7 @@ fn wait_changefeed_normal(client: &HttpClient, cdc_addr: &str, case: &CdcKeyspac
                 } else {
                     Err(format!(
                         "changefeed {} is not normal: state {}, checkpoint {}, error {:?}",
-                        case.changefeed_id, info.state, info.checkpoint_tso, info.error
+                        case.changefeed_id, info.state, info.checkpoint_ts, info.error
                     ))
                 }
             })
@@ -802,12 +800,12 @@ fn wait_changefeed_checkpoint(
         || {
             block_on(async {
                 let info = query_changefeed(client, cdc_addr, case).await?;
-                if info.state == "normal" && info.checkpoint_tso >= verify_ts {
+                if info.state == "normal" && info.checkpoint_ts >= verify_ts {
                     Ok(())
                 } else {
                     Err(format!(
                         "changefeed {} checkpoint not reached: state {}, checkpoint {}, verify_ts {}, error {:?}",
-                        case.changefeed_id, info.state, info.checkpoint_tso, verify_ts, info.error
+                        case.changefeed_id, info.state, info.checkpoint_ts, verify_ts, info.error
                     ))
                 }
             })
@@ -829,8 +827,7 @@ fn wait_changefeed_removed(client: &HttpClient, cdc_addr: &str, case: &CdcKeyspa
             block_on(async {
                 let url = changefeed_query_url(cdc_addr, case);
                 let resp = dispatch_http_raw(client, Method::GET, &url, None).await?;
-                if resp.status == StatusCode::NOT_FOUND || !resp.body.contains(&case.changefeed_id)
-                {
+                if is_changefeed_removed_response(&resp, &case.changefeed_id) {
                     Ok(())
                 } else {
                     Err(format!(
@@ -845,14 +842,20 @@ fn wait_changefeed_removed(client: &HttpClient, cdc_addr: &str, case: &CdcKeyspa
     );
 }
 
+fn is_changefeed_removed_response(resp: &HttpResponseText, changefeed_id: &str) -> bool {
+    resp.status == StatusCode::NOT_FOUND
+        || resp.body.contains("CDC:ErrChangeFeedNotExists")
+        || !resp.body.contains(changefeed_id)
+}
+
 async fn query_changefeed(
     client: &HttpClient,
     cdc_addr: &str,
     case: &CdcKeyspaceCase,
-) -> std::result::Result<ChangefeedInfo, String> {
+) -> std::result::Result<ChangefeedDetailInfo, String> {
     let url = changefeed_query_url(cdc_addr, case);
     let body = dispatch_http(client, Method::GET, &url, None).await?;
-    serde_json::from_str::<ChangefeedInfo>(&body)
+    serde_json::from_str::<ChangefeedDetailInfo>(&body)
         .map_err(|e| format!("parse changefeed response failed: url {url}, body {body}, err {e}"))
 }
 
@@ -930,5 +933,59 @@ mod tests {
         };
 
         assert_eq!(case.syncpoint_changefeed(), "ks2/random-cdc-000002-ks2");
+    }
+
+    #[test]
+    fn test_changefeed_detail_response_uses_checkpoint_ts() {
+        let info = serde_json::from_str::<ChangefeedDetailInfo>(
+            r#"{
+                "id": "cf-1",
+                "state": "normal",
+                "checkpoint_ts": 42,
+                "error": null
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(info.id, "cf-1");
+        assert_eq!(info.state, "normal");
+        assert_eq!(info.checkpoint_ts, 42);
+        assert_eq!(info.error, None);
+    }
+
+    #[test]
+    fn test_changefeed_detail_response_rejects_missing_checkpoint_ts() {
+        let err = serde_json::from_str::<ChangefeedDetailInfo>(
+            r#"{
+                "id": "cf-1",
+                "state": "normal",
+                "checkpoint_tso": 42,
+                "error": null
+            }"#,
+        )
+        .unwrap_err();
+
+        assert!(
+            err.to_string().contains("checkpoint_ts"),
+            "unexpected parse error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_changefeed_not_exists_response_means_removed() {
+        let resp = HttpResponseText {
+            status: StatusCode::BAD_REQUEST,
+            body: r#"{
+    "error_msg": "[CDC:ErrChangeFeedNotExists]changefeed not exists, random-cdc-000001-ks1",
+    "error_code": "CDC:ErrChangeFeedNotExists"
+}"#
+            .to_string(),
+        };
+
+        assert!(is_changefeed_removed_response(
+            &resp,
+            "random-cdc-000001-ks1"
+        ));
     }
 }
