@@ -209,6 +209,20 @@ impl KeyspaceEncryptionConfig {
         }
     }
 }
+
+impl EncryptionKeyError {
+    fn can_return_pending_key(&self) -> bool {
+        matches!(
+            self,
+            EncryptionKeyError::Cloud(_) | EncryptionKeyError::MasterKeyUnavailable(_)
+        )
+    }
+
+    fn should_mark_master_key_permanently_failed(&self) -> bool {
+        matches!(self, EncryptionKeyError::Cloud(_))
+    }
+}
+
 #[derive(Clone)]
 pub struct EncryptionKey {
     pub core: Arc<EncryptionKeyCore>,
@@ -1147,9 +1161,12 @@ impl EncryptionKeyManager {
         // cached keyspace-level meta is only a best-effort view and may stay on
         // a different meta than the exact incoming one.
         let data_key_id = incoming.get_current().data_key_id;
-        match entry.resolve_data_key_from_meta(&incoming, data_key_id) {
-            Ok(data_key) => Ok(data_key),
-            Err(EncryptionKeyError::Cloud(err)) if allow_pending => {
+        entry
+            .resolve_data_key_from_meta(&incoming, data_key_id)
+            .or_else(|err| {
+                if !allow_pending || !err.can_return_pending_key() {
+                    return Err(err);
+                }
                 log::warn!(
                     "KMS is unavailable while resolving encryption meta; using pending data key keyspace_id={} data_key_id={} err={}",
                     target_keyspace_id,
@@ -1157,9 +1174,7 @@ impl EncryptionKeyManager {
                     err,
                 );
                 entry.pending_data_key_from_meta(&incoming, data_key_id)
-            }
-            Err(err) => Err(err),
-        }
+            })
     }
 
     /// Registers the current encryption key used by a shard (region).
@@ -1439,6 +1454,11 @@ enum CheckCmekHealthResult {
     },
 }
 
+enum CachedMasterKey {
+    Ready(Arc<MasterKey>),
+    PermanentlyFailed(String),
+}
+
 fn validate_encryption_meta(meta: &EncryptionMeta) -> Result<()> {
     if !meta.has_current() {
         return Err(EncryptionKeyError::InvalidEncryptionMeta(
@@ -1479,8 +1499,11 @@ struct KeyspaceEncryptionEntry {
     // data_key_id -> key (fast reads)
     data_key_cache: DashMap<u32, EncryptionKey>,
 
-    // ciphertext -> decrypted master key
-    master_key_cache: DashMap<Vec<u8>, Arc<std::sync::Mutex<Option<Arc<MasterKey>>>>>,
+    // ciphertext -> decrypted master key, or a cached permanent failure for
+    // this process. KMS failures are treated as permanent after the first
+    // failed attempt so metadata load paths do not repeatedly block on the
+    // same unavailable master key.
+    master_key_cache: DashMap<Vec<u8>, Arc<std::sync::Mutex<Option<CachedMasterKey>>>>,
 
     // Tracks the last periodic health-check result for this keyspace.
     health_check_status: Mutex<KeyspaceCmekHealthStatus>,
@@ -1584,7 +1607,7 @@ impl KeyspaceEncryptionEntry {
             .expect("RwLock on encryption meta is poisoned");
         self.resolve_data_key_from_meta(m.as_ref(), data_key_id)
             .or_else(|err| match err {
-                EncryptionKeyError::Cloud(err) if allow_pending => {
+                err if allow_pending && err.can_return_pending_key() => {
                     log::warn!(
                         "KMS is unavailable while resolving cached encryption meta; using pending data key keyspace_id={} data_key_id={} err={}",
                         self.keyspace_id,
@@ -1674,8 +1697,16 @@ impl KeyspaceEncryptionEntry {
             .clone();
 
         let mut guard = entry.lock().unwrap();
-        if let Some(master_key) = &*guard {
-            return Ok(master_key.clone());
+        if let Some(cached) = &*guard {
+            return match cached {
+                CachedMasterKey::Ready(master_key) => Ok(master_key.clone()),
+                CachedMasterKey::PermanentlyFailed(err) => {
+                    Err(EncryptionKeyError::MasterKeyUnavailable(format!(
+                        "master key decrypt permanently failed in this process: {}",
+                        err
+                    )))
+                }
+            };
         }
 
         let master_key_config = Self::build_master_key_config(m);
@@ -1688,9 +1719,18 @@ impl KeyspaceEncryptionEntry {
             tokio::task::block_in_place(|| self.runtime.block_on(fut))
         } else {
             self.runtime.block_on(fut)
-        }?;
+        };
+        let master_key = match master_key {
+            Ok(master_key) => master_key,
+            Err(err) => {
+                if err.should_mark_master_key_permanently_failed() {
+                    *guard = Some(CachedMasterKey::PermanentlyFailed(err.to_string()));
+                }
+                return Err(err);
+            }
+        };
         let arc_key = Arc::new(master_key);
-        *guard = Some(arc_key.clone());
+        *guard = Some(CachedMasterKey::Ready(arc_key.clone()));
         Ok(arc_key)
     }
 
@@ -2490,7 +2530,8 @@ mod tests {
 
     #[test]
     fn test_encryption_key_manager_returns_pending_key_on_kms_failure() {
-        let source_master_key = MasterKey::new(&rand::thread_rng().gen::<[u8; 32]>().to_vec());
+        let source_master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>();
+        let source_master_key = MasterKey::new(source_master_key_plain_text.as_ref());
         let data_key_id = 7;
         let data_key = source_master_key
             .generate_encryption_key_v2()
@@ -2523,7 +2564,7 @@ mod tests {
         assert!(!pending_key.is_ready());
         assert!(matches!(
             pending_key.ensure_ready(),
-            Err(EncryptionKeyError::Cloud(_))
+            Err(EncryptionKeyError::MasterKeyUnavailable(_))
         ));
         let switched_key = pending_key
             .switch_if_header_mismatch(data_key.encryption_header())
@@ -2532,7 +2573,7 @@ mod tests {
 
         let err =
             current_ready_data_key_from_encryption_meta_bytes(mgr, &meta_bytes, None).unwrap_err();
-        assert!(matches!(err, EncryptionKeyError::Cloud(_)));
+        assert!(matches!(err, EncryptionKeyError::MasterKeyUnavailable(_)));
     }
 
     #[test]
