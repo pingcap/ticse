@@ -4468,7 +4468,7 @@ impl Peer {
         let data = if ctx.contains(ProposalContext::ENCRYPTED) {
             let refreshed_encryption_key = match self.encryption_key.as_ref() {
                 Some(encryption_key) if !encryption_key.is_ready() => {
-                    let keyspace_id = self.shard_meta().range.keyspace_id;
+                    let keyspace_id = self.keyspace_id;
                     Some(encryption_key.ensure_ready().map_err(|e| {
                         box_err!(
                             "encryption key is not ready for keyspace {}: {}",
