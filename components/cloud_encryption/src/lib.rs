@@ -1151,10 +1151,10 @@ impl EncryptionKeyManager {
             Ok(data_key) => Ok(data_key),
             Err(EncryptionKeyError::Cloud(err)) if allow_pending => {
                 log::warn!(
-                    "KMS is unavailable while resolving encryption meta; using pending data key";
-                    "keyspace_id" => target_keyspace_id,
-                    "data_key_id" => data_key_id,
-                    "err" => %err,
+                    "KMS is unavailable while resolving encryption meta; using pending data key keyspace_id={} data_key_id={} err={}",
+                    target_keyspace_id,
+                    data_key_id,
+                    err,
                 );
                 entry.pending_data_key_from_meta(&incoming, data_key_id)
             }
@@ -1586,10 +1586,10 @@ impl KeyspaceEncryptionEntry {
             .or_else(|err| match err {
                 EncryptionKeyError::Cloud(err) if allow_pending => {
                     log::warn!(
-                        "KMS is unavailable while resolving cached encryption meta; using pending data key";
-                        "keyspace_id" => self.keyspace_id,
-                        "data_key_id" => data_key_id,
-                        "err" => %err,
+                        "KMS is unavailable while resolving cached encryption meta; using pending data key keyspace_id={} data_key_id={} err={}",
+                        self.keyspace_id,
+                        data_key_id,
+                        err,
                     );
                     self.pending_data_key_from_meta(m.as_ref(), data_key_id)
                 }
