@@ -4469,13 +4469,15 @@ impl Peer {
             let refreshed_encryption_key = match self.encryption_key.as_ref() {
                 Some(encryption_key) if !encryption_key.is_ready() => {
                     let keyspace_id = self.keyspace_id;
-                    Some(encryption_key.ensure_ready().map_err(|e| {
-                        box_err!(
-                            "encryption key is not ready for keyspace {}: {}",
-                            keyspace_id,
-                            e
-                        )
-                    })?)
+                    Some(encryption_key.ensure_ready().map_err(
+                        |e: cloud_encryption::EncryptionKeyError| {
+                            box_err!(
+                                "encryption key is not ready for keyspace {}: {}",
+                                keyspace_id,
+                                e
+                            )
+                        },
+                    )?)
                 }
                 _ => None,
             };
