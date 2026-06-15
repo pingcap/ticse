@@ -758,6 +758,7 @@ fn create_changefeed(
 fn is_retryable_create_changefeed_error(err: &str) -> bool {
     let retryable = [
         "CDC:ErrServerIsNotReady",
+        "CDC:ErrOwnerNotFound",
         "coordinator is not fully initialized",
         "server is not ready",
         "not ready",
