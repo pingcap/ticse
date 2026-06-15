@@ -10,11 +10,10 @@ use std::{
     time::Duration,
 };
 
-use chrono::Utc;
 use futures::executor::block_on;
 use http::{Method, StatusCode};
 use security::{HttpClient, SecurityConfig, SecurityManager};
-use serde_derive::{Deserialize, Serialize};
+use serde_derive::Deserialize;
 use sqlx::ConnectOptions;
 use test_cloud_server::{
     keyspace::KeyspaceManager,
@@ -22,7 +21,7 @@ use test_cloud_server::{
     oss::prepare_dfs,
     sync_diff_inspector::SyncDiffer,
     ticdc::{ChangefeedFilter, ChangefeedParams, ChangefeedReplicaConfig},
-    tidb::{ConnParams, TidbCluster},
+    tidb::{ConnParams, LocalTidb, TidbCluster},
     tpc::Tpc,
     try_wait_result_async,
 };
@@ -36,6 +35,7 @@ use url::Url;
 use crate::{Running, TPCC_COUNTER, test_tidb::*, test_tpc::check_tpc_binary, *};
 
 const CDC_BIN_ENV_KEY: &str = "CDC_BIN";
+const LOCAL_TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(60);
 const CDC_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 const CHANGEFEED_WAIT_TIMEOUT: Duration = Duration::from_secs(180);
 const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(300);
@@ -70,6 +70,9 @@ fn test_random_cdc() {
 
     let cdc_bin = std::env::var(CDC_BIN_ENV_KEY).expect("env CDC_BIN is not set");
     validate_cdc_binary(&cdc_bin);
+    let tidb_bin = PathBuf::from(
+        std::env::var(crate::test_tidb::TIDB_BIN_ENV_KEY).expect("env TIDB_BIN is not set"),
+    );
     let tpc_bin = std::env::var(crate::test_tidb::TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
     check_tpc_binary(&tpc_bin);
 
@@ -99,12 +102,13 @@ fn test_random_cdc() {
     );
     runtime.block_on(prepare_tidb_variables(&tc, &keyspace_manager, &switches));
 
-    let downstream = DownstreamTidb::start(
+    let downstream = LocalTidb::start(
+        tidb_bin,
         cdc_dir.join("downstream"),
         cdc_dir.clone(),
         switches.rep_log_level.clone(),
     );
-    runtime.block_on(downstream.wait_healthy());
+    runtime.block_on(downstream.wait_healthy(LOCAL_TIDB_HEALTHY_TIMEOUT));
     runtime.block_on(downstream.init_gc_safe_point());
 
     let cdc = CdcServer::start(
@@ -406,125 +410,6 @@ impl CdcServer {
         self.handle
             .stop_and_join(StopReason::Destroy)
             .unwrap_or_else(|e| panic!("stop CDC failed: {}", e));
-    }
-}
-
-#[derive(Default, Serialize)]
-#[serde(rename_all = "kebab-case")]
-struct LocalTidbConfig {
-    split_table: bool,
-    security: LocalTidbSecurityConfig,
-}
-
-#[derive(Default, Serialize)]
-#[serde(rename_all = "kebab-case")]
-struct LocalTidbSecurityConfig {
-    enable_sem: bool,
-}
-
-struct DownstreamTidb {
-    port: u16,
-    status_port: u16,
-    handle: ChildSupervisorHandle,
-}
-
-impl DownstreamTidb {
-    fn start(data_dir: PathBuf, artifact_dir: PathBuf, log_level: String) -> Self {
-        fs::create_dir_all(&data_dir).unwrap();
-        fs::create_dir_all(&artifact_dir).unwrap();
-        let port = unused_local_port();
-        let status_port = unused_local_port();
-        let tidb_bin =
-            std::env::var(crate::test_tidb::TIDB_BIN_ENV_KEY).expect("env TIDB_BIN is not set");
-        let config_file = artifact_dir.join("downstream-tidb.toml");
-        fs::write(
-            &config_file,
-            toml::to_string(&LocalTidbConfig::default()).unwrap(),
-        )
-        .unwrap();
-        let log_file = artifact_dir.join("downstream-tidb.log");
-        let slow_log_file = artifact_dir.join("downstream-tidb-slow.log");
-        let spec = ProcessSpawnSpec::new(
-            "random cdc",
-            "downstream-tidb",
-            "random-cdc-downstream-tidb",
-            tidb_bin,
-            vec![
-                "--store=unistore".to_string(),
-                format!("--path={}", data_dir.join("data").display()),
-                format!("--P={port}"),
-                format!("--status={status_port}"),
-                format!("--log-file={}", log_file.display()),
-                format!("--log-slow-query={}", slow_log_file.display()),
-                format!("-L={log_level}"),
-                format!("--config={}", config_file.display()),
-            ],
-            log_file,
-        );
-        let handle = spawn_supervisor(spec)
-            .unwrap_or_else(|e| panic!("start downstream TiDB failed: {}", e));
-        Self {
-            port,
-            status_port,
-            handle,
-        }
-    }
-
-    fn conn_params(&self) -> ConnParams {
-        ConnParams {
-            host: "127.0.0.1".into(),
-            port: self.port,
-            user: "root".into(),
-            password: "".into(),
-        }
-    }
-
-    async fn wait_healthy(&self) {
-        let client = hyper::Client::new();
-        let url = format!("http://127.0.0.1:{}/health", self.status_port);
-        test_cloud_server::try_wait_result_async(
-            || {
-                let client = client.clone();
-                let url = url.clone();
-                Box::pin(async move {
-                    let req = http::Request::get(&url).body(hyper::Body::empty()).unwrap();
-                    let resp = client.request(req).await.map_err(|e| e.to_string())?;
-                    if resp.status().is_success() {
-                        Ok(())
-                    } else {
-                        Err(format!("downstream TiDB unhealthy: {}", resp.status()))
-                    }
-                })
-            },
-            TIDB_HEALTHY_TIMEOUT.as_secs() as usize,
-        )
-        .await
-        .unwrap_or_else(|e| panic!("wait downstream TiDB healthy failed: {}", e));
-    }
-
-    async fn init_gc_safe_point(&self) {
-        let mut opts = sqlx::mysql::MySqlConnectOptions::new()
-            .host("127.0.0.1")
-            .port(self.port)
-            .username("root")
-            .database("test");
-        opts.log_statements(log::LevelFilter::Info);
-        let pool = sqlx::mysql::MySqlPoolOptions::new()
-            .max_connections(4)
-            .connect_with(opts)
-            .await
-            .unwrap();
-        let sql = format!(
-            "REPLACE INTO mysql.tidb values ('tikv_gc_safe_point', '{} +0000', '')",
-            Utc::now().format("%Y%m%d-%H:%M:%S")
-        );
-        sqlx::query(&sql).execute(&pool).await.unwrap();
-    }
-
-    fn stop(self) {
-        self.handle
-            .stop_and_join(StopReason::Destroy)
-            .unwrap_or_else(|e| panic!("stop downstream TiDB failed: {}", e));
     }
 }
 

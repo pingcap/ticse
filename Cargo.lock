@@ -10116,6 +10116,7 @@ dependencies = [
  "lazy_static",
  "libc 0.2.174",
  "load_data",
+ "log",
  "log_wrappers",
  "native_br",
  "nix 0.24.3",

@@ -1,7 +1,9 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    fs, ops,
+    fs,
+    net::TcpListener,
+    ops,
     path::{Path, PathBuf},
     process::{
         Child, Command, {self},
@@ -10,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+use chrono::Utc;
 use dashmap::DashMap;
 use futures::executor::block_on;
 use grpcio::EnvBuilder;
@@ -22,8 +25,16 @@ use pd_client::{
 };
 use security::{RestfulClient, SecurityConfig, SecurityManager};
 use serde_derive::{Deserialize, Serialize};
+use sqlx::ConnectOptions;
 use tempfile::TempDir;
-use tikv_util::{box_err, config::ReadableDuration, info, time::Instant, warn};
+use tikv_util::{
+    box_err,
+    config::ReadableDuration,
+    info,
+    sys::process::{ChildSupervisorHandle, ProcessSpawnSpec, StopReason, spawn_supervisor},
+    time::Instant,
+    warn,
+};
 
 use crate::{
     tiflash::{TiFlashRole, TiFlashServers},
@@ -740,6 +751,137 @@ impl ConnParams {
     }
 }
 
+/// Local unistore TiDB process used by tests that need a standalone MySQL sink.
+pub struct LocalTidb {
+    port: u16,
+    status_port: u16,
+    handle: ChildSupervisorHandle,
+}
+
+impl LocalTidb {
+    /// Starts a local TiDB from the specified binary path.
+    pub fn start(
+        bin_path: PathBuf,
+        data_dir: PathBuf,
+        artifact_dir: PathBuf,
+        log_level: String,
+    ) -> Self {
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&artifact_dir).unwrap();
+        let port = unused_local_port();
+        let status_port = unused_local_port();
+        let bin_path = bin_path.to_string_lossy().into_owned();
+        let config_file = artifact_dir.join("local-tidb.toml");
+        fs::write(
+            &config_file,
+            toml::to_string(&LocalTidbConfig::default()).unwrap(),
+        )
+        .unwrap();
+        let log_file = artifact_dir.join("local-tidb.log");
+        let slow_log_file = artifact_dir.join("local-tidb-slow.log");
+        let spec = ProcessSpawnSpec::new(
+            "local tidb",
+            "local-tidb",
+            "local-tidb-proc",
+            bin_path,
+            vec![
+                "--store=unistore".to_string(),
+                format!("--path={}", data_dir.join("data").display()),
+                format!("--P={port}"),
+                format!("--status={status_port}"),
+                format!("--log-file={}", log_file.display()),
+                format!("--log-slow-query={}", slow_log_file.display()),
+                format!("-L={log_level}"),
+                format!("--config={}", config_file.display()),
+            ],
+            log_file,
+        );
+        let handle =
+            spawn_supervisor(spec).unwrap_or_else(|e| panic!("start local TiDB failed: {}", e));
+        Self {
+            port,
+            status_port,
+            handle,
+        }
+    }
+
+    /// Returns MySQL connection parameters for the local TiDB.
+    pub fn conn_params(&self) -> ConnParams {
+        ConnParams {
+            host: "127.0.0.1".into(),
+            port: self.port,
+            user: "root".into(),
+            password: "".into(),
+        }
+    }
+
+    /// Waits until the local TiDB health endpoint reports healthy.
+    pub async fn wait_healthy(&self, timeout: Duration) {
+        let client = hyper::Client::new();
+        let url = format!("http://127.0.0.1:{}/health", self.status_port);
+        try_wait_result_async(
+            || {
+                let client = client.clone();
+                let url = url.clone();
+                Box::pin(async move {
+                    let req = hyper::Request::get(&url)
+                        .body(hyper::Body::empty())
+                        .unwrap();
+                    let resp = client.request(req).await.map_err(|e| e.to_string())?;
+                    if resp.status().is_success() {
+                        Ok(())
+                    } else {
+                        Err(format!("local TiDB unhealthy: {}", resp.status()))
+                    }
+                })
+            },
+            timeout.as_secs() as usize,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("wait local TiDB healthy failed: {}", e));
+    }
+
+    /// Initializes the GC safe point so TiCDC can create downstream metadata.
+    pub async fn init_gc_safe_point(&self) {
+        let mut opts = sqlx::mysql::MySqlConnectOptions::new()
+            .host("127.0.0.1")
+            .port(self.port)
+            .username("root")
+            .database("test");
+        opts.log_statements(log::LevelFilter::Info);
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(4)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        let sql = format!(
+            "REPLACE INTO mysql.tidb values ('tikv_gc_safe_point', '{} +0000', '')",
+            Utc::now().format("%Y%m%d-%H:%M:%S")
+        );
+        sqlx::query(&sql).execute(&pool).await.unwrap();
+    }
+
+    /// Stops the local TiDB process.
+    pub fn stop(self) {
+        self.handle
+            .stop_and_join(StopReason::Destroy)
+            .unwrap_or_else(|e| panic!("stop local TiDB failed: {}", e));
+    }
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct LocalTidbConfig {
+    split_table: bool,
+    security: LocalTidbSecurityConfig,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct LocalTidbSecurityConfig {
+    enable_sem: bool,
+}
+
 #[derive(Default, Serialize)]
 #[serde(rename_all = "kebab-case")]
 struct PdConfig {
@@ -935,6 +1077,14 @@ fn keyspace_name_by_idx(idx: u16) -> String {
 fn get_idx_from_keyspace_name(name: &str) -> u16 {
     assert_eq!(&name[..KEYSPACE_NAME_PREFIX.len()], KEYSPACE_NAME_PREFIX);
     name[KEYSPACE_NAME_PREFIX.len()..].parse().unwrap()
+}
+
+fn unused_local_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 /// Check binaries by running with "-V".
