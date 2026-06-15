@@ -689,6 +689,8 @@ fn test_get_snapshot_from_leader_by_status_api() {
         encryption_key_manager: kvengine.get_encryption_key_manager(),
         strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
         strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
+        load_block_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+        load_block_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
     };
     let mem_limiter = MemoryLimiter::new(u64::MAX, None);
     let snap_access = dfs
@@ -1307,6 +1309,8 @@ fn test_columnar_ia_file() {
         encryption_key_manager: kvengine.get_encryption_key_manager(),
         strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
         strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
+        load_block_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+        load_block_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
     };
     let mem_limiter = MemoryLimiter::new(u64::MAX, None);
     let snap_access = runtime

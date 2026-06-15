@@ -538,6 +538,8 @@ impl BackupReader {
             encryption_key_manager: kv.get_encryption_key_manager(),
             strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
             strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
+            load_block_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+            load_block_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
         };
         Self {
             ts,
