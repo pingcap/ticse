@@ -50,6 +50,8 @@ pub struct ChangefeedReplicaConfig {
     pub enable_sync_point: bool,
     pub sync_point_interval: String, // Minimum is 30s.
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignore_ineligible_table: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub filter: Option<ChangefeedFilter>,
 }
 
