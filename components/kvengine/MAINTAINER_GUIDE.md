@@ -753,6 +753,9 @@ Why:
 - Major compaction may trigger from tombstones or old-version data.
 - Both trigger families use WRITE_CF level 2+ stats and require L2+ `max_ts`
   to be at or below the GC safe point.
+- rfstore skips automatic GC compaction when kvengine available disk space is
+  below 5% of capacity, because compaction can create replacement local files
+  before local file GC removes obsolete ones.
 - Tombstone GC uses tombstone count and tombstone ratio thresholds.
 - Old-version-data GC uses compressed old data block bytes from the SST footer.
   It requires both `kvengine.compaction-old-data-size` and
@@ -1201,6 +1204,9 @@ Why:
 
 - Engine tracks available space and can reject operations
   when below the threshold.
+- Engine also exposes `is_critical_low_space()` for the fixed 5% guard used by
+  automatic GC compaction; it reads capacity from `tikv_util::sys::disk` and
+  uses the engine's latest available-space snapshot.
 
 ## 26. Observability And Debug Aids
 
