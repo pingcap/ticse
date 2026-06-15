@@ -286,7 +286,14 @@ fn build_keyspace_cases(
 fn normalized_cdc_switches() -> Switches {
     let mut switches = Switches::from_env();
     switches.enable_tikv_cdc = true;
-    switches.rep_cdc_newarch = true;
+    assert!(
+        switches.rep_cdc_newarch,
+        "CDC random test requires TiCDC newarch"
+    );
+    assert!(
+        switches.cdc_keyspace_count > 0,
+        "CDC_KEYSPACE_COUNT must be greater than 0"
+    );
     switches.tiflash_switch_on = false;
     switches.columnar_switch_on = false;
     switches.jepsen_switch_on = false;
