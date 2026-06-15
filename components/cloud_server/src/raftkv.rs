@@ -257,7 +257,7 @@ impl WriteResFeed {
 /// `RaftKv` is a storage engine base on `RaftStore`.
 #[derive(Clone)]
 pub struct RaftKv {
-    reader: Arc<LocalReader>,
+    reader: LocalReader,
     region_info_accessor: Option<RegionInfoAccessor>,
     txn_extra_scheduler: Option<Arc<dyn TxnExtraScheduler>>,
 }
@@ -309,7 +309,7 @@ impl RaftKv {
     /// Create a RaftKv using specified configuration.
     pub fn new(reader: LocalReader, region_info_accessor: Option<RegionInfoAccessor>) -> RaftKv {
         RaftKv {
-            reader: Arc::new(reader),
+            reader,
             region_info_accessor,
             txn_extra_scheduler: None,
         }

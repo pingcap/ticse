@@ -2665,6 +2665,14 @@ def RaftMessage() -> RowPanel:
                         ),
                         additional_groupby=True,
                     ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_rfstore_router_raft_message_dropped_total",
+                            by_labels=["type"],
+                        ),
+                        legend_format="router_{{type}}",
+                        additional_groupby=True,
+                    ),
                 ],
             ),
         ]
@@ -6173,6 +6181,82 @@ def KvEngine() -> RowPanel:
         ]
     )
     layout.row(
+        [
+            graph_panel(
+                title="Storage Class Transition Regions",
+                description="Pending and inflight storage-class transition regions. Limits are per TiKV process.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_ia_transition_region_pending",
+                            by_labels=[],
+                        ),
+                        legend_format="pending",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_ia_transition_region_inflight",
+                            by_labels=[],
+                        ),
+                        legend_format="inflight",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Storage Class Transition Region Result Rate",
+                description="Rate of storage-class transition region completions by result.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_ia_transition_region_finished_total",
+                            by_labels=["result"],
+                        ),
+                        legend_format="{{result}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="IA to Standard Remote Read Throughput",
+                description="Remote read bytes admitted by the IA to Standard transition limiter. Bytes are based on DFS file size before each remote read starts.",
+                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_ia_to_standard_transition_remote_read_bytes_total",
+                            by_labels=[],
+                        ),
+                        legend_format="admitted",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="IA to Standard Remote Read Throttle Duration",
+                description="Rate of time spent throttling IA to Standard transition remote reads.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_ia_to_standard_transition_remote_read_throttle_duration_seconds",
+                            by_labels=[],
+                        ),
+                        legend_format="throttled",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
         heatmap_panel_graph_panel_histogram_quantile_pairs(
             heatmap_title="IA Segmenet Read Duration",
             heatmap_description="The time taken by KvEngine to complete read a IA segment",
@@ -9093,6 +9177,60 @@ def ResourceControl() -> RowPanel:
                             by_labels=["instance", "keyspace_id"],
                         ),
                         legend_format="{{ instance }}-KS{{ keyspace_id }}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    # Tenant Max CPU Cap (uniform per-tenant cap mode)
+    layout.row(
+        [
+            graph_panel(
+                title="Tenant CPU Cap Ratio",
+                description="Current uniform per-tenant CPU cap ratio (0 = disabled)",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "tikv_cpu_throttle_tenant_cap_ratio",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{ instance }}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Tenant CPU Cap Quota",
+                description=(
+                    "Computed uniform per-tenant CPU cap quota "
+                    "(microseconds per refill interval; 0 = disabled)"
+                ),
+                yaxes=yaxes(left_format=UNITS.MICRO_SECONDS),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "tikv_cpu_throttle_tenant_cap_quota_us",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{ instance }}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Tenant CPU Cap Exhausted",
+                description=(
+                    "Rate of allocations rejected because the per-tenant CPU "
+                    "cap was exhausted with no burst available"
+                ),
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_cpu_throttle_allocations_total",
+                            label_selectors=['result="tenant_cap_exhausted"'],
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{ instance }}",
                     ),
                 ],
             ),

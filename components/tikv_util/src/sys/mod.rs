@@ -7,6 +7,8 @@ pub mod cpu_time;
 pub mod disk;
 pub mod inspector;
 pub mod ioload;
+#[cfg(any(test, feature = "testexport"))]
+pub mod process;
 pub mod thread;
 
 // re-export some traits for ease of use
