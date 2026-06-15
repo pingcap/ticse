@@ -51,6 +51,12 @@ pub struct Options {
     /// Memory limit in bytes for DFS file loading operations.
     pub dfs_load_memory_limit: u64,
 
+    /// Memory limit in bytes for SST `load_block` transient materialization.
+    pub load_block_memory_quota: u64,
+
+    /// Wait timeout for SST `load_block` transient quota acquisition.
+    pub load_block_memory_quota_wait_timeout: Duration,
+
     /// Number of compaction workers to run concurrently.
     pub num_compactors: usize,
 
@@ -134,6 +140,9 @@ impl Default for Options {
             base_size: DEFAULT_BASE_SIZE,
             max_block_cache_size: 0,
             dfs_load_memory_limit: 0, // Set during server startup from memory ratio.
+            // Server startup may override this with a finite kvengine config.
+            load_block_memory_quota: usize::MAX as u64,
+            load_block_memory_quota_wait_timeout: Duration::from_secs(2),
             num_compactors: 3,
             table_builder_options: Default::default(),
             blob_table_build_options: Default::default(),

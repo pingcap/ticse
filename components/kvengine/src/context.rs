@@ -40,6 +40,8 @@ pub struct SnapCtx {
     pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
     pub strict_file_memory_quota: Arc<MemoryQuota>,
     pub strict_file_memory_quota_wait_timeout: Duration,
+    pub load_block_memory_quota: Arc<MemoryQuota>,
+    pub load_block_memory_quota_wait_timeout: Duration,
 }
 
 const ESTIMATED_META_FILE_SIZE: u64 = 64 * 1024; // 64KB

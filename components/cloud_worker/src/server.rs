@@ -111,6 +111,8 @@ pub(crate) struct Context {
     pub rsmeter_pubsub_service: resource_metering::PubSubService,
     pub strict_file_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
     pub strict_file_memory_quota_wait_timeout: Duration,
+    pub load_block_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
+    pub load_block_memory_quota_wait_timeout: Duration,
 }
 
 impl Context {
@@ -148,6 +150,8 @@ impl Context {
             meta_file_cache: self.meta_file_cache.clone(),
             strict_file_memory_quota: self.strict_file_memory_quota.clone(),
             strict_file_memory_quota_wait_timeout: self.strict_file_memory_quota_wait_timeout,
+            load_block_memory_quota: self.load_block_memory_quota.clone(),
+            load_block_memory_quota_wait_timeout: self.load_block_memory_quota_wait_timeout,
         }
     }
 }
@@ -713,13 +717,13 @@ async fn handle_remote_coprocessor_internal(
         .await;
         drop(mem_limiter_guard);
         if let Err(err) = result {
-            // Strict-file-memory-quota wait timeouts surface as
+            // File/block materialization quota wait timeouts surface as
             // `Error::Other(String)` after passing through the coprocessor /
             // iterator layers. Return HTTP 503 so TiKV's remote_dispatcher
-            // maps it to RemoteServiceUnavailable and retries with backoff.
+            // maps them to RemoteServiceUnavailable and retries with backoff.
             // This is an expected fast-fail path, so log at warn level.
-            if is_strict_file_memory_quota_err(&err) {
-                warn!("remote coprocessor hit strict file memory quota limit"; "tag" => &tag, "err" => ?err);
+            if is_retryable_materialization_quota_err(&err) {
+                warn!("remote coprocessor hit file/block materialization memory quota limit"; "tag" => &tag, "err" => ?err);
                 let body = hyper::Body::from(format!("{}", err));
                 return Ok(hyper::Response::builder()
                     .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -860,15 +864,17 @@ fn client_accept_gzip(req: &Request<Body>) -> bool {
         .any(|s| s == "gzip" || s.starts_with("gzip;"))
 }
 
-// Detect strict-file-memory-quota wait timeouts. These surface as
+// Detect retryable materialization-quota wait timeouts. These surface as
 // `Error::Other(String)` after passing through coprocessor / iterator layers,
-// so we match on the Display string. The string is deliberately unique
+// so we match on the Display string. The strings are deliberately unique
 // (component-prefixed) to avoid colliding with unrelated "memory" errors
-// elsewhere in the stack. If you change `dfs::Error::MemoryQuotaWaitTimeout`'s
-// Display, update the substring here.
+// elsewhere in the stack. If you change the Display strings on the kvengine
+// quota errors, update the substrings here.
 //
 // TODO: Replace string matching with a typed `MemoryQuotaExceeded` variant on
 // `coprocessor::Error`.
-fn is_strict_file_memory_quota_err<E: std::fmt::Display>(err: &E) -> bool {
-    format!("{}", err).contains("strict file memory quota wait timeout")
+fn is_retryable_materialization_quota_err<E: std::fmt::Display>(err: &E) -> bool {
+    let err = format!("{}", err);
+    err.contains("strict file memory quota wait timeout")
+        || (err.contains("memory limit exceeded for") && err.contains("after waiting"))
 }

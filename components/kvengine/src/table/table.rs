@@ -627,6 +627,8 @@ pub enum Error {
     IaMgr(String),
     #[error("Deadline is exceeded: {0}")]
     DeadlineExceeded(String),
+    #[error("memory limit exceeded for {requested_size} bytes after waiting {waited_ms} ms")]
+    MemoryLimitExceeded { requested_size: u64, waited_ms: u64 },
     #[error("Corrupted meta pack: {0}")]
     CorruptedMetaPack(String),
     #[error("out of order, previous: {:?}, current: {:?}", .0, .1)]
@@ -648,7 +650,16 @@ pub enum Error {
 impl From<dfs::Error> for Error {
     #[inline]
     fn from(e: dfs::Error) -> Error {
-        Error::Io(e.to_string())
+        match e {
+            dfs::Error::MemoryQuotaWaitTimeout {
+                requested_size,
+                waited_ms,
+            } => Error::MemoryLimitExceeded {
+                requested_size,
+                waited_ms,
+            },
+            other => Error::Io(other.to_string()),
+        }
     }
 }
 

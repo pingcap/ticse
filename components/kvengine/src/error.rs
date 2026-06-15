@@ -62,7 +62,12 @@ pub enum Error {
 
 impl From<table::Error> for Error {
     fn from(e: table::Error) -> Self {
-        Error::TableError(e)
+        match e {
+            table::Error::MemoryLimitExceeded { requested_size, .. } => {
+                Error::MemoryLimitExceeded(requested_size)
+            }
+            other => Error::TableError(other),
+        }
     }
 }
 
@@ -179,4 +184,18 @@ where
     E: Debug,
 {
     format!("{ctx}:{file_id}: {err:?}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_from_table_error_preserves_memory_limit_exceeded() {
+        let err = Error::from(table::Error::MemoryLimitExceeded {
+            requested_size: 123,
+            waited_ms: 456,
+        });
+        assert!(matches!(err, Error::MemoryLimitExceeded(123)));
+    }
 }

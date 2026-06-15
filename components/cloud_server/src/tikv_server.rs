@@ -1506,6 +1506,7 @@ impl TikvServer {
             let ratio = conf.kvengine.dfs_load_memory_ratio;
             ((total_mem as f64) * ratio) as u64
         };
+        let load_block_memory_quota = conf.kvengine.load_block_memory_quota.as_memory_size();
         kv_opts.local_dirs = vec![kv_engine_path];
         for dir in &conf.kvengine.extra_dirs {
             kv_opts.local_dirs.push(PathBuf::from(dir));
@@ -1532,6 +1533,9 @@ impl TikvServer {
         kv_opts.base_size = (conf.coprocessor.region_split_size.0 / 16).min(32 * 1024 * 1024);
         kv_opts.max_block_cache_size = capacity as i64;
         kv_opts.dfs_load_memory_limit = dfs_load_memory_limit;
+        kv_opts.load_block_memory_quota = load_block_memory_quota;
+        kv_opts.load_block_memory_quota_wait_timeout =
+            conf.kvengine.load_block_memory_quota_wait_timeout.0;
         kv_opts.remote_compactor_addr = conf.dfs.remote_compactor_addr.clone();
         kv_opts.enable_safe_point_v2 = conf.gc.enable_safe_point_v2;
         kv_opts.disable_safe_point_fallback_v1 = conf.gc.disable_safe_point_fallback_v1;

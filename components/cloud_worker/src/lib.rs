@@ -379,6 +379,16 @@ fn start_server_impl(
         "cap" => strict_file_memory_quota_cap,
         "wait_timeout" => ?strict_file_memory_quota_wait_timeout,
     );
+    let load_block_memory_quota_cap = config.load_block_memory_quota.as_memory_size() as usize;
+    let load_block_memory_quota_wait_timeout = config.load_block_memory_quota_wait_timeout.0;
+    let load_block_memory_quota = Arc::new(tikv_util::memory::MemoryQuota::new(
+        load_block_memory_quota_cap,
+    ));
+    info!(
+        "cop-worker load block memory quota";
+        "cap" => load_block_memory_quota_cap,
+        "wait_timeout" => ?load_block_memory_quota_wait_timeout,
+    );
 
     let ia_ctx = create_ia_ctx(&config, dfs.clone(), thread_pool.handle())
         .expect("create IA context failed");
@@ -472,6 +482,8 @@ fn start_server_impl(
         rsmeter_pubsub_service,
         strict_file_memory_quota,
         strict_file_memory_quota_wait_timeout,
+        load_block_memory_quota,
+        load_block_memory_quota_wait_timeout,
     });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
@@ -1013,6 +1025,16 @@ pub struct Config {
     /// raise this.
     pub strict_file_memory_quota_wait_timeout: ReadableDuration,
 
+    /// Memory budget for SST `load_block` transient materialization on the
+    /// worker snapshot-read path. Kept separate from strict-file quota because
+    /// it governs per-block read/decrypt/decompress working set, not whole-file
+    /// residency.
+    pub load_block_memory_quota: AbsoluteOrPercentSize,
+
+    /// Max time a worker-side SST block read waits for transient
+    /// `load_block_memory_quota` before failing the request.
+    pub load_block_memory_quota_wait_timeout: ReadableDuration,
+
     // Embedded configurations must be placed at the end of the struct.
     // Otherwise, it will fail to serialize to toml.
     pub pd: pd_client::Config,
@@ -1080,6 +1102,8 @@ impl Default for Config {
             memory_upper_threshold: AbsoluteOrPercentSize::Percent(80.0),
             strict_file_memory_quota: AbsoluteOrPercentSize::Percent(60.0),
             strict_file_memory_quota_wait_timeout: ReadableDuration::secs(2),
+            load_block_memory_quota: AbsoluteOrPercentSize::Percent(10.0),
+            load_block_memory_quota_wait_timeout: ReadableDuration::secs(2),
             local_gc: LocalGcConfig::default(),
             replication_worker: ReplicationWorkerConfig::default(),
             memory: Default::default(),
@@ -1139,6 +1163,12 @@ impl Config {
         self.write_sst_limiter.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.resource_metering.validate()?;
+        if self.strict_file_memory_quota_wait_timeout.0.is_zero() {
+            return Err("strict-file-memory-quota-wait-timeout should be > 0".into());
+        }
+        if self.load_block_memory_quota_wait_timeout.0.is_zero() {
+            return Err("load-block-memory-quota-wait-timeout should be > 0".into());
+        }
         Ok(())
     }
 

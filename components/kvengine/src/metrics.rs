@@ -456,6 +456,17 @@ lazy_static! {
         exponential_buckets(0.001, 2.0, 20).unwrap() // 1ms ~ 524s
     )
     .unwrap();
+    pub static ref ENGINE_LOAD_BLOCK_MEMORY_QUOTA_WAIT_TIMEOUT: IntCounter = register_int_counter!(
+        "kv_engine_load_block_memory_quota_wait_timeout",
+        "SST load_block transient memory quota reservations that exhausted the wait budget and failed",
+    )
+    .unwrap();
+    pub static ref ENGINE_LOAD_BLOCK_MEMORY_QUOTA_WAIT_SECONDS: Histogram = register_histogram!(
+        "kv_engine_load_block_memory_quota_wait_seconds",
+        "Time spent waiting for SST load_block transient memory quota to free on reserve",
+        exponential_buckets(0.001, 2.0, 14).unwrap()
+    )
+    .unwrap();
     pub static ref ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM: Histogram = register_histogram!(
         "kv_engine_ia_remote_read_segment_duration_seconds",
         "Histogram of IA remote segment read duration",

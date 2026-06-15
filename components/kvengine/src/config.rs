@@ -200,6 +200,14 @@ pub struct Config {
     #[online_config(skip)]
     pub dfs_load_memory_ratio: f64,
 
+    /// Memory budget for SST `load_block` transient materialization.
+    #[online_config(skip)]
+    pub load_block_memory_quota: AbsoluteOrPercentSize,
+
+    /// Wait timeout for SST `load_block` transient quota acquisition.
+    #[online_config(skip)]
+    pub load_block_memory_quota_wait_timeout: ReadableDuration,
+
     /// Open-file cache TTL (seconds).
     /// Controls how long an idle opened file (FD) is kept in the
     /// kvengine file cache to avoid reopen overhead; once a file is idle
@@ -272,6 +280,10 @@ impl Default for Config {
             dfs_load_concurrency_per_request: 16,
             // Default memory ratio: 25% of system memory.
             dfs_load_memory_ratio: 0.25,
+            // Conservative default budget for in-flight SST block
+            // read/decrypt/decompress.
+            load_block_memory_quota: AbsoluteOrPercentSize::Percent(10.0),
+            load_block_memory_quota_wait_timeout: ReadableDuration::secs(2),
             fd_cache_capacity: DEFAULT_FD_CACHE_CAPCITY,
             value_cache_capacity: 0.into(),
             value_cache_double_check: false,
@@ -370,6 +382,9 @@ impl Config {
             || self.compaction_old_data_ratio > 1.0
         {
             return Err("compaction-old-data-ratio must be finite and in (0.0, 1.0]".into());
+        }
+        if self.load_block_memory_quota_wait_timeout.0.is_zero() {
+            return Err("load-block-memory-quota-wait-timeout should be > 0".into());
         }
         Ok(())
     }

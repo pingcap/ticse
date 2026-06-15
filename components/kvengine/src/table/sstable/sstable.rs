@@ -3,11 +3,13 @@
 
 use std::{
     cmp::Ordering,
+    convert::TryInto,
     fmt,
     future::Future,
     ops::Deref,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use api_version::ApiV2;
@@ -16,14 +18,20 @@ use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use kvenginepb::TableCreate;
 use schema::schema::StorageClass;
-use tikv_util::sys::SysQuota;
+use tikv_util::{
+    memory::{MemoryQuota, OwnedAllocated},
+    sys::SysQuota,
+};
 use xorf::{BinaryFuse8, Filter};
 
 use super::{builder::*, iterator::TableIterator};
 use crate::{
     IoContext, WRITE_CF,
     ia::{ia_auto_file::IaAutoFile, ia_file::IaFile, types::FileSegmentIdent},
-    metrics::ENGINE_SST_CRYPT_DURATION_STATIC,
+    metrics::{
+        ENGINE_LOAD_BLOCK_MEMORY_QUOTA_WAIT_SECONDS, ENGINE_LOAD_BLOCK_MEMORY_QUOTA_WAIT_TIMEOUT,
+        ENGINE_SST_CRYPT_DURATION_STATIC,
+    },
     next_version, next_version_async,
     table::{
         file::{File, TtlCache},
@@ -338,6 +346,8 @@ pub struct SsTableCore {
     // Legacy table has key with keyspace_id prefix,
     // We need to prepend it to perform bloom filter get.
     pub keyspace_id: Option<u32>,
+    load_block_memory_quota: Arc<MemoryQuota>,
+    load_block_memory_quota_wait_timeout: Duration,
 }
 
 pub enum SsTableProperty {
@@ -414,6 +424,13 @@ impl SsTableCore {
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(smallest_buf.chunk());
         let encryption_key =
             encryption_key.map(|k| k.switch_if_header_mismatch(encryption_ver).unwrap());
+        let load_block_memory_quota = ctx
+            .load_block_memory_quota
+            .clone()
+            .unwrap_or_else(|| Arc::new(MemoryQuota::new(usize::MAX)));
+        let load_block_memory_quota_wait_timeout = ctx
+            .load_block_memory_quota_wait_timeout
+            .unwrap_or(Duration::from_secs(2));
         let core = Self {
             file,
             cache,
@@ -436,6 +453,8 @@ impl SsTableCore {
             encryption_key,
             snap_version,
             keyspace_id,
+            load_block_memory_quota,
+            load_block_memory_quota_wait_timeout,
         };
         Ok(core)
     }
@@ -612,6 +631,17 @@ impl SsTableCore {
         decryption_buf: &mut Vec<u8>,
     ) -> Result<Bytes> {
         let compression_type = self.footer.compression_type;
+        let encrypted_extra = self
+            .encryption_key
+            .as_ref()
+            .map_or(0, |key| key.encryption_block_size());
+        let compressed_quota = self
+            .reserve_load_block_quota(stage1_quota_bytes(
+                length,
+                self.encryption_key.is_some(),
+                encrypted_extra,
+            ))
+            .await?;
         if compression_type == NO_COMPRESSION {
             let mut raw_block = self.file.read(addr.curr_off as u64, length).await?;
             if let Some(encryption_key) = &self.encryption_key {
@@ -656,8 +686,19 @@ impl SsTableCore {
         let content = &buf[4..];
         match compression_type {
             LZ4_COMPRESSION => {
+                if content.len() < 4 {
+                    return Err(table::Error::InvalidFileSize);
+                }
+                let output_size = u32::from_le_bytes(
+                    content[..4]
+                        .try_into()
+                        .map_err(|_| table::Error::InvalidFileSize)?,
+                ) as usize;
+                let output_quota = self.reserve_load_block_quota(output_size).await?;
                 let block = lz4::block::decompress(content, None)
                     .table_ctx(self.file.id(), "sst.read_block.lz4_decompress")?;
+                drop(compressed_quota);
+                drop(output_quota);
                 Ok(Bytes::from(block))
             }
             ZSTD_COMPRESSION => {
@@ -667,6 +708,7 @@ impl SsTableCore {
                         content.len(),
                     ) as usize
                 };
+                let output_quota = self.reserve_load_block_quota(capacity).await?;
                 let mut block = Vec::<u8>::with_capacity(capacity);
                 unsafe {
                     let result = zstd_sys::ZSTD_decompress(
@@ -678,10 +720,47 @@ impl SsTableCore {
                     assert_eq!(zstd_sys::ZSTD_isError(result), 0u32);
                     block.set_len(capacity);
                 }
+                drop(compressed_quota);
+                drop(output_quota);
                 Ok(Bytes::from(block))
             }
             _ => panic!("unknown compression type {}", compression_type),
         }
+    }
+
+    #[maybe_async::both]
+    async fn reserve_load_block_quota(&self, size: usize) -> Result<OwnedAllocated> {
+        let start = tikv_util::time::Instant::now_coarse();
+        loop {
+            let mut guard = OwnedAllocated::new(self.load_block_memory_quota.clone());
+            if guard.alloc(size).is_ok() {
+                ENGINE_LOAD_BLOCK_MEMORY_QUOTA_WAIT_SECONDS
+                    .observe(start.saturating_elapsed().as_secs_f64());
+                return Ok(guard);
+            }
+            let elapsed = start.saturating_elapsed();
+            let remaining = self
+                .load_block_memory_quota_wait_timeout
+                .saturating_sub(elapsed);
+            if remaining.is_zero() {
+                ENGINE_LOAD_BLOCK_MEMORY_QUOTA_WAIT_TIMEOUT.inc();
+                ENGINE_LOAD_BLOCK_MEMORY_QUOTA_WAIT_SECONDS.observe(elapsed.as_secs_f64());
+                return Err(table::Error::MemoryLimitExceeded {
+                    requested_size: size as u64,
+                    waited_ms: elapsed.as_millis() as u64,
+                });
+            }
+            let sleep = std::cmp::min(Duration::from_millis(10), remaining);
+            Self::sleep_for_load_block_quota(sleep).await;
+        }
+    }
+
+    fn sleep_for_load_block_quota(duration: Duration) {
+        std::thread::sleep(duration);
+    }
+
+    async fn sleep_for_load_block_quota_async(duration: Duration) {
+        tokio::time::sleep(duration).await;
     }
 
     #[maybe_async::both]
@@ -860,6 +939,14 @@ impl SsTableCore {
         table_create.set_level(lvl as u32);
         table_create.set_meta_offset(self.meta_offset());
         table_create
+    }
+}
+
+fn stage1_quota_bytes(length: usize, encrypted: bool, encrypted_extra: usize) -> usize {
+    if encrypted {
+        length.saturating_mul(2).saturating_add(encrypted_extra)
+    } else {
+        length
     }
 }
 
@@ -1279,6 +1366,8 @@ pub fn new_filename(id: u64, dir: &Path) -> PathBuf {
 pub struct NewSsTableCtx {
     // Input
     pub(crate) tiny_meta: Option<SstTinyMeta>,
+    pub(crate) load_block_memory_quota: Option<Arc<MemoryQuota>>,
+    pub(crate) load_block_memory_quota_wait_timeout: Option<Duration>,
 
     // Output
     pub(crate) footer_and_properties_data: Option<(Footer, Bytes)>,
@@ -2024,5 +2113,44 @@ mod tests {
             BlockCache::new(cfg.block_cache_type, 1024, 16),
             BlockCache::Quick(_)
         ));
+    }
+
+    #[maybe_async::test]
+    async fn test_load_block_respects_memory_quota_timeout() {
+        let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut sst_builder = new_table_builder_for_test(sst_fid);
+        for (k, v) in generate_key_values("quota", 8) {
+            let value_buf = Value::encode_buf(0u8, &[0], 0, v.as_bytes());
+            let value = &mut Value::decode(value_buf.as_slice());
+            sst_builder
+                .add(InnerKey::from_inner_buf(k.as_bytes()), value, None)
+                .unwrap();
+        }
+
+        let mut buf = Vec::with_capacity(sst_builder.estimated_size());
+        sst_builder.finish(0, &mut buf).unwrap();
+        let sst_file = Arc::new(file::InMemFile::new(sst_fid, buf.into()).await);
+        let quota = Arc::new(MemoryQuota::new(1));
+        let mut ctx = NewSsTableCtx {
+            load_block_memory_quota: Some(quota),
+            load_block_memory_quota_wait_timeout: Some(Duration::from_millis(1)),
+            ..Default::default()
+        };
+        let table = SsTable::new_with_ctx(sst_file, new_test_cache(), None, &mut ctx).unwrap();
+        let idx = table.load_index();
+
+        let mut block_buf = vec![];
+        let mut decryption_buf = vec![];
+        let err = table
+            .load_block(&idx, 0, &mut block_buf, &mut decryption_buf, false)
+            .await
+            .unwrap_err();
+
+        match err {
+            table::Error::MemoryLimitExceeded { requested_size, .. } => {
+                assert!(requested_size > 1);
+            }
+            other => panic!("expected MemoryLimitExceeded, got {:?}", other),
+        }
     }
 }

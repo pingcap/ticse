@@ -28,7 +28,9 @@ use fslock;
 use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{
-    HandyRwLock, box_err, mpsc,
+    HandyRwLock, box_err,
+    memory::MemoryQuota,
+    mpsc,
     rolling_retriever::RollingRetriever,
     spawn_anonymous_thread_with,
     sys::{disk, thread::StdThreadBuildWrapper},
@@ -149,6 +151,8 @@ impl Engine {
         };
         let columnar_meta_cache =
             ColumnarMetaCache::new(config.columnar_meta_cache_capacity.as_memory_size());
+        let load_block_memory_quota =
+            Arc::new(MemoryQuota::new(opts.load_block_memory_quota as usize));
         let (flush_tx, flush_rx) = mpsc::unbounded();
         let (compact_tx, compact_rx) = mpsc::unbounded();
         let (free_tx, free_rx) = mpsc::unbounded();
@@ -220,6 +224,7 @@ impl Engine {
             ia_ctx,
             schema_files: Arc::new(DashMap::new()),
             dfs_load_limiter,
+            load_block_memory_quota,
             available_space_bytes: AtomicU64::new(u64::MAX),
             worker_handles: Default::default(),
             meta_pack_scheduler: recoverer.meta_pack_scheduler().cloned(),
@@ -500,6 +505,7 @@ pub struct EngineCore {
     pub(crate) files_in_blacklist: Arc<HashSet<u64>>,
     pub(crate) schema_files: Arc<DashMap<u64, SchemaFile>>,
     pub(crate) dfs_load_limiter: DfsLoadLimiter,
+    pub(crate) load_block_memory_quota: Arc<MemoryQuota>,
     pub(crate) meta_pack_scheduler: Option<MetaPackScheduler>,
     pub(crate) available_space_bytes: AtomicU64, // Set during store usage update.
     pub(crate) worker_handles: Mutex<Vec<thread::JoinHandle<()>>>,

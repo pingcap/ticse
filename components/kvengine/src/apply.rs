@@ -127,6 +127,8 @@ impl ChangeSet {
         file: Arc<dyn File>,
         meta: &FileMeta,
         cache: BlockCache,
+        load_block_memory_quota: Option<Arc<tikv_util::memory::MemoryQuota>>,
+        load_block_memory_quota_wait_timeout: Option<std::time::Duration>,
         vector_index_cache: Option<VectorIndexCache>, // For vector index file.
         columnar_file_cache: Option<ColumnarFileCache>,
         fts_cache: FtsCache,
@@ -143,6 +145,8 @@ impl ChangeSet {
                 } else {
                     let mut ctx = NewSsTableCtx {
                         tiny_meta: tiny_meta.into_sst(),
+                        load_block_memory_quota,
+                        load_block_memory_quota_wait_timeout,
                         ..Default::default()
                     };
                     let ln_table = SsTable::new_with_ctx(file, cache, encryption_key, &mut ctx)?;
