@@ -301,6 +301,11 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceReader<R> {
     }
 
     #[inline]
+    fn get_remote_segment_stats(&self) -> crate::table::Result<(usize, usize)> {
+        self.inner_reader.get_remote_segment_stats()
+    }
+
+    #[inline]
     async fn try_read_block(
         &mut self,
         block: &mut Block,
@@ -311,6 +316,11 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceReader<R> {
         } else {
             self.read_no_score(block, limit).await
         }
+    }
+
+    #[inline]
+    fn runtime_stats(&self) -> crate::table::columnar::ColumnarRuntimeStats {
+        self.inner_reader.runtime_stats()
     }
 }
 
