@@ -362,30 +362,6 @@ impl Delegate {
         match &mut self.lock_tracker {
             LockTracker::Pending => unreachable!(),
             LockTracker::Preparing(locks) => {
-                if let Some(existing) = locks.iter_mut().rfind(|lock| match lock {
-                    PendingLock::Track {
-                        key: pending_key, ..
-                    }
-                    | PendingLock::Untrack {
-                        key: pending_key, ..
-                    } => pending_key == &key,
-                }) {
-                    match existing {
-                        PendingLock::Track {
-                            start_ts: pending, ..
-                        } if pending.ts == start_ts.ts => {
-                            *pending = start_ts;
-                            return Ok(0);
-                        }
-                        PendingLock::Untrack {
-                            start_ts: pending, ..
-                        } if *pending == start_ts.ts => {
-                            *existing = PendingLock::Track { key, start_ts };
-                            return Ok(0);
-                        }
-                        _ => {}
-                    }
-                }
                 self.memory_quota.alloc(bytes)?;
                 CDC_PENDING_BYTES_GAUGE.add(bytes as _);
                 locks.push(PendingLock::Track { key, start_ts });
@@ -412,32 +388,6 @@ impl Delegate {
         match &mut self.lock_tracker {
             LockTracker::Pending => unreachable!(),
             LockTracker::Preparing(locks) => {
-                if let Some(pos) = locks.iter().rposition(|lock| match lock {
-                    PendingLock::Track {
-                        key: pending_key, ..
-                    }
-                    | PendingLock::Untrack {
-                        key: pending_key, ..
-                    } => pending_key == &key,
-                }) {
-                    match &locks[pos] {
-                        PendingLock::Track {
-                            start_ts: pending, ..
-                        } if pending.ts == start_ts => {
-                            let old = locks.remove(pos);
-                            let bytes = old.approximate_heap_size();
-                            self.memory_quota.free(bytes);
-                            CDC_PENDING_BYTES_GAUGE.sub(bytes as _);
-                            return Ok(0);
-                        }
-                        PendingLock::Untrack {
-                            start_ts: pending, ..
-                        } if *pending == start_ts => {
-                            return Ok(0);
-                        }
-                        _ => {}
-                    }
-                }
                 let bytes = key.approximate_heap_size();
                 self.memory_quota.alloc(bytes)?;
                 CDC_PENDING_BYTES_GAUGE.add(bytes as _);
@@ -484,8 +434,9 @@ impl Delegate {
                     BTreeMapEntry::Vacant(x) => {
                         x.insert(start_ts);
                     }
-                    BTreeMapEntry::Occupied(x) => {
+                    BTreeMapEntry::Occupied(mut x) => {
                         assert_eq!(x.get().ts, start_ts.ts);
+                        x.insert(start_ts);
                     }
                 },
                 PendingLock::Untrack { key, start_ts } => {
@@ -2280,7 +2231,7 @@ mod tests {
                 .unwrap(),
             0
         );
-        assert_eq!(quota.in_use(), after_first_track);
+        assert_eq!(quota.in_use(), after_first_track * 2);
 
         delegate
             .finish_prepare_lock_tracker(Default::default(), BTreeMap::default())
