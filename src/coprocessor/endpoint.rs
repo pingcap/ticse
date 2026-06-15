@@ -91,7 +91,8 @@ use crate::{
         keyspace_cpu::report_keyspace_cpu_time,
         metrics::*,
         remote_dispatcher::{
-            RemoteContext, RemoteRequest, RemoteThenLocalFallbackDagHandler,
+            FallbackAdmission, FallbackAdmissionFuture, FallbackLocalAdmission, RemoteContext,
+            RemoteRequest, RemoteThenLocalFallbackDagHandler,
             estimate_remote_dag_dispatch_extra_bytes, estimate_remote_db9_dispatch_extra_bytes,
             remote_cop_request_tag, try_remote_dag_handler, try_remote_db9_handler,
             unsupported_remote_db9_request_reason,
@@ -868,14 +869,12 @@ impl<E: Engine> Endpoint<E> {
                     0 => None,
                     i => Some(i),
                 };
-                if !is_streaming {
-                    remote_dispatch_precharge_bytes = estimate_remote_dag_dispatch_extra_bytes(
-                        &dag,
-                        &req_ctx,
-                        remote_ctx.as_ref(),
-                        paging_size,
-                    );
-                }
+                remote_dispatch_precharge_bytes = estimate_remote_dag_dispatch_extra_bytes(
+                    &dag,
+                    &req_ctx,
+                    remote_ctx.as_ref(),
+                    paging_size,
+                );
                 let region_info_accessor = self.region_info_accessor.clone();
                 let concurrency_manager = self.concurrency_manager.clone();
                 let fallback_read_limiter = self.read_limiter.clone();
@@ -892,17 +891,13 @@ impl<E: Engine> Endpoint<E> {
                         })
                         .unwrap_or_default();
                 builder = Box::new(move |snap, req_ctx| {
-                    let remote_handler = if is_streaming {
-                        None
-                    } else {
-                        try_remote_dag_handler(
-                            snap.get_kvengine_snap(),
-                            &dag,
-                            req_ctx,
-                            remote_ctx,
-                            paging_size,
-                        )
-                    };
+                    let remote_handler = try_remote_dag_handler(
+                        snap.get_kvengine_snap(),
+                        &dag,
+                        req_ctx,
+                        remote_ctx,
+                        paging_size,
+                    );
                     let remote_tag = snap
                         .get_kvengine_snap()
                         .map(|snap| remote_cop_request_tag(snap, req_ctx))
@@ -954,59 +949,14 @@ impl<E: Engine> Endpoint<E> {
                             // it as a local request.
                             tracker.req_info.is_remote = true;
                         });
-                        let fallback_admission = fallback_resource_enabled.then(|| {
-                            let read_limiter = fallback_read_limiter.clone();
-                            let keyspace_read_limiter = read_limiter
-                                .as_ref()
-                                .and_then(|limiter| limiter.get_limiter(req_ctx.context.keyspace_id));
-                            let req_ctx = req_ctx.clone();
-                            let resource_publisher = fallback_resource_publisher.clone();
-                            Box::new(move || {
-                                let read_limiter = read_limiter.clone();
-                                let keyspace_read_limiter = keyspace_read_limiter.clone();
-                                let req_ctx = req_ctx.clone();
-                                let resource_publisher = resource_publisher.clone();
-                                Box::pin(async move {
-                                    let (handle, estimated_cpu_us_opt) =
-                                        if let Some(read_limiter) = read_limiter.as_ref() {
-                                            Self::allocate_dag_cpu_tokens(
-                                                &req_ctx,
-                                                read_limiter,
-                                                keyspace_read_limiter.as_ref(),
-                                                fallback_resource_dry_run,
-                                                fallback_resource_debug,
-                                                req_ctx.context.get_priority(),
-                                            )
-                                            .await?
-                                        } else {
-                                            (None, None)
-                                        };
-
-                                    Ok(handle.map(|cpu_token_handle| {
-                                        crate::coprocessor::remote_dispatcher::FallbackLocalAdmission {
-                                            cpu_token_handle,
-                                            keyspace_id: req_ctx.context.keyspace_id,
-                                            region_id: req_ctx.context.region_id,
-                                            peer: req_ctx.context.peer.clone().into_option(),
-                                            estimated_cpu_us: estimated_cpu_us_opt,
-                                            is_low_priority_dag: read_limiter.as_ref().is_some_and(
-                                                |limiter| {
-                                                    is_low_priority_dag_request(
-                                                        limiter,
-                                                        RequestType::CoprocessorDag,
-                                                        req_ctx.context.get_priority(),
-                                                    )
-                                                },
-                                            ),
-                                            resource_publisher: resource_publisher.clone(),
-                                            resource_debug: fallback_resource_debug,
-                                        }
-                                    }))
-                                })
-                                    as crate::coprocessor::remote_dispatcher::FallbackAdmissionFuture
-                            })
-                                as crate::coprocessor::remote_dispatcher::FallbackAdmission
-                        });
+                        let fallback_admission = Self::build_dag_fallback_admission(
+                            req_ctx,
+                            fallback_read_limiter.clone(),
+                            fallback_resource_publisher.clone(),
+                            fallback_resource_enabled,
+                            fallback_resource_dry_run,
+                            fallback_resource_debug,
+                        );
                         return Ok(RemoteThenLocalFallbackDagHandler::new(
                             handler,
                             Box::new(local_builder),
@@ -1255,6 +1205,59 @@ impl<E: Engine> Endpoint<E> {
             Self::add_ranges_to_snap_context(req_ctx, &mut snap_ctx);
         }
         kv::snapshot(engine, snap_ctx).map_err(Error::from)
+    }
+
+    fn build_dag_fallback_admission(
+        req_ctx: &ReqContext,
+        read_limiter: Option<ReadLimiter>,
+        resource_publisher: Option<Arc<dyn ResourcePublisher>>,
+        resource_enabled: bool,
+        resource_dry_run: bool,
+        resource_debug: bool,
+    ) -> Option<FallbackAdmission> {
+        if !resource_enabled {
+            return None;
+        }
+
+        let keyspace_read_limiter = read_limiter
+            .as_ref()
+            .and_then(|limiter| limiter.get_limiter(req_ctx.context.keyspace_id));
+        let req_ctx = req_ctx.clone();
+        Some(Box::new(move || {
+            Box::pin(async move {
+                let (handle, estimated_cpu_us_opt) =
+                    if let Some(read_limiter) = read_limiter.as_ref() {
+                        Self::allocate_dag_cpu_tokens(
+                            &req_ctx,
+                            read_limiter,
+                            keyspace_read_limiter.as_ref(),
+                            resource_dry_run,
+                            resource_debug,
+                            req_ctx.context.get_priority(),
+                        )
+                        .await?
+                    } else {
+                        (None, None)
+                    };
+
+                Ok(handle.map(|cpu_token_handle| FallbackLocalAdmission {
+                    cpu_token_handle,
+                    keyspace_id: req_ctx.context.keyspace_id,
+                    region_id: req_ctx.context.region_id,
+                    peer: req_ctx.context.peer.clone().into_option(),
+                    estimated_cpu_us: estimated_cpu_us_opt,
+                    is_low_priority_dag: read_limiter.as_ref().is_some_and(|limiter| {
+                        is_low_priority_dag_request(
+                            limiter,
+                            RequestType::CoprocessorDag,
+                            req_ctx.context.get_priority(),
+                        )
+                    }),
+                    resource_publisher,
+                    resource_debug,
+                }))
+            }) as FallbackAdmissionFuture
+        }))
     }
 
     #[inline]

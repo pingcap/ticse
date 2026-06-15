@@ -848,11 +848,6 @@ impl RemoteThenLocalFallbackDagHandler {
 #[async_trait]
 impl RequestHandler for RemoteThenLocalFallbackDagHandler {
     async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
-        if let Some(local) = self.local.as_mut() {
-            Self::set_tracker_is_remote(false);
-            return local.handle_request().await;
-        }
-
         match self.remote.handle_request().await {
             Ok(resp) => Ok(resp),
             Err(err @ Error::RemoteNetwork(_) | err @ Error::RemoteServiceUnavailable(_)) => {
@@ -868,12 +863,6 @@ impl RequestHandler for RemoteThenLocalFallbackDagHandler {
             }
             Err(err) => Err(err),
         }
-    }
-
-    async fn handle_streaming_request(&mut self) -> Result<(Option<Response>, bool)> {
-        Self::set_tracker_is_remote(false);
-        let local = self.build_local()?;
-        local.handle_streaming_request().await
     }
 
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
@@ -1389,7 +1378,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_remote_then_local_fallback_caches_local() {
+    async fn test_remote_then_local_fallback_builds_local_on_network_error() {
         let remote_calls = Arc::new(AtomicUsize::new(0));
         let local_builds = Arc::new(AtomicUsize::new(0));
         let local_calls = Arc::new(AtomicUsize::new(0));
@@ -1418,11 +1407,6 @@ mod tests {
         assert_eq!(remote_calls.load(Ordering::SeqCst), 1);
         assert_eq!(local_builds.load(Ordering::SeqCst), 1);
         assert_eq!(local_calls.load(Ordering::SeqCst), 1);
-
-        handler.handle_request().await.unwrap();
-        assert_eq!(remote_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(local_builds.load(Ordering::SeqCst), 1);
-        assert_eq!(local_calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -1455,38 +1439,6 @@ mod tests {
 
         assert_eq!(remote_calls.load(Ordering::SeqCst), 1);
         assert_eq!(local_builds.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn test_remote_then_local_fallback_streaming_always_local() {
-        let remote_calls = Arc::new(AtomicUsize::new(0));
-        let local_builds = Arc::new(AtomicUsize::new(0));
-        let local_calls = Arc::new(AtomicUsize::new(0));
-
-        let remote = Box::new(OkRequestHandler {
-            calls: remote_calls.clone(),
-        });
-        let local_builder = {
-            let local_builds = local_builds.clone();
-            let local_calls = local_calls.clone();
-            Box::new(move || {
-                local_builds.fetch_add(1, Ordering::SeqCst);
-                Ok(Box::new(OkRequestHandler { calls: local_calls }) as _)
-            })
-        };
-
-        let mut handler = RemoteThenLocalFallbackDagHandler::new(
-            remote,
-            local_builder,
-            None,
-            "ks1:1:1:1".to_owned(),
-        );
-        handler.handle_streaming_request().await.unwrap();
-        handler.handle_streaming_request().await.unwrap();
-
-        assert_eq!(remote_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(local_builds.load(Ordering::SeqCst), 1);
-        assert_eq!(local_calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
