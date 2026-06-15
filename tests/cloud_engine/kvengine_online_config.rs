@@ -76,37 +76,35 @@ fn test_kvengine_online_config_via_http() {
     let cfg = get_config(status_addr.clone());
     assert_eq!(cfg["kvengine"]["remote-worker-addr"], "");
 
-    // Update the remaining online fields.
-    update_config(
-        status_addr.clone(),
-        "kvengine.remote-coprocessor-addr",
-        "http://cop:3",
-    );
-    update_config(
-        status_addr.clone(),
-        "kvengine.remote-coprocessor-min-blocks-size",
-        "4096",
-    );
-    update_config(
-        status_addr.clone(),
-        "kvengine.remote-coprocessor-num-ranges",
-        "16",
-    );
-    update_config(
-        status_addr.clone(),
-        "kvengine.remote-coprocessor-min-process-duration",
-        "500ms",
-    );
-    update_config(
-        status_addr.clone(),
-        "kvengine.compaction-old-data-ratio",
-        "0.5",
-    );
-    update_config(
-        status_addr.clone(),
-        "kvengine.compaction-old-data-size",
-        "128MB",
-    );
+    // Update the remaining online fields. Order matters: each coupled
+    // threshold (force >= min/num, idle < busy) must be valid when applied.
+    for (key, value) in [
+        ("kvengine.remote-coprocessor-addr", "http://cop:3"),
+        ("kvengine.remote-coprocessor-min-blocks-size", "4096"),
+        ("kvengine.remote-coprocessor-num-ranges", "16"),
+        ("kvengine.remote-coprocessor-min-process-duration", "500ms"),
+        ("kvengine.compaction-old-data-ratio", "0.5"),
+        ("kvengine.compaction-old-data-size", "128MB"),
+        ("kvengine.remote-coprocessor-load-aware", "true"),
+        (
+            "kvengine.remote-coprocessor-load-aware-idle-threshold",
+            "0.25",
+        ),
+        (
+            "kvengine.remote-coprocessor-load-aware-busy-threshold",
+            "0.75",
+        ),
+        (
+            "kvengine.remote-coprocessor-load-aware-force-blocks-size",
+            "8192",
+        ),
+        (
+            "kvengine.remote-coprocessor-load-aware-force-num-ranges",
+            "32",
+        ),
+    ] {
+        update_config(status_addr.clone(), key, value);
+    }
     let cfg = get_config(status_addr);
     assert_eq!(cfg["kvengine"]["remote-coprocessor-addr"], "http://cop:3");
     assert_eq!(cfg["kvengine"]["remote-coprocessor-min-blocks-size"], 4096);
@@ -117,6 +115,23 @@ fn test_kvengine_online_config_via_http() {
     );
     assert_eq!(cfg["kvengine"]["compaction-old-data-ratio"], 0.5);
     assert_eq!(cfg["kvengine"]["compaction-old-data-size"], "128MiB");
+    assert_eq!(cfg["kvengine"]["remote-coprocessor-load-aware"], true);
+    assert_eq!(
+        cfg["kvengine"]["remote-coprocessor-load-aware-idle-threshold"],
+        0.25
+    );
+    assert_eq!(
+        cfg["kvengine"]["remote-coprocessor-load-aware-busy-threshold"],
+        0.75
+    );
+    assert_eq!(
+        cfg["kvengine"]["remote-coprocessor-load-aware-force-blocks-size"],
+        8192
+    );
+    assert_eq!(
+        cfg["kvengine"]["remote-coprocessor-load-aware-force-num-ranges"],
+        32
+    );
     let opts = &cluster.get_kvengine(node_id).opts;
     assert_eq!(opts.compaction_old_data_ratio(), 0.5);
     assert_eq!(opts.compaction_old_data_size(), 128 << 20);
