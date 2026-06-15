@@ -94,6 +94,17 @@ fn map_remote_http_error(status: StatusCode, msg: String) -> Error {
     }
 }
 
+fn should_fallback_to_local(err: &Error) -> bool {
+    // Local fallback is only for remote transport failures where TiKV cannot
+    // get a complete response from the cop-worker, for example connection
+    // refused, connection reset, or network unreachable.
+    //
+    // HTTP status codes are explicitly not fallback signals. 429/503 usually
+    // mean cop-worker overload or autoscaling delay, and other 5xx responses
+    // mean the request reached the worker but failed remotely.
+    matches!(err, Error::RemoteNetwork(_))
+}
+
 pub(crate) fn remote_cop_request_tag(snap: &SnapAccess, req_ctx: &ReqContext) -> String {
     format!(
         "ks{}:{}:{}:{}",
@@ -850,10 +861,10 @@ impl RequestHandler for RemoteThenLocalFallbackDagHandler {
     async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
         match self.remote.handle_request().await {
             Ok(resp) => Ok(resp),
-            Err(err @ Error::RemoteNetwork(_) | err @ Error::RemoteServiceUnavailable(_)) => {
+            Err(err) if should_fallback_to_local(&err) => {
                 Self::set_tracker_is_remote(false);
                 warn!(
-                    "{} remote cop-worker offload failed; fall back to local",
+                    "{} remote cop-worker is unreachable; fall back to local",
                     self.remote_tag;
                     "err" => ?err
                 );
@@ -1410,13 +1421,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_remote_then_local_fallback_passthrough_other_error() {
+    async fn test_remote_then_local_fallback_passthrough_service_unavailable() {
         let remote_calls = Arc::new(AtomicUsize::new(0));
         let local_builds = Arc::new(AtomicUsize::new(0));
 
         let remote = Box::new(ErrRequestHandler {
             calls: remote_calls.clone(),
-            err: Error::Other("mock other error".to_string()),
+            err: Error::RemoteServiceUnavailable("mock overload".to_string()),
         });
         let local_builder = {
             let local_builds = local_builds.clone();
@@ -1435,10 +1446,23 @@ mod tests {
             "ks1:1:1:1".to_owned(),
         );
         let err = handler.handle_request().await.unwrap_err();
-        assert!(matches!(err, Error::Other(_)));
+        assert!(matches!(err, Error::RemoteServiceUnavailable(_)));
 
         assert_eq!(remote_calls.load(Ordering::SeqCst), 1);
         assert_eq!(local_builds.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_should_fallback_to_local_only_on_network_error() {
+        assert!(should_fallback_to_local(&Error::RemoteNetwork(
+            "connection reset".to_owned()
+        )));
+        assert!(!should_fallback_to_local(&Error::RemoteServiceUnavailable(
+            "queue full".to_owned()
+        )));
+        assert!(!should_fallback_to_local(&Error::Other(
+            "remote execution failed".to_owned()
+        )));
     }
 
     #[test]
