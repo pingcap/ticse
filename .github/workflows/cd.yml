@@ -86,6 +86,7 @@ jobs:
             GIT_HASH=${{ github.sha }}
             GIT_BRANCH=${{ github.ref }}
             GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}
+            ENABLE_FEATURES=api-v3-only
           tags: |
             hub.pingcap.net/sunxiaoguang/serverless/tikv:${{ github.sha }}-arm64
   build-amd64:
@@ -116,6 +117,7 @@ jobs:
             GIT_HASH=${{ github.sha }}
             GIT_BRANCH=${{ github.ref }}
             GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}
+            ENABLE_FEATURES=api-v3-only
           tags: |
             hub.pingcap.net/sunxiaoguang/serverless/tikv:${{ github.sha }}-amd64
   multi-arch:
