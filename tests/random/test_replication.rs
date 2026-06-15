@@ -33,11 +33,11 @@ use crate::{test_tidb::*, *};
 const TEST_DURATION: Duration = Duration::from_secs(120);
 const LOCAL_TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(90);
 
+const KEYSPACE_COUNT: usize = 1;
 const KEYSPACE_ID: u32 = 1;
 
 // Interval for TiCDC to generate sync points.
-// Depends on CSE branch https://github.com/pingcap/tiflow/pull/12354.
-const SYNC_POINT_INTERVAL: Duration = Duration::from_secs(5);
+const SYNC_POINT_INTERVAL: Duration = Duration::from_secs(30);
 
 // Wait up to WAIT_SYNC_TIMEOUT for replication to sync to current timestamp.
 const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(300);
@@ -76,16 +76,22 @@ fn test_random_replication() {
     // Start local provider in advance.
     let rep_dir_copy = rep_dir.clone();
     let rep_log_level = switches.rep_log_level.clone();
+    let rep_cdc_newarch = switches.rep_cdc_newarch;
     let local_provider_task = runtime.spawn_blocking(move || {
-        let mut local_provider =
-            LocalProvider::new(KEYSPACE_ID, rep_dir_copy, 6000, rep_log_level, false);
+        let mut local_provider = LocalProvider::new(
+            KEYSPACE_ID,
+            rep_dir_copy,
+            6000,
+            rep_log_level,
+            rep_cdc_newarch,
+        );
         local_provider.start(LOCAL_TIDB_HEALTHY_TIMEOUT);
         local_provider
     });
 
     let (_temp_dir, oss, dfs_conf) = prepare_dfs("oss_");
     let security_conf = new_security_config();
-    let tc = prepare_tidb_cluster(&security_conf, &switches);
+    let tc = prepare_tidb_cluster(&security_conf, &switches, KEYSPACE_COUNT);
     let mut cluster = prepare_cluster(
         &dfs_conf,
         &security_conf,
@@ -97,7 +103,14 @@ fn test_random_replication() {
     let keyspace_manager = cluster.keyspace_manager().clone();
 
     let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
-    start_components(&tc, tikv_worker_addr, &switches, &dfs_conf, &runtime);
+    start_components(
+        &tc,
+        tikv_worker_addr,
+        &switches,
+        &dfs_conf,
+        &runtime,
+        KEYSPACE_COUNT,
+    );
 
     let pd_client = cluster.get_pure_pd_client();
     let client = cluster.new_client();
@@ -257,11 +270,16 @@ fn test_random_replication() {
         replica_config: ChangefeedReplicaConfig {
             enable_sync_point: true,
             sync_point_interval: format!("{}s", SYNC_POINT_INTERVAL.as_secs()),
+            ignore_ineligible_table: Some(true),
             ..Default::default()
         },
     };
     let add_task_body = serde_json::to_string(&task_params).unwrap();
-    let add_task_tolerated_errs = ["replication worker not ready", "start_ts too large"];
+    let add_task_tolerated_errs = [
+        "replication worker not ready",
+        "start_ts too large",
+        "coordinator is not fully initialized, wait a moment",
+    ];
     let resp = must_wait_result(
         || {
             // Wait for replication worker to initialize (recover from backup).
@@ -311,6 +329,7 @@ fn test_random_replication() {
         upstream,
         downstream,
         check_tables,
+        None,
         SYNC_POINT_INTERVAL,
         switches.rep_log_level.clone(),
     );

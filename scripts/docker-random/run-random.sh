@@ -56,6 +56,9 @@ ENABLE_BLOB=0
 
 TIDB_NEXT_GEN=0
 REP_LOG_LEVEL="info"
+REP_LAZY_LOAD_SHARDS_RATIO=0.5
+REP_CDC_NEWARCH=0
+CDC_KEYSPACE_COUNT=2
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -158,6 +161,17 @@ while [ $# -gt 0 ]; do
     --rep-debug-log)
         REP_LOG_LEVEL="debug"
         ;;
+    --rep-lazy-load-shards-ratio)
+        REP_LAZY_LOAD_SHARDS_RATIO="$2"
+        shift
+        ;;
+    --rep-cdc-newarch)
+        REP_CDC_NEWARCH=1
+        ;;
+    --cdc-keyspace-count)
+        CDC_KEYSPACE_COUNT="$2"
+        shift
+        ;;
     --serverless)
         FOR_SERVERLESS="$2"
         shift
@@ -210,6 +224,9 @@ export ENABLE_COLUMNAR_FULLTEXT_WORKLOAD
 export ENABLE_BLOB
 export TIDB_NEXT_GEN
 export REP_LOG_LEVEL
+export REP_LAZY_LOAD_SHARDS_RATIO
+export REP_CDC_NEWARCH
+export CDC_KEYSPACE_COUNT
 
 mkdir -p "$LOG_PATH"/logs "$LOG_PATH"/error-logs
 for i in $(seq -w 1 100000); do
@@ -228,7 +245,7 @@ for i in $(seq -w 1 100000); do
     export TEST_ID="$i"
     /random/random-bin test_random_"$TESTNAME" --nocapture >"$LOG" 2>&1 || true
 
-    if [[ "$TESTNAME" =~ ^with_tidb|upgrade|replication|pd_meta_watch_cache$ ]]; then
+    if [[ "$TESTNAME" =~ ^(with_tidb|upgrade|replication|cdc|pd_meta_watch_cache)$ ]]; then
         pkill -9 -f "/tidb-server" || true
         pkill -9 -f "/pd-server" || true
         pkill -9 -f "/tikv-server" || true
@@ -255,12 +272,14 @@ for i in $(seq -w 1 100000); do
             chmod +r "$TMPDIR"/tc*/*.log || true
             cp "$TMPDIR"/tc*/*.log "$TMPDIR"/tc*/*.toml "$CLUSTER_LOGS" || true
         fi
-        if compgen -G "$TMPDIR/rep*" >/dev/null; then
-            chmod +r "$TMPDIR"/rep*/*.log || true
-            cp "$TMPDIR"/rep*/*.log "$TMPDIR"/rep*/*.toml "$CLUSTER_LOGS" || true
-            chmod +r "$TMPDIR"/rep*/sync_diff/output/*.log || true
-            cp -r "$TMPDIR"/rep*/sync_diff "$CLUSTER_LOGS" || true
-        fi
+        for prefix in rep cdc; do
+            if compgen -G "$TMPDIR/${prefix}*" >/dev/null; then
+                chmod +r "$TMPDIR"/"$prefix"*/*.log || true
+                cp "$TMPDIR"/"$prefix"*/*.log "$TMPDIR"/"$prefix"*/*.toml "$CLUSTER_LOGS" || true
+                chmod +r "$TMPDIR"/"$prefix"*/sync_diff*/output/*.log || true
+                cp -r "$TMPDIR"/"$prefix"*/sync_diff* "$CLUSTER_LOGS" || true
+            fi
+        done
 
         mv "$LOG" "$LOG_PATH"/error-logs/
         if [ "$KEEP_TMP_ON_ERROR" -ne 1 ]; then

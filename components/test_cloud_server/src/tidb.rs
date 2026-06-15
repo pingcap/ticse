@@ -419,11 +419,9 @@ impl TidbServers {
         };
         let mut config = TidbConfig {
             keyspace_name: keyspace_name_by_idx(idx),
-            enable_safe_point_v2: true,
             force_enable_fulltext_index: true,
             cse: CseConfig {
                 columnar_store_type,
-                enable_region_client: false,
             },
             ..Default::default()
         };
@@ -804,8 +802,7 @@ struct TsoSvcStatus {
 #[serde(rename_all = "kebab-case")]
 struct TidbConfig {
     keyspace_name: String,
-    split_table: bool,          // Set to false.
-    enable_safe_point_v2: bool, // Deprecated since v7.5
+    split_table: bool, // Set to false.
     disaggregated_tiflash: bool,
     force_enable_fulltext_index: bool,
     use_autoscaler: bool,
@@ -825,7 +822,6 @@ struct TidbConfigSecurity {
 #[serde(rename_all = "kebab-case")]
 struct CseConfig {
     columnar_store_type: String,
-    enable_region_client: bool,
 }
 
 #[derive(Serialize)]
