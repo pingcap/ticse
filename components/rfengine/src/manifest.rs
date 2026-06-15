@@ -265,8 +265,25 @@ impl Manifest {
                 let file = peer_meta.files.pop_front().unwrap();
                 let filename = raft_log_file_name(dir, peer_id, file.first_index, file.last_index);
                 if filename.exists() {
+                    #[cfg(feature = "failpoints")]
+                    fail::fail_point!("rfengine::truncate_files::after_exists_check");
                     let region_id = peer_meta.region_id;
-                    let file_size = fs::metadata(filename.as_path()).unwrap().len();
+                    // Transient I/O errors (disk jitter, cloud storage timeout)
+                    // can make metadata() fail even though the file exists.
+                    // metadata() is only used for RFENGINE_RLOG_GC_SIZE
+                    // accounting, so this degrades metrics accuracy but does
+                    // not affect truncation correctness. remove_file() below is
+                    // the correctness-impacting operation, so keep this as a
+                    // warning and still proceed with deletion.
+                    let file_size = fs::metadata(filename.as_path())
+                        .map(|m| m.len())
+                        .unwrap_or_else(|e| {
+                            warn!(
+                                "{}:{} failed to get rlog file size {:?}: {:?}",
+                                engine_id, region_id, filename, e
+                            );
+                            0
+                        });
                     if let Err(err) = fs::remove_file(filename.as_path()) {
                         error!(
                             "{}:{} failed to remove rlog file {:?}, {:?}",
@@ -436,7 +453,79 @@ pub(crate) fn rlog_by_entry_index(files: &VecDeque<PeerFile>, idx: u64) -> Optio
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "failpoints")]
+    use std::time::Duration;
+
     use super::*;
+
+    // Verify truncate_files does not panic when fs::metadata() fails with
+    // an I/O error. In production, transient disk jitter or cloud storage
+    // timeout can cause metadata() to fail on a file that exists.
+    //
+    // State surgery: we delete the file between exists() and metadata() to
+    // trigger the error path. This is state-equivalent only — the real
+    // production fault is a transient I/O error, not file deletion.
+    //
+    // T1: Set up manifest with a truncatable peer file, create rlog on disk
+    // T2: Pause after exists() returns true
+    // T3: Delete the file to make metadata() fail (state surgery)
+    // T4: Resume, metadata() returns error, handled without panic
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn test_truncate_files_no_panic_on_metadata_io_error() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+
+        // T1
+        let engine_id = Arc::new(AtomicU64::new(1));
+        let mut manifest = Manifest::open(tmp_path, engine_id).unwrap();
+
+        let peer_id = 1u64;
+        let mut peer_meta = PeerMetaFiles::new(100);
+        peer_meta.truncated_idx = 10;
+        peer_meta.files.push_back(PeerFile::new(1, 1, 5, 1));
+        let filename = raft_log_file_name(tmp_path, peer_id, 1, 5);
+        fs::write(&filename, b"test rlog data").unwrap();
+        manifest.peers.insert(peer_id, peer_meta);
+
+        // T2
+        fail::cfg("rfengine::truncate_files::after_exists_check", "pause").unwrap();
+
+        let filename_clone = filename.clone();
+        let handle = std::thread::spawn(move || {
+            manifest.truncate_files();
+            manifest
+        });
+
+        // T3
+        std::thread::sleep(Duration::from_millis(500));
+        fs::remove_file(filename_clone).unwrap();
+
+        // T4
+        fail::remove("rfengine::truncate_files::after_exists_check");
+        handle.join().unwrap();
+    }
+
+    // Verify truncate_files skips files that don't exist on disk.
+    #[test]
+    fn test_truncate_files_skip_missing_file() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+
+        let engine_id = Arc::new(AtomicU64::new(1));
+        let mut manifest = Manifest::open(tmp_path, engine_id).unwrap();
+
+        let peer_id = 1u64;
+        let mut peer_meta = PeerMetaFiles::new(100);
+        peer_meta.truncated_idx = 10;
+        peer_meta.files.push_back(PeerFile::new(1, 1, 5, 1));
+        manifest.peers.insert(peer_id, peer_meta);
+
+        manifest.truncate_files();
+
+        assert!(manifest.peers[&peer_id].files.is_empty());
+    }
+
     #[test]
     fn test_next_snapshot_epoch() {
         assert_eq!(Manifest::next_snapshot_epoch(0), 8);
