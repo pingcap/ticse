@@ -1,9 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    fs,
-    net::TcpListener,
-    ops,
+    fs, ops,
     path::{Path, PathBuf},
     process::{
         Child, Command, {self},
@@ -39,6 +37,7 @@ use tikv_util::{
 use crate::{
     tiflash::{TiFlashRole, TiFlashServers},
     try_wait, try_wait_result_async,
+    util::unused_local_port,
 };
 
 // Set small update_interval to speed up recover new tso from legacy tso.
@@ -1077,14 +1076,6 @@ fn keyspace_name_by_idx(idx: u16) -> String {
 fn get_idx_from_keyspace_name(name: &str) -> u16 {
     assert_eq!(&name[..KEYSPACE_NAME_PREFIX.len()], KEYSPACE_NAME_PREFIX);
     name[KEYSPACE_NAME_PREFIX.len()..].parse().unwrap()
-}
-
-fn unused_local_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// Check binaries by running with "-V".
