@@ -96,6 +96,7 @@ COPY src/ ./src/
 ARG GIT_FALLBACK="Unknown (no git or not git repo)"
 ARG GIT_HASH=${GIT_FALLBACK}
 ARG GIT_BRANCH=${GIT_FALLBACK}
+ARG ENABLE_FEATURES=""
 ENV TIKV_BUILD_GIT_HASH=${GIT_HASH}
 ENV TIKV_BUILD_GIT_BRANCH=${GIT_BRANCH}
 
@@ -103,7 +104,7 @@ ENV TIKV_BUILD_GIT_BRANCH=${GIT_BRANCH}
 RUN --mount=type=cache,target=/root/.cargo/registry \
   --mount=type=cache,target=/root/.cargo/git \
   --mount=type=cache,target=/tikv/target,sharing=locked \
-  make release \
+  ENABLE_FEATURES="${ENABLE_FEATURES}" make release \
   && cp /tikv/target/release/tikv-server /tikv-server \
   && cp /tikv/target/release/cse-ctl /cse-ctl \
   && cp /tikv/target/release/tikv-worker /tikv-worker
