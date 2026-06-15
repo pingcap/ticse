@@ -516,13 +516,14 @@ struct ChangefeedDetailInfo {
     error: Option<serde_json::Value>,
 }
 
-fn is_retryable_create_changefeed_error(err: &str) -> bool {
+pub fn is_retryable_create_changefeed_error(err: &str) -> bool {
     let retryable = [
         "CDC:ErrServerIsNotReady",
         "CDC:ErrOwnerNotFound",
         "coordinator is not fully initialized",
         "server is not ready",
         "not ready",
+        "start_ts too large",
     ];
     assert!(
         !err.contains("CDC:ErrChangeFeedAlreadyExists"),
