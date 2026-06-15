@@ -186,7 +186,6 @@ impl Deref for RemoteContext {
 pub struct RemoteContextCore {
     pub kvengine_config: Arc<VersionTrack<KvEngineConfig>>,
     pub cop_worker_provider: Arc<dyn CopWorkerProvider>,
-    pub load_aware_config: RemoteLoadAwareConfig,
     pub runtime: tokio::runtime::Handle,
     pub client: security::HttpClient,
     lazy_remote_patterns: dashmap::DashMap<String, RemotePatternStats>,
@@ -197,8 +196,11 @@ pub struct RemoteContextCore {
     status_addr: String,
 }
 
+/// A snapshot of the load-aware offload knobs taken from the live kvengine
+/// config. It is rebuilt per decision so online config updates take effect
+/// without a restart.
 #[derive(Clone, Copy, Debug)]
-pub struct RemoteLoadAwareConfig {
+pub(crate) struct RemoteLoadAwareConfig {
     pub enabled: bool,
     pub idle_threshold: f64,
     pub busy_threshold: f64,
@@ -261,20 +263,9 @@ impl RemoteContext {
             config: kvengine_config.clone(),
         });
         let lazy_remote_patterns = dashmap::DashMap::new();
-        let load_aware_config = {
-            let cfg = kvengine_config.value();
-            RemoteLoadAwareConfig {
-                enabled: cfg.remote_coprocessor_load_aware,
-                idle_threshold: cfg.remote_coprocessor_load_aware_idle_threshold,
-                busy_threshold: cfg.remote_coprocessor_load_aware_busy_threshold,
-                force_offload_blocks_size: cfg.remote_coprocessor_load_aware_force_blocks_size,
-                force_offload_num_ranges: cfg.remote_coprocessor_load_aware_force_num_ranges,
-            }
-        };
         Self {
             core: Arc::new(RemoteContextCore {
                 kvengine_config,
-                load_aware_config,
                 cop_worker_provider,
                 runtime,
                 client,
@@ -326,10 +317,25 @@ impl RemoteContext {
         }
     }
 
-    fn should_force_offload(&self, blocks_size: usize, num_ranges: usize) -> bool {
-        self.load_aware_config.enabled
-            && (blocks_size >= self.load_aware_config.force_offload_blocks_size
-                || num_ranges >= self.load_aware_config.force_offload_num_ranges)
+    fn load_aware_config(&self) -> RemoteLoadAwareConfig {
+        let cfg = self.kvengine_config.value();
+        RemoteLoadAwareConfig {
+            enabled: cfg.remote_coprocessor_load_aware,
+            idle_threshold: cfg.remote_coprocessor_load_aware_idle_threshold,
+            busy_threshold: cfg.remote_coprocessor_load_aware_busy_threshold,
+            force_offload_blocks_size: cfg.remote_coprocessor_load_aware_force_blocks_size,
+            force_offload_num_ranges: cfg.remote_coprocessor_load_aware_force_num_ranges,
+        }
+    }
+
+    fn should_force_offload(
+        load_aware: &RemoteLoadAwareConfig,
+        blocks_size: usize,
+        num_ranges: usize,
+    ) -> bool {
+        load_aware.enabled
+            && (blocks_size >= load_aware.force_offload_blocks_size
+                || num_ranges >= load_aware.force_offload_num_ranges)
     }
 
     fn should_remote_based_on_load(&self, blocks_size: usize, num_ranges: usize) -> bool {
@@ -340,8 +346,9 @@ impl RemoteContext {
     }
 
     fn remote_decision_for_request(&self, blocks_size: usize, num_ranges: usize) -> RemoteDecision {
-        let force_offload = self.should_force_offload(blocks_size, num_ranges);
-        if !self.load_aware_config.enabled || force_offload {
+        let load_aware = self.load_aware_config();
+        let force_offload = Self::should_force_offload(&load_aware, blocks_size, num_ranges);
+        if !load_aware.enabled || force_offload {
             let reason = if force_offload {
                 RemoteDecisionReason::ForceOffload
             } else {
@@ -350,7 +357,7 @@ impl RemoteContext {
             record_remote_decision(reason, true, None);
             return RemoteDecision::Remote(reason);
         }
-        match self.refresh_load_state() {
+        match self.refresh_load_state(&load_aware) {
             RemoteLoadState::LocalPreferred => {
                 record_remote_decision(RemoteDecisionReason::CpuIdle, false, self.cpu_ratio());
                 RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
@@ -366,16 +373,16 @@ impl RemoteContext {
         }
     }
 
-    fn refresh_load_state(&self) -> RemoteLoadState {
+    fn refresh_load_state(&self, load_aware: &RemoteLoadAwareConfig) -> RemoteLoadState {
         let Some(total_cpu_ratio) = self.cpu_ratio() else {
             return RemoteLoadState::Undecided;
         };
-        if total_cpu_ratio <= self.load_aware_config.idle_threshold {
+        if total_cpu_ratio <= load_aware.idle_threshold {
             self.load_state
                 .store(REMOTE_LOAD_STATE_LOCAL_PREFERRED, Ordering::Relaxed);
             return RemoteLoadState::LocalPreferred;
         }
-        if total_cpu_ratio >= self.load_aware_config.busy_threshold {
+        if total_cpu_ratio >= load_aware.busy_threshold {
             self.load_state
                 .store(REMOTE_LOAD_STATE_REMOTE_ALLOWED, Ordering::Relaxed);
             return RemoteLoadState::RemoteAllowed;
@@ -1352,7 +1359,7 @@ mod tests {
             RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
         );
         assert_eq!(
-            remote_ctx.refresh_load_state(),
+            remote_ctx.refresh_load_state(&remote_ctx.load_aware_config()),
             RemoteLoadState::LocalPreferred
         );
 
@@ -1362,7 +1369,7 @@ mod tests {
             RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
         );
         assert_eq!(
-            remote_ctx.refresh_load_state(),
+            remote_ctx.refresh_load_state(&remote_ctx.load_aware_config()),
             RemoteLoadState::LocalPreferred
         );
 
@@ -1372,7 +1379,7 @@ mod tests {
             RemoteDecision::Remote(RemoteDecisionReason::CpuBusy)
         );
         assert_eq!(
-            remote_ctx.refresh_load_state(),
+            remote_ctx.refresh_load_state(&remote_ctx.load_aware_config()),
             RemoteLoadState::RemoteAllowed
         );
 
@@ -1382,7 +1389,7 @@ mod tests {
             RemoteDecision::Remote(RemoteDecisionReason::CpuBusy)
         );
         assert_eq!(
-            remote_ctx.refresh_load_state(),
+            remote_ctx.refresh_load_state(&remote_ctx.load_aware_config()),
             RemoteLoadState::RemoteAllowed
         );
     }
@@ -1428,7 +1435,10 @@ mod tests {
             remote_ctx.remote_decision_for_request(200, 1),
             RemoteDecision::Remote(RemoteDecisionReason::NoCpuSignal)
         );
-        assert_eq!(remote_ctx.refresh_load_state(), RemoteLoadState::Undecided);
+        assert_eq!(
+            remote_ctx.refresh_load_state(&remote_ctx.load_aware_config()),
+            RemoteLoadState::Undecided
+        );
 
         let no_signal_ctx = RemoteContext::new(
             test_kvengine_cfg(
@@ -1454,7 +1464,7 @@ mod tests {
             RemoteDecision::Remote(RemoteDecisionReason::NoCpuSignal)
         );
         assert_eq!(
-            no_signal_ctx.refresh_load_state(),
+            no_signal_ctx.refresh_load_state(&no_signal_ctx.load_aware_config()),
             RemoteLoadState::Undecided
         );
     }
@@ -1484,6 +1494,76 @@ mod tests {
         remote_ctx.set_total_cpu_ratio_for_test(0.20);
         assert_eq!(
             remote_ctx.remote_decision_for_request(200, 4),
+            RemoteDecision::Remote(RemoteDecisionReason::ForceOffload)
+        );
+    }
+
+    #[test]
+    fn test_load_aware_config_changes_take_effect_online() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        // Start with load-aware disabled.
+        let cfg = test_kvengine_cfg(
+            "a",
+            "b",
+            100,
+            2,
+            Duration::from_millis(10),
+            false,
+            0.3,
+            0.5,
+            400,
+            4,
+        );
+        let remote_ctx = RemoteContext::new(
+            cfg.clone(),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            None,
+            String::new(),
+        );
+        remote_ctx.set_total_cpu_ratio_for_test(0.20);
+
+        // Load-aware disabled: requests always offload via the legacy rule.
+        assert_eq!(
+            remote_ctx.remote_decision_for_request(200, 1),
+            RemoteDecision::Remote(RemoteDecisionReason::LegacyRule)
+        );
+
+        // Enable load-aware on the shared config snapshot. The decision path
+        // must read it live and keep idle-CPU requests local.
+        cfg.update(|c| {
+            c.remote_coprocessor_load_aware = true;
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })
+        .unwrap();
+        assert_eq!(
+            remote_ctx.remote_decision_for_request(200, 1),
+            RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
+        );
+
+        // Lower the idle/busy thresholds online so the same CPU ratio is now
+        // treated as busy. This proves the thresholds are read live.
+        cfg.update(|c| {
+            c.remote_coprocessor_load_aware_idle_threshold = 0.05;
+            c.remote_coprocessor_load_aware_busy_threshold = 0.10;
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })
+        .unwrap();
+        assert_eq!(
+            remote_ctx.remote_decision_for_request(200, 1),
+            RemoteDecision::Remote(RemoteDecisionReason::CpuBusy)
+        );
+
+        // Lower the force-offload blocks size online. The request now
+        // force-offloads regardless of the CPU signal, proving the threshold is
+        // read live too.
+        cfg.update(|c| {
+            c.remote_coprocessor_load_aware_force_blocks_size = 100;
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })
+        .unwrap();
+        assert_eq!(
+            remote_ctx.remote_decision_for_request(200, 1),
             RemoteDecision::Remote(RemoteDecisionReason::ForceOffload)
         );
     }
@@ -1549,7 +1629,7 @@ mod tests {
             RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
         );
         assert_eq!(
-            remote_ctx.refresh_load_state(),
+            remote_ctx.refresh_load_state(&remote_ctx.load_aware_config()),
             RemoteLoadState::LocalPreferred
         );
 
@@ -1566,7 +1646,7 @@ mod tests {
             RemoteDecision::Remote(RemoteDecisionReason::CpuBusy)
         );
         assert_eq!(
-            remote_ctx.refresh_load_state(),
+            remote_ctx.refresh_load_state(&remote_ctx.load_aware_config()),
             RemoteLoadState::RemoteAllowed
         );
     }

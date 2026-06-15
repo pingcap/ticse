@@ -107,6 +107,31 @@ fn test_kvengine_online_config_via_http() {
         "kvengine.compaction-old-data-size",
         "128MB",
     );
+    update_config(
+        status_addr.clone(),
+        "kvengine.remote-coprocessor-load-aware",
+        "true",
+    );
+    update_config(
+        status_addr.clone(),
+        "kvengine.remote-coprocessor-load-aware-idle-threshold",
+        "0.25",
+    );
+    update_config(
+        status_addr.clone(),
+        "kvengine.remote-coprocessor-load-aware-busy-threshold",
+        "0.75",
+    );
+    update_config(
+        status_addr.clone(),
+        "kvengine.remote-coprocessor-load-aware-force-blocks-size",
+        "8192",
+    );
+    update_config(
+        status_addr.clone(),
+        "kvengine.remote-coprocessor-load-aware-force-num-ranges",
+        "32",
+    );
     let cfg = get_config(status_addr);
     assert_eq!(cfg["kvengine"]["remote-coprocessor-addr"], "http://cop:3");
     assert_eq!(cfg["kvengine"]["remote-coprocessor-min-blocks-size"], 4096);
@@ -117,6 +142,23 @@ fn test_kvengine_online_config_via_http() {
     );
     assert_eq!(cfg["kvengine"]["compaction-old-data-ratio"], 0.5);
     assert_eq!(cfg["kvengine"]["compaction-old-data-size"], "128MiB");
+    assert_eq!(cfg["kvengine"]["remote-coprocessor-load-aware"], true);
+    assert_eq!(
+        cfg["kvengine"]["remote-coprocessor-load-aware-idle-threshold"],
+        0.25
+    );
+    assert_eq!(
+        cfg["kvengine"]["remote-coprocessor-load-aware-busy-threshold"],
+        0.75
+    );
+    assert_eq!(
+        cfg["kvengine"]["remote-coprocessor-load-aware-force-blocks-size"],
+        8192
+    );
+    assert_eq!(
+        cfg["kvengine"]["remote-coprocessor-load-aware-force-num-ranges"],
+        32
+    );
     let opts = &cluster.get_kvengine(node_id).opts;
     assert_eq!(opts.compaction_old_data_ratio(), 0.5);
     assert_eq!(opts.compaction_old_data_size(), 128 << 20);

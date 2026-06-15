@@ -114,32 +114,22 @@ pub struct Config {
     /// signal is low, even if they match the existing remote offload rules.
     /// The current implementation depends on CPU signals collected through
     /// resource_control.
-    ///
-    /// TODO: Support online config for these load-aware knobs after #4964 is
-    /// merged. That follow-up needs to wire the remote-decision path to read
-    /// them dynamically from live kvengine config and preserve the coupled
-    /// threshold validations during updates.
-    #[online_config(skip)]
     pub remote_coprocessor_load_aware: bool,
 
     /// TiKV prefers local execution when the current load-aware signal
     /// (currently TiKV total CPU usage ratio) is below this threshold.
-    #[online_config(skip)]
     pub remote_coprocessor_load_aware_idle_threshold: f64,
 
     /// TiKV allows remote offload when the current load-aware signal
     /// (currently TiKV total CPU usage ratio) is above this threshold.
-    #[online_config(skip)]
     pub remote_coprocessor_load_aware_busy_threshold: f64,
 
     /// Requests whose estimated blocks size exceeds this threshold still
     /// offload even when the local CPU is currently idle.
-    #[online_config(skip)]
     pub remote_coprocessor_load_aware_force_blocks_size: usize,
 
     /// Requests whose range count exceeds this higher threshold still offload
     /// even when the local CPU is currently idle.
-    #[online_config(skip)]
     pub remote_coprocessor_load_aware_force_num_ranges: usize,
 
     /// If enabled, flush large L0 file will split into multiple files.
@@ -431,6 +421,13 @@ mod tests {
         new_cfg.remote_coprocessor_num_ranges = cfg.remote_coprocessor_num_ranges + 1;
         new_cfg.remote_coprocessor_min_process_duration =
             cfg.remote_coprocessor_min_process_duration + ReadableDuration::millis(1);
+        new_cfg.remote_coprocessor_load_aware = true;
+        new_cfg.remote_coprocessor_load_aware_idle_threshold = 0.25;
+        new_cfg.remote_coprocessor_load_aware_busy_threshold = 0.75;
+        new_cfg.remote_coprocessor_load_aware_force_blocks_size =
+            cfg.remote_coprocessor_load_aware_force_blocks_size + 1;
+        new_cfg.remote_coprocessor_load_aware_force_num_ranges =
+            cfg.remote_coprocessor_load_aware_force_num_ranges + 1;
         new_cfg.compaction_old_data_ratio = 0.5;
         new_cfg.compaction_old_data_size = ReadableSize::mb(128);
         let got: HashSet<String> = cfg.diff(&new_cfg).into_keys().collect();
@@ -440,6 +437,11 @@ mod tests {
             "remote_coprocessor_min_blocks_size",
             "remote_coprocessor_num_ranges",
             "remote_coprocessor_min_process_duration",
+            "remote_coprocessor_load_aware",
+            "remote_coprocessor_load_aware_idle_threshold",
+            "remote_coprocessor_load_aware_busy_threshold",
+            "remote_coprocessor_load_aware_force_blocks_size",
+            "remote_coprocessor_load_aware_force_num_ranges",
             "compaction_old_data_ratio",
             "compaction_old_data_size",
         ]

@@ -206,6 +206,11 @@ mod tests {
         new_cfg.remote_coprocessor_num_ranges = 8;
         new_cfg.remote_coprocessor_min_process_duration =
             cfg.remote_coprocessor_min_process_duration + ReadableDuration::millis(1);
+        new_cfg.remote_coprocessor_load_aware = true;
+        new_cfg.remote_coprocessor_load_aware_idle_threshold = 0.25;
+        new_cfg.remote_coprocessor_load_aware_busy_threshold = 0.75;
+        new_cfg.remote_coprocessor_load_aware_force_blocks_size = 8192;
+        new_cfg.remote_coprocessor_load_aware_force_num_ranges = 16;
         let change: ConfigChange = cfg.diff(&new_cfg);
         assert!(!change.is_empty(), "diff must include the online fields");
 
@@ -220,6 +225,35 @@ mod tests {
             live.remote_coprocessor_min_process_duration,
             new_cfg.remote_coprocessor_min_process_duration
         );
+        assert!(live.remote_coprocessor_load_aware);
+        assert_eq!(live.remote_coprocessor_load_aware_idle_threshold, 0.25);
+        assert_eq!(live.remote_coprocessor_load_aware_busy_threshold, 0.75);
+        assert_eq!(live.remote_coprocessor_load_aware_force_blocks_size, 8192);
+        assert_eq!(live.remote_coprocessor_load_aware_force_num_ranges, 16);
+    }
+
+    #[test]
+    fn test_dispatch_rejects_invalid_load_aware_thresholds() {
+        let cfg = KvEngineConfig::default();
+        let (track, _, mut mgr) = new_manager(cfg.clone());
+        let snapshot_before = track.value().clone();
+
+        // Default busy threshold is 0.5; an idle threshold of 0.9 violates the
+        // idle < busy invariant and must be rejected on the online path.
+        let mut change = ConfigChange::new();
+        change.insert(
+            "remote_coprocessor_load_aware_idle_threshold".to_owned(),
+            ConfigValue::F64(0.9),
+        );
+
+        let err = mgr.dispatch(change).unwrap_err().to_string();
+        assert!(
+            err.contains("remote-coprocessor-load-aware-idle-threshold"),
+            "unexpected error: {}",
+            err
+        );
+        // A rejected update must leave the live snapshot untouched.
+        assert_eq!(*track.value(), snapshot_before);
     }
 
     #[test]
