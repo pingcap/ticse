@@ -1,43 +1,26 @@
 // Copyright 2026 PingCAP, Inc.
 
 use std::{
-    fs,
     io::Write,
-    net::TcpListener,
     path::{Path, PathBuf},
-    process::Command,
     sync::atomic::Ordering,
     time::Duration,
 };
 
-use futures::executor::block_on;
-use http::{Method, StatusCode};
-use security::{HttpClient, SecurityConfig, SecurityManager};
-use serde_derive::Deserialize;
 use sqlx::ConnectOptions;
 use test_cloud_server::{
     keyspace::KeyspaceManager,
-    must_wait_result,
     oss::prepare_dfs,
     sync_diff_inspector::SyncDiffer,
-    ticdc::{ChangefeedFilter, ChangefeedParams, ChangefeedReplicaConfig},
+    ticdc::{CDC_BIN_ENV_KEY, CdcServer, validate_cdc_binary},
     tidb::{ConnParams, LocalTidb, TidbCluster},
     tpc::Tpc,
-    try_wait_result_async,
 };
-use tikv_util::{
-    info,
-    sys::process::{ChildSupervisorHandle, ProcessSpawnSpec, StopReason, spawn_supervisor},
-    time::Instant,
-};
-use url::Url;
+use tikv_util::{info, time::Instant};
 
 use crate::{Running, TPCC_COUNTER, test_tidb::*, test_tpc::check_tpc_binary, *};
 
-const CDC_BIN_ENV_KEY: &str = "CDC_BIN";
 const LOCAL_TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(60);
-const CDC_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
-const CHANGEFEED_WAIT_TIMEOUT: Duration = Duration::from_secs(180);
 const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(300);
 const NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(180);
 const SYNC_POINT_INTERVAL: Duration = Duration::from_secs(30);
@@ -118,11 +101,7 @@ fn test_random_cdc() {
         tc.pd.endpoints(),
         switches.rep_log_level.clone(),
     );
-    let http_client = SecurityManager::new(&SecurityConfig::default())
-        .unwrap()
-        .http_client(hyper::Client::builder())
-        .unwrap();
-    runtime.block_on(cdc.wait_healthy(&http_client));
+    runtime.block_on(cdc.wait_healthy());
 
     let cases = build_keyspace_cases(&tc, &keyspace_manager, &cdc_dir, SYNC_POINT_INTERVAL);
     assert_eq!(
@@ -131,15 +110,27 @@ fn test_random_cdc() {
         "CDC test expected {keyspace_count} keyspaces, got {:?}",
         cases.iter().map(|c| c.keyspace_id).collect::<Vec<_>>()
     );
-    validate_keyspace_query_contract(&http_client, cdc.addr(), &cases[0]);
+    let cdc_cli = cdc.cdc_cli(cases[0].keyspace_name.clone());
+    runtime.block_on(cdc_cli.validate_keyspace_query_contract());
 
     let client = cluster.new_client();
     let downstream_conn = downstream.conn_params();
     let mut sync_differs = Vec::with_capacity(cases.len());
     for case in &cases {
         let start_ts = client.get_ts().into_inner();
-        create_changefeed(&http_client, cdc.addr(), case, &downstream_conn, start_ts);
-        wait_changefeed_normal(&http_client, cdc.addr(), case);
+        let cdc_cli = cdc.cdc_cli(case.keyspace_name.clone());
+        runtime.block_on(async {
+            cdc_cli
+                .create_changefeed(
+                    &case.changefeed_id,
+                    &downstream_conn,
+                    start_ts,
+                    &case.filter_rules,
+                    case.sync_point_interval,
+                )
+                .await;
+            cdc_cli.wait_changefeed_normal(&case.changefeed_id).await;
+        });
         runtime.block_on(prepare_tpcc_for_keyspace(&keyspace_manager, &tpc_bin, case));
         sync_differs.push(SyncDiffer::new(
             case.sync_diff_dir.clone(),
@@ -185,7 +176,12 @@ fn test_random_cdc() {
 
     let verify_ts = client.get_ts().into_inner();
     for case in &cases {
-        wait_changefeed_checkpoint(&http_client, cdc.addr(), case, verify_ts);
+        let cdc_cli = cdc.cdc_cli(case.keyspace_name.clone());
+        runtime.block_on(cdc_cli.wait_changefeed_checkpoint(
+            &case.changefeed_id,
+            verify_ts,
+            WAIT_SYNC_TIMEOUT,
+        ));
     }
     for (case, sync_differ) in cases.iter().zip(sync_differs.iter()) {
         info!("wait sync-diff final consistency"; "keyspace_id" => case.keyspace_id, "verify_ts" => verify_ts);
@@ -203,8 +199,11 @@ fn test_random_cdc() {
         }
     });
     for case in &cases {
-        delete_changefeed(&http_client, cdc.addr(), case);
-        wait_changefeed_removed(&http_client, cdc.addr(), case);
+        let cdc_cli = cdc.cdc_cli(case.keyspace_name.clone());
+        runtime.block_on(async {
+            cdc_cli.delete_changefeed(&case.changefeed_id).await;
+            cdc_cli.wait_changefeed_removed(&case.changefeed_id).await;
+        });
     }
 
     cdc.stop();
@@ -306,113 +305,6 @@ fn changefeed_id_for_keyspace(keyspace_id: u32) -> String {
     }
 }
 
-fn validate_cdc_binary(cdc_bin: &str) {
-    let meta =
-        fs::metadata(cdc_bin).unwrap_or_else(|e| panic!("CDC_BIN {} is invalid: {}", cdc_bin, e));
-    assert!(meta.is_file(), "CDC_BIN {} is not a file", cdc_bin);
-
-    let output = Command::new(cdc_bin)
-        .arg("server")
-        .arg("--help")
-        .output()
-        .unwrap_or_else(|e| panic!("failed to execute {} server --help: {}", cdc_bin, e));
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "cdc binary help failed: status {:?}, stdout {}, stderr {}",
-        output.status,
-        stdout,
-        stderr
-    );
-    let help = format!("{stdout}\n{stderr}");
-    for flag in ["--pd", "--addr", "--data-dir", "--newarch"] {
-        assert!(
-            help.contains(flag),
-            "cdc binary does not advertise required flag {}: {}",
-            flag,
-            help
-        );
-    }
-}
-
-struct CdcServer {
-    addr: String,
-    handle: ChildSupervisorHandle,
-}
-
-impl CdcServer {
-    fn start(
-        data_dir: PathBuf,
-        log_file: PathBuf,
-        cdc_bin: String,
-        pd_endpoints: Vec<String>,
-        log_level: String,
-    ) -> Self {
-        fs::create_dir_all(&data_dir).unwrap();
-        let port = unused_local_port();
-        let addr = format!("127.0.0.1:{port}");
-        let pd_endpoints = pd_endpoints
-            .into_iter()
-            .map(|endpoint| {
-                if endpoint.contains("://") {
-                    endpoint
-                } else {
-                    format!("http://{endpoint}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        let spec = ProcessSpawnSpec::new(
-            "random cdc",
-            "cdc",
-            "random-cdc-proc",
-            cdc_bin,
-            vec![
-                "server".to_string(),
-                format!("--addr={addr}"),
-                format!("--log-file={}", log_file.display()),
-                format!("--log-level={log_level}"),
-                format!("--data-dir={}", data_dir.join("data").display()),
-                format!("--pd={pd_endpoints}"),
-                "--newarch".to_string(),
-            ],
-            log_file,
-        );
-        let handle = spawn_supervisor(spec).unwrap_or_else(|e| panic!("start CDC failed: {}", e));
-        Self { addr, handle }
-    }
-
-    fn addr(&self) -> &str {
-        &self.addr
-    }
-
-    async fn wait_healthy(&self, client: &HttpClient) {
-        let client = client.clone();
-        let url = format!("http://{}/api/v2/status", self.addr);
-        try_wait_result_async(
-            || {
-                let client = client.clone();
-                let url = url.clone();
-                Box::pin(async move {
-                    dispatch_http(&client, Method::GET, &url, None)
-                        .await
-                        .map(|_| ())
-                })
-            },
-            CDC_HEALTHY_TIMEOUT.as_secs() as usize,
-        )
-        .await
-        .unwrap_or_else(|e| panic!("wait TiCDC healthy at {url} failed: {}", e));
-    }
-
-    fn stop(self) {
-        self.handle
-            .stop_and_join(StopReason::Destroy)
-            .unwrap_or_else(|e| panic!("stop CDC failed: {}", e));
-    }
-}
-
 async fn prepare_tpcc_for_keyspace(
     keyspace_manager: &KeyspaceManager,
     tpc_bin: &str,
@@ -496,381 +388,4 @@ fn new_tpcc(case: &CdcKeyspaceCase, tpc_bin: &str) -> Tpc {
         .warehouses(TPCC_WAREHOUSES)
         .max_procs(TPCC_MAX_PROCS);
     tpc
-}
-
-#[derive(Debug)]
-struct HttpResponseText {
-    status: StatusCode,
-    body: String,
-}
-
-async fn dispatch_http(
-    client: &HttpClient,
-    method: Method,
-    url: &str,
-    body: Option<String>,
-) -> std::result::Result<String, String> {
-    let resp = dispatch_http_raw(client, method.clone(), url, body).await?;
-    if resp.status.is_success() {
-        Ok(resp.body)
-    } else {
-        Err(format!(
-            "{method} {url}: status {}, body {}",
-            resp.status, resp.body
-        ))
-    }
-}
-
-async fn dispatch_http_raw(
-    client: &HttpClient,
-    method: Method,
-    url: &str,
-    body: Option<String>,
-) -> std::result::Result<HttpResponseText, String> {
-    let req = http::Request::builder()
-        .method(method.as_str())
-        .uri(url)
-        .body(body.unwrap_or_default().into())
-        .unwrap();
-    let resp = client
-        .request(req)
-        .await
-        .map_err(|e| format!("{method} {url}: failed to send request: {e}"))?;
-    let status = resp.status();
-    let body = hyper::body::to_bytes(resp.into_body())
-        .await
-        .map_err(|e| format!("{method} {url}: failed to read response body: {e}"))?;
-    let body = String::from_utf8(body.to_vec())
-        .map_err(|e| format!("{method} {url}: invalid utf-8 response: {e}"))?;
-    Ok(HttpResponseText { status, body })
-}
-
-#[derive(Debug, Deserialize)]
-struct ChangefeedListResp {
-    total: usize,
-    items: Vec<serde_json::Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChangefeedDetailInfo {
-    id: String,
-    state: String,
-    checkpoint_ts: u64,
-    error: Option<serde_json::Value>,
-}
-
-fn validate_keyspace_query_contract(client: &HttpClient, cdc_addr: &str, case: &CdcKeyspaceCase) {
-    let url = changefeed_list_url(cdc_addr, case);
-    let body = must_wait_result(
-        || {
-            block_on(async {
-                dispatch_http(client, Method::GET, &url, None)
-                    .await
-                    .inspect_err(|e| {
-                        assert!(
-                            is_retryable_create_changefeed_error(e),
-                            "standalone TiCDC keyspace query validation failed: {}",
-                            e,
-                        );
-                    })
-            })
-        },
-        CHANGEFEED_WAIT_TIMEOUT.as_secs() as usize,
-        || format!("validate keyspace query contract at {url}"),
-    );
-    let list = serde_json::from_str::<ChangefeedListResp>(&body).unwrap_or_else(|e| {
-        panic!(
-            "invalid TiCDC list response from {}: {}, body {}",
-            url, e, body
-        )
-    });
-    assert_eq!(
-        list.total,
-        list.items.len(),
-        "invalid TiCDC list total from {url}: {body}"
-    );
-}
-
-fn create_changefeed(
-    client: &HttpClient,
-    cdc_addr: &str,
-    case: &CdcKeyspaceCase,
-    downstream: &ConnParams,
-    start_ts: u64,
-) {
-    let url = changefeed_list_url(cdc_addr, case);
-    let params = ChangefeedParams {
-        changefeed_id: case.changefeed_id.clone(),
-        sink_uri: format!(
-            "mysql://{}@{}:{}",
-            downstream.user, downstream.host, downstream.port
-        ),
-        start_ts: Some(start_ts),
-        replica_config: ChangefeedReplicaConfig {
-            enable_sync_point: true,
-            sync_point_interval: format!("{}s", case.sync_point_interval.as_secs()),
-            ignore_ineligible_table: Some(true),
-            filter: Some(ChangefeedFilter {
-                rules: case.filter_rules.clone(),
-            }),
-        },
-    };
-    let body = serde_json::to_string(&params).unwrap();
-    must_wait_result(
-        || {
-            let body = body.clone();
-            block_on(async {
-                dispatch_http(client, Method::POST, &url, Some(body.clone()))
-                    .await
-                    .inspect_err(|e| {
-                        assert!(
-                            is_retryable_create_changefeed_error(e),
-                            "create changefeed failed: url {url}, keyspace_id {}, keyspace_name {}, body {}, error {}",
-                            case.keyspace_id,
-                            case.keyspace_name,
-                            body,
-                            e,
-                        );
-                    })
-            })
-        },
-        CHANGEFEED_WAIT_TIMEOUT.as_secs() as usize,
-        || format!("create changefeed {}", case.changefeed_id),
-    );
-}
-
-fn is_retryable_create_changefeed_error(err: &str) -> bool {
-    let retryable = [
-        "CDC:ErrServerIsNotReady",
-        "CDC:ErrOwnerNotFound",
-        "coordinator is not fully initialized",
-        "server is not ready",
-        "not ready",
-    ];
-    assert!(
-        !err.contains("CDC:ErrChangeFeedAlreadyExists"),
-        "changefeed id collision is not retryable: {}",
-        err
-    );
-    retryable.iter().any(|s| err.contains(s))
-}
-
-fn wait_changefeed_normal(client: &HttpClient, cdc_addr: &str, case: &CdcKeyspaceCase) {
-    must_wait_result(
-        || {
-            block_on(async {
-                let info = query_changefeed(client, cdc_addr, case).await?;
-                if info.state == "normal" {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "changefeed {} is not normal: state {}, checkpoint {}, error {:?}",
-                        case.changefeed_id, info.state, info.checkpoint_ts, info.error
-                    ))
-                }
-            })
-        },
-        CHANGEFEED_WAIT_TIMEOUT.as_secs() as usize,
-        || format!("wait changefeed {} normal", case.changefeed_id),
-    );
-}
-
-fn wait_changefeed_checkpoint(
-    client: &HttpClient,
-    cdc_addr: &str,
-    case: &CdcKeyspaceCase,
-    verify_ts: u64,
-) {
-    must_wait_result(
-        || {
-            block_on(async {
-                let info = query_changefeed(client, cdc_addr, case).await?;
-                if info.state == "normal" && info.checkpoint_ts >= verify_ts {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "changefeed {} checkpoint not reached: state {}, checkpoint {}, verify_ts {}, error {:?}",
-                        case.changefeed_id, info.state, info.checkpoint_ts, verify_ts, info.error
-                    ))
-                }
-            })
-        },
-        WAIT_SYNC_TIMEOUT.as_secs() as usize,
-        || format!("wait changefeed {} checkpoint", case.changefeed_id),
-    );
-}
-
-fn delete_changefeed(client: &HttpClient, cdc_addr: &str, case: &CdcKeyspaceCase) {
-    let url = changefeed_query_url(cdc_addr, case);
-    block_on(dispatch_http(client, Method::DELETE, &url, None))
-        .unwrap_or_else(|e| panic!("delete changefeed failed: {}", e));
-}
-
-fn wait_changefeed_removed(client: &HttpClient, cdc_addr: &str, case: &CdcKeyspaceCase) {
-    must_wait_result(
-        || {
-            block_on(async {
-                let url = changefeed_query_url(cdc_addr, case);
-                let resp = dispatch_http_raw(client, Method::GET, &url, None).await?;
-                if is_changefeed_removed_response(&resp, &case.changefeed_id) {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "changefeed {} still exists: status {}, body {}",
-                        case.changefeed_id, resp.status, resp.body
-                    ))
-                }
-            })
-        },
-        CHANGEFEED_WAIT_TIMEOUT.as_secs() as usize,
-        || format!("wait changefeed {} removed", case.changefeed_id),
-    );
-}
-
-fn is_changefeed_removed_response(resp: &HttpResponseText, changefeed_id: &str) -> bool {
-    resp.status == StatusCode::NOT_FOUND
-        || resp.body.contains("CDC:ErrChangeFeedNotExists")
-        || !resp.body.contains(changefeed_id)
-}
-
-async fn query_changefeed(
-    client: &HttpClient,
-    cdc_addr: &str,
-    case: &CdcKeyspaceCase,
-) -> std::result::Result<ChangefeedDetailInfo, String> {
-    let url = changefeed_query_url(cdc_addr, case);
-    let body = dispatch_http(client, Method::GET, &url, None).await?;
-    serde_json::from_str::<ChangefeedDetailInfo>(&body)
-        .map_err(|e| format!("parse changefeed response failed: url {url}, body {body}, err {e}"))
-}
-
-fn changefeed_list_url(cdc_addr: &str, case: &CdcKeyspaceCase) -> String {
-    let mut url = Url::parse(&format!("http://{cdc_addr}/api/v2/changefeeds")).unwrap();
-    url.query_pairs_mut()
-        .append_pair("keyspace", &case.keyspace_name);
-    url.into()
-}
-
-fn changefeed_query_url(cdc_addr: &str, case: &CdcKeyspaceCase) -> String {
-    let mut url = Url::parse(&format!("http://{cdc_addr}/api/v2/changefeeds")).unwrap();
-    url.path_segments_mut().unwrap().push(&case.changefeed_id);
-    url.query_pairs_mut()
-        .append_pair("keyspace", &case.keyspace_name);
-    url.into()
-}
-
-fn unused_local_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_changefeed_urls_escape_path_and_query_components() {
-        let case = CdcKeyspaceCase {
-            keyspace_id: 1,
-            keyspace_name: "ks 1/a".to_string(),
-            upstream_conn: ConnParams {
-                host: "127.0.0.1".to_string(),
-                port: 4000,
-                user: "root".to_string(),
-                password: String::new(),
-            },
-            tpcc_database: "tpcc".to_string(),
-            changefeed_id: "cf 1/a".to_string(),
-            filter_rules: Vec::new(),
-            sync_diff_dir: PathBuf::new(),
-            sync_point_interval: Duration::from_secs(1),
-        };
-
-        assert_eq!(
-            changefeed_list_url("127.0.0.1:8300", &case),
-            "http://127.0.0.1:8300/api/v2/changefeeds?keyspace=ks+1%2Fa"
-        );
-        assert_eq!(
-            changefeed_query_url("127.0.0.1:8300", &case),
-            "http://127.0.0.1:8300/api/v2/changefeeds/cf%201%2Fa?keyspace=ks+1%2Fa"
-        );
-    }
-
-    #[test]
-    fn test_syncpoint_changefeed_matches_ticdc_display_name() {
-        let case = CdcKeyspaceCase {
-            keyspace_id: 2,
-            keyspace_name: "ks2".to_string(),
-            upstream_conn: ConnParams {
-                host: "127.0.0.1".to_string(),
-                port: 4000,
-                user: "root".to_string(),
-                password: String::new(),
-            },
-            tpcc_database: "tpcc_ks2".to_string(),
-            changefeed_id: "random-cdc-000002-ks2".to_string(),
-            filter_rules: Vec::new(),
-            sync_diff_dir: PathBuf::new(),
-            sync_point_interval: Duration::from_secs(1),
-        };
-
-        assert_eq!(case.syncpoint_changefeed(), "ks2/random-cdc-000002-ks2");
-    }
-
-    #[test]
-    fn test_changefeed_detail_response_uses_checkpoint_ts() {
-        let info = serde_json::from_str::<ChangefeedDetailInfo>(
-            r#"{
-                "id": "cf-1",
-                "state": "normal",
-                "checkpoint_ts": 42,
-                "error": null
-            }"#,
-        )
-        .unwrap();
-
-        assert_eq!(info.id, "cf-1");
-        assert_eq!(info.state, "normal");
-        assert_eq!(info.checkpoint_ts, 42);
-        assert_eq!(info.error, None);
-    }
-
-    #[test]
-    fn test_changefeed_detail_response_rejects_missing_checkpoint_ts() {
-        let err = serde_json::from_str::<ChangefeedDetailInfo>(
-            r#"{
-                "id": "cf-1",
-                "state": "normal",
-                "checkpoint_tso": 42,
-                "error": null
-            }"#,
-        )
-        .unwrap_err();
-
-        assert!(
-            err.to_string().contains("checkpoint_ts"),
-            "unexpected parse error: {}",
-            err
-        );
-    }
-
-    #[test]
-    fn test_changefeed_not_exists_response_means_removed() {
-        let resp = HttpResponseText {
-            status: StatusCode::BAD_REQUEST,
-            body: r#"{
-    "error_msg": "[CDC:ErrChangeFeedNotExists]changefeed not exists, random-cdc-000001-ks1",
-    "error_code": "CDC:ErrChangeFeedNotExists"
-}"#
-            .to_string(),
-        };
-
-        assert!(is_changefeed_removed_response(
-            &resp,
-            "random-cdc-000001-ks1"
-        ));
-    }
 }
