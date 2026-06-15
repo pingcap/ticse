@@ -95,7 +95,9 @@ pub struct Config {
     /// probes the rfengine data directory when it is on a different mount
     /// point. Set this to `0s` to disable disk hang fail-fast explicitly.
     /// Any non-zero value must be at least 30 seconds.
-    #[online_config(skip)]
+    ///
+    /// This config is online-configurable. The monitor reads the latest value
+    /// on each check/probe loop, so updates take effect without restart.
     pub disk_hang_timeout: Option<ReadableDuration>,
     // When a peer is not responding for this time, leader will not keep entry cache for it.
     #[online_config(skip)]
@@ -720,6 +722,19 @@ impl Default for Config {
 }
 
 impl Config {
+    pub(crate) fn validate_disk_hang_timeout(timeout: Option<ReadableDuration>) -> Result<()> {
+        if let Some(timeout) = timeout
+            && !timeout.is_zero()
+            && timeout < DISK_HANG_TIMEOUT_MIN
+        {
+            return Err(box_err!(
+                "raftstore.disk-hang-timeout must be at least {} ms",
+                DISK_HANG_TIMEOUT_MIN.as_millis()
+            ));
+        }
+        Ok(())
+    }
+
     pub fn new() -> Config {
         Config::default()
     }
@@ -840,15 +855,7 @@ impl Config {
             ));
         }
 
-        if let Some(timeout) = self.disk_hang_timeout
-            && !timeout.is_zero()
-            && timeout < DISK_HANG_TIMEOUT_MIN
-        {
-            return Err(box_err!(
-                "raftstore.disk-hang-timeout must be at least {} ms",
-                DISK_HANG_TIMEOUT_MIN.as_millis()
-            ));
-        }
+        Self::validate_disk_hang_timeout(self.disk_hang_timeout)?;
 
         let election_timeout =
             self.raft_base_tick_interval.as_millis() * self.raft_election_timeout_ticks as u64;

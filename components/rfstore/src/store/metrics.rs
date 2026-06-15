@@ -305,6 +305,13 @@ lazy_static! {
             &["type"]
         ).unwrap();
 
+    pub static ref DISK_PROBE_DURATION_HISTOGRAM: HistogramVec = register_histogram_vec!(
+        "tikv_rfstore_disk_probe_duration_seconds",
+        "Bucketed histogram of rfstore fail-fast disk probe duration.",
+        &["disk", "outcome"],
+        exponential_buckets(0.00001, 2.0, 26).unwrap()
+    ).unwrap();
+
 }
 
 #[inline]

@@ -1,4 +1,4 @@
-// Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
 use std::{
@@ -13,18 +13,12 @@ use std::{
     time::Duration,
 };
 
-use prometheus::{HistogramVec, exponential_buckets, register_histogram_vec};
 use tikv_util::{
-    config::VersionTrack,
-    crit, error, logger,
-    metrics::CRITICAL_ERROR,
-    sys::thread::StdThreadBuildWrapper,
-    time::{monotonic_raw_now, timespec_to_ns},
-    warn,
-    worker::Worker,
+    config::VersionTrack, crit, error, logger, metrics::CRITICAL_ERROR,
+    sys::thread::StdThreadBuildWrapper, time::monotonic_raw_now_millis, warn, worker::Worker,
 };
 
-use super::{Config, disk_probe::ProbeRunner};
+use super::{Config, disk_probe::ProbeRunner, metrics::DISK_PROBE_DURATION_HISTOGRAM};
 
 const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const FAIL_FAST_LOG_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -73,41 +67,78 @@ impl ProbeKind {
 }
 
 #[derive(Clone, Debug)]
-struct ProbeTarget {
+pub(crate) struct FailFastTarget {
+    // Probe classification controls both synthetic probe semantics and metric/log labels.
     kind: ProbeKind,
-    probe: ProbeRunner,
-    last_sync_success_at_millis: Option<Arc<AtomicU64>>,
+    dir: PathBuf,
+    // The monitor consumes one symmetric target shape, but the veto source remains
+    // target-specific: raft WAL uses successful `rfengine.persist`, kv uses same-dir
+    // local temp-file publish progress, and raft data has no independent veto signal today.
+    last_progress_at_millis: Option<Arc<AtomicU64>>,
 }
 
-impl ProbeTarget {
-    fn new(
-        kind: ProbeKind,
-        dir: PathBuf,
-        last_sync_success_at_millis: Option<Arc<AtomicU64>>,
-    ) -> Self {
+impl FailFastTarget {
+    /// The primary raft fail-fast target. Recent successful `rfengine.persist`
+    /// may veto fail-fast here.
+    pub(crate) fn raft_wal(dir: PathBuf, last_progress_at_millis: Arc<AtomicU64>) -> Self {
         Self {
-            kind,
-            probe: match kind {
-                ProbeKind::Kv => ProbeRunner::new_publish_and_sync_dir(
-                    dir.join(kind.probe_filename()),
-                    PROBE_PAYLOAD,
-                ),
-                ProbeKind::RaftWal | ProbeKind::RaftData => {
-                    ProbeRunner::new(dir.join(kind.probe_filename()), PROBE_PAYLOAD)
-                }
-            },
-            last_sync_success_at_millis,
+            kind: ProbeKind::RaftWal,
+            dir,
+            last_progress_at_millis: Some(last_progress_at_millis),
+        }
+    }
+
+    /// The secondary raft target used only when raft data lives on a different
+    /// mount. It has no separate veto signal today.
+    pub(crate) fn raft_data(dir: PathBuf) -> Self {
+        Self {
+            kind: ProbeKind::RaftData,
+            dir,
+            last_progress_at_millis: None,
+        }
+    }
+
+    /// One independent kv local-dir target. Only progress on this same dir may
+    /// veto fail-fast for this target.
+    pub(crate) fn kv(dir: PathBuf, last_progress_at_millis: Arc<AtomicU64>) -> Self {
+        Self {
+            kind: ProbeKind::Kv,
+            dir,
+            last_progress_at_millis: Some(last_progress_at_millis),
         }
     }
 }
 
-lazy_static::lazy_static! {
-    pub static ref DISK_PROBE_DURATION_HISTOGRAM: HistogramVec = register_histogram_vec!(
-        "tikv_rfstore_disk_probe_duration_seconds",
-        "Bucketed histogram of rfstore fail-fast disk probe duration.",
-        &["disk", "outcome"],
-        exponential_buckets(0.00001, 2.0, 26).unwrap()
-    ).unwrap();
+#[derive(Clone, Debug)]
+struct ProbeTarget {
+    kind: ProbeKind,
+    probe: ProbeRunner,
+    last_progress_at_millis: Option<Arc<AtomicU64>>,
+}
+
+impl ProbeTarget {
+    fn new(target: FailFastTarget) -> Self {
+        let FailFastTarget {
+            kind,
+            dir,
+            last_progress_at_millis,
+        } = target;
+        Self {
+            kind,
+            // Kv targets probe the same publish boundary accepted by their veto signal
+            // (`write + sync_data + rename`). Raft targets stay on the simpler
+            // write+sync probe because their veto signal is successful `rfengine.persist`.
+            probe: match kind {
+                ProbeKind::Kv => {
+                    ProbeRunner::new_publish(dir.join(kind.probe_filename()), PROBE_PAYLOAD)
+                }
+                ProbeKind::RaftWal | ProbeKind::RaftData => {
+                    ProbeRunner::new(dir.join(kind.probe_filename()), PROBE_PAYLOAD)
+                }
+            },
+            last_progress_at_millis,
+        }
+    }
 }
 
 fn record_probe_duration(disk: &str, outcome: &str, duration: Duration) {
@@ -119,10 +150,6 @@ fn record_probe_duration(disk: &str, outcome: &str, duration: Duration) {
 fn fail_fast_timeout(cfg: &Config) -> Option<Duration> {
     cfg.disk_hang_timeout
         .and_then(|timeout| (!timeout.0.is_zero()).then_some(timeout.0))
-}
-
-fn current_monotonic_millis() -> u64 {
-    timespec_to_ns(monotonic_raw_now()) / 1_000_000
 }
 
 fn run_probe(stop: &AtomicBool, target: &ProbeTarget) -> bool {
@@ -209,21 +236,23 @@ fn should_fail_fast(target: &ProbeTarget, timeout: Duration) -> bool {
         );
     }
 
-    let last_sync_success_elapsed =
-        last_sync_success_elapsed(target.last_sync_success_at_millis.as_deref());
+    // The checker only cares whether the target has observed recent forward
+    // progress. It deliberately does not care whether that came from raft
+    // append success or kv local sync progress.
+    let last_progress_elapsed = last_progress_elapsed(target.last_progress_at_millis.as_deref());
     let base_signal = current_probe_elapsed.is_some_and(|elapsed| elapsed >= timeout)
         || should_fail_fast_on_repeated_failures(&target.probe, timeout);
     if !base_signal {
         return false;
     }
 
-    if last_sync_success_elapsed.is_some_and(|elapsed| elapsed < timeout) {
+    if last_progress_elapsed.is_some_and(|elapsed| elapsed < timeout) {
         warn!(
-            "fail-fast vetoed by recent sync-backed progress";
+            "fail-fast vetoed by recent progress";
             "disk" => target.kind.name(),
             "timeout" => ?timeout,
             "current_probe_elapsed" => ?current_probe_elapsed,
-            "last_sync_success_elapsed" => ?last_sync_success_elapsed,
+            "last_progress_elapsed" => ?last_progress_elapsed,
         );
         return false;
     }
@@ -236,7 +265,7 @@ fn should_fail_fast(target: &ProbeTarget, timeout: Duration) -> bool {
         "disk" => target.kind.name(),
         "timeout" => ?timeout,
         "current_probe_elapsed" => ?current_probe_elapsed,
-        "last_sync_success_elapsed" => ?last_sync_success_elapsed,
+        "last_progress_elapsed" => ?last_progress_elapsed,
     );
     true
 }
@@ -249,30 +278,18 @@ pub struct FailFastMonitor {
 }
 
 impl FailFastMonitor {
-    pub fn new(
+    pub(crate) fn new(
         cfg: Arc<VersionTrack<Config>>,
-        raft_wal_probe_dir: PathBuf,
-        raft_data_probe_dir: Option<PathBuf>,
-        kv_probe_dirs: Vec<(PathBuf, Arc<AtomicU64>)>,
+        targets: Vec<FailFastTarget>,
         check_worker: Worker,
-        last_raft_append_success_at_millis: Arc<AtomicU64>,
     ) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
-        let mut targets = vec![ProbeTarget::new(
-            ProbeKind::RaftWal,
-            raft_wal_probe_dir,
-            Some(last_raft_append_success_at_millis),
-        )];
-        if let Some(dir) = raft_data_probe_dir {
-            targets.push(ProbeTarget::new(ProbeKind::RaftData, dir, None));
-        }
-        targets.extend(
-            kv_probe_dirs
-                .into_iter()
-                .map(|(dir, last_sync_success_at_millis)| {
-                    ProbeTarget::new(ProbeKind::Kv, dir, Some(last_sync_success_at_millis))
-                }),
-        );
+        // Normalize the external target description once so the monitor only
+        // reasons about one internal probe shape afterward.
+        let targets = targets
+            .into_iter()
+            .map(ProbeTarget::new)
+            .collect::<Vec<_>>();
 
         let (probe_thread_handle, probe_thread_exit_rx) = spawn_probe_thread(
             "rfstore-fail-fast-probe",
@@ -359,13 +376,13 @@ fn should_fail_fast_on_repeated_failures(probe: &ProbeRunner, timeout: Duration)
             .is_some_and(|elapsed| elapsed >= timeout)
 }
 
-fn last_sync_success_elapsed(last_sync_success_at_millis: Option<&AtomicU64>) -> Option<Duration> {
-    let last = last_sync_success_at_millis?.load(Ordering::Relaxed);
+fn last_progress_elapsed(last_progress_at_millis: Option<&AtomicU64>) -> Option<Duration> {
+    let last = last_progress_at_millis?.load(Ordering::Relaxed);
     if last == 0 {
         return None;
     }
     Some(Duration::from_millis(
-        current_monotonic_millis().saturating_sub(last),
+        monotonic_raw_now_millis().saturating_sub(last),
     ))
 }
 
@@ -384,9 +401,26 @@ mod tests {
     fn new_target(
         kind: ProbeKind,
         dir: PathBuf,
-        last_sync_success_at_millis: Option<Arc<AtomicU64>>,
+        last_progress_at_millis: Option<Arc<AtomicU64>>,
     ) -> ProbeTarget {
-        ProbeTarget::new(kind, dir, last_sync_success_at_millis)
+        let target = match kind {
+            ProbeKind::RaftWal => FailFastTarget {
+                kind,
+                dir,
+                last_progress_at_millis,
+            },
+            ProbeKind::RaftData => FailFastTarget {
+                kind,
+                dir,
+                last_progress_at_millis: None,
+            },
+            ProbeKind::Kv => FailFastTarget {
+                kind,
+                dir,
+                last_progress_at_millis,
+            },
+        };
+        ProbeTarget::new(target)
     }
 
     #[test]
@@ -443,11 +477,11 @@ mod tests {
         target.probe.finish_probe_failure();
         std::thread::sleep(timeout + Duration::from_millis(5));
 
-        progress.store(current_monotonic_millis(), Ordering::Relaxed);
+        progress.store(monotonic_raw_now_millis(), Ordering::Relaxed);
         assert!(!should_fail_fast(&target, timeout));
 
         progress.store(
-            current_monotonic_millis().saturating_sub(timeout.as_millis() as u64 + 1),
+            monotonic_raw_now_millis().saturating_sub(timeout.as_millis() as u64 + 1),
             Ordering::Relaxed,
         );
         assert!(should_fail_fast(&target, timeout));

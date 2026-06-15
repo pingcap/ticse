@@ -1056,9 +1056,14 @@ Why drops are explicit.
 - rfstore also treats a stuck rfengine sync-WAL probe as a fatal zombie-store
   condition.
 - When kvengine local dirs live on mounts independent from rfengine, rfstore
-  also probes those kv dirs separately with a temp-file publish plus
-  `sync_dir` pattern, and only accepts recent sync-backed progress from the
-  same local dir as a veto.
+  also probes those kv dirs separately with a temp-file publish pattern, and
+  only accepts recent same-dir local publish progress as a veto.
+- Fail-fast target wiring is intentionally symmetric at the monitor boundary:
+  each target carries a probe kind, probe dir, and an optional recent-progress
+  veto timestamp. The timestamp source itself is still target-specific:
+  raft WAL uses successful `rfengine.persist`, kv uses same-dir local
+  temp-file publish progress, and raft data has no independent veto signal
+  today.
 - The repeated-failure timeout is measured from the last successful probe. If a
   target has never completed one, the timeout starts at monitor initialization
   so a disk that is already broken at startup still reaches fail-fast.
@@ -1115,6 +1120,10 @@ Split and merge behavior.
 - `txn_file_lock_active_resolve.concurrency` caps how many active resolve tasks
   may execute concurrently on one store; the default is `4` and it is online
   configurable with validation `>= 1`.
+- `disk_hang_timeout` controls rfstore fail-fast on stuck local sync-backed IO.
+  `0s` disables it explicitly, any other value must be `>= 30s`, and it is
+  online configurable because the monitor re-reads the live config on each
+  probe/check loop.
 
 Peer idling.
 - `peer_idle_duration` determines when peers move to the idle worker.

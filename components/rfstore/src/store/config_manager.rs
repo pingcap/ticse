@@ -46,12 +46,20 @@ impl RfstoreConfigManager {
 
 impl ConfigManager for RfstoreConfigManager {
     fn dispatch(&mut self, change: ConfigChange) -> online_config::Result<()> {
+        let new_disk_hang_timeout = match change.get("disk_hang_timeout") {
+            Some(ConfigValue::None) => Some(None),
+            Some(v) => Some(Some(ReadableDuration::from(v.clone()))),
+            None => None,
+        };
         let new_concurrency = match change.get("txn_file_lock_active_resolve") {
             Some(ConfigValue::Module(active_resolve_change)) => {
                 active_resolve_change.get("concurrency").map(usize::from)
             }
             _ => None,
         };
+        if let Some(new_timeout) = new_disk_hang_timeout {
+            Config::validate_disk_hang_timeout(new_timeout)?;
+        }
         if new_concurrency == Some(0) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -95,8 +103,9 @@ impl ConfigManager for RfstoreConfigManager {
 
 #[cfg(test)]
 mod tests {
-    use online_config::{ConfigChange, ConfigValue};
+    use online_config::{ConfigChange, ConfigValue, OnlineConfig};
     use tikv_util::{
+        config::ReadableDuration,
         mpsc,
         yatp_pool::{Config as YatpPoolConfig, DefaultTicker, YatpPoolBuilder},
     };
@@ -196,6 +205,69 @@ mod tests {
         assert_eq!(manager.get_config().apply_batch_system.pool_size, 1);
         assert_eq!(apply_pool.get_pool_size(), 1);
         assert_eq!(limiter.configured_concurrency(), 3);
+
+        apply_pool.shutdown();
+    }
+
+    #[test]
+    fn test_dispatch_updates_disk_hang_timeout() {
+        let (mut manager, limiter, apply_pool) = build_manager(1);
+        let old_cfg = manager.get_config();
+        let mut new_cfg = old_cfg.clone();
+        new_cfg.disk_hang_timeout = Some(ReadableDuration::secs(30));
+
+        let change: ConfigChange = old_cfg.diff(&new_cfg);
+        assert!(change.contains_key("disk_hang_timeout"));
+
+        manager.dispatch(change).unwrap();
+
+        assert_eq!(
+            manager.get_config().disk_hang_timeout,
+            Some(ReadableDuration::secs(30))
+        );
+        assert_eq!(limiter.configured_concurrency(), 1);
+
+        apply_pool.shutdown();
+    }
+
+    #[test]
+    fn test_dispatch_allows_zero_disk_hang_timeout() {
+        let (mut manager, limiter, apply_pool) = build_manager(1);
+        let old_cfg = manager.get_config();
+        let mut new_cfg = old_cfg.clone();
+        new_cfg.disk_hang_timeout = Some(ReadableDuration::secs(0));
+
+        let change: ConfigChange = old_cfg.diff(&new_cfg);
+        assert!(change.contains_key("disk_hang_timeout"));
+
+        manager.dispatch(change).unwrap();
+
+        assert_eq!(
+            manager.get_config().disk_hang_timeout,
+            Some(ReadableDuration::secs(0))
+        );
+        assert_eq!(limiter.configured_concurrency(), 1);
+
+        apply_pool.shutdown();
+    }
+
+    #[test]
+    fn test_dispatch_rejects_invalid_disk_hang_timeout() {
+        let (mut manager, limiter, apply_pool) = build_manager(1);
+        let old_cfg = manager.get_config();
+        let mut new_cfg = old_cfg.clone();
+        new_cfg.disk_hang_timeout = Some(ReadableDuration::secs(29));
+
+        let change: ConfigChange = old_cfg.diff(&new_cfg);
+        assert!(change.contains_key("disk_hang_timeout"));
+
+        let err = manager.dispatch(change).unwrap_err().to_string();
+        assert!(err.contains("raftstore.disk-hang-timeout must be at least"));
+        assert_eq!(
+            manager.get_config().disk_hang_timeout,
+            old_cfg.disk_hang_timeout
+        );
+        assert_eq!(limiter.configured_concurrency(), 1);
 
         apply_pool.shutdown();
     }

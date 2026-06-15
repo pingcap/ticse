@@ -1,4 +1,4 @@
-// Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
 use std::{
@@ -10,7 +10,6 @@ use std::{
     time::Duration,
 };
 
-use file_system::sync_dir;
 use tikv_util::time::Instant;
 
 /// Performs one blocking `write + sync_all` probe on the given path.
@@ -27,8 +26,8 @@ pub(crate) fn write_sync_once(path: &Path, payload: &[u8]) -> std::io::Result<Du
 }
 
 /// Performs one blocking temp-file publish probe:
-/// `write + sync_data + rename + sync_dir(parent)`.
-pub(crate) fn publish_and_sync_dir_once(
+/// `write + sync_data + rename`.
+pub(crate) fn publish_once(
     path: &Path,
     tmp_path: &Path,
     payload: &[u8],
@@ -42,13 +41,6 @@ pub(crate) fn publish_and_sync_dir_once(
     file.write_all(payload)?;
     file.sync_data()?;
     fs::rename(tmp_path, path)?;
-    let Some(parent) = path.parent() else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("probe path has no parent dir: {}", path.display()),
-        ));
-    };
-    sync_dir(parent)?;
     Ok(start.saturating_elapsed())
 }
 
@@ -72,6 +64,8 @@ impl ProbeState {
     fn new() -> Self {
         Self {
             current_probe_started_at: None,
+            // Seed the repeated-failure window from monitor initialization so a
+            // disk that is already broken at startup can still reach fail-fast.
             last_success_at: Some(Instant::now()),
             failure_count_since_last_success: 0,
         }
@@ -120,8 +114,11 @@ pub(crate) struct ProbeRunner {
 
 #[derive(Clone, Debug)]
 enum ProbeMode {
+    // Used for raft targets whose forward-progress signal is `rfengine.persist`.
     WriteSync,
-    PublishAndSyncDir { tmp_path: PathBuf },
+    // Used for kv targets so the synthetic probe matches the same temp-file
+    // publish boundary accepted by kv progress vetoes.
+    Publish { tmp_path: PathBuf },
 }
 
 impl ProbeRunner {
@@ -134,9 +131,9 @@ impl ProbeRunner {
         }
     }
 
-    pub(crate) fn new_publish_and_sync_dir(path: PathBuf, payload: &'static [u8]) -> Self {
+    pub(crate) fn new_publish(path: PathBuf, payload: &'static [u8]) -> Self {
         Self {
-            mode: ProbeMode::PublishAndSyncDir {
+            mode: ProbeMode::Publish {
                 tmp_path: publish_tmp_path(&path),
             },
             path,
@@ -152,16 +149,14 @@ impl ProbeRunner {
     pub(crate) fn probe_once(&self) -> std::io::Result<Duration> {
         match &self.mode {
             ProbeMode::WriteSync => write_sync_once(self.path(), self.payload),
-            ProbeMode::PublishAndSyncDir { tmp_path } => {
-                publish_and_sync_dir_once(self.path(), tmp_path, self.payload)
-            }
+            ProbeMode::Publish { tmp_path } => publish_once(self.path(), tmp_path, self.payload),
         }
     }
 
     pub(crate) fn temp_path(&self) -> Option<&Path> {
         match &self.mode {
             ProbeMode::WriteSync => None,
-            ProbeMode::PublishAndSyncDir { tmp_path } => Some(tmp_path),
+            ProbeMode::Publish { tmp_path } => Some(tmp_path),
         }
     }
 
@@ -210,10 +205,9 @@ mod tests {
     }
 
     #[test]
-    fn test_probe_runner_publish_and_sync_dir_once() {
+    fn test_probe_runner_publish_once() {
         let dir = tempdir().unwrap();
-        let runner =
-            ProbeRunner::new_publish_and_sync_dir(dir.path().join("probe.tmp"), b"payload");
+        let runner = ProbeRunner::new_publish(dir.path().join("probe.tmp"), b"payload");
 
         let duration = runner.probe_once().unwrap();
         assert!(duration > Duration::ZERO);

@@ -35,7 +35,7 @@ use tikv_util::{
     debug, error, info,
     mpsc::{Receiver, Sender},
     sys::{SysQuota, thread::StdThreadBuildWrapper},
-    time::{Instant, InstantExt, duration_to_sec, monotonic_raw_now, timespec_to_ns},
+    time::{Instant, InstantExt, duration_to_sec, monotonic_raw_now_millis},
     warn,
     yatp_pool::FuturePool,
 };
@@ -1034,10 +1034,9 @@ impl IoWorker {
                 |_| {}
             );
             let write_size = self.engine.persist(wb).unwrap();
-            self.last_raft_append_success_at_millis.fetch_max(
-                timespec_to_ns(monotonic_raw_now()) / 1_000_000,
-                Ordering::Relaxed,
-            );
+            // This is the only raft-side progress signal used to veto fail-fast.
+            self.last_raft_append_success_at_millis
+                .fetch_max(monotonic_raw_now_millis(), Ordering::Relaxed);
             after_write = StdInstant::now();
             let write_raft_db_dur = after_write.saturating_duration_since(timer);
             if write_raft_db_dur > Duration::from_millis(40) {

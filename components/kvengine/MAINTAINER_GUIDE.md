@@ -1144,11 +1144,11 @@ Why:
 - Global file lock prevents multiple engines from opening the same dir.
 - rfstore fail-fast tracks local-disk forward progress per registered local dir,
   not as one global kvengine signal.
-- Only sync-backed local write completions are allowed to feed that signal
+- Only local temp-file publish completions are allowed to feed that signal
   today, including `LocalFs::create` and temp-file publish flows used by
-  prepare and IA helpers after `rename + sync_dir`.
-- The signal intentionally represents "same-dir sync-backed kvengine local IO
-  is still making forward progress", not "foreground WriteBatch apply
+  prepare and IA helpers after `rename`.
+- The signal intentionally represents "same-dir kvengine local temp-file
+  publish is still making forward progress", not "foreground WriteBatch apply
   succeeded".
 
 Why:

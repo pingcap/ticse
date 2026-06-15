@@ -508,7 +508,6 @@ impl IaFile {
         f.sync_data().table_ctx(file_id, "sync_tmp")?;
         fs::rename(&tmp_path, local_path).table_ctx(file_id, "rename")?;
         if let Some(local_dir) = local_path.parent() {
-            file_system::sync_dir(local_dir).table_ctx(file_id, "sync_dir")?;
             record_local_dir_sync_success(local_dir);
         }
         Ok(())

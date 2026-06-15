@@ -392,11 +392,19 @@ impl RaftBatchSystem {
             .build_future_pool();
         self.apply_pool = Some(apply_pool);
 
-        let fail_fast_monitor = FailFastMonitor::new(
-            cfg.clone(),
+        // Build one symmetric target list for the fail-fast monitor while
+        // keeping the producer-side differences explicit:
+        // - raft WAL carries the `rfengine.persist` progress veto
+        // - raft data is probed only when it lives on a different mount
+        // - kv contributes one target per independent local dir
+        let mut fail_fast_targets = vec![FailFastTarget::raft_wal(
             rf_wal_dir.unwrap().to_path_buf(),
-            path_in_diff_mount_point(rfdb_dir_str, rf_wal_dir_str)
-                .then(|| rfdb_dir.unwrap().to_path_buf()),
+            last_raft_append_success_at_millis.clone(),
+        )];
+        if path_in_diff_mount_point(rfdb_dir_str, rf_wal_dir_str) {
+            fail_fast_targets.push(FailFastTarget::raft_data(rfdb_dir.unwrap().to_path_buf()));
+        }
+        fail_fast_targets.extend(
             engines
                 .kv
                 .local_disk_sync_progress_targets()
@@ -405,9 +413,14 @@ impl RaftBatchSystem {
                     path_in_diff_mount_point(rfdb_dir.unwrap(), dir)
                         && path_in_diff_mount_point(rf_wal_dir.unwrap(), dir)
                 })
-                .collect(),
+                .map(|(dir, last_sync_success_at_millis)| {
+                    FailFastTarget::kv(dir, last_sync_success_at_millis)
+                }),
+        );
+        let fail_fast_monitor = FailFastMonitor::new(
+            cfg.clone(),
+            fail_fast_targets,
             workers.fail_fast_check_worker.clone(),
-            last_raft_append_success_at_millis.clone(),
         )?;
         workers.fail_fast_monitor = Some(fail_fast_monitor);
         self.workers = Some(workers);

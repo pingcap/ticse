@@ -204,7 +204,6 @@ impl LocalStore for LocalFileStore {
 
         let path = dir.join(key);
         fs::rename(&tmp_path, &path).table_ctx(file_id, format!("rename.{key}"))?;
-        file_system::sync_dir(dir).table_ctx(file_id, format!("sync_dir.{key}"))?;
         record_local_dir_sync_success(dir);
         local_write_charge.commit();
 

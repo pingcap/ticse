@@ -1,4 +1,4 @@
-// Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
 use std::{
@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-use tikv_util::time::{monotonic_raw_now, timespec_to_ns};
+use tikv_util::time::monotonic_raw_now_millis;
 
 #[derive(Debug)]
 struct RegisteredLocalDir {
@@ -20,10 +20,6 @@ struct RegisteredLocalDir {
 fn registry() -> &'static RwLock<Vec<RegisteredLocalDir>> {
     static REGISTRY: OnceLock<RwLock<Vec<RegisteredLocalDir>>> = OnceLock::new();
     REGISTRY.get_or_init(|| RwLock::new(Vec::new()))
-}
-
-fn current_monotonic_millis() -> u64 {
-    timespec_to_ns(monotonic_raw_now()) / 1_000_000
 }
 
 /// Keeps one per-local-dir sync-progress timestamp registered for fail-fast.
@@ -69,10 +65,11 @@ impl Drop for LocalDiskSyncProgressRegistration {
     }
 }
 
-/// Records one successful sync-backed local write for the given registered dir.
+/// Records one successful local temp-file publish for the given registered dir.
 pub fn record_local_dir_sync_success(dir: &Path) {
-    let now = current_monotonic_millis();
+    let now = monotonic_raw_now_millis();
     let registrations = registry().read().unwrap();
+    // Only same-dir local publish progress may veto kv fail-fast for this dir.
     for entry in registrations.iter().filter(|entry| entry.dir == dir) {
         if let Some(last_sync_success_at_millis) = entry.last_sync_success_at_millis.upgrade() {
             last_sync_success_at_millis.fetch_max(now, Ordering::Relaxed);

@@ -931,7 +931,6 @@ impl EngineCore {
         std::fs::rename(tmp_file_name, file_path).table_ctx(id, "write_local_file.rename")?;
         let end_time = Instant::now_coarse();
         if let Some(local_dir) = file_path.parent() {
-            file_system::sync_dir(local_dir).table_ctx(id, "write_local_file.sync_dir")?;
             record_local_dir_sync_success(local_dir);
         }
         let takes_msg = format!(
