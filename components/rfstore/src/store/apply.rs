@@ -50,7 +50,10 @@ use raft::{
 };
 use raft_proto::eraftpb;
 use raftstore::{
-    coprocessor::{Cmd, CmdBatch, CmdObserveInfo, CoprocessorHost, ObserveHandle},
+    coprocessor::{
+        CdcExtra, CdcExtraError, Cmd, CmdBatch, CmdObserveInfo, CoprocessorHost, ObserveHandle,
+        TxnFileCdcRecord,
+    },
     store::{
         fsm::{ChangeObserver, ObserverType, apply::confchange_cmd_metric, metrics::*},
         metrics::*,
@@ -1032,7 +1035,7 @@ impl Applier {
         trace_ctx: TraceContext,
         cl: &CustomRaftLog<'_>,
         cs: Option<kvenginepb::ChangeSet>,
-    ) -> Result<(RaftCmdResponse, ApplyResult, Vec<Request>)> {
+    ) -> Result<(RaftCmdResponse, ApplyResult, Vec<Request>, Vec<CdcExtra>)> {
         let mut observer = ctx.observer.take();
         let mut wb_ref = ctx.get_engine_wb(self.region.get_id());
         let wb = &mut wb_ref;
@@ -1168,6 +1171,7 @@ impl Applier {
             observer.on_apply(self.region_id(), self.region_version(), log_index, wb);
         }
         let mut kv_requests = vec![];
+        let mut cdc_extras = vec![];
         if self.observe_info.cdc_id.is_observing() {
             let shard = ctx.engine.get_shard(self.region_id()).unwrap_or_else(|| {
                 panic!(
@@ -1177,6 +1181,7 @@ impl Applier {
             });
             let reqs = wb_to_requests(wb, shard.keyspace_id);
             kv_requests = reqs;
+            cdc_extras = wb_to_cdc_extras(wb, self.region_version());
         }
         drop(wb_ref);
         ctx.observer = observer;
@@ -1201,7 +1206,7 @@ impl Applier {
         } else {
             ApplyResult::None
         };
-        Ok((resp, apply_result, kv_requests))
+        Ok((resp, apply_result, kv_requests, cdc_extras))
     }
 
     /// Applies raft command.
@@ -1238,19 +1243,23 @@ impl Applier {
         }
         let res = if req.has_admin_request() {
             self.exec_admin_cmd(ctx, &req)
+                .map(|(resp, result)| (resp, result, vec![]))
         } else {
             let custom = rlog::get_custom_log(&req).unwrap();
-            self.exec_custom_log(ctx, trace_ctx, &custom, None)
-                .map(|(resp, res, requests)| {
+            self.exec_custom_log(ctx, trace_ctx, &custom, None).map(
+                |(resp, res, requests, cdc_extras)| {
                     req.set_requests(requests.into());
-                    (resp, res)
-                })
+                    (resp, res, cdc_extras)
+                },
+            )
         };
-        let (resp, result) = match res {
-            Ok((resp, result)) => (resp, result),
-            Err(e) => (err_resp(e, ctx.exec_log_term), ApplyResult::None),
+        let (resp, result, cdc_extras) = match res {
+            Ok((resp, result, cdc_extras)) => (resp, result, cdc_extras),
+            Err(e) => (err_resp(e, ctx.exec_log_term), ApplyResult::None, vec![]),
         };
-        (Cmd::new(index, term, req, resp), result)
+        let mut cmd = Cmd::new(index, term, req, resp);
+        cmd.cdc_extras = cdc_extras;
+        (cmd, result)
     }
 
     fn handle_apply_result(
@@ -3609,6 +3618,42 @@ fn wb_to_requests(wb: &WriteBatch, keyspace_id: u32) -> Vec<Request> {
         to_request(EXTRA_CF, entry, buf, &mut requests, keyspace_id);
     });
     requests
+}
+
+fn wb_to_cdc_extras(wb: &WriteBatch, region_version: u64) -> Vec<CdcExtra> {
+    let Some(txn_file_refs_bin) = wb.get_property(TXN_FILE_REF) else {
+        return vec![];
+    };
+
+    let mut txn_file_refs = TxnFileRefs::new();
+    if let Err(err) = txn_file_refs.merge_from_bytes(txn_file_refs_bin) {
+        return vec![CdcExtra::Error(CdcExtraError {
+            region_version,
+            message: format!("failed to unmarshal TxnFileRefs: {err:?}"),
+        })];
+    }
+
+    if txn_file_refs.txn_file_refs.len() != 1 {
+        return vec![CdcExtra::Error(CdcExtraError {
+            region_version,
+            message: format!(
+                "expected exactly one TxnFileRef, got {}",
+                txn_file_refs.txn_file_refs.len()
+            ),
+        })];
+    }
+
+    let txn_file_ref = txn_file_refs.take_txn_file_refs().pop().unwrap();
+    let txn_file_ref = txn_file_ref.write_to_bytes().unwrap_or_else(|err| {
+        panic!(
+            "failed to marshal TxnFileRef extracted from TXN_FILE_REF: {:?}",
+            err
+        )
+    });
+    vec![CdcExtra::TxnFileRef(TxnFileCdcRecord {
+        region_version,
+        txn_file_ref,
+    })]
 }
 
 pub(crate) fn is_index_key(key: &[u8]) -> bool {

@@ -13,12 +13,14 @@ use std::{
 };
 
 use causal_ts::{CausalTsProvider, CausalTsProviderImpl};
+use cloud_encryption::EncryptionKey;
 use collections::{HashMap, HashMapEntry, HashSet};
 use concurrency_manager::ConcurrencyManager;
 use crossbeam::atomic::AtomicCell;
 use fail::fail_point;
 use futures::compat::Future01CompatExt;
 use grpcio::Environment;
+use kvengine::txn_chunk_manager::TxnChunkManager;
 use kvproto::{
     cdcpb::{
         ChangeDataRequest, ClusterIdMismatch as ErrorClusterIdMismatch,
@@ -167,6 +169,15 @@ pub enum Validate {
     UnresolvedRegion(Box<dyn FnOnce(usize) + Send>),
 }
 
+/// Context required to expand ordered txn-file CDC records outside raft apply.
+#[derive(Clone)]
+pub struct TxnFileLoaderContext {
+    pub region_id: u64,
+    pub region_version: u64,
+    pub txn_chunk_manager: TxnChunkManager,
+    pub encryption_key: Option<EncryptionKey>,
+}
+
 pub enum Task {
     Register {
         request: ChangeDataRequest,
@@ -179,6 +190,7 @@ pub enum Task {
     MultiBatch {
         multi: Vec<CmdBatch>,
         old_value_cb: OldValueCallback,
+        txn_file_loader: Option<TxnFileLoaderContext>,
     },
     MinTs {
         regions: Vec<u64>,
@@ -909,7 +921,12 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             "region_id" => region_id, "request_id" => ?request_id, "conn_id" => ?conn.get_id());
     }
 
-    pub fn on_multi_batch(&mut self, multi: Vec<CmdBatch>, old_value_cb: OldValueCallback) {
+    pub fn on_multi_batch(
+        &mut self,
+        multi: Vec<CmdBatch>,
+        old_value_cb: OldValueCallback,
+        txn_file_loader: Option<TxnFileLoaderContext>,
+    ) {
         fail_point!("cdc_before_handle_multi_batch", |_| {});
         let size = multi.iter().map(|b| b.size()).sum();
         self.sink_memory_quota.free(size);
@@ -925,6 +942,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                 if let Err(e) = delegate.on_batch(
                     batch,
                     &old_value_cb,
+                    txn_file_loader.as_ref(),
                     &mut self.old_value_cache,
                     &mut statistics,
                 ) {
@@ -1134,7 +1152,8 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> Runnable for Endpoint<T,
             Task::MultiBatch {
                 multi,
                 old_value_cb,
-            } => self.on_multi_batch(multi, old_value_cb),
+                txn_file_loader,
+            } => self.on_multi_batch(multi, old_value_cb, txn_file_loader),
             Task::OpenConn { conn } => self.on_open_conn(conn),
             Task::RegisterMinTsEvent {
                 leader_resolver,

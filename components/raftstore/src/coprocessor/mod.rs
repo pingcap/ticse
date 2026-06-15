@@ -299,6 +299,7 @@ pub struct Cmd {
     pub term: u64,
     pub request: RaftCmdRequest,
     pub response: RaftCmdResponse,
+    pub cdc_extras: Vec<CdcExtra>,
 }
 
 impl Cmd {
@@ -308,8 +309,43 @@ impl Cmd {
             term,
             request,
             response,
+            cdc_extras: Vec::new(),
         }
     }
+}
+
+/// CDC-only ordered effects attached to an applied raft command.
+///
+/// These records are carried beside ordinary raft command requests so CDC can
+/// handle storage-side state that is not represented as normal CF mutations.
+#[derive(Clone, Debug)]
+pub enum CdcExtra {
+    TxnFileRef(TxnFileCdcRecord),
+    Error(CdcExtraError),
+}
+
+impl CdcExtra {
+    fn size(&self) -> usize {
+        match self {
+            CdcExtra::TxnFileRef(record) => record.txn_file_ref.len(),
+            CdcExtra::Error(error) => error.message.len(),
+        }
+    }
+}
+
+/// Compact txn-file CDC record decoded from a `TXN_FILE_REF` write-batch
+/// property.
+#[derive(Clone, Debug)]
+pub struct TxnFileCdcRecord {
+    pub region_version: u64,
+    pub txn_file_ref: Vec<u8>,
+}
+
+/// Ordered CDC parse error from apply-side metadata extraction.
+#[derive(Clone, Debug)]
+pub struct CdcExtraError {
+    pub region_version: u64,
+    pub message: String,
 }
 
 static OBSERVE_ID_ALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -479,6 +515,7 @@ impl CmdBatch {
             let Cmd {
                 ref request,
                 ref response,
+                ref cdc_extras,
                 ..
             } = cmd;
             if !response.get_header().has_error() && !request.has_admin_request() {
@@ -487,6 +524,9 @@ impl CmdBatch {
                     cmd_bytes += put.get_key().len();
                     cmd_bytes += put.get_value().len();
                 }
+            }
+            for extra in cdc_extras {
+                cmd_bytes += extra.size();
             }
         }
         cmd_bytes
@@ -561,5 +601,27 @@ mod tests {
         observe_info.cdc_id.stop_observing();
         observe_info.rts_id.stop_observing();
         assert_eq!(observe_info.observe_level(), ObserveLevel::All);
+    }
+
+    #[test]
+    fn test_cmd_batch_size_includes_cdc_extras() {
+        let observe_info = CmdObserveInfo::from_handle(
+            ObserveHandle::new(),
+            ObserveHandle::new(),
+            ObserveHandle::new(),
+        );
+        let mut batch = CmdBatch::new(&observe_info, 1);
+        let mut cmd = Cmd::new(10, 1, RaftCmdRequest::default(), RaftCmdResponse::default());
+        cmd.cdc_extras.push(CdcExtra::TxnFileRef(TxnFileCdcRecord {
+            region_version: 2,
+            txn_file_ref: vec![1, 2, 3],
+        }));
+        cmd.cdc_extras.push(CdcExtra::Error(CdcExtraError {
+            region_version: 2,
+            message: "bad ref".to_owned(),
+        }));
+        batch.push(&observe_info, 1, cmd);
+
+        assert_eq!(batch.size(), 3 + "bad ref".len());
     }
 }
