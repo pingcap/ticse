@@ -274,10 +274,7 @@ impl CdcCli {
         let url = self.changefeed_list_url();
         let params = ChangefeedParams {
             changefeed_id: changefeed_id.to_string(),
-            sink_uri: format!(
-                "mysql://{}@{}:{}",
-                downstream.user, downstream.host, downstream.port
-            ),
+            sink_uri: mysql_sink_uri(downstream),
             start_ts: Some(start_ts),
             replica_config: ChangefeedReplicaConfig {
                 enable_sync_point: true,
@@ -537,6 +534,24 @@ fn is_changefeed_removed_response(resp: &HttpResponseText, changefeed_id: &str) 
     resp.status == StatusCode::NOT_FOUND
         || resp.body.contains("CDC:ErrChangeFeedNotExists")
         || !resp.body.contains(changefeed_id)
+}
+
+fn mysql_sink_uri(downstream: &crate::tidb::ConnParams) -> String {
+    let mut url = Url::parse("mysql://localhost").unwrap();
+    url.set_username(&downstream.user)
+        .expect("mysql sink uri must accept username");
+    if downstream.password.is_empty() {
+        url.set_password(None)
+            .expect("mysql sink uri must clear password");
+    } else {
+        url.set_password(Some(&downstream.password))
+            .expect("mysql sink uri must accept password");
+    }
+    url.set_host(Some(&downstream.host))
+        .expect("mysql sink uri must accept host");
+    url.set_port(Some(downstream.port))
+        .expect("mysql sink uri must accept port");
+    url.into()
 }
 
 pub struct TestTiCdc {
@@ -804,5 +819,20 @@ mod tests {
             &resp,
             "random-cdc-000001-ks1"
         ));
+    }
+
+    #[test]
+    fn test_mysql_sink_uri_encodes_credentials() {
+        let params = crate::tidb::ConnParams {
+            host: "127.0.0.1".to_string(),
+            port: 4000,
+            user: "user:name".to_string(),
+            password: "p@ss:word".to_string(),
+        };
+
+        assert_eq!(
+            mysql_sink_uri(&params),
+            "mysql://user%3Aname:p%40ss%3Aword@127.0.0.1:4000"
+        );
     }
 }
