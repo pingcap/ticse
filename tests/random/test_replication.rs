@@ -285,14 +285,17 @@ fn test_random_replication() {
                 "POST",
                 add_task_body.clone(),
             )
-            .map_err(|err| {
+            .or_else(|err| {
+                if is_create_changefeed_already_exists_error(&err) {
+                    return Ok(String::new());
+                }
                 assert!(
                     err.contains(worker_not_ready_error)
                         || is_retryable_create_changefeed_error(&err),
                     "add task failed: {:?}",
                     err
                 );
-                err
+                Err(err)
             })
         },
         30,
