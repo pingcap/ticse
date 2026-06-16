@@ -174,6 +174,7 @@ pub enum Validate {
 pub struct TxnFileLoaderContext {
     pub region_id: u64,
     pub region_version: u64,
+    pub keyspace_id: u32,
     pub txn_chunk_manager: TxnChunkManager,
     pub encryption_key: Option<EncryptionKey>,
 }

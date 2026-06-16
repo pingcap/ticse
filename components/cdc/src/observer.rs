@@ -129,6 +129,7 @@ impl CmdObserver for CdcObserver {
         let txn_file_loader = Some(TxnFileLoaderContext {
             region_id,
             region_version: snapshot.get_version(),
+            keyspace_id: snapshot.get_keyspace_id(),
             txn_chunk_manager: self.engine.get_txn_chunk_manager(),
             encryption_key: snapshot.get_encryption_key().clone(),
         });
