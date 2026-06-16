@@ -3406,7 +3406,7 @@ impl<'a> PeerMsgHandler<'a> {
         let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
         // Deepest-first: L1+ accumulates tombstone sediment; L0 is drained
         // by size-driven triggers anyway.
-        let set_result = if let Some((level, tombs_ratio)) =
+        let set_result: Option<(_, _)> = if let Some((level, tombs_ratio)) =
             shard.find_tombstone_candidate_level(gc_safe_point)
         {
             let set = shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio);
