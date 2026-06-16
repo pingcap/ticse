@@ -7,8 +7,10 @@ use cloud_encryption::EncryptionKey;
 use itertools::Itertools;
 use log_wrappers::Value as LogValue;
 use quick_cache::sync::GuardResult;
-use tikv_util::codec::number::{NumberEncoder, U8_SIZE};
-use tikv_util::sys::SysQuota;
+use tikv_util::{
+    codec::number::{NumberEncoder, U8_SIZE},
+    sys::SysQuota,
+};
 
 use crate::{
     USER_META_SIZE, UserMeta, table,
@@ -103,9 +105,9 @@ impl TxnHashIndexCache {
     pub(crate) fn new(max_capacity: u64) -> Self {
         let shards =
             (SysQuota::cpu_cores_quota() as usize).max(1) * TXN_HASH_INDEX_CACHE_SHARDS_PER_CORE;
-        let estimated_items_capacity =
-            (max_capacity / (ESTIMATED_TXN_HASH_INDEX_SIZE + TXN_HASH_INDEX_CACHE_KEY_SIZE))
-                .max(64);
+        let estimated_items_capacity = (max_capacity
+            / (ESTIMATED_TXN_HASH_INDEX_SIZE + TXN_HASH_INDEX_CACHE_KEY_SIZE))
+            .max(64);
         let opts = quick_cache::OptionsBuilder::new()
             .shards(shards)
             .weight_capacity(max_capacity)

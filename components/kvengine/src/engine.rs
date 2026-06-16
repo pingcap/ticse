@@ -254,8 +254,11 @@ impl CacheBudgetManager {
     ) {
         let mut state = self.state.lock().unwrap();
         state.total_capacity = new_total_capacity;
-        state.floors =
-            Self::build_floors(new_total_capacity, state.allocation, self.min_block_capacity);
+        state.floors = Self::build_floors(
+            new_total_capacity,
+            state.allocation,
+            self.min_block_capacity,
+        );
         state.allocation =
             Self::build_initial_allocation(new_total_capacity, state.floors, state.allocation);
         state.last_rebalance_secs = 0;
@@ -301,9 +304,8 @@ impl CacheBudgetManager {
         )
         .max(state.allocation.get(receiver));
         let needed = receiver_target.saturating_sub(state.allocation.get(receiver));
-        let step_limit = (state.total_capacity * CACHE_BUDGET_STEP_LIMIT_PERCENT
-            / PERCENT_DENOMINATOR)
-            .max(1);
+        let step_limit =
+            (state.total_capacity * CACHE_BUDGET_STEP_LIMIT_PERCENT / PERCENT_DENOMINATOR).max(1);
         let transfer = available.min(needed).min(step_limit);
         if transfer == 0 {
             return;
