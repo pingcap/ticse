@@ -50,18 +50,38 @@ def non_negative_int(value):
     return parsed
 
 
-def has_scheme(address):
-    return urllib.parse.urlsplit(address).scheme in ("http", "https")
+def explicit_http_scheme(address):
+    scheme = urllib.parse.urlsplit(address).scheme
+    if scheme in ("http", "https"):
+        return scheme
+    if "://" in address:
+        raise ValueError(f"unsupported URL scheme in address: {address}")
+    return ""
 
 
-def normalize_base_url(address, tls_enabled):
+def normalize_base_url(address, default_scheme):
     address = address.strip().rstrip("/")
     if not address:
         raise ValueError("empty address")
-    if not has_scheme(address):
-        scheme = "https" if tls_enabled else "http"
-        address = f"{scheme}://{address}"
+    if not explicit_http_scheme(address):
+        address = f"{default_scheme}://{address}"
     return address
+
+
+def has_tls_options(args):
+    return bool(
+        args.insecure_skip_verify
+        or args.ca_path
+        or args.cert_path
+        or args.key_path
+    )
+
+
+def default_pd_scheme(args):
+    for address in args.pd.split(","):
+        if explicit_http_scheme(address.strip()) == "https":
+            return "https"
+    return "https" if has_tls_options(args) else "http"
 
 
 def join_url(base_url, path, query=None):
@@ -87,16 +107,20 @@ def pd_api_url(pd_base_url, endpoint):
 
 
 def build_ssl_context(args):
+    if args.cert_path or args.key_path:
+        if not args.cert_path or not args.key_path:
+            raise ValueError("--cert-path and --key-path must be provided together")
+
     if args.insecure_skip_verify:
         context = ssl._create_unverified_context()
     elif args.ca_path:
         context = ssl.create_default_context(cafile=args.ca_path)
+    elif args.cert_path:
+        context = ssl.create_default_context()
     else:
         return None
 
-    if args.cert_path or args.key_path:
-        if not args.cert_path or not args.key_path:
-            raise ValueError("--cert-path and --key-path must be provided together")
+    if args.cert_path:
         context.load_cert_chain(certfile=args.cert_path, keyfile=args.key_path)
     return context
 
@@ -358,9 +382,9 @@ def main(argv):
 
     try:
         ssl_context = build_ssl_context(args)
-        tls_enabled = bool(ssl_context)
+        pd_scheme = default_pd_scheme(args)
         pd_base_urls = [
-            normalize_base_url(address, tls_enabled)
+            normalize_base_url(address, pd_scheme)
             for address in args.pd.split(",")
             if address.strip()
         ]
@@ -371,7 +395,7 @@ def main(argv):
         status_address = get_store_status_address(
             pd_base_urls, args.store_id, ssl_context, args.timeout
         )
-        status_base_url = normalize_base_url(status_address, tls_enabled)
+        status_base_url = normalize_base_url(status_address, pd_scheme)
         LOG.info("store %d status address: %s", args.store_id, status_base_url)
 
         LOG.info("fetching leader regions for store %d from PD", args.store_id)
