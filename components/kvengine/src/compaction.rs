@@ -2501,12 +2501,12 @@ impl Engine {
         }
     }
 
-    /// Panic if a user key spans the pick boundary into a neighboring
-    /// file: dropping the pick's tombstones would resurrect that key's
-    /// older versions left in the neighbor. Engine compactions never split
-    /// a user key across files, so this only trips on broken input.
-    /// FIXME(hhwy): build_ingest_files cuts by size and can split a user key
-    /// across files.
+    /// Guard against a layout no producer creates: one user key split across
+    /// two adjacent same-level files. Dropping the picked tombstone while a
+    /// neighbor keeps an older PUT of that key would resurrect the deleted key.
+    /// Flush, compaction, Import and Load Data never split a key across files;
+    /// the lone size-based cutter, build_ingest_files (legacy BR restore), is
+    /// fed one version per key, so it has nothing to split.
     fn check_tombstone_pick_boundary_keys(
         pick: &L1PlusInputPick,
         candidates: &[sstable::SsTable],
