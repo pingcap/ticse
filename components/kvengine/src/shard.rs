@@ -104,10 +104,12 @@ pub struct Shard {
 
     pub(crate) sst_max_ts: AtomicU64, // the max_ts of sst files (mem-tables excluded)
 
-    // Used for tombstone gc. Stats are collected from WRITE_CF & level 2+ only.
+    // Used for GC major compaction. Stats are collected from WRITE_CF & level 2+ only.
     pub(crate) lv2plus_max_ts: AtomicU64, // the max_ts of sst files
     pub(crate) lv2plus_tombs: AtomicU64,  // number of tombstone entries
     pub(crate) lv2plus_entries_write_cf: AtomicU64, // number of entries in WRITE_CF
+    pub(crate) lv2plus_data_size: AtomicU64,
+    pub(crate) lv2plus_old_data_size: AtomicU64,
 
     // meta_seq is the raft log index of the applied change set.
     // Because change set are applied in the worker thread, the value is usually smaller
@@ -275,6 +277,8 @@ impl Shard {
             lv2plus_max_ts: Default::default(),
             lv2plus_tombs: Default::default(),
             lv2plus_entries_write_cf: Default::default(),
+            lv2plus_data_size: Default::default(),
+            lv2plus_old_data_size: Default::default(),
             meta_seq: Default::default(),
             write_sequence: Default::default(),
             snap_version: Default::default(),
@@ -482,6 +486,29 @@ impl Shard {
             }
         }
         if !errors.is_empty() {
+            // Preserve MemoryLimitExceeded only when EVERY per-file prefetch
+            // failed with that variant. Mixed failures fall back to the
+            // generic `box_err!` wrapper — surfacing MemoryLimitExceeded in
+            // the mixed case would hide unrelated non-retryable errors, and
+            // tikv-server would retry indefinitely until the deadline.
+            //
+            // Why this matters: when every file fails with
+            // MemoryLimitExceeded (CacheFs strict-memory-quota exhausted),
+            // wrapping the whole vec via `box_err!` collapses every variant
+            // to Error::Other, which the cop-worker HTTP layer at
+            // server.rs:469 then maps to 500 instead of 503. tikv-server
+            // treats 500 as a hard failure and does NOT retry, turning a
+            // transient memory-pressure event into a client-visible hard
+            // error. Returning the typed variant restores the intended 503
+            // path.
+            if errors
+                .iter()
+                .all(|e| matches!(e, Error::MemoryLimitExceeded(_)))
+            {
+                if let Error::MemoryLimitExceeded(size) = errors[0] {
+                    return Err(Error::MemoryLimitExceeded(size));
+                }
+            }
             return Err(box_err!("errors is not empty: {:?}", errors));
         }
 
@@ -538,12 +565,25 @@ impl Shard {
         opts: &dfs::Options,
         ia_ctx: &IaCtx,
     ) -> Result<Arc<dyn table::file::File>> {
+        fail::fail_point!("prepare_file_memory_limit_exceeded", |_| {
+            // Simulate the production path: dfs::Error::MemoryQuotaWaitTimeout
+            // gets converted to kvengine::Error::MemoryLimitExceeded by
+            // From<dfs::Error> in error.rs. The exceeded-size payload does
+            // not matter for any downstream consumer (variant tag only), so
+            // use 0 as a sentinel.
+            Err(Error::MemoryLimitExceeded(0))
+        });
         match ia_ctx {
-            IaCtx::Disabled => fs
-                .read_file(id, opts.with_type(fm.file_type))
-                .await
-                .map(|data| Arc::new(InMemFile::new(id, data)) as _)
-                .map_err(|err| err.into()),
+            IaCtx::Disabled => {
+                let opts = opts.with_type(fm.file_type);
+                let result = match fm.size_hint_for_download() {
+                    Some(size) => fs.read_file_with_size_hint(id, size, opts).await,
+                    None => fs.read_file(id, opts).await,
+                };
+                result
+                    .map(|data| Arc::new(InMemFile::new(id, data)) as _)
+                    .map_err(|err| err.into())
+            }
             IaCtx::Enabled(ia_mgr, data_dir) => {
                 if fm.can_use_ia() {
                     let data = IaFile::prepare_table_meta(
@@ -639,6 +679,8 @@ impl Shard {
             &self.lv2plus_entries_write_cf,
             lv_stats.lv2plus_entries_write_cf,
         );
+        store_u64(&self.lv2plus_data_size, lv_stats.lv2plus_data_size);
+        store_u64(&self.lv2plus_old_data_size, lv_stats.lv2plus_old_data_size);
 
         data.refresh_for_limiter(&self.tag());
     }
@@ -1322,11 +1364,11 @@ impl Shard {
         load_bool(&self.compacting)
     }
 
-    /// Check whether to trigger compaction for tombstones.
+    /// Check whether to trigger GC-related compaction.
     ///
     /// Due to high costs of major compaction, the current strategies are
     /// relatively conservative.
-    pub fn check_need_gc_tombstones(&self, gc_safe_point: u64) -> bool {
+    pub fn check_need_gc_compaction(&self, gc_safe_point: u64) -> bool {
         if self.is_compacting()
             || self.get_compaction_priority().is_some()
             || self.pending_ops.read().unwrap().manual_major_compaction
@@ -1339,30 +1381,58 @@ impl Shard {
             return false;
         }
 
+        if self.get_data().has_unconverted_l0s() {
+            return false;
+        }
+
         let tombs = self.lv2plus_tombs.load(Ordering::Relaxed);
-        if tombs < self.opt.compaction_tombs_count {
-            return false;
-        }
-
         let write_entries = self.lv2plus_entries_write_cf.load(Ordering::Relaxed);
-        if write_entries < tombs {
-            // To handle the corner case that entries & tombs are not consistent.
-            return false;
+        if tombs >= self.opt.compaction_tombs_count && write_entries >= tombs && write_entries > 0 {
+            let tombs_ratio = tombs as f64 / write_entries as f64;
+            if tombs_ratio >= self.opt.compaction_tombs_ratio {
+                let mut priority = self.compaction_priority.write().unwrap();
+                if priority.is_some() {
+                    return false;
+                }
+
+                info!("{} trigger major compaction for tombstones", self.tag();
+                    "tombs" => tombs, "write_entries" => write_entries, "ratio" => tombs_ratio,
+                    "max_ts" => lv2plus_max_ts, "gc_safe_point" => gc_safe_point);
+                *priority = Some(CompactionPriority::Major {
+                    score: tombs_ratio,
+                    is_manual: false,
+                });
+                return true;
+            }
         }
 
-        let tombs_ratio = tombs as f64 / write_entries as f64;
-        if tombs_ratio >= self.opt.compaction_tombs_ratio && !self.get_data().has_unconverted_l0s()
-        {
+        let old_data_size_threshold = self.opt.compaction_old_data_size;
+        if old_data_size_threshold == 0 {
+            return false;
+        }
+        let old_data_size = self.lv2plus_old_data_size.load(Ordering::Relaxed);
+        if old_data_size < old_data_size_threshold {
+            return false;
+        }
+        let data_size = self.lv2plus_data_size.load(Ordering::Relaxed);
+        if data_size == 0 || old_data_size > data_size {
+            return false;
+        }
+        let old_data_ratio = old_data_size as f64 / data_size as f64;
+        let old_data_ratio_threshold = self.opt.compaction_old_data_ratio;
+        if old_data_ratio >= old_data_ratio_threshold {
             let mut priority = self.compaction_priority.write().unwrap();
             if priority.is_some() {
                 return false;
             }
 
-            info!("{} trigger major compaction for tombstones", self.tag();
-                "tombs" => tombs, "write_entries" => write_entries, "ratio" => tombs_ratio,
+            info!("{} trigger major compaction for old-version data", self.tag();
+                "old_data_size" => old_data_size, "data_size" => data_size,
+                "ratio" => old_data_ratio, "ratio_threshold" => old_data_ratio_threshold,
+                "size_threshold" => old_data_size_threshold,
                 "max_ts" => lv2plus_max_ts, "gc_safe_point" => gc_safe_point);
             *priority = Some(CompactionPriority::Major {
-                score: tombs_ratio,
+                score: old_data_ratio,
                 is_manual: false,
             });
             return true;
@@ -2105,6 +2175,8 @@ impl ShardDataCore {
                         stats.lv2plus_max_ts = cmp::max(stats.lv2plus_max_ts, tbl.max_ts);
                         stats.lv2plus_tombs += tbl.tombs as u64 / 2;
                         stats.lv2plus_entries_write_cf += tbl.entries as u64 / 2;
+                        stats.lv2plus_data_size += tbl.size() / 2;
+                        stats.lv2plus_old_data_size += tbl.old_data_size() / 2;
                     }
                 }
             } else {
@@ -2117,6 +2189,8 @@ impl ShardDataCore {
                         stats.lv2plus_max_ts = cmp::max(stats.lv2plus_max_ts, tbl.max_ts);
                         stats.lv2plus_tombs += tbl.tombs as u64;
                         stats.lv2plus_entries_write_cf += tbl.entries as u64;
+                        stats.lv2plus_data_size += tbl.size();
+                        stats.lv2plus_old_data_size += tbl.old_data_size();
                     }
                 }
             }

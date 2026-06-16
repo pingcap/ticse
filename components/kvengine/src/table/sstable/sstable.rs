@@ -641,6 +641,11 @@ impl SsTableCore {
         self.end_off - self.start_off
     }
 
+    /// The compressed size of old-version data blocks in bytes.
+    pub fn old_data_size(&self) -> u64 {
+        self.footer.old_data_len() as u64
+    }
+
     pub fn index_size(&self) -> u64 {
         (self.footer.index_len() + self.footer.old_index_len()) as u64
     }

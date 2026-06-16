@@ -27,8 +27,11 @@ use fslock;
 use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{
-    box_err, mpsc, rolling_retriever::RollingRetriever, spawn_anonymous_thread_with,
-    sys::thread::StdThreadBuildWrapper, HandyRwLock,
+    box_err, mpsc,
+    rolling_retriever::RollingRetriever,
+    spawn_anonymous_thread_with,
+    sys::{disk, thread::StdThreadBuildWrapper},
+    HandyRwLock,
 };
 use txn_chunk_manager::with_pool_size;
 use txn_types::ClusterGcStates;
@@ -53,6 +56,9 @@ use crate::{
     util::{new_blob_create_pb, new_l0_create_pb, new_table_create_pb},
     *,
 };
+
+const CRITICAL_LOW_SPACE_AVAILABLE_PERCENT: u64 = 5;
+const PERCENT_DENOMINATOR: u64 = 100;
 
 #[derive(Clone)]
 pub struct Engine {
@@ -1263,6 +1269,19 @@ impl EngineCore {
         fail::fail_point!("engine_is_low_space", |_| true);
 
         self.available_space() < self.opts.low_space_threshold
+    }
+
+    /// Returns whether kvengine local disk space is critically low.
+    ///
+    /// This is a stronger guard than `is_low_space()`: it only turns true when
+    /// the latest recorded available space is below 5% of capacity.
+    pub fn is_critical_low_space(&self) -> bool {
+        fail::fail_point!("engine_is_critical_low_space", |_| true);
+
+        let capacity = disk::get_disk_capacity();
+        capacity > 0
+            && self.available_space() * PERCENT_DENOMINATOR
+                < capacity * CRITICAL_LOW_SPACE_AVAILABLE_PERCENT
     }
 
     pub fn set_available_space(&self, bytes: u64) {

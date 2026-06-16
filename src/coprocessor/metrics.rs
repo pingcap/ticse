@@ -8,6 +8,7 @@ use pd_client::BucketMeta;
 use prometheus::*;
 use prometheus_static_metric::*;
 use raftstore::store::{util::build_key_range, ReadStats};
+use tikv_util::memory::MemoryQuota;
 
 use crate::{
     server::metrics::{GcKeysCF, GcKeysDetail},
@@ -202,6 +203,26 @@ lazy_static! {
         "tikv_coprocessor_remote_processed_size",
         "Total size of remote coprocessor processed data",
     ).unwrap();
+    pub static ref COPR_REMOTE_TOTAL_SIZE: IntCounter = register_int_counter!(
+        "tikv_coprocessor_remote_total_size",
+        "Total size of remote coprocessor processed total data",
+    ).unwrap();
+    pub static ref COPR_REMOTE_DECISION_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_remote_decision_total",
+        "Total number of remote coprocessor offload decisions",
+        &["result", "reason"],
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_TOTAL_CPU_RATIO: Gauge = register_gauge!(
+        "tikv_coprocessor_remote_total_cpu_ratio",
+        "Latest observed total CPU ratio used by remote coprocessor load-aware decisions",
+    )
+    .unwrap();
+    pub static ref COPR_DELEGATE_LEGACY_REQUEST_TOTAL: IntCounter = register_int_counter!(
+        "tikv_coprocessor_delegate_legacy_request_total",
+        "Total number of legacy delegate coprocessor requests bypassing the coprocessor memory quota admission path",
+    )
+    .unwrap();
     pub static ref MEM_LOCK_CHECK_HISTOGRAM_VEC: HistogramVec =
         register_histogram_vec!(
             "tikv_coprocessor_mem_lock_check_duration_seconds",
@@ -344,4 +365,38 @@ pub fn tls_collect_query(
         m.local_read_stats
             .add_query_num(region_id, peer, key_range, QueryKind::Coprocessor);
     });
+}
+
+pub fn register_coprocessor_memory_quota_metrics(source: Arc<MemoryQuota>) {
+    struct MemoryQuotaCollector {
+        gauges: IntGaugeVec,
+        source: Arc<MemoryQuota>,
+    }
+    impl prometheus::core::Collector for MemoryQuotaCollector {
+        fn desc(&self) -> Vec<&prometheus::core::Desc> {
+            self.gauges.desc()
+        }
+        fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
+            self.gauges
+                .with_label_values(&["capacity"])
+                .set(self.source.capacity() as _);
+            self.gauges
+                .with_label_values(&["in_use"])
+                .set(self.source.in_use() as _);
+            self.gauges.collect()
+        }
+    }
+    let gauges = IntGaugeVec::new(
+        Opts::new(
+            "tikv_coprocessor_memory_quota",
+            "Statistics of in_use and capacity of coprocessor memory quota",
+        ),
+        &["type"],
+    )
+    .unwrap();
+    if let Err(e) =
+        prometheus::default_registry().register(Box::new(MemoryQuotaCollector { gauges, source }))
+    {
+        warn!("register memory quota metrics failed"; "error" => ?e);
+    }
 }
