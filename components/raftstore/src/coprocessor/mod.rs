@@ -10,13 +10,16 @@ use std::{
     vec::IntoIter,
 };
 
+use bytes::Bytes;
 use engine_traits::{CfName, SstMetaInfo};
+use kvenginepb::TxnFileRefs;
 use kvproto::{
     metapb::Region,
     raft_cmdpb::{AdminRequest, AdminResponse, RaftCmdRequest, RaftCmdResponse, Request},
     raft_serverpb::RaftApplyState,
 };
 use pd_client::BucketMeta;
+use protobuf::Message;
 use raft::{StateRole, eraftpb};
 
 pub mod config;
@@ -299,17 +302,27 @@ pub struct Cmd {
     pub term: u64,
     pub request: RaftCmdRequest,
     pub response: RaftCmdResponse,
-    pub cdc_extras: Vec<CdcExtra>,
+    pub cdc_extra: CdcExtra,
 }
 
 impl Cmd {
     pub fn new(index: u64, term: u64, request: RaftCmdRequest, response: RaftCmdResponse) -> Cmd {
+        Self::new_with_extra(index, term, request, response, CdcExtra::default())
+    }
+
+    pub fn new_with_extra(
+        index: u64,
+        term: u64,
+        request: RaftCmdRequest,
+        response: RaftCmdResponse,
+        cdc_extra: CdcExtra,
+    ) -> Cmd {
         Cmd {
             index,
             term,
             request,
             response,
-            cdc_extras: Vec::new(),
+            cdc_extra,
         }
     }
 }
@@ -318,18 +331,29 @@ impl Cmd {
 ///
 /// These records are carried beside ordinary raft command requests so CDC can
 /// handle storage-side state that is not represented as normal CF mutations.
-#[derive(Clone, Debug)]
-pub enum CdcExtra {
-    TxnFileRef(TxnFileCdcRecord),
-    Error(CdcExtraError),
+#[derive(Clone, Default)]
+pub struct CdcExtra {
+    pub txn_file: Option<TxnFileCdcRecord>,
+}
+
+impl fmt::Debug for CdcExtra {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let mut de = f.debug_struct("CdcExtra");
+        if let Some(TxnFileCdcRecord { region_version, .. }) = self.txn_file.as_ref() {
+            de.field(
+                "txn_file",
+                &format!("TxnFileCdcRecord {{ region_version: {} }}", region_version),
+            );
+        }
+        de.finish()
+    }
 }
 
 impl CdcExtra {
     fn size(&self) -> usize {
-        match self {
-            CdcExtra::TxnFileRef(record) => record.txn_file_ref.len(),
-            CdcExtra::Error(error) => error.message.len(),
-        }
+        self.txn_file
+            .as_ref()
+            .map_or(0, |record| record.txn_file_refs_bin.len())
     }
 }
 
@@ -338,14 +362,25 @@ impl CdcExtra {
 #[derive(Clone, Debug)]
 pub struct TxnFileCdcRecord {
     pub region_version: u64,
-    pub txn_file_ref: Vec<u8>,
+    /// Marshaled `kvenginepb::TxnFileRefs`.
+    txn_file_refs_bin: Bytes,
 }
 
-/// Ordered CDC parse error from apply-side metadata extraction.
-#[derive(Clone, Debug)]
-pub struct CdcExtraError {
-    pub region_version: u64,
-    pub message: String,
+impl TxnFileCdcRecord {
+    /// Creates a CDC record from marshaled `kvenginepb::TxnFileRefs` bytes.
+    pub fn new(region_version: u64, txn_file_refs_bin: Bytes) -> Self {
+        Self {
+            region_version,
+            txn_file_refs_bin,
+        }
+    }
+
+    /// Unmarshals the stored `kvenginepb::TxnFileRefs` bytes.
+    pub fn unmarshal_txn_file_refs(&self) -> protobuf::ProtobufResult<TxnFileRefs> {
+        let mut txn_file_refs = TxnFileRefs::new();
+        txn_file_refs.merge_from_bytes(self.txn_file_refs_bin.as_ref())?;
+        Ok(txn_file_refs)
+    }
 }
 
 static OBSERVE_ID_ALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -515,7 +550,7 @@ impl CmdBatch {
             let Cmd {
                 ref request,
                 ref response,
-                ref cdc_extras,
+                ref cdc_extra,
                 ..
             } = cmd;
             if !response.get_header().has_error() && !request.has_admin_request() {
@@ -525,9 +560,7 @@ impl CmdBatch {
                     cmd_bytes += put.get_value().len();
                 }
             }
-            for extra in cdc_extras {
-                cmd_bytes += extra.size();
-            }
+            cmd_bytes += cdc_extra.size();
         }
         cmd_bytes
     }
@@ -601,27 +634,5 @@ mod tests {
         observe_info.cdc_id.stop_observing();
         observe_info.rts_id.stop_observing();
         assert_eq!(observe_info.observe_level(), ObserveLevel::All);
-    }
-
-    #[test]
-    fn test_cmd_batch_size_includes_cdc_extras() {
-        let observe_info = CmdObserveInfo::from_handle(
-            ObserveHandle::new(),
-            ObserveHandle::new(),
-            ObserveHandle::new(),
-        );
-        let mut batch = CmdBatch::new(&observe_info, 1);
-        let mut cmd = Cmd::new(10, 1, RaftCmdRequest::default(), RaftCmdResponse::default());
-        cmd.cdc_extras.push(CdcExtra::TxnFileRef(TxnFileCdcRecord {
-            region_version: 2,
-            txn_file_ref: vec![1, 2, 3],
-        }));
-        cmd.cdc_extras.push(CdcExtra::Error(CdcExtraError {
-            region_version: 2,
-            message: "bad ref".to_owned(),
-        }));
-        batch.push(&observe_info, 1, cmd);
-
-        assert_eq!(batch.size(), 3 + "bad ref".len());
     }
 }

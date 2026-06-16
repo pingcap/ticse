@@ -21,7 +21,6 @@ use kvengine::{
     table::txn_file::{SkipOpTxnFileIterator, TxnFileIterator},
     util::TxnFileRefExt,
 };
-use kvenginepb::TxnFileRef;
 use kvproto::{
     cdcpb::{
         Error as EventError, Event, Event_oneof_event, EventEntries, EventLogType, EventRow,
@@ -31,7 +30,6 @@ use kvproto::{
     metapb::{Region, RegionEpoch},
     raft_cmdpb::{AdminCmdType, AdminRequest, AdminResponse, CmdType, PutRequest, Request},
 };
-use protobuf::Message;
 use raftstore::{
     Error as RaftStoreError,
     coprocessor::{CdcExtra, Cmd, CmdBatch, ObserveHandle, TxnFileCdcRecord},
@@ -366,19 +364,13 @@ impl Delegate {
                 CDC_PENDING_BYTES_GAUGE.add(bytes as _);
                 locks.push(PendingLock::Track { key, start_ts });
             }
-            LockTracker::Prepared { locks, .. } => match locks.entry(key) {
-                BTreeMapEntry::Vacant(x) => {
-                    x.insert(start_ts);
+            LockTracker::Prepared { locks, .. } => {
+                if locks.insert(key, start_ts).is_none() {
                     self.memory_quota.alloc(bytes)?;
                     CDC_PENDING_BYTES_GAUGE.add(bytes as _);
                     lock_count_modify = 1;
                 }
-                BTreeMapEntry::Occupied(mut x) => {
-                    if x.get().ts == start_ts.ts {
-                        x.insert(start_ts);
-                    }
-                }
-            },
+            }
         }
         Ok(lock_count_modify)
     }
@@ -715,7 +707,7 @@ impl Delegate {
                 term: _,
                 mut request,
                 mut response,
-                cdc_extras,
+                cdc_extra
             } = cmd;
             if response.get_header().has_error() {
                 let err_header = response.mut_header().take_error();
@@ -735,42 +727,35 @@ impl Delegate {
             } else {
                 self.sink_admin(request.take_admin_request(), response.take_admin_response())?;
             }
-            for extra in cdc_extras {
-                self.sink_cdc_extra(
-                    extra,
-                    txn_file_loader,
-                    old_value_cb,
-                    old_value_cache,
-                    statistics,
-                )?;
-            }
+            self.sink_cdc_extra(
+                cdc_extra,
+                txn_file_loader,
+                old_value_cb,
+                old_value_cache,
+                statistics,
+            )?;
         }
         Ok(())
     }
 
     fn sink_cdc_extra(
         &mut self,
-        extra: CdcExtra,
+        cdc_extra: CdcExtra,
         txn_file_loader: Option<&TxnFileLoaderContext>,
         old_value_cb: &OldValueCallback,
         old_value_cache: &mut OldValueCache,
         statistics: &mut Statistics,
     ) -> Result<()> {
-        match extra {
-            CdcExtra::TxnFileRef(record) => self.sink_txn_file_record(
-                record,
+        if let Some(txn_file) = cdc_extra.txn_file {
+            self.sink_txn_file_record(
+                txn_file,
                 txn_file_loader,
                 old_value_cb,
                 old_value_cache,
                 statistics,
-            ),
-            CdcExtra::Error(error) => Err(Error::Other(box_err!(
-                "cdc extra parse error, region_id {}, region_version {}: {}",
-                self.region_id,
-                error.region_version,
-                error.message
-            ))),
+            )?;
         }
+        Ok(())
     }
 
     fn sink_txn_file_record(
@@ -782,6 +767,7 @@ impl Delegate {
         statistics: &mut Statistics,
     ) -> Result<()> {
         let loader = txn_file_loader.ok_or_else(|| {
+            debug_assert!(false);
             Error::Other(box_err!(
                 "missing txn-file loader context, region_id {}, region_version {}",
                 self.region_id,
@@ -798,17 +784,23 @@ impl Delegate {
             )));
         }
 
-        let mut txn_file_ref = TxnFileRef::new();
-        txn_file_ref
-            .merge_from_bytes(&record.txn_file_ref)
-            .map_err(|err| {
-                Error::Other(box_err!(
-                    "failed to unmarshal TxnFileRef, region_id {}, region_version {}: {:?}",
-                    self.region_id,
-                    record.region_version,
-                    err
-                ))
-            })?;
+        let mut txn_file_refs = record.unmarshal_txn_file_refs().map_err(|err| {
+            Error::Other(box_err!(
+                "failed to unmarshal TxnFileRefs, region_id {}, region_version {}: {:?}",
+                self.region_id,
+                record.region_version,
+                err
+            ))
+        })?;
+        if txn_file_refs.txn_file_refs.len() != 1 {
+            return Err(Error::Other(box_err!(
+                "expected exactly one TxnFileRef, region_id {}, region_version {}, got {}",
+                self.region_id,
+                record.region_version,
+                txn_file_refs.txn_file_refs.len()
+            )));
+        }
+        let txn_file_ref = txn_file_refs.take_txn_file_refs().pop().unwrap();
 
         let is_locked = txn_file_ref.is_locked();
         let lock = if is_locked {
@@ -1116,6 +1108,7 @@ impl Delegate {
         self.sink_downstream_tidb(txns, read_old_value)?;
         Ok(())
     }
+
     fn sink_downstream_tidb(
         &mut self,
         mut entries: Vec<RowInBuilding>,
