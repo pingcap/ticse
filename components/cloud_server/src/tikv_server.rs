@@ -1057,8 +1057,12 @@ impl TikvServer {
         coprocessor::register_keyspace_cpu_metric();
         let kvengine_config: Arc<VersionTrack<KvEngineConfig>> =
             Arc::new(VersionTrack::new(self.config.kvengine.clone()));
-        copr.set_remote_url(kvengine_config.clone());
+        // set_remote_url builds the RemoteContext that captures the total-CPU
+        // monitor used by load-aware offload. The resource controller must be
+        // set first, otherwise the captured monitor is None and every request
+        // offloads via no_cpu_signal.
         copr.set_resource_controller(self.resource_controller.clone());
+        copr.set_remote_url(kvengine_config.clone());
         let copr_config_manager = copr.config_manager();
         let kvengine_config_manager = Box::new(KvEngineConfigManager::new(
             kvengine_config,
