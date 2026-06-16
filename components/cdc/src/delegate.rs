@@ -14,8 +14,17 @@ use std::{
     time::Duration,
 };
 
+use api_version::ApiV2;
 use collections::HashMap;
 use crossbeam::atomic::AtomicCell;
+use kvengine::{
+    Iterator as KvIterator, UserMeta,
+    table::{
+        InnerKey,
+        txn_file::{SkipOpTxnFileIterator, TxnFileIterator},
+    },
+    util::TxnFileRefExt,
+};
 use kvproto::{
     cdcpb::{
         Error as EventError, Event, Event_oneof_event, EventEntries, EventLogType, EventRow,
@@ -27,12 +36,12 @@ use kvproto::{
 };
 use raftstore::{
     Error as RaftStoreError,
-    coprocessor::{Cmd, CmdBatch, ObserveHandle},
+    coprocessor::{CdcExtra, Cmd, CmdBatch, ObserveHandle, TxnFileCdcRecord},
     store::util::compare_region_epoch,
 };
 use tikv::storage::{Statistics, txn::TxnEntry};
 use tikv_util::{
-    debug, info,
+    box_err, debug, info,
     memory::{HeapSize, MemoryQuota},
     time::Instant,
     warn,
@@ -42,7 +51,7 @@ use txn_types::{Key, Lock, LockType, TimeStamp, WriteBatchFlags, WriteRef, Write
 use crate::{
     Error, Result,
     channel::{CDC_EVENT_MAX_BYTES, CdcEvent, SendError, Sink},
-    endpoint::Advance,
+    endpoint::{Advance, TxnFileLoaderContext},
     metrics::*,
     old_value::{OldValueCache, OldValueCallback},
     service::{ConnId, RequestId},
@@ -421,8 +430,9 @@ impl Delegate {
                     BTreeMapEntry::Vacant(x) => {
                         x.insert(start_ts);
                     }
-                    BTreeMapEntry::Occupied(x) => {
+                    BTreeMapEntry::Occupied(mut x) => {
                         assert_eq!(x.get().ts, start_ts.ts);
+                        x.insert(start_ts);
                     }
                 },
                 PendingLock::Untrack { key, start_ts } => {
@@ -687,6 +697,7 @@ impl Delegate {
         &mut self,
         batch: CmdBatch,
         old_value_cb: &OldValueCallback,
+        txn_file_loader: Option<&TxnFileLoaderContext>,
         old_value_cache: &mut OldValueCache,
         statistics: &mut Statistics,
     ) -> Result<()> {
@@ -700,6 +711,7 @@ impl Delegate {
                 term: _,
                 mut request,
                 mut response,
+                cdc_extra,
             } = cmd;
             if response.get_header().has_error() {
                 let err_header = response.mut_header().take_error();
@@ -719,8 +731,306 @@ impl Delegate {
             } else {
                 self.sink_admin(request.take_admin_request(), response.take_admin_response())?;
             }
+            self.sink_cdc_extra(
+                cdc_extra,
+                txn_file_loader,
+                old_value_cb,
+                old_value_cache,
+                statistics,
+            )?;
         }
         Ok(())
+    }
+
+    fn sink_cdc_extra(
+        &mut self,
+        cdc_extra: CdcExtra,
+        txn_file_loader: Option<&TxnFileLoaderContext>,
+        old_value_cb: &OldValueCallback,
+        old_value_cache: &mut OldValueCache,
+        statistics: &mut Statistics,
+    ) -> Result<()> {
+        if let Some(txn_file) = cdc_extra.txn_file {
+            self.sink_txn_file_record(
+                txn_file,
+                txn_file_loader,
+                old_value_cb,
+                old_value_cache,
+                statistics,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn sink_txn_file_record(
+        &mut self,
+        record: TxnFileCdcRecord,
+        txn_file_loader: Option<&TxnFileLoaderContext>,
+        old_value_cb: &OldValueCallback,
+        old_value_cache: &mut OldValueCache,
+        statistics: &mut Statistics,
+    ) -> Result<()> {
+        let loader = txn_file_loader.ok_or_else(|| {
+            debug_assert!(false);
+            Error::Other(box_err!(
+                "missing txn-file loader context, region_id {}, region_version {}",
+                self.region_id,
+                record.region_version
+            ))
+        })?;
+        if loader.region_id != self.region_id || loader.region_version != record.region_version {
+            return Err(Error::Other(box_err!(
+                "stale txn-file loader context, region_id {}, loader ({}, {}), record version {}",
+                self.region_id,
+                loader.region_id,
+                loader.region_version,
+                record.region_version
+            )));
+        }
+
+        let mut txn_file_refs = record.unmarshal_txn_file_refs().map_err(|err| {
+            Error::Other(box_err!(
+                "failed to unmarshal TxnFileRefs, region_id {}, region_version {}: {:?}",
+                self.region_id,
+                record.region_version,
+                err
+            ))
+        })?;
+        if txn_file_refs.txn_file_refs.len() != 1 {
+            return Err(Error::Other(box_err!(
+                "expected exactly one TxnFileRef, region_id {}, region_version {}, got {}",
+                self.region_id,
+                record.region_version,
+                txn_file_refs.txn_file_refs.len()
+            )));
+        }
+        let txn_file_ref = txn_file_refs.take_txn_file_refs().pop().unwrap();
+
+        let txn_file = loader
+            .txn_chunk_manager
+            .load_txn_file_from_ref(
+                self.region_id,
+                record.region_version,
+                &txn_file_ref,
+                false,
+                loader.encryption_key.clone(),
+            )
+            .map_err(|err| {
+                Error::Other(box_err!(
+                    "failed to load txn file, region_id {}, region_version {}, start_ts {}, chunks {:?}: {:?}",
+                    self.region_id,
+                    record.region_version,
+                    txn_file_ref.get_start_ts(),
+                    txn_file_ref.get_chunk_ids(),
+                    err
+                ))
+            })?;
+
+        let mut iter =
+            SkipOpTxnFileIterator::new(TxnFileIterator::new(txn_file, false), true, true);
+        iter.rewind();
+        let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(loader.keyspace_id);
+
+        if txn_file_ref.is_locked() {
+            let lock = txn_types::parse_non_shared_lock(txn_file_ref.get_lock_val_prefix())
+                .map_err(|err| {
+                    Error::Other(box_err!(
+                        "failed to parse txn-file lock prefix, region_id {}, start_ts {}: {:?}",
+                        self.region_id,
+                        txn_file_ref.get_start_ts(),
+                        err
+                    ))
+                })?;
+            return self.sink_locked_txn_file_rows(
+                &mut iter,
+                &keyspace_prefix,
+                &lock,
+                old_value_cb,
+                old_value_cache,
+                statistics,
+            );
+        }
+
+        let (is_commit, is_rollback) = txn_file_ref.get_commit_or_rollback();
+        if is_commit {
+            let user_meta = UserMeta::from_slice(txn_file_ref.get_user_meta());
+            return self.sink_committed_txn_file_rows(
+                &mut iter,
+                &keyspace_prefix,
+                user_meta,
+                old_value_cb,
+                old_value_cache,
+                statistics,
+            );
+        }
+        if is_rollback {
+            let user_meta = UserMeta::from_slice(txn_file_ref.get_user_meta());
+            return self.sink_rollback_txn_file_rows(
+                &mut iter,
+                &keyspace_prefix,
+                user_meta,
+                old_value_cb,
+                old_value_cache,
+                statistics,
+            );
+        }
+
+        Err(Error::Other(box_err!(
+            "txn-file ref is neither lock, commit nor rollback, region_id {}, start_ts {}",
+            self.region_id,
+            txn_file_ref.get_start_ts()
+        )))
+    }
+
+    fn sink_locked_txn_file_rows(
+        &mut self,
+        iter: &mut SkipOpTxnFileIterator,
+        keyspace_prefix: &[u8],
+        lock: &Lock,
+        old_value_cb: &OldValueCallback,
+        old_value_cache: &mut OldValueCache,
+        statistics: &mut Statistics,
+    ) -> Result<()> {
+        let mut rows = Vec::new();
+        let mut rows_size = 0usize;
+
+        while iter.valid() {
+            let key = iter.key();
+            if !is_index_key(key) {
+                let mut row = RowInBuilding::default();
+                row.v.key = build_txn_file_event_key(keyspace_prefix, key);
+                row.v.start_ts = lock.ts.into_inner();
+                row.v.txn_source = lock.txn_source;
+                row.v.op_type = match lock.lock_type {
+                    LockType::Put => EventRowOpType::Put,
+                    LockType::Delete => EventRowOpType::Delete,
+                    _ => EventRowOpType::Unknown,
+                } as _;
+                set_event_row_type(&mut row.v, EventLogType::Prewrite);
+                row.lock_count_modify =
+                    self.push_lock(Key::from_raw(&key), MiniLock::new(lock.ts, lock.txn_source))?;
+                rows_size += row.v.key.len();
+                rows.push(row);
+            }
+
+            if rows_size >= CDC_EVENT_MAX_BYTES {
+                self.flush_txn_file_rows(&mut rows, old_value_cb, old_value_cache, statistics)?;
+                rows_size = 0;
+            }
+            iter.next();
+        }
+
+        self.flush_txn_file_rows(&mut rows, old_value_cb, old_value_cache, statistics)
+    }
+
+    fn sink_committed_txn_file_rows(
+        &mut self,
+        iter: &mut SkipOpTxnFileIterator,
+        keyspace_prefix: &[u8],
+        user_meta: UserMeta,
+        old_value_cb: &OldValueCallback,
+        old_value_cache: &mut OldValueCache,
+        statistics: &mut Statistics,
+    ) -> Result<()> {
+        let mut rows = Vec::new();
+        let mut rows_size = 0usize;
+
+        while iter.valid() {
+            let key = iter.key();
+            if !is_index_key(key) {
+                let value = iter.value();
+                if value.version != user_meta.commit_ts {
+                    return Err(Error::Other(box_err!(
+                        "txn-file commit_ts mismatch, region_id {}, start_ts {}, user_meta {}, value {}",
+                        self.region_id,
+                        user_meta.start_ts,
+                        user_meta.commit_ts,
+                        value.version
+                    )));
+                }
+                let mut row = RowInBuilding::default();
+                row.v.key = build_txn_file_event_key(keyspace_prefix, key);
+                row.v.value = value.get_value().to_vec();
+                row.v.start_ts = user_meta.start_ts;
+                row.v.commit_ts = value.version;
+                row.v.op_type = if row.v.value.is_empty() {
+                    EventRowOpType::Delete
+                } else {
+                    EventRowOpType::Put
+                } as _;
+                set_event_row_type(&mut row.v, EventLogType::Committed);
+                row.needs_old_value = Some(TimeStamp::from(value.version).prev());
+                row.lock_count_modify =
+                    self.pop_lock(Key::from_raw(&key), TimeStamp::from(user_meta.start_ts))?;
+                rows_size += row.v.key.len() + row.v.value.len();
+                rows.push(row);
+            }
+
+            if rows_size >= CDC_EVENT_MAX_BYTES {
+                self.flush_txn_file_rows(&mut rows, old_value_cb, old_value_cache, statistics)?;
+                rows_size = 0;
+            }
+            iter.next();
+        }
+
+        self.flush_txn_file_rows(&mut rows, old_value_cb, old_value_cache, statistics)
+    }
+
+    fn sink_rollback_txn_file_rows(
+        &mut self,
+        iter: &mut SkipOpTxnFileIterator,
+        keyspace_prefix: &[u8],
+        user_meta: UserMeta,
+        old_value_cb: &OldValueCallback,
+        old_value_cache: &mut OldValueCache,
+        statistics: &mut Statistics,
+    ) -> Result<()> {
+        let mut rows = Vec::new();
+        let mut rows_size = 0usize;
+
+        while iter.valid() {
+            let key = iter.key();
+            if !is_index_key(key) {
+                let mut row = RowInBuilding::default();
+                row.v.key = build_txn_file_event_key(keyspace_prefix, key);
+                row.v.start_ts = user_meta.start_ts;
+                // Leave the row type as Unknown: txn-file rollback rows only
+                // update downstream lock heaps. `sink_downstream_tidb` applies
+                // `lock_count_modify` before filtering Unknown rows from the
+                // downstream event stream.
+                row.lock_count_modify =
+                    self.pop_lock(Key::from_raw(&key), TimeStamp::from(user_meta.start_ts))?;
+                rows_size += row.v.key.len();
+                rows.push(row);
+            }
+
+            if rows_size >= CDC_EVENT_MAX_BYTES {
+                self.flush_txn_file_rows(&mut rows, old_value_cb, old_value_cache, statistics)?;
+                rows_size = 0;
+            }
+            iter.next();
+        }
+
+        self.flush_txn_file_rows(&mut rows, old_value_cb, old_value_cache, statistics)
+    }
+
+    fn flush_txn_file_rows(
+        &mut self,
+        rows: &mut Vec<RowInBuilding>,
+        old_value_cb: &OldValueCallback,
+        old_value_cache: &mut OldValueCache,
+        statistics: &mut Statistics,
+    ) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let entries = std::mem::take(rows);
+        self.sink_downstream_tidb(entries, |row, read_old_ts| {
+            let key = Key::from_raw(&row.key).append_ts(row.start_ts.into());
+            let old_value = old_value_cb(key, read_old_ts, old_value_cache, statistics)?;
+            row.old_value = old_value.unwrap_or_default();
+            Ok(())
+        })
     }
 
     pub(crate) fn convert_to_grpc_events(
@@ -878,6 +1188,7 @@ impl Delegate {
         self.sink_downstream_tidb(txns, read_old_value)?;
         Ok(())
     }
+
     fn sink_downstream_tidb(
         &mut self,
         mut entries: Vec<RowInBuilding>,
@@ -895,6 +1206,7 @@ impl Delegate {
 
         for downstream in downstreams {
             let mut filtered_entries = Vec::with_capacity(entries.len());
+            let mut filtered_entries_size = 0usize;
             for RowInBuilding {
                 v,
                 lock_count_modify,
@@ -940,6 +1252,23 @@ impl Delegate {
                     continue;
                 }
 
+                let row_size = v.key.len() + v.value.len() + v.old_value.len();
+                if filtered_entries_size + row_size >= CDC_EVENT_MAX_BYTES
+                    && !filtered_entries.is_empty()
+                {
+                    let event = Event {
+                        region_id: self.region_id,
+                        request_id: downstream.req_id.0,
+                        event: Some(Event_oneof_event::Entries(EventEntries {
+                            entries: std::mem::take(&mut filtered_entries).into(),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    };
+                    downstream.sink_event(event, false)?;
+                    filtered_entries_size = 0;
+                }
+                filtered_entries_size += row_size;
                 filtered_entries.push(v.clone());
             }
             if filtered_entries.is_empty() {
@@ -1248,6 +1577,28 @@ fn decode_default(value: Vec<u8>, row: &mut EventRow, has_value: &mut bool) {
     }
     // If default CF is given in a command it means the command always has a value.
     *has_value = true;
+}
+
+#[inline]
+fn is_index_key(key: InnerKey<'_>) -> bool {
+    use tidb_query_datatype::codec::table::{INDEX_PREFIX_SEP, PREFIX_LEN, TABLE_PREFIX};
+
+    if key.len() < PREFIX_LEN {
+        return false;
+    }
+    let trimmed_key = &key[..PREFIX_LEN];
+    trimmed_key.starts_with(TABLE_PREFIX) && trimmed_key.ends_with(INDEX_PREFIX_SEP)
+}
+
+#[inline]
+fn build_txn_file_event_key(keyspace_prefix: &[u8], inner_key: InnerKey<'_>) -> Vec<u8> {
+    if keyspace_prefix.is_empty() {
+        return inner_key.to_vec();
+    }
+    let mut outer_key = Vec::with_capacity(keyspace_prefix.len() + inner_key.len());
+    outer_key.extend_from_slice(keyspace_prefix);
+    outer_key.extend_from_slice(&inner_key);
+    outer_key
 }
 
 /// Observed key range.
@@ -1943,5 +2294,34 @@ mod tests {
         delegate
             .finish_prepare_lock_tracker(Default::default(), scaned_locks)
             .unwrap();
+    }
+
+    #[test]
+    fn test_lock_tracker_preparing_duplicate_track_is_idempotent() {
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let mut delegate = Delegate::new(1, quota.clone(), Default::default());
+        assert!(delegate.init_lock_tracker());
+
+        let key = Key::from_raw(b"txn_file_key");
+        assert_eq!(
+            delegate
+                .push_lock(key.clone(), MiniLock::new(10, 1))
+                .unwrap(),
+            0
+        );
+        let after_first_track = quota.in_use();
+        assert_eq!(
+            delegate
+                .push_lock(key.clone(), MiniLock::new(10, 2))
+                .unwrap(),
+            0
+        );
+        assert_eq!(quota.in_use(), after_first_track * 2);
+
+        delegate
+            .finish_prepare_lock_tracker(Default::default(), BTreeMap::default())
+            .unwrap();
+        assert_eq!(delegate.push_lock(key, MiniLock::new(10, 3)).unwrap(), 0);
+        assert_eq!(quota.in_use(), after_first_track);
     }
 }
