@@ -80,20 +80,6 @@ pub(crate) type FallbackAdmissionFuture =
     Pin<Box<dyn Future<Output = Result<Option<FallbackLocalAdmission>>> + Send>>;
 pub(crate) type FallbackAdmission = Box<dyn FnOnce() -> FallbackAdmissionFuture + Send>;
 
-fn map_remote_http_error(status: StatusCode, msg: String) -> Error {
-    if matches!(
-        status,
-        StatusCode::SERVICE_UNAVAILABLE
-            | StatusCode::INTERNAL_SERVER_ERROR
-            | StatusCode::BAD_GATEWAY
-            | StatusCode::GATEWAY_TIMEOUT
-    ) {
-        Error::RemoteServiceUnavailable(msg)
-    } else {
-        Error::Other(msg)
-    }
-}
-
 fn should_fallback_to_local(err: &Error) -> bool {
     // Local fallback is only for remote transport failures where TiKV cannot
     // get a complete response from the cop-worker, for example connection
@@ -153,7 +139,11 @@ pub async fn remote_request(
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
                 if !status.is_success() && !is_pb_resp {
                     let msg = String::from_utf8_lossy(body.chunk()).to_string();
-                    let err = map_remote_http_error(status, msg);
+                    let err = if status == StatusCode::SERVICE_UNAVAILABLE {
+                        Error::RemoteServiceUnavailable(msg)
+                    } else {
+                        Error::Other(msg)
+                    };
                     return Err(err);
                 }
                 Ok(body.to_vec())
@@ -1463,26 +1453,6 @@ mod tests {
         assert!(!should_fallback_to_local(&Error::Other(
             "remote execution failed".to_owned()
         )));
-    }
-
-    #[test]
-    fn test_map_remote_http_error() {
-        assert!(matches!(
-            map_remote_http_error(StatusCode::INTERNAL_SERVER_ERROR, "internal".to_owned()),
-            Error::RemoteServiceUnavailable(_)
-        ));
-        assert!(matches!(
-            map_remote_http_error(StatusCode::BAD_GATEWAY, "bad gateway".to_owned()),
-            Error::RemoteServiceUnavailable(_)
-        ));
-        assert!(matches!(
-            map_remote_http_error(StatusCode::GATEWAY_TIMEOUT, "gateway timeout".to_owned()),
-            Error::RemoteServiceUnavailable(_)
-        ));
-        assert!(matches!(
-            map_remote_http_error(StatusCode::BAD_REQUEST, "bad request".to_owned()),
-            Error::Other(_)
-        ));
     }
 
     #[allow(clippy::too_many_arguments)]
