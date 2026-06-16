@@ -312,11 +312,17 @@ impl OwnedAllocated {
         self.from.free(bytes);
         self.allocated -= bytes;
     }
+
+    /// Releases all quota held by this guard immediately.
+    pub fn release_all(&mut self) {
+        self.from.free(self.allocated);
+        self.allocated = 0;
+    }
 }
 
 impl Drop for OwnedAllocated {
     fn drop(&mut self) {
-        self.from.free(self.allocated)
+        self.release_all()
     }
 }
 

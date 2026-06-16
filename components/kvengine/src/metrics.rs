@@ -461,6 +461,16 @@ lazy_static! {
         "SST load_block transient memory quota reservations that exhausted the wait budget and failed",
     )
     .unwrap();
+    pub static ref ENGINE_LOAD_BLOCK_MEMORY_QUOTA_IN_USE_BYTES: IntGauge = register_int_gauge!(
+        "kv_engine_load_block_memory_quota_in_use_bytes",
+        "Current in-use bytes for SST load_block transient memory quota",
+    )
+    .unwrap();
+    pub static ref ENGINE_LOAD_BLOCK_MEMORY_QUOTA_ACQUIRED_BYTES_TOTAL: IntCounter = register_int_counter!(
+        "kv_engine_load_block_memory_quota_acquired_bytes_total",
+        "Total bytes acquired from SST load_block transient memory quota",
+    )
+    .unwrap();
     pub static ref ENGINE_LOAD_BLOCK_MEMORY_QUOTA_WAIT_SECONDS: Histogram = register_histogram!(
         "kv_engine_load_block_memory_quota_wait_seconds",
         "Time spent waiting for SST load_block transient memory quota to free on reserve",

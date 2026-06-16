@@ -29,8 +29,9 @@ use crate::{
     IoContext, WRITE_CF,
     ia::{ia_auto_file::IaAutoFile, ia_file::IaFile, types::FileSegmentIdent},
     metrics::{
-        ENGINE_LOAD_BLOCK_MEMORY_QUOTA_WAIT_SECONDS, ENGINE_LOAD_BLOCK_MEMORY_QUOTA_WAIT_TIMEOUT,
-        ENGINE_SST_CRYPT_DURATION_STATIC,
+        ENGINE_LOAD_BLOCK_MEMORY_QUOTA_ACQUIRED_BYTES_TOTAL,
+        ENGINE_LOAD_BLOCK_MEMORY_QUOTA_IN_USE_BYTES, ENGINE_LOAD_BLOCK_MEMORY_QUOTA_WAIT_SECONDS,
+        ENGINE_LOAD_BLOCK_MEMORY_QUOTA_WAIT_TIMEOUT, ENGINE_SST_CRYPT_DURATION_STATIC,
     },
     next_version, next_version_async,
     table::{
@@ -45,6 +46,29 @@ use crate::{
 const IDX_TTL_LEVELS: [u64; 4] = [60 * 8, 60 * 4, 60 * 2, 60];
 const FILTER_TTL_LEVELS: [u64; 4] = [60 * 2, 60, 30, 15];
 const SMALL_VALUE_SIZE: u64 = 96;
+
+struct LoadBlockQuotaGuard {
+    inner: OwnedAllocated,
+}
+
+impl LoadBlockQuotaGuard {
+    fn new(inner: OwnedAllocated) -> Self {
+        let guard = Self { inner };
+        guard.refresh_metric();
+        guard
+    }
+
+    fn refresh_metric(&self) {
+        ENGINE_LOAD_BLOCK_MEMORY_QUOTA_IN_USE_BYTES.set(self.inner.source().in_use() as i64);
+    }
+}
+
+impl Drop for LoadBlockQuotaGuard {
+    fn drop(&mut self) {
+        self.inner.release_all();
+        ENGINE_LOAD_BLOCK_MEMORY_QUOTA_IN_USE_BYTES.set(self.inner.source().in_use() as i64);
+    }
+}
 
 /// The SSTable format:
 /// +-------------------+
@@ -729,14 +753,15 @@ impl SsTableCore {
     }
 
     #[maybe_async::both]
-    async fn reserve_load_block_quota(&self, size: usize) -> Result<OwnedAllocated> {
+    async fn reserve_load_block_quota(&self, size: usize) -> Result<LoadBlockQuotaGuard> {
         let start = tikv_util::time::Instant::now_coarse();
         loop {
             let mut guard = OwnedAllocated::new(self.load_block_memory_quota.clone());
             if guard.alloc(size).is_ok() {
+                ENGINE_LOAD_BLOCK_MEMORY_QUOTA_ACQUIRED_BYTES_TOTAL.inc_by(size as u64);
                 ENGINE_LOAD_BLOCK_MEMORY_QUOTA_WAIT_SECONDS
                     .observe(start.saturating_elapsed().as_secs_f64());
-                return Ok(guard);
+                return Ok(LoadBlockQuotaGuard::new(guard));
             }
             let elapsed = start.saturating_elapsed();
             let remaining = self

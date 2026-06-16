@@ -224,7 +224,7 @@ V1 should at least expose:
 - `kv_engine_load_block_memory_quota_in_use_bytes`
 - `kv_engine_load_block_memory_quota_acquired_bytes_total`
 - `kv_engine_load_block_memory_quota_wait_seconds`
-- `kv_engine_load_block_memory_quota_wait_timeout_total`
+- `kv_engine_load_block_memory_quota_wait_timeout`
 
 Optional but useful:
 
