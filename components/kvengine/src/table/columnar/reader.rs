@@ -803,6 +803,7 @@ pub struct ColumnarMvccReader {
     end_int_handle: Option<i64>,
     prev_int_handle: Option<i64>,
     prev_common_handle: Vec<u8>,
+    range_exhausted: bool,
 }
 
 async fn prefetch_ia_remote_segments_by_idents(
@@ -860,6 +861,7 @@ impl ColumnarMvccReader {
             end_int_handle: None,
             prev_int_handle: None,
             prev_common_handle: vec![],
+            range_exhausted: false,
         }
     }
 }
@@ -874,6 +876,9 @@ impl ColumnarFilterReader for ColumnarMvccReader {
         self.end_handle = end_handle.to_vec();
         self.src.seek(start_handle).await?;
         self.filter.clear();
+        self.prev_int_handle = None;
+        self.prev_common_handle.clear();
+        self.range_exhausted = false;
         Ok(())
     }
 
@@ -885,6 +890,9 @@ impl ColumnarFilterReader for ColumnarMvccReader {
         self.end_int_handle = end_handle;
         self.src.seek(&start_handle.to_le_bytes()).await?;
         self.filter.clear();
+        self.prev_int_handle = None;
+        self.prev_common_handle.clear();
+        self.range_exhausted = false;
         Ok(())
     }
 
@@ -894,6 +902,9 @@ impl ColumnarFilterReader for ColumnarMvccReader {
 
     fn reset(&mut self) {
         self.src.reset().unwrap();
+        self.prev_int_handle = None;
+        self.prev_common_handle.clear();
+        self.range_exhausted = false;
     }
 
     async fn prefetch_ia_remote_segments(
@@ -920,6 +931,9 @@ impl ColumnarFilterReader for ColumnarMvccReader {
         block: &mut Block,
         limit: usize,
     ) -> crate::table::Result<(usize /* read_row */, bool /* drained */)> {
+        if self.range_exhausted {
+            return Ok((0, true));
+        }
         self.filter.clear();
         block.reset();
         let read_row = self.src.read(block, limit).await?;
@@ -943,6 +957,7 @@ impl ColumnarFilterReader for ColumnarMvccReader {
                     continue;
                 }
                 if self.end_int_handle.is_some() && handle >= self.end_int_handle.unwrap() {
+                    self.range_exhausted = true;
                     self.filter.finish_range(i);
                     break;
                 }
@@ -966,6 +981,7 @@ impl ColumnarFilterReader for ColumnarMvccReader {
                     continue;
                 }
                 if check_handle && handle >= self.end_handle.as_slice() {
+                    self.range_exhausted = true;
                     self.filter.finish_range(i);
                     break;
                 }
@@ -3465,7 +3481,10 @@ pub use tests::MockColumnarFilterReader;
 
 #[cfg(test)]
 pub mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex},
+    };
 
     use async_trait::async_trait;
     use bytes::Bytes;
@@ -3557,6 +3576,45 @@ pub mod tests {
                 Ok((rows, true))
             } else {
                 Ok((0, true))
+            }
+        }
+    }
+
+    struct MockColumnarReader {
+        schema: Schema,
+        blocks: VecDeque<Block>,
+        read_calls: Arc<Mutex<usize>>,
+    }
+
+    impl MockColumnarReader {
+        fn new(schema: Schema, blocks: Vec<Block>, read_calls: Arc<Mutex<usize>>) -> Self {
+            Self {
+                schema,
+                blocks: blocks.into(),
+                read_calls,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ColumnarReader for MockColumnarReader {
+        fn schema(&self) -> &Schema {
+            &self.schema
+        }
+
+        async fn seek(&mut self, _handle: &[u8]) -> crate::table::Result<()> {
+            Ok(())
+        }
+
+        async fn read(&mut self, block: &mut Block, _limit: usize) -> crate::table::Result<usize> {
+            *self.read_calls.lock().unwrap() += 1;
+            block.reset();
+            if let Some(data) = self.blocks.pop_front() {
+                let rows = data.length();
+                block.append(&data, 0, rows);
+                Ok(rows)
+            } else {
+                Ok(0)
             }
         }
     }
@@ -4796,6 +4854,43 @@ pub mod tests {
                 common_handle
             );
         }
+    }
+
+    #[test]
+    fn test_mvcc_reader_stops_reading_after_range_end_for_int_handle() {
+        init_log_for_test();
+        let schema = new_schema(1, false);
+        let read_calls = Arc::new(Mutex::new(0));
+
+        let mut first = Block::new(&schema);
+        for handle in [1_i64, 2, 3, 4] {
+            first.handles.push_value(&handle.to_le_bytes());
+            first.versions.push_value(&100_u64.to_le_bytes());
+            first.columns[0].push_value(&handle.to_le_bytes());
+            first.columns[1].push_value(format!("v{handle}").as_bytes());
+        }
+
+        let mut second = Block::new(&schema);
+        for handle in [5_i64, 6] {
+            second.handles.push_value(&handle.to_le_bytes());
+            second.versions.push_value(&100_u64.to_le_bytes());
+            second.columns[0].push_value(&handle.to_le_bytes());
+            second.columns[1].push_value(format!("v{handle}").as_bytes());
+        }
+
+        let src = MockColumnarReader::new(schema.clone(), vec![first, second], read_calls.clone());
+        let mut reader = ColumnarMvccReader::new(Box::new(src), &schema, 100);
+        block_on(reader.set_int_handle_range(1, Some(3))).unwrap();
+
+        let mut out = Block::new(&schema);
+        let rows = block_on(reader.read_block(&mut out, 1024)).unwrap();
+        assert_eq!(rows, 2);
+        assert_eq!(out.handles.get_int_handle_value(0), 1);
+        assert_eq!(out.handles.get_int_handle_value(1), 2);
+
+        let rows = block_on(reader.read_block(&mut out, 1024)).unwrap();
+        assert_eq!(rows, 0);
+        assert_eq!(*read_calls.lock().unwrap(), 1);
     }
 
     #[test]
