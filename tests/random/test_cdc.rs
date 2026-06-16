@@ -32,6 +32,7 @@ const TEST_DURATION: u64 = 120;
 
 #[test]
 fn test_random_cdc() {
+    // Initialize the CDC random test workspace and runtime.
     init_logger();
     let _cdc_dir_guard = tempfile::Builder::new().prefix("cdc_").tempdir().unwrap();
     let cdc_dir = _cdc_dir_guard.path().to_path_buf();
@@ -51,6 +52,7 @@ fn test_random_cdc() {
         .unwrap();
     let _guard = runtime.enter();
 
+    // Validate the external binaries required by the CDC scenario.
     let cdc_bin = std::env::var(CDC_BIN_ENV_KEY).expect("env CDC_BIN is not set");
     validate_cdc_binary(&cdc_bin);
     let tidb_bin = PathBuf::from(
@@ -59,6 +61,7 @@ fn test_random_cdc() {
     let tpc_bin = std::env::var(crate::test_tidb::TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
     check_tpc_binary(&tpc_bin);
 
+    // Prepare DFS, PD, TiKV, and upstream TiDB state for all keyspaces.
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("oss_");
     let security_conf = new_security_config();
     let tc = prepare_tidb_cluster(&security_conf, &switches, keyspace_count);
@@ -74,6 +77,7 @@ fn test_random_cdc() {
     let pd_ctl = std::sync::Arc::new(cluster.get_pd_control().unwrap());
     let keyspace_manager = cluster.keyspace_manager().clone();
 
+    // Start the CSE and upstream TiDB components before enabling CDC.
     let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
     start_components(
         &tc,
@@ -85,6 +89,7 @@ fn test_random_cdc() {
     );
     runtime.block_on(prepare_tidb_variables(&tc, &keyspace_manager, &switches));
 
+    // Start a local downstream TiDB used as the CDC sink.
     let downstream = LocalTidb::start(
         tidb_bin,
         cdc_dir.join("downstream"),
@@ -94,6 +99,7 @@ fn test_random_cdc() {
     runtime.block_on(downstream.wait_healthy(LOCAL_TIDB_HEALTHY_TIMEOUT));
     runtime.block_on(downstream.init_gc_safe_point());
 
+    // Start a standalone new-architecture TiCDC server for the test cluster.
     let cdc = CdcServer::start(
         cdc_dir.join("cdc"),
         cdc_dir.join("cdc.log"),
@@ -103,6 +109,7 @@ fn test_random_cdc() {
     );
     runtime.block_on(cdc.wait_healthy());
 
+    // Build per-keyspace test cases and validate keyspace-scoped API behavior.
     let cases = build_keyspace_cases(&tc, &keyspace_manager, &cdc_dir, SYNC_POINT_INTERVAL);
     assert_eq!(
         cases.len(),
@@ -110,13 +117,16 @@ fn test_random_cdc() {
         "CDC test expected {keyspace_count} keyspaces, got {:?}",
         cases.iter().map(|c| c.keyspace_id).collect::<Vec<_>>()
     );
-    let cdc_cli = cdc.cdc_cli(cases[0].keyspace_name.clone());
-    runtime.block_on(cdc_cli.validate_keyspace_query_contract());
+    for case in &cases {
+        let cdc_cli = cdc.cdc_cli(case.keyspace_name.clone());
+        runtime.block_on(cdc_cli.validate_keyspace_query_contract());
+    }
 
     let client = cluster.new_client();
     let downstream_conn = downstream.conn_params();
     let mut sync_differs = Vec::with_capacity(cases.len());
     for case in &cases {
+        // Create each keyspace changefeed and prepare its TPCC and sync-diff inputs.
         let start_ts = client.get_ts().into_inner();
         let cdc_cli = cdc.cdc_cli(case.keyspace_name.clone());
         runtime.block_on(async {
@@ -143,6 +153,7 @@ fn test_random_cdc() {
         ));
     }
 
+    // Run TPCC workloads concurrently across all CDC keyspaces.
     info!("start CDC TPCC workloads"; "keyspace_count" => cases.len());
     let start_time = Instant::now();
     let running = Running::new_start();
@@ -163,6 +174,7 @@ fn test_random_cdc() {
         std::thread::sleep(Duration::from_secs(1));
     }
 
+    // Stop workloads and verify TPCC data through the upstream TiDBs.
     info!("stop CDC TPCC workloads");
     running.stop();
     runtime.block_on(async {
@@ -174,6 +186,7 @@ fn test_random_cdc() {
         runtime.block_on(check_tpcc_for_keyspace(&keyspace_manager, &tpc_bin, case));
     }
 
+    // Wait until every changefeed reaches the verification timestamp.
     let verify_ts = client.get_ts().into_inner();
     for case in &cases {
         let cdc_cli = cdc.cdc_cli(case.keyspace_name.clone());
@@ -183,6 +196,7 @@ fn test_random_cdc() {
             WAIT_SYNC_TIMEOUT,
         ));
     }
+    // Verify final downstream consistency with syncpoint-based sync-diff.
     for (case, sync_differ) in cases.iter().zip(sync_differs.iter()) {
         info!("wait sync-diff final consistency"; "keyspace_id" => case.keyspace_id, "verify_ts" => verify_ts);
         sync_differ.must_wait_sync_to(
@@ -193,6 +207,7 @@ fn test_random_cdc() {
         );
     }
 
+    // Stop sync-diff workers and remove all CDC changefeeds.
     runtime.block_on(async {
         for sync_differ in &sync_differs {
             sync_differ.stop().await;
@@ -206,6 +221,8 @@ fn test_random_cdc() {
         });
     }
 
+    // Tear down CDC, TiDB, CSE, schedulers, and PD after final cluster
+    // verification.
     cdc.stop();
     downstream.stop();
     runtime.block_on(async {
@@ -217,6 +234,7 @@ fn test_random_cdc() {
     let region_number = pd_client.get_regions_number();
     tc.pd.stop_all();
 
+    // Print the random-test success summary.
     let stats = WorkloadStats::collect();
     let stdout = std::io::stdout();
     writeln!(
