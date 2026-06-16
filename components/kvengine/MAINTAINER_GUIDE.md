@@ -1150,11 +1150,16 @@ Why:
 
 ### 24.3 File Caches
 
-- BlockCache caches data blocks for SST and L0 tables.
+- BlockCache caches data blocks for SST, L0, and txn chunk files. It also owns
+  parsed row-SST index and filter metadata so those objects share the same
+  memory capacity limit as data blocks.
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.
 - Meta file cache reduces repeated reads of table metadata.
+- `in_mem_index_size` and `in_mem_filter_size` are compatibility fields and are
+  no longer populated for row SSTs; use block-cache capacity/weight for memory
+  accounting.
 
 Why:
 

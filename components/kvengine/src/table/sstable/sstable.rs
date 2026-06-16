@@ -26,16 +26,13 @@ use crate::{
     metrics::ENGINE_SST_CRYPT_DURATION_STATIC,
     next_version, next_version_async,
     table::{
-        file::{File, TtlCache},
+        file::File,
         table::{Iterator, Result},
         tiny_meta::SstTinyMeta,
         *,
     },
 };
 
-// higher level ttl is longer than lower level.
-const IDX_TTL_LEVELS: [u64; 4] = [60 * 8, 60 * 4, 60 * 2, 60];
-const FILTER_TTL_LEVELS: [u64; 4] = [60 * 2, 60, 30, 15];
 const SMALL_VALUE_SIZE: u64 = 96;
 
 /// The SSTable format:
@@ -317,7 +314,6 @@ impl BoundedDataSet for SsTable {
 pub struct SsTableCore {
     file: Arc<dyn File>,
     cache: BlockCache,
-    filter: TtlCache<BinaryFuse8>,
     start_off: u64,
     end_off: u64,
     footer: Footer,
@@ -330,8 +326,6 @@ pub struct SsTableCore {
     pub tombs: u32,
     pub kv_size: u64,
     pub in_use_total_blob_size: u64,
-    idx: TtlCache<Index>,
-    old_idx: TtlCache<Index>,
     encryption_key: Option<EncryptionKey>,
     encryption_ver: u32,
     pub snap_version: SnapVersion,
@@ -417,7 +411,6 @@ impl SsTableCore {
         let core = Self {
             file,
             cache,
-            filter: TtlCache::default(),
             start_off,
             end_off,
             footer,
@@ -430,8 +423,6 @@ impl SsTableCore {
             tombs,
             kv_size: kv_size.unwrap_or(size),
             in_use_total_blob_size,
-            idx: TtlCache::default(),
-            old_idx: TtlCache::default(),
             encryption_ver,
             encryption_key,
             snap_version,
@@ -531,22 +522,25 @@ impl SsTableCore {
     }
 
     pub fn load_index(&self) -> Arc<Index> {
-        self.idx
-            .get(|| self.init_index(self.footer.index_offset, self.footer.index_len()))
+        let cache_key = BlockCacheKey::sst_index(self.file.id(), self.index_offset());
+        self.cache
+            .try_get_index_with(cache_key, || {
+                self.init_index(self.footer.index_offset, self.footer.index_len())
+            })
             .expect("load index")
     }
 
     pub fn load_old_index(&self) -> Arc<Index> {
-        self.old_idx
-            .get(|| self.init_index(self.footer.old_index_offset, self.footer.old_index_len()))
+        let cache_key = BlockCacheKey::sst_index(self.file.id(), self.old_index_offset());
+        self.cache
+            .try_get_index_with(cache_key, || {
+                self.init_index(self.footer.old_index_offset, self.footer.old_index_len())
+            })
             .expect("load old index")
     }
 
-    pub fn expire_cache(&self, level: usize, file_ttl: u64) {
+    pub fn expire_cache(&self, _level: usize, file_ttl: u64) {
         self.file.expire_open_file(file_ttl);
-        self.filter.expire(FILTER_TTL_LEVELS[level]);
-        self.idx.expire(IDX_TTL_LEVELS[level]);
-        self.old_idx.expire(IDX_TTL_LEVELS[level]);
     }
 
     #[maybe_async::both]
@@ -577,7 +571,7 @@ impl SsTableCore {
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
     ) -> Result<Bytes> {
-        let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
+        let cache_key = BlockCacheKey::sst_data_block(addr.origin_fid, addr.origin_off);
         self.cache.try_get_with_ext(
             cache_key,
             || self.read_block_from_file(addr, length, buf, decryption_buf),
@@ -593,7 +587,7 @@ impl SsTableCore {
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
     ) -> Result<Bytes> {
-        let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
+        let cache_key = BlockCacheKey::sst_data_block(addr.origin_fid, addr.origin_off);
         self.cache
             .try_get_with_ext_async(
                 cache_key,
@@ -705,11 +699,11 @@ impl SsTableCore {
     }
 
     fn get_filter(&self) -> Arc<BinaryFuse8> {
-        self.filter
-            .get(|| {
+        let cache_key = BlockCacheKey::sst_filter(self.file.id(), self.filter_offset());
+        self.cache
+            .try_get_filter_with(cache_key, || {
                 let filter_data = self.read_filter_data_from_file()?;
-                let filter = self.decode_filter(&filter_data)?;
-                Ok::<_, Error>(filter)
+                self.decode_filter(&filter_data)
             })
             .expect("load filter")
     }
@@ -768,17 +762,7 @@ impl SsTableCore {
     }
 
     pub fn in_mem_index_size(&self) -> u64 {
-        let idx_in_mem = if self.idx.is_loaded() {
-            self.footer.index_len()
-        } else {
-            0
-        };
-        let old_idx_in_mem = if self.old_idx.is_loaded() {
-            self.footer.old_index_len()
-        } else {
-            0
-        };
-        (idx_in_mem + old_idx_in_mem) as u64
+        0
     }
 
     fn data_end_offset(&self) -> u32 {
@@ -795,6 +779,10 @@ impl SsTableCore {
         self.start_off as u32 + self.footer.index_offset
     }
 
+    fn old_index_offset(&self) -> u32 {
+        self.start_off as u32 + self.footer.old_index_offset
+    }
+
     fn filter_offset(&self) -> u32 {
         self.start_off as u32 + self.footer.aux_index_offset
     }
@@ -804,11 +792,7 @@ impl SsTableCore {
     }
 
     pub fn in_mem_filter_size(&self) -> u64 {
-        if self.filter.is_loaded() {
-            self.footer.aux_index_len() as u64
-        } else {
-            0
-        }
+        0
     }
 
     pub fn smallest(&self) -> InnerKey<'_> {
@@ -920,6 +904,18 @@ impl Index {
         self.block_key_offs.len() / 4
     }
 
+    fn encoded_size(&self) -> usize {
+        // checksum, format, num blocks, common-prefix len, and block-key len.
+        4 + 4
+            + 4
+            + self.block_key_offs.len()
+            + self.block_addrs.len()
+            + 2
+            + self.common_prefix.len()
+            + 4
+            + self.block_keys.len()
+    }
+
     /// Returns the block index of the first block whose key > `key`.
     pub fn seek_block(&self, key: InnerKey<'_>) -> usize {
         let common_prefix = self.get_common_prefix();
@@ -999,30 +995,136 @@ impl Index {
     }
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
+pub enum BlockCacheKeyKind {
+    SstDataBlock,
+    TxnChunkDataBlock,
+    SstIndex,
+    SstFilter,
+}
+
 #[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
 pub struct BlockCacheKey {
     origin_id: u64,
     origin_off: u32,
+    kind: BlockCacheKeyKind,
 }
 
 impl BlockCacheKey {
-    pub fn new(origin_id: u64, origin_off: u32) -> Self {
+    pub fn sst_data_block(origin_id: u64, origin_off: u32) -> Self {
         Self {
             origin_id,
             origin_off,
+            kind: BlockCacheKeyKind::SstDataBlock,
+        }
+    }
+
+    pub fn txn_chunk_data_block(origin_id: u64, origin_off: u32) -> Self {
+        Self {
+            origin_id,
+            origin_off,
+            kind: BlockCacheKeyKind::TxnChunkDataBlock,
+        }
+    }
+
+    fn sst_index(origin_id: u64, origin_off: u32) -> Self {
+        Self {
+            origin_id,
+            origin_off,
+            kind: BlockCacheKeyKind::SstIndex,
+        }
+    }
+
+    fn sst_filter(origin_id: u64, origin_off: u32) -> Self {
+        Self {
+            origin_id,
+            origin_off,
+            kind: BlockCacheKeyKind::SstFilter,
         }
     }
 }
 
 const BLOCK_CACHE_KEY_SIZE: usize = std::mem::size_of::<BlockCacheKey>();
 const BLOCK_CACHE_SHARDS_PER_CORE: usize = 64;
-// Account for the `Bytes` handle kept in the cache entry in addition to its
-// payload.
-const BLOCK_CACHE_VALUE_SIZE: usize = std::mem::size_of::<Bytes>();
+const BLOCK_CACHE_VALUE_SIZE: usize = std::mem::size_of::<BlockCacheValue>();
+const AUX_INDEX_HEADER_SIZE: usize = std::mem::size_of::<u32>() * 3;
+const BINARY_FUSE8_SERIALIZED_HEADER_SIZE: usize =
+    std::mem::size_of::<u64>() + std::mem::size_of::<u32>() * 3;
 
 #[inline]
-fn block_weight(_k: &BlockCacheKey, v: &Bytes) -> usize {
-    BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + v.len()
+fn block_weight(_k: &BlockCacheKey, v: &BlockCacheValue) -> usize {
+    BLOCK_CACHE_KEY_SIZE + v.weight()
+}
+
+#[derive(Clone)]
+pub enum BlockCacheValue {
+    Bytes(Bytes),
+    Index(Arc<Index>),
+    Filter(Arc<BinaryFuse8>),
+}
+
+impl BlockCacheValue {
+    fn weight(&self) -> usize {
+        match self {
+            Self::Bytes(bytes) => BLOCK_CACHE_VALUE_SIZE + bytes.len(),
+            Self::Index(index) => {
+                BLOCK_CACHE_VALUE_SIZE
+                    + std::mem::size_of::<Arc<Index>>()
+                    + std::mem::size_of::<Index>()
+                    + index.encoded_size()
+            }
+            Self::Filter(filter) => {
+                BLOCK_CACHE_VALUE_SIZE
+                    + std::mem::size_of::<Arc<BinaryFuse8>>()
+                    + std::mem::size_of::<BinaryFuse8>()
+                    + AUX_INDEX_HEADER_SIZE
+                    + BINARY_FUSE8_SERIALIZED_HEADER_SIZE
+                    + filter.fingerprints.len()
+            }
+        }
+    }
+
+    fn variant_name(&self) -> &'static str {
+        match self {
+            Self::Bytes(_) => "bytes",
+            Self::Index(_) => "index",
+            Self::Filter(_) => "filter",
+        }
+    }
+
+    fn into_bytes(self, key: &BlockCacheKey) -> Result<Bytes> {
+        match self {
+            Self::Bytes(bytes) => Ok(bytes),
+            other => Err(table::Error::Other(format!(
+                "block cache value type mismatch for {:?}: expected bytes, got {}",
+                key,
+                other.variant_name()
+            ))),
+        }
+    }
+
+    fn into_index(self, key: &BlockCacheKey) -> Result<Arc<Index>> {
+        match self {
+            Self::Index(index) => Ok(index),
+            other => Err(table::Error::Other(format!(
+                "block cache value type mismatch for {:?}: expected index, got {}",
+                key,
+                other.variant_name()
+            ))),
+        }
+    }
+
+    fn into_filter(self, key: &BlockCacheKey) -> Result<Arc<BinaryFuse8>> {
+        match self {
+            Self::Filter(filter) => Ok(filter),
+            other => Err(table::Error::Other(format!(
+                "block cache value type mismatch for {:?}: expected filter, got {}",
+                key,
+                other.variant_name()
+            ))),
+        }
+    }
 }
 
 #[repr(u8)]
@@ -1039,7 +1141,7 @@ pub enum BlockCacheType {
 pub enum BlockCache {
     /// Quick cache implementation, which uses a synchronous cache for storing
     /// blocks.
-    Quick(Arc<quick_cache::sync::Cache<BlockCacheKey, Bytes, BlockWeighter>>),
+    Quick(Arc<quick_cache::sync::Cache<BlockCacheKey, BlockCacheValue, BlockWeighter>>),
     /// No caching; all data will be read directly from the source.
     None,
 }
@@ -1074,10 +1176,13 @@ impl BlockCache {
         }
     }
 
-    pub fn get(&self, key: &BlockCacheKey) -> Option<Bytes> {
+    pub fn get(&self, key: &BlockCacheKey) -> Result<Option<Bytes>> {
         match self {
-            Self::Quick(cache) => cache.get(key),
-            Self::None => None,
+            Self::Quick(cache) => cache
+                .get(key)
+                .map(|value| value.into_bytes(key))
+                .transpose(),
+            Self::None => Ok(None),
         }
     }
 
@@ -1088,11 +1193,11 @@ impl BlockCache {
     ) -> Result<Bytes> {
         let init = || {
             self.report_cache_miss();
-            init()
+            init().map(BlockCacheValue::Bytes)
         };
         match self {
-            Self::Quick(cache) => cache.get_or_insert_with(&key, init),
-            Self::None => init(),
+            Self::Quick(cache) => cache.get_or_insert_with(&key, init)?.into_bytes(&key),
+            Self::None => init()?.into_bytes(&key),
         }
     }
 
@@ -1104,7 +1209,7 @@ impl BlockCache {
     ) -> Result<Bytes> {
         if fill_cache {
             self.try_get_with(key, init)
-        } else if let Some(block) = self.get(&key) {
+        } else if let Some(block) = self.get(&key)? {
             Ok(block)
         } else {
             self.report_cache_miss();
@@ -1119,11 +1224,14 @@ impl BlockCache {
     ) -> Result<Bytes> {
         let init = async {
             self.report_cache_miss();
-            init.await
+            init.await.map(BlockCacheValue::Bytes)
         };
         match self {
-            Self::None => init.await,
-            Self::Quick(cache) => cache.get_or_insert_async(&key, init).await,
+            Self::None => init.await?.into_bytes(&key),
+            Self::Quick(cache) => cache
+                .get_or_insert_async(&key, init)
+                .await?
+                .into_bytes(&key),
         }
     }
 
@@ -1135,11 +1243,41 @@ impl BlockCache {
     ) -> Result<Bytes> {
         if fill_cache {
             self.try_get_with_async(key, init).await
-        } else if let Some(block) = self.get(&key) {
+        } else if let Some(block) = self.get(&key)? {
             Ok(block)
         } else {
             self.report_cache_miss();
             init.await
+        }
+    }
+
+    pub fn try_get_index_with(
+        &self,
+        key: BlockCacheKey,
+        init: impl FnOnce() -> Result<Index>,
+    ) -> Result<Arc<Index>> {
+        let init = || {
+            self.report_cache_miss();
+            init().map(|index| BlockCacheValue::Index(Arc::new(index)))
+        };
+        match self {
+            Self::Quick(cache) => cache.get_or_insert_with(&key, init)?.into_index(&key),
+            Self::None => init()?.into_index(&key),
+        }
+    }
+
+    pub fn try_get_filter_with(
+        &self,
+        key: BlockCacheKey,
+        init: impl FnOnce() -> Result<BinaryFuse8>,
+    ) -> Result<Arc<BinaryFuse8>> {
+        let init = || {
+            self.report_cache_miss();
+            init().map(|filter| BlockCacheValue::Filter(Arc::new(filter)))
+        };
+        match self {
+            Self::Quick(cache) => cache.get_or_insert_with(&key, init)?.into_filter(&key),
+            Self::None => init()?.into_filter(&key),
         }
     }
 
@@ -1183,8 +1321,8 @@ impl BlockCache {
 #[derive(Clone)]
 pub struct BlockWeighter;
 
-impl quick_cache::Weighter<BlockCacheKey, Bytes> for BlockWeighter {
-    fn weight(&self, key: &BlockCacheKey, val: &Bytes) -> u64 {
+impl quick_cache::Weighter<BlockCacheKey, BlockCacheValue> for BlockWeighter {
+    fn weight(&self, key: &BlockCacheKey, val: &BlockCacheValue) -> u64 {
         block_weight(key, val) as u64
     }
 }
@@ -1458,14 +1596,48 @@ mod tests {
 
     #[test]
     fn test_block_weight_counts_bytes_handle() {
-        let key = BlockCacheKey::new(1, 2);
-        let value = Bytes::from_static(b"cached-block");
-        let expected = BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + value.len();
+        let key = BlockCacheKey::sst_data_block(1, 2);
+        let bytes = Bytes::from_static(b"cached-block");
+        let value = BlockCacheValue::Bytes(bytes.clone());
+        let expected = BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + bytes.len();
 
         assert_eq!(block_weight(&key, &value), expected);
         assert_eq!(
             quick_cache::Weighter::weight(&BlockWeighter, &key, &value),
             expected as u64
+        );
+    }
+
+    #[test]
+    fn test_block_cache_value_variant_mismatch() {
+        let cache = BlockCache::new(BlockCacheType::Quick, 1024, 16);
+        let key = BlockCacheKey::sst_data_block(1, 2);
+        cache
+            .try_get_with(key, || Ok(Bytes::from_static(b"cached-block")))
+            .unwrap();
+
+        let err = match cache.try_get_index_with(key, || -> Result<Index> {
+            panic!("init must not run for cached mismatched value")
+        }) {
+            Ok(_) => panic!("expected index getter to reject cached bytes"),
+            Err(err) => err,
+        };
+        assert!(
+            format!("{:?}", err).contains("expected index, got bytes"),
+            "{:?}",
+            err
+        );
+
+        let err = match cache.try_get_filter_with(key, || -> Result<BinaryFuse8> {
+            panic!("init must not run for cached mismatched value")
+        }) {
+            Ok(_) => panic!("expected filter getter to reject cached bytes"),
+            Err(err) => err,
+        };
+        assert!(
+            format!("{:?}", err).contains("expected filter, got bytes"),
+            "{:?}",
+            err
         );
     }
 

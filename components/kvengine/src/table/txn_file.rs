@@ -853,7 +853,7 @@ impl TxnChunkInner {
         let next_block_off = self.index.get_block_off(pos + 1);
         let length = next_block_off - block_off;
 
-        let cache_key = BlockCacheKey::new(self.file.id(), block_off as u32);
+        let cache_key = BlockCacheKey::txn_chunk_data_block(self.file.id(), block_off as u32);
         self.cache.try_get_with(cache_key, || {
             self.read_block_from_file(block_off as u64, length, decryption_buf)
         })
