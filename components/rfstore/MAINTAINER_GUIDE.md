@@ -205,6 +205,11 @@ GC worker thread.
 Schema worker thread.
 - `SchemaRunner` checks schema files and storage class metadata.
 - It can request region splits or storage class updates.
+- Storage-class transition completion is normally event driven: after apply
+  finishes the storage-class change set, the apply side notifies
+  `SchemaRunner`; proposal callback errors also notify the runner so false
+  inflight entries are removed. The runner's timer is only a low-frequency
+  stuck-transition guard.
 
 Rationale for this layout.
 - Raft loops must stay fast and are isolated from IO and heavy background work.
@@ -256,6 +261,10 @@ IO batching.
 Backpressure points.
 - Peer and store channels are bounded by `channel_capacity` or worker specific limits.
 - `DiscardReason::Full` is returned when channels are saturated.
+- The main `RaftRouter` -> raft worker peer queue uses a loose message-count
+  bound for `PeerMsg::RaftMessage` only, configured from
+  `notify_capacity`. Non-raft peer messages bypass this limiter with
+  `force_send`, so they are not rejected by raft-message backlog pressure.
 - Raft worker logs slow loops to surface persistent overload.
 
 Fairness tradeoffs.
@@ -268,6 +277,9 @@ rfstore uses typed channels to keep responsibilities clear.
 `RaftRouter` contains two senders.
 - A store sender for `StoreMsg`.
 - A peer sender for `(region_id, PeerMsg)`.
+- The peer sender applies the loose count cap only to `PeerMsg::RaftMessage`.
+  When the loose cap is reached, additional raft messages may be dropped at
+  enqueue time while internal progress messages still flow through `force_send`.
 
 Store messages (`StoreMsg`).
 - Tick scheduling for store level periodic tasks.
@@ -872,7 +884,10 @@ Peer maintenance tick (`PEER_TICK_MAINTENANCE`).
 - Sends `ApplyMsg::Maintenance` to the applier.
 - Shrinks the lock cache to control memory usage.
 - Triggers memtable switching when size thresholds are met.
-- Calls `check_gc_tombstones` to request compaction if safe.
+- Calls `check_gc_compaction` to request compaction if safe.
+- `check_gc_compaction` uses kvengine `is_critical_low_space()` to skip
+  automatic GC compaction when available disk space is below 5% of capacity,
+  avoiding temporary local-file growth while local file GC is still catching up.
 
 Memtable switching rationale.
 - Memtable size is only known on the apply side.
@@ -960,6 +975,18 @@ Storage class update flow.
 - A change set is built with `STORAGE_CLASS_KEY` property.
 - The proposal is sent to the leader via `StoreMsg::GenerateEngineChangeSet`.
 - On apply, kvengine reloads files for the target storage class.
+- Storage-class updates are admitted by the single-threaded schema worker before
+  proposing. Split requests do not consume this region cap. If the cap is full,
+  the schema task records the full pending region context. The worker does not
+  wait for proposal callbacks after submit; callback errors such as missing
+  regions schedule `SchemaTask::StorageClassTransitionProposeFailed` so fake
+  inflight entries are removed immediately. When apply finishes an admitted
+  storage-class change, the apply side schedules
+  `SchemaTask::StorageClassTransitionApplied`; the schema worker confirms the
+  target spec, removes the transiting entry, and immediately drains pending
+  regions. The worker keeps a local transiting-region map, so duplicate tasks
+  for the same region are skipped. A low-frequency timer remains only as a
+  stuck-slot guard and removes entries when the configured wait timeout expires.
 
 Why schema checks live in rfstore.
 - Schema overlap can require region splits at the Raft layer.
@@ -1019,6 +1046,9 @@ Message drop reasons.
 - Tombstone peers or stale peer ids.
 - Blacklist filters.
 - Paused or full transport channels (backpressure).
+- Bounded raft-message queue pressure in the main router channel. This drop
+  path is intentionally limited to `PeerMsg::RaftMessage` and should be
+  diagnosed with `tikv_rfstore_router_raft_message_dropped_total`.
 
 Why drops are explicit.
 - Raft correctness requires some messages to be ignored rather than processed.

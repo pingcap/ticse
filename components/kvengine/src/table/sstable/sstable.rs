@@ -758,6 +758,11 @@ impl SsTableCore {
         self.end_off - self.start_off
     }
 
+    /// The compressed size of old-version data blocks in bytes.
+    pub fn old_data_size(&self) -> u64 {
+        self.footer.old_data_len() as u64
+    }
+
     pub fn index_size(&self) -> u64 {
         (self.footer.index_len() + self.footer.old_index_len()) as u64
     }
@@ -1011,10 +1016,13 @@ impl BlockCacheKey {
 
 const BLOCK_CACHE_KEY_SIZE: usize = std::mem::size_of::<BlockCacheKey>();
 const BLOCK_CACHE_SHARDS_PER_CORE: usize = 64;
+// Account for the `Bytes` handle kept in the cache entry in addition to its
+// payload.
+const BLOCK_CACHE_VALUE_SIZE: usize = std::mem::size_of::<Bytes>();
 
 #[inline]
 fn block_weight(_k: &BlockCacheKey, v: &Bytes) -> usize {
-    BLOCK_CACHE_KEY_SIZE + v.len()
+    BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + v.len()
 }
 
 #[repr(u8)]
@@ -1049,7 +1057,8 @@ impl BlockCache {
                     .shards(block_cache_shards)
                     .weight_capacity(max_capacity)
                     .estimated_items_capacity(
-                        max_capacity as usize / (BLOCK_CACHE_KEY_SIZE + block_size),
+                        max_capacity as usize
+                            / (BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + block_size),
                     )
                     .build()
                     .unwrap();
@@ -1138,6 +1147,23 @@ impl BlockCache {
         match self {
             Self::Quick(cache) => cache.weight(),
             Self::None => 0,
+        }
+    }
+
+    pub fn capacity(&self) -> Option<u64> {
+        match self {
+            Self::Quick(cache) => Some(cache.capacity()),
+            Self::None => None,
+        }
+    }
+
+    pub fn set_capacity(&self, max_capacity: u64) -> std::result::Result<(), &'static str> {
+        match self {
+            Self::Quick(cache) => {
+                cache.set_capacity(max_capacity);
+                Ok(())
+            }
+            Self::None => Err("block cache is disabled"),
         }
     }
 
@@ -1272,7 +1298,7 @@ impl NewSsTableCtx {
 
 #[cfg(test)]
 pub(crate) mod test_util {
-    use std::sync::{Arc, atomic::Ordering};
+    use std::sync::Arc;
 
     use rand::Rng;
 
@@ -1360,7 +1386,7 @@ pub(crate) mod test_util {
     // `kvs` must be sorted by key.
     #[maybe_async::both]
     pub(crate) async fn create_multi_version_sst(kvs: &[(String, String)]) -> (SsTable, usize) {
-        let sst_fid = TEST_ID_ALLOC.fetch_add(1, Ordering::Relaxed) + 1;
+        let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let mut sst_builder = new_table_builder_for_test(sst_fid);
         let mut all_cnt = kvs.len();
         let meta = 0u8;
@@ -1411,6 +1437,59 @@ mod tests {
 
     use super::{test_util::*, *};
     use crate::{Iterator, next, next_async};
+
+    #[test]
+    fn test_quick_block_cache_set_capacity() {
+        let cache = BlockCache::new(BlockCacheType::Quick, 1024, 16);
+        assert_eq!(cache.capacity(), Some(1024));
+
+        cache.set_capacity(2048).unwrap();
+        assert_eq!(cache.capacity(), Some(2048));
+
+        cache.set_capacity(512).unwrap();
+        assert_eq!(cache.capacity(), Some(512));
+    }
+
+    #[test]
+    fn test_block_cache_set_capacity_rejects_unsupported_modes() {
+        let cache = BlockCache::new(BlockCacheType::None, 1024, 16);
+        assert!(cache.set_capacity(2048).unwrap_err().contains("disabled"));
+    }
+
+    #[test]
+    fn test_block_weight_counts_bytes_handle() {
+        let key = BlockCacheKey::new(1, 2);
+        let value = Bytes::from_static(b"cached-block");
+        let expected = BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + value.len();
+
+        assert_eq!(block_weight(&key, &value), expected);
+        assert_eq!(
+            quick_cache::Weighter::weight(&BlockWeighter, &key, &value),
+            expected as u64
+        );
+    }
+
+    #[maybe_async::test]
+    async fn test_compaction_old_data_sstable_old_data_size_counts_old_version_blocks() {
+        let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut sst_builder = new_table_builder_for_test(sst_fid);
+        let key = InnerKey::from_inner_buf(b"same-key");
+        for version in (1..=3).rev() {
+            let value_buf = Value::encode_buf(0, &[0], version, b"value");
+            sst_builder
+                .add(key, &Value::decode(value_buf.as_slice()), None)
+                .unwrap();
+        }
+        let mut sst_buf = Vec::with_capacity(sst_builder.estimated_size());
+        sst_builder.finish(0, &mut sst_buf).unwrap();
+        let sst_file = Arc::new(file::InMemFile::new(sst_fid, sst_buf.into()).await);
+
+        let table = SsTable::new(sst_file, new_test_cache(), None).unwrap();
+
+        assert_eq!(table.old_entries, 2);
+        assert!(table.old_data_size() > 0);
+        assert_eq!(table.old_data_size(), table.footer().old_data_len() as u64);
+    }
 
     #[maybe_async::test]
     async fn test_table_iterator() {

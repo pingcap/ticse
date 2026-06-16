@@ -369,6 +369,17 @@ fn start_server_impl(
         Some(WORKER_MEMORY_LIMITER_CURRENT_USED.clone()),
     );
 
+    let strict_file_memory_quota_cap = config.strict_file_memory_quota.as_memory_size() as usize;
+    let strict_file_memory_quota_wait_timeout = config.strict_file_memory_quota_wait_timeout.0;
+    let strict_file_memory_quota = Arc::new(tikv_util::memory::MemoryQuota::new(
+        strict_file_memory_quota_cap,
+    ));
+    info!(
+        "cop-worker strict file memory quota";
+        "cap" => strict_file_memory_quota_cap,
+        "wait_timeout" => ?strict_file_memory_quota_wait_timeout,
+    );
+
     let ia_ctx = create_ia_ctx(&config, dfs.clone(), thread_pool.handle())
         .expect("create IA context failed");
 
@@ -459,6 +470,8 @@ fn start_server_impl(
         write_sst_manager: WriteSstManager::new(pd.clone(), write_sst_limiter),
         resource_tag_factory,
         rsmeter_pubsub_service,
+        strict_file_memory_quota,
+        strict_file_memory_quota_wait_timeout,
     });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
@@ -617,7 +630,7 @@ fn create_ia_ctx(
             .map_err(|err| format!("create meta path failed: {err:?}"))?;
         Ok(IaCtx::Enabled(ia_mgr, Arc::new(vec![meta_path])))
     } else {
-        Ok(IaCtx::Disabled)
+        Ok(IaCtx::disabled(&config.ia))
     }
 }
 
@@ -967,6 +980,39 @@ pub struct Config {
 
     pub memory_upper_threshold: AbsoluteOrPercentSize,
 
+    /// Hard upper bound on heap-resident SST `Bytes` flowing through the
+    /// cop-worker IA-disabled read path. When this budget is reached, new
+    /// downloads wait with backoff; if the wait budget is exhausted, the
+    /// request fails with HTTP 503 so TiKV retries elsewhere. Accepts
+    /// "10GiB" or "60%".
+    ///
+    /// Coverage: the quota only tracks reads whose caller provides a size
+    /// hint (SST downloads on the cop-worker path). Reads without a size
+    /// hint (Schema / TxnChunk / Fts) bypass the quota and are counted by
+    /// `kv_engine_strict_file_memory_quota_nohint_fallback_total`.
+    /// These file types are expected to stay low-volume; sustained growth
+    /// on that counter means they now contribute meaningful bytes and the
+    /// quota no longer fully bounds total SST `Bytes` memory.
+    pub strict_file_memory_quota: AbsoluteOrPercentSize,
+    /// Max time a cop-worker SST download waits for the strict file memory
+    /// quota to free before failing the request with HTTP 503 so TiKV
+    /// retries elsewhere. Default 2 s is chosen as ~1–2 memory-quota
+    /// turnover windows (typical cop task holds a `Bytes` for 100 ms–
+    /// several seconds): short enough to shed load fast under sustained
+    /// pressure, long enough to ride through momentary spikes.
+    ///
+    /// The wait is per file, but `shard.rs::prepare_file` runs all files of
+    /// one cop task concurrently via `runtime.spawn`. So the per-task added
+    /// latency is `max` across files (~2 s), not `sum` (~N × 2 s). Tokio
+    /// scheduling overhead is sub-millisecond and well below 2 s, so total
+    /// added latency is on the order of a few seconds — far below the 60 s
+    /// cop deadline.
+    ///
+    /// If production metrics show
+    /// `kv_engine_strict_file_memory_quota_wait_timeout` fires too often,
+    /// raise this.
+    pub strict_file_memory_quota_wait_timeout: ReadableDuration,
+
     // Embedded configurations must be placed at the end of the struct.
     // Otherwise, it will fail to serialize to toml.
     pub pd: pd_client::Config,
@@ -1032,6 +1078,8 @@ impl Default for Config {
             push_metrics_interval: ReadableDuration::secs(30),
             read_columnar: false,
             memory_upper_threshold: AbsoluteOrPercentSize::Percent(80.0),
+            strict_file_memory_quota: AbsoluteOrPercentSize::Percent(60.0),
+            strict_file_memory_quota_wait_timeout: ReadableDuration::secs(2),
             local_gc: LocalGcConfig::default(),
             replication_worker: ReplicationWorkerConfig::default(),
             memory: Default::default(),

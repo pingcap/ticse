@@ -31,6 +31,10 @@ use time::Duration as TimeDuration;
 /// - Example (OSS defaults): `256 × 4096`.
 const MAX_BATCH_SIZE_PER_TICK: usize = 256 * 4096;
 
+/// For an average Raft message size of 1KB, 262,144 messages will use 256MB of
+/// memory.
+const NOTIFY_CAPACITY_DEF: usize = 262144;
+
 with_prefix!(prefix_apply "apply-");
 with_prefix!(prefix_store "store-");
 
@@ -579,7 +583,7 @@ impl Default for Config {
             lock_cf_compact_bytes_threshold: ReadableSize::mb(256),
             peer_stale_state_check_interval: ReadableDuration::minutes(5),
             check_leader_lease_interval: ReadableDuration::secs(0),
-            notify_capacity: 40960,
+            notify_capacity: NOTIFY_CAPACITY_DEF,
             messages_per_tick: 4096,
             merge_max_log_gap: 10,
             merge_check_tick_interval: ReadableDuration::secs(2),

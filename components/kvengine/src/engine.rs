@@ -28,8 +28,11 @@ use fslock;
 use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{
-    HandyRwLock, box_err, mpsc, rolling_retriever::RollingRetriever, spawn_anonymous_thread_with,
-    sys::thread::StdThreadBuildWrapper, time::Instant,
+    HandyRwLock, box_err, mpsc,
+    rolling_retriever::RollingRetriever,
+    spawn_anonymous_thread_with,
+    sys::{disk, thread::StdThreadBuildWrapper},
+    time::Instant,
 };
 use txn_chunk_manager::with_pool_size;
 use txn_types::ClusterGcStates;
@@ -56,6 +59,9 @@ use crate::{
     value_cache::ValueCache,
     *,
 };
+
+const CRITICAL_LOW_SPACE_AVAILABLE_PERCENT: u64 = 5;
+const PERCENT_DENOMINATOR: u64 = 100;
 
 #[derive(Clone)]
 pub struct Engine {
@@ -495,7 +501,7 @@ pub struct EngineCore {
     pub(crate) schema_files: Arc<DashMap<u64, SchemaFile>>,
     pub(crate) dfs_load_limiter: DfsLoadLimiter,
     pub(crate) meta_pack_scheduler: Option<MetaPackScheduler>,
-    pub(crate) available_space_bytes: AtomicU64, // Set during store heartbeat.
+    pub(crate) available_space_bytes: AtomicU64, // Set during store usage update.
     pub(crate) worker_handles: Mutex<Vec<thread::JoinHandle<()>>>,
 }
 
@@ -512,6 +518,20 @@ impl EngineCore {
 
     pub fn get_engine_id(&self) -> u64 {
         self.engine_id.load(Ordering::Acquire)
+    }
+
+    pub fn block_cache_capacity(&self) -> Option<u64> {
+        self.cache.capacity()
+    }
+
+    pub fn set_block_cache_capacity(&self, mut capacity: u64) -> Result<()> {
+        let min_capacity = 512 * self.opts.table_builder_options.block_size as u64;
+        if capacity < min_capacity {
+            capacity = min_capacity;
+        }
+        self.cache
+            .set_capacity(capacity)
+            .map_err(|err| box_err!("{}", err))
     }
 
     // This method is also used by native-br for cluster restore.
@@ -1347,6 +1367,12 @@ impl EngineCore {
         &self.ia_ctx
     }
 
+    /// Returns the per-store limiter used by storage-class transition
+    /// materialization.
+    pub fn transition_limiter(&self) -> crate::ia::transition::TransitionLimiter {
+        self.ia_ctx.transition_limiter()
+    }
+
     pub fn get_txn_chunk_manager(&self) -> TxnChunkManager {
         self.txn_chunk_mgr.clone()
     }
@@ -1355,6 +1381,8 @@ impl EngineCore {
         self.per_keyspace_configs.get(&keyspace_id)
     }
 
+    /// Returns the kvengine available disk space recorded by the latest store
+    /// usage update.
     pub fn available_space(&self) -> u64 {
         self.available_space_bytes.load(Ordering::Relaxed)
     }
@@ -1363,6 +1391,16 @@ impl EngineCore {
         fail::fail_point!("engine_is_low_space", |_| true);
 
         self.available_space() < self.opts.low_space_threshold
+    }
+
+    /// Returns whether kvengine local disk space is critically low.
+    ///
+    /// This is a stronger guard than `is_low_space()`: it only turns true when
+    /// the latest recorded available space is below 5% of capacity.
+    pub fn is_critical_low_space(&self) -> bool {
+        fail::fail_point!("engine_is_critical_low_space", |_| true);
+
+        is_critical_low_space(disk::get_disk_capacity(), self.available_space())
     }
 
     pub fn set_available_space(&self, bytes: u64) {
@@ -1689,7 +1727,7 @@ fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>, meta_fd_cache: FdCac
         let ia_mgr = IaManager::new(opts, fs, Some(meta_fd_cache), runtime.into()).unwrap();
         IaCtx::Enabled(ia_mgr, Arc::new(meta_paths))
     } else {
-        IaCtx::Disabled
+        IaCtx::disabled(&opts.ia)
     }
 }
 
@@ -1715,6 +1753,14 @@ fn check_safe_collect_all_shards_retry(
     Ok(())
 }
 
+fn is_critical_low_space(capacity: u64, available: u64) -> bool {
+    if capacity == 0 {
+        return false;
+    }
+
+    available * PERCENT_DENOMINATOR < capacity * CRITICAL_LOW_SPACE_AVAILABLE_PERCENT
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1725,6 +1771,14 @@ mod tests {
             parse_file_id_from_path(std::path::Path::new("deadbeefdeadbeef.blob")),
             Some(0xdeadbeefdeadbeef)
         );
+    }
+
+    #[test]
+    fn test_critical_low_space() {
+        assert!(!is_critical_low_space(0, 0));
+        assert!(is_critical_low_space(1000, 49));
+        assert!(!is_critical_low_space(1000, 50));
+        assert!(!is_critical_low_space(1000, 51));
     }
 
     #[test]

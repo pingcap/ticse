@@ -73,7 +73,7 @@ use trace_event::types::TraceContext;
 
 use super::{Config, *};
 use crate::{
-    RaftRouter, RaftStoreRouter, Result,
+    RaftRouter, RaftRouterReceiver, RaftStoreRouter, Result, raft_router_peer_channel,
     store::{
         config_manager::RfstoreConfigManager,
         metrics::*,
@@ -105,7 +105,7 @@ pub struct RaftBatchSystem {
     workers: Option<Workers>,
 
     // Change to none after spawn.
-    peer_receiver: Option<Receiver<(u64, Box<PeerMsg>)>>,
+    peer_receiver: Option<RaftRouterReceiver>,
     store_fsm: Option<StoreFsm>,
     join_handles: Vec<JoinHandle<()>>,
     io_sender: Option<Sender<Option<IoWorkerTask>>>,
@@ -116,7 +116,7 @@ impl RaftBatchSystem {
     pub fn new(engines: &Engines, conf: Arc<VersionTrack<Config>>) -> Self {
         let (store_sender, store_receiver) =
             engines.meta_change_channel.lock().unwrap().take().unwrap();
-        let (peer_sender, peer_receiver) = tikv_util::mpsc::unbounded();
+        let (peer_sender, peer_receiver) = raft_router_peer_channel(conf.value().notify_capacity);
         let router = RaftRouter::new(peer_sender, store_sender);
         let store_fsm = StoreFsm::new(store_receiver, &conf.value());
         Self {
@@ -233,10 +233,14 @@ impl RaftBatchSystem {
             .pending_capacity(256)
             .create()
             .lazy_build(schema_worker_name);
-        let schema_runner =
-            SchemaRunner::new(meta.get_id(), engines.kv.clone(), self.router.clone());
-        schema_worker.start(schema_runner);
         let schema_scheduler = schema_worker.scheduler();
+        let schema_runner = SchemaRunner::new(
+            meta.get_id(),
+            engines.kv.clone(),
+            self.router.clone(),
+            schema_scheduler.clone(),
+        );
+        schema_worker.start_with_timer(schema_runner);
 
         let read_worker = tikv_util::worker::Worker::new("async-read-worker");
         let read_runner = ReadRunner::new(engines.raft.clone(), self.router.clone());
@@ -334,6 +338,7 @@ impl RaftBatchSystem {
         struct ApplyPoolCtx {
             engine: kvengine::Engine,
             router: RaftRouter,
+            schema_scheduler: Scheduler<SchemaTask>,
             host: CoprocessorHost,
         }
 
@@ -352,6 +357,7 @@ impl RaftBatchSystem {
         let apply_pool_ctx = ApplyPoolCtx {
             engine: ctx.engines.kv.clone(),
             router: ctx.router.clone(),
+            schema_scheduler: ctx.schema_scheduler.clone(),
             host: ctx.coprocessor_host.clone(),
         };
         let apply_pool = tikv_util::yatp_pool::YatpPoolBuilder::new(tikv_util::yatp_pool::DefaultTicker)
@@ -360,7 +366,12 @@ impl RaftBatchSystem {
             .thread_count(1, apply_pool_size, max_apply_pool_size)
             .after_start(move || {
                 tikv_util::thread_group::set_properties(props.clone());
-                let apply_ctx = ApplyContext::new(apply_pool_ctx.engine.clone(), Some(apply_pool_ctx.router.clone()), Some(apply_pool_ctx.host.clone()));
+                let apply_ctx = ApplyContext::new(
+                    apply_pool_ctx.engine.clone(),
+                    Some(apply_pool_ctx.router.clone()),
+                    Some(apply_pool_ctx.schema_scheduler.clone()),
+                    Some(apply_pool_ctx.host.clone()),
+                );
                 APPLY_CTX_STATE.with_borrow_mut(|c| {
                     // this is safe as `after_start` is ensured to be only called once.
                     c.write(apply_ctx);
@@ -756,7 +767,7 @@ impl RaftBatchSystem {
 impl RaftBatchSystem {
     pub fn replace_peer_receiver(
         &mut self,
-        f: impl FnOnce(Receiver<(u64, Box<PeerMsg>)>) -> Receiver<(u64, Box<PeerMsg>)>,
+        f: impl FnOnce(RaftRouterReceiver) -> RaftRouterReceiver,
     ) {
         let peer_receiver = self.peer_receiver.take().unwrap();
         self.peer_receiver = Some(f(peer_receiver));
@@ -2432,8 +2443,9 @@ impl<'a> StoreMsgHandler<'a> {
                     check_msg_status == CheckMsgStatus::NewPeerFirst,
                 ) {
                     // Peer created, send the message again.
-                    let peer_msg = PeerMsg::RaftMessage(msg);
-                    self.ctx.global.router.send(region_id, peer_msg);
+                    // It is safe to forcedly send this triggering message, as it does not represent
+                    // new un-admitted memory pressure.
+                    self.ctx.global.router.force_send_raft_msg(msg);
                     return;
                 }
                 // Can't create peer, see if we should keep this message
@@ -2452,8 +2464,9 @@ impl<'a> StoreMsgHandler<'a> {
 
                 store_meta.pending_msgs.push(msg);
             } else {
-                let peer_msg = PeerMsg::RaftMessage(msg);
-                self.ctx.global.router.send(region_id, peer_msg);
+                // It is safe to forcedly send this triggering message, as it does not represent
+                // new un-admitted memory pressure.
+                self.ctx.global.router.force_send_raft_msg(msg);
             }
         }
     }
@@ -2464,10 +2477,12 @@ impl<'a> StoreMsgHandler<'a> {
         // Then send it to the router to create a raft log then propose this log,
         // replicate to followers.
         let id = change_set.get_shard_id();
-        let peer_msg = PeerMsg::GenerateEngineChangeSet(change_set, cb);
-        // If the region is not found, there is no need to handle the engine meta
-        // change, so we can ignore not found error.
-        self.ctx.global.router.send(id, peer_msg);
+        // GenerateEngineChangeSet callers wait for the callback, so delivery
+        // failures must be reported instead of being silently dropped.
+        self.ctx
+            .global
+            .router
+            .send_engine_change_set(id, change_set, cb);
     }
 
     fn on_propose_engine_change_set(
@@ -2809,10 +2824,10 @@ impl<'a> StoreMsgHandler<'a> {
                     .pending_msgs
                     .swap_remove_front(|m| m.get_to_peer() == &meta_peer)
                 {
-                    self.ctx
-                        .global
-                        .router
-                        .send(new_region_id, PeerMsg::RaftMessage(msg));
+                    // It's safe to forcely send since these messages were already admitted and
+                    // stored in pending_msgs.
+                    debug_assert_eq!(new_region_id, msg.get_region_id());
+                    self.ctx.global.router.force_send_raft_msg(msg);
                 }
             }
         }

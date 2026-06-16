@@ -75,8 +75,7 @@ use crate::{
         peer::{Peer, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX},
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
-        util as _util,
-        util::KeysInfoFormatter,
+        util::{self as _util, KeysInfoFormatter},
         write_engine_meta, write_engine_meta_diff,
     },
 };
@@ -447,11 +446,20 @@ impl<'a> PeerMsgHandler<'a> {
         can_apply: bool,
     ) {
         if can_apply {
-            self.ctx.apply_msgs.msgs.push(ApplyMsg::Change {
-                cmd,
-                region_epoch,
-                cb,
-            });
+            // Check peer. The leadership may change before this 2nd message, so
+            // we should do a check again.
+            if !self.peer.is_leader() {
+                cb.invoke_with_response(new_error(Error::NotLeader(
+                    self.peer.region_id,
+                    self.fsm.peer.get_peer_from_cache(self.fsm.peer.leader_id()),
+                )));
+            } else {
+                self.ctx.apply_msgs.msgs.push(ApplyMsg::Change {
+                    cmd,
+                    region_epoch,
+                    cb,
+                });
+            }
             return;
         }
 
@@ -1864,7 +1872,7 @@ impl<'a> PeerMsgHandler<'a> {
             .apply_msgs
             .msgs
             .push(ApplyMsg::Maintenance { region_id });
-        self.check_gc_tombstones();
+        self.check_gc_compaction();
     }
 
     fn on_prepare_split_region(
@@ -2505,7 +2513,7 @@ impl<'a> PeerMsgHandler<'a> {
                 warn!("{} failed to propose engine change set", tag; "err" => ?err_msg, "cs" => ?cs);
                 if err_msg.contains("raft: proposal dropped") {
                     // Proposal may dropped due to leader transfer in progress.
-                    router.send_store(StoreMsg::GenerateEngineChangeSet(cs, cb));
+                    router.send_store_engine_change_set(cs, cb);
                 } else {
                     // Reset the state of flush worker or compactor.
                     kv.meta_committed(&cs, true);
@@ -3342,14 +3350,19 @@ impl<'a> PeerMsgHandler<'a> {
         self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }
 
-    fn check_gc_tombstones(&self) {
+    fn check_gc_compaction(&self) {
         if !self.peer.is_leader() {
             return;
         }
         let kv = &self.ctx.global.engines.kv;
+        if kv.is_critical_low_space() {
+            debug!("{} skip gc compaction because kvengine disk space is critically low", self.fsm.peer.tag();
+                "available" => kv.available_space());
+            return;
+        }
         if let Some(shard) = kv.get_shard(self.region_id()) {
             let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
-            if shard.check_need_gc_tombstones(gc_safe_point, kv.opts.gc_lock_extra_cf) {
+            if shard.check_need_gc_compaction(gc_safe_point, kv.opts.gc_lock_extra_cf) {
                 kv.trigger_compact(shard.id_ver());
             }
         }
