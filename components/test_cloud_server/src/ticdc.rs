@@ -405,10 +405,40 @@ impl CdcCli {
 
     /// Deletes a keyspace-scoped changefeed.
     pub async fn delete_changefeed(&self, changefeed_id: &str) {
+        let client = self.client.clone();
         let url = self.changefeed_query_url(changefeed_id);
-        dispatch_http(&self.client, Method::DELETE, &url, None)
-            .await
-            .unwrap_or_else(|e| panic!("delete changefeed failed: {}", e));
+        let changefeed_id = changefeed_id.to_string();
+        let display_changefeed_id = changefeed_id.clone();
+        try_wait_result_async(
+            move || {
+                let client = client.clone();
+                let url = url.clone();
+                let changefeed_id = changefeed_id.clone();
+                Box::pin(async move {
+                    let resp = dispatch_http_raw(&client, Method::DELETE, &url, None).await?;
+                    if resp.status.is_success()
+                        || is_delete_changefeed_not_exists_error(&resp.body, &changefeed_id)
+                    {
+                        Ok(())
+                    } else {
+                        assert!(
+                            is_retryable_delete_changefeed_error(&resp.body),
+                            "delete changefeed failed: url {url}, changefeed {}, status {}, response {}",
+                            changefeed_id,
+                            resp.status,
+                            resp.body,
+                        );
+                        Err(format!(
+                            "DELETE {url}: status {}, body {}",
+                            resp.status, resp.body
+                        ))
+                    }
+                })
+            },
+            CHANGEFEED_WAIT_TIMEOUT.as_secs() as usize,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("delete changefeed {display_changefeed_id} failed: {}", e));
     }
 
     /// Waits until a deleted changefeed is no longer returned by TiCDC.
@@ -580,6 +610,18 @@ pub fn is_create_changefeed_already_exists_error(body: &str) -> bool {
 fn is_retryable_keyspace_query_error(body: &str) -> bool {
     parse_ticdc_openapi_error(body)
         .map(|openapi_error| openapi_error.is_initializing_error())
+        .unwrap_or(false)
+}
+
+fn is_retryable_delete_changefeed_error(body: &str) -> bool {
+    parse_ticdc_openapi_error(body)
+        .map(|openapi_error| openapi_error.is_initializing_error())
+        .unwrap_or(false)
+}
+
+fn is_delete_changefeed_not_exists_error(body: &str, changefeed_id: &str) -> bool {
+    parse_ticdc_openapi_error(body)
+        .map(|openapi_error| openapi_error.is_changefeed_not_exists_error(changefeed_id))
         .unwrap_or(false)
 }
 
@@ -995,6 +1037,72 @@ mod tests {
                 is_create_changefeed_already_exists_error(err),
                 already_exists,
                 "already exists: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_delete_changefeed_error_cases() {
+        let cases = vec![
+            (
+                "owner not found",
+                r#"{
+    "error_msg": "[CDC:ErrOwnerNotFound]owner not found",
+    "error_code": "CDC:ErrOwnerNotFound"
+}"#,
+                "cf-1",
+                true,
+                false,
+            ),
+            (
+                "json initializing error",
+                r#"{
+    "error_msg": "coordinator is not fully initialized, wait a moment",
+    "error_code": ""
+}"#,
+                "cf-1",
+                true,
+                false,
+            ),
+            (
+                "already deleted",
+                r#"{
+    "error_msg": "[CDC:ErrChangeFeedNotExists]changefeed not exists, cf-1",
+    "error_code": "CDC:ErrChangeFeedNotExists"
+}"#,
+                "cf-1",
+                false,
+                true,
+            ),
+            (
+                "different changefeed id",
+                r#"{
+    "error_msg": "[CDC:ErrChangeFeedNotExists]changefeed not exists, other-cf",
+    "error_code": "CDC:ErrChangeFeedNotExists"
+}"#,
+                "cf-1",
+                false,
+                false,
+            ),
+            (
+                "non-json server not ready",
+                "server is not ready",
+                "cf-1",
+                false,
+                false,
+            ),
+        ];
+
+        for (name, err, changefeed_id, retryable, not_exists) in cases {
+            assert_eq!(
+                is_retryable_delete_changefeed_error(err),
+                retryable,
+                "retryable: {name}"
+            );
+            assert_eq!(
+                is_delete_changefeed_not_exists_error(err, changefeed_id),
+                not_exists,
+                "not exists: {name}"
             );
         }
     }
