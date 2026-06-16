@@ -31,6 +31,12 @@ use crate::{
     util::unused_local_port,
 };
 
+const ERR_API_INVALID_PARAM: &str = "CDC:ErrAPIInvalidParam";
+const ERR_CHANGEFEED_ALREADY_EXISTS: &str = "CDC:ErrChangeFeedAlreadyExists";
+const ERR_CHANGEFEED_NOT_EXISTS: &str = "CDC:ErrChangeFeedNotExists";
+const ERR_OWNER_NOT_FOUND: &str = "CDC:ErrOwnerNotFound";
+const MSG_COORDINATOR_NOT_INITIALIZED: &str = "coordinator is not fully initialized, wait a moment";
+
 /// Environment variable that points to the TiCDC binary used by integration
 /// tests.
 pub const CDC_BIN_ENV_KEY: &str = "CDC_BIN";
@@ -233,15 +239,21 @@ impl CdcCli {
                 let client = client.clone();
                 let url = url.clone();
                 Box::pin(async move {
-                    dispatch_http(&client, Method::GET, &url, None)
-                        .await
-                        .inspect_err(|e| {
-                            assert!(
-                                is_retryable_create_changefeed_error(e),
-                                "standalone TiCDC keyspace query validation failed: {}",
-                                e,
-                            );
-                        })
+                    let resp = dispatch_http_raw(&client, Method::GET, &url, None).await?;
+                    if resp.status.is_success() {
+                        Ok(resp.body)
+                    } else {
+                        assert!(
+                            is_retryable_keyspace_query_error(&resp.body),
+                            "standalone TiCDC keyspace query validation failed: status {}, body {}",
+                            resp.status,
+                            resp.body,
+                        );
+                        Err(format!(
+                            "GET {url}: status {}, body {}",
+                            resp.status, resp.body
+                        ))
+                    }
                 })
             },
             CHANGEFEED_WAIT_TIMEOUT.as_secs() as usize,
@@ -295,17 +307,23 @@ impl CdcCli {
                 let body = body.clone();
                 let keyspace_name = keyspace_name.clone();
                 Box::pin(async move {
-                    dispatch_http(&client, Method::POST, &url, Some(body.clone()))
-                        .await
-                        .inspect_err(|e| {
-                            assert!(
-                                is_retryable_create_changefeed_error(e),
-                                "create changefeed failed: url {url}, keyspace_name {}, body {}, error {}",
-                                keyspace_name,
-                                body,
-                                e,
-                            );
-                        })
+                    let resp = dispatch_http_raw(&client, Method::POST, &url, Some(body.clone())).await?;
+                    if resp.status.is_success() || is_create_changefeed_already_exists_error(&resp.body) {
+                        Ok(resp.body)
+                    } else {
+                        assert!(
+                            is_retryable_create_changefeed_error(&resp.body),
+                            "create changefeed failed: url {url}, keyspace_name {}, body {}, status {}, response {}",
+                            keyspace_name,
+                            body,
+                            resp.status,
+                            resp.body,
+                        );
+                        Err(format!(
+                            "POST {url}: status {}, body {}",
+                            resp.status, resp.body
+                        ))
+                    }
                 })
             },
             CHANGEFEED_WAIT_TIMEOUT.as_secs() as usize,
@@ -513,27 +531,70 @@ struct ChangefeedDetailInfo {
     error: Option<serde_json::Value>,
 }
 
-pub fn is_retryable_create_changefeed_error(err: &str) -> bool {
-    let retryable = [
-        "CDC:ErrServerIsNotReady",
-        "CDC:ErrOwnerNotFound",
-        "coordinator is not fully initialized",
-        "server is not ready",
-        "not ready",
-        "start_ts too large",
-    ];
-    assert!(
-        !err.contains("CDC:ErrChangeFeedAlreadyExists"),
-        "changefeed id collision is not retryable: {}",
-        err
-    );
-    retryable.iter().any(|s| err.contains(s))
+#[derive(Debug, Deserialize)]
+struct TiCdcOpenApiError {
+    error_msg: String,
+    error_code: String,
+}
+
+impl TiCdcOpenApiError {
+    fn is_initializing_error(&self) -> bool {
+        match self.error_code.as_str() {
+            ERR_OWNER_NOT_FOUND => true,
+            _ => self.error_msg == MSG_COORDINATOR_NOT_INITIALIZED,
+        }
+    }
+
+    fn is_start_ts_larger_than_current_tso_error(&self) -> bool {
+        self.error_code == ERR_API_INVALID_PARAM
+            && self.error_msg.contains("invalid start-ts")
+            && self.error_msg.contains("larger than current tso")
+    }
+
+    fn is_changefeed_already_exists_error(&self) -> bool {
+        self.error_code == ERR_CHANGEFEED_ALREADY_EXISTS
+    }
+
+    fn is_changefeed_not_exists_error(&self, changefeed_id: &str) -> bool {
+        self.error_code == ERR_CHANGEFEED_NOT_EXISTS
+            && self
+                .error_msg
+                .contains(&format!("changefeed not exists, {changefeed_id}"))
+    }
+}
+
+pub fn is_retryable_create_changefeed_error(body: &str) -> bool {
+    let Some(openapi_error) = parse_ticdc_openapi_error(body) else {
+        return false;
+    };
+    openapi_error.is_initializing_error()
+        || openapi_error.is_start_ts_larger_than_current_tso_error()
+}
+
+pub fn is_create_changefeed_already_exists_error(body: &str) -> bool {
+    parse_ticdc_openapi_error(body)
+        .map(|openapi_error| openapi_error.is_changefeed_already_exists_error())
+        .unwrap_or(false)
+}
+
+fn is_retryable_keyspace_query_error(body: &str) -> bool {
+    parse_ticdc_openapi_error(body)
+        .map(|openapi_error| openapi_error.is_initializing_error())
+        .unwrap_or(false)
 }
 
 fn is_changefeed_removed_response(resp: &HttpResponseText, changefeed_id: &str) -> bool {
-    resp.status == StatusCode::NOT_FOUND
-        || resp.body.contains("CDC:ErrChangeFeedNotExists")
-        || !resp.body.contains(changefeed_id)
+    if resp.status != StatusCode::BAD_REQUEST {
+        return false;
+    }
+    let Some(openapi_error) = serde_json::from_str::<TiCdcOpenApiError>(&resp.body).ok() else {
+        return false;
+    };
+    openapi_error.is_changefeed_not_exists_error(changefeed_id)
+}
+
+fn parse_ticdc_openapi_error(body: &str) -> Option<TiCdcOpenApiError> {
+    serde_json::from_str::<TiCdcOpenApiError>(body).ok()
 }
 
 fn mysql_sink_uri(downstream: &crate::tidb::ConnParams) -> String {
@@ -805,20 +866,137 @@ mod tests {
     }
 
     #[test]
-    fn test_changefeed_not_exists_response_means_removed() {
-        let resp = HttpResponseText {
-            status: StatusCode::BAD_REQUEST,
-            body: r#"{
+    fn test_changefeed_removed_response_cases() {
+        let cases = vec![
+            (
+                "removed error json",
+                HttpResponseText {
+                    status: StatusCode::BAD_REQUEST,
+                    body: r#"{
     "error_msg": "[CDC:ErrChangeFeedNotExists]changefeed not exists, random-cdc-000001-ks1",
     "error_code": "CDC:ErrChangeFeedNotExists"
 }"#
-            .to_string(),
-        };
+                    .to_string(),
+                },
+                "random-cdc-000001-ks1",
+                true,
+            ),
+            (
+                "non-json not found",
+                HttpResponseText {
+                    status: StatusCode::NOT_FOUND,
+                    body: "Not Found".to_string(),
+                },
+                "cf-1",
+                false,
+            ),
+            (
+                "success list body",
+                HttpResponseText {
+                    status: StatusCode::OK,
+                    body: r#"{"items":[],"total":0}"#.to_string(),
+                },
+                "cf-1",
+                false,
+            ),
+            (
+                "different changefeed id",
+                HttpResponseText {
+                    status: StatusCode::BAD_REQUEST,
+                    body: r#"{
+    "error_msg": "[CDC:ErrChangeFeedNotExists]changefeed not exists, other-cf",
+    "error_code": "CDC:ErrChangeFeedNotExists"
+}"#
+                    .to_string(),
+                },
+                "cf-1",
+                false,
+            ),
+        ];
 
-        assert!(is_changefeed_removed_response(
-            &resp,
-            "random-cdc-000001-ks1"
-        ));
+        for (name, resp, changefeed_id, expected) in cases {
+            assert_eq!(
+                is_changefeed_removed_response(&resp, changefeed_id),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_retryable_create_changefeed_error_cases() {
+        let cases = vec![
+            (
+                "owner not found",
+                r#"{
+    "error_msg": "[CDC:ErrOwnerNotFound]owner not found",
+    "error_code": "CDC:ErrOwnerNotFound"
+}"#,
+                true,
+                false,
+            ),
+            (
+                "start ts race",
+                r#"{
+    "error_msg": "[CDC:ErrAPIInvalidParam]invalid start-ts 10, larger than current tso 9",
+    "error_code": "CDC:ErrAPIInvalidParam"
+}"#,
+                true,
+                false,
+            ),
+            (
+                "json initializing error",
+                r#"{
+    "error_msg": "coordinator is not fully initialized, wait a moment",
+    "error_code": ""
+}"#,
+                true,
+                false,
+            ),
+            (
+                "already exists succeeds but is not retryable",
+                r#"{
+    "error_msg": "[CDC:ErrChangeFeedAlreadyExists]changefeed already exists, cf-1",
+    "error_code": "CDC:ErrChangeFeedAlreadyExists"
+}"#,
+                false,
+                true,
+            ),
+            (
+                "non-json server not ready",
+                "server is not ready",
+                false,
+                false,
+            ),
+            (
+                "non-json initializing error",
+                MSG_COORDINATOR_NOT_INITIALIZED,
+                false,
+                false,
+            ),
+            (
+                "formatted dispatch error is not parsed",
+                r#"POST http://127.0.0.1:8300/api/v2/changefeeds: status 500 Internal Server Error, body {
+    "error_msg": "[CDC:ErrOwnerNotFound]owner not found",
+    "error_code": "CDC:ErrOwnerNotFound"
+}"#,
+                false,
+                false,
+            ),
+        ];
+
+        for (name, err, retryable, already_exists) in cases {
+            assert_eq!(
+                is_retryable_create_changefeed_error(err),
+                retryable,
+                "retryable: {name}"
+            );
+            assert_eq!(
+                is_create_changefeed_already_exists_error(err),
+                already_exists,
+                "already exists: {name}"
+            );
+        }
     }
 
     #[test]
