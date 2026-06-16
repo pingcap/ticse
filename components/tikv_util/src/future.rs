@@ -655,7 +655,7 @@ where
         if this
             .waker_cache
             .as_ref()
-            .map_or(true, |waker| !waker.inner.will_wake(cx.waker()))
+            .is_none_or(|waker| !waker.inner.will_wake(cx.waker()))
         {
             *this.waker_cache = Some(Arc::new(ObservedWaker {
                 inner: cx.waker().clone(),

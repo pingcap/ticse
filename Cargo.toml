@@ -63,6 +63,7 @@ chrono = { workspace = true }
 codec = { workspace = true }
 collections = { workspace = true }
 concurrency_manager = { workspace = true }
+cpu-time = { workspace = true }
 crc32fast = { workspace = true }
 crc64fast = { workspace = true }
 crossbeam = { workspace = true }
@@ -421,7 +422,7 @@ slog-global = { git = "https://github.com/breeswish/slog-global.git", rev = "d59
 tipb = { git = "https://github.com/pingcap/tipb.git" }
 tikv-client = { git = "https://github.com/tikv/client-rust.git", rev = "9d9b680fb9daaae21dfbe9c4e7bcc9e796ba59cf", default-features = false }
 kvproto = { git = "https://github.com/pingcap/kvproto.git" }
-yatp = { git = "https://github.com/tikv/yatp.git", branch = "master", default-features = true }
+yatp = { git = "https://github.com/lcwangchao/yatp.git", branch = "custom_queue", default-features = true }
 tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix", default-features = true }
 aligned-vec = { version = "0.6.1", default-features = true }
 anyhow = { version = "1.0.26", default-features = true }

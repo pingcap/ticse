@@ -137,6 +137,8 @@ fn test_serde_custom_tikv_config() {
             max_thread_count: 10,
             stack_size: ReadableSize::mb(20),
             max_tasks_per_worker: 2200,
+            max_time_slice: ReadableDuration::millis(1),
+            fair_schedule_enabled: true,
             auto_adjust_pool_size: false,
             use_tokio: true,
         },

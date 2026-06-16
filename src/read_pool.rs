@@ -4,20 +4,27 @@ use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
     future::Future,
+    pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
+use api_version::api_v2::DEFAULT_KEYSPACE_ID;
+use cpu_time::ThreadTime;
+use dashmap::DashMap;
 use file_system::{IoType, set_io_type};
 use futures::{channel::oneshot, future::TryFutureExt};
 use kvproto::kvrpcpb::CommandPri;
 use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResult};
 use pd_client::keyspace::to_keyspace_name;
+use pin_project::pin_project;
 use prometheus::{IntCounter, IntGauge};
 use thiserror::Error;
+use tidb_query_common::storage::scanner::set_max_time_slice;
 use tikv_util::{
     future::{PoolObserveMetadata, observe_pool},
     sys::{SysQuota, cpu_time::ProcessStat, thread::ThreadBuildWrapper},
@@ -29,7 +36,15 @@ use tikv_util::{
 };
 use tracker::TrackedFuture;
 use yatp::{
-    metrics::MULTILEVEL_LEVEL_ELAPSED, pool::Remote, queue::Extras, task::future::TaskCell,
+    metrics::MULTILEVEL_LEVEL_ELAPSED,
+    pool::Remote,
+    queue::{
+        Extras, TaskCell as QueueTaskCell,
+        priority::{
+            PriorityQueue, PriorityQueueFactory, SkipMapPriorityQueue, TaskPriorityProvider,
+        },
+    },
+    task::future::TaskCell,
 };
 
 use self::metrics::*;
@@ -62,6 +77,7 @@ pub enum ReadPool {
         running_threads: IntGauge,
         max_tasks: Arc<AtomicUsize>,
         pool_size: Arc<AtomicUsize>,
+        keyspace_fair_scheduler: Option<Arc<KeyspaceFairScheduler>>,
         pool_name: String,
     },
     Tokio {
@@ -92,6 +108,7 @@ impl ReadPool {
                 running_threads,
                 max_tasks,
                 pool_size,
+                keyspace_fair_scheduler,
                 pool_name,
             } => ReadPoolHandle::Yatp {
                 remote: pool.remote().clone(),
@@ -99,6 +116,7 @@ impl ReadPool {
                 running_threads: running_threads.clone(),
                 max_tasks: max_tasks.clone(),
                 pool_size: pool_size.clone(),
+                keyspace_fair_scheduler: keyspace_fair_scheduler.clone(),
                 pool_name: pool_name.clone(),
             },
             ReadPool::Tokio {
@@ -141,6 +159,7 @@ pub enum ReadPoolHandle {
         running_threads: IntGauge,
         max_tasks: Arc<AtomicUsize>,
         pool_size: Arc<AtomicUsize>,
+        keyspace_fair_scheduler: Option<Arc<KeyspaceFairScheduler>>,
         pool_name: String,
     },
     Tokio {
@@ -225,6 +244,322 @@ impl Default for ReadPoolTaskMeta {
     }
 }
 
+const READ_POOL_TASK_METADATA_VERSION: u8 = 1;
+const READ_POOL_TASK_METADATA_LEN: usize = 5;
+const KEYSPACE_VIRTUAL_TIME_PRECHARGE: u64 = 50;
+const KEYSPACE_FAIR_SCHEDULER_WEIGHT: u64 = 1;
+// Allow a keyspace to lag behind the global maximum virtual time by at most one
+// virtual second.
+const KEYSPACE_VIRTUAL_TIME_LAG_LIMIT: u64 = 1_000_000;
+
+fn encode_read_pool_task_metadata(keyspace_id: u32) -> Vec<u8> {
+    let mut metadata = Vec::with_capacity(READ_POOL_TASK_METADATA_LEN);
+    metadata.push(READ_POOL_TASK_METADATA_VERSION);
+    metadata.extend_from_slice(&keyspace_id.to_be_bytes());
+    metadata
+}
+
+fn keyspace_id_from_read_pool_task_metadata(metadata: &[u8]) -> u32 {
+    if metadata.len() != READ_POOL_TASK_METADATA_LEN
+        || metadata[0] != READ_POOL_TASK_METADATA_VERSION
+    {
+        return DEFAULT_KEYSPACE_ID;
+    }
+    u32::from_be_bytes([metadata[1], metadata[2], metadata[3], metadata[4]])
+}
+
+fn advance_atomic_u64(value: &AtomicU64, floor: u64) {
+    let mut current = value.load(Ordering::Acquire);
+    while current < floor {
+        match value.compare_exchange_weak(current, floor, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+fn add_atomic_u64(value: &AtomicU64, delta: u64) -> u64 {
+    let mut current = value.load(Ordering::Acquire);
+    loop {
+        let next = current.saturating_add(delta);
+        match value.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return next,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+fn duration_to_keyspace_virtual_time(duration: Duration) -> u64 {
+    (duration.as_micros().min(u64::MAX as u128) as u64)
+        .saturating_mul(KEYSPACE_FAIR_SCHEDULER_WEIGHT)
+}
+
+#[derive(Clone)]
+struct KeyspaceFairQueueFactory {
+    scheduler: Arc<KeyspaceFairScheduler>,
+    task_priority_provider: Arc<dyn TaskPriorityProvider>,
+}
+
+impl KeyspaceFairQueueFactory {
+    fn new(scheduler: Arc<KeyspaceFairScheduler>) -> Self {
+        Self {
+            scheduler,
+            task_priority_provider: Arc::new(ReadPoolTaskPriorityProvider),
+        }
+    }
+}
+
+impl Default for KeyspaceFairQueueFactory {
+    fn default() -> Self {
+        Self::new(Arc::new(KeyspaceFairScheduler::default()))
+    }
+}
+
+impl PriorityQueueFactory for KeyspaceFairQueueFactory {
+    fn build<T>(&self) -> Arc<dyn PriorityQueue<T>>
+    where
+        T: QueueTaskCell + Send + 'static,
+    {
+        Arc::new(KeyspaceFairQueue::new(
+            self.scheduler.clone(),
+            self.task_priority_provider.clone(),
+        ))
+    }
+}
+
+struct ReadPoolTaskPriorityProvider;
+
+impl TaskPriorityProvider for ReadPoolTaskPriorityProvider {
+    fn priority_of(&self, extras: &Extras) -> u64 {
+        u64::from(extras.current_level())
+    }
+}
+
+/// Shared virtual-time accounting state for YATP keyspace fair scheduling.
+#[derive(Default)]
+pub struct KeyspaceFairScheduler {
+    accounting_by_keyspace: DashMap<u32, Arc<KeyspaceAccounting>>,
+    max_virtual_time: AtomicU64,
+}
+
+impl KeyspaceFairScheduler {
+    fn get_or_create_accounting(&self, keyspace_id: u32) -> Arc<KeyspaceAccounting> {
+        let virtual_time_floor = self.virtual_time_floor();
+        self.accounting_by_keyspace
+            .entry(keyspace_id)
+            .or_insert_with(|| Arc::new(KeyspaceAccounting::new(virtual_time_floor)))
+            .clone()
+    }
+
+    fn virtual_time_floor(&self) -> u64 {
+        self.max_virtual_time()
+            .saturating_sub(KEYSPACE_VIRTUAL_TIME_LAG_LIMIT)
+    }
+
+    fn max_virtual_time(&self) -> u64 {
+        self.max_virtual_time.load(Ordering::Acquire)
+    }
+
+    fn advance_max_virtual_time(&self, virtual_time: u64) {
+        advance_atomic_u64(&self.max_virtual_time, virtual_time);
+    }
+
+    fn charge_extra_if_exceeds_precharge(&self, keyspace_id: u32, actual_virtual_time: u64) {
+        let extra = actual_virtual_time.saturating_sub(KEYSPACE_VIRTUAL_TIME_PRECHARGE);
+        if extra == 0 {
+            return;
+        }
+        let accounting = self.get_or_create_accounting(keyspace_id);
+        accounting.catch_up_to(self.virtual_time_floor());
+        let virtual_time = accounting.increase_virtual_time(extra);
+        self.advance_max_virtual_time(virtual_time);
+    }
+}
+
+struct KeyspaceAccounting {
+    virtual_time: AtomicU64,
+    queued_tasks: AtomicUsize,
+}
+
+impl KeyspaceAccounting {
+    fn new(initial_virtual_time: u64) -> Self {
+        Self {
+            virtual_time: AtomicU64::new(initial_virtual_time),
+            queued_tasks: AtomicUsize::new(0),
+        }
+    }
+
+    fn catch_up_to(&self, virtual_time_floor: u64) {
+        advance_atomic_u64(&self.virtual_time, virtual_time_floor);
+    }
+
+    fn virtual_time_or_floor(&self, virtual_time_floor: u64) -> u64 {
+        self.virtual_time
+            .load(Ordering::Acquire)
+            .max(virtual_time_floor)
+    }
+
+    fn increase_virtual_time(&self, delta: u64) -> u64 {
+        add_atomic_u64(&self.virtual_time, delta)
+    }
+}
+
+struct KeyspaceQueue<T> {
+    queue: SkipMapPriorityQueue<T>,
+    accounting: Arc<KeyspaceAccounting>,
+}
+
+impl<T> KeyspaceQueue<T> {
+    fn new(
+        task_priority_provider: Arc<dyn TaskPriorityProvider>,
+        accounting: Arc<KeyspaceAccounting>,
+    ) -> Self {
+        Self {
+            queue: SkipMapPriorityQueue::new(task_priority_provider),
+            accounting,
+        }
+    }
+}
+
+struct KeyspaceFairQueue<T> {
+    scheduler: Arc<KeyspaceFairScheduler>,
+    keyspaces: DashMap<u32, Arc<KeyspaceQueue<T>>>,
+    task_priority_provider: Arc<dyn TaskPriorityProvider>,
+}
+
+impl<T> KeyspaceFairQueue<T> {
+    fn new(
+        scheduler: Arc<KeyspaceFairScheduler>,
+        task_priority_provider: Arc<dyn TaskPriorityProvider>,
+    ) -> Self {
+        Self {
+            scheduler,
+            keyspaces: DashMap::new(),
+            task_priority_provider,
+        }
+    }
+
+    fn get_or_create_keyspace(&self, keyspace_id: u32) -> Arc<KeyspaceQueue<T>> {
+        self.keyspaces
+            .entry(keyspace_id)
+            .or_insert_with(|| {
+                let accounting = self.scheduler.get_or_create_accounting(keyspace_id);
+                Arc::new(KeyspaceQueue::new(
+                    self.task_priority_provider.clone(),
+                    accounting,
+                ))
+            })
+            .clone()
+    }
+
+    fn next_keyspace(&self) -> Option<Arc<KeyspaceQueue<T>>> {
+        let virtual_time_floor = self.scheduler.virtual_time_floor();
+        self.keyspaces
+            .iter()
+            .filter(|entry| {
+                entry
+                    .value()
+                    .accounting
+                    .queued_tasks
+                    .load(Ordering::Acquire)
+                    > 0
+            })
+            .min_by_key(|entry| {
+                (
+                    entry
+                        .value()
+                        .accounting
+                        .virtual_time_or_floor(virtual_time_floor),
+                    *entry.key(),
+                )
+            })
+            .map(|entry| entry.value().clone())
+    }
+}
+
+impl<T> PriorityQueue<T> for KeyspaceFairQueue<T>
+where
+    T: QueueTaskCell + Send + 'static,
+{
+    fn push(&self, mut task_cell: T) {
+        let keyspace_id =
+            keyspace_id_from_read_pool_task_metadata(task_cell.mut_extras().metadata());
+        let queue = self.get_or_create_keyspace(keyspace_id);
+        queue.queue.push(task_cell);
+
+        queue.accounting.queued_tasks.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn pop(&self) -> Option<T> {
+        loop {
+            let queue = self.next_keyspace()?;
+
+            let task_cell = match queue.queue.pop() {
+                Some(task_cell) => task_cell,
+                None => continue,
+            };
+
+            let old_len = queue.accounting.queued_tasks.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(old_len > 0);
+            queue
+                .accounting
+                .catch_up_to(self.scheduler.virtual_time_floor());
+            let virtual_time = queue
+                .accounting
+                .increase_virtual_time(KEYSPACE_VIRTUAL_TIME_PRECHARGE);
+            self.scheduler.advance_max_virtual_time(virtual_time);
+            return Some(task_cell);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.keyspaces.iter().all(|entry| {
+            entry
+                .value()
+                .accounting
+                .queued_tasks
+                .load(Ordering::Acquire)
+                == 0
+        })
+    }
+}
+
+#[pin_project]
+struct KeyspaceRuntimeAccountingFuture<F> {
+    #[pin]
+    future: F,
+    scheduler: Arc<KeyspaceFairScheduler>,
+    keyspace_id: u32,
+}
+
+impl<F> KeyspaceRuntimeAccountingFuture<F> {
+    fn new(future: F, scheduler: Arc<KeyspaceFairScheduler>, keyspace_id: u32) -> Self {
+        Self {
+            future,
+            scheduler,
+            keyspace_id,
+        }
+    }
+}
+
+impl<F> Future for KeyspaceRuntimeAccountingFuture<F>
+where
+    F: Future,
+{
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        let cpu_timer = ThreadTime::now();
+        let poll = this.future.poll(cx);
+        this.scheduler.charge_extra_if_exceeds_precharge(
+            *this.keyspace_id,
+            duration_to_keyspace_virtual_time(cpu_timer.elapsed()),
+        );
+        poll
+    }
+}
+
 impl ReadPoolHandle {
     pub fn spawn<F>(&self, f: F, priority: CommandPri, task_id: u64) -> Result<(), ReadPoolError>
     where
@@ -263,10 +598,12 @@ impl ReadPoolHandle {
                 remote,
                 running_tasks,
                 max_tasks,
+                keyspace_fair_scheduler,
                 pool_name,
                 ..
             } => {
                 let running_tasks = running_tasks.clone();
+                let keyspace_id = meta.keyspace_id.unwrap_or(DEFAULT_KEYSPACE_ID);
                 // Note that the running task number limit is not strict.
                 // If several tasks are spawned at the same time while the running task number
                 // is close to the limit, they may all pass this check and the number of running
@@ -283,17 +620,29 @@ impl ReadPoolHandle {
                     CommandPri::Normal => None,
                     CommandPri::Low => Some(2),
                 };
-                let extras = Extras::new_multilevel(task_id, fixed_level);
+                let mut extras = Extras::new_multilevel(task_id, fixed_level);
+                extras.set_metadata(encode_read_pool_task_metadata(keyspace_id));
                 let observe_poll_cpu_time = meta.observe_poll_cpu_time;
                 let f = observe_pool(f, meta.into_pool_observe_metadata(pool_name.clone()))
                     .with_poll_cpu_time_observed(observe_poll_cpu_time);
-                let task_cell = TaskCell::new(
-                    TrackedFuture::new(async move {
-                        f.await;
-                        running_tasks.dec();
-                    }),
-                    extras,
-                );
+                let task_cell = if let Some(scheduler) = keyspace_fair_scheduler.clone() {
+                    let f = KeyspaceRuntimeAccountingFuture::new(f, scheduler, keyspace_id);
+                    TaskCell::new(
+                        TrackedFuture::new(async move {
+                            f.await;
+                            running_tasks.dec();
+                        }),
+                        extras,
+                    )
+                } else {
+                    TaskCell::new(
+                        TrackedFuture::new(async move {
+                            f.await;
+                            running_tasks.dec();
+                        }),
+                        extras,
+                    )
+                };
                 remote.spawn(task_cell);
             }
             ReadPoolHandle::Tokio {
@@ -477,10 +826,14 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
     reporter: R,
     engine: E,
 ) -> ReadPool {
+    set_max_time_slice(config.max_time_slice.0);
     let unified_read_pool_name = get_unified_read_pool_name();
+    let keyspace_fair_scheduler = config
+        .fair_schedule_enabled
+        .then(|| Arc::new(KeyspaceFairScheduler::default()));
     let mut builder = YatpPoolBuilder::new(ReporterTicker { reporter });
     let raftkv = Arc::new(Mutex::new(engine));
-    let pool = builder
+    builder
         .name_prefix(&unified_read_pool_name)
         .stack_size(config.stack_size.0 as usize)
         .thread_count(
@@ -498,8 +851,12 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
         })
         .before_stop(|| unsafe {
             destroy_tls_engine::<E>();
-        })
-        .build_multi_level_pool();
+        });
+    let pool = if let Some(scheduler) = &keyspace_fair_scheduler {
+        builder.build_custom_priority_pool(KeyspaceFairQueueFactory::new(scheduler.clone()))
+    } else {
+        builder.build_priority_pool(Arc::new(ReadPoolTaskPriorityProvider))
+    };
     let max_tasks = config
         .max_tasks_per_worker
         .saturating_mul(config.max_thread_count);
@@ -511,6 +868,7 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
             .with_label_values(&[&unified_read_pool_name]),
         max_tasks: Arc::new(AtomicUsize::new(max_tasks)),
         pool_size: Arc::new(AtomicUsize::new(config.max_thread_count)),
+        keyspace_fair_scheduler,
         pool_name: unified_read_pool_name,
     }
 }
@@ -520,6 +878,7 @@ pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
     reporter: R,
     engine: E,
 ) -> ReadPool {
+    set_max_time_slice(config.max_time_slice.0);
     let unified_read_pool_name = get_unified_read_pool_name();
     let thread_name_prefix = unified_read_pool_name.clone();
     let ticker = yatp_pool::TickerWrapper::new(ReporterTicker { reporter });
@@ -829,6 +1188,9 @@ impl ConfigManager for ReadPoolConfigManager {
             if let Some(ConfigValue::Bool(b)) = unified.get("auto_adjust_pool_size") {
                 self.scheduler.schedule(Task::AutoAdjust(*b))?;
             }
+            if let Some(ConfigValue::Duration(max_time_slice)) = unified.get("max_time_slice") {
+                set_max_time_slice(Duration::from_millis(*max_time_slice));
+            }
         }
         info!(
             "readpool config changed";
@@ -992,6 +1354,139 @@ mod tests {
         }
     }
 
+    fn task_cell_with_keyspace(
+        keyspace_id: u32,
+        task_id: u64,
+        fixed_level: Option<u8>,
+    ) -> TaskCell {
+        let mut extras = Extras::new_multilevel(task_id, fixed_level);
+        extras.set_metadata(encode_read_pool_task_metadata(keyspace_id));
+        TaskCell::new(async {}, extras)
+    }
+
+    fn pop_keyspace_id(queue: &KeyspaceFairQueue<TaskCell>) -> u32 {
+        let mut task_cell = queue.pop().unwrap();
+        keyspace_id_from_read_pool_task_metadata(task_cell.mut_extras().metadata())
+    }
+
+    fn keyspace_fair_queue_for_test() -> (Arc<KeyspaceFairScheduler>, KeyspaceFairQueue<TaskCell>) {
+        let scheduler = Arc::new(KeyspaceFairScheduler::default());
+        let queue =
+            KeyspaceFairQueue::new(scheduler.clone(), Arc::new(ReadPoolTaskPriorityProvider));
+        (scheduler, queue)
+    }
+
+    #[test]
+    fn test_keyspace_fair_queue_round_robin_keyspaces() {
+        let (_, queue) = keyspace_fair_queue_for_test();
+        queue.push(task_cell_with_keyspace(1, 1, None));
+        queue.push(task_cell_with_keyspace(1, 2, None));
+        queue.push(task_cell_with_keyspace(1, 3, None));
+        queue.push(task_cell_with_keyspace(2, 4, None));
+
+        assert_eq!(pop_keyspace_id(&queue), 1);
+        assert_eq!(pop_keyspace_id(&queue), 2);
+        assert_eq!(pop_keyspace_id(&queue), 1);
+        assert_eq!(pop_keyspace_id(&queue), 1);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn test_keyspace_fair_queue_preserves_task_priority_within_keyspace() {
+        let (_, queue) = keyspace_fair_queue_for_test();
+        queue.push(task_cell_with_keyspace(1, 1, Some(2)));
+        queue.push(task_cell_with_keyspace(1, 2, Some(0)));
+
+        let mut task_cell = queue.pop().unwrap();
+        assert_eq!(task_cell.mut_extras().current_level(), 0);
+        let mut task_cell = queue.pop().unwrap();
+        assert_eq!(task_cell.mut_extras().current_level(), 2);
+    }
+
+    #[test]
+    fn test_keyspace_fair_queue_new_keyspace_starts_from_virtual_time_floor() {
+        let (scheduler, queue) = keyspace_fair_queue_for_test();
+        let high_virtual_time = KEYSPACE_VIRTUAL_TIME_LAG_LIMIT * 2;
+        scheduler.advance_max_virtual_time(high_virtual_time);
+
+        queue.push(task_cell_with_keyspace(2, 10, None));
+
+        let expected_virtual_time = high_virtual_time - KEYSPACE_VIRTUAL_TIME_LAG_LIMIT;
+        let accounting = scheduler.get_or_create_accounting(2);
+        assert_eq!(
+            accounting.virtual_time.load(Ordering::Acquire),
+            expected_virtual_time
+        );
+    }
+
+    #[test]
+    fn test_keyspace_fair_queue_precharges_on_pop() {
+        let (scheduler, queue) = keyspace_fair_queue_for_test();
+        queue.push(task_cell_with_keyspace(1, 1, None));
+
+        assert_eq!(pop_keyspace_id(&queue), 1);
+
+        let accounting = scheduler.get_or_create_accounting(1);
+        assert_eq!(
+            accounting.virtual_time.load(Ordering::Acquire),
+            KEYSPACE_VIRTUAL_TIME_PRECHARGE
+        );
+    }
+
+    #[test]
+    fn test_keyspace_fair_queue_extra_charge_pushes_keyspace_back() {
+        let (scheduler, queue) = keyspace_fair_queue_for_test();
+        queue.push(task_cell_with_keyspace(1, 1, None));
+        queue.push(task_cell_with_keyspace(1, 2, None));
+
+        assert_eq!(pop_keyspace_id(&queue), 1);
+        scheduler.charge_extra_if_exceeds_precharge(1, KEYSPACE_VIRTUAL_TIME_PRECHARGE + 100);
+        queue.push(task_cell_with_keyspace(0, 3, None));
+
+        assert_eq!(pop_keyspace_id(&queue), 0);
+    }
+
+    #[test]
+    fn test_keyspace_fair_queue_low_frequency_keyspace_uses_virtual_time_floor() {
+        let (scheduler, queue) = keyspace_fair_queue_for_test();
+        queue.push(task_cell_with_keyspace(1, 1, None));
+        queue.push(task_cell_with_keyspace(1, 2, None));
+
+        assert_eq!(pop_keyspace_id(&queue), 1);
+        queue.push(task_cell_with_keyspace(2, 3, None));
+        scheduler.charge_extra_if_exceeds_precharge(
+            1,
+            KEYSPACE_VIRTUAL_TIME_PRECHARGE + KEYSPACE_VIRTUAL_TIME_LAG_LIMIT * 2,
+        );
+        queue.push(task_cell_with_keyspace(3, 4, None));
+
+        let expected_virtual_time = scheduler.virtual_time_floor();
+        let accounting = scheduler.get_or_create_accounting(3);
+        assert_eq!(
+            accounting.virtual_time.load(Ordering::Acquire),
+            expected_virtual_time
+        );
+    }
+
+    #[test]
+    fn test_keyspace_fair_queue_catches_up_stale_keyspace_before_precharge() {
+        let (scheduler, queue) = keyspace_fair_queue_for_test();
+        queue.push(task_cell_with_keyspace(1, 1, None));
+
+        let high_virtual_time = KEYSPACE_VIRTUAL_TIME_LAG_LIMIT * 2;
+        scheduler.advance_max_virtual_time(high_virtual_time);
+
+        assert_eq!(pop_keyspace_id(&queue), 1);
+
+        let expected_virtual_time =
+            high_virtual_time - KEYSPACE_VIRTUAL_TIME_LAG_LIMIT + KEYSPACE_VIRTUAL_TIME_PRECHARGE;
+        let accounting = scheduler.get_or_create_accounting(1);
+        assert_eq!(
+            accounting.virtual_time.load(Ordering::Acquire),
+            expected_virtual_time
+        );
+    }
+
     #[test]
     fn test_tokio_ticker_ticks_under_load() {
         const TASK_COUNT: usize = 2000;
@@ -1055,6 +1550,25 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(completed.load(Ordering::SeqCst), TASK_COUNT);
+    }
+
+    #[test]
+    fn test_yatp_fair_schedule_can_be_disabled() {
+        let config = UnifiedReadPoolConfig {
+            fair_schedule_enabled: false,
+            ..Default::default()
+        };
+
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let pool = build_yatp_read_pool(&config, DummyReporter, engine);
+
+        match pool {
+            ReadPool::Yatp {
+                keyspace_fair_scheduler,
+                ..
+            } => assert!(keyspace_fair_scheduler.is_none()),
+            _ => panic!("expected yatp read pool"),
+        }
     }
 
     #[test]

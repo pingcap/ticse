@@ -1428,6 +1428,10 @@ pub struct UnifiedReadPoolConfig {
     pub stack_size: ReadableSize,
     #[online_config(skip)]
     pub max_tasks_per_worker: usize,
+    #[serde(default = "default_unified_read_pool_max_time_slice")]
+    pub max_time_slice: ReadableDuration,
+    #[online_config(skip)]
+    pub fair_schedule_enabled: bool,
     pub auto_adjust_pool_size: bool,
     // FIXME: Add more configs when they are effective in yatp
     pub use_tokio: bool,
@@ -1461,12 +1465,19 @@ impl UnifiedReadPoolConfig {
         if self.max_tasks_per_worker <= 1 {
             return Err("readpool.unified.max-tasks-per-worker should be > 1".into());
         }
+        if self.max_time_slice.0.is_zero() {
+            return Err("readpool.unified.max-time-slice should be > 0".into());
+        }
         // disable auto_adjust_pool_size when tokio is used.
         if self.use_tokio && self.auto_adjust_pool_size {
             return Err("aauto_adjust_pool_size is not supported when tokio is used".into());
         }
         Ok(())
     }
+}
+
+fn default_unified_read_pool_max_time_slice() -> ReadableDuration {
+    ReadableDuration::millis(1)
 }
 
 pub const UNIFIED_READPOOL_MIN_CONCURRENCY: usize = 4;
@@ -1482,6 +1493,8 @@ impl Default for UnifiedReadPoolConfig {
             max_thread_count: concurrency,
             stack_size: ReadableSize::mb(DEFAULT_READPOOL_STACK_SIZE_MB),
             max_tasks_per_worker: DEFAULT_READPOOL_MAX_TASKS_PER_WORKER,
+            max_time_slice: default_unified_read_pool_max_time_slice(),
+            fair_schedule_enabled: true,
             auto_adjust_pool_size: false,
             use_tokio: true,
         }
@@ -1499,6 +1512,8 @@ mod unified_read_pool_tests {
             max_thread_count: 2,
             stack_size: ReadableSize::mb(2),
             max_tasks_per_worker: 2000,
+            max_time_slice: ReadableDuration::millis(1),
+            fair_schedule_enabled: true,
             auto_adjust_pool_size: false,
             use_tokio: true,
         };
@@ -1538,6 +1553,11 @@ mod unified_read_pool_tests {
         };
         invalid_cfg.validate().unwrap_err();
         let invalid_cfg = UnifiedReadPoolConfig {
+            max_time_slice: ReadableDuration::millis(0),
+            ..cfg
+        };
+        invalid_cfg.validate().unwrap_err();
+        let invalid_cfg = UnifiedReadPoolConfig {
             min_thread_count: 1,
             max_thread_count: cmp::max(
                 UNIFIED_READPOOL_MIN_CONCURRENCY,
@@ -1546,6 +1566,25 @@ mod unified_read_pool_tests {
             ..cfg
         };
         invalid_cfg.validate().unwrap_err();
+    }
+
+    #[test]
+    fn test_max_time_slice_serde_default() {
+        let cfg: UnifiedReadPoolConfig = toml::from_str(
+            r#"
+                min-thread-count = 1
+                max-thread-count = 2
+                stack-size = "2MB"
+                max-tasks-per-worker = 2000
+                auto-adjust-pool-size = false
+                use-tokio = true
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(cfg.max_time_slice, ReadableDuration::millis(1));
+        assert!(cfg.fair_schedule_enabled);
+        cfg.validate().unwrap();
     }
 }
 
@@ -1844,6 +1883,8 @@ mod readpool_tests {
             max_thread_count: 0,
             stack_size: ReadableSize::mb(0),
             max_tasks_per_worker: 0,
+            max_time_slice: ReadableDuration::millis(1),
+            fair_schedule_enabled: true,
             auto_adjust_pool_size: false,
             use_tokio: true,
         };

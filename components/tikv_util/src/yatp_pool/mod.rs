@@ -13,7 +13,7 @@ pub use tokio_pool::{ScalableTokioHandle, ScalableTokioRuntime};
 use yatp::{
     ThreadPool,
     pool::{CloneRunnerBuilder, Local, Runner},
-    queue::{QueueType, TaskCell as _, multilevel},
+    queue::{QueueType, TaskCell as _, multilevel, priority},
     task::future::{Runner as FutureRunner, TaskCell},
 };
 
@@ -284,6 +284,38 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
             multilevel_builder.runner_builder(CloneRunnerBuilder(read_pool_runner));
         builder
             .build_with_queue_and_runner(QueueType::Multilevel(multilevel_builder), runner_builder)
+    }
+
+    pub fn build_priority_pool(
+        &mut self,
+        task_priority_provider: Arc<dyn priority::TaskPriorityProvider>,
+    ) -> ThreadPool<TaskCell> {
+        let (builder, read_pool_runner) = self.create_builder();
+        let name = self.name_prefix.as_deref().unwrap_or("yatp_pool");
+        let priority_builder = priority::Builder::new(
+            priority::Config::default().name(Some(name)),
+            task_priority_provider,
+        );
+        let runner_builder = priority_builder.runner_builder(CloneRunnerBuilder(read_pool_runner));
+        builder.build_with_queue_and_runner(QueueType::Priority(priority_builder), runner_builder)
+    }
+
+    /// Builds a priority pool backed by a caller-provided priority queue.
+    pub fn build_custom_priority_pool<Q>(&mut self, queue_factory: Q) -> ThreadPool<TaskCell>
+    where
+        Q: priority::PriorityQueueFactory,
+    {
+        let (builder, read_pool_runner) = self.create_builder();
+        let name = self.name_prefix.as_deref().unwrap_or("yatp_pool");
+        let priority_builder = priority::Builder::new_with_queue_factory(
+            priority::Config::default().name(Some(name)),
+            queue_factory,
+        );
+        let runner_builder = priority_builder.runner_builder(CloneRunnerBuilder(read_pool_runner));
+        builder.build_with_custom_queue_and_runner(
+            QueueType::CustomPriority(priority_builder),
+            runner_builder,
+        )
     }
 
     fn create_builder(&mut self) -> (yatp::Builder, YatpPoolRunner<T>) {

@@ -10769,6 +10769,7 @@ dependencies = [
  "codec",
  "collections",
  "concurrency_manager",
+ "cpu-time",
  "crc32fast",
  "crc64fast",
  "crossbeam",
@@ -12631,9 +12632,11 @@ checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 [[package]]
 name = "yatp"
 version = "0.0.1"
-source = "git+https://github.com/tikv/yatp.git?branch=master#39cb495953d40a7e846363c06090755c2eac65fa"
+source = "git+https://github.com/lcwangchao/yatp.git?branch=custom_queue#5581d5f94acabde5feb76a8774e3c327403b0e3f"
 dependencies = [
  "crossbeam-deque",
+ "crossbeam-skiplist",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
  "dashmap 5.5.3",
  "fail 0.5.0",
  "lazy_static",

@@ -126,6 +126,13 @@
 ## Max running tasks of each worker, reject if exceeded.
 # max-tasks-per-worker = 2000
 
+## Maximum time a read task slice can run before yielding.
+# max-time-slice = "1ms"
+
+## Enable pool-level fair scheduling across keyspaces in the YATP unified read pool.
+## This setting is only effective when use-tokio is false.
+# fair-schedule-enabled = true
+
 [readpool.storage]
 ## Whether to use the unified read pool to handle storage requests.
 # use-unified-pool = true
