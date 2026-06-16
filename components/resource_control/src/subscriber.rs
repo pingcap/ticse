@@ -467,11 +467,15 @@ impl TotalCpuSubscriberData {
             return;
         };
         let interval = usages.usages.duration().as_secs_f64();
+        let samples = usages.usages.total();
+        let cpu_time = usages.cpu_time();
+        info!("DIAG total cpu subscriber on_usages"; "interval" => interval, "samples" => samples, "cpu_time" => cpu_time);
         if interval <= 0.0 {
             self.monitor.clear();
             return;
         }
-        let total_cpu_ratio = usages.cpu_time() / (self.cpu_cores * interval);
+        let total_cpu_ratio = cpu_time / (self.cpu_cores * interval);
+        info!("DIAG total cpu subscriber set_ratio"; "ratio" => total_cpu_ratio);
         self.monitor.set_ratio(total_cpu_ratio);
     }
 }

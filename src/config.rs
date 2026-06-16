@@ -2860,6 +2860,15 @@ impl TikvConfig {
         self.quota.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.kvengine.validate()?;
+        // Load-aware offload reads the total-CPU signal that resource-control
+        // collects; with resource-control disabled the signal never populates
+        // and the feature is silently inert. Fail fast on this dependency.
+        if self.kvengine.remote_coprocessor_load_aware && !self.resource_control.enabled {
+            return Err("`kvengine.remote-coprocessor-load-aware` requires \
+                `resource-control.enabled = true`: the load-aware CPU signal is \
+                produced by resource-control"
+                .into());
+        }
 
         if self.storage.flow_control.enable {
             self.rocksdb.defaultcf.disable_write_stall = true;

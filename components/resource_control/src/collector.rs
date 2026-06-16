@@ -3,8 +3,9 @@
 use std::collections::HashMap;
 
 use tikv_util::{
-    error,
+    error, info,
     sys::{cpu_time::ProcessStat, thread::Pid},
+    warn,
 };
 
 use crate::{CpuType, Metric, Resource, ResourceEvent, Scope, Severity};
@@ -123,15 +124,19 @@ impl ResourceCollector {
             return None;
         }
         let mut cpu_events = Vec::with_capacity(self.cpu.len() + 1);
-        if let Some(cpu_time) = self.process.collect_cpu_time() {
-            cpu_events.push(ResourceEvent::CollectMetric(Metric {
-                resource: Resource::Cpu {
-                    cpu_type: CpuType::Total,
-                    cpu_time,
-                },
-                scope: Scope::Global,
-                severity: Severity::Normal,
-            }));
+        match self.process.collect_cpu_time() {
+            Some(cpu_time) => {
+                info!("DIAG rc collect total cpu"; "cpu_time" => cpu_time);
+                cpu_events.push(ResourceEvent::CollectMetric(Metric {
+                    resource: Resource::Cpu {
+                        cpu_type: CpuType::Total,
+                        cpu_time,
+                    },
+                    scope: Scope::Global,
+                    severity: Severity::Normal,
+                }));
+            }
+            None => warn!("DIAG rc collect total cpu returned None"),
         }
         for (&cpu_type, thread_collector) in &self.cpu {
             let cpu_time = thread_collector.collect_cpu_time();
