@@ -111,7 +111,7 @@ RUN_ARGS=(
     "--ia-table-ratio" "0.0"
     "--oss-chaos-ratio" "0.0"
     "--rep-cdc-newarch"
-    "--ticdc-version" "dev" # Change to official version after https://github.com/pingcap/ticdc/issues/5353 is fixed.
+    "--ticdc-version" "master-legacy"
     "--no-txn-file" # Enable after CDC supports txn file
 )
 

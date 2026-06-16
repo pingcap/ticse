@@ -786,7 +786,7 @@ impl LocalTidb {
             vec![
                 "--store=unistore".to_string(),
                 format!("--path={}", data_dir.join("data").display()),
-                format!("--P={port}"),
+                format!("-P={port}"),
                 format!("--status={status_port}"),
                 format!("--log-file={}", log_file.display()),
                 format!("--log-slow-query={}", slow_log_file.display()),
