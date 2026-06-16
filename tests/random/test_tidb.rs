@@ -81,7 +81,7 @@ const PD_PORT_DEFAULT: u16 = 2379;
 const PD_HEALTHY_TIMEOUT: Duration = Duration::from_secs(30);
 const PD_TSO_SVC_COUNT: usize = 2;
 
-const TIDB_BIN_ENV_KEY: &str = "TIDB_BIN";
+pub(crate) const TIDB_BIN_ENV_KEY: &str = "TIDB_BIN";
 const TIDB_NEXT_GEN_BIN_ENV_KEY: &str = "TIDB_NEXT_GEN_BIN";
 const TIDB_PORT_ENV_KEY: &str = "TIDB_PORT";
 const TIDB_PORT_DEFAULT: u16 = 4000;
@@ -154,7 +154,7 @@ fn test_random_with_tidb() {
     // Prepare.
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("oss_");
     let security_conf = new_security_config();
-    let tc = prepare_tidb_cluster(&security_conf, &switches);
+    let tc = prepare_tidb_cluster(&security_conf, &switches, INITIAL_KEYSPACE_COUNT);
     let mut cluster = prepare_cluster(
         &dfs_config,
         &security_conf,
@@ -168,7 +168,14 @@ fn test_random_with_tidb() {
     let keyspace_manager = cluster.keyspace_manager().clone();
 
     let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
-    start_components(&tc, tikv_worker_addr, &switches, &dfs_config, &runtime);
+    start_components(
+        &tc,
+        tikv_worker_addr,
+        &switches,
+        &dfs_config,
+        &runtime,
+        INITIAL_KEYSPACE_COUNT,
+    );
     prepare_workloads(&tc, &keyspace_manager, &switches, &runtime);
     let tables = block_on(collect_tables(&tc, &keyspace_manager, &switches));
     let running = Running::new_start();
@@ -233,6 +240,7 @@ fn test_random_with_tidb() {
 pub(crate) fn prepare_tidb_cluster(
     security_config: &SecurityConfig,
     switches: &Switches,
+    initial_keyspace_count: usize,
 ) -> TidbCluster {
     let pd_bin = std::env::var(PD_BIN_ENV_KEY).expect("env PD_BIN is not set");
     let pd_port_base = std::env::var(PD_PORT_ENV_KEY)
@@ -282,7 +290,7 @@ pub(crate) fn prepare_tidb_cluster(
         tidb_port_base,
         tidb_status_port_base,
         tiflash_bin.map(PathBuf::from),
-        INITIAL_KEYSPACE_COUNT as u16,
+        initial_keyspace_count as u16,
         security_config,
         switches.tidb_next_gen,
     );
@@ -464,6 +472,8 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.storage.check_backup_ts = switches.txn_check_backup_ts;
         conf.gc.enable_safe_point_v2 = true;
 
+        conf.cdc.enable = switches.enable_tikv_cdc;
+
         if switches.remote_cop_min_block_size > 0 {
             let tikv_worker_idx = *tikv_worker_nodes.choose(&mut rng).unwrap();
             let cop_worker_url = tikv_worker_cop_url(tikv_worker_idx);
@@ -499,6 +509,7 @@ pub(crate) fn start_components(
     switches: &Switches,
     dfs_config: &DFSConfig,
     runtime: &Runtime,
+    initial_keyspace_count: usize,
 ) {
     let mut tasks = vec![];
 
@@ -509,7 +520,7 @@ pub(crate) fn start_components(
         let gc_lifetime = switches.tidb_gc_lifetime.clone();
         runtime.spawn(async move {
             tc.start_tidb(
-                INITIAL_KEYSPACE_COUNT as u16,
+                initial_keyspace_count as u16,
                 TIDB_HEALTHY_TIMEOUT,
                 TIDB_LOG_LEVEL,
                 StartTidbOptions {
@@ -603,7 +614,7 @@ pub(crate) fn prepare_workloads(
         .unwrap();
 }
 
-async fn prepare_tidb_variables(
+pub(crate) async fn prepare_tidb_variables(
     tc: &TidbCluster,
     keyspace_manager: &KeyspaceManager,
     switches: &Switches,
@@ -1114,10 +1125,13 @@ pub(crate) struct Switches {
     pub enable_columnar_partition_workload: bool,
     pub enable_columnar_fulltext_workload: bool,
     pub enable_blob: bool,
+    pub enable_tikv_cdc: bool,
+
     pub rep_log_level: String, // Log level of "rep-" components: "info", "debug".
     pub rep_resolve_locks_fp_ratio: f64,
     pub rep_lazy_load_shards: bool,
     pub rep_cdc_newarch: bool,
+    pub cdc_keyspace_count: usize,
 }
 
 impl Switches {
@@ -1155,12 +1169,16 @@ impl Switches {
         let enable_columnar_fulltext_workload =
             env_switch(ENABLE_COLUMNAR_FULLTEXT_WORKLOAD_ENV_KEY);
         let enable_blob = env_switch_opt("ENABLE_BLOB", 1);
+        let enable_tikv_cdc = false;
+
         let rep_log_level = env_param("REP_LOG_LEVEL", "info".to_string());
         let rep_resolve_locks_fp_ratio =
             env_param("REP_RESOLVE_LOCKS_FP_RATIO", 0.05f64).clamp(0.0, 1.0);
         let rep_lazy_load_shards =
             rng.gen_bool(env_param("REP_LAZY_LOAD_SHARDS_RATIO", 0.5f64).clamp(0.0, 1.0));
         let rep_cdc_newarch = env_switch_opt("REP_CDC_NEWARCH", 0);
+        let cdc_keyspace_count = env_param("CDC_KEYSPACE_COUNT", 2);
+
         Self {
             for_serverless,
             remote_cop_min_block_size,
@@ -1188,10 +1206,12 @@ impl Switches {
             enable_columnar_partition_workload,
             enable_columnar_fulltext_workload,
             enable_blob,
+            enable_tikv_cdc,
             rep_log_level,
             rep_resolve_locks_fp_ratio,
             rep_lazy_load_shards,
             rep_cdc_newarch,
+            cdc_keyspace_count,
         }
     }
 }

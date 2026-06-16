@@ -33,6 +33,7 @@ use crate::{test_tidb::*, *};
 const TEST_DURATION: Duration = Duration::from_secs(120);
 const LOCAL_TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(90);
 
+const KEYSPACE_COUNT: usize = 1;
 const KEYSPACE_ID: u32 = 1;
 
 // Interval for TiCDC to generate sync points.
@@ -90,7 +91,7 @@ fn test_random_replication() {
 
     let (_temp_dir, oss, dfs_conf) = prepare_dfs("oss_");
     let security_conf = new_security_config();
-    let tc = prepare_tidb_cluster(&security_conf, &switches);
+    let tc = prepare_tidb_cluster(&security_conf, &switches, KEYSPACE_COUNT);
     let mut cluster = prepare_cluster(
         &dfs_conf,
         &security_conf,
@@ -102,7 +103,14 @@ fn test_random_replication() {
     let keyspace_manager = cluster.keyspace_manager().clone();
 
     let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
-    start_components(&tc, tikv_worker_addr, &switches, &dfs_conf, &runtime);
+    start_components(
+        &tc,
+        tikv_worker_addr,
+        &switches,
+        &dfs_conf,
+        &runtime,
+        KEYSPACE_COUNT,
+    );
 
     let pd_client = cluster.get_pure_pd_client();
     let client = cluster.new_client();
@@ -267,11 +275,7 @@ fn test_random_replication() {
         },
     };
     let add_task_body = serde_json::to_string(&task_params).unwrap();
-    let add_task_tolerated_errs = [
-        "replication worker not ready",
-        "start_ts too large",
-        "coordinator is not fully initialized, wait a moment",
-    ];
+    let worker_not_ready_error = "replication worker not ready";
     let resp = must_wait_result(
         || {
             // Wait for replication worker to initialize (recover from backup).
@@ -281,13 +285,17 @@ fn test_random_replication() {
                 "POST",
                 add_task_body.clone(),
             )
-            .map_err(|err| {
+            .or_else(|err| {
+                if is_create_changefeed_already_exists_error(&err) {
+                    return Ok(String::new());
+                }
                 assert!(
-                    add_task_tolerated_errs.iter().any(|x| err.contains(x)),
+                    err.contains(worker_not_ready_error)
+                        || is_retryable_create_changefeed_error(&err),
                     "add task failed: {:?}",
                     err
                 );
-                err
+                Err(err)
             })
         },
         30,
@@ -324,6 +332,7 @@ fn test_random_replication() {
         upstream,
         downstream,
         check_tables,
+        None,
         SYNC_POINT_INTERVAL,
         switches.rep_log_level.clone(),
     );
