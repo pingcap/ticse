@@ -782,20 +782,6 @@ impl SsTableCore {
         (self.footer.index_len() + self.footer.old_index_len()) as u64
     }
 
-    pub fn in_mem_index_size(&self) -> u64 {
-        let idx_in_mem = if self.cache.contains_index(&self.index_cache_key()) {
-            self.footer.index_len()
-        } else {
-            0
-        };
-        let old_idx_in_mem = if self.cache.contains_index(&self.old_index_cache_key()) {
-            self.footer.old_index_len()
-        } else {
-            0
-        };
-        (idx_in_mem + old_idx_in_mem) as u64
-    }
-
     fn data_end_offset(&self) -> u32 {
         self.start_off as u32 + self.footer.data_len() as u32
     }
@@ -820,14 +806,6 @@ impl SsTableCore {
 
     pub fn filter_size(&self) -> u64 {
         self.footer.aux_index_len() as u64
-    }
-
-    pub fn in_mem_filter_size(&self) -> u64 {
-        if self.cache.contains_filter(&self.filter_cache_key()) {
-            self.footer.aux_index_len() as u64
-        } else {
-            0
-        }
     }
 
     pub fn smallest(&self) -> InnerKey<'_> {
@@ -1138,10 +1116,9 @@ impl BlockCache {
         }
     }
 
+    #[cfg(test)]
     fn contains_filter(&self, key: &BlockCacheKey) -> bool {
         match self {
-            // Store-usage metrics call this path. Use `peek` so metrics
-            // collection observes residency without changing cache hotness.
             Self::Quick(cache) => matches!(cache.0.peek(key), Some(CacheItem::Filter(_))),
             Self::None => false,
         }
@@ -1166,10 +1143,9 @@ impl BlockCache {
         }
     }
 
+    #[cfg(test)]
     fn contains_index(&self, key: &BlockCacheKey) -> bool {
         match self {
-            // Store-usage metrics call this path. Use `peek` so metrics
-            // collection observes residency without changing cache hotness.
             Self::Quick(cache) => matches!(cache.0.peek(key), Some(CacheItem::Index(_))),
             Self::None => false,
         }
@@ -1752,12 +1728,9 @@ mod tests {
         let sst_file = build_test_table_file(&generate_key_values("key", 200)).await;
         let table = SsTable::new(sst_file.clone(), cache.clone(), None).unwrap();
 
-        assert_eq!(table.in_mem_filter_size(), 0);
         let filter = table.get_filter();
-        assert_eq!(table.in_mem_filter_size(), table.filter_size());
 
         let reopened = SsTable::new(sst_file, cache, None).unwrap();
-        assert_eq!(reopened.in_mem_filter_size(), reopened.filter_size());
         let reopened_filter = reopened.get_filter();
         assert!(Arc::ptr_eq(&filter, &reopened_filter));
     }
@@ -1771,7 +1744,6 @@ mod tests {
         .await;
 
         let first_filter = table.get_filter();
-        assert_eq!(table.in_mem_filter_size(), 0);
         let second_filter = table.get_filter();
 
         assert!(!Arc::ptr_eq(&first_filter, &second_filter));
@@ -1784,15 +1756,11 @@ mod tests {
         let sst_file = build_test_multi_version_table_file("key", 200).await;
         let table = SsTable::new(sst_file.clone(), cache.clone(), None).unwrap();
 
-        assert_eq!(table.in_mem_index_size(), 0);
         let index = table.load_index();
-        assert_eq!(table.in_mem_index_size(), table.footer().index_len() as u64);
         let old_index = table.load_old_index();
         assert!(old_index.num_blocks() > 0);
-        assert_eq!(table.in_mem_index_size(), table.index_size());
 
         let reopened = SsTable::new(sst_file, cache, None).unwrap();
-        assert_eq!(reopened.in_mem_index_size(), reopened.index_size());
         let reopened_index = reopened.load_index();
         let reopened_old_index = reopened.load_old_index();
         assert!(Arc::ptr_eq(&index, &reopened_index));
@@ -1809,12 +1777,10 @@ mod tests {
         .unwrap();
 
         let first_index = table.load_index();
-        assert_eq!(table.in_mem_index_size(), 0);
         let second_index = table.load_index();
         assert!(!Arc::ptr_eq(&first_index, &second_index));
 
         let first_old_index = table.load_old_index();
-        assert_eq!(table.in_mem_index_size(), 0);
         let second_old_index = table.load_old_index();
         assert!(!Arc::ptr_eq(&first_old_index, &second_old_index));
     }

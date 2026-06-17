@@ -851,9 +851,7 @@ impl super::Shard {
     pub fn get_stats(&self) -> ShardStats {
         let mut total_size = 0;
         let mut tbl_index_size = 0;
-        let mut in_mem_tbl_index_size = 0;
         let mut tbl_filter_size = 0;
-        let mut in_mem_tbl_filter_size = 0;
         let mut max_ts = 0;
         let mut entries = 0;
         let mut old_entries = 0;
@@ -916,7 +914,6 @@ impl super::Shard {
                     if shard_bound.contains_bound(cf_tbl.data_bound()) {
                         tbl_index_size += cf_tbl.index_size();
                         tbl_filter_size += cf_tbl.filter_size();
-                        in_mem_tbl_filter_size += cf_tbl.in_mem_filter_size();
                         entries += cf_tbl.entries as usize;
                         old_entries += cf_tbl.old_entries as usize;
                         old_data_size += cf_tbl.old_data_size();
@@ -929,7 +926,6 @@ impl super::Shard {
                     } else {
                         tbl_index_size += cf_tbl.index_size() / 2;
                         tbl_filter_size += cf_tbl.filter_size() / 2;
-                        in_mem_tbl_filter_size += cf_tbl.in_mem_filter_size() / 2;
                         entries += cf_tbl.entries as usize / 2;
                         old_entries += cf_tbl.old_entries as usize / 2;
                         old_data_size += cf_tbl.old_data_size() / 2;
@@ -962,9 +958,7 @@ impl super::Shard {
                     if shard_bound.contains_bound(t.data_bound()) {
                         level_stats.data_size += t.size();
                         level_stats.index_size += t.index_size();
-                        level_stats.in_mem_index_size += t.in_mem_index_size();
                         level_stats.filter_size += t.filter_size();
-                        level_stats.in_mem_filter_size += t.in_mem_filter_size();
                         level_stats.entries += t.entries as usize;
                         level_stats.old_entries += t.old_entries as usize;
                         level_old_data_size += t.old_data_size();
@@ -976,9 +970,7 @@ impl super::Shard {
                     } else {
                         level_stats.data_size += t.size() / 2;
                         level_stats.index_size += t.index_size() / 2;
-                        level_stats.in_mem_index_size += t.in_mem_index_size() / 2;
                         level_stats.filter_size += t.filter_size() / 2;
-                        level_stats.in_mem_filter_size += t.in_mem_filter_size() / 2;
                         level_stats.entries += t.entries as usize / 2;
                         level_stats.old_entries += t.old_entries as usize / 2;
                         level_old_data_size += t.old_data_size() / 2;
@@ -993,9 +985,7 @@ impl super::Shard {
                 }
                 total_size += level_stats.data_size;
                 tbl_index_size += level_stats.index_size;
-                in_mem_tbl_index_size += level_stats.in_mem_index_size;
                 tbl_filter_size += level_stats.filter_size;
-                in_mem_tbl_filter_size += level_stats.in_mem_filter_size;
                 max_ts = cmp::max(max_ts, level_stats.max_ts);
                 entries += level_stats.entries;
                 old_entries += level_stats.old_entries;
@@ -1094,9 +1084,9 @@ impl super::Shard {
             write_sequence: self.get_write_sequence(),
             total_size,
             index_size: tbl_index_size,
-            in_mem_index_size: in_mem_tbl_index_size,
+            in_mem_index_size: 0,
             filter_size: tbl_filter_size,
-            in_mem_filter_size: in_mem_tbl_filter_size,
+            in_mem_filter_size: 0,
             max_ts,
             entries,
             old_entries,
