@@ -931,11 +931,11 @@ impl ColumnarFilterReader for ColumnarMvccReader {
         block: &mut Block,
         limit: usize,
     ) -> crate::table::Result<(usize /* read_row */, bool /* drained */)> {
+        self.filter.clear();
+        block.reset();
         if self.range_exhausted {
             return Ok((0, true));
         }
-        self.filter.clear();
-        block.reset();
         let read_row = self.src.read(block, limit).await?;
         if read_row == 0 {
             // Return 0 rows means the reader is drained.
