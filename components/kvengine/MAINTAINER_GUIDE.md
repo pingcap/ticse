@@ -1130,7 +1130,8 @@ Why:
 
 ### 24.3 File Caches
 
-- BlockCache caches data blocks for SST and L0 tables.
+- BlockCache caches data blocks, index blocks, and BinaryFuse8 filters for SST
+  and L0 tables.
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.
