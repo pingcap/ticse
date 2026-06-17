@@ -55,6 +55,17 @@ pub const CQ_COUNT: usize = 1;
 pub const CLIENT_PREFIX: &str = "pd";
 const RETRY_INTERVAL: Duration = Duration::from_secs(1); // to consistent with pd_client
 
+fn map_get_all_keyspaces_gc_states_error(err: grpcio::Error) -> Error {
+    match err {
+        grpcio::Error::RpcFailure(status)
+            if status.code() == grpcio::RpcStatusCode::UNIMPLEMENTED =>
+        {
+            Error::Incompatible
+        }
+        err => Error::Grpc(err),
+    }
+}
+
 pub struct RpcClient {
     cluster_id: u64,
     pd_client: Arc<Client>,
@@ -1142,7 +1153,9 @@ impl PdClient for RpcClient {
                     })
             };
             Box::pin(async move {
-                let resp = handler.await?;
+                let resp = handler
+                    .await
+                    .map_err(map_get_all_keyspaces_gc_states_error)?;
                 PD_REQUEST_HISTOGRAM_VEC
                     .with_label_values(&["get_all_keyspaces_gc_states"])
                     .observe(duration_to_sec(start_time.saturating_elapsed()));
@@ -1744,5 +1757,40 @@ impl PdClient for RpcClient {
     /// Note: BucketStat.meta.sizes is empty.
     fn get_buckets(&self, region_id: u64) -> Option<BucketStat> {
         block_on(self.get_buckets_async(region_id)).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use grpcio::{Error as GrpcError, RpcStatus, RpcStatusCode};
+
+    use super::*;
+
+    #[test]
+    fn test_get_all_keyspaces_gc_states_unimplemented_is_incompatible() {
+        let err = GrpcError::RpcFailure(RpcStatus::with_message(
+            RpcStatusCode::UNIMPLEMENTED,
+            "unknown method GetAllKeyspacesGCStates".to_owned(),
+        ));
+
+        assert!(matches!(
+            map_get_all_keyspaces_gc_states_error(err),
+            Error::Incompatible
+        ));
+    }
+
+    #[test]
+    fn test_get_all_keyspaces_gc_states_keeps_other_grpc_errors() {
+        let err = GrpcError::RpcFailure(RpcStatus::with_message(
+            RpcStatusCode::UNAVAILABLE,
+            "temporary unavailable".to_owned(),
+        ));
+
+        match map_get_all_keyspaces_gc_states_error(err) {
+            Error::Grpc(GrpcError::RpcFailure(status)) => {
+                assert_eq!(status.code(), RpcStatusCode::UNAVAILABLE);
+            }
+            err => panic!("unexpected error: {:?}", err),
+        }
     }
 }
