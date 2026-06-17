@@ -933,7 +933,13 @@ impl Engine {
         //   unified GC by default, and the user might not actually use this keyspace.
         //   Therefore, we do not log it.
         let mut unified_gc_keyspaces = Vec::new();
+        let mut first_gc_state = None;
+        let mut count = 0usize;
         for gc_state in gc_states {
+            if first_gc_state.is_none() {
+                first_gc_state = Some(gc_state.clone());
+            }
+            count += 1;
             if gc_state.keyspace_id != txn_types::NULL_KEYSPACE_ID
                 && gc_state.keyspace_id != txn_types::DEFAULT_KEYSPACE_ID
                 && !gc_state.is_keyspace_level_gc
@@ -942,6 +948,14 @@ impl Engine {
             }
             self.gc_states_cache.insert(gc_state.keyspace_id, gc_state);
         }
+
+        if count == 1 {
+            let first_gc_state = first_gc_state.unwrap();
+            info!("updated a GC state"; "gc_state" => ?first_gc_state);
+        } else {
+            info!("update a batch of GC states"; "updated_count" => count);
+        }
+
         if !unified_gc_keyspaces.is_empty() {
             warn!("some updated keyspaces are still using unified GC"; "keyspace_ids" => ?unified_gc_keyspaces);
         }

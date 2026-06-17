@@ -22,7 +22,7 @@ use futures::{
     sink::SinkExt,
     stream::StreamExt,
 };
-use grpcio::{ClientSStreamReceiver, EnvBuilder, Environment, WriteFlags};
+use grpcio::{CallOption, ClientSStreamReceiver, EnvBuilder, Environment, WriteFlags};
 use kvproto::{
     keyspacepb,
     keyspacepb_grpc::KeyspaceClient,
@@ -372,7 +372,13 @@ impl RpcClient {
             "exclude_gc_barriers" => exclude_gc_barriers,
         );
         sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, option| {
-            client.watch_gc_states_opt(&req, option)
+            // Keep only header of the options, as other items are not proper to be used in
+            // the stream request.
+            let mut o = CallOption::default();
+            if let Some(headers) = option.get_headers() {
+                o = o.headers(headers.clone())
+            }
+            client.watch_gc_states_opt(&req, o)
         })
     }
 
