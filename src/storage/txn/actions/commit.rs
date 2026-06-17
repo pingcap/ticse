@@ -13,7 +13,10 @@ use crate::storage::{
             MVCC_DUPLICATE_CMD_COUNTER_VEC,
         },
     },
-    txn::commands::{find_mvcc_infos_by_key, find_mvcc_infos_by_key_async},
+    txn::{
+        actions::reject_txn_file_lock,
+        commands::{find_mvcc_infos_by_key, find_mvcc_infos_by_key_async},
+    },
 };
 
 #[maybe_async::both]
@@ -99,6 +102,7 @@ pub async fn commit<S: Snapshot>(
         }
     };
 
+    reject_txn_file_lock(&lock, &key)?;
     if shared_locks.is_some() && key.is_encoded_from(&lock.primary) {
         return Err(ErrorInner::Other(box_err!(
             "shared lock must not be used as transaction primary"
@@ -564,5 +568,37 @@ pub mod tests {
         must_written(&mut engine, k1, 10, 20, WriteType::Put);
         must_not_have_write(&mut engine, k2, 20);
         must_not_have_write(&mut engine, k2, 10);
+    }
+
+    #[test]
+    fn test_commit_rejects_txn_file_lock() {
+        let key = b"k-txn-file-commit";
+        let mut lock = txn_types::Lock::new(
+            LockType::Put,
+            key.to_vec(),
+            10.into(),
+            3000,
+            None,
+            TimeStamp::zero(),
+            1,
+            TimeStamp::zero(),
+        );
+        lock.is_txn_file = true;
+
+        let err = reject_txn_file_lock(&lock, &Key::from_raw(key)).unwrap_err();
+        match err {
+            crate::storage::mvcc::Error(box ErrorInner::LockTypeNotMatch {
+                start_ts,
+                key: err_key,
+                pessimistic,
+                is_txn_file,
+            }) => {
+                assert_eq!(start_ts, 10.into());
+                assert_eq!(err_key, key.to_vec());
+                assert!(!pessimistic);
+                assert!(is_txn_file);
+            }
+            err => panic!("unexpected error: {:?}", err),
+        }
     }
 }
