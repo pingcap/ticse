@@ -111,7 +111,7 @@ RUN_ARGS=(
     "--ia-table-ratio" "0.0"
     "--oss-chaos-ratio" "0.0"
     "--rep-cdc-newarch"
-    "--ticdc-version" "master-legacy"
+    "--ticdc-version" "master-nextgen"
     "--no-txn-file" # Enable after CDC supports txn file
 )
 

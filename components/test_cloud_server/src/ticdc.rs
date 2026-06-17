@@ -123,6 +123,13 @@ pub struct CdcServer {
     handle: ChildSupervisorHandle,
 }
 
+/// Configuration for the TiCDC server process used by integration tests.
+#[derive(Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct CdcServerConfig {
+    pub enable_legacy_safepoint: bool,
+}
+
 impl CdcServer {
     /// Starts a TiCDC server process bound to a random local port.
     pub fn start(
@@ -131,6 +138,7 @@ impl CdcServer {
         cdc_bin: String,
         pd_endpoints: Vec<String>,
         log_level: String,
+        config: CdcServerConfig,
     ) -> Self {
         fs::create_dir_all(&data_dir).unwrap();
         let port = unused_local_port();
@@ -146,20 +154,25 @@ impl CdcServer {
             })
             .collect::<Vec<_>>()
             .join(",");
+        let mut args = vec![
+            "server".to_string(),
+            format!("--addr={addr}"),
+            format!("--log-file={}", log_file.display()),
+            format!("--log-level={log_level}"),
+            format!("--data-dir={}", data_dir.join("data").display()),
+            format!("--pd={pd_endpoints}"),
+            "--newarch".to_string(),
+        ];
+        let config_file = data_dir.join("ticdc.toml");
+        fs::write(&config_file, toml::to_string(&config).unwrap())
+            .unwrap_or_else(|e| panic!("write CDC config {} failed: {}", config_file.display(), e));
+        args.push(format!("--config={}", config_file.display()));
         let spec = ProcessSpawnSpec::new(
             "random cdc",
             "cdc",
             "random-cdc-proc",
             cdc_bin,
-            vec![
-                "server".to_string(),
-                format!("--addr={addr}"),
-                format!("--log-file={}", log_file.display()),
-                format!("--log-level={log_level}"),
-                format!("--data-dir={}", data_dir.join("data").display()),
-                format!("--pd={pd_endpoints}"),
-                "--newarch".to_string(),
-            ],
+            args,
             log_file,
         );
         let handle = spawn_supervisor(spec).unwrap_or_else(|e| panic!("start CDC failed: {}", e));

@@ -12,7 +12,7 @@ use test_cloud_server::{
     keyspace::KeyspaceManager,
     oss::prepare_dfs,
     sync_diff_inspector::SyncDiffer,
-    ticdc::{CDC_BIN_ENV_KEY, CdcServer, validate_cdc_binary},
+    ticdc::{CDC_BIN_ENV_KEY, CdcServer, CdcServerConfig, validate_cdc_binary},
     tidb::{ConnParams, LocalTidb, TidbCluster},
     tpc::Tpc,
 };
@@ -106,6 +106,9 @@ fn test_random_cdc() {
         cdc_bin,
         tc.pd.endpoints(),
         switches.rep_log_level.clone(),
+        CdcServerConfig {
+            enable_legacy_safepoint: switches.for_serverless,
+        },
     );
     runtime.block_on(cdc.wait_healthy());
 
