@@ -112,7 +112,6 @@ RUN_ARGS=(
     "--oss-chaos-ratio" "0.0"
     "--rep-cdc-newarch"
     "--ticdc-version" "master-legacy"
-    "--no-txn-file" # Enable after CDC supports txn file
 )
 
 if [ "$MEMORY_PROFILE" -eq 1 ]; then
