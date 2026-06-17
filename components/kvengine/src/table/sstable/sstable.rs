@@ -1023,7 +1023,7 @@ impl BlockCacheKey {
 
 const BLOCK_CACHE_KEY_SIZE: usize = std::mem::size_of::<BlockCacheKey>();
 const BLOCK_CACHE_SHARDS_PER_CORE: usize = 64;
-// Account for the `Bytes` handle kept in the cache entry in addition to its
+// Account for the `CacheItem` struct kept in the cache entry in addition to its
 // payload.
 const BLOCK_CACHE_VALUE_SIZE: usize = std::mem::size_of::<CacheItem>();
 
