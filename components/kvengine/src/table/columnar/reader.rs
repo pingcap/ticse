@@ -4856,37 +4856,59 @@ pub mod tests {
         }
     }
 
-    #[test]
-    fn test_mvcc_reader_stops_reading_after_range_end_for_int_handle() {
+    #[rstest]
+    #[case::int_handle(false)]
+    #[case::common_handle(true)]
+    fn test_mvcc_reader_stops_reading_after_range_end(#[case] common_handle: bool) {
         init_log_for_test();
-        let schema = new_schema(1, false);
+        let schema = new_schema(1, common_handle);
         let read_calls = Arc::new(Mutex::new(0));
 
         let mut first = Block::new(&schema);
-        for handle in [1_i64, 2, 3, 4] {
-            first.handles.push_value(&handle.to_le_bytes());
+        for i in 1..=4 {
+            let handle = if common_handle {
+                i_to_common_handle(i)
+            } else {
+                (i as i64).to_le_bytes().to_vec()
+            };
+            first.handles.push_value(&handle);
             first.versions.push_value(&100_u64.to_le_bytes());
-            first.columns[0].push_value(&handle.to_le_bytes());
-            first.columns[1].push_value(format!("v{handle}").as_bytes());
+            first.columns[0].push_value(&(i as i64).to_le_bytes());
+            first.columns[1].push_value(format!("v{i}").as_bytes());
         }
 
         let mut second = Block::new(&schema);
-        for handle in [5_i64, 6] {
-            second.handles.push_value(&handle.to_le_bytes());
+        for i in 5..=6 {
+            let handle = if common_handle {
+                i_to_common_handle(i)
+            } else {
+                (i as i64).to_le_bytes().to_vec()
+            };
+            second.handles.push_value(&handle);
             second.versions.push_value(&100_u64.to_le_bytes());
-            second.columns[0].push_value(&handle.to_le_bytes());
-            second.columns[1].push_value(format!("v{handle}").as_bytes());
+            second.columns[0].push_value(&(i as i64).to_le_bytes());
+            second.columns[1].push_value(format!("v{i}").as_bytes());
         }
 
         let src = MockColumnarReader::new(schema.clone(), vec![first, second], read_calls.clone());
         let mut reader = ColumnarMvccReader::new(Box::new(src), &schema, 100);
-        block_on(reader.set_int_handle_range(1, Some(3))).unwrap();
+        if common_handle {
+            block_on(reader.set_handle_range(&i_to_common_handle(1), &i_to_common_handle(3)))
+                .unwrap();
+        } else {
+            block_on(reader.set_int_handle_range(1, Some(3))).unwrap();
+        }
 
         let mut out = Block::new(&schema);
         let rows = block_on(reader.read_block(&mut out, 1024)).unwrap();
         assert_eq!(rows, 2);
-        assert_eq!(out.handles.get_int_handle_value(0), 1);
-        assert_eq!(out.handles.get_int_handle_value(1), 2);
+        if common_handle {
+            assert_eq!(out.handles.get_not_null_value(0), i_to_common_handle(1));
+            assert_eq!(out.handles.get_not_null_value(1), i_to_common_handle(2));
+        } else {
+            assert_eq!(out.handles.get_int_handle_value(0), 1);
+            assert_eq!(out.handles.get_int_handle_value(1), 2);
+        }
 
         let rows = block_on(reader.read_block(&mut out, 1024)).unwrap();
         assert_eq!(rows, 0);
