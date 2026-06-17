@@ -15,6 +15,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use kvenginepb::TableCreate;
+use quick_cache::sync::GuardResult;
 use schema::schema::StorageClass;
 use tikv_util::sys::SysQuota;
 use xorf::{BinaryFuse8, Filter};
@@ -26,17 +27,281 @@ use crate::{
     metrics::ENGINE_SST_CRYPT_DURATION_STATIC,
     next_version, next_version_async,
     table::{
-        file::{File, TtlCache},
+        file::File,
         table::{Iterator, Result},
         tiny_meta::SstTinyMeta,
         *,
     },
 };
 
-// higher level ttl is longer than lower level.
-const IDX_TTL_LEVELS: [u64; 4] = [60 * 8, 60 * 4, 60 * 2, 60];
-const FILTER_TTL_LEVELS: [u64; 4] = [60 * 2, 60, 30, 15];
 const SMALL_VALUE_SIZE: u64 = 96;
+const TABLE_FILTER_CACHE_SHARDS_PER_CORE: usize = 16;
+const TABLE_FILTER_CACHE_MIN_CAPACITY: u64 = 64 * 1024 * 1024;
+const TABLE_FILTER_CACHE_DEFAULT_RATIO_DENOMINATOR: u64 = 200; // 0.5% of system memory.
+const ESTIMATED_TABLE_FILTER_SIZE: u64 = 16 * 1024;
+const TABLE_FILTER_CACHE_KEY_SIZE: u64 = std::mem::size_of::<TableFilterCacheKey>() as u64;
+const TABLE_INDEX_CACHE_SHARDS_PER_CORE: usize = 16;
+const TABLE_INDEX_CACHE_MIN_CAPACITY: u64 = 32 * 1024 * 1024;
+const TABLE_INDEX_CACHE_DEFAULT_RATIO_DENOMINATOR: u64 = 400; // 0.25% of system memory.
+const ESTIMATED_TABLE_INDEX_SIZE: u64 = 64 * 1024;
+const TABLE_INDEX_CACHE_KEY_SIZE: u64 = std::mem::size_of::<TableIndexCacheKey>() as u64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CacheGetOutcome {
+    Hit,
+    Filled,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+struct TableFilterCacheKey {
+    file_id: u64,
+    start_off: u64,
+    end_off: u64,
+    filter_size: u64,
+}
+
+impl TableFilterCacheKey {
+    fn new(file_id: u64, start_off: u64, end_off: u64, filter_size: u64) -> Self {
+        Self {
+            file_id,
+            start_off,
+            end_off,
+            filter_size,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TableFilterCacheWeighter;
+
+impl quick_cache::Weighter<TableFilterCacheKey, Arc<BinaryFuse8>> for TableFilterCacheWeighter {
+    fn weight(&self, key: &TableFilterCacheKey, _: &Arc<BinaryFuse8>) -> u64 {
+        key.filter_size + TABLE_FILTER_CACHE_KEY_SIZE
+    }
+}
+
+#[derive(Clone)]
+pub struct TableFilterCache {
+    cache: Arc<
+        quick_cache::sync::Cache<
+            TableFilterCacheKey,
+            Arc<BinaryFuse8>,
+            TableFilterCacheWeighter,
+            quick_cache::DefaultHashBuilder,
+        >,
+    >,
+}
+
+impl Default for TableFilterCache {
+    fn default() -> Self {
+        Self::new(default_table_filter_cache_capacity())
+    }
+}
+
+fn default_table_filter_cache_capacity() -> u64 {
+    (SysQuota::memory_limit_in_bytes() / TABLE_FILTER_CACHE_DEFAULT_RATIO_DENOMINATOR)
+        .max(TABLE_FILTER_CACHE_MIN_CAPACITY)
+}
+
+impl TableFilterCache {
+    pub(crate) fn new(max_capacity: u64) -> Self {
+        let shards =
+            (SysQuota::cpu_cores_quota() as usize).max(1) * TABLE_FILTER_CACHE_SHARDS_PER_CORE;
+        let estimated_items_capacity =
+            (max_capacity / (ESTIMATED_TABLE_FILTER_SIZE + TABLE_FILTER_CACHE_KEY_SIZE)).max(64);
+        let opts = quick_cache::OptionsBuilder::new()
+            .shards(shards)
+            .weight_capacity(max_capacity)
+            .estimated_items_capacity(estimated_items_capacity as usize)
+            .build()
+            .unwrap();
+        let cache = quick_cache::sync::Cache::with_options(
+            opts,
+            TableFilterCacheWeighter,
+            quick_cache::DefaultHashBuilder::default(),
+            quick_cache::sync::DefaultLifecycle::default(),
+        );
+        Self {
+            cache: Arc::new(cache),
+        }
+    }
+
+    fn get_or_insert_with(
+        &self,
+        key: TableFilterCacheKey,
+        init: impl FnOnce() -> Result<Arc<BinaryFuse8>>,
+    ) -> Result<(Arc<BinaryFuse8>, CacheGetOutcome)> {
+        match self.cache.get_value_or_guard(&key, None) {
+            GuardResult::Value(filter) => Ok((filter, CacheGetOutcome::Hit)),
+            GuardResult::Guard(placeholder) => {
+                let filter = init()?;
+                let _ = placeholder.insert(filter.clone());
+                Ok((filter, CacheGetOutcome::Filled))
+            }
+            GuardResult::Timeout => unreachable!(),
+        }
+    }
+
+    fn contains(&self, key: &TableFilterCacheKey) -> bool {
+        self.cache.peek(key).is_some()
+    }
+
+    pub fn weighted_size(&self) -> u64 {
+        self.cache.weight()
+    }
+
+    pub fn capacity(&self) -> u64 {
+        self.cache.capacity()
+    }
+
+    pub fn set_capacity(&self, max_capacity: u64) {
+        self.cache.set_capacity(max_capacity);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum TableIndexCacheKind {
+    Current,
+    Old,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+struct TableIndexCacheKey {
+    file_id: u64,
+    start_off: u64,
+    end_off: u64,
+    index_offset: u32,
+    index_len: u32,
+    kind: TableIndexCacheKind,
+}
+
+impl TableIndexCacheKey {
+    fn new(
+        file_id: u64,
+        start_off: u64,
+        end_off: u64,
+        index_offset: u32,
+        index_len: u32,
+        kind: TableIndexCacheKind,
+    ) -> Self {
+        Self {
+            file_id,
+            start_off,
+            end_off,
+            index_offset,
+            index_len,
+            kind,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TableIndexCacheWeighter;
+
+impl quick_cache::Weighter<TableIndexCacheKey, Arc<Index>> for TableIndexCacheWeighter {
+    fn weight(&self, key: &TableIndexCacheKey, _: &Arc<Index>) -> u64 {
+        key.index_len as u64 + TABLE_INDEX_CACHE_KEY_SIZE
+    }
+}
+
+#[derive(Clone)]
+pub struct TableIndexCache {
+    cache: Arc<
+        quick_cache::sync::Cache<
+            TableIndexCacheKey,
+            Arc<Index>,
+            TableIndexCacheWeighter,
+            quick_cache::DefaultHashBuilder,
+        >,
+    >,
+}
+
+impl Default for TableIndexCache {
+    fn default() -> Self {
+        Self::new(default_table_index_cache_capacity())
+    }
+}
+
+fn default_table_index_cache_capacity() -> u64 {
+    (SysQuota::memory_limit_in_bytes() / TABLE_INDEX_CACHE_DEFAULT_RATIO_DENOMINATOR)
+        .max(TABLE_INDEX_CACHE_MIN_CAPACITY)
+}
+
+impl TableIndexCache {
+    pub(crate) fn new(max_capacity: u64) -> Self {
+        let shards =
+            (SysQuota::cpu_cores_quota() as usize).max(1) * TABLE_INDEX_CACHE_SHARDS_PER_CORE;
+        let estimated_items_capacity =
+            (max_capacity / (ESTIMATED_TABLE_INDEX_SIZE + TABLE_INDEX_CACHE_KEY_SIZE)).max(64);
+        let opts = quick_cache::OptionsBuilder::new()
+            .shards(shards)
+            .weight_capacity(max_capacity)
+            .estimated_items_capacity(estimated_items_capacity as usize)
+            .build()
+            .unwrap();
+        let cache = quick_cache::sync::Cache::with_options(
+            opts,
+            TableIndexCacheWeighter,
+            quick_cache::DefaultHashBuilder::default(),
+            quick_cache::sync::DefaultLifecycle::default(),
+        );
+        Self {
+            cache: Arc::new(cache),
+        }
+    }
+
+    fn get_or_insert_with(
+        &self,
+        key: TableIndexCacheKey,
+        init: impl FnOnce() -> Result<Arc<Index>>,
+    ) -> Result<(Arc<Index>, CacheGetOutcome)> {
+        match self.cache.get_value_or_guard(&key, None) {
+            GuardResult::Value(index) => Ok((index, CacheGetOutcome::Hit)),
+            GuardResult::Guard(placeholder) => {
+                let index = init()?;
+                let _ = placeholder.insert(index.clone());
+                Ok((index, CacheGetOutcome::Filled))
+            }
+            GuardResult::Timeout => unreachable!(),
+        }
+    }
+
+    fn contains(&self, key: &TableIndexCacheKey) -> bool {
+        self.cache.peek(key).is_some()
+    }
+
+    pub fn weighted_size(&self) -> u64 {
+        self.cache.weight()
+    }
+
+    pub fn capacity(&self) -> u64 {
+        self.cache.capacity()
+    }
+
+    pub fn set_capacity(&self, max_capacity: u64) {
+        self.cache.set_capacity(max_capacity);
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct SstMetaCaches {
+    pub(crate) filter: TableFilterCache,
+    pub(crate) index: TableIndexCache,
+}
+
+impl SstMetaCaches {
+    pub fn new(filter: TableFilterCache, index: TableIndexCache) -> Self {
+        Self { filter, index }
+    }
+
+    pub fn filter_cache(&self) -> &TableFilterCache {
+        &self.filter
+    }
+
+    pub fn index_cache(&self) -> &TableIndexCache {
+        &self.index
+    }
+}
 
 /// The SSTable format:
 /// +-------------------+
@@ -102,6 +367,17 @@ impl SsTable {
         Self::new_with_ctx(file, cache, encryption_key, &mut ctx)
     }
 
+    pub fn new_with_meta_caches(
+        file: Arc<dyn File>,
+        cache: BlockCache,
+        encryption_key: Option<EncryptionKey>,
+        sst_meta_caches: SstMetaCaches,
+    ) -> Result<Self> {
+        let mut ctx = NewSsTableCtx::default();
+        ctx.sst_meta_caches = sst_meta_caches;
+        Self::new_with_ctx(file, cache, encryption_key, &mut ctx)
+    }
+
     pub fn new_with_ctx(
         file: Arc<dyn File>,
         cache: BlockCache,
@@ -123,7 +399,26 @@ impl SsTable {
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Self> {
+        Self::new_l0_cf_with_meta_caches(
+            file,
+            start,
+            end,
+            cache,
+            encryption_key,
+            SstMetaCaches::default(),
+        )
+    }
+
+    pub fn new_l0_cf_with_meta_caches(
+        file: Arc<dyn File>,
+        start: u64,
+        end: u64,
+        cache: BlockCache,
+        encryption_key: Option<EncryptionKey>,
+        sst_meta_caches: SstMetaCaches,
+    ) -> Result<Self> {
         let mut ctx = NewSsTableCtx::default();
+        ctx.sst_meta_caches = sst_meta_caches;
         let core = SsTableCore::new(file, start, end, cache, encryption_key, &mut ctx)?;
         Ok(Self {
             core: Arc::new(core),
@@ -317,7 +612,8 @@ impl BoundedDataSet for SsTable {
 pub struct SsTableCore {
     file: Arc<dyn File>,
     cache: BlockCache,
-    filter: TtlCache<BinaryFuse8>,
+    filter_cache: TableFilterCache,
+    filter_cache_key: TableFilterCacheKey,
     start_off: u64,
     end_off: u64,
     footer: Footer,
@@ -330,8 +626,9 @@ pub struct SsTableCore {
     pub tombs: u32,
     pub kv_size: u64,
     pub in_use_total_blob_size: u64,
-    idx: TtlCache<Index>,
-    old_idx: TtlCache<Index>,
+    idx_cache: TableIndexCache,
+    idx_cache_key: TableIndexCacheKey,
+    old_idx_cache_key: TableIndexCacheKey,
     encryption_key: Option<EncryptionKey>,
     encryption_ver: u32,
     pub snap_version: SnapVersion,
@@ -414,10 +711,31 @@ impl SsTableCore {
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(smallest_buf.chunk());
         let encryption_key =
             encryption_key.map(|k| k.switch_if_header_mismatch(encryption_ver).unwrap());
+        let filter_cache = ctx.sst_meta_caches.filter.clone();
+        let idx_cache = ctx.sst_meta_caches.index.clone();
+        let filter_cache_key =
+            TableFilterCacheKey::new(file.id(), start_off, end_off, footer.aux_index_len() as u64);
+        let idx_cache_key = TableIndexCacheKey::new(
+            file.id(),
+            start_off,
+            end_off,
+            footer.index_offset,
+            footer.index_len() as u32,
+            TableIndexCacheKind::Current,
+        );
+        let old_idx_cache_key = TableIndexCacheKey::new(
+            file.id(),
+            start_off,
+            end_off,
+            footer.old_index_offset,
+            footer.old_index_len() as u32,
+            TableIndexCacheKind::Old,
+        );
         let core = Self {
             file,
             cache,
-            filter: TtlCache::default(),
+            filter_cache,
+            filter_cache_key,
             start_off,
             end_off,
             footer,
@@ -430,8 +748,9 @@ impl SsTableCore {
             tombs,
             kv_size: kv_size.unwrap_or(size),
             in_use_total_blob_size,
-            idx: TtlCache::default(),
-            old_idx: TtlCache::default(),
+            idx_cache,
+            idx_cache_key,
+            old_idx_cache_key,
             encryption_ver,
             encryption_key,
             snap_version,
@@ -531,22 +850,30 @@ impl SsTableCore {
     }
 
     pub fn load_index(&self) -> Arc<Index> {
-        self.idx
-            .get(|| self.init_index(self.footer.index_offset, self.footer.index_len()))
+        self.idx_cache
+            .get_or_insert_with(self.idx_cache_key, || {
+                Ok::<_, Error>(Arc::new(
+                    self.init_index(self.footer.index_offset, self.footer.index_len())?,
+                ))
+            })
+            .map(|(index, _)| index)
             .expect("load index")
     }
 
     pub fn load_old_index(&self) -> Arc<Index> {
-        self.old_idx
-            .get(|| self.init_index(self.footer.old_index_offset, self.footer.old_index_len()))
+        self.idx_cache
+            .get_or_insert_with(self.old_idx_cache_key, || {
+                Ok::<_, Error>(Arc::new(self.init_index(
+                    self.footer.old_index_offset,
+                    self.footer.old_index_len(),
+                )?))
+            })
+            .map(|(index, _)| index)
             .expect("load old index")
     }
 
-    pub fn expire_cache(&self, level: usize, file_ttl: u64) {
+    pub fn expire_cache(&self, _level: usize, file_ttl: u64) {
         self.file.expire_open_file(file_ttl);
-        self.filter.expire(FILTER_TTL_LEVELS[level]);
-        self.idx.expire(IDX_TTL_LEVELS[level]);
-        self.old_idx.expire(IDX_TTL_LEVELS[level]);
     }
 
     #[maybe_async::both]
@@ -705,12 +1032,13 @@ impl SsTableCore {
     }
 
     fn get_filter(&self) -> Arc<BinaryFuse8> {
-        self.filter
-            .get(|| {
+        self.filter_cache
+            .get_or_insert_with(self.filter_cache_key, || {
                 let filter_data = self.read_filter_data_from_file()?;
                 let filter = self.decode_filter(&filter_data)?;
-                Ok::<_, Error>(filter)
+                Ok::<_, Error>(Arc::new(filter))
             })
+            .map(|(filter, _)| filter)
             .expect("load filter")
     }
 
@@ -768,12 +1096,12 @@ impl SsTableCore {
     }
 
     pub fn in_mem_index_size(&self) -> u64 {
-        let idx_in_mem = if self.idx.is_loaded() {
+        let idx_in_mem = if self.idx_cache.contains(&self.idx_cache_key) {
             self.footer.index_len()
         } else {
             0
         };
-        let old_idx_in_mem = if self.old_idx.is_loaded() {
+        let old_idx_in_mem = if self.idx_cache.contains(&self.old_idx_cache_key) {
             self.footer.old_index_len()
         } else {
             0
@@ -804,7 +1132,7 @@ impl SsTableCore {
     }
 
     pub fn in_mem_filter_size(&self) -> u64 {
-        if self.filter.is_loaded() {
+        if self.filter_cache.contains(&self.filter_cache_key) {
             self.footer.aux_index_len() as u64
         } else {
             0
@@ -1279,6 +1607,7 @@ pub fn new_filename(id: u64, dir: &Path) -> PathBuf {
 pub struct NewSsTableCtx {
     // Input
     pub(crate) tiny_meta: Option<SstTinyMeta>,
+    pub(crate) sst_meta_caches: SstMetaCaches,
 
     // Output
     pub(crate) footer_and_properties_data: Option<(Footer, Bytes)>,
@@ -1428,7 +1757,15 @@ pub(crate) mod test_util {
 
 #[cfg(test)]
 mod tests {
-    use std::iter::Iterator as StdIterator;
+    use std::{
+        iter::Iterator as StdIterator,
+        sync::{
+            Arc, Barrier,
+            atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        },
+        thread,
+        time::Duration,
+    };
 
     use bytes::BytesMut;
     use futures::executor::block_on;
@@ -1437,6 +1774,23 @@ mod tests {
 
     use super::{test_util::*, *};
     use crate::{Iterator, next, next_async};
+
+    fn new_test_filter() -> Arc<BinaryFuse8> {
+        Arc::new(
+            <BinaryFuse8 as std::convert::TryFrom<&Vec<u64>>>::try_from(&vec![1_u64, 2, 3, 4])
+                .unwrap(),
+        )
+    }
+
+    fn new_test_index() -> Arc<Index> {
+        let mut buf = BytesMut::with_capacity(18);
+        buf.extend_from_slice(&0_u32.to_le_bytes());
+        buf.extend_from_slice(&INDEX_FORMAT_V1.to_le_bytes());
+        buf.extend_from_slice(&0_u32.to_le_bytes());
+        buf.extend_from_slice(&0_u16.to_le_bytes());
+        buf.extend_from_slice(&0_u32.to_le_bytes());
+        Arc::new(Index::new(buf.freeze()).unwrap())
+    }
 
     #[test]
     fn test_quick_block_cache_set_capacity() {
@@ -2024,5 +2378,111 @@ mod tests {
             BlockCache::new(cfg.block_cache_type, 1024, 16),
             BlockCache::Quick(_)
         ));
+    }
+
+    #[test]
+    fn test_table_filter_cache_reports_single_fill_under_contention() {
+        let cache = TableFilterCache::new(1024);
+        let key = TableFilterCacheKey::new(1, 0, 128, 64);
+        let init_calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(4));
+        let filter = new_test_filter();
+
+        let handles = (0..4)
+            .map(|_| {
+                let cache = cache.clone();
+                let barrier = barrier.clone();
+                let init_calls = init_calls.clone();
+                let filter = filter.clone();
+                thread::spawn(move || {
+                    barrier.wait();
+                    cache
+                        .get_or_insert_with(key, move || {
+                            init_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                            thread::sleep(Duration::from_millis(20));
+                            Ok(filter.clone())
+                        })
+                        .unwrap()
+                        .1
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let outcomes = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<Vec<_>>();
+        let fills = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, CacheGetOutcome::Filled))
+            .count();
+        let hits = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, CacheGetOutcome::Hit))
+            .count();
+
+        assert_eq!(init_calls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(fills, 1);
+        assert_eq!(hits, 3);
+        assert!(cache.contains(&key));
+    }
+
+    #[test]
+    fn test_table_index_cache_reports_single_fill_under_contention() {
+        let cache = TableIndexCache::new(1024);
+        let key = TableIndexCacheKey::new(1, 0, 128, 16, 64, TableIndexCacheKind::Current);
+        let init_calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(4));
+        let index = new_test_index();
+
+        let handles = (0..4)
+            .map(|_| {
+                let cache = cache.clone();
+                let barrier = barrier.clone();
+                let init_calls = init_calls.clone();
+                let index = index.clone();
+                thread::spawn(move || {
+                    barrier.wait();
+                    cache
+                        .get_or_insert_with(key, move || {
+                            init_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                            thread::sleep(Duration::from_millis(20));
+                            Ok(index.clone())
+                        })
+                        .unwrap()
+                        .1
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let outcomes = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<Vec<_>>();
+        let fills = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, CacheGetOutcome::Filled))
+            .count();
+        let hits = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, CacheGetOutcome::Hit))
+            .count();
+
+        assert_eq!(init_calls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(fills, 1);
+        assert_eq!(hits, 3);
+        assert!(cache.contains(&key));
+    }
+
+    #[test]
+    fn test_table_meta_cache_set_capacity_is_exact() {
+        let filter_cache = TableFilterCache::new(1024);
+        let index_cache = TableIndexCache::new(1024);
+
+        filter_cache.set_capacity(20);
+        index_cache.set_capacity(12);
+
+        assert_eq!(filter_cache.capacity(), 20);
+        assert_eq!(index_cache.capacity(), 12);
     }
 }

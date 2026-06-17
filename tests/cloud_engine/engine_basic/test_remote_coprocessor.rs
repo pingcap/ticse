@@ -2496,6 +2496,7 @@ impl<'a> DagTest<'a> {
             read_columnar: true,
             meta_file_cache: new_meta_file_cache(1024 * 1024),
             columnar_meta_cache: ColumnarMetaCache::default(),
+            sst_meta_caches: Default::default(),
             encryption_key_manager: cluster.get_kvengine(node_id).get_encryption_key_manager(),
             strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
             strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),

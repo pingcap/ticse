@@ -108,6 +108,8 @@ impl EngineCore {
             opts.max_block_cache_size as u64,
             opts.table_builder_options.block_size,
         );
+        let table_filter_cache = table::sstable::TableFilterCache::default();
+        let table_index_cache = table::sstable::TableIndexCache::default();
         let columnar_meta_cache = table::columnar::ColumnarMetaCache::default();
         let fd_cache = FdCache::new(1024);
 
@@ -143,6 +145,10 @@ impl EngineCore {
             local_dirs,
             false, // for_restore
             columnar_meta_cache.clone(),
+            table::sstable::SstMetaCaches {
+                filter: table_filter_cache.clone(),
+                index: table_index_cache.clone(),
+            },
         );
 
         Self {
@@ -155,6 +161,8 @@ impl EngineCore {
             compact_tx,
             fs,
             cache,
+            table_filter_cache,
+            table_index_cache,
             comp_client,
             id_allocator: test_id_allocator,
             rate_limiter: Arc::new(file_system::IoRateLimiter::new_for_test()),
@@ -188,6 +196,7 @@ impl EngineCore {
             fd_cache,
             value_cache: None,
             columnar_meta_cache,
+            cache_budget_manager: None,
             managed_safe_ts: AtomicU64::new(0),
             meta_pack_scheduler: None,
             available_space_bytes: AtomicU64::new(0),
@@ -542,6 +551,7 @@ impl EngineCore {
                     FtsCache::disabled(),
                     encryption_key.clone(),
                     self.columnar_meta_cache.clone(),
+                    self.get_sst_meta_caches(),
                     tiny_meta,
                     self.meta_pack_scheduler.as_ref(),
                 ) {
@@ -747,6 +757,7 @@ impl EngineCore {
             FtsCache::disabled(),
             encryption_key,
             self.columnar_meta_cache.clone(),
+            self.get_sst_meta_caches(),
             TypedTinyMeta::None,
             self.meta_pack_scheduler.as_ref(),
         )?;

@@ -31,7 +31,7 @@ use kvengine::{
         file::File,
         fts::{FtsCache, FtsDeltaCache},
         schema_file::SchemaFile,
-        sstable::BlockCache,
+        sstable::{BlockCache, SstMetaCaches},
     },
     txn_chunk_manager::TxnChunkManager,
 };
@@ -134,6 +134,7 @@ impl Context {
             dfs,
             master_key: self.master_key.clone(),
             block_cache: self.block_cache.clone(),
+            sst_meta_caches: SstMetaCaches::default(),
             columnar_meta_cache: self.columnar_meta_cache.clone(),
             vector_index_cache: None,
             columnar_file_cache: None,
@@ -416,6 +417,7 @@ async fn execute_remote_compaction(
         for_restore: false,
         checksum_type,
         columnar_meta_cache: ctx.columnar_meta_cache.clone(),
+        sst_meta_caches: SstMetaCaches::default(),
     };
 
     let task = thread_pool.spawn(tikv_util::init_task_local(async move {

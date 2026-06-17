@@ -51,7 +51,10 @@ use crate::{
         file::FdCache,
         memtable::{CfTable, CfTableCore},
         schema_file::SchemaFile,
-        sstable::{BlockCache, MAGIC_NUMBER, parse_file_id},
+        sstable::{
+            BlockCache, MAGIC_NUMBER, SstMetaCaches, TableFilterCache, TableIndexCache,
+            parse_file_id,
+        },
         tiny_meta::{MetaPackReader, MetaPackScheduler},
     },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, parse_txn_chunk_id},
@@ -62,6 +65,349 @@ use crate::{
 
 const CRITICAL_LOW_SPACE_AVAILABLE_PERCENT: u64 = 5;
 const PERCENT_DENOMINATOR: u64 = 100;
+const CACHE_BUDGET_BLOCK_FLOOR_PERCENT: u64 = 50;
+const CACHE_BUDGET_FILTER_FLOOR_PERCENT: u64 = 10;
+const CACHE_BUDGET_INDEX_FLOOR_PERCENT: u64 = 10;
+const CACHE_BUDGET_HIGH_UTILIZATION_PERCENT: u64 = 95;
+const CACHE_BUDGET_LOW_UTILIZATION_PERCENT: u64 = 60;
+const CACHE_BUDGET_TARGET_UTILIZATION_PERCENT: u64 = 80;
+const CACHE_BUDGET_STEP_LIMIT_PERCENT: u64 = 5;
+const CACHE_BUDGET_REBALANCE_INTERVAL_SECS: u64 = 10;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheBudgetAllocation {
+    pub block: u64,
+    pub filter: u64,
+    pub index: u64,
+}
+
+impl CacheBudgetAllocation {
+    fn total(self) -> u64 {
+        self.block + self.filter + self.index
+    }
+
+    fn get(&self, ty: CacheBudgetType) -> u64 {
+        match ty {
+            CacheBudgetType::Block => self.block,
+            CacheBudgetType::Filter => self.filter,
+            CacheBudgetType::Index => self.index,
+        }
+    }
+
+    fn set(&mut self, ty: CacheBudgetType, value: u64) {
+        match ty {
+            CacheBudgetType::Block => self.block = value,
+            CacheBudgetType::Filter => self.filter = value,
+            CacheBudgetType::Index => self.index = value,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CacheBudgetObserved {
+    pub block: u64,
+    pub filter: u64,
+    pub index: u64,
+}
+
+impl CacheBudgetObserved {
+    fn get(&self, ty: CacheBudgetType) -> u64 {
+        match ty {
+            CacheBudgetType::Block => self.block,
+            CacheBudgetType::Filter => self.filter,
+            CacheBudgetType::Index => self.index,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheBudgetType {
+    Block,
+    Filter,
+    Index,
+}
+
+pub struct CacheBudgetManager {
+    min_block_capacity: u64,
+    state: Mutex<CacheBudgetManagerState>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CacheBudgetManagerState {
+    total_capacity: u64,
+    floors: CacheBudgetAllocation,
+    allocation: CacheBudgetAllocation,
+    last_rebalance_secs: u64,
+}
+
+impl CacheBudgetManager {
+    pub fn new(
+        total_capacity: u64,
+        block_capacity: u64,
+        filter_capacity: u64,
+        index_capacity: u64,
+        min_block_capacity: u64,
+    ) -> Option<Self> {
+        if total_capacity == 0 {
+            return None;
+        }
+        let defaults = CacheBudgetAllocation {
+            block: block_capacity,
+            filter: filter_capacity,
+            index: index_capacity,
+        };
+        let floors = Self::build_floors(total_capacity, defaults, min_block_capacity);
+        let allocation = Self::build_initial_allocation(total_capacity, floors, defaults);
+        Some(Self {
+            min_block_capacity,
+            state: Mutex::new(CacheBudgetManagerState {
+                total_capacity,
+                floors,
+                allocation,
+                last_rebalance_secs: 0,
+            }),
+        })
+    }
+
+    fn build_floors(
+        total_capacity: u64,
+        defaults: CacheBudgetAllocation,
+        min_block_capacity: u64,
+    ) -> CacheBudgetAllocation {
+        let mut block = if defaults.block > 0 {
+            total_capacity * CACHE_BUDGET_BLOCK_FLOOR_PERCENT / PERCENT_DENOMINATOR
+        } else {
+            0
+        };
+        if block > 0 {
+            block = block.max(min_block_capacity).min(total_capacity);
+        }
+
+        let mut remaining = total_capacity.saturating_sub(block);
+        let filter = if defaults.filter > 0 {
+            (total_capacity * CACHE_BUDGET_FILTER_FLOOR_PERCENT / PERCENT_DENOMINATOR)
+                .min(remaining)
+        } else {
+            0
+        };
+        remaining = remaining.saturating_sub(filter);
+        let index = if defaults.index > 0 {
+            (total_capacity * CACHE_BUDGET_INDEX_FLOOR_PERCENT / PERCENT_DENOMINATOR).min(remaining)
+        } else {
+            0
+        };
+
+        CacheBudgetAllocation {
+            block,
+            filter,
+            index,
+        }
+    }
+
+    fn build_initial_allocation(
+        total_capacity: u64,
+        floors: CacheBudgetAllocation,
+        defaults: CacheBudgetAllocation,
+    ) -> CacheBudgetAllocation {
+        let elastic_budget = total_capacity.saturating_sub(floors.total());
+        let elastic_defaults = CacheBudgetAllocation {
+            block: defaults.block.saturating_sub(floors.block),
+            filter: defaults.filter.saturating_sub(floors.filter),
+            index: defaults.index.saturating_sub(floors.index),
+        };
+        let elastic_sum = elastic_defaults.total();
+
+        let mut allocation = floors;
+        if elastic_budget == 0 {
+            return allocation;
+        }
+
+        if elastic_sum == 0 {
+            allocation.block += elastic_budget;
+            return allocation;
+        }
+
+        allocation.block += elastic_budget * elastic_defaults.block / elastic_sum;
+        allocation.filter += elastic_budget * elastic_defaults.filter / elastic_sum;
+        allocation.index += elastic_budget * elastic_defaults.index / elastic_sum;
+        let assigned = allocation.total();
+        if assigned < total_capacity {
+            allocation.block += total_capacity - assigned;
+        }
+        allocation
+    }
+
+    pub fn allocation(&self) -> CacheBudgetAllocation {
+        self.state.lock().unwrap().allocation
+    }
+
+    pub fn total_capacity(&self) -> u64 {
+        self.state.lock().unwrap().total_capacity
+    }
+
+    pub fn update_total_capacity(
+        &self,
+        new_total_capacity: u64,
+        block_cache: &BlockCache,
+        filter_cache: &TableFilterCache,
+        index_cache: &TableIndexCache,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        state.total_capacity = new_total_capacity;
+        state.floors = Self::build_floors(
+            new_total_capacity,
+            state.allocation,
+            self.min_block_capacity,
+        );
+        state.allocation =
+            Self::build_initial_allocation(new_total_capacity, state.floors, state.allocation);
+        state.last_rebalance_secs = 0;
+        let allocation = state.allocation;
+        drop(state);
+        Self::apply_allocation(allocation, block_cache, filter_cache, index_cache);
+    }
+
+    pub fn maybe_rebalance(
+        &self,
+        observed: CacheBudgetObserved,
+        block_cache: &BlockCache,
+        filter_cache: &TableFilterCache,
+        index_cache: &TableIndexCache,
+    ) {
+        let now_secs = Instant::now_coarse().second().max(0) as u64;
+        let mut state = self.state.lock().unwrap();
+        if state.last_rebalance_secs > 0
+            && now_secs.saturating_sub(state.last_rebalance_secs)
+                < CACHE_BUDGET_REBALANCE_INTERVAL_SECS
+        {
+            return;
+        }
+        state.last_rebalance_secs = now_secs;
+
+        let Some(receiver) = Self::pick_receiver(state.allocation, observed) else {
+            return;
+        };
+        let Some(donor) = Self::pick_donor(state.allocation, state.floors, observed, receiver)
+        else {
+            return;
+        };
+
+        let donor_target = Self::target_capacity_from_usage(
+            observed.get(donor),
+            CACHE_BUDGET_LOW_UTILIZATION_PERCENT,
+        )
+        .max(state.floors.get(donor));
+        let available = state.allocation.get(donor).saturating_sub(donor_target);
+        let receiver_target = Self::target_capacity_from_usage(
+            observed.get(receiver),
+            CACHE_BUDGET_TARGET_UTILIZATION_PERCENT,
+        )
+        .max(state.allocation.get(receiver));
+        let needed = receiver_target.saturating_sub(state.allocation.get(receiver));
+        let step_limit =
+            (state.total_capacity * CACHE_BUDGET_STEP_LIMIT_PERCENT / PERCENT_DENOMINATOR).max(1);
+        let transfer = available.min(needed).min(step_limit);
+        if transfer == 0 {
+            return;
+        }
+
+        let donor_capacity = state.allocation.get(donor);
+        let receiver_capacity = state.allocation.get(receiver);
+        state
+            .allocation
+            .set(donor, donor_capacity.saturating_sub(transfer));
+        state
+            .allocation
+            .set(receiver, receiver_capacity.saturating_add(transfer));
+
+        let allocation = state.allocation;
+        drop(state);
+        Self::apply_allocation(allocation, block_cache, filter_cache, index_cache);
+        info!(
+            "rebalance kvengine unified cache budget";
+            "block_capacity" => allocation.block,
+            "filter_capacity" => allocation.filter,
+            "index_capacity" => allocation.index,
+            "block_usage" => observed.block,
+            "filter_usage" => observed.filter,
+            "index_usage" => observed.index,
+        );
+    }
+
+    fn pick_receiver(
+        allocation: CacheBudgetAllocation,
+        observed: CacheBudgetObserved,
+    ) -> Option<CacheBudgetType> {
+        [
+            CacheBudgetType::Block,
+            CacheBudgetType::Filter,
+            CacheBudgetType::Index,
+        ]
+        .iter()
+        .copied()
+        .filter_map(|ty| {
+            let cap = allocation.get(ty);
+            (cap > 0).then(|| {
+                (
+                    ty,
+                    observed.get(ty).saturating_mul(PERCENT_DENOMINATOR) / cap,
+                )
+            })
+        })
+        .filter(|(_, utilization)| *utilization >= CACHE_BUDGET_HIGH_UTILIZATION_PERCENT)
+        .max_by_key(|(_, utilization)| *utilization)
+        .map(|(ty, _)| ty)
+    }
+
+    fn pick_donor(
+        allocation: CacheBudgetAllocation,
+        floors: CacheBudgetAllocation,
+        observed: CacheBudgetObserved,
+        receiver: CacheBudgetType,
+    ) -> Option<CacheBudgetType> {
+        [
+            CacheBudgetType::Block,
+            CacheBudgetType::Filter,
+            CacheBudgetType::Index,
+        ]
+        .iter()
+        .copied()
+        .filter(|ty| *ty != receiver)
+        .filter_map(|ty| {
+            let cap = allocation.get(ty);
+            if cap <= floors.get(ty) || cap == 0 {
+                return None;
+            }
+            Some((
+                ty,
+                observed.get(ty).saturating_mul(PERCENT_DENOMINATOR) / cap,
+            ))
+        })
+        .filter(|(_, utilization)| *utilization <= CACHE_BUDGET_LOW_UTILIZATION_PERCENT)
+        .min_by_key(|(_, utilization)| *utilization)
+        .map(|(ty, _)| ty)
+    }
+
+    fn target_capacity_from_usage(usage: u64, target_utilization_percent: u64) -> u64 {
+        if usage == 0 {
+            return 0;
+        }
+        usage
+            .saturating_mul(PERCENT_DENOMINATOR)
+            .div_ceil(target_utilization_percent)
+    }
+
+    pub fn apply_allocation(
+        allocation: CacheBudgetAllocation,
+        block_cache: &BlockCache,
+        filter_cache: &TableFilterCache,
+        index_cache: &TableIndexCache,
+    ) {
+        let _ = block_cache.set_capacity(allocation.block);
+        filter_cache.set_capacity(allocation.filter);
+        index_cache.set_capacity(allocation.index);
+    }
+}
 
 #[derive(Clone)]
 pub struct Engine {
@@ -137,6 +483,7 @@ impl Engine {
             max_capacity as u64,
             opts.table_builder_options.block_size,
         );
+        let block_cache_min_capacity = 512 * opts.table_builder_options.block_size as u64;
         let fd_cache = FdCache::new(config.fd_cache_capacity);
         let meta_fd_cache = FdCache::new(config.fd_cache_capacity);
         let value_cache = if !config.value_cache_capacity.is_zero() {
@@ -146,6 +493,27 @@ impl Engine {
             ))
         } else {
             None
+        };
+        let table_filter_cache = TableFilterCache::default();
+        let table_index_cache = TableIndexCache::default();
+        let cache_budget_manager = CacheBudgetManager::new(
+            cache.capacity().unwrap_or(0),
+            cache.capacity().unwrap_or(0),
+            table_filter_cache.capacity(),
+            table_index_cache.capacity(),
+            block_cache_min_capacity,
+        );
+        if let Some(manager) = &cache_budget_manager {
+            CacheBudgetManager::apply_allocation(
+                manager.allocation(),
+                &cache,
+                &table_filter_cache,
+                &table_index_cache,
+            );
+        }
+        let sst_meta_caches = SstMetaCaches {
+            filter: table_filter_cache.clone(),
+            index: table_index_cache.clone(),
         };
         let columnar_meta_cache =
             ColumnarMetaCache::new(config.columnar_meta_cache_capacity.as_memory_size());
@@ -182,7 +550,10 @@ impl Engine {
             cache,
             fd_cache,
             value_cache,
+            table_filter_cache,
+            table_index_cache,
             columnar_meta_cache: columnar_meta_cache.clone(),
+            cache_budget_manager,
             comp_client: CompactionClient::new(
                 fs.clone(),
                 opts.remote_compactor_addr.clone(),
@@ -196,6 +567,7 @@ impl Engine {
                 opts.local_dirs.clone(),
                 opts.for_restore,
                 columnar_meta_cache,
+                sst_meta_caches,
             ),
             id_allocator,
             managed_safe_ts: AtomicU64::new(0),
@@ -479,7 +851,10 @@ pub struct EngineCore {
     pub(crate) cache: BlockCache,
     pub(crate) fd_cache: FdCache,
     pub(crate) value_cache: Option<ValueCache>,
+    pub(crate) table_filter_cache: TableFilterCache,
+    pub(crate) table_index_cache: TableIndexCache,
     pub(crate) columnar_meta_cache: ColumnarMetaCache,
+    pub(crate) cache_budget_manager: Option<CacheBudgetManager>,
     pub comp_client: CompactionClient,
     pub(crate) id_allocator: Arc<dyn IdAllocator>,
     pub(crate) managed_safe_ts: AtomicU64,
@@ -521,7 +896,10 @@ impl EngineCore {
     }
 
     pub fn block_cache_capacity(&self) -> Option<u64> {
-        self.cache.capacity()
+        self.cache_budget_manager
+            .as_ref()
+            .map(CacheBudgetManager::total_capacity)
+            .or_else(|| self.cache.capacity())
     }
 
     pub fn set_block_cache_capacity(&self, mut capacity: u64) -> Result<()> {
@@ -529,9 +907,19 @@ impl EngineCore {
         if capacity < min_capacity {
             capacity = min_capacity;
         }
-        self.cache
-            .set_capacity(capacity)
-            .map_err(|err| box_err!("{}", err))
+        if let Some(manager) = &self.cache_budget_manager {
+            manager.update_total_capacity(
+                capacity,
+                &self.cache,
+                &self.table_filter_cache,
+                &self.table_index_cache,
+            );
+            Ok(())
+        } else {
+            self.cache
+                .set_capacity(capacity)
+                .map_err(|err| box_err!("{}", err))
+        }
     }
 
     // This method is also used by native-br for cluster restore.
@@ -1304,6 +1692,37 @@ impl EngineCore {
         self.cache.weighted_size()
     }
 
+    pub fn get_filter_cache_size(&self) -> u64 {
+        self.table_filter_cache.weighted_size()
+    }
+
+    pub fn get_index_cache_size(&self) -> u64 {
+        self.table_index_cache.weighted_size()
+    }
+
+    pub(crate) fn get_sst_meta_caches(&self) -> SstMetaCaches {
+        SstMetaCaches {
+            filter: self.table_filter_cache.clone(),
+            index: self.table_index_cache.clone(),
+        }
+    }
+
+    pub(crate) fn maybe_rebalance_cache_budget(&self) {
+        let Some(manager) = &self.cache_budget_manager else {
+            return;
+        };
+        manager.maybe_rebalance(
+            CacheBudgetObserved {
+                block: self.get_cache_size(),
+                filter: self.get_filter_cache_size(),
+                index: self.get_index_cache_size(),
+            },
+            &self.cache,
+            &self.table_filter_cache,
+            &self.table_index_cache,
+        );
+    }
+
     // lock_file is used to prevent race between local file gc and
     // prepare_change_set.
     pub fn lock_file(&self, file_id: u64) -> MutexGuard<'_, ()> {
@@ -1764,6 +2183,7 @@ fn is_critical_low_space(capacity: u64, available: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::table::sstable::{BlockCacheType, TableFilterCache, TableIndexCache};
 
     #[test]
     fn test_parse_file_id_from_path_supports_blob() {
@@ -1833,5 +2253,94 @@ mod tests {
         let mut retry_count = SAFE_COLLECT_ALL_SHARDS_MAX_RETRIES - 1;
         check_safe_collect_all_shards_retry(&mut retry_count, 1, 1, 2).unwrap();
         assert_eq!(retry_count, SAFE_COLLECT_ALL_SHARDS_MAX_RETRIES);
+    }
+
+    #[test]
+    fn test_cache_budget_floors_skip_disabled_block_cache() {
+        let floors = CacheBudgetManager::build_floors(
+            100,
+            CacheBudgetAllocation {
+                block: 0,
+                filter: 64,
+                index: 32,
+            },
+            40,
+        );
+        assert_eq!(
+            floors,
+            CacheBudgetAllocation {
+                block: 0,
+                filter: 10,
+                index: 10,
+            }
+        );
+    }
+
+    #[test]
+    fn test_cache_budget_apply_allocation_allows_small_meta_capacities() {
+        let block_cache = BlockCache::new(BlockCacheType::Quick, 128, 16);
+        let filter_cache = TableFilterCache::new(64);
+        let index_cache = TableIndexCache::new(64);
+        let allocation = CacheBudgetAllocation {
+            block: 64,
+            filter: 20,
+            index: 12,
+        };
+
+        CacheBudgetManager::apply_allocation(allocation, &block_cache, &filter_cache, &index_cache);
+
+        assert_eq!(block_cache.capacity(), Some(64));
+        assert_eq!(filter_cache.capacity(), 20);
+        assert_eq!(index_cache.capacity(), 12);
+    }
+
+    #[test]
+    fn test_cache_budget_rebalance_respects_step_limit() {
+        let block_cache = BlockCache::new(BlockCacheType::Quick, 128, 16);
+        let filter_cache = TableFilterCache::new(64);
+        let index_cache = TableIndexCache::new(64);
+        let manager = CacheBudgetManager::new(100, 50, 25, 25, 40).unwrap();
+        CacheBudgetManager::apply_allocation(
+            manager.allocation(),
+            &block_cache,
+            &filter_cache,
+            &index_cache,
+        );
+
+        manager.maybe_rebalance(
+            CacheBudgetObserved {
+                block: 10,
+                filter: 25,
+                index: 5,
+            },
+            &block_cache,
+            &filter_cache,
+            &index_cache,
+        );
+
+        let allocation = manager.allocation();
+        assert_eq!(
+            allocation,
+            CacheBudgetAllocation {
+                block: 50,
+                filter: 30,
+                index: 20,
+            }
+        );
+        assert_eq!(block_cache.capacity(), Some(50));
+        assert_eq!(filter_cache.capacity(), 30);
+        assert_eq!(index_cache.capacity(), 20);
+
+        manager.maybe_rebalance(
+            CacheBudgetObserved {
+                block: 10,
+                filter: 30,
+                index: 5,
+            },
+            &block_cache,
+            &filter_cache,
+            &index_cache,
+        );
+        assert_eq!(manager.allocation(), allocation);
     }
 }

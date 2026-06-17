@@ -499,6 +499,7 @@ impl Shard {
                         ctx.fts_cache.clone(),
                         encryption_key.clone(),
                         ctx.columnar_meta_cache.clone(),
+                        ctx.sst_meta_caches.clone(),
                         TypedTinyMeta::None,
                         None,
                     )?;
@@ -565,6 +566,7 @@ impl Shard {
                         ctx.fts_cache.clone(),
                         encryption_key.clone(),
                         ctx.columnar_meta_cache.clone(),
+                        ctx.sst_meta_caches.clone(),
                         TypedTinyMeta::None,
                         None,
                     )?;

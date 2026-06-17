@@ -6,14 +6,18 @@ use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::EncryptionKey;
 use itertools::Itertools;
 use log_wrappers::Value as LogValue;
-use tikv_util::codec::number::{NumberEncoder, U8_SIZE};
+use quick_cache::sync::GuardResult;
+use tikv_util::{
+    codec::number::{NumberEncoder, U8_SIZE},
+    sys::SysQuota,
+};
 
 use crate::{
     USER_META_SIZE, UserMeta, table,
     table::{
         BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, Iterator, OwnedInnerKey, Result,
         Value, encode_val_to_outer_val_owner,
-        file::{File, TtlCache},
+        file::File,
         search,
         sstable::{BlockCache, BlockCacheKey, EntrySlice, key_diff_idx},
     },
@@ -34,6 +38,124 @@ pub const TXN_FILE_FORMAT_V1: u16 = 1;
 pub const TXN_FILE_FORMAT_V2: u16 = 2;
 const TXN_FILE_MAGIC: u32 = 2785588940;
 const U32_SIZE: usize = std::mem::size_of::<u32>();
+const TXN_HASH_INDEX_CACHE_SHARDS_PER_CORE: usize = 16;
+const TXN_HASH_INDEX_CACHE_MIN_CAPACITY: u64 = 8 * 1024 * 1024;
+const TXN_HASH_INDEX_CACHE_DEFAULT_RATIO_DENOMINATOR: u64 = 1024;
+const ESTIMATED_TXN_HASH_INDEX_SIZE: u64 = 64 * 1024;
+const TXN_HASH_INDEX_CACHE_KEY_SIZE: u64 = std::mem::size_of::<TxnHashIndexCacheKey>() as u64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CacheGetOutcome {
+    Hit,
+    Filled,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+struct TxnHashIndexCacheKey {
+    file_id: u64,
+    offset: u32,
+    len: u32,
+}
+
+impl TxnHashIndexCacheKey {
+    fn new(file_id: u64, offset: u32, len: u32) -> Self {
+        Self {
+            file_id,
+            offset,
+            len,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TxnHashIndexCacheWeighter;
+
+impl quick_cache::Weighter<TxnHashIndexCacheKey, Arc<TxnChunkHashIndex>>
+    for TxnHashIndexCacheWeighter
+{
+    fn weight(&self, key: &TxnHashIndexCacheKey, _: &Arc<TxnChunkHashIndex>) -> u64 {
+        key.len as u64 + TXN_HASH_INDEX_CACHE_KEY_SIZE
+    }
+}
+
+#[derive(Clone)]
+pub struct TxnHashIndexCache {
+    cache: Arc<
+        quick_cache::sync::Cache<
+            TxnHashIndexCacheKey,
+            Arc<TxnChunkHashIndex>,
+            TxnHashIndexCacheWeighter,
+            quick_cache::DefaultHashBuilder,
+        >,
+    >,
+}
+
+impl Default for TxnHashIndexCache {
+    fn default() -> Self {
+        Self::new(default_txn_hash_index_cache_capacity())
+    }
+}
+
+fn default_txn_hash_index_cache_capacity() -> u64 {
+    (SysQuota::memory_limit_in_bytes() / TXN_HASH_INDEX_CACHE_DEFAULT_RATIO_DENOMINATOR)
+        .max(TXN_HASH_INDEX_CACHE_MIN_CAPACITY)
+}
+
+impl TxnHashIndexCache {
+    pub(crate) fn new(max_capacity: u64) -> Self {
+        let shards =
+            (SysQuota::cpu_cores_quota() as usize).max(1) * TXN_HASH_INDEX_CACHE_SHARDS_PER_CORE;
+        let estimated_items_capacity = (max_capacity
+            / (ESTIMATED_TXN_HASH_INDEX_SIZE + TXN_HASH_INDEX_CACHE_KEY_SIZE))
+            .max(64);
+        let opts = quick_cache::OptionsBuilder::new()
+            .shards(shards)
+            .weight_capacity(max_capacity)
+            .estimated_items_capacity(estimated_items_capacity as usize)
+            .build()
+            .unwrap();
+        let cache = quick_cache::sync::Cache::with_options(
+            opts,
+            TxnHashIndexCacheWeighter,
+            quick_cache::DefaultHashBuilder::default(),
+            quick_cache::sync::DefaultLifecycle::default(),
+        );
+        Self {
+            cache: Arc::new(cache),
+        }
+    }
+
+    fn get_or_insert_with(
+        &self,
+        file_id: u64,
+        offset: u32,
+        len: u32,
+        init: impl FnOnce() -> Result<Arc<TxnChunkHashIndex>>,
+    ) -> Result<(Arc<TxnChunkHashIndex>, CacheGetOutcome)> {
+        let key = TxnHashIndexCacheKey::new(file_id, offset, len);
+        match self.cache.get_value_or_guard(&key, None) {
+            GuardResult::Value(index) => Ok((index, CacheGetOutcome::Hit)),
+            GuardResult::Guard(placeholder) => {
+                let index = init()?;
+                let _ = placeholder.insert(index.clone());
+                Ok((index, CacheGetOutcome::Filled))
+            }
+            GuardResult::Timeout => unreachable!(),
+        }
+    }
+
+    pub fn weighted_size(&self) -> u64 {
+        self.cache.weight()
+    }
+
+    pub fn capacity(&self) -> u64 {
+        self.cache.capacity()
+    }
+
+    pub fn set_capacity(&self, max_capacity: u64) {
+        self.cache.set_capacity(max_capacity);
+    }
+}
 
 // Op values reference kvproto::kvrpcpb::Op.
 pub const OP_PUT: u8 = 0;
@@ -260,9 +382,7 @@ impl TxnFile {
     }
 
     pub fn expire_ttl_cache(&self) {
-        for chunk in &self.chunks {
-            chunk.hash_index.expire(0);
-        }
+        let _ = self;
     }
 
     /// Clones this txn file with a rebuilt transaction context derived from the
@@ -547,7 +667,16 @@ impl TxnChunk {
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Self> {
-        let inner = TxnChunkInner::new(file, cache, encryption_key)?;
+        Self::new_with_hash_index_cache(file, cache, encryption_key, TxnHashIndexCache::default())
+    }
+
+    pub fn new_with_hash_index_cache(
+        file: Arc<dyn File>,
+        cache: BlockCache,
+        encryption_key: Option<EncryptionKey>,
+        hash_index_cache: TxnHashIndexCache,
+    ) -> Result<Self> {
+        let inner = TxnChunkInner::new(file, cache, encryption_key, hash_index_cache)?;
         Ok(Self {
             inner: Arc::new(inner),
         })
@@ -653,7 +782,7 @@ pub struct TxnChunkInner {
     cache: BlockCache,
     footer: TxnChunkFooter,
     index: TxnChunkIndex,
-    hash_index: TtlCache<TxnChunkHashIndex>,
+    hash_index_cache: TxnHashIndexCache,
     inserts: u32,
     check_non_exists: u32,
     pessimistic_locks: u32,
@@ -737,6 +866,7 @@ impl TxnChunkInner {
         file: Arc<dyn File>,
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
+        hash_index_cache: TxnHashIndexCache,
     ) -> Result<Self> {
         let footer = Self::load_footer(&file)?;
         let idx_length = footer.hash_index_offset - footer.index_offset;
@@ -784,7 +914,7 @@ impl TxnChunkInner {
             cache,
             footer,
             index,
-            hash_index: TtlCache::default(),
+            hash_index_cache,
             check_non_exists,
             inserts,
             pessimistic_locks,
@@ -908,8 +1038,13 @@ impl TxnChunkInner {
     }
 
     fn load_hash_index(&self) -> Result<Arc<TxnChunkHashIndex>> {
-        self.hash_index
-            .get(|| -> Result<TxnChunkHashIndex> { self.init_hash_index() })
+        let offset = self.footer.hash_index_offset;
+        let len = self.footer.properties_offset - self.footer.hash_index_offset;
+        self.hash_index_cache
+            .get_or_insert_with(self.file.id(), offset, len, || {
+                Ok(Arc::new(self.init_hash_index()?))
+            })
+            .map(|(index, _)| index)
     }
 
     fn init_hash_index(&self) -> Result<TxnChunkHashIndex> {
