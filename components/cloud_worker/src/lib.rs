@@ -369,7 +369,17 @@ fn start_server_impl(
         Some(WORKER_MEMORY_LIMITER_CURRENT_USED.clone()),
     );
 
-    let strict_file_memory_quota_cap = config.strict_file_memory_quota.as_memory_size() as usize;
+    if let Some(quota) = config.strict_file_memory_quota {
+        let configured = quota.as_memory_size();
+        if configured > memory_limiter_cap {
+            warn!(
+                "strict-file-memory-quota exceeds the block-cache headroom; clamping";
+                "configured" => configured,
+                "headroom" => memory_limiter_cap,
+            );
+        }
+    }
+    let strict_file_memory_quota_cap = config.strict_file_memory_quota_cap() as usize;
     let strict_file_memory_quota_wait_timeout = config.strict_file_memory_quota_wait_timeout.0;
     let strict_file_memory_quota = Arc::new(tikv_util::memory::MemoryQuota::new(
         strict_file_memory_quota_cap,
@@ -993,7 +1003,11 @@ pub struct Config {
     /// These file types are expected to stay low-volume; sustained growth
     /// on that counter means they now contribute meaningful bytes and the
     /// quota no longer fully bounds total SST `Bytes` memory.
-    pub strict_file_memory_quota: AbsoluteOrPercentSize,
+    ///
+    /// `None` (the default) sizes the quota at `memory_upper_threshold` minus
+    /// `cop_block_cache_size`; an explicit value is clamped to that headroom.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strict_file_memory_quota: Option<AbsoluteOrPercentSize>,
     /// Max time a cop-worker SST download waits for the strict file memory
     /// quota to free before failing the request with HTTP 503 so TiKV
     /// retries elsewhere. Default 2 s is chosen as ~1–2 memory-quota
@@ -1078,7 +1092,7 @@ impl Default for Config {
             push_metrics_interval: ReadableDuration::secs(30),
             read_columnar: false,
             memory_upper_threshold: AbsoluteOrPercentSize::Percent(80.0),
-            strict_file_memory_quota: AbsoluteOrPercentSize::Percent(60.0),
+            strict_file_memory_quota: None,
             strict_file_memory_quota_wait_timeout: ReadableDuration::secs(2),
             local_gc: LocalGcConfig::default(),
             replication_worker: ReplicationWorkerConfig::default(),
@@ -1130,6 +1144,18 @@ impl Config {
                 .native_br
                 .restore_cache_for_decompressed_wal_chunks,
             ..Default::default()
+        }
+    }
+
+    /// Strict file quota cap in bytes (see `strict_file_memory_quota`).
+    pub fn strict_file_memory_quota_cap(&self) -> u64 {
+        let headroom = self
+            .memory_upper_threshold
+            .as_memory_size()
+            .saturating_sub(self.cop_block_cache_size.0);
+        match self.strict_file_memory_quota {
+            None => headroom,
+            Some(quota) => quota.as_memory_size().min(headroom),
         }
     }
 
@@ -1207,5 +1233,39 @@ mod tests {
         let toml = r#"cop-block-cache-size = "1GiB""#;
         let cfg: Config = toml::from_str(toml).unwrap();
         assert_eq!(cfg.cop_block_cache_size, ReadableSize::gb(1));
+    }
+
+    #[test]
+    fn test_strict_file_memory_quota_auto_default() {
+        // None derives the cap from the block-cache headroom.
+        let cfg = Config::default();
+        let total = SysQuota::memory_limit_in_bytes();
+        let upper = (total as f64 * 80.0 / 100.0) as u64;
+        let block = total * 2 / 10;
+        assert_eq!(cfg.strict_file_memory_quota_cap(), upper - block);
+    }
+
+    #[test]
+    fn test_strict_file_memory_quota_explicit_within_headroom() {
+        let toml = r#"
+            memory-upper-threshold = "10GiB"
+            cop-block-cache-size = "2GiB"
+            strict-file-memory-quota = "6GiB"
+        "#;
+        let cfg: Config = toml::from_str(toml).unwrap();
+        // headroom = 8GiB; 6GiB is within it and used as-is.
+        assert_eq!(cfg.strict_file_memory_quota_cap(), ReadableSize::gb(6).0);
+    }
+
+    #[test]
+    fn test_strict_file_memory_quota_explicit_clamped_to_headroom() {
+        let toml = r#"
+            memory-upper-threshold = "10GiB"
+            cop-block-cache-size = "3GiB"
+            strict-file-memory-quota = "9GiB"
+        "#;
+        let cfg: Config = toml::from_str(toml).unwrap();
+        // headroom = 7GiB; the 9GiB override is clamped down to 7GiB.
+        assert_eq!(cfg.strict_file_memory_quota_cap(), ReadableSize::gb(7).0);
     }
 }
