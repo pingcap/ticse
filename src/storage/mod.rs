@@ -54,6 +54,8 @@ pub mod kv;
 pub mod lock_manager;
 pub(crate) mod metrics;
 pub use metrics::SCHED_WRITE_FLOW_GAUGE;
+#[cfg(feature = "testexport")]
+pub use metrics::TXN_FILE_LOCK_REJECT_IN_NORMAL_PATH_COUNTER;
 pub mod mvcc;
 pub mod txn;
 
