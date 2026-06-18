@@ -512,10 +512,12 @@ impl Shard {
         let opts = dfs::Options::default().with_shard(cs.shard_id, cs.shard_ver);
         let mut msg_count = 0;
         for (&id, fm) in &ids {
-            if fm.is_schema_file() && ctx.schema_files.is_some() {
-                if let Some(schema_file) = ctx.schema_files.as_ref().unwrap().get(&id) {
-                    cs.set_schema_file(Some(schema_file.clone()));
-                    continue;
+            if fm.is_schema_file() {
+                if let Some(schema_files) = ctx.schema_files.as_ref() {
+                    if let Some(schema_file) = schema_files.get(&id) {
+                        cs.set_schema_file(Some(schema_file.clone()));
+                        continue;
+                    }
                 }
             }
             if write_cf_only && fm.get_cf() != WRITE_CF as i32 && fm.get_level() != 0 {
@@ -855,7 +857,7 @@ impl Shard {
     }
 
     pub(crate) fn gen_rand_schedule_del_range_time(&self) -> u64 {
-        let now = time::precise_time_ns();
+        let now = tikv_util::time::precise_time_ns();
         let delay = rand::thread_rng().gen_range(0..self.opt.max_del_range_delay.as_nanos() as u64);
         now + delay
     }
@@ -3894,7 +3896,7 @@ impl DeletePrefixes {
     }
 
     pub fn after_scheduled_time(&self) -> bool {
-        time::precise_time_ns() > self.schedule_at
+        tikv_util::time::precise_time_ns() > self.schedule_at
     }
 
     #[must_use]

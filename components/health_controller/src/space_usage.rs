@@ -110,7 +110,9 @@ impl DiskUsageChecker {
             if !self.separated_raft_mount_path || self.raft_almost_full_thd == 0 {
                 disk::DiskUsage::Normal
             } else {
-                let (_, raft_disk_avail) = match disk::get_disks_stats(&[self.raft_path.clone()]) {
+                let (_, raft_disk_avail) = match disk::get_disks_stats(std::slice::from_ref(
+                    &self.raft_path,
+                )) {
                     Err(e) => {
                         error!(
                             "get disk stat for raft engine failed";

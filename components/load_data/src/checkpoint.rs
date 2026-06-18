@@ -37,19 +37,14 @@ lazy_static::lazy_static! {
     static ref FILE_LOCK: Mutex<()> = Mutex::new(());
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, PartialOrd, Eq, Ord)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, PartialOrd, Eq, Ord)]
 pub enum LoadDataWorkerState {
+    #[default]
     InitTask = 0,
     AddingChunks = 20,
     BuildingSst = 60,
     IngestingSst = 90,
     IngestedSst = 100,
-}
-
-impl Default for LoadDataWorkerState {
-    fn default() -> Self {
-        Self::InitTask
-    }
 }
 
 impl LoadDataWorkerState {

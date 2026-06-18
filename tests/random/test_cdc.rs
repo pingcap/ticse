@@ -394,7 +394,7 @@ async fn connect_upstream_pool(case: &CdcKeyspaceCase) -> sqlx::MySqlPool {
     if !case.upstream_conn.password.is_empty() {
         opts = opts.password(&case.upstream_conn.password);
     }
-    opts.log_statements(log::LevelFilter::Info);
+    let opts = opts.log_statements(log::LevelFilter::Info);
     sqlx::mysql::MySqlPoolOptions::new()
         .max_connections(8)
         .connect_with(opts)

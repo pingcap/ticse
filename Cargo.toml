@@ -186,6 +186,7 @@ api_version = { workspace = true, features = ["testexport"] }
 cloud_server = { workspace = true, features = ["testexport"] }
 hyper-openssl = { workspace = true }
 kvengine = { workspace = true, features = ["testexport"] }
+matches = { workspace = true }
 panic_hook = { workspace = true }
 reqwest = { workspace = true }
 rstest = { workspace = true }
@@ -552,6 +553,7 @@ getset = { version = "0.1", default-features = true }
 glob = { version = "0.3", default-features = true }
 heck = { version = "0.3", default-features = true }
 hex = { version = "0.4.2", default-features = true }
+hmac = { version = "0.12", default-features = true }
 http = { version = "0.2.9", default-features = true }
 hyper = { version = "0.14.26", features = [
     "full",
@@ -564,15 +566,17 @@ itertools = { version = "0.10", default-features = true }
 jemalloc_pprof = { version = "0.8.2", features = [
     "flamegraph",
 ], default-features = true }
-k8s-openapi = { version = "0.18.0", features = [
+k8s-openapi = { version = "0.20.0", features = [
     "v1_26",
 ], default-features = true }
 keyed_priority_queue = { version = "0.4", default-features = true }
-kube = { version = "0.84.0", features = [
+kube = { version = "0.87.2", features = [
+    "client",
     "derive",
+    "openssl-tls",
     "runtime",
     "ws",
-], default-features = true }
+], default-features = false }
 lazy_static = { version = "1.5.0", default-features = true }
 libc = { version = "0.2", default-features = true }
 libfuzzer-sys = { version = "0.3.1", default-features = true }
@@ -644,7 +648,6 @@ rocksdb = { git = "https://github.com/tikv/rust-rocksdb.git", features = [
     "encryption",
 ], default-features = true }
 rstest = { version = "0.18", default-features = true }
-rust-crypto = { version = "^0.2", default-features = true }
 rust-ini = { version = "0.14.0", default-features = true }
 rustls = { version = "0.21.8", default-features = true }
 rustls-pemfile = { version = "1.0.3", default-features = true }
@@ -710,7 +713,7 @@ tikv-jemallocator = { version = "0.6.0", features = [
     "stats",
     "unprefixed_malloc_on_supported_platforms",
 ], default-features = true }
-time = { version = "0.1", default-features = true }
+time = { version = "0.2.23", default-features = true }
 tokio = { version = "=1.26.0", features = [
     "fs",
     "full",
