@@ -15,7 +15,7 @@ use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::native_br::{
     BackupItem, RestoreState,
     test_utils::NativeBrSvcClient,
-    v1x::{Backup, PackedBackupView, S3Override, TaskState},
+    v1x::{Backup, BackupStatusResponse, PackedBackupView, S3Override, TaskState},
 };
 use collections::HashMap;
 use fail::cfg_callback;
@@ -27,7 +27,7 @@ use kvproto::{
     metapb::StoreState::{Offline, Tombstone, Up},
 };
 use native_br::{
-    backup,
+    archive, backup,
     packing::CopiedPackedBackup,
     restore::RestoreConfig,
     restore_keyspace,
@@ -47,7 +47,7 @@ use test_cloud_server::{
     util::Mutation,
 };
 use test_pd_client::PdWrapper;
-use tikv::config::TikvConfig;
+use tikv::{config::TikvConfig, storage::mvcc::TimeStamp};
 use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration, info};
 use tokio::{
     runtime::Runtime,
@@ -799,6 +799,148 @@ fn test_native_br_service_x(
 
     fail::remove(mock_get_keyspace_fp);
     fail::remove(mock_get_keyspace_fp2);
+}
+
+#[test]
+fn test_backup_status_api_reports_auto_and_archived_backups() {
+    const KEYSPACE_ID: u32 = 1;
+    const DATA_LEN: usize = 32;
+    const VALUE_SIZE: usize = 64;
+    const RFENGINE_NOW_FP: &str = "rfengine::now_unix_millis";
+
+    let runtime = Runtime::new().unwrap();
+    let _enter = runtime.enter();
+
+    let day0 = Utc.with_ymd_and_hms(2030, 1, 1, 0, 0, 0).unwrap();
+    let day1 = day0 + chrono::Duration::days(1);
+    fail::cfg(
+        RFENGINE_NOW_FP,
+        &format!("return({})", day0.timestamp_millis()),
+    )
+    .unwrap();
+
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("t_");
+    oss.set_as_if_date(Some(day0));
+    let s3fs = new_dfs_from_config(dfs_config.clone());
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(3), |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.rfengine.lightweight_backup = true;
+    })
+    .pd(pd_wrapper)
+    .build();
+    let tikv_worker_id = alloc_node_id();
+    cluster.start_tikv_workers(vec![tikv_worker_id], TikvWorkerOptions::default());
+    cluster.wait_region_replicated(&[], 3);
+
+    let pd_client = cluster.get_pd_client();
+    let cluster_id = pd_client.get_cluster_id().unwrap();
+    let security_mgr = Arc::new(SecurityManager::default());
+    let br_cli =
+        NativeBrSvcClient::new(cluster_id, cluster.tikv_worker_endpoints(), security_mgr).unwrap();
+
+    let empty_status = block_on(br_cli.get_backup_status(None)).unwrap();
+    assert_eq!(
+        empty_status,
+        BackupStatusResponse {
+            last_archived_date: None,
+            first_auto_backup_time: None,
+            last_auto_backup_time: None,
+        }
+    );
+
+    let mut client = cluster.new_client();
+    client.split_keyspace(KEYSPACE_ID);
+    let i_to_key = i_to_keyspace_key(KEYSPACE_ID);
+    let backup_config = backup::BackupConfig {
+        dfs: dfs_config.clone(),
+        skip_keyspace_meta: true,
+        ..Default::default()
+    };
+
+    pd_client.set_tso(TimeStamp::compose(day0.timestamp_millis() as u64, 0));
+    client.put_kv(0..DATA_LEN, &i_to_key, random_value::<VALUE_SIZE>);
+    client.verify_data_with_ref_store();
+    let backup_ts0 = client.get_ts().into_inner();
+    let (backup_key0, backup_meta0) = backup::backup_cluster_with_ts(
+        backup_config.clone(),
+        backup::BackupType::Lightweight,
+        String::default(),
+        pd_client.as_ref(),
+        backup_ts0,
+        None,
+    )
+    .expect("backup day0");
+    assert_eq!(backup_meta0.backup_ts, backup_ts0);
+    for node_id in cluster.get_nodes() {
+        block_on(cluster.get_rfengine(node_id).upload_wal_chunk());
+    }
+
+    fail::cfg(
+        RFENGINE_NOW_FP,
+        &format!("return({})", day1.timestamp_millis()),
+    )
+    .unwrap();
+    pd_client.set_tso(TimeStamp::compose(day1.timestamp_millis() as u64, 0));
+    oss.set_as_if_date(Some(day1));
+    client.put_kv(
+        DATA_LEN..DATA_LEN * 2,
+        &i_to_key,
+        random_value::<VALUE_SIZE>,
+    );
+    client.verify_data_with_ref_store();
+    let backup_ts1 = client.get_ts().into_inner();
+    let (_, backup_meta1) = backup::backup_cluster_with_ts(
+        backup_config,
+        backup::BackupType::Lightweight,
+        String::default(),
+        pd_client.as_ref(),
+        backup_ts1,
+        None,
+    )
+    .expect("backup day1");
+    assert_eq!(backup_meta1.backup_ts, backup_ts1);
+    for node_id in cluster.get_nodes() {
+        block_on(cluster.get_rfengine(node_id).upload_wal_chunk());
+    }
+
+    let mut archive_config = archive::ArchiveConfig {
+        dfs: dfs_config.clone(),
+        max_archive_file_size: 1024 * 32,
+        dry_run: false,
+        ..Default::default()
+    };
+    archive_config.check_data_dir();
+    archive::archive_cluster_backup(
+        archive_config,
+        cluster.get_pd_client(),
+        s3fs.clone(),
+        day0.date_naive(),
+        day1.date_naive(),
+    )
+    .expect("archive day0 backup");
+    block_on(s3fs.delete_object(backup_key0.clone(), backup_key0.clone()))
+        .expect("delete archived day0 backup meta");
+
+    let backup_file_time = |backup_ts| {
+        backup::IncrementalBackupFile::from_backup_ts(backup_ts)
+            .created_at()
+            .to_owned()
+    };
+    let status = block_on(br_cli.get_backup_status(None)).unwrap();
+    assert_eq!(
+        status.first_auto_backup_time,
+        Some(backup_file_time(backup_ts1))
+    );
+    assert_eq!(status.last_archived_date, Some(day0.date_naive()));
+    assert_eq!(
+        status.last_auto_backup_time,
+        Some(backup_file_time(backup_ts1))
+    );
+
+    fail::remove(RFENGINE_NOW_FP);
+    cluster.stop();
+    oss.shutdown();
 }
 
 #[test]
