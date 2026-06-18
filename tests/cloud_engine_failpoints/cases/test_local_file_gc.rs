@@ -1,6 +1,14 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{thread, time::Duration};
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
+    time::Duration,
+};
 
 use security::SecurityConfig;
 use test_cloud_server::{
@@ -12,6 +20,7 @@ use test_cloud_server::{
 use test_pd_client::PdWrapper;
 use test_util::*;
 use tikv_util::config::{ReadableDuration, ReadableSize};
+use uuid::Uuid;
 
 use crate::cases::{i_to_key, i_to_keyspace_key, i_to_val};
 
@@ -602,4 +611,378 @@ fn test_no_pending_files_leak_when_abort_txn_file_apply() {
     );
     fail::remove("before_cleanup_unapplied_pending_files");
     oss.shutdown();
+}
+
+// Verifies GC tolerates NotFound when tmp SST is renamed to SST during metadata
+// check.
+//
+// T1: pause GC at before_gc_check_tmp_metadata and writer at
+//     before_rename_tmp_to_sst.
+// T2: unblock writer so tmp->sst completes before GC checks metadata.
+// T3: resume GC; it should handle NotFound and continue processing.
+#[test]
+fn test_gc_tmp_file_metadata_race() {
+    init_log_for_test();
+    let node_id = alloc_node_id();
+    let cluster = test_cloud_server::ServerCluster::new(vec![node_id], |_, cfg| {
+        cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(50);
+        cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(50);
+        cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
+    });
+
+    let mut client = cluster.new_client();
+    let gc_failed = Arc::new(AtomicBool::new(false));
+    fail::cfg_callback("gc_kv_files_failed", {
+        let gc_failed = gc_failed.clone();
+        move || {
+            gc_failed.store(true, Ordering::SeqCst);
+        }
+    })
+    .unwrap();
+
+    // T1: pause GC at metadata check and writer at rename.
+    fail::cfg("before_gc_check_tmp_metadata", "pause").unwrap();
+    fail::cfg("before_rename_tmp_to_sst", "pause").unwrap();
+
+    let writer_handle = thread::spawn(move || {
+        client.put_kv(0..200, i_to_key, i_to_val);
+    });
+    // Wait for writer to create tmp files before GC starts processing.
+    thread::sleep(Duration::from_millis(500));
+
+    // T2: unblock writer so tmp->sst completes before GC checks metadata.
+    fail::remove("before_rename_tmp_to_sst");
+    thread::sleep(Duration::from_millis(500));
+    // T3: resume GC; it should handle NotFound and continue processing.
+    fail::remove("before_gc_check_tmp_metadata");
+    thread::sleep(Duration::from_millis(500));
+
+    writer_handle
+        .join()
+        .expect("writer thread should not panic");
+    fail::remove("gc_kv_files_failed");
+    assert!(!gc_failed.load(Ordering::SeqCst), "GC should not fail");
+}
+
+// Verifies GC tolerates NotFound when tmp SST is deleted between metadata check
+// and removal.
+//
+// T1: pause GC at before_gc_remove_tmp_file and writer at
+//     before_rename_tmp_to_sst.
+// T2: unblock writer so tmp->sst completes and tmp files are removed.
+// T3: resume GC; it should handle NotFound and continue processing.
+#[test]
+fn test_gc_tmp_file_remove_race() {
+    init_log_for_test();
+    let node_id = alloc_node_id();
+    let cluster = test_cloud_server::ServerCluster::new(vec![node_id], |_, cfg| {
+        cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(50);
+        cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(50);
+        cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
+    });
+
+    let mut client = cluster.new_client();
+    let gc_failed = Arc::new(AtomicBool::new(false));
+    fail::cfg_callback("gc_kv_files_failed", {
+        let gc_failed = gc_failed.clone();
+        move || {
+            gc_failed.store(true, Ordering::SeqCst);
+        }
+    })
+    .unwrap();
+
+    // T1: pause GC at remove and writer at rename.
+    fail::cfg("before_gc_remove_tmp_file", "pause").unwrap();
+    fail::cfg("before_rename_tmp_to_sst", "pause").unwrap();
+
+    let writer_handle = thread::spawn(move || {
+        client.put_kv(0..200, i_to_key, i_to_val);
+    });
+    // Wait for tmp files to be created and GC to check metadata.
+    thread::sleep(Duration::from_millis(500));
+
+    // T2: unblock writer so tmp->sst completes and tmp files are removed.
+    fail::remove("before_rename_tmp_to_sst");
+    thread::sleep(Duration::from_millis(500));
+    // T3: resume GC; it should handle NotFound and continue processing.
+    fail::remove("before_gc_remove_tmp_file");
+    thread::sleep(Duration::from_millis(500));
+
+    writer_handle
+        .join()
+        .expect("writer thread should not panic");
+    fail::remove("gc_kv_files_failed");
+    assert!(!gc_failed.load(Ordering::SeqCst), "GC should not fail");
+}
+
+// Verifies GC tolerates NotFound when txn tmp files are renamed to txn during
+// metadata check.
+//
+// T1: pause GC at before_gc_check_txn_tmp_metadata and writer at
+//     before_rename_tmp_to_txn.
+// T2: unblock writer so tmp->txn completes before GC checks metadata.
+// T3: resume GC; it should handle NotFound and continue processing.
+#[test]
+fn test_gc_txn_tmp_metadata_race() {
+    init_log_for_test();
+    const KEYSPACE_ID: u32 = 10;
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+
+    let node_id = alloc_node_id();
+    let mut cluster = ServerClusterBuilder::new(vec![node_id], |_, cfg| {
+        cfg.dfs = dfs_config.clone();
+        cfg.raft_store.enable_inner_key_offset = true;
+        cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(100);
+        cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(50);
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(vec![alloc_node_id()], TikvWorkerOptions::default());
+    cluster.wait_region_replicated(&[], 1);
+
+    let mut client = cluster.new_client_opt(ClusterClientOptions {
+        txn_file_max_chunk_size: Some(1024),
+        ..Default::default()
+    });
+    client.split_keyspace(KEYSPACE_ID);
+    let gen_key = i_to_keyspace_key(KEYSPACE_ID);
+    let gc_failed = Arc::new(AtomicBool::new(false));
+    fail::cfg_callback("gc_kv_files_failed", {
+        let gc_failed = gc_failed.clone();
+        move || {
+            gc_failed.store(true, Ordering::SeqCst);
+        }
+    })
+    .unwrap();
+
+    // T1: pause GC at metadata check and writer at rename.
+    fail::cfg("before_gc_check_txn_tmp_metadata", "pause").unwrap();
+    fail::cfg("before_rename_tmp_to_txn", "pause").unwrap();
+
+    let writer_handle = thread::spawn(move || {
+        client
+            .try_put_kv(
+                0..100,
+                &gen_key,
+                |i: usize| format!("value_{:03}", i).into_bytes().repeat(3),
+                MutateOptions {
+                    commit_action: CommitAction::AsyncCommitSecondaryKeys(Duration::ZERO),
+                    write_method: TxnWriteMethod::FileBased,
+                    ..Default::default()
+                },
+            )
+            .expect("writer should succeed");
+    });
+    // Wait for txn tmp files to be generated before GC interleaves.
+    thread::sleep(Duration::from_millis(500));
+
+    // T2: unblock writer so tmp->txn completes before GC checks metadata.
+    fail::remove("before_rename_tmp_to_txn");
+    thread::sleep(Duration::from_millis(500));
+    // T3: resume GC; it should handle NotFound and continue processing.
+    fail::remove("before_gc_check_txn_tmp_metadata");
+    thread::sleep(Duration::from_millis(500));
+
+    writer_handle
+        .join()
+        .expect("writer thread should not panic");
+    fail::remove("gc_kv_files_failed");
+    assert!(!gc_failed.load(Ordering::SeqCst), "GC should not fail");
+    oss.shutdown();
+}
+
+// Verifies GC tolerates NotFound when txn tmp files are deleted between
+// metadata check and removal.
+//
+// T1: pause GC at before_gc_remove_txn_tmp_file and writer at
+//     before_rename_tmp_to_txn.
+// T2: unblock writer so tmp->txn completes and tmp files are removed.
+// T3: resume GC; it should handle NotFound and continue processing.
+#[test]
+fn test_gc_txn_tmp_remove_race() {
+    init_log_for_test();
+    const KEYSPACE_ID: u32 = 10;
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+
+    let node_id = alloc_node_id();
+    let mut cluster = ServerClusterBuilder::new(vec![node_id], |_, cfg| {
+        cfg.dfs = dfs_config.clone();
+        cfg.raft_store.enable_inner_key_offset = true;
+        cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(100);
+        cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(50);
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(vec![alloc_node_id()], TikvWorkerOptions::default());
+    cluster.wait_region_replicated(&[], 1);
+
+    let mut client = cluster.new_client_opt(ClusterClientOptions {
+        txn_file_max_chunk_size: Some(1024),
+        ..Default::default()
+    });
+    client.split_keyspace(KEYSPACE_ID);
+    let gen_key = i_to_keyspace_key(KEYSPACE_ID);
+    let gc_failed = Arc::new(AtomicBool::new(false));
+    fail::cfg_callback("gc_kv_files_failed", {
+        let gc_failed = gc_failed.clone();
+        move || {
+            gc_failed.store(true, Ordering::SeqCst);
+        }
+    })
+    .unwrap();
+    // T1: pause GC at remove and writer at rename.
+    fail::cfg("before_gc_check_txn_tmp_metadata", "pause").unwrap();
+    fail::cfg("before_gc_remove_txn_tmp_file", "pause").unwrap();
+    fail::cfg("before_rename_tmp_to_txn", "pause").unwrap();
+
+    let writer_handle = thread::spawn(move || {
+        client
+            .try_put_kv(
+                0..100,
+                &gen_key,
+                |i: usize| format!("value_{:03}", i).into_bytes().repeat(3),
+                MutateOptions {
+                    commit_action: CommitAction::AsyncCommitSecondaryKeys(Duration::ZERO),
+                    write_method: TxnWriteMethod::FileBased,
+                    ..Default::default()
+                },
+            )
+            .expect("writer should succeed");
+    });
+    // Wait for txn tmp files to exist and GC to check metadata.
+    thread::sleep(Duration::from_millis(500));
+
+    fail::remove("before_gc_check_txn_tmp_metadata");
+    thread::sleep(Duration::from_millis(500));
+    // T2: unblock writer so tmp->txn completes and tmp files are removed.
+    fail::remove("before_rename_tmp_to_txn");
+    thread::sleep(Duration::from_millis(500));
+    // T3: resume GC; it should handle NotFound and continue processing.
+    fail::remove("before_gc_remove_txn_tmp_file");
+    thread::sleep(Duration::from_millis(500));
+
+    writer_handle
+        .join()
+        .expect("writer thread should not panic");
+    fail::remove("gc_kv_files_failed");
+    assert!(!gc_failed.load(Ordering::SeqCst), "GC should not fail");
+    oss.shutdown();
+}
+
+// Verifies GC tolerates NotFound when importer file is deleted before metadata
+// check.
+//
+// T1: create old importer SST file and pause GC at
+//     before_gc_check_importer_metadata.
+// T2: another thread deletes the file while GC is blocked.
+// T3: resume GC; it should handle NotFound and continue processing.
+#[test]
+fn test_gc_importer_file_metadata_race() {
+    init_log_for_test();
+    let node_id = alloc_node_id();
+    let cluster = test_cloud_server::ServerCluster::new(vec![node_id], |_, cfg| {
+        cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(200);
+        cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(100);
+    });
+
+    let config = cluster.get_node_config(node_id);
+    let import_dir = Path::new(&config.storage.data_dir).join("import");
+    std::fs::create_dir_all(&import_dir).unwrap();
+
+    let gc_failed = Arc::new(AtomicBool::new(false));
+    fail::cfg_callback("gc_importer_files_failed", {
+        let gc_failed = gc_failed.clone();
+        move || {
+            gc_failed.store(true, Ordering::SeqCst);
+        }
+    })
+    .unwrap();
+
+    let uuid = Uuid::new_v4();
+    let file_name = format!("{}_{}_{}_{}_default.sst", uuid, 42, 1, 1);
+    let path_for_delete = import_dir.join(file_name);
+    // T1: create old importer SST file and pause GC at metadata check.
+    fail::cfg("before_gc_check_importer_metadata", "pause").unwrap();
+
+    std::fs::write(&path_for_delete, b"fake sst data").unwrap();
+    // Wait for file to become old enough (timeout 200ms) and GC to reach failpoint.
+    thread::sleep(Duration::from_millis(500));
+
+    // T2: another thread deletes the file while GC is blocked.
+    let path_for_delete_clone = path_for_delete.clone();
+    let delete_thread = thread::spawn(move || {
+        let _ = std::fs::remove_file(path_for_delete_clone);
+    });
+    thread::sleep(Duration::from_millis(500));
+    // T3: resume GC; it should handle NotFound and continue processing.
+    fail::remove("before_gc_check_importer_metadata");
+    thread::sleep(Duration::from_millis(500));
+
+    delete_thread
+        .join()
+        .expect("delete thread should not panic");
+    fail::remove("gc_importer_files_failed");
+    assert!(!gc_failed.load(Ordering::SeqCst), "GC should not fail");
+}
+
+// Verifies GC tolerates NotFound when importer file is deleted during delete
+// operation.
+//
+// T1: create old importer SST file and pause GC at
+//     before_gc_remove_importer_file (after metadata check).
+// T2: another thread deletes the file while GC is blocked.
+// T3: resume GC; delete_file should handle NotFound and continue processing.
+#[test]
+fn test_gc_importer_file_remove_race() {
+    init_log_for_test();
+    let node_id = alloc_node_id();
+    let cluster = test_cloud_server::ServerCluster::new(vec![node_id], |_, cfg| {
+        cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(200);
+        cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(100);
+    });
+
+    let config = cluster.get_node_config(node_id);
+    let import_dir = Path::new(&config.storage.data_dir).join("import");
+    std::fs::create_dir_all(&import_dir).unwrap();
+
+    let gc_failed = Arc::new(AtomicBool::new(false));
+    fail::cfg_callback("gc_importer_files_failed", {
+        let gc_failed = gc_failed.clone();
+        move || {
+            gc_failed.store(true, Ordering::SeqCst);
+        }
+    })
+    .unwrap();
+
+    let uuid = Uuid::new_v4();
+    let file_name = format!("{}_{}_{}_{}_default.sst", uuid, 42, 1, 1);
+    let path_for_delete = import_dir.join(file_name);
+    // T1: create old importer SST file and pause GC at remove (after metadata
+    // check).
+    fail::cfg("before_gc_remove_importer_file", "pause").unwrap();
+
+    std::fs::write(&path_for_delete, b"fake sst data").unwrap();
+    // Wait for file to become old enough (timeout 200ms) and GC to check metadata
+    // and reach failpoint.
+    thread::sleep(Duration::from_millis(500));
+
+    // T2: another thread deletes the file while GC is blocked.
+    // delete_file checks path.exists() first, but race between exists() and
+    // remove_file() can still cause NotFound, which should be handled gracefully.
+    let path_for_delete_clone = path_for_delete.clone();
+    let delete_thread = thread::spawn(move || {
+        let _ = std::fs::remove_file(path_for_delete_clone);
+    });
+    thread::sleep(Duration::from_millis(500));
+    // T3: resume GC; it should handle NotFound and continue processing.
+    fail::remove("before_gc_remove_importer_file");
+    thread::sleep(Duration::from_millis(500));
+
+    delete_thread
+        .join()
+        .expect("delete thread should not panic");
+    fail::remove("gc_importer_files_failed");
+    assert!(!gc_failed.load(Ordering::SeqCst), "GC should not fail");
 }
