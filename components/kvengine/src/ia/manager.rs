@@ -26,6 +26,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracker::with_tls_tracker;
 
 use crate::{
+    compaction::record_compaction_fetch_wait,
     dfs,
     dfs::{Dfs, FileType},
     ia::{
@@ -40,9 +41,9 @@ use crate::{
     },
     metrics::{
         ENGINE_IA_MAIN_QUEUE_CAPACITY, ENGINE_IA_MANAGER_SEGMENTS_MEMORY_CAPACITY,
-        ENGINE_IA_MANAGER_SEGMENTS_MEMORY_WAIT_DURATION, ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT,
-        ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS, ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM,
-        ENGINE_IA_SMALL_QUEUE_CAPACITY,
+        ENGINE_IA_MANAGER_SEGMENTS_MEMORY_WAIT_DURATION, ENGINE_IA_PREFETCH_HIT,
+        ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT, ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS,
+        ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM, ENGINE_IA_SMALL_QUEUE_CAPACITY,
     },
     table::{Error, Result, file::FdCache},
     try_some,
@@ -316,6 +317,8 @@ impl IaManager {
         let local_segment_memory_limiter =
             Arc::new(Semaphore::new(local_segment_memory_cap as usize));
 
+        // Read these fields before the struct literal moves `opts`.
+        let sync_read_sem = Arc::new(Semaphore::new(opts.sync_read_concurrency));
         let core = Arc::new(IaManagerCore {
             opts,
             fs,
@@ -335,7 +338,7 @@ impl IaManager {
             io_limiter,
             transition_limiter,
             last_persist_manifest_time: AtomicI64::new(Instant::now_coarse().second()),
-            sync_read_counter: Arc::new(()),
+            sync_read_sem,
         });
 
         let mgr = Self { core };
@@ -369,7 +372,13 @@ pub struct IaManagerCore {
 
     last_persist_manifest_time: AtomicI64,
 
-    sync_read_counter: Arc<()>,
+    /// Backs `acquire_sync_read`. Was an `Arc<()>` whose strong-count
+    /// served as a soft cap and returned `Err` once the cap was hit;
+    /// that fail-fast pushed the panic to whichever caller (e.g.
+    /// `iterator.rs:608` `assert!(self.err.is_none(), ...)`) was
+    /// unprepared to receive an error. A real semaphore blocks the
+    /// caller until a permit is free, restoring backpressure end to end.
+    sync_read_sem: Arc<Semaphore>,
 }
 
 impl IaManagerCore {
@@ -464,12 +473,20 @@ impl IaManagerCore {
             return Ok(());
         }
 
+        // Miss path: time the full wait so the per-compaction fetch_wait phase
+        // timer attributes IA backpressure to the merge phase that incurred it.
+        let miss_start = Instant::now();
         let data = {
             let _loading_guard = self.loading_segments.get_locked(ident).await;
 
             // Check cache again. Another thread may have filled the cache.
             if let Some(()) = self.read_segment_from_cache(ident, read_at)? {
                 collect_ia_remote_read_stats.hit();
+                record_compaction_fetch_wait(miss_start.saturating_elapsed());
+                // The first check missed but the second hit: another caller
+                // (typically the read-ahead prefetch) loaded this segment
+                // while we waited on the loading guard.
+                ENGINE_IA_PREFETCH_HIT.inc();
                 // Not necessary to remove ident from `loading_segments`, as there must be
                 // another concurrent request read the segment from remote.
                 return Ok(());
@@ -491,6 +508,7 @@ impl IaManagerCore {
         self.fifo.read(ident, false)?;
 
         read_at.read_from_segment_bytes(ident, &data);
+        record_compaction_fetch_wait(miss_start.saturating_elapsed());
         collect_ia_remote_read_stats.miss();
         Ok(())
     }
@@ -823,16 +841,25 @@ impl IaManagerCore {
         }
     }
 
-    pub(crate) fn acquire_sync_read(&self) -> Result<(Arc<()>, Duration)> {
+    /// Wait for a sync-read permit, then return it together with the
+    /// configured read timeout. The previous implementation used
+    /// `Arc::strong_count` as a soft cap and failed fast with
+    /// `"sync read limit exceeded"` once the cap was hit; callers
+    /// (`IaFile::read` → `read_block_from_file` → `next_version`)
+    /// translated that `Err` into a panic via `assert!`, defeating
+    /// the cap's purpose. Awaiting the semaphore queues the read
+    /// instead, giving compaction real backpressure.
+    pub(crate) async fn acquire_sync_read(&self) -> Result<(OwnedSemaphorePermit, Duration)> {
         if self.opts.disable_sync_read {
             return Err(Error::IaMgr("sync read disabled".to_string()));
         }
-        let guard = self.sync_read_counter.clone();
-        if Arc::strong_count(&guard) > self.opts.sync_read_concurrency + 1 {
-            Err(Error::IaMgr("sync read limit exceeded".to_string()))
-        } else {
-            Ok((guard, self.opts.sync_read_timeout))
-        }
+        let permit = self
+            .sync_read_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|err| Error::IaMgr(format!("acquire sync read permit: {:?}", err)))?;
+        Ok((permit, self.opts.sync_read_timeout))
     }
 
     pub fn update_io_rate_limits(

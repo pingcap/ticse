@@ -18,8 +18,9 @@ use hyper::{
     service::{make_service_fn, service_fn},
 };
 use kvengine::{
-    CURRENT_COMPACTOR_VERSION, CompactionCtx, CompactionRequest, CompactionType,
+    CURRENT_COMPACTOR_VERSION, CompactionCtx, CompactionRequest, CompactionType, FileMeta,
     INCOMPATIBLE_COMPACTOR_ERROR_CODE, IdAllocator, SnapAccess,
+    compaction::remote_compaction_can_use_ia,
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs,
     dfs::{DFS_REMOTE_CACHE_ADDR_HEADER, Dfs},
@@ -250,6 +251,23 @@ where
     }
 }
 
+/// Per-file size approximation used by the compaction memory budget.
+///
+/// `FileMeta` carries no `size` field on the wire (we deliberately avoid
+/// adding one because it would grow `ShardMeta` persistence). For L0 SST
+/// inputs we use the manifest-known `l0_size`; for L1+ SST and Blob
+/// inputs we use `table_meta_off`, which is the byte offset of the
+/// meta-tail region — so it understates the true file size by the
+/// meta-tail length (~0.1-0.5%). That is well within the worker's safety
+/// margin and is documented in the plan (§5).
+fn file_approximate_size(file_meta: &FileMeta) -> u64 {
+    if file_meta.is_l0_sst_with_size() {
+        file_meta.l0_size as u64
+    } else {
+        file_meta.table_meta_off as u64
+    }
+}
+
 async fn handle_compaction(
     ctx: Arc<Context>,
     req: Request<Body>,
@@ -360,8 +378,27 @@ async fn execute_remote_compaction(
         };
 
     let memory_limiter = ctx.memory_limiter.clone();
-    // The memory usage is 2x input size for both reading and writing.
-    let request_size = comp_req.input_size * 2;
+    // Memory budget per request:
+    // - Without IA: the worker loads each input file whole into an `InMemFile` and
+    //   writes a same-sized output buffer, so RAM ~= 2 * input_size.
+    // - With IA: inputs are read lazily through the IA segment cache, which has its
+    //   own global `mem-cap`. Accounting for them here would double-count, so the
+    //   per-request reservation models only the output buffer (~= input_size) plus
+    //   any non-IA input files (e.g. L0 SSTs whose `remote_compaction_can_use_ia`
+    //   returns false). When `input_files` is empty (legacy server with no IA
+    //   metadata) the IA branch collapses to `input_size * 2`.
+    let request_size = if ctx.ia_ctx.is_enabled() {
+        let ia_subtracted: u64 = comp_req
+            .input_files
+            .values()
+            .filter(|file_meta| remote_compaction_can_use_ia(file_meta))
+            .map(file_approximate_size)
+            .sum();
+        let non_ia_input = comp_req.input_size.saturating_sub(ia_subtracted);
+        comp_req.input_size.saturating_add(non_ia_input)
+    } else {
+        comp_req.input_size.saturating_mul(2)
+    };
     let mem_limiter_guard = match memory_limiter.acquire(request_size) {
         Ok(guard) => guard,
         Err(exceeded_size) => {
@@ -416,6 +453,7 @@ async fn execute_remote_compaction(
         for_restore: false,
         checksum_type,
         columnar_meta_cache: ctx.columnar_meta_cache.clone(),
+        ia_ctx: ctx.ia_ctx.clone(),
     };
 
     let task = thread_pool.spawn(tikv_util::init_task_local(async move {

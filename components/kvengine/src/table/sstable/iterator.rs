@@ -605,18 +605,28 @@ impl table::Iterator for TableIterator {
             return true;
         }
         self.err = self.seek_old_block().await;
-        assert!(
-            self.err.is_none(),
-            "failed to seek old-version block: err={:?}, table_id={}, key={:?}, b_pos={}, old_b_pos={}, bi.old_ver={}, old_bi.ver={}, old_bi.err={:?}",
-            self.err,
-            self.t.id(),
-            self.key(),
-            self.b_pos,
-            self.old_b_pos,
-            self.bi.old_ver,
-            self.old_bi.ver,
-            self.old_bi.err,
-        );
+        if self.err.is_some() {
+            // `seek_old_block` returning `Some(err)` used to be treated
+            // as impossible and asserted. Under V1 compaction-IA the
+            // underlying `IaFile` read can return a recoverable
+            // `IaMgr` error (DFS timeout, transition limiter, etc.);
+            // turning that into a panic crashed the worker. Surface
+            // the error to the caller (it sticks in `self.err` for
+            // post-loop inspection) and signal end-of-versions; the
+            // outer compaction job will fail with the same error and
+            // the server retries.
+            warn!("seek old-version block failed";
+                "err" => ?self.err,
+                "table_id" => self.t.id(),
+                "key" => ?self.key(),
+                "b_pos" => self.b_pos,
+                "old_b_pos" => self.old_b_pos,
+                "bi.old_ver" => self.bi.old_ver,
+                "old_bi.ver" => self.old_bi.ver,
+                "old_bi.err" => ?self.old_bi.err);
+            self.iter_state = IterState::OldVersioDone;
+            return false;
+        }
         true
     }
 

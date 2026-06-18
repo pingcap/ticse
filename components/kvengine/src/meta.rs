@@ -20,6 +20,7 @@ use kvenginepb::{
 };
 use protobuf::Message;
 use schema::schema::StorageClassSpec;
+use serde::{Deserialize, Serialize};
 use slog_global::*;
 use util::TxnFileRefExt as _;
 
@@ -2015,7 +2016,9 @@ impl BoundedDataSet for ShardMeta {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
 pub struct FileMeta {
     pub cf: i8,
     pub level: u8,
@@ -3914,5 +3917,42 @@ mod tests {
             None,
             "Non-Major Case 5: Should ignore overlap with columnar files"
         );
+    }
+
+    /// `FileMeta` is the RPC payload carried in
+    /// `CompactionRequest::input_files`; the worker dispatches IA based
+    /// on `cf` / `level` / `file_type` / `table_meta_off` decoded from
+    /// each entry. Round-trip ensures no field is silently lost on the
+    /// wire, including `Bytes` smallest/biggest (which depend on the
+    /// `bytes` crate's `serde` feature being enabled in the workspace
+    /// Cargo.toml).
+    #[test]
+    fn test_file_meta_json_round_trip() {
+        let original = FileMeta {
+            cf: 1,
+            level: 3,
+            file_type: FileType::Sst,
+            smallest: Bytes::from_static(b"smallest-key"),
+            biggest: Bytes::from_static(b"biggest-key"),
+            l0_size: 0,
+            table_meta_off: 12345,
+            snap_version: Some(SnapVersion::from(7u64)),
+        };
+        let json = serde_json::to_string(&original).unwrap();
+        let parsed: FileMeta = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.cf, original.cf);
+        assert_eq!(parsed.level, original.level);
+        assert_eq!(parsed.file_type, original.file_type);
+        assert_eq!(parsed.smallest, original.smallest);
+        assert_eq!(parsed.biggest, original.biggest);
+        assert_eq!(parsed.l0_size, original.l0_size);
+        assert_eq!(parsed.table_meta_off, original.table_meta_off);
+        assert_eq!(parsed.snap_version, original.snap_version);
+        // Default fallback (e.g. a partial JSON from a future field set
+        // missing some fields) must use the manual `impl Default`.
+        let partial: FileMeta = serde_json::from_str(r#"{"file-type":"Blob"}"#).unwrap();
+        assert_eq!(partial.file_type, FileType::Blob);
+        assert!(partial.smallest.is_empty());
+        assert!(partial.biggest.is_empty());
     }
 }

@@ -79,6 +79,19 @@ macro_rules! next_version_async {
     }};
 }
 
+/// Hybrid async dispatcher mirroring `Iterator::next_all_version`. The
+/// compaction-merge loops use this so that cache-hit reads stay on the
+/// sync fast path and only block-boundary fetches go through the async
+/// DFS path (no `block_in_place`, no `sync_read_concurrency` gate).
+#[macro_export]
+macro_rules! next_all_version_async {
+    ($expr:expr) => {{
+        if !next_version_async!($expr) {
+            next_async!($expr);
+        }
+    }};
+}
+
 #[maybe_async::async_trait]
 pub trait Iterator: Send {
     // next returns the next entry with different key on the latest version.
