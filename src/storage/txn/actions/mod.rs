@@ -24,6 +24,11 @@ use crate::storage::{
 
 fn reject_txn_file_lock(lock: &Lock, key: &Key) -> Result<()> {
     if lock.is_txn_file {
+        warn!(
+            "reject txn file lock in normal txn path";
+            "start_ts" => lock.ts,
+            "key" => ?key,
+        );
         TXN_FILE_LOCK_REJECT_IN_NORMAL_PATH_COUNTER.inc();
         return Err(ErrorInner::LockTypeNotMatch {
             start_ts: lock.ts,

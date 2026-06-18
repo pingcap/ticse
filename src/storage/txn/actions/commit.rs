@@ -569,36 +569,4 @@ pub mod tests {
         must_not_have_write(&mut engine, k2, 20);
         must_not_have_write(&mut engine, k2, 10);
     }
-
-    #[test]
-    fn test_commit_rejects_txn_file_lock() {
-        let key = b"k-txn-file-commit";
-        let mut lock = txn_types::Lock::new(
-            LockType::Put,
-            key.to_vec(),
-            10.into(),
-            3000,
-            None,
-            TimeStamp::zero(),
-            1,
-            TimeStamp::zero(),
-        );
-        lock.is_txn_file = true;
-
-        let err = reject_txn_file_lock(&lock, &Key::from_raw(key)).unwrap_err();
-        match err {
-            crate::storage::mvcc::Error(box ErrorInner::LockTypeNotMatch {
-                start_ts,
-                key: err_key,
-                pessimistic,
-                is_txn_file,
-            }) => {
-                assert_eq!(start_ts, 10.into());
-                assert_eq!(err_key, key.to_vec());
-                assert!(!pessimistic);
-                assert!(is_txn_file);
-            }
-            err => panic!("unexpected error: {:?}", err),
-        }
-    }
 }

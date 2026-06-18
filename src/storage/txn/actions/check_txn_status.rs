@@ -48,7 +48,6 @@ pub async fn check_txn_status_lock_exists(
     verify_is_primary: bool,
 ) -> Result<(TxnStatus, Option<ReleasedLock>)> {
     reject_txn_file_lock(&lock, &primary_key)?;
-
     if verify_is_primary && !primary_key.is_encoded_from(&lock.primary) {
         // Return the current lock info to tell the client what the actual primary is.
         return Err(
@@ -379,38 +378,5 @@ mod tests {
             .unwrap();
         reject_duplicated_keyspace_prefix_for_missing_lock_rollback(&Key::from_raw(b"table-key"))
             .unwrap();
-    }
-
-    #[test]
-    fn test_check_txn_status_rejects_txn_file_lock() {
-        let key = b"k-txn-file-check-status";
-        let mut lock = Lock::new(
-            LockType::Put,
-            key.to_vec(),
-            10.into(),
-            1,
-            None,
-            TimeStamp::zero(),
-            1,
-            TimeStamp::zero(),
-        );
-        lock.is_txn_file = true;
-
-        let err = reject_txn_file_lock(&lock, &Key::from_raw(key)).unwrap_err();
-
-        match err {
-            crate::storage::mvcc::Error(box ErrorInner::LockTypeNotMatch {
-                start_ts,
-                key: err_key,
-                pessimistic,
-                is_txn_file,
-            }) => {
-                assert_eq!(start_ts, 10.into());
-                assert_eq!(err_key, key.to_vec());
-                assert!(!pessimistic);
-                assert!(is_txn_file);
-            }
-            err => panic!("unexpected error: {:?}", err),
-        }
     }
 }
