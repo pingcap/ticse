@@ -1196,6 +1196,15 @@ impl ColumnBuffer {
         }
     }
 
+    pub fn total_byte_size(&self) -> u64 {
+        let offsets_size = if self.fixed_size == 0 {
+            (self.offsets.len() * std::mem::size_of::<u32>()) as u64
+        } else {
+            0
+        };
+        self.data_buf.len() as u64 + offsets_size + self.nulls.len() as u64
+    }
+
     // Used by proxy.
     pub fn col_id(&self) -> i32 {
         self.col_id
@@ -1999,6 +2008,14 @@ impl Block {
 
     pub fn length(&self) -> usize {
         self.handles.length()
+    }
+
+    pub fn total_byte_size(&self) -> u64 {
+        let mut size = self.handles.total_byte_size() + self.versions.total_byte_size();
+        for col in &self.columns {
+            size = size.saturating_add(col.total_byte_size());
+        }
+        size
     }
 
     pub fn get_handle_buf(&self) -> &ColumnBuffer {

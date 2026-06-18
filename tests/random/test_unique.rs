@@ -162,7 +162,7 @@ pub(crate) async fn run_unique_workload(
                     Ok(()) => {
                         if expect_conflict {
                             let mut conn = pool.acquire().await.unwrap();
-                            match list_rows(&mut conn).await {
+                            match list_rows(&mut *conn).await {
                                 Ok(rows) => {
                                     info!("{} unique workload list rows", tag; "rows" => ?rows);
                                 }
@@ -245,7 +245,7 @@ pub(crate) async fn run_unique_workload(
         let check = async {
             verify(&pool).await.context("verify")?;
             let mut conn = pool.acquire().await.unwrap();
-            let rows = list_rows(&mut conn).await.context("list")?;
+            let rows = list_rows(&mut *conn).await.context("list")?;
             info!("unique rows: {:?}", rows);
             Ok(())
         };
