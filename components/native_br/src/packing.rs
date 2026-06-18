@@ -25,7 +25,7 @@ use protobuf::Message;
 use rfenginepb::ClusterBackupMeta;
 use rfstore::store::PdIdAllocator;
 use security::SecurityConfig;
-use tempdir::TempDir;
+use tempfile::{Builder as TempDirBuilder, TempDir};
 use tikv_util::{box_err, box_try, config::ReadableSize, info, warn};
 use tokio::runtime::RuntimeFlavor;
 use txn_types::TimeStamp;
@@ -107,6 +107,8 @@ pub struct PackContext {
     cluster: BackupCluster,
     keyspace_meta: KeyspaceMeta,
     reporter: Arc<dyn ReportPackBackupStepTrait>,
+
+    _temp_dir: Option<TempDir>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -242,7 +244,7 @@ impl PackContext {
         let (work_path, _temp_dir) = match &config.data_dir {
             Some(path) => (path.clone(), None),
             None => {
-                let dir = box_try!(TempDir::new(WORKING_PATH_PREFIX));
+                let dir = box_try!(TempDirBuilder::new().prefix(WORKING_PATH_PREFIX).tempdir());
                 (dir.path().to_owned(), Some(dir))
             }
         };
@@ -320,6 +322,7 @@ impl PackContext {
             cluster,
             keyspace_meta,
             reporter: env.reporter,
+            _temp_dir: env._temp_dir,
         })
     }
 

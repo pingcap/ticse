@@ -244,7 +244,7 @@ pub fn execute_show_backup_list(args: ShowBackupListArgs) {
     } else {
         let start = NaiveDateTime::parse_from_str(&args.start, START_TIME_FORMAT)
             .expect("failed to parse start time");
-        DateTime::<Utc>::from_utc(start, Utc)
+        DateTime::<Utc>::from_naive_utc_and_offset(start, Utc)
     };
 
     let (backups, has_more) = rt

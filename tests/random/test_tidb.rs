@@ -36,7 +36,10 @@ use test_cloud_server::{
     try_wait_async,
 };
 use test_pd_client::PdWrapper;
-use tikv::{config::TikvConfig, server::config::GrpcCompressionType};
+use tikv::{
+    config::TikvConfig, server::config::GrpcCompressionType,
+    storage::TXN_FILE_LOCK_REJECT_IN_NORMAL_PATH_COUNTER,
+};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
@@ -898,7 +901,16 @@ pub(crate) async fn verify_cluster(
     if switches.ia_table_ratio > 0.0 {
         check_storage_class(cluster, tables, Duration::from_secs(240));
     }
-    assert_eq!(ENGINE_IA_SYNC_READ_COUNTER.get(), 0);
+    assert_eq!(
+        ENGINE_IA_SYNC_READ_COUNTER.get(),
+        0,
+        "unexpected IA sync reads"
+    );
+    assert_eq!(
+        TXN_FILE_LOCK_REJECT_IN_NORMAL_PATH_COUNTER.get(),
+        0,
+        "unexpected txn-file lock rejects on normal path"
+    );
 
     // Check statistics.
     // Check after verify data, to ensure that PD heartbeat have updated region
@@ -991,12 +1003,12 @@ async fn connect_tidb_impl(
     tidb_opts: ConnectTidbOptions,
 ) -> sqlx::MySqlPool {
     let params = get_tidb_conn_params(tc, keyspace_manager, keyspace_id);
-    let mut opts = sqlx::mysql::MySqlConnectOptions::new()
+    let opts = sqlx::mysql::MySqlConnectOptions::new()
         .host(&params.host)
         .port(params.port)
         .username(&params.user)
-        .database("test");
-    opts.log_statements(tidb_opts.statements_log_level)
+        .database("test")
+        .log_statements(tidb_opts.statements_log_level)
         .log_slow_statements(log::LevelFilter::Warn, Duration::from_secs(30));
     sqlx::mysql::MySqlPoolOptions::new()
         .max_connections(100)

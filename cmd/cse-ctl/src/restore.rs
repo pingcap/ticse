@@ -525,7 +525,7 @@ fn show_keyspace(ks: &KeyspaceMeta, indent: usize) {
 
     let created_at = NaiveDateTime::from_timestamp_opt(ks.created_at as i64, 0)
         .expect("parse keyspace.created_at failed");
-    let created_at = DateTime::<Utc>::from_utc(created_at, Utc);
+    let created_at = DateTime::<Utc>::from_naive_utc_and_offset(created_at, Utc);
     println!("{}created_at: {}", indent, created_at.to_rfc3339());
 
     println!("{}config:", indent);
