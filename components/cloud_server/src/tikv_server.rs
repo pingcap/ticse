@@ -1551,10 +1551,13 @@ impl TikvServer {
         kv_opts.compaction_tombs_ratio = conf.kvengine.compaction_tombs_ratio;
         kv_opts.compaction_tombs_count = conf.kvengine.compaction_tombs_count;
         kv_opts.set_compaction_tombs_ratio_per_file(conf.kvengine.compaction_tombs_ratio_per_file);
-        kv_opts.set_compaction_tombs_max_overlap_ratio_per_file(
-            conf.kvengine.compaction_tombs_max_overlap_ratio_per_file,
+        kv_opts.set_compaction_per_file_max_overlap_ratio(
+            conf.kvengine.compaction_per_file_max_overlap_ratio,
         );
         kv_opts.set_compaction_old_data_ratio(conf.kvengine.compaction_old_data_ratio);
+        kv_opts.set_compaction_old_data_ratio_per_file(
+            conf.kvengine.compaction_old_data_ratio_per_file,
+        );
         kv_opts.set_compaction_old_data_size(conf.kvengine.compaction_old_data_size.0);
         kv_opts.for_restore = for_restore;
 

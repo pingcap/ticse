@@ -19,9 +19,10 @@ use self::config::{
 };
 use crate::{
     config::{
-        DEFAULT_BASE_SIZE, DEFAULT_COMPACTION_OLD_DATA_RATIO, DEFAULT_COMPACTION_OLD_DATA_SIZE,
-        DEFAULT_COMPACTION_REQUEST_VERSION, DEFAULT_COMPACTION_TOMBS_COUNT,
-        DEFAULT_COMPACTION_TOMBS_MAX_OVERLAP_RATIO_PER_FILE, DEFAULT_COMPACTION_TOMBS_RATIO,
+        DEFAULT_BASE_SIZE, DEFAULT_COMPACTION_OLD_DATA_RATIO,
+        DEFAULT_COMPACTION_OLD_DATA_RATIO_PER_FILE, DEFAULT_COMPACTION_OLD_DATA_SIZE,
+        DEFAULT_COMPACTION_PER_FILE_MAX_OVERLAP_RATIO, DEFAULT_COMPACTION_REQUEST_VERSION,
+        DEFAULT_COMPACTION_TOMBS_COUNT, DEFAULT_COMPACTION_TOMBS_RATIO,
         DEFAULT_COMPACTION_TOMBS_RATIO_PER_FILE,
     },
     ia::util::IaConfig,
@@ -101,9 +102,13 @@ pub struct Options {
     /// Per-file tombs/entries ratio that triggers a tombstone-driven
     /// compaction. f64 bits in an atomic so online config can update it.
     compaction_tombs_ratio_per_file: AtomicU64,
-    /// Skip a candidate when its lower-level overlap exceeds this multiple
-    /// of its own size. f64 bits in an atomic so online config can update it.
-    compaction_tombs_max_overlap_ratio_per_file: AtomicU64,
+    /// Per-file old-version-data/size ratio that triggers an old-version-driven
+    /// compaction. f64 bits in an atomic so online config can update it.
+    compaction_old_data_ratio_per_file: AtomicU64,
+    /// Skip a per-file-GC candidate when its lower-level overlap exceeds this
+    /// multiple of its own size. f64 bits in an atomic so online config can
+    /// update it.
+    compaction_per_file_max_overlap_ratio: AtomicU64,
     compaction_old_data_ratio_bits: AtomicU64,
     compaction_old_data_size: AtomicU64,
 
@@ -165,8 +170,11 @@ impl Default for Options {
             compaction_tombs_ratio_per_file: AtomicU64::new(
                 DEFAULT_COMPACTION_TOMBS_RATIO_PER_FILE.to_bits(),
             ),
-            compaction_tombs_max_overlap_ratio_per_file: AtomicU64::new(
-                DEFAULT_COMPACTION_TOMBS_MAX_OVERLAP_RATIO_PER_FILE.to_bits(),
+            compaction_old_data_ratio_per_file: AtomicU64::new(
+                DEFAULT_COMPACTION_OLD_DATA_RATIO_PER_FILE.to_bits(),
+            ),
+            compaction_per_file_max_overlap_ratio: AtomicU64::new(
+                DEFAULT_COMPACTION_PER_FILE_MAX_OVERLAP_RATIO.to_bits(),
             ),
             compaction_old_data_ratio_bits: AtomicU64::new(
                 DEFAULT_COMPACTION_OLD_DATA_RATIO.to_bits(),
@@ -229,15 +237,27 @@ impl Options {
             .store(ratio.to_bits(), Ordering::Relaxed);
     }
 
-    pub fn compaction_tombs_max_overlap_ratio_per_file(&self) -> f64 {
+    pub fn compaction_old_data_ratio_per_file(&self) -> f64 {
         f64::from_bits(
-            self.compaction_tombs_max_overlap_ratio_per_file
+            self.compaction_old_data_ratio_per_file
                 .load(Ordering::Relaxed),
         )
     }
 
-    pub fn set_compaction_tombs_max_overlap_ratio_per_file(&self, ratio: f64) {
-        self.compaction_tombs_max_overlap_ratio_per_file
+    pub fn set_compaction_old_data_ratio_per_file(&self, ratio: f64) {
+        self.compaction_old_data_ratio_per_file
+            .store(ratio.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn compaction_per_file_max_overlap_ratio(&self) -> f64 {
+        f64::from_bits(
+            self.compaction_per_file_max_overlap_ratio
+                .load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn set_compaction_per_file_max_overlap_ratio(&self, ratio: f64) {
+        self.compaction_per_file_max_overlap_ratio
             .store(ratio.to_bits(), Ordering::Relaxed);
     }
 }

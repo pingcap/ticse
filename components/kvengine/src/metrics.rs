@@ -586,9 +586,9 @@ lazy_static! {
         "Total number of kvengine compaction with a label of compaction type triggered",
         &["type"]
     ).unwrap();
-    pub static ref ENGINE_TOMBSTONE_COMPACTION_TRIGGER_SKIP_COUNTER: IntCounterVec = register_int_counter_vec!(
-        "kv_engine_tombstone_compaction_trigger_skip_counter",
-        "Total number of file-level tombstone trigger checks that did not fire, by skip reason",
+    pub static ref ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_file_gc_compaction_trigger_skip_counter",
+        "Total number of file-level GC (tombstone/old-version) trigger checks that did not fire, by skip reason",
         &["reason"]
     ).unwrap();
     pub static ref ENGINE_TOMBSTONE_COMPACTION_TRIGGER_RATIO_HISTOGRAM: Histogram = register_histogram!(

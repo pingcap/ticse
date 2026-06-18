@@ -3398,44 +3398,62 @@ impl<'a> PeerMsgHandler<'a> {
             None
         };
         if let Some(reason) = skip_reason {
-            kvengine::metrics::ENGINE_TOMBSTONE_COMPACTION_TRIGGER_SKIP_COUNTER
+            kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
                 .with_label_values(&[reason])
                 .inc();
             return;
         }
         let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
-        // Deepest-first: L1+ accumulates tombstone sediment; L0 is drained
-        // by size-driven triggers anyway.
-        let set_result: Option<(_, _)> = if let Some((level, tombs_ratio)) =
-            shard.find_tombstone_candidate_level(gc_safe_point)
-        {
-            let set = shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio);
-            Some((set, tombs_ratio))
-        } else if let Some((tombstone_candidate_id, max_tombs_ratio)) =
-            shard.find_tombstone_candidate_l0(gc_safe_point)
-        {
-            let set = shard
-                .try_set_tombstone_triggered_l0_priority(tombstone_candidate_id, max_tombs_ratio);
-            Some((set, max_tombs_ratio))
-        } else {
-            None
-        };
-        let Some((set, tombs_ratio)) = set_result else {
-            kvengine::metrics::ENGINE_TOMBSTONE_COMPACTION_TRIGGER_SKIP_COUNTER
+        // Tombstone first, then old-version; within a driver deepest-first
+        // (L1+ accumulates sediment; L0 is drained by size-driven triggers).
+        let mut fired = false;
+        for driver in [
+            kvengine::FileGcDriver::Tombstone,
+            kvengine::FileGcDriver::OldVersion,
+        ] {
+            let found = if let Some((level, ratio)) =
+                shard.find_file_gc_candidate_level(gc_safe_point, driver)
+            {
+                Some((
+                    shard.try_set_file_gc_triggered_l1_plus_priority(level, ratio, driver),
+                    ratio,
+                ))
+            } else if let Some((candidate_id, ratio)) =
+                shard.find_file_gc_candidate_l0(gc_safe_point, driver)
+            {
+                Some((
+                    shard.try_set_file_gc_triggered_l0_priority(candidate_id, ratio, driver),
+                    ratio,
+                ))
+            } else {
+                None
+            };
+            let Some((set, ratio)) = found else {
+                continue;
+            };
+            if !set {
+                // Another op owns the priority slot; bail the whole tick
+                // instead of trying the next driver.
+                kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
+                    .with_label_values(&["priority_busy"])
+                    .inc();
+                return;
+            }
+            if driver == kvengine::FileGcDriver::Tombstone {
+                kvengine::metrics::ENGINE_TOMBSTONE_COMPACTION_TRIGGER_RATIO_HISTOGRAM
+                    .observe(ratio);
+            }
+            // The trigger counter is bumped at Engine::compact dispatch;
+            // bumping here would double-count.
+            kv.trigger_compact(shard.id_ver());
+            fired = true;
+            break;
+        }
+        if !fired {
+            kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
                 .with_label_values(&["no_candidate"])
                 .inc();
-            return;
-        };
-        if !set {
-            kvengine::metrics::ENGINE_TOMBSTONE_COMPACTION_TRIGGER_SKIP_COUNTER
-                .with_label_values(&["priority_busy"])
-                .inc();
-            return;
         }
-        kvengine::metrics::ENGINE_TOMBSTONE_COMPACTION_TRIGGER_RATIO_HISTOGRAM.observe(tombs_ratio);
-        // The trigger counter is bumped at Engine::compact dispatch;
-        // bumping here would double-count.
-        kv.trigger_compact(shard.id_ver());
     }
 
     fn maybe_destroy(&mut self) {

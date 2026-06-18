@@ -1040,47 +1040,46 @@ impl Engine {
             FallbackLocalCompactorDisabled
         )));
         match shard.get_compaction_priority() {
-            Some(CompactionPriority::L0 {
-                tombstone_candidate,
-                ..
-            }) => {
-                let label = if tombstone_candidate.is_some() {
-                    "l0_tombstone"
-                } else {
-                    "l0"
+            Some(CompactionPriority::L0 { file_candidate, .. }) => {
+                let label = match file_candidate {
+                    Some((_, FileGcDriver::Tombstone)) => "l0_tombstone",
+                    Some((_, FileGcDriver::OldVersion)) => "l0_old_version",
+                    None => "l0",
                 };
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[label])
                     .inc();
-                self.trigger_l0_compaction(&shard, tombstone_candidate)
+                self.trigger_l0_compaction(&shard, file_candidate.map(|(id, _)| id))
                     .await
             }
             Some(CompactionPriority::L1Plus {
                 cf,
                 level,
-                is_tombstone_driven,
+                file_driver,
                 ..
             }) => {
-                let label = if is_tombstone_driven {
-                    let last_level = shard
-                        .get_data()
-                        .get_cf(cf as usize)
-                        .levels
-                        .last()
-                        .unwrap()
-                        .level;
-                    if level == last_level {
-                        "l1_plus_tombstone_inplace"
-                    } else {
-                        "l1_plus_tombstone"
+                let label = match file_driver {
+                    Some(driver) => {
+                        let last_level = shard
+                            .get_data()
+                            .get_cf(cf as usize)
+                            .levels
+                            .last()
+                            .unwrap()
+                            .level;
+                        match (driver, level == last_level) {
+                            (FileGcDriver::Tombstone, true) => "l1_plus_tombstone_inplace",
+                            (FileGcDriver::Tombstone, false) => "l1_plus_tombstone",
+                            (FileGcDriver::OldVersion, true) => "l1_plus_old_version_inplace",
+                            (FileGcDriver::OldVersion, false) => "l1_plus_old_version",
+                        }
                     }
-                } else {
-                    "l1_plus"
+                    None => "l1_plus",
                 };
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[label])
                     .inc();
-                self.trigger_l1_plus_compaction(&shard, cf, level, is_tombstone_driven)
+                self.trigger_l1_plus_compaction(&shard, cf, level, file_driver)
                     .await
             }
             Some(CompactionPriority::Major { is_manual, .. }) => {
@@ -1856,30 +1855,26 @@ impl Engine {
         Ok(Some(cs))
     }
 
-    /// Pick the L0 input set for a tombstone-driven L0 compaction: the
+    /// Pick the L0 input set for a per-file-GC-driven L0 compaction: the
     /// candidate's transitive overlap set.
-    /// Returns older-first indices, or `None` if the tombstone candidate
+    /// Returns older-first indices, or `None` if the candidate
     /// disappeared, is unconverted, or an unconverted L0 overlaps the
     /// set (race-safe; a later tick retries after conversion).
-    pub(crate) fn pick_tombstone_l0_input_indices(
+    pub(crate) fn pick_candidate_l0_input_indices(
         data: &ShardData,
-        tombstone_candidate_id: u64,
+        candidate_id: u64,
         unconverted_l0s: &HashSet<u64>,
         tag: ShardTag,
     ) -> Option<Vec<usize>> {
-        let tombstone_candidate_idx = data
-            .l0_tbls
-            .iter()
-            .position(|l| l.id() == tombstone_candidate_id)?;
-        if unconverted_l0s.contains(&tombstone_candidate_id) {
+        let candidate_idx = data.l0_tbls.iter().position(|l| l.id() == candidate_id)?;
+        if unconverted_l0s.contains(&candidate_id) {
             info!(
-                "{} tombstone L0 candidate {} is unconverted, skip",
-                tag, tombstone_candidate_id
+                "{} per-file-gc L0 candidate {} is unconverted, skip",
+                tag, candidate_id
             );
             return None;
         }
-        let in_set =
-            Self::l0_transitive_overlap_set(data, tombstone_candidate_idx, unconverted_l0s, tag)?;
+        let in_set = Self::l0_transitive_overlap_set(data, candidate_idx, unconverted_l0s, tag)?;
         // Older tables must be compacted to L1 first.
         let mut indices: Vec<usize> = in_set.into_iter().collect();
         indices.sort_unstable();
@@ -1893,14 +1888,14 @@ impl Engine {
     /// before the compacted output.
     fn l0_transitive_overlap_set(
         data: &ShardData,
-        tombstone_candidate_idx: usize,
+        candidate_idx: usize,
         unconverted_l0s: &HashSet<u64>,
         tag: ShardTag,
     ) -> Option<HashSet<usize>> {
         let mut in_set: HashSet<usize> = HashSet::new();
-        in_set.insert(tombstone_candidate_idx);
-        let mut lo: Vec<u8> = (*data.l0_tbls[tombstone_candidate_idx].smallest()).to_vec();
-        let mut hi: Vec<u8> = (*data.l0_tbls[tombstone_candidate_idx].biggest()).to_vec();
+        in_set.insert(candidate_idx);
+        let mut lo: Vec<u8> = (*data.l0_tbls[candidate_idx].smallest()).to_vec();
+        let mut hi: Vec<u8> = (*data.l0_tbls[candidate_idx].biggest()).to_vec();
         loop {
             let mut added = false;
             for (i, l0) in data.l0_tbls.iter().enumerate() {
@@ -1914,7 +1909,7 @@ impl Engine {
                 }
                 if unconverted_l0s.contains(&l0.id()) {
                     info!(
-                        "{} unconverted L0 {} overlaps tombstone overlap set, defer until converted",
+                        "{} unconverted L0 {} overlaps candidate overlap set, defer until converted",
                         tag,
                         l0.id(),
                     );
@@ -1936,21 +1931,16 @@ impl Engine {
         Some(in_set)
     }
 
-    /// Decide which L0 tables to compact: candidate-scoped for tombstone-driven
+    /// Decide which L0 tables to compact: candidate-scoped for per-file-GC
     /// triggers, otherwise the existing all-L0 path.
     fn select_l0_input_indices(
         data: &ShardData,
-        tombstone_candidate: Option<u64>,
+        candidate: Option<u64>,
         unconverted_l0s: &HashSet<u64>,
         tag: ShardTag,
     ) -> Option<Vec<usize>> {
-        if let Some(tombstone_candidate_id) = tombstone_candidate {
-            return Self::pick_tombstone_l0_input_indices(
-                data,
-                tombstone_candidate_id,
-                unconverted_l0s,
-                tag,
-            );
+        if let Some(candidate_id) = candidate {
+            return Self::pick_candidate_l0_input_indices(data, candidate_id, unconverted_l0s, tag);
         }
         // Reversely iterate to ensure that older tables are compacted to L1 first.
         // When any L0 table will not be compacted, we should stop the iteration.
@@ -1982,7 +1972,7 @@ impl Engine {
     pub(crate) async fn trigger_l0_compaction(
         &self,
         shard: &Shard,
-        tombstone_candidate: Option<u64>,
+        candidate: Option<u64>,
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
@@ -1994,8 +1984,8 @@ impl Engine {
             // Without the move the L0->L1 compaction keeps every tombstone
             // (l0_compact hardcodes keep_latest_obsolete_tombstone); after
             // the move the deeper L1Plus compactions drop them.
-            let candidate_moved = tombstone_candidate
-                .is_none_or(|id| res.get_compaction().get_top_deletes().contains(&id));
+            let candidate_moved =
+                candidate.is_none_or(|id| res.get_compaction().get_top_deletes().contains(&id));
             if candidate_moved {
                 info!("{} move down l0", tag);
                 return Some(Ok(res));
@@ -2006,7 +1996,7 @@ impl Engine {
         }
         let unconverted_l0s: HashSet<u64> = data.get_unconverted_l0s().iter().cloned().collect();
         let l0_input_indices =
-            Self::select_l0_input_indices(&data, tombstone_candidate, &unconverted_l0s, tag)?;
+            Self::select_l0_input_indices(&data, candidate, &unconverted_l0s, tag)?;
 
         let mut req = self.new_compact_request_with_shard(shard);
         let mut l0_tbls: Vec<u64> = Vec::with_capacity(l0_input_indices.len());
@@ -2159,7 +2149,7 @@ impl Engine {
         shard: &Shard,
         cf: isize,
         level: usize,
-        is_tombstone_driven: bool,
+        file_driver: Option<FileGcDriver>,
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
@@ -2169,7 +2159,7 @@ impl Engine {
         // the pick runs against an empty lower set and the request routes
         // the picked files through the bottom slot (see the encoding below).
         let is_last_level_inplace = level == last_level;
-        if is_last_level_inplace && !is_tombstone_driven {
+        if is_last_level_inplace && file_driver.is_none() {
             // Size-driven priorities never target the last level; bail
             // instead of indexing past the level vector.
             error!("{} skip size-driven L{} CF{} at last level", tag, level, cf);
@@ -2200,22 +2190,23 @@ impl Engine {
 
         // Fork on trigger source so the size-driven pick keeps its
         // max-ratio semantics; the shared expansion runs for both.
-        let mut pick = if is_tombstone_driven {
-            self.pick_tombstone_l1_plus_input(
+        let mut pick = if let Some(driver) = file_driver {
+            self.pick_file_gc_l1_plus_input(
                 shard,
                 &upper_level_candidates,
                 lower_tables,
                 tag,
                 cf,
                 level,
+                driver,
             )?
         } else {
             Self::pick_max_ratio_l1_plus_input(&upper_level_candidates, lower_tables, tag)?
         };
-        let trigger_kind = if is_tombstone_driven {
-            "tombstone"
-        } else {
-            "size"
+        let trigger_kind = match file_driver {
+            Some(FileGcDriver::Tombstone) => "tombstone",
+            Some(FileGcDriver::OldVersion) => "old_version",
+            None => "size",
         };
         // Skip the expansion for the in-place pick: with no lower tables its
         // ratio test degenerates and would swallow the whole level. One
@@ -2223,8 +2214,8 @@ impl Engine {
         if !is_last_level_inplace {
             Self::expand_l1_plus_input(&mut pick, &upper_level_candidates, lower_tables);
         }
-        if is_tombstone_driven {
-            Self::check_tombstone_pick_boundary_keys(&pick, &upper_level_candidates, tag);
+        if file_driver.is_some() {
+            Self::check_file_gc_pick_boundary_keys(&pick, &upper_level_candidates, tag);
         }
         let L1PlusInputPick {
             upper_left_idx,
@@ -2243,16 +2234,16 @@ impl Engine {
             .iter()
             .map(|t| t.id())
             .collect();
-        // A tombstone-driven pick above `last_level - 1` takes the
+        // A per-file-GC pick above `last_level - 1` takes the
         // metadata-only move-down: the moved file stays inside the tick's
         // scan range and is re-picked one level lower on the next trigger.
         // From `last_level - 1` down, move-down would only defer the drop
         // to a later last-level in-place rewrite, so rewrite right away to
-        // drop the tombstones in one pass.
-        let tombstone_move_down_allowed = level + 1 < last_level;
+        // drop the reclaimable data in one pass.
+        let move_down_allowed = level + 1 < last_level;
         if lower_level_table_ids.is_empty()
             && cf as usize == WRITE_CF
-            && (!is_tombstone_driven || tombstone_move_down_allowed)
+            && (file_driver.is_none() || move_down_allowed)
         {
             info!("move down L{} CF{} for {}", level, cf, tag);
             // Move down. only write CF benefits from this optimization.
@@ -2336,11 +2327,11 @@ impl Engine {
         upper_size as f64 / lower_size as f64
     }
 
-    /// Tombstone-candidate pick for L1Plus. Re-checks the
-    /// `find_tombstone_candidate_level` gates because the candidate may have
+    /// Per-file-GC candidate pick for L1Plus. Re-checks the
+    /// `find_file_gc_candidate_level` gates because the candidate may have
     /// been compacted away between tick and pick; on miss returns `None`
     /// instead of falling through to a low-value size pick.
-    fn pick_tombstone_l1_plus_input(
+    fn pick_file_gc_l1_plus_input(
         &self,
         shard: &Shard,
         candidates: &[sstable::SsTable],
@@ -2348,61 +2339,59 @@ impl Engine {
         tag: ShardTag,
         cf: isize,
         level: usize,
+        driver: FileGcDriver,
     ) -> Option<L1PlusInputPick> {
         let gc_safe_point = self.get_gc_safe_point(shard.keyspace_id).into_inner();
-        let ratio_threshold = self.opts.compaction_tombs_ratio_per_file();
-        let max_overlap_ratio = self.opts.compaction_tombs_max_overlap_ratio_per_file();
+        let ratio_threshold = file_gc_ratio_threshold(&self.opts, driver);
+        let max_overlap_ratio = self.opts.compaction_per_file_max_overlap_ratio();
         let mut best_idx: Option<usize> = None;
         let mut best_ratio = 0.0_f64;
         for (i, tbl) in candidates.iter().enumerate() {
             if tbl.max_ts > gc_safe_point {
                 continue;
             }
-            let entries = tbl.entries as u64;
-            if entries == 0 {
+            let Some(ratio) = sstable_file_gc_ratio(tbl, driver) else {
+                continue;
+            };
+            if ratio < ratio_threshold {
                 continue;
             }
-            let tombs_ratio = tbl.tombs as f64 / entries as f64;
-            if tombs_ratio < ratio_threshold {
-                continue;
-            }
-            let tombstone_candidate_size = tbl.size();
-            if tombstone_candidate_size == 0 {
+            let candidate_size = tbl.size();
+            if candidate_size == 0 {
                 continue;
             }
             let (left, right) = tbl.data_bound().get_overlap_data_sets(lower_tables);
             let overlap_size: u64 = lower_tables[left..right].iter().map(|t| t.size()).sum();
-            if (overlap_size as f64 / tombstone_candidate_size as f64) > max_overlap_ratio {
+            if (overlap_size as f64 / candidate_size as f64) > max_overlap_ratio {
                 continue;
             }
-            if tombs_ratio > best_ratio {
-                best_ratio = tombs_ratio;
+            if ratio > best_ratio {
+                best_ratio = ratio;
                 best_idx = Some(i);
             }
         }
-        let Some(tombstone_candidate_idx) = best_idx else {
+        let Some(candidate_idx) = best_idx else {
             debug!(
-                "{} tombstone candidate disappeared between tick and pick L{} CF{}",
+                "{} file-gc candidate disappeared between tick and pick L{} CF{}",
                 tag, level, cf;
                 "candidate_count" => candidates.len(),
             );
             return None;
         };
-        let tbl = &candidates[tombstone_candidate_idx];
+        let tbl = &candidates[candidate_idx];
         let (left, right) = tbl.data_bound().get_overlap_data_sets(lower_tables);
         let upper_size = tbl.size();
         let lower_size = Self::sum_tbl_size(&lower_tables[left..right]);
         debug!(
-            "{} pick tombstone candidate L{} CF{}",
+            "{} pick file-gc candidate L{} CF{}",
             tag, level, cf;
-            "tombstone_candidate_id" => tbl.id(),
-            "tombs" => tbl.tombs,
-            "entries" => tbl.entries,
-            "tombs_ratio" => best_ratio,
+            "candidate_id" => tbl.id(),
+            "driver" => ?driver,
+            "ratio" => best_ratio,
         );
         Some(L1PlusInputPick {
-            upper_left_idx: tombstone_candidate_idx,
-            upper_right_idx: tombstone_candidate_idx + 1,
+            upper_left_idx: candidate_idx,
+            upper_right_idx: candidate_idx + 1,
             upper_size,
             lower_left_idx: left,
             lower_right_idx: right,
@@ -2502,12 +2491,12 @@ impl Engine {
     }
 
     /// Guard against a layout no producer creates: one user key split across
-    /// two adjacent same-level files. Dropping the picked tombstone while a
-    /// neighbor keeps an older PUT of that key would resurrect the deleted key.
+    /// two adjacent same-level files. Dropping the picked file's reclaimable
+    /// data while a neighbor keeps an older PUT of that key would resurrect it.
     /// Flush, compaction, Import and Load Data never split a key across files;
     /// the lone size-based cutter, build_ingest_files (legacy BR restore), is
     /// fed one version per key, so it has nothing to split.
-    fn check_tombstone_pick_boundary_keys(
+    fn check_file_gc_pick_boundary_keys(
         pick: &L1PlusInputPick,
         candidates: &[sstable::SsTable],
         tag: ShardTag,
@@ -2517,7 +2506,7 @@ impl Engine {
                 == candidates[pick.upper_left_idx].smallest()
         {
             panic!(
-                "[{}] user key spans files {} and {} at the tombstone pick boundary",
+                "[{}] user key spans files {} and {} at the file-gc pick boundary",
                 tag,
                 candidates[pick.upper_left_idx - 1].id(),
                 candidates[pick.upper_left_idx].id(),
@@ -2528,7 +2517,7 @@ impl Engine {
                 == candidates[pick.upper_right_idx].smallest()
         {
             panic!(
-                "[{}] user key spans files {} and {} at the tombstone pick boundary",
+                "[{}] user key spans files {} and {} at the file-gc pick boundary",
                 tag,
                 candidates[pick.upper_right_idx - 1].id(),
                 candidates[pick.upper_right_idx].id(),
@@ -3805,23 +3794,71 @@ struct L1PlusInputPick {
     ratio: f64,
 }
 
+/// Why a per-file GC compaction was triggered. Drives the candidate picker's
+/// scoring; the execution path is identical for both drivers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum FileGcDriver {
+    Tombstone,
+    OldVersion,
+}
+
+/// Per-file reclaimable ratio of an L1+ SSTable for `driver`. `None` when the
+/// denominator is zero, which also folds in the divide-by-zero guard.
+pub(crate) fn sstable_file_gc_ratio(tbl: &SsTable, driver: FileGcDriver) -> Option<f64> {
+    match driver {
+        FileGcDriver::Tombstone => {
+            let entries = tbl.entries as u64;
+            (entries != 0).then(|| tbl.tombs as f64 / entries as f64)
+        }
+        FileGcDriver::OldVersion => {
+            let size = tbl.size();
+            (size != 0).then(|| tbl.old_data_size() as f64 / size as f64)
+        }
+    }
+}
+
+/// Per-file reclaimable ratio of an L0 file for `driver`. The OldVersion
+/// denominator is the whole-file size (all CFs) while the numerator is the
+/// WRITE_CF old-data bytes: a conservative under-estimate that can only
+/// under-trigger, never over-trigger.
+pub(crate) fn l0_file_gc_ratio(tbl: &sstable::L0Table, driver: FileGcDriver) -> Option<f64> {
+    match driver {
+        FileGcDriver::Tombstone => {
+            let entries = tbl.entries_write_cf();
+            (entries != 0).then(|| tbl.tombs() as f64 / entries as f64)
+        }
+        FileGcDriver::OldVersion => {
+            let size = tbl.size();
+            (size != 0).then(|| tbl.old_data_size() as f64 / size as f64)
+        }
+    }
+}
+
+/// The configured per-file ratio threshold for `driver`.
+pub(crate) fn file_gc_ratio_threshold(opts: &Options, driver: FileGcDriver) -> f64 {
+    match driver {
+        FileGcDriver::Tombstone => opts.compaction_tombs_ratio_per_file(),
+        FileGcDriver::OldVersion => opts.compaction_old_data_ratio_per_file(),
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum CompactionPriority {
     L0 {
         score: f64,
-        /// ID of the tombstone candidate L0 file the picker scopes input from.
-        /// `None` runs the existing all-L0 path.
+        /// Candidate L0 file the picker scopes input from, with the driver that
+        /// selected it. `None` runs the existing all-L0 path.
         #[serde(default)]
-        tombstone_candidate: Option<u64>,
+        file_candidate: Option<(u64, FileGcDriver)>,
     },
     L1Plus {
         cf: isize,
         score: f64,
         level: usize,
-        /// True when set by the tombstone tick: the picker runs the
-        /// tombstone-candidate search only, `None` if no candidate remains.
+        /// Set by the per-file GC tick: the picker runs the candidate search
+        /// for this driver only. `None` is the size-driven path.
         #[serde(default)]
-        is_tombstone_driven: bool,
+        file_driver: Option<FileGcDriver>,
     },
     Major {
         score: f64,

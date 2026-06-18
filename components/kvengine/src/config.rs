@@ -22,8 +22,9 @@ pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = 3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_RATIO_PER_FILE: f64 = 0.3;
-pub(crate) const DEFAULT_COMPACTION_TOMBS_MAX_OVERLAP_RATIO_PER_FILE: f64 = 30.0;
+pub(crate) const DEFAULT_COMPACTION_PER_FILE_MAX_OVERLAP_RATIO: f64 = 30.0;
 pub(crate) const DEFAULT_COMPACTION_OLD_DATA_RATIO: f64 = 0.3;
+pub(crate) const DEFAULT_COMPACTION_OLD_DATA_RATIO_PER_FILE: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_OLD_DATA_SIZE: ReadableSize = ReadableSize::mb(64);
 
 /// The maximum size of a memtable is limited to 128MB. Otherwise it's possible
@@ -92,10 +93,16 @@ pub struct Config {
     /// compaction. Independent of the shard-aggregate
     /// `compaction_tombs_ratio` above.
     pub compaction_tombs_ratio_per_file: f64,
-    /// Skip a candidate when its lower-level overlap exceeds this multiple
-    /// of its own size: thin-spread tombstones help scans little while the
-    /// merge pulls in all that lower data. Set very large to disable.
-    pub compaction_tombs_max_overlap_ratio_per_file: f64,
+    /// Per-file old-version-data/size ratio that triggers an old-version-driven
+    /// compaction. Independent of the shard-aggregate
+    /// `compaction_old_data_ratio` below; more sensitive since any single
+    /// file at this ratio fires.
+    pub compaction_old_data_ratio_per_file: f64,
+    /// Skip a per-file-GC candidate when its lower-level overlap exceeds this
+    /// multiple of its own size: thin-spread reclaimable data helps scans
+    /// little while the merge pulls in all that lower data. Set very large
+    /// to disable.
+    pub compaction_per_file_max_overlap_ratio: f64,
     /// The ratio threshold of old-version data bytes to trigger compaction.
     pub compaction_old_data_ratio: f64,
     /// The absolute old-version data size threshold to trigger compaction.
@@ -262,8 +269,8 @@ impl Default for Config {
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
             compaction_tombs_ratio_per_file: DEFAULT_COMPACTION_TOMBS_RATIO_PER_FILE,
-            compaction_tombs_max_overlap_ratio_per_file:
-                DEFAULT_COMPACTION_TOMBS_MAX_OVERLAP_RATIO_PER_FILE,
+            compaction_old_data_ratio_per_file: DEFAULT_COMPACTION_OLD_DATA_RATIO_PER_FILE,
+            compaction_per_file_max_overlap_ratio: DEFAULT_COMPACTION_PER_FILE_MAX_OVERLAP_RATIO,
             compaction_old_data_ratio: DEFAULT_COMPACTION_OLD_DATA_RATIO,
             compaction_old_data_size: DEFAULT_COMPACTION_OLD_DATA_SIZE,
             table_auto_blacklist_threshold: DEFAULT_TABLE_AUTO_BLACKLIST_THRESHOLD,
@@ -392,14 +399,20 @@ impl Config {
         {
             return Err("compaction-tombs-ratio-per-file must be finite and in (0.0, 1.0]".into());
         }
-        // `0.0` would skip every candidate; `NaN` / infinity would break
-        // the guard. No upper bound: very large effectively disables it.
-        if !self.compaction_tombs_max_overlap_ratio_per_file.is_finite()
-            || self.compaction_tombs_max_overlap_ratio_per_file <= 0.0
+        if !self.compaction_old_data_ratio_per_file.is_finite()
+            || self.compaction_old_data_ratio_per_file <= 0.0
+            || self.compaction_old_data_ratio_per_file > 1.0
         {
             return Err(
-                "compaction-tombs-max-overlap-ratio-per-file must be finite and > 0.0".into(),
+                "compaction-old-data-ratio-per-file must be finite and in (0.0, 1.0]".into(),
             );
+        }
+        // `0.0` would skip every candidate; `NaN` / infinity would break
+        // the guard. No upper bound: very large effectively disables it.
+        if !self.compaction_per_file_max_overlap_ratio.is_finite()
+            || self.compaction_per_file_max_overlap_ratio <= 0.0
+        {
+            return Err("compaction-per-file-max-overlap-ratio must be finite and > 0.0".into());
         }
         Ok(())
     }
@@ -464,7 +477,8 @@ mod tests {
         new_cfg.compaction_old_data_ratio = 0.5;
         new_cfg.compaction_old_data_size = ReadableSize::mb(128);
         new_cfg.compaction_tombs_ratio_per_file = 0.5;
-        new_cfg.compaction_tombs_max_overlap_ratio_per_file = 10.0;
+        new_cfg.compaction_old_data_ratio_per_file = 0.5;
+        new_cfg.compaction_per_file_max_overlap_ratio = 10.0;
         let got: HashSet<String> = cfg.diff(&new_cfg).into_keys().collect();
         let want: HashSet<String> = [
             "remote_worker_addr",
@@ -475,7 +489,8 @@ mod tests {
             "compaction_old_data_ratio",
             "compaction_old_data_size",
             "compaction_tombs_ratio_per_file",
-            "compaction_tombs_max_overlap_ratio_per_file",
+            "compaction_old_data_ratio_per_file",
+            "compaction_per_file_max_overlap_ratio",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -539,13 +554,34 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_rejects_invalid_compaction_tombs_max_overlap_ratio_per_file() {
-        for invalid_ratio in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+    fn test_validate_rejects_invalid_compaction_old_data_ratio_per_file() {
+        for invalid_ratio in [0.0, -0.1, 1.1, f64::NAN, f64::INFINITY] {
             let mut cfg = Config::default();
-            cfg.compaction_tombs_max_overlap_ratio_per_file = invalid_ratio;
+            cfg.compaction_old_data_ratio_per_file = invalid_ratio;
             let err = cfg.validate().unwrap_err().to_string();
             assert!(
-                err.contains("compaction-tombs-max-overlap-ratio-per-file"),
+                err.contains("compaction-old-data-ratio-per-file"),
+                "unexpected error for {}: {}",
+                invalid_ratio,
+                err
+            );
+        }
+
+        for valid_ratio in [f64::MIN_POSITIVE, 0.3, 1.0] {
+            let mut cfg = Config::default();
+            cfg.compaction_old_data_ratio_per_file = valid_ratio;
+            cfg.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_compaction_per_file_max_overlap_ratio() {
+        for invalid_ratio in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut cfg = Config::default();
+            cfg.compaction_per_file_max_overlap_ratio = invalid_ratio;
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("compaction-per-file-max-overlap-ratio"),
                 "unexpected error for {}: {}",
                 invalid_ratio,
                 err
@@ -554,7 +590,7 @@ mod tests {
 
         for valid_ratio in [f64::MIN_POSITIVE, 50.0, 1e12] {
             let mut cfg = Config::default();
-            cfg.compaction_tombs_max_overlap_ratio_per_file = valid_ratio;
+            cfg.compaction_per_file_max_overlap_ratio = valid_ratio;
             cfg.validate().unwrap();
         }
     }

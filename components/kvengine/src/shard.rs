@@ -1321,7 +1321,7 @@ impl Shard {
                 let mut lock = self.compaction_priority.write().unwrap();
                 *lock = Some(CompactionPriority::L0 {
                     score,
-                    tombstone_candidate: None,
+                    file_candidate: None,
                 });
                 return;
             }
@@ -1345,14 +1345,14 @@ impl Shard {
             let max_pri = if level_with_highest_score == 0 {
                 CompactionPriority::L0 {
                     score,
-                    tombstone_candidate: None,
+                    file_candidate: None,
                 }
             } else {
                 CompactionPriority::L1Plus {
                     cf: cf_with_highest_score,
                     level: level_with_highest_score,
                     score,
-                    is_tombstone_driven: false,
+                    file_driver: None,
                 }
             };
             Some(max_pri)
@@ -1371,7 +1371,7 @@ impl Shard {
                     fail::fail_point!("refresh_compaction_priority_for_l0", |_| {
                         Some(CompactionPriority::L0 {
                             score: 2.0,
-                            tombstone_candidate: None,
+                            file_candidate: None,
                         })
                     });
                 }
@@ -2143,29 +2143,33 @@ impl Shard {
         false
     }
 
-    /// Find a tombstone candidate SST in WRITE_CF levels `1..=last_level`,
-    /// deepest level first. Returns `(level_number, max_tombs_ratio)`, or
-    /// `None` on no hit. Gates per file: `max_ts <= gc_safe_point`, tombs
-    /// ratio `>= compaction_tombs_ratio_per_file`, and above the last level
-    /// overlap `<= compaction_tombs_max_overlap_ratio_per_file` of its size.
-    pub fn find_tombstone_candidate_level(&self, gc_safe_point: u64) -> Option<(usize, f64)> {
+    /// Find a per-file-GC candidate SST in WRITE_CF levels `1..=last_level`,
+    /// deepest level first. Returns `(level_number, max_ratio)`, or `None` on
+    /// no hit. Gates per file: `max_ts <= gc_safe_point`, reclaimable ratio
+    /// `>= file_gc_ratio_threshold(driver)`, and above the last level overlap
+    /// `<= compaction_per_file_max_overlap_ratio` of its size.
+    pub fn find_file_gc_candidate_level(
+        &self,
+        gc_safe_point: u64,
+        driver: FileGcDriver,
+    ) -> Option<(usize, f64)> {
         let data = self.get_data();
         let scf = data.get_cf(WRITE_CF);
         let last_level = scf.levels.last()?.level;
-        // `lv2plus_tombs` does not cover L1, so a zero counter only narrows
+        // The lv2+ counter does not cover L1, so a zero counter only narrows
         // the scan to L1 instead of skipping the tick.
-        let deepest_scan_level = if self.lv2plus_tombs.load(Ordering::Relaxed) == 0 {
-            1
-        } else {
-            last_level
+        let lv2plus_counter = match driver {
+            FileGcDriver::Tombstone => self.lv2plus_tombs.load(Ordering::Relaxed),
+            FileGcDriver::OldVersion => self.lv2plus_old_data_size.load(Ordering::Relaxed),
         };
-        let ratio_threshold = self.opt.compaction_tombs_ratio_per_file();
+        let deepest_scan_level = if lv2plus_counter == 0 { 1 } else { last_level };
+        let ratio_threshold = file_gc_ratio_threshold(&self.opt, driver);
         let shard_bound = self.data_bound();
-        // Deeper levels rarely trigger size-driven compaction, so tombstones
-        // pile up there; scan deepest first.
+        // Deeper levels rarely trigger size-driven compaction, so reclaimable
+        // data piles up there; scan deepest first.
         for target_level in (1..=deepest_scan_level).rev() {
             let lh = scf.get_level(target_level);
-            let mut max_tombs_ratio = 0.0_f64;
+            let mut max_ratio = 0.0_f64;
             for tbl in lh.tables.iter() {
                 if !shard_bound.contains_bound(tbl.data_bound()) {
                     continue;
@@ -2173,17 +2177,14 @@ impl Shard {
                 if tbl.max_ts > gc_safe_point {
                     continue;
                 }
-                let entries = tbl.entries as u64;
-                if entries == 0 {
+                let Some(ratio) = sstable_file_gc_ratio(tbl, driver) else {
+                    continue;
+                };
+                if ratio < ratio_threshold {
                     continue;
                 }
-                let tombs = tbl.tombs as u64;
-                let tombs_ratio = tombs as f64 / entries as f64;
-                if tombs_ratio < ratio_threshold {
-                    continue;
-                }
-                let tombstone_candidate_size = tbl.size();
-                if tombstone_candidate_size == 0 {
+                let candidate_size = tbl.size();
+                if candidate_size == 0 {
                     continue;
                 }
                 // The last level rewrites in place with no lower-level
@@ -2195,63 +2196,69 @@ impl Shard {
                         .iter()
                         .map(|t| t.size())
                         .sum();
-                    if (overlap_size as f64 / tombstone_candidate_size as f64)
-                        > self.opt.compaction_tombs_max_overlap_ratio_per_file()
+                    if (overlap_size as f64 / candidate_size as f64)
+                        > self.opt.compaction_per_file_max_overlap_ratio()
                     {
                         continue;
                     }
                 }
-                if tombs_ratio > max_tombs_ratio {
-                    max_tombs_ratio = tombs_ratio;
+                if ratio > max_ratio {
+                    max_ratio = ratio;
                 }
             }
-            if max_tombs_ratio > 0.0 {
-                return Some((target_level, max_tombs_ratio));
+            if max_ratio > 0.0 {
+                return Some((target_level, max_ratio));
             }
         }
         None
     }
 
-    /// Set a tombstone-driven L1Plus priority if none is set. Returns true
-    /// if set; callers should `trigger_compact` only then.
-    pub fn try_set_tombstone_triggered_l1_plus_priority(
+    /// Set a per-file-GC L1Plus priority if none is set. Returns true if set;
+    /// callers should `trigger_compact` only then.
+    pub fn try_set_file_gc_triggered_l1_plus_priority(
         &self,
         level: usize,
-        tombs_ratio: f64,
+        ratio: f64,
+        driver: FileGcDriver,
     ) -> bool {
         {
             let mut priority = self.compaction_priority.write().unwrap();
             if priority.is_some() {
                 return false;
             }
-            // `score = 1.0 + tombs_ratio` lands in the same 1.0-2.0 band as
+            // `score = 1.0 + ratio` lands in the same 1.0-2.0 band as
             // size-driven L1Plus, and above Major (0.3-1.0).
             *priority = Some(CompactionPriority::L1Plus {
                 cf: WRITE_CF as isize,
                 level,
-                score: 1.0 + tombs_ratio,
-                is_tombstone_driven: true,
+                score: 1.0 + ratio,
+                file_driver: Some(driver),
             });
         }
         // Log outside the write lock.
         info!(
-            "{} trigger file-level tombstone L1Plus",
+            "{} trigger file-level GC L1Plus",
             self.tag();
             "level" => level,
-            "tombs_ratio" => tombs_ratio,
+            "driver" => ?driver,
+            "ratio" => ratio,
         );
         true
     }
 
-    /// L0 counterpart of `find_tombstone_candidate_level`. Returns `(file_id,
+    /// L0 counterpart of `find_file_gc_candidate_level`. Returns `(file_id,
     /// ratio)` of the highest-ratio qualifying L0Table, or `None`. The
-    /// L1-overlap gate skips files whose tombstones spread thin over lots
-    /// of L1 data: little scan benefit for a large compaction. Unconverted L0s
-    /// never qualify; the picker would bail on them every tick until
+    /// L1-overlap gate skips files whose reclaimable data spreads thin over
+    /// lots of L1 data: little scan benefit for a large compaction. Unconverted
+    /// L0s never qualify; the picker would bail on them every tick until
     /// conversion finishes.
-    pub fn find_tombstone_candidate_l0(&self, gc_safe_point: u64) -> Option<(u64, f64)> {
+    pub fn find_file_gc_candidate_l0(
+        &self,
+        gc_safe_point: u64,
+        driver: FileGcDriver,
+    ) -> Option<(u64, f64)> {
         let data = self.get_data();
-        let ratio_threshold = self.opt.compaction_tombs_ratio_per_file();
+        let ratio_threshold = file_gc_ratio_threshold(&self.opt, driver);
         let l1_tables = &data.get_cf(WRITE_CF).get_level(1).tables;
         let mut best: Option<(u64, f64)> = None;
         for l0 in &data.l0_tbls {
@@ -2266,23 +2273,20 @@ impl Shard {
             if l0.max_ts() > gc_safe_point {
                 continue;
             }
-            let entries = l0.entries_write_cf();
-            if entries == 0 {
+            let Some(ratio) = l0_file_gc_ratio(l0, driver) else {
                 continue;
-            }
-            let tombs = l0.tombs();
-            let ratio = tombs as f64 / entries as f64;
+            };
             if ratio < ratio_threshold {
                 continue;
             }
-            let tombstone_candidate_size = l0.size();
-            if tombstone_candidate_size == 0 {
+            let candidate_size = l0.size();
+            if candidate_size == 0 {
                 continue;
             }
             let (left, right) = l0.data_bound().get_overlap_data_sets(l1_tables);
             let overlap_size: u64 = l1_tables[left..right].iter().map(|t| t.size()).sum();
-            if (overlap_size as f64 / tombstone_candidate_size as f64)
-                > self.opt.compaction_tombs_max_overlap_ratio_per_file()
+            if (overlap_size as f64 / candidate_size as f64)
+                > self.opt.compaction_per_file_max_overlap_ratio()
             {
                 continue;
             }
@@ -2293,29 +2297,31 @@ impl Shard {
         best
     }
 
-    /// L0 counterpart of `try_set_tombstone_triggered_l1_plus_priority`,
-    /// carrying the candidate file's ID for the picker.
-    pub fn try_set_tombstone_triggered_l0_priority(
+    /// L0 counterpart of `try_set_file_gc_triggered_l1_plus_priority`,
+    /// carrying the candidate file's ID and driver for the picker.
+    pub fn try_set_file_gc_triggered_l0_priority(
         &self,
-        tombstone_candidate_id: u64,
-        max_tombs_ratio: f64,
+        candidate_id: u64,
+        ratio: f64,
+        driver: FileGcDriver,
     ) -> bool {
         {
             let mut priority = self.compaction_priority.write().unwrap();
             if priority.is_some() {
                 return false;
             }
-            // Score rationale: see L1Plus tombstone-driven setter above.
+            // Score rationale: see the L1Plus per-file-GC setter above.
             *priority = Some(CompactionPriority::L0 {
-                score: 1.0 + max_tombs_ratio,
-                tombstone_candidate: Some(tombstone_candidate_id),
+                score: 1.0 + ratio,
+                file_candidate: Some((candidate_id, driver)),
             });
         }
         info!(
-            "{} trigger tombstone candidate L0 compaction",
+            "{} trigger file-level GC L0 compaction",
             self.tag();
-            "tombstone_candidate_id" => tombstone_candidate_id,
-            "max_tombs_ratio" => max_tombs_ratio,
+            "candidate_id" => candidate_id,
+            "driver" => ?driver,
+            "ratio" => ratio,
         );
         true
     }

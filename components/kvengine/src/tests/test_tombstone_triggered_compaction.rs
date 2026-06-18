@@ -1,8 +1,8 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Unit tests for the tombstone-triggered compaction triggers
-//! (`find_tombstone_candidate_level` / `find_tombstone_candidate_l0`), the L0
-//! input picker (`pick_tombstone_l0_input_indices`), and dispatch through
+//! Unit tests for the file-GC-triggered compaction triggers
+//! (`find_file_gc_candidate_level` / `find_file_gc_candidate_l0`), the L0
+//! input picker (`pick_candidate_l0_input_indices`), and dispatch through
 //! `Engine::compact`.
 
 use std::{
@@ -16,7 +16,7 @@ use txn_types::{ClusterGcStates, GcState};
 
 use crate::{
     EXTRA_CF, Engine, LOCK_CF, Shard, WRITE_CF,
-    compaction::CompactionPriority,
+    compaction::{CompactionPriority, FileGcDriver},
     shard::{ShardCf, ShardCfBuilder, ShardDataBuilder},
     table,
     table::{
@@ -34,6 +34,15 @@ fn new_engine_with_ratio(ratio: f64) -> TestEngine {
     let (engine, _) =
         new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
             opts.set_compaction_tombs_ratio_per_file(ratio);
+        });
+    engine
+}
+
+fn new_engine_with_old_data_ratio(ratio: f64) -> TestEngine {
+    ::test_util::init_log_for_test();
+    let (engine, _) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
+            opts.set_compaction_old_data_ratio_per_file(ratio);
         });
     engine
 }
@@ -174,6 +183,78 @@ fn build_huge_lower_ssts(engine: &TestEngine, base_id: u64) -> Vec<SsTable> {
         .collect()
 }
 
+/// Build an SST where every entry has two MVCC versions so `old_data_size() >
+/// 0`. The newer version (max_ts) is written first; the older version
+/// (max_ts - 1) follows as the old-section entry.
+fn build_sst_with_old_versions(
+    engine: &TestEngine,
+    id: u64,
+    begin: usize,
+    end: usize,
+    max_ts: u64,
+) -> SsTable {
+    let block_size = engine.opts.table_builder_options.block_size;
+    let comp_tp = engine.opts.table_builder_options.compression_tps[0];
+    let comp_lvl = engine.opts.table_builder_options.compression_lvl;
+
+    let mut builder = table::sstable::builder::Builder::new(
+        id,
+        block_size,
+        comp_tp,
+        comp_lvl,
+        ChecksumType::Crc32,
+        None,
+    );
+    for i in begin..end {
+        let key = engine.key_builder.i_to_inner_key(i);
+        let payload = key.as_ref().repeat(2);
+        // Newer version first (goes to the main block section).
+        let newer = table::Value::new_with_meta_version(0, max_ts, 0, &payload);
+        builder.add(key.as_ref(), &newer, None).unwrap();
+        // Older version second (same inner key → routes to old-data section).
+        let older = table::Value::new_with_meta_version(0, max_ts - 1, 0, &payload);
+        builder.add(key.as_ref(), &older, None).unwrap();
+    }
+    let mut data_buf = Vec::new();
+    builder.finish(0, &mut data_buf).unwrap();
+    let data = Bytes::from(data_buf);
+    let opts = crate::dfs::Options::default();
+    let fs = engine.fs.as_ref();
+    let runtime = fs.get_runtime();
+    runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
+    let file = InMemFile::new(id, data);
+    SsTable::new(Arc::new(file), BlockCache::None, None).unwrap()
+}
+
+/// L0 counterpart of `build_sst_with_old_versions`.
+fn build_l0_with_old_versions(
+    engine: &TestEngine,
+    id: u64,
+    begin: usize,
+    end: usize,
+    max_ts: u64,
+) -> L0Table {
+    let block_size = engine.opts.table_builder_options.block_size;
+    let mut builder = L0Builder::new(id, block_size, max_ts.into(), ChecksumType::Crc32, None);
+    for i in begin..end {
+        let key = engine.key_builder.i_to_inner_key(i);
+        let payload = key.as_ref().repeat(2);
+        let newer = table::Value::new_with_meta_version(0, max_ts, 0, &payload);
+        builder.add(WRITE_CF, key.as_ref(), &newer, None).unwrap();
+        let older = table::Value::new_with_meta_version(0, max_ts - 1, 0, &payload);
+        builder.add(WRITE_CF, key.as_ref(), &older, None).unwrap();
+    }
+    let (_, data) = builder.finish().unwrap();
+    let opts = crate::dfs::Options::default();
+    let fs = engine.fs.as_ref();
+    let runtime = fs.get_runtime();
+    runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
+    let file = Arc::new(InMemFile::new(id, data));
+    L0Table::new(file, BlockCache::None, false, None)
+        .unwrap()
+        .unwrap()
+}
+
 /// Install the given layout into shard 1: L0 tables (older-first, like the
 /// engine stores them) plus a `(level -> ssts)` WRITE_CF layout.
 fn install_layout(
@@ -214,7 +295,7 @@ fn mark_unconverted_l0s(engine: &TestEngine, l0s: Vec<L0Table>) {
     shard.set_data(builder.build());
 }
 
-/// Run `Engine::pick_tombstone_l0_input_indices` against shard 1's current
+/// Run `Engine::pick_candidate_l0_input_indices` against shard 1's current
 /// data.
 fn pick_l0_overlap_set(
     engine: &TestEngine,
@@ -224,7 +305,7 @@ fn pick_l0_overlap_set(
     let shard = engine.get_shard(1).unwrap();
     let data = shard.get_data();
     let unconverted: HashSet<u64> = unconverted.iter().cloned().collect();
-    Engine::pick_tombstone_l0_input_indices(
+    Engine::pick_candidate_l0_input_indices(
         &data,
         tombstone_candidate_id,
         &unconverted,
@@ -262,7 +343,7 @@ fn run_compact(
 }
 
 // ---------------------------------------------------------------------------
-// L1Plus trigger: find_tombstone_candidate_level
+// L1Plus trigger: find_file_gc_candidate_level (Tombstone driver)
 // Order: hits, then gate-by-gate skips, then scan-scope rules.
 // ---------------------------------------------------------------------------
 
@@ -280,7 +361,7 @@ fn test_tombstone_candidate_level_basic() {
     let (level, tombs_ratio) = engine
         .get_shard(1)
         .unwrap()
-        .find_tombstone_candidate_level(200)
+        .find_file_gc_candidate_level(200, FileGcDriver::Tombstone)
         .expect("expected file-level tombstone hit");
     assert_eq!(level, 2);
     assert!(
@@ -300,7 +381,7 @@ fn test_tombstone_candidate_level_hits_when_lower_empty() {
     let (level, tombs_ratio) = engine
         .get_shard(1)
         .unwrap()
-        .find_tombstone_candidate_level(200)
+        .find_file_gc_candidate_level(200, FileGcDriver::Tombstone)
         .expect("expected file-level tombstone hit on empty-lower");
     assert_eq!(level, 2);
     assert!(tombs_ratio >= 0.3);
@@ -321,7 +402,7 @@ fn test_tombstone_candidate_level_skips_when_max_ts_too_new() {
         engine
             .get_shard(1)
             .unwrap()
-            .find_tombstone_candidate_level(100)
+            .find_file_gc_candidate_level(100, FileGcDriver::Tombstone)
             .is_none()
     );
 }
@@ -341,7 +422,7 @@ fn test_tombstone_candidate_level_skips_when_ratio_below_threshold() {
         engine
             .get_shard(1)
             .unwrap()
-            .find_tombstone_candidate_level(100)
+            .find_file_gc_candidate_level(100, FileGcDriver::Tombstone)
             .is_none()
     );
 }
@@ -362,7 +443,7 @@ fn test_tombstone_candidate_level_overlap_bloat_skip() {
         engine
             .get_shard(1)
             .unwrap()
-            .find_tombstone_candidate_level(100)
+            .find_file_gc_candidate_level(100, FileGcDriver::Tombstone)
             .is_none()
     );
 }
@@ -388,7 +469,7 @@ fn test_tombstone_candidate_level_prefers_deepest_level() {
     let (level, tombs_ratio) = engine
         .get_shard(1)
         .unwrap()
-        .find_tombstone_candidate_level(100)
+        .find_file_gc_candidate_level(100, FileGcDriver::Tombstone)
         .expect("expected hit");
     assert_eq!(level, 3, "deepest candidate level wins");
     assert!(
@@ -418,7 +499,7 @@ fn test_tombstone_candidate_level_finds_l1_candidate() {
     let (level, tombs_ratio) = engine
         .get_shard(1)
         .unwrap()
-        .find_tombstone_candidate_level(100)
+        .find_file_gc_candidate_level(100, FileGcDriver::Tombstone)
         .expect("expected L1 hit");
     assert_eq!(level, 1);
     assert!(tombs_ratio > 0.9);
@@ -444,7 +525,7 @@ fn test_tombstone_candidate_level_hits_last_level() {
     let (level, tombs_ratio) = engine
         .get_shard(1)
         .unwrap()
-        .find_tombstone_candidate_level(100)
+        .find_file_gc_candidate_level(100, FileGcDriver::Tombstone)
         .expect("expected last-level tombstone hit");
     assert_eq!(level, last_level, "last level rewrites in place");
     assert!(tombs_ratio >= 0.3);
@@ -461,7 +542,7 @@ fn test_tombstone_candidate_level_last_level_still_gated_by_max_ts() {
         engine
             .get_shard(1)
             .unwrap()
-            .find_tombstone_candidate_level(100)
+            .find_file_gc_candidate_level(100, FileGcDriver::Tombstone)
             .is_none()
     );
 }
@@ -475,14 +556,14 @@ fn test_try_set_tombstone_triggered_l1_plus_priority_yields_if_priority_set() {
     let engine = new_engine_with_ratio(0.3);
     let shard = engine.get_shard(1).unwrap();
     // First call wins.
-    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(2, 0.5));
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(2, 0.5, FileGcDriver::Tombstone));
     assert!(shard.has_compaction_priority());
     // Second call yields because priority is already set.
-    assert!(!shard.try_set_tombstone_triggered_l1_plus_priority(2, 0.6));
+    assert!(!shard.try_set_file_gc_triggered_l1_plus_priority(2, 0.6, FileGcDriver::Tombstone));
 }
 
 // ---------------------------------------------------------------------------
-// L0 trigger: find_tombstone_candidate_l0 and priority setter
+// L0 trigger: find_file_gc_candidate_l0 (Tombstone driver) and priority setter
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -494,7 +575,7 @@ fn test_tombstone_candidate_l0_basic() {
     let (file_id, ratio) = engine
         .get_shard(1)
         .unwrap()
-        .find_tombstone_candidate_l0(100)
+        .find_file_gc_candidate_l0(100, FileGcDriver::Tombstone)
         .expect("expected L0 tombstone hit");
     assert_eq!(file_id, 201);
     assert!(ratio >= 0.3);
@@ -511,7 +592,7 @@ fn test_tombstone_candidate_l0_picks_highest_ratio_across_files() {
     let (file_id, ratio) = engine
         .get_shard(1)
         .unwrap()
-        .find_tombstone_candidate_l0(100)
+        .find_file_gc_candidate_l0(100, FileGcDriver::Tombstone)
         .expect("expected hit");
     assert_eq!(file_id, 232);
     assert!(ratio > 0.9);
@@ -527,7 +608,7 @@ fn test_tombstone_candidate_l0_skips_when_max_ts_too_new() {
         engine
             .get_shard(1)
             .unwrap()
-            .find_tombstone_candidate_l0(100)
+            .find_file_gc_candidate_l0(100, FileGcDriver::Tombstone)
             .is_none()
     );
 }
@@ -542,7 +623,7 @@ fn test_tombstone_candidate_l0_skips_when_ratio_below_threshold() {
         engine
             .get_shard(1)
             .unwrap()
-            .find_tombstone_candidate_l0(100)
+            .find_file_gc_candidate_l0(100, FileGcDriver::Tombstone)
             .is_none()
     );
 }
@@ -560,7 +641,7 @@ fn test_tombstone_candidate_l0_overlap_bloat_skip() {
         engine
             .get_shard(1)
             .unwrap()
-            .find_tombstone_candidate_l0(100)
+            .find_file_gc_candidate_l0(100, FileGcDriver::Tombstone)
             .is_none()
     );
 }
@@ -575,7 +656,7 @@ fn test_tombstone_candidate_l0_hits_with_small_l1_overlap() {
     let (file_id, ratio) = engine
         .get_shard(1)
         .unwrap()
-        .find_tombstone_candidate_l0(100)
+        .find_file_gc_candidate_l0(100, FileGcDriver::Tombstone)
         .expect("expected hit despite small L1 overlap");
     assert_eq!(file_id, 245);
     assert!(ratio >= 0.3);
@@ -594,7 +675,7 @@ fn test_tombstone_candidate_l0_skips_unconverted_candidates() {
     let (file_id, ratio) = engine
         .get_shard(1)
         .unwrap()
-        .find_tombstone_candidate_l0(100)
+        .find_file_gc_candidate_l0(100, FileGcDriver::Tombstone)
         .expect("converted candidate should hit");
     assert_eq!(file_id, 251);
     assert!((0.3..0.9).contains(&ratio), "the 50% converted file wins");
@@ -605,10 +686,10 @@ fn test_try_set_tombstone_triggered_l0_priority_yields_if_priority_set() {
     let engine = new_engine_with_ratio(0.3);
     let shard = engine.get_shard(1).unwrap();
     // First call wins.
-    assert!(shard.try_set_tombstone_triggered_l0_priority(42, 0.5));
+    assert!(shard.try_set_file_gc_triggered_l0_priority(42, 0.5, FileGcDriver::Tombstone));
     assert!(shard.has_compaction_priority());
     // Second call yields.
-    assert!(!shard.try_set_tombstone_triggered_l0_priority(43, 0.6));
+    assert!(!shard.try_set_file_gc_triggered_l0_priority(43, 0.6, FileGcDriver::Tombstone));
 }
 
 // ---------------------------------------------------------------------------
@@ -756,9 +837,13 @@ fn test_compact_dispatch_tombstone_l1_plus_rewrites_candidate() {
     );
     set_gc_safe_point(&engine, 100);
     let (level, tombs_ratio) = shard
-        .find_tombstone_candidate_level(100)
+        .find_file_gc_candidate_level(100, FileGcDriver::Tombstone)
         .expect("expected tombstone candidate level");
-    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(
+        level,
+        tombs_ratio,
+        FileGcDriver::Tombstone
+    ));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
         .expect("compaction succeeded");
@@ -779,7 +864,7 @@ fn test_compact_dispatch_tombstone_l1_plus_returns_none_when_candidate_gone() {
     let lower = build_sst_with_tombs(&engine, 412, 0, 20, 40, 0);
     let shard = install_layout(&engine, vec![], vec![(2, vec![upper]), (3, vec![lower])]);
     set_gc_safe_point(&engine, 100);
-    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(2, 0.5));
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(2, 0.5, FileGcDriver::Tombstone));
     assert!(run_compact(&engine, &shard).is_none());
 }
 
@@ -791,7 +876,7 @@ fn test_compact_dispatch_tombstone_l1_plus_lower_empty_skips_move_down() {
     let tombstone_candidate = build_sst_with_tombs(&engine, 421, 0, 200, 50, 1);
     let shard = install_layout(&engine, vec![], vec![(2, vec![tombstone_candidate])]);
     set_gc_safe_point(&engine, 100);
-    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(2, 1.0));
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(2, 1.0, FileGcDriver::Tombstone));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
         .expect("compaction succeeded");
@@ -812,7 +897,7 @@ fn test_compact_dispatch_size_driven_l1_plus_moves_down_when_lower_empty() {
             cf: WRITE_CF as isize,
             level: 2,
             score: 1.5,
-            is_tombstone_driven: false,
+            file_driver: None,
         });
     }
     let cs = run_compact(&engine, &shard)
@@ -837,9 +922,13 @@ fn test_compact_dispatch_tombstone_l0_compacts_candidate_overlap_set() {
     let shard = install_layout(&engine, vec![l0_a, l0_b, l0_c], vec![]);
     set_gc_safe_point(&engine, 100);
     let (tombstone_candidate_id, ratio) = shard
-        .find_tombstone_candidate_l0(100)
+        .find_file_gc_candidate_l0(100, FileGcDriver::Tombstone)
         .expect("expected tombstone candidate L0");
-    assert!(shard.try_set_tombstone_triggered_l0_priority(tombstone_candidate_id, ratio));
+    assert!(shard.try_set_file_gc_triggered_l0_priority(
+        tombstone_candidate_id,
+        ratio,
+        FileGcDriver::Tombstone
+    ));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
         .expect("compaction succeeded");
@@ -859,10 +948,14 @@ fn test_compact_dispatch_tombstone_l0_moves_down_movable_candidate() {
     let shard = install_layout(&engine, vec![candidate], vec![]);
     set_gc_safe_point(&engine, 100);
     let (candidate_id, ratio) = shard
-        .find_tombstone_candidate_l0(100)
+        .find_file_gc_candidate_l0(100, FileGcDriver::Tombstone)
         .expect("expected tombstone candidate L0");
     assert_eq!(candidate_id, 801);
-    assert!(shard.try_set_tombstone_triggered_l0_priority(candidate_id, ratio));
+    assert!(shard.try_set_file_gc_triggered_l0_priority(
+        candidate_id,
+        ratio,
+        FileGcDriver::Tombstone
+    ));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
         .expect("compaction succeeded");
@@ -887,10 +980,14 @@ fn test_compact_dispatch_tombstone_l0_l1_overlap_falls_back_to_rewrite() {
     let shard = install_layout(&engine, vec![candidate], vec![(1, vec![l1])]);
     set_gc_safe_point(&engine, 100);
     let (candidate_id, ratio) = shard
-        .find_tombstone_candidate_l0(100)
+        .find_file_gc_candidate_l0(100, FileGcDriver::Tombstone)
         .expect("expected tombstone candidate L0");
     assert_eq!(candidate_id, 811);
-    assert!(shard.try_set_tombstone_triggered_l0_priority(candidate_id, ratio));
+    assert!(shard.try_set_file_gc_triggered_l0_priority(
+        candidate_id,
+        ratio,
+        FileGcDriver::Tombstone
+    ));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
         .expect("compaction succeeded");
@@ -913,10 +1010,14 @@ fn test_compact_dispatch_tombstone_l0_bystander_move_down_not_adopted() {
     let shard = install_layout(&engine, vec![candidate, bystander], vec![(1, vec![l1])]);
     set_gc_safe_point(&engine, 100);
     let (candidate_id, ratio) = shard
-        .find_tombstone_candidate_l0(100)
+        .find_file_gc_candidate_l0(100, FileGcDriver::Tombstone)
         .expect("expected tombstone candidate L0");
     assert_eq!(candidate_id, 821);
-    assert!(shard.try_set_tombstone_triggered_l0_priority(candidate_id, ratio));
+    assert!(shard.try_set_file_gc_triggered_l0_priority(
+        candidate_id,
+        ratio,
+        FileGcDriver::Tombstone
+    ));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
         .expect("compaction succeeded");
@@ -942,7 +1043,7 @@ fn test_compact_dispatch_size_driven_l0_all_path() {
         let mut priority = shard.compaction_priority.write().unwrap();
         *priority = Some(CompactionPriority::L0 {
             score: 2.0,
-            tombstone_candidate: None,
+            file_candidate: None,
         });
     }
     let cs = run_compact(&engine, &shard)
@@ -964,10 +1065,14 @@ fn test_compact_dispatch_tombstone_l1_moves_down_when_l2_empty() {
     let shard = install_layout(&engine, vec![], vec![(1, vec![tombstone_candidate])]);
     set_gc_safe_point(&engine, 100);
     let (level, tombs_ratio) = shard
-        .find_tombstone_candidate_level(100)
+        .find_file_gc_candidate_level(100, FileGcDriver::Tombstone)
         .expect("expected L1 hit");
     assert_eq!(level, 1);
-    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(
+        level,
+        tombs_ratio,
+        FileGcDriver::Tombstone
+    ));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
         .expect("compaction succeeded");
@@ -996,10 +1101,14 @@ fn test_compact_dispatch_tombstone_l1_with_l2_overlap_rewrites() {
     );
     set_gc_safe_point(&engine, 100);
     let (level, tombs_ratio) = shard
-        .find_tombstone_candidate_level(100)
+        .find_file_gc_candidate_level(100, FileGcDriver::Tombstone)
         .expect("expected L1 hit");
     assert_eq!(level, 1);
-    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(
+        level,
+        tombs_ratio,
+        FileGcDriver::Tombstone
+    ));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
         .expect("compaction succeeded");
@@ -1026,7 +1135,7 @@ fn test_compact_dispatch_size_driven_l1_plus_expands_to_neighbors() {
             cf: WRITE_CF as isize,
             level: 2,
             score: 1.5,
-            is_tombstone_driven: false,
+            file_driver: None,
         });
     }
     let cs = run_compact(&engine, &shard)
@@ -1051,7 +1160,7 @@ fn test_compact_dispatch_tombstone_l1_plus_skips_candidate_above_safe_point_at_p
     let lower = build_sst_with_tombs(&engine, 632, 0, 20, 40, 0);
     let shard = install_layout(&engine, vec![], vec![(2, vec![upper]), (3, vec![lower])]);
     set_gc_safe_point(&engine, 100);
-    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(2, 0.5));
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(2, 0.5, FileGcDriver::Tombstone));
     assert!(run_compact(&engine, &shard).is_none());
 }
 
@@ -1068,7 +1177,7 @@ fn test_compact_dispatch_tombstone_l1_plus_skips_overlap_bloat_at_pick() {
         vec![(2, vec![tombstone_candidate]), (3, lower)],
     );
     set_gc_safe_point(&engine, 100);
-    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(2, 1.0));
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(2, 1.0, FileGcDriver::Tombstone));
     assert!(run_compact(&engine, &shard).is_none());
 }
 
@@ -1086,10 +1195,14 @@ fn test_compact_dispatch_tombstone_last_level_inplace_rewrites_candidate() {
     let shard = install_layout(&engine, vec![], vec![(3, vec![tombstone_candidate])]);
     set_gc_safe_point(&engine, 100);
     let (level, tombs_ratio) = shard
-        .find_tombstone_candidate_level(100)
+        .find_file_gc_candidate_level(100, FileGcDriver::Tombstone)
         .expect("expected last-level hit");
     assert_eq!(level, 3);
-    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(
+        level,
+        tombs_ratio,
+        FileGcDriver::Tombstone
+    ));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
         .expect("compaction succeeded");
@@ -1116,11 +1229,15 @@ fn test_compact_dispatch_tombstone_last_level_inplace_drops_all_tombstones() {
     let shard = install_layout(&engine, vec![], vec![(3, vec![tombstone_candidate])]);
     set_gc_safe_point(&engine, 100);
     let (level, tombs_ratio) = shard
-        .find_tombstone_candidate_level(100)
+        .find_file_gc_candidate_level(100, FileGcDriver::Tombstone)
         .expect("expected last-level hit");
     assert_eq!(level, 3);
     assert!(tombs_ratio > 0.9);
-    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(
+        level,
+        tombs_ratio,
+        FileGcDriver::Tombstone
+    ));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
         .expect("compaction succeeded");
@@ -1139,7 +1256,7 @@ fn test_compact_dispatch_tombstone_last_level_single_candidate_no_expansion() {
     let waiting = build_sst_with_tombs(&engine, 722, 1000, 1200, 50, 2); // 50%
     let shard = install_layout(&engine, vec![], vec![(3, vec![picked, waiting])]);
     set_gc_safe_point(&engine, 100);
-    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(3, 1.0));
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(3, 1.0, FileGcDriver::Tombstone));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
         .expect("compaction succeeded");
@@ -1165,7 +1282,7 @@ fn test_compact_dispatch_size_driven_at_last_level_bails() {
             cf: WRITE_CF as isize,
             level: 3,
             score: 1.5,
-            is_tombstone_driven: false,
+            file_driver: None,
         });
     }
     assert!(run_compact(&engine, &shard).is_none());
@@ -1194,10 +1311,14 @@ fn test_compact_dispatch_tombstone_last_level_panics_on_right_boundary_key_neigh
     );
     set_gc_safe_point(&engine, 100);
     let (level, tombs_ratio) = shard
-        .find_tombstone_candidate_level(100)
+        .find_file_gc_candidate_level(100, FileGcDriver::Tombstone)
         .expect("expected last-level hit");
     assert_eq!(level, 3);
-    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(level, tombs_ratio));
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(
+        level,
+        tombs_ratio,
+        FileGcDriver::Tombstone
+    ));
     let _ = run_compact(&engine, &shard);
 }
 
@@ -1219,6 +1340,109 @@ fn test_compact_dispatch_tombstone_l2_panics_on_left_boundary_key_neighbor() {
         ],
     );
     set_gc_safe_point(&engine, 100);
-    assert!(shard.try_set_tombstone_triggered_l1_plus_priority(2, 0.5));
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(2, 0.5, FileGcDriver::Tombstone));
     let _ = run_compact(&engine, &shard);
+}
+
+// ---------------------------------------------------------------------------
+// OldVersion driver: find_file_gc_candidate_level / find_file_gc_candidate_l0
+// ---------------------------------------------------------------------------
+
+#[test]
+/// A file whose old_data/size ratio exceeds the threshold triggers a hit.
+fn test_old_version_candidate_level_basic_hit() {
+    let engine = new_engine_with_old_data_ratio(0.1);
+    // Two MVCC versions per key: ~half the SST bytes land in old-data section.
+    let sst = build_sst_with_old_versions(&engine, 1001, 0, 200, 50);
+    let lower = build_sst_with_tombs(&engine, 1002, 0, 20, 40, 0);
+    install_layout(&engine, vec![], vec![(2, vec![sst]), (3, vec![lower])]);
+    let (level, ratio) = engine
+        .get_shard(1)
+        .unwrap()
+        .find_file_gc_candidate_level(200, FileGcDriver::OldVersion)
+        .expect("expected old-version hit");
+    assert_eq!(level, 2);
+    assert!(
+        ratio > 0.1,
+        "old_data ratio {} should exceed threshold",
+        ratio
+    );
+}
+
+#[test]
+/// A file below the old-data threshold produces no candidate.
+fn test_old_version_candidate_level_miss_when_ratio_below_threshold() {
+    // Threshold of 0.9 is nearly impossible to satisfy — the SST won't qualify.
+    let engine = new_engine_with_old_data_ratio(0.9);
+    let sst = build_sst_with_old_versions(&engine, 1010, 0, 200, 50);
+    let lower = build_sst_with_tombs(&engine, 1011, 0, 20, 40, 0);
+    install_layout(&engine, vec![], vec![(2, vec![sst]), (3, vec![lower])]);
+    assert!(
+        engine
+            .get_shard(1)
+            .unwrap()
+            .find_file_gc_candidate_level(200, FileGcDriver::OldVersion)
+            .is_none()
+    );
+}
+
+#[test]
+/// max_ts above gc_safe_point gates OldVersion just as it gates Tombstone.
+fn test_old_version_candidate_level_miss_when_max_ts_too_new() {
+    let engine = new_engine_with_old_data_ratio(0.1);
+    // max_ts=200 > gc_safe_point=100: the file is not yet safe to compact.
+    let sst = build_sst_with_old_versions(&engine, 1020, 0, 200, 200);
+    let lower = build_sst_with_tombs(&engine, 1021, 0, 20, 40, 0);
+    install_layout(&engine, vec![], vec![(2, vec![sst]), (3, vec![lower])]);
+    assert!(
+        engine
+            .get_shard(1)
+            .unwrap()
+            .find_file_gc_candidate_level(100, FileGcDriver::OldVersion)
+            .is_none()
+    );
+}
+
+#[test]
+/// L0 old-version candidate: a file with high old_data/size ratio triggers a
+/// hit when max_ts is at or below the gc safe point.
+fn test_old_version_candidate_l0_basic_hit() {
+    let engine = new_engine_with_old_data_ratio(0.1);
+    let l0 = build_l0_with_old_versions(&engine, 1030, 0, 200, 50);
+    install_layout(&engine, vec![l0], vec![]);
+    let (file_id, ratio) = engine
+        .get_shard(1)
+        .unwrap()
+        .find_file_gc_candidate_l0(100, FileGcDriver::OldVersion)
+        .expect("expected old-version L0 hit");
+    assert_eq!(file_id, 1030);
+    assert!(
+        ratio > 0.1,
+        "old_data ratio {} should exceed threshold",
+        ratio
+    );
+}
+
+#[test]
+/// Dispatch: setting an OldVersion L1+ priority triggers Engine::compact.
+fn test_compact_dispatch_old_version_l1_plus_rewrites_candidate() {
+    let engine = new_engine_with_old_data_ratio(0.1);
+    // Candidate at L2 with two versions per key, max_ts below safe point.
+    let sst = build_sst_with_old_versions(&engine, 1040, 0, 200, 50);
+    let lower = build_sst_with_tombs(&engine, 1041, 0, 20, 40, 0);
+    let shard = install_layout(&engine, vec![], vec![(2, vec![sst]), (3, vec![lower])]);
+    set_gc_safe_point(&engine, 100);
+    let (level, ratio) = shard
+        .find_file_gc_candidate_level(100, FileGcDriver::OldVersion)
+        .expect("expected old-version candidate");
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(
+        level,
+        ratio,
+        FileGcDriver::OldVersion
+    ));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().contains(&1040));
 }

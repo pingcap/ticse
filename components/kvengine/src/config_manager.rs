@@ -142,9 +142,10 @@ impl ConfigManager for KvEngineConfigManager {
 
         let ia_side_effects = Self::collect_ia_side_effects(&change)?;
         let update_compaction_old_data_opts = change.contains_key("compaction_old_data_ratio")
-            || change.contains_key("compaction_old_data_size");
+            || change.contains_key("compaction_old_data_size")
+            || change.contains_key("compaction_old_data_ratio_per_file");
         let update_compaction_tombs_opts = change.contains_key("compaction_tombs_ratio_per_file")
-            || change.contains_key("compaction_tombs_max_overlap_ratio_per_file");
+            || change.contains_key("compaction_per_file_max_overlap_ratio");
         self.config.update(|c| {
             let mut updated = c.clone();
             updated.update(change)?;
@@ -158,13 +159,15 @@ impl ConfigManager for KvEngineConfigManager {
                 .set_compaction_old_data_ratio(cfg.compaction_old_data_ratio);
             self.opts
                 .set_compaction_old_data_size(cfg.compaction_old_data_size.0);
+            self.opts
+                .set_compaction_old_data_ratio_per_file(cfg.compaction_old_data_ratio_per_file);
         }
         if update_compaction_tombs_opts {
             let cfg = self.config.value();
             self.opts
                 .set_compaction_tombs_ratio_per_file(cfg.compaction_tombs_ratio_per_file);
-            self.opts.set_compaction_tombs_max_overlap_ratio_per_file(
-                cfg.compaction_tombs_max_overlap_ratio_per_file,
+            self.opts.set_compaction_per_file_max_overlap_ratio(
+                cfg.compaction_per_file_max_overlap_ratio,
             );
         }
         if let Some(side_effects) = ia_side_effects {
@@ -382,6 +385,7 @@ mod tests {
         let mut new_cfg = cfg.clone();
         new_cfg.compaction_old_data_ratio = 0.5;
         new_cfg.compaction_old_data_size = ReadableSize::mb(128);
+        new_cfg.compaction_old_data_ratio_per_file = 0.5;
         let change = cfg.diff(&new_cfg);
 
         manager.dispatch(change).unwrap();
@@ -391,8 +395,10 @@ mod tests {
             track.value().compaction_old_data_size,
             ReadableSize::mb(128)
         );
+        assert_eq!(track.value().compaction_old_data_ratio_per_file, 0.5);
         assert_eq!(opts.compaction_old_data_ratio(), 0.5);
         assert_eq!(opts.compaction_old_data_size(), ReadableSize::mb(128).0);
+        assert_eq!(opts.compaction_old_data_ratio_per_file(), 0.5);
     }
 
     #[test]
@@ -419,18 +425,15 @@ mod tests {
         let (track, opts, mut manager) = new_manager(cfg.clone());
         let mut new_cfg = cfg.clone();
         new_cfg.compaction_tombs_ratio_per_file = 0.5;
-        new_cfg.compaction_tombs_max_overlap_ratio_per_file = 10.0;
+        new_cfg.compaction_per_file_max_overlap_ratio = 10.0;
         let change = cfg.diff(&new_cfg);
 
         manager.dispatch(change).unwrap();
 
         assert_eq!(track.value().compaction_tombs_ratio_per_file, 0.5);
-        assert_eq!(
-            track.value().compaction_tombs_max_overlap_ratio_per_file,
-            10.0
-        );
+        assert_eq!(track.value().compaction_per_file_max_overlap_ratio, 10.0);
         assert_eq!(opts.compaction_tombs_ratio_per_file(), 0.5);
-        assert_eq!(opts.compaction_tombs_max_overlap_ratio_per_file(), 10.0);
+        assert_eq!(opts.compaction_per_file_max_overlap_ratio(), 10.0);
     }
 
     #[test]

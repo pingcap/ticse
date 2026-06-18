@@ -508,13 +508,13 @@ fn test_tombstone_check_tick_triggers_tombstone_l0_compaction() {
     // With a priority parked on the shard, the next tick must yield with a
     // `priority_busy` skip instead of stacking another trigger.
     let busy_skips = || {
-        kvengine::metrics::ENGINE_TOMBSTONE_COMPACTION_TRIGGER_SKIP_COUNTER
+        kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
             .with_label_values(&["priority_busy"])
             .get()
     };
     let busy_before = busy_skips();
     let shard = kv.get_shard(region_id).unwrap();
-    assert!(shard.try_set_tombstone_triggered_l0_priority(0, 1.0));
+    assert!(shard.try_set_file_gc_triggered_l0_priority(0, 1.0, kvengine::FileGcDriver::Tombstone));
     must_wait(
         || busy_skips() > busy_before,
         10,
