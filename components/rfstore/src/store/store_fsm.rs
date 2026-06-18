@@ -743,12 +743,6 @@ impl RaftBatchSystem {
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "block_cache"])
             .set(engines.kv.get_cache_size() as i64);
-        STORE_ENGINE_MEM_SIZE_GAUGE_VEC
-            .with_label_values(&["kv", "block_index"])
-            .set(kv_store_usage_stats.in_mem_index_size as i64);
-        STORE_ENGINE_MEM_SIZE_GAUGE_VEC
-            .with_label_values(&["kv", "table_filter"])
-            .set(kv_store_usage_stats.in_mem_filter_size as i64);
 
         STORE_ENGINE_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "ia"])

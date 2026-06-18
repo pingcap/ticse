@@ -211,7 +211,7 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
             for result in &self.score_results {
                 let row = result.doc_id as usize;
                 // Update score column in place.
-                score_col.nulls[row] = 0;
+                score_col.set_null(row, false);
                 let score_bytes = (result.score as f64).to_le_bytes();
                 score_col
                     .mut_not_null_value(row)
@@ -286,7 +286,7 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
             for result in &self.score_results {
                 let doc_id = result.doc_id as usize;
                 // Update score column in place.
-                score_col.nulls[doc_id] = 0;
+                score_col.set_null(doc_id, false);
                 let score_bytes = (result.score as f64).to_le_bytes();
                 score_col
                     .mut_not_null_value(doc_id)
