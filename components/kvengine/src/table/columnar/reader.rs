@@ -68,6 +68,78 @@ use crate::{
 pub const GLOBAL_COMMON_HANDLE_END: &[u8] = &[255];
 const PACK_CACHE_THRESHOLD: usize = 256 * 1024; // 256KB
 
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColumnarRuntimeStats {
+    pub mvcc_input_rows: u64,
+    pub mvcc_input_bytes: u64,
+    pub mvcc_output_rows: u64,
+    pub read_block_ns: u64,
+    pub serialize_ns: u64,
+    pub init_reader_ns: u64,
+    pub prefetch_ns: u64,
+    pub rough_check_total_packs: u64,
+    pub rough_check_selected_packs: u64,
+    pub rough_check_skipped_packs: u64,
+    pub rough_check_unknown_packs: u64,
+    pub remote_segments: u64,
+    pub total_segments: u64,
+}
+
+impl ColumnarRuntimeStats {
+    pub fn merge(&mut self, other: &Self) {
+        self.mvcc_input_rows = self.mvcc_input_rows.saturating_add(other.mvcc_input_rows);
+        self.mvcc_input_bytes = self.mvcc_input_bytes.saturating_add(other.mvcc_input_bytes);
+        self.mvcc_output_rows = self.mvcc_output_rows.saturating_add(other.mvcc_output_rows);
+        self.read_block_ns = self.read_block_ns.saturating_add(other.read_block_ns);
+        self.serialize_ns = self.serialize_ns.saturating_add(other.serialize_ns);
+        self.init_reader_ns = self.init_reader_ns.saturating_add(other.init_reader_ns);
+        self.prefetch_ns = self.prefetch_ns.saturating_add(other.prefetch_ns);
+        self.rough_check_total_packs = self
+            .rough_check_total_packs
+            .saturating_add(other.rough_check_total_packs);
+        self.rough_check_selected_packs = self
+            .rough_check_selected_packs
+            .saturating_add(other.rough_check_selected_packs);
+        self.rough_check_skipped_packs = self
+            .rough_check_skipped_packs
+            .saturating_add(other.rough_check_skipped_packs);
+        self.rough_check_unknown_packs = self
+            .rough_check_unknown_packs
+            .saturating_add(other.rough_check_unknown_packs);
+        self.remote_segments = self.remote_segments.saturating_add(other.remote_segments);
+        self.total_segments = self.total_segments.saturating_add(other.total_segments);
+    }
+
+    fn clear_rough_check(&mut self) {
+        self.rough_check_total_packs = 0;
+        self.rough_check_selected_packs = 0;
+        self.rough_check_skipped_packs = 0;
+        self.rough_check_unknown_packs = 0;
+    }
+}
+
+fn collect_rough_check_stats(results: &FilterOpResults) -> ColumnarRuntimeStats {
+    let mut stats = ColumnarRuntimeStats {
+        rough_check_total_packs: results.len() as u64,
+        ..Default::default()
+    };
+    for result in results {
+        match result {
+            FilterOpResult::Some => {
+                stats.rough_check_selected_packs =
+                    stats.rough_check_selected_packs.saturating_add(1);
+            }
+            FilterOpResult::None => {
+                stats.rough_check_skipped_packs = stats.rough_check_skipped_packs.saturating_add(1);
+            }
+            FilterOpResult::Unknown => {
+                stats.rough_check_unknown_packs = stats.rough_check_unknown_packs.saturating_add(1);
+            }
+        }
+    }
+    stats
+}
+
 #[async_trait]
 pub trait ColumnarReader: Send {
     fn schema(&self) -> &Schema;
@@ -79,6 +151,14 @@ pub trait ColumnarReader: Send {
     fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
         Ok((vec![], 0))
     }
+
+    fn runtime_stats(&self) -> ColumnarRuntimeStats {
+        ColumnarRuntimeStats::default()
+    }
+
+    fn take_runtime_stats(&mut self) -> ColumnarRuntimeStats {
+        self.runtime_stats()
+    }
 }
 
 pub(crate) struct ColumnarTableReader {
@@ -87,6 +167,7 @@ pub(crate) struct ColumnarTableReader {
     handle_reader: ColumnarColumnReader,
     version_reader: ColumnarColumnReader,
     columns_readers: Vec<ColumnarColumnReader>,
+    runtime_stats: ColumnarRuntimeStats,
 }
 
 #[allow(dead_code)]
@@ -102,6 +183,10 @@ impl ColumnarTableReader {
         let packs_filter = filter_op
             .as_ref()
             .map(|op| Arc::new(op.rough_check(&table_meta)));
+        let runtime_stats = packs_filter
+            .as_ref()
+            .map(|results| collect_rough_check_stats(results.as_ref()))
+            .unwrap_or_default();
         let file = columnar_file.get_file();
         let encryption_ver = columnar_file.get_encryption_ver();
         let handle_reader = ColumnarColumnReader::new(
@@ -158,6 +243,7 @@ impl ColumnarTableReader {
             handle_reader,
             version_reader,
             columns_readers,
+            runtime_stats,
         })
     }
 
@@ -321,6 +407,10 @@ impl ColumnarReader for ColumnarTableReader {
             ranges.push((start_off as u64, start_off as u64 + 1));
         }
         file.get_remote_segments(&ranges)
+    }
+
+    fn runtime_stats(&self) -> ColumnarRuntimeStats {
+        self.runtime_stats
     }
 }
 
@@ -669,6 +759,10 @@ pub trait ColumnarFilterReader: Send {
 
     fn reset(&mut self) {}
 
+    fn get_remote_segment_stats(&self) -> crate::table::Result<(usize, usize)> {
+        Ok((0, 0))
+    }
+
     async fn prefetch_ia_remote_segments(
         &mut self,
         _tag: &str,
@@ -701,6 +795,14 @@ pub trait ColumnarFilterReader: Send {
             // If all rows are filtered, we should try to read next block.
             continue;
         }
+    }
+
+    fn runtime_stats(&self) -> ColumnarRuntimeStats {
+        ColumnarRuntimeStats::default()
+    }
+
+    fn take_runtime_stats(&mut self) -> ColumnarRuntimeStats {
+        self.runtime_stats()
     }
 
     #[cfg(any(test, feature = "testexport"))]
@@ -804,6 +906,7 @@ pub struct ColumnarMvccReader {
     prev_int_handle: Option<i64>,
     prev_common_handle: Vec<u8>,
     range_exhausted: bool,
+    runtime_stats: ColumnarRuntimeStats,
 }
 
 async fn prefetch_ia_remote_segments_by_idents(
@@ -862,6 +965,7 @@ impl ColumnarMvccReader {
             prev_int_handle: None,
             prev_common_handle: vec![],
             range_exhausted: false,
+            runtime_stats: ColumnarRuntimeStats::default(),
         }
     }
 }
@@ -907,6 +1011,11 @@ impl ColumnarFilterReader for ColumnarMvccReader {
         self.range_exhausted = false;
     }
 
+    fn get_remote_segment_stats(&self) -> crate::table::Result<(usize, usize)> {
+        let (idents, total_segments) = self.src.get_remote_segments()?;
+        Ok((idents.len(), total_segments))
+    }
+
     async fn prefetch_ia_remote_segments(
         &mut self,
         tag: &str,
@@ -941,6 +1050,14 @@ impl ColumnarFilterReader for ColumnarMvccReader {
             // Return 0 rows means the reader is drained.
             return Ok((0, true));
         }
+        self.runtime_stats.mvcc_input_rows = self
+            .runtime_stats
+            .mvcc_input_rows
+            .saturating_add(read_row as u64);
+        self.runtime_stats.mvcc_input_bytes = self
+            .runtime_stats
+            .mvcc_input_bytes
+            .saturating_add(block.total_byte_size());
         if block.handles.fixed_size > 0 {
             for i in 0..block.handles.length() {
                 let handle = block.handles.get_int_handle_value(i);
@@ -991,7 +1108,18 @@ impl ColumnarFilterReader for ColumnarMvccReader {
         }
         self.filter.finish_range(read_row);
         let filtered_rows = self.filter.do_filter(read_row, block);
+        self.runtime_stats.mvcc_output_rows = self
+            .runtime_stats
+            .mvcc_output_rows
+            .saturating_add(filtered_rows as u64);
         Ok((filtered_rows, false))
+    }
+
+    fn runtime_stats(&self) -> ColumnarRuntimeStats {
+        let mut stats = self.runtime_stats;
+        let inner_stats = self.src.runtime_stats();
+        stats.merge(&inner_stats);
+        stats
     }
 }
 
@@ -1495,6 +1623,19 @@ impl ColumnarReader for ColumnarMergeReader {
             seg_count += count;
         }
         Ok((col_idents, seg_count))
+    }
+
+    fn runtime_stats(&self) -> ColumnarRuntimeStats {
+        let mut stats = ColumnarRuntimeStats::default();
+        for reader in &self.heap {
+            let reader_stats = reader.reader.runtime_stats();
+            stats.merge(&reader_stats);
+        }
+        for reader in &self.origin_heap {
+            let reader_stats = reader.reader.runtime_stats();
+            stats.merge(&reader_stats);
+        }
+        stats
     }
 }
 
@@ -2448,6 +2589,7 @@ pub struct ColumnarConcatReader {
     reader: Option<ColumnarTableReader>,
     idx: usize,
     encryption_key: Option<EncryptionKey>,
+    runtime_stats: ColumnarRuntimeStats,
 }
 
 impl ColumnarConcatReader {
@@ -2470,6 +2612,18 @@ impl ColumnarConcatReader {
             reader: None,
             idx: 0,
             encryption_key,
+            runtime_stats: ColumnarRuntimeStats::default(),
+        }
+    }
+
+    fn merge_reader_runtime_stats(&mut self, reader: &ColumnarTableReader) {
+        let reader_stats = reader.runtime_stats();
+        self.runtime_stats.merge(&reader_stats);
+    }
+
+    fn take_current_reader_runtime_stats(&mut self) {
+        if let Some(reader) = self.reader.take() {
+            self.merge_reader_runtime_stats(&reader);
         }
     }
 }
@@ -2484,6 +2638,7 @@ impl ColumnarReader for ColumnarConcatReader {
         if self.files.is_empty() {
             return Ok(());
         }
+        self.take_current_reader_runtime_stats();
         let mut row_key = if get_fixed_size(&self.schema.handle_column) > 0 {
             encode_row_key(self.schema.table_id, (&handle[..]).get_i64_le())
         } else {
@@ -2517,9 +2672,12 @@ impl ColumnarReader for ColumnarConcatReader {
     async fn read(&mut self, block: &mut Block, limit: usize) -> table::Result<usize> {
         let mut read_rows = 0;
         while self.idx < self.files.len() && read_rows < limit {
-            let reader = self.reader.as_mut().unwrap();
-            let cnt = reader.read(block, limit - read_rows).await?;
+            let cnt = {
+                let reader = self.reader.as_mut().unwrap();
+                reader.read(block, limit - read_rows).await?
+            };
             if cnt == 0 {
+                self.take_current_reader_runtime_stats();
                 self.idx += 1;
                 if self.idx < self.files.len() {
                     let file = &self.files[self.idx];
@@ -2555,6 +2713,15 @@ impl ColumnarReader for ColumnarConcatReader {
         }
         Ok((seg_idents, seg_count))
     }
+
+    fn runtime_stats(&self) -> ColumnarRuntimeStats {
+        let mut stats = self.runtime_stats;
+        if let Some(reader) = self.reader.as_ref() {
+            let reader_stats = reader.runtime_stats();
+            stats.merge(&reader_stats);
+        }
+        stats
+    }
 }
 
 pub(crate) struct ColumnarPackCleanReader {
@@ -2567,6 +2734,7 @@ pub(crate) struct ColumnarPackCleanReader {
     current_segment: Option<ColumnarPackReadSegmentKind>,
     clean_reader: Option<ColumnarCleanTableReader>,
     normal_reader: Option<ColumnarPackBoundedMvccReader>,
+    runtime_stats: ColumnarRuntimeStats,
 }
 
 #[derive(Clone, Copy)]
@@ -2644,11 +2812,19 @@ impl ColumnarPackCleanReader {
         encryption_key: Option<EncryptionKey>,
         filter_op: Option<FilterOperator>,
     ) -> Self {
-        let files = files
+        let mut runtime_stats = ColumnarRuntimeStats::default();
+        let files: Vec<ColumnarFile> = files
             .iter()
             .filter(|file| file.has_table(schema.table_id))
             .cloned()
             .collect();
+        if let Some(op) = filter_op.as_ref() {
+            for file in &files {
+                let table_meta = file.get_table(schema.table_id);
+                let stats = collect_rough_check_stats(op.rough_check(&table_meta).as_ref());
+                runtime_stats.merge(&stats);
+            }
+        }
         Self {
             schema,
             files,
@@ -2659,6 +2835,7 @@ impl ColumnarPackCleanReader {
             current_segment: None,
             clean_reader: None,
             normal_reader: None,
+            runtime_stats,
         }
     }
 
@@ -2994,6 +3171,11 @@ impl ColumnarFilterReader for ColumnarPackCleanReader {
         }
     }
 
+    fn get_remote_segment_stats(&self) -> crate::table::Result<(usize, usize)> {
+        let (idents, total_segments) = self.get_remote_segments()?;
+        Ok((idents.len(), total_segments))
+    }
+
     async fn prefetch_ia_remote_segments(
         &mut self,
         tag: &str,
@@ -3069,6 +3251,15 @@ impl ColumnarFilterReader for ColumnarPackCleanReader {
             return Ok((total_read_rows, false));
         }
     }
+
+    fn runtime_stats(&self) -> ColumnarRuntimeStats {
+        let mut stats = self.runtime_stats;
+        if let Some(reader) = self.normal_reader.as_ref() {
+            let reader_stats = reader.runtime_stats();
+            stats.merge(&reader_stats);
+        }
+        stats
+    }
 }
 
 struct ColumnarCleanTableReader {
@@ -3091,6 +3282,7 @@ struct ColumnarPackBoundedMvccReader {
     prev_common_handle: Vec<u8>,
     remaining_src_rows: usize,
     exhausted: bool,
+    runtime_stats: ColumnarRuntimeStats,
 }
 
 impl ColumnarPackBoundedMvccReader {
@@ -3111,6 +3303,7 @@ impl ColumnarPackBoundedMvccReader {
             prev_common_handle: vec![],
             remaining_src_rows,
             exhausted: remaining_src_rows == 0,
+            runtime_stats: ColumnarRuntimeStats::default(),
         }
     }
 
@@ -3131,11 +3324,18 @@ impl ColumnarPackBoundedMvccReader {
             prev_common_handle: vec![],
             remaining_src_rows,
             exhausted: remaining_src_rows == 0,
+            runtime_stats: ColumnarRuntimeStats::default(),
         }
     }
 
     fn file_id(&self) -> u64 {
         self.src.file_id()
+    }
+
+    fn src_runtime_stats(&self) -> ColumnarRuntimeStats {
+        let mut stats = self.src.runtime_stats();
+        stats.clear_rough_check();
+        stats
     }
 
     fn reset_int_state(&mut self, read_ts: u64, end_int_handle: Option<i64>) {
@@ -3171,6 +3371,8 @@ impl ColumnarPackBoundedMvccReader {
         end_int_handle: Option<i64>,
     ) -> crate::table::Result<()> {
         if self.file_id() != file.id() {
+            let src_stats = self.src_runtime_stats();
+            self.runtime_stats.merge(&src_stats);
             self.src = ColumnarTableReader::new(
                 file,
                 self.src.schema().clone(),
@@ -3193,6 +3395,8 @@ impl ColumnarPackBoundedMvccReader {
         end_handle: &[u8],
     ) -> crate::table::Result<()> {
         if self.file_id() != file.id() {
+            let src_stats = self.src_runtime_stats();
+            self.runtime_stats.merge(&src_stats);
             self.src = ColumnarTableReader::new(
                 file,
                 self.src.schema().clone(),
@@ -3224,6 +3428,14 @@ impl ColumnarPackBoundedMvccReader {
             self.exhausted = true;
             return Ok((0, true));
         }
+        self.runtime_stats.mvcc_input_rows = self
+            .runtime_stats
+            .mvcc_input_rows
+            .saturating_add(read_row as u64);
+        self.runtime_stats.mvcc_input_bytes = self
+            .runtime_stats
+            .mvcc_input_bytes
+            .saturating_add(block.total_byte_size());
 
         if block.handles.fixed_size > 0 {
             for i in 0..block.handles.length() {
@@ -3280,7 +3492,18 @@ impl ColumnarPackBoundedMvccReader {
         }
         self.filter.finish_range(read_row);
         let filtered_rows = self.filter.do_filter(read_row, block);
+        self.runtime_stats.mvcc_output_rows = self
+            .runtime_stats
+            .mvcc_output_rows
+            .saturating_add(filtered_rows as u64);
         Ok((filtered_rows, self.exhausted))
+    }
+
+    fn runtime_stats(&self) -> ColumnarRuntimeStats {
+        let mut stats = self.runtime_stats;
+        let src_stats = self.src_runtime_stats();
+        stats.merge(&src_stats);
+        stats
     }
 }
 
@@ -3730,6 +3953,8 @@ pub mod tests {
     struct CountingFile {
         inner: Arc<dyn File>,
         reads: Arc<Mutex<Vec<(u64, usize)>>>,
+        remote_segments: Arc<Mutex<Vec<FileSegmentIdent>>>,
+        total_segments: usize,
     }
 
     impl CountingFile {
@@ -3737,6 +3962,21 @@ pub mod tests {
             Self {
                 inner,
                 reads: Arc::new(Mutex::new(vec![])),
+                remote_segments: Arc::new(Mutex::new(vec![])),
+                total_segments: 0,
+            }
+        }
+
+        fn with_remote_segments(
+            inner: Arc<dyn File>,
+            remote_segments: Vec<FileSegmentIdent>,
+            total_segments: usize,
+        ) -> Self {
+            Self {
+                inner,
+                reads: Arc::new(Mutex::new(vec![])),
+                remote_segments: Arc::new(Mutex::new(remote_segments)),
+                total_segments,
             }
         }
 
@@ -3790,6 +4030,16 @@ pub mod tests {
             length: usize,
         ) -> table::Result<(Bytes, FileMmapGuard)> {
             self.inner.mmap_range(offset, length).await
+        }
+
+        fn get_remote_segments(
+            &self,
+            _ranges: &[(u64 /* start_off */, u64 /* end_off */)],
+        ) -> table::Result<(Vec<FileSegmentIdent>, usize)> {
+            Ok((
+                self.remote_segments.lock().unwrap().clone(),
+                self.total_segments,
+            ))
         }
 
         fn storage_class(&self) -> StorageClass {
@@ -4257,6 +4507,46 @@ pub mod tests {
     }
 
     #[test]
+    fn test_pack_clean_reader_collects_runtime_stats() {
+        init_log_for_test();
+        let schema = new_schema(1, false);
+        let block = build_clean_block(&schema, 0, 12, 100);
+        let file = build_columnar_file_from_block(21, &schema, &block, 4, 2);
+        let remote_segments = vec![
+            FileSegmentIdent::new(21, 0, 64),
+            FileSegmentIdent::new(21, 64, 128),
+        ];
+        let counting_file = CountingFile::with_remote_segments(file, remote_segments, 5);
+        let columnar_file =
+            ColumnarFile::open(Arc::new(counting_file), None, ColumnarMetaCache::default())
+                .unwrap();
+        let filter_op = build_less_than_filter(&schema, 1, 4);
+        let mut reader = ColumnarPackCleanReader::new(
+            &[columnar_file],
+            schema.clone(),
+            200,
+            None,
+            Some(filter_op),
+        );
+        block_on(reader.set_unbounded_handle_range()).unwrap();
+        let out = block_on(reader.read_all());
+
+        assert_eq!(out.length(), 4);
+
+        let remote_stats = reader.get_remote_segment_stats().unwrap();
+        assert_eq!(remote_stats, (2, 5));
+
+        let stats = reader.runtime_stats();
+        assert_eq!(stats.rough_check_total_packs, 3);
+        assert_eq!(stats.rough_check_selected_packs, 1);
+        assert_eq!(stats.rough_check_skipped_packs, 2);
+        assert_eq!(stats.rough_check_unknown_packs, 0);
+
+        let stats_again = reader.runtime_stats();
+        assert_eq!(stats_again, stats);
+    }
+
+    #[test]
     fn test_pack_clean_reader_falls_back_when_read_ts_is_too_old() {
         init_log_for_test();
         let schema = new_schema(1, false);
@@ -4337,6 +4627,58 @@ pub mod tests {
             &version_ranges,
             true,
         );
+
+        let stats = reader.runtime_stats();
+        assert_eq!(stats.mvcc_input_rows, 4);
+        assert!(stats.mvcc_input_bytes > 0);
+        assert_eq!(stats.mvcc_output_rows, 2);
+        assert_eq!(stats.rough_check_total_packs, 0);
+        assert_eq!(stats.rough_check_selected_packs, 0);
+        assert_eq!(stats.rough_check_skipped_packs, 0);
+        assert_eq!(stats.rough_check_unknown_packs, 0);
+    }
+
+    #[test]
+    fn test_concat_reader_accumulates_runtime_stats_across_files() {
+        init_log_for_test();
+        let schema = new_schema(1, false);
+        let filter_op = build_less_than_filter(&schema, 1, 8);
+
+        let file_1 = build_columnar_file_from_block(
+            31,
+            &schema,
+            &build_clean_block(&schema, 0, 4, 100),
+            2,
+            2,
+        );
+        let file_2 = build_columnar_file_from_block(
+            32,
+            &schema,
+            &build_clean_block(&schema, 4, 8, 100),
+            2,
+            2,
+        );
+        let columnar_1 = ColumnarFile::open(file_1, None, ColumnarMetaCache::default()).unwrap();
+        let columnar_2 = ColumnarFile::open(file_2, None, ColumnarMetaCache::default()).unwrap();
+
+        let mut reader = ColumnarConcatReader::new(
+            &[columnar_1, columnar_2],
+            schema.clone(),
+            Some(filter_op),
+            None,
+        );
+        block_on(reader.seek(&0_i64.to_le_bytes())).unwrap();
+
+        let mut block = Block::new(&schema);
+        let read_rows = block_on(reader.read(&mut block, 16)).unwrap();
+        assert_eq!(read_rows, 8);
+        assert_eq!(block.length(), 8);
+
+        let stats = reader.runtime_stats();
+        assert_eq!(stats.rough_check_total_packs, 4);
+        assert_eq!(stats.rough_check_selected_packs, 4);
+        assert_eq!(stats.rough_check_skipped_packs, 0);
+        assert_eq!(stats.rough_check_unknown_packs, 0);
     }
 
     #[test]

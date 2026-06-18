@@ -400,6 +400,11 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceCondReader<R
     }
 
     #[inline]
+    fn get_remote_segment_stats(&self) -> crate::table::Result<(usize, usize)> {
+        self.inner.get_remote_segment_stats()
+    }
+
+    #[inline]
     async fn try_read_block(&mut self, block: &mut Block, limit: usize) -> Result<(usize, bool)> {
         // TODO: Currently there are double TopK when unindexed data are very few
         // (indexed part already satisfy TopK).
@@ -446,6 +451,11 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceCondReader<R
         }
         let kept = self.transform_block(block)?;
         Ok((kept, drained))
+    }
+
+    #[inline]
+    fn runtime_stats(&self) -> crate::table::columnar::ColumnarRuntimeStats {
+        self.inner.runtime_stats()
     }
 }
 

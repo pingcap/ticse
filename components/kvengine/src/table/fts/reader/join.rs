@@ -562,6 +562,10 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsJoinReader<R> {
             .await
     }
 
+    fn get_remote_segment_stats(&self) -> crate::table::Result<(usize, usize)> {
+        self.inner.get_remote_segment_stats()
+    }
+
     async fn try_read_block(
         &mut self,
         block: &mut Block,
@@ -832,6 +836,10 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsJoinReader<R> {
         }
 
         Ok((read_rows, drained))
+    }
+
+    fn runtime_stats(&self) -> crate::table::columnar::ColumnarRuntimeStats {
+        self.inner.runtime_stats()
     }
 }
 
