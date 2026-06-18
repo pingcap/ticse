@@ -2976,6 +2976,36 @@ fn test_txn_file_lock_rejects_normal_rpc_then_commits() {
     );
     assert!(resp.get_error().get_abort().contains("LockTypeNotMatch"));
 
+    // BatchRollback without the txn-file marker must fail closed through the
+    // normal cleanup guard and leave the live txn-file lock intact.
+    let mut req = BatchRollbackRequest::new();
+    req.set_context(ctx.clone());
+    req.set_keys(vec![primary_lock.clone()].into());
+    req.set_start_version(start_ts);
+    let resp = kv_client.kv_batch_rollback(&req).unwrap();
+    assert!(
+        resp.has_error() && !resp.has_region_error(),
+        "resp {:?}",
+        resp
+    );
+    assert!(resp.get_error().has_locked(), "resp {:?}", resp);
+    assert_eq!(resp.get_error().get_locked().lock_version, start_ts);
+
+    // ResolveLock rollback without the txn-file marker takes the same cleanup
+    // path as BatchRollback and must not write a normal rollback record.
+    let mut req = ResolveLockRequest::new();
+    req.set_context(ctx.clone());
+    req.set_keys(vec![primary_lock.clone()].into());
+    req.set_start_version(start_ts);
+    let resp = kv_client.kv_resolve_lock(&req).unwrap();
+    assert!(
+        resp.has_error() && !resp.has_region_error(),
+        "resp {:?}",
+        resp
+    );
+    assert!(resp.get_error().has_locked(), "resp {:?}", resp);
+    assert_eq!(resp.get_error().get_locked().lock_version, start_ts);
+
     // Commit through the txn-file path and verify all txn-file values become
     // visible.
     let mut req = CommitRequest::new();
