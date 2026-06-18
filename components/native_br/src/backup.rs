@@ -612,7 +612,7 @@ impl IncrementalBackupFile {
     pub fn from_backup_ts(backup_ts: u64) -> Self {
         let physical_seconds = TimeStamp::from(backup_ts).physical() / 1000; // Unit of physical is millisecond.
         let datetime = NaiveDateTime::from_timestamp_opt(physical_seconds as i64, 0).unwrap();
-        let utc = DateTime::<Utc>::from_utc(datetime, Utc);
+        let utc = DateTime::<Utc>::from_naive_utc_and_offset(datetime, Utc);
         Self::from_datetime(utc)
     }
 
@@ -624,13 +624,13 @@ impl IncrementalBackupFile {
         let date = NaiveDate::parse_from_str(&caps[1], INCREMENTAL_BACKUP_FOLDER_FORMAT).ok()?;
         let time = NaiveTime::parse_from_str(&caps[2], INCREMENTAL_BACKUP_FILE_NAME_FORMAT).ok()?;
         let datetime = NaiveDateTime::new(date, time);
-        let utc = DateTime::<Utc>::from_utc(datetime, Utc);
+        let utc = DateTime::<Utc>::from_naive_utc_and_offset(datetime, Utc);
         Some(Self::from_datetime(utc))
     }
 
     pub fn from_id(backup_id: u64) -> Self {
         let datetime = NaiveDateTime::from_timestamp_opt(backup_id as i64, 0).unwrap();
-        let utc = DateTime::<Utc>::from_utc(datetime, Utc);
+        let utc = DateTime::<Utc>::from_naive_utc_and_offset(datetime, Utc);
         Self::from_datetime(utc)
     }
 
@@ -719,7 +719,7 @@ mod tests {
     fn test_incremental_backup_file() {
         let datetime =
             NaiveDateTime::parse_from_str("2023-03-21 11:22:33", "%Y-%m-%d %H:%M:%S").unwrap();
-        let utc = DateTime::<Utc>::from_utc(datetime, Utc);
+        let utc = DateTime::<Utc>::from_naive_utc_and_offset(datetime, Utc);
 
         let backup = IncrementalBackupFile::from_datetime(utc);
         assert_eq!(backup.name(), "20230321/112233.meta");

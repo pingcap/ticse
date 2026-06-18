@@ -98,7 +98,7 @@ pub(crate) async fn handle_backup(
             let last_backup_time = query_pairs.get("last_backup_time").and_then(|s| {
                 NaiveDateTime::parse_from_str(s, JSON_TIME_FORMAT)
                     .ok()
-                    .map(|t| DateTime::<Utc>::from_utc(t, Utc))
+                    .map(|t| DateTime::<Utc>::from_naive_utc_and_offset(t, Utc))
             });
             if last_backup_time.is_none() {
                 return Ok(make_response(
@@ -198,7 +198,7 @@ async fn get_backup_from_query(
                 return Err(Error::CheckError("Recover time is empty".to_string()));
             }
             let utc_time = NaiveDateTime::parse_from_str(&ts, JSON_TIME_FORMAT)
-                .map(|t| DateTime::<Utc>::from_utc(t, Utc))?;
+                .map(|t| DateTime::<Utc>::from_naive_utc_and_offset(t, Utc))?;
             // To avoid the system time gap between tikv-api and pd nodes.
             if Utc::now().signed_duration_since(utc_time).num_seconds()
                 < MIN_PITR_INTERVAL_GAP_SECONDS

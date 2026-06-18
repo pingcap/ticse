@@ -477,7 +477,7 @@ async fn insert_delete_random_records(
     let mut conn = pool.acquire().await.context("acquire")?;
     for sql in sqls {
         info!("{} columnar_workload: executing sql", tag; "sql" => sql);
-        match sqlx::query(sql).execute(&mut conn).await {
+        match sqlx::query(sql).execute(&mut *conn).await {
             Ok(_) => {}
             Err(sqlx::Error::Database(err)) if err.message().contains(DEADLOCK_ERR_MSG) => {
                 info!("{} columnar_workload: ignore deadlock, retry", tag; "sql" => sql, "err" => ?err);
@@ -489,7 +489,7 @@ async fn insert_delete_random_records(
             }
         }
     }
-    match sqlx::query("commit").execute(&mut conn).await {
+    match sqlx::query("commit").execute(&mut *conn).await {
         Ok(_) => {
             info!(
                 "{} columnar_workload: commit success, insert rows: {}",
@@ -539,21 +539,21 @@ async fn verify_vector_data(
 
     info!("verify_vector_data: execute sql: {}", query_engine(false));
     let row_result = sqlx::query(&query_engine(false))
-        .fetch_all(&mut tx)
+        .fetch_all(&mut *tx)
         .await
         .context("select vector data from row engine")?;
     info!("verify_vector_data: execute sql: {}", query_engine(true));
     let col_result = sqlx::query(&query_engine(true))
-        .fetch_all(&mut tx)
+        .fetch_all(&mut *tx)
         .await
         .context("select vector data from columnar engine")?;
     if row_result.len() != col_result.len() {
         let all_row_result = sqlx::query(&scan_engine(false))
-            .fetch_all(&mut tx)
+            .fetch_all(&mut *tx)
             .await
             .context("select from row engine")?;
         let all_col_result = sqlx::query(&scan_engine(true))
-            .fetch_all(&mut tx)
+            .fetch_all(&mut *tx)
             .await
             .context("select from columnar engine")?;
         if dump_rows {
@@ -618,11 +618,11 @@ async fn verify_vector_data(
         if let Err(err) = compare_rows(row1, row2) {
             if dump_rows {
                 let all_row_result = sqlx::query(&scan_engine(false))
-                    .fetch_all(&mut tx)
+                    .fetch_all(&mut *tx)
                     .await
                     .context("select from row engine")?;
                 let all_col_result = sqlx::query(&scan_engine(true))
-                    .fetch_all(&mut tx)
+                    .fetch_all(&mut *tx)
                     .await
                     .context("select from columnar engine")?;
                 for row in all_row_result {
@@ -676,13 +676,13 @@ async fn verify_data(
     // Verify the row count first.
     info!("verify_data: execute sql: {}", query_engine(false));
     let row_result = sqlx::query(&query_engine(false))
-        .fetch_one(&mut tx)
+        .fetch_one(&mut *tx)
         .await
         .context("select count(id) row engine")?;
     let row_count: i64 = row_result.get("count");
     info!("verify_data: execute sql: {}", query_engine(true));
     let col_result = sqlx::query(&query_engine(true))
-        .fetch_one(&mut tx)
+        .fetch_one(&mut *tx)
         .await
         .context("select count(id) col engine")?;
     let col_count: i64 = col_result.get("count");
@@ -695,11 +695,11 @@ async fn verify_data(
             )
         };
         let row_result = sqlx::query(&scan_engine(false))
-            .fetch_all(&mut tx)
+            .fetch_all(&mut *tx)
             .await
             .context("select id row engine")?;
         let col_result = sqlx::query(&scan_engine(true))
-            .fetch_all(&mut tx)
+            .fetch_all(&mut *tx)
             .await
             .context("select id columnar engine")?;
         if row_result.len() != col_result.len() {
@@ -715,12 +715,12 @@ async fn verify_data(
 
         // Retry the query to check if the same with previous result.
         let row_result1 = sqlx::query(&query_engine(false))
-            .fetch_one(&mut tx)
+            .fetch_one(&mut *tx)
             .await
             .context("select count(id) row engine")?;
         let row_count1: i64 = row_result1.get("count");
         let col_result1 = sqlx::query(&query_engine(true))
-            .fetch_one(&mut tx)
+            .fetch_one(&mut *tx)
             .await
             .context("select count(id) col engine")?;
         let col_count1: i64 = col_result1.get("count");
@@ -765,11 +765,11 @@ async fn verify_data(
     };
 
     let row_result = sqlx::query(&scan_engine(false, offset, limit))
-        .fetch_all(&mut tx)
+        .fetch_all(&mut *tx)
         .await
         .context("select * row engine")?;
     let col_result = sqlx::query(&scan_engine(true, offset, limit))
-        .fetch_all(&mut tx)
+        .fetch_all(&mut *tx)
         .await
         .context("select * columnar engine")?;
     for (row1, row2) in row_result.iter().zip(col_result.iter()) {
@@ -817,7 +817,7 @@ async fn verify_data(
         lower_bound,
         upper_bound,
     ))
-    .fetch_all(&mut tx)
+    .fetch_all(&mut *tx)
     .await
     .context("select * row engine with primary condition")?;
     let col_result = sqlx::query(&scan_engine_with_primary_condition(
@@ -825,7 +825,7 @@ async fn verify_data(
         lower_bound,
         upper_bound,
     ))
-    .fetch_all(&mut tx)
+    .fetch_all(&mut *tx)
     .await
     .context("select * columnar engine with primary condition")?;
     if row_result.len() != col_result.len() {
@@ -850,11 +850,11 @@ async fn verify_data(
     let condition = generate_complex_where_condition();
     // Verify the data with condition on int_col.
     let row_result = sqlx::query(&scan_engine_with_condition(false, &condition))
-        .fetch_all(&mut tx)
+        .fetch_all(&mut *tx)
         .await
         .context("select * row engine with primary condition")?;
     let col_result = sqlx::query(&scan_engine_with_condition(true, &condition))
-        .fetch_all(&mut tx)
+        .fetch_all(&mut *tx)
         .await
         .context("select * columnar engine with primary condition")?;
     if row_result.len() != col_result.len() {
@@ -2050,12 +2050,12 @@ impl FulltextSearchWorkload {
         let fts_sql = self.build_search_sql(&keyword, "description");
 
         let fts_rows = sqlx::query(&fts_sql)
-            .fetch_all(&mut tx)
+            .fetch_all(&mut *tx)
             .await
             .with_context(|| format!("column search keyword {}", keyword))?;
 
         let fts_count: i64 = sqlx::query(&self.build_count_sql(&keyword, "description"))
-            .fetch_one(&mut tx)
+            .fetch_one(&mut *tx)
             .await
             .with_context(|| format!("column count keyword {}", keyword))?
             .get("cnt");
@@ -2069,7 +2069,7 @@ impl FulltextSearchWorkload {
             );
             // Retry the query to check if the result is correct.
             let new_fts_rows = sqlx::query(&fts_sql)
-                .fetch_all(&mut tx)
+                .fetch_all(&mut *tx)
                 .await
                 .with_context(|| format!("column search keyword {}", keyword))?;
             // Dump the inconsistent rows.
@@ -2114,7 +2114,7 @@ impl FulltextSearchWorkload {
                 keyword
             );
             let like_rows: Vec<_> = sqlx::query(&like_sql)
-                .fetch_all(&mut tx)
+                .fetch_all(&mut *tx)
                 .await
                 .with_context(|| format!("like search keyword {}", keyword))?;
             let like_count = like_rows.len() as i64;
@@ -2375,13 +2375,13 @@ impl PartitionTableWorkload {
         };
 
         let tikv_count_row = sqlx::query(&count_query(false))
-            .fetch_one(&mut tx)
+            .fetch_one(&mut *tx)
             .await
             .context("fetch count from TiKV")?;
         let tikv_count: i64 = tikv_count_row.get("count");
 
         let tiflash_count_row = sqlx::query(&count_query(true))
-            .fetch_one(&mut tx)
+            .fetch_one(&mut *tx)
             .await
             .context("fetch count from TiFlash")?;
         let tiflash_count: i64 = tiflash_count_row.get("count");
@@ -2425,12 +2425,12 @@ impl PartitionTableWorkload {
             tag, id_start, id_end
         );
         let tikv_rows = sqlx::query(&verify_query(false))
-            .fetch_all(&mut tx)
+            .fetch_all(&mut *tx)
             .await
             .context("fetch data from TiKV")?;
 
         let tiflash_rows = sqlx::query(&verify_query(true))
-            .fetch_all(&mut tx)
+            .fetch_all(&mut *tx)
             .await
             .context("fetch data from TiFlash")?;
 
@@ -2497,12 +2497,12 @@ impl PartitionTableWorkload {
         };
 
         let tikv_agg = sqlx::query(&agg_query(false))
-            .fetch_one(&mut tx)
+            .fetch_one(&mut *tx)
             .await
             .context("fetch aggregation from TiKV")?;
 
         let tiflash_agg = sqlx::query(&agg_query(true))
-            .fetch_one(&mut tx)
+            .fetch_one(&mut *tx)
             .await
             .context("fetch aggregation from TiFlash")?;
 
