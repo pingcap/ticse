@@ -898,7 +898,9 @@ impl Delegate {
             let key = iter.key();
             if !is_index_key(key) {
                 let mut row = RowInBuilding::default();
-                row.v.key = build_txn_file_event_key(keyspace_prefix, key);
+                let (event_key, tracking_key) =
+                    build_txn_file_event_and_tracking_key(keyspace_prefix, key);
+                row.v.key = event_key;
                 row.v.start_ts = lock.ts.into_inner();
                 row.v.txn_source = lock.txn_source;
                 row.v.op_type = match lock.lock_type {
@@ -908,7 +910,7 @@ impl Delegate {
                 } as _;
                 set_event_row_type(&mut row.v, EventLogType::Prewrite);
                 row.lock_count_modify =
-                    self.push_lock(Key::from_raw(&key), MiniLock::new(lock.ts, lock.txn_source))?;
+                    self.push_lock(tracking_key, MiniLock::new(lock.ts, lock.txn_source))?;
                 rows_size += row.v.key.len();
                 rows.push(row);
             }
@@ -949,7 +951,9 @@ impl Delegate {
                     )));
                 }
                 let mut row = RowInBuilding::default();
-                row.v.key = build_txn_file_event_key(keyspace_prefix, key);
+                let (event_key, tracking_key) =
+                    build_txn_file_event_and_tracking_key(keyspace_prefix, key);
+                row.v.key = event_key;
                 row.v.value = value.get_value().to_vec();
                 row.v.start_ts = user_meta.start_ts;
                 row.v.commit_ts = value.version;
@@ -961,7 +965,7 @@ impl Delegate {
                 set_event_row_type(&mut row.v, EventLogType::Committed);
                 row.needs_old_value = Some(TimeStamp::from(value.version).prev());
                 row.lock_count_modify =
-                    self.pop_lock(Key::from_raw(&key), TimeStamp::from(user_meta.start_ts))?;
+                    self.pop_lock(tracking_key, TimeStamp::from(user_meta.start_ts))?;
                 rows_size += row.v.key.len() + row.v.value.len();
                 rows.push(row);
             }
@@ -992,14 +996,16 @@ impl Delegate {
             let key = iter.key();
             if !is_index_key(key) {
                 let mut row = RowInBuilding::default();
-                row.v.key = build_txn_file_event_key(keyspace_prefix, key);
+                let (event_key, tracking_key) =
+                    build_txn_file_event_and_tracking_key(keyspace_prefix, key);
+                row.v.key = event_key;
                 row.v.start_ts = user_meta.start_ts;
                 // Leave the row type as Unknown: txn-file rollback rows only
                 // update downstream lock heaps. `sink_downstream_tidb` applies
                 // `lock_count_modify` before filtering Unknown rows from the
                 // downstream event stream.
                 row.lock_count_modify =
-                    self.pop_lock(Key::from_raw(&key), TimeStamp::from(user_meta.start_ts))?;
+                    self.pop_lock(tracking_key, TimeStamp::from(user_meta.start_ts))?;
                 rows_size += row.v.key.len();
                 rows.push(row);
             }
@@ -1601,6 +1607,16 @@ fn build_txn_file_event_key(keyspace_prefix: &[u8], inner_key: InnerKey<'_>) -> 
     outer_key
 }
 
+#[inline]
+fn build_txn_file_event_and_tracking_key(
+    keyspace_prefix: &[u8],
+    inner_key: InnerKey<'_>,
+) -> (Vec<u8>, Key) {
+    let event_key = build_txn_file_event_key(keyspace_prefix, inner_key);
+    let tracking_key = Key::from_raw(&event_key);
+    (event_key, tracking_key)
+}
+
 /// Observed key range.
 #[derive(Clone)]
 pub struct ObservedRange {
@@ -1707,7 +1723,9 @@ const WARN_LAG_INTERVAL: Duration = Duration::from_secs(60);
 mod tests {
     use std::cell::Cell;
 
+    use api_version::ApiV2;
     use futures::{executor::block_on, stream::StreamExt};
+    use kvengine::table::InnerKey;
     use kvproto::{errorpb::Error as ErrorHeader, metapb::Region};
     use tikv_util::memory::MemoryQuota;
 
@@ -1729,6 +1747,40 @@ mod tests {
             ))
             .unwrap();
         shared_locks.to_bytes()
+    }
+
+    #[test]
+    fn test_txn_file_tracking_key_uses_outer_event_key() {
+        let empty_prefix_inner_key = InnerKey::from_inner_buf(b"t123_r456");
+        let (event_key, tracking_key) =
+            build_txn_file_event_and_tracking_key(&[], empty_prefix_inner_key);
+        assert_eq!(event_key, empty_prefix_inner_key.to_vec());
+        assert_eq!(tracking_key.to_raw().unwrap(), event_key);
+
+        let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(1);
+        let inner_key = InnerKey::from_inner_buf(b"t123_r456");
+        let (event_key, tracking_key) =
+            build_txn_file_event_and_tracking_key(&keyspace_prefix, inner_key);
+        let observed_range = ObservedRange::new(
+            Key::from_raw(&keyspace_prefix).into_encoded(),
+            Key::from_raw(&ApiV2::get_txn_keyspace_prefix(2)).into_encoded(),
+        )
+        .unwrap();
+
+        assert!(event_key.starts_with(&keyspace_prefix));
+        assert_eq!(tracking_key.to_raw().unwrap(), event_key);
+        assert!(observed_range.contains_raw_key(&event_key));
+
+        let old_inner_tracking_key = Key::from_raw(&inner_key);
+        assert!(!observed_range.contains_raw_key(&old_inner_tracking_key.to_raw().unwrap()));
+
+        let mut locks = BTreeMap::new();
+        locks.insert(tracking_key, MiniLock::from_ts(TimeStamp::new(1)));
+        assert_eq!(locks.range(observed_range.to_range()).count(), 1);
+
+        locks.clear();
+        locks.insert(old_inner_tracking_key, MiniLock::from_ts(TimeStamp::new(1)));
+        assert_eq!(locks.range(observed_range.to_range()).count(), 0);
     }
 
     #[test]
