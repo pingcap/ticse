@@ -48,6 +48,7 @@ const KEY_EXPORTED_SIZE: usize = 1 + 32;
 const ENCRYPTION_DATA_FORMAT: u8 = 1;
 const MAX_DATA_KEY_ID: u32 = 0x00FF_FFFF;
 const CMEK_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(3 * 60 * 60);
+const MASTER_KEY_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
 // Next-gen key type that suggests no encryption is used.
 pub const KEY_TYPE_UNENCRYPTED: u8 = 3;
@@ -218,7 +219,7 @@ impl EncryptionKeyError {
         )
     }
 
-    fn should_mark_master_key_permanently_failed(&self) -> bool {
+    fn should_cache_master_key_failure(&self) -> bool {
         matches!(self, EncryptionKeyError::Cloud(_))
     }
 }
@@ -1456,7 +1457,10 @@ enum CheckCmekHealthResult {
 
 enum CachedMasterKey {
     Ready(Arc<MasterKey>),
-    PermanentlyFailed(String),
+    Unavailable {
+        err: String,
+        last_attempt_at: Instant,
+    },
 }
 
 fn validate_encryption_meta(meta: &EncryptionMeta) -> Result<()> {
@@ -1499,10 +1503,9 @@ struct KeyspaceEncryptionEntry {
     // data_key_id -> key (fast reads)
     data_key_cache: DashMap<u32, EncryptionKey>,
 
-    // ciphertext -> decrypted master key, or a cached permanent failure for
-    // this process. KMS failures are treated as permanent after the first
-    // failed attempt so metadata load paths do not repeatedly block on the
-    // same unavailable master key.
+    // ciphertext -> decrypted master key, or a recent retryable failure. KMS
+    // failures are retried on demand after a short backoff so metadata load
+    // paths do not repeatedly block on the same unavailable master key.
     master_key_cache: DashMap<Vec<u8>, Arc<std::sync::Mutex<Option<CachedMasterKey>>>>,
 
     // Tracks the last periodic health-check result for this keyspace.
@@ -1698,14 +1701,18 @@ impl KeyspaceEncryptionEntry {
 
         let mut guard = entry.lock().unwrap();
         if let Some(cached) = &*guard {
-            return match cached {
-                CachedMasterKey::Ready(master_key) => Ok(master_key.clone()),
-                CachedMasterKey::PermanentlyFailed(err) => {
-                    Err(EncryptionKeyError::MasterKeyUnavailable(format!(
-                        "master key decrypt permanently failed in this process: {}",
+            match cached {
+                CachedMasterKey::Ready(master_key) => return Ok(master_key.clone()),
+                CachedMasterKey::Unavailable {
+                    err,
+                    last_attempt_at,
+                } if last_attempt_at.saturating_elapsed() < MASTER_KEY_RETRY_INTERVAL => {
+                    return Err(EncryptionKeyError::MasterKeyUnavailable(format!(
+                        "master key decrypt recently failed: {}",
                         err
-                    )))
+                    )));
                 }
+                CachedMasterKey::Unavailable { .. } => {}
             };
         }
 
@@ -1723,8 +1730,11 @@ impl KeyspaceEncryptionEntry {
         let master_key = match master_key {
             Ok(master_key) => master_key,
             Err(err) => {
-                if err.should_mark_master_key_permanently_failed() {
-                    *guard = Some(CachedMasterKey::PermanentlyFailed(err.to_string()));
+                if err.should_cache_master_key_failure() {
+                    *guard = Some(CachedMasterKey::Unavailable {
+                        err: err.to_string(),
+                        last_attempt_at: Instant::now_coarse(),
+                    });
                 }
                 return Err(err);
             }
@@ -1732,6 +1742,15 @@ impl KeyspaceEncryptionEntry {
         let arc_key = Arc::new(master_key);
         *guard = Some(CachedMasterKey::Ready(arc_key.clone()));
         Ok(arc_key)
+    }
+
+    fn cache_ready_master_key(&self, ciphertext: Vec<u8>, master_key: Arc<MasterKey>) {
+        let entry = self
+            .master_key_cache
+            .entry(ciphertext)
+            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .clone();
+        *entry.lock().unwrap() = Some(CachedMasterKey::Ready(master_key));
     }
 
     fn build_master_key_config(m: &EncryptionMeta) -> MasterKeyConfig {
@@ -1753,7 +1772,7 @@ impl KeyspaceEncryptionEntry {
             .await
             .and_then(|master_key| {
                 if master_key.is_valid() {
-                    Ok(())
+                    Ok(Arc::new(master_key))
                 } else {
                     Err(EncryptionKeyError::InvalidMasterKey)
                 }
@@ -1762,7 +1781,8 @@ impl KeyspaceEncryptionEntry {
         let mut status = self.health_check_status.lock().unwrap();
         let previous = *status;
         match result {
-            Ok(()) => {
+            Ok(master_key) => {
+                self.cache_ready_master_key(meta.get_master_key().ciphertext.clone(), master_key);
                 *status = KeyspaceCmekHealthStatus::Healthy;
                 CheckCmekHealthResult::Healthy {
                     recovered: previous == KeyspaceCmekHealthStatus::Failed,
@@ -2530,8 +2550,12 @@ mod tests {
 
     #[test]
     fn test_encryption_key_manager_returns_pending_key_on_kms_failure() {
-        let source_master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>();
-        let source_master_key = MasterKey::new(source_master_key_plain_text.as_ref());
+        let mut source_config = MasterKeyConfig::default();
+        source_config.vendor = "test".to_owned();
+        let (source_master_key, source_master_key_ciphertext) = new_test_runtime()
+            .block_on(source_config.generate_new_master_key())
+            .unwrap();
+        let source_master_key_ciphertext = source_master_key_ciphertext.to_vec();
         let data_key_id = 7;
         let data_key = source_master_key
             .generate_encryption_key_v2()
@@ -2543,7 +2567,7 @@ mod tests {
         meta.set_keyspace_id(keyspace_id);
         let mut mk = kvenginepb::MasterKey::default();
         mk.vendor = "aws".to_owned();
-        mk.ciphertext = vec![1];
+        mk.ciphertext = source_master_key_ciphertext.clone();
         meta.set_master_key(mk);
         meta.mut_current().data_key_id = data_key_id;
         let mut dk = kvenginepb::DataKey::default();
@@ -2571,9 +2595,40 @@ mod tests {
             .expect("switching to the same pending header should not require KMS");
         assert!(!switched_key.is_ready());
 
-        let err =
-            current_ready_data_key_from_encryption_meta_bytes(mgr, &meta_bytes, None).unwrap_err();
+        let err = current_ready_data_key_from_encryption_meta_bytes(mgr.clone(), &meta_bytes, None)
+            .unwrap_err();
         assert!(matches!(err, EncryptionKeyError::MasterKeyUnavailable(_)));
+
+        let entry = mgr.keyspace_to_encryption_entry.get(&keyspace_id).unwrap();
+        let master_key_cache = entry
+            .master_key_cache
+            .get(&source_master_key_ciphertext)
+            .unwrap()
+            .clone();
+        {
+            let mut cached = master_key_cache.lock().unwrap();
+            match cached.as_mut().unwrap() {
+                CachedMasterKey::Unavailable {
+                    last_attempt_at, ..
+                } => {
+                    *last_attempt_at =
+                        Instant::now_coarse() - MASTER_KEY_RETRY_INTERVAL - Duration::from_secs(1);
+                }
+                CachedMasterKey::Ready(_) => panic!("master key should not be ready yet"),
+            }
+        }
+
+        let mut recovered_meta = meta;
+        recovered_meta.mut_master_key().vendor = "test".to_owned();
+        recovered_meta.mut_current().set_file_id(1);
+        add_test_data_key(&mut recovered_meta);
+        entry.update_cached_meta_if_preferred(&recovered_meta);
+
+        let ready_key = pending_key
+            .ensure_ready()
+            .expect("expired failure cache should retry KMS on demand");
+        assert!(ready_key.is_ready());
+        assert_eq!(ready_key.core.plain_text, data_key.core.plain_text);
     }
 
     #[test]
