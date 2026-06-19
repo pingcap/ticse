@@ -51,9 +51,10 @@ use resource_control::{
     CPU_THROTTLE_LOW_PRIORITY_DAG_WAIT_DURATION_HISTOGRAM,
     CPU_THROTTLE_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM,
     CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM, CPU_TOKEN_RETRY_COUNT,
-    CPU_TOKEN_WAIT_DURATION_HISTOGRAM, CpuTokenCheckFuture, CpuTokenError, CpuTokenHandle,
-    KeyspaceReadLimiter, Metric, REQUEST_WAIT_HISTOGRAM_VEC, ReadLimiter, Resource,
-    ResourceController, ResourceEvent, ResourcePublisher, Scope, Severity, ThrottleError,
+    CPU_TOKEN_TOTAL_WAIT_DURATION_HISTOGRAM, CPU_TOKEN_WAIT_DURATION_HISTOGRAM,
+    CpuTokenCheckFuture, CpuTokenError, CpuTokenHandle, KeyspaceReadLimiter, Metric,
+    REQUEST_WAIT_HISTOGRAM_VEC, ReadLimiter, Resource, ResourceController, ResourceEvent,
+    ResourcePublisher, Scope, Severity, ThrottleError,
 };
 use resource_metering::{
     FutureExt, ResourceTagFactory, StreamExt, record_logical_read_bytes, record_network_in_bytes,
@@ -97,7 +98,7 @@ use crate::{
         tracker::Tracker,
         *,
     },
-    read_pool::ReadPoolHandle,
+    read_pool::{ReadPoolHandle, ReadPoolTaskMeta},
     server::Config,
     storage::{
         self, Engine, Snapshot,
@@ -820,6 +821,7 @@ impl<E: Engine> Endpoint<E> {
         // Step 1: Try to allocate CPU tokens with wait-retry logic
         let mut cpu_token_handle: Option<Arc<CpuTokenHandle>> = None;
         let mut estimated_cpu_us_opt: Option<u64> = None;
+        let mut initial_cpu_token_wait_duration = Duration::ZERO;
         const CPU_TOKEN_RETRY_INTERVAL: Duration = Duration::from_millis(10);
         const CPU_TOKEN_MAX_RETRY_INTERVAL: Duration = Duration::from_millis(100);
         if resource_debug {
@@ -873,6 +875,7 @@ impl<E: Engine> Endpoint<E> {
 
                         // Record successful allocation metrics
                         let wait_duration = allocation_start.elapsed();
+                        initial_cpu_token_wait_duration = wait_duration;
                         CPU_TOKEN_WAIT_DURATION_HISTOGRAM
                             .with_label_values(&[&keyspace_id_str, "success"])
                             .observe(wait_duration.as_secs_f64());
@@ -921,6 +924,9 @@ impl<E: Engine> Endpoint<E> {
                             let timeout_duration =
                                 request_deadline.saturating_duration_since(allocation_start);
                             CPU_TOKEN_WAIT_DURATION_HISTOGRAM
+                                .with_label_values(&[&keyspace_id_str, "timeout"])
+                                .observe(wait_duration.as_secs_f64());
+                            CPU_TOKEN_TOTAL_WAIT_DURATION_HISTOGRAM
                                 .with_label_values(&[&keyspace_id_str, "timeout"])
                                 .observe(wait_duration.as_secs_f64());
                             if is_low_priority_dag {
@@ -1081,6 +1087,7 @@ impl<E: Engine> Endpoint<E> {
                         "region_id" => region_id,
                         "allocated_us" => handle.allocated(),
                     );
+                    handle.observe_total_wait_duration(initial_cpu_token_wait_duration, "timeout");
                     return Err(Error::CpuThrottled(
                         "[CPU throttle] Request timeout waiting for CPU tokens".to_string(),
                     ));
@@ -1149,6 +1156,17 @@ impl<E: Engine> Endpoint<E> {
             }
         }
 
+        let result = deadline_res.map_err(Error::from).and_then(|res| res);
+        let token_wait_result = if matches!(result, Err(Error::CpuThrottled(_))) {
+            "timeout"
+        } else {
+            "success"
+        };
+
+        if let Some(handle) = &cpu_token_handle {
+            handle.observe_total_wait_duration(initial_cpu_token_wait_duration, token_wait_result);
+        }
+
         // Publish keyspace CPU metric before dropping the handle
         if let Some(handle) = &cpu_token_handle {
             let actual_cpu_us = handle.actual_used();
@@ -1186,8 +1204,6 @@ impl<E: Engine> Endpoint<E> {
 
         // Keep the handle alive so it gets dropped and tokens are returned
         drop(cpu_token_handle);
-
-        let result = deadline_res.map_err(Error::from).and_then(|res| res);
 
         // There might be errors when handling requests. In this case, we still need its
         // execution metrics.
@@ -1335,6 +1351,8 @@ impl<E: Engine> Endpoint<E> {
             request_memory_quota_guard,
             priority,
             task_id,
+            ReadPoolTaskMeta::new("coprocessor", "unary", Some(keyspace_id))
+                .with_resolved_keyspace_name(),
         );
         TrackedFuture::new(async move {
             res?;
@@ -1653,6 +1671,7 @@ impl<E: Engine> Endpoint<E> {
         let req_ctx = r.req_ctx;
         let (tx, rx) = mpsc::channel::<Result<coppb::Response>>(self.stream_channel_size);
         let priority = req_ctx.context.get_priority();
+        let keyspace_id = req_ctx.context.keyspace_id;
         let key_ranges: Vec<_> = req_ctx
             .ranges
             .iter()
@@ -1689,6 +1708,8 @@ impl<E: Engine> Endpoint<E> {
             request_memory_quota_guard,
             priority,
             task_id,
+            ReadPoolTaskMeta::new("coprocessor", "stream", Some(keyspace_id))
+                .with_resolved_keyspace_name(),
         )?;
         Ok(rx)
     }
@@ -1738,6 +1759,7 @@ impl<E: Engine> Endpoint<E> {
         );
         let check_mem_res = Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx);
         let priority = req_ctx.context.get_priority();
+        let keyspace_id = req_ctx.context.keyspace_id;
         let task_id = req_ctx.build_task_id();
         // Legacy path from
         // https://github.com/tidbcloud/cloud-storage-engine/pull/698,
@@ -1754,7 +1776,7 @@ impl<E: Engine> Endpoint<E> {
         );
         let res = self
             .read_pool
-            .spawn_handle(
+            .spawn_handle_with_meta(
                 async move {
                     check_mem_res?;
                     let snapshot =
@@ -1777,6 +1799,8 @@ impl<E: Engine> Endpoint<E> {
                 },
                 priority,
                 task_id,
+                ReadPoolTaskMeta::new("coprocessor", "delegate", Some(keyspace_id))
+                    .with_resolved_keyspace_name(),
             )
             .map_err(|_| Error::MaxPendingTasksExceeded);
         async move {
@@ -1796,6 +1820,7 @@ impl<E: Engine> Endpoint<E> {
         request_memory_quota_guard: SharedOwnedAllocated,
         priority: kvrpcpb::CommandPri,
         task_id: u64,
+        meta: ReadPoolTaskMeta,
     ) -> Result<()>
     where
         F: Future<Output = ()> + Send + 'static,
@@ -1812,7 +1837,7 @@ impl<E: Engine> Endpoint<E> {
             drop(request_memory_quota_guard);
         });
         self.read_pool
-            .spawn(fut, priority, task_id)
+            .spawn_with_meta(fut, priority, task_id, meta)
             .map_err(|_| Error::MaxPendingTasksExceeded)
     }
 

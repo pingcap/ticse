@@ -75,7 +75,7 @@ use txn_types::{LockInfoExt, TimeStamp};
 
 use crate::{
     command_process_read, command_process_write,
-    read_pool::{ReadPoolError, ReadPoolHandle},
+    read_pool::{ReadPoolError, ReadPoolHandle, ReadPoolTaskMeta},
     server::lock_manager::waiter_manager,
     storage::{
         DynamicConfigs, Error as StorageError, ErrorInner as StorageErrorInner,
@@ -103,7 +103,9 @@ use crate::{
             flow_controller::{FlowControlHelper, FlowController},
             latch::Lock,
             region_latch::{GlobalLatches, WakeupTask},
-            sched_pool::{SchedPool, tls_collect_query, tls_collect_scan_details},
+            sched_pool::{
+                SchedPool, SchedPoolTaskMeta, tls_collect_query, tls_collect_scan_details,
+            },
             txn_status_cache::TxnStatusCache,
         },
         types::StorageCallback,
@@ -143,9 +145,38 @@ impl SchedulerPool {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        self.spawn_with_meta(future, priority, cid, SchedPoolTaskMeta::default())
+    }
+
+    pub fn spawn_with_meta<F>(
+        &self,
+        future: F,
+        priority: CommandPri,
+        cid: u64,
+        meta: SchedPoolTaskMeta,
+    ) -> Result<(), ReadPoolError>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
         match self {
-            SchedulerPool::Merged(handle) => handle.spawn(future, priority, cid),
-            SchedulerPool::Separated(pool) => pool.spawn(future).map_err(ReadPoolError::from),
+            SchedulerPool::Merged(handle) => {
+                let SchedPoolTaskMeta {
+                    task_source,
+                    task_type,
+                    keyspace_id,
+                    keyspace_name,
+                    observe_poll_cpu_time,
+                } = meta;
+                let mut read_pool_meta = ReadPoolTaskMeta::new(task_source, task_type, keyspace_id)
+                    .with_poll_cpu_time_observed(observe_poll_cpu_time);
+                if let Some(keyspace_name) = keyspace_name {
+                    read_pool_meta = read_pool_meta.with_keyspace_name(keyspace_name);
+                }
+                handle.spawn_with_meta(future, priority, cid, read_pool_meta)
+            }
+            SchedulerPool::Separated(pool) => pool
+                .spawn_with_meta(future, meta)
+                .map_err(ReadPoolError::from),
         }
     }
 
@@ -154,7 +185,9 @@ impl SchedulerPool {
             SchedulerPool::Separated(SchedPool::Tokio { handle, .. }) => {
                 handle.scale_pool_size(new_size)
             }
-            SchedulerPool::Separated(SchedPool::Yatp { pool }) => pool.scale_pool_size(new_size),
+            SchedulerPool::Separated(SchedPool::Yatp { pool, .. }) => {
+                pool.scale_pool_size(new_size)
+            }
             SchedulerPool::Merged(_) => {
                 warn!("cannot scale merged scheduler pool size, ignored.");
             }
@@ -1003,11 +1036,20 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         &self.inner.worker_pool
     }
 
-    fn try_spawn<F>(&self, f: F, priority: CommandPri, cid: u64, tag: CommandKind)
-    where
+    fn try_spawn<F>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        cid: u64,
+        tag: CommandKind,
+        meta: SchedPoolTaskMeta,
+    ) where
         F: Future<Output = ()> + Send + 'static,
     {
-        if let Err(err) = self.get_sched_pool().spawn(f, priority, cid) {
+        if let Err(err) = self
+            .get_sched_pool()
+            .spawn_with_meta(f, priority, cid, meta)
+        {
             txn_debug!(trace_event::types::Category::WriteDetails, "try spawn task failed"; "cid" => cid, "err" => ?err);
             SCHED_TOO_BUSY_COUNTER_VEC.get(tag).inc();
             self.finish_with_err(cid, StorageError::from(StorageErrorInner::SchedTooBusy));
@@ -1037,6 +1079,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let pri = task.cmd.priority();
         let cid = task.cid;
         let tag = task.cmd.tag();
+        let keyspace_id = task.cmd.ctx().get_keyspace_id();
         self.try_spawn(TrackedFuture::new(
             async move {
                 fail_point!("scheduler_start_execute");
@@ -1102,6 +1145,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             pri,
             cid,
             tag,
+            SchedPoolTaskMeta::new("scheduler", tag.get_str(), Some(keyspace_id))
+                .with_resolved_keyspace_name(),
         );
     }
 

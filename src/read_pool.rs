@@ -1,6 +1,7 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     future::Future,
     sync::{
@@ -14,9 +15,11 @@ use file_system::{IoType, set_io_type};
 use futures::{channel::oneshot, future::TryFutureExt};
 use kvproto::kvrpcpb::CommandPri;
 use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResult};
+use pd_client::keyspace::to_keyspace_name;
 use prometheus::{IntCounter, IntGauge};
 use thiserror::Error;
 use tikv_util::{
+    future::{PoolObserveMetadata, observe_pool},
     sys::{SysQuota, cpu_time::ProcessStat, thread::ThreadBuildWrapper},
     time::Instant,
     worker::{Runnable, RunnableWithTimer, Scheduler, Worker},
@@ -59,6 +62,7 @@ pub enum ReadPool {
         running_threads: IntGauge,
         max_tasks: Arc<AtomicUsize>,
         pool_size: Arc<AtomicUsize>,
+        pool_name: String,
     },
     Tokio {
         runtime: ScalableTokioRuntime,
@@ -88,12 +92,14 @@ impl ReadPool {
                 running_threads,
                 max_tasks,
                 pool_size,
+                pool_name,
             } => ReadPoolHandle::Yatp {
                 remote: pool.remote().clone(),
                 running_tasks: running_tasks.clone(),
                 running_threads: running_threads.clone(),
                 max_tasks: max_tasks.clone(),
                 pool_size: pool_size.clone(),
+                pool_name: pool_name.clone(),
             },
             ReadPool::Tokio {
                 runtime,
@@ -135,6 +141,7 @@ pub enum ReadPoolHandle {
         running_threads: IntGauge,
         max_tasks: Arc<AtomicUsize>,
         pool_size: Arc<AtomicUsize>,
+        pool_name: String,
     },
     Tokio {
         handle: ScalableTokioHandle,
@@ -146,8 +153,93 @@ pub enum ReadPoolHandle {
     },
 }
 
+/// Metadata known by callers when submitting a task to the read pool.
+#[derive(Clone, Debug)]
+pub struct ReadPoolTaskMeta {
+    pub task_source: &'static str,
+    pub task_type: &'static str,
+    pub keyspace_id: Option<u32>,
+    pub keyspace_name: Option<Cow<'static, str>>,
+    pub observe_poll_cpu_time: bool,
+}
+
+impl ReadPoolTaskMeta {
+    pub fn new(
+        task_source: &'static str,
+        task_type: &'static str,
+        keyspace_id: Option<u32>,
+    ) -> Self {
+        Self {
+            task_source,
+            task_type,
+            keyspace_id,
+            keyspace_name: None,
+            observe_poll_cpu_time: true,
+        }
+    }
+
+    pub fn with_keyspace_name(mut self, keyspace_name: impl Into<Cow<'static, str>>) -> Self {
+        self.keyspace_name = Some(keyspace_name.into());
+        self
+    }
+
+    pub fn with_resolved_keyspace_name(self) -> Self {
+        if let Some(keyspace_id) = self.keyspace_id {
+            if let Some(keyspace_name) = to_keyspace_name(keyspace_id) {
+                return self.with_keyspace_name((*keyspace_name).clone());
+            }
+        }
+        self
+    }
+
+    pub fn with_poll_cpu_time_observed(mut self, observe: bool) -> Self {
+        self.observe_poll_cpu_time = observe;
+        self
+    }
+
+    fn into_pool_observe_metadata(
+        self,
+        pool_name: impl Into<Cow<'static, str>>,
+    ) -> PoolObserveMetadata {
+        match self.keyspace_name {
+            Some(keyspace_name) => PoolObserveMetadata::new_with_keyspace_name(
+                pool_name,
+                self.task_source,
+                self.task_type,
+                self.keyspace_id,
+                keyspace_name,
+            ),
+            None => PoolObserveMetadata::new(
+                pool_name,
+                self.task_source,
+                self.task_type,
+                self.keyspace_id,
+            ),
+        }
+    }
+}
+
+impl Default for ReadPoolTaskMeta {
+    fn default() -> Self {
+        Self::new("unknown", "unknown", None)
+    }
+}
+
 impl ReadPoolHandle {
     pub fn spawn<F>(&self, f: F, priority: CommandPri, task_id: u64) -> Result<(), ReadPoolError>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.spawn_with_meta(f, priority, task_id, ReadPoolTaskMeta::default())
+    }
+
+    pub fn spawn_with_meta<F>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        task_id: u64,
+        meta: ReadPoolTaskMeta,
+    ) -> Result<(), ReadPoolError>
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -157,18 +249,21 @@ impl ReadPoolHandle {
                 read_pool_normal,
                 read_pool_low,
             } => {
-                let pool = match priority {
-                    CommandPri::High => read_pool_high,
-                    CommandPri::Normal => read_pool_normal,
-                    CommandPri::Low => read_pool_low,
+                let (pool, pool_name) = match priority {
+                    CommandPri::High => (read_pool_high, "readpool-high"),
+                    CommandPri::Normal => (read_pool_normal, "readpool-normal"),
+                    CommandPri::Low => (read_pool_low, "readpool-low"),
                 };
-
+                let observe_poll_cpu_time = meta.observe_poll_cpu_time;
+                let f = observe_pool(f, meta.into_pool_observe_metadata(pool_name))
+                    .with_poll_cpu_time_observed(observe_poll_cpu_time);
                 pool.spawn(f)?;
             }
             ReadPoolHandle::Yatp {
                 remote,
                 running_tasks,
                 max_tasks,
+                pool_name,
                 ..
             } => {
                 let running_tasks = running_tasks.clone();
@@ -189,6 +284,9 @@ impl ReadPoolHandle {
                     CommandPri::Low => Some(2),
                 };
                 let extras = Extras::new_multilevel(task_id, fixed_level);
+                let observe_poll_cpu_time = meta.observe_poll_cpu_time;
+                let f = observe_pool(f, meta.into_pool_observe_metadata(pool_name.clone()))
+                    .with_poll_cpu_time_observed(observe_poll_cpu_time);
                 let task_cell = TaskCell::new(
                     TrackedFuture::new(async move {
                         f.await;
@@ -203,6 +301,7 @@ impl ReadPoolHandle {
                 running_tasks,
                 max_tasks,
                 task_monitor,
+                pool_name,
                 ..
             } => {
                 let running_tasks = running_tasks.clone();
@@ -216,6 +315,9 @@ impl ReadPoolHandle {
                     return Err(ReadPoolError::UnifiedReadPoolFull);
                 }
                 running_tasks.inc();
+                let observe_poll_cpu_time = meta.observe_poll_cpu_time;
+                let f = observe_pool(f, meta.into_pool_observe_metadata(pool_name.clone()))
+                    .with_poll_cpu_time_observed(observe_poll_cpu_time);
                 let tracked = TrackedFuture::new(async move {
                     tikv_util::init_task_local(f).await;
                     try_tick_reporter_ticker_every_n_tasks(TOKIO_REPORTER_TICK_TASKS);
@@ -239,14 +341,29 @@ impl ReadPoolHandle {
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
+        self.spawn_handle_with_meta(f, priority, task_id, ReadPoolTaskMeta::default())
+    }
+
+    pub fn spawn_handle_with_meta<F, T>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        task_id: u64,
+        meta: ReadPoolTaskMeta,
+    ) -> impl Future<Output = Result<T, ReadPoolError>>
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
         let (tx, rx) = oneshot::channel::<T>();
-        let res = self.spawn(
+        let res = self.spawn_with_meta(
             async move {
                 let res = f.await;
                 let _ = tx.send(res);
             },
             priority,
             task_id,
+            meta,
         );
         async move {
             res?;
@@ -394,6 +511,7 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
             .with_label_values(&[&unified_read_pool_name]),
         max_tasks: Arc::new(AtomicUsize::new(max_tasks)),
         pool_size: Arc::new(AtomicUsize::new(config.max_thread_count)),
+        pool_name: unified_read_pool_name,
     }
 }
 

@@ -413,12 +413,6 @@ impl CpuThrottleConfig {
                         .to_string(),
                 );
             }
-            if self.enable_fair_allocation {
-                return Err(
-                    "enable_fair_allocation must be false when tenant_max_cpu_ratio is enabled"
-                        .to_string(),
-                );
-            }
             if self.enable_dynamic_adjustment {
                 return Err(
                     "enable_dynamic_adjustment must be false when tenant_max_cpu_ratio is enabled"
@@ -667,9 +661,8 @@ mod tests {
 
         config.enable_burst = false;
         config.enable_fair_allocation = true;
-        assert!(config.validate().is_err());
+        config.validate().unwrap();
 
-        config.enable_fair_allocation = false;
         config.enable_dynamic_adjustment = true;
         assert!(config.validate().is_err());
 

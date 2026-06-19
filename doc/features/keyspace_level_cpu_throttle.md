@@ -513,6 +513,7 @@ Key CPU throttle metrics:
 - `tikv_cpu_token_wait_duration_seconds{keyspace_id,result}`
 - `tikv_cpu_token_allocation_retries_total{keyspace_id}`
 - `tikv_cpu_token_runtime_wait_duration_seconds{keyspace_id,result}`
+- `tikv_cpu_token_total_wait_duration_seconds{keyspace_id,result}`
 - `tikv_cpu_token_runtime_allocations_total{result}`
 - `tikv_cpu_throttle_request_cpu_time_seconds{keyspace_id}`
 - `tikv_cpu_throttle_request_actual_to_estimated_ratio{keyspace_id}`

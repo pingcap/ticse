@@ -1,6 +1,7 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    borrow::Cow,
     cell::RefCell,
     mem,
     sync::{
@@ -12,10 +13,11 @@ use std::{
 use collections::HashMap;
 use file_system::{IoType, set_io_type};
 use kvproto::pdpb::QueryKind;
-use pd_client::{Feature, FeatureGate};
+use pd_client::{Feature, FeatureGate, keyspace::to_keyspace_name};
 use prometheus::local::*;
 use raftstore::store::WriteStats;
 use tikv_util::{
+    future::{PoolObserveMetadata, observe_pool},
     sys::{SysQuota, thread::ThreadBuildWrapper},
     yatp_pool::{
         self, FuturePool, PoolTicker, ScalableTokioHandle, ScalableTokioRuntime, YatpPoolBuilder,
@@ -54,11 +56,84 @@ thread_local! {
 pub enum SchedPool {
     Yatp {
         pool: FuturePool,
+        pool_name: String,
     },
     Tokio {
         handle: ScalableTokioHandle,
         task_monitor: tokio_metrics::TaskMonitor,
+        pool_name: String,
     },
+}
+
+#[derive(Clone, Debug)]
+pub struct SchedPoolTaskMeta {
+    pub task_source: &'static str,
+    pub task_type: &'static str,
+    pub keyspace_id: Option<u32>,
+    pub keyspace_name: Option<Cow<'static, str>>,
+    pub observe_poll_cpu_time: bool,
+}
+
+impl SchedPoolTaskMeta {
+    pub fn new(
+        task_source: &'static str,
+        task_type: &'static str,
+        keyspace_id: Option<u32>,
+    ) -> Self {
+        Self {
+            task_source,
+            task_type,
+            keyspace_id,
+            keyspace_name: None,
+            observe_poll_cpu_time: true,
+        }
+    }
+
+    pub fn with_keyspace_name(mut self, keyspace_name: impl Into<Cow<'static, str>>) -> Self {
+        self.keyspace_name = Some(keyspace_name.into());
+        self
+    }
+
+    pub fn with_resolved_keyspace_name(self) -> Self {
+        if let Some(keyspace_id) = self.keyspace_id {
+            if let Some(keyspace_name) = to_keyspace_name(keyspace_id) {
+                return self.with_keyspace_name((*keyspace_name).clone());
+            }
+        }
+        self
+    }
+
+    pub fn with_poll_cpu_time_observed(mut self, observe: bool) -> Self {
+        self.observe_poll_cpu_time = observe;
+        self
+    }
+
+    fn into_pool_observe_metadata(
+        self,
+        pool_name: impl Into<Cow<'static, str>>,
+    ) -> PoolObserveMetadata {
+        match self.keyspace_name {
+            Some(keyspace_name) => PoolObserveMetadata::new_with_keyspace_name(
+                pool_name,
+                self.task_source,
+                self.task_type,
+                self.keyspace_id,
+                keyspace_name,
+            ),
+            None => PoolObserveMetadata::new(
+                pool_name,
+                self.task_source,
+                self.task_type,
+                self.keyspace_id,
+            ),
+        }
+    }
+}
+
+impl Default for SchedPoolTaskMeta {
+    fn default() -> Self {
+        Self::new("unknown", "unknown", None)
+    }
 }
 
 #[derive(Clone)]
@@ -120,7 +195,10 @@ impl SchedPool {
                 tls_flush(&reporter);
             })
             .build_future_pool();
-        SchedPool::Yatp { pool }
+        SchedPool::Yatp {
+            pool,
+            pool_name: name_prefix.to_owned(),
+        }
     }
 
     /// Build a Tokio-based scheduler pool.
@@ -203,6 +281,7 @@ impl SchedPool {
             SchedPool::Tokio {
                 handle,
                 task_monitor,
+                pool_name: name_prefix.to_owned(),
             },
             scalable_runtime,
         )
@@ -212,6 +291,26 @@ impl SchedPool {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
+        self.spawn_with_meta(future, SchedPoolTaskMeta::default())
+    }
+
+    pub fn spawn_with_meta<F>(
+        &self,
+        future: F,
+        meta: SchedPoolTaskMeta,
+    ) -> Result<(), yatp_pool::Full>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let pool_name = match self {
+            SchedPool::Yatp { pool_name, .. } | SchedPool::Tokio { pool_name, .. } => {
+                pool_name.clone()
+            }
+        };
+        let observe_poll_cpu_time = meta.observe_poll_cpu_time;
+        let future = observe_pool(future, meta.into_pool_observe_metadata(pool_name))
+            .with_poll_cpu_time_observed(observe_poll_cpu_time);
+
         // Wrap future to track running tasks
         let tracked_future = async move {
             SCHED_POOL_RUNNING_TASKS_GAUGE.inc();
@@ -223,10 +322,11 @@ impl SchedPool {
         // We want consistent behavior as the merged pool.
         // We rely solely on the running_write_bytes based backpressure.
         match self {
-            SchedPool::Yatp { pool } => pool.spawn(tracked_future),
+            SchedPool::Yatp { pool, .. } => pool.spawn(tracked_future),
             SchedPool::Tokio {
                 handle,
                 task_monitor,
+                ..
             } => {
                 let future = TrackedFuture::new(async move {
                     tikv_util::init_task_local(tracked_future).await;
