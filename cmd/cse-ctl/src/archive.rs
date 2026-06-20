@@ -86,7 +86,8 @@ pub struct ArchiveArgs {
 }
 
 pub fn execute_archive(args: ArchiveArgs) {
-    let config: ArchiveConfig = get_archive_config_from_args(&args);
+    let mut config: ArchiveConfig = get_archive_config_from_args(&args);
+    let _temp_dir = config.check_data_dir();
     info!("Begin archive with config {:?}", config);
     if let Err(e) = archive_with_cfg(config) {
         panic!("failed to archive cluster backup, err {:?}", e)
@@ -138,7 +139,6 @@ fn get_archive_config_from_args(args: &ArchiveArgs) -> ArchiveConfig {
     config.fetch_wal_timeout = args.fetch_wal_timeout.0;
     config.file_types_blacklist = args.file_types_blacklist.clone();
     config.max_throughput = args.max_throughput;
-    config.check_data_dir();
     config
 }
 

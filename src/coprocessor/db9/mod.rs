@@ -3727,7 +3727,7 @@ fn stored_timestamp_to_string(value: i64) -> String {
     let Some(naive) = chrono::NaiveDateTime::from_timestamp_opt(seconds, nanos) else {
         return value.to_string();
     };
-    let dt = chrono::DateTime::<Utc>::from_utc(naive, Utc);
+    let dt = chrono::DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc);
     if millis == 0 {
         dt.format("%Y-%m-%d %H:%M:%S").to_string()
     } else {

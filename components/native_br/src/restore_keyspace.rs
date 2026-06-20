@@ -54,7 +54,7 @@ use rfstore::store::{
 };
 use security::SecurityConfig;
 use slog_global::{debug, error, info, warn};
-use tempdir::TempDir;
+use tempfile::Builder as TempDirBuilder;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
 use tikv_util::{
     HandyRwLock, backoff::ExponentialBackoff, box_err, box_try, config::AbsoluteOrPercentSize,
@@ -367,7 +367,7 @@ pub fn restore_keyspace(
     let (working_path, _guard) = match working_path {
         Some(path) => (path, None),
         None => {
-            let temp_dir = box_try!(TempDir::new(WORKING_PATH_PREFIX));
+            let temp_dir = box_try!(TempDirBuilder::new().prefix(WORKING_PATH_PREFIX).tempdir());
             let path = temp_dir.path().to_path_buf();
             (path, Some(temp_dir))
         }
@@ -3715,7 +3715,7 @@ mod tests {
     use api_version::api_v2::KEYSPACE_PREFIX_LEN;
     use kvengine::dfs::test_util::new_test_s3fs;
     use security::{GetSecurityManager, SecurityConfig};
-    use tempdir::TempDir;
+    use tempfile::Builder as TempDirBuilder;
 
     use super::*;
 
@@ -3803,7 +3803,10 @@ mod tests {
             ..Default::default()
         };
         let packed = new_test_packed_backup(KEYSPACE_ID);
-        let dir = TempDir::new("packed-master-key").unwrap();
+        let dir = TempDirBuilder::new()
+            .prefix("packed-master-key")
+            .tempdir()
+            .unwrap();
 
         let cluster = BackupCluster::of_packed(
             &packed,

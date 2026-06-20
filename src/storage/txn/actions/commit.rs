@@ -13,7 +13,10 @@ use crate::storage::{
             MVCC_DUPLICATE_CMD_COUNTER_VEC,
         },
     },
-    txn::commands::{find_mvcc_infos_by_key, find_mvcc_infos_by_key_async},
+    txn::{
+        actions::reject_txn_file_lock,
+        commands::{find_mvcc_infos_by_key, find_mvcc_infos_by_key_async},
+    },
 };
 
 #[maybe_async::both]
@@ -99,6 +102,7 @@ pub async fn commit<S: Snapshot>(
         }
     };
 
+    reject_txn_file_lock(&lock, &key)?;
     if shared_locks.is_some() && key.is_encoded_from(&lock.primary) {
         return Err(ErrorInner::Other(box_err!(
             "shared lock must not be used as transaction primary"

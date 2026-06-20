@@ -142,7 +142,7 @@ async fn alter_storage_class(
         .await
         .context("alter_table")?;
 
-    let schema = query_tidb_table_schema(&mut conn, table.db_name(), table.table_name())
+    let schema = query_tidb_table_schema(&mut *conn, table.db_name(), table.table_name())
         .await
         .context("query_schema")?;
     assert_eq!(table.id(), schema.id);
