@@ -349,6 +349,7 @@ pub struct Endpoint<E: Engine> {
     concurrency_manager: ConcurrencyManager,
 
     region_info_accessor: Option<RegionInfoAccessor>,
+    db9_region_info_accessor: Option<RegionInfoAccessor>,
 
     resource_tag_factory: ResourceTagFactory,
 
@@ -652,6 +653,7 @@ impl<E: Engine> Endpoint<E> {
             memory_quota,
             concurrency_manager,
             region_info_accessor,
+            db9_region_info_accessor: None,
             resource_tag_factory,
             recursion_limit: cfg.end_point_recursion_limit,
             batch_row_limit: cfg.end_point_batch_row_limit,
@@ -671,6 +673,19 @@ impl<E: Engine> Endpoint<E> {
             status_addr,
             max_resp_size: Arc::new(AtomicU64::new(cfg.cop_max_resp_size.0)),
         }
+    }
+
+    /// Sets the region metadata accessor used only by DB9 Cop row fetch.
+    ///
+    /// The regular `region_info_accessor` constructor argument keeps its
+    /// existing TiDB DAG index-lookup-pushdown semantics. DB9 configures this
+    /// accessor separately so DB9 row fetch can be enabled without changing
+    /// ordinary TiDB/CSE DAG behavior.
+    pub fn set_db9_region_info_accessor(
+        &mut self,
+        db9_region_info_accessor: Option<RegionInfoAccessor>,
+    ) {
+        self.db9_region_info_accessor = db9_region_info_accessor;
     }
 
     pub fn config_manager(&self) -> Box<dyn ConfigManager> {
@@ -928,6 +943,7 @@ impl<E: Engine> Endpoint<E> {
                 let remote_ctx = self.remote_ctx.clone();
                 remote_dispatch_precharge_bytes =
                     estimate_remote_db9_dispatch_extra_bytes(&db9, &req_ctx, remote_ctx.as_ref());
+                let db9_region_info_accessor = self.db9_region_info_accessor.clone();
                 let concurrency_manager = self.concurrency_manager.clone();
                 builder = Box::new(move |snap, req_ctx| {
                     if let Some(handler) =
@@ -941,13 +957,9 @@ impl<E: Engine> Endpoint<E> {
                         });
                         return Ok(handler);
                     }
-                    // Safety: request handlers are executed in the read pool, which installs a
-                    // TLS engine before polling tasks.
-                    let region_info_accessor =
-                        unsafe { with_tls_engine(|engine: &mut E| engine.region_info_accessor()) };
                     let extra_storage_accessor = ExtraSnapStoreAccessor::<E>::new(
                         req_ctx.clone(),
-                        region_info_accessor,
+                        db9_region_info_accessor.clone(),
                         concurrency_manager.clone(),
                     );
                     db9::Db9DagHandler::new(
@@ -3253,44 +3265,6 @@ mod tests {
         assert!(!resp.get_other_error().is_empty());
     }
 
-    #[test]
-    fn test_non_db9_dag_does_not_use_engine_region_accessor() {
-        let mut engine = TestKvEngine::new().unwrap();
-        let (start_key, end_key) = db9_test_snapshot_range(&engine);
-        let region_info_accessor =
-            RegionInfoAccessor::new_with_regions_for_test(vec![RegionInfo::new(
-                metapb::Region {
-                    id: DB9_TEST_REGION_ID,
-                    start_key,
-                    end_key,
-                    peers: vec![metapb::Peer {
-                        id: DB9_TEST_PEER_ID,
-                        store_id: DB9_TEST_STORE_ID,
-                        ..Default::default()
-                    }]
-                    .into(),
-                    ..Default::default()
-                },
-                StateRole::Leader,
-                0,
-            )]);
-        engine.set_region_info_accessor(Some(region_info_accessor.clone()));
-        let copr = build_db9_test_endpoint_with_config(
-            engine.clone(),
-            Config::default(),
-            ConcurrencyManager::new(1.into()),
-            Some(region_info_accessor),
-        );
-
-        let mut req = coppb::Request::default();
-        req.set_tp(REQ_TYPE_DAG);
-        req.set_data(vec![1, 2, 3]);
-
-        let resp = block_on(copr.parse_and_handle_unary_request(req, None));
-        assert!(!resp.get_other_error().is_empty());
-        assert_eq!(engine.region_info_accessor_call_count(), 0);
-    }
-
     const DB9_TEST_REGION_ID: u64 = 23;
     const DB9_TEST_PEER_ID: u64 = 12;
     const DB9_TEST_STORE_ID: u64 = 100;
@@ -3314,12 +3288,11 @@ mod tests {
                 StateRole::Leader,
                 0,
             )]);
-        let mut engine = engine;
-        engine.set_region_info_accessor(Some(region_info_accessor.clone()));
         build_db9_test_endpoint_with_config(
             engine,
             Config::default(),
             ConcurrencyManager::new(1.into()),
+            None,
             Some(region_info_accessor),
         )
     }
@@ -3329,12 +3302,15 @@ mod tests {
         config: Config,
         concurrency_manager: ConcurrencyManager,
         region_info_accessor: Option<RegionInfoAccessor>,
+        db9_region_info_accessor: Option<RegionInfoAccessor>,
     ) -> Endpoint<E> {
         let read_pool = ReadPool::from(build_read_pool_for_test(
             &CoprReadPoolConfig::default_for_test(),
             engine,
         ));
-        Endpoint::<E>::new(
+        let db9_region_info_accessor =
+            db9_region_info_accessor.or_else(|| region_info_accessor.clone());
+        let mut endpoint = Endpoint::<E>::new(
             &config,
             read_pool.handle(),
             concurrency_manager,
@@ -3343,7 +3319,9 @@ mod tests {
             Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
-        )
+        );
+        endpoint.set_db9_region_info_accessor(db9_region_info_accessor);
+        endpoint
     }
 
     fn make_db9_unary_request_with_ranges(
@@ -3373,6 +3351,59 @@ mod tests {
 
     fn make_db9_unary_request(dag: Db9DagRequest, start: Vec<u8>, end: Vec<u8>) -> coppb::Request {
         make_db9_unary_request_with_ranges(dag, vec![(start, end)])
+    }
+
+    fn make_db9_row_fetch_request(
+        engine: &mut TestKvEngine,
+        db_id: u64,
+        table_id: u64,
+        index_id: u64,
+    ) -> (Db9DagRequest, Vec<u8>) {
+        let pk_bytes = crate::coprocessor::db9::test_encode_pk_bytes(vec![
+            crate::coprocessor::db9::TestStoredValue::Int64(7),
+        ]);
+        put_db9_committed_row(
+            engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &pk_bytes),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(7),
+                crate::coprocessor::db9::TestStoredValue::Text("alpha".to_owned()),
+            ]),
+            120,
+            121,
+        );
+
+        let index_key = crate::coprocessor::db9::test_encode_index_key(
+            db_id,
+            table_id,
+            index_id,
+            vec![crate::coprocessor::db9::TestStoredValue::Text(
+                "alpha".to_owned(),
+            )],
+            None,
+        );
+        put_db9_committed_row(engine, index_key.clone(), pk_bytes, 130, 131);
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table().mut_pk_indices().push(0);
+        dag.mut_table()
+            .mut_indexes()
+            .push(db9_index(index_id, "name_idx", &["name"], true));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
+        dag.mut_scan().set_index_id(index_id);
+        dag.mut_scan().set_index_name("name_idx".to_owned());
+        dag.mut_scan().set_require_row_fetch(true);
+
+        (dag, index_key)
     }
 
     fn run_db9_remote_request(
@@ -4017,30 +4048,7 @@ mod tests {
         let index_id = 9;
 
         let mut engine = TestKvEngine::new().unwrap();
-        let pk_bytes = crate::coprocessor::db9::test_encode_pk_bytes(vec![
-            crate::coprocessor::db9::TestStoredValue::Int64(7),
-        ]);
-        put_db9_committed_row(
-            &mut engine,
-            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &pk_bytes),
-            crate::coprocessor::db9::test_encode_row(vec![
-                crate::coprocessor::db9::TestStoredValue::Int64(7),
-                crate::coprocessor::db9::TestStoredValue::Text("alpha".to_owned()),
-            ]),
-            120,
-            121,
-        );
-
-        let index_key = crate::coprocessor::db9::test_encode_index_key(
-            db_id,
-            table_id,
-            index_id,
-            vec![crate::coprocessor::db9::TestStoredValue::Text(
-                "alpha".to_owned(),
-            )],
-            None,
-        );
-        put_db9_committed_row(&mut engine, index_key.clone(), pk_bytes, 130, 131);
+        let (dag, index_key) = make_db9_row_fetch_request(&mut engine, db_id, table_id, index_id);
 
         let (start_key, end_key) = db9_test_snapshot_range(&engine);
         let region_info_accessor =
@@ -4060,32 +4068,13 @@ mod tests {
                 StateRole::Leader,
                 0,
             )]);
-        engine.set_region_info_accessor(Some(region_info_accessor));
         let copr = build_db9_test_endpoint_with_config(
             engine.clone(),
             Config::default(),
             ConcurrencyManager::new(1.into()),
             None,
+            Some(region_info_accessor),
         );
-
-        let mut dag = Db9DagRequest::default();
-        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
-        dag.set_db_id(db_id);
-        dag.mut_table().set_table_id(table_id);
-        dag.mut_table()
-            .mut_columns()
-            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
-        dag.mut_table()
-            .mut_columns()
-            .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
-        dag.mut_table().mut_pk_indices().push(0);
-        dag.mut_table()
-            .mut_indexes()
-            .push(db9_index(index_id, "name_idx", &["name"], true));
-        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
-        dag.mut_scan().set_index_id(index_id);
-        dag.mut_scan().set_index_name("name_idx".to_owned());
-        dag.mut_scan().set_require_row_fetch(true);
 
         let resp = block_on(copr.parse_and_handle_unary_request(
             make_db9_unary_request(
@@ -4112,6 +4101,41 @@ mod tests {
         assert_eq!(
             db9_resp.get_rows()[0].get_values()[1].get_text_value(),
             "alpha"
+        );
+    }
+
+    #[test]
+    fn test_db9_row_fetch_fails_without_db9_region_accessor() {
+        let db_id = 15;
+        let table_id = 44;
+        let index_id = 9;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        let (dag, index_key) = make_db9_row_fetch_request(&mut engine, db_id, table_id, index_id);
+        let copr = build_db9_test_endpoint_with_config(
+            engine.clone(),
+            Config::default(),
+            ConcurrencyManager::new(1.into()),
+            None,
+            None,
+        );
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(
+                dag,
+                db9_test_scope_raw_key(&engine, index_key.clone()),
+                db9_test_scope_raw_key(
+                    &engine,
+                    crate::coprocessor::db9::test_prefix_end(&index_key),
+                ),
+            ),
+            None,
+        ));
+        assert!(
+            resp.get_other_error()
+                .contains("DB9 index scan row fetch requires extra region storage accessor"),
+            "unexpected other_error: {}",
+            resp.get_other_error()
         );
     }
 
@@ -5454,6 +5478,7 @@ mod tests {
             config,
             ConcurrencyManager::new(1.into()),
             None,
+            None,
         );
 
         let mut dag = Db9DagRequest::default();
@@ -5501,6 +5526,7 @@ mod tests {
             engine.clone(),
             config,
             ConcurrencyManager::new(1.into()),
+            None,
             None,
         );
 

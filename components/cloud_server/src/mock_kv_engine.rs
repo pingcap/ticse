@@ -7,7 +7,6 @@
 use std::{
     fmt,
     pin::Pin,
-    sync::atomic::{AtomicUsize, Ordering},
     sync::{Arc, Mutex},
     task::Poll,
     time::Duration,
@@ -24,7 +23,6 @@ use kvengine::test_engine::{
     ApplyTask, TestEngine, new_test_engine_api_v2, new_test_engine_default_options,
 };
 use kvproto::kvrpcpb::Context;
-use raftstore::RegionInfoAccessor;
 use rfstore::store::{Applier, ApplyContext, CustomRaftLog, RegionSnapshot};
 use tikv_kv::{
     Callback, Engine, Error, ErrorInner, Modify, OnAppliedCb, Result as EngineResult, SnapContext,
@@ -117,8 +115,6 @@ pub struct TestKvEngine {
     applier: Arc<Mutex<TestApplier>>,
     sched: Scheduler<Task>,
     extras: Arc<Mutex<EngineExtras>>,
-    region_info_accessor: Option<RegionInfoAccessor>,
-    region_info_accessor_calls: Arc<AtomicUsize>,
 }
 
 struct EngineExtras {
@@ -157,17 +153,7 @@ impl TestKvEngine {
             applier,
             sched,
             extras,
-            region_info_accessor: None,
-            region_info_accessor_calls: Arc::new(AtomicUsize::new(0)),
         })
-    }
-
-    pub fn set_region_info_accessor(&mut self, region_info_accessor: Option<RegionInfoAccessor>) {
-        self.region_info_accessor = region_info_accessor;
-    }
-
-    pub fn region_info_accessor_call_count(&self) -> usize {
-        self.region_info_accessor_calls.load(Ordering::SeqCst)
     }
 
     pub fn stop(&self) {
@@ -191,12 +177,6 @@ impl Engine for TestKvEngine {
 
     fn precheck_write_with_ctx(&self, _ctx: &Context) -> EngineResult<()> {
         Ok(())
-    }
-
-    fn region_info_accessor(&self) -> Option<RegionInfoAccessor> {
-        self.region_info_accessor_calls
-            .fetch_add(1, Ordering::SeqCst);
-        self.region_info_accessor.clone()
     }
 
     type WriteRes = impl Stream<Item = WriteEvent> + Send + 'static;
