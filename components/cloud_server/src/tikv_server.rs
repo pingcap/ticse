@@ -1056,7 +1056,6 @@ impl TikvServer {
             Some(self.overload_protector.clone()),
             self.security_mgr.clone(),
         );
-        copr.set_db9_region_info_accessor(Some(self.region_info_accessor.clone()));
         coprocessor::register_keyspace_cpu_metric();
         let kvengine_config: Arc<VersionTrack<KvEngineConfig>> =
             Arc::new(VersionTrack::new(self.config.kvengine.clone()));

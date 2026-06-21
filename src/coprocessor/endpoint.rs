@@ -349,7 +349,6 @@ pub struct Endpoint<E: Engine> {
     concurrency_manager: ConcurrencyManager,
 
     region_info_accessor: Option<RegionInfoAccessor>,
-    db9_region_info_accessor: Option<RegionInfoAccessor>,
 
     resource_tag_factory: ResourceTagFactory,
 
@@ -653,7 +652,6 @@ impl<E: Engine> Endpoint<E> {
             memory_quota,
             concurrency_manager,
             region_info_accessor,
-            db9_region_info_accessor: None,
             resource_tag_factory,
             recursion_limit: cfg.end_point_recursion_limit,
             batch_row_limit: cfg.end_point_batch_row_limit,
@@ -673,19 +671,6 @@ impl<E: Engine> Endpoint<E> {
             status_addr,
             max_resp_size: Arc::new(AtomicU64::new(cfg.cop_max_resp_size.0)),
         }
-    }
-
-    /// Sets the region metadata accessor used only by DB9 Cop row fetch.
-    ///
-    /// The regular `region_info_accessor` constructor argument keeps its
-    /// existing TiDB DAG index-lookup-pushdown semantics. DB9 configures this
-    /// accessor separately so DB9 row fetch can be enabled without changing
-    /// ordinary TiDB/CSE DAG behavior.
-    pub fn set_db9_region_info_accessor(
-        &mut self,
-        db9_region_info_accessor: Option<RegionInfoAccessor>,
-    ) {
-        self.db9_region_info_accessor = db9_region_info_accessor;
     }
 
     pub fn config_manager(&self) -> Box<dyn ConfigManager> {
@@ -943,7 +928,6 @@ impl<E: Engine> Endpoint<E> {
                 let remote_ctx = self.remote_ctx.clone();
                 remote_dispatch_precharge_bytes =
                     estimate_remote_db9_dispatch_extra_bytes(&db9, &req_ctx, remote_ctx.as_ref());
-                let db9_region_info_accessor = self.db9_region_info_accessor.clone();
                 let concurrency_manager = self.concurrency_manager.clone();
                 builder = Box::new(move |snap, req_ctx| {
                     if let Some(handler) =
@@ -959,7 +943,7 @@ impl<E: Engine> Endpoint<E> {
                     }
                     let extra_storage_accessor = ExtraSnapStoreAccessor::<E>::new(
                         req_ctx.clone(),
-                        db9_region_info_accessor.clone(),
+                        None,
                         concurrency_manager.clone(),
                     );
                     db9::Db9DagHandler::new(
@@ -3292,7 +3276,6 @@ mod tests {
             engine,
             Config::default(),
             ConcurrencyManager::new(1.into()),
-            None,
             Some(region_info_accessor),
         )
     }
@@ -3302,15 +3285,12 @@ mod tests {
         config: Config,
         concurrency_manager: ConcurrencyManager,
         region_info_accessor: Option<RegionInfoAccessor>,
-        db9_region_info_accessor: Option<RegionInfoAccessor>,
     ) -> Endpoint<E> {
         let read_pool = ReadPool::from(build_read_pool_for_test(
             &CoprReadPoolConfig::default_for_test(),
             engine,
         ));
-        let db9_region_info_accessor =
-            db9_region_info_accessor.or_else(|| region_info_accessor.clone());
-        let mut endpoint = Endpoint::<E>::new(
+        Endpoint::<E>::new(
             &config,
             read_pool.handle(),
             concurrency_manager,
@@ -3319,9 +3299,7 @@ mod tests {
             Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
-        );
-        endpoint.set_db9_region_info_accessor(db9_region_info_accessor);
-        endpoint
+        )
     }
 
     fn make_db9_unary_request_with_ranges(
@@ -4042,7 +4020,7 @@ mod tests {
     }
 
     #[test]
-    fn test_db9_row_fetch_uses_db9_region_accessor_when_dag_accessor_disabled() {
+    fn test_db9_row_fetch_ignores_dag_region_accessor() {
         let db_id = 15;
         let table_id = 44;
         let index_id = 9;
@@ -4072,7 +4050,6 @@ mod tests {
             engine.clone(),
             Config::default(),
             ConcurrencyManager::new(1.into()),
-            None,
             Some(region_info_accessor),
         );
 
@@ -4087,25 +4064,14 @@ mod tests {
             ),
             None,
         ));
-        assert!(
-            resp.get_other_error().is_empty(),
-            "unexpected other_error: {}",
-            resp.get_other_error()
-        );
-        assert!(!resp.has_region_error());
-
-        let mut db9_resp = Db9SelectResponse::default();
-        db9_resp.merge_from_bytes(resp.get_data()).unwrap();
-        assert_eq!(db9_resp.get_rows().len(), 1);
-        assert_eq!(db9_resp.get_rows()[0].get_values()[0].get_int64_value(), 7);
         assert_eq!(
-            db9_resp.get_rows()[0].get_values()[1].get_text_value(),
-            "alpha"
+            resp.get_other_error(),
+            "DB9 index scan row fetch requires extra region storage accessor"
         );
     }
 
     #[test]
-    fn test_db9_row_fetch_fails_without_db9_region_accessor() {
+    fn test_db9_row_fetch_fails_without_extra_region_accessor() {
         let db_id = 15;
         let table_id = 44;
         let index_id = 9;
@@ -4116,7 +4082,6 @@ mod tests {
             engine.clone(),
             Config::default(),
             ConcurrencyManager::new(1.into()),
-            None,
             None,
         );
 
@@ -5478,7 +5443,6 @@ mod tests {
             config,
             ConcurrencyManager::new(1.into()),
             None,
-            None,
         );
 
         let mut dag = Db9DagRequest::default();
@@ -5526,7 +5490,6 @@ mod tests {
             engine.clone(),
             config,
             ConcurrencyManager::new(1.into()),
-            None,
             None,
         );
 
