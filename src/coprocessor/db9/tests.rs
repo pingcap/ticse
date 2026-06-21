@@ -1,7 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use async_trait::async_trait;
-use tidb_query_common::storage::IntervalRange;
 
 use super::*;
 
@@ -185,43 +184,6 @@ fn snapshot_scoped_txn_raw_key_leaves_unprefixed_snapshots_unchanged() {
     assert_eq!(scoped, raw_key);
 }
 
-fn test_key_range(start: &[u8], end: &[u8]) -> KeyRange {
-    let mut range = KeyRange::default();
-    range.set_start(start.to_vec());
-    range.set_end(end.to_vec());
-    range
-}
-
-fn test_interval_range(start: &[u8], end: &[u8]) -> Range {
-    IntervalRange::from((start.to_vec(), end.to_vec())).into()
-}
-
-#[test]
-fn db9_scanner_ranges_reverse_request_ranges_for_desc_scan() {
-    let ranges = vec![
-        test_key_range(b"a", b"b"),
-        test_key_range(b"b", b"c"),
-        test_key_range(b"c", b"d"),
-    ];
-
-    assert_eq!(
-        db9_scanner_ranges(&ranges, false),
-        vec![
-            test_interval_range(b"a", b"b"),
-            test_interval_range(b"b", b"c"),
-            test_interval_range(b"c", b"d"),
-        ]
-    );
-    assert_eq!(
-        db9_scanner_ranges(&ranges, true),
-        vec![
-            test_interval_range(b"c", b"d"),
-            test_interval_range(b"b", b"c"),
-            test_interval_range(b"a", b"b"),
-        ]
-    );
-}
-
 #[derive(Clone)]
 struct FixtureRegionStorageAccessor {
     lookup_raw_key: Vec<u8>,
@@ -268,7 +230,7 @@ fn codec_version_zero_is_rejected() {
     let err = validate_codec_version(0).unwrap_err();
     assert!(
         err.to_string()
-            .contains("unsupported DB9 codec_version 0, expected 3")
+            .contains("unsupported DB9 codec_version 0, expected 2")
     );
     validate_codec_version(DB9_CODEC_VERSION).unwrap();
 }

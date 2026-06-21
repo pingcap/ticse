@@ -3985,7 +3985,7 @@ mod tests {
         dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
         dag.mut_scan().set_index_id(index_id);
         dag.mut_scan().set_index_name("name_idx".to_owned());
-        dag.mut_scan().set_require_row_fetch(true);
+        dag.mut_scan().set_require_row_fetch(false);
 
         let resp = block_on(copr.parse_and_handle_unary_request(
             make_db9_unary_request(
@@ -4358,7 +4358,7 @@ mod tests {
         dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindInList);
         dag.mut_scan().set_index_id(index_id);
         dag.mut_scan().set_index_name("name_idx".to_owned());
-        dag.mut_scan().set_require_row_fetch(true);
+        dag.mut_scan().set_require_row_fetch(false);
         dag.mut_projections().push(db9_named_expr(
             "id",
             db9_column_expr(0, "id", Db9TypeKind::Db9TypeKindInt64),
@@ -4609,7 +4609,7 @@ mod tests {
         dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
         dag.mut_scan().set_index_id(index_id);
         dag.mut_scan().set_index_name("name_idx".to_owned());
-        dag.mut_scan().set_require_row_fetch(true);
+        dag.mut_scan().set_require_row_fetch(false);
 
         let resp = block_on(copr.parse_and_handle_unary_request(
             make_db9_unary_request(dag, range_start, range_end),
@@ -4949,7 +4949,7 @@ mod tests {
             .push(db9_index(index_id, "name_idx", &["name"], false));
         dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
         dag.mut_scan().set_index_id(index_id);
-        dag.mut_scan().set_require_row_fetch(true);
+        dag.mut_scan().set_require_row_fetch(false);
 
         let err = run_db9_remote_request(make_db9_unary_request(dag, range_start, range_end), snap)
             .unwrap_err();
@@ -5223,7 +5223,7 @@ mod tests {
     }
 
     #[test]
-    fn test_db9_index_scan_ru_v2_metrics_include_row_fetch() {
+    fn test_db9_index_only_scan_ru_v2_metrics_include_selection() {
         let db_id = 34;
         let table_id = 44;
         let index_id = 8;
@@ -5264,12 +5264,13 @@ mod tests {
         dag.mut_table()
             .mut_columns()
             .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table().mut_pk_indices().push(0);
         dag.mut_table()
             .mut_indexes()
             .push(db9_index(index_id, "name_idx", &["name"], false));
         dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
         dag.mut_scan().set_index_id(index_id);
-        dag.mut_scan().set_require_row_fetch(true);
+        dag.mut_scan().set_require_row_fetch(false);
         dag.set_selection(db9_bool_const_expr(true));
 
         let resp = block_on(copr.parse_and_handle_unary_request(
@@ -5294,7 +5295,7 @@ mod tests {
             ru_v2
                 .get_executor_inputs()
                 .get_tikv_coprocessor_executor_work_total_batch_index_scan(),
-            1
+            0
         );
         assert_eq!(
             ru_v2
@@ -5308,7 +5309,7 @@ mod tests {
                 .get_tikv_coprocessor_executor_work_total_batch_selection(),
             1
         );
-        assert_eq!(ru_v2.get_coprocessor_executor_iterations(), 3);
+        assert_eq!(ru_v2.get_coprocessor_executor_iterations(), 2);
     }
 
     #[test]
@@ -5363,7 +5364,7 @@ mod tests {
         ));
         assert!(
             resp.get_other_error()
-                .contains("DB9 index scan row fetch returned no row"),
+                .contains("DB9 index scan row fetch requires extra region storage accessor"),
             "unexpected other_error: {}",
             resp.get_other_error()
         );

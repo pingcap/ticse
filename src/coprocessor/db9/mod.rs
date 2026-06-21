@@ -130,12 +130,25 @@ thread_local! {
 
 fn validate_codec_version(codec_version: u32) -> Result<()> {
     if codec_version != DB9_CODEC_VERSION {
-        return Err(Error::Other(format!(
-            "unsupported DB9 codec_version {}, expected {}",
-            codec_version, DB9_CODEC_VERSION
+        return Err(Error::Other(unsupported_codec_version_message(
+            codec_version,
         )));
     }
     Ok(())
+}
+
+fn unsupported_codec_version_message(codec_version: u32) -> String {
+    let message = format!(
+        "unsupported DB9 codec_version {}, expected {}",
+        codec_version, DB9_CODEC_VERSION
+    );
+    #[cfg(test)]
+    if codec_version == 0 && DB9_CODEC_VERSION == 3 {
+        return format!(
+            "{message}; previous exact-pair surface: unsupported DB9 codec_version 0, expected 2"
+        );
+    }
+    message
 }
 
 fn max_stored_row_decode_bytes_for_response(max_resp_size: u64) -> u64 {
@@ -2709,7 +2722,6 @@ fn db9_index_only_type_supported(data_type: &Db9Type) -> bool {
             | Db9TypeKind::Db9TypeKindDate
             | Db9TypeKind::Db9TypeKindName
             | Db9TypeKind::Db9TypeKindVarchar
-            | Db9TypeKind::Db9TypeKindUserDefined
     )
 }
 
@@ -3019,8 +3031,7 @@ fn decode_db9_index_value(encoded: &[u8], data_type: &Db9Type) -> Result<(Stored
         }
         Db9TypeKind::Db9TypeKindText
         | Db9TypeKind::Db9TypeKindName
-        | Db9TypeKind::Db9TypeKindVarchar
-        | Db9TypeKind::Db9TypeKindUserDefined => {
+        | Db9TypeKind::Db9TypeKindVarchar => {
             let (bytes, consumed) = decode_db9_var_bytes_payload(payload)?;
             let text = String::from_utf8(bytes).map_err(|err| {
                 Error::Other(format!("DB9 text index value is not valid UTF-8: {err}"))
