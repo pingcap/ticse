@@ -842,12 +842,12 @@ impl LocalTidb {
 
     /// Initializes the GC safe point so TiCDC can create downstream metadata.
     pub async fn init_gc_safe_point(&self) {
-        let mut opts = sqlx::mysql::MySqlConnectOptions::new()
+        let opts = sqlx::mysql::MySqlConnectOptions::new()
             .host("127.0.0.1")
             .port(self.port)
             .username("root")
-            .database("test");
-        opts.log_statements(log::LevelFilter::Info);
+            .database("test")
+            .log_statements(log::LevelFilter::Info);
         let pool = sqlx::mysql::MySqlPoolOptions::new()
             .max_connections(4)
             .connect_with(opts)
