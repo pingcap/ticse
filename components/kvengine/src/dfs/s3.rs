@@ -531,7 +531,6 @@ impl S3FsCore {
         match rustoto_err {
             RusotoError::Service(_) => true,
             RusotoError::HttpDispatch(_) => true,
-            RusotoError::InvalidDnsName(_) => false,
             RusotoError::Credentials(cred) => cred.message.contains("Timeout"),
             RusotoError::Validation(_) => false,
             RusotoError::ParseError(_) => false,
@@ -893,7 +892,13 @@ impl S3FsCore {
         from_response: fn(BufferedHttpResponse) -> RusotoError<E>,
     ) -> Result<Response, RusotoError<E>> {
         req.set_hostname(Some(self.hostname.clone()));
-        let mut resp = self.s3c.sign_and_dispatch_timeout(req, timeout).await?;
+        let mut resp = tokio::time::timeout(timeout, self.s3c.sign_and_dispatch(req))
+            .await
+            .map_err(|_| {
+                RusotoError::HttpDispatch(HttpDispatchError::new(
+                    "Timeout while dispatching request".to_owned(),
+                ))
+            })??;
         if !resp.status.is_success() {
             let buffered = resp.buffer().await.map_err(RusotoError::HttpDispatch)?;
             return Err(from_response(buffered));

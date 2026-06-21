@@ -934,6 +934,7 @@ async fn prefetch_ia_remote_segments_by_idents(
         };
         tasks.push(tokio::spawn(task));
     }
+    drop(_enter);
 
     match tokio::time::timeout_at(deadline.to_tokio_instant(), try_join_all(tasks)).await {
         Ok(res) => {

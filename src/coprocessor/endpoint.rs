@@ -2326,7 +2326,7 @@ pub async fn prefetch_ia_remote_segments(
     info!("{} prefetch remote segments", tag; "segments" => ?segments);
 
     let prefetch_segments = segments.len();
-    let _enter = ia_mgr.enter_runtime(); // To spawn tasks on runtime of `ia_mgr`.
+    let _enter = ia_mgr.enter_runtime(); // Spawn tasks on runtime of `ia_mgr`.
     let keyspace_id = snap_access.get_keyspace_id();
     let mut tasks = vec![];
     for (ident, ftype) in segments {
@@ -2345,6 +2345,7 @@ pub async fn prefetch_ia_remote_segments(
         };
         tasks.push(tokio::spawn(TrackedFuture::new(task)));
     }
+    drop(_enter);
 
     match tokio::time::timeout_at(deadline.to_tokio_instant(), try_join_all(tasks)).await {
         Ok(res) => {

@@ -24,7 +24,7 @@ use kvproto::{
 };
 use protobuf::Message;
 use resource_control::TotalCpuMonitor;
-use security::SecurityManager;
+use security::{HttpClientOptions, SecurityManager};
 use tidb_query_common::execute_stats::ExecSummary;
 use tikv_alloc::MemoryTraceGuard;
 use tikv_kv::Statistics;
@@ -255,7 +255,7 @@ impl RemoteContext {
         status_addr: String,
     ) -> Self {
         let client = security_mgr
-            .http_client(hyper::Client::builder().pool_max_idle_per_host(0).clone())
+            .http_client_with_options(HttpClientOptions::default().pool_max_idle_per_host(0))
             .unwrap();
         let cop_worker_provider = Arc::new(StaticCopWorkerProvider {
             config: kvengine_config.clone(),
