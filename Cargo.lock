@@ -657,7 +657,7 @@ dependencies = [
  "bytes",
  "fastrand 2.3.0",
  "http 0.2.9",
- "time 0.3.44",
+ "time 0.3.47",
  "tokio",
  "tracing",
  "url",
@@ -801,7 +801,7 @@ dependencies = [
  "once_cell",
  "percent-encoding",
  "sha2 0.10.8",
- "time 0.3.44",
+ "time 0.3.47",
  "tracing",
 ]
 
@@ -1004,7 +1004,7 @@ dependencies = [
  "pin-utils",
  "ryu",
  "serde",
- "time 0.3.44",
+ "time 0.3.47",
  "tokio",
  "tokio-util",
 ]
@@ -1171,7 +1171,7 @@ dependencies = [
  "rustc_version 0.4.0",
  "serde",
  "serde_json",
- "time 0.3.44",
+ "time 0.3.47",
  "url",
  "uuid 1.2.2",
 ]
@@ -1190,7 +1190,7 @@ dependencies = [
  "oauth2",
  "pin-project",
  "serde",
- "time 0.3.44",
+ "time 0.3.47",
  "tz-rs",
  "url",
  "uuid 1.2.2",
@@ -1210,7 +1210,7 @@ dependencies = [
  "log",
  "serde",
  "serde_derive",
- "time 0.3.44",
+ "time 0.3.47",
  "url",
  "uuid 1.2.2",
 ]
@@ -1231,7 +1231,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "serde_json",
- "time 0.3.44",
+ "time 0.3.47",
  "url",
  "uuid 1.2.2",
 ]
@@ -1249,7 +1249,7 @@ dependencies = [
  "once_cell",
  "serde",
  "serde_json",
- "time 0.3.44",
+ "time 0.3.47",
 ]
 
 [[package]]
@@ -2784,7 +2784,7 @@ dependencies = [
  "tikv",
  "tikv-client",
  "tikv_util",
- "time 0.1.43",
+ "time 0.3.47",
  "tokio",
  "toml",
  "txn_types",
@@ -3415,7 +3415,7 @@ dependencies = [
  "tempfile",
  "tikv_alloc",
  "tikv_util",
- "time 0.1.43",
+ "time 0.3.47",
  "toml",
  "tracker",
  "txn_types",
@@ -5426,7 +5426,7 @@ dependencies = [
  "tidb_query_datatype",
  "tikv_alloc",
  "tikv_util",
- "time 0.1.43",
+ "time 0.3.47",
  "tipb",
  "tokio",
  "tokio-util",
@@ -6591,9 +6591,9 @@ dependencies = [
 
 [[package]]
 name = "num-conv"
-version = "0.1.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51d515d32fb182ee37cda2ccdcb92950d6a3c2893aa280e540671c2cd0f3b1d9"
+checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
 
 [[package]]
 name = "num-derive"
@@ -7921,7 +7921,7 @@ dependencies = [
  "tidb_query_datatype",
  "tikv_alloc",
  "tikv_util",
- "time 0.1.43",
+ "time 0.3.47",
  "tokio",
  "tracker",
  "txn_types",
@@ -8579,7 +8579,7 @@ dependencies = [
  "tidb_query_datatype",
  "tikv_alloc",
  "tikv_util",
- "time 0.1.43",
+ "time 0.3.47",
  "tokio",
  "toml",
  "trace_event",
@@ -10311,7 +10311,7 @@ dependencies = [
  "tantivy-tokenizer-api",
  "tempfile",
  "thiserror 1.0.44",
- "time 0.3.44",
+ "time 0.3.47",
  "uuid 1.2.2",
  "winapi 0.3.9",
 ]
@@ -10348,7 +10348,7 @@ dependencies = [
  "byteorder",
  "ownedbytes",
  "serde",
- "time 0.3.44",
+ "time 0.3.47",
 ]
 
 [[package]]
@@ -10816,7 +10816,7 @@ dependencies = [
  "slog-global",
  "tempfile",
  "tikv_util",
- "time 0.1.43",
+ "time 0.3.47",
  "workspace-hack",
 ]
 
@@ -10927,7 +10927,7 @@ dependencies = [
  "tikv-client",
  "tikv_kv",
  "tikv_util",
- "time 0.1.43",
+ "time 0.3.47",
  "tipb",
  "tipb_helper",
  "tokio",
@@ -11053,7 +11053,7 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.44",
  "tikv_util",
- "time 0.1.43",
+ "time 0.3.47",
  "tokio",
  "workspace-hack",
  "yatp",
@@ -11170,7 +11170,7 @@ dependencies = [
  "tidb_query_common",
  "tidb_query_datatype",
  "tikv_util",
- "time 0.1.43",
+ "time 0.3.47",
  "tipb",
  "tipb_helper",
  "twoway",
@@ -11306,7 +11306,7 @@ dependencies = [
  "tikv_alloc",
  "tikv_kv",
  "tikv_util",
- "time 0.1.43",
+ "time 0.3.47",
  "tipb",
  "tokio",
  "tokio-metrics",
@@ -11392,7 +11392,7 @@ dependencies = [
  "cloud_server",
  "serde_json",
  "tikv",
- "time 0.1.43",
+ "time 0.3.47",
  "toml",
  "workspace-hack",
 ]
@@ -11415,7 +11415,7 @@ dependencies = [
  "slog-term",
  "tikv",
  "tikv_util",
- "time 0.1.43",
+ "time 0.3.47",
  "toml",
  "workspace-hack",
 ]
@@ -11534,7 +11534,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.44",
  "tikv_alloc",
- "time 0.1.43",
+ "time 0.3.47",
  "tokio",
  "tokio-executor",
  "tokio-timer",
@@ -11559,9 +11559,9 @@ dependencies = [
 
 [[package]]
 name = "time"
-version = "0.3.44"
+version = "0.3.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91e7d9e3bb61134e77bde20dd4825b97c010155709965fedf0f49bb138e52a9d"
+checksum = "743bd48c283afc0388f9b8827b976905fb217ad9e647fae3a379a9283c4def2c"
 dependencies = [
  "deranged",
  "itoa",
@@ -11570,22 +11570,22 @@ dependencies = [
  "num-conv",
  "num_threads",
  "powerfmt",
- "serde",
+ "serde_core",
  "time-core",
  "time-macros",
 ]
 
 [[package]]
 name = "time-core"
-version = "0.1.6"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40868e7c1d2f0b8d73e4a8c7f0ff63af4f6d19be117e90bd73eb1d62cf831c6b"
+checksum = "7694e1cfe791f8d31026952abf09c69ca6f6fa4e1a1229e18988f06a04a12dca"
 
 [[package]]
 name = "time-macros"
-version = "0.2.24"
+version = "0.2.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30cfb0125f12d9c277f35663a0a33f8c30190f4e4574868a330595412d34ebf3"
+checksum = "2e70e4c5a0e0a8a4823ad65dfe1a6930e4f4d756dcd9dd7939022b5e8c501215"
 dependencies = [
  "num-conv",
  "time-core",
@@ -12982,7 +12982,7 @@ dependencies = [
  "tikv-jemalloc-ctl",
  "tikv-jemalloc-sys",
  "tikv-jemallocator",
- "time 0.3.44",
+ "time 0.3.47",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
