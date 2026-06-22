@@ -5,9 +5,9 @@ Unit tests for manual_compaction.py.
 All HTTP calls are mocked; no real PD or TiKV cluster is required.
 
 Run:
-    python3 -m pytest scripts/manual_compaction/test_manual_compaction.py -v
+    python3 -m pytest manual_compaction/test_manual_compaction.py -v
   or:
-    python3 scripts/manual_compaction/test_manual_compaction.py
+    python3 manual_compaction/test_manual_compaction.py
 """
 
 import os

@@ -32,7 +32,7 @@ does not POST any compaction request and does not write or update checkpoint fil
 Example
 -------
   # Compact all regions from key 0x41 ('A') to key 0x5a ('Z'):
-  python3 scripts/manual_compaction.py \\
+  python3 manual_compaction.py \\
       --pd http://127.0.0.1:2379 \\
       --start-key 41 \\
       --end-key 5a \\
@@ -40,11 +40,11 @@ Example
       --checkpoint-file /tmp/compact_checkpoint.json
 
   # Compact the full keyspace (empty start/end = beginning/end):
-  python3 scripts/manual_compaction.py \\
+  python3 manual_compaction.py \\
       --pd http://127.0.0.1:2379
 
   # Resume after interruption:
-  python3 scripts/manual_compaction.py \\
+  python3 manual_compaction.py \\
       --pd http://127.0.0.1:2379 \\
       --start-key 41 \\
       --end-key 5a \\
@@ -262,7 +262,7 @@ def write_checkpoint(path, data):
     dir_ = os.path.dirname(os.path.abspath(path))
     fd, tmp_path = tempfile.mkstemp(dir=dir_, prefix=".compact_ckpt_")
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
         os.replace(tmp_path, path)
     except Exception:
@@ -275,10 +275,11 @@ def write_checkpoint(path, data):
 
 def load_checkpoint(path):
     """Load and return checkpoint dict, or None if file does not exist."""
-    if not os.path.exists(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
         return None
-    with open(path) as f:
-        return json.load(f)
 
 
 def build_checkpoint(scan_key_raw, last_region_id, last_start_key, last_end_key, counters):
@@ -464,7 +465,7 @@ def run_compaction(args, pd_addrs, ssl_ctx):
                 last_start_key = r_start_hex
                 last_end_key = r_end_hex
 
-                if args.interval > 0:
+                if args.interval > 0 and not args.dry_run:
                     time.sleep(args.interval)
 
         except KeyboardInterrupt:
@@ -602,26 +603,26 @@ Key format:
 
 Examples:
   # Compact all regions from key 0x41 ('A') to key 0x5a ('Z'):
-  python3 scripts/manual_compaction.py \\
+  python3 manual_compaction.py \\
       --pd http://127.0.0.1:2379 \\
       --start-key 41 --end-key 5a
 
   # Compact the full keyspace:
-  python3 scripts/manual_compaction.py --pd http://127.0.0.1:2379
+  python3 manual_compaction.py --pd http://127.0.0.1:2379
 
   # Dry run:
-  python3 scripts/manual_compaction.py \\
+  python3 manual_compaction.py \\
       --pd http://127.0.0.1:2379 \\
       --start-key 41 --end-key 5a --dry-run
 
   # Resume from a checkpoint:
-  python3 scripts/manual_compaction.py \\
+  python3 manual_compaction.py \\
       --pd http://127.0.0.1:2379 \\
       --start-key 41 --end-key 5a \\
       --checkpoint-file /tmp/ckpt.json
 
   # TLS with client certs:
-  python3 scripts/manual_compaction.py \\
+  python3 manual_compaction.py \\
     --pd https://127.0.0.1:2379 \\
     --ca-cert /var/lib/pd-tls/ca.crt \\
     --client-cert /var/lib/pd-tls/tls.crt \\
