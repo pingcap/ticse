@@ -20,8 +20,9 @@ We decode them with bytes.fromhex() when advancing the scan cursor.
 Checkpoint
 ----------
 If --checkpoint-file is specified, the script persists the current scan key and
-counters after every batch.  On restart it reads the checkpoint and resumes from
-the stored key unless --ignore-checkpoint is passed.
+counters periodically (no more often than --checkpoint-interval seconds) and at
+completion. On restart it reads the checkpoint and resumes from the stored key
+unless --ignore-checkpoint is passed.
 
 Dry-run
 -------
@@ -693,9 +694,9 @@ Examples:
         default="",
         help=(
             "Path to a JSON checkpoint file.  On startup, if this file exists, "
-            "the scan resumes from the stored key.  After each batch and at "
-            "completion the file is updated atomically.  "
-            "Not written during --dry-run."
+            "the scan resumes from the stored key.  The file is updated "
+            "periodically (no more often than --checkpoint-interval seconds), "
+            "and also on interrupt and completion. Not written during --dry-run."
         ),
     )
     ckpt_group.add_argument(
