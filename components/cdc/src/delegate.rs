@@ -1727,9 +1727,12 @@ mod tests {
 
     use api_version::ApiV2;
     use futures::{executor::block_on, stream::StreamExt};
-    use kvengine::table::InnerKey;
+    use kvengine::{
+        table::InnerKey,
+        test_engine::{DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, new_test_engine_opt},
+    };
     use kvproto::{errorpb::Error as ErrorHeader, metapb::Region};
-    use tikv_util::memory::MemoryQuota;
+    use tikv_util::{config::ReadableSize, memory::MemoryQuota};
 
     use super::*;
     use crate::channel::{channel, recv_timeout};
@@ -1783,6 +1786,42 @@ mod tests {
         locks.clear();
         locks.insert(old_inner_tracking_key, MiniLock::from_ts(TimeStamp::new(1)));
         assert_eq!(locks.range(observed_range.to_range()).count(), 0);
+    }
+
+    #[test]
+    fn test_txn_file_cdc_loader_version_mismatch_returns_epoch_not_match() {
+        let (engine, _tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let mut delegate = Delegate::new(
+            1,
+            Arc::new(MemoryQuota::new(usize::MAX)),
+            Default::default(),
+        );
+        let loader = TxnFileLoaderContext {
+            region_id: 1,
+            region_version: 8,
+            keyspace_id: 1,
+            txn_chunk_manager: engine.get_txn_chunk_manager(),
+            encryption_key: None,
+        };
+        let record = TxnFileCdcRecord::new(7, b"unused-before-version-check".to_vec().into());
+        let old_value_cb: OldValueCallback = Box::new(|_, _, _, _| Ok(None));
+        let mut old_value_cache = OldValueCache::new(ReadableSize(usize::MAX as u64));
+        let mut statistics = Statistics::default();
+
+        let err = delegate
+            .sink_txn_file_record(
+                record,
+                Some(&loader),
+                &old_value_cb,
+                &mut old_value_cache,
+                &mut statistics,
+            )
+            .unwrap_err();
+
+        match err {
+            Error::Request(err) => assert!(err.has_epoch_not_match(), "{:?}", err),
+            other => panic!("unexpected error: {:?}", other),
+        }
     }
 
     #[test]

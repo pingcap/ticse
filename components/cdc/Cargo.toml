@@ -58,6 +58,7 @@ txn_types = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
+bytes = { workspace = true }
 cloud_server = { workspace = true, features = ["testexport"] }
 criterion = "0.3"
 engine_rocks = { workspace = true }
