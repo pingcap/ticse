@@ -321,6 +321,15 @@ impl Builder {
                 if self.max_ts < val.version {
                     self.max_ts = val.version;
                 }
+                // Only count tombstones of the latest (main-region) version of a
+                // key. Old-version entries go into `old_builder` and are tracked
+                // separately by `old_entries`; counting their tombstones here
+                // would make `tombs` inconsistent with `entries` (which only
+                // covers the main region) and skew the tombstone-ratio used to
+                // trigger major compaction. See issue #5409.
+                if val.value_len() == 0 {
+                    self.tombs += 1;
+                }
             }
         }
         if self.is_lock_cf && !val.get_value().is_empty() {
@@ -334,9 +343,6 @@ impl Builder {
                     self.max_lock_ts = ts;
                 }
             }
-        }
-        if val.value_len() == 0 {
-            self.tombs += 1;
         }
         Ok(())
     }
@@ -967,7 +973,10 @@ mod tests {
     use txn_types::{Lock, LockType, SharedLocks, TimeStamp};
 
     use super::*;
-    use crate::table::BIT_BLOB_REF;
+    use crate::table::{
+        BIT_BLOB_REF,
+        sstable::{BlockCache, BlockCacheType, SsTable},
+    };
 
     #[test]
     fn test_entry_slice() {
@@ -1438,6 +1447,48 @@ mod tests {
         assert_eq!(builder.old_entries, 0);
         assert_eq!(builder.tombs, 0);
         assert_eq!(builder.kv_size, 0);
+    }
+
+    #[test]
+    fn test_builder_tombs_count_main_region_only() {
+        // A tombstone in the latest (main-region) version of a key is counted,
+        // but a tombstone that is only an old version of a key is not. This
+        // keeps `tombs` consistent with `entries` (which only covers the main
+        // region). See issue #5409.
+
+        // Case 1: latest version is a tombstone -> counted.
+        let mut builder = create_test_builder();
+        let raw_key = b"key1".to_vec();
+        let key = InnerKey::from_inner_buf(&raw_key);
+        // Higher version is added first (descending order within a key).
+        let tomb = Value::new_tombstone(100);
+        builder.add(key, &tomb, None).unwrap();
+        assert_eq!(builder.tombs, 1);
+        assert_eq!(builder.old_entries, 0);
+
+        // Case 2: latest version has a value, old version is a tombstone ->
+        // only the old version is a tombstone, so it must NOT be counted.
+        let mut builder = create_test_builder();
+        let raw_key = b"key1".to_vec();
+        let key = InnerKey::from_inner_buf(&raw_key);
+        let latest = create_test_value(100, b"value");
+        builder.add(key, &latest, None).unwrap();
+        let old_tomb = Value::new_tombstone(50);
+        builder.add(key, &old_tomb, None).unwrap();
+        assert_eq!(builder.old_entries, 1);
+        assert_eq!(builder.tombs, 0);
+
+        let mut buf = Vec::with_capacity(builder.estimated_size());
+        builder.finish(0, &mut buf).unwrap();
+        let table = SsTable::new(
+            std::sync::Arc::new(crate::table::file::InMemFile::new(123, buf.into())),
+            BlockCache::new(BlockCacheType::None, 0, 4096),
+            None,
+        )
+        .unwrap();
+        assert_eq!(table.entries, 1);
+        assert_eq!(table.old_entries, 1);
+        assert_eq!(table.tombs, 0);
     }
 
     #[test]
