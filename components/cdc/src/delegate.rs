@@ -893,7 +893,7 @@ impl Delegate {
 
         while iter.valid() {
             let key = iter.key();
-            if !is_index_key(&key) {
+            if !is_index_key(key) {
                 let mut row = RowInBuilding::default();
                 let (event_key, tracking_key) =
                     build_txn_file_event_and_tracking_key(keyspace_prefix, key);
@@ -936,7 +936,7 @@ impl Delegate {
 
         while iter.valid() {
             let key = iter.key();
-            if !is_index_key(&key) {
+            if !is_index_key(key) {
                 let value = iter.value();
                 if value.version != user_meta.commit_ts {
                     debug_assert!(false);
@@ -992,7 +992,7 @@ impl Delegate {
 
         while iter.valid() {
             let key = iter.key();
-            if !is_index_key(&key) {
+            if !is_index_key(key) {
                 let mut row = RowInBuilding::default();
                 let (event_key, tracking_key) =
                     build_txn_file_event_and_tracking_key(keyspace_prefix, key);
