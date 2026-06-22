@@ -64,6 +64,7 @@ chrono = { workspace = true }
 codec = { workspace = true }
 collections = { workspace = true }
 concurrency_manager = { workspace = true }
+cpu-time = { workspace = true }
 crc32fast = { workspace = true }
 crc64fast = { workspace = true }
 crossbeam = { workspace = true }
