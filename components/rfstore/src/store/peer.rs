@@ -838,17 +838,6 @@ impl Peer {
             notify_req_region_removed(self.region_id, cb);
         }
 
-        PdRunner::set_storage_size_metric(
-            self.region_id,
-            rfengine::get_region_keyspace_id_u32(self.region()),
-            None,
-            false,
-            self.get_store()
-                .engines
-                .kv
-                .get_shard(self.region().get_id()),
-        );
-
         info!(
             "peer destroy itself";
             "tag" => self.tag(),
@@ -1577,16 +1566,6 @@ impl Peer {
                 }
                 StateRole::Follower => {
                     self.leader_lease.expire();
-                    PdRunner::set_storage_size_metric(
-                        self.region_id,
-                        rfengine::get_region_keyspace_id_u32(self.region()),
-                        None,
-                        false,
-                        self.get_store()
-                            .engines
-                            .kv
-                            .get_shard(self.region().get_id()),
-                    );
                 }
                 _ => {}
             }
