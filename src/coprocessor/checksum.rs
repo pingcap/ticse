@@ -47,25 +47,27 @@ impl<S: Snapshot> ChecksumContext<S> {
         remote_ctx: Option<RemoteContext>,
         mut remote_req: RemoteRequest,
     ) -> Result<Self> {
-        let remote_ctx = remote_ctx.inspect(|_ctx| {
-            let mut kv_ranges = Vec::with_capacity(ranges.len());
-            for range in &ranges {
-                let kv_range = (
-                    Bytes::copy_from_slice(&range.start),
-                    Bytes::copy_from_slice(&range.end),
+        let remote_ctx = remote_ctx
+            .filter(|ctx| ctx.active_worker_addr().is_some())
+            .inspect(|_ctx| {
+                let mut kv_ranges = Vec::with_capacity(ranges.len());
+                for range in &ranges {
+                    let kv_range = (
+                        Bytes::copy_from_slice(&range.start),
+                        Bytes::copy_from_slice(&range.end),
+                    );
+                    kv_ranges.push(kv_range)
+                }
+                let (key, req_body) = encode_remote_request_body(
+                    &remote_req.cop_req,
+                    kv_ranges.as_slice(),
+                    start_ts,
+                    snap.get_kvengine_snap().unwrap(),
+                    true,
                 );
-                kv_ranges.push(kv_range)
-            }
-            let (key, req_body) = encode_remote_request_body(
-                &remote_req.cop_req,
-                kv_ranges.as_slice(),
-                start_ts,
-                snap.get_kvengine_snap().unwrap(),
-                true,
-            );
-            remote_req.key = format!("checksum:{}", key);
-            remote_req.req_body = Bytes::from(req_body);
-        });
+                remote_req.key = format!("checksum:{}", key);
+                remote_req.req_body = Bytes::from(req_body);
+            });
         let store = CloudStore::new(
             snap,
             start_ts,
@@ -134,20 +136,17 @@ impl<S: Snapshot> ChecksumContext<S> {
 impl<S: Snapshot> RequestHandler for ChecksumContext<S> {
     async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
         let start_time = Instant::now_coarse();
-        let is_remote = self.remote_ctx.is_some();
-        let remote_tag = self
+        let active = self
             .remote_ctx
             .as_ref()
-            .map(|ctx| {
-                format!(
-                    " url [{}] [{}]",
-                    ctx.remote_worker_url.clone(),
-                    self.remote_req.key.clone(),
-                )
-            })
+            .and_then(|ctx| ctx.active_worker_addr().map(|url| (ctx, url)));
+        let is_remote = active.is_some();
+        let remote_tag = active
+            .as_ref()
+            .map(|(_, url)| format!(" url [{}] [{}]", url, self.remote_req.key))
             .unwrap_or_default();
         let tag = format!("is remote {}{}", is_remote, remote_tag);
-        let ret = if let Some(remote_ctx) = &self.remote_ctx {
+        let ret = if let Some((remote_ctx, _)) = active {
             remote_handle_request_with_retry("checksum", &tag, remote_ctx, &self.remote_req).await
             // Do not fallback to local if remote checksum failed. Or else it
             // may cause server overloaded.

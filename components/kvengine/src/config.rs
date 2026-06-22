@@ -92,27 +92,22 @@ pub struct Config {
     pub compaction_old_data_size: ReadableSize,
 
     /// The remote worker address to run analyze and checksum requests.
-    #[online_config(skip)]
     pub remote_worker_addr: String,
 
     /// The remote coprocessor address to run heavy coprocessor requests.
-    #[online_config(skip)]
     pub remote_coprocessor_addr: String,
 
     /// The minimum number of blocks for a coprocessor request to be run on
     /// remote worker.
-    #[online_config(skip)]
     pub remote_coprocessor_min_blocks_size: usize,
 
     /// Always send to remote coprocessor if the number of ranges reach this
     /// value.
-    #[online_config(skip)]
     pub remote_coprocessor_num_ranges: usize,
 
     /// The minimum duration for a coprocessor request to be run on remote.
     /// Currently, it is used by DAG that matches lazy remote pattern and
     /// dynamically determines whether to run on remote or local.
-    #[online_config(skip)]
     pub remote_coprocessor_min_process_duration: ReadableDuration,
 
     /// If enabled, TiKV keeps coprocessor requests local when the load-aware
@@ -409,23 +404,6 @@ mod tests {
     }
 
     #[test]
-    fn test_online_configurable_field_set_is_locked() {
-        let cfg = Config::default();
-        let mut new_cfg = cfg.clone();
-        new_cfg.remote_worker_addr = "http://worker:1".to_string();
-        new_cfg.remote_coprocessor_addr = "http://cop:2".to_string();
-        new_cfg.compaction_old_data_ratio = 0.5;
-        new_cfg.compaction_old_data_size = ReadableSize::mb(128);
-
-        let got: HashSet<String> = cfg.diff(&new_cfg).into_keys().collect();
-        let want: HashSet<String> = ["compaction_old_data_ratio", "compaction_old_data_size"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        assert_eq!(got, want);
-    }
-
-    #[test]
     fn test_validate_rejects_invalid_compaction_old_data_ratio() {
         for invalid_ratio in [0.0, -0.1, 1.1, f64::NAN, f64::INFINITY] {
             let mut cfg = Config::default();
@@ -476,5 +454,31 @@ mod tests {
         config.remote_coprocessor_load_aware_force_num_ranges =
             config.remote_coprocessor_num_ranges - 1;
         assert!(config.validate().is_err());
+    }
+
+    // Lock the names of online-configurable fields. Renaming or removing
+    // any listed field changes the diff key set and breaks the test.
+    #[test]
+    fn test_online_configurable_field_set_is_locked() {
+        let cfg = Config::default();
+        let mut new_cfg = cfg.clone();
+        new_cfg.remote_worker_addr = "x".to_string();
+        new_cfg.remote_coprocessor_addr = "x".to_string();
+        new_cfg.remote_coprocessor_min_blocks_size = cfg.remote_coprocessor_min_blocks_size + 1;
+        new_cfg.remote_coprocessor_num_ranges = cfg.remote_coprocessor_num_ranges + 1;
+        new_cfg.remote_coprocessor_min_process_duration =
+            cfg.remote_coprocessor_min_process_duration + ReadableDuration::millis(1);
+        let got: HashSet<String> = cfg.diff(&new_cfg).into_keys().collect();
+        let want: HashSet<String> = [
+            "remote_worker_addr",
+            "remote_coprocessor_addr",
+            "remote_coprocessor_min_blocks_size",
+            "remote_coprocessor_num_ranges",
+            "remote_coprocessor_min_process_duration",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(got, want);
     }
 }
