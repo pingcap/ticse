@@ -1028,7 +1028,7 @@ impl Delegate {
         if rows.is_empty() {
             return Ok(());
         }
-        let entries = std::mem::take(rows);
+        let entries = std::mem::replace(rows, Vec::with_capacity(rows.len()));
         self.sink_downstream_tidb(entries, |row, read_old_ts| {
             let key = Key::from_raw(&row.key).append_ts(row.start_ts.into());
             let old_value = old_value_cb(key, read_old_ts, old_value_cache, statistics)?;
@@ -1208,8 +1208,9 @@ impl Delegate {
             return Ok(());
         }
 
+        let entries_len = entries.len();
         for downstream in downstreams {
-            let mut filtered_entries = Vec::with_capacity(entries.len());
+            let mut filtered_entries = Vec::with_capacity(entries_len);
             let mut filtered_entries_size = 0usize;
             for RowInBuilding {
                 v,
@@ -1264,7 +1265,11 @@ impl Delegate {
                         region_id: self.region_id,
                         request_id: downstream.req_id.0,
                         event: Some(Event_oneof_event::Entries(EventEntries {
-                            entries: std::mem::take(&mut filtered_entries).into(),
+                            entries: std::mem::replace(
+                                &mut filtered_entries,
+                                Vec::with_capacity(entries_len),
+                            )
+                            .into(),
                             ..Default::default()
                         })),
                         ..Default::default()

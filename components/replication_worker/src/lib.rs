@@ -20,6 +20,7 @@ mod worker;
 use std::sync::Arc;
 
 use api_version::ApiV2;
+use apply_observer::is_index_key;
 pub use apply_observer::{CdcApplyObserver, RegionEvents};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -56,7 +57,6 @@ use rfengine::RfEngine;
 pub use scheduler::*;
 use security::SecurityConfig;
 use serde_derive::{Deserialize, Serialize};
-use tidb_query_datatype::codec::table::is_index_key;
 use tikv::tikv_build_version;
 use tikv_client::{
     Timestamp as TxnTimestamp, TimestampExt as _, TransactionClient as TxnClient,
