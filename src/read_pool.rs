@@ -2,18 +2,23 @@
 
 use std::{
     cell::{Cell, RefCell},
+    fmt,
     future::Future,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
+use cpu_time::ThreadTime;
 use file_system::{IoType, set_io_type};
 use futures::{channel::oneshot, future::TryFutureExt};
 use kvproto::kvrpcpb::CommandPri;
 use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResult};
+use pin_project::pin_project;
 use prometheus::{IntCounter, IntGauge};
 use thiserror::Error;
 use tikv_util::{
@@ -68,6 +73,51 @@ pub enum ReadPool {
         task_monitor: tokio_metrics::TaskMonitor,
         pool_name: String,
     },
+}
+
+/// Consumer for read-pool task poll CPU time.
+pub trait ReadPoolTaskPollCpuRecorder: fmt::Debug + Send + Sync {
+    /// Records thread CPU time consumed by one poll call.
+    fn observe_poll_cpu_time(&self, cpu_time: Duration);
+
+    /// Called when read-pool task observation finishes.
+    fn finish(&self) {}
+}
+
+#[pin_project(PinnedDrop)]
+pub struct ObserveReadPoolTaskFuture<F> {
+    #[pin]
+    delegate: F,
+    recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
+}
+
+impl<F> ObserveReadPoolTaskFuture<F> {
+    fn new(delegate: F, recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>) -> Self {
+        Self { delegate, recorder }
+    }
+}
+
+impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        let timer = this.recorder.as_ref().map(|_| ThreadTime::now());
+        let res = this.delegate.poll(cx);
+        if let (Some(timer), Some(recorder)) = (timer, this.recorder.as_ref()) {
+            recorder.observe_poll_cpu_time(timer.elapsed());
+        }
+        res
+    }
+}
+
+#[pin_project::pinned_drop]
+impl<F> PinnedDrop for ObserveReadPoolTaskFuture<F> {
+    fn drop(self: Pin<&mut Self>) {
+        if let Some(recorder) = &self.project().recorder {
+            recorder.finish();
+        }
+    }
 }
 
 impl ReadPool {
@@ -151,6 +201,20 @@ impl ReadPoolHandle {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        self.spawn_with_poll_cpu_recorder(f, priority, task_id, None)
+    }
+
+    pub fn spawn_with_poll_cpu_recorder<F>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        task_id: u64,
+        poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
+    ) -> Result<(), ReadPoolError>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let f = ObserveReadPoolTaskFuture::new(f, poll_cpu_recorder);
         match self {
             ReadPoolHandle::FuturePools {
                 read_pool_high,
@@ -239,14 +303,29 @@ impl ReadPoolHandle {
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
+        self.spawn_handle_with_poll_cpu_recorder(f, priority, task_id, None)
+    }
+
+    pub fn spawn_handle_with_poll_cpu_recorder<F, T>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        task_id: u64,
+        poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
+    ) -> impl Future<Output = Result<T, ReadPoolError>>
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
         let (tx, rx) = oneshot::channel::<T>();
-        let res = self.spawn(
+        let res = self.spawn_with_poll_cpu_recorder(
             async move {
                 let res = f.await;
                 let _ = tx.send(res);
             },
             priority,
             task_id,
+            poll_cpu_recorder,
         );
         async move {
             res?;
@@ -837,13 +916,13 @@ mod tests {
     use std::{
         sync::{
             Arc,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicU64, AtomicUsize, Ordering},
         },
         thread,
         time::{Duration, Instant},
     };
 
-    use futures::channel::oneshot;
+    use futures::{channel::oneshot, executor::block_on};
     use kvproto::{kvrpcpb::KeyRange, metapb::Peer, pdpb::QueryKind};
     use raftstore::store::{ReadStats, WriteStats};
 
@@ -872,6 +951,46 @@ mod tests {
         fn report_write_stats(&self, _write_stats: WriteStats) {
             self.write_reports.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    #[derive(Debug)]
+    struct TestPollCpuRecorder {
+        observed_nanos: AtomicU64,
+        finishes: AtomicUsize,
+    }
+
+    impl ReadPoolTaskPollCpuRecorder for TestPollCpuRecorder {
+        fn observe_poll_cpu_time(&self, cpu_time: Duration) {
+            self.observed_nanos
+                .fetch_add(cpu_time.as_nanos() as u64, Ordering::SeqCst);
+        }
+
+        fn finish(&self) {
+            self.finishes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn test_read_pool_task_poll_cpu_recorder_observes_and_finishes_once() {
+        let recorder = Arc::new(TestPollCpuRecorder {
+            observed_nanos: AtomicU64::new(0),
+            finishes: AtomicUsize::new(0),
+        });
+        let recorder_trait = recorder.clone() as Arc<dyn ReadPoolTaskPollCpuRecorder>;
+
+        block_on(ObserveReadPoolTaskFuture::new(
+            async {
+                let mut sum = 0u64;
+                for i in 0..50_000 {
+                    sum = sum.wrapping_add(std::hint::black_box(i));
+                }
+                std::hint::black_box(sum);
+            },
+            Some(recorder_trait),
+        ));
+
+        assert!(recorder.observed_nanos.load(Ordering::SeqCst) > 0);
+        assert_eq!(recorder.finishes.load(Ordering::SeqCst), 1);
     }
 
     #[test]
