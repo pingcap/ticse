@@ -543,7 +543,13 @@ async fn check_pk_column(
         }
         let schema = snap.new_schema_from_columns(table_id, &columns).unwrap();
         let mut columnar_reader = snap
-            .new_columnar_mvcc_reader(table_id, &columns, None, u64::MAX, None)
+            .new_columnar_mvcc_reader_without_pack_clean_read(
+                table_id,
+                &columns,
+                None,
+                u64::MAX,
+                None,
+            )
             .unwrap()
             .unwrap();
         let mut block = Block::new(&schema);
@@ -806,7 +812,7 @@ async fn read_from_columnar(snap: &SnapAccess, read_ts: u64, table_id: i64) -> R
         i64::MAX
     };
     let mut columnar_reader = snap
-        .new_columnar_mvcc_reader(table_id, &[], None, read_ts, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(table_id, &[], None, read_ts, None)
         .unwrap()
         .unwrap();
 
