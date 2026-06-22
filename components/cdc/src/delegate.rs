@@ -791,6 +791,7 @@ impl Delegate {
         }
 
         let mut txn_file_refs = record.unmarshal_txn_file_refs().map_err(|err| {
+            debug_assert!(false);
             Error::Other(box_err!(
                 "failed to unmarshal TxnFileRefs, region_id {}, region_version {}: {:?}",
                 self.region_id,
@@ -799,6 +800,7 @@ impl Delegate {
             ))
         })?;
         if txn_file_refs.txn_file_refs.len() != 1 {
+            debug_assert!(false);
             return Err(Error::Other(box_err!(
                 "expected exactly one TxnFileRef, region_id {}, region_version {}, got {}",
                 self.region_id,
@@ -853,35 +855,28 @@ impl Delegate {
             );
         }
 
-        let (is_commit, is_rollback) = txn_file_ref.get_commit_or_rollback();
+        let user_meta = UserMeta::from_slice(txn_file_ref.get_user_meta());
+        let is_commit = user_meta.is_commit();
         if is_commit {
-            let user_meta = UserMeta::from_slice(txn_file_ref.get_user_meta());
-            return self.sink_committed_txn_file_rows(
+            self.sink_committed_txn_file_rows(
                 &mut iter,
                 &keyspace_prefix,
                 user_meta,
                 old_value_cb,
                 old_value_cache,
                 statistics,
-            );
-        }
-        if is_rollback {
-            let user_meta = UserMeta::from_slice(txn_file_ref.get_user_meta());
-            return self.sink_rollback_txn_file_rows(
+            )
+        } else {
+            assert!(user_meta.is_rollback());
+            self.sink_rollback_txn_file_rows(
                 &mut iter,
                 &keyspace_prefix,
                 user_meta,
                 old_value_cb,
                 old_value_cache,
                 statistics,
-            );
+            )
         }
-
-        Err(Error::Other(box_err!(
-            "txn-file ref is neither lock, commit nor rollback, region_id {}, start_ts {}",
-            self.region_id,
-            txn_file_ref.get_start_ts()
-        )))
     }
 
     fn sink_locked_txn_file_rows(
@@ -898,7 +893,7 @@ impl Delegate {
 
         while iter.valid() {
             let key = iter.key();
-            if !is_index_key(key) {
+            if !is_index_key(&key) {
                 let mut row = RowInBuilding::default();
                 let (event_key, tracking_key) =
                     build_txn_file_event_and_tracking_key(keyspace_prefix, key);
@@ -941,9 +936,10 @@ impl Delegate {
 
         while iter.valid() {
             let key = iter.key();
-            if !is_index_key(key) {
+            if !is_index_key(&key) {
                 let value = iter.value();
                 if value.version != user_meta.commit_ts {
+                    debug_assert!(false);
                     return Err(Error::Other(box_err!(
                         "txn-file commit_ts mismatch, region_id {}, start_ts {}, user_meta {}, value {}",
                         self.region_id,
@@ -996,7 +992,7 @@ impl Delegate {
 
         while iter.valid() {
             let key = iter.key();
-            if !is_index_key(key) {
+            if !is_index_key(&key) {
                 let mut row = RowInBuilding::default();
                 let (event_key, tracking_key) =
                     build_txn_file_event_and_tracking_key(keyspace_prefix, key);
@@ -1589,13 +1585,7 @@ fn decode_default(value: Vec<u8>, row: &mut EventRow, has_value: &mut bool) {
 
 #[inline]
 fn is_index_key(key: InnerKey<'_>) -> bool {
-    use tidb_query_datatype::codec::table::{INDEX_PREFIX_SEP, PREFIX_LEN, TABLE_PREFIX};
-
-    if key.len() < PREFIX_LEN {
-        return false;
-    }
-    let trimmed_key = &key[..PREFIX_LEN];
-    trimmed_key.starts_with(TABLE_PREFIX) && trimmed_key.ends_with(INDEX_PREFIX_SEP)
+    tidb_query_datatype::codec::table::is_index_key(&key)
 }
 
 #[inline]

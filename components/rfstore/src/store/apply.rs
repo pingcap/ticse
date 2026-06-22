@@ -61,6 +61,7 @@ use raftstore::{
     },
 };
 use rand::Rng;
+use tidb_query_datatype::codec::table::is_index_key;
 use tikv_alloc::TraceEvent;
 use tikv_util::{
     Either, box_err, debug, error, info,
@@ -3624,16 +3625,6 @@ fn wb_to_requests(wb: &WriteBatch, keyspace_id: u32) -> Vec<Request> {
 fn wb_to_txn_file_cdc_record(wb: &WriteBatch, region_version: u64) -> Option<TxnFileCdcRecord> {
     wb.get_property(TXN_FILE_REF)
         .map(|txn_file_refs| TxnFileCdcRecord::new(region_version, txn_file_refs.clone()))
-}
-
-pub(crate) fn is_index_key(key: &[u8]) -> bool {
-    use tidb_query_datatype::codec::table::{INDEX_PREFIX_SEP, PREFIX_LEN, TABLE_PREFIX};
-
-    if key.len() < PREFIX_LEN {
-        return false;
-    }
-    let trimmed_key = &key[..PREFIX_LEN];
-    trimmed_key.starts_with(TABLE_PREFIX) && trimmed_key.ends_with(INDEX_PREFIX_SEP)
 }
 
 #[derive(Default)]

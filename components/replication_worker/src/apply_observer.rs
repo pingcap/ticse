@@ -18,7 +18,7 @@ use kvproto::{cdcpb, raft_cmdpb::AdminRequest};
 use log_wrappers::Value as LogValue;
 use protobuf::Message;
 use rfstore::store::ApplyObserver;
-use tidb_query_datatype::codec::table::{INDEX_PREFIX_SEP, PREFIX_LEN, TABLE_PREFIX};
+use tidb_query_datatype::codec::table::is_index_key;
 use tikv_util::{debug, error, info, mpsc::Sender, trace};
 use tokio::task::JoinHandle;
 use txn_types::{LockType, TimeStamp, parse_lock};
@@ -498,14 +498,6 @@ impl CdcApplyObserver {
         let handle = self.runtime.spawn(task);
         self.join_handles.entry(region_id).or_default().push(handle);
     }
-}
-
-pub(crate) fn is_index_key(key: &[u8]) -> bool {
-    if key.len() < PREFIX_LEN {
-        return false;
-    }
-    let trimmed_key = &key[..PREFIX_LEN];
-    trimmed_key.starts_with(TABLE_PREFIX) && trimmed_key.ends_with(INDEX_PREFIX_SEP)
 }
 
 #[cfg(test)]

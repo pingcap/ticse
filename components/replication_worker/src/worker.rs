@@ -50,6 +50,7 @@ use rfengine::{RfEngine, TRUNCATE_ALL_INDEX};
 use rfstore::store::{ApplyContext, GcRunner};
 use security::{HttpClient, SecurityConfig};
 use serde_json::{Value, json};
+use tidb_query_datatype::codec::table::is_index_key;
 use tikv_util::{
     AsyncSafeRuntime, box_err, box_try, codec, debug, error,
     future::paired_future_callback,
@@ -65,7 +66,7 @@ use txn_types::{LockType, TimeStamp, parse_lock};
 use crate::{
     CdcMsg, Deregister, Error, KeyspaceService, KeyspaceStates, ReplicationScheduler,
     ReplicationService, ReplicationWorkerConfig, Result,
-    apply_observer::{CdcApplyObserver, RegionEvents, is_index_key},
+    apply_observer::{CdcApplyObserver, RegionEvents},
     delegate::{
         InitAlive, InitId, RegionDelegate, RegionResolver, RequestId, RequestInfo, RequestKey,
     },
