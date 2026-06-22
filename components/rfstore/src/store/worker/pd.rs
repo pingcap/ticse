@@ -57,7 +57,10 @@ use pd_client::{
     BucketStat, PdClient, RegionStat,
     keyspace::to_keyspace_name,
     merge_bucket_stats,
-    metrics::{store_size_gauge_vec, store_size_uses_keyspace_name, *},
+    metrics::{
+        keyspace_size_gauge_vec, keyspace_size_uses_keyspace_name, store_size_gauge_vec,
+        store_size_uses_keyspace_name, *,
+    },
 };
 use prometheus::local::LocalHistogram;
 use protobuf::Message;
@@ -243,6 +246,28 @@ impl StorageSizeMetricValues {
 struct RegionStorageSizeMetric {
     keyspace_id: u32,
     values: StorageSizeMetricValues,
+}
+
+enum KeyspaceMetricLabel {
+    Name(Arc<String>),
+    Id(String),
+}
+
+impl KeyspaceMetricLabel {
+    fn as_str(&self) -> &str {
+        match self {
+            KeyspaceMetricLabel::Name(name) => name.as_str(),
+            KeyspaceMetricLabel::Id(id) => id.as_str(),
+        }
+    }
+}
+
+fn keyspace_metric_label(keyspace_id: u32, use_keyspace_name: bool) -> Option<KeyspaceMetricLabel> {
+    if use_keyspace_name {
+        to_keyspace_name(keyspace_id).map(KeyspaceMetricLabel::Name)
+    } else {
+        Some(KeyspaceMetricLabel::Id(keyspace_id.to_string()))
+    }
 }
 
 fn upsert_region_storage_size_metric_cache(
@@ -1392,22 +1417,12 @@ impl PdRunner {
         // The third label is keyspace_id (legacy, always available) or
         // keyspace_name (resolved through PD; skip on cache miss so we don't
         // emit a misleading empty label).
-        enum KeyspaceLabel {
-            Name(Arc<String>),
-            Id(String),
-        }
-        let label = if store_size_uses_keyspace_name() {
-            let Some(name) = to_keyspace_name(keyspace_id) else {
-                return;
-            };
-            KeyspaceLabel::Name(name)
-        } else {
-            KeyspaceLabel::Id(keyspace_id.to_string())
+        let Some(keyspace_label) =
+            keyspace_metric_label(keyspace_id, store_size_uses_keyspace_name())
+        else {
+            return;
         };
-        let keyspace_label_str = match &label {
-            KeyspaceLabel::Name(n) => n.as_str(),
-            KeyspaceLabel::Id(s) => s.as_str(),
-        };
+        let keyspace_label_str = keyspace_label.as_str();
 
         let region_id_string = region_id.to_string();
         let region_id_str = region_id_string.as_str();
@@ -1450,22 +1465,25 @@ impl PdRunner {
         keyspace_id: u32,
         values: &StorageSizeMetricValues,
     ) {
-        let keyspace_id_string = keyspace_id.to_string();
+        let Some(keyspace_label) =
+            keyspace_metric_label(keyspace_id, keyspace_size_uses_keyspace_name())
+        else {
+            return;
+        };
+        let keyspace_label_str = keyspace_label.as_str();
+        let metric = keyspace_size_gauge_vec();
         for (metric_type, storage_class, value) in [
             ("used", "standard", values.used_standard),
             ("used", "ia", values.used_ia),
             ("tiflash_used", "", values.tiflash_used_standard),
         ] {
             if value > 0 {
-                KEYSPACE_SIZE_GAUGE_VEC
-                    .with_label_values(&[metric_type, keyspace_id_string.as_str(), storage_class])
+                metric
+                    .with_label_values(&[metric_type, keyspace_label_str, storage_class])
                     .set(value as i64);
             } else {
-                let _ = KEYSPACE_SIZE_GAUGE_VEC.remove_label_values(&[
-                    metric_type,
-                    keyspace_id_string.as_str(),
-                    storage_class,
-                ]);
+                let _ =
+                    metric.remove_label_values(&[metric_type, keyspace_label_str, storage_class]);
             }
         }
     }
@@ -3295,19 +3313,19 @@ mod tests {
         PdRunner::apply_keyspace_storage_size_metric_values(keyspace_id, &values);
 
         assert_eq!(
-            KEYSPACE_SIZE_GAUGE_VEC
+            keyspace_size_gauge_vec()
                 .with_label_values(&["used", "700001", "standard"])
                 .get(),
             123
         );
         assert_eq!(
-            KEYSPACE_SIZE_GAUGE_VEC
+            keyspace_size_gauge_vec()
                 .with_label_values(&["used", "700001", "ia"])
                 .get(),
             45
         );
         assert_eq!(
-            KEYSPACE_SIZE_GAUGE_VEC
+            keyspace_size_gauge_vec()
                 .with_label_values(&["tiflash_used", "700001", ""])
                 .get(),
             67
