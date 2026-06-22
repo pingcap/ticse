@@ -17,7 +17,7 @@ use txn_types::{ClusterGcStates, GcState};
 use crate::{
     EXTRA_CF, Engine, LOCK_CF, Shard, WRITE_CF,
     compaction::{CompactionPriority, FileGcDriver},
-    shard::{ShardCf, ShardCfBuilder, ShardDataBuilder},
+    shard::{ShardCf, ShardCfBuilder, ShardDataBuilder, ShardRange},
     table,
     table::{
         BIT_DELETE, ChecksumType, SnapVersion,
@@ -33,7 +33,7 @@ fn new_engine_with_ratio(ratio: f64) -> TestEngine {
     ::test_util::init_log_for_test();
     let (engine, _) =
         new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
-            opts.set_compaction_tombs_ratio_per_file(ratio);
+            opts.set_file_gc_compaction_tombs_ratio(ratio);
         });
     engine
 }
@@ -42,7 +42,7 @@ fn new_engine_with_old_data_ratio(ratio: f64) -> TestEngine {
     ::test_util::init_log_for_test();
     let (engine, _) =
         new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
-            opts.set_compaction_old_data_ratio_per_file(ratio);
+            opts.set_file_gc_compaction_old_data_ratio(ratio);
         });
     engine
 }
@@ -887,6 +887,53 @@ fn test_compact_dispatch_tombstone_l1_plus_lower_empty_skips_move_down() {
 }
 
 #[test]
+fn test_compact_dispatch_tombstone_last_level_rewrites_in_place() {
+    let engine = new_engine_with_ratio(0.3);
+    // An all-tombstone, gc-able candidate already at the last level. There is
+    // no level below it, so the trigger rewrites it in place: the request is
+    // encoded as a plain L1Plus at `last_level - 1` with an empty upper slot
+    // and the candidate in the bottom slot, so the output lands back at the
+    // last level and the rewrite drops every tombstone.
+    let last_level = engine
+        .get_shard(1)
+        .unwrap()
+        .get_data()
+        .get_cf(WRITE_CF)
+        .levels
+        .last()
+        .unwrap()
+        .level;
+    let tombstone_candidate = build_sst_with_tombs(&engine, 701, 0, 200, 50, 1);
+    let shard = install_layout(
+        &engine,
+        vec![],
+        vec![(last_level, vec![tombstone_candidate])],
+    );
+    set_gc_safe_point(&engine, 100);
+    let (level, tombs_ratio) = shard
+        .find_file_gc_candidate_level(100, FileGcDriver::Tombstone)
+        .expect("expected last-level tombstone hit");
+    assert_eq!(level, last_level);
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(
+        level,
+        tombs_ratio,
+        FileGcDriver::Tombstone
+    ));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    // In-place encoding: empty upper (top) slot, candidate in the bottom slot,
+    // routed at last_level - 1 so the output writes back to the last level.
+    assert!(comp.get_top_deletes().is_empty());
+    assert!(comp.get_bottom_deletes().contains(&701));
+    assert_eq!(comp.get_level() as usize, last_level - 1);
+    // Every entry was a gc-able tombstone, so the in-place rewrite drops them
+    // all and produces no output table.
+    assert!(comp.get_table_creates().is_empty());
+}
+
+#[test]
 fn test_compact_dispatch_size_driven_l1_plus_moves_down_when_lower_empty() {
     let engine = new_engine_with_ratio(0.3);
     let upper = build_sst_with_tombs(&engine, 431, 0, 200, 50, 0);
@@ -1119,6 +1166,63 @@ fn test_compact_dispatch_tombstone_l1_with_l2_overlap_rewrites() {
     assert!(comp.get_table_creates().iter().all(|t| t.get_id() != 611));
 }
 
+// The crown-jewel correctness pair: a file-gc merge must KEEP the latest
+// obsolete tombstone while a deeper level still overlaps the input (dropping
+// it would resurrect any older value the deeper level shadows), and may only
+// DROP it once nothing deeper overlaps. Both inputs are all-tombstone and
+// gc-able, so the keep/drop decision shows up as output emptiness, and the only
+// difference between the two tests is whether a deeper (L3) file overlaps.
+
+#[test]
+fn test_compact_dispatch_tombstone_keeps_tombstones_when_deeper_level_overlaps() {
+    let engine = new_engine_with_ratio(0.3);
+    // L1 all-tombstone candidate, overlapping all-tombstone L2 (forces a merge,
+    // not a move-down), and an overlapping L3. The L1->L2 merge sees a deeper
+    // (L3) overlap, so keep_latest_obsolete_tombstone must be set: the latest
+    // tombstones survive into the output rather than being dropped.
+    let candidate = build_sst_with_tombs(&engine, 941, 0, 200, 50, 1);
+    let l2 = build_sst_with_tombs(&engine, 942, 0, 200, 40, 1);
+    let l3 = build_sst_with_tombs(&engine, 943, 0, 200, 30, 1);
+    let shard = install_layout(
+        &engine,
+        vec![],
+        vec![(1, vec![candidate]), (2, vec![l2]), (3, vec![l3])],
+    );
+    set_gc_safe_point(&engine, 100);
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(1, 1.0, FileGcDriver::Tombstone));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().contains(&941));
+    assert!(
+        !comp.get_table_creates().is_empty(),
+        "tombstones must be kept while a deeper level overlaps"
+    );
+}
+
+#[test]
+fn test_compact_dispatch_tombstone_drops_tombstones_when_no_deeper_overlap() {
+    let engine = new_engine_with_ratio(0.3);
+    // Same all-tombstone L1+L2 merge but with no L3: nothing deeper overlaps,
+    // so the obsolete tombstones are dropped and the all-tombstone input
+    // produces no output. This isolates the keep flag against the test above.
+    let candidate = build_sst_with_tombs(&engine, 951, 0, 200, 50, 1);
+    let l2 = build_sst_with_tombs(&engine, 952, 0, 200, 40, 1);
+    let shard = install_layout(&engine, vec![], vec![(1, vec![candidate]), (2, vec![l2])]);
+    set_gc_safe_point(&engine, 100);
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(1, 1.0, FileGcDriver::Tombstone));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().contains(&951));
+    assert!(
+        comp.get_table_creates().is_empty(),
+        "obsolete tombstones must drop when nothing deeper overlaps"
+    );
+}
+
 #[test]
 fn test_compact_dispatch_size_driven_l1_plus_expands_to_neighbors() {
     let engine = new_engine_with_ratio(0.3);
@@ -1289,59 +1393,66 @@ fn test_compact_dispatch_size_driven_at_last_level_bails() {
 }
 
 // ---------------------------------------------------------------------------
-// Boundary-key check: a user key spanning adjacent same-level files panics
-// the pick (only ingest-built files can split a key across siblings).
-// The two tests cover the right branch (at the last level, no expansion)
-// and the left branch (at L2, after the expansion ran).
+// Shard-bound filter: split-leftover L0s outside the shard range are skipped.
 // ---------------------------------------------------------------------------
 
-#[test]
-#[should_panic(expected = "user key spans files")]
-fn test_compact_dispatch_tombstone_last_level_panics_on_right_boundary_key_neighbor() {
-    let engine = new_engine_with_ratio(0.3);
-    // Candidate [0..=100] ends with a tombstone on key 100; the right neighbor
-    // [100..200) starts with an older put on the same key. Dropping the
-    // tombstone would resurrect that put, so the pick must panic.
-    let tombstone_candidate = build_sst_with_tombs(&engine, 731, 0, 101, 50, 2);
-    let neighbor = build_sst_with_tombs(&engine, 732, 100, 200, 40, 0);
-    let shard = install_layout(
-        &engine,
-        vec![],
-        vec![(3, vec![tombstone_candidate, neighbor])],
-    );
-    set_gc_safe_point(&engine, 100);
-    let (level, tombs_ratio) = shard
-        .find_file_gc_candidate_level(100, FileGcDriver::Tombstone)
-        .expect("expected last-level hit");
-    assert_eq!(level, 3);
-    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(
-        level,
-        tombs_ratio,
-        FileGcDriver::Tombstone
-    ));
-    let _ = run_compact(&engine, &shard);
+/// A shard whose range is narrowed to `[i_to_outer_key(lo),
+/// i_to_outer_key(hi))`, simulating the post-split state where old files may
+/// fall outside the range.
+fn new_narrow_range_shard(engine: &TestEngine, lo: usize, hi: usize) -> Shard {
+    let base = engine.get_shard(1).unwrap();
+    Shard::new(
+        base.engine_id,
+        &base.properties.to_pb(base.id),
+        base.ver,
+        ShardRange::new(
+            &engine.key_builder.i_to_outer_key(lo),
+            &engine.key_builder.i_to_outer_key(hi),
+        ),
+        base.get_data().inner_key_off,
+        engine.opts.clone(),
+        &engine.master_key,
+        engine.encryption_key_manager.clone(),
+    )
+}
+
+fn install_single_l0(shard: &Shard, l0: L0Table) {
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_l0_tbls(vec![l0]);
+    builder.set_cfs([
+        ShardCfBuilder::new(WRITE_CF).build(),
+        ShardCf::new(LOCK_CF),
+        ShardCf::new(EXTRA_CF),
+    ]);
+    builder.set_persisted_version(SnapVersion::new(100, 100));
+    shard.set_data(builder.build());
+    shard.refresh_estimated_size_and_entries();
 }
 
 #[test]
-#[should_panic(expected = "user key spans files")]
-fn test_compact_dispatch_tombstone_l2_panics_on_left_boundary_key_neighbor() {
+fn test_candidate_l0_skips_out_of_bound_split_leftover() {
     let engine = new_engine_with_ratio(0.3);
-    // Mirror: L2 candidate [100..200), left L2 neighbor [0..=100] with an
-    // older put on key 100, and an L3 file under the neighbor only.
-    let neighbor = build_sst_with_tombs(&engine, 761, 0, 101, 40, 0);
-    let tombstone_candidate = build_sst_with_tombs(&engine, 762, 100, 200, 50, 2);
-    let l3_under_neighbor = build_sst_with_tombs(&engine, 763, 10, 50, 30, 0);
-    let shard = install_layout(
-        &engine,
-        vec![],
-        vec![
-            (2, vec![neighbor, tombstone_candidate]),
-            (3, vec![l3_under_neighbor]),
-        ],
+    // An all-tombstone, gc-able L0 below the shard range [key20, key80): it
+    // passes every gate except the shard-bound filter, so it must be skipped.
+    let out_shard = new_narrow_range_shard(&engine, 20, 80);
+    install_single_l0(&out_shard, build_l0_with_tombs(&engine, 901, 0, 10, 50, 1));
+    assert!(
+        out_shard
+            .find_file_gc_candidate_l0(100, FileGcDriver::Tombstone)
+            .is_none(),
+        "out-of-bound split-leftover L0 must be skipped"
     );
-    set_gc_safe_point(&engine, 100);
-    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(2, 0.5, FileGcDriver::Tombstone));
-    let _ = run_compact(&engine, &shard);
+
+    // Positive control: the same kind of L0 inside the range is found, proving
+    // the skip above is the shard-bound filter, not another gate.
+    let in_shard = new_narrow_range_shard(&engine, 20, 80);
+    install_single_l0(&in_shard, build_l0_with_tombs(&engine, 902, 30, 70, 50, 1));
+    assert!(
+        in_shard
+            .find_file_gc_candidate_l0(100, FileGcDriver::Tombstone)
+            .is_some(),
+        "in-bound L0 should still be found"
+    );
 }
 
 // ---------------------------------------------------------------------------

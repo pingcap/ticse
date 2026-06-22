@@ -239,6 +239,24 @@ impl DerefMut for PeerMsgHandler<'_> {
     }
 }
 
+/// A file-GC compaction candidate located by the leader tick.
+enum FileGcCandidate {
+    /// L1+ candidate at this level number.
+    L1Plus(usize),
+    /// L0 candidate with this file id.
+    L0(u64),
+}
+
+/// Outcome of attempting one file-GC driver in the leader tick.
+enum FileGcTickStep {
+    /// A compaction was triggered; stop the tick.
+    Triggered,
+    /// The priority slot is taken; abandon the whole tick.
+    BailTick,
+    /// Nothing triggered for this driver; try the next one.
+    NextDriver,
+}
+
 impl<'a> PeerMsgHandler<'a> {
     pub(crate) fn new(fsm: &'a mut PeerFsm, ctx: &'a mut RaftContext) -> PeerMsgHandler<'a> {
         PeerMsgHandler { fsm, ctx }
@@ -3406,71 +3424,106 @@ impl<'a> PeerMsgHandler<'a> {
         let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
         // Tombstone first, then old-version; within a driver deepest-first
         // (L1+ accumulates sediment; L0 is drained by size-driven triggers).
-        // Locate a candidate without claiming the priority slot, so the
-        // per-node rate limit below only consumes its window when we truly fire.
-        enum FileGcCandidate {
-            L1Plus(usize),
-            L0(u64),
-        }
-        let mut fired = false;
+        let mut triggered = false;
         for driver in [
             kvengine::FileGcDriver::Tombstone,
             kvengine::FileGcDriver::OldVersion,
         ] {
-            let candidate = if let Some((level, ratio)) =
-                shard.find_file_gc_candidate_level(gc_safe_point, driver)
-            {
-                Some((FileGcCandidate::L1Plus(level), ratio))
-            } else if let Some((candidate_id, ratio)) =
-                shard.find_file_gc_candidate_l0(gc_safe_point, driver)
-            {
-                Some((FileGcCandidate::L0(candidate_id), ratio))
-            } else {
-                None
-            };
-            let Some((candidate, ratio)) = candidate else {
-                continue;
-            };
-            // Per-node rate limit: at most one file-GC trigger per interval per
-            // driver. Two independent buckets, so a limited Tombstone still lets
-            // OldVersion try this tick.
-            if !kv.try_fire_file_gc_compaction_trigger(driver) {
-                kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
-                    .with_label_values(&["rate_limited"])
-                    .inc();
-                continue;
-            }
-            let set = match candidate {
-                FileGcCandidate::L1Plus(level) => {
-                    shard.try_set_file_gc_triggered_l1_plus_priority(level, ratio, driver)
+            match self.try_trigger_file_gc_driver(&shard, gc_safe_point, driver) {
+                FileGcTickStep::Triggered => {
+                    triggered = true;
+                    break;
                 }
-                FileGcCandidate::L0(candidate_id) => {
-                    shard.try_set_file_gc_triggered_l0_priority(candidate_id, ratio, driver)
-                }
-            };
-            if !set {
-                // Another op owns the priority slot; bail the whole tick
-                // instead of trying the next driver.
-                kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
-                    .with_label_values(&["priority_busy"])
-                    .inc();
-                return;
+                FileGcTickStep::BailTick => return,
+                FileGcTickStep::NextDriver => {}
             }
-            if driver == kvengine::FileGcDriver::Tombstone {
-                kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TOMBSTONE_RATIO_HISTOGRAM
-                    .observe(ratio);
-            }
-            // The trigger counter is bumped at Engine::compact dispatch;
-            // bumping here would double-count.
-            kv.trigger_compact(shard.id_ver());
-            fired = true;
-            break;
         }
-        if !fired {
+        if !triggered {
             kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
                 .with_label_values(&["no_candidate"])
                 .inc();
         }
+    }
+
+    /// Try to trigger a file-GC compaction for one `driver` on `shard`. Locates
+    /// a candidate (L1+ deepest-first, else L0), then claims the per-node
+    /// rate limit and the shard priority slot only when it will actually
+    /// trigger.
+    fn try_trigger_file_gc_driver(
+        &self,
+        shard: &kvengine::Shard,
+        gc_safe_point: u64,
+        driver: kvengine::FileGcDriver,
+    ) -> FileGcTickStep {
+        let bump_skip = |reason: &str| {
+            kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
+                .with_label_values(&[reason])
+                .inc();
+        };
+        let kv = &self.ctx.global.engines.kv;
+        // Skip the candidate scan entirely when this driver is within its
+        // per-node rate-limit window: a trigger could not run anyway, so the
+        // scan would be wasted work on the raftstore thread.
+        if kv.is_file_gc_compaction_trigger_rate_limited(driver) {
+            bump_skip("rate_limited");
+            return FileGcTickStep::NextDriver;
+        }
+        let candidate = if let Some((level, ratio)) =
+            shard.find_file_gc_candidate_level(gc_safe_point, driver)
+        {
+            Some((FileGcCandidate::L1Plus(level), ratio))
+        } else if let Some((candidate_id, ratio)) =
+            shard.find_file_gc_candidate_l0(gc_safe_point, driver)
+        {
+            Some((FileGcCandidate::L0(candidate_id), ratio))
+        } else {
+            None
+        };
+        let Some((candidate, ratio)) = candidate else {
+            return FileGcTickStep::NextDriver;
+        };
+        // Re-check the priority slot before claiming the rate-limit window, so a
+        // window is consumed only when we will actually trigger. A concurrent op
+        // may have taken the slot since the tick-start check.
+        if shard.has_compaction_priority() {
+            bump_skip("priority_busy");
+            return FileGcTickStep::BailTick;
+        }
+        // Per-node rate limit claim: at most one file-GC trigger per interval
+        // per driver. Independent buckets, so a limited Tombstone still lets
+        // OldVersion try this tick.
+        if !kv.try_trigger_file_gc_compaction(driver) {
+            bump_skip("rate_limited");
+            return FileGcTickStep::NextDriver;
+        }
+        let set = match candidate {
+            FileGcCandidate::L1Plus(level) => {
+                shard.try_set_file_gc_triggered_l1_plus_priority(level, ratio, driver)
+            }
+            FileGcCandidate::L0(candidate_id) => {
+                shard.try_set_file_gc_triggered_l0_priority(candidate_id, ratio, driver)
+            }
+        };
+        if !set {
+            // Lost the priority slot in the narrow gap since the re-check; bail
+            // the whole tick instead of trying the next driver.
+            bump_skip("priority_busy");
+            return FileGcTickStep::BailTick;
+        }
+        match driver {
+            kvengine::FileGcDriver::Tombstone => {
+                kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TOMBSTONE_RATIO_HISTOGRAM
+                    .observe(ratio);
+            }
+            kvengine::FileGcDriver::OldVersion => {
+                kvengine::metrics::ENGINE_FILE_GC_COMPACTION_OLD_VERSION_RATIO_HISTOGRAM
+                    .observe(ratio);
+            }
+        }
+        // The trigger counter is bumped at Engine::compact dispatch; bumping
+        // here would double-count.
+        kv.trigger_compact(shard.id_ver());
+        FileGcTickStep::Triggered
     }
 
     fn maybe_destroy(&mut self) {

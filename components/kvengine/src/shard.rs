@@ -2147,7 +2147,7 @@ impl Shard {
     /// deepest level first. Returns `(level_number, max_ratio)`, or `None` on
     /// no hit. Gates per file: `max_ts <= gc_safe_point`, reclaimable ratio
     /// `>= file_gc_ratio_threshold(driver)`, and above the last level overlap
-    /// `<= compaction_per_file_max_overlap_ratio` of its size.
+    /// `<= file_gc_compaction_max_overlap_ratio` of its size.
     pub fn find_file_gc_candidate_level(
         &self,
         gc_safe_point: u64,
@@ -2197,7 +2197,7 @@ impl Shard {
                         .map(|t| t.size())
                         .sum();
                     if (overlap_size as f64 / candidate_size as f64)
-                        > self.opt.compaction_per_file_max_overlap_ratio()
+                        > self.opt.file_gc_compaction_max_overlap_ratio()
                     {
                         continue;
                     }
@@ -2258,8 +2258,14 @@ impl Shard {
         let data = self.get_data();
         let ratio_threshold = file_gc_ratio_threshold(&self.opt, driver);
         let l1_tables = &data.get_cf(WRITE_CF).get_level(1).tables;
+        let shard_bound = self.data_bound();
         let mut best: Option<(u64, f64)> = None;
         for l0 in &data.l0_tbls {
+            // Skip split-leftover L0s outside the shard range, mirroring the
+            // L1+ scanner; such files are handled by the split-L0 priority.
+            if !shard_bound.contains_bound(l0.data_bound()) {
+                continue;
+            }
             if data
                 .col_levels
                 .unconverted_l0s
@@ -2284,7 +2290,7 @@ impl Shard {
             let (left, right) = l0.data_bound().get_overlap_data_sets(l1_tables);
             let overlap_size: u64 = l1_tables[left..right].iter().map(|t| t.size()).sum();
             if (overlap_size as f64 / candidate_size as f64)
-                > self.opt.compaction_per_file_max_overlap_ratio()
+                > self.opt.file_gc_compaction_max_overlap_ratio()
             {
                 continue;
             }

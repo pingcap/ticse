@@ -12,7 +12,7 @@ use kvproto::raft_cmdpb::{RaftCmdRequest, RaftRequestHeader};
 use pd_client::PdClient;
 use rand::Rng;
 use rfstore::store::rlog::*;
-use test_cloud_server::{ServerCluster, must_wait};
+use test_cloud_server::{MajorCompactionTarget, ServerCluster, must_wait};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
@@ -437,9 +437,14 @@ fn get_shard_stats(cluster: &ServerCluster, region_id: u64) -> Vec<ShardStats> {
 fn test_tombstone_check_tick_triggers_tombstone_l0_compaction() {
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
-        // Fire the leader-only file-GC tick fast enough for the test. Must
+        // Trigger the leader-only file-GC tick fast enough for the test. Must
         // stay >= raft_base_tick_interval (50ms in tests).
         conf.raft_store.file_gc_compaction_check_tick_interval = ReadableDuration::millis(100);
+        // Disable the per-node trigger rate limit. The candidate descends one
+        // level per trigger (L0 move-down -> L1 move-down -> L2 -> drop at L3),
+        // so the test needs several consecutive triggers; the default 5s limit
+        // would stretch that past the test window.
+        conf.kvengine.file_gc_compaction_tombstone_min_interval = ReadableDuration::secs(0);
     });
     cluster.wait_pd_region_count(1);
     let mut client = cluster.new_client();
@@ -486,21 +491,34 @@ fn test_tombstone_check_tick_triggers_tombstone_l0_compaction() {
     );
     kv.update_cluster_gc_states_cache(gc_states);
 
-    // The tombstone tick finds the tombstone L0 candidate and fires a
-    // tombstone-driven L0 compaction; with the safe point past the deletes
-    // the rewrite drops both the deleted puts and the tombstones.
+    // The tombstone tick finds the tombstone L0 candidate and triggers a
+    // tombstone-driven L0 compaction.
     must_wait(
         || l0_tombstone_triggers() > triggers_before,
         10,
-        || "tombstone tick did not fire an L0 tombstone compaction".to_string(),
+        || "tombstone tick did not trigger an L0 tombstone compaction".to_string(),
     );
+    // Prove the tombstones are dropped, not merely relocated. The candidate
+    // descends one level per trigger; at L2 move-down is no longer allowed, so
+    // the L2->L3 merge runs with no deeper overlap and drops every obsolete
+    // tombstone plus the puts they cover. With the safe point past all
+    // versions the whole WRITE_CF is reclaimed: no L0 table, every Ln level
+    // empty, and zero tombstones left. A move-down alone would leave the file
+    // and its ~100 tombstones parked at some level, so only the dropping
+    // rewrite can reach this state.
     must_wait(
-        || kv.get_shard_stat(region_id).l0_table_count == 0,
-        10,
         || {
+            let stat = kv.get_shard_stat(region_id);
+            stat.l0_table_count == 0 && stat.write_cf_level_n_is_empty() && stat.tombs == 0
+        },
+        20,
+        || {
+            let stat = kv.get_shard_stat(region_id);
             format!(
-                "tombstone candidate L0 not cleared, l0_table_count={}",
-                kv.get_shard_stat(region_id).l0_table_count
+                "tombstones not dropped: l0_table_count={}, write_cf_n_empty={}, tombs={}",
+                stat.l0_table_count,
+                stat.write_cf_level_n_is_empty(),
+                stat.tombs,
             )
         },
     );
@@ -519,6 +537,200 @@ fn test_tombstone_check_tick_triggers_tombstone_l0_compaction() {
         || busy_skips() > busy_before,
         10,
         || "tick did not record a priority_busy skip".to_string(),
+    );
+    cluster.stop();
+}
+
+#[test]
+fn test_file_gc_tick_triggers_old_version_compaction() {
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        // Trigger the leader-only file-GC tick fast enough for the test. Must
+        // stay >= raft_base_tick_interval (50ms in tests).
+        conf.raft_store.file_gc_compaction_check_tick_interval = ReadableDuration::millis(100);
+        // Disable the old-version trigger rate limit so the tick triggers promptly.
+        conf.kvengine.file_gc_compaction_old_version_min_interval = ReadableDuration::secs(0);
+        // Trigger on any non-trivial old-version ratio so the test does not
+        // depend on the exact file layout.
+        conf.kvengine.file_gc_compaction_old_data_ratio = 0.1;
+    });
+    cluster.wait_pd_region_count(1);
+    let mut client = cluster.new_client();
+    // Write each key twice in two transactions without a flush between, then
+    // flush once. Both MVCC versions land in the same mem-table generation, so
+    // the single L0 co-locates them and the older versions become old-version
+    // data. The key count is small so both writes fit one mem-table (a larger
+    // batch would spill into two L0s, leaving one version per file and no
+    // old-version data). A single L0 never trips the size-driven trigger, so
+    // only the old-version tick can compact it.
+    client.put_kv(0..10, gen_key, gen_val);
+    client.put_kv(0..10, gen_key, gen_val);
+    let region_id = client.get_region_id(&gen_key(0));
+    cluster.flush_memtable(region_id).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)));
+    let kv = cluster.get_kvengine(node_id);
+    must_wait(
+        || kv.get_shard_stat(region_id).old_data_size > 0,
+        10,
+        || {
+            let s = kv.get_shard_stat(region_id);
+            format!(
+                "flushed L0 has no old-version data: l0={} old_data_size={} entries={}",
+                s.l0_table_count, s.old_data_size, s.entries
+            )
+        },
+    );
+
+    let l0_old_version_triggers = || {
+        kvengine::metrics::ENGINE_COMPACTION_TRIGGER_COUNTER
+            .with_label_values(&["l0_old_version"])
+            .get()
+    };
+    let triggers_before = l0_old_version_triggers();
+
+    // Advance the GC safe point past both versions so the old-version gates
+    // pass. The default region's keyspace is not registered in the test PD, so
+    // inject the gc-states cache directly into the engine.
+    let keyspace_id = kv.get_shard(region_id).unwrap().range.keyspace_id;
+    let gc_safe_point = client.get_ts().into_inner();
+    let now = Instant::now();
+    let mut gc_states = txn_types::ClusterGcStates::new(HashMap::default(), now);
+    gc_states.keyspace_gc_states.insert(
+        keyspace_id,
+        txn_types::GcState::new(
+            keyspace_id,
+            true,
+            gc_safe_point.into(),
+            gc_safe_point.into(),
+            vec![],
+            now,
+        ),
+    );
+    kv.update_cluster_gc_states_cache(gc_states);
+
+    // The old-version tick finds the L0 candidate and triggers an old-version
+    // driven L0 compaction.
+    must_wait(
+        || l0_old_version_triggers() > triggers_before,
+        10,
+        || "old-version tick did not trigger an L0 old-version compaction".to_string(),
+    );
+    // Prove the old versions are dropped, not merely relocated. The candidate
+    // descends one level per trigger; the L2->L3 merge has no deeper overlap,
+    // so it drops every superseded version below the safe point while keeping
+    // the latest. The shard keeps its live keys (entries > 0) but holds no
+    // old-version data and no L0 table afterwards. A move-down alone would
+    // leave the old versions parked at some level, so only the dropping rewrite
+    // can reach this state.
+    must_wait(
+        || {
+            let stat = kv.get_shard_stat(region_id);
+            stat.l0_table_count == 0
+                && stat.old_data_size == 0
+                && stat.old_entries == 0
+                && stat.entries > 0
+        },
+        20,
+        || {
+            let stat = kv.get_shard_stat(region_id);
+            format!(
+                "old versions not dropped: l0_table_count={}, old_data_size={}, old_entries={}, entries={}",
+                stat.l0_table_count, stat.old_data_size, stat.old_entries, stat.entries,
+            )
+        },
+    );
+    cluster.stop();
+}
+
+/// Inject a single-keyspace GC safe point straight into the engine cache, for
+/// tests whose region keyspace is not registered in the test PD.
+fn inject_keyspace_gc_safe_point(kv: &kvengine::Engine, keyspace_id: u32, safe_point: u64) {
+    let now = Instant::now();
+    let mut gc_states = txn_types::ClusterGcStates::new(HashMap::default(), now);
+    gc_states.keyspace_gc_states.insert(
+        keyspace_id,
+        txn_types::GcState::new(
+            keyspace_id,
+            true,
+            safe_point.into(),
+            safe_point.into(),
+            vec![],
+            now,
+        ),
+    );
+    kv.update_cluster_gc_states_cache(gc_states);
+}
+
+#[test]
+fn test_file_gc_tick_in_place_drops_last_level_tombstones() {
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.raft_store.file_gc_compaction_check_tick_interval = ReadableDuration::millis(100);
+        conf.kvengine.file_gc_compaction_tombstone_min_interval = ReadableDuration::secs(0);
+    });
+    cluster.wait_pd_region_count(1);
+    let mut client = cluster.new_client();
+    // A safe point captured before the writes: injecting it keeps the major
+    // compaction below the deletes so it preserves the tombstones.
+    let safe_point_before_writes = client.get_ts().into_inner();
+    // Put then delete the same keys, flush, then major-compact. With the safe
+    // point still behind the deletes, the major keeps the tombstones and seats
+    // them in one last-level (L3) file — the layout the in-place rewrite path
+    // needs (a tombstone candidate already at the last level, no lower level).
+    client.put_kv(0..100, gen_key, gen_val);
+    client.del_kv(0..100, gen_key);
+    let region_id = client.get_region_id(&gen_key(0));
+    let kv = cluster.get_kvengine(node_id);
+    let keyspace_id = kv.get_shard(region_id).unwrap().range.keyspace_id;
+    inject_keyspace_gc_safe_point(&kv, keyspace_id, safe_point_before_writes);
+    cluster.flush_memtable(region_id).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)));
+    cluster.request_major_compaction(
+        MajorCompactionTarget::Region(region_id),
+        false,
+        Duration::from_secs(20),
+    );
+    must_wait(
+        || {
+            let stat = kv.get_shard_stat(region_id);
+            stat.is_major_compacted() && stat.tombs > 0
+        },
+        20,
+        || {
+            let stat = kv.get_shard_stat(region_id);
+            format!(
+                "major did not seat tombstones at the last level: major_compacted={}, tombs={}",
+                stat.is_major_compacted(),
+                stat.tombs
+            )
+        },
+    );
+
+    // The data is now one L3 file full of tombstones. Advance the safe point so
+    // the tick picks it at the last level and rewrites it in place.
+    let in_place_triggers = || {
+        kvengine::metrics::ENGINE_COMPACTION_TRIGGER_COUNTER
+            .with_label_values(&["l1_plus_tombstone_inplace"])
+            .get()
+    };
+    let triggers_before = in_place_triggers();
+    inject_keyspace_gc_safe_point(&kv, keyspace_id, client.get_ts().into_inner());
+
+    // The last-level in-place rewrite fires and drops every obsolete tombstone.
+    must_wait(
+        || in_place_triggers() > triggers_before,
+        10,
+        || "tick did not fire a last-level in-place tombstone compaction".to_string(),
+    );
+    must_wait(
+        || kv.get_shard_stat(region_id).tombs == 0,
+        20,
+        || {
+            format!(
+                "in-place rewrite did not drop tombstones: tombs={}",
+                kv.get_shard_stat(region_id).tombs
+            )
+        },
     );
     cluster.stop();
 }

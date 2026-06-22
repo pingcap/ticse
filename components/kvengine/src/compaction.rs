@@ -2213,13 +2213,15 @@ impl Engine {
         };
         // Skip the expansion for the in-place pick: with no lower tables its
         // ratio test degenerates and would swallow the whole level. One
-        // tombstone candidate per trigger is enough — the tick re-fires.
+        // tombstone candidate per trigger is enough — the tick re-triggers.
         if !is_last_level_inplace {
             Self::expand_l1_plus_input(&mut pick, &upper_level_candidates, lower_tables);
         }
-        if file_driver.is_some() {
-            Self::check_file_gc_pick_boundary_keys(&pick, &upper_level_candidates, tag);
-        }
+        // Dropping the candidate's reclaimable data needs no boundary check:
+        // every producer writes all versions of a key into one file, and
+        // compaction rotates output SSTs only at key boundaries, so a key's
+        // versions never span two same-level files — no sibling holds an older
+        // PUT of a key dropped here.
         let L1PlusInputPick {
             upper_left_idx,
             upper_right_idx,
@@ -2346,7 +2348,7 @@ impl Engine {
     ) -> Option<L1PlusInputPick> {
         let gc_safe_point = self.get_gc_safe_point(shard.keyspace_id).into_inner();
         let ratio_threshold = file_gc_ratio_threshold(&self.opts, driver);
-        let max_overlap_ratio = self.opts.compaction_per_file_max_overlap_ratio();
+        let max_overlap_ratio = self.opts.file_gc_compaction_max_overlap_ratio();
         let mut best_idx: Option<usize> = None;
         let mut best_ratio = 0.0_f64;
         for (i, tbl) in candidates.iter().enumerate() {
@@ -2490,41 +2492,6 @@ impl Engine {
             } else {
                 break;
             }
-        }
-    }
-
-    /// Guard against a layout no producer creates: one user key split across
-    /// two adjacent same-level files. Dropping the picked file's reclaimable
-    /// data while a neighbor keeps an older PUT of that key would resurrect it.
-    /// Flush, compaction, Import and Load Data never split a key across files;
-    /// the lone size-based cutter, build_ingest_files (legacy BR restore), is
-    /// fed one version per key, so it has nothing to split.
-    fn check_file_gc_pick_boundary_keys(
-        pick: &L1PlusInputPick,
-        candidates: &[sstable::SsTable],
-        tag: ShardTag,
-    ) {
-        if pick.upper_left_idx > 0
-            && candidates[pick.upper_left_idx - 1].biggest()
-                == candidates[pick.upper_left_idx].smallest()
-        {
-            panic!(
-                "[{}] user key spans files {} and {} at the file-gc pick boundary",
-                tag,
-                candidates[pick.upper_left_idx - 1].id(),
-                candidates[pick.upper_left_idx].id(),
-            );
-        }
-        if pick.upper_right_idx < candidates.len()
-            && candidates[pick.upper_right_idx - 1].biggest()
-                == candidates[pick.upper_right_idx].smallest()
-        {
-            panic!(
-                "[{}] user key spans files {} and {} at the file-gc pick boundary",
-                tag,
-                candidates[pick.upper_right_idx - 1].id(),
-                candidates[pick.upper_right_idx].id(),
-            );
         }
     }
 
@@ -3840,8 +3807,8 @@ pub(crate) fn l0_file_gc_ratio(tbl: &sstable::L0Table, driver: FileGcDriver) -> 
 /// The configured per-file ratio threshold for `driver`.
 pub(crate) fn file_gc_ratio_threshold(opts: &Options, driver: FileGcDriver) -> f64 {
     match driver {
-        FileGcDriver::Tombstone => opts.compaction_tombs_ratio_per_file(),
-        FileGcDriver::OldVersion => opts.compaction_old_data_ratio_per_file(),
+        FileGcDriver::Tombstone => opts.file_gc_compaction_tombs_ratio(),
+        FileGcDriver::OldVersion => opts.file_gc_compaction_old_data_ratio(),
     }
 }
 
@@ -3861,15 +3828,15 @@ pub(crate) fn file_gc_priority_score(ratio: f64, driver: FileGcDriver) -> f64 {
 /// driver. It allows at most one trigger per `interval_ns` per node, bounding
 /// how many reclaim compactions pile into the shared compactor budget.
 pub(crate) struct FileGcCompactionTriggerLimiter {
-    tombstone_last_fire_ns: AtomicU64,
-    old_version_last_fire_ns: AtomicU64,
+    tombstone_last_trigger_ns: AtomicU64,
+    old_version_last_trigger_ns: AtomicU64,
 }
 
 impl FileGcCompactionTriggerLimiter {
     pub(crate) fn new() -> Self {
         Self {
-            tombstone_last_fire_ns: AtomicU64::new(0),
-            old_version_last_fire_ns: AtomicU64::new(0),
+            tombstone_last_trigger_ns: AtomicU64::new(0),
+            old_version_last_trigger_ns: AtomicU64::new(0),
         }
     }
 
@@ -3878,20 +3845,43 @@ impl FileGcCompactionTriggerLimiter {
     /// limiting. `now_ns` / `interval_ns` are passed in so the logic is
     /// clock-free and unit-testable; concurrent callers race via CAS so only
     /// one wins per window.
-    pub(crate) fn try_fire(&self, driver: FileGcDriver, now_ns: u64, interval_ns: u64) -> bool {
+    pub(crate) fn try_trigger(&self, driver: FileGcDriver, now_ns: u64, interval_ns: u64) -> bool {
         if interval_ns == 0 {
             return true;
         }
         let slot = match driver {
-            FileGcDriver::Tombstone => &self.tombstone_last_fire_ns,
-            FileGcDriver::OldVersion => &self.old_version_last_fire_ns,
+            FileGcDriver::Tombstone => &self.tombstone_last_trigger_ns,
+            FileGcDriver::OldVersion => &self.old_version_last_trigger_ns,
         };
         let last = slot.load(Ordering::Acquire);
-        if now_ns < last.saturating_add(interval_ns) {
+        // last == 0 means never triggered: always allow the first trigger, even
+        // when node uptime (now_ns) is still below interval_ns.
+        if last != 0 && now_ns < last.saturating_add(interval_ns) {
             return false;
         }
         slot.compare_exchange(last, now_ns, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
+    }
+
+    /// Peek whether `driver` is within its rate-limit window without claiming
+    /// it, so callers can skip the candidate scan when a trigger could not run
+    /// anyway. `interval_ns == 0` disables limiting (never limited).
+    pub(crate) fn is_rate_limited(
+        &self,
+        driver: FileGcDriver,
+        now_ns: u64,
+        interval_ns: u64,
+    ) -> bool {
+        if interval_ns == 0 {
+            return false;
+        }
+        let slot = match driver {
+            FileGcDriver::Tombstone => &self.tombstone_last_trigger_ns,
+            FileGcDriver::OldVersion => &self.old_version_last_trigger_ns,
+        };
+        let last = slot.load(Ordering::Acquire);
+        // Never triggered (last == 0) is never rate-limited; mirror try_trigger.
+        last != 0 && now_ns < last.saturating_add(interval_ns)
     }
 }
 
@@ -8027,18 +8017,18 @@ mod tests {
         let interval = 5_000_000_000; // 5s in ns.
 
         // First trigger is allowed; an immediate retry within the window is not.
-        assert!(limiter.try_fire(FileGcDriver::Tombstone, 1_000, interval));
-        assert!(!limiter.try_fire(FileGcDriver::Tombstone, 1_000 + interval - 1, interval));
+        assert!(limiter.try_trigger(FileGcDriver::Tombstone, 1_000, interval));
+        assert!(!limiter.try_trigger(FileGcDriver::Tombstone, 1_000 + interval - 1, interval));
         // A trigger at exactly one interval later is allowed again.
-        assert!(limiter.try_fire(FileGcDriver::Tombstone, 1_000 + interval, interval));
+        assert!(limiter.try_trigger(FileGcDriver::Tombstone, 1_000 + interval, interval));
 
         // Buckets are per-driver: OldVersion is unaffected by Tombstone above.
-        assert!(limiter.try_fire(FileGcDriver::OldVersion, 1_000 + interval, interval));
-        assert!(!limiter.try_fire(FileGcDriver::OldVersion, 1_000 + interval, interval));
+        assert!(limiter.try_trigger(FileGcDriver::OldVersion, 1_000 + interval, interval));
+        assert!(!limiter.try_trigger(FileGcDriver::OldVersion, 1_000 + interval, interval));
 
         // interval_ns == 0 disables limiting.
-        assert!(limiter.try_fire(FileGcDriver::Tombstone, 1_000 + interval, 0));
-        assert!(limiter.try_fire(FileGcDriver::Tombstone, 1_000 + interval, 0));
+        assert!(limiter.try_trigger(FileGcDriver::Tombstone, 1_000 + interval, 0));
+        assert!(limiter.try_trigger(FileGcDriver::Tombstone, 1_000 + interval, 0));
     }
 
     struct FailingIdAllocator;

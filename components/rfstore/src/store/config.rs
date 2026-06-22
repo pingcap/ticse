@@ -984,7 +984,7 @@ impl Config {
         }
 
         // `0` is the ticker's "disabled" sentinel; otherwise enforce the
-        // `raft_base_tick_interval` floor so the tick can fire.
+        // `raft_base_tick_interval` floor so the tick can run.
         let file_gc_compaction_check_tick_interval_ms =
             self.file_gc_compaction_check_tick_interval.as_millis();
         if file_gc_compaction_check_tick_interval_ms > 0
