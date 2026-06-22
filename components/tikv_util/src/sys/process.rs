@@ -1,8 +1,10 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
 use std::{
     fmt, io,
-    os::unix::process::{CommandExt, ExitStatusExt},
+    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus},
     sync::{
@@ -14,9 +16,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "linux")]
+use nix::libc;
 use nix::{
     errno::Errno,
-    libc::{self, pid_t},
+    libc::pid_t,
     sys::signal::{Signal, kill},
     unistd::Pid,
 };
