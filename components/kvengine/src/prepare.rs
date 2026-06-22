@@ -40,7 +40,7 @@ use crate::{
         columnar::SchemaFile,
         file::{File, InMemFile, LocalFile},
         sstable::SsTable,
-        BoundedDataSet,
+        BoundedDataSet, Error as TableError,
     },
     EngineCore, *,
 };
@@ -351,15 +351,26 @@ impl EngineCore {
                             if let Ok(ia_file) =
                                 IaFile::open(id, fm.file_type, Arc::new(table_meta_file), ia_mgr)
                             {
-                                cs.add_file(
+                                match cs.add_file(
                                     id,
                                     Arc::new(ia_file),
                                     fm,
                                     self.cache.clone(),
                                     encryption_key.clone(),
-                                )?;
-                                metrics::ENGINE_PREPARE_USE_LOCAL_FILE.inc();
-                                continue;
+                                ) {
+                                    Ok(()) => {
+                                        metrics::ENGINE_PREPARE_USE_LOCAL_FILE.inc();
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        if should_remove_corrupted_local_file(&e) {
+                                            let path = self.local_file_path(id, fm.file_type);
+                                            remove_corrupted_local_file(&path, id, &e.to_string());
+                                        } else {
+                                            return Err(e);
+                                        }
+                                    }
+                                }
                             }
                         };
                     }
@@ -367,15 +378,26 @@ impl EngineCore {
                 self.ia_ctx.clone()
             } else {
                 if let Ok(local_file) = self.open_local_file(id, fm.file_type) {
-                    cs.add_file(
+                    match cs.add_file(
                         id,
                         Arc::new(local_file),
                         fm,
                         self.cache.clone(),
                         encryption_key.clone(),
-                    )?;
-                    metrics::ENGINE_PREPARE_USE_LOCAL_FILE.inc();
-                    continue;
+                    ) {
+                        Ok(()) => {
+                            metrics::ENGINE_PREPARE_USE_LOCAL_FILE.inc();
+                            continue;
+                        }
+                        Err(e) => {
+                            if should_remove_corrupted_local_file(&e) {
+                                let path = self.local_file_path(id, fm.file_type);
+                                remove_corrupted_local_file(&path, id, &e.to_string());
+                            } else {
+                                return Err(e);
+                            }
+                        }
+                    }
                 }
                 IaCtx::Disabled
             };
@@ -704,17 +726,26 @@ impl EngineCore {
             return Ok(schema_file.clone());
         }
         let local_schema_file_path = self.local_schema_file_path(id);
-        let res = fs::read(local_schema_file_path.as_path());
-        if res.is_ok() {
-            let in_mem_file = InMemFile::new(id, res.unwrap().into());
-            let schema_file = SchemaFile::open(Arc::new(in_mem_file))?;
-            return match self.schema_files.entry(id) {
-                Entry::Occupied(e) => Ok(e.get().clone()),
-                Entry::Vacant(e) => {
-                    e.insert(schema_file.clone());
-                    Ok(schema_file)
+        if let Ok(data) = fs::read(local_schema_file_path.as_path()) {
+            let in_mem_file = InMemFile::new(id, data.into());
+            match SchemaFile::open(Arc::new(in_mem_file)) {
+                Ok(schema_file) => {
+                    return match self.schema_files.entry(id) {
+                        Entry::Occupied(e) => Ok(e.get().clone()),
+                        Entry::Vacant(e) => {
+                            e.insert(schema_file.clone());
+                            Ok(schema_file)
+                        }
+                    };
                 }
-            };
+                Err(e) => {
+                    if should_remove_corrupted_schema_file(&e) {
+                        remove_corrupted_local_file(&local_schema_file_path, id, &e.to_string());
+                    } else {
+                        return Err(e.into());
+                    }
+                }
+            }
         }
         let opts = dfs::Options::default().with_type(FileType::Schema);
         let data = self.fs.read_file(id, opts).await?;
@@ -822,18 +853,56 @@ fn validate_table_meta_off(tag: ShardTag, id: u64, fm: &FileMeta, data: Bytes) -
     }
 }
 
+fn should_remove_corrupted_local_file(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::TableError(
+            TableError::InvalidChecksum(_)
+                | TableError::InvalidMagicNumber
+                | TableError::InvalidFileSize,
+        )
+    )
+}
+
+fn should_remove_corrupted_schema_file(err: &TableError) -> bool {
+    matches!(
+        err,
+        TableError::InvalidChecksum(_)
+            | TableError::InvalidMagicNumber
+            | TableError::InvalidFileSize,
+    )
+}
+
+/// Remove a corrupted local cache file so the next load falls through to S3.
+fn remove_corrupted_local_file(path: &std::path::Path, file_id: u64, err: &str) {
+    let res = fs::remove_file(path);
+    warn!(
+        "remove corrupted local file";
+        "file_id" => file_id,
+        "path" => ?path,
+        "error" => err,
+        "remove_result" => ?res,
+    );
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     #[cfg(feature = "failpoints")]
-    use std::{sync::Arc, time::Duration};
+    use std::time::Duration;
 
     use bytes::Bytes;
     #[cfg(feature = "failpoints")]
     use tempfile::TempDir;
+    use tidb_query_datatype::{Collation::Utf8Mb4GeneralCi, FieldTypeTp};
 
     use super::*;
     #[cfg(feature = "failpoints")]
     use crate::limiter::DfsLoadLimiter;
+    use crate::table::columnar::{
+        build_schema_file, new_common_handle_column_info, new_version_column_info, Schema,
+        SchemaBuf,
+    };
 
     /// Test load_tables_by_ids with memory limiter using 2 concurrent threads
     /// This test verifies that memory limiter works correctly when multiple
@@ -998,5 +1067,98 @@ mod tests {
                 unsafe { &*(runtime.as_ref().unwrap() as *const tokio::runtime::Runtime) }
             })
         }
+    }
+
+    fn new_column_info(id: i64, is_int: bool) -> tipb::ColumnInfo {
+        let mut ci = tipb::ColumnInfo::new();
+        ci.set_column_id(id);
+        if is_int {
+            ci.set_tp(FieldTypeTp::LongLong as i32);
+        } else {
+            ci.set_tp(FieldTypeTp::VarChar as i32);
+            ci.set_collation(Utf8Mb4GeneralCi as i32);
+        }
+        ci
+    }
+
+    #[test]
+    fn test_corrupted_schema_file_is_deleted() {
+        // Build a valid schema file.
+        let schema = Schema::new(SchemaBuf::new(
+            10,
+            new_common_handle_column_info(),
+            new_version_column_info(),
+            vec![new_column_info(3, true)],
+            vec![],
+            vec![],
+            StorageClass::default(),
+            None,
+        ));
+        let mut data = build_schema_file(1, 100, vec![schema], 0);
+
+        // Corrupt the data by flipping a byte in the body (before the footer).
+        data[0] ^= 0xFF;
+
+        // Write the corrupted file to a temp directory.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let file_path = tmp_dir.path().join("schema_100.schm");
+        fs::write(&file_path, &data).unwrap();
+        assert!(file_path.exists());
+
+        // Simulate load_schema_file logic: read from disk, SchemaFile::open fails.
+        let read_data = fs::read(&file_path).unwrap();
+        let in_mem_file = InMemFile::new(100, read_data.into());
+        let result = SchemaFile::open(Arc::new(in_mem_file));
+
+        // The fix: delete the corrupted file on error.
+        let err = match result {
+            Err(e) => e,
+            Ok(_) => panic!("SchemaFile::open should fail on corrupted data"),
+        };
+        assert!(
+            matches!(err, TableError::InvalidChecksum(_)),
+            "SchemaFile::open should fail with InvalidChecksum"
+        );
+        remove_corrupted_local_file(&file_path, 100, &err.to_string());
+
+        // Verify the corrupted file is deleted from disk.
+        assert!(
+            !file_path.exists(),
+            "corrupted file should be deleted after checksum error"
+        );
+    }
+
+    #[test]
+    fn test_should_remove_local_file_only_for_corruption_errors() {
+        let checksum_error =
+            Error::TableError(TableError::InvalidChecksum("bad checksum".to_owned()));
+        assert!(should_remove_corrupted_local_file(&checksum_error));
+
+        let magic_error = Error::TableError(TableError::InvalidMagicNumber);
+        assert!(should_remove_corrupted_local_file(&magic_error));
+
+        let file_size_error = Error::TableError(TableError::InvalidFileSize);
+        assert!(should_remove_corrupted_local_file(&file_size_error));
+
+        let io_error = Error::TableError(TableError::Io("not a corruption error".to_owned()));
+        assert!(!should_remove_corrupted_local_file(&io_error));
+
+        let apply_error = Error::ApplyChangeSet("unexpected apply error".to_owned());
+        assert!(!should_remove_corrupted_local_file(&apply_error));
+    }
+
+    #[test]
+    fn test_should_remove_schema_file_only_for_corruption_errors() {
+        let checksum_error = TableError::InvalidChecksum("schema checksum mismatch".to_owned());
+        assert!(should_remove_corrupted_schema_file(&checksum_error));
+
+        let magic_error = TableError::InvalidMagicNumber;
+        assert!(should_remove_corrupted_schema_file(&magic_error));
+
+        let file_size_error = TableError::InvalidFileSize;
+        assert!(should_remove_corrupted_schema_file(&file_size_error));
+
+        let io_error = TableError::Io("schema read io error".to_owned());
+        assert!(!should_remove_corrupted_schema_file(&io_error));
     }
 }
