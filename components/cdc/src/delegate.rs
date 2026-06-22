@@ -779,13 +779,15 @@ impl Delegate {
             ))
         })?;
         if loader.region_id != self.region_id || loader.region_version != record.region_version {
-            return Err(Error::Other(box_err!(
-                "stale txn-file loader context, region_id {}, loader ({}, {}), record version {}",
-                self.region_id,
-                loader.region_id,
-                loader.region_version,
-                record.region_version
-            )));
+            let store_err = RaftStoreError::EpochNotMatch(
+                format!(
+                    "stale txn-file loader context, region_id {}, loader ({}, {}), record version {}",
+                    self.region_id, loader.region_id, loader.region_version, record.region_version
+                ),
+                vec![],
+            )
+            .into();
+            return Err(Error::request(store_err));
         }
 
         let mut txn_file_refs = record.unmarshal_txn_file_refs().map_err(|err| {
