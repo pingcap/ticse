@@ -8,7 +8,10 @@ use std::{
     iter::Iterator as StdIterator,
     ops::{Deref, Sub},
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -3839,6 +3842,56 @@ pub(crate) fn file_gc_ratio_threshold(opts: &Options, driver: FileGcDriver) -> f
     match driver {
         FileGcDriver::Tombstone => opts.compaction_tombs_ratio_per_file(),
         FileGcDriver::OldVersion => opts.compaction_old_data_ratio_per_file(),
+    }
+}
+
+/// Scheduling score for a per-file GC compaction, in disjoint per-driver bands
+/// strictly below foreground L0/L1 (score > 1.0): with ratio in [0.3, 1.0],
+/// Tombstone lands in [0.69, 0.90] and OldVersion in [0.39, 0.60]. OldVersion
+/// ranks below Tombstone because tombstones mainly hurt scan performance, while
+/// old versions only cost space, so reclaiming space can wait longer.
+pub(crate) fn file_gc_priority_score(ratio: f64, driver: FileGcDriver) -> f64 {
+    match driver {
+        FileGcDriver::Tombstone => 0.6 + 0.3 * ratio,
+        FileGcDriver::OldVersion => 0.3 + 0.3 * ratio,
+    }
+}
+
+/// Per-node rate limiter for file-level GC compaction triggers, one bucket per
+/// driver. It allows at most one trigger per `interval_ns` per node, bounding
+/// how many reclaim compactions pile into the shared compactor budget.
+pub(crate) struct FileGcCompactionTriggerLimiter {
+    tombstone_last_fire_ns: AtomicU64,
+    old_version_last_fire_ns: AtomicU64,
+}
+
+impl FileGcCompactionTriggerLimiter {
+    pub(crate) fn new() -> Self {
+        Self {
+            tombstone_last_fire_ns: AtomicU64::new(0),
+            old_version_last_fire_ns: AtomicU64::new(0),
+        }
+    }
+
+    /// Claim the window and return true when at least `interval_ns` has elapsed
+    /// since the last claimed trigger for `driver`. `interval_ns == 0` disables
+    /// limiting. `now_ns` / `interval_ns` are passed in so the logic is
+    /// clock-free and unit-testable; concurrent callers race via CAS so only
+    /// one wins per window.
+    pub(crate) fn try_fire(&self, driver: FileGcDriver, now_ns: u64, interval_ns: u64) -> bool {
+        if interval_ns == 0 {
+            return true;
+        }
+        let slot = match driver {
+            FileGcDriver::Tombstone => &self.tombstone_last_fire_ns,
+            FileGcDriver::OldVersion => &self.old_version_last_fire_ns,
+        };
+        let last = slot.load(Ordering::Acquire);
+        if now_ns < last.saturating_add(interval_ns) {
+            return false;
+        }
+        slot.compare_exchange(last, now_ns, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 }
 
@@ -7967,6 +8020,26 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
+
+    #[test]
+    fn test_file_gc_compaction_trigger_limiter() {
+        let limiter = FileGcCompactionTriggerLimiter::new();
+        let interval = 5_000_000_000; // 5s in ns.
+
+        // First trigger is allowed; an immediate retry within the window is not.
+        assert!(limiter.try_fire(FileGcDriver::Tombstone, 1_000, interval));
+        assert!(!limiter.try_fire(FileGcDriver::Tombstone, 1_000 + interval - 1, interval));
+        // A trigger at exactly one interval later is allowed again.
+        assert!(limiter.try_fire(FileGcDriver::Tombstone, 1_000 + interval, interval));
+
+        // Buckets are per-driver: OldVersion is unaffected by Tombstone above.
+        assert!(limiter.try_fire(FileGcDriver::OldVersion, 1_000 + interval, interval));
+        assert!(!limiter.try_fire(FileGcDriver::OldVersion, 1_000 + interval, interval));
+
+        // interval_ns == 0 disables limiting.
+        assert!(limiter.try_fire(FileGcDriver::Tombstone, 1_000 + interval, 0));
+        assert!(limiter.try_fire(FileGcDriver::Tombstone, 1_000 + interval, 0));
+    }
 
     struct FailingIdAllocator;
 

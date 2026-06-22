@@ -2226,12 +2226,10 @@ impl Shard {
             if priority.is_some() {
                 return false;
             }
-            // `score = 1.0 + ratio` lands in the same 1.0-2.0 band as
-            // size-driven L1Plus, and above Major (0.3-1.0).
             *priority = Some(CompactionPriority::L1Plus {
                 cf: WRITE_CF as isize,
                 level,
-                score: 1.0 + ratio,
+                score: file_gc_priority_score(ratio, driver),
                 file_driver: Some(driver),
             });
         }
@@ -2310,9 +2308,8 @@ impl Shard {
             if priority.is_some() {
                 return false;
             }
-            // Score rationale: see the L1Plus per-file-GC setter above.
             *priority = Some(CompactionPriority::L0 {
-                score: 1.0 + ratio,
+                score: file_gc_priority_score(ratio, driver),
                 file_candidate: Some((candidate_id, driver)),
             });
         }

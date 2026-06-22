@@ -591,8 +591,8 @@ lazy_static! {
         "Total number of file-level GC (tombstone/old-version) trigger checks that did not fire, by skip reason",
         &["reason"]
     ).unwrap();
-    pub static ref ENGINE_TOMBSTONE_COMPACTION_TRIGGER_RATIO_HISTOGRAM: Histogram = register_histogram!(
-        "kv_engine_tombstone_compaction_trigger_ratio",
+    pub static ref ENGINE_FILE_GC_COMPACTION_TOMBSTONE_RATIO_HISTOGRAM: Histogram = register_histogram!(
+        "kv_engine_file_gc_compaction_tombstone_ratio",
         "Distribution of file-level tombstone-to-entry ratio at the moment a tombstone-driven L1Plus compaction is fired",
         // Anchor at 0.0 to keep resolution if the ratio threshold is
         // lowered.

@@ -146,6 +146,9 @@ impl ConfigManager for KvEngineConfigManager {
             || change.contains_key("compaction_old_data_ratio_per_file");
         let update_compaction_tombs_opts = change.contains_key("compaction_tombs_ratio_per_file")
             || change.contains_key("compaction_per_file_max_overlap_ratio");
+        let update_file_gc_trigger_interval = change
+            .contains_key("file_gc_compaction_tombstone_min_interval")
+            || change.contains_key("file_gc_compaction_old_version_min_interval");
         self.config.update(|c| {
             let mut updated = c.clone();
             updated.update(change)?;
@@ -169,6 +172,16 @@ impl ConfigManager for KvEngineConfigManager {
             self.opts.set_compaction_per_file_max_overlap_ratio(
                 cfg.compaction_per_file_max_overlap_ratio,
             );
+        }
+        if update_file_gc_trigger_interval {
+            let cfg = self.config.value();
+            self.opts.set_file_gc_compaction_tombstone_min_interval_ns(
+                cfg.file_gc_compaction_tombstone_min_interval.0.as_nanos() as u64,
+            );
+            self.opts
+                .set_file_gc_compaction_old_version_min_interval_ns(
+                    cfg.file_gc_compaction_old_version_min_interval.0.as_nanos() as u64,
+                );
         }
         if let Some(side_effects) = ia_side_effects {
             self.apply_ia_side_effects(side_effects);
@@ -434,6 +447,31 @@ mod tests {
         assert_eq!(track.value().compaction_per_file_max_overlap_ratio, 10.0);
         assert_eq!(opts.compaction_tombs_ratio_per_file(), 0.5);
         assert_eq!(opts.compaction_per_file_max_overlap_ratio(), 10.0);
+    }
+
+    #[test]
+    fn test_dispatch_updates_file_gc_trigger_interval_runtime_options() {
+        let cfg = KvEngineConfig::default();
+        let (track, opts, mut manager) = new_manager(cfg.clone());
+        let mut new_cfg = cfg.clone();
+        new_cfg.file_gc_compaction_tombstone_min_interval = ReadableDuration::secs(7);
+        new_cfg.file_gc_compaction_old_version_min_interval = ReadableDuration::secs(11);
+        let change = cfg.diff(&new_cfg);
+
+        manager.dispatch(change).unwrap();
+
+        assert_eq!(
+            track.value().file_gc_compaction_tombstone_min_interval,
+            ReadableDuration::secs(7)
+        );
+        assert_eq!(
+            opts.file_gc_compaction_tombstone_min_interval_ns(),
+            ReadableDuration::secs(7).0.as_nanos() as u64
+        );
+        assert_eq!(
+            opts.file_gc_compaction_old_version_min_interval_ns(),
+            ReadableDuration::secs(11).0.as_nanos() as u64
+        );
     }
 
     #[test]

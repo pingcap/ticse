@@ -1559,6 +1559,18 @@ impl TikvServer {
             conf.kvengine.compaction_old_data_ratio_per_file,
         );
         kv_opts.set_compaction_old_data_size(conf.kvengine.compaction_old_data_size.0);
+        kv_opts.set_file_gc_compaction_tombstone_min_interval_ns(
+            conf.kvengine
+                .file_gc_compaction_tombstone_min_interval
+                .0
+                .as_nanos() as u64,
+        );
+        kv_opts.set_file_gc_compaction_old_version_min_interval_ns(
+            conf.kvengine
+                .file_gc_compaction_old_version_min_interval
+                .0
+                .as_nanos() as u64,
+        );
         kv_opts.for_restore = for_restore;
 
         kv_opts.dfs_load_concurrency_per_request = conf.kvengine.dfs_load_concurrency_per_request;

@@ -22,10 +22,19 @@ pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = 3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_RATIO_PER_FILE: f64 = 0.3;
-pub(crate) const DEFAULT_COMPACTION_PER_FILE_MAX_OVERLAP_RATIO: f64 = 30.0;
+// Each level is 10x the size of the one above, so with uniformly distributed
+// keys an upper-level file overlaps about 10x its size in the level below.
+// That 10x is the write amplification a normal size-triggered compaction
+// already pays. We cap file-GC compaction at 15x, slightly above that
+// baseline, to keep reclaim work conservative and avoid high write
+// amplification from thin-spread reclaimable data.
+pub(crate) const DEFAULT_COMPACTION_PER_FILE_MAX_OVERLAP_RATIO: f64 = 15.0;
 pub(crate) const DEFAULT_COMPACTION_OLD_DATA_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_OLD_DATA_RATIO_PER_FILE: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_OLD_DATA_SIZE: ReadableSize = ReadableSize::mb(64);
+/// Minimum interval between per-node file-level GC compaction triggers, per
+/// driver. `0` disables the rate limit.
+pub(crate) const DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS: u64 = 5;
 
 /// The maximum size of a memtable is limited to 128MB. Otherwise it's possible
 /// to use up arena blocks and lead to panic.
@@ -107,6 +116,12 @@ pub struct Config {
     pub compaction_old_data_ratio: f64,
     /// The absolute old-version data size threshold to trigger compaction.
     pub compaction_old_data_size: ReadableSize,
+    /// Minimum interval between tombstone-driven file-level GC compaction
+    /// triggers on a node. `0` disables the rate limit.
+    pub file_gc_compaction_tombstone_min_interval: ReadableDuration,
+    /// Minimum interval between old-version-driven file-level GC compaction
+    /// triggers on a node. `0` disables the rate limit.
+    pub file_gc_compaction_old_version_min_interval: ReadableDuration,
 
     /// The remote worker address to run analyze and checksum requests.
     pub remote_worker_addr: String,
@@ -273,6 +288,12 @@ impl Default for Config {
             compaction_per_file_max_overlap_ratio: DEFAULT_COMPACTION_PER_FILE_MAX_OVERLAP_RATIO,
             compaction_old_data_ratio: DEFAULT_COMPACTION_OLD_DATA_RATIO,
             compaction_old_data_size: DEFAULT_COMPACTION_OLD_DATA_SIZE,
+            file_gc_compaction_tombstone_min_interval: ReadableDuration::secs(
+                DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS,
+            ),
+            file_gc_compaction_old_version_min_interval: ReadableDuration::secs(
+                DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS,
+            ),
             table_auto_blacklist_threshold: DEFAULT_TABLE_AUTO_BLACKLIST_THRESHOLD,
             keyspace_auto_blacklist_threshold: DEFAULT_KEYSPACE_AUTO_BLACKLIST_THRESHOLD,
             remote_worker_addr: "".to_string(),

@@ -192,6 +192,7 @@ impl EngineCore {
             meta_pack_scheduler: None,
             available_space_bytes: AtomicU64::new(0),
             worker_handles: Default::default(),
+            file_gc_compaction_trigger_limiter: FileGcCompactionTriggerLimiter::new(),
         }
     }
 

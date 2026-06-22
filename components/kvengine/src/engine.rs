@@ -28,8 +28,11 @@ use fslock;
 use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{
-    HandyRwLock, box_err, mpsc, rolling_retriever::RollingRetriever, spawn_anonymous_thread_with,
-    sys::thread::StdThreadBuildWrapper, time::Instant,
+    HandyRwLock, box_err, mpsc,
+    rolling_retriever::RollingRetriever,
+    spawn_anonymous_thread_with,
+    sys::thread::StdThreadBuildWrapper,
+    time::{Instant, monotonic_raw_now, timespec_to_ns},
 };
 use txn_chunk_manager::with_pool_size;
 use txn_types::ClusterGcStates;
@@ -217,6 +220,7 @@ impl Engine {
             available_space_bytes: AtomicU64::new(u64::MAX),
             worker_handles: Default::default(),
             meta_pack_scheduler: recoverer.meta_pack_scheduler().cloned(),
+            file_gc_compaction_trigger_limiter: FileGcCompactionTriggerLimiter::new(),
         };
         let en = Engine {
             core: Arc::new(core),
@@ -497,6 +501,7 @@ pub struct EngineCore {
     pub(crate) meta_pack_scheduler: Option<MetaPackScheduler>,
     pub(crate) available_space_bytes: AtomicU64, // Set during store heartbeat.
     pub(crate) worker_handles: Mutex<Vec<thread::JoinHandle<()>>>,
+    pub(crate) file_gc_compaction_trigger_limiter: FileGcCompactionTriggerLimiter,
 }
 
 impl Drop for EngineCore {
@@ -512,6 +517,20 @@ impl EngineCore {
 
     pub fn get_engine_id(&self) -> u64 {
         self.engine_id.load(Ordering::Acquire)
+    }
+
+    /// Per-node rate limit for file-level GC compaction triggers. Returns true
+    /// and claims the window when a trigger is allowed for `driver`. The
+    /// interval is read live from `opts` so online config changes take effect
+    /// immediately; `0` disables the limit.
+    pub fn try_fire_file_gc_compaction_trigger(&self, driver: FileGcDriver) -> bool {
+        let interval_ns = match driver {
+            FileGcDriver::Tombstone => self.opts.file_gc_compaction_tombstone_min_interval_ns(),
+            FileGcDriver::OldVersion => self.opts.file_gc_compaction_old_version_min_interval_ns(),
+        };
+        let now_ns = timespec_to_ns(monotonic_raw_now());
+        self.file_gc_compaction_trigger_limiter
+            .try_fire(driver, now_ns, interval_ns)
     }
 
     // This method is also used by native-br for cluster restore.

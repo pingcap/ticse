@@ -57,9 +57,9 @@ use crate::{
     DiscardReason, Error, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG, RaftStoreRouter, Result,
     store::{
         ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, CustomRaftLogType, Engines,
-        MsgApplyResult, PEER_TICK_CHECK_LONG, PEER_TICK_MAINTENANCE, PEER_TICK_PD_HEARTBEAT,
-        PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_REACTIVATE_MEMORY_LOCK,
-        PEER_TICK_SPLIT_CHECK, PEER_TICK_TOMBSTONE_COMPACTION_CHECK, PdTask, PeerMsg, PersistReady,
+        MsgApplyResult, PEER_TICK_CHECK_LONG, PEER_TICK_FILE_GC_COMPACTION_CHECK,
+        PEER_TICK_MAINTENANCE, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC,
+        PEER_TICK_REACTIVATE_MEMORY_LOCK, PEER_TICK_SPLIT_CHECK, PdTask, PeerMsg, PersistReady,
         RAFT_INIT_LOG_INDEX, RaftApplyState, RaftCommand, RaftContext, ReadIndexContext,
         SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker, TrimOverBoundParameter,
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
@@ -407,8 +407,8 @@ impl<'a> PeerMsgHandler<'a> {
         if self.ticker.is_on_tick(PEER_TICK_REACTIVATE_MEMORY_LOCK) {
             self.on_reactivate_memory_lock_tick();
         }
-        if self.ticker.is_on_tick(PEER_TICK_TOMBSTONE_COMPACTION_CHECK) {
-            self.on_tombstone_compaction_check_tick();
+        if self.ticker.is_on_tick(PEER_TICK_FILE_GC_COMPACTION_CHECK) {
+            self.on_file_gc_compaction_check_tick();
         }
     }
 
@@ -419,7 +419,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.ticker.schedule(PEER_TICK_MAINTENANCE);
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
         self.ticker.schedule(PEER_TICK_CHECK_LONG);
-        self.ticker.schedule(PEER_TICK_TOMBSTONE_COMPACTION_CHECK);
+        self.ticker.schedule(PEER_TICK_FILE_GC_COMPACTION_CHECK);
         if GLOBAL_SERVER_READINESS
             .startup_peer_activation_completed
             .load(Ordering::Relaxed)
@@ -3367,8 +3367,8 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    fn on_tombstone_compaction_check_tick(&mut self) {
-        self.ticker.schedule(PEER_TICK_TOMBSTONE_COMPACTION_CHECK);
+    fn on_file_gc_compaction_check_tick(&mut self) {
+        self.ticker.schedule(PEER_TICK_FILE_GC_COMPACTION_CHECK);
         // Only the leader can propose ChangeSet to raft.
         if !self.peer.is_leader() {
             return;
@@ -3406,30 +3406,47 @@ impl<'a> PeerMsgHandler<'a> {
         let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
         // Tombstone first, then old-version; within a driver deepest-first
         // (L1+ accumulates sediment; L0 is drained by size-driven triggers).
+        // Locate a candidate without claiming the priority slot, so the
+        // per-node rate limit below only consumes its window when we truly fire.
+        enum FileGcCandidate {
+            L1Plus(usize),
+            L0(u64),
+        }
         let mut fired = false;
         for driver in [
             kvengine::FileGcDriver::Tombstone,
             kvengine::FileGcDriver::OldVersion,
         ] {
-            let found = if let Some((level, ratio)) =
+            let candidate = if let Some((level, ratio)) =
                 shard.find_file_gc_candidate_level(gc_safe_point, driver)
             {
-                Some((
-                    shard.try_set_file_gc_triggered_l1_plus_priority(level, ratio, driver),
-                    ratio,
-                ))
+                Some((FileGcCandidate::L1Plus(level), ratio))
             } else if let Some((candidate_id, ratio)) =
                 shard.find_file_gc_candidate_l0(gc_safe_point, driver)
             {
-                Some((
-                    shard.try_set_file_gc_triggered_l0_priority(candidate_id, ratio, driver),
-                    ratio,
-                ))
+                Some((FileGcCandidate::L0(candidate_id), ratio))
             } else {
                 None
             };
-            let Some((set, ratio)) = found else {
+            let Some((candidate, ratio)) = candidate else {
                 continue;
+            };
+            // Per-node rate limit: at most one file-GC trigger per interval per
+            // driver. Two independent buckets, so a limited Tombstone still lets
+            // OldVersion try this tick.
+            if !kv.try_fire_file_gc_compaction_trigger(driver) {
+                kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
+                    .with_label_values(&["rate_limited"])
+                    .inc();
+                continue;
+            }
+            let set = match candidate {
+                FileGcCandidate::L1Plus(level) => {
+                    shard.try_set_file_gc_triggered_l1_plus_priority(level, ratio, driver)
+                }
+                FileGcCandidate::L0(candidate_id) => {
+                    shard.try_set_file_gc_triggered_l0_priority(candidate_id, ratio, driver)
+                }
             };
             if !set {
                 // Another op owns the priority slot; bail the whole tick
@@ -3440,7 +3457,7 @@ impl<'a> PeerMsgHandler<'a> {
                 return;
             }
             if driver == kvengine::FileGcDriver::Tombstone {
-                kvengine::metrics::ENGINE_TOMBSTONE_COMPACTION_TRIGGER_RATIO_HISTOGRAM
+                kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TOMBSTONE_RATIO_HISTOGRAM
                     .observe(ratio);
             }
             // The trigger counter is bumped at Engine::compact dispatch;
