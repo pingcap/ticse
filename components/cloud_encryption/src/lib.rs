@@ -335,9 +335,19 @@ impl EncryptionKey {
         })
     }
 
-    // Returns the encryption key that matches the given encryption header.
-    // Fetch from the key manager if necessary.
+    /// Returns a ready encryption key that matches the given encryption header.
+    ///
+    /// Use `switch_if_header_mismatch_allow_pending` for metadata-only paths
+    /// that must not fail just because KMS is temporarily unavailable.
     pub fn switch_if_header_mismatch(&self, encryption_header: u32) -> Result<Self> {
+        let result = self.switch_if_header_mismatch_inner(encryption_header, false);
+        Self::observe_key_result(&result);
+        result
+    }
+
+    /// Returns the encryption key that matches the given encryption header,
+    /// allowing a pending key when KMS is temporarily unavailable.
+    pub fn switch_if_header_mismatch_allow_pending(&self, encryption_header: u32) -> Result<Self> {
         self.switch_if_header_mismatch_inner(encryption_header, true)
     }
 
@@ -387,12 +397,16 @@ impl EncryptionKey {
     /// locally instead of panicking inside crypto code.
     pub fn ensure_ready(&self) -> Result<Self> {
         let result = self.switch_if_header_mismatch_inner(self.encryption_header(), false);
+        Self::observe_key_result(&result);
+        result
+    }
+
+    fn observe_key_result(result: &Result<Self>) {
         if let Err(err) = &result {
             ENCRYPTION_KEY_UNAVAILABLE_COUNT
                 .with_label_values(&[err.reason_label()])
                 .inc();
         }
-        result
     }
 }
 
@@ -1748,15 +1762,6 @@ impl KeyspaceEncryptionEntry {
         Ok(arc_key)
     }
 
-    fn cache_ready_master_key(&self, ciphertext: Vec<u8>, master_key: Arc<MasterKey>) {
-        let entry = self
-            .master_key_cache
-            .entry(ciphertext)
-            .or_insert_with(|| Arc::new(Mutex::new(None)))
-            .clone();
-        *entry.lock().unwrap() = Some(CachedMasterKey::Ready(master_key));
-    }
-
     fn build_master_key_config(m: &EncryptionMeta) -> MasterKeyConfig {
         let master_key = m.get_master_key();
         MasterKeyConfig {
@@ -1785,8 +1790,7 @@ impl KeyspaceEncryptionEntry {
         let mut status = self.health_check_status.lock().unwrap();
         let previous = *status;
         match result {
-            Ok(master_key) => {
-                self.cache_ready_master_key(meta.get_master_key().ciphertext.clone(), master_key);
+            Ok(_) => {
                 *status = KeyspaceCmekHealthStatus::Healthy;
                 CheckCmekHealthResult::Healthy {
                     recovered: previous == KeyspaceCmekHealthStatus::Failed,
@@ -2594,9 +2598,13 @@ mod tests {
             pending_key.ensure_ready(),
             Err(EncryptionKeyError::MasterKeyUnavailable(_))
         ));
+        assert!(matches!(
+            pending_key.switch_if_header_mismatch(data_key.encryption_header()),
+            Err(EncryptionKeyError::MasterKeyUnavailable(_))
+        ));
         let switched_key = pending_key
-            .switch_if_header_mismatch(data_key.encryption_header())
-            .expect("switching to the same pending header should not require KMS");
+            .switch_if_header_mismatch_allow_pending(data_key.encryption_header())
+            .expect("allow-pending switch to the same header should not require KMS");
         assert!(!switched_key.is_ready());
 
         let err = current_data_key_from_encryption_meta_bytes(mgr.clone(), &meta_bytes, None)

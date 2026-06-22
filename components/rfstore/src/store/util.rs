@@ -244,7 +244,6 @@ pub fn parse_raft_cmd(
         let encryption_key = encryption_key
             .unwrap()
             .switch_if_header_mismatch(encryption_header)
-            .and_then(|key| key.ensure_ready())
             .unwrap_or_else(|err| {
                 panic!(
                     "{} encryption key is not ready while decrypting raft entry {}: {}",

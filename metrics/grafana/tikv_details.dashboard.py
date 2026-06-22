@@ -660,6 +660,13 @@ def Errors() -> RowPanel:
                             by_labels=["instance", "type"],
                         ),
                     ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_master_key_failure_count",
+                            by_labels=["instance", "type"],
+                        ),
+                        legend_format=r"master-key-{{instance}}-{{type}}",
+                    ),
                 ],
                 thresholds=[GraphThreshold(value=0.0)],
             )
