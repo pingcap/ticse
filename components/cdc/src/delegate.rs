@@ -42,7 +42,7 @@ use raftstore::{
 use tikv::storage::{Statistics, txn::TxnEntry};
 use tikv_util::{
     box_err, debug, info,
-    memory::{HeapSize, MemoryQuota},
+    memory::{HeapSize, MemoryQuota, OwnedAllocated},
     time::Instant,
     warn,
 };
@@ -829,6 +829,8 @@ impl Delegate {
                     err
                 ))
             })?;
+        let mut txn_file_memory = OwnedAllocated::new(self.memory_quota.clone());
+        txn_file_memory.alloc(txn_file.size())?;
 
         let mut iter =
             SkipOpTxnFileIterator::new(TxnFileIterator::new(txn_file, false), true, true);
