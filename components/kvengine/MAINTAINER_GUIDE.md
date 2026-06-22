@@ -484,6 +484,9 @@ Each SSTable contains:
 - Index blocks for data and old data.
 - BinaryFuse8 filter for key existence checks.
 - Properties and footer with offsets and magic number.
+- `entries` and `tombs` properties describe only latest-version data-block
+  entries; old-version data is accounted separately through `old_entries` and
+  old data block bytes.
 
 Why:
 
