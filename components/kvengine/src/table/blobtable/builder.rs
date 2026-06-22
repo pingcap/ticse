@@ -283,6 +283,21 @@ impl BlobTableBuilder {
                 _ => panic!("unexpected compression type {}", self.compression_tp),
             }
         };
+        if self
+            .encryption_key
+            .as_ref()
+            .is_some_and(|key| !key.is_ready())
+        {
+            let encryption_key = self
+                .encryption_key
+                .as_ref()
+                .unwrap()
+                .ensure_ready()
+                .map_err(|e| {
+                    crate::table::Error::Other(format!("encryption key is not ready: {}", e))
+                })?;
+            self.encryption_key = Some(encryption_key);
+        }
         if let Some(encryption_key) = &self.encryption_key {
             encryption_key.encrypt(compressed_blob, self.fid, begin_off as u32, &mut self.buf);
         } else {

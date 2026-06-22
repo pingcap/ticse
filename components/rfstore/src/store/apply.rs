@@ -3787,7 +3787,7 @@ mod tests {
         }
 
         let mut buf = vec![];
-        chunk_builder.finish(&mut buf);
+        chunk_builder.finish(&mut buf).unwrap();
         let runtime = engine.fs.get_runtime();
         let fs = engine.fs.clone();
         let opts = kvengine::dfs::Options::default().with_type(FileType::TxnChunk);

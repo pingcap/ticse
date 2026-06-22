@@ -4200,7 +4200,7 @@ mod tests {
                             ref_store.put(key, commit_ts, val.clone());
                         }
                         let mut chunk_data = vec![];
-                        builder.finish(&mut chunk_data);
+                        builder.finish(&mut chunk_data).unwrap();
 
                         let opts = dfs::Options::default().with_type(dfs::FileType::TxnChunk);
                         block_on(dfs.create(next_txn_chunk_id, chunk_data.clone().into(), opts))

@@ -8309,6 +8309,39 @@ def Encryption() -> RowPanel:
                     ),
                 ],
             ),
+            graph_panel(
+                title="Encryption errors",
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_master_key_failure_count",
+                            by_labels=["instance", "type"],
+                        ),
+                        legend_format=r"master-key-{{instance}}-{{type}}",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_encryption_key_unavailable_count",
+                            by_labels=["instance", "reason"],
+                        ),
+                        legend_format=r"key-unavailable-{{instance}}-{{reason}}",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_encryption_key_pending_fallback_count",
+                            by_labels=["instance", "reason"],
+                        ),
+                        legend_format=r"pending-key-{{instance}}-{{reason}}",
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "tikv_encryption_keyspace_cmek_health_check_failure_count",
+                        ),
+                        legend_format=r"health-check-failed-{{instance}}",
+                    ),
+                ],
+                thresholds=[GraphThreshold(value=0.0)],
+            ),
         ]
     )
     layout.row(

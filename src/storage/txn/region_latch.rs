@@ -407,7 +407,7 @@ mod tests {
             );
         }
         let mut buf = vec![];
-        txn_chunk_builder.finish(&mut buf);
+        txn_chunk_builder.finish(&mut buf).unwrap();
         let in_mem_file = Arc::new(InMemFile::new(chunk_id, buf.into()));
         TxnChunk::new(in_mem_file, BlockCache::None, None).unwrap()
     }

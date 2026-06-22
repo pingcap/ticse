@@ -2911,7 +2911,7 @@ pub mod tests {
             file_builder.add_table(table_builder);
         }
 
-        let (file_data, _) = file_builder.build();
+        let (file_data, _) = file_builder.build().unwrap();
         (
             Arc::new(InMemFile::new(file_id, file_data.into())),
             tables_ref_rows,
@@ -3853,7 +3853,7 @@ pub mod tests {
             offset = table_builder.append_block(&block, offset);
         }
         file_builder.add_table(table_builder);
-        let (file_data, _) = file_builder.build();
+        let (file_data, _) = file_builder.build().unwrap();
         let file: Arc<dyn File> = Arc::new(InMemFile::new(file_id, file_data.into()));
         let columnar_file = ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
 

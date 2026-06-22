@@ -192,7 +192,12 @@ pub(crate) async fn create_txn_chunk(
     }
     drop(body);
     let mut txn_chunk_buf = vec![];
-    txn_chunk_builder.finish(&mut txn_chunk_buf);
+    if let Err(err) = txn_chunk_builder.finish(&mut txn_chunk_buf) {
+        return Ok(make_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to build txn chunk file {:?}", err),
+        ));
+    }
     let opts = dfs::Options::default().with_type(dfs::FileType::TxnChunk);
     if let Err(err) = dfs.create(chunk_id, txn_chunk_buf.into(), opts).await {
         return Ok(make_response(

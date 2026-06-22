@@ -1109,7 +1109,7 @@ impl TestColumnarFileBuilder {
             }
             file_builder.add_table(table_builder);
         }
-        let (file_data, _) = file_builder.build();
+        let (file_data, _) = file_builder.build().unwrap();
         (Bytes::from(file_data), file_id)
     }
 

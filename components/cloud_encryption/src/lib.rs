@@ -48,7 +48,7 @@ const KEY_EXPORTED_SIZE: usize = 1 + 32;
 const ENCRYPTION_DATA_FORMAT: u8 = 1;
 const MAX_DATA_KEY_ID: u32 = 0x00FF_FFFF;
 const CMEK_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(3 * 60 * 60);
-const MASTER_KEY_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const MASTER_KEY_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 // Next-gen key type that suggests no encryption is used.
 pub const KEY_TYPE_UNENCRYPTED: u8 = 3;
@@ -212,7 +212,7 @@ impl KeyspaceEncryptionConfig {
 }
 
 impl EncryptionKeyError {
-    fn can_return_pending_key(&self) -> bool {
+    pub fn is_key_unavailable(&self) -> bool {
         matches!(
             self,
             EncryptionKeyError::Cloud(_) | EncryptionKeyError::MasterKeyUnavailable(_)
@@ -221,6 +221,22 @@ impl EncryptionKeyError {
 
     fn should_cache_master_key_failure(&self) -> bool {
         matches!(self, EncryptionKeyError::Cloud(_))
+    }
+
+    fn reason_label(&self) -> &'static str {
+        match self {
+            EncryptionKeyError::InvalidMasterKey => "invalid_master_key",
+            EncryptionKeyError::InvalidExportedKey(_) => "invalid_exported_key",
+            EncryptionKeyError::InvalidEncryptionMeta(_) => "invalid_encryption_meta",
+            EncryptionKeyError::DataKeyMissing(..) => "data_key_missing",
+            EncryptionKeyError::InvalidEncryptionState(_) => "invalid_encryption_state",
+            EncryptionKeyError::EncryptionInfoUnknownForKeyspace(_) => {
+                "encryption_info_unknown_for_keyspace"
+            }
+            EncryptionKeyError::MasterKeyUnavailable(_) => "master_key_unavailable",
+            EncryptionKeyError::UnsupportedVendor(_) => "unsupported_vendor",
+            EncryptionKeyError::Cloud(_) => "cloud",
+        }
     }
 }
 
@@ -370,7 +386,13 @@ impl EncryptionKey {
     /// encryption/decryption so callers with a `Result` boundary can fail
     /// locally instead of panicking inside crypto code.
     pub fn ensure_ready(&self) -> Result<Self> {
-        self.switch_if_header_mismatch_inner(self.encryption_header(), false)
+        let result = self.switch_if_header_mismatch_inner(self.encryption_header(), false);
+        if let Err(err) = &result {
+            ENCRYPTION_KEY_UNAVAILABLE_COUNT
+                .with_label_values(&[err.reason_label()])
+                .inc();
+        }
+        result
     }
 }
 
@@ -691,7 +713,13 @@ impl MasterKeyConfig {
             None => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
         };
         if let Err(err) = &result {
-            observe_master_key_failure("generate", &self.key_id, &self.vendor, err);
+            observe_master_key_failure("generate");
+            log::warn!(
+                "[CMEK] master key generation failed: cmek_id={}, vendor={}, err={}",
+                self.key_id,
+                self.vendor,
+                err,
+            );
         }
         result
     }
@@ -764,8 +792,8 @@ impl MasterKeyConfig {
                 Ok(MasterKey::new(&[]))
             }
         };
-        if let Err(err) = &result {
-            observe_master_key_failure("decrypt", &self.key_id, &self.vendor, err);
+        if result.is_err() {
+            observe_master_key_failure("decrypt");
         }
         result
     }
@@ -793,22 +821,10 @@ pub fn set_master_key_encryption_context(
     );
 }
 
-fn observe_master_key_failure(
-    operation: &'static str,
-    cmek_id: &str,
-    vendor: &str,
-    err: &EncryptionKeyError,
-) {
+fn observe_master_key_failure(operation: &'static str) {
     MASTER_KEY_FAILURE_COUNT
         .with_label_values(&[operation])
         .inc();
-    log::warn!(
-        "[CMEK] master key operation failed: type={}, cmek_id={}, vendor={}, err={}",
-        operation,
-        cmek_id,
-        vendor,
-        err
-    );
 }
 
 #[derive(Clone)]
@@ -975,20 +991,6 @@ pub fn current_data_key_from_encryption_meta_bytes(
     keyspace_id: Option<u32>,
 ) -> Result<EncryptionKey> {
     let key = m.register_encryption_meta_if_needed(encryption_meta_bytes, keyspace_id, true);
-    key.map(|k| k.with_key_manager(m))
-}
-
-/// Extracts a ready current data key from serialized `EncryptionMeta` bytes.
-///
-/// This is for paths that immediately encrypt or decrypt data. Metadata load
-/// paths should use `current_data_key_from_encryption_meta_bytes` so temporary
-/// KMS failure does not stop recovery.
-pub fn current_ready_data_key_from_encryption_meta_bytes(
-    m: Arc<EncryptionKeyManager>,
-    encryption_meta_bytes: &[u8],
-    keyspace_id: Option<u32>,
-) -> Result<EncryptionKey> {
-    let key = m.register_encryption_meta_if_needed(encryption_meta_bytes, keyspace_id, false);
     key.map(|k| k.with_key_manager(m))
 }
 
@@ -1165,15 +1167,12 @@ impl EncryptionKeyManager {
         entry
             .resolve_data_key_from_meta(&incoming, data_key_id)
             .or_else(|err| {
-                if !allow_pending || !err.can_return_pending_key() {
+                if !allow_pending || !err.is_key_unavailable() {
                     return Err(err);
                 }
-                log::warn!(
-                    "KMS is unavailable while resolving encryption meta; using pending data key keyspace_id={} data_key_id={} err={}",
-                    target_keyspace_id,
-                    data_key_id,
-                    err,
-                );
+                ENCRYPTION_KEY_PENDING_FALLBACK_COUNT
+                    .with_label_values(&[err.reason_label()])
+                    .inc();
                 entry.pending_data_key_from_meta(&incoming, data_key_id)
             })
     }
@@ -1610,13 +1609,10 @@ impl KeyspaceEncryptionEntry {
             .expect("RwLock on encryption meta is poisoned");
         self.resolve_data_key_from_meta(m.as_ref(), data_key_id)
             .or_else(|err| match err {
-                err if allow_pending && err.can_return_pending_key() => {
-                    log::warn!(
-                        "KMS is unavailable while resolving cached encryption meta; using pending data key keyspace_id={} data_key_id={} err={}",
-                        self.keyspace_id,
-                        data_key_id,
-                        err,
-                    );
+                err if allow_pending && err.is_key_unavailable() => {
+                    ENCRYPTION_KEY_PENDING_FALLBACK_COUNT
+                        .with_label_values(&[err.reason_label()])
+                        .inc();
                     self.pending_data_key_from_meta(m.as_ref(), data_key_id)
                 }
                 err => Err(err),
@@ -1736,6 +1732,14 @@ impl KeyspaceEncryptionEntry {
                         last_attempt_at: Instant::now_coarse(),
                     });
                 }
+                log::warn!(
+                    "[CMEK] master key decrypt failed for keyspace: keyspace_id={}, data_key_id={}, cmek_id={}, vendor={}, err={}",
+                    m.keyspace_id,
+                    m.get_current().data_key_id,
+                    master_key_config.key_id,
+                    master_key_config.vendor,
+                    err,
+                );
                 return Err(err);
             }
         };
@@ -2595,7 +2599,8 @@ mod tests {
             .expect("switching to the same pending header should not require KMS");
         assert!(!switched_key.is_ready());
 
-        let err = current_ready_data_key_from_encryption_meta_bytes(mgr.clone(), &meta_bytes, None)
+        let err = current_data_key_from_encryption_meta_bytes(mgr.clone(), &meta_bytes, None)
+            .and_then(|key| key.ensure_ready())
             .unwrap_err();
         assert!(matches!(err, EncryptionKeyError::MasterKeyUnavailable(_)));
 

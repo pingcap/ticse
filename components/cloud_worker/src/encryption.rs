@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use api_version::ApiV2;
 use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, KEY_TYPE_AES_256_CTR_LEGACY, MasterKey,
-    current_ready_data_key_from_encryption_meta_bytes,
+    current_data_key_from_encryption_meta_bytes,
 };
 use dashmap::DashMap;
 use encryption_conf_change::KeyspaceEncryptionMetaId;
@@ -212,11 +212,12 @@ pub(crate) async fn load_encryption_key_for_keyspace(
         KeyspaceEncryptionMetaId::MetaFileId(current_file_id) => {
             let opts = Options::default().with_type(FileType::EncryptionDict);
             let meta_bytes = dfs.read_file(current_file_id, opts).await?;
-            let key = current_ready_data_key_from_encryption_meta_bytes(
+            let key = current_data_key_from_encryption_meta_bytes(
                 encryption_key_manager,
                 meta_bytes.as_ref(),
                 Some(keyspace_id),
-            )?;
+            )
+            .and_then(|key| key.ensure_ready())?;
             info!(
                 "CMEK encryption key found for keyspace via PD/DFS";
                 "keyspace_id" => keyspace_id,

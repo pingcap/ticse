@@ -269,7 +269,7 @@ mod tests {
             );
         }
         let mut data_buf = vec![];
-        batch_builder.finish(&mut data_buf);
+        batch_builder.finish(&mut data_buf).unwrap();
         data_buf.into()
     }
 

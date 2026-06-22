@@ -244,7 +244,13 @@ pub fn parse_raft_cmd(
         let encryption_key = encryption_key
             .unwrap()
             .switch_if_header_mismatch(encryption_header)
-            .unwrap();
+            .and_then(|key| key.ensure_ready())
+            .unwrap_or_else(|err| {
+                panic!(
+                    "{} encryption key is not ready while decrypting raft entry {}: {}",
+                    tag, entry.index, err
+                )
+            });
         decryption_buf.truncate(0);
         encryption_key.decrypt(data, tag.id_ver.id(), entry.index as u32, decryption_buf);
         if !encryption_key.is_noop() {

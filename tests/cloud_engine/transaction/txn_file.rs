@@ -3167,7 +3167,7 @@ where
         );
         if (i + 1) % 100 == 0 {
             let mut data_buf = vec![];
-            txn_chunk_builder.finish(&mut data_buf);
+            txn_chunk_builder.finish(&mut data_buf).unwrap();
             txn_chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
             let opts = dfs::Options::default().with_type(FileType::TxnChunk);
             dfs.get_runtime()

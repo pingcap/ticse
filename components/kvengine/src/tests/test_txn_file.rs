@@ -547,7 +547,7 @@ pub(crate) fn build_txn_chunk<OpF: Fn(usize) -> u8>(
         );
     }
     let mut buf = vec![];
-    chunk_builder.finish(&mut buf);
+    chunk_builder.finish(&mut buf).unwrap();
     let runtime = engine.fs.get_runtime();
     let fs = engine.fs.clone();
     let opts = dfs::Options::default().with_type(FileType::TxnChunk);
