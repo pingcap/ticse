@@ -21,8 +21,7 @@ Checkpoint
 ----------
 If --checkpoint-file is specified, the script persists the current scan key and
 counters periodically (no more often than --checkpoint-interval seconds) and at
-completion. On restart it reads the checkpoint and resumes from the stored key
-unless --ignore-checkpoint is passed.
+completion. On restart it reads the checkpoint and resumes from the stored key.
 
 Dry-run
 -------
@@ -321,7 +320,7 @@ def run_compaction(args, pd_addrs, ssl_ctx):
     last_start_key = ""
     last_end_key = ""
 
-    if args.checkpoint_file and not args.ignore_checkpoint:
+    if args.checkpoint_file:
         ckpt = load_checkpoint(args.checkpoint_file)
         if ckpt:
             logger.info(
@@ -339,8 +338,6 @@ def run_compaction(args, pd_addrs, ssl_ctx):
             counters["checkpoint_loads"] += 1
         else:
             logger.info("No checkpoint found at %s, starting from the beginning", args.checkpoint_file)
-    elif args.checkpoint_file and args.ignore_checkpoint:
-        logger.info("--ignore-checkpoint set; ignoring any existing checkpoint at %s", args.checkpoint_file)
 
     fatal_pd_error = False
     interrupted = False
@@ -568,7 +565,7 @@ def run_compaction(args, pd_addrs, ssl_ctx):
             write_checkpoint(args.checkpoint_file, ckpt_data)
             logger.info(
                 "Compaction run complete. Checkpoint marked complete at %s. "
-                "You may delete this file before the next run or use --ignore-checkpoint to restart from scratch.",
+                "You may delete this file before the next run to restart from scratch.",
                 args.checkpoint_file,
             )
         except Exception as exc:
@@ -707,11 +704,6 @@ Examples:
             f"Minimum seconds between checkpoint writes (default: {DEFAULT_CHECKPOINT_INTERVAL}). "
             "Set to 0 to write after every batch."
         ),
-    )
-    ckpt_group.add_argument(
-        "--ignore-checkpoint",
-        action="store_true",
-        help="Ignore an existing checkpoint file and start from --start-key",
     )
 
     tls_group = parser.add_argument_group("TLS")

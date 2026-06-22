@@ -5,9 +5,9 @@ Unit tests for manual_compaction.py.
 All HTTP calls are mocked; no real PD or TiKV cluster is required.
 
 Run:
-    python3 -m pytest manual_compaction/test_manual_compaction.py -v
+    python3 -m pytest scripts/manual_compaction/test_manual_compaction.py -v
   or:
-    python3 manual_compaction/test_manual_compaction.py
+    python3 scripts/manual_compaction/test_manual_compaction.py
 """
 
 import os
@@ -459,36 +459,6 @@ class TestRunCompaction(unittest.TestCase):
     @patch("manual_compaction.http_post")
     @patch("manual_compaction.http_get")
     @patch("manual_compaction.pd_request")
-    def test_ignore_checkpoint_flag(self, mock_pd, mock_get, mock_post):
-        region = make_region(1, "4100", "4200", 1)
-        mock_pd.side_effect = [
-            {"count": 1, "regions": [region]},
-            make_store_response(1, "127.0.0.1:20292"),
-            {"count": 0, "regions": []},
-        ]
-        mock_get.return_value = {"active": False, "entries": 0, "old_entries": 0}
-
-        with tempfile.TemporaryDirectory() as tmp:
-            ckpt_path = os.path.join(tmp, "ckpt.json")
-            ckpt_data = mc.build_checkpoint(b"\xff\xff", 99, "ffff", "ffff", {})
-            mc.write_checkpoint(ckpt_path, ckpt_data)
-
-            args = self._args(
-                start_key="41",
-                checkpoint_file=ckpt_path,
-                ignore_checkpoint=True,
-                region_limit=1,
-            )
-            mc.run_compaction(args, ["http://pd:2379"], None)
-            first_call = next(
-                c for c in mock_pd.call_args_list if mc.PD_REGIONS_KEY_PATH in str(c)
-            )
-            params_str = str(first_call)
-            self.assertNotIn("ffff", params_str)
-
-    @patch("manual_compaction.http_post")
-    @patch("manual_compaction.http_get")
-    @patch("manual_compaction.pd_request")
     def test_end_of_keyspace_empty_end_key(self, mock_pd, mock_get, mock_post):
         region = make_region(1, "4100", "", 1)
         mock_pd.side_effect = [
@@ -677,7 +647,6 @@ class TestScanInterval(unittest.TestCase):
         self.assertAlmostEqual(args.old_ratio, mc.DEFAULT_OLD_RATIO)
         self.assertFalse(args.dry_run)
         self.assertEqual(args.checkpoint_file, "")
-        self.assertFalse(args.ignore_checkpoint)
         self.assertAlmostEqual(args.checkpoint_interval, mc.DEFAULT_CHECKPOINT_INTERVAL)
 
     def test_key_range(self):
@@ -690,9 +659,8 @@ class TestScanInterval(unittest.TestCase):
         self.assertTrue(args.dry_run)
 
     def test_checkpoint(self):
-        args = mc.parse_args(["--checkpoint-file", "/tmp/ckpt.json", "--ignore-checkpoint"])
+        args = mc.parse_args(["--checkpoint-file", "/tmp/ckpt.json"])
         self.assertEqual(args.checkpoint_file, "/tmp/ckpt.json")
-        self.assertTrue(args.ignore_checkpoint)
 
     def test_region_limit(self):
         args = mc.parse_args(["--region-limit", "64"])
