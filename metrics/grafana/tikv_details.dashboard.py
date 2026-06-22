@@ -6674,13 +6674,13 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_sum(
                             "process_resident_memory_bytes",
-                            label_selectors=['job=~"tikv-worker"'],
+                            label_selectors=['job=~"coprocessor-worker"'],
                         ),
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~"tikv-worker"'],
+                            label_selectors=['job=~"coprocessor-worker"'],
                         ),
                         legend_format=r"quota-{{instance}}",
                         hide=True,
@@ -6688,7 +6688,7 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_max(
                             "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~"tikv-worker"'],
+                            label_selectors=['job=~"coprocessor-worker"'],
                             by_labels=[],
                         ),
                         legend_format=r"max-quota",
@@ -6696,7 +6696,7 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_min(
                             "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~"tikv-worker"'],
+                            label_selectors=['job=~"coprocessor-worker"'],
                             by_labels=[],
                         ),
                         legend_format=r"min-quota",
