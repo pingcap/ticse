@@ -134,6 +134,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
             enable_checkpoint: false,
             rg_config: None,
             checksum_type: ChecksumType::Crc32,
+            ..Default::default()
         }
     };
 

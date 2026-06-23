@@ -103,6 +103,9 @@ pub struct LoadDataConfig {
     pub enable_checkpoint: bool,
     pub rg_config: Option<ResourceGroupConfig>,
     pub checksum_type: ChecksumType,
+    pub cancelled_task_expire_secs: i64,
+    pub finished_task_expire_secs: i64,
+    pub idle_task_expire_secs: i64,
 }
 
 impl Default for LoadDataConfig {
@@ -119,6 +122,9 @@ impl Default for LoadDataConfig {
             enable_checkpoint: DEFAULT_ENABLE_CHECKPOINT,
             rg_config: None,
             checksum_type: ChecksumType::Crc32,
+            cancelled_task_expire_secs: crate::checkpoint::CANCELLED_TASK_EXPIRE_SEC,
+            finished_task_expire_secs: crate::checkpoint::FINISHED_TASK_EXPIRE_SEC,
+            idle_task_expire_secs: crate::checkpoint::IDLE_TASK_EXPIRE_SEC,
         }
     }
 }

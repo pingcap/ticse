@@ -827,6 +827,11 @@ fn init_load_data_config(
     let mut load_data_config = LoadDataConfig::default();
     load_data_config.enable_checkpoint = config.enable_load_data_check_point;
     load_data_config.checksum_type = config.checksum_type;
+    load_data_config.cancelled_task_expire_secs =
+        config.load_data_cancelled_task_ttl.as_secs() as i64;
+    load_data_config.finished_task_expire_secs =
+        config.load_data_finished_task_ttl.as_secs() as i64;
+    load_data_config.idle_task_expire_secs = config.load_data_idle_task_ttl.as_secs() as i64;
 
     let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
     if is_load_data_worker {
@@ -964,6 +969,15 @@ pub struct Config {
     pub report_wru: bool,
     pub enable_load_data_check_point: bool,
     pub checksum_type: ChecksumType,
+    // TTL for load-data cleanup worker: how long a canceled task is retained
+    // before its state and temporary resources are cleaned up.
+    pub load_data_cancelled_task_ttl: ReadableDuration,
+    // TTL for load-data cleanup worker: how long a finished task is retained
+    // before cleanup.
+    pub load_data_finished_task_ttl: ReadableDuration,
+    // TTL for load-data cleanup worker: how long an idle task (no progress) is
+    // retained before being canceled and cleaned up.
+    pub load_data_idle_task_ttl: ReadableDuration,
 
     pub txn_chunk_target_block_size: usize,
 
@@ -1062,6 +1076,9 @@ impl Default for Config {
             report_wru: false,
             enable_load_data_check_point: false,
             checksum_type: ChecksumType::Crc32,
+            load_data_cancelled_task_ttl: ReadableDuration::hours(1),
+            load_data_finished_task_ttl: ReadableDuration::minutes(3),
+            load_data_idle_task_ttl: ReadableDuration::hours(3),
             coprocessor_limiter: CoprocessorLimiterConfig::default(),
             compaction_limiter: CompactionLimiterConfig::default(),
             write_sst_limiter: WriteSstLimiterConfig::default(),
