@@ -28,7 +28,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub const CHECKPOINT_WORKER_PREFIX: &str = "LOAD_DATA_CHECK_POINT_";
 pub const CHECKPOINT_TMP_FILE_SUFFIX: &str = ".tmp";
 
-pub const CANCELLED_TASK_EXPIRE_SEC: i64 = 1 * 60 * 60; // 1h
+pub const CANCELLED_TASK_EXPIRE_SEC: i64 = 60 * 60; // 1h
 pub const FINISHED_TASK_EXPIRE_SEC: i64 = 3 * 60; // 3m
 pub const IDLE_TASK_EXPIRE_SEC: i64 = 3 * 60 * 60; // 3h
 pub const CLEANUP_INTERVAL_SEC: u64 = 15; // 15s
