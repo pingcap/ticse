@@ -9,7 +9,7 @@ use std::{
     ops::Deref,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -72,7 +72,10 @@ use crate::{
         config_manager::CopConfigManager,
         interceptors::*,
         metrics::*,
-        remote_dispatcher::{try_remote_dag_handler, RemoteContext, RemoteRequest},
+        remote_dispatcher::{
+            estimate_remote_dag_dispatch_extra_bytes, try_remote_dag_handler, RemoteContext,
+            RemoteRequest,
+        },
         tracker::Tracker,
         Error, *,
     },
@@ -171,6 +174,8 @@ pub struct Endpoint<E: Engine> {
     status_addr: String,
 }
 
+type SharedOwnedAllocated = Arc<Mutex<OwnedAllocated>>;
+
 impl<E: Engine> tikv_util::AssertSend for Endpoint<E> {}
 
 impl<E: Engine> Endpoint<E> {
@@ -237,6 +242,11 @@ impl<E: Engine> Endpoint<E> {
         remote_cop_min_blocks_size: usize,
         remote_cop_num_ranges: usize,
         cop_min_process_duration: Duration,
+        remote_cop_load_aware: bool,
+        remote_cop_load_aware_idle_threshold: f64,
+        remote_cop_load_aware_busy_threshold: f64,
+        remote_cop_load_aware_force_blocks_size: usize,
+        remote_cop_load_aware_force_num_ranges: usize,
     ) {
         let pool = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
@@ -252,8 +262,16 @@ impl<E: Engine> Endpoint<E> {
             remote_cop_min_blocks_size,
             remote_cop_num_ranges,
             cop_min_process_duration,
+            remote_cop_load_aware,
+            remote_cop_load_aware_idle_threshold,
+            remote_cop_load_aware_busy_threshold,
+            remote_cop_load_aware_force_blocks_size,
+            remote_cop_load_aware_force_num_ranges,
             self.security_mgr.clone(),
             pool.handle().clone(),
+            self.resource_controller
+                .as_ref()
+                .map(|controller| controller.total_cpu_monitor()),
             self.status_addr.clone(),
         );
         self.remote_pool = Some(pool);
@@ -313,7 +331,7 @@ impl<E: Engine> Endpoint<E> {
         peer: Option<String>,
         is_streaming: bool,
         max_resp_size: u64,
-    ) -> Result<(RequestHandlerBuilder<E::Snap>, ReqContext)> {
+    ) -> Result<(RequestHandlerBuilder<E::Snap>, ReqContext, usize)> {
         let api_version = req.get_context().get_api_version();
         dispatch_api_version!(api_version, {
             self.parse_request_and_check_memory_locks_impl::<API>(
@@ -335,7 +353,7 @@ impl<E: Engine> Endpoint<E> {
         peer: Option<String>,
         is_streaming: bool,
         max_resp_size: u64,
-    ) -> Result<(RequestHandlerBuilder<E::Snap>, ReqContext)> {
+    ) -> Result<(RequestHandlerBuilder<E::Snap>, ReqContext, usize)> {
         fail_point!("coprocessor_parse_request", |_| Err(box_err!(
             "unsupported tp (failpoint)"
         )));
@@ -363,6 +381,7 @@ impl<E: Engine> Endpoint<E> {
 
         let req_ctx: ReqContext;
         let builder: RequestHandlerBuilder<E::Snap>;
+        let mut remote_dispatch_precharge_bytes = 0;
 
         match req.get_tp() {
             REQ_TYPE_DAG => {
@@ -412,11 +431,17 @@ impl<E: Engine> Endpoint<E> {
                 let batch_row_limit = self.get_batch_row_limit(is_streaming);
                 let quota_limiter = self.quota_limiter.clone();
                 let remote_ctx = self.remote_ctx.clone();
+                let paging_size = match req.get_paging_size() {
+                    0 => None,
+                    i => Some(i),
+                };
+                remote_dispatch_precharge_bytes = estimate_remote_dag_dispatch_extra_bytes(
+                    &dag,
+                    &req_ctx,
+                    remote_ctx.as_ref(),
+                    paging_size,
+                );
                 builder = Box::new(move |snap, req_ctx| {
-                    let paging_size = match req.get_paging_size() {
-                        0 => None,
-                        i => Some(i),
-                    };
                     if let Some(handler) = try_remote_dag_handler(
                         snap.get_kvengine_snap(),
                         &dag,
@@ -556,7 +581,7 @@ impl<E: Engine> Endpoint<E> {
             tp => return Err(box_err!("unsupported tp {}", tp)),
         };
 
-        Ok((builder, req_ctx))
+        Ok((builder, req_ctx, remote_dispatch_precharge_bytes))
     }
 
     /// Get the batch row limit configuration.
@@ -607,6 +632,8 @@ impl<E: Engine> Endpoint<E> {
         semaphore: Option<Arc<Semaphore>>,
         mut tracker: Box<Tracker<E>>,
         handler_builder: RequestHandlerBuilder<E::Snap>,
+        remote_dispatch_precharge_bytes: usize,
+        request_memory_quota_guard: Option<SharedOwnedAllocated>,
         remote_ctx: Option<RemoteContext>,
         resource_publisher: Option<Arc<dyn ResourcePublisher>>,
         read_limiter: Option<ReadLimiter>,
@@ -657,6 +684,11 @@ impl<E: Engine> Endpoint<E> {
         } else {
             handler_builder(snapshot, &tracker.req_ctx)?
         };
+
+        Self::refund_remote_dispatch_precharge_if_local(
+            &request_memory_quota_guard,
+            remote_dispatch_precharge_bytes,
+        );
 
         tracker.on_slow_down();
 
@@ -1125,6 +1157,7 @@ impl<E: Engine> Endpoint<E> {
         &self,
         req_ctx: ReqContext,
         handler_builder: RequestHandlerBuilder<E::Snap>,
+        remote_dispatch_precharge_bytes: usize,
     ) -> impl Future<Output = Result<MemoryTraceGuard<coppb::Response>>> {
         let priority = req_ctx.context.get_priority();
         let keyspace_id = req_ctx.context.keyspace_id;
@@ -1168,10 +1201,14 @@ impl<E: Engine> Endpoint<E> {
             (None, None, None)
         };
         let (tx, rx) = oneshot::channel();
+        let request_memory_quota_guard =
+            Arc::new(Mutex::new(OwnedAllocated::new(self.memory_quota.clone())));
         let future = Self::handle_unary_request_impl(
             self.semaphore.clone(),
             tracker,
             handler_builder,
+            remote_dispatch_precharge_bytes,
+            Some(Arc::clone(&request_memory_quota_guard)),
             remote_ctx,
             resource_publisher,
             read_limiter,
@@ -1185,7 +1222,9 @@ impl<E: Engine> Endpoint<E> {
         });
         let res = self.read_pool_spawn_with_memory_quota_check(
             allocated_bytes,
+            remote_dispatch_precharge_bytes,
             future,
+            request_memory_quota_guard,
             priority,
             task_id,
         );
@@ -1268,7 +1307,15 @@ impl<E: Engine> Endpoint<E> {
                 false,
                 self.max_resp_size.load(Ordering::Relaxed),
             )
-            .map(|(handler_builder, req_ctx)| self.handle_unary_request(req_ctx, handler_builder));
+            .map(
+                |(handler_builder, req_ctx, remote_dispatch_precharge_bytes)| {
+                    self.handle_unary_request(
+                        req_ctx,
+                        handler_builder,
+                        remote_dispatch_precharge_bytes,
+                    )
+                },
+            );
         async move {
             let res = match result_of_future {
                 Err(e) => {
@@ -1341,8 +1388,12 @@ impl<E: Engine> Endpoint<E> {
             let mut response = coppb::StoreBatchTaskResponse::new();
             response.set_task_id(task_id);
             match parse_result {
-                Ok((handler_builder, req_ctx)) => {
-                    let fut = self.handle_unary_request(req_ctx, handler_builder);
+                Ok((handler_builder, req_ctx, remote_dispatch_precharge_bytes)) => {
+                    let fut = self.handle_unary_request(
+                        req_ctx,
+                        handler_builder,
+                        remote_dispatch_precharge_bytes,
+                    );
                     set_tls_tracker_token(previous_tracker);
                     let fut = async move {
                         let res = fut.await;
@@ -1397,6 +1448,8 @@ impl<E: Engine> Endpoint<E> {
         semaphore: Option<Arc<Semaphore>>,
         mut tracker: Box<Tracker<E>>,
         handler_builder: RequestHandlerBuilder<E::Snap>,
+        remote_dispatch_precharge_bytes: usize,
+        request_memory_quota_guard: Option<SharedOwnedAllocated>,
     ) -> impl futures::stream::Stream<Item = Result<coppb::Response>> {
         try_stream! {
             let _permit = if let Some(semaphore) = semaphore.as_ref() {
@@ -1422,6 +1475,10 @@ impl<E: Engine> Endpoint<E> {
             tracker.req_ctx.deadline.check()?;
 
             let mut handler = handler_builder(snapshot, &tracker.req_ctx)?;
+            Self::refund_remote_dispatch_precharge_if_local(
+                &request_memory_quota_guard,
+                remote_dispatch_precharge_bytes,
+            );
 
             tracker.on_slow_down();
             tracker.on_begin_all_items();
@@ -1473,6 +1530,7 @@ impl<E: Engine> Endpoint<E> {
         &self,
         req_ctx: ReqContext,
         handler_builder: RequestHandlerBuilder<E::Snap>,
+        remote_dispatch_precharge_bytes: usize,
     ) -> Result<impl futures::stream::Stream<Item = Result<coppb::Response>>> {
         let (tx, rx) = mpsc::channel::<Result<coppb::Response>>(self.stream_channel_size);
         let priority = req_ctx.context.get_priority();
@@ -1489,16 +1547,30 @@ impl<E: Engine> Endpoint<E> {
         let tracker = Box::new(Tracker::new(req_ctx, self.slow_log_threshold));
         allocated_bytes += tracker.approximate_mem_size();
 
-        let future =
-            Self::handle_stream_request_impl(self.semaphore.clone(), tracker, handler_builder)
-                .in_resource_metering_tag(resource_tag)
-                .then(futures::future::ok::<_, mpsc::SendError>)
-                .forward(tx)
-                .unwrap_or_else(|e| {
-                    warn!("coprocessor stream send error"; "error" => %e);
-                });
+        let request_memory_quota_guard =
+            Arc::new(Mutex::new(OwnedAllocated::new(self.memory_quota.clone())));
+        let future = Self::handle_stream_request_impl(
+            self.semaphore.clone(),
+            tracker,
+            handler_builder,
+            remote_dispatch_precharge_bytes,
+            Some(Arc::clone(&request_memory_quota_guard)),
+        )
+        .in_resource_metering_tag(resource_tag)
+        .then(futures::future::ok::<_, mpsc::SendError>)
+        .forward(tx)
+        .unwrap_or_else(|e| {
+            warn!("coprocessor stream send error"; "error" => %e);
+        });
 
-        self.read_pool_spawn_with_memory_quota_check(allocated_bytes, future, priority, task_id)?;
+        self.read_pool_spawn_with_memory_quota_check(
+            allocated_bytes,
+            remote_dispatch_precharge_bytes,
+            future,
+            request_memory_quota_guard,
+            priority,
+            task_id,
+        )?;
         Ok(rx)
     }
 
@@ -1514,9 +1586,15 @@ impl<E: Engine> Endpoint<E> {
     ) -> impl futures::stream::Stream<Item = coppb::Response> {
         let result_of_stream = self
             .parse_request_and_check_memory_locks(req, peer, true, u64::MAX)
-            .and_then(|(handler_builder, req_ctx)| {
-                self.handle_stream_request(req_ctx, handler_builder)
-            }); // Result<Stream<Resp, Error>, Error>
+            .and_then(
+                |(handler_builder, req_ctx, remote_dispatch_precharge_bytes)| {
+                    self.handle_stream_request(
+                        req_ctx,
+                        handler_builder,
+                        remote_dispatch_precharge_bytes,
+                    )
+                },
+            ); // Result<Stream<Resp, Error>, Error>
 
         futures::stream::once(futures::future::ready(result_of_stream)) // Stream<Stream<Resp, Error>, Error>
             .try_flatten() // Stream<Resp, Error>
@@ -1597,24 +1675,51 @@ impl<E: Engine> Endpoint<E> {
 
     fn read_pool_spawn_with_memory_quota_check<F>(
         &self,
-        mut allocated_bytes: usize,
+        allocated_bytes: usize,
+        remote_dispatch_precharge_bytes: usize,
         future: F,
+        request_memory_quota_guard: SharedOwnedAllocated,
         priority: kvrpcpb::CommandPri,
         task_id: u64,
     ) -> Result<()>
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        allocated_bytes += mem::size_of_val(&future);
-        let mut owned_quota = OwnedAllocated::new(self.memory_quota.clone());
-        owned_quota.alloc(allocated_bytes)?;
+        let request_memory_quota_bytes =
+            allocated_bytes + remote_dispatch_precharge_bytes + mem::size_of_val(&future);
+        request_memory_quota_guard
+            .lock()
+            .unwrap()
+            .alloc(request_memory_quota_bytes)?;
         let fut = future.map(move |_| {
-            // Release quota after handle completed.
-            drop(owned_quota);
+            // Release the remaining quota after handle completed. Local requests
+            // may already have refunded the remote-dispatch extra portion.
+            drop(request_memory_quota_guard);
         });
         self.read_pool
             .spawn(fut, priority, task_id)
             .map_err(|_| Error::MaxPendingTasksExceeded)
+    }
+
+    fn refund_remote_dispatch_precharge_if_local(
+        request_memory_quota_guard: &Option<SharedOwnedAllocated>,
+        remote_dispatch_precharge_bytes: usize,
+    ) {
+        if remote_dispatch_precharge_bytes == 0 {
+            return;
+        }
+        let mut is_remote = false;
+        with_tls_tracker(|tracker| {
+            is_remote = tracker.req_info.is_remote;
+        });
+        if !is_remote {
+            if let Some(request_memory_quota_guard) = request_memory_quota_guard {
+                request_memory_quota_guard
+                    .lock()
+                    .unwrap()
+                    .free(remote_dispatch_precharge_bytes);
+            }
+        }
     }
 }
 
@@ -2233,6 +2338,8 @@ mod tests {
             copr.semaphore.clone(),
             tracker,
             handler_builder,
+            0,
+            None,
             copr.remote_ctx.clone(),
             copr.resource_publisher.clone(),
             copr.read_limiter.clone(),
@@ -2473,7 +2580,7 @@ mod tests {
         let handler_builder =
             Box::new(|_, _: &_| Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed()));
         let resp =
-            block_on(copr.handle_unary_request(ReqContext::default_for_test(), handler_builder))
+            block_on(copr.handle_unary_request(ReqContext::default_for_test(), handler_builder, 0))
                 .unwrap();
         assert!(resp.get_other_error().is_empty());
 
@@ -2492,7 +2599,7 @@ mod tests {
             PerfLevel::EnableCount,
             None,
         );
-        block_on(copr.handle_unary_request(outdated_req_ctx, handler_builder)).unwrap_err();
+        block_on(copr.handle_unary_request(outdated_req_ctx, handler_builder, 0)).unwrap_err();
     }
 
     #[test]
@@ -2641,7 +2748,8 @@ mod tests {
             let handler_builder = Box::new(|_, _: &_| {
                 Ok(UnaryFixture::new_with_duration(Ok(response), 1000).into_boxed())
             });
-            let future = copr.handle_unary_request(ReqContext::default_for_test(), handler_builder);
+            let future =
+                copr.handle_unary_request(ReqContext::default_for_test(), handler_builder, 0);
             let tx = tx.clone();
             thread::spawn(move || {
                 tx.send(block_on(future)).unwrap();
@@ -2681,7 +2789,7 @@ mod tests {
         let handler_builder =
             Box::new(|_, _: &_| Ok(UnaryFixture::new(Err(box_err!("foo"))).into_boxed()));
         let resp =
-            block_on(copr.handle_unary_request(ReqContext::default_for_test(), handler_builder))
+            block_on(copr.handle_unary_request(ReqContext::default_for_test(), handler_builder, 0))
                 .unwrap();
         assert_eq!(resp.get_data().len(), 0);
         assert!(!resp.get_other_error().is_empty());
@@ -2721,7 +2829,7 @@ mod tests {
             )
             .into_boxed())
         });
-        let resp = block_on(copr.handle_unary_request(req_ctx, handler_builder)).unwrap();
+        let resp = block_on(copr.handle_unary_request(req_ctx, handler_builder, 0)).unwrap();
         assert!(resp.get_other_error().is_empty());
 
         let size_count_after = COPR_REMOTE_LAZY_PROCESSED_SIZE_HISTOGRAM.get_sample_count();
@@ -2778,7 +2886,7 @@ mod tests {
             )
             .into_boxed())
         });
-        let resp = block_on(copr.handle_unary_request(req_ctx, handler_builder)).unwrap();
+        let resp = block_on(copr.handle_unary_request(req_ctx, handler_builder, 0)).unwrap();
         assert!(resp.get_other_error().is_empty());
 
         let size_count_after = COPR_REMOTE_LAZY_PROCESSED_SIZE_HISTOGRAM.get_sample_count();
@@ -2814,7 +2922,7 @@ mod tests {
         let handler_builder =
             Box::new(|_, _: &_| Ok(StreamFixture::new(vec![Err(box_err!("foo"))]).into_boxed()));
         let resp_vec = block_on_stream(
-            copr.handle_stream_request(ReqContext::default_for_test(), handler_builder)
+            copr.handle_stream_request(ReqContext::default_for_test(), handler_builder, 0)
                 .unwrap(),
         )
         .collect::<Result<Vec<_>>>()
@@ -2834,7 +2942,7 @@ mod tests {
 
         let handler_builder = Box::new(|_, _: &_| Ok(StreamFixture::new(responses).into_boxed()));
         let resp_vec = block_on_stream(
-            copr.handle_stream_request(ReqContext::default_for_test(), handler_builder)
+            copr.handle_stream_request(ReqContext::default_for_test(), handler_builder, 0)
                 .unwrap(),
         )
         .collect::<Result<Vec<_>>>()
@@ -2867,7 +2975,7 @@ mod tests {
 
         let handler_builder = Box::new(|_, _: &_| Ok(StreamFixture::new(vec![]).into_boxed()));
         let resp_vec = block_on_stream(
-            copr.handle_stream_request(ReqContext::default_for_test(), handler_builder)
+            copr.handle_stream_request(ReqContext::default_for_test(), handler_builder, 0)
                 .unwrap(),
         )
         .collect::<Result<Vec<_>>>()
@@ -2912,7 +3020,7 @@ mod tests {
         });
         let handler_builder = Box::new(move |_, _: &_| Ok(handler.into_boxed()));
         let resp_vec = block_on_stream(
-            copr.handle_stream_request(ReqContext::default_for_test(), handler_builder)
+            copr.handle_stream_request(ReqContext::default_for_test(), handler_builder, 0)
                 .unwrap(),
         )
         .collect::<Result<Vec<_>>>()
@@ -2938,7 +3046,7 @@ mod tests {
         });
         let handler_builder = Box::new(move |_, _: &_| Ok(handler.into_boxed()));
         let resp_vec = block_on_stream(
-            copr.handle_stream_request(ReqContext::default_for_test(), handler_builder)
+            copr.handle_stream_request(ReqContext::default_for_test(), handler_builder, 0)
                 .unwrap(),
         )
         .collect::<Result<Vec<_>>>()
@@ -2964,7 +3072,7 @@ mod tests {
         });
         let handler_builder = Box::new(move |_, _: &_| Ok(handler.into_boxed()));
         let resp_vec = block_on_stream(
-            copr.handle_stream_request(ReqContext::default_for_test(), handler_builder)
+            copr.handle_stream_request(ReqContext::default_for_test(), handler_builder, 0)
                 .unwrap(),
         )
         .collect::<Result<Vec<_>>>()
@@ -3007,7 +3115,7 @@ mod tests {
         });
         let handler_builder = Box::new(move |_, _: &_| Ok(handler.into_boxed()));
         let resp_vec = block_on_stream(
-            copr.handle_stream_request(ReqContext::default_for_test(), handler_builder)
+            copr.handle_stream_request(ReqContext::default_for_test(), handler_builder, 0)
                 .unwrap(),
         )
         .take(7)
@@ -3084,7 +3192,7 @@ mod tests {
                 )
             });
             let resp_future_1 =
-                copr.handle_unary_request(req_with_exec_detail.clone(), handler_builder);
+                copr.handle_unary_request(req_with_exec_detail.clone(), handler_builder, 0);
             let sender = tx.clone();
             thread::spawn(move || sender.send(vec![block_on(resp_future_1).unwrap()]).unwrap());
             // Sleep a while to make sure that thread is spawn and snapshot is taken.
@@ -3098,7 +3206,7 @@ mod tests {
                 )
             });
             let resp_future_2 =
-                copr.handle_unary_request(req_with_exec_detail.clone(), handler_builder);
+                copr.handle_unary_request(req_with_exec_detail.clone(), handler_builder, 0);
             let sender = tx.clone();
             thread::spawn(move || sender.send(vec![block_on(resp_future_2).unwrap()]).unwrap());
             thread::sleep(Duration::from_millis(SNAPSHOT_DURATION_MS));
@@ -3172,7 +3280,7 @@ mod tests {
                 .into_boxed())
             });
             let resp_future_1 =
-                copr.handle_unary_request(req_with_exec_detail.clone(), handler_builder);
+                copr.handle_unary_request(req_with_exec_detail.clone(), handler_builder, 0);
             let sender = tx.clone();
             thread::spawn(move || sender.send(vec![block_on(resp_future_1).unwrap()]).unwrap());
             // Sleep a while to make sure that thread is spawn and snapshot is taken.
@@ -3186,7 +3294,7 @@ mod tests {
                 )
             });
             let resp_future_2 =
-                copr.handle_unary_request(req_with_exec_detail.clone(), handler_builder);
+                copr.handle_unary_request(req_with_exec_detail.clone(), handler_builder, 0);
             let sender = tx.clone();
             thread::spawn(move || sender.send(vec![block_on(resp_future_2).unwrap()]).unwrap());
             thread::sleep(Duration::from_millis(SNAPSHOT_DURATION_MS));
@@ -3249,7 +3357,7 @@ mod tests {
                 )
             });
             let resp_future_1 =
-                copr.handle_unary_request(req_with_exec_detail.clone(), handler_builder);
+                copr.handle_unary_request(req_with_exec_detail.clone(), handler_builder, 0);
             let sender = tx.clone();
             thread::spawn(move || sender.send(vec![block_on(resp_future_1).unwrap()]).unwrap());
             // Sleep a while to make sure that thread is spawn and snapshot is taken.
@@ -3268,7 +3376,7 @@ mod tests {
                 .into_boxed())
             });
             let resp_future_3 = copr
-                .handle_stream_request(req_with_exec_detail, handler_builder)
+                .handle_stream_request(req_with_exec_detail, handler_builder, 0)
                 .unwrap()
                 .map(|x| x.map(|x| x.into()));
             thread::spawn(move || {
@@ -3401,7 +3509,7 @@ mod tests {
             let mut config = ReqContext::default_for_test();
             config.deadline = Deadline::from_now(Duration::from_millis(500));
 
-            let resp = block_on(copr.handle_unary_request(config, handler_builder)).unwrap();
+            let resp = block_on(copr.handle_unary_request(config, handler_builder, 0)).unwrap();
             assert_eq!(resp.get_data().len(), 0);
             let region_err = resp.get_region_error();
             assert_eq!(
@@ -3421,7 +3529,7 @@ mod tests {
             let mut config = ReqContext::default_for_test();
             config.deadline = Deadline::from_now(Duration::from_millis(500));
 
-            let resp = block_on(copr.handle_unary_request(config, handler_builder)).unwrap();
+            let resp = block_on(copr.handle_unary_request(config, handler_builder, 0)).unwrap();
             assert_eq!(resp.get_data().len(), 0);
             let region_err = resp.get_region_error();
             assert_eq!(
@@ -3747,9 +3855,11 @@ mod tests {
             let handler_builder = Box::new(|_, _: &_| {
                 Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed())
             });
-            let resp = block_on(
-                copr.handle_unary_request(ReqContext::default_for_test(), handler_builder),
-            )
+            let resp = block_on(copr.handle_unary_request(
+                ReqContext::default_for_test(),
+                handler_builder,
+                0,
+            ))
             .unwrap();
             assert!(!resp.has_region_error(), "{:?}", resp);
         }
@@ -3760,9 +3870,11 @@ mod tests {
             let handler_builder = Box::new(|_, _: &_| {
                 Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed())
             });
-            let res = block_on(
-                copr.handle_unary_request(ReqContext::default_for_test(), handler_builder),
-            );
+            let res = block_on(copr.handle_unary_request(
+                ReqContext::default_for_test(),
+                handler_builder,
+                0,
+            ));
             assert!(res.is_err(), "{:?}", res);
             let resp = make_error_response(res.unwrap_err());
             assert_eq!(resp.get_data().len(), 0);
@@ -3811,9 +3923,11 @@ mod tests {
         };
 
         // Default quota admits the request and releases it on completion.
-        let resp = block_on(
-            copr.handle_unary_request(ReqContext::default_for_test(), make_handler_builder()),
-        )
+        let resp = block_on(copr.handle_unary_request(
+            ReqContext::default_for_test(),
+            make_handler_builder(),
+            0,
+        ))
         .unwrap();
         assert!(!resp.has_region_error(), "{:?}", resp);
         assert_eq!(
@@ -3830,9 +3944,11 @@ mod tests {
         assert_eq!(copr.memory_quota.capacity(), 1);
 
         // Rejection path: `ServerIsBusy` with "exceeding memory quota".
-        let res = block_on(
-            copr.handle_unary_request(ReqContext::default_for_test(), make_handler_builder()),
-        );
+        let res = block_on(copr.handle_unary_request(
+            ReqContext::default_for_test(),
+            make_handler_builder(),
+            0,
+        ));
         let resp = make_error_response(res.unwrap_err());
         assert_eq!(resp.get_data().len(), 0);
         let region_err = resp.get_region_error();
@@ -3861,9 +3977,11 @@ mod tests {
             copr.memory_quota.capacity(),
             tikv_util::config::ReadableSize::mb(64).0 as usize
         );
-        let resp = block_on(
-            copr.handle_unary_request(ReqContext::default_for_test(), make_handler_builder()),
-        )
+        let resp = block_on(copr.handle_unary_request(
+            ReqContext::default_for_test(),
+            make_handler_builder(),
+            0,
+        ))
         .unwrap();
         assert!(!resp.has_region_error(), "{:?}", resp);
         assert_eq!(copr.memory_quota.in_use(), 0);
@@ -3895,7 +4013,7 @@ mod tests {
         let handler_builder = Box::new(|_, _: &_| {
             Ok(StreamFixture::new(vec![Ok(coppb::Response::default())]).into_boxed())
         });
-        let res = copr.handle_stream_request(ReqContext::default_for_test(), handler_builder);
+        let res = copr.handle_stream_request(ReqContext::default_for_test(), handler_builder, 0);
         assert!(
             matches!(res, Err(Error::MemoryQuotaExceeded)),
             "stream admission should reject with MemoryQuotaExceeded, got {:?}",

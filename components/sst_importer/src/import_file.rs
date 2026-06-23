@@ -14,6 +14,7 @@ use engine_rocks::{get_env, RocksSstReader};
 use engine_traits::{
     iter_option, EncryptionKeyManager, Iterator, KvEngine, RefIterable, SstMetaInfo, SstReader,
 };
+use fail::fail_point;
 use file_system::{get_io_rate_limiter, sync_dir, File, OpenOptions};
 use keys::{data_end_key, data_key};
 use kvproto::{import_sstpb::*, kvrpcpb::ApiVersion};
@@ -277,6 +278,8 @@ impl ImportDir {
 
     pub fn delete_file(&self, path: &Path, key_manager: Option<&DataKeyManager>) -> Result<()> {
         if path.exists() {
+            fail_point!("before_gc_remove_importer_file");
+
             file_system::remove_file(path)?;
             if let Some(manager) = key_manager {
                 manager.delete_file(path.to_str().unwrap())?;
