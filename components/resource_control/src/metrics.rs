@@ -227,6 +227,14 @@ lazy_static! {
         )
         .unwrap();
 
+    pub static ref CPU_THROTTLE_READPOOL_TASK_POLL_CPU_TIME_HISTOGRAM: HistogramVec =
+        register_histogram_vec!(
+            "tikv_cpu_throttle_readpool_task_poll_cpu_time_seconds",
+            "Histogram of read-pool task poll CPU time per throttled request",
+            &["keyspace_id"]
+        )
+        .unwrap();
+
     pub static ref CPU_THROTTLE_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM: HistogramVec =
         register_histogram_vec!(
             "tikv_cpu_throttle_request_actual_to_estimated_ratio",
