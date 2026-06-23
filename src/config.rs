@@ -2386,6 +2386,7 @@ pub struct CdcConfig {
     #[online_config(skip)]
     pub incremental_scan_threads: usize,
     pub incremental_scan_concurrency: usize,
+    pub emergency_high_slots: usize,
     pub incremental_scan_speed_limit: ReadableSize,
     /// `TsFilter` can increase speed and decrease resource usage when incremental content is much
     /// less than total content. However in other cases, `TsFilter` can make performance worse
@@ -2412,6 +2413,8 @@ impl Default for CdcConfig {
             incremental_scan_threads: 4,
             // At most 6 concurrent running tasks.
             incremental_scan_concurrency: 6,
+            // At most 1 extra high-priority scan outside normal concurrency.
+            emergency_high_slots: 1,
             // TiCDC requires a SSD, the typical write speed of SSD
             // is more than 500MB/s, so 128MB/s is enough.
             incremental_scan_speed_limit: ReadableSize::mb(128),
@@ -4956,6 +4959,7 @@ mod tests {
         "#;
         let mut cfg: TiKvConfig = toml::from_str(content).unwrap();
         cfg.validate().unwrap();
+        assert_eq!(cfg.cdc.emergency_high_slots, 1);
 
         // old-value-cache-size is deprecated, 0 must not report error.
         let content = r#"
@@ -4993,6 +4997,13 @@ mod tests {
         "#;
         let mut cfg: TiKvConfig = toml::from_str(content).unwrap();
         cfg.validate().unwrap_err();
+
+        let content = r#"
+            [cdc]
+            emergency-high-slots = 0
+        "#;
+        let mut cfg: TiKvConfig = toml::from_str(content).unwrap();
+        cfg.validate().unwrap();
     }
 
     #[test]

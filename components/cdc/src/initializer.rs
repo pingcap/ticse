@@ -42,7 +42,6 @@ use tikv_util::{
     worker::Scheduler,
     Either,
 };
-use tokio::sync::Semaphore;
 use txn_types::{Key, KvPair, Lock, LockType, OldValue, TimeStamp};
 
 use crate::{
@@ -103,15 +102,13 @@ impl<E: KvEngine> Initializer<E> {
         &mut self,
         change_cmd: ChangeObserver,
         raft_router: T,
-        concurrency_semaphore: Arc<Semaphore>,
     ) -> Result<()> {
         fail_point!("cdc_before_initialize");
-        let _permit = concurrency_semaphore.acquire().await;
 
         // When downstream_state is Stopped, it means the corresponding delegate
         // is stopped. The initialization can be safely canceled.
         //
-        // Acquiring a permit may take some time, it is possible that
+        // Waiting in the scan scheduler may take some time, it is possible that
         // initialization can be canceled.
         if self.downstream_state.load() == DownstreamState::Stopped {
             info!("cdc async incremental scan canceled";
@@ -127,8 +124,8 @@ impl<E: KvEngine> Initializer<E> {
             CDC_SCAN_TASKS.with_label_values(&["ongoing"]).dec();
         });
 
-        // To avoid holding too many snapshots and holding them too long,
-        // we need to acquire scan concurrency permit before taking snapshot.
+        // To avoid holding too many snapshots and holding them too long, the
+        // endpoint scan scheduler grants a slot before spawning this initializer.
         let sched = self.sched.clone();
         let region_id = self.region_id;
         let region_epoch = self.region_epoch.clone();
@@ -546,7 +543,7 @@ mod tests {
     use std::{
         collections::BTreeMap,
         fmt::Display,
-        sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender},
+        sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender},
         time::Duration,
     };
 
@@ -868,46 +865,20 @@ mod tests {
     fn test_initializer_initialize_impl(kv_api: ChangeDataRequestKvApi) {
         let total_bytes = 1;
         let buffer = 1;
-        let (mut worker, pool, mut initializer, _rx, _drain) =
+        let (mut worker, _pool, mut initializer, _rx, _drain) =
             mock_initializer(total_bytes, buffer, None, kv_api);
 
         let change_cmd = ChangeObserver::from_cdc(1, ObserveHandle::new());
         let raft_router = MockRaftStoreRouter::new();
-        let concurrency_semaphore = Arc::new(Semaphore::new(1));
 
         initializer.downstream_state.store(DownstreamState::Stopped);
-        block_on(initializer.initialize(
-            change_cmd,
-            raft_router.clone(),
-            concurrency_semaphore.clone(),
-        ))
-        .unwrap_err();
+        block_on(initializer.initialize(change_cmd, raft_router.clone())).unwrap_err();
 
-        let (tx, rx) = sync_channel(1);
-        let concurrency_semaphore_ = concurrency_semaphore.clone();
-        pool.spawn(async move {
-            let _permit = concurrency_semaphore_.acquire().await;
-            tx.send(()).unwrap();
-            tx.send(()).unwrap();
-            tx.send(()).unwrap();
-        });
-        rx.recv_timeout(Duration::from_millis(200)).unwrap();
-
-        let (tx1, rx1) = sync_channel(1);
+        initializer
+            .downstream_state
+            .store(DownstreamState::Initializing);
         let change_cmd = ChangeObserver::from_cdc(1, ObserveHandle::new());
-        pool.spawn(async move {
-            let res = initializer
-                .initialize(change_cmd, raft_router, concurrency_semaphore)
-                .await;
-            tx1.send(res).unwrap();
-        });
-        // Must timeout because there is no enough permit.
-        rx1.recv_timeout(Duration::from_millis(200)).unwrap_err();
-
-        // Release the permit
-        rx.recv_timeout(Duration::from_millis(200)).unwrap();
-        let res = rx1.recv_timeout(Duration::from_millis(200)).unwrap();
-        res.unwrap_err();
+        block_on(initializer.initialize(change_cmd, raft_router)).unwrap_err();
 
         worker.stop();
     }
