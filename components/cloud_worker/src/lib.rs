@@ -984,7 +984,7 @@ pub struct Config {
     /// cop-worker IA-disabled read path. When this budget is reached, new
     /// downloads wait with backoff; if the wait budget is exhausted, the
     /// request fails with HTTP 503 so TiKV retries elsewhere. Accepts
-    /// "10GiB" or "60%".
+    /// "10GiB" or "80%".
     ///
     /// Coverage: the quota only tracks reads whose caller provides a size
     /// hint (SST downloads on the cop-worker path). Reads without a size
@@ -1078,7 +1078,7 @@ impl Default for Config {
             push_metrics_interval: ReadableDuration::secs(30),
             read_columnar: false,
             memory_upper_threshold: AbsoluteOrPercentSize::Percent(80.0),
-            strict_file_memory_quota: AbsoluteOrPercentSize::Percent(60.0),
+            strict_file_memory_quota: AbsoluteOrPercentSize::Percent(80.0),
             strict_file_memory_quota_wait_timeout: ReadableDuration::secs(2),
             local_gc: LocalGcConfig::default(),
             replication_worker: ReplicationWorkerConfig::default(),
