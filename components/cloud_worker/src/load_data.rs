@@ -15,8 +15,7 @@ use kvengine::{
 use load_data::{
     checkpoint,
     checkpoint::{
-        CANCELLED_TASK_EXPIRE_SEC, CLEANUP_INTERVAL_SEC, FINISHED_TASK_EXPIRE_SEC,
-        IDLE_TASK_EXPIRE_SEC, LoadDataCheckpointCtx, LoadDataCleanupWorker,
+        CLEANUP_INTERVAL_SEC, LoadDataCheckpointCtx, LoadDataCleanupWorker,
         LoadDataWorkerState::{BuildingSst, IngestedSst},
         LocalFileCheckpointStorage,
     },
@@ -413,9 +412,9 @@ impl LoadDataManager {
         let mut cleanup_worker = LoadDataCleanupWorker::new(
             self.running_tasks.clone(),
             CLEANUP_INTERVAL_SEC,
-            CANCELLED_TASK_EXPIRE_SEC,
-            FINISHED_TASK_EXPIRE_SEC,
-            IDLE_TASK_EXPIRE_SEC,
+            self.config.cancelled_task_expire_secs,
+            self.config.finished_task_expire_secs,
+            self.config.idle_task_expire_secs,
         );
         std::thread::Builder::new()
             .name("cleanup-worker".into())
