@@ -82,7 +82,7 @@ pub use txn_chunk::CreateTxnChunkResp;
 
 use crate::{
     common::{Running, RunningController},
-    load_data::LoadDataManager,
+    load_data::{LoadDataManager, LoadDataWorkerConfig},
     local_gc::{LocalGcConfig, LocalGcRunner},
     native_br::{NativeBrConfig, NativeBrManager},
     remote_cop::{BlackListConfigWithReqTypes, RemoteCopServer},
@@ -829,14 +829,13 @@ fn init_load_data_config(
     pd_client: &Arc<dyn PdClient>,
     runtime: &tokio::runtime::Runtime,
 ) -> LoadDataConfig {
+    let load_data = &config.load_data;
     let mut load_data_config = LoadDataConfig::default();
-    load_data_config.enable_checkpoint = config.enable_load_data_check_point;
+    load_data_config.enable_checkpoint = load_data.enable_check_point;
     load_data_config.checksum_type = config.checksum_type;
-    load_data_config.cancelled_task_expire_secs =
-        config.load_data_cancelled_task_ttl.as_secs() as i64;
-    load_data_config.finished_task_expire_secs =
-        config.load_data_finished_task_ttl.as_secs() as i64;
-    load_data_config.idle_task_expire_secs = config.load_data_idle_task_ttl.as_secs() as i64;
+    load_data_config.cancelled_task_expire_secs = load_data.cancelled_task_ttl.as_secs() as i64;
+    load_data_config.finished_task_expire_secs = load_data.finished_task_ttl.as_secs() as i64;
+    load_data_config.idle_task_expire_secs = load_data.idle_task_ttl.as_secs() as i64;
 
     let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
     if is_load_data_worker {
@@ -848,7 +847,7 @@ fn init_load_data_config(
         load_data_config.building_worker_num = worker_num;
     }
 
-    let rg_config = if config.report_wru {
+    let rg_config = if load_data.report_wru {
         let rg_config = get_rg_config_from_pd(pd_client, runtime)
             .unwrap_or_else(|e| panic!("failed to ru config: {:?}", e));
         info!("get rg config from pd: {:?}", rg_config);
@@ -971,18 +970,7 @@ pub struct Config {
     pub cop_max_resp_size: ReadableSize,
     // The thread pool size is cpu_cores * thread_pool_size_factor,
     pub thread_pool_size_factor: f64,
-    pub report_wru: bool,
-    pub enable_load_data_check_point: bool,
     pub checksum_type: ChecksumType,
-    // TTL for load-data cleanup worker: how long a canceled task is retained
-    // before its state and temporary resources are cleaned up.
-    pub load_data_cancelled_task_ttl: ReadableDuration,
-    // TTL for load-data cleanup worker: how long a finished task is retained
-    // before cleanup.
-    pub load_data_finished_task_ttl: ReadableDuration,
-    // TTL for load-data cleanup worker: how long an idle task (no progress) is
-    // retained before being canceled and cleaned up.
-    pub load_data_idle_task_ttl: ReadableDuration,
 
     pub txn_chunk_target_block_size: usize,
 
@@ -1037,6 +1025,7 @@ pub struct Config {
     pub coprocessor_limiter: CoprocessorLimiterConfig,
     pub compaction_limiter: CompactionLimiterConfig,
     pub write_sst_limiter: WriteSstLimiterConfig,
+    pub load_data: LoadDataWorkerConfig,
     pub schema_manager: SchemaManagerConfig,
     pub txn_chunk_manager: TxnChunkManagerConfig,
 
@@ -1078,15 +1067,11 @@ impl Default for Config {
             cop_max_resp_size: ReadableSize::mb(32),
             thread_pool_size_factor: 1.0,
             worker_scaler: WorkerScalerConfig::default(),
-            report_wru: false,
-            enable_load_data_check_point: false,
             checksum_type: ChecksumType::Crc32,
-            load_data_cancelled_task_ttl: ReadableDuration::hours(1),
-            load_data_finished_task_ttl: ReadableDuration::minutes(3),
-            load_data_idle_task_ttl: ReadableDuration::hours(3),
             coprocessor_limiter: CoprocessorLimiterConfig::default(),
             compaction_limiter: CompactionLimiterConfig::default(),
             write_sst_limiter: WriteSstLimiterConfig::default(),
+            load_data: LoadDataWorkerConfig::default(),
             schema_manager: SchemaManagerConfig::default(),
             txn_chunk_manager: TxnChunkManagerConfig::default(),
             txn_chunk_target_block_size: txn_chunk::TARGET_BLOCK_SIZE_DEF,
