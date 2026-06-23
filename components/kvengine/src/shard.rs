@@ -941,7 +941,7 @@ impl Shard {
                             // ignore small l0 table.
                             continue;
                         }
-                        let idx = tbl.load_index();
+                        let idx = tbl.load_index(true);
                         if idx.num_blocks() <= step {
                             continue;
                         }
@@ -3646,7 +3646,7 @@ impl LevelHandler {
             }
             let overlap_tables = &self.tables[left..right];
             let first_table = overlap_tables.first().unwrap();
-            let first_idx = first_table.load_index();
+            let first_idx = first_table.load_index(true);
             let first_avg_block_size = first_table.kv_size as usize / first_idx.num_blocks();
             let first_block_left = first_idx.seek_block(start_key).saturating_sub(1);
             let first_block_right = if overlap_tables.len() == 1 {
@@ -3671,7 +3671,7 @@ impl LevelHandler {
                 }
             }
             let last_table = overlap_tables.last().unwrap();
-            let last_idx = last_table.load_index();
+            let last_idx = last_table.load_index(true);
             let last_block_right = last_idx.seek_block_bigger_or_equal(end_key);
             let last_avg_block_size = last_table.kv_size as usize / last_idx.num_blocks();
             blocks_size += last_block_right * last_avg_block_size;

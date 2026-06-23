@@ -236,7 +236,7 @@ impl fmt::Debug for TableIterator {
 
 impl TableIterator {
     pub fn new(t: SsTable, reversed: bool, fill_cache: bool) -> Self {
-        let idx = t.load_index();
+        let idx = t.load_index(fill_cache);
         Self {
             t,
             idx,
@@ -516,7 +516,7 @@ impl TableIterator {
 
     fn get_old_idx(&mut self) -> Arc<Index> {
         if self.old_idx.is_none() {
-            let old_idx = self.t.load_old_index();
+            let old_idx = self.t.load_old_index(self.fill_cache);
             self.old_idx = Some(old_idx);
         }
         self.old_idx.as_ref().unwrap().clone()

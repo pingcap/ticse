@@ -272,7 +272,7 @@ impl SsTable {
             return Ok((vec![], 0));
         }
 
-        let idx = self.load_index();
+        let idx = self.load_index(true);
         let (first_block, exclusive_last_block) = idx.seek_overlap_blocks(data_bound);
         let start_off = idx.get_block_addr(first_block).curr_off as u64;
         let end_off = if exclusive_last_block < idx.num_blocks() {
@@ -531,23 +531,47 @@ impl SsTableCore {
             .file
             .read_table_meta(self.start_off + offset as u64, length)?;
         self.validate_checksum_with_fix(idx_data.chunk())?;
+        // Copy only when idx_data slices into a larger shared buffer (e.g. an
+        // InMemFile whole-file load) so the cached Index never pins that file.
+        // A standalone allocation (e.g. a LocalFile pread) is already unique
+        // and pins nothing, so keep it as-is. A shared slice is never unique,
+        // so the pinning case always copies.
+        let idx_data = if idx_data.is_unique() {
+            idx_data
+        } else {
+            Bytes::copy_from_slice(idx_data.chunk())
+        };
         Index::new(idx_data)
     }
 
-    pub fn load_index(&self) -> Arc<Index> {
-        self.cache
-            .try_get_index_with(self.index_cache_key(), || {
-                self.init_index(self.footer.index_offset, self.footer.index_len())
-            })
-            .expect("load index")
+    pub fn load_index(&self, fill_cache: bool) -> Arc<Index> {
+        let key = self.index_cache_key();
+        let (offset, length) = (self.footer.index_offset, self.footer.index_len());
+        if fill_cache {
+            self.cache
+                .try_get_index_with(key, || self.init_index(offset, length))
+                .expect("load index")
+        } else if let Some(index) = self.cache.get_cached_index(&key) {
+            index
+        } else {
+            self.cache.report_cache_miss();
+            Arc::new(self.init_index(offset, length).expect("load index"))
+        }
     }
 
-    pub fn load_old_index(&self) -> Arc<Index> {
-        self.cache
-            .try_get_index_with(self.old_index_cache_key(), || {
-                self.init_index(self.footer.old_index_offset, self.footer.old_index_len())
-            })
-            .expect("load old index")
+    pub fn load_old_index(&self, fill_cache: bool) -> Arc<Index> {
+        let key = self.old_index_cache_key();
+        let (offset, length) = (self.footer.old_index_offset, self.footer.old_index_len());
+        if fill_cache {
+            self.cache
+                .try_get_index_with(key, || self.init_index(offset, length))
+                .expect("load old index")
+        } else if let Some(index) = self.cache.get_cached_index(&key) {
+            index
+        } else {
+            self.cache.report_cache_miss();
+            Arc::new(self.init_index(offset, length).expect("load old index"))
+        }
     }
 
     pub fn expire_cache(&self, file_ttl: u64) {
@@ -716,6 +740,16 @@ impl SsTableCore {
         self.cache
             .try_get_filter_with(self.filter_cache_key(), || {
                 let filter_data = self.read_filter_data_from_file()?;
+                // decode_filter (try_from_bytes) shares filter_data zero-copy,
+                // so copy first when it slices into a larger shared buffer (an
+                // InMemFile whole-file load) to keep the cached filter from
+                // pinning that file. A standalone allocation (a LocalFile pread)
+                // is already unique and pins nothing, so keep it as-is.
+                let filter_data = if filter_data.is_unique() {
+                    filter_data
+                } else {
+                    Bytes::copy_from_slice(filter_data.chunk())
+                };
                 self.decode_filter(&filter_data)
             })
             .expect("load filter")
@@ -1109,6 +1143,18 @@ impl BlockCache {
         match self {
             Self::Quick(cache) => match cache.0.get(key) {
                 Some(CacheItem::Block(bytes)) => Some(bytes),
+                _ => None,
+            },
+            Self::None => None,
+        }
+    }
+
+    /// Returns a cached index without inserting on miss. Used by cache-neutral
+    /// (fill_cache=false) reads so they reuse a hot index but never pin one.
+    fn get_cached_index(&self, key: &BlockCacheKey) -> Option<Arc<Index>> {
+        match self {
+            Self::Quick(cache) => match cache.0.get(key) {
+                Some(CacheItem::Index(index)) => Some(index),
                 _ => None,
             },
             Self::None => None,
@@ -1755,13 +1801,13 @@ mod tests {
         let sst_file = build_test_multi_version_table_file("key", 200).await;
         let table = SsTable::new(sst_file.clone(), cache.clone(), None).unwrap();
 
-        let index = table.load_index();
-        let old_index = table.load_old_index();
+        let index = table.load_index(true);
+        let old_index = table.load_old_index(true);
         assert!(old_index.num_blocks() > 0);
 
         let reopened = SsTable::new(sst_file, cache, None).unwrap();
-        let reopened_index = reopened.load_index();
-        let reopened_old_index = reopened.load_old_index();
+        let reopened_index = reopened.load_index(true);
+        let reopened_old_index = reopened.load_old_index(true);
         assert!(Arc::ptr_eq(&index, &reopened_index));
         assert!(Arc::ptr_eq(&old_index, &reopened_old_index));
     }
@@ -1775,13 +1821,36 @@ mod tests {
         )
         .unwrap();
 
-        let first_index = table.load_index();
-        let second_index = table.load_index();
+        let first_index = table.load_index(true);
+        let second_index = table.load_index(true);
         assert!(!Arc::ptr_eq(&first_index, &second_index));
 
-        let first_old_index = table.load_old_index();
-        let second_old_index = table.load_old_index();
+        let first_old_index = table.load_old_index(true);
+        let second_old_index = table.load_old_index(true);
         assert!(!Arc::ptr_eq(&first_old_index, &second_old_index));
+    }
+
+    #[maybe_async::test]
+    async fn test_sstable_index_not_cached_when_fill_cache_false() {
+        let table = SsTable::new(
+            build_test_multi_version_table_file("key", 200).await,
+            BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 16),
+            None,
+        )
+        .unwrap();
+
+        // A cache-neutral load (fill_cache=false) must not retain the index in
+        // the shared block cache: each call returns a fresh transient index.
+        let first = table.load_index(false);
+        let second = table.load_index(false);
+        assert!(first.num_blocks() > 0);
+        assert!(!Arc::ptr_eq(&first, &second));
+
+        // fill_cache=true caches it; a later fill_cache=false reuses the cached
+        // entry instead of inserting a new one.
+        let cached = table.load_index(true);
+        let reused = table.load_index(false);
+        assert!(Arc::ptr_eq(&cached, &reused));
     }
 
     #[maybe_async::test]
