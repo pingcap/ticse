@@ -6880,7 +6880,15 @@ def CloudWorkerService() -> RowPanel:
             ),
             graph_panel(
                 title="Memory Limiter Usage",
-                description="Number of bytes are currently being used by requests limited by memory limiter",
+                description=(
+                    "Cop-worker memory budget. `used (total)` is the total accounted "
+                    "memory (block cache + IA segment cache + snapshot/L0), bounded by "
+                    "`capacity` (= memory_upper_threshold, the budget; ~80% of pod, the "
+                    "remaining headroom covers unaccounted memory). A request is rejected "
+                    "with HTTP 503 once `used` reaches `capacity`. `block cache reserved` "
+                    "and `IA segment reserved` are the static reservations; the rest of "
+                    "`used` is dynamic snapshot/L0 memory."
+                ),
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 targets=[
                     target(
@@ -6888,6 +6896,31 @@ def CloudWorkerService() -> RowPanel:
                             "tikv_worker_memory_limiter_current_used",
                             label_selectors=['instance=~"$worker_instance"'],
                         ),
+                        legend_format="used (total)",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "tikv_worker_memory_limiter_capacity",
+                            label_selectors=['instance=~"$worker_instance"'],
+                        ),
+                        legend_format="capacity (memory_upper_threshold)",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "tikv_worker_memory_block_cache_reserved",
+                            label_selectors=['instance=~"$worker_instance"'],
+                        ),
+                        legend_format="block cache reserved",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_ia_manager_segments_memory_capacity",
+                            label_selectors=['instance=~"$worker_instance"'],
+                        ),
+                        legend_format="IA segment reserved",
                         additional_groupby=True,
                     ),
                 ],

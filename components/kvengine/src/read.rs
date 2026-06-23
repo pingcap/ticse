@@ -212,6 +212,11 @@ impl SnapAccess {
         let mut tables_size = mem_table_data.len();
         if matches!(ctx.ia_ctx, IaCtx::Disabled(_)) {
             tables_size += estimate_tables_size_from_snapshot(snap, ctx.prepare_type);
+        } else {
+            // IA enabled: Ln / columnar are bounded by the IA segment reservation;
+            // only L0 (read whole-file via `get_segment_handle`, escaping the IA
+            // cap) must be charged to the memory_limiter here, or it OOMs.
+            tables_size += estimate_l0_size_from_snapshot(snap, ctx.prepare_type);
         }
         let mem_limiter_guard = match memory_limiter.acquire(tables_size as u64) {
             Ok(guard) => guard,

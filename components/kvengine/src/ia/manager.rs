@@ -265,6 +265,14 @@ impl ops::Deref for IaManager {
 }
 
 impl IaManager {
+    /// In-memory admission cap of the IA segment cache (small queue +
+    /// remote-read buffer). The cop-worker reserves this much from the
+    /// global memory_limiter so total accounted memory stays within
+    /// `memory_upper_threshold`.
+    pub fn local_segment_memory_cap(&self) -> i64 {
+        self.core.local_segment_memory_cap
+    }
+
     pub fn new(
         opts: IaManagerOptions,
         fs: Arc<dyn dfs::Dfs>,

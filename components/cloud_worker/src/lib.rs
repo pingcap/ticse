@@ -51,7 +51,10 @@ use kvengine::{
 use kvproto::metapb::Store;
 #[cfg(feature = "testexport")]
 pub use metrics::REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM;
-use metrics::WORKER_MEMORY_LIMITER_CURRENT_USED;
+use metrics::{
+    WORKER_MEMORY_BLOCK_CACHE_RESERVED, WORKER_MEMORY_LIMITER_CAPACITY,
+    WORKER_MEMORY_LIMITER_CURRENT_USED,
+};
 use pd_client::{PdClient, keyspace::init_keyspace_manager};
 use prometheus::labels;
 use replication_worker::{CdcMsg, ReplicationWorker, ReplicationWorkerConfig};
@@ -351,13 +354,14 @@ fn start_server_impl(
         WorkerType::WriteSst,
     );
 
-    // `memory_upper_threshold` represents the total cop-worker memory budget;
-    // subtract `cop_block_cache_size` so the residual MemoryLimiter cap covers
-    // only dynamic in-flight bytes. Without this, block cache + MemoryLimiter
-    // could sum past pod RSS limit and OOM under cop full-scan / checksum.
+    // The cop-worker memory budget is `memory_upper_threshold`. The global
+    // MemoryLimiter is sized to the full budget; the block cache and (when IA is
+    // enabled) the IA segment cache each `acquire` their reservation from it
+    // below, so `current_used` reflects total accounted memory and a request is
+    // rejected (HTTP 503) once the sum reaches the budget — instead of OOMing.
     let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
     let cop_block_cache_size = config.cop_block_cache_size.0;
-    let memory_limiter_cap = memory_upper_threshold.saturating_sub(cop_block_cache_size);
+    let memory_limiter_cap = memory_upper_threshold;
     info!(
         "memory limiter cap derived";
         "memory_upper_threshold" => memory_upper_threshold,
@@ -368,14 +372,29 @@ fn start_server_impl(
         memory_limiter_cap,
         Some(WORKER_MEMORY_LIMITER_CURRENT_USED.clone()),
     );
+    WORKER_MEMORY_LIMITER_CAPACITY.set(memory_limiter_cap as i64);
+    // Reserve the block cache budget up front (unconditional — the block cache
+    // exists regardless of IA). Fail fast if it cannot fit the budget.
+    let block_cache_mem_guard = memory_limiter
+        .acquire(cop_block_cache_size)
+        .unwrap_or_else(|_| {
+            panic!(
+                "cop-block-cache-size ({cop_block_cache_size}) exceeds \
+                 memory_upper_threshold ({memory_upper_threshold}); reduce it"
+            )
+        });
+    WORKER_MEMORY_BLOCK_CACHE_RESERVED.set(cop_block_cache_size as i64);
 
+    // Headroom for the strict-file-memory-quota warning below (IA-disabled
+    // whole-file SST reads), which is bounded by `upper - block_cache`.
+    let block_cache_headroom = memory_upper_threshold.saturating_sub(cop_block_cache_size);
     if let Some(quota) = config.strict_file_memory_quota {
         let configured = quota.as_memory_size();
-        if configured > memory_limiter_cap {
+        if configured > block_cache_headroom {
             warn!(
                 "strict-file-memory-quota exceeds the block-cache headroom; clamping";
                 "configured" => configured,
-                "headroom" => memory_limiter_cap,
+                "headroom" => block_cache_headroom,
             );
         }
     }
@@ -392,6 +411,21 @@ fn start_server_impl(
 
     let ia_ctx = create_ia_ctx(&config, dfs.clone(), thread_pool.handle())
         .expect("create IA context failed");
+
+    // Reserve the IA segment cache budget from the global memory_limiter (only
+    // when IA is enabled). Held for the process lifetime via the Context.
+    let ia_segment_mem_guard = if let IaCtx::Enabled(ia_mgr, _) = &ia_ctx {
+        let cap = ia_mgr.local_segment_memory_cap() as u64;
+        Some(memory_limiter.acquire(cap).unwrap_or_else(|_| {
+            panic!(
+                "cop-block-cache-size ({cop_block_cache_size}) + IA segment cap ({cap}) \
+                 exceed memory_upper_threshold ({memory_upper_threshold}); reduce \
+                 cop-block-cache-size or ia.mem-cap"
+            )
+        }))
+    } else {
+        None
+    };
 
     run_local_gc(&config, &ia_ctx, running_ctl.handle());
 
@@ -482,6 +516,8 @@ fn start_server_impl(
         rsmeter_pubsub_service,
         strict_file_memory_quota,
         strict_file_memory_quota_wait_timeout,
+        block_cache_mem_guard,
+        ia_segment_mem_guard,
     });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);

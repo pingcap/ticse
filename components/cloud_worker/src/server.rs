@@ -111,6 +111,14 @@ pub(crate) struct Context {
     pub rsmeter_pubsub_service: resource_metering::PubSubService,
     pub strict_file_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
     pub strict_file_memory_quota_wait_timeout: Duration,
+    // Permanent reservations held from the global memory_limiter so its
+    // `current_used` metric accounts for the block cache (always) and the IA
+    // segment cache (when IA is enabled). Held for the process lifetime; only
+    // their Drop matters, so they are never read.
+    #[allow(dead_code)]
+    pub block_cache_mem_guard: tikv_util::memory::MemoryLimiterGuard,
+    #[allow(dead_code)]
+    pub ia_segment_mem_guard: Option<tikv_util::memory::MemoryLimiterGuard>,
 }
 
 impl Context {

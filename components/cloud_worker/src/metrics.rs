@@ -161,6 +161,16 @@ lazy_static! {
         "Current used memory reported by worker memory limiter",
     ).unwrap();
 
+    pub static ref WORKER_MEMORY_LIMITER_CAPACITY: IntGauge = register_int_gauge!(
+        "tikv_worker_memory_limiter_capacity",
+        "Total capacity of the worker memory limiter (= memory_upper_threshold)",
+    ).unwrap();
+
+    pub static ref WORKER_MEMORY_BLOCK_CACHE_RESERVED: IntGauge = register_int_gauge!(
+        "tikv_worker_memory_block_cache_reserved",
+        "Block cache bytes reserved from the worker memory limiter",
+    ).unwrap();
+
     pub static ref SCHEMA_MANAGER_SYNC_LOOP_COUNT: IntCounter = register_int_counter!(
         "tikv_worker_schema_manager_sync_loop_count",
         "Total count of schema manager sync loop",

@@ -479,6 +479,29 @@ pub(crate) fn estimate_tables_size_from_snapshot(
     tables_size
 }
 
+/// Estimate the in-memory footprint of L0 SST files in a snapshot.
+///
+/// Used by the IA-enabled snapshot path: L0 is read whole-file and escapes the
+/// IA segment cap, so it must be charged to the global memory_limiter, while
+/// Ln / columnar are covered by the IA reservation. Mirrors the L0 accounting
+/// in `estimate_tables_size_from_snapshot` so the charge matches what is read.
+pub(crate) fn estimate_l0_size_from_snapshot(
+    snap: &kvenginepb::Snapshot,
+    prepare_type: PrepareType,
+) -> usize {
+    let prepare_sst = matches!(prepare_type, PrepareType::SstOnly | PrepareType::All);
+    let prepare_columnar = matches!(prepare_type, PrepareType::ColumnarOnly | PrepareType::All);
+    let unconverted_l0s: HashSet<u64> = snap.get_unconverted_l0s().iter().copied().collect();
+    let mut tables_size: usize = 0;
+    for l0_create in snap.get_l0_creates() {
+        if prepare_columnar && !prepare_sst && !unconverted_l0s.contains(&l0_create.id) {
+            continue;
+        }
+        tables_size += l0_create.size as usize;
+    }
+    tables_size
+}
+
 impl EngineCore {
     pub fn apply_change_set(&self, cs: &ChangeSet) -> Result<()> {
         let shard = self.get_shard(cs.shard_id);
@@ -1642,6 +1665,48 @@ mod tests {
         assert_eq!(
             estimate_tables_size_from_snapshot(&snap, PrepareType::All),
             10 + 20 + 100 + 200 + 1000 + 10000 + 20000 + 30000
+        );
+    }
+
+    #[test]
+    fn test_estimate_l0_size_from_snapshot() {
+        let mut snap = pb::Snapshot::default();
+        snap.mut_l0_creates().push(pb::L0Create {
+            id: 1,
+            size: 700,
+            ..Default::default()
+        });
+        snap.mut_l0_creates().push(pb::L0Create {
+            id: 2,
+            size: 300,
+            ..Default::default()
+        });
+        // id=2 is unconverted; id=1 has been converted to columnar.
+        snap.mut_unconverted_l0s().push(2);
+        // Non-L0 files must be ignored by the L0-only estimate (they are bounded
+        // by the IA segment reservation, not charged to the memory_limiter).
+        snap.mut_table_creates().push(pb::TableCreate {
+            meta_offset: 9999,
+            ..Default::default()
+        });
+        snap.mut_columnar_creates().push(pb::ColumnarCreate {
+            meta_offset: 9999,
+            ..Default::default()
+        });
+
+        // SstOnly / All: both L0 files are read whole-file and charged.
+        assert_eq!(
+            estimate_l0_size_from_snapshot(&snap, PrepareType::SstOnly),
+            700 + 300
+        );
+        assert_eq!(
+            estimate_l0_size_from_snapshot(&snap, PrepareType::All),
+            700 + 300
+        );
+        // ColumnarOnly: only the unconverted L0 (id=2) is read whole-file.
+        assert_eq!(
+            estimate_l0_size_from_snapshot(&snap, PrepareType::ColumnarOnly),
+            300
         );
     }
 }
