@@ -831,7 +831,7 @@ fn init_load_data_config(
 ) -> LoadDataConfig {
     let load_data = &config.load_data;
     let mut load_data_config = LoadDataConfig::default();
-    load_data_config.enable_checkpoint = load_data.enable_check_point;
+    load_data_config.enable_checkpoint = true;
     load_data_config.checksum_type = config.checksum_type;
     load_data_config.cancelled_task_expire_secs = load_data.cancelled_task_ttl.as_secs() as i64;
     load_data_config.finished_task_expire_secs = load_data.finished_task_ttl.as_secs() as i64;
@@ -847,7 +847,10 @@ fn init_load_data_config(
         load_data_config.building_worker_num = worker_num;
     }
 
-    let rg_config = if load_data.report_wru {
+    // Prefer the deprecated top-level `report-wru` when present for backward
+    // compatibility, otherwise use the canonical `[load-data] report-wru`.
+    let report_wru = config.report_wru.unwrap_or(load_data.report_wru);
+    let rg_config = if report_wru {
         let rg_config = get_rg_config_from_pd(pd_client, runtime)
             .unwrap_or_else(|e| panic!("failed to ru config: {:?}", e));
         info!("get rg config from pd: {:?}", rg_config);
@@ -972,6 +975,13 @@ pub struct Config {
     pub thread_pool_size_factor: f64,
     pub checksum_type: ChecksumType,
 
+    /// Deprecated: moved to `[load-data] report-wru`. Kept for backward
+    /// compatibility with existing configs; when set, it overrides
+    /// `load_data.report_wru`. Not re-serialized, so dumped configs use the
+    /// new location.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report_wru: Option<bool>,
+
     pub txn_chunk_target_block_size: usize,
 
     pub push_metrics_addr: String,
@@ -1068,6 +1078,7 @@ impl Default for Config {
             thread_pool_size_factor: 1.0,
             worker_scaler: WorkerScalerConfig::default(),
             checksum_type: ChecksumType::Crc32,
+            report_wru: None,
             coprocessor_limiter: CoprocessorLimiterConfig::default(),
             compaction_limiter: CompactionLimiterConfig::default(),
             write_sst_limiter: WriteSstLimiterConfig::default(),

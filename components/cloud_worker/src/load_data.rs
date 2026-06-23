@@ -45,9 +45,6 @@ const LOAD_DATA_WORKER_NAME: &str = "load-data-worker";
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct LoadDataWorkerConfig {
-    /// Enable checkpointing so in-flight tasks can be recovered or cleaned up
-    /// after a worker restart.
-    pub enable_check_point: bool,
     /// Report WRU (write request units) by loading the resource-group config
     /// from PD while serving load-data tasks.
     pub report_wru: bool,
@@ -64,7 +61,6 @@ pub struct LoadDataWorkerConfig {
 impl Default for LoadDataWorkerConfig {
     fn default() -> Self {
         Self {
-            enable_check_point: false,
             report_wru: false,
             cancelled_task_ttl: ReadableDuration::hours(1),
             finished_task_ttl: ReadableDuration::minutes(3),
