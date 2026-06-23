@@ -57,6 +57,7 @@ use tikv_util::{
     memory::MemoryLimiter,
     metrics::{dump, dump_to},
     quota_limiter::QuotaLimiter,
+    sys::{SysQuota, get_global_memory_usage},
     time::Instant,
     warn,
 };
@@ -572,6 +573,17 @@ async fn handle_remote_coprocessor(
         timeout = DEFAULT_COP_TIMEOUT;
     }
     let deadline = Deadline::from_now(timeout);
+
+    let memory_usage = get_global_memory_usage();
+    let memory_limit = SysQuota::memory_limit_in_bytes();
+    let memory_admission_ratio = ctx.config.coprocessor_limiter.memory_admission_ratio;
+    if memory_usage as f64 > memory_admission_ratio * memory_limit as f64 {
+        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_high.inc();
+        return http_response!(
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            "coprocessor memory pressure, rejecting request"
+        );
+    }
 
     let res =
         tokio::time::timeout(timeout, ctx.coprocessor_limiter.acquire_permit(keyspace_id)).await;

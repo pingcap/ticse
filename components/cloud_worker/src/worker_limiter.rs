@@ -25,6 +25,10 @@ pub struct CoprocessorLimiterConfig {
     pub global_concurrency_factor: f64,
     pub keyspace_concurrency_factor: f64,
     pub vector_index_concurrency_factor: f64,
+    // Reject new coprocessor requests when actual process memory usage exceeds
+    // this fraction of the pod memory limit. Prevents OOMKill by shedding load
+    // before the working set exhausts remaining headroom.
+    pub memory_admission_ratio: f64,
 }
 
 impl Default for CoprocessorLimiterConfig {
@@ -33,6 +37,7 @@ impl Default for CoprocessorLimiterConfig {
             global_concurrency_factor: 96.0,
             keyspace_concurrency_factor: 32.0,
             vector_index_concurrency_factor: 1.0,
+            memory_admission_ratio: 0.75,
         }
     }
 }
@@ -52,6 +57,12 @@ impl CoprocessorLimiterConfig {
         }
         if self.global_concurrency_factor > 256.0 {
             return Err("global concurrency factor must be less than 256".into());
+        }
+        if !self.memory_admission_ratio.is_finite()
+            || self.memory_admission_ratio <= 0.0
+            || self.memory_admission_ratio > 1.0
+        {
+            return Err("memory admission ratio must be finite and in range (0.0, 1.0]".into());
         }
         // An upgrade can land a new code default for keyspace that exceeds the
         // OPS-overridden global, or legacy config can still set keyspace <= 0.
@@ -301,6 +312,45 @@ mod tests {
     }
 
     #[test]
+    fn test_memory_admission_ratio_default() {
+        assert_eq!(
+            CoprocessorLimiterConfig::default().memory_admission_ratio,
+            0.75
+        );
+    }
+
+    #[test]
+    fn test_memory_admission_ratio_validate_ok() {
+        let mut config = CoprocessorLimiterConfig {
+            memory_admission_ratio: 0.75,
+            ..CoprocessorLimiterConfig::default()
+        };
+        config.validate().unwrap();
+
+        let mut config = CoprocessorLimiterConfig {
+            memory_admission_ratio: 1.0,
+            ..CoprocessorLimiterConfig::default()
+        };
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn test_memory_admission_ratio_validate_err() {
+        let invalid_values = [0.0_f64, -0.1, 1.5, f64::NAN, f64::INFINITY];
+        for &val in &invalid_values {
+            let mut config = CoprocessorLimiterConfig {
+                memory_admission_ratio: val,
+                ..CoprocessorLimiterConfig::default()
+            };
+            assert!(
+                config.validate().is_err(),
+                "expected Err for memory_admission_ratio={}",
+                val
+            );
+        }
+    }
+
+    #[test]
     fn test_coprocessor_limiter_validate_clamps_keyspace_above_global() {
         // Reproduces issue #5172: OPS overrides global=8 but inherits the new keyspace
         // default from code on upgrade. Old behavior: Err on startup. New
@@ -309,6 +359,7 @@ mod tests {
             global_concurrency_factor: 8.0,
             keyspace_concurrency_factor: 32.0,
             vector_index_concurrency_factor: 1.0,
+            ..CoprocessorLimiterConfig::default()
         };
         config.validate().unwrap();
         assert_eq!(config.keyspace_concurrency_factor, 8.0);
@@ -320,6 +371,7 @@ mod tests {
             global_concurrency_factor: 10.0,
             keyspace_concurrency_factor: 0.0,
             vector_index_concurrency_factor: 1.0,
+            ..CoprocessorLimiterConfig::default()
         };
         config.validate().unwrap();
         assert_eq!(config.keyspace_concurrency_factor, 10.0);
@@ -331,6 +383,7 @@ mod tests {
             global_concurrency_factor: 8.0,
             keyspace_concurrency_factor: 8.0,
             vector_index_concurrency_factor: 1.0,
+            ..CoprocessorLimiterConfig::default()
         };
         config.validate().unwrap();
         assert_eq!(config.keyspace_concurrency_factor, 8.0);
@@ -342,6 +395,7 @@ mod tests {
             global_concurrency_factor: 300.0,
             keyspace_concurrency_factor: 32.0,
             vector_index_concurrency_factor: 1.0,
+            ..CoprocessorLimiterConfig::default()
         };
         assert!(config.validate().is_err());
     }

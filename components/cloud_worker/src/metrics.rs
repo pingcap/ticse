@@ -9,6 +9,7 @@ make_static_metric! {
         queue_full,
         wait_timeout,
         black_list,
+        memory_high,
     }
 
     pub struct RemoteCompactFailedRequestsCounterVec: IntCounter {
