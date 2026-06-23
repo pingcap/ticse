@@ -42,7 +42,7 @@ use raftstore::{
 use tikv::storage::{Statistics, txn::TxnEntry};
 use tikv_util::{
     box_err, debug, info,
-    memory::{HeapSize, MemoryQuota},
+    memory::{HeapSize, MemoryQuota, OwnedAllocated},
     time::Instant,
     warn,
 };
@@ -779,16 +779,19 @@ impl Delegate {
             ))
         })?;
         if loader.region_id != self.region_id || loader.region_version != record.region_version {
-            return Err(Error::Other(box_err!(
-                "stale txn-file loader context, region_id {}, loader ({}, {}), record version {}",
-                self.region_id,
-                loader.region_id,
-                loader.region_version,
-                record.region_version
-            )));
+            let store_err = RaftStoreError::EpochNotMatch(
+                format!(
+                    "stale txn-file loader context, region_id {}, loader ({}, {}), record version {}",
+                    self.region_id, loader.region_id, loader.region_version, record.region_version
+                ),
+                vec![],
+            )
+            .into();
+            return Err(Error::request(store_err));
         }
 
         let mut txn_file_refs = record.unmarshal_txn_file_refs().map_err(|err| {
+            debug_assert!(false);
             Error::Other(box_err!(
                 "failed to unmarshal TxnFileRefs, region_id {}, region_version {}: {:?}",
                 self.region_id,
@@ -797,6 +800,7 @@ impl Delegate {
             ))
         })?;
         if txn_file_refs.txn_file_refs.len() != 1 {
+            debug_assert!(false);
             return Err(Error::Other(box_err!(
                 "expected exactly one TxnFileRef, region_id {}, region_version {}, got {}",
                 self.region_id,
@@ -825,6 +829,8 @@ impl Delegate {
                     err
                 ))
             })?;
+        let mut txn_file_memory = OwnedAllocated::new(self.memory_quota.clone());
+        txn_file_memory.alloc(txn_file.size())?;
 
         let mut iter =
             SkipOpTxnFileIterator::new(TxnFileIterator::new(txn_file, false), true, true);
@@ -851,35 +857,28 @@ impl Delegate {
             );
         }
 
-        let (is_commit, is_rollback) = txn_file_ref.get_commit_or_rollback();
+        let user_meta = UserMeta::from_slice(txn_file_ref.get_user_meta());
+        let is_commit = user_meta.is_commit();
         if is_commit {
-            let user_meta = UserMeta::from_slice(txn_file_ref.get_user_meta());
-            return self.sink_committed_txn_file_rows(
+            self.sink_committed_txn_file_rows(
                 &mut iter,
                 &keyspace_prefix,
                 user_meta,
                 old_value_cb,
                 old_value_cache,
                 statistics,
-            );
-        }
-        if is_rollback {
-            let user_meta = UserMeta::from_slice(txn_file_ref.get_user_meta());
-            return self.sink_rollback_txn_file_rows(
+            )
+        } else {
+            assert!(user_meta.is_rollback());
+            self.sink_rollback_txn_file_rows(
                 &mut iter,
                 &keyspace_prefix,
                 user_meta,
                 old_value_cb,
                 old_value_cache,
                 statistics,
-            );
+            )
         }
-
-        Err(Error::Other(box_err!(
-            "txn-file ref is neither lock, commit nor rollback, region_id {}, start_ts {}",
-            self.region_id,
-            txn_file_ref.get_start_ts()
-        )))
     }
 
     fn sink_locked_txn_file_rows(
@@ -942,6 +941,7 @@ impl Delegate {
             if !is_index_key(key) {
                 let value = iter.value();
                 if value.version != user_meta.commit_ts {
+                    debug_assert!(false);
                     return Err(Error::Other(box_err!(
                         "txn-file commit_ts mismatch, region_id {}, start_ts {}, user_meta {}, value {}",
                         self.region_id,
@@ -1030,7 +1030,7 @@ impl Delegate {
         if rows.is_empty() {
             return Ok(());
         }
-        let entries = std::mem::take(rows);
+        let entries = std::mem::replace(rows, Vec::with_capacity(rows.len()));
         self.sink_downstream_tidb(entries, |row, read_old_ts| {
             let key = Key::from_raw(&row.key).append_ts(row.start_ts.into());
             let old_value = old_value_cb(key, read_old_ts, old_value_cache, statistics)?;
@@ -1210,8 +1210,9 @@ impl Delegate {
             return Ok(());
         }
 
+        let entries_len = entries.len();
         for downstream in downstreams {
-            let mut filtered_entries = Vec::with_capacity(entries.len());
+            let mut filtered_entries = Vec::with_capacity(entries_len);
             let mut filtered_entries_size = 0usize;
             for RowInBuilding {
                 v,
@@ -1266,7 +1267,11 @@ impl Delegate {
                         region_id: self.region_id,
                         request_id: downstream.req_id.0,
                         event: Some(Event_oneof_event::Entries(EventEntries {
-                            entries: std::mem::take(&mut filtered_entries).into(),
+                            entries: std::mem::replace(
+                                &mut filtered_entries,
+                                Vec::with_capacity(entries_len),
+                            )
+                            .into(),
                             ..Default::default()
                         })),
                         ..Default::default()
@@ -1587,13 +1592,7 @@ fn decode_default(value: Vec<u8>, row: &mut EventRow, has_value: &mut bool) {
 
 #[inline]
 fn is_index_key(key: InnerKey<'_>) -> bool {
-    use tidb_query_datatype::codec::table::{INDEX_PREFIX_SEP, PREFIX_LEN, TABLE_PREFIX};
-
-    if key.len() < PREFIX_LEN {
-        return false;
-    }
-    let trimmed_key = &key[..PREFIX_LEN];
-    trimmed_key.starts_with(TABLE_PREFIX) && trimmed_key.ends_with(INDEX_PREFIX_SEP)
+    tidb_query_datatype::codec::table::is_index_key(&key)
 }
 
 #[inline]
@@ -1725,9 +1724,12 @@ mod tests {
 
     use api_version::ApiV2;
     use futures::{executor::block_on, stream::StreamExt};
-    use kvengine::table::InnerKey;
+    use kvengine::{
+        table::InnerKey,
+        test_engine::{DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, new_test_engine_opt},
+    };
     use kvproto::{errorpb::Error as ErrorHeader, metapb::Region};
-    use tikv_util::memory::MemoryQuota;
+    use tikv_util::{config::ReadableSize, memory::MemoryQuota};
 
     use super::*;
     use crate::channel::{channel, recv_timeout};
@@ -1781,6 +1783,42 @@ mod tests {
         locks.clear();
         locks.insert(old_inner_tracking_key, MiniLock::from_ts(TimeStamp::new(1)));
         assert_eq!(locks.range(observed_range.to_range()).count(), 0);
+    }
+
+    #[test]
+    fn test_txn_file_cdc_loader_version_mismatch_returns_epoch_not_match() {
+        let (engine, _tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let mut delegate = Delegate::new(
+            1,
+            Arc::new(MemoryQuota::new(usize::MAX)),
+            Default::default(),
+        );
+        let loader = TxnFileLoaderContext {
+            region_id: 1,
+            region_version: 8,
+            keyspace_id: 1,
+            txn_chunk_manager: engine.get_txn_chunk_manager(),
+            encryption_key: None,
+        };
+        let record = TxnFileCdcRecord::new(7, b"unused-before-version-check".to_vec().into());
+        let old_value_cb: OldValueCallback = Box::new(|_, _, _, _| Ok(None));
+        let mut old_value_cache = OldValueCache::new(ReadableSize(usize::MAX as u64));
+        let mut statistics = Statistics::default();
+
+        let err = delegate
+            .sink_txn_file_record(
+                record,
+                Some(&loader),
+                &old_value_cb,
+                &mut old_value_cache,
+                &mut statistics,
+            )
+            .unwrap_err();
+
+        match err {
+            Error::Request(err) => assert!(err.has_epoch_not_match(), "{:?}", err),
+            other => panic!("unexpected error: {:?}", other),
+        }
     }
 
     #[test]

@@ -12,10 +12,9 @@ FROM hub.pingcap.net/kvaas/go-tpc:small-size as go-tpc
 FROM hub.pingcap.net/kvaas/ticdc:${TICDC_VERSION} as ticdc
 FROM hub.pingcap.net/tikv/pd/image:${REP_COMPONENT_VERSION} as rep-pd
 
-# Hacked tidb-tools image to workaround https://github.com/tidbcloud/cloud-storage-engine/issues/3628
-# Source code: https://github.com/pingcap/tidb-tools/pull/884
-# Original image: hub.pingcap.net/pingcap/tidb-tools/image:${REP_COMPONENT_VERSION} as tidb-tools
-FROM hub.pingcap.net/kvaas/tidb-tools:latest as tidb-tools
+# Hacked sync-diff-inspector to workaround https://github.com/tidbcloud/cloud-storage-engine/issues/3628
+# Source code: https://github.com/pingyu/tiflow/pull/1
+FROM hub.pingcap.net/kvaas/sync-diff-inspector:latest as sync-diff-inspector
 
 # To sync the external images:
 #   1. brew install skopeo (macOS)
@@ -42,7 +41,7 @@ COPY --from=ticdc /cdc /cdc
 COPY --from=rep-pd /pd-server /rep-pd-server
 COPY --from=minio /usr/bin/minio /usr/bin/minio
 COPY --from=mc /usr/bin/mc /usr/bin/mc
-COPY --from=tidb-tools /sync_diff_inspector /usr/bin/sync_diff_inspector
+COPY --from=sync-diff-inspector /sync_diff_inspector /usr/bin/sync_diff_inspector
 
 ENV TIDB_BIN=/tidb-server
 ENV TIDB_NEXT_GEN_BIN=/tidb-server-next-gen

@@ -327,9 +327,9 @@ impl Cmd {
     }
 }
 
-/// CDC-only ordered effects attached to an applied raft command.
+/// CDC-only effects attached to an applied raft command.
 ///
-/// These records are carried beside ordinary raft command requests so CDC can
+/// The record is carried beside ordinary raft command requests so CDC can
 /// handle storage-side state that is not represented as normal CF mutations.
 #[derive(Clone, Default)]
 pub struct CdcExtra {
