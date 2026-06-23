@@ -20,6 +20,7 @@ use kvproto::{
         ChangeDataRequest, ChangeDataRequestKvApi, ClusterIdMismatch as ErrorClusterIdMismatch,
         Compatibility as ErrorCompatibility, DuplicateRequest as ErrorDuplicateRequest,
         Error as EventError, Event, Event_oneof_event, ResolvedTs,
+        ScanPriority as CdcpbScanPriority,
     },
     kvrpcpb::ApiVersion,
     metapb::Region,
@@ -48,7 +49,7 @@ use tikv_util::{
 };
 use tokio::{
     runtime::{Builder, Runtime},
-    sync::{Mutex, Semaphore},
+    sync::Mutex,
 };
 use txn_types::{TimeStamp, TxnExtra, TxnExtraScheduler};
 
@@ -58,6 +59,7 @@ use crate::{
     initializer::Initializer,
     metrics::*,
     old_value::{OldValueCache, OldValueCallback},
+    scan_scheduler::{DispatchedScanJob, ScanJob, ScanPriority, ScanScheduler, ScanSlotKind},
     service::{Conn, ConnID, FeatureGate},
     CdcObserver, Error,
 };
@@ -168,6 +170,12 @@ pub enum Task {
     TxnExtra(TxnExtra),
     Validate(Validate),
     ChangeConfig(ConfigChange),
+    ScanFinished {
+        high_priority: bool,
+        emergency_high_slot: bool,
+        region_id: u64,
+        request_id: u64,
+    },
 }
 
 impl_display_as_debug!(Task);
@@ -232,6 +240,18 @@ impl fmt::Debug for Task {
             Task::ChangeConfig(change) => de
                 .field("type", &"change_config")
                 .field("change", change)
+                .finish(),
+            Task::ScanFinished {
+                high_priority,
+                emergency_high_slot,
+                region_id,
+                request_id,
+            } => de
+                .field("type", &"scan_finished")
+                .field("high_priority", high_priority)
+                .field("emergency_high_slot", emergency_high_slot)
+                .field("region_id", region_id)
+                .field("request_id", request_id)
                 .finish(),
         }
     }
@@ -307,6 +327,18 @@ impl ResolvedRegionHeap {
     }
 }
 
+struct ScanJobPayload<E> {
+    initializer: Initializer<E>,
+    change_cmd: ChangeObserver,
+}
+
+fn scan_priority_from_request(request: &ChangeDataRequest) -> ScanPriority {
+    match request.get_scan_priority() {
+        CdcpbScanPriority::ScanPriorityHigh => ScanPriority::High,
+        _ => ScanPriority::Low,
+    }
+}
+
 pub struct Endpoint<T, E> {
     cluster_id: u64,
 
@@ -330,7 +362,7 @@ pub struct Endpoint<T, E> {
 
     // Incremental scan
     workers: Runtime,
-    scan_concurrency_semaphore: Arc<Semaphore>,
+    scan_scheduler: ScanScheduler<ScanJobPayload<E>>,
     scan_speed_limiter: Limiter,
     max_scan_batch_bytes: usize,
     max_scan_batch_size: usize,
@@ -382,9 +414,10 @@ impl<T: 'static + RaftStoreRouter<E>, E: KvEngine> Endpoint<T, E> {
             .build()
             .unwrap();
 
-        // Initialized for the first time, subsequent adjustments will be made based on configuration updates.
-        let scan_concurrency_semaphore =
-            Arc::new(Semaphore::new(config.incremental_scan_concurrency));
+        let scan_scheduler = ScanScheduler::new(
+            config.incremental_scan_concurrency,
+            config.emergency_high_slots,
+        );
         let old_value_cache = OldValueCache::new(config.old_value_cache_memory_quota);
         let speed_limiter = Limiter::new(if config.incremental_scan_speed_limit.0 > 0 {
             config.incremental_scan_speed_limit.0 as f64
@@ -415,7 +448,7 @@ impl<T: 'static + RaftStoreRouter<E>, E: KvEngine> Endpoint<T, E> {
             config: config.clone(),
             api_version,
             workers,
-            scan_concurrency_semaphore,
+            scan_scheduler,
             raft_router,
             engine,
             observer,
@@ -463,11 +496,16 @@ impl<T: 'static + RaftStoreRouter<E>, E: KvEngine> Endpoint<T, E> {
                 .resize(self.config.old_value_cache_memory_quota);
         }
 
-        // Maybe the limit will be exceeded for a while after the concurrency becomes smaller,
-        // but it is acceptable.
-        if change.get("incremental_scan_concurrency").is_some() {
-            self.scan_concurrency_semaphore =
-                Arc::new(Semaphore::new(self.config.incremental_scan_concurrency))
+        // Running scans are not preempted when limits shrink. The scheduler
+        // naturally converges as running scans finish.
+        if change.get("incremental_scan_concurrency").is_some()
+            || change.get("emergency_high_slots").is_some()
+        {
+            self.scan_scheduler.update_limits(
+                self.config.incremental_scan_concurrency,
+                self.config.emergency_high_slots,
+            );
+            self.dispatch_scan_jobs();
         }
 
         if change.get("sink_memory_quota").is_some() {
@@ -489,6 +527,129 @@ impl<T: 'static + RaftStoreRouter<E>, E: KvEngine> Endpoint<T, E> {
 
     pub fn set_max_scan_batch_size(&mut self, max_scan_batch_size: usize) {
         self.max_scan_batch_size = max_scan_batch_size;
+    }
+
+    fn flush_scan_scheduler_metrics(&self) {
+        CDC_SCAN_SCHEDULER_QUEUE_LENGTH
+            .with_label_values(&[ScanPriority::Low.as_str()])
+            .set(self.scan_scheduler.queued_len(ScanPriority::Low) as i64);
+        CDC_SCAN_SCHEDULER_QUEUE_LENGTH
+            .with_label_values(&[ScanPriority::High.as_str()])
+            .set(self.scan_scheduler.queued_len(ScanPriority::High) as i64);
+        CDC_SCAN_SCHEDULER_RUNNING
+            .with_label_values(&[ScanSlotKind::Normal.as_str()])
+            .set(self.scan_scheduler.running(ScanSlotKind::Normal) as i64);
+        let emergency_running = self.scan_scheduler.running(ScanSlotKind::EmergencyHigh);
+        CDC_SCAN_SCHEDULER_RUNNING
+            .with_label_values(&[ScanSlotKind::EmergencyHigh.as_str()])
+            .set(emergency_running as i64);
+        CDC_SCAN_SCHEDULER_EMERGENCY_IN_USE.set(emergency_running as i64);
+    }
+
+    fn dispatch_scan_jobs(&mut self) {
+        loop {
+            let mut skipped = false;
+            let jobs = self.scan_scheduler.dispatch_ready();
+            if jobs.is_empty() {
+                break;
+            }
+            for dispatched in jobs {
+                if self.dispatch_scan_job(dispatched) {
+                    skipped = true;
+                }
+            }
+            if !skipped {
+                break;
+            }
+        }
+        self.flush_scan_scheduler_metrics();
+    }
+
+    fn dispatch_scan_job(&mut self, dispatched: DispatchedScanJob<ScanJobPayload<E>>) -> bool {
+        let job = dispatched.job;
+        let slot_kind = dispatched.slot_kind;
+        let priority = job.priority;
+        let region_id = job.region_id;
+        let request_id = job.request_id;
+        let dispatch_latency = job.dispatch_latency();
+        let payload = job.payload;
+
+        if payload.initializer.downstream_state.load() == DownstreamState::Stopped {
+            info!("cdc skip stopped queued scan job";
+                "region_id" => region_id,
+                "req_id" => request_id,
+                "priority" => priority.as_str(),
+                "slot_kind" => slot_kind.as_str());
+            self.scan_scheduler.finish(slot_kind);
+            return true;
+        }
+
+        CDC_SCAN_SCHEDULER_DISPATCH_LATENCY_HISTOGRAM
+            .with_label_values(&[priority.as_str(), slot_kind.as_str()])
+            .observe(dispatch_latency.as_secs_f64());
+        info!("cdc dispatch scan job";
+            "region_id" => region_id,
+            "req_id" => request_id,
+            "priority" => priority.as_str(),
+            "slot_kind" => slot_kind.as_str());
+
+        let raft_router = self.raft_router.clone();
+        let scheduler = self.scheduler.clone();
+        self.workers.spawn(async move {
+            let ScanJobPayload {
+                mut initializer,
+                change_cmd,
+            } = payload;
+            CDC_SCAN_TASKS.with_label_values(&["total"]).inc();
+            match initializer.initialize(change_cmd, raft_router).await {
+                Ok(()) => {
+                    CDC_SCAN_TASKS.with_label_values(&["finish"]).inc();
+                }
+                Err(e) => {
+                    CDC_SCAN_TASKS.with_label_values(&["abort"]).inc();
+                    error!("cdc initialize fail: {}", e; "region_id" => region_id);
+                    initializer.deregister_downstream(e)
+                }
+            }
+            if let Err(e) = scheduler.schedule(Task::ScanFinished {
+                high_priority: priority == ScanPriority::High,
+                emergency_high_slot: slot_kind == ScanSlotKind::EmergencyHigh,
+                region_id,
+                request_id,
+            }) {
+                error!("cdc schedule scan finish task failed";
+                    "region_id" => region_id,
+                    "req_id" => request_id,
+                    "error" => ?e);
+            }
+        });
+        false
+    }
+
+    fn on_scan_finished(
+        &mut self,
+        high_priority: bool,
+        emergency_high_slot: bool,
+        region_id: u64,
+        request_id: u64,
+    ) {
+        let priority = if high_priority {
+            ScanPriority::High
+        } else {
+            ScanPriority::Low
+        };
+        let slot_kind = if emergency_high_slot {
+            ScanSlotKind::EmergencyHigh
+        } else {
+            ScanSlotKind::Normal
+        };
+        self.scan_scheduler.finish(slot_kind);
+        info!("cdc scan job finished";
+            "region_id" => region_id,
+            "req_id" => request_id,
+            "priority" => priority.as_str(),
+            "slot_kind" => slot_kind.as_str());
+        self.dispatch_scan_jobs();
     }
 
     fn on_deregister(&mut self, deregister: Deregister) {
@@ -707,7 +868,9 @@ impl<T: 'static + RaftStoreRouter<E>, E: KvEngine> Endpoint<T, E> {
         let change_cmd = ChangeObserver::from_cdc(region_id, delegate.handle.clone());
 
         let region_epoch = request.take_region_epoch();
-        let mut init = Initializer {
+        let request_id = request.get_request_id();
+        let priority = scan_priority_from_request(&request);
+        let init = Initializer {
             engine: self.engine.clone(),
             sched,
             region_id,
@@ -715,7 +878,7 @@ impl<T: 'static + RaftStoreRouter<E>, E: KvEngine> Endpoint<T, E> {
             conn_id,
             downstream_id,
             sink: conn.get_sink().clone(),
-            request_id: request.get_request_id(),
+            request_id,
             downstream_state,
             speed_limiter: self.scan_speed_limiter.clone(),
             max_scan_batch_bytes: self.max_scan_batch_bytes,
@@ -727,24 +890,20 @@ impl<T: 'static + RaftStoreRouter<E>, E: KvEngine> Endpoint<T, E> {
             kv_api,
         };
 
-        let raft_router = self.raft_router.clone();
-        let concurrency_semaphore = self.scan_concurrency_semaphore.clone();
-        self.workers.spawn(async move {
-            CDC_SCAN_TASKS.with_label_values(&["total"]).inc();
-            match init
-                .initialize(change_cmd, raft_router, concurrency_semaphore)
-                .await
-            {
-                Ok(()) => {
-                    CDC_SCAN_TASKS.with_label_values(&["finish"]).inc();
-                }
-                Err(e) => {
-                    CDC_SCAN_TASKS.with_label_values(&["abort"]).inc();
-                    error!("cdc initialize fail: {}", e; "region_id" => region_id);
-                    init.deregister_downstream(e)
-                }
-            }
-        });
+        info!("cdc accept scan job";
+            "region_id" => region_id,
+            "req_id" => request_id,
+            "priority" => priority.as_str());
+        self.scan_scheduler.submit(ScanJob::new(
+            priority,
+            region_id,
+            request_id,
+            ScanJobPayload {
+                initializer: init,
+                change_cmd,
+            },
+        ));
+        self.dispatch_scan_jobs();
     }
 
     pub fn on_multi_batch(&mut self, multi: Vec<CmdBatch>, old_value_cb: OldValueCallback) {
@@ -1184,6 +1343,12 @@ impl<T: 'static + RaftStoreRouter<E>, E: KvEngine> Runnable for Endpoint<T, E> {
                 }
             },
             Task::ChangeConfig(change) => self.on_change_cfg(change),
+            Task::ScanFinished {
+                high_priority,
+                emergency_high_slot,
+                region_id,
+                request_id,
+            } => self.on_scan_finished(high_priority, emergency_high_slot, region_id, request_id),
         }
     }
 }
@@ -1212,6 +1377,7 @@ impl<T: 'static + RaftStoreRouter<E>, E: KvEngine> RunnableWithTimer for Endpoin
 
         self.old_value_cache.flush_metrics();
         CDC_SINK_BYTES.set(self.sink_memory_quota.in_use() as i64);
+        self.flush_scan_scheduler_metrics();
     }
 
     fn get_interval(&self) -> Duration {
@@ -1352,6 +1518,18 @@ mod tests {
             task_rx,
             raft_rxs: HashMap::default(),
         }
+    }
+
+    #[test]
+    fn test_scan_priority_from_request() {
+        let mut req = ChangeDataRequest::default();
+        assert_eq!(scan_priority_from_request(&req), ScanPriority::Low);
+
+        req.set_scan_priority(CdcpbScanPriority::ScanPriorityLow);
+        assert_eq!(scan_priority_from_request(&req), ScanPriority::Low);
+
+        req.set_scan_priority(CdcpbScanPriority::ScanPriorityHigh);
+        assert_eq!(scan_priority_from_request(&req), ScanPriority::High);
     }
 
     #[test]
@@ -1548,7 +1726,7 @@ mod tests {
             let diff = cfg.diff(&updated_cfg);
             ep.run(Task::ChangeConfig(diff));
             assert_eq!(ep.config.incremental_scan_concurrency, 6);
-            assert_eq!(ep.scan_concurrency_semaphore.available_permits(), 6);
+            assert_eq!(ep.scan_scheduler.normal_slots(), 6);
 
             {
                 // Correct update.
@@ -1557,7 +1735,20 @@ mod tests {
             let diff = cfg.diff(&updated_cfg);
             ep.run(Task::ChangeConfig(diff));
             assert_eq!(ep.config.incremental_scan_concurrency, 8);
-            assert_eq!(ep.scan_concurrency_semaphore.available_permits(), 8);
+            assert_eq!(ep.scan_scheduler.normal_slots(), 8);
+        }
+
+        // Modify emergency_high_slots.
+        {
+            let mut updated_cfg = cfg.clone();
+            updated_cfg.emergency_high_slots = 0;
+            let diff = cfg.diff(&updated_cfg);
+
+            assert_eq!(ep.config.emergency_high_slots, 1);
+            assert_eq!(ep.scan_scheduler.emergency_high_slots(), 1);
+            ep.run(Task::ChangeConfig(diff));
+            assert_eq!(ep.config.emergency_high_slots, 0);
+            assert_eq!(ep.scan_scheduler.emergency_high_slots(), 0);
         }
 
         // Modify sink_memory_quota.

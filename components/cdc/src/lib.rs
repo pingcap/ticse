@@ -12,6 +12,7 @@ mod initializer;
 pub mod metrics;
 mod observer;
 mod old_value;
+mod scan_scheduler;
 mod service;
 
 pub use channel::{recv_timeout, CdcEvent, MemoryQuota};
