@@ -23,6 +23,7 @@ use kvproto::{
     cdcpb::{
         ChangeDataRequest, ClusterIdMismatch as ErrorClusterIdMismatch,
         DuplicateRequest as ErrorDuplicateRequest, Error as EventError, ResolvedTs,
+        ScanPriority as CdcpbScanPriority,
     },
     kvrpcpb::ApiVersion,
     metapb::Region,
@@ -48,10 +49,7 @@ use tikv_util::{
     warn,
     worker::{Runnable, RunnableWithTimer, ScheduleError, Scheduler},
 };
-use tokio::{
-    runtime::{Builder, Runtime},
-    sync::Semaphore,
-};
+use tokio::runtime::{Builder, Runtime};
 use txn_types::{Key, TimeStamp, TxnExtra, TxnExtraScheduler};
 
 use crate::{
@@ -61,6 +59,7 @@ use crate::{
     initializer::Initializer,
     metrics::*,
     old_value::{OldValueCache, OldValueCallback},
+    scan_scheduler::{DispatchedScanJob, ScanJob, ScanPriority, ScanScheduler, ScanSlotKind},
     service::{Conn, ConnId, RequestId},
 };
 
@@ -75,6 +74,13 @@ fn flush_oldvalue_stats(statistics: &Statistics, tag: &'static str) {
                     .inc_by(count as u64);
             }
         }
+    }
+}
+
+fn scan_priority_from_request(request: &ChangeDataRequest) -> ScanPriority {
+    match request.get_scan_priority() {
+        CdcpbScanPriority::ScanPriorityHigh => ScanPriority::High,
+        _ => ScanPriority::Low,
     }
 }
 
@@ -161,6 +167,11 @@ impl fmt::Debug for Deregister {
 
 type InitCallback = Box<dyn FnOnce() + Send>;
 
+struct ScanJobPayload {
+    init: Initializer,
+    scan_task_counter: Arc<AtomicIsize>,
+}
+
 pub enum Validate {
     Region(u64, Box<dyn FnOnce(Option<&Delegate>) + Send>),
     OldValueCache(Box<dyn FnOnce(&OldValueCache) + Send>),
@@ -212,6 +223,12 @@ pub enum Task {
     TxnExtra(TxnExtra),
     Validate(Validate),
     ChangeConfig(ConfigChange),
+    ScanFinished {
+        high_priority: bool,
+        emergency_high_slot: bool,
+        region_id: u64,
+        request_id: u64,
+    },
 }
 
 impl_display_as_debug!(Task);
@@ -284,6 +301,18 @@ impl fmt::Debug for Task {
             Task::ChangeConfig(change) => de
                 .field("type", &"change_config")
                 .field("change", change)
+                .finish(),
+            Task::ScanFinished {
+                ref high_priority,
+                ref emergency_high_slot,
+                ref region_id,
+                ref request_id,
+            } => de
+                .field("type", &"scan_finished")
+                .field("high_priority", high_priority)
+                .field("emergency_high_slot", emergency_high_slot)
+                .field("region_id", region_id)
+                .field("request_id", request_id)
                 .finish(),
         }
     }
@@ -436,7 +465,7 @@ pub struct Endpoint<T, S> {
     // Incremental scan stuffs.
     workers: Runtime,
     scan_task_counter: Arc<AtomicIsize>,
-    scan_concurrency_semaphore: Arc<Semaphore>,
+    scan_scheduler: ScanScheduler<ScanJobPayload>,
     scan_speed_limiter: Limiter,
     fetch_speed_limiter: Limiter,
     max_scan_batch_bytes: usize,
@@ -486,10 +515,10 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             .build()
             .unwrap();
 
-        // Initialized for the first time, subsequent adjustments will be made based on
-        // configuration updates.
-        let scan_concurrency_semaphore =
-            Arc::new(Semaphore::new(config.incremental_scan_concurrency));
+        let scan_scheduler = ScanScheduler::new(
+            config.incremental_scan_concurrency,
+            config.emergency_high_slots,
+        );
         let old_value_cache = OldValueCache::new(config.old_value_cache_memory_quota);
         let scan_speed_limiter = Limiter::new(if config.incremental_scan_speed_limit.0 > 0 {
             config.incremental_scan_speed_limit.0 as f64
@@ -539,7 +568,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
 
             workers,
             scan_task_counter: Arc::default(),
-            scan_concurrency_semaphore,
+            scan_scheduler,
             scan_speed_limiter,
             fetch_speed_limiter,
             max_scan_batch_bytes,
@@ -587,11 +616,16 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                 .resize(self.config.old_value_cache_memory_quota);
         }
 
-        // Maybe the limit will be exceeded for a while after the concurrency becomes
+        // Maybe the limit will be exceeded for a while after concurrency becomes
         // smaller, but it is acceptable.
-        if change.contains_key("incremental_scan_concurrency") {
-            self.scan_concurrency_semaphore =
-                Arc::new(Semaphore::new(self.config.incremental_scan_concurrency))
+        if change.contains_key("incremental_scan_concurrency")
+            || change.contains_key("emergency_high_slots")
+        {
+            self.scan_scheduler.update_limits(
+                self.config.incremental_scan_concurrency,
+                self.config.emergency_high_slots,
+            );
+            self.dispatch_scan_jobs();
         }
 
         if change.contains_key("sink_memory_quota") {
@@ -618,6 +652,125 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
 
             self.fetch_speed_limiter.set_speed_limit(new_speed_limit);
         }
+    }
+
+    fn flush_scan_scheduler_metrics(&self) {
+        CDC_SCAN_SCHEDULER_QUEUE_LENGTH
+            .with_label_values(&[ScanPriority::Low.as_str()])
+            .set(self.scan_scheduler.queued_len(ScanPriority::Low) as i64);
+        CDC_SCAN_SCHEDULER_QUEUE_LENGTH
+            .with_label_values(&[ScanPriority::High.as_str()])
+            .set(self.scan_scheduler.queued_len(ScanPriority::High) as i64);
+        CDC_SCAN_SCHEDULER_RUNNING
+            .with_label_values(&[ScanSlotKind::Normal.as_str()])
+            .set(self.scan_scheduler.running(ScanSlotKind::Normal) as i64);
+        let emergency_running = self.scan_scheduler.running(ScanSlotKind::EmergencyHigh);
+        CDC_SCAN_SCHEDULER_RUNNING
+            .with_label_values(&[ScanSlotKind::EmergencyHigh.as_str()])
+            .set(emergency_running as i64);
+        CDC_SCAN_SCHEDULER_EMERGENCY_IN_USE.set(emergency_running as i64);
+    }
+
+    fn dispatch_scan_jobs(&mut self) {
+        loop {
+            let mut skipped = false;
+            let jobs = self.scan_scheduler.dispatch_ready();
+            if jobs.is_empty() {
+                break;
+            }
+            for job in jobs {
+                if self.dispatch_scan_job(job) {
+                    skipped = true;
+                }
+            }
+            if !skipped {
+                break;
+            }
+        }
+        self.flush_scan_scheduler_metrics();
+    }
+
+    fn dispatch_scan_job(&mut self, dispatched: DispatchedScanJob<ScanJobPayload>) -> bool {
+        if dispatched.job.payload.init.downstream_state.load() == DownstreamState::Stopped {
+            let slot_kind = dispatched.slot_kind;
+            let job = dispatched.job;
+            self.scan_scheduler.finish(slot_kind);
+            info!("cdc skip stopped queued scan job";
+                "region_id" => job.region_id,
+                "request_id" => job.request_id,
+                "priority" => job.priority.as_str(),
+                "slot_kind" => slot_kind.as_str());
+            return true;
+        }
+        self.spawn_scan_job(dispatched);
+        false
+    }
+
+    fn spawn_scan_job(&self, dispatched: DispatchedScanJob<ScanJobPayload>) {
+        let DispatchedScanJob { job, slot_kind } = dispatched;
+        let (priority, region_id, request_id, payload, dispatch_latency) = job.into_parts();
+        CDC_SCAN_SCHEDULER_DISPATCH_LATENCY_HISTOGRAM
+            .with_label_values(&[priority.as_str(), slot_kind.as_str()])
+            .observe(dispatch_latency.as_secs_f64());
+
+        let scheduler = self.scheduler.clone();
+        let cdc_handle = self.cdc_handle.clone();
+        self.workers.spawn(async move {
+            let ScanJobPayload {
+                mut init,
+                scan_task_counter,
+            } = payload;
+            CDC_SCAN_TASKS.with_label_values(&["total"]).inc();
+            match init.initialize(cdc_handle).await {
+                Ok(()) => {
+                    CDC_SCAN_TASKS.with_label_values(&["finish"]).inc();
+                }
+                Err(e) => {
+                    CDC_SCAN_TASKS.with_label_values(&["abort"]).inc();
+                    warn!("cdc initialize fail: {}", e; "request_id" => ?init.request_id,
+                        "region_id" => region_id, "conn_id" => ?init.conn_id);
+                    init.deregister_downstream(e);
+                }
+            }
+            scan_task_counter.fetch_sub(1, Ordering::Relaxed);
+            if let Err(e) = scheduler.schedule(Task::ScanFinished {
+                high_priority: priority == ScanPriority::High,
+                emergency_high_slot: slot_kind == ScanSlotKind::EmergencyHigh,
+                region_id,
+                request_id,
+            }) {
+                warn!("cdc schedule scan finished failed";
+                    "error" => ?e,
+                    "region_id" => region_id,
+                    "request_id" => request_id);
+            }
+        });
+    }
+
+    fn on_scan_finished(
+        &mut self,
+        high_priority: bool,
+        emergency_high_slot: bool,
+        region_id: u64,
+        request_id: u64,
+    ) {
+        let priority = if high_priority {
+            ScanPriority::High
+        } else {
+            ScanPriority::Low
+        };
+        let slot_kind = if emergency_high_slot {
+            ScanSlotKind::EmergencyHigh
+        } else {
+            ScanSlotKind::Normal
+        };
+        self.scan_scheduler.finish(slot_kind);
+        self.dispatch_scan_jobs();
+        debug!("cdc scan finished";
+            "priority" => priority.as_str(),
+            "slot_kind" => slot_kind.as_str(),
+            "region_id" => region_id,
+            "request_id" => request_id);
     }
 
     pub fn set_max_scan_batch_size(&mut self, max_scan_batch_size: usize) {
@@ -773,8 +926,12 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
 
         let scan_task_counter = self.scan_task_counter.clone();
         let scan_task_count = scan_task_counter.fetch_add(1, Ordering::Relaxed);
+        let release_on_drop = Arc::new(AtomicBool::new(true));
+        let release_on_drop_guard = release_on_drop.clone();
         let release_scan_task_counter = tikv_util::DeferContext::new(move || {
-            scan_task_counter.fetch_sub(1, Ordering::Relaxed);
+            if release_on_drop_guard.load(Ordering::Relaxed) {
+                scan_task_counter.fetch_sub(1, Ordering::Relaxed);
+            }
         });
         if scan_task_count >= self.config.incremental_scan_concurrency_limit as isize {
             debug!("cdc rejects registration, too many scan tasks";
@@ -862,7 +1019,8 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             );
         };
 
-        let mut init = Initializer {
+        let scan_priority = scan_priority_from_request(&request);
+        let init = Initializer {
             region_id,
             conn_id,
             request_id,
@@ -878,7 +1036,6 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
 
             sched,
             sink: conn.get_sink().clone(),
-            concurrency_semaphore: self.scan_concurrency_semaphore.clone(),
 
             scan_speed_limiter: self.scan_speed_limiter.clone(),
             fetch_speed_limiter: self.fetch_speed_limiter.clone(),
@@ -889,24 +1046,20 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             filter_loop,
         };
 
-        let cdc_handle = self.cdc_handle.clone();
-        self.workers.spawn(async move {
-            CDC_SCAN_TASKS.with_label_values(&["total"]).inc();
-            match init.initialize(cdc_handle).await {
-                Ok(()) => {
-                    CDC_SCAN_TASKS.with_label_values(&["finish"]).inc();
-                }
-                Err(e) => {
-                    CDC_SCAN_TASKS.with_label_values(&["abort"]).inc();
-                    warn!("cdc initialize fail: {}", e; "request_id" => ?init.request_id,
-                        "region_id" => region_id, "conn_id" => ?init.conn_id);
-                    init.deregister_downstream(e)
-                }
-            }
-            drop(release_scan_task_counter);
-        });
+        release_on_drop.store(false, Ordering::Relaxed);
+        drop(release_scan_task_counter);
+        self.scan_scheduler.submit(ScanJob::new(
+            scan_priority,
+            region_id,
+            request.request_id,
+            ScanJobPayload {
+                init,
+                scan_task_counter: self.scan_task_counter.clone(),
+            },
+        ));
+        self.dispatch_scan_jobs();
         info!("cdc register region"; "downstream_id" => ?downstream_id,
-            "region_id" => region_id, "request_id" => ?request_id, "conn_id" => ?conn.get_id());
+            "region_id" => region_id, "request_id" => ?request_id, "conn_id" => ?conn_id);
     }
 
     pub fn on_multi_batch(&mut self, multi: Vec<CmdBatch>, old_value_cb: OldValueCallback) {
@@ -1194,6 +1347,12 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> Runnable for Endpoint<T,
                 }
             },
             Task::ChangeConfig(change) => self.on_change_cfg(change),
+            Task::ScanFinished {
+                high_priority,
+                emergency_high_slot,
+                region_id,
+                request_id,
+            } => self.on_scan_finished(high_priority, emergency_high_slot, region_id, request_id),
         }
     }
 }
@@ -1207,6 +1366,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> RunnableWithTimer for En
         CDC_REGION_RESOLVE_STATUS_GAUGE_VEC
             .with_label_values(&["resolved"])
             .set(self.resolved_region_count as _);
+        self.flush_scan_scheduler_metrics();
 
         if self.min_resolved_ts != TimeStamp::max() {
             CDC_MIN_RESOLVED_TS_REGION.set(self.min_ts_region_id as i64);
@@ -1458,6 +1618,18 @@ pub mod tests {
     }
 
     #[test]
+    fn test_scan_priority_from_request() {
+        let mut request = ChangeDataRequest::default();
+        assert_eq!(scan_priority_from_request(&request), ScanPriority::Low);
+
+        request.set_scan_priority(CdcpbScanPriority::ScanPriorityLow);
+        assert_eq!(scan_priority_from_request(&request), ScanPriority::Low);
+
+        request.set_scan_priority(CdcpbScanPriority::ScanPriorityHigh);
+        assert_eq!(scan_priority_from_request(&request), ScanPriority::High);
+    }
+
+    #[test]
     fn test_change_endpoint_cfg() {
         let cfg = CdcConfig::default();
         let mut suite = mock_endpoint(&cfg, None, ApiVersion::V2);
@@ -1525,7 +1697,8 @@ pub mod tests {
             let diff = cfg.diff(&updated_cfg);
             ep.run(Task::ChangeConfig(diff));
             assert_eq!(ep.config.incremental_scan_concurrency, 4);
-            assert_eq!(ep.scan_concurrency_semaphore.available_permits(), 4);
+            assert_eq!(ep.scan_scheduler.normal_slots(), 4);
+            assert_eq!(ep.scan_scheduler.emergency_high_slots(), 1);
 
             {
                 // Correct update.
@@ -1534,7 +1707,19 @@ pub mod tests {
             let diff = cfg.diff(&updated_cfg);
             ep.run(Task::ChangeConfig(diff));
             assert_eq!(ep.config.incremental_scan_concurrency, 8);
-            assert_eq!(ep.scan_concurrency_semaphore.available_permits(), 8);
+            assert_eq!(ep.scan_scheduler.normal_slots(), 8);
+            assert_eq!(ep.scan_scheduler.emergency_high_slots(), 1);
+
+            {
+                // Disable the emergency slot without changing normal scan slots.
+                updated_cfg.emergency_high_slots = 0;
+            }
+            let diff = cfg.diff(&updated_cfg);
+            ep.run(Task::ChangeConfig(diff));
+            assert_eq!(ep.config.incremental_scan_concurrency, 8);
+            assert_eq!(ep.config.emergency_high_slots, 0);
+            assert_eq!(ep.scan_scheduler.normal_slots(), 8);
+            assert_eq!(ep.scan_scheduler.emergency_high_slots(), 0);
         }
 
         // Modify sink_memory_quota.

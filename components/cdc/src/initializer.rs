@@ -37,7 +37,6 @@ use tikv_util::{
     warn,
     worker::Scheduler,
 };
-use tokio::sync::Semaphore;
 use txn_types::{Key, LockType, OldValue, TimeStamp};
 
 use crate::{
@@ -81,7 +80,6 @@ pub(crate) struct Initializer {
 
     pub(crate) sched: Scheduler<Task>,
     pub(crate) sink: crate::channel::Sink,
-    pub(crate) concurrency_semaphore: Arc<Semaphore>,
 
     pub(crate) scan_speed_limiter: Limiter,
     pub(crate) fetch_speed_limiter: Limiter,
@@ -100,9 +98,6 @@ impl Initializer {
         T: 'static + CdcHandle,
     {
         fail_point!("cdc_before_initialize");
-        let concurrency_semaphore = self.concurrency_semaphore.clone();
-        let _permit = concurrency_semaphore.acquire().await;
-
         let region_id = self.region_id;
         let downstream_id = self.downstream_id;
         let observe_id = self.observe_handle.id;
@@ -654,7 +649,6 @@ mod tests {
 
             sched: receiver_worker.scheduler(),
             sink,
-            concurrency_semaphore: Arc::new(Semaphore::new(1)),
 
             scan_speed_limiter: Limiter::new(scan_limit as _),
             fetch_speed_limiter: Limiter::new(fetch_limit as _),
@@ -984,26 +978,11 @@ mod tests {
         initializer.downstream_state.store(DownstreamState::Stopped);
         block_on(initializer.initialize(cdc_handle.clone())).unwrap_err();
 
-        let (tx, rx) = sync_channel(1);
-        let concurrency_semaphore = initializer.concurrency_semaphore.clone();
-        pool.spawn(async move {
-            let _permit = concurrency_semaphore.acquire().await;
-            tx.send(()).unwrap();
-            tx.send(()).unwrap();
-            tx.send(()).unwrap();
-        });
-        rx.recv_timeout(Duration::from_millis(200)).unwrap();
-
         let (tx1, rx1) = sync_channel(1);
         pool.spawn(async move {
             let res = initializer.initialize(cdc_handle).await;
             tx1.send(res).unwrap();
         });
-        // Must timeout because there is no enough permit.
-        rx1.recv_timeout(Duration::from_millis(200)).unwrap_err();
-
-        // Release the permit
-        rx.recv_timeout(Duration::from_millis(200)).unwrap();
         let res = rx1.recv_timeout(Duration::from_millis(200)).unwrap();
         res.unwrap_err();
 
