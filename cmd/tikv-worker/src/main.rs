@@ -145,13 +145,6 @@ fn main() {
                 .help("report wru"),
         )
         .arg(
-            Arg::with_name("enable-load-data-check-point")
-                .long("enable-load-data-check-point")
-                .takes_value(true)
-                .value_name("Bool")
-                .help("deprecated and ignored: load data check point is always enabled"),
-        )
-        .arg(
             Arg::with_name("enable-load-data-multi-threads")
                 .long("enable-load-data-multi-threads")
                 .takes_value(true)
@@ -321,10 +314,6 @@ fn override_from_args(config: &mut Config, matches: &ArgMatches<'_>) {
         // old and new (`[load-data] report-wru`) config locations.
         config.report_wru = Some(report_wru == "true");
     }
-
-    // `--enable-load-data-check-point` is deprecated and ignored: load-data
-    // checkpointing is always enabled now. The flag is still accepted so
-    // existing deployments do not fail to start.
 
     if let Some(push_metrics_addr) = matches.value_of("push-metrics-addr") {
         config.push_metrics_addr = push_metrics_addr.to_string();
