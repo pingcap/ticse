@@ -900,12 +900,12 @@ impl Delegate {
                     build_txn_file_event_and_tracking_key(keyspace_prefix, key);
                 row.v.key = event_key;
                 row.v.start_ts = lock.ts.into_inner();
-                row.v.txn_source = lock.txn_source;
                 row.v.op_type = match lock.lock_type {
                     LockType::Put => EventRowOpType::Put,
                     LockType::Delete => EventRowOpType::Delete,
                     _ => EventRowOpType::Unknown,
                 } as _;
+                row.v.txn_source = lock.txn_source;
                 set_event_row_type(&mut row.v, EventLogType::Prewrite);
                 row.lock_count_modify =
                     self.push_lock(tracking_key, MiniLock::new(lock.ts, lock.txn_source))?;
@@ -961,6 +961,7 @@ impl Delegate {
                 } else {
                     EventRowOpType::Put
                 } as _;
+                // TODO: Support txn_source.
                 set_event_row_type(&mut row.v, EventLogType::Committed);
                 row.needs_old_value = Some(TimeStamp::from(value.version).prev());
                 row.lock_count_modify =
