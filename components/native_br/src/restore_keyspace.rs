@@ -2067,10 +2067,7 @@ impl BackupCluster {
         &mut self,
         is_full_range: bool,
     ) -> Result<Option<HashMap<u64, Vec<BackupShard>>>> {
-        if is_full_range
-            || self.keyspace_identity.namespace_id == 0
-            || self.use_bare_keyspace_boundary
-        {
+        if is_full_range || self.keyspace_identity.namespace_id == 0 {
             return Ok(None);
         }
 
@@ -2084,13 +2081,22 @@ impl BackupCluster {
 
         let mut all_shards = HashMap::default();
         for (&store_id, rf_engine) in &self.raft_engines {
-            let store_shards = Self::collect_keyspace_shards(
+            let mut store_shards = Self::collect_keyspace_shards(
                 self.tag(),
                 store_id,
                 rf_engine,
                 &bare_start,
                 &bare_end,
             )?;
+            for shard in &mut store_shards {
+                Self::remap_bare_boundary_shard_range(
+                    shard,
+                    &bare_start,
+                    &bare_end,
+                    &requested_start,
+                    &requested_end,
+                )?;
+            }
             all_shards.insert(store_id, store_shards);
         }
         if all_shards.iter().all(|(_, shards)| shards.is_empty()) {
@@ -2106,10 +2112,73 @@ impl BackupCluster {
             "bare_start" => log_wrappers::hex_encode_upper(&bare_start),
             "bare_end" => log_wrappers::hex_encode_upper(&bare_end),
         );
-        self.keyspace_start = bare_start;
-        self.keyspace_end = bare_end;
         self.use_bare_keyspace_boundary = true;
         Ok(Some(all_shards))
+    }
+
+    fn remap_bare_boundary_key(
+        key: &[u8],
+        bare_start: &[u8],
+        bare_end: &[u8],
+        requested_start: &[u8],
+        requested_end: &[u8],
+    ) -> Result<Vec<u8>> {
+        if key == bare_end {
+            return Ok(requested_end.to_vec());
+        }
+        let suffix = key.strip_prefix(bare_start).ok_or_else(|| -> Error {
+            box_err!(
+                "bare-boundary shard key is outside source keyspace boundary: key {}, bare_start {}, bare_end {}",
+                log_wrappers::hex_encode_upper(key),
+                log_wrappers::hex_encode_upper(bare_start),
+                log_wrappers::hex_encode_upper(bare_end)
+            )
+        })?;
+        let mut remapped = Vec::with_capacity(requested_start.len() + suffix.len());
+        remapped.extend_from_slice(requested_start);
+        remapped.extend_from_slice(suffix);
+        Ok(remapped)
+    }
+
+    fn remap_bare_boundary_raw_meta_range(raw_meta: &mut pb::ChangeSet, start: &[u8], end: &[u8]) {
+        let snap = if raw_meta.has_snapshot() {
+            raw_meta.mut_snapshot()
+        } else if raw_meta.has_initial_flush() {
+            raw_meta.mut_initial_flush()
+        } else {
+            raw_meta.mut_restore_shard()
+        };
+        snap.set_outer_start(start.to_vec());
+        snap.set_outer_end(end.to_vec());
+    }
+
+    fn remap_bare_boundary_shard_range(
+        shard: &mut BackupShard,
+        bare_start: &[u8],
+        bare_end: &[u8],
+        requested_start: &[u8],
+        requested_end: &[u8],
+    ) -> Result<()> {
+        let remapped_start = Self::remap_bare_boundary_key(
+            shard.start(),
+            bare_start,
+            bare_end,
+            requested_start,
+            requested_end,
+        )?;
+        let remapped_end = Self::remap_bare_boundary_key(
+            shard.end(),
+            bare_start,
+            bare_end,
+            requested_start,
+            requested_end,
+        )?;
+
+        shard.meta.range = ShardRange::new(&remapped_start, &remapped_end);
+        if let Some(raw_meta) = shard.raw_meta.as_mut() {
+            Self::remap_bare_boundary_raw_meta_range(raw_meta, &remapped_start, &remapped_end);
+        }
+        Ok(())
     }
 
     fn try_fallback_default_namespace_source_shards(
@@ -4166,6 +4235,76 @@ mod tests {
             (bare_start, bare_end),
             ApiV2::get_keyspace_range_by_id(KEYSPACE_ID)
         );
+    }
+
+    #[test]
+    fn test_apiv3_restore_remaps_bare_boundary_shard_range() {
+        const NAMESPACE_ID: u32 = 81;
+        const KEYSPACE_ID: u32 = 0x10027f;
+
+        let requested_identity = api_version::KeyspaceIdentity::new(
+            api_version::NamespaceId::new(NAMESPACE_ID),
+            api_version::KeyspaceId::new(KEYSPACE_ID).unwrap(),
+        );
+        let (requested_start, requested_end) = ActiveLayout::keyspace_range(requested_identity);
+        let (bare_start, bare_end) =
+            BackupCluster::bare_keyspace_boundary_range(KEYSPACE_ID).unwrap();
+
+        let mut snapshot = pb::Snapshot::new();
+        snapshot.set_outer_start(bare_start.clone());
+        snapshot.set_outer_end(bare_end.clone());
+
+        let mut raw_meta = pb::ChangeSet::new();
+        raw_meta.set_shard_id(33454);
+        raw_meta.set_shard_ver(413);
+        raw_meta.set_snapshot(snapshot);
+
+        let mut shard = BackupShard {
+            region_id: 33454,
+            store_id: 1001,
+            peer_id: 33455,
+            need_flush: false,
+            meta: ShardMeta::new(1001, &raw_meta),
+            raw_meta: Some(raw_meta),
+            raft_state: RaftState::default(),
+        };
+
+        BackupCluster::remap_bare_boundary_shard_range(
+            &mut shard,
+            &bare_start,
+            &bare_end,
+            &requested_start,
+            &requested_end,
+        )
+        .unwrap();
+
+        assert_eq!(shard.start(), requested_start.as_slice());
+        assert_eq!(shard.end(), requested_end.as_slice());
+        assert_eq!(
+            shard
+                .raw_meta
+                .as_ref()
+                .unwrap()
+                .get_snapshot()
+                .get_outer_start(),
+            requested_start.as_slice()
+        );
+        assert_eq!(
+            shard
+                .raw_meta
+                .as_ref()
+                .unwrap()
+                .get_snapshot()
+                .get_outer_end(),
+            requested_end.as_slice()
+        );
+
+        let mut leader_shards = HashMap::default();
+        leader_shards.insert(shard.id_ver(), shard);
+        let (intact_shards, sorted_shards) =
+            BackupCluster::handle_overlapping_shards("test", leader_shards).unwrap();
+        assert_eq!(sorted_shards, vec![33454]);
+        assert_eq!(intact_shards.len(), 1);
     }
 
     #[test]
