@@ -114,7 +114,7 @@ pub async fn send_request_to_store(
                 "convert response failed, store {}, err {:?}, uri {:?}",
                 store.id, err, uri_str,
             );
-            Err(HttpRequestError::Http(uri_str, err).into())
+            Err(HttpRequestError::Http(uri_str, security::HttpClientError::Hyper(err)).into())
         }
     }
 }

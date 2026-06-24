@@ -87,9 +87,14 @@ grpcio-health = { workspace = true }
 health_controller = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
+http-body = { workspace = true }
+http-body-util = { workspace = true }
+http1 = { workspace = true }
 hyper = { workspace = true }
 hyper-rustls = { workspace = true }
 hyper-tls = { workspace = true }
+hyper-util = { workspace = true }
+hyper1 = { workspace = true }
 into_other = { workspace = true }
 itertools = { workspace = true }
 keyed_priority_queue = { workspace = true }
@@ -170,6 +175,7 @@ tipb = { workspace = true }
 tokio = { workspace = true }
 tokio-metrics = { workspace = true }
 tokio-openssl = { workspace = true }
+tokio-rustls = { workspace = true }
 tokio-timer = { workspace = true }
 toml = { workspace = true }
 trace_event = { workspace = true }
@@ -427,7 +433,7 @@ slog = { version = "2.3", features = [
 ], default-features = true }
 slog-global = { git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9", default-features = true }
 tipb = { git = "https://github.com/pingcap/tipb.git" }
-tikv-client = { git = "https://github.com/tikv/client-rust.git", rev = "6501047f52f63b86733491d4f9f8ba58f0041417", default-features = false }
+tikv-client = { git = "https://github.com/tikv/client-rust.git", rev = "dda06dbf58f34e9c7633b8a55dc7a1141683cafe", default-features = false }
 kvproto = { git = "https://github.com/pingcap/kvproto.git" }
 yatp = { git = "https://github.com/tikv/yatp.git", branch = "master", default-features = true }
 tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix", default-features = true }
@@ -555,12 +561,26 @@ heck = { version = "0.3", default-features = true }
 hex = { version = "0.4.2", default-features = true }
 hmac = { version = "0.12", default-features = true }
 http = { version = "0.2.9", default-features = true }
+http1 = { package = "http", version = "1", default-features = true }
+http-body = { version = "1", default-features = true }
 hyper = { version = "0.14.26", features = [
     "full",
     "runtime",
 ], default-features = true }
+hyper1 = { package = "hyper", version = "1", default-features = false }
 hyper-openssl = { version = "0.9", default-features = true }
-hyper-rustls = { version = "0.24.2", default-features = true }
+hyper-rustls = { version = "=0.27.7", features = [
+    "http1",
+    "logging",
+    "ring",
+    "tls12",
+], default-features = false }
+hyper-util = { version = "0.1", features = [
+    "client-legacy",
+    "http1",
+    "tokio",
+], default-features = false }
+http-body-util = { version = "0.1", default-features = true }
 hyper-tls = { version = "0.5.0", default-features = true }
 itertools = { version = "0.10", default-features = true }
 jemalloc_pprof = { version = "0.8.2", features = [
@@ -649,8 +669,13 @@ rocksdb = { git = "https://github.com/tikv/rust-rocksdb.git", features = [
 ], default-features = true }
 rstest = { version = "0.18", default-features = true }
 rust-ini = { version = "0.14.0", default-features = true }
-rustls = { version = "0.21.8", default-features = true }
-rustls-pemfile = { version = "1.0.3", default-features = true }
+rustls = { version = "0.23", features = [
+    "logging",
+    "ring",
+    "std",
+    "tls12",
+], default-features = false }
+rustls-pemfile = { version = "2.2.0", default-features = true }
 safemem = { version = "0.3", default-features = false }
 seahash = { version = "4.1.0", default-features = true }
 semver = { version = "1.0", default-features = true }
@@ -675,11 +700,12 @@ slog-term = { version = "2.4", default-features = true }
 slog_derive = { version = "0.2", default-features = true }
 smallvec = { version = "1.4", default-features = true }
 snmalloc-rs = { version = "0.2", default-features = true }
-sqlx = { version = "0.8.1", features = [
+sqlx = { version = "0.9.0", features = [
     "bigdecimal",
     "chrono",
     "mysql",
-    "runtime-tokio-rustls",
+    "runtime-tokio",
+    "tls-rustls-ring-webpki",
 ], default-features = true }
 stable_deref_trait = { version = "1.2.0", default-features = true }
 static_assertions = { version = "1.0", features = [
@@ -696,7 +722,7 @@ sysinfo = { version = "0.26", default-features = true }
 tame-gcs = { version = "0.10", features = [
     "async-multipart",
 ], default-features = true }
-tame-oauth = { version = "0.4.7", default-features = true }
+tame-oauth = { version = "0.10.0", default-features = true }
 tantivy = { version = "0.22.1", default-features = true }
 tcmalloc = { version = "0.3.0", features = [
     "bundled",
@@ -714,7 +740,7 @@ tikv-jemallocator = { version = "0.6.0", features = [
     "unprefixed_malloc_on_supported_platforms",
 ], default-features = true }
 time = { version = "0.2.23", default-features = true }
-tokio = { version = "=1.26.0", features = [
+tokio = { version = "=1.41.1", features = [
     "fs",
     "full",
     "macros",
@@ -726,8 +752,13 @@ tokio = { version = "=1.26.0", features = [
     "time",
 ], default-features = true }
 tokio-executor = { version = "0.1", default-features = true }
-tokio-metrics = { version = "0.2", default-features = true }
+tokio-metrics = { version = "0.4.0", default-features = true }
 tokio-openssl = { version = "0.6", default-features = true }
+tokio-rustls = { version = "0.26", features = [
+    "logging",
+    "ring",
+    "tls12",
+], default-features = false }
 tokio-stream = { version = "0.1", default-features = true }
 tokio-util = { version = "0.7.8", features = [
     "compat",

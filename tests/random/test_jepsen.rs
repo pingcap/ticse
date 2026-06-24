@@ -64,7 +64,7 @@ pub(crate) async fn prepare_jepsen_bank(
     }
     for sql in sqls {
         info!("{} prepare_jepsen_bank", tag; "sql" => &sql);
-        sqlx::query(&sql).execute(&pool).await.unwrap();
+        crate::sql_util::query(&sql).execute(&pool).await.unwrap();
     }
 
     if tiflash_replicas.is_some() {
@@ -174,7 +174,7 @@ async fn bank_transfer(
 
     let start_ts = txn.start_ts();
     info!("{} bank_transfer: {}->{}", tag, from, to; "amount" => amount, "start_ts" => start_ts, "padding.len" => padding.len());
-    sqlx::query(&TRANSFER_QUERY)
+    crate::sql_util::query(&*TRANSFER_QUERY)
         .bind(-amount)
         .bind(start_ts)
         .bind(padding)
@@ -182,7 +182,7 @@ async fn bank_transfer(
         .execute(txn.conn())
         .await
         .with_context(|| format!("bank_transfer:{start_ts}:[{from}]->{amount}"))?;
-    sqlx::query(&TRANSFER_QUERY)
+    crate::sql_util::query(&*TRANSFER_QUERY)
         .bind(amount)
         .bind(start_ts)
         .bind(padding)
@@ -203,7 +203,7 @@ async fn verify_bank_accounts(
     let sql = format!(
         "select {engine_hint} cast(sum(balance) as signed) as sum from `{BANK_DB_NAME}`.`{ACCOUNTS_TABLE_NAME}`"
     );
-    let row = sqlx::query(&sql)
+    let row = crate::sql_util::query(&sql)
         .fetch_one(txn.conn())
         .await
         .context("select sum")?;
@@ -216,7 +216,7 @@ async fn verify_bank_accounts(
             let mut txn = Transaction::begin_read("verify_again", pool)
                 .await
                 .context("begin")?;
-            let row = sqlx::query(&sql)
+            let row = crate::sql_util::query(&sql)
                 .fetch_one(txn.conn())
                 .await
                 .context("select sum")?;
@@ -297,7 +297,7 @@ where
     let sql = format!(
         "select {engine_hint} id, balance, ts, padding from `{BANK_DB_NAME}`.`{ACCOUNTS_TABLE_NAME}` order by id"
     );
-    let rows = sqlx::query(&sql)
+    let rows = crate::sql_util::query(&sql)
         .fetch_all(executor)
         .await
         .context("select all")?;
