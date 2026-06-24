@@ -819,6 +819,15 @@ fn get_rg_config_from_pd(
     }
 }
 
+fn ttl_secs_to_i64(ttl: ReadableDuration) -> i64 {
+    let secs = ttl.as_secs();
+    if secs > i64::MAX as u64 {
+        i64::MAX
+    } else {
+        secs as i64
+    }
+}
+
 fn init_load_data_config(
     config: &Config,
     pd_client: &Arc<dyn PdClient>,
@@ -828,9 +837,9 @@ fn init_load_data_config(
     let mut load_data_config = LoadDataConfig::default();
     load_data_config.enable_checkpoint = true;
     load_data_config.checksum_type = config.checksum_type;
-    load_data_config.cancelled_task_expire_secs = load_data.cancelled_task_ttl.as_secs() as i64;
-    load_data_config.finished_task_expire_secs = load_data.finished_task_ttl.as_secs() as i64;
-    load_data_config.idle_task_expire_secs = load_data.idle_task_ttl.as_secs() as i64;
+    load_data_config.cancelled_task_expire_secs = ttl_secs_to_i64(load_data.cancelled_task_ttl);
+    load_data_config.finished_task_expire_secs = ttl_secs_to_i64(load_data.finished_task_ttl);
+    load_data_config.idle_task_expire_secs = ttl_secs_to_i64(load_data.idle_task_ttl);
 
     let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
     if is_load_data_worker {
@@ -974,7 +983,7 @@ pub struct Config {
     /// compatibility with existing configs; when set, it overrides
     /// `load_data.report_wru`. Not re-serialized, so dumped configs use the
     /// new location.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing)]
     pub report_wru: Option<bool>,
 
     pub txn_chunk_target_block_size: usize,
@@ -1215,5 +1224,34 @@ mod tests {
         let toml = r#"cop-block-cache-size = "1GiB""#;
         let cfg: Config = toml::from_str(toml).unwrap();
         assert_eq!(cfg.cop_block_cache_size, ReadableSize::gb(1));
+    }
+
+    #[test]
+    fn test_load_data_ttl_secs_saturates_to_i64_max() {
+        assert_eq!(
+            ttl_secs_to_i64(ReadableDuration(Duration::from_secs(i64::MAX as u64))),
+            i64::MAX
+        );
+        assert_eq!(
+            ttl_secs_to_i64(ReadableDuration(Duration::from_secs(i64::MAX as u64 + 1))),
+            i64::MAX
+        );
+    }
+
+    #[test]
+    fn test_deprecated_report_wru_is_not_serialized() {
+        let toml = r#"
+report-wru = true
+
+[load-data]
+report-wru = false
+"#;
+        let cfg: Config = toml::from_str(toml).unwrap();
+        assert_eq!(cfg.report_wru, Some(true));
+        assert!(!cfg.load_data.report_wru);
+
+        let dumped = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!dumped.contains("\nreport-wru = true"));
+        assert!(dumped.contains("[load-data]\nreport-wru = false"));
     }
 }
