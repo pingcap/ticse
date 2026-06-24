@@ -203,7 +203,7 @@ pub fn col_val_datum(col_info: &ColumnInfo, i: usize) -> Datum {
 }
 
 fn col_val_column(col_info: &ColumnInfo, i: usize) -> Column {
-    if !col_info.flag().contains(FieldTypeFlag::NOT_NULL) && i % 5 == 0 {
+    if !col_info.flag().contains(FieldTypeFlag::NOT_NULL) && i.is_multiple_of(5) {
         Column::new(col_info.get_column_id(), None::<i64>)
     } else {
         match col_info.tp() {

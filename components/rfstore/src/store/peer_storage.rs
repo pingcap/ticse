@@ -1223,13 +1223,13 @@ fn get_engine_meta_diffs_from_wb(
         kvenginepb::ChangeSets::default()
     };
 
-    if let Some(snap_diff) = wb.get_state(peer_id, KV_ENGINE_META_SNAP_DIFF_KEY)
-        && !snap_diff.is_empty()
-    {
-        let mut cs = kvenginepb::ChangeSet::default();
-        cs.merge_from_bytes(snap_diff).unwrap();
-        if cs.get_sequence() >= last_seq {
-            merged_diffs.change_sets.push(cs);
+    if let Some(snap_diff) = wb.get_state(peer_id, KV_ENGINE_META_SNAP_DIFF_KEY) {
+        if !snap_diff.is_empty() {
+            let mut cs = kvenginepb::ChangeSet::default();
+            cs.merge_from_bytes(snap_diff).unwrap();
+            if cs.get_sequence() >= last_seq {
+                merged_diffs.change_sets.push(cs);
+            }
         }
     }
 

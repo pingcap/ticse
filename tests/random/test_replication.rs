@@ -136,15 +136,15 @@ fn test_random_replication() {
     let create_table = format!(
         "create table `test`.`{table_name}` (id int primary key, col_i int, col_s varchar(1024))"
     );
-    block_on(sqlx::query(&create_table).execute(&pool)).unwrap();
+    block_on(crate::sql_util::query(&create_table).execute(&pool)).unwrap();
     let create_dummy_table = "create table `test`.`dummy_table` (id int primary key)";
     // To work around that sync_diff_inspector will fail if no table in downstream.
-    block_on(sqlx::query(create_dummy_table).execute(&pool)).unwrap();
+    block_on(crate::sql_util::query(create_dummy_table).execute(&pool)).unwrap();
 
     let select_table_id = format!(
         "select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = '{table_name}'"
     );
-    let row = block_on(sqlx::query(&select_table_id).fetch_one(&pool)).unwrap();
+    let row = block_on(crate::sql_util::query(&select_table_id).fetch_one(&pool)).unwrap();
     let table_id: i64 = row.get("tidb_table_id");
     info!("table id of `{}`: {}", table_name, table_id);
     let val_fn = generate_random_string("rep".to_string());
@@ -153,7 +153,7 @@ fn test_random_replication() {
     for i in 1..=5 {
         let val = String::from_utf8(val_fn(1000)).unwrap();
         let sql = format!("insert into `{table_name}` values ({i}, {i}, '{val}')");
-        block_on(sqlx::query(&sql).execute(&pool)).unwrap();
+        block_on(crate::sql_util::query(&sql).execute(&pool)).unwrap();
     }
 
     // Start replication worker.
@@ -253,10 +253,10 @@ fn test_random_replication() {
         Utc::now().format("%Y%m%d-%H:%M:%S")
     );
     runtime
-        .block_on(sqlx::query(&insert_tikv_gc_safepoint).execute(&pool_downstream))
+        .block_on(crate::sql_util::query(&insert_tikv_gc_safepoint).execute(&pool_downstream))
         .unwrap();
     // To work around that sync_diff_inspector will fail if no table in downstream.
-    block_on(sqlx::query(create_dummy_table).execute(&pool_downstream)).unwrap();
+    block_on(crate::sql_util::query(create_dummy_table).execute(&pool_downstream)).unwrap();
 
     // Add task.
     let sink_uri = "mysql://root@127.0.0.1:9001".to_string();
@@ -390,7 +390,7 @@ fn test_random_replication() {
     for i in 6..=10 {
         let val = String::from_utf8(val_fn(1000)).unwrap();
         let sql = format!("insert into `{table_name}` values ({i}, {i}, '{val}')");
-        block_on(sqlx::query(&sql).execute(&pool)).unwrap();
+        block_on(crate::sql_util::query(&sql).execute(&pool)).unwrap();
         thread::sleep(Duration::from_millis(500));
     }
 
@@ -502,7 +502,7 @@ fn test_random_replication() {
     let row_key_1 = encode_pd_table_key(table_id, 1);
     for i in 1..=10 {
         let sql = format!("update `{table_name}` set col_i = col_i + 1 where id = {i}");
-        block_on(sqlx::query(&sql).execute(&pool)).unwrap();
+        block_on(crate::sql_util::query(&sql).execute(&pool)).unwrap();
         thread::sleep(Duration::from_millis(500));
     }
     info!(
@@ -520,7 +520,7 @@ fn test_random_replication() {
     let update_count = 20;
     for _ in 0..update_count {
         let sql = format!("update `{table_name}` set col_i = col_i + 1");
-        block_on(sqlx::query(&sql).execute(&pool)).unwrap();
+        block_on(crate::sql_util::query(&sql).execute(&pool)).unwrap();
     }
 
     // Restart the replication worker.
@@ -531,7 +531,7 @@ fn test_random_replication() {
     info!("delete workload");
     for i in 4..=8 {
         let sql = format!("delete from `{table_name}` where id = {i}");
-        block_on(sqlx::query(&sql).execute(&pool)).unwrap();
+        block_on(crate::sql_util::query(&sql).execute(&pool)).unwrap();
         thread::sleep(Duration::from_millis(500));
     }
     thread::sleep(Duration::from_secs(5));
@@ -581,7 +581,7 @@ fn test_random_replication() {
     );
 
     let query2 = format!("select id, col_i from {table_name}");
-    let result = block_on(sqlx::query(&query2).fetch_all(&pool_downstream)).unwrap();
+    let result = block_on(crate::sql_util::query(&query2).fetch_all(&pool_downstream)).unwrap();
     for row in result.iter() {
         let id: i32 = row.get("id");
         let col_i: i32 = row.get("col_i");

@@ -64,11 +64,10 @@ use tikv_util::{
     mpsc::{Receiver, Sender},
     store::{find_peer, is_learner},
     sys::{disk, path_in_diff_mount_point, thread::StdThreadBuildWrapper},
-    time::{Instant, duration_to_sec},
+    time::{Instant, Timespec, duration_to_sec, get_time},
     warn,
     worker::{Builder, LazyWorker, Scheduler, Worker},
 };
-use time::Timespec;
 use trace_event::types::TraceContext;
 
 use super::{Config, *};
@@ -2009,7 +2008,7 @@ impl<'a> StoreMsgHandler<'a> {
         }
         let completed_apply_peers_count = completed_apply_peers_count.unwrap();
         let during_check_window = {
-            (time::get_time().sec as u32).saturating_sub(start_ts_sec)
+            (get_time().sec as u32).saturating_sub(start_ts_sec)
                 <= self.ctx.cfg.store_busy_apply_check_window.as_secs() as u32
         };
         // If the store is busy in handling applying logs when starting, it should not
@@ -2161,7 +2160,7 @@ impl<'a> StoreMsgHandler<'a> {
             panic!("store unable to start again");
         }
         assert_eq!(self.ctx.store_id(), store.id);
-        self.store.start_time = Some(time::get_time());
+        self.store.start_time = Some(get_time());
         self.store_heartbeat_pd();
         self.store.ticker.schedule_store(STORE_TICK_PD_HEARTBEAT);
         self.store
