@@ -1765,6 +1765,7 @@ impl BackupCluster {
         let region_peers = rf.get_region_peer_map();
         let mut prefix_shards = vec![];
         let mut no_meta_peers = vec![];
+        let mut skipped_samples = vec![];
         for (region_id, peer_id) in region_peers {
             if region_id == 0 {
                 continue;
@@ -1790,12 +1791,30 @@ impl BackupCluster {
                 let shard = Self::create_backup_shard(rf, store_id, region_id, peer_id, meta)?;
                 debug!("{} collect_keyspace_shards", shard.tag(); "inner_key_off" => shard.inner_key_off());
                 prefix_shards.push(shard);
+            } else if skipped_samples.len() < 5 {
+                skipped_samples.push((
+                    region_id,
+                    peer_id,
+                    log_wrappers::hex_encode_upper(snap.get_outer_start()),
+                    log_wrappers::hex_encode_upper(snap.get_outer_end()),
+                    ActiveLayout::parse_keyspace_identity(snap.get_outer_start()),
+                ));
             }
         }
         if !no_meta_peers.is_empty() {
             warn!(
                 "{} collect_keyspace_shards: peers has no meta: {:?}",
                 tag, no_meta_peers
+            );
+        }
+        if prefix_shards.is_empty() && !skipped_samples.is_empty() {
+            warn!(
+                "{} collect_keyspace_shards: no shard matched requested range",
+                tag;
+                "store_id" => store_id,
+                "requested_start" => log_wrappers::hex_encode_upper(keyspace_start),
+                "requested_end" => log_wrappers::hex_encode_upper(keyspace_end),
+                "skipped_samples" => ?skipped_samples,
             );
         }
         Ok(prefix_shards)
@@ -1880,7 +1899,7 @@ impl BackupCluster {
     }
 
     fn load_shards(&mut self) -> Result<()> {
-        let tag = self.tag();
+        let tag = self.tag().to_owned();
         // Will need to retry when `get_leader_shards_and_preprocess` produce new shards
         // after preprocess.
         let mut leader_shards = HashMap::default();
@@ -1893,7 +1912,7 @@ impl BackupCluster {
                     Self::collect_full_shards(store_id, rf_engine)?
                 } else {
                     Self::collect_keyspace_shards(
-                        tag,
+                        &tag,
                         store_id,
                         rf_engine,
                         &self.keyspace_start,
@@ -1907,7 +1926,13 @@ impl BackupCluster {
             // Empty backup should be invalid or before the creation of this
             // keyspace, so the restore is not allowed.
             if all_shards.iter().all(|(_, shards)| shards.is_empty()) {
-                return Err(Error::BackupEmptyForKeyspace(self.keyspace_id));
+                if let Some(default_namespace_shards) =
+                    self.try_fallback_default_namespace_source_shards(is_full_range)?
+                {
+                    all_shards = default_namespace_shards;
+                } else {
+                    return Err(Error::BackupEmptyForKeyspace(self.keyspace_id));
+                }
             }
 
             match self.get_leader_shards_and_preprocess(all_shards)? {
@@ -1999,6 +2024,56 @@ impl BackupCluster {
         );
 
         self.verify_shards()
+    }
+
+    fn try_fallback_default_namespace_source_shards(
+        &mut self,
+        is_full_range: bool,
+    ) -> Result<Option<HashMap<u64, Vec<BackupShard>>>> {
+        if is_full_range || self.keyspace_identity.namespace_id == 0 {
+            return Ok(None);
+        }
+
+        let requested_identity = self.keyspace_identity;
+        let requested_start = self.keyspace_start.clone();
+        let requested_end = self.keyspace_end.clone();
+        let fallback_identity = RestoreKeyspaceIdentity::from_keyspace_id(self.keyspace_id)?;
+        let (fallback_start, fallback_end) =
+            ActiveLayout::keyspace_range(fallback_identity.to_layout_identity()?);
+        if fallback_start == requested_start && fallback_end == requested_end {
+            return Ok(None);
+        }
+
+        let mut all_shards = HashMap::default();
+        for (&store_id, rf_engine) in &self.raft_engines {
+            let store_shards = Self::collect_keyspace_shards(
+                self.tag(),
+                store_id,
+                rf_engine,
+                &fallback_start,
+                &fallback_end,
+            )?;
+            all_shards.insert(store_id, store_shards);
+        }
+        if all_shards.iter().all(|(_, shards)| shards.is_empty()) {
+            return Ok(None);
+        }
+
+        warn!(
+            "{} restore source APIV3 range is empty; falling back to default-namespace keyspace range",
+            self.tag();
+            "requested_identity" => ?requested_identity,
+            "fallback_identity" => ?fallback_identity,
+            "requested_start" => log_wrappers::hex_encode_upper(&requested_start),
+            "requested_end" => log_wrappers::hex_encode_upper(&requested_end),
+            "fallback_start" => log_wrappers::hex_encode_upper(&fallback_start),
+            "fallback_end" => log_wrappers::hex_encode_upper(&fallback_end),
+        );
+        self.keyspace_identity = fallback_identity;
+        self.keyspace_start = fallback_start;
+        self.keyspace_end = fallback_end;
+        self.tag = make_keyspace_identity_tag(fallback_identity, self.target_keyspace_identity);
+        Ok(Some(all_shards))
     }
 
     // Should be called after load_shard & collect_txn_chunks_in_wal.
