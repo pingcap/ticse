@@ -1,7 +1,6 @@
 // Copyright 2025 PingCAP, Inc.
 
 use std::{
-    assert_matches::assert_matches,
     collections::HashMap,
     sync::{
         Arc,
@@ -16,6 +15,7 @@ use cloud_server::ASYNC_WRITE_CALLBACK_DROPPED_ERR_MSG;
 use futures::executor::block_on;
 use hyper::Method;
 use kvproto::kvrpcpb::{self, Op};
+use matches::assert_matches;
 use pd_client::PdClient;
 use security::{RestfulClient, SecurityConfig, SecurityManager};
 use test_cloud_server::{

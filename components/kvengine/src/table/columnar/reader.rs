@@ -934,6 +934,7 @@ async fn prefetch_ia_remote_segments_by_idents(
         };
         tasks.push(tokio::spawn(task));
     }
+    drop(_enter);
 
     match tokio::time::timeout_at(deadline.to_tokio_instant(), try_join_all(tasks)).await {
         Ok(res) => {
@@ -4071,7 +4072,7 @@ pub mod tests {
     ) -> (Arc<dyn File>, Vec<RefRow>) {
         let (tbl, mut refs) = build_table_with_encryption(
             file_id,
-            &[schema.clone()],
+            std::slice::from_ref(schema),
             start,
             end,
             version,
@@ -4090,7 +4091,7 @@ pub mod tests {
     ) -> (Arc<dyn File>, Vec<RefRow>) {
         let (tbl, mut refs) = build_table_with_encryption(
             file_id,
-            &[schema.clone()],
+            std::slice::from_ref(schema),
             start,
             end,
             version,
@@ -4902,8 +4903,7 @@ pub mod tests {
             merged.dedup_by(|a, b| a.handle == b.handle);
             merged.retain(|r| !r.is_deleted);
         }
-        if safe_ts.is_some() {
-            let safe_ts = safe_ts.unwrap();
+        if let Some(safe_ts) = safe_ts {
             let mut new_merged = Vec::with_capacity(merged.len());
             let mut prev_handle: Vec<u8> = vec![];
             let mut reached_safe_ts_boundary = false;
@@ -4948,7 +4948,7 @@ pub mod tests {
             let schema = new_schema(1, common_handle);
             let (file_1, mut ref_1) = build_table_with_encryption(
                 1,
-                &[schema.clone()],
+                std::slice::from_ref(&schema),
                 100,
                 150,
                 100,
@@ -4957,7 +4957,7 @@ pub mod tests {
             );
             let (file_2, mut ref_2) = build_table_with_encryption(
                 2,
-                &[schema.clone()],
+                std::slice::from_ref(&schema),
                 140,
                 190,
                 110,
@@ -4966,7 +4966,7 @@ pub mod tests {
             );
             let (file_3, mut ref_3) = build_table_with_encryption(
                 3,
-                &[schema.clone()],
+                std::slice::from_ref(&schema),
                 185,
                 240,
                 120,
@@ -5268,7 +5268,7 @@ pub mod tests {
         for (i, schema) in schemas.iter().enumerate() {
             let mut block = Block::new(schema);
             let ref_row = ref_rows[i].clone();
-            let mut mvcc_reader = new_mvcc_reader(schema, &[file_1.clone()], 110, None);
+            let mut mvcc_reader = new_mvcc_reader(schema, std::slice::from_ref(&file_1), 110, None);
             block_on(mvcc_reader.set_unbounded_handle_range()).unwrap();
             block_on(mvcc_reader.read_block(&mut block, 500)).unwrap();
             let merged_refs = merge_refs(vec![ref_row], 0, Some(110), None, None);

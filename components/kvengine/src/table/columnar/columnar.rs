@@ -1170,13 +1170,11 @@ impl ColumnBuffer {
 
     pub fn length(&self) -> usize {
         match self.kind {
-            ColumnBufferKind::Materialized => {
-                if self.fixed_size > 0 {
-                    self.data_buf.len() / self.fixed_size
-                } else {
-                    self.offsets.len() - 1
-                }
-            }
+            ColumnBufferKind::Materialized => self
+                .data_buf
+                .len()
+                .checked_div(self.fixed_size)
+                .unwrap_or_else(|| self.offsets.len() - 1),
             ColumnBufferKind::Const { len, .. } => len,
         }
     }
@@ -1229,12 +1227,11 @@ impl ColumnBuffer {
             }
             ColumnBufferKind::Const { len, is_null } => {
                 let value_len = if is_null { 0 } else { self.data_buf.len() };
-                if value_len == 0 {
-                    len
-                } else {
-                    let rows_fit = std::cmp::max(1, size_limit / value_len);
-                    std::cmp::min(len, from_idx + rows_fit)
-                }
+                let Some(rows_fit) = size_limit.checked_div(value_len) else {
+                    return len;
+                };
+                let rows_fit = std::cmp::max(1, rows_fit);
+                std::cmp::min(len, from_idx + rows_fit)
             }
         }
     }

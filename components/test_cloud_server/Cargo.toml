@@ -86,4 +86,5 @@ zipf = { workspace = true }
 
 [dev-dependencies]
 collections = { workspace = true }
+matches = { workspace = true }
 rfengine = { workspace = true, features = ["testexport"] }

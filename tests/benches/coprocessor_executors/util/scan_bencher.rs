@@ -15,6 +15,7 @@ use tipb::ColumnInfo;
 
 use crate::util::{bencher::Bencher, store::StoreDescriber};
 
+#[allow(dead_code)]
 pub trait ScanExecutorBuilder: 'static {
     type T: TxnStore + 'static;
     type E;
@@ -27,6 +28,7 @@ pub trait ScanExecutorBuilder: 'static {
     ) -> Self::E;
 }
 
+#[allow(dead_code)]
 pub trait ScanExecutorDagHandlerBuilder: 'static {
     type T: TxnStore + 'static;
     type P: Copy + 'static;
@@ -70,6 +72,7 @@ where
     }
 }
 
+#[allow(dead_code)]
 pub struct BatchScanNext1024Bencher<B>
 where
     B: ScanExecutorBuilder,
@@ -83,6 +86,7 @@ where
     B: ScanExecutorBuilder,
     B::E: BatchExecutor,
 {
+    #[allow(dead_code)]
     pub fn new() -> Self {
         Self {
             _phantom: PhantomData,
@@ -119,6 +123,7 @@ where
     }
 }
 
+#[allow(dead_code)]
 pub struct ScanDagBencher<B: ScanExecutorDagHandlerBuilder> {
     batch: bool,
     display_table_rows: usize,
@@ -126,6 +131,7 @@ pub struct ScanDagBencher<B: ScanExecutorDagHandlerBuilder> {
 }
 
 impl<B: ScanExecutorDagHandlerBuilder> ScanDagBencher<B> {
+    #[allow(dead_code)]
     pub fn new(batch: bool, display_table_rows: usize) -> Self {
         Self {
             batch,

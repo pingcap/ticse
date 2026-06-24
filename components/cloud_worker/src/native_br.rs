@@ -293,14 +293,15 @@ pub(crate) async fn handle_restore_keyspace(
                     return Ok(make_response(StatusCode::BAD_REQUEST, e.to_string()));
                 }
             };
-            let backup = get_backup_from_query(&manager, &query_pairs, restore_type).await;
-            if backup.is_err() {
-                return Ok(make_response(
-                    StatusCode::BAD_REQUEST,
-                    format!("Fail to get backup: {}", backup.unwrap_err()),
-                ));
-            }
-            let backup = backup.unwrap();
+            let backup = match get_backup_from_query(&manager, &query_pairs, restore_type).await {
+                Ok(backup) => backup,
+                Err(err) => {
+                    return Ok(make_response(
+                        StatusCode::BAD_REQUEST,
+                        format!("Fail to get backup: {}", err),
+                    ));
+                }
+            };
             debug!(
                 "{} request to PUT restore_keyspace, restore_id {}, backup {:?}",
                 keyspace_tag, restore_id, backup

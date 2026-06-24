@@ -446,18 +446,27 @@ def run_compaction(args, pd_addrs, ssl_ctx):
                         if status == 200:
                             counters["triggered"] += 1
                             logger.info(
-                                "Compaction triggered for region %s on store %s (%s)",
+                                "Compaction triggered for region %s on store %s (%s) "
+                                "(entries=%s, old_entries=%s)",
                                 region_id, leader_store_id, base_url,
+                                stats.get("entries"), stats.get("old_entries"),
                             )
                         else:
                             counters["trigger_failures"] += 1
                             logger.warning(
-                                "Compaction POST returned HTTP %s for region %s: %s",
+                                "Compaction POST returned HTTP %s for region %s: %s "
+                                "(entries=%s, old_entries=%s)",
                                 status, region_id, body[:200],
+                                stats.get("entries"), stats.get("old_entries"),
                             )
                     except Exception as exc:
                         counters["trigger_failures"] += 1
-                        logger.warning("Compaction POST failed for region %s: %s", region_id, exc)
+                        logger.warning(
+                            "Compaction POST failed for region %s: %s "
+                            "(entries=%s, old_entries=%s)",
+                            region_id, exc,
+                            stats.get("entries"), stats.get("old_entries"),
+                        )
 
                 last_region_id = region_id
                 last_start_key = r_start_hex

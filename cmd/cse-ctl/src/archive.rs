@@ -166,6 +166,7 @@ pub struct ShowArchiveArgs {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
+#[allow(dead_code)]
 pub struct ShowArchiveConfig {
     pub dfs: DFSConfig,
 }

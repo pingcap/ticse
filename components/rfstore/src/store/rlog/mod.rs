@@ -682,10 +682,10 @@ impl<'a> CustomRaftLog<'a> {
         match self.get_type() {
             CustomRaftLogType::EngineMeta => {
                 let cs = self.get_change_set().unwrap();
-                if let Some(expected_shard_ver) = expected_shard_ver
-                    && cs.get_shard_ver() != expected_shard_ver
-                {
-                    return AffectMemtable::None;
+                if let Some(expected_shard_ver) = expected_shard_ver {
+                    if cs.get_shard_ver() != expected_shard_ver {
+                        return AffectMemtable::None;
+                    }
                 }
                 if let Some(snap) = get_any_snap_from_changeset(&cs) {
                     AffectMemtable::Persist {

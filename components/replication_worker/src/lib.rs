@@ -1,7 +1,5 @@
 // Copyright 2025 PingCAP, Inc.
 
-#![feature(let_chains)]
-
 mod apply_observer;
 mod delegate;
 mod error;

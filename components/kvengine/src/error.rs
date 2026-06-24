@@ -86,6 +86,12 @@ impl From<hyper::Error> for Error {
     }
 }
 
+impl From<security::HttpClientError> for Error {
+    fn from(e: security::HttpClientError) -> Self {
+        Error::RemoteCompaction(e.to_string())
+    }
+}
+
 impl From<http::Error> for Error {
     fn from(e: http::Error) -> Self {
         Error::RemoteCompaction(e.to_string())
