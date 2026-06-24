@@ -15,7 +15,7 @@ use kvengine::{
 use native_br::{
     archive::{
         ArchiveConfig, ArchiveReader, DEFAULT_MAX_ARCHIVE_FILE_SIZE, LOAD_FILE_CONCURRENCY,
-        archive_with_cfg,
+        SkipNoMetaDays, archive_with_cfg,
     },
     common::INCREMENTAL_BACKUP_FOLDER_FORMAT,
 };
@@ -63,8 +63,8 @@ pub struct ArchiveArgs {
     #[clap(long, default_value_t = 3)]
     pub store_concurrency: usize,
     /// Skip days without cluster backup meta.
-    #[clap(long, default_value_t = 0)]
-    pub skip_no_meta_days: usize,
+    #[clap(long, default_value_t = SkipNoMetaDays::default())]
+    pub skip_no_meta_days: SkipNoMetaDays,
     /// Skip abnormal shards, use `,` to separate multiple shard ids
     #[clap(long)]
     pub skip_abnormal_shards: Option<String>,

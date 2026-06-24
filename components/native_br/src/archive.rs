@@ -1,7 +1,9 @@
 // Copyright 2023 PingCAP, Inc.
 
 use std::{
+    fmt,
     path::{Path, PathBuf},
+    str::FromStr,
     sync::Arc,
     time::Duration,
 };
@@ -17,6 +19,7 @@ use pd_client::PdClient;
 use protobuf::Message;
 use rfenginepb::ClusterBackupMeta;
 use security::SecurityConfig;
+use serde::{Deserialize, Serialize};
 use tikv_util::{config::ReadableSize, error, info, mpsc::Receiver, time::Instant, warn};
 
 use crate::{
@@ -226,7 +229,7 @@ pub struct ArchiveConfig {
     pub expiration_date: String,
     pub concurrency: usize,
     pub store_concurrency: usize,
-    pub skip_no_meta_days: usize,
+    pub skip_no_meta_days: SkipNoMetaDays,
     pub skip_shards: Option<HashSet<u64>>,
     pub skip_keyspace_names: Option<HashSet<String>>,
     pub dry_run: bool,
@@ -249,7 +252,7 @@ impl ArchiveConfig {
             expiration_date,
             concurrency: LOAD_FILE_CONCURRENCY,
             store_concurrency: RESTORE_RFENGINE_CONCURRENCY,
-            skip_no_meta_days: 0,
+            skip_no_meta_days: SkipNoMetaDays::default(),
             skip_shards: None,
             skip_keyspace_names: None,
             dry_run: true,
@@ -268,21 +271,323 @@ impl ArchiveConfig {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SkipNoMetaDays {
+    Auto,
+    FirstDays(usize),
+}
+
+impl Default for SkipNoMetaDays {
+    fn default() -> Self {
+        Self::FirstDays(0)
+    }
+}
+
+impl fmt::Display for SkipNoMetaDays {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => write!(f, "auto"),
+            Self::FirstDays(days) => write!(f, "{days}"),
+        }
+    }
+}
+
+impl FromStr for SkipNoMetaDays {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        if s.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        s.parse::<usize>()
+            .map(Self::FirstDays)
+            .map_err(|e| format!("invalid skip-no-meta-days {s:?}: {e}"))
+    }
+}
+
+impl Serialize for SkipNoMetaDays {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Auto => serializer.serialize_str("auto"),
+            Self::FirstDays(days) => serializer.serialize_u64(*days as u64),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SkipNoMetaDays {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct SkipNoMetaDaysVisitor;
+
+        impl serde::de::Visitor<'_> for SkipNoMetaDaysVisitor {
+            type Value = SkipNoMetaDays;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a non-negative integer or \"auto\"")
+            }
+
+            fn visit_u64<E>(self, value: u64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                usize::try_from(value)
+                    .map(SkipNoMetaDays::FirstDays)
+                    .map_err(|_| E::custom(format!("{value} does not fit in usize")))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                if value < 0 {
+                    return Err(E::custom("skip-no-meta-days cannot be negative"));
+                }
+                self.visit_u64(value as u64)
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                value.parse().map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_any(SkipNoMetaDaysVisitor)
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct ArchiveBackup {
     pub date: NaiveDate,
+    pub backup_name: String,
     pub meta_data: Bytes,
     /// Maps file_id -> (file_type, estimated_size).
     pub files: HashMap<u64, (FileType, u64)>,
 }
 
 impl ArchiveBackup {
-    pub fn new(date: NaiveDate, meta_data: Bytes, files: HashMap<u64, (FileType, u64)>) -> Self {
+    pub fn new(
+        date: NaiveDate,
+        backup_name: String,
+        meta_data: Bytes,
+        files: HashMap<u64, (FileType, u64)>,
+    ) -> Self {
         Self {
             date,
+            backup_name,
             meta_data,
             files,
         }
+    }
+}
+
+struct ArchiveState {
+    current_date: NaiveDate,
+    end_date: NaiveDate,
+    skip_no_meta_days: SkipNoMetaDays,
+    skip_once: Option<i64>,
+    previous_backup: Option<ArchiveBackup>,
+    done: bool,
+}
+
+impl ArchiveState {
+    fn init_from_dfs(
+        config: &ArchiveConfig,
+        dfs: &dyn Dfs,
+        begin_archive_date: NaiveDate,
+        end_archive_date: NaiveDate,
+    ) -> Result<Self> {
+        let current_date = match get_latest_archive_date(dfs, &begin_archive_date) {
+            Ok(latest_archive_date) => latest_archive_date
+                .checked_add_days(chrono::Days::new(1))
+                .unwrap(),
+            Err(Error::DfsError(e)) => return Err(Error::DfsError(e)),
+            Err(e) => {
+                warn!(
+                    "failed to get latest archive date from date {}, err {}",
+                    begin_archive_date,
+                    e.to_string()
+                );
+                let runtime = dfs.get_runtime();
+                let (backups, _) = runtime.block_on(get_all_incremental_backups(
+                    dfs,
+                    &begin_archive_date,
+                    None,
+                    1,
+                ))?;
+                if backups.is_empty() {
+                    return Err(Error::ArchiveError(format!(
+                        "failed to get first backup meta from {}",
+                        begin_archive_date,
+                    )));
+                }
+                let backup_file = backups.first().unwrap();
+                let first_backup_date = backup_file.created_at().date_naive();
+                begin_archive_date.max(first_backup_date)
+            }
+        };
+        Self::new(
+            config.skip_no_meta_days,
+            dfs,
+            current_date,
+            end_archive_date,
+        )
+    }
+
+    fn new(
+        skip_no_meta_days: SkipNoMetaDays,
+        dfs: &dyn Dfs,
+        current_date: NaiveDate,
+        end_date: NaiveDate,
+    ) -> Result<Self> {
+        let skip_once = match skip_no_meta_days {
+            SkipNoMetaDays::FirstDays(days) if days > 0 => Some(days as i64),
+            _ => None,
+        };
+        let mut state = Self {
+            current_date,
+            end_date,
+            skip_no_meta_days,
+            skip_once,
+            previous_backup: None,
+            done: false,
+        };
+        if state.current_date <= state.end_date {
+            state.current_date = state
+                .next_archive_backup_date(dfs, current_date)?
+                .ok_or_else(|| {
+                    Error::ArchiveError(format!(
+                        "failed to get first backup meta from {current_date}"
+                    ))
+                })?;
+        }
+        Ok(state)
+    }
+
+    fn should_continue(&self) -> bool {
+        !self.done
+            && (self.current_date <= self.end_date
+                || matches!(
+                    (&self.skip_no_meta_days, &self.previous_backup),
+                    (SkipNoMetaDays::Auto, Some(previous)) if previous.date <= self.end_date
+                ))
+    }
+
+    fn get_next_archive_backup(
+        dfs: &dyn Dfs,
+        start_date: &NaiveDate,
+    ) -> Result<Option<IncrementalBackupFile>> {
+        let runtime = dfs.get_runtime();
+        let (backups, _) =
+            runtime.block_on(get_all_incremental_backups(dfs, start_date, None, 1))?;
+        Ok(backups.into_iter().next())
+    }
+
+    fn next_archive_backup_date(
+        &self,
+        dfs: &dyn Dfs,
+        start_date: NaiveDate,
+    ) -> Result<Option<NaiveDate>> {
+        match self.skip_no_meta_days {
+            SkipNoMetaDays::Auto => {
+                let Some(next_backup) = Self::get_next_archive_backup(dfs, &start_date)? else {
+                    return Ok(None);
+                };
+                let next_backup_date = next_backup.created_at().date_naive();
+                if next_backup_date > start_date {
+                    if let Some(previous_backup) = &self.previous_backup {
+                        info!(
+                            "skip days without meta to get target backup meta";
+                            "backup" => previous_backup.backup_name.as_str(),
+                            "target_backup" => next_backup.name(),
+                            "backup_date" => %previous_backup.date,
+                            "target_date" => %next_backup_date,
+                        );
+                    } else {
+                        info!(
+                            "skip days without meta to get first backup meta";
+                            "target_backup" => next_backup.name(),
+                            "start_date" => %start_date,
+                            "target_date" => %next_backup_date,
+                        );
+                    }
+                }
+                Ok(Some(next_backup_date))
+            }
+            SkipNoMetaDays::FirstDays(_) => Ok(Some(start_date)),
+        }
+    }
+
+    fn should_archive_previous_backup(&self, old_date: NaiveDate, new_date: NaiveDate) -> bool {
+        match self.skip_no_meta_days {
+            SkipNoMetaDays::Auto => old_date < new_date,
+            SkipNoMetaDays::FirstDays(days) => {
+                old_date
+                    .checked_add_days(chrono::Days::new(1))
+                    .unwrap()
+                    .eq(&new_date)
+                    || old_date
+                        .checked_add_days(chrono::Days::new(days as u64 + 1))
+                        .unwrap()
+                        .eq(&new_date)
+            }
+        }
+    }
+
+    fn advance<F>(&mut self, dfs: &dyn Dfs, archive_current_backup: F) -> Result<bool>
+    where
+        F: FnOnce(NaiveDate, Option<ArchiveBackup>) -> Result<ArchiveBackup>,
+    {
+        if !self.should_continue() {
+            return Ok(false);
+        }
+
+        let backup_date = self.current_date;
+        if let Some(previous_backup) = &self.previous_backup {
+            if !self.should_archive_previous_backup(previous_backup.date, backup_date) {
+                return Err(Error::ArchiveError(format!(
+                    "old backup {} is not {}'s last day",
+                    previous_backup.date, backup_date,
+                )));
+            }
+        }
+
+        let archive_backup = archive_current_backup(backup_date, self.previous_backup.take())?;
+        let archive_date = archive_backup.date;
+        self.previous_backup = Some(archive_backup);
+        if archive_date > self.end_date {
+            self.done = true;
+            return Ok(true);
+        }
+        if let Some(skip_no_meta_days) = self.skip_once.take() {
+            self.current_date = archive_date
+                .checked_add_days(chrono::Days::new(skip_no_meta_days as u64 + 1))
+                .unwrap();
+            warn!(
+                "skip {} days without meta to get backup meta on {}",
+                skip_no_meta_days, self.current_date
+            );
+            return Ok(true);
+        }
+        let next_date = archive_date.checked_add_days(chrono::Days::new(1)).unwrap();
+        let Some(next_backup_date) = self.next_archive_backup_date(dfs, next_date)? else {
+            if archive_date < self.end_date {
+                return Err(Error::ArchiveError(format!(
+                    "failed to get next backup meta after {}",
+                    self.previous_backup.as_ref().unwrap().backup_name
+                )));
+            }
+            self.done = true;
+            return Ok(true);
+        };
+        self.current_date = next_backup_date;
+        Ok(true)
     }
 }
 
@@ -335,72 +640,31 @@ pub fn archive_cluster_backup(
         None
     };
 
-    let mut backup_date = match get_latest_archive_date(dfs.as_ref(), &begin_archive_date) {
-        Ok(latest_archive_date) => latest_archive_date
-            .checked_add_days(chrono::Days::new(1))
-            .unwrap(),
-        Err(Error::DfsError(e)) => return Err(Error::DfsError(e)),
-        Err(e) => {
-            warn!(
-                "failed to get latest archive date from date {}, err {}",
-                begin_archive_date,
-                e.to_string()
-            );
-            let runtime = dfs.get_runtime();
-            let (backups, _) = runtime.block_on(get_all_incremental_backups(
-                dfs.as_ref(),
-                &begin_archive_date,
-                None,
-                1,
-            ))?;
-            if backups.is_empty() {
-                return Err(Error::ArchiveError(format!(
-                    "failed to get first backup meta from {}",
-                    begin_archive_date,
-                )));
-            }
-            let backup_file = backups.first().unwrap();
-            let first_backup_date = backup_file.created_at().date_naive();
-            begin_archive_date.max(first_backup_date)
-        }
-    };
+    let mut state =
+        ArchiveState::init_from_dfs(&config, dfs.as_ref(), begin_archive_date, end_archive_date)?;
 
     info!(
         "archive from date {} to end date {}",
-        backup_date, end_archive_date,
+        state.current_date, state.end_date,
     );
 
     let path = PathBuf::from(&config.data_dir).join("stores");
-    let mut old: Option<ArchiveBackup> = None;
-    let mut skip_once: Option<i64> = None;
-    if config.skip_no_meta_days > 0 {
-        skip_once = Some(config.skip_no_meta_days as i64)
-    }
     loop {
-        if backup_date > end_archive_date {
+        if !state.advance(dfs.as_ref(), |backup_date, old| {
+            remove_dir_if_exists(&path).unwrap();
+            archive_backup_files(
+                config.clone(),
+                pd_client.clone(),
+                dfs.clone(),
+                cluster_id,
+                path.clone(),
+                backup_date,
+                skip_keyspace_ids.clone(),
+                old,
+            )
+        })? {
             break;
         }
-        remove_dir_if_exists(&path).unwrap();
-        let new = archive_backup_files(
-            config.clone(),
-            pd_client.clone(),
-            dfs.clone(),
-            cluster_id,
-            path.clone(),
-            backup_date,
-            skip_keyspace_ids.clone(),
-            old,
-        )?;
-        old = Some(new);
-        if let Some(skip_no_meta_days) = skip_once.take() {
-            backup_date += chrono::Duration::days(skip_no_meta_days + 1);
-            warn!(
-                "skip {} days without meta to get backup meta on {}",
-                skip_no_meta_days, backup_date
-            );
-            continue;
-        }
-        backup_date += chrono::Duration::days(1);
     }
     let _ = remove_dir_if_exists(&path);
     Ok(())
@@ -442,7 +706,7 @@ fn archive_backup_files(
         pd_client.clone(),
         dfs.clone(),
         cluster_id,
-        file_name,
+        file_name.clone(),
         cluster_backup,
         config.skip_shards.clone(),
         skip_keyspace_ids,
@@ -450,26 +714,14 @@ fn archive_backup_files(
         config.security.clone(),
     )?;
     if let Some(old_archive_backup) = old {
-        if old_archive_backup
-            .date
-            .checked_add_days(chrono::Days::new(1))
-            .unwrap()
-            .eq(&backup_date)
-            || old_archive_backup
-                .date
-                .checked_add_days(chrono::Days::new(config.skip_no_meta_days as u64 + 1))
-                .unwrap()
-                .eq(&backup_date)
-        {
-            write_archive_packages_and_index(config, &pd_client, dfs, old_archive_backup, &files)?
-        } else {
-            return Err(Error::ArchiveError(format!(
-                "old backup {} is not {}'s last day",
-                old_archive_backup.date, backup_date,
-            )));
-        }
+        write_archive_packages_and_index(config, &pd_client, dfs, old_archive_backup, &files)?
     }
-    Ok(ArchiveBackup::new(backup_date, meta_file_data, files))
+    Ok(ArchiveBackup::new(
+        back_file.created_at().date_naive(),
+        file_name,
+        meta_file_data,
+        files,
+    ))
 }
 
 fn write_archive_packages_and_index(
@@ -1809,6 +2061,134 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_skip_no_meta_days_parse() {
+        assert_eq!("auto".parse(), Ok(SkipNoMetaDays::Auto));
+        assert_eq!("AUTO".parse(), Ok(SkipNoMetaDays::Auto));
+        assert_eq!("3".parse(), Ok(SkipNoMetaDays::FirstDays(3)));
+        "invalid".parse::<SkipNoMetaDays>().unwrap_err();
+    }
+
+    #[test]
+    fn test_should_archive_previous_backup_with_auto_gap() {
+        let old_date = chrono::Utc::now().date_naive();
+        let next_date = old_date.checked_add_days(chrono::Days::new(1)).unwrap();
+        let gap_date = old_date.checked_add_days(chrono::Days::new(3)).unwrap();
+        let state = |skip_no_meta_days| ArchiveState {
+            current_date: old_date,
+            end_date: gap_date,
+            skip_no_meta_days,
+            skip_once: None,
+            previous_backup: None,
+            done: false,
+        };
+
+        assert!(state(SkipNoMetaDays::Auto).should_archive_previous_backup(old_date, gap_date));
+        assert!(
+            state(SkipNoMetaDays::FirstDays(2)).should_archive_previous_backup(old_date, gap_date)
+        );
+        assert!(
+            state(SkipNoMetaDays::FirstDays(0)).should_archive_previous_backup(old_date, next_date)
+        );
+        assert!(
+            !state(SkipNoMetaDays::FirstDays(0)).should_archive_previous_backup(old_date, gap_date)
+        );
+        assert!(!state(SkipNoMetaDays::Auto).should_archive_previous_backup(old_date, old_date));
+    }
+
+    #[test]
+    fn test_archive_state_advances_by_skip_mode() {
+        test_util::init_log_for_test();
+
+        let (_temp_dir, mut oss, dfs_config) =
+            prepare_dfs("test_archive_state_advances_by_skip_mode_");
+        let dfs = new_dfs_from_config(dfs_config);
+        let first_date = chrono::Utc::now().date_naive() - chrono::Duration::days(4);
+        let gap_date = first_date.checked_add_days(chrono::Days::new(1)).unwrap();
+        let target_date = first_date.checked_add_days(chrono::Days::new(3)).unwrap();
+        let target_backup = put_incremental_backup(&dfs, target_date, 2);
+        let first_backup = put_incremental_backup(&dfs, first_date, 1);
+        let first_archive = ArchiveBackup::new(
+            first_date,
+            first_backup.name().to_string(),
+            Bytes::new(),
+            HashMap::default(),
+        );
+        let target_archive = ArchiveBackup::new(
+            target_date,
+            target_backup.name().to_string(),
+            Bytes::new(),
+            HashMap::default(),
+        );
+
+        let mut auto_state =
+            ArchiveState::new(SkipNoMetaDays::Auto, dfs.as_ref(), first_date, gap_date).unwrap();
+        assert_eq!(auto_state.current_date, first_date);
+        auto_state
+            .advance(dfs.as_ref(), |backup_date, previous_backup| {
+                assert_eq!(backup_date, first_date);
+                assert!(previous_backup.is_none());
+                Ok(first_archive.clone())
+            })
+            .unwrap();
+        assert_eq!(auto_state.current_date, target_date);
+        assert!(auto_state.should_continue());
+        auto_state
+            .advance(dfs.as_ref(), |backup_date, previous_backup| {
+                assert_eq!(backup_date, target_date);
+                assert_eq!(previous_backup.unwrap().date, first_date);
+                Ok(target_archive.clone())
+            })
+            .unwrap();
+        assert!(!auto_state.should_continue());
+
+        let mut caught_up_state =
+            ArchiveState::new(SkipNoMetaDays::Auto, dfs.as_ref(), target_date, target_date)
+                .unwrap();
+        caught_up_state
+            .advance(dfs.as_ref(), |backup_date, previous_backup| {
+                assert_eq!(backup_date, target_date);
+                assert!(previous_backup.is_none());
+                Ok(target_archive.clone())
+            })
+            .unwrap();
+        assert!(!caught_up_state.should_continue());
+
+        let mut missing_next_state = ArchiveState::new(
+            SkipNoMetaDays::Auto,
+            dfs.as_ref(),
+            target_date,
+            target_date.checked_add_days(chrono::Days::new(1)).unwrap(),
+        )
+        .unwrap();
+        let err = missing_next_state
+            .advance(dfs.as_ref(), |backup_date, previous_backup| {
+                assert_eq!(backup_date, target_date);
+                assert!(previous_backup.is_none());
+                Ok(target_archive)
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("failed to get next backup meta"));
+
+        let mut fixed_state = ArchiveState::new(
+            SkipNoMetaDays::FirstDays(2),
+            dfs.as_ref(),
+            first_date,
+            target_date,
+        )
+        .unwrap();
+        fixed_state
+            .advance(dfs.as_ref(), |backup_date, previous_backup| {
+                assert_eq!(backup_date, first_date);
+                assert!(previous_backup.is_none());
+                Ok(first_archive)
+            })
+            .unwrap();
+        assert_eq!(fixed_state.current_date, target_date);
+
+        oss.shutdown();
+    }
+
+    #[test]
     fn test_archive_writer() {
         test_util::init_log_for_test();
 
@@ -2132,5 +2512,21 @@ mod tests {
 
     fn get_file_type(file_id: u64) -> FileType {
         FileType::from_u8(file_id as u8 % 6).unwrap()
+    }
+
+    fn put_incremental_backup(
+        dfs: &Arc<dyn Dfs>,
+        date: NaiveDate,
+        hour: u32,
+    ) -> IncrementalBackupFile {
+        let datetime = date.and_hms_opt(hour, 0, 0).unwrap();
+        let backup = IncrementalBackupFile::from_datetime(
+            chrono::DateTime::<chrono::Utc>::from_utc(datetime, chrono::Utc),
+        );
+        let key = backup.full_path(&dfs.get_prefix());
+        dfs.get_runtime()
+            .block_on(dfs.put_object(key.clone(), Bytes::new(), key.clone()))
+            .unwrap();
+        backup
     }
 }
