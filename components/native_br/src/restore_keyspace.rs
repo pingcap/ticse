@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::ActiveLayout;
+use api_version::{ActiveLayout, KeyspaceId, KeyspaceIdentity, NamespaceId};
 use bytes::Bytes;
 use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, KeyspaceEncryptionConfig, MasterKey,
@@ -107,6 +107,67 @@ const PACKED_STORE_ID: u64 = 0;
 const PACKED_PEER_ID: u64 = 0;
 
 pub const RESTORE_RFENGINE_CONCURRENCY: usize = 3;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct RestoreKeyspaceIdentity {
+    pub namespace_id: u32,
+    pub keyspace_id: u32,
+}
+
+impl RestoreKeyspaceIdentity {
+    pub fn new(namespace_id: u32, keyspace_id: u32) -> Result<Self> {
+        let _ = checked_keyspace_id(keyspace_id)?;
+        Ok(Self {
+            namespace_id,
+            keyspace_id,
+        })
+    }
+
+    pub fn from_keyspace_id(keyspace_id: u32) -> Result<Self> {
+        let identity = KeyspaceIdentity::from_keyspace_id(keyspace_id).map_err(|err| {
+            Error::Other(box_err!(
+                "invalid keyspace id {} for restore identity: {}",
+                keyspace_id,
+                err
+            ))
+        })?;
+        Ok(Self {
+            namespace_id: identity.namespace_id().get(),
+            keyspace_id: identity.keyspace_id().get(),
+        })
+    }
+
+    fn to_layout_identity(self) -> Result<KeyspaceIdentity> {
+        Ok(KeyspaceIdentity::new(
+            NamespaceId::new(self.namespace_id),
+            checked_keyspace_id(self.keyspace_id)?,
+        ))
+    }
+
+    fn is_default_keyspace(self) -> Result<bool> {
+        Ok(self.to_layout_identity()?.is_default_keyspace())
+    }
+}
+
+fn checked_keyspace_id(keyspace_id: u32) -> Result<KeyspaceId> {
+    KeyspaceId::new(keyspace_id).map_err(|err| {
+        Error::Other(box_err!(
+            "invalid restore keyspace id {}: {}",
+            keyspace_id,
+            err
+        ))
+    })
+}
+
+impl fmt::Display for RestoreKeyspaceIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.namespace_id == 0 {
+            write!(f, "{}", self.keyspace_id)
+        } else {
+            write!(f, "{}/{}", self.namespace_id, self.keyspace_id)
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct RestoredKeyspace {
@@ -208,15 +269,50 @@ pub fn restore_keyspace_with_cfg(
         step!("Removed keyspace {keyspace_name} tiflash replica");
         keyspace_id
     };
-    restore_keyspace(
-        keyspace_id,
-        target_keyspace_id,
+    restore_keyspace_with_identity(
+        RestoreKeyspaceIdentity::from_keyspace_id(keyspace_id)?,
+        RestoreKeyspaceIdentity::from_keyspace_id(target_keyspace_id)?,
         backup_name,
         working_path,
         dfs,
         config,
         pd_client,
         Some(pd_control),
+        runtime,
+        truncate_ts,
+        master_key,
+        reporter,
+        object_cache,
+        limiter,
+        rfengine_cache,
+    )
+}
+
+pub fn restore_keyspace_with_identity_cfg(
+    config: RestoreConfig,
+    source_identity: RestoreKeyspaceIdentity,
+    target_identity: RestoreKeyspaceIdentity,
+    backup_name: &str,
+    working_path: Option<PathBuf>,
+    dfs: Arc<dyn Dfs>,
+    pd_client: Arc<dyn PdClient>,
+    runtime: &Runtime,
+    truncate_ts: Option<u64>,
+    master_key: Option<MasterKey>,
+    reporter: Arc<dyn ReportRestoreStepTrait>,
+    object_cache: Option<ObjectCache>,
+    limiter: Option<Arc<ThroughputLimiter>>,
+    rfengine_cache: Option<RfEngineCache>,
+) -> Result<RestoredKeyspace> {
+    restore_keyspace_with_identity(
+        source_identity,
+        target_identity,
+        backup_name,
+        working_path,
+        dfs,
+        config,
+        pd_client,
+        None,
         runtime,
         truncate_ts,
         master_key,
@@ -350,16 +446,49 @@ pub fn restore_keyspace(
     limiter: Option<Arc<ThroughputLimiter>>,
     rfengine_cache: Option<RfEngineCache>,
 ) -> Result<RestoredKeyspace> {
-    let keyspace_tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
+    restore_keyspace_with_identity(
+        RestoreKeyspaceIdentity::from_keyspace_id(keyspace_id)?,
+        RestoreKeyspaceIdentity::from_keyspace_id(target_keyspace_id)?,
+        backup_name,
+        working_path,
+        dfs,
+        config,
+        pd_client,
+        pd_control,
+        runtime,
+        truncate_ts,
+        master_key,
+        reporter,
+        object_cache,
+        limiter,
+        rfengine_cache,
+    )
+}
 
-    let inplace_restore = target_keyspace_id == keyspace_id;
+pub fn restore_keyspace_with_identity(
+    source_identity: RestoreKeyspaceIdentity,
+    target_identity: RestoreKeyspaceIdentity,
+    backup_name: &str,
+    working_path: Option<PathBuf>,
+    dfs: Arc<dyn Dfs>,
+    config: RestoreConfig,
+    pd_client: Arc<dyn PdClient>,
+    pd_control: Option<PdControl>,
+    runtime: &Runtime,
+    truncate_ts: Option<u64>,
+    master_key: Option<MasterKey>,
+    reporter: Arc<dyn ReportRestoreStepTrait>,
+    object_cache: Option<ObjectCache>,
+    limiter: Option<Arc<ThroughputLimiter>>,
+    rfengine_cache: Option<RfEngineCache>,
+) -> Result<RestoredKeyspace> {
+    let keyspace_id = source_identity.keyspace_id;
+    let target_keyspace_id = target_identity.keyspace_id;
+    let keyspace_tag = make_keyspace_identity_tag(source_identity, target_identity);
+
+    let inplace_restore = target_identity == source_identity;
     if !inplace_restore
-        && (api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
-            .expect("keyspace id must fit in 24 bits")
-            .is_default_keyspace()
-            || api_version::KeyspaceIdentity::from_keyspace_id(target_keyspace_id)
-                .expect("keyspace id must fit in 24 bits")
-                .is_default_keyspace())
+        && (source_identity.is_default_keyspace()? || target_identity.is_default_keyspace()?)
     {
         error!(
             "{} restore other keyspace from/to default keyspace",
@@ -377,14 +506,10 @@ pub fn restore_keyspace(
         }
     };
 
-    let (keyspace_start, keyspace_end) = ActiveLayout::keyspace_range(
-        api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
-            .expect("keyspace id must fit in 24 bits"),
-    );
-    let (target_keyspace_start, target_keyspace_end) = ActiveLayout::keyspace_range(
-        api_version::KeyspaceIdentity::from_keyspace_id(target_keyspace_id)
-            .expect("keyspace id must fit in 24 bits"),
-    );
+    let (keyspace_start, keyspace_end) =
+        ActiveLayout::keyspace_range(source_identity.to_layout_identity()?);
+    let (target_keyspace_start, target_keyspace_end) =
+        ActiveLayout::keyspace_range(target_identity.to_layout_identity()?);
 
     reporter.report_step(RestoreStep::LoadBackupMeta);
     if config.restore_packed_backup {
@@ -445,6 +570,8 @@ pub fn restore_keyspace(
         restore_conf: config.clone(),
         keyspace_id,
         target_keyspace_id,
+        keyspace_identity: source_identity,
+        target_keyspace_identity: target_identity,
         truncate_ts,
         archiving: false,
         archive_reader,
@@ -517,10 +644,8 @@ pub fn prepare_and_restore_cluster(
         cluster.truncate_ts
     );
 
-    let (target_keyspace_start, target_keyspace_end) = ActiveLayout::keyspace_range(
-        api_version::KeyspaceIdentity::from_keyspace_id(cluster.target_keyspace_id)
-            .expect("keyspace id must fit in 24 bits"),
-    );
+    let (target_keyspace_start, target_keyspace_end) =
+        ActiveLayout::keyspace_range(cluster.target_keyspace_identity.to_layout_identity()?);
     reporter.report_step(RestoreStep::SplitRegions);
     cluster.pre_split_and_scatter_regions(&config, runtime)?;
 
@@ -779,6 +904,8 @@ pub struct BackupClusterOptions {
     pub rfengine_cache: Option<RfEngineCache>,
     pub keyspace_id: u32,
     pub target_keyspace_id: u32,
+    pub keyspace_identity: RestoreKeyspaceIdentity,
+    pub target_keyspace_identity: RestoreKeyspaceIdentity,
     pub truncate_ts: u64,
     pub archiving: bool,
     pub archive_reader: Option<ArchiveReader>,
@@ -802,6 +929,8 @@ pub struct BackupCluster {
     master_key: MasterKey,
     keyspace_id: u32,
     target_keyspace_id: u32,
+    keyspace_identity: RestoreKeyspaceIdentity,
+    target_keyspace_identity: RestoreKeyspaceIdentity,
     keyspace_start: Vec<u8>,
     keyspace_end: Vec<u8>,
     truncate_ts: u64,
@@ -872,11 +1001,24 @@ fn resolve_master_key(
 
 impl BackupCluster {
     pub fn reset_keyspace(&mut self, keyspace_id: u32, target_keyspace_id: u32) -> Result<()> {
-        let (keyspace_start, keyspace_end) = ActiveLayout::keyspace_range(
-            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
-                .expect("keyspace id must fit in 24 bits"),
-        );
-        self.tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
+        self.reset_keyspace_identity(
+            RestoreKeyspaceIdentity::from_keyspace_id(keyspace_id)?,
+            RestoreKeyspaceIdentity::from_keyspace_id(target_keyspace_id)?,
+        )
+    }
+
+    pub fn reset_keyspace_identity(
+        &mut self,
+        keyspace_identity: RestoreKeyspaceIdentity,
+        target_keyspace_identity: RestoreKeyspaceIdentity,
+    ) -> Result<()> {
+        let (keyspace_start, keyspace_end) =
+            ActiveLayout::keyspace_range(keyspace_identity.to_layout_identity()?);
+        self.tag = make_keyspace_identity_tag(keyspace_identity, target_keyspace_identity);
+        self.keyspace_identity = keyspace_identity;
+        self.target_keyspace_identity = target_keyspace_identity;
+        let keyspace_id = keyspace_identity.keyspace_id;
+        let target_keyspace_id = target_keyspace_identity.keyspace_id;
         self.keyspace_id = keyspace_id;
         self.target_keyspace_id = target_keyspace_id;
         self.keyspace_start = keyspace_start;
@@ -937,6 +1079,10 @@ impl BackupCluster {
             rfengine_cache,
             keyspace_id,
             target_keyspace_id,
+            keyspace_identity: RestoreKeyspaceIdentity::from_keyspace_id(keyspace_id)?,
+            target_keyspace_identity: RestoreKeyspaceIdentity::from_keyspace_id(
+                target_keyspace_id,
+            )?,
             truncate_ts,
             archiving,
             archive_reader,
@@ -959,6 +1105,8 @@ impl BackupCluster {
             rfengine_cache,
             keyspace_id,
             target_keyspace_id,
+            keyspace_identity,
+            target_keyspace_identity,
             truncate_ts,
             archiving,
             archive_reader,
@@ -971,14 +1119,11 @@ impl BackupCluster {
         let (keyspace_start, keyspace_end) = if archiving {
             (Vec::default(), GLOBAL_SHARD_END_KEY.to_vec())
         } else {
-            ActiveLayout::keyspace_range(
-                api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
-                    .expect("keyspace id must fit in 24 bits"),
-            )
+            ActiveLayout::keyspace_range(keyspace_identity.to_layout_identity()?)
         };
         let security_conf = restore_conf.security.clone();
         let master_key = resolve_master_key(&dfs, &security_conf, injected_master_key)?;
-        let tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
+        let tag = make_keyspace_identity_tag(keyspace_identity, target_keyspace_identity);
         let mut cluster = Self {
             tag: tag.clone(),
             path,
@@ -989,6 +1134,8 @@ impl BackupCluster {
             master_key,
             keyspace_id,
             target_keyspace_id,
+            keyspace_identity,
+            target_keyspace_identity,
             keyspace_start,
             keyspace_end,
             truncate_ts,
@@ -1174,11 +1321,13 @@ impl BackupCluster {
         truncate_ts: u64,
         master_key: Option<MasterKey>,
     ) -> Result<Self> {
-        let (keyspace_start, keyspace_end) = ActiveLayout::keyspace_range(
-            api_version::KeyspaceIdentity::from_keyspace_id(packed_backup.keyspace_id)
-                .expect("keyspace id must fit in 24 bits"),
-        );
-        let tag = make_keyspace_tag(packed_backup.keyspace_id, target_keyspace_id);
+        let keyspace_identity =
+            RestoreKeyspaceIdentity::from_keyspace_id(packed_backup.keyspace_id)?;
+        let target_keyspace_identity =
+            RestoreKeyspaceIdentity::from_keyspace_id(target_keyspace_id)?;
+        let (keyspace_start, keyspace_end) =
+            ActiveLayout::keyspace_range(keyspace_identity.to_layout_identity()?);
+        let tag = make_keyspace_identity_tag(keyspace_identity, target_keyspace_identity);
         let security_conf = restore_conf.security.clone();
         let master_key = resolve_master_key(&dfs, &security_conf, master_key)?;
         let mut cluster = Self {
@@ -1191,6 +1340,8 @@ impl BackupCluster {
             master_key,
             keyspace_id: packed_backup.keyspace_id,
             target_keyspace_id,
+            keyspace_identity,
+            target_keyspace_identity,
             keyspace_start,
             keyspace_end,
             truncate_ts,
@@ -2607,10 +2758,8 @@ impl BackupCluster {
         config: &RestoreConfig,
         runtime: &Runtime,
     ) -> Result<()> {
-        let (target_keyspace_start, target_keyspace_end) = ActiveLayout::keyspace_range(
-            api_version::KeyspaceIdentity::from_keyspace_id(self.target_keyspace_id)
-                .expect("keyspace id must fit in 24 bits"),
-        );
+        let (target_keyspace_start, target_keyspace_end) =
+            ActiveLayout::keyspace_range(self.target_keyspace_identity.to_layout_identity()?);
         let target_regions = runtime.block_on(get_target_regions_with_retry(
             self.pd_client.as_ref(),
             &target_keyspace_start,
@@ -2951,13 +3100,14 @@ impl BackupCluster {
 
     fn target_inner_key_off(&self) -> usize {
         ActiveLayout::keyspace_prefix_len(
-            api_version::KeyspaceIdentity::from_keyspace_id(self.target_keyspace_id)
-                .expect("keyspace id must fit in 24 bits"),
+            self.target_keyspace_identity
+                .to_layout_identity()
+                .expect("keyspace identity must be valid"),
         )
     }
 
     fn is_inplace_restore(&self) -> bool {
-        self.keyspace_id == self.target_keyspace_id
+        self.keyspace_identity == self.target_keyspace_identity
     }
 
     fn get_keyspace_exported_encryption_key(&self) -> Option<Vec<u8>> {
@@ -3612,8 +3762,11 @@ fn estimate_snapshot_size(
     (snapshots_size, need_calibrate)
 }
 
-fn make_keyspace_tag(source_keyspace_id: u32, target_keyspace_id: u32) -> String {
-    format!("{}->{}", source_keyspace_id, target_keyspace_id)
+fn make_keyspace_identity_tag(
+    source_identity: RestoreKeyspaceIdentity,
+    target_identity: RestoreKeyspaceIdentity,
+) -> String {
+    format!("{source_identity}->{target_identity}")
 }
 
 struct PeerPreprocessor {
