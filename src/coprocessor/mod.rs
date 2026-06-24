@@ -42,6 +42,7 @@ mod tracker;
 
 use std::{ops::Deref, sync::Arc};
 
+use api_version::ActiveLayout;
 use async_trait::async_trait;
 pub use checksum::checksum_crc64_xor;
 pub use endpoint::{
@@ -68,6 +69,15 @@ pub const REQ_TYPE_CHECKSUM: i64 = 105;
 pub const REQ_TYPE_DB9_DAG: i64 = 10001;
 
 pub const REQ_FLAG_TIDB_SYSSESSION: u64 = 2048;
+
+pub(crate) fn effective_keyspace_id_from_context(ctx: &kvrpcpb::Context) -> u32 {
+    if ctx.get_api_version() == kvrpcpb::ApiVersion::V3 {
+        if let Ok(identity) = ActiveLayout::identity_from_context(ctx) {
+            return identity.keyspace_id().get();
+        }
+    }
+    ctx.get_keyspace_id()
+}
 
 type HandlerStreamStepResult = Result<(Option<coppb::Response>, bool)>;
 

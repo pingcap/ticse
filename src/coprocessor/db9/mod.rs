@@ -221,6 +221,7 @@ where
     scanner_snap: Option<S>,
     row_fetch_snap: Option<S>,
     req_ctx: ReqContext,
+    api_v3_txn_prefix: Option<Vec<u8>>,
     row_fetch_store: Option<CloudStore<S>>,
     scanner: Option<RangesScanner<TikvStorage<CloudStore<S>>, ApiV1>>,
     exec_stats: Db9ExecStats,
@@ -249,6 +250,7 @@ where
             scanner_snap: Some(snap.clone()),
             row_fetch_snap: Some(snap),
             req_ctx: req_ctx.clone(),
+            api_v3_txn_prefix: api_v3_txn_prefix_from_context(&req_ctx.context),
             row_fetch_store: None,
             scanner: None,
             exec_stats: Db9ExecStats::default(),
@@ -624,6 +626,15 @@ fn encode_snapshot_scoped_txn_raw_key(snapshot_start_key: &[u8], raw_key: &[u8])
     }
 }
 
+fn api_v3_txn_prefix_from_context(ctx: &kvrpcpb::Context) -> Option<Vec<u8>> {
+    if ctx.get_api_version() != kvrpcpb::ApiVersion::V3 {
+        return None;
+    }
+    ActiveLayout::identity_from_context(ctx)
+        .ok()
+        .map(ActiveLayout::txn_keyspace_prefix)
+}
+
 fn encode_index_key_prefix(db_id: u64, table_id: u64, index_id: u64) -> Vec<u8> {
     let mut key = encode_database_data_prefix(db_id);
     key.extend_from_slice(DB9_TABLE_INDEX_PREFIX);
@@ -834,6 +845,33 @@ fn snapshot_scoped_txn_raw_key_leaves_unprefixed_snapshots_unchanged() {
     let scoped = encode_snapshot_scoped_txn_raw_key(b"", &raw_key);
 
     assert_eq!(scoped, raw_key);
+}
+
+#[cfg(test)]
+#[test]
+fn visible_scanned_key_strips_explicit_api_v3_prefix() {
+    let prefix = [b'x', 0, 0, 0, 81, 0, 0, 12];
+    let mut scanned_key = prefix.to_vec();
+    scanned_key.extend_from_slice(b"d_user_key");
+
+    assert_eq!(
+        visible_scanned_key_with_prefix(&scanned_key, Some(&prefix)),
+        b"d_user_key"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn visible_scanned_key_keeps_other_api_v3_keyspace_physical() {
+    let expected_prefix = [b'x', 0, 0, 0, 81, 0, 0, 12];
+    let other_prefix = [b'x', 0, 0, 0, 81, 0, 0, 13];
+    let mut scanned_key = other_prefix.to_vec();
+    scanned_key.extend_from_slice(b"d_user_key");
+
+    assert_eq!(
+        visible_scanned_key_with_prefix(&scanned_key, Some(&expected_prefix)),
+        scanned_key.as_slice()
+    );
 }
 
 #[cfg(test)]
@@ -1405,6 +1443,20 @@ fn scan_key_matches_prefix(expected_prefix: &[u8], scanned_key: &[u8]) -> bool {
 }
 
 fn visible_scanned_key(scanned_key: &[u8]) -> &[u8] {
+    visible_scanned_key_with_prefix(scanned_key, None)
+}
+
+fn visible_scanned_key_with_prefix<'a>(
+    scanned_key: &'a [u8],
+    expected_prefix: Option<&[u8]>,
+) -> &'a [u8] {
+    if let Some(prefix) = expected_prefix {
+        return if scanned_key.starts_with(prefix) {
+            &scanned_key[prefix.len()..]
+        } else {
+            scanned_key
+        };
+    }
     if let Some(prefix) = ActiveLayout::get_keyspace_prefix(scanned_key) {
         &scanned_key[prefix.len()..]
     } else {
@@ -2010,8 +2062,10 @@ where
             let kv_bytes = kv.key().len().saturating_add(kv.value().len());
             let mut batch_bytes = kv_bytes;
             self.exec_stats.read_bytes = self.exec_stats.read_bytes.saturating_add(kv_bytes);
+            let visible_key =
+                visible_scanned_key_with_prefix(kv.key(), self.api_v3_txn_prefix.as_deref());
 
-            if !scan_key_matches_prefix(&self.scan_prefix, kv.key()) {
+            if !scan_key_matches_prefix(&self.scan_prefix, visible_key) {
                 apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
                 continue;
             }
@@ -2022,7 +2076,9 @@ where
             }
 
             let row_bytes = if uses_index_row_fetch {
-                let row_fetch = self.fetch_row_for_index_entry(kv.key(), kv.value()).await;
+                let row_fetch = self
+                    .fetch_row_for_index_entry(visible_key, kv.value())
+                    .await;
                 let row_bytes = row_fetch?;
                 let stats = out.mut_stats();
                 stats.set_scanned_rows(stats.get_scanned_rows() + 1);
