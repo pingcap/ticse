@@ -694,7 +694,7 @@ pub struct MySqlRng {
 
 impl MySqlRng {
     fn new() -> Self {
-        let current_time = time::get_time();
+        let current_time = tikv_util::time::get_time();
         let nsec = i64::from(current_time.nsec);
         Self::new_with_seed(nsec)
     }

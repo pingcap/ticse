@@ -834,7 +834,7 @@ where
         let props = tikv_util::thread_group::current_properties();
 
         fn is_enable_tick(timer_cnt: u64, interval: u64) -> bool {
-            interval != 0 && timer_cnt % interval == 0
+            interval != 0 && timer_cnt.is_multiple_of(interval)
         }
         let h = std::thread::Builder::new()
             .name(thd_name!("stats-monitor"))
