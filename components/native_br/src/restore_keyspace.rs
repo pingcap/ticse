@@ -1000,6 +1000,24 @@ fn resolve_master_key(
 }
 
 impl BackupCluster {
+    fn should_skip_store_by_keyspace_size(
+        store: &rfenginepb::StoreBackupMeta,
+        keyspace_identity: RestoreKeyspaceIdentity,
+        archiving: bool,
+    ) -> bool {
+        if archiving || store.keyspace_size.is_empty() {
+            return false;
+        }
+        if keyspace_identity.namespace_id != 0 {
+            // Store backup metadata is keyed by the bare keyspace id. In API V3,
+            // a missing entry cannot prove a namespace-scoped keyspace has no data.
+            return false;
+        }
+        !store
+            .keyspace_size
+            .contains_key(&keyspace_identity.keyspace_id)
+    }
+
     pub fn reset_keyspace(&mut self, keyspace_id: u32, target_keyspace_id: u32) -> Result<()> {
         self.reset_keyspace_identity(
             RestoreKeyspaceIdentity::from_keyspace_id(keyspace_id)?,
@@ -1211,10 +1229,7 @@ impl BackupCluster {
 
         for store in &cluster_meta.stores {
             let store_id = store.get_store_id();
-            if !archiving
-                && !store.keyspace_size.is_empty()
-                && !store.keyspace_size.contains_key(&keyspace_id)
-            {
+            if Self::should_skip_store_by_keyspace_size(store, keyspace_identity, archiving) {
                 info!(
                     "Keyspace {} skip store {} which has no data",
                     cluster.tag(),
@@ -4038,6 +4053,33 @@ mod tests {
         expected.resize(32, 11);
 
         assert_eq!(resolved.export(), MasterKey::new(&expected).export());
+    }
+
+    #[test]
+    fn test_apiv3_restore_does_not_skip_store_by_bare_keyspace_size() {
+        let mut store = rfenginepb::StoreBackupMeta::new();
+        store
+            .mut_keyspace_size()
+            .insert(7, rfenginepb::BackupSize::new());
+
+        let legacy_identity = RestoreKeyspaceIdentity::new(0, 42).unwrap();
+        assert!(BackupCluster::should_skip_store_by_keyspace_size(
+            &store,
+            legacy_identity,
+            false
+        ));
+
+        let apiv3_identity = RestoreKeyspaceIdentity::new(81, 42).unwrap();
+        assert!(!BackupCluster::should_skip_store_by_keyspace_size(
+            &store,
+            apiv3_identity,
+            false
+        ));
+        assert!(!BackupCluster::should_skip_store_by_keyspace_size(
+            &store,
+            legacy_identity,
+            true
+        ));
     }
 
     #[test]
