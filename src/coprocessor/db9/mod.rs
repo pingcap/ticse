@@ -5430,7 +5430,7 @@ where
             )?;
             if allow_chunk_boundary
                 && !out.get_rows().is_empty()
-                && self.projected_response_size(&out, &response_size_tracker, &projected_row)
+                && self.projected_response_size(&response_size_tracker, &projected_row)
                     > self.max_resp_size
             {
                 self.pending_projected_row = Some(projected_row);
@@ -5457,11 +5457,10 @@ where
 
     fn projected_response_size(
         &self,
-        out: &Db9SelectResponse,
         response_size_tracker: &Db9ResponseSizeTracker,
         row: &Db9Row,
     ) -> u64 {
-        let mut candidate_stats = out.get_stats().clone();
+        let mut candidate_stats = self.exec_stats.to_wire_stats();
         candidate_stats.set_returned_rows(candidate_stats.get_returned_rows() + 1);
         response_size_tracker.total_size_with_extra_row(&candidate_stats, row)
     }
@@ -5472,7 +5471,7 @@ where
         response_size_tracker: &mut Db9ResponseSizeTracker,
         row: Db9Row,
     ) -> Result<()> {
-        let response_size = self.projected_response_size(out, response_size_tracker, &row);
+        let response_size = self.projected_response_size(response_size_tracker, &row);
         ensure_db9_response_size_within_limit(response_size, self.max_resp_size)?;
         response_size_tracker.add_row(&row);
         out.mut_rows().push(row);
