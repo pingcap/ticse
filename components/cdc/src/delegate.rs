@@ -34,6 +34,7 @@ use kvproto::{
     metapb::{Region, RegionEpoch},
     raft_cmdpb::{AdminCmdType, AdminRequest, AdminResponse, CmdType, PutRequest, Request},
 };
+use log_wrappers::Value as LogValue;
 use raftstore::{
     Error as RaftStoreError,
     coprocessor::{CdcExtra, Cmd, CmdBatch, ObserveHandle, TxnFileCdcRecord},
@@ -430,9 +431,8 @@ impl Delegate {
                     BTreeMapEntry::Vacant(x) => {
                         x.insert(start_ts);
                     }
-                    BTreeMapEntry::Occupied(mut x) => {
+                    BTreeMapEntry::Occupied(x) => {
                         assert_eq!(x.get().ts, start_ts.ts);
-                        x.insert(start_ts);
                     }
                 },
                 PendingLock::Untrack { key, start_ts } => {
@@ -910,6 +910,14 @@ impl Delegate {
                 set_event_row_type(&mut row.v, EventLogType::Prewrite);
                 row.lock_count_modify =
                     self.push_lock(tracking_key, MiniLock::new(lock.ts, lock.txn_source))?;
+                info!("sink_locked_txn_file_rows";
+                    "region_id" => self.region_id,
+                    "key" => LogValue::key(&row.v.key),
+                    "start_ts" => lock.ts,
+                    "op_type" => ?row.v.op_type,
+                    "txn_source" => lock.txn_source,
+                    "lock_count_modify" => row.lock_count_modify,
+                    "tracker" => ?self.lock_tracker);
                 rows_size += row.v.key.len();
                 rows.push(row);
             }
@@ -966,6 +974,14 @@ impl Delegate {
                 row.needs_old_value = Some(TimeStamp::from(value.version).prev());
                 row.lock_count_modify =
                     self.pop_lock(tracking_key, TimeStamp::from(user_meta.start_ts))?;
+                info!("sink_committed_txn_file_rows";
+                    "region_id" => self.region_id,
+                    "key" => LogValue::key(&row.v.key),
+                    "start_ts" => user_meta.start_ts,
+                    "commit_ts" => value.version,
+                    "op_type" => ?row.v.op_type,
+                    "lock_count_modify" => row.lock_count_modify,
+                    "tracker" => ?self.lock_tracker);
                 rows_size += row.v.key.len() + row.v.value.len();
                 rows.push(row);
             }
@@ -1006,6 +1022,12 @@ impl Delegate {
                 // downstream event stream.
                 row.lock_count_modify =
                     self.pop_lock(tracking_key, TimeStamp::from(user_meta.start_ts))?;
+                info!("sink_rollback_txn_file_rows";
+                    "region_id" => self.region_id,
+                    "key" => LogValue::key(&row.v.key),
+                    "start_ts" => user_meta.start_ts,
+                    "lock_count_modify" => row.lock_count_modify,
+                    "tracker" => ?self.lock_tracker);
                 rows_size += row.v.key.len();
                 rows.push(row);
             }
@@ -1234,14 +1256,25 @@ impl Delegate {
                     let lock_heap = downstream.lock_heap.as_mut().unwrap();
                     match lock_heap.entry(v.start_ts.into()) {
                         BTreeMapEntry::Vacant(x) => {
+                            info!("lock_heap";
+                                "region_id" => self.region_id,
+                                "start_ts" => v.start_ts,
+                                "count" => *lock_count_modify);
                             x.insert(*lock_count_modify);
                         }
                         BTreeMapEntry::Occupied(mut x) => {
                             *x.get_mut() += *lock_count_modify;
+                            info!("lock_heap";
+                                "region_id" => self.region_id,
+                                "start_ts" => v.start_ts,
+                                "count" => *x.get(),
+                                "lock_count_modify" => *lock_count_modify);
                             assert!(
                                 *x.get() >= 0,
-                                "lock_count_modify should never be negative, start_ts: {}",
-                                v.start_ts
+                                "lock_count_modify should never be negative, start_ts: {}, key: {}, region_id: {}",
+                                v.start_ts,
+                                LogValue::key(&v.key),
+                                self.region_id
                             );
                             if *x.get() == 0 {
                                 x.remove();
@@ -1323,6 +1356,13 @@ impl Delegate {
                     set_event_row_type(&mut row.v, EventLogType::Committed);
                 }
                 row.lock_count_modify = self.pop_lock(key, start_ts)?;
+                info!("sink_txn_put.write";
+                    "region_id" => self.region_id,
+                    "key" => LogValue::key(&row.v.key),
+                    "start_ts" => start_ts,
+                    "commit_ts" => row.v.commit_ts,
+                    "lock_count_modify" => row.lock_count_modify,
+                    "tracker" => ?self.lock_tracker);
             }
             "lock" => {
                 let lock_type = txn_types::decode_lock_type(put.get_value()).unwrap();
@@ -1358,6 +1398,13 @@ impl Delegate {
                 assert_eq!(row.lock_count_modify, 0);
                 let mini_lock = MiniLock::new(row.v.start_ts, txn_source);
                 row.lock_count_modify = self.push_lock(key, mini_lock)?;
+                info!("sink_txn_put.lock";
+                    "region_id" => self.region_id,
+                    "key" => LogValue::key(&row.v.key),
+                    "start_ts" => row.v.start_ts,
+                    "txn_source" => txn_source,
+                    "lock_count_modify" => row.lock_count_modify,
+                    "tracker" => ?self.lock_tracker);
                 // No need to fetch old_value in next-gen.
                 // let read_old_ts = std::cmp::max(for_update_ts,
                 // row.v.start_ts.into()); row.needs_old_value =
