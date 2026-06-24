@@ -186,6 +186,7 @@ api_version = { workspace = true, features = ["testexport"] }
 cloud_server = { workspace = true, features = ["testexport"] }
 hyper-openssl = { workspace = true }
 kvengine = { workspace = true, features = ["testexport"] }
+matches = { workspace = true }
 panic_hook = { workspace = true }
 reqwest = { workspace = true }
 rstest = { workspace = true }
@@ -433,7 +434,7 @@ tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hot
 aligned-vec = { version = "0.6.1", default-features = true }
 anyhow = { version = "1.0.26", default-features = true }
 arc-swap = { version = "1.7", default-features = true }
-arrow = { version = "13.0", default-features = true }
+arrow = { version = "53.1.0", default-features = true }
 arrow-buffer = { version = "53.1.0", default-features = true }
 async-channel = { version = "1.4", default-features = true }
 async-compression = { version = "0.3.14", features = [
@@ -486,7 +487,7 @@ boolinator = { version = "2.4.0", default-features = true }
 bstr = { version = "0.2.17", default-features = true }
 bytemuck = { version = "1.14.3", default-features = true }
 byteorder = { version = "1.5.0", default-features = true }
-bytes = { version = "1.10.1", default-features = true }
+bytes = { version = "1.11.1", default-features = true }
 cargo_metadata = { version = "0.9", default-features = true }
 cc = { version = "1.0", default-features = true }
 charabia = { version = "0.9.6", features = [
@@ -502,7 +503,7 @@ charabia = { version = "0.9.6", features = [
     "turkish",
     "vietnamese",
 ], default-features = false }
-chrono = { version = "0.4", default-features = true }
+chrono = { version = "=0.4.34", default-features = true }
 chrono-tz = { version = "0.5.1", default-features = true }
 clara_fts = { path = "components/clara_fts", default-features = true }
 colored = { version = "2.0", default-features = true }
@@ -552,6 +553,7 @@ getset = { version = "0.1", default-features = true }
 glob = { version = "0.3", default-features = true }
 heck = { version = "0.3", default-features = true }
 hex = { version = "0.4.2", default-features = true }
+hmac = { version = "0.12", default-features = true }
 http = { version = "0.2.9", default-features = true }
 hyper = { version = "0.14.26", features = [
     "full",
@@ -564,15 +566,17 @@ itertools = { version = "0.10", default-features = true }
 jemalloc_pprof = { version = "0.8.2", features = [
     "flamegraph",
 ], default-features = true }
-k8s-openapi = { version = "0.18.0", features = [
+k8s-openapi = { version = "0.20.0", features = [
     "v1_26",
 ], default-features = true }
 keyed_priority_queue = { version = "0.4", default-features = true }
-kube = { version = "0.84.0", features = [
+kube = { version = "0.87.2", features = [
+    "client",
     "derive",
+    "openssl-tls",
     "runtime",
     "ws",
-], default-features = true }
+], default-features = false }
 lazy_static = { version = "1.5.0", default-features = true }
 libc = { version = "0.2", default-features = true }
 libfuzzer-sys = { version = "0.3.1", default-features = true }
@@ -620,7 +624,6 @@ prometheus = { version = "0.13", features = [
     "push",
 ], default-features = true }
 prometheus-static-metric = { version = "0.5", default-features = true }
-promptly = { version = "0.3.0", default-features = true }
 proptest = { version = "1.4", default-features = true }
 prost = { version = "0.13", default-features = true }
 prost-build = { version = "0.13.4", default-features = true }
@@ -645,7 +648,6 @@ rocksdb = { git = "https://github.com/tikv/rust-rocksdb.git", features = [
     "encryption",
 ], default-features = true }
 rstest = { version = "0.18", default-features = true }
-rust-crypto = { version = "^0.2", default-features = true }
 rust-ini = { version = "0.14.0", default-features = true }
 rustls = { version = "0.21.8", default-features = true }
 rustls-pemfile = { version = "1.0.3", default-features = true }
@@ -673,7 +675,7 @@ slog-term = { version = "2.4", default-features = true }
 slog_derive = { version = "0.2", default-features = true }
 smallvec = { version = "1.4", default-features = true }
 snmalloc-rs = { version = "0.2", default-features = true }
-sqlx = { version = "0.5", features = [
+sqlx = { version = "0.8.1", features = [
     "bigdecimal",
     "chrono",
     "mysql",
@@ -699,7 +701,6 @@ tantivy = { version = "0.22.1", default-features = true }
 tcmalloc = { version = "0.3.0", features = [
     "bundled",
 ], default-features = true }
-tempdir = { version = "0.3", default-features = true }
 tempfile = { version = "3.3.0", default-features = true }
 thiserror = { version = "1.0.44", default-features = true }
 tikv-jemalloc-ctl = { version = "0.6.0", features = [
@@ -712,7 +713,7 @@ tikv-jemallocator = { version = "0.6.0", features = [
     "stats",
     "unprefixed_malloc_on_supported_platforms",
 ], default-features = true }
-time = { version = "0.1", default-features = true }
+time = { version = "0.2.23", default-features = true }
 tokio = { version = "=1.26.0", features = [
     "fs",
     "full",
@@ -734,7 +735,7 @@ tokio-util = { version = "0.7.8", features = [
 toml = { version = "0.5", default-features = true }
 tonic = { version = "0.9.2", default-features = true }
 twoway = { version = "0.2.0", default-features = true }
-url = { version = "=2.5.0", default-features = true }
+url = { version = "2.5.4", default-features = true }
 usearch = { version = "2.15", default-features = true }
 utime = { version = "0.2", default-features = true }
 uuid = { version = "0.8.1", features = [

@@ -133,8 +133,7 @@ pub(crate) async fn handle_load_data(
                     .body(json.into())
                     .unwrap());
             }
-            if manager.worker_scaler.is_some() {
-                let worker_scaler = manager.worker_scaler.as_ref().unwrap();
+            if let Some(worker_scaler) = &manager.worker_scaler {
                 let worker_pod_addr = worker_scaler.get_worker_addr_by_task_id(&task_id).await;
                 if let Some(addr) = worker_pod_addr {
                     info!("Get worker addr from cache: {}", addr);

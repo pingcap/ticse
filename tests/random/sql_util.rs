@@ -8,7 +8,7 @@ use rand::{
     Rng,
     prelude::{SliceRandom, ThreadRng},
 };
-use sqlx::{Executor, MySql, MySqlPool, Row, pool::PoolConnection};
+use sqlx::{Executor, MySql, MySqlConnection, MySqlPool, Row, pool::PoolConnection};
 use tikv_util::{error, info, time::Instant};
 
 use crate::test_txn_file::{TXN_CHUNK_MAX_SIZE, TXN_FILE_MIN_SIZE};
@@ -218,8 +218,8 @@ impl Transaction {
         }
     }
 
-    pub fn conn(&mut self) -> &mut PoolConnection<MySql> {
-        self.conn.as_mut().unwrap()
+    pub fn conn(&mut self) -> &mut MySqlConnection {
+        &mut *self.conn.as_mut().unwrap()
     }
 
     pub fn start_ts(&self) -> u64 {
@@ -254,11 +254,7 @@ mod tests {
 
     #[test]
     fn test_is_error_retryable() {
-        let res: anyhow::Result<()> = Err(sqlx::Error::Io(io::Error::new(
-            io::ErrorKind::Other,
-            "test",
-        )))
-        .context("io");
+        let res: anyhow::Result<()> = Err(sqlx::Error::Io(io::Error::other("test"))).context("io");
         let Err(err) = res else { panic!("unexpected") };
         assert!(is_error_retryable(&err));
     }

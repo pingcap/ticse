@@ -885,6 +885,9 @@ Peer maintenance tick (`PEER_TICK_MAINTENANCE`).
 - Shrinks the lock cache to control memory usage.
 - Triggers memtable switching when size thresholds are met.
 - Calls `check_gc_compaction` to request compaction if safe.
+- `check_gc_compaction` uses kvengine `is_critical_low_space()` to skip
+  automatic GC compaction when available disk space is below 5% of capacity,
+  avoiding temporary local-file growth while local file GC is still catching up.
 
 Memtable switching rationale.
 - Memtable size is only known on the apply side.
@@ -1126,6 +1129,15 @@ Key rfstore specific metrics.
 - `rfstore_lock_cache_len` and `rfstore_lock_cache_capacity` monitor lock cache.
 - `tikv_rfstore_apply_running_duration_secs` tracks apply future running time per poll round.
 - `tikv_rfstore_apply_handle_msgs_batch_number` tracks how many apply batches one poll round handles.
+- Region heartbeats update region-level `tikv_store_size_bytes` and maintain
+  the keyspace-level aggregate `tikv_keyspace_size_bytes` from the same
+  exported storage-size samples.
+- `skip_storage_size_metrics_threshold` suppresses low-value storage-size
+  samples for small whole-keyspace ranges, so those skipped regions are not
+  included in `tikv_keyspace_size_bytes`.
+- The keyspace label for both storage-size metric families is selected at
+  startup from PD config: legacy deployments emit `keyspace_id`; Premium emits
+  `keyspace_name`.
 
 Slow log signals.
 - `SLOW_LOG_DURATION` is used for raft ready and apply path warnings.

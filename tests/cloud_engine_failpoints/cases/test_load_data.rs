@@ -1,6 +1,6 @@
 // Copyright 2025 PingCAP, Inc.
 
-use std::{assert_matches::assert_matches, fs, sync::Arc, time::Duration};
+use std::{fs, sync::Arc, time::Duration};
 
 use api_version::ApiV2;
 use futures::executor::block_on;
@@ -13,6 +13,7 @@ use kvengine::{
 };
 use kvenginepb::ChangeSet;
 use load_data::task::{LoadDataConfig, LoadDataContext};
+use matches::assert_matches;
 use pd_client::PdClient;
 use protobuf::Message;
 use rand::Rng;

@@ -332,7 +332,8 @@ impl CompactionClient {
                         if delay.is_ok() {
                             if matches!(e, RemoteCompactorIsBusy(_)) {
                                 remote_compactor = self.get_remote_compactor();
-                            } else if !remote_compactor.permanent && bo.current_attempts() % 3 == 0
+                            } else if !remote_compactor.permanent
+                                && bo.current_attempts().is_multiple_of(3)
                             {
                                 self.delete_remote_compactor(&remote_compactor);
                                 remote_compactor = self.get_remote_compactor();

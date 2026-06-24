@@ -16,17 +16,20 @@ publish = false
 [dependencies]
 ahash = { version = "0.8" }
 aho-corasick = { version = "1" }
-base64 = { version = "0.21", features = ["alloc"] }
+base64 = { version = "0.22" }
+bitflags = { version = "2", default-features = false, features = ["serde"] }
 bytes = { version = "1", features = ["serde"] }
-chrono = { version = "0.4", features = ["alloc", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
 clap-7b89eefb6aaa9bf3 = { package = "clap", version = "3", features = ["derive"] }
 clap-f595c2ba2a3f28df = { package = "clap", version = "2" }
+concurrent-queue = { version = "2" }
 crossbeam-queue = { version = "0.3" }
 crossbeam-utils = { version = "0.8" }
 data-encoding = { version = "2" }
-deranged = { version = "0.4", default-features = false, features = ["powerfmt", "serde", "std"] }
-digest = { version = "0.10", features = ["mac", "std"] }
-either = { version = "1", features = ["use_std"] }
+deranged = { version = "0.5", features = ["powerfmt", "serde"] }
+digest = { version = "0.10", features = ["mac", "oid", "std"] }
+either = { version = "1", features = ["serde", "use_std"] }
+event-listener = { version = "5" }
 flate2 = { version = "1", features = ["zlib"] }
 futures = { version = "0.3", features = ["compat", "thread-pool"] }
 futures-channel = { version = "0.3", features = ["sink"] }
@@ -38,6 +41,7 @@ futures-task = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", features = ["channel", "compat", "io", "sink"] }
 grpcio = { version = "0.10", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
 grpcio-sys = { version = "0.10", default-features = false, features = ["openssl-vendored"] }
+half = { version = "2", default-features = false, features = ["num-traits"] }
 hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
 hashbrown-582f2526e08bb6a0 = { package = "hashbrown", version = "0.14", features = ["raw"] }
 indexmap-dff4ba8e3ae991db = { package = "indexmap", version = "1", default-features = false, features = ["std"] }
@@ -48,6 +52,7 @@ lazy_static = { version = "1", default-features = false, features = ["spin_no_st
 libc = { version = "0.2", features = ["extra_traits", "use_std"] }
 lindera-dictionary = { git = "https://github.com/breezewish/lindera", branch = "v0.43.1-tokio-1.24", default-features = false, features = ["build_rs", "compress"] }
 log = { version = "0.4", default-features = false, features = ["max_level_trace", "release_max_level_debug", "std"] }
+md-5 = { version = "0.10" }
 memchr = { version = "2", features = ["use_std"] }
 multimap = { version = "0.8" }
 nom = { version = "7" }
@@ -58,22 +63,28 @@ num-rational = { version = "0.4", default-features = false, features = ["num-big
 num-traits = { version = "0.2", features = ["i128", "libm"] }
 once_cell = { version = "1" }
 openssl = { version = "0.10", features = ["vendored"] }
+percent-encoding = { version = "2" }
 phf_shared = { version = "0.11" }
 prost = { version = "0.11" }
 protobuf = { git = "https://github.com/pingcap/rust-protobuf", branch = "v2.8", default-features = false, features = ["with-bytes"] }
 rand = { version = "0.8", features = ["small_rng"] }
 rand_core = { version = "0.6", default-features = false, features = ["std"] }
 regex = { version = "1" }
-regex-automata-9fbad63c4bcf4a8f = { package = "regex-automata", version = "0.4", default-features = false, features = ["dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
-regex-automata-c65f7effa3be6d31 = { package = "regex-automata", version = "0.1" }
+regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
 reqwest = { version = "0.11", features = ["blocking", "json", "rustls-tls", "stream"] }
 rustls = { version = "0.21" }
-serde = { version = "1", features = ["alloc", "derive"] }
-serde_core = { version = "1", default-features = false, features = ["alloc", "result", "std"] }
+serde = { version = "1", features = ["alloc", "derive", "rc"] }
+serde_core = { version = "1", default-features = false, features = ["alloc", "rc", "result", "std"] }
 serde_json = { version = "1", features = ["alloc", "arbitrary_precision", "preserve_order", "raw_value"] }
+sha1 = { version = "0.10" }
+sha2 = { version = "0.10" }
 slog = { version = "2", features = ["max_level_trace", "release_max_level_debug"] }
-smallvec = { version = "1", default-features = false, features = ["union"] }
+smallvec = { version = "1", default-features = false, features = ["const_generics", "union"] }
+sqlx-core = { version = "0.8", features = ["_rt-tokio", "_tls-rustls-ring-webpki", "any", "bigdecimal", "chrono", "json", "migrate", "offline"] }
+sqlx-mysql = { version = "0.8", default-features = false, features = ["any", "bigdecimal", "chrono", "json", "migrate", "offline"] }
+stable_deref_trait = { version = "1" }
+standback = { version = "0.2", default-features = false, features = ["std"] }
 strum = { version = "0.27", features = ["derive"] }
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats", "use_std"] }
 tikv-jemalloc-sys = { version = "0.6", features = ["profiling", "stats", "unprefixed_malloc_on_supported_platforms"] }
@@ -86,8 +97,6 @@ tokio-util = { version = "0.7", features = ["codec", "compat", "io", "time"] }
 tower = { version = "0.4", features = ["balance", "buffer", "filter", "limit", "timeout", "util"] }
 tracing = { version = "0.1", features = ["log"] }
 tracing-core = { version = "0.1" }
-unicode-bidi = { version = "0.3" }
-unicode-normalization = { version = "0.1" }
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 zstd-sys = { version = "2", features = ["experimental", "std"] }
@@ -95,18 +104,21 @@ zstd-sys = { version = "2", features = ["experimental", "std"] }
 [build-dependencies]
 ahash = { version = "0.8" }
 aho-corasick = { version = "1" }
-base64 = { version = "0.21", features = ["alloc"] }
+base64 = { version = "0.22" }
+bitflags = { version = "2", default-features = false, features = ["serde"] }
 bytes = { version = "1", features = ["serde"] }
 cc = { version = "1", default-features = false, features = ["parallel"] }
-chrono = { version = "0.4", features = ["alloc", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
 clap-7b89eefb6aaa9bf3 = { package = "clap", version = "3", features = ["derive"] }
 clap-f595c2ba2a3f28df = { package = "clap", version = "2" }
+concurrent-queue = { version = "2" }
 crossbeam-queue = { version = "0.3" }
 crossbeam-utils = { version = "0.8" }
 data-encoding = { version = "2" }
-deranged = { version = "0.4", default-features = false, features = ["powerfmt", "serde", "std"] }
-digest = { version = "0.10", features = ["mac", "std"] }
-either = { version = "1", features = ["use_std"] }
+deranged = { version = "0.5", features = ["powerfmt", "serde"] }
+digest = { version = "0.10", features = ["mac", "oid", "std"] }
+either = { version = "1", features = ["serde", "use_std"] }
+event-listener = { version = "5" }
 flate2 = { version = "1", features = ["zlib"] }
 futures = { version = "0.3", features = ["compat", "thread-pool"] }
 futures-channel = { version = "0.3", features = ["sink"] }
@@ -118,9 +130,9 @@ futures-task = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", features = ["channel", "compat", "io", "sink"] }
 grpcio = { version = "0.10", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
 grpcio-sys = { version = "0.10", default-features = false, features = ["openssl-vendored"] }
+half = { version = "2", default-features = false, features = ["num-traits"] }
 hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
 hashbrown-582f2526e08bb6a0 = { package = "hashbrown", version = "0.14", features = ["raw"] }
-heck = { version = "0.4", features = ["unicode"] }
 indexmap-dff4ba8e3ae991db = { package = "indexmap", version = "1", default-features = false, features = ["std"] }
 indexmap-f595c2ba2a3f28df = { package = "indexmap", version = "2", features = ["serde"] }
 instant = { version = "0.1", default-features = false, features = ["inaccurate", "wasm-bindgen"] }
@@ -129,6 +141,7 @@ lazy_static = { version = "1", default-features = false, features = ["spin_no_st
 libc = { version = "0.2", features = ["extra_traits", "use_std"] }
 lindera-dictionary = { git = "https://github.com/breezewish/lindera", branch = "v0.43.1-tokio-1.24", default-features = false, features = ["build_rs", "compress"] }
 log = { version = "0.4", default-features = false, features = ["max_level_trace", "release_max_level_debug", "std"] }
+md-5 = { version = "0.10" }
 memchr = { version = "2", features = ["use_std"] }
 multimap = { version = "0.8" }
 nom = { version = "7" }
@@ -139,6 +152,7 @@ num-rational = { version = "0.4", default-features = false, features = ["num-big
 num-traits = { version = "0.2", features = ["i128", "libm"] }
 once_cell = { version = "1" }
 openssl = { version = "0.10", features = ["vendored"] }
+percent-encoding = { version = "2" }
 phf_shared = { version = "0.11" }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 prost = { version = "0.11" }
@@ -147,19 +161,24 @@ protobuf-build = { version = "0.15", default-features = false, features = ["grpc
 rand = { version = "0.8", features = ["small_rng"] }
 rand_core = { version = "0.6", default-features = false, features = ["std"] }
 regex = { version = "1" }
-regex-automata-9fbad63c4bcf4a8f = { package = "regex-automata", version = "0.4", default-features = false, features = ["dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
-regex-automata-c65f7effa3be6d31 = { package = "regex-automata", version = "0.1" }
+regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
 reqwest = { version = "0.11", features = ["blocking", "json", "rustls-tls", "stream"] }
 rustls = { version = "0.21" }
-serde = { version = "1", features = ["alloc", "derive"] }
-serde_core = { version = "1", default-features = false, features = ["alloc", "result", "std"] }
+serde = { version = "1", features = ["alloc", "derive", "rc"] }
+serde_core = { version = "1", default-features = false, features = ["alloc", "rc", "result", "std"] }
 serde_json = { version = "1", features = ["alloc", "arbitrary_precision", "preserve_order", "raw_value"] }
+sha1 = { version = "0.10" }
+sha2 = { version = "0.10" }
 slog = { version = "2", features = ["max_level_trace", "release_max_level_debug"] }
-smallvec = { version = "1", default-features = false, features = ["union"] }
+smallvec = { version = "1", default-features = false, features = ["const_generics", "union"] }
+sqlx-core = { version = "0.8", features = ["_rt-tokio", "_tls-rustls-ring-webpki", "any", "bigdecimal", "chrono", "json", "migrate", "offline"] }
+sqlx-mysql = { version = "0.8", default-features = false, features = ["any", "bigdecimal", "chrono", "json", "migrate", "offline"] }
+stable_deref_trait = { version = "1" }
+standback = { version = "0.2", default-features = false, features = ["std"] }
 strum = { version = "0.27", features = ["derive"] }
 syn-dff4ba8e3ae991db = { package = "syn", version = "1", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
-syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "full", "visit", "visit-mut"] }
+syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats", "use_std"] }
 tikv-jemalloc-sys = { version = "0.6", features = ["profiling", "stats", "unprefixed_malloc_on_supported_platforms"] }
 tikv-jemallocator = { version = "0.6", features = ["profiling", "stats", "unprefixed_malloc_on_supported_platforms"] }
@@ -171,8 +190,6 @@ tokio-util = { version = "0.7", features = ["codec", "compat", "io", "time"] }
 tower = { version = "0.4", features = ["balance", "buffer", "filter", "limit", "timeout", "util"] }
 tracing = { version = "0.1", features = ["log"] }
 tracing-core = { version = "0.1" }
-unicode-bidi = { version = "0.3" }
-unicode-normalization = { version = "0.1" }
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 zstd-sys = { version = "2", features = ["experimental", "std"] }

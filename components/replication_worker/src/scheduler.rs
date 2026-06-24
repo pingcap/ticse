@@ -725,15 +725,15 @@ mod tests {
                 }
 
                 if path == "/api/v2/changefeeds" {
-                    if let Some(state) = query_pairs.get("state")
-                        && !VALID_CHANGEFEED_STATES.contains(&state.as_ref())
-                    {
-                        return Ok::<_, hyper::Error>(
-                            Response::builder()
-                                .status(StatusCode::BAD_REQUEST)
-                                .body(Body::empty())
-                                .unwrap(),
-                        );
+                    if let Some(state) = query_pairs.get("state") {
+                        if !VALID_CHANGEFEED_STATES.contains(&state.as_ref()) {
+                            return Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::BAD_REQUEST)
+                                    .body(Body::empty())
+                                    .unwrap(),
+                            );
+                        }
                     }
                     return Ok::<_, hyper::Error>(
                         Response::builder()

@@ -189,12 +189,13 @@ fn main() {
             let path = PathBuf::from(config_path);
             info!("config path:{:?}", config_path);
             config_file_path = Some(path.clone());
-            let result = std::fs::read(path);
-            if result.is_err() {
-                error!("failed to read config file {:?}", result.unwrap_err());
-                return;
-            }
-            let data = result.unwrap();
+            let data = match std::fs::read(path) {
+                Ok(data) => data,
+                Err(err) => {
+                    error!("failed to read config file {:?}", err);
+                    return;
+                }
+            };
             toml::from_slice(&data).unwrap()
         }
         None => Config::default(),

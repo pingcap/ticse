@@ -2623,14 +2623,13 @@ impl<'a> PeerMsgHandler<'a> {
         res: kvengine::Result<kvengine::ChangeSet>,
         peer_id: u64,
     ) {
-        if res.is_err() {
-            // TODO(x): properly handle this error.
-            panic!(
-                "{} failed to prepare change set {:?}",
-                self.peer.tag(),
-                res.unwrap_err()
-            );
-        }
+        let change_set = match res {
+            Ok(change_set) => change_set,
+            Err(err) => {
+                // TODO(x): properly handle this error.
+                panic!("{} failed to prepare change set {:?}", self.peer.tag(), err);
+            }
+        };
         // If peer_msg is from a stale peer, ignore it. prepare_change_set in kvengine
         // will be return empty change set if old peer has be destroyed.
         if peer_id != self.peer_id() {
@@ -2645,7 +2644,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.ctx
             .apply_msgs
             .msgs
-            .push(ApplyMsg::ApplyChangeSet(res.unwrap()));
+            .push(ApplyMsg::ApplyChangeSet(change_set));
     }
 
     pub(crate) fn on_prepared_commit_merge(
@@ -2653,16 +2652,15 @@ impl<'a> PeerMsgHandler<'a> {
         res: kvengine::Result<kvengine::ChangeSet>,
         commit_index: u64,
     ) {
-        if res.is_err() {
-            // TODO(x): properly handle this error.
-            panic!(
-                "{} failed to prepare change set {:?}",
-                self.peer.tag(),
-                res.unwrap_err()
-            );
-        }
+        let change_set = match res {
+            Ok(change_set) => change_set,
+            Err(err) => {
+                // TODO(x): properly handle this error.
+                panic!("{} failed to prepare change set {:?}", self.peer.tag(), err);
+            }
+        };
         self.ctx.apply_msgs.msgs.push(ApplyMsg::ResumeCommitMerge {
-            source: res.unwrap(),
+            source: change_set,
             commit_index,
         });
     }
@@ -3377,6 +3375,11 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         let kv = &self.ctx.global.engines.kv;
+        if kv.is_critical_low_space() {
+            debug!("{} skip gc compaction because kvengine disk space is critically low", self.fsm.peer.tag();
+                "available" => kv.available_space());
+            return;
+        }
         if let Some(shard) = kv.get_shard(self.region_id()) {
             let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
             if shard.check_need_gc_compaction(gc_safe_point, kv.opts.gc_lock_extra_cf) {

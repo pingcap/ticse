@@ -397,7 +397,7 @@
 ## Default is -1, meaning isize::MAX times.
 # retry-max-count = -1
 
-## Emit `tikv_store_size_bytes` with `keyspace_name` instead of `keyspace_id`.
+## Emit storage-size metrics with `keyspace_name` instead of `keyspace_id`.
 ## Startup-only; set to true only for Premium deployments.
 # report-store-size-with-keyspace-name = false
 
@@ -1325,6 +1325,19 @@
 ## Suggested for testing only. In production, prefer PD RU-based allocation.
 ## Hot update supported.
 # keyspace-cpu-quotas = ""
+
+## Uniform per-tenant CPU cap ratio for Essential mode.
+## 0 disables the mode. When > 0, unknown keyspaces auto-create per-tenant
+## buckets with the same cap, calculated from node logical CPU cores.
+## Requires enforce-global-limit = true and disables per-keyspace quotas,
+## PD service_limit, burst, fair allocation, dynamic adjustment, and the
+## low-priority DAG global bucket.
+## Hot update supported.
+# tenant-max-cpu-ratio = 0.0
+
+## Idle TTL for auto-created tenant-cap buckets.
+## Hot update supported.
+# tenant-cap-idle-ttl = "10m"
 
 ## Enable periodic fetching of keyspace service_limit from PD.
 # enable-pd-service-limit = true

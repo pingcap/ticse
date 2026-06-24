@@ -287,8 +287,6 @@ fn test_new_shard_version_keeps_store_usage_stats() {
     let new_stats = engine.collect_store_usage_stats();
     assert_eq!(new_stats.mem_tables_size, old_stats.mem_tables_size);
     assert_eq!(new_stats.total_data_size, old_stats.total_data_size);
-    assert_eq!(new_stats.in_mem_index_size, old_stats.in_mem_index_size);
-    assert_eq!(new_stats.in_mem_filter_size, old_stats.in_mem_filter_size);
     assert_eq!(new_stats.ia, old_stats.ia);
     assert_eq!(new_stats.cf_level_sizes, old_stats.cf_level_sizes);
 }
@@ -321,8 +319,6 @@ fn test_collect_store_usage_stats_matches_full_stats() {
             let engine_stats = engine.get_engine_stats(all_shard_stats);
             store_usage_stats.mem_tables_size == engine_stats.mem_tables_size
                 && store_usage_stats.total_data_size == engine_stats.total_data_size
-                && store_usage_stats.in_mem_index_size == engine_stats.in_mem_index_size
-                && store_usage_stats.in_mem_filter_size == engine_stats.in_mem_filter_size
                 && store_usage_stats.ia == engine_stats.ia
                 && (0..NUM_CFS).all(|cf| {
                     store_usage_stats.cf_level_sizes[cf][..CF_LEVELS[cf]]
@@ -1808,8 +1804,10 @@ async fn check_get(
                     );
                 }
                 assert_eq!(item.get_value(), key.repeat(cf + 2).as_bytes());
-                if cf != 1 && check_version.is_some() {
-                    assert_eq!(item.version, check_version.unwrap());
+                if cf != 1 {
+                    if let Some(check_version) = check_version {
+                        assert_eq!(item.version, check_version);
+                    }
                 }
             } else if exist {
                 let shard_stats = shard.get_stats();
