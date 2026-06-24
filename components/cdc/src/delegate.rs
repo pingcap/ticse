@@ -430,9 +430,8 @@ impl Delegate {
                     BTreeMapEntry::Vacant(x) => {
                         x.insert(start_ts);
                     }
-                    BTreeMapEntry::Occupied(mut x) => {
+                    BTreeMapEntry::Occupied(x) => {
                         assert_eq!(x.get().ts, start_ts.ts);
-                        x.insert(start_ts);
                     }
                 },
                 PendingLock::Untrack { key, start_ts } => {
