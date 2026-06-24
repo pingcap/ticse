@@ -62,11 +62,6 @@ use crate::{
     storage::{Snapshot, Statistics, Store, txn::CloudStore},
 };
 
-/// DB9 only has a unary response payload today, so streaming callers must be
-/// rejected explicitly instead of falling through to the trait's panic default.
-pub(crate) const STREAMING_DB9_DAG_UNSUPPORTED: &str =
-    "streaming DB9 DAG requests are not supported";
-
 /// Exact DB9 Cop wire/runtime surface accepted by this handler.
 ///
 /// Bump this when the paired db9-server starts emitting requests that older
@@ -1607,13 +1602,24 @@ impl StoredValue {
 
 #[derive(Debug, Default, Clone, Copy)]
 struct Db9ExecStats {
+    scanned_keys: u64,
     scanned_rows: u64,
+    decoded_rows: u64,
     returned_rows: u64,
     read_bytes: usize,
     process_nanos: u64,
 }
 
 impl Db9ExecStats {
+    fn to_wire_stats(self) -> kvproto::db9_coprocessor::Db9ExecStats {
+        let mut stats = kvproto::db9_coprocessor::Db9ExecStats::default();
+        stats.set_scanned_keys(self.scanned_keys);
+        stats.set_scanned_rows(self.scanned_rows);
+        stats.set_decoded_rows(self.decoded_rows);
+        stats.set_returned_rows(self.returned_rows);
+        stats
+    }
+
     fn executor_iterations(self, has_index_row_fetch: bool, has_selection: bool) -> u64 {
         let mut iterations = self.scanned_rows;
         if has_index_row_fetch {
@@ -1675,6 +1681,8 @@ where
     row_fetch_store: Option<CloudStore<S>>,
     scanner: Option<RangesScanner<TikvStorage<CloudStore<S>>, ApiV1>>,
     exec_stats: Db9ExecStats,
+    finished: bool,
+    pending_projected_row: Option<Db9Row>,
 }
 
 impl<S: Snapshot, A> Db9DagHandler<S, A>
@@ -1699,6 +1707,8 @@ where
             row_fetch_store: None,
             scanner: None,
             exec_stats: Db9ExecStats::default(),
+            finished: false,
+            pending_projected_row: None,
         })
     }
 
@@ -1793,9 +1803,8 @@ where
         Ok(self.row_fetch_store.as_mut().unwrap())
     }
 
-    fn apply_exec_stats(&mut self, out: &Db9SelectResponse) {
-        self.exec_stats.scanned_rows = out.get_stats().get_scanned_rows();
-        self.exec_stats.returned_rows = out.get_stats().get_returned_rows();
+    fn apply_exec_stats(&mut self, out: &mut Db9SelectResponse) {
+        out.set_stats(self.exec_stats.to_wire_stats());
     }
 
     async fn fetch_row_for_index_entry(
@@ -5164,6 +5173,17 @@ impl Db9ResponseSizeTracker {
             .saturating_add(db9_stats_field_size(response.get_stats()))
             .saturating_add(self.warnings_size)
     }
+
+    fn total_size_with_extra_row(
+        &self,
+        stats: &kvproto::db9_coprocessor::Db9ExecStats,
+        row: &Db9Row,
+    ) -> u64 {
+        self.rows_size
+            .saturating_add(db9_length_delimited_field_size(row.compute_size()))
+            .saturating_add(db9_stats_field_size(stats))
+            .saturating_add(self.warnings_size)
+    }
 }
 
 fn db9_stats_field_size(stats: &kvproto::db9_coprocessor::Db9ExecStats) -> u64 {
@@ -5299,26 +5319,43 @@ where
     async fn handle_request_inner(&mut self) -> Result<MemoryTraceGuard<Response>> {
         self.validate_request()?;
         let limit = self.limit()?;
+        let mut out = self
+            .next_select_response_chunk(limit, false, true)
+            .await?
+            .unwrap_or_default();
+        let resp = self.encode_select_response(&mut out)?;
+        Ok(resp.into())
+    }
+
+    async fn next_select_response_chunk(
+        &mut self,
+        limit: Option<usize>,
+        allow_chunk_boundary: bool,
+        emit_empty: bool,
+    ) -> Result<Option<Db9SelectResponse>> {
         let mut out = Db9SelectResponse::default();
         let mut response_size_tracker = Db9ResponseSizeTracker::with_response_metadata(&out);
         let uses_index_row_fetch = self.uses_index_row_fetch();
 
+        if self.finished {
+            return if emit_empty { Ok(Some(out)) } else { Ok(None) };
+        }
         if matches!(limit, Some(0)) {
-            let data = out
-                .write_to_bytes()
-                .map_err(|err| Error::Other(format!("failed to encode DB9 response: {err}")))?;
-            let mut resp = Response::default();
-            resp.set_data(data);
-            self.apply_exec_stats(&out);
-            return Ok(resp.into());
+            self.finished = true;
+            return if emit_empty { Ok(Some(out)) } else { Ok(None) };
         }
 
-        while limit.is_none_or(|limit| out.get_rows().len() < limit) {
+        if let Some(pending_row) = self.pending_projected_row.take() {
+            self.append_projected_row(&mut out, &mut response_size_tracker, pending_row)?;
+        }
+
+        while !self.limit_reached(limit) {
             let next = {
                 let scanner = self.scanner()?;
                 scanner.next().await.map_err(Error::from)
             };
             let Some(kv) = next? else {
+                self.finished = true;
                 break;
             };
             let kv_bytes = kv.key().len().saturating_add(kv.value().len());
@@ -5332,28 +5369,32 @@ where
                 let stats = out.mut_stats();
                 stats.set_scanned_keys(stats.get_scanned_keys() + 1);
             }
+            self.exec_stats.scanned_keys = self.exec_stats.scanned_keys.saturating_add(1);
 
             let row = if uses_index_row_fetch {
                 let row_bytes = self.fetch_row_for_index_entry(kv.key(), kv.value()).await?;
                 let stats = out.mut_stats();
                 stats.set_scanned_rows(stats.get_scanned_rows() + 1);
+                self.exec_stats.scanned_rows = self.exec_stats.scanned_rows.saturating_add(1);
                 self.exec_stats.read_bytes =
                     self.exec_stats.read_bytes.saturating_add(row_bytes.len());
                 decode_stored_row(&row_bytes, self.max_stored_row_decode_bytes())?
             } else if db9_scan_kind_is_index(self.req.get_scan().get_kind()) {
                 let stats = out.mut_stats();
                 stats.set_scanned_rows(stats.get_scanned_rows() + 1);
+                self.exec_stats.scanned_rows = self.exec_stats.scanned_rows.saturating_add(1);
                 index_only_row_for_index_entry(&self.req, kv.key(), kv.value())?
             } else {
                 let stats = out.mut_stats();
                 stats.set_scanned_rows(stats.get_scanned_rows() + 1);
+                self.exec_stats.scanned_rows = self.exec_stats.scanned_rows.saturating_add(1);
                 decode_stored_row(kv.value(), self.max_stored_row_decode_bytes())?
             };
             {
                 let stats = out.mut_stats();
                 stats.set_decoded_rows(stats.get_decoded_rows() + 1);
             }
-            self.apply_exec_stats(&out);
+            self.exec_stats.decoded_rows = self.exec_stats.decoded_rows.saturating_add(1);
 
             let remaining_output_budget = self
                 .max_resp_size
@@ -5377,30 +5418,91 @@ where
                 continue;
             }
 
+            let projection_output_budget = if allow_chunk_boundary {
+                self.max_resp_size
+            } else {
+                remaining_output_budget
+            };
             let projected_row = with_db9_string_output_byte_limit_for(
-                remaining_output_budget,
+                projection_output_budget,
                 Db9StringOutputContext::Projection,
                 || project_row(&self.req, &row),
             )?;
-            response_size_tracker.add_row(&projected_row);
-            out.mut_rows().push(projected_row);
-            let stats = out.mut_stats();
-            stats.set_returned_rows(stats.get_returned_rows() + 1);
-            self.apply_exec_stats(&out);
-            let response_size = response_size_tracker.total_size(&out);
-            ensure_db9_response_size_within_limit(response_size, self.max_resp_size)?;
+            if allow_chunk_boundary
+                && !out.get_rows().is_empty()
+                && self.projected_response_size(&out, &response_size_tracker, &projected_row)
+                    > self.max_resp_size
+            {
+                self.pending_projected_row = Some(projected_row);
+                break;
+            }
+
+            self.append_projected_row(&mut out, &mut response_size_tracker, projected_row)?;
         }
 
+        if self.limit_reached(limit) {
+            self.finished = true;
+        }
+
+        if out.get_rows().is_empty() && !emit_empty {
+            return Ok(None);
+        }
+        self.apply_exec_stats(&mut out);
+        Ok(Some(out))
+    }
+
+    fn limit_reached(&self, limit: Option<usize>) -> bool {
+        limit.is_some_and(|limit| self.exec_stats.returned_rows as usize >= limit)
+    }
+
+    fn projected_response_size(
+        &self,
+        out: &Db9SelectResponse,
+        response_size_tracker: &Db9ResponseSizeTracker,
+        row: &Db9Row,
+    ) -> u64 {
+        let mut candidate_stats = out.get_stats().clone();
+        candidate_stats.set_returned_rows(candidate_stats.get_returned_rows() + 1);
+        response_size_tracker.total_size_with_extra_row(&candidate_stats, row)
+    }
+
+    fn append_projected_row(
+        &mut self,
+        out: &mut Db9SelectResponse,
+        response_size_tracker: &mut Db9ResponseSizeTracker,
+        row: Db9Row,
+    ) -> Result<()> {
+        let response_size = self.projected_response_size(out, response_size_tracker, &row);
+        ensure_db9_response_size_within_limit(response_size, self.max_resp_size)?;
+        response_size_tracker.add_row(&row);
+        out.mut_rows().push(row);
+        self.exec_stats.returned_rows = self.exec_stats.returned_rows.saturating_add(1);
+        self.apply_exec_stats(out);
+        Ok(())
+    }
+
+    fn encode_select_response(&mut self, out: &mut Db9SelectResponse) -> Result<Response> {
+        self.apply_exec_stats(out);
+        let response_size = Db9ResponseSizeTracker::with_response_metadata(out).total_size(out);
+        ensure_db9_response_size_within_limit(response_size, self.max_resp_size)?;
         let data = out
             .write_to_bytes()
             .map_err(|err| Error::Other(format!("failed to encode DB9 response: {err}")))?;
         let mut resp = Response::default();
         resp.set_data(data);
-        self.apply_exec_stats(&out);
-        Ok(resp.into())
+        Ok(resp)
     }
 
     async fn handle_streaming_request_inner(&mut self) -> Result<(Option<Response>, bool)> {
-        Err(Error::Other(STREAMING_DB9_DAG_UNSUPPORTED.to_owned()))
+        self.validate_request()?;
+        let limit = self.limit()?;
+        let Some(mut out) = self.next_select_response_chunk(limit, true, false).await? else {
+            return Ok((None, true));
+        };
+        let resp = self.encode_select_response(&mut out)?;
+        Ok((
+            Some(resp),
+            self.finished && self.pending_projected_row.is_none(),
+        ))
     }
 }
