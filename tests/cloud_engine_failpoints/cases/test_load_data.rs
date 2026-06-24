@@ -78,6 +78,7 @@ fn test_load_data() {
         enable_checkpoint: false,
         rg_config: None,
         checksum_type: ChecksumType::Crc32,
+        ..Default::default()
     };
 
     let dfs = kvengine::dfs::new_dfs_from_config(dfs_conf);

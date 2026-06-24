@@ -82,7 +82,7 @@ pub use txn_chunk::CreateTxnChunkResp;
 
 use crate::{
     common::{Running, RunningController},
-    load_data::LoadDataManager,
+    load_data::{LoadDataManager, LoadDataWorkerConfig},
     local_gc::{LocalGcConfig, LocalGcRunner},
     native_br::{NativeBrConfig, NativeBrManager},
     remote_cop::{BlackListConfigWithReqTypes, RemoteCopServer},
@@ -824,14 +824,27 @@ fn get_rg_config_from_pd(
     }
 }
 
+fn ttl_secs_to_i64(ttl: ReadableDuration) -> i64 {
+    let secs = ttl.as_secs();
+    if secs > i64::MAX as u64 {
+        i64::MAX
+    } else {
+        secs as i64
+    }
+}
+
 fn init_load_data_config(
     config: &Config,
     pd_client: &Arc<dyn PdClient>,
     runtime: &tokio::runtime::Runtime,
 ) -> LoadDataConfig {
+    let load_data = &config.load_data;
     let mut load_data_config = LoadDataConfig::default();
-    load_data_config.enable_checkpoint = config.enable_load_data_check_point;
+    load_data_config.enable_checkpoint = true;
     load_data_config.checksum_type = config.checksum_type;
+    load_data_config.cancelled_task_expire_secs = ttl_secs_to_i64(load_data.cancelled_task_ttl);
+    load_data_config.finished_task_expire_secs = ttl_secs_to_i64(load_data.finished_task_ttl);
+    load_data_config.idle_task_expire_secs = ttl_secs_to_i64(load_data.idle_task_ttl);
 
     let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
     if is_load_data_worker {
@@ -843,7 +856,10 @@ fn init_load_data_config(
         load_data_config.building_worker_num = worker_num;
     }
 
-    let rg_config = if config.report_wru {
+    // Prefer the deprecated top-level `report-wru` when present for backward
+    // compatibility, otherwise use the canonical `[load-data] report-wru`.
+    let report_wru = config.report_wru.unwrap_or(load_data.report_wru);
+    let rg_config = if report_wru {
         let rg_config = get_rg_config_from_pd(pd_client, runtime)
             .unwrap_or_else(|e| panic!("failed to ru config: {:?}", e));
         info!("get rg config from pd: {:?}", rg_config);
@@ -966,9 +982,14 @@ pub struct Config {
     pub cop_max_resp_size: ReadableSize,
     // The thread pool size is cpu_cores * thread_pool_size_factor,
     pub thread_pool_size_factor: f64,
-    pub report_wru: bool,
-    pub enable_load_data_check_point: bool,
     pub checksum_type: ChecksumType,
+
+    /// Deprecated: moved to `[load-data] report-wru`. Kept for backward
+    /// compatibility with existing configs; when set, it overrides
+    /// `load_data.report_wru`. Not re-serialized, so dumped configs use the
+    /// new location.
+    #[serde(skip_serializing)]
+    pub report_wru: Option<bool>,
 
     pub txn_chunk_target_block_size: usize,
 
@@ -1023,6 +1044,7 @@ pub struct Config {
     pub coprocessor_limiter: CoprocessorLimiterConfig,
     pub compaction_limiter: CompactionLimiterConfig,
     pub write_sst_limiter: WriteSstLimiterConfig,
+    pub load_data: LoadDataWorkerConfig,
     pub schema_manager: SchemaManagerConfig,
     pub txn_chunk_manager: TxnChunkManagerConfig,
 
@@ -1064,12 +1086,12 @@ impl Default for Config {
             cop_max_resp_size: ReadableSize::mb(32),
             thread_pool_size_factor: 1.0,
             worker_scaler: WorkerScalerConfig::default(),
-            report_wru: false,
-            enable_load_data_check_point: false,
             checksum_type: ChecksumType::Crc32,
+            report_wru: None,
             coprocessor_limiter: CoprocessorLimiterConfig::default(),
             compaction_limiter: CompactionLimiterConfig::default(),
             write_sst_limiter: WriteSstLimiterConfig::default(),
+            load_data: LoadDataWorkerConfig::default(),
             schema_manager: SchemaManagerConfig::default(),
             txn_chunk_manager: TxnChunkManagerConfig::default(),
             txn_chunk_target_block_size: txn_chunk::TARGET_BLOCK_SIZE_DEF,
@@ -1207,5 +1229,34 @@ mod tests {
         let toml = r#"cop-block-cache-size = "1GiB""#;
         let cfg: Config = toml::from_str(toml).unwrap();
         assert_eq!(cfg.cop_block_cache_size, ReadableSize::gb(1));
+    }
+
+    #[test]
+    fn test_load_data_ttl_secs_saturates_to_i64_max() {
+        assert_eq!(
+            ttl_secs_to_i64(ReadableDuration(Duration::from_secs(i64::MAX as u64))),
+            i64::MAX
+        );
+        assert_eq!(
+            ttl_secs_to_i64(ReadableDuration(Duration::from_secs(i64::MAX as u64 + 1))),
+            i64::MAX
+        );
+    }
+
+    #[test]
+    fn test_deprecated_report_wru_is_not_serialized() {
+        let toml = r#"
+report-wru = true
+
+[load-data]
+report-wru = false
+"#;
+        let cfg: Config = toml::from_str(toml).unwrap();
+        assert_eq!(cfg.report_wru, Some(true));
+        assert!(!cfg.load_data.report_wru);
+
+        let dumped = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!dumped.contains("\nreport-wru = true"));
+        assert!(dumped.contains("[load-data]\nreport-wru = false"));
     }
 }

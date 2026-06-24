@@ -15,8 +15,7 @@ use kvengine::{
 use load_data::{
     checkpoint,
     checkpoint::{
-        CANCELLED_TASK_EXPIRE_SEC, CLEANUP_INTERVAL_SEC, FINISHED_TASK_EXPIRE_SEC,
-        IDLE_TASK_EXPIRE_SEC, LoadDataCheckpointCtx, LoadDataCleanupWorker,
+        CLEANUP_INTERVAL_SEC, LoadDataCheckpointCtx, LoadDataCleanupWorker,
         LoadDataWorkerState::{BuildingSst, IngestedSst},
         LocalFileCheckpointStorage,
     },
@@ -27,7 +26,10 @@ use load_data::{
     },
 };
 use pd_client::PdClient;
-use tikv_util::{AsyncSafeRuntime, debug, error, info, sys::thread::StdThreadBuildWrapper, warn};
+use tikv_util::{
+    AsyncSafeRuntime, config::ReadableDuration, debug, error, info,
+    sys::thread::StdThreadBuildWrapper, warn,
+};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::{
@@ -36,6 +38,36 @@ use crate::{
 };
 
 const LOAD_DATA_WORKER_NAME: &str = "load-data-worker";
+
+/// Worker-side configuration for the load-data feature. Maps to the
+/// `[load-data]` section of the worker config file.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct LoadDataWorkerConfig {
+    /// Report WRU (write request units) by loading the resource-group config
+    /// from PD while serving load-data tasks.
+    pub report_wru: bool,
+    /// How long a canceled task is retained before its state and temporary
+    /// resources are cleaned up.
+    pub cancelled_task_ttl: ReadableDuration,
+    /// How long a finished task is retained before cleanup.
+    pub finished_task_ttl: ReadableDuration,
+    /// How long an idle task (no progress) is retained before being canceled
+    /// and cleaned up.
+    pub idle_task_ttl: ReadableDuration,
+}
+
+impl Default for LoadDataWorkerConfig {
+    fn default() -> Self {
+        Self {
+            report_wru: false,
+            cancelled_task_ttl: ReadableDuration::hours(1),
+            finished_task_ttl: ReadableDuration::minutes(3),
+            idle_task_ttl: ReadableDuration::hours(3),
+        }
+    }
+}
 
 fn make_redirect_response(worker_addr: String) -> Response<Body> {
     Response::builder()
@@ -413,9 +445,9 @@ impl LoadDataManager {
         let mut cleanup_worker = LoadDataCleanupWorker::new(
             self.running_tasks.clone(),
             CLEANUP_INTERVAL_SEC,
-            CANCELLED_TASK_EXPIRE_SEC,
-            FINISHED_TASK_EXPIRE_SEC,
-            IDLE_TASK_EXPIRE_SEC,
+            self.config.cancelled_task_expire_secs,
+            self.config.finished_task_expire_secs,
+            self.config.idle_task_expire_secs,
         );
         std::thread::Builder::new()
             .name("cleanup-worker".into())
