@@ -440,7 +440,7 @@ impl<E: Engine> Endpoint<E> {
             CPU_THROTTLE_LOW_PRIORITY_DAG_KEYSPACE_WAIT_DURATION_HISTOGRAM
                 .observe(wait_time.as_secs_f64());
             if resource_debug && !wait_time.is_zero() {
-                let keyspace_id = req_ctx.context.get_keyspace_id();
+                let keyspace_id = effective_keyspace_id_from_context(&req_ctx.context);
                 let region_id = req_ctx.context.region_id;
                 let task_id = req_ctx.context.task_id;
                 info!(
@@ -454,7 +454,7 @@ impl<E: Engine> Endpoint<E> {
             return Ok((None, None));
         }
 
-        let keyspace_id = req_ctx.context.get_keyspace_id();
+        let keyspace_id = effective_keyspace_id_from_context(&req_ctx.context);
         read_limiter.register_keyspace_for_service_limit(keyspace_id);
         let estimated_cpu_us = if is_low_priority_dag {
             read_limiter.get_estimated_cpu_per_low_priority_dag_request_us(keyspace_id)
@@ -812,10 +812,12 @@ impl<E: Engine> Endpoint<E> {
                     .as_ref()
                     .filter(|ctx| {
                         ctx.cop_worker_provider
-                            .get(context.get_keyspace_id(), 0)
+                            .get(effective_keyspace_id_from_context(&context), 0)
                             .is_some()
                     })
-                    .and_then(|ctx| ctx.extract(context.get_keyspace_id(), &ranges, &dag));
+                    .and_then(|ctx| {
+                        ctx.extract(effective_keyspace_id_from_context(&context), &ranges, &dag)
+                    });
                 req_ctx = ReqContext::new(
                     context,
                     ranges,
@@ -1082,7 +1084,7 @@ impl<E: Engine> Endpoint<E> {
             if !controller.get_enabled() {
                 return None;
             }
-            let keyspace_id = req_ctx.context.get_keyspace_id();
+            let keyspace_id = effective_keyspace_id_from_context(&req_ctx.context);
             let region_id = req_ctx.context.region_id;
             let task_id = req_ctx.context.task_id;
             let dry_run = controller.get_dry_run();
@@ -1234,7 +1236,7 @@ impl<E: Engine> Endpoint<E> {
         if resource_debug {
             info!(
                 "Handling unary cop request";
-                "keyspace_id" => tracker.req_ctx.context.get_keyspace_id(),
+                "keyspace_id" => effective_keyspace_id_from_context(&tracker.req_ctx.context),
                 "region_id" => tracker.req_ctx.context.region_id,
                 "peer" => ?tracker.req_ctx.context.peer,
                 "priority" => ?priority,
@@ -1269,7 +1271,7 @@ impl<E: Engine> Endpoint<E> {
         // Step 2: Execute request with CPU token checking and CpuObserveFuture
         // Extract necessary values before passing tracker to track()
         let deadline = tracker.req_ctx.deadline;
-        let keyspace_id = tracker.req_ctx.context.get_keyspace_id();
+        let keyspace_id = effective_keyspace_id_from_context(&tracker.req_ctx.context);
         let region_id = tracker.req_ctx.context.region_id;
         let peer = tracker.req_ctx.context.peer.clone().into_option();
 
@@ -1334,7 +1336,10 @@ impl<E: Engine> Endpoint<E> {
             }
         }
         LOCAL_COPR_CPU_STATS.with_borrow_mut(|local_stats| {
-            local_stats.record_cpu_time(tracker.req_ctx.context.get_keyspace_id(), processed_time);
+            local_stats.record_cpu_time(
+                effective_keyspace_id_from_context(&tracker.req_ctx.context),
+                processed_time,
+            );
         });
 
         let mut resp = match result {
@@ -1364,7 +1369,7 @@ impl<E: Engine> Endpoint<E> {
                     bytes: total_size as u64,
                 },
                 scope: Scope::Region {
-                    keyspace_id: tracker.req_ctx.context.get_keyspace_id(),
+                    keyspace_id: effective_keyspace_id_from_context(&tracker.req_ctx.context),
                     region_id: tracker.req_ctx.context.region_id,
                 },
                 severity: Severity::Normal,
@@ -1384,7 +1389,7 @@ impl<E: Engine> Endpoint<E> {
         let remote_dispatch_precharge_bytes = r.remote_dispatch_precharge_bytes;
         let req_ctx = r.req_ctx;
         let priority = req_ctx.context.get_priority();
-        let keyspace_id = req_ctx.context.get_keyspace_id();
+        let keyspace_id = effective_keyspace_id_from_context(&req_ctx.context);
         let task_id = req_ctx.build_task_id();
         let key_ranges: Vec<_> = req_ctx
             .ranges
@@ -1486,7 +1491,7 @@ impl<E: Engine> Endpoint<E> {
         }
         {
             let ctx_ref = req.get_context();
-            let keyspace_id = ctx_ref.get_keyspace_id();
+            let keyspace_id = effective_keyspace_id_from_context(ctx_ref);
             let region_id = ctx_ref.get_region_id();
             let range_count = req.get_ranges().len();
             let first_range = req
@@ -1716,7 +1721,7 @@ impl<E: Engine> Endpoint<E> {
                 let (exec_details, exec_details_v2) = tracker.get_item_exec_details();
 
                 LOCAL_COPR_CPU_STATS.with_borrow_mut(|local_stats| {
-                    local_stats.record_cpu_time(tracker.req_ctx.context.get_keyspace_id(), Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns));
+                    local_stats.record_cpu_time(effective_keyspace_id_from_context(&tracker.req_ctx.context), Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns));
                 });
 
                 match result {
@@ -2840,10 +2845,9 @@ mod tests {
         req_ctx: ReqContext,
         handler_builder: RequestHandlerBuilder<<RocksEngine as Engine>::Snap>,
     ) -> Result<MemoryTraceGuard<coppb::Response>> {
-        let keyspace_read_limiter = copr
-            .read_limiter
-            .as_ref()
-            .and_then(|read_limiter| read_limiter.get_limiter(req_ctx.context.get_keyspace_id()));
+        let keyspace_read_limiter = copr.read_limiter.as_ref().and_then(|read_limiter| {
+            read_limiter.get_limiter(effective_keyspace_id_from_context(&req_ctx.context))
+        });
         run_tracked_unary_request_with_limiters(
             copr,
             engine,

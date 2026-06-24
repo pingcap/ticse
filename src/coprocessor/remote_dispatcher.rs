@@ -42,7 +42,7 @@ use txn_types::{TimeStamp, TsSet};
 use crate::{
     coprocessor::{
         Error, MEMTRACE_ROOT, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG, ReqContext, RequestHandler, Result,
-        metrics::*,
+        effective_keyspace_id_from_context, metrics::*,
     },
     storage::txn::check_locks,
 };
@@ -682,7 +682,7 @@ pub(crate) fn estimate_remote_dag_dispatch_extra_bytes(
     // fallback signal) means the request runs local, so precharge nothing.
     if remote_ctx
         .cop_worker_provider
-        .get(req_ctx.context.get_keyspace_id(), 0)
+        .get(effective_keyspace_id_from_context(&req_ctx.context), 0)
         .is_none()
     {
         return 0;
@@ -705,7 +705,7 @@ pub(crate) fn estimate_remote_db9_dispatch_extra_bytes(
     // fallback signal) means the request runs local, so precharge nothing.
     if remote_ctx
         .cop_worker_provider
-        .get(req_ctx.context.get_keyspace_id(), 0)
+        .get(effective_keyspace_id_from_context(&req_ctx.context), 0)
         .is_none()
     {
         return 0;
