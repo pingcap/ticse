@@ -1319,7 +1319,12 @@ impl PdRunner {
         keyspace_id: u32,
         values: &StorageSizeMetricValues,
     ) {
-        let keyspace_id_string = keyspace_id.to_string();
+        // Premium line emits tikv_keyspace_size_bytes with keyspace_name, mirroring
+        // tikv_store_size_bytes. Skip on cache miss so we never emit an empty label.
+        let Some(keyspace_name) = to_keyspace_name(keyspace_id) else {
+            return;
+        };
+        let keyspace_name_str = keyspace_name.as_str();
         for (metric_type, storage_class, value) in [
             ("used", "standard", values.used_standard),
             ("used", "ia", values.used_ia),
@@ -1327,12 +1332,12 @@ impl PdRunner {
         ] {
             if value > 0 {
                 KEYSPACE_SIZE_GAUGE_VEC
-                    .with_label_values(&[metric_type, keyspace_id_string.as_str(), storage_class])
+                    .with_label_values(&[metric_type, keyspace_name_str, storage_class])
                     .set(value as i64);
             } else {
                 let _ = KEYSPACE_SIZE_GAUGE_VEC.remove_label_values(&[
                     metric_type,
-                    keyspace_id_string.as_str(),
+                    keyspace_name_str,
                     storage_class,
                 ]);
             }
@@ -2900,7 +2905,40 @@ mod tests {
 
     #[test]
     fn test_apply_keyspace_storage_size_metric_uses_dedicated_metric() {
+        use kvproto::keyspacepb::KeyspaceMeta;
+        use security::{GetSecurityManager, SecurityManager};
+
+        // This line emits tikv_keyspace_size_bytes with keyspace_name, so apply_*
+        // resolves the name through the global keyspace manager. Prime it with a
+        // known mapping (only get_all_keyspaces is exercised by init).
+        struct NameMockPdClient {
+            keyspaces: Vec<KeyspaceMeta>,
+        }
+        impl GetSecurityManager for NameMockPdClient {
+            fn get_security_mgr(&self) -> Arc<SecurityManager> {
+                Arc::new(SecurityManager::default())
+            }
+        }
+        impl PdClient for NameMockPdClient {
+            fn get_all_keyspaces(
+                &self,
+                _start_id: Option<u32>,
+                _limit: Option<u32>,
+            ) -> pd_client::Result<Vec<KeyspaceMeta>> {
+                Ok(self.keyspaces.clone())
+            }
+        }
+
         let keyspace_id = 700_001;
+        let keyspace_name = "ks_700001";
+        let mut meta = KeyspaceMeta::default();
+        meta.set_id(keyspace_id);
+        meta.set_name(keyspace_name.to_string());
+        let pd_client: Arc<dyn PdClient> = Arc::new(NameMockPdClient {
+            keyspaces: vec![meta],
+        });
+        pd_client::keyspace::init_keyspace_manager(pd_client);
+
         let values = StorageSizeMetricValues {
             used_standard: 123,
             used_ia: 45,
@@ -2915,19 +2953,19 @@ mod tests {
 
         assert_eq!(
             KEYSPACE_SIZE_GAUGE_VEC
-                .with_label_values(&["used", "700001", "standard"])
+                .with_label_values(&["used", keyspace_name, "standard"])
                 .get(),
             123
         );
         assert_eq!(
             KEYSPACE_SIZE_GAUGE_VEC
-                .with_label_values(&["used", "700001", "ia"])
+                .with_label_values(&["used", keyspace_name, "ia"])
                 .get(),
             45
         );
         assert_eq!(
             KEYSPACE_SIZE_GAUGE_VEC
-                .with_label_values(&["tiflash_used", "700001", ""])
+                .with_label_values(&["tiflash_used", keyspace_name, ""])
                 .get(),
             67
         );
