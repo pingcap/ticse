@@ -87,6 +87,10 @@ pub trait BatchExecutor: Send {
     /// less than `next_batch()`.
     fn collect_exec_stats(&mut self, dest: &mut ExecuteStats);
 
+    /// Returns the cumulative bytes scanned by the underlying storage without
+    /// draining execution or storage statistics.
+    fn peek_scanned_bytes_sum(&self) -> usize;
+
     /// Collects underlying storage statistics accumulated during execution and
     /// prepares for next collection.
     ///
@@ -144,6 +148,10 @@ impl<T: BatchExecutor + ?Sized> BatchExecutor for Box<T> {
         (**self).collect_exec_stats(dest);
     }
 
+    fn peek_scanned_bytes_sum(&self) -> usize {
+        (**self).peek_scanned_bytes_sum()
+    }
+
     fn collect_storage_stats(&mut self, dest: &mut Self::StorageStats) {
         (**self).collect_storage_stats(dest);
     }
@@ -192,6 +200,10 @@ impl<C: ExecSummaryCollector + Send, T: BatchExecutor> BatchExecutor
         self.summary_collector
             .collect(&mut dest.summary_per_executor);
         self.inner.collect_exec_stats(dest);
+    }
+
+    fn peek_scanned_bytes_sum(&self) -> usize {
+        self.inner.peek_scanned_bytes_sum()
     }
 
     fn collect_storage_stats(&mut self, dest: &mut Self::StorageStats) {

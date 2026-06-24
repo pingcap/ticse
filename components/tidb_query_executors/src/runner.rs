@@ -174,6 +174,10 @@ pub struct BatchExecutorsRunner<SS> {
     /// current page.
     paging_size: Option<u64>,
 
+    /// Byte-budget counterpart of `paging_size`. It stops once the storage
+    /// scanned bytes reach the threshold.
+    paging_size_bytes: Option<u64>,
+
     /// The maximum size of the response. If the response size exceeds this
     /// value, the response will be returned early and the the client will
     /// send a new request with the unprocessed range.
@@ -340,6 +344,27 @@ fn is_executor_under_parent_tp<'a>(
         left_executors = &left_executors[parent_idx + 1..];
     }
     Ok(false)
+}
+
+/// Returns whether the executor tree can safely resume from only a scanned
+/// key range. TiDB sends DAG executors in leaf-to-root order, so the first
+/// descriptor is expected to be TableScan or IndexScan.
+fn can_resume_by_scanned_range_only(exec_descriptors: &[tipb::Executor]) -> bool {
+    let Some((scan, rest)) = exec_descriptors.split_first() else {
+        return false;
+    };
+    if !matches!(
+        scan.get_tp(),
+        ExecType::TypeTableScan | ExecType::TypeIndexScan
+    ) {
+        return false;
+    }
+    rest.iter().all(|ed| {
+        matches!(
+            ed.get_tp(),
+            ExecType::TypeSelection | ExecType::TypeProjection
+        )
+    })
 }
 
 #[allow(clippy::explicit_counter_loop)]
@@ -725,12 +750,23 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         deadline: Deadline,
         stream_row_limit: usize,
         paging_size: Option<u64>,
+        paging_size_bytes: Option<u64>,
         max_resp_size: u64,
         quota_limiter: Arc<QuotaLimiter>,
         snap: Option<kvengine::SnapAccess>,
     ) -> Result<Self> {
         let executors_len = req.get_executors().len();
         let collect_exec_summary = req.get_collect_execution_summaries();
+        let paging_size_bytes = if paging_size_bytes.is_some()
+            && !can_resume_by_scanned_range_only(req.get_executors())
+        {
+            // Byte-budget paging resumes only from the returned scanned range.
+            // Executors with cross-batch state cannot be reconstructed from
+            // that range alone without losing already buffered rows.
+            None
+        } else {
+            paging_size_bytes
+        };
         let mut config = EvalConfig::from_request(&req)?;
         config.paging_size = paging_size;
         let config = Arc::new(config);
@@ -813,6 +849,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             stream_row_limit,
             encode_type,
             paging_size,
+            paging_size_bytes,
             max_resp_size,
             quota_limiter,
             copr_runtime_budget: None,
@@ -874,6 +911,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         let mut warnings = self.config.new_eval_warnings();
         let mut ctx = EvalContext::new(self.config.clone());
         let mut record_all = 0;
+        let mut scanned_bytes_all = 0;
         let mut chunks_size = 0u64;
         let mut intermediate_output_chunks = if self.intermediate_channels.is_empty() {
             vec![]
@@ -915,6 +953,9 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             if read_bytes_len > 0 {
                 sample.add_read_bytes(read_bytes_len);
             }
+            if self.paging_size_bytes.is_some() {
+                scanned_bytes_all = self.out_most_executor.peek_scanned_bytes_sum();
+            }
             let quota_delay = self.quota_limiter.consume_sample(sample, true).await;
             if !quota_delay.is_zero() {
                 NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
@@ -932,15 +973,22 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                 }
             }
 
-            if drained.stop() || self.paging_size.is_some_and(|p| record_all >= p as usize) {
+            if drained.stop()
+                || self.paging_size.is_some_and(|p| record_all >= p as usize)
+                || self
+                    .paging_size_bytes
+                    .is_some_and(|p| scanned_bytes_all >= p as usize)
+            {
                 self.out_most_executor
                     .collect_exec_stats(&mut self.exec_stats);
                 let range = if drained == BatchExecIsDrain::Drain {
                     None
+                } else if self.paging_size.is_some() || self.paging_size_bytes.is_some() {
+                    // Return scanned range whenever this response is cut short
+                    // by a paging budget so the caller can resume.
+                    Some(self.out_most_executor.take_scanned_range())
                 } else {
-                    // It's not allowed to stop paging when BatchExecIsDrain::PagingDrain.
-                    self.paging_size
-                        .map(|_| self.out_most_executor.take_scanned_range())
+                    None
                 };
 
                 let mut sel_resp = SelectResponse::default();
@@ -1449,6 +1497,20 @@ mod tests {
         exec
     }
 
+    fn aggregation_descriptor() -> Executor {
+        let mut exec = Executor::default();
+        exec.set_tp(ExecType::TypeAggregation);
+        exec.set_aggregation(Aggregation::default());
+        exec
+    }
+
+    fn top_n_descriptor() -> Executor {
+        let mut exec = Executor::default();
+        exec.set_tp(ExecType::TypeTopN);
+        exec.set_top_n(TopN::default());
+        exec
+    }
+
     fn column_with_type(col_id: i64, tp: FieldTypeTp) -> ColumnInfo {
         let mut col = ColumnInfo::default();
         col.set_column_id(col_id);
@@ -1469,6 +1531,13 @@ mod tests {
     }
 
     fn build_runner_for_test(req: DagRequest) -> Result<BatchExecutorsRunner<()>> {
+        build_runner_for_test_with_paging_size_bytes(req, None)
+    }
+
+    fn build_runner_for_test_with_paging_size_bytes(
+        req: DagRequest,
+        paging_size_bytes: Option<u64>,
+    ) -> Result<BatchExecutorsRunner<()>> {
         BatchExecutorsRunner::from_request::<_, ApiV1>(
             req,
             vec![],
@@ -1478,6 +1547,7 @@ mod tests {
             Deadline::from_now(Duration::from_secs(300)),
             1024,
             None,
+            paging_size_bytes,
             u64::MAX,
             Arc::new(QuotaLimiter::default()),
             None,
@@ -1496,6 +1566,61 @@ mod tests {
         dag.set_output_offsets(vec![0]);
         dag.set_encode_type(EncodeType::TypeChunk);
         build_runner_for_test(dag).unwrap()
+    }
+
+    #[test]
+    fn test_paging_size_bytes_range_only_resume_capability() {
+        let table_scan = table_scan_descriptor(1, vec![column_with_type(1, FieldTypeTp::Long)]);
+        let selection = selection_descriptor(vec![
+            ExprDefBuilder::column_ref(0, FieldTypeTp::Long).build(),
+        ]);
+        let projection = projection_descriptor(vec![
+            ExprDefBuilder::column_ref(0, FieldTypeTp::Long).build(),
+        ]);
+
+        assert!(can_resume_by_scanned_range_only(&[
+            table_scan.clone(),
+            selection,
+            projection,
+        ]));
+        assert!(can_resume_by_scanned_range_only(&[index_scan_descriptor(
+            1,
+            2,
+            vec![column_with_type(1, FieldTypeTp::Long)],
+        )]));
+        assert!(!can_resume_by_scanned_range_only(&[]));
+        assert!(!can_resume_by_scanned_range_only(&[selection_descriptor(
+            vec![ExprDefBuilder::column_ref(0, FieldTypeTp::Long).build()],
+        )]));
+
+        for unsafe_executor in [
+            limit_descriptor(1),
+            aggregation_descriptor(),
+            top_n_descriptor(),
+            index_lookup_descriptor(vec![]),
+        ] {
+            assert!(!can_resume_by_scanned_range_only(&[
+                table_scan.clone(),
+                unsafe_executor,
+            ]));
+        }
+    }
+
+    #[test]
+    fn test_paging_size_bytes_is_dropped_for_unsafe_executor_tree() {
+        let mut dag = DagRequest::default();
+        dag.set_executors(
+            vec![
+                table_scan_descriptor(1, vec![column_with_type(1, FieldTypeTp::Long)]),
+                limit_descriptor(1),
+            ]
+            .into(),
+        );
+        dag.set_output_offsets(vec![0]);
+        dag.set_encode_type(EncodeType::TypeChunk);
+
+        let runner = build_runner_for_test_with_paging_size_bytes(dag, Some(100)).unwrap();
+        assert_eq!(runner.paging_size_bytes, None);
     }
 
     fn build_simple_result_for_test(cols: Vec<VectorValue>) -> BatchExecuteResult {
@@ -2485,6 +2610,50 @@ mod tests {
             chunks[2].clone(),
             &field_types,
             encode_type,
+        );
+    }
+
+    #[test]
+    fn test_handle_request_with_paging_size_bytes() {
+        let mut runner = build_simple_runner_for_test();
+        let mut ctx = EvalContext {
+            cfg: runner.config.clone(),
+            ..Default::default()
+        };
+        let field_types = vec![FieldTypeTp::Long.into()];
+        runner.paging_size_bytes = Some(100);
+
+        let mut mock_executor = MockExecutor::new(
+            field_types.clone(),
+            vec![
+                build_n_rows_int_result(0, 1),
+                build_n_rows_int_result(10, 1),
+                build_n_rows_int_result(100, 1),
+            ],
+        );
+        mock_executor.set_scanned_bytes_per_batch(vec![30, 100, 150]);
+        let expected_range: IntervalRange = (b"a".to_vec(), b"c".to_vec()).into();
+        mock_executor.scanned_range = Some(expected_range.clone());
+        runner.out_most_executor = Box::new(mock_executor);
+
+        let (mut resp, range) = block_on(runner.handle_request()).unwrap();
+        assert_eq!(Some(expected_range), range);
+
+        let main_chunks = resp.take_chunks();
+        assert_eq!(2, main_chunks.len());
+        check_chunk(
+            &mut ctx,
+            vec![vec![Datum::I64(0)]],
+            main_chunks[0].clone(),
+            &field_types,
+            resp.get_encode_type(),
+        );
+        check_chunk(
+            &mut ctx,
+            vec![vec![Datum::I64(10)]],
+            main_chunks[1].clone(),
+            &field_types,
+            resp.get_encode_type(),
         );
     }
 
