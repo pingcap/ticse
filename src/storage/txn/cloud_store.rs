@@ -120,6 +120,10 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         std::mem::take(&mut self.stats)
     }
 
+    fn incremental_get_statistics(&self) -> Statistics {
+        self.stats.clone()
+    }
+
     fn incremental_get_met_newer_ts_data(&self) -> NewerTsCheckState {
         NewerTsCheckState::Unknown
     }
@@ -921,6 +925,13 @@ impl super::Scanner for CloudStoreScanner {
         stats
     }
 
+    fn statistics(&self) -> Statistics {
+        let mut stats = self.stats.clone();
+        stats.total_size +=
+            self.lock_iter.iter_stats().total_size + self.iter.iter_stats().total_size;
+        stats
+    }
+
     fn reset_range(
         &mut self,
         desc: bool,
@@ -999,7 +1010,20 @@ mod tests {
     use txn_types::{LockType, TimeStamp};
 
     use super::*;
-    use crate::storage::txn::TxnEntryScanner;
+    use crate::storage::txn::{TxnEntryScanner, nextgen_scanned_bytes};
+
+    #[test]
+    fn test_nextgen_scanned_bytes_uses_total_versions_size() {
+        let mut stats = Statistics {
+            processed_size: 10,
+            total_size: 30,
+            ..Default::default()
+        };
+        assert_eq!(nextgen_scanned_bytes(&stats), 30);
+
+        stats.processed_size = 40;
+        assert_eq!(nextgen_scanned_bytes(&stats), 40);
+    }
 
     fn lock_bytes_with_type(primary: &[u8], start_ts: u64, lock_type: LockType) -> Vec<u8> {
         let short_value = match lock_type {
