@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::{ActiveLayout, KeyspaceId, KeyspaceIdentity, NamespaceId};
+use api_version::{ActiveLayout, ApiV2, KeyspaceId, KeyspaceIdentity, NamespaceId};
 use bytes::Bytes;
 use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, KeyspaceEncryptionConfig, MasterKey,
@@ -644,8 +644,7 @@ pub fn prepare_and_restore_cluster(
         cluster.truncate_ts
     );
 
-    let (target_keyspace_start, target_keyspace_end) =
-        ActiveLayout::keyspace_range(cluster.target_keyspace_identity.to_layout_identity()?);
+    let (target_keyspace_start, target_keyspace_end) = cluster.target_region_range()?;
     reporter.report_step(RestoreStep::SplitRegions);
     cluster.pre_split_and_scatter_regions(&config, runtime)?;
 
@@ -933,6 +932,7 @@ pub struct BackupCluster {
     target_keyspace_identity: RestoreKeyspaceIdentity,
     keyspace_start: Vec<u8>,
     keyspace_end: Vec<u8>,
+    use_bare_keyspace_boundary: bool,
     truncate_ts: u64,
     archive_reader: Option<ArchiveReader>,
 
@@ -1041,6 +1041,7 @@ impl BackupCluster {
         self.target_keyspace_id = target_keyspace_id;
         self.keyspace_start = keyspace_start;
         self.keyspace_end = keyspace_end;
+        self.use_bare_keyspace_boundary = false;
 
         let kv_engine = self.kv_engine.take().unwrap();
         kv_engine.close();
@@ -1156,6 +1157,7 @@ impl BackupCluster {
             target_keyspace_identity,
             keyspace_start,
             keyspace_end,
+            use_bare_keyspace_boundary: false,
             truncate_ts,
             archive_reader,
             shards: Default::default(),
@@ -1359,6 +1361,7 @@ impl BackupCluster {
             target_keyspace_identity,
             keyspace_start,
             keyspace_end,
+            use_bare_keyspace_boundary: false,
             truncate_ts,
             archive_reader: None,
             shards: Default::default(),
@@ -1941,7 +1944,11 @@ impl BackupCluster {
             // Empty backup should be invalid or before the creation of this
             // keyspace, so the restore is not allowed.
             if all_shards.iter().all(|(_, shards)| shards.is_empty()) {
-                if let Some(default_namespace_shards) =
+                if let Some(bare_keyspace_boundary_shards) =
+                    self.try_fallback_bare_keyspace_boundary_source_shards(is_full_range)?
+                {
+                    all_shards = bare_keyspace_boundary_shards;
+                } else if let Some(default_namespace_shards) =
                     self.try_fallback_default_namespace_source_shards(is_full_range)?
                 {
                     all_shards = default_namespace_shards;
@@ -2041,6 +2048,70 @@ impl BackupCluster {
         self.verify_shards()
     }
 
+    fn bare_keyspace_boundary_range(keyspace_id: u32) -> Result<(Vec<u8>, Vec<u8>)> {
+        let _ = checked_keyspace_id(keyspace_id)?;
+        Ok(ApiV2::get_keyspace_range_by_id(keyspace_id))
+    }
+
+    fn target_region_range(&self) -> Result<(Vec<u8>, Vec<u8>)> {
+        if self.use_bare_keyspace_boundary {
+            Self::bare_keyspace_boundary_range(self.target_keyspace_id)
+        } else {
+            Ok(ActiveLayout::keyspace_range(
+                self.target_keyspace_identity.to_layout_identity()?,
+            ))
+        }
+    }
+
+    fn try_fallback_bare_keyspace_boundary_source_shards(
+        &mut self,
+        is_full_range: bool,
+    ) -> Result<Option<HashMap<u64, Vec<BackupShard>>>> {
+        if is_full_range
+            || self.keyspace_identity.namespace_id == 0
+            || self.use_bare_keyspace_boundary
+        {
+            return Ok(None);
+        }
+
+        let requested_identity = self.keyspace_identity;
+        let requested_start = self.keyspace_start.clone();
+        let requested_end = self.keyspace_end.clone();
+        let (bare_start, bare_end) = Self::bare_keyspace_boundary_range(self.keyspace_id)?;
+        if bare_start == requested_start && bare_end == requested_end {
+            return Ok(None);
+        }
+
+        let mut all_shards = HashMap::default();
+        for (&store_id, rf_engine) in &self.raft_engines {
+            let store_shards = Self::collect_keyspace_shards(
+                self.tag(),
+                store_id,
+                rf_engine,
+                &bare_start,
+                &bare_end,
+            )?;
+            all_shards.insert(store_id, store_shards);
+        }
+        if all_shards.iter().all(|(_, shards)| shards.is_empty()) {
+            return Ok(None);
+        }
+
+        warn!(
+            "{} restore source APIV3 range is empty; falling back to bare keyspace boundary range",
+            self.tag();
+            "requested_identity" => ?requested_identity,
+            "requested_start" => log_wrappers::hex_encode_upper(&requested_start),
+            "requested_end" => log_wrappers::hex_encode_upper(&requested_end),
+            "bare_start" => log_wrappers::hex_encode_upper(&bare_start),
+            "bare_end" => log_wrappers::hex_encode_upper(&bare_end),
+        );
+        self.keyspace_start = bare_start;
+        self.keyspace_end = bare_end;
+        self.use_bare_keyspace_boundary = true;
+        Ok(Some(all_shards))
+    }
+
     fn try_fallback_default_namespace_source_shards(
         &mut self,
         is_full_range: bool,
@@ -2087,6 +2158,7 @@ impl BackupCluster {
         self.keyspace_identity = fallback_identity;
         self.keyspace_start = fallback_start;
         self.keyspace_end = fallback_end;
+        self.use_bare_keyspace_boundary = false;
         self.tag = make_keyspace_identity_tag(fallback_identity, self.target_keyspace_identity);
         Ok(Some(all_shards))
     }
@@ -2848,8 +2920,7 @@ impl BackupCluster {
         config: &RestoreConfig,
         runtime: &Runtime,
     ) -> Result<()> {
-        let (target_keyspace_start, target_keyspace_end) =
-            ActiveLayout::keyspace_range(self.target_keyspace_identity.to_layout_identity()?);
+        let (target_keyspace_start, target_keyspace_end) = self.target_region_range()?;
         let target_regions = runtime.block_on(get_target_regions_with_retry(
             self.pd_client.as_ref(),
             &target_keyspace_start,
@@ -4080,6 +4151,21 @@ mod tests {
             legacy_identity,
             true
         ));
+    }
+
+    #[test]
+    fn test_apiv3_restore_bare_keyspace_boundary_range() {
+        const KEYSPACE_ID: u32 = 0x100272;
+
+        let (bare_start, bare_end) =
+            BackupCluster::bare_keyspace_boundary_range(KEYSPACE_ID).unwrap();
+        assert_eq!(bare_start, vec![b'x', 0x10, 0x02, 0x72]);
+        assert_eq!(bare_end, vec![b'x', 0x10, 0x02, 0x73]);
+
+        assert_eq!(
+            (bare_start, bare_end),
+            ApiV2::get_keyspace_range_by_id(KEYSPACE_ID)
+        );
     }
 
     #[test]
