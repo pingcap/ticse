@@ -42,8 +42,8 @@ use crate::{
     lock::LockResolver,
     restore::RestoreConfig,
     restore_keyspace::{
-        self, BackupCluster, BackupClusterOptions, ReportRestoreStepTrait, RestoredKeyspace,
-        load_norm_backup_meta,
+        self, BackupCluster, BackupClusterOptions, ReportRestoreStepTrait, RestoreKeyspaceIdentity,
+        RestoredKeyspace, load_norm_backup_meta,
     },
 };
 
@@ -304,6 +304,8 @@ impl PackContext {
             rfengine_cache: None,
             keyspace_id: keyspace_meta.id,
             target_keyspace_id: keyspace_meta.id,
+            keyspace_identity: RestoreKeyspaceIdentity::from_keyspace_id(keyspace_meta.id)?,
+            target_keyspace_identity: RestoreKeyspaceIdentity::from_keyspace_id(keyspace_meta.id)?,
             truncate_ts: backup_meta.backup_ts,
             archiving: false,
             archive_reader,

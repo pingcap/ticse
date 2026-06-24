@@ -29,8 +29,8 @@ use native_br::{
     common::get_all_incremental_backups,
     restore, restore_keyspace,
     restore_keyspace::{
-        ObjectCache, ReportRestoreStepTrait, RestoreStep, RestoredKeyspace,
-        restore_keyspace_with_cfg,
+        ObjectCache, ReportRestoreStepTrait, RestoreKeyspaceIdentity, RestoreStep,
+        RestoredKeyspace, restore_keyspace_with_cfg, restore_keyspace_with_identity_cfg,
     },
     rfengine_cache::RfEngineCache,
 };
@@ -216,6 +216,31 @@ async fn get_backup_from_query(
     }
 }
 
+fn parse_restore_keyspace_identity(
+    query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>,
+    prefix: &str,
+) -> Result<Option<RestoreKeyspaceIdentity>> {
+    let namespace_key = format!("{prefix}_namespace_id");
+    let keyspace_key = format!("{prefix}_keyspace_id");
+    let namespace_id = get_param::<u32>(query_pairs, &namespace_key);
+    let keyspace_id = get_param::<u32>(query_pairs, &keyspace_key);
+    match (namespace_id, keyspace_id) {
+        (None, None) => Ok(None),
+        (Some(namespace_id), Some(keyspace_id)) => {
+            RestoreKeyspaceIdentity::new(namespace_id, keyspace_id)
+                .map(Some)
+                .map_err(|err| {
+                    Error::CheckError(format!(
+                        "Invalid {prefix} keyspace identity {namespace_id}/{keyspace_id}: {err}"
+                    ))
+                })
+        }
+        _ => Err(Error::CheckError(format!(
+            "{prefix}_namespace_id and {prefix}_keyspace_id must be specified together"
+        ))),
+    }
+}
+
 pub(crate) async fn handle_restore_keyspace(
     manager: Arc<NativeBrManager>,
     parts: Parts,
@@ -277,6 +302,14 @@ pub(crate) async fn handle_restore_keyspace(
     };
 
     let keyspace_tag = format!("{}->{}", source_keyspace, target_keyspace);
+    let source_identity = match parse_restore_keyspace_identity(&query_pairs, "source") {
+        Ok(identity) => identity,
+        Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
+    };
+    let target_identity = match parse_restore_keyspace_identity(&query_pairs, "target") {
+        Ok(identity) => identity,
+        Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
+    };
 
     match parts.method {
         Method::GET => {
@@ -321,6 +354,8 @@ pub(crate) async fn handle_restore_keyspace(
                 restore_id,
                 source_keyspace,
                 target_keyspace.clone(),
+                source_identity,
+                target_identity,
                 backup.clone(),
                 restore_type,
                 max_throughput,
@@ -658,6 +693,12 @@ struct RestoreParams {
     /// For "Branch" or restore to another cluster.
     #[serde(skip_serializing_if = "Option::is_none")]
     source_keyspace: Option<String>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_identity: Option<RestoreKeyspaceIdentity>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_identity: Option<RestoreKeyspaceIdentity>,
 }
 
 impl RestoreParams {
@@ -666,18 +707,24 @@ impl RestoreParams {
         restore_source: &RestoreSource,
         source_keyspace: &str,
         target_keyspace: &str,
+        source_identity: Option<RestoreKeyspaceIdentity>,
+        target_identity: Option<RestoreKeyspaceIdentity>,
     ) -> Result<Self> {
         let src_ks_opt = (source_keyspace != target_keyspace).then(|| source_keyspace.to_string());
         match (restore_type, restore_source) {
             (RestoreType::Normal, RestoreSource::ExistFile(backup, None)) => Ok(Self {
                 backup_name: Some(backup.name().to_string()),
                 source_keyspace: src_ks_opt,
+                source_identity,
+                target_identity,
                 ..Default::default()
             }),
             (RestoreType::Pitr, RestoreSource::ExistFile(_, Some(point_in_time)))
             | (RestoreType::Pitr, RestoreSource::InstantBackup(point_in_time)) => Ok(Self {
                 point_in_time: Some(point_in_time.timestamp()),
                 source_keyspace: src_ks_opt,
+                source_identity,
+                target_identity,
                 ..Default::default()
             }),
             _ => {
@@ -961,6 +1008,8 @@ impl BrContext {
         working_path: PathBuf,
         keyspace_name: &str,
         target_keyspace_name: &str,
+        source_identity: Option<RestoreKeyspaceIdentity>,
+        target_identity: Option<RestoreKeyspaceIdentity>,
         restore_source: RestoreSource,
         restore_type: RestoreType,
         progress_reporter: Arc<RestoreProgressReporter>,
@@ -970,7 +1019,7 @@ impl BrContext {
         // We need to register rfengine cache first, so when the instant backup is done
         // and we fill the cache, the registered keyspace id can be used to load
         // related rfengines to the cache.
-        self.register_rfengine_cache(&config, keyspace_name, &restore_source)?;
+        self.register_rfengine_cache(&config, keyspace_name, source_identity, &restore_source)?;
         // Instant backup must be performed before every restore.
         // Otherwise the data from previous backup to now will be lost, and can not be
         // restored by PiTR.
@@ -1022,28 +1071,53 @@ impl BrContext {
         );
 
         let restore_config = config.to_restore_config();
-        Ok(restore_keyspace_with_cfg(
-            restore_config,
-            keyspace_name,
-            target_keyspace_name,
-            backup_file.name(),
-            Some(working_path),
-            self.dfs.clone(),
-            self.pd_client.clone(),
-            &self.runtime,
-            truncate_ts,
-            Some(self.master_key.clone()),
-            progress_reporter,
-            self.object_cache.clone(),
-            limiter,
-            rfengine_cache,
-        )?)
+        let restored = match (source_identity, target_identity) {
+            (Some(source_identity), Some(target_identity)) => restore_keyspace_with_identity_cfg(
+                restore_config,
+                source_identity,
+                target_identity,
+                backup_file.name(),
+                Some(working_path),
+                self.dfs.clone(),
+                self.pd_client.clone(),
+                &self.runtime,
+                truncate_ts,
+                Some(self.master_key.clone()),
+                progress_reporter,
+                self.object_cache.clone(),
+                limiter,
+                rfengine_cache,
+            )?,
+            (None, None) => restore_keyspace_with_cfg(
+                restore_config,
+                keyspace_name,
+                target_keyspace_name,
+                backup_file.name(),
+                Some(working_path),
+                self.dfs.clone(),
+                self.pd_client.clone(),
+                &self.runtime,
+                truncate_ts,
+                Some(self.master_key.clone()),
+                progress_reporter,
+                self.object_cache.clone(),
+                limiter,
+                rfengine_cache,
+            )?,
+            _ => {
+                return Err(Error::CheckError(
+                    "source and target keyspace identities must both be specified".to_string(),
+                ));
+            }
+        };
+        Ok(restored)
     }
 
     fn register_rfengine_cache(
         &self,
         config: &Config,
         keyspace_name: &str,
+        source_identity: Option<RestoreKeyspaceIdentity>,
         restore_source: &RestoreSource,
     ) -> Result<()> {
         let Some(rfengine_cache) = self.rfengine_cache.as_ref() else {
@@ -1060,13 +1134,20 @@ impl BrContext {
             RestoreSource::InstantBackup(utc_time) => utc_time,
         };
         let truncate_ts = TimeStamp::compose(utc_time.timestamp_millis() as u64, 0).into_inner();
-        let mut pd_control = PdControl::new(config.pd.clone(), self.pd_client.get_security_mgr())?;
-        pd_control.set_timeout(config.native_br.restore_timeout_pd_control.0);
-        let keyspace = self
-            .runtime
-            .block_on(pd_control.get_keyspace_by_name(keyspace_name))?;
-        assert_eq!(keyspace_name, keyspace.name);
-        rfengine_cache.register_keyspace(keyspace.id, truncate_ts);
+        let keyspace_id = match source_identity {
+            Some(identity) => identity.keyspace_id,
+            None => {
+                let mut pd_control =
+                    PdControl::new(config.pd.clone(), self.pd_client.get_security_mgr())?;
+                pd_control.set_timeout(config.native_br.restore_timeout_pd_control.0);
+                let keyspace = self
+                    .runtime
+                    .block_on(pd_control.get_keyspace_by_name(keyspace_name))?;
+                assert_eq!(keyspace_name, keyspace.name);
+                keyspace.id
+            }
+        };
+        rfengine_cache.register_keyspace(keyspace_id, truncate_ts);
         Ok(())
     }
 
@@ -1087,6 +1168,8 @@ impl BrContext {
         restore_id: u64,
         keyspace_name: String,
         target_keyspace_name: String,
+        source_identity: Option<RestoreKeyspaceIdentity>,
+        target_identity: Option<RestoreKeyspaceIdentity>,
         restore_source: RestoreSource,
         restore_type: RestoreType,
         max_throughput: ReadableSize,
@@ -1108,6 +1191,8 @@ impl BrContext {
             working_path,
             &keyspace_name,
             &target_keyspace_name,
+            source_identity,
+            target_identity,
             restore_source,
             restore_type,
             progress_reporter.clone(),
@@ -1480,6 +1565,8 @@ impl NativeBrManager {
         restore_id: u64,
         keyspace_name: String,
         target_keyspace_name: String,
+        source_identity: Option<RestoreKeyspaceIdentity>,
+        target_identity: Option<RestoreKeyspaceIdentity>,
         restore_source: RestoreSource,
         restore_type: RestoreType,
         max_throughput: ReadableSize,
@@ -1500,6 +1587,8 @@ impl NativeBrManager {
             &restore_source,
             &keyspace_name,
             &target_keyspace_name,
+            source_identity,
+            target_identity,
         )?;
 
         if self.context.init_restore_state(
@@ -1516,6 +1605,8 @@ impl NativeBrManager {
                     restore_id,
                     keyspace_name,
                     target_keyspace_name,
+                    source_identity,
+                    target_identity,
                     restore_source,
                     restore_type,
                     max_throughput,
@@ -4047,6 +4138,8 @@ mod tests {
                 &RestoreSource::ExistFile(IncrementalBackupFile::from_datetime(Utc::now()), None),
                 "ks0",
                 "ks1",
+                None,
+                None,
             )
             .unwrap(),
             RestoreParams::new(
@@ -4054,6 +4147,8 @@ mod tests {
                 &RestoreSource::InstantBackup(Utc::now()),
                 "ks2",
                 "ks2",
+                None,
+                None,
             )
             .unwrap(),
         ] {
@@ -4076,6 +4171,8 @@ mod tests {
                 &RestoreSource::ExistFile(backup.clone(), None),
                 "ks0",
                 "ks0",
+                None,
+                None,
             )
             .unwrap(),
             RestoreParams {
@@ -4089,6 +4186,8 @@ mod tests {
                 &RestoreSource::ExistFile(backup.clone(), Some(utc)),
                 "ks1",
                 "ks0",
+                None,
+                None,
             )
             .unwrap(),
             RestoreParams {
@@ -4103,6 +4202,8 @@ mod tests {
                 &RestoreSource::InstantBackup(utc),
                 "ks1",
                 "ks1",
+                None,
+                None,
             )
             .unwrap(),
             RestoreParams {
@@ -4116,6 +4217,8 @@ mod tests {
             &RestoreSource::InstantBackup(utc),
             "ks1",
             "ks1",
+            None,
+            None,
         )
         .unwrap_err();
         RestoreParams::new(
@@ -4123,6 +4226,8 @@ mod tests {
             &RestoreSource::ExistFile(backup, None),
             "ks1",
             "ks1",
+            None,
+            None,
         )
         .unwrap_err();
     }
