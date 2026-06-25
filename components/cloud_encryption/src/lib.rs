@@ -49,6 +49,11 @@ const ENCRYPTION_DATA_FORMAT: u8 = 1;
 const MAX_DATA_KEY_ID: u32 = 0x00FF_FFFF;
 const CMEK_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(3 * 60 * 60);
 
+// Use zero IV for legacy key wrapping for compatibility due to newer openssl
+// not allow None IV.
+// Ref: https://github.com/rust-openssl/rust-openssl/blob/db9c9e2f5db2ad7b45fd894e8d297ee15bfd0c7c/openssl/CHANGELOG.md?plain=1#L68
+const LEGACY_KEY_WRAP_IV: [u8; 16] = [0; 16];
+
 // Next-gen key type that suggests no encryption is used.
 pub const KEY_TYPE_UNENCRYPTED: u8 = 3;
 
@@ -821,8 +826,13 @@ impl MasterKeyCore {
         let mut rng = rand::thread_rng();
         let mut plain_text = vec![0u8; plain_text_len];
         rng.fill_bytes(&mut plain_text[..]);
-        let cipher_text =
-            symm::encrypt(Cipher::aes_256_ctr(), &self.master_key, None, &plain_text).unwrap();
+        let cipher_text = symm::encrypt(
+            Cipher::aes_256_ctr(),
+            &self.master_key,
+            Some(&LEGACY_KEY_WRAP_IV),
+            &plain_text,
+        )
+        .unwrap();
         EncryptionKey::new(cipher_text, plain_text, key_type)
     }
 
@@ -867,8 +877,13 @@ impl MasterKeyCore {
             }
         }
         let cipher_text = exported.to_vec();
-        let plain_text =
-            symm::decrypt(Cipher::aes_256_ctr(), &self.master_key, None, &cipher_text).unwrap();
+        let plain_text = symm::decrypt(
+            Cipher::aes_256_ctr(),
+            &self.master_key,
+            Some(&LEGACY_KEY_WRAP_IV),
+            &cipher_text,
+        )
+        .unwrap();
         Ok(EncryptionKey::new(cipher_text, plain_text, key_type))
     }
 
@@ -1810,6 +1825,37 @@ mod tests {
         let v2_key = master_key.generate_encryption_key_v2();
         assert_eq!(v2_key.get_type(), KEY_TYPE_AES_256_CTR);
         assert_eq!(v2_key.export().len(), KEY_EXPORTED_SIZE);
+    }
+
+    // TODO: this test case is used to verify that the legacy AES-256-CTR encryption
+    // with None IV is compatible with explicit zero IV. However, None IV is not
+    // supported in openssl `0.10.78` any more. So this case will be panic and
+    // should be removed after we upgrade openssl to `0.10.78` or later.
+    #[test]
+    fn test_aes_256_ctr_none_iv_is_compatible_with_zero_iv() {
+        let key = rand::thread_rng().gen::<[u8; 32]>();
+        let data = b"compatibility-check-for-none-vs-zero-iv";
+        let zero_iv = [0u8; 16];
+
+        let cipher_text_none =
+            symm::encrypt(Cipher::aes_256_ctr(), &key, None, data).expect("encrypt with None");
+        let cipher_text_zero = symm::encrypt(Cipher::aes_256_ctr(), &key, Some(&zero_iv), data)
+            .expect("encrypt with zero iv");
+
+        assert_eq!(cipher_text_none, cipher_text_zero);
+
+        let plain_text_none = symm::decrypt(Cipher::aes_256_ctr(), &key, None, &cipher_text_none)
+            .expect("decrypt with None");
+        let plain_text_zero = symm::decrypt(
+            Cipher::aes_256_ctr(),
+            &key,
+            Some(&zero_iv),
+            &cipher_text_zero,
+        )
+        .expect("decrypt with zero iv");
+
+        assert_eq!(plain_text_none, data);
+        assert_eq!(plain_text_zero, data);
     }
 
     #[test]
