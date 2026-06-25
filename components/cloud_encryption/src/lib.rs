@@ -1846,6 +1846,14 @@ mod tests {
             {
                 assert_eq!(plain_text_none, data);
             }
+            let plain_text_zero_from_none = symm::decrypt(
+                Cipher::aes_256_ctr(),
+                &key,
+                Some(&zero_iv),
+                &cipher_text_none,
+            )
+            .expect("decrypt none iv data with zero iv");
+            assert_eq!(plain_text_zero_from_none, data);
         }
 
         let plain_text_zero = symm::decrypt(
