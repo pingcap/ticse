@@ -32,9 +32,15 @@ pub struct GrpcRequestDuration {
     pub label: GrpcTypeKind,
     pub source: String,
     pub sent: Instant,
+    pub keyspace_id: Option<u32>,
 }
 impl GrpcRequestDuration {
-    pub fn new(begin: Instant, label: GrpcTypeKind, source: String) -> Self {
+    pub fn new(
+        begin: Instant,
+        label: GrpcTypeKind,
+        source: String,
+        keyspace_id: Option<u32>,
+    ) -> Self {
         let sent = match begin {
             Instant::Monotonic(_) => Instant::now(),
             Instant::MonotonicCoarse(_) => Instant::now_coarse(),
@@ -44,6 +50,7 @@ impl GrpcRequestDuration {
             label,
             source,
             sent,
+            keyspace_id,
         }
     }
 }

@@ -819,6 +819,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     set_tls_tracker_token(tracker);
                     let mut ctx = req.take_context();
                     let source = ctx.take_request_source();
+                    let keyspace_id = ctx.get_keyspace_id();
                     let region_id = ctx.get_region_id();
                     let peer = ctx.get_peer();
 
@@ -859,7 +860,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             snap_ctx
                         }
                         Err(e) => {
-                            consumer.consume(id, Err(e), begin_instant, source);
+                            consumer.consume(id, Err(e), begin_instant, source, keyspace_id);
                             continue;
                         }
                     };
@@ -876,6 +877,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         region_id,
                         id,
                         source,
+                        keyspace_id,
                         tracker,
                     ));
                 }
@@ -891,6 +893,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         _region_id,
                         id,
                         source,
+                        keyspace_id,
                         tracker,
                     ) = req_snap;
                     let snap_res = snap.await;
@@ -921,13 +924,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     v.map_err(|e| Error::from(e)).map(|v| (v, stat)),
                                     begin_instant,
                                     source,
+                                    keyspace_id,
                                 );
                             } else {
                                 unimplemented!()
                             }
                         }
                         Err(e) => {
-                            consumer.consume(id, Err(e), begin_instant, source);
+                            consumer.consume(id, Err(e), begin_instant, source, keyspace_id);
                         }
                     }
                 }
@@ -2098,6 +2102,7 @@ pub trait ResponseBatchConsumer<ConsumeResponse: Sized>: Send {
         res: Result<ConsumeResponse>,
         begin: Instant,
         request_source: String,
+        keyspace_id: u32,
     );
 }
 
@@ -2401,6 +2406,7 @@ pub mod test_util {
             res: Result<(Option<Vec<u8>>, Statistics)>,
             _: Instant,
             _source: String,
+            _keyspace_id: u32,
         ) {
             self.data.lock().unwrap().push(GetResult {
                 id,
@@ -2410,7 +2416,14 @@ pub mod test_util {
     }
 
     impl ResponseBatchConsumer<Option<Vec<u8>>> for GetConsumer {
-        fn consume(&self, id: u64, res: Result<Option<Vec<u8>>>, _: Instant, _source: String) {
+        fn consume(
+            &self,
+            id: u64,
+            res: Result<Option<Vec<u8>>>,
+            _: Instant,
+            _source: String,
+            _keyspace_id: u32,
+        ) {
             self.data.lock().unwrap().push(GetResult { id, res });
         }
     }

@@ -8,7 +8,11 @@ use std::{
 
 use collections::HashMap;
 use lazy_static::lazy_static;
-use prometheus::{exponential_buckets, local::LocalIntCounter, *};
+use prometheus::{
+    exponential_buckets,
+    local::{LocalHistogram, LocalIntCounter},
+    *,
+};
 use prometheus_static_metric::*;
 use tikv_util::time::Instant;
 
@@ -245,7 +249,7 @@ lazy_static! {
     pub static ref GRPC_MSG_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
         "tikv_grpc_msg_duration_seconds",
         "Bucketed histogram of grpc server messages",
-        &["type"],
+        &["type", "keyspace_id"],
         exponential_buckets(5e-5, 2.0, 22).unwrap() // 50us ~ 104s
     )
     .unwrap();
@@ -299,10 +303,6 @@ lazy_static! {
 }
 
 lazy_static! {
-    pub static ref GRPC_MSG_HISTOGRAM_STATIC: GrpcMsgHistogramVec =
-        auto_flush_from!(GRPC_MSG_HISTOGRAM_VEC, GrpcMsgHistogramVec);
-    pub static ref GRPC_MSG_HISTOGRAM_GLOBAL: GrpcMsgHistogramGlobal =
-        GrpcMsgHistogramGlobal::from(&GRPC_MSG_HISTOGRAM_VEC);
     pub static ref GC_COMMAND_COUNTER_VEC_STATIC: GcCommandCounterVec =
         auto_flush_from!(GC_COMMAND_COUNTER_VEC, GcCommandCounterVec);
     pub static ref SNAP_TASK_COUNTER_STATIC: SnapTaskCounterVec =
@@ -483,6 +483,89 @@ lazy_static! {
 lazy_static! {
     pub static ref RAFT_MESSAGE_DURATION: RaftMessageDurationVec =
         auto_flush_from!(RAFT_MESSAGE_DURATION_VEC, RaftMessageDurationVec);
+}
+
+const UNKNOWN_KEYSPACE_ID_LABEL: &str = "unknown";
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum KeyspaceIdLabel {
+    Known(u32),
+    Unknown,
+}
+
+impl KeyspaceIdLabel {
+    fn to_label(self) -> String {
+        match self {
+            KeyspaceIdLabel::Known(keyspace_id) => keyspace_id.to_string(),
+            KeyspaceIdLabel::Unknown => UNKNOWN_KEYSPACE_ID_LABEL.to_owned(),
+        }
+    }
+}
+
+struct LocalGrpcMsgDurationMetric {
+    duration: LocalHistogram,
+}
+
+impl LocalGrpcMsgDurationMetric {
+    fn new(msg_type: &str, keyspace_id: &str) -> Self {
+        Self {
+            duration: GRPC_MSG_HISTOGRAM_VEC
+                .with_label_values(&[msg_type, keyspace_id])
+                .local(),
+        }
+    }
+}
+
+thread_local! {
+    static GRPC_MSG_DURATION_METRICS_MAP: RefCell<HashMap<(GrpcTypeKind, KeyspaceIdLabel), LocalGrpcMsgDurationMetric>> =
+        RefCell::new(HashMap::default());
+    static LAST_GRPC_MSG_DURATION_FLUSH_TIME: Cell<Instant> = Cell::new(Instant::now_coarse());
+}
+
+fn record_grpc_msg_duration_with_label(
+    msg_type: GrpcTypeKind,
+    keyspace_id: KeyspaceIdLabel,
+    duration_secs: f64,
+) {
+    let need_flush = LAST_GRPC_MSG_DURATION_FLUSH_TIME.with(|last_flush_time| {
+        let now = Instant::now_coarse();
+        if now - last_flush_time.get() > Duration::from_secs(1) {
+            last_flush_time.set(now);
+            true
+        } else {
+            false
+        }
+    });
+    GRPC_MSG_DURATION_METRICS_MAP.with(|map| {
+        let mut map = map.borrow_mut();
+        let metrics =
+            map.entry((msg_type, keyspace_id))
+                .or_insert_with_key(|(msg_type, keyspace_id)| {
+                    let keyspace_id = keyspace_id.to_label();
+                    LocalGrpcMsgDurationMetric::new(msg_type.get_str(), &keyspace_id)
+                });
+        metrics.duration.observe(duration_secs);
+        if need_flush {
+            for metrics in map.values_mut() {
+                metrics.duration.flush();
+            }
+        }
+    });
+}
+
+/// Records gRPC message duration for requests with a kvrpc keyspace context.
+pub fn record_grpc_msg_duration(msg_type: GrpcTypeKind, keyspace_id: u32, duration_secs: f64) {
+    record_grpc_msg_duration_with_label(
+        msg_type,
+        KeyspaceIdLabel::Known(keyspace_id),
+        duration_secs,
+    );
+}
+
+/// Records gRPC message duration for requests that do not carry a kvrpc
+/// keyspace context.
+pub fn record_grpc_msg_duration_unknown(msg_type: GrpcTypeKind, duration_secs: f64) {
+    record_grpc_msg_duration_with_label(msg_type, KeyspaceIdLabel::Unknown, duration_secs);
 }
 
 make_auto_flush_static_metric! {
