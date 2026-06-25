@@ -4692,7 +4692,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git#335c5c64af53d840ff6c3ceb57b6840132ff568b"
+source = "git+https://github.com/pingcap/kvproto.git#f8184e7702ebc85e0820ff51ce6894b44d58b642"
 dependencies = [
  "bytes",
  "futures 0.3.28",

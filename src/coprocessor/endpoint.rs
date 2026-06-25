@@ -1355,21 +1355,11 @@ impl<E: Engine> Endpoint<E> {
     ) -> impl Future<Output = Vec<coppb::StoreBatchTaskResponse>> {
         let mut batch_futs = Vec::with_capacity(req.tasks.len());
         let previous_tracker = tracker::get_tls_tracker_token();
-        let batch_reqs: Vec<(coppb::Request, u64)> = req
-            .take_tasks()
+        let mut tasks = req.take_tasks();
+        let base_req = req.clone();
+        let batch_reqs: Vec<(coppb::Request, u64)> = tasks
             .iter_mut()
-            .map(|task| {
-                let mut new_req = req.clone();
-                // Disable the coprocessor cache path for the batched tasks, the
-                // coprocessor cache related fields are not passed in the "task" by now.
-                new_req.is_cache_enabled = false;
-                new_req.ranges = task.take_ranges();
-                let new_context = new_req.mut_context();
-                new_context.set_region_id(task.get_region_id());
-                new_context.set_region_epoch(task.take_region_epoch());
-                new_context.set_peer(task.take_peer());
-                (new_req, task.get_task_id())
-            })
+            .map(|task| Self::make_store_batch_request(&base_req, task))
             .collect();
         for (cur_req, task_id) in batch_reqs.into_iter() {
             let request_info = RequestInfo::new(
@@ -1436,6 +1426,26 @@ impl<E: Engine> Endpoint<E> {
             }
         }
         stream::FuturesOrdered::from_iter(batch_futs).collect()
+    }
+
+    fn make_store_batch_request(
+        req: &coppb::Request,
+        task: &mut coppb::StoreBatchTask,
+    ) -> (coppb::Request, u64) {
+        let mut new_req = req.clone();
+        // Disable the coprocessor cache path for the batched tasks, the
+        // coprocessor cache related fields are not passed in the "task" by now.
+        new_req.is_cache_enabled = false;
+        new_req.ranges = task.take_ranges();
+        let new_context = new_req.mut_context();
+        new_context.set_region_id(task.get_region_id());
+        new_context.set_region_epoch(task.take_region_epoch());
+        new_context.set_peer(task.take_peer());
+        let buckets_version = task.get_buckets_version();
+        if buckets_version != 0 {
+            new_context.set_buckets_version(buckets_version);
+        }
+        (new_req, task.get_task_id())
     }
 
     /// The real implementation of handling a stream request.
@@ -4040,5 +4050,34 @@ mod tests {
             "message should contain original CPU throttle info, got: {}",
             region_err.get_message()
         );
+    }
+
+    #[test]
+    fn test_store_batch_request_uses_child_buckets_version() {
+        let mut req = coppb::Request::default();
+        req.mut_context().set_buckets_version(7);
+
+        let mut task = coppb::StoreBatchTask::new();
+        task.set_task_id(42);
+        task.set_buckets_version(99);
+
+        let (child_req, task_id) =
+            Endpoint::<RocksEngine>::make_store_batch_request(&req, &mut task);
+        assert_eq!(task_id, 42);
+        assert_eq!(child_req.get_context().get_buckets_version(), 99);
+    }
+
+    #[test]
+    fn test_store_batch_request_keeps_parent_buckets_version_when_child_zero() {
+        let mut req = coppb::Request::default();
+        req.mut_context().set_buckets_version(7);
+
+        let mut task = coppb::StoreBatchTask::new();
+        task.set_task_id(42);
+
+        let (child_req, task_id) =
+            Endpoint::<RocksEngine>::make_store_batch_request(&req, &mut task);
+        assert_eq!(task_id, 42);
+        assert_eq!(child_req.get_context().get_buckets_version(), 7);
     }
 }
