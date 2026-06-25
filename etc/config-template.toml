@@ -391,7 +391,7 @@
 ## Default is -1, meaning isize::MAX times.
 # retry-max-count = -1
 
-## Emit `tikv_store_size_bytes` with `keyspace_name` instead of `keyspace_id`.
+## Emit storage-size metrics with `keyspace_name` instead of `keyspace_id`.
 ## Startup-only; set to true only for Premium deployments.
 # report-store-size-with-keyspace-name = false
 
