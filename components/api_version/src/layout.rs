@@ -8,9 +8,9 @@ use codec::number::NumberDecoder;
 use engine_traits::{Code, Error, Result, Status};
 use kvproto::kvrpcpb::{ApiVersion, Context};
 
-use crate::api_v2::{DEFAULT_KEYSPACE_ID, TXN_KEY_PREFIX};
 #[cfg(not(feature = "api-v3-only"))]
-use crate::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
+use crate::ApiV2;
+use crate::api_v2::{DEFAULT_KEYSPACE_ID, KEYSPACE_PREFIX_LEN, TXN_KEY_PREFIX};
 
 const MAX_KEYSPACE_ID: u32 = (1 << 24) - 1;
 
@@ -207,19 +207,19 @@ impl ActiveLayout {
 
     #[cfg(feature = "api-v3-only")]
     #[inline]
-    fn parse_v3_whole_keyspace_range_bounds(start: &[u8], end: &[u8]) -> Option<(u64, u64)> {
+    fn parse_v3_whole_keyspace_range_bounds(start: &[u8], end: &[u8]) -> Option<(u32, u32)> {
         if start.len() != Self::PREFIX_LEN || end.len() != Self::PREFIX_LEN {
             return None;
         }
         if start[0] != TXN_KEY_PREFIX {
             return None;
         }
-        if end[0] != TXN_KEY_PREFIX && end != [TXN_KEY_PREFIX + 1, 0, 0, 0, 0, 0, 0, 0].as_slice() {
+        if end[0] != TXN_KEY_PREFIX && end != [TXN_KEY_PREFIX + 1, 0, 0, 0].as_slice() {
             return None;
         }
         Some((
-            u64::from_be_bytes(start.try_into().unwrap()),
-            u64::from_be_bytes(end.try_into().unwrap()),
+            u32::from_be_bytes(start.try_into().unwrap()),
+            u32::from_be_bytes(end.try_into().unwrap()),
         ))
     }
 
@@ -452,7 +452,7 @@ impl ApiLayout for ActiveLayout {
 
 #[cfg(feature = "api-v3-only")]
 impl ApiLayout for ActiveLayout {
-    const PREFIX_LEN: usize = 8;
+    const PREFIX_LEN: usize = KEYSPACE_PREFIX_LEN;
     type KeyScratch = Vec<u8>;
 
     #[inline]
@@ -502,7 +502,6 @@ impl ApiLayout for ActiveLayout {
     fn encode_prefix(mode: u8, identity: KeyspaceIdentity) -> Vec<u8> {
         let mut buf = Vec::with_capacity(Self::PREFIX_LEN);
         buf.push(mode);
-        buf.extend_from_slice(&identity.namespace_id().get().to_be_bytes());
         buf.extend_from_slice(&identity.keyspace_id().get().to_be_bytes()[1..4]);
         buf
     }
@@ -519,9 +518,10 @@ impl ApiLayout for ActiveLayout {
 
     #[inline]
     fn keyspace_end_key(identity: KeyspaceIdentity) -> Vec<u8> {
-        // Prefix is `[mode(1) | namespace(4) | keyspace(3)]` (Big Endian).
-        // A u64 add rolls over from keyspace -> namespace -> mode.
-        let start = u64::from_be_bytes(
+        // Prefix is `[mode(1) | keyspace(3)]` (Big Endian). A u32 add rolls
+        // over from keyspace -> mode, matching the current keyspace-boundary
+        // region layout.
+        let start = u32::from_be_bytes(
             Self::encode_prefix(TXN_KEY_PREFIX, identity)
                 .try_into()
                 .expect("encode_prefix always returns PREFIX_LEN bytes"),
@@ -534,8 +534,8 @@ impl ApiLayout for ActiveLayout {
         if key.len() < Self::PREFIX_LEN || key[0] != TXN_KEY_PREFIX {
             return None;
         }
-        let namespace_id = NamespaceId::new(u32::from_be_bytes([key[1], key[2], key[3], key[4]]));
-        let keyspace_id = KeyspaceId::new(u32::from_be_bytes([0, key[5], key[6], key[7]])).ok()?;
+        let namespace_id = DEFAULT_NAMESPACE_ID;
+        let keyspace_id = KeyspaceId::new(u32::from_be_bytes([0, key[1], key[2], key[3]])).ok()?;
         Some(KeyspaceIdentity::new(namespace_id, keyspace_id))
     }
 
@@ -565,11 +565,13 @@ impl ApiLayout for ActiveLayout {
         scratch: &mut Self::KeyScratch,
         f: impl FnOnce(&[u8]) -> R,
     ) -> R {
+        let prefix = Self::encode_prefix(mode, identity);
+        if user_key.starts_with(&prefix) {
+            return f(user_key);
+        }
         scratch.clear();
         scratch.reserve(Self::PREFIX_LEN + user_key.len());
-        scratch.push(mode);
-        scratch.extend_from_slice(&identity.namespace_id().get().to_be_bytes());
-        scratch.extend_from_slice(&identity.keyspace_id().get().to_be_bytes()[1..4]);
+        scratch.extend_from_slice(&prefix);
         scratch.extend_from_slice(user_key);
         f(scratch.as_slice())
     }
@@ -705,26 +707,29 @@ mod tests {
 
     #[cfg(feature = "api-v3-only")]
     #[test]
-    fn test_v3_layout_encodes_and_parses_full_identity() {
+    fn test_v3_layout_encodes_global_keyspace_boundary_prefix() {
         let identity = KeyspaceIdentity::new(
             NamespaceId::new(0x0102_0304),
             KeyspaceId::new(0x05_0607).unwrap(),
         );
         let prefix = ActiveLayout::encode_prefix(TXN_KEY_PREFIX, identity);
 
-        assert_eq!(
-            prefix,
-            vec![TXN_KEY_PREFIX, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]
-        );
+        assert_eq!(prefix, vec![TXN_KEY_PREFIX, 0x05, 0x06, 0x07]);
 
         let mut key = prefix.clone();
         key.extend_from_slice(b"user");
-        assert_eq!(ActiveLayout::parse_keyspace_identity(&key), Some(identity));
+        assert_eq!(
+            ActiveLayout::parse_keyspace_identity(&key),
+            Some(KeyspaceIdentity::new(
+                DEFAULT_NAMESPACE_ID,
+                identity.keyspace_id()
+            ))
+        );
     }
 
     #[cfg(feature = "api-v3-only")]
     #[test]
-    fn test_v3_layout_table_id_and_physical_key_rewrite_use_full_identity() {
+    fn test_v3_layout_table_id_and_physical_key_rewrite_use_global_keyspace_boundary() {
         let identity = KeyspaceIdentity::new(
             NamespaceId::new(0x0102_0304),
             KeyspaceId::new(0x05_0607).unwrap(),
@@ -735,34 +740,34 @@ mod tests {
 
         assert_eq!(
             ActiveLayout::get_keyspace_table_id(&key),
-            Some((identity, 42))
+            Some((
+                KeyspaceIdentity::new(DEFAULT_NAMESPACE_ID, identity.keyspace_id()),
+                42
+            ))
         );
 
         let mut scratch = <ActiveLayout as ApiLayout>::KeyScratch::default();
         ActiveLayout::with_physical_key(TXN_KEY_PREFIX, identity, b"user", &mut scratch, |key| {
             assert_eq!(
                 key,
-                [
-                    TXN_KEY_PREFIX,
-                    0x01,
-                    0x02,
-                    0x03,
-                    0x04,
-                    0x05,
-                    0x06,
-                    0x07,
-                    b'u',
-                    b's',
-                    b'e',
-                    b'r'
-                ]
+                [TXN_KEY_PREFIX, 0x05, 0x06, 0x07, b'u', b's', b'e', b'r']
             );
         });
+
+        ActiveLayout::with_physical_key(
+            TXN_KEY_PREFIX,
+            identity,
+            &key,
+            &mut scratch,
+            |rewritten| {
+                assert_eq!(rewritten, key.as_slice());
+            },
+        );
     }
 
     #[cfg(feature = "api-v3-only")]
     #[test]
-    fn test_v3_layout_whole_range_and_same_keyspace_use_full_prefix() {
+    fn test_v3_layout_whole_range_and_same_keyspace_use_global_keyspace_boundary() {
         let ns_1_ks_42 = KeyspaceIdentity::new(NamespaceId::new(1), KeyspaceId::new(42).unwrap());
         let ns_2_ks_42 = KeyspaceIdentity::new(NamespaceId::new(2), KeyspaceId::new(42).unwrap());
 
@@ -778,7 +783,7 @@ mod tests {
             &ns_1_start,
             &ns_1_end
         ));
-        assert!(!ActiveLayout::is_belongs_to_same_keyspace(
+        assert!(ActiveLayout::is_belongs_to_same_keyspace(
             &ns_1_start,
             &ns_2_start
         ));
@@ -789,7 +794,7 @@ mod tests {
         );
         assert_eq!(
             ActiveLayout::keyspace_end_key(last_identity),
-            vec![TXN_KEY_PREFIX + 1, 0, 0, 0, 0, 0, 0, 0]
+            vec![TXN_KEY_PREFIX + 1, 0, 0, 0]
         );
         assert!(ActiveLayout::is_whole_keyspace_range(
             &ActiveLayout::keyspace_start_key(last_identity),
