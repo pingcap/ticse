@@ -1,7 +1,6 @@
 // Copyright 2024 PingCAP, Inc.
 
 use std::{
-    assert_matches::assert_matches,
     collections::HashMap,
     ops::Range,
     sync::{Arc, Barrier},
@@ -28,6 +27,7 @@ use kvproto::{
     },
     tikvpb::TikvClient,
 };
+use matches::assert_matches;
 use pd_client::PdClient;
 use rstest::rstest;
 use security::{RestfulClient, SecurityConfig, SecurityManager};
@@ -2895,6 +2895,133 @@ fn test_commit_primary_region_after_merge_reprewrite_with_source_rollback() {
         resp
     );
 
+    cluster.stop();
+}
+
+#[test]
+fn test_txn_file_lock_rejects_normal_rpc_then_commits() {
+    // Prepare a keyspace and route all raw KV RPCs to the primary lock's region.
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
+    cluster.wait_region_replicated(&[], 3);
+    let dfs = cluster.get_dfs().unwrap();
+
+    let mut client = cluster.new_client();
+    client.split_keyspace(KEYSPACE_ID);
+    let gen_key = generate_keyspace_key(KEYSPACE_ID);
+    let primary_lock = gen_key(0);
+    cluster.wait_region_replicated(&primary_lock, 3);
+
+    let region_id = client.get_region_id(&primary_lock);
+    let ctx = client.new_rpc_ctx(region_id, &primary_lock).unwrap();
+    let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
+
+    let start_ts = client.get_ts().into_inner();
+    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300);
+
+    // Prewrite txn-file locks backed by the generated txn-file chunks.
+    let mut req = PrewriteRequest::new();
+    req.set_context(ctx.clone());
+    req.set_txn_file_chunks(chunk_ids);
+    req.set_primary_lock(primary_lock.clone());
+    req.set_lock_ttl(6000);
+    req.set_start_version(start_ts);
+    req.set_min_commit_ts(start_ts + 1);
+    let resp = kv_client.kv_prewrite(&req).unwrap();
+    assert!(
+        resp.get_errors().is_empty() && !resp.has_region_error(),
+        "resp {:?}",
+        resp
+    );
+
+    // CheckTxnStatus without the txn-file marker must reject the live txn-file
+    // lock.
+    let mut req = CheckTxnStatusRequest::new();
+    req.set_context(ctx.clone());
+    req.set_primary_key(primary_lock.clone());
+    req.set_lock_ts(start_ts);
+    req.set_caller_start_ts(start_ts + 5);
+    let resp = kv_client.kv_check_txn_status(&req).unwrap();
+    assert!(
+        resp.has_error() && !resp.has_region_error(),
+        "resp {:?}",
+        resp
+    );
+    assert!(resp.get_error().get_abort().contains("LockTypeNotMatch"));
+
+    // Commit without the txn-file marker must reject the live txn-file lock.
+    let mut req = CommitRequest::new();
+    req.set_context(ctx.clone());
+    req.set_keys(vec![primary_lock.clone()].into());
+    req.set_start_version(start_ts);
+    req.set_commit_version(start_ts + 10);
+    let resp = kv_client.kv_commit(&req).unwrap();
+    assert!(
+        resp.has_error() && !resp.has_region_error(),
+        "resp {:?}",
+        resp
+    );
+    assert!(resp.get_error().get_abort().contains("LockTypeNotMatch"));
+
+    // ResolveLock without the txn-file marker must also reject the txn-file lock.
+    let mut req = ResolveLockRequest::new();
+    req.set_context(ctx.clone());
+    req.set_keys(vec![primary_lock.clone()].into());
+    req.set_start_version(start_ts);
+    req.set_commit_version(start_ts + 10);
+    let resp = kv_client.kv_resolve_lock(&req).unwrap();
+    assert!(
+        resp.has_error() && !resp.has_region_error(),
+        "resp {:?}",
+        resp
+    );
+    assert!(resp.get_error().get_abort().contains("LockTypeNotMatch"));
+
+    // BatchRollback without the txn-file marker must fail closed through the
+    // normal cleanup guard and leave the live txn-file lock intact.
+    let mut req = BatchRollbackRequest::new();
+    req.set_context(ctx.clone());
+    req.set_keys(vec![primary_lock.clone()].into());
+    req.set_start_version(start_ts);
+    let resp = kv_client.kv_batch_rollback(&req).unwrap();
+    assert!(
+        resp.has_error() && !resp.has_region_error(),
+        "resp {:?}",
+        resp
+    );
+    assert!(resp.get_error().has_locked(), "resp {:?}", resp);
+    assert_eq!(resp.get_error().get_locked().lock_version, start_ts);
+
+    // ResolveLock rollback without the txn-file marker takes the same cleanup
+    // path as BatchRollback and must not write a normal rollback record.
+    let mut req = ResolveLockRequest::new();
+    req.set_context(ctx.clone());
+    req.set_keys(vec![primary_lock.clone()].into());
+    req.set_start_version(start_ts);
+    let resp = kv_client.kv_resolve_lock(&req).unwrap();
+    assert!(
+        resp.has_error() && !resp.has_region_error(),
+        "resp {:?}",
+        resp
+    );
+    assert!(resp.get_error().has_locked(), "resp {:?}", resp);
+    assert_eq!(resp.get_error().get_locked().lock_version, start_ts);
+
+    // Commit through the txn-file path and verify all txn-file values become
+    // visible.
+    let mut req = CommitRequest::new();
+    req.set_context(ctx);
+    req.set_start_version(start_ts);
+    req.set_is_txn_file(true);
+    let commit_ts = client.get_ts().into_inner();
+    req.set_commit_version(commit_ts);
+    let resp = kv_client.kv_commit(&req).unwrap();
+    assert!(
+        !resp.has_error() && !resp.has_region_error(),
+        "resp {:?}",
+        resp
+    );
+
+    verify_range(&mut client, 0, 300, commit_ts);
     cluster.stop();
 }
 

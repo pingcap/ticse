@@ -72,13 +72,14 @@ pub enum ErrorInner {
     TxnNotFound { start_ts: TimeStamp, key: Vec<u8> },
 
     #[error(
-        "lock type not match, start_ts:{}, key:{}, pessimistic:{}",
-        .start_ts, log_wrappers::Value::key(.key), .pessimistic
+        "lock type not match, start_ts:{}, key:{}, pessimistic:{}, is_txn_file:{}",
+        .start_ts, log_wrappers::Value::key(.key), .pessimistic, .is_txn_file
     )]
     LockTypeNotMatch {
         start_ts: TimeStamp,
         key: Vec<u8>,
         pessimistic: bool,
+        is_txn_file: bool,
     },
 
     #[error(
@@ -198,10 +199,12 @@ impl ErrorInner {
                 start_ts,
                 key,
                 pessimistic,
+                is_txn_file,
             } => Some(ErrorInner::LockTypeNotMatch {
                 start_ts: *start_ts,
                 key: key.to_owned(),
                 pessimistic: *pessimistic,
+                is_txn_file: *is_txn_file,
             }),
             ErrorInner::WriteConflict {
                 start_ts,

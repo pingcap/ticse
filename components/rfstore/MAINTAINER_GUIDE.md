@@ -1129,6 +1129,15 @@ Key rfstore specific metrics.
 - `rfstore_lock_cache_len` and `rfstore_lock_cache_capacity` monitor lock cache.
 - `tikv_rfstore_apply_running_duration_secs` tracks apply future running time per poll round.
 - `tikv_rfstore_apply_handle_msgs_batch_number` tracks how many apply batches one poll round handles.
+- Region heartbeats update region-level `tikv_store_size_bytes` and maintain
+  the keyspace-level aggregate `tikv_keyspace_size_bytes` from the same
+  exported storage-size samples.
+- `skip_storage_size_metrics_threshold` suppresses low-value storage-size
+  samples for small whole-keyspace ranges, so those skipped regions are not
+  included in `tikv_keyspace_size_bytes`.
+- The keyspace label for both storage-size metric families is selected at
+  startup from PD config: legacy deployments emit `keyspace_id`; Premium emits
+  `keyspace_name`.
 
 Slow log signals.
 - `SLOW_LOG_DURATION` is used for raft ready and apply path warnings.

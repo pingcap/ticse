@@ -221,16 +221,16 @@ pub(crate) fn finalize_cpu_throttle_metrics(
         CPU_THROTTLE_LOW_PRIORITY_DAG_REQUEST_CPU_TIME_HISTOGRAM
             .observe(cpu_elapsed_us as f64 / 1_000_000.0);
     }
-    if let Some(estimated_cpu_us) = metrics.estimated_cpu_us
-        && estimated_cpu_us > 0
-    {
-        let ratio = cpu_elapsed_us as f64 / estimated_cpu_us as f64;
-        CPU_THROTTLE_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM
-            .with_label_values(&[&keyspace_id_str])
-            .observe(ratio);
-        if metrics.is_low_priority_dag {
-            CPU_THROTTLE_LOW_PRIORITY_DAG_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM
+    if let Some(estimated_cpu_us) = metrics.estimated_cpu_us {
+        if estimated_cpu_us > 0 {
+            let ratio = cpu_elapsed_us as f64 / estimated_cpu_us as f64;
+            CPU_THROTTLE_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM
+                .with_label_values(&[&keyspace_id_str])
                 .observe(ratio);
+            if metrics.is_low_priority_dag {
+                CPU_THROTTLE_LOW_PRIORITY_DAG_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM
+                    .observe(ratio);
+            }
         }
     }
 
@@ -254,33 +254,34 @@ pub(crate) fn finalize_cpu_throttle_metrics(
     // Publish keyspace CPU metric before dropping the handle.
     let actual_cpu_us = cpu_token_handle.actual_used();
     let cpu_time_secs = actual_cpu_us as f64 / 1_000_000.0;
-    if let Some(resource_publisher) = &metrics.resource_publisher
-        && !metrics.is_remote
-        && matches!(metrics.request_type, RequestType::CoprocessorDag)
-        && actual_cpu_us > 0
-    {
-        if metrics.resource_debug {
-            info!(
-                "[CPU throttle] Publishing keyspace CPU metric";
-                "keyspace_id" => metrics.keyspace_id,
-                "region_id" => metrics.region_id,
-                "peer" => ?metrics.peer,
-                "request_type" => ?metrics.request_type,
-                "is_remote" => metrics.is_remote,
-                "actual_cpu_us" => actual_cpu_us,
-                "cpu_time_secs" => cpu_time_secs,
-            );
+    if let Some(resource_publisher) = &metrics.resource_publisher {
+        if !metrics.is_remote
+            && matches!(metrics.request_type, RequestType::CoprocessorDag)
+            && actual_cpu_us > 0
+        {
+            if metrics.resource_debug {
+                info!(
+                    "[CPU throttle] Publishing keyspace CPU metric";
+                    "keyspace_id" => metrics.keyspace_id,
+                    "region_id" => metrics.region_id,
+                    "peer" => ?metrics.peer,
+                    "request_type" => ?metrics.request_type,
+                    "is_remote" => metrics.is_remote,
+                    "actual_cpu_us" => actual_cpu_us,
+                    "cpu_time_secs" => cpu_time_secs,
+                );
+            }
+            resource_publisher.publish(ResourceEvent::CollectMetric(Metric {
+                resource: Resource::Cpu {
+                    cpu_type: resource_control::CpuType::UnifiedReadPool,
+                    cpu_time: cpu_time_secs,
+                },
+                scope: Scope::Keyspace {
+                    keyspace_id: metrics.keyspace_id,
+                },
+                severity: Severity::Normal,
+            }));
         }
-        resource_publisher.publish(ResourceEvent::CollectMetric(Metric {
-            resource: Resource::Cpu {
-                cpu_type: resource_control::CpuType::UnifiedReadPool,
-                cpu_time: cpu_time_secs,
-            },
-            scope: Scope::Keyspace {
-                keyspace_id: metrics.keyspace_id,
-            },
-            severity: Severity::Normal,
-        }));
     }
 }
 
@@ -451,30 +452,30 @@ impl<E: Engine> Endpoint<E> {
             is_low_priority_dag_request(read_limiter, RequestType::CoprocessorDag, priority);
 
         let mut low_priority_keyspace_wait_duration = Duration::ZERO;
-        if let Some(keyspace_read_limiter) = keyspace_read_limiter
-            && is_low_priority_dag
-        {
-            let wait_time = if resource_dry_run {
-                keyspace_read_limiter.take_wait_time()
-            } else {
-                keyspace_read_limiter
-                    .wait_with_deadline(req_ctx.deadline.to_std_instant())
-                    .await?
-            };
-            REQUEST_WAIT_HISTOGRAM_VEC
-                .with_label_values(&["read"])
-                .observe(wait_time.as_secs_f64());
-            low_priority_keyspace_wait_duration = wait_time;
-            CPU_THROTTLE_LOW_PRIORITY_DAG_KEYSPACE_WAIT_DURATION_HISTOGRAM
-                .observe(wait_time.as_secs_f64());
-            if resource_debug && !wait_time.is_zero() {
-                let keyspace_id = req_ctx.context.keyspace_id;
-                let region_id = req_ctx.context.region_id;
-                let task_id = req_ctx.context.task_id;
-                info!(
-                    "resource control keyspace {}, region {}, task {}, mock {} sleep {:?} for DAG request",
-                    keyspace_id, region_id, task_id, resource_dry_run, wait_time
-                );
+        if let Some(keyspace_read_limiter) = keyspace_read_limiter {
+            if is_low_priority_dag {
+                let wait_time = if resource_dry_run {
+                    keyspace_read_limiter.take_wait_time()
+                } else {
+                    keyspace_read_limiter
+                        .wait_with_deadline(req_ctx.deadline.to_std_instant())
+                        .await?
+                };
+                REQUEST_WAIT_HISTOGRAM_VEC
+                    .with_label_values(&["read"])
+                    .observe(wait_time.as_secs_f64());
+                low_priority_keyspace_wait_duration = wait_time;
+                CPU_THROTTLE_LOW_PRIORITY_DAG_KEYSPACE_WAIT_DURATION_HISTOGRAM
+                    .observe(wait_time.as_secs_f64());
+                if resource_debug && !wait_time.is_zero() {
+                    let keyspace_id = req_ctx.context.keyspace_id;
+                    let region_id = req_ctx.context.region_id;
+                    let task_id = req_ctx.context.task_id;
+                    info!(
+                        "resource control keyspace {}, region {}, task {}, mock {} sleep {:?} for DAG request",
+                        keyspace_id, region_id, task_id, resource_dry_run, wait_time
+                    );
+                }
             }
         }
 
@@ -1002,7 +1003,6 @@ impl<E: Engine> Endpoint<E> {
                 let remote_ctx = self.remote_ctx.clone();
                 remote_dispatch_precharge_bytes =
                     estimate_remote_db9_dispatch_extra_bytes(&db9, &req_ctx, remote_ctx.as_ref());
-                let region_info_accessor = self.region_info_accessor.clone();
                 let concurrency_manager = self.concurrency_manager.clone();
                 builder = Box::new(move |snap, req_ctx| {
                     if let Some(handler) =
@@ -1018,7 +1018,7 @@ impl<E: Engine> Endpoint<E> {
                     }
                     let extra_storage_accessor = ExtraSnapStoreAccessor::<E>::new(
                         req_ctx.clone(),
-                        region_info_accessor.clone(),
+                        None,
                         concurrency_manager.clone(),
                     );
                     db9::Db9DagHandler::new(
@@ -1311,20 +1311,20 @@ impl<E: Engine> Endpoint<E> {
         let latest_buckets = snapshot.ext().get_buckets();
 
         // Check if the buckets version is latest.
-        if let Some(ref buckets) = latest_buckets
-            && buckets.version > tracker.req_ctx.context.buckets_version
-        {
-            // check if the request has large range, we don't need to return error if the
-            // range is small.
-            let lower_bound_key = encode_bytes(&tracker.req_ctx.lower_bound);
-            let upper_bound_key = encode_bytes(&tracker.req_ctx.upper_bound);
-            if buckets.span_count(&lower_bound_key, &upper_bound_key) > 1 {
-                let mut bucket_not_match = errorpb::BucketVersionNotMatch::default();
-                bucket_not_match.set_version(buckets.version);
-                bucket_not_match.set_keys(buckets.keys.clone().into());
-                let mut err = errorpb::Error::default();
-                err.set_bucket_version_not_match(bucket_not_match);
-                return Err(Error::Region(err));
+        if let Some(ref buckets) = latest_buckets {
+            if buckets.version > tracker.req_ctx.context.buckets_version {
+                // check if the request has large range, we don't need to return error if the
+                // range is small.
+                let lower_bound_key = encode_bytes(&tracker.req_ctx.lower_bound);
+                let upper_bound_key = encode_bytes(&tracker.req_ctx.upper_bound);
+                if buckets.span_count(&lower_bound_key, &upper_bound_key) > 1 {
+                    let mut bucket_not_match = errorpb::BucketVersionNotMatch::default();
+                    bucket_not_match.set_version(buckets.version);
+                    bucket_not_match.set_keys(buckets.keys.clone().into());
+                    let mut err = errorpb::Error::default();
+                    err.set_bucket_version_not_match(bucket_not_match);
+                    return Err(Error::Region(err));
+                }
             }
         }
         // When snapshot is retrieved, deadline may exceed.
@@ -1374,10 +1374,9 @@ impl<E: Engine> Endpoint<E> {
         }
         // Pre-admission: if low-priority DAG throttle is enabled, do the keyspace
         // limiter wait and then allocate tokens with the same wait-retry logic.
-        let (cpu_token_handle, estimated_cpu_us_opt) = if let Some(read_limiter) =
-            read_limiter.as_ref()
-            && !is_remote
-            && matches!(request_type, RequestType::CoprocessorDag)
+        let (cpu_token_handle, estimated_cpu_us_opt) = if let Some(read_limiter) = read_limiter
+            .as_ref()
+            .filter(|_| !is_remote && matches!(request_type, RequestType::CoprocessorDag))
         {
             Self::allocate_dag_cpu_tokens(
                 &tracker.req_ctx,
@@ -1502,21 +1501,22 @@ impl<E: Engine> Endpoint<E> {
         let resp_bytes = resp.get_data().len() as u64;
         handler.set_ru_v2_metrics(resp.mut_exec_details_v2().mut_ru_v2(), resp_bytes);
         resp.set_latest_buckets_version(buckets_version);
-        if let Some(resource_publisher) = &resource_publisher
-            && !final_is_remote
-            && matches!(request_type, RequestType::CoprocessorDag)
-            && total_size > 0
-        {
-            resource_publisher.publish(ResourceEvent::CollectMetric(Metric {
-                resource: Resource::Read {
-                    bytes: total_size as u64,
-                },
-                scope: Scope::Region {
-                    keyspace_id: tracker.req_ctx.context.keyspace_id,
-                    region_id: tracker.req_ctx.context.region_id,
-                },
-                severity: Severity::Normal,
-            }));
+        if let Some(resource_publisher) = &resource_publisher {
+            if !final_is_remote
+                && matches!(request_type, RequestType::CoprocessorDag)
+                && total_size > 0
+            {
+                resource_publisher.publish(ResourceEvent::CollectMetric(Metric {
+                    resource: Resource::Read {
+                        bytes: total_size as u64,
+                    },
+                    scope: Scope::Region {
+                        keyspace_id: tracker.req_ctx.context.keyspace_id,
+                        region_id: tracker.req_ctx.context.region_id,
+                    },
+                    severity: Severity::Normal,
+                }));
+            }
         }
         Ok(resp)
     }
@@ -2455,7 +2455,7 @@ pub async fn prefetch_ia_remote_segments(
     info!("{} prefetch remote segments", tag; "segments" => ?segments);
 
     let prefetch_segments = segments.len();
-    let _enter = ia_mgr.enter_runtime(); // To spawn tasks on runtime of `ia_mgr`.
+    let _enter = ia_mgr.enter_runtime(); // Spawn tasks on runtime of `ia_mgr`.
     let keyspace_id = snap_access.get_keyspace_id();
     let mut tasks = vec![];
     for (ident, ftype) in segments {
@@ -2474,6 +2474,7 @@ pub async fn prefetch_ia_remote_segments(
         };
         tasks.push(tokio::spawn(TrackedFuture::new(task)));
     }
+    drop(_enter);
 
     match tokio::time::timeout_at(deadline.to_tokio_instant(), try_join_all(tasks)).await {
         Ok(res) => {
@@ -2874,7 +2875,6 @@ impl ThreadLocalKeyspaceCpuStats {
 #[cfg(test)]
 mod tests {
     use std::{
-        assert_matches::assert_matches,
         sync::{Mutex, atomic, mpsc},
         thread, vec,
     };
@@ -2892,6 +2892,7 @@ mod tests {
         },
         kvrpcpb::{IsolationLevel, LockInfo},
     };
+    use matches::assert_matches;
     use more_asserts::{assert_ge, assert_lt};
     use protobuf::Message;
     use raft::StateRole;
@@ -3456,6 +3457,59 @@ mod tests {
 
     fn make_db9_unary_request(dag: Db9DagRequest, start: Vec<u8>, end: Vec<u8>) -> coppb::Request {
         make_db9_unary_request_with_ranges(dag, vec![(start, end)])
+    }
+
+    fn make_db9_row_fetch_request(
+        engine: &mut TestKvEngine,
+        db_id: u64,
+        table_id: u64,
+        index_id: u64,
+    ) -> (Db9DagRequest, Vec<u8>) {
+        let pk_bytes = crate::coprocessor::db9::test_encode_pk_bytes(vec![
+            crate::coprocessor::db9::TestStoredValue::Int64(7),
+        ]);
+        put_db9_committed_row(
+            engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &pk_bytes),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(7),
+                crate::coprocessor::db9::TestStoredValue::Text("alpha".to_owned()),
+            ]),
+            120,
+            121,
+        );
+
+        let index_key = crate::coprocessor::db9::test_encode_index_key(
+            db_id,
+            table_id,
+            index_id,
+            vec![crate::coprocessor::db9::TestStoredValue::Text(
+                "alpha".to_owned(),
+            )],
+            None,
+        );
+        put_db9_committed_row(engine, index_key.clone(), pk_bytes, 130, 131);
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table().mut_pk_indices().push(0);
+        dag.mut_table()
+            .mut_indexes()
+            .push(db9_index(index_id, "name_idx", &["name"], true));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
+        dag.mut_scan().set_index_id(index_id);
+        dag.mut_scan().set_index_name("name_idx".to_owned());
+        dag.mut_scan().set_require_row_fetch(true);
+
+        (dag, index_key)
     }
 
     fn run_db9_remote_request(
@@ -4059,7 +4113,7 @@ mod tests {
         dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
         dag.mut_scan().set_index_id(index_id);
         dag.mut_scan().set_index_name("name_idx".to_owned());
-        dag.mut_scan().set_require_row_fetch(true);
+        dag.mut_scan().set_require_row_fetch(false);
 
         let resp = block_on(copr.parse_and_handle_unary_request(
             make_db9_unary_request(
@@ -4091,6 +4145,243 @@ mod tests {
             db9_resp.get_rows()[0].get_values()[1].get_text_value(),
             "alpha"
         );
+    }
+
+    #[test]
+    fn test_db9_row_fetch_ignores_dag_region_accessor() {
+        let db_id = 15;
+        let table_id = 44;
+        let index_id = 9;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        let (dag, index_key) = make_db9_row_fetch_request(&mut engine, db_id, table_id, index_id);
+
+        let (start_key, end_key) = db9_test_snapshot_range(&engine);
+        let region_info_accessor =
+            RegionInfoAccessor::new_with_regions_for_test(vec![RegionInfo::new(
+                metapb::Region {
+                    id: DB9_TEST_REGION_ID,
+                    start_key,
+                    end_key,
+                    peers: vec![metapb::Peer {
+                        id: DB9_TEST_PEER_ID,
+                        store_id: DB9_TEST_STORE_ID,
+                        ..Default::default()
+                    }]
+                    .into(),
+                    ..Default::default()
+                },
+                StateRole::Leader,
+                0,
+            )]);
+        let copr = build_db9_test_endpoint_with_config(
+            engine.clone(),
+            Config::default(),
+            ConcurrencyManager::new(1.into()),
+            Some(region_info_accessor),
+        );
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(
+                dag,
+                db9_test_scope_raw_key(&engine, index_key.clone()),
+                db9_test_scope_raw_key(
+                    &engine,
+                    crate::coprocessor::db9::test_prefix_end(&index_key),
+                ),
+            ),
+            None,
+        ));
+        assert_eq!(
+            resp.get_other_error(),
+            "DB9 index scan row fetch requires extra region storage accessor"
+        );
+    }
+
+    #[test]
+    fn test_db9_row_fetch_fails_without_extra_region_accessor() {
+        let db_id = 15;
+        let table_id = 44;
+        let index_id = 9;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        let (dag, index_key) = make_db9_row_fetch_request(&mut engine, db_id, table_id, index_id);
+        let copr = build_db9_test_endpoint_with_config(
+            engine.clone(),
+            Config::default(),
+            ConcurrencyManager::new(1.into()),
+            None,
+        );
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(
+                dag,
+                db9_test_scope_raw_key(&engine, index_key.clone()),
+                db9_test_scope_raw_key(
+                    &engine,
+                    crate::coprocessor::db9::test_prefix_end(&index_key),
+                ),
+            ),
+            None,
+        ));
+        assert!(
+            resp.get_other_error()
+                .contains("DB9 index scan row fetch requires extra region storage accessor"),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+    }
+
+    #[test]
+    fn test_db9_index_only_scan_projects_index_key_and_pk_without_row_fetch() {
+        let db_id = 18;
+        let table_id = 47;
+        let index_id = 12;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        let pk_bytes = crate::coprocessor::db9::test_encode_pk_bytes(vec![
+            crate::coprocessor::db9::TestStoredValue::Int64(7),
+        ]);
+        let index_key = crate::coprocessor::db9::test_encode_index_key(
+            db_id,
+            table_id,
+            index_id,
+            vec![crate::coprocessor::db9::TestStoredValue::Text(
+                "alpha".to_owned(),
+            )],
+            Some(&pk_bytes),
+        );
+        put_db9_committed_row(&mut engine, index_key.clone(), vec![0x01], 130, 131);
+
+        let copr = build_db9_test_endpoint(engine.clone());
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("payload", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table().mut_pk_indices().push(0);
+        dag.mut_table()
+            .mut_indexes()
+            .push(db9_index(index_id, "name_idx", &["name"], false));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
+        dag.mut_scan().set_index_id(index_id);
+        dag.mut_scan().set_index_name("name_idx".to_owned());
+        dag.mut_scan().set_require_row_fetch(false);
+        dag.mut_projections().push(db9_named_expr(
+            "id",
+            db9_column_expr(0, "id", Db9TypeKind::Db9TypeKindInt64),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "name",
+            db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText),
+        ));
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(
+                dag,
+                db9_test_scope_raw_key(&engine, index_key.clone()),
+                db9_test_scope_raw_key(
+                    &engine,
+                    crate::coprocessor::db9::test_prefix_end(&index_key),
+                ),
+            ),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+        assert!(!resp.has_region_error());
+
+        let mut db9_resp = Db9SelectResponse::default();
+        db9_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(db9_resp.get_rows().len(), 1);
+        assert_eq!(db9_resp.get_stats().get_scanned_keys(), 1);
+        assert_eq!(db9_resp.get_stats().get_scanned_rows(), 1);
+        assert_eq!(db9_resp.get_stats().get_decoded_rows(), 1);
+        assert_eq!(db9_resp.get_stats().get_returned_rows(), 1);
+        assert_eq!(db9_resp.get_rows()[0].get_values()[0].get_int64_value(), 7);
+        assert_eq!(
+            db9_resp.get_rows()[0].get_values()[1].get_text_value(),
+            "alpha"
+        );
+    }
+
+    #[test]
+    fn test_db9_index_only_scan_rejects_uncovered_projection() {
+        let db_id = 18;
+        let table_id = 48;
+        let index_id = 13;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        let pk_bytes = crate::coprocessor::db9::test_encode_pk_bytes(vec![
+            crate::coprocessor::db9::TestStoredValue::Int64(7),
+        ]);
+        let index_key = crate::coprocessor::db9::test_encode_index_key(
+            db_id,
+            table_id,
+            index_id,
+            vec![crate::coprocessor::db9::TestStoredValue::Text(
+                "alpha".to_owned(),
+            )],
+            Some(&pk_bytes),
+        );
+        put_db9_committed_row(&mut engine, index_key.clone(), vec![0x01], 130, 131);
+
+        let copr = build_db9_test_endpoint(engine.clone());
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("payload", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table().mut_pk_indices().push(0);
+        dag.mut_table()
+            .mut_indexes()
+            .push(db9_index(index_id, "name_idx", &["name"], false));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
+        dag.mut_scan().set_index_id(index_id);
+        dag.mut_scan().set_index_name("name_idx".to_owned());
+        dag.mut_scan().set_require_row_fetch(false);
+        dag.mut_projections().push(db9_named_expr(
+            "payload",
+            db9_column_expr(2, "payload", Db9TypeKind::Db9TypeKindText),
+        ));
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(
+                dag,
+                db9_test_scope_raw_key(&engine, index_key.clone()),
+                db9_test_scope_raw_key(
+                    &engine,
+                    crate::coprocessor::db9::test_prefix_end(&index_key),
+                ),
+            ),
+            None,
+        ));
+        assert!(
+            resp.get_other_error()
+                .contains("DB9 index-only scan references columns not covered"),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+        assert!(resp.get_other_error().contains("payload"));
     }
 
     #[test]
@@ -4195,7 +4486,7 @@ mod tests {
         dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindInList);
         dag.mut_scan().set_index_id(index_id);
         dag.mut_scan().set_index_name("name_idx".to_owned());
-        dag.mut_scan().set_require_row_fetch(true);
+        dag.mut_scan().set_require_row_fetch(false);
         dag.mut_projections().push(db9_named_expr(
             "id",
             db9_column_expr(0, "id", Db9TypeKind::Db9TypeKindInt64),
@@ -4239,6 +4530,136 @@ mod tests {
         assert_eq!(db9_resp.get_stats().get_returned_rows(), 2);
         assert_eq!(db9_resp.get_rows()[0].get_values()[0].get_int64_value(), 1);
         assert_eq!(db9_resp.get_rows()[1].get_values()[0].get_int64_value(), 2);
+    }
+
+    #[test]
+    fn test_db9_desc_index_scan_preserves_global_order_across_ranges() {
+        let db_id = 19;
+        let table_id = 49;
+        let index_id = 14;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        let first_pk = crate::coprocessor::db9::test_encode_pk_bytes(vec![
+            crate::coprocessor::db9::TestStoredValue::Int64(1),
+        ]);
+        let second_pk = crate::coprocessor::db9::test_encode_pk_bytes(vec![
+            crate::coprocessor::db9::TestStoredValue::Int64(2),
+        ]);
+        let first_prefix = crate::coprocessor::db9::test_encode_index_key(
+            db_id,
+            table_id,
+            index_id,
+            vec![crate::coprocessor::db9::TestStoredValue::Int64(100)],
+            None,
+        );
+        let second_prefix = crate::coprocessor::db9::test_encode_index_key(
+            db_id,
+            table_id,
+            index_id,
+            vec![crate::coprocessor::db9::TestStoredValue::Int64(200)],
+            None,
+        );
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_index_key(
+                db_id,
+                table_id,
+                index_id,
+                vec![crate::coprocessor::db9::TestStoredValue::Int64(100)],
+                Some(&first_pk),
+            ),
+            vec![0x01],
+            180,
+            181,
+        );
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_index_key(
+                db_id,
+                table_id,
+                index_id,
+                vec![crate::coprocessor::db9::TestStoredValue::Int64(200)],
+                Some(&second_pk),
+            ),
+            vec![0x01],
+            190,
+            191,
+        );
+
+        let copr = build_db9_test_endpoint(engine.clone());
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("created_at", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table().mut_pk_indices().push(0);
+        dag.mut_table().mut_indexes().push(db9_index(
+            index_id,
+            "created_at_idx",
+            &["created_at"],
+            false,
+        ));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndexRange);
+        dag.mut_scan().set_index_id(index_id);
+        dag.mut_scan().set_index_name("created_at_idx".to_owned());
+        dag.mut_scan().set_require_row_fetch(false);
+        dag.mut_scan().set_desc(true);
+        dag.mut_projections().push(db9_named_expr(
+            "id",
+            db9_column_expr(0, "id", Db9TypeKind::Db9TypeKindInt64),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "created_at",
+            db9_column_expr(1, "created_at", Db9TypeKind::Db9TypeKindInt64),
+        ));
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request_with_ranges(
+                dag,
+                vec![
+                    (
+                        db9_test_scope_raw_key(&engine, first_prefix.clone()),
+                        db9_test_scope_raw_key(
+                            &engine,
+                            crate::coprocessor::db9::test_prefix_end(&first_prefix),
+                        ),
+                    ),
+                    (
+                        db9_test_scope_raw_key(&engine, second_prefix.clone()),
+                        db9_test_scope_raw_key(
+                            &engine,
+                            crate::coprocessor::db9::test_prefix_end(&second_prefix),
+                        ),
+                    ),
+                ],
+            ),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+        assert!(!resp.has_region_error());
+
+        let mut db9_resp = Db9SelectResponse::default();
+        db9_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(db9_resp.get_rows().len(), 2);
+        assert_eq!(db9_resp.get_rows()[0].get_values()[0].get_int64_value(), 2);
+        assert_eq!(
+            db9_resp.get_rows()[0].get_values()[1].get_int64_value(),
+            200
+        );
+        assert_eq!(db9_resp.get_rows()[1].get_values()[0].get_int64_value(), 1);
+        assert_eq!(
+            db9_resp.get_rows()[1].get_values()[1].get_int64_value(),
+            100
+        );
     }
 
     #[test]
@@ -4316,7 +4737,7 @@ mod tests {
         dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
         dag.mut_scan().set_index_id(index_id);
         dag.mut_scan().set_index_name("name_idx".to_owned());
-        dag.mut_scan().set_require_row_fetch(true);
+        dag.mut_scan().set_require_row_fetch(false);
 
         let resp = block_on(copr.parse_and_handle_unary_request(
             make_db9_unary_request(dag, range_start, range_end),
@@ -4527,7 +4948,7 @@ mod tests {
         let resp = block_on(copr.parse_and_handle_unary_request(req, None));
         assert!(
             resp.get_other_error()
-                .contains("unsupported DB9 codec_version 0, expected 2"),
+                .contains("unsupported DB9 codec_version 0, expected 3"),
             "unexpected other_error: {}",
             resp.get_other_error()
         );
@@ -4656,7 +5077,7 @@ mod tests {
             .push(db9_index(index_id, "name_idx", &["name"], false));
         dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
         dag.mut_scan().set_index_id(index_id);
-        dag.mut_scan().set_require_row_fetch(true);
+        dag.mut_scan().set_require_row_fetch(false);
 
         let err = run_db9_remote_request(make_db9_unary_request(dag, range_start, range_end), snap)
             .unwrap_err();
@@ -4930,7 +5351,7 @@ mod tests {
     }
 
     #[test]
-    fn test_db9_index_scan_ru_v2_metrics_include_row_fetch() {
+    fn test_db9_index_only_scan_ru_v2_metrics_include_selection() {
         let db_id = 34;
         let table_id = 44;
         let index_id = 8;
@@ -4971,12 +5392,13 @@ mod tests {
         dag.mut_table()
             .mut_columns()
             .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table().mut_pk_indices().push(0);
         dag.mut_table()
             .mut_indexes()
             .push(db9_index(index_id, "name_idx", &["name"], false));
         dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
         dag.mut_scan().set_index_id(index_id);
-        dag.mut_scan().set_require_row_fetch(true);
+        dag.mut_scan().set_require_row_fetch(false);
         dag.set_selection(db9_bool_const_expr(true));
 
         let resp = block_on(copr.parse_and_handle_unary_request(
@@ -5001,7 +5423,7 @@ mod tests {
             ru_v2
                 .get_executor_inputs()
                 .get_tikv_coprocessor_executor_work_total_batch_index_scan(),
-            1
+            0
         );
         assert_eq!(
             ru_v2
@@ -5015,7 +5437,7 @@ mod tests {
                 .get_tikv_coprocessor_executor_work_total_batch_selection(),
             1
         );
-        assert_eq!(ru_v2.get_coprocessor_executor_iterations(), 3);
+        assert_eq!(ru_v2.get_coprocessor_executor_iterations(), 2);
     }
 
     #[test]
@@ -5070,7 +5492,7 @@ mod tests {
         ));
         assert!(
             resp.get_other_error()
-                .contains("DB9 index scan row fetch returned no row"),
+                .contains("DB9 index scan row fetch requires extra region storage accessor"),
             "unexpected other_error: {}",
             resp.get_other_error()
         );

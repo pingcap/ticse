@@ -512,10 +512,12 @@ impl Shard {
         let opts = dfs::Options::default().with_shard(cs.shard_id, cs.shard_ver);
         let mut msg_count = 0;
         for (&id, fm) in &ids {
-            if fm.is_schema_file() && ctx.schema_files.is_some() {
-                if let Some(schema_file) = ctx.schema_files.as_ref().unwrap().get(&id) {
-                    cs.set_schema_file(Some(schema_file.clone()));
-                    continue;
+            if fm.is_schema_file() {
+                if let Some(schema_files) = ctx.schema_files.as_ref() {
+                    if let Some(schema_file) = schema_files.get(&id) {
+                        cs.set_schema_file(Some(schema_file.clone()));
+                        continue;
+                    }
                 }
             }
             if write_cf_only && fm.get_cf() != WRITE_CF as i32 && fm.get_level() != 0 {
@@ -771,7 +773,6 @@ impl Shard {
     pub fn refresh_estimated_size_and_entries(&self) {
         let data = self.get_data();
         let sc_spec = self.get_storage_class_spec();
-        let shard_bound = self.data_bound();
 
         let l0_stats = data.get_l0_stats();
         let mut lv_stats = l0_stats.clone();
@@ -779,24 +780,10 @@ impl Shard {
             l0_table_size: l0_stats.data_size,
             ..Default::default()
         };
-        for l0_tbl in data.l0_tbls.as_slice() {
-            for cf in 0..NUM_CFS {
-                let Some(cf_tbl) = l0_tbl.get_cf(cf) else {
-                    continue;
-                };
-                if shard_bound.contains_bound(cf_tbl.data_bound()) {
-                    store_usage_stats.in_mem_filter_size += cf_tbl.in_mem_filter_size();
-                } else {
-                    store_usage_stats.in_mem_filter_size += cf_tbl.in_mem_filter_size() / 2;
-                }
-            }
-        }
         data.for_each_level(|cf, l| {
             let level_stats = data.get_level_stats(cf, l, &sc_spec);
             lv_stats.add(&level_stats, cf);
             store_usage_stats.cf_level_sizes[cf][l.level - 1] = level_stats.data_size;
-            store_usage_stats.in_mem_index_size += level_stats.in_mem_index_size;
-            store_usage_stats.in_mem_filter_size += level_stats.in_mem_filter_size;
             false
         });
 
@@ -870,7 +857,7 @@ impl Shard {
     }
 
     pub(crate) fn gen_rand_schedule_del_range_time(&self) -> u64 {
-        let now = time::precise_time_ns();
+        let now = tikv_util::time::precise_time_ns();
         let delay = rand::thread_rng().gen_range(0..self.opt.max_del_range_delay.as_nanos() as u64);
         now + delay
     }
@@ -957,7 +944,7 @@ impl Shard {
                             // ignore small l0 table.
                             continue;
                         }
-                        let idx = tbl.load_index();
+                        let idx = tbl.load_index(true);
                         if idx.num_blocks() <= step {
                             continue;
                         }
@@ -3190,8 +3177,6 @@ impl ShardDataCore {
                 stats.data_size += tbl.size() / 2;
                 stats.blob_size += tbl.in_use_total_blob_size / 2;
                 stats.entries += tbl.entries as u64 / 2;
-                stats.in_mem_index_size += tbl.in_mem_index_size() / 2;
-                stats.in_mem_filter_size += tbl.in_mem_filter_size() / 2;
                 if cf == WRITE_CF {
                     stats.kv_size += tbl.kv_size / 2;
                     if level.level >= 2 {
@@ -3206,8 +3191,6 @@ impl ShardDataCore {
                 stats.data_size += tbl.size();
                 stats.blob_size += tbl.in_use_total_blob_size;
                 stats.entries += tbl.entries as u64;
-                stats.in_mem_index_size += tbl.in_mem_index_size();
-                stats.in_mem_filter_size += tbl.in_mem_filter_size();
                 if cf == WRITE_CF {
                     stats.kv_size += tbl.kv_size;
                     if level.level >= 2 {
@@ -3666,7 +3649,7 @@ impl LevelHandler {
             }
             let overlap_tables = &self.tables[left..right];
             let first_table = overlap_tables.first().unwrap();
-            let first_idx = first_table.load_index();
+            let first_idx = first_table.load_index(true);
             let first_avg_block_size = first_table.kv_size as usize / first_idx.num_blocks();
             let first_block_left = first_idx.seek_block(start_key).saturating_sub(1);
             let first_block_right = if overlap_tables.len() == 1 {
@@ -3691,7 +3674,7 @@ impl LevelHandler {
                 }
             }
             let last_table = overlap_tables.last().unwrap();
-            let last_idx = last_table.load_index();
+            let last_idx = last_table.load_index(true);
             let last_block_right = last_idx.seek_block_bigger_or_equal(end_key);
             let last_avg_block_size = last_table.kv_size as usize / last_idx.num_blocks();
             blocks_size += last_block_right * last_avg_block_size;
@@ -3913,7 +3896,7 @@ impl DeletePrefixes {
     }
 
     pub fn after_scheduled_time(&self) -> bool {
-        time::precise_time_ns() > self.schedule_at
+        tikv_util::time::precise_time_ns() > self.schedule_at
     }
 
     #[must_use]

@@ -21,7 +21,7 @@ use crate::{
         InnerKey, Result, SnapVersion,
         columnar::{
             Block, ColumnarConcatReader, ColumnarFile, ColumnarLevels, ColumnarMergeReader,
-            ColumnarReader, ColumnarTableReader, get_fixed_size,
+            ColumnarReader, ColumnarRuntimeStats, ColumnarTableReader, get_fixed_size,
         },
         file::{File, MmapData},
         schema_file::Schema,
@@ -1182,6 +1182,22 @@ impl ColumnarReader for VectorItemsReader {
             self.read_in_distance_proj(block, limit).await
         } else {
             self.read_without_distance_proj(block, limit).await
+        }
+    }
+
+    fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
+        if let Some(inner_reader) = &self.inner_reader {
+            inner_reader.get_remote_segments()
+        } else {
+            Ok((vec![], 0))
+        }
+    }
+
+    fn runtime_stats(&self) -> ColumnarRuntimeStats {
+        if let Some(inner_reader) = &self.inner_reader {
+            inner_reader.runtime_stats()
+        } else {
+            ColumnarRuntimeStats::default()
         }
     }
 }
