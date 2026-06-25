@@ -883,7 +883,7 @@ impl MasterKeyCore {
             Some(&LEGACY_KEY_WRAP_IV),
             &cipher_text,
         )
-        .unwrap();
+        .map_err(|e| EncryptionKeyError::InvalidExportedKey(format!("decryption failed: {}", e)))?;
         Ok(EncryptionKey::new(cipher_text, plain_text, key_type))
     }
 
@@ -1827,25 +1827,27 @@ mod tests {
         assert_eq!(v2_key.export().len(), KEY_EXPORTED_SIZE);
     }
 
-    // TODO: this test case is used to verify that the legacy AES-256-CTR encryption
-    // with None IV is compatible with explicit zero IV. However, None IV is not
-    // supported in openssl `0.10.78` any more. So this case will be panic and
-    // should be removed after we upgrade openssl to `0.10.78` or later.
     #[test]
     fn test_aes_256_ctr_none_iv_is_compatible_with_zero_iv() {
         let key = rand::thread_rng().gen::<[u8; 32]>();
         let data = b"compatibility-check-for-none-vs-zero-iv";
         let zero_iv = [0u8; 16];
 
-        let cipher_text_none =
-            symm::encrypt(Cipher::aes_256_ctr(), &key, None, data).expect("encrypt with None");
         let cipher_text_zero = symm::encrypt(Cipher::aes_256_ctr(), &key, Some(&zero_iv), data)
             .expect("encrypt with zero iv");
 
-        assert_eq!(cipher_text_none, cipher_text_zero);
+        // If the current openssl version supports None IV, verify it is compatible with
+        // zero IV.
+        if let Ok(cipher_text_none) = symm::encrypt(Cipher::aes_256_ctr(), &key, None, data) {
+            assert_eq!(cipher_text_none, cipher_text_zero);
 
-        let plain_text_none = symm::decrypt(Cipher::aes_256_ctr(), &key, None, &cipher_text_none)
-            .expect("decrypt with None");
+            if let Ok(plain_text_none) =
+                symm::decrypt(Cipher::aes_256_ctr(), &key, None, &cipher_text_none)
+            {
+                assert_eq!(plain_text_none, data);
+            }
+        }
+
         let plain_text_zero = symm::decrypt(
             Cipher::aes_256_ctr(),
             &key,
@@ -1854,7 +1856,6 @@ mod tests {
         )
         .expect("decrypt with zero iv");
 
-        assert_eq!(plain_text_none, data);
         assert_eq!(plain_text_zero, data);
     }
 
