@@ -14,8 +14,7 @@ use std::{
 };
 
 use api_version::{
-    ActiveLayout, ApiV2, KeyspaceId, KeyspaceIdentity, NamespaceId,
-    api_v2::{KEYSPACE_PREFIX_LEN, TXN_KEY_PREFIX},
+    ActiveLayout, ApiV2, KeyspaceId, KeyspaceIdentity, NamespaceId, api_v2::TXN_KEY_PREFIX,
 };
 use bytes::Bytes;
 use cloud_encryption::{
@@ -3361,10 +3360,6 @@ impl BackupCluster {
     }
 
     fn target_inner_key_off(&self) -> usize {
-        if self.use_bare_keyspace_boundary {
-            return KEYSPACE_PREFIX_LEN;
-        }
-
         self.target_keyspace_identity
             .keyspace_prefix_len()
             .expect("keyspace identity must be valid")
@@ -4154,7 +4149,7 @@ impl Backoff {
 mod tests {
     use std::collections::BTreeMap;
 
-    use api_version::ActiveLayout;
+    use api_version::{ActiveLayout, api_v2::KEYSPACE_PREFIX_LEN};
     use kvengine::dfs::test_util::new_test_s3fs;
     use security::{GetSecurityManager, SecurityConfig};
     use tempdir::TempDir;
@@ -4272,7 +4267,7 @@ mod tests {
     }
 
     #[test]
-    fn test_apiv3_restore_target_range_uses_bare_boundary_after_bare_source_fallback() {
+    fn test_apiv3_restore_target_range_uses_bare_boundary_but_rewrites_to_apiv3_target() {
         const NAMESPACE_ID: u32 = 81;
         const SOURCE_KEYSPACE_ID: u32 = 0x1002fd;
         const TARGET_KEYSPACE_ID: u32 = 0x100307;
@@ -4331,7 +4326,11 @@ mod tests {
         );
         assert_ne!(cluster.target_region_range().unwrap().0, target_start);
         assert_ne!(cluster.target_region_range().unwrap().1, target_end);
-        assert_eq!(cluster.target_inner_key_off(), KEYSPACE_PREFIX_LEN);
+        assert_eq!(
+            cluster.target_inner_key_off(),
+            target_keyspace_identity.keyspace_prefix_len().unwrap()
+        );
+        assert_ne!(cluster.target_inner_key_off(), KEYSPACE_PREFIX_LEN);
     }
 
     #[test]
