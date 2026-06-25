@@ -24,7 +24,8 @@ use crate::{
         CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_CAPACITY, CPU_THROTTLE_LOW_PRIORITY_DAG_REFILL_RATE,
         CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS, CPU_THROTTLE_TENANT_CAP_QUOTA_US,
         CPU_THROTTLE_TENANT_CAP_RATIO, CPU_TOKEN_RUNTIME_ALLOCATIONS,
-        CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM, keyspace_label, remove_keyspace_label,
+        CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM, CPU_TOKEN_WAIT_DURATION_COUNTER, keyspace_label,
+        remove_keyspace_label,
     },
 };
 
@@ -74,6 +75,21 @@ fn clamp_gauge_value(value: u64) -> i64 {
     } else {
         value as i64
     }
+}
+
+fn duration_to_us(duration: Duration) -> u64 {
+    duration.as_micros().min(u64::MAX as u128) as u64
+}
+
+fn record_cpu_token_wait_duration(
+    keyspace_label: &str,
+    wait_type: &str,
+    result: &str,
+    duration: Duration,
+) {
+    CPU_TOKEN_WAIT_DURATION_COUNTER
+        .with_label_values(&[keyspace_label, wait_type, result])
+        .inc_by(duration_to_us(duration));
 }
 
 fn burst_cap_us(capacity_us: u64, burst_threshold: f64) -> u64 {
@@ -1207,9 +1223,11 @@ impl CpuTokenHandle {
 
         let now = Instant::now();
         if now >= self.request_deadline {
+            let wait_duration = start.elapsed();
             CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM
                 .with_label_values(&[keyspace_label, "timeout"])
-                .observe(start.elapsed().as_secs_f64());
+                .observe(wait_duration.as_secs_f64());
+            record_cpu_token_wait_duration(keyspace_label, "runtime", "timeout", wait_duration);
             CPU_TOKEN_RUNTIME_ALLOCATIONS
                 .with_label_values(&["timeout"])
                 .inc();
@@ -1224,9 +1242,11 @@ impl CpuTokenHandle {
 
         // 1. Try immediate allocation after refilling
         if self.allocate_more(additional_us) {
+            let wait_duration = start.elapsed();
             CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM
                 .with_label_values(&[keyspace_label, "success"])
-                .observe(start.elapsed().as_secs_f64());
+                .observe(wait_duration.as_secs_f64());
+            record_cpu_token_wait_duration(keyspace_label, "runtime", "success", wait_duration);
             CPU_TOKEN_RUNTIME_ALLOCATIONS
                 .with_label_values(&["success"])
                 .inc();
@@ -1240,9 +1260,11 @@ impl CpuTokenHandle {
             // Calculate remaining wait time
             let elapsed = wait_start.elapsed();
             if elapsed >= remaining {
+                let wait_duration = start.elapsed();
                 CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM
                     .with_label_values(&[keyspace_label, "timeout"])
-                    .observe(start.elapsed().as_secs_f64());
+                    .observe(wait_duration.as_secs_f64());
+                record_cpu_token_wait_duration(keyspace_label, "runtime", "timeout", wait_duration);
                 CPU_TOKEN_RUNTIME_ALLOCATIONS
                     .with_label_values(&["timeout"])
                     .inc();
@@ -1264,9 +1286,11 @@ impl CpuTokenHandle {
 
             // Retry allocation
             if self.allocate_more(additional_us) {
+                let wait_duration = start.elapsed();
                 CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM
                     .with_label_values(&[keyspace_label, "success"])
-                    .observe(start.elapsed().as_secs_f64());
+                    .observe(wait_duration.as_secs_f64());
+                record_cpu_token_wait_duration(keyspace_label, "runtime", "success", wait_duration);
                 CPU_TOKEN_RUNTIME_ALLOCATIONS
                     .with_label_values(&["success"])
                     .inc();
@@ -1275,9 +1299,11 @@ impl CpuTokenHandle {
 
             // Check deadline again
             if wait_start.elapsed() >= remaining {
+                let wait_duration = start.elapsed();
                 CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM
                     .with_label_values(&[keyspace_label, "timeout"])
-                    .observe(start.elapsed().as_secs_f64());
+                    .observe(wait_duration.as_secs_f64());
+                record_cpu_token_wait_duration(keyspace_label, "runtime", "timeout", wait_duration);
                 CPU_TOKEN_RUNTIME_ALLOCATIONS
                     .with_label_values(&["timeout"])
                     .inc();

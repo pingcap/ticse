@@ -161,6 +161,13 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref CPU_TOKEN_WAIT_DURATION_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "tikv_cpu_token_wait_duration_total",
+        "Total CPU token allocation wait duration in microseconds",
+        &["keyspace_id", "type", "result"]  // type: admission/runtime, result: success/timeout
+    )
+    .unwrap();
+
     pub static ref CPU_THROTTLE_LOW_PRIORITY_DAG_CPU_TOKEN_WAIT_DURATION_HISTOGRAM:
         HistogramVec = register_histogram_vec!(
             "tikv_cpu_throttle_low_priority_dag_cpu_token_wait_duration_seconds",

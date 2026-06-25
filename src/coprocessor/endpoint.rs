@@ -52,9 +52,10 @@ use resource_control::{
     CPU_THROTTLE_LOW_PRIORITY_DAG_WAIT_DURATION_HISTOGRAM,
     CPU_THROTTLE_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM,
     CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM, CPU_THROTTLE_REQUEST_DAG_MAIN_CPU_TIME_HISTOGRAM,
-    CPU_TOKEN_RETRY_COUNT, CPU_TOKEN_WAIT_DURATION_HISTOGRAM, CpuTokenCheckFuture, CpuTokenError,
-    CpuTokenHandle, KeyspaceReadLimiter, Metric, REQUEST_WAIT_HISTOGRAM_VEC, ReadLimiter, Resource,
-    ResourceController, ResourceEvent, ResourcePublisher, Scope, Severity, ThrottleError,
+    CPU_TOKEN_RETRY_COUNT, CPU_TOKEN_WAIT_DURATION_COUNTER, CPU_TOKEN_WAIT_DURATION_HISTOGRAM,
+    CpuTokenCheckFuture, CpuTokenError, CpuTokenHandle, KeyspaceReadLimiter, Metric,
+    REQUEST_WAIT_HISTOGRAM_VEC, ReadLimiter, Resource, ResourceController, ResourceEvent,
+    ResourcePublisher, Scope, Severity, ThrottleError,
 };
 use resource_metering::{
     FutureExt, ResourceTagFactory, StreamExt, record_logical_read_bytes, record_network_in_bytes,
@@ -321,6 +322,17 @@ fn is_low_priority_dag_request(
     matches!(request_type, RequestType::CoprocessorDag)
         && matches!(priority, kvrpcpb::CommandPri::Low)
         && read_limiter.is_low_priority_dag_cpu_throttle_enabled()
+}
+
+fn record_cpu_token_wait_duration_total(
+    keyspace_id: &str,
+    wait_type: &str,
+    result: &str,
+    duration: Duration,
+) {
+    CPU_TOKEN_WAIT_DURATION_COUNTER
+        .with_label_values(&[keyspace_id, wait_type, result])
+        .inc_by(duration_to_us(duration));
 }
 
 thread_local! {
@@ -616,6 +628,12 @@ impl<E: Engine> Endpoint<E> {
                     CPU_TOKEN_WAIT_DURATION_HISTOGRAM
                         .with_label_values(&[&keyspace_id_str, "success"])
                         .observe(wait_duration.as_secs_f64());
+                    record_cpu_token_wait_duration_total(
+                        &keyspace_id_str,
+                        "admission",
+                        "success",
+                        wait_duration,
+                    );
                     if is_low_priority_dag {
                         let total_wait_duration =
                             low_priority_keyspace_wait_duration + wait_duration;
@@ -662,6 +680,12 @@ impl<E: Engine> Endpoint<E> {
                         CPU_TOKEN_WAIT_DURATION_HISTOGRAM
                             .with_label_values(&[&keyspace_id_str, "timeout"])
                             .observe(wait_duration.as_secs_f64());
+                        record_cpu_token_wait_duration_total(
+                            &keyspace_id_str,
+                            "admission",
+                            "timeout",
+                            wait_duration,
+                        );
                         if is_low_priority_dag {
                             let total_wait_duration =
                                 low_priority_keyspace_wait_duration + wait_duration;
