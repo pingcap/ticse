@@ -100,7 +100,7 @@ use crate::{
         tracker::Tracker,
         *,
     },
-    read_pool::{ReadPoolHandle, ReadPoolTaskPollCpuRecorder},
+    read_pool::{ReadPoolHandle, ReadPoolTaskMetricsContext, ReadPoolTaskPollCpuRecorder},
     server::Config,
     storage::{
         self, Engine, Snapshot,
@@ -1595,6 +1595,7 @@ impl<E: Engine> Endpoint<E> {
                 ))
             })
         });
+        let task_metrics = ReadPoolTaskMetricsContext::new(keyspace_id, req_tag.get_str());
         let future = Self::handle_unary_request_impl(
             self.semaphore.clone(),
             tracker,
@@ -1622,6 +1623,7 @@ impl<E: Engine> Endpoint<E> {
             priority,
             task_id,
             poll_cpu_recorder.map(|recorder| recorder as Arc<dyn ReadPoolTaskPollCpuRecorder>),
+            task_metrics,
         );
         TrackedFuture::new(async move {
             res?;
@@ -1951,6 +1953,8 @@ impl<E: Engine> Endpoint<E> {
             .new_tag_with_key_ranges(&req_ctx.context, key_ranges);
         let mut allocated_bytes = resource_tag.approximate_heap_size();
         let task_id = req_ctx.build_task_id();
+        let task_metrics =
+            ReadPoolTaskMetricsContext::new(req_ctx.context.get_keyspace_id(), r.req_tag.get_str());
         let tracker = Box::new(Tracker::new(req_ctx, r.req_tag, self.slow_log_threshold));
         allocated_bytes += tracker.approximate_mem_size();
         let request_memory_quota_guard =
@@ -1978,6 +1982,7 @@ impl<E: Engine> Endpoint<E> {
             priority,
             task_id,
             None,
+            task_metrics,
         )?;
         Ok(rx)
     }
@@ -2028,6 +2033,8 @@ impl<E: Engine> Endpoint<E> {
         let check_mem_res = Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx);
         let priority = req_ctx.context.get_priority();
         let task_id = req_ctx.build_task_id();
+        let task_metrics =
+            ReadPoolTaskMetricsContext::new(req_ctx.context.get_keyspace_id(), "delegate");
         // Legacy path from
         // https://github.com/tidbcloud/cloud-storage-engine/pull/698,
         // superseded by the HTTP-based `RemoteDagDispatcher` in
@@ -2043,7 +2050,7 @@ impl<E: Engine> Endpoint<E> {
         );
         let res = self
             .read_pool
-            .spawn_handle(
+            .spawn_handle_with_metrics(
                 async move {
                     check_mem_res?;
                     let snapshot =
@@ -2066,6 +2073,7 @@ impl<E: Engine> Endpoint<E> {
                 },
                 priority,
                 task_id,
+                task_metrics,
             )
             .map_err(|_| Error::MaxPendingTasksExceeded);
         async move {
@@ -2086,6 +2094,7 @@ impl<E: Engine> Endpoint<E> {
         priority: kvrpcpb::CommandPri,
         task_id: u64,
         poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
+        task_metrics: ReadPoolTaskMetricsContext,
     ) -> Result<()>
     where
         F: Future<Output = ()> + Send + 'static,
@@ -2102,7 +2111,13 @@ impl<E: Engine> Endpoint<E> {
             drop(request_memory_quota_guard);
         });
         self.read_pool
-            .spawn_with_poll_cpu_recorder(fut, priority, task_id, poll_cpu_recorder)
+            .spawn_with_poll_cpu_recorder_and_metrics(
+                fut,
+                priority,
+                task_id,
+                poll_cpu_recorder,
+                Some(task_metrics),
+            )
             .map_err(|_| Error::MaxPendingTasksExceeded)
     }
 

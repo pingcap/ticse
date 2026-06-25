@@ -127,7 +127,7 @@ use self::{
     test_util::latest_feature_gate,
 };
 use crate::{
-    read_pool::{ReadPool, ReadPoolHandle},
+    read_pool::{ReadPool, ReadPoolHandle, ReadPoolTaskMetricsContext},
     storage::{
         config::Config,
         kv::{Modify, WriteData, with_tls_engine},
@@ -371,6 +371,23 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
     pub fn get_normal_pool_size(&self) -> usize {
         self.read_pool.get_normal_pool_size()
+    }
+
+    fn read_pool_task_metrics(cmd: CommandKind, ctx: &Context) -> ReadPoolTaskMetricsContext {
+        ReadPoolTaskMetricsContext::new(ctx.get_keyspace_id(), cmd.get_str())
+    }
+
+    fn batch_get_command_task_metrics(
+        requests: &[GetRequest],
+    ) -> Option<ReadPoolTaskMetricsContext> {
+        let keyspace_id = requests.first()?.get_context().get_keyspace_id();
+        requests
+            .iter()
+            .all(|request| request.get_context().get_keyspace_id() == keyspace_id)
+            .then_some(ReadPoolTaskMetricsContext::new(
+                keyspace_id,
+                CommandKind::batch_get_command.get_str(),
+            ))
     }
 
     #[inline]
@@ -623,6 +640,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let mut engine = self.engine.clone();
         let read_pool = self.read_pool.clone();
         let task_id = thread_rng().next_u64();
+        let task_metrics = Self::read_pool_task_metrics(CMD, &ctx);
         async move {
             with_tls_tracker(|tracker| {
                 record_network_in_bytes(tracker.metrics.grpc_req_size);
@@ -750,10 +768,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             } else {
                 let stage_scheduled_ts = Instant::now();
                 read_pool
-                    .spawn_handle(
+                    .spawn_handle_with_metrics(
                         task(Some(stage_scheduled_ts)).in_resource_metering_tag(resource_tag),
                         priority,
                         task_id,
+                        task_metrics,
                     )
                     .map_err(|_| Error::from(ErrorInner::SchedTooBusy))
                     .await?
@@ -801,10 +820,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let resource_tag = self
             .resource_tag_factory
             .new_tag_with_key_ranges(rand_ctx, vec![(rand_key.clone(), rand_key)]);
+        let task_metrics = Self::batch_get_command_task_metrics(&requests);
         // Unset the TLS tracker because the future below does not belong to any
         // specific request
         clear_tls_tracker_token();
-        let res = self.read_pool.spawn_handle(
+        let res = self.read_pool.spawn_handle_with_optional_metrics(
             async move {
                 KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
                 KV_COMMAND_KEYREAD_HISTOGRAM_STATIC
@@ -941,6 +961,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
+            task_metrics,
         );
         async move {
             res.map_err(|_| Error::from(ErrorInner::SchedTooBusy))
@@ -982,7 +1003,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let api_version = self.api_version;
         let quota_limiter = self.quota_limiter.clone();
         let mut sample = quota_limiter.new_sample(true);
-        let res = self.read_pool.spawn_handle(
+        let task_metrics = Self::read_pool_task_metrics(CMD, &ctx);
+        let res = self.read_pool.spawn_handle_with_metrics(
             async move {
                 let stage_scheduled_ts = Instant::now();
                 let mut key_ranges = vec![];
@@ -1153,6 +1175,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
+            task_metrics,
         );
 
         async move {
@@ -1209,7 +1232,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
 
-        let res = self.read_pool.spawn_handle(
+        let task_metrics = Self::read_pool_task_metrics(CMD, &ctx);
+        let res = self.read_pool.spawn_handle_with_metrics(
             async move {
                 {
                     let end_key = match &end_key {
@@ -1390,6 +1414,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
+            task_metrics,
         );
 
         async move {
@@ -1437,7 +1462,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         // Do not allow replica read for scan_lock.
         ctx.set_replica_read(false);
 
-        let res = self.read_pool.spawn_handle(
+        let task_metrics = Self::read_pool_task_metrics(CMD, &ctx);
+        let res = self.read_pool.spawn_handle_with_metrics(
             async move {
                 if let Some(start_key) = &start_key {
                     let end_key = match &end_key {
@@ -1588,6 +1614,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
+            task_metrics,
         );
         async move {
             res.map_err(|_| Error::from(ErrorInner::SchedTooBusy))
