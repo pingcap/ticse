@@ -6,11 +6,12 @@ use async_trait::async_trait;
 use aws::ActiveRefreshingProvider;
 use chrono::{DateTime, Utc};
 use cloud::kms::{DataKeyPair, EncryptedKey, PlainKey};
-use crypto::{hmac::Hmac, mac::Mac, sha1::Sha1};
+use hmac::{Hmac, Mac};
 use hyper::{Body, Client, Method, Request, client::HttpConnector, header::HeaderValue};
 use hyper_tls::HttpsConnector;
 use rusoto_credential::{AwsCredentials, CredentialsError, ProvideAwsCredentials};
 use serde_derive::{Deserialize, Serialize};
+use sha1::Sha1;
 
 pub const OIDC_PROVIDER_ARN: &str = "ALIBABA_CLOUD_OIDC_PROVIDER_ARN";
 pub const ROLE_ARN: &str = "ALIBABA_CLOUD_ROLE_ARN";
@@ -630,9 +631,10 @@ fn build_signed_query_with_timestamp_owned(
     let canonical_query = build_query_owned(&all_params);
     let string_to_sign = format!("{}&%2F&{}", method, percent_encode(&canonical_query));
     let key_secret = format!("{}&", cred.aws_secret_access_key());
-    let mut mac = Hmac::new(Sha1::new(), key_secret.as_bytes());
-    mac.input(string_to_sign.as_bytes());
-    let signature = base64::encode(mac.result().code());
+    let mut mac =
+        Hmac::<Sha1>::new_from_slice(key_secret.as_bytes()).expect("HMAC accepts keys of any size");
+    mac.update(string_to_sign.as_bytes());
+    let signature = base64::encode(mac.finalize().into_bytes());
     all_params.push(("Signature".to_owned(), signature));
     build_query_owned(&all_params)
 }

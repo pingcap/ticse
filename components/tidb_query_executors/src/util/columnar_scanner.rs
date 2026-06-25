@@ -102,14 +102,10 @@ impl ColumnarScanner {
             );
             [keyspace_prefix.as_slice(), end.as_slice()].concat()
         } else {
-            let end_handle = if self.working_end_handle.is_none() {
-                i64::MIN
+            let end_handle = if let Some(working_end_handle) = self.working_end_handle.as_ref() {
+                i64::from_le_bytes(working_end_handle[..8].try_into().unwrap())
             } else {
-                i64::from_le_bytes(
-                    self.working_end_handle.as_ref().unwrap()[..8]
-                        .try_into()
-                        .unwrap(),
-                )
+                i64::MIN
             };
             let end = encode_row_key(table_id, end_handle);
             [keyspace_prefix.as_slice(), end.as_slice()].concat()

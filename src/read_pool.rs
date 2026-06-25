@@ -2,7 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     fmt,
     future::Future,
     pin::Pin,
@@ -51,7 +51,7 @@ const READ_POOL_THREAD_HIGH_THRESHOLD: f64 = 0.8;
 const READ_POOL_THREAD_LOW_THRESHOLD: f64 = 0.7;
 // avg running tasks per-thread that indicates read-pool is busy
 const RUNNING_TASKS_PER_THREAD_THRESHOLD: i64 = 3;
-const TOKIO_REPORTER_TICK_TASKS: u64 = 1000;
+const TOKIO_REPORTER_TICK_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 pub enum ReadPool {
     FuturePools {
@@ -297,7 +297,7 @@ impl ReadPoolHandle {
                 running_tasks.inc();
                 let tracked = TrackedFuture::new(async move {
                     tikv_util::init_task_local(f).await;
-                    try_tick_reporter_ticker_every_n_tasks(TOKIO_REPORTER_TICK_TASKS);
+                    try_tick_reporter_ticker_if_due();
                     running_tasks.dec();
                 });
                 // Instrument with tokio-metrics to track schedule wait time
@@ -878,24 +878,48 @@ mod metrics {
 
 trait ReporterTickerHandle {
     fn try_tick(&mut self);
+    fn try_tick_if_due(&mut self);
 }
 
-impl<R: FlowStatsReporter> ReporterTickerHandle for yatp_pool::TickerWrapper<ReporterTicker<R>> {
+struct TokioReporterTicker<R: FlowStatsReporter> {
+    ticker: yatp_pool::TickerWrapper<ReporterTicker<R>>,
+    next_check_time: Instant,
+}
+
+impl<R: FlowStatsReporter> TokioReporterTicker<R> {
+    fn new(ticker: yatp_pool::TickerWrapper<ReporterTicker<R>>) -> Self {
+        Self {
+            ticker,
+            next_check_time: Instant::now_coarse() + TOKIO_REPORTER_TICK_CHECK_INTERVAL,
+        }
+    }
+}
+
+impl<R: FlowStatsReporter> ReporterTickerHandle for TokioReporterTicker<R> {
     fn try_tick(&mut self) {
-        let _ = yatp_pool::TickerWrapper::try_tick(self);
+        self.next_check_time = Instant::now_coarse() + TOKIO_REPORTER_TICK_CHECK_INTERVAL;
+        let _ = self.ticker.try_tick();
+    }
+
+    fn try_tick_if_due(&mut self) {
+        let now = Instant::now_coarse();
+        if now < self.next_check_time {
+            return;
+        }
+        self.next_check_time = now + TOKIO_REPORTER_TICK_CHECK_INTERVAL;
+        let _ = self.ticker.try_tick();
     }
 }
 
 thread_local! {
     static REPORTER_TICKER: RefCell<Option<Box<dyn ReporterTickerHandle>>> = RefCell::new(None);
-    static TOKIO_TASKS_SINCE_TICK: Cell<u64> = const { Cell::new(0) };
 }
 
 fn set_reporter_ticker<R: FlowStatsReporter>(ticker: yatp_pool::TickerWrapper<ReporterTicker<R>>) {
     REPORTER_TICKER.with(move |t| {
         let mut t = t.borrow_mut();
         if t.is_none() {
-            *t = Some(Box::new(ticker));
+            *t = Some(Box::new(TokioReporterTicker::new(ticker)));
         }
     });
 }
@@ -914,14 +938,10 @@ fn try_tick_reporter_ticker() {
     });
 }
 
-fn try_tick_reporter_ticker_every_n_tasks(n: u64) {
-    TOKIO_TASKS_SINCE_TICK.with(|counter| {
-        let next = counter.get() + 1;
-        if next >= n {
-            counter.set(0);
-            try_tick_reporter_ticker();
-        } else {
-            counter.set(next);
+fn try_tick_reporter_ticker_if_due() {
+    REPORTER_TICKER.with(|t| {
+        if let Some(ticker) = t.borrow_mut().as_mut() {
+            ticker.try_tick_if_due();
         }
     });
 }
@@ -1062,6 +1082,80 @@ mod tests {
         }
         assert!(read_reports.load(Ordering::SeqCst) > 0);
         assert!(completed.load(Ordering::SeqCst) <= TASK_COUNT);
+
+        let complete_start = Instant::now();
+        while completed.load(Ordering::SeqCst) < TASK_COUNT
+            && complete_start.elapsed() < COMPLETE_WAIT_TIMEOUT
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(completed.load(Ordering::SeqCst), TASK_COUNT);
+    }
+
+    #[test]
+    fn test_tokio_ticker_ticks_by_elapsed_time_under_long_tasks() {
+        const TASK_COUNT: usize = 10;
+        const WORK_MS: u64 = 250;
+        const TICK_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+        const COMPLETE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+        let config = UnifiedReadPoolConfig {
+            min_thread_count: 1,
+            max_thread_count: 1,
+            max_tasks_per_worker: TASK_COUNT + 100,
+            ..Default::default()
+        };
+
+        let read_reports = Arc::new(AtomicUsize::new(0));
+        let reporter = CountingReporter {
+            read_reports: read_reports.clone(),
+            write_reports: Arc::new(AtomicUsize::new(0)),
+        };
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let pool = build_tokio_pool(&config, reporter, engine);
+        let handle = pool.handle();
+
+        for task_id in 0..TASK_COUNT {
+            let completed = completed.clone();
+            let res = handle.spawn(
+                async move {
+                    let mut read_stats = ReadStats::default();
+                    read_stats.add_query_num(
+                        1,
+                        &Peer::default(),
+                        KeyRange::default(),
+                        QueryKind::Get,
+                    );
+                    crate::storage::metrics::tls_merge_read_stats(read_stats);
+                    let start = Instant::now();
+                    while start.elapsed() < Duration::from_millis(WORK_MS) {
+                        std::hint::spin_loop();
+                    }
+                    completed.fetch_add(1, Ordering::SeqCst);
+                },
+                CommandPri::Normal,
+                task_id as u64,
+            );
+            res.unwrap();
+        }
+
+        let wait_start = Instant::now();
+        loop {
+            let reports = read_reports.load(Ordering::SeqCst);
+            let completed_tasks = completed.load(Ordering::SeqCst);
+            if reports > 0 && completed_tasks < TASK_COUNT {
+                break;
+            }
+            assert!(
+                wait_start.elapsed() < TICK_WAIT_TIMEOUT,
+                "report count: {}, completed tasks: {}",
+                reports,
+                completed_tasks
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
 
         let complete_start = Instant::now();
         while completed.load(Ordering::SeqCst) < TASK_COUNT

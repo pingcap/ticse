@@ -25,14 +25,12 @@ fn execute<M: criterion::measurement::Measurement + 'static>(c: &mut criterion::
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn run_bench(measurement: &str) {
-    use criterion_perf_events::Perf;
-    use perfcnt::linux::{HardwareEventType as Hardware, PerfCounterBuilderLinux as Builder};
+    use criterion_linux_perf::{PerfMeasurement, PerfMode};
 
     match measurement {
         "TOT_INS" => {
-            let perf_event_builder = Builder::from_hardware_event(Hardware::Instructions);
             let mut c = criterion::Criterion::default()
-                .with_measurement(Perf::new(perf_event_builder))
+                .with_measurement(PerfMeasurement::new(PerfMode::Instructions))
                 .configure_from_args();
             execute(&mut c);
         }

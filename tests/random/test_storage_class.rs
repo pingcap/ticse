@@ -138,7 +138,7 @@ async fn alter_storage_class(
         engine_attr_str
     );
     info!("alter table: {}", &alter_table);
-    conn.execute(alter_table.as_str())
+    conn.execute(crate::sql_util::audited_sql(&alter_table))
         .await
         .context("alter_table")?;
 
