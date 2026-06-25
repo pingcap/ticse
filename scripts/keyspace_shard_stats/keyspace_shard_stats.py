@@ -7,8 +7,14 @@ keyspace, resolves each region leader's store status address, fetches
 /kvengine/<region_id> from that leader, and aggregates the per-shard stats into
 one JSON object.
 
-Example:
+Examples:
   python3 keyspace_shard_stats.py 10 --pd http://127.0.0.1:2379
+
+  # Collect region-level shard stats for one table prefix range:
+  python3 keyspace_shard_stats.py 10 123 --pd http://127.0.0.1:2379
+
+  # Collect region-level shard stats for one table index prefix range:
+  python3 keyspace_shard_stats.py 10 --table-id 123 --index-id 5
 
 With TLS/mTLS:
   python3 keyspace_shard_stats.py 10 \\
@@ -38,6 +44,9 @@ MAX_ENCODED_KEYSPACE_ID = 0x00FFFFFE
 ENC_GROUP_SIZE = 8
 ENC_MARKER = 0xFF
 ENC_PAD = 0x00
+I64_MIN = -(1 << 63)
+I64_MAX = (1 << 63) - 1
+I64_SIGN_MARK = 1 << 63
 
 SUM_FIELDS = (
     "mem-table-count",
@@ -183,6 +192,48 @@ def encode_txn_keyspace_range(keyspace_id):
     return start, end
 
 
+def encode_i64_comparable(value):
+    if value < I64_MIN or value > I64_MAX:
+        raise ValueError(f"value must be in i64 range: {value}")
+    unsigned = (value & ((1 << 64) - 1)) ^ I64_SIGN_MARK
+    return unsigned.to_bytes(8, byteorder="big")
+
+
+def encode_table_prefix_key(table_id):
+    return b"t" + encode_i64_comparable(table_id)
+
+
+def encode_index_prefix_key(table_id, index_id):
+    return encode_table_prefix_key(table_id) + b"_i" + encode_i64_comparable(index_id)
+
+
+def prefix_next(prefix):
+    if not prefix:
+        raise ValueError("empty prefix has no finite prefix-next key")
+    next_key = bytearray(prefix)
+    for idx in range(len(next_key) - 1, -1, -1):
+        if next_key[idx] != 0xFF:
+            next_key[idx] += 1
+            del next_key[idx + 1 :]
+            return bytes(next_key)
+    raise ValueError(f"prefix has no finite prefix-next key: {prefix.hex()}")
+
+
+def encode_table_range(keyspace_id, table_id):
+    if table_id == I64_MAX:
+        raise ValueError("table_id must be less than i64::MAX to build a table range")
+    keyspace_prefix = encode_txn_keyspace_prefix(keyspace_id)
+    table_start = encode_table_prefix_key(table_id)
+    table_end = encode_table_prefix_key(table_id + 1)
+    return keyspace_prefix + table_start, keyspace_prefix + table_end
+
+
+def encode_index_range(keyspace_id, table_id, index_id):
+    keyspace_prefix = encode_txn_keyspace_prefix(keyspace_id)
+    index_prefix = encode_index_prefix_key(table_id, index_id)
+    return keyspace_prefix + index_prefix, keyspace_prefix + prefix_next(index_prefix)
+
+
 def encode_pd_region_key(raw_key):
     encoded = bytearray()
     for offset in range(0, len(raw_key) + 1, ENC_GROUP_SIZE):
@@ -199,6 +250,21 @@ def encode_pd_region_key(raw_key):
 def encode_txn_keyspace_pd_range(keyspace_id):
     start, end = encode_txn_keyspace_range(keyspace_id)
     return encode_pd_region_key(start), encode_pd_region_key(end)
+
+
+def build_scope_keys(keyspace_id, table_id=None, index_id=None):
+    if index_id is not None:
+        if table_id is None:
+            raise ValueError("index_id requires table_id")
+        start_key, end_key = encode_index_range(keyspace_id, table_id, index_id)
+        scope = "index"
+    elif table_id is not None:
+        start_key, end_key = encode_table_range(keyspace_id, table_id)
+        scope = "table"
+    else:
+        start_key, end_key = encode_txn_keyspace_range(keyspace_id)
+        scope = "keyspace"
+    return scope, start_key, end_key, encode_pd_region_key(start_key), encode_pd_region_key(end_key)
 
 
 def hex_key_to_bytes(hex_str):
@@ -396,14 +462,16 @@ def aggregate_shard_stats(aggregate, shard_stats):
     aggregate["total-data-size"] = aggregate.get("total-data-size", 0) + total_data_size
 
 
-def _new_result(keyspace_id, start_key, end_key, include_regions):
+def _new_result(keyspace_id, table_id, index_id, scope, start_key, end_key, include_regions):
     result = {
+        "scope": scope,
         "keyspace-id": keyspace_id,
         "start-key": start_key.hex(),
         "end-key": end_key.hex(),
         "regions": {
             "seen": 0,
             "summed": 0,
+            "range-boundary-overlaps": 0,
             "malformed": 0,
             "without-leader": 0,
             "leader-store-failures": 0,
@@ -413,7 +481,12 @@ def _new_result(keyspace_id, start_key, end_key, include_regions):
         "stores": {},
         "stats": new_aggregate_stats(),
         "complete": True,
+        "range-exact-by-region-boundaries": True,
     }
+    if table_id is not None:
+        result["table-id"] = table_id
+    if index_id is not None:
+        result["index-id"] = index_id
     if include_regions:
         result["region-details"] = []
     return result
@@ -448,12 +521,28 @@ def _validate_shard_stats(result, region_id, keyspace_id, shard_stats):
     return True
 
 
+def _region_extends_outside_scope(region, scope_start_key, scope_end_key):
+    region_start = hex_key_to_bytes(region.get("start_key", ""))
+    region_end_hex = region.get("end_key", "")
+    region_end = hex_key_to_bytes(region_end_hex) if region_end_hex else None
+    return region_start < scope_start_key or region_end is None or region_end > scope_end_key
+
+
 def collect_keyspace_stats(args, pd_addrs, ssl_ctx):
     use_tls = bool(ssl_ctx)
     store_cache = {}
-    start_key, end_key = encode_txn_keyspace_range(args.keyspace_id)
-    pd_start_key, pd_end_key = encode_txn_keyspace_pd_range(args.keyspace_id)
-    result = _new_result(args.keyspace_id, start_key, end_key, args.include_regions)
+    scope, start_key, end_key, pd_start_key, pd_end_key = build_scope_keys(
+        args.keyspace_id, args.table_id, args.index_id
+    )
+    result = _new_result(
+        args.keyspace_id,
+        args.table_id,
+        args.index_id,
+        scope,
+        start_key,
+        end_key,
+        args.include_regions,
+    )
     result["pd-start-key"] = pd_start_key.hex()
     result["pd-end-key"] = pd_end_key.hex()
     scan_key = pd_start_key
@@ -491,6 +580,11 @@ def collect_keyspace_stats(args, pd_addrs, ssl_ctx):
                 continue
 
             result["regions"]["seen"] += 1
+            range_boundary_overlap = _region_extends_outside_scope(region, pd_start_key, pd_end_key)
+            if range_boundary_overlap:
+                result["regions"]["range-boundary-overlaps"] += 1
+                result["range-exact-by-region-boundaries"] = False
+
             leader = region.get("leader")
             if not leader:
                 logger.warning("Region %s has no leader, skipping", region_id)
@@ -550,6 +644,7 @@ def collect_keyspace_stats(args, pd_addrs, ssl_ctx):
                         "store-status-address": base_url,
                         "start-key": region.get("start_key", ""),
                         "end-key": region.get("end_key", ""),
+                        "range-boundary-overlap": range_boundary_overlap,
                     }
                 )
 
@@ -600,9 +695,26 @@ Output:
     )
     parser.add_argument("keyspace_id", type=int, help="Keyspace ID to collect")
     parser.add_argument(
+        "table_id",
+        nargs="?",
+        type=int,
+        help="Optional table ID. When set, collect the table prefix range.",
+    )
+    parser.add_argument(
         "--pd",
         default="http://127.0.0.1:2379",
         help="Comma-separated PD addresses (default: http://127.0.0.1:2379)",
+    )
+    parser.add_argument(
+        "--table-id",
+        dest="table_id_option",
+        type=int,
+        help="Optional table ID. Equivalent to the positional table_id argument.",
+    )
+    parser.add_argument(
+        "--index-id",
+        type=int,
+        help="Optional index ID. Requires table_id and collects the index prefix range.",
     )
     parser.add_argument(
         "--region-limit",
@@ -636,7 +748,15 @@ Output:
         help="Exit 0 even when some regions could not be collected",
     )
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable debug logging")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.table_id is not None and args.table_id_option is not None:
+        if args.table_id != args.table_id_option:
+            parser.error("positional table_id and --table-id must be the same when both are set")
+    elif args.table_id is None:
+        args.table_id = args.table_id_option
+    if args.index_id is not None and args.table_id is None:
+        parser.error("--index-id requires table_id or --table-id")
+    return args
 
 
 def main(argv=None):
@@ -645,7 +765,7 @@ def main(argv=None):
         logging.getLogger().setLevel(logging.DEBUG)
 
     try:
-        encode_txn_keyspace_range(args.keyspace_id)
+        build_scope_keys(args.keyspace_id, args.table_id, args.index_id)
     except ValueError as exc:
         logger.error("%s", exc)
         return 2

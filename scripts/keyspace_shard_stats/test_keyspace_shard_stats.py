@@ -137,6 +137,54 @@ class TestKeyspaceEncoding(unittest.TestCase):
         with self.assertRaises(ValueError):
             kss.encode_txn_keyspace_range(0x00FFFFFF)
 
+    def test_encode_table_prefix_key(self):
+        self.assertEqual(
+            kss.encode_table_prefix_key(123).hex(),
+            "74800000000000007b",
+        )
+
+    def test_encode_table_range(self):
+        start, end = kss.encode_table_range(2, 123)
+        self.assertEqual(start.hex(), "7800000274800000000000007b")
+        self.assertEqual(end.hex(), "7800000274800000000000007c")
+
+    def test_encode_index_prefix_key(self):
+        self.assertEqual(
+            kss.encode_index_prefix_key(123, 5).hex(),
+            "74800000000000007b5f698000000000000005",
+        )
+
+    def test_encode_index_range(self):
+        start, end = kss.encode_index_range(2, 123, 5)
+        self.assertEqual(start.hex(), "7800000274800000000000007b5f698000000000000005")
+        self.assertEqual(end.hex(), "7800000274800000000000007b5f698000000000000006")
+
+    def test_rejects_i64_max_table_range(self):
+        with self.assertRaises(ValueError):
+            kss.encode_table_range(2, kss.I64_MAX)
+
+    def test_build_table_scope_keys(self):
+        scope, start, end, pd_start, pd_end = kss.build_scope_keys(2, 123)
+        self.assertEqual(scope, "table")
+        self.assertEqual(start.hex(), "7800000274800000000000007b")
+        self.assertEqual(end.hex(), "7800000274800000000000007c")
+        self.assertEqual(pd_start.hex(), "7800000274800000ff000000007b000000fc")
+        self.assertEqual(pd_end.hex(), "7800000274800000ff000000007c000000fc")
+
+    def test_build_index_scope_keys(self):
+        scope, start, end, pd_start, pd_end = kss.build_scope_keys(2, 123, 5)
+        self.assertEqual(scope, "index")
+        self.assertEqual(start.hex(), "7800000274800000000000007b5f698000000000000005")
+        self.assertEqual(end.hex(), "7800000274800000000000007b5f698000000000000006")
+        self.assertEqual(
+            pd_start.hex(),
+            "7800000274800000ff000000007b5f6980ff0000000000000500fe",
+        )
+        self.assertEqual(
+            pd_end.hex(),
+            "7800000274800000ff000000007b5f6980ff0000000000000600fe",
+        )
+
 
 class TestHttpHelpers(unittest.TestCase):
     def test_normalize_status_address(self):
@@ -221,6 +269,8 @@ class TestCollectKeyspaceStats(unittest.TestCase):
     def _args(self, **kwargs):
         defaults = dict(
             keyspace_id=10,
+            table_id=None,
+            index_id=None,
             pd="http://pd:2379",
             region_limit=128,
             scan_interval=0,
@@ -260,8 +310,89 @@ class TestCollectKeyspaceStats(unittest.TestCase):
         self.assertEqual(result["stats"]["mem-table-size"], 100)
         self.assertEqual(result["pd-start-key"], "7800000a00000000fb")
         self.assertEqual(result["pd-end-key"], "7800000b00000000fb")
+        self.assertTrue(result["range-exact-by-region-boundaries"])
         self.assertEqual(len(result["region-details"]), 2)
         self.assertEqual(mock_pd.call_count, 2)
+
+    @patch("keyspace_shard_stats.get_region_shard_stats")
+    @patch("keyspace_shard_stats.pd_request")
+    def test_collects_table_scope(self, mock_pd, mock_stats):
+        pd_start = "7800000274800000ff000000007b000000fc"
+        pd_end = "7800000274800000ff000000007c000000fc"
+        region = make_region(101, pd_start, pd_end, 1)
+        mock_pd.side_effect = [
+            {"regions": [region]},
+            make_store_response(1, "127.0.0.1:20180"),
+        ]
+        mock_stats.return_value = make_shard_stats(101, 2)
+
+        result = kss.collect_keyspace_stats(
+            self._args(keyspace_id=2, table_id=123, include_regions=True),
+            ["http://pd:2379"],
+            None,
+        )
+
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["scope"], "table")
+        self.assertEqual(result["table-id"], 123)
+        self.assertEqual(result["regions"]["seen"], 1)
+        self.assertEqual(result["regions"]["range-boundary-overlaps"], 0)
+        self.assertTrue(result["range-exact-by-region-boundaries"])
+        self.assertEqual(result["pd-start-key"], pd_start)
+        self.assertEqual(result["pd-end-key"], pd_end)
+        self.assertFalse(result["region-details"][0]["range-boundary-overlap"])
+
+    @patch("keyspace_shard_stats.get_region_shard_stats")
+    @patch("keyspace_shard_stats.pd_request")
+    def test_collects_index_scope(self, mock_pd, mock_stats):
+        pd_start = "7800000274800000ff000000007b5f6980ff0000000000000500fe"
+        pd_end = "7800000274800000ff000000007b5f6980ff0000000000000600fe"
+        region = make_region(101, pd_start, pd_end, 1)
+        mock_pd.side_effect = [
+            {"regions": [region]},
+            make_store_response(1, "127.0.0.1:20180"),
+        ]
+        mock_stats.return_value = make_shard_stats(101, 2)
+
+        result = kss.collect_keyspace_stats(
+            self._args(keyspace_id=2, table_id=123, index_id=5, include_regions=True),
+            ["http://pd:2379"],
+            None,
+        )
+
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["scope"], "index")
+        self.assertEqual(result["table-id"], 123)
+        self.assertEqual(result["index-id"], 5)
+        self.assertEqual(result["regions"]["seen"], 1)
+        self.assertEqual(result["regions"]["range-boundary-overlaps"], 0)
+        self.assertTrue(result["range-exact-by-region-boundaries"])
+        self.assertEqual(result["pd-start-key"], pd_start)
+        self.assertEqual(result["pd-end-key"], pd_end)
+        self.assertFalse(result["region-details"][0]["range-boundary-overlap"])
+
+    @patch("keyspace_shard_stats.get_region_shard_stats")
+    @patch("keyspace_shard_stats.pd_request")
+    def test_collects_table_scope_marks_partial_region(self, mock_pd, mock_stats):
+        region = make_region(
+            101,
+            "7800000200000000fb",
+            "7800000300000000fb",
+            1,
+        )
+        mock_pd.side_effect = [
+            {"regions": [region]},
+            make_store_response(1, "127.0.0.1:20180"),
+        ]
+        mock_stats.return_value = make_shard_stats(101, 2)
+
+        result = kss.collect_keyspace_stats(
+            self._args(keyspace_id=2, table_id=123), ["http://pd:2379"], None
+        )
+
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["regions"]["range-boundary-overlaps"], 1)
+        self.assertFalse(result["range-exact-by-region-boundaries"])
 
     @patch("keyspace_shard_stats.pd_request")
     def test_missing_leader_marks_partial(self, mock_pd):
@@ -307,10 +438,42 @@ class TestParseArgs(unittest.TestCase):
     def test_defaults(self):
         args = kss.parse_args(["10"])
         self.assertEqual(args.keyspace_id, 10)
+        self.assertIsNone(args.table_id)
+        self.assertIsNone(args.index_id)
         self.assertEqual(args.pd, "http://127.0.0.1:2379")
         self.assertEqual(args.region_limit, kss.DEFAULT_REGION_LIMIT)
         self.assertFalse(args.include_regions)
         self.assertFalse(args.allow_partial)
+
+    def test_optional_positional_table_id(self):
+        args = kss.parse_args(["10", "123"])
+        self.assertEqual(args.keyspace_id, 10)
+        self.assertEqual(args.table_id, 123)
+
+    def test_table_id_option(self):
+        args = kss.parse_args(["10", "--table-id", "123"])
+        self.assertEqual(args.keyspace_id, 10)
+        self.assertEqual(args.table_id, 123)
+
+    def test_index_id_option(self):
+        args = kss.parse_args(["10", "--table-id", "123", "--index-id", "5"])
+        self.assertEqual(args.keyspace_id, 10)
+        self.assertEqual(args.table_id, 123)
+        self.assertEqual(args.index_id, 5)
+
+    def test_positional_table_id_with_index_id(self):
+        args = kss.parse_args(["10", "123", "--index-id", "5"])
+        self.assertEqual(args.keyspace_id, 10)
+        self.assertEqual(args.table_id, 123)
+        self.assertEqual(args.index_id, 5)
+
+    def test_index_id_requires_table_id(self):
+        with self.assertRaises(SystemExit):
+            kss.parse_args(["10", "--index-id", "5"])
+
+    def test_conflicting_table_id_args(self):
+        with self.assertRaises(SystemExit):
+            kss.parse_args(["10", "123", "--table-id", "124"])
 
 
 if __name__ == "__main__":
