@@ -14,7 +14,8 @@ use std::{
 };
 
 use api_version::{
-    ActiveLayout, ApiV2, KeyspaceId, KeyspaceIdentity, NamespaceId, api_v2::TXN_KEY_PREFIX,
+    ActiveLayout, ApiV2, KeyspaceId, KeyspaceIdentity, NamespaceId,
+    api_v2::{KEYSPACE_PREFIX_LEN, TXN_KEY_PREFIX},
 };
 use bytes::Bytes;
 use cloud_encryption::{
@@ -2088,7 +2089,11 @@ impl BackupCluster {
     }
 
     fn target_region_range(&self) -> Result<(Vec<u8>, Vec<u8>)> {
-        self.target_keyspace_identity.keyspace_range()
+        if self.use_bare_keyspace_boundary {
+            Self::bare_keyspace_boundary_range(self.target_keyspace_id)
+        } else {
+            self.target_keyspace_identity.keyspace_range()
+        }
     }
 
     fn try_fallback_bare_keyspace_boundary_source_shards(
@@ -3356,6 +3361,10 @@ impl BackupCluster {
     }
 
     fn target_inner_key_off(&self) -> usize {
+        if self.use_bare_keyspace_boundary {
+            return KEYSPACE_PREFIX_LEN;
+        }
+
         self.target_keyspace_identity
             .keyspace_prefix_len()
             .expect("keyspace identity must be valid")
@@ -4263,7 +4272,7 @@ mod tests {
     }
 
     #[test]
-    fn test_apiv3_restore_target_range_stays_apiv3_after_bare_source_fallback() {
+    fn test_apiv3_restore_target_range_uses_bare_boundary_after_bare_source_fallback() {
         const NAMESPACE_ID: u32 = 81;
         const SOURCE_KEYSPACE_ID: u32 = 0x1002fd;
         const TARGET_KEYSPACE_ID: u32 = 0x100307;
@@ -4318,10 +4327,11 @@ mod tests {
 
         assert_eq!(
             cluster.target_region_range().unwrap(),
-            (target_start, target_end)
+            (bare_target_start.clone(), bare_target_end.clone())
         );
-        assert_ne!(cluster.target_region_range().unwrap().0, bare_target_start);
-        assert_ne!(cluster.target_region_range().unwrap().1, bare_target_end);
+        assert_ne!(cluster.target_region_range().unwrap().0, target_start);
+        assert_ne!(cluster.target_region_range().unwrap().1, target_end);
+        assert_eq!(cluster.target_inner_key_off(), KEYSPACE_PREFIX_LEN);
     }
 
     #[test]
