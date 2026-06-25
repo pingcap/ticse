@@ -5334,6 +5334,7 @@ where
         emit_empty: bool,
     ) -> Result<Option<Db9SelectResponse>> {
         let mut out = Db9SelectResponse::default();
+        self.apply_exec_stats(&mut out);
         let mut response_size_tracker = Db9ResponseSizeTracker::with_response_metadata(&out);
         let uses_index_row_fetch = self.uses_index_row_fetch();
 
