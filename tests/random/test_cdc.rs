@@ -342,7 +342,7 @@ async fn prepare_tpcc_for_keyspace(
     let _guard = lock.shared_lock().await;
     let pool = connect_upstream_pool(case).await;
     let sql = format!("CREATE DATABASE IF NOT EXISTS `{}`", case.tpcc_database);
-    sqlx::query(&sql).execute(&pool).await.unwrap();
+    crate::sql_util::query(&sql).execute(&pool).await.unwrap();
 
     let tpc = new_tpcc(case, tpc_bin);
     tpc.prepare(TPCC_THREADS).await.unwrap();
