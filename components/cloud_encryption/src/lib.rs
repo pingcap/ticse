@@ -49,10 +49,10 @@ const ENCRYPTION_DATA_FORMAT: u8 = 1;
 const MAX_DATA_KEY_ID: u32 = 0x00FF_FFFF;
 const CMEK_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(3 * 60 * 60);
 
-// Use zero IV for legacy key wrapping for compatibility due to newer openssl
-// not allow None IV.
+// Use zero IV for exported key wrapping compatibility because newer openssl
+// versions do not allow None IV for AES-CTR.
 // Ref: https://github.com/rust-openssl/rust-openssl/blob/db9c9e2f5db2ad7b45fd894e8d297ee15bfd0c7c/openssl/CHANGELOG.md?plain=1#L68
-const LEGACY_KEY_WRAP_IV: [u8; 16] = [0; 16];
+const KEY_WRAP_ZERO_IV: [u8; 16] = [0; 16];
 
 // Next-gen key type that suggests no encryption is used.
 pub const KEY_TYPE_UNENCRYPTED: u8 = 3;
@@ -829,7 +829,7 @@ impl MasterKeyCore {
         let cipher_text = symm::encrypt(
             Cipher::aes_256_ctr(),
             &self.master_key,
-            Some(&LEGACY_KEY_WRAP_IV),
+            Some(&KEY_WRAP_ZERO_IV),
             &plain_text,
         )
         .unwrap();
@@ -880,7 +880,7 @@ impl MasterKeyCore {
         let plain_text = symm::decrypt(
             Cipher::aes_256_ctr(),
             &self.master_key,
-            Some(&LEGACY_KEY_WRAP_IV),
+            Some(&KEY_WRAP_ZERO_IV),
             &cipher_text,
         )
         .map_err(|e| EncryptionKeyError::InvalidExportedKey(format!("decryption failed: {}", e)))?;
