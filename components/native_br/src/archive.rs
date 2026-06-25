@@ -450,6 +450,9 @@ impl ArchiveState {
     }
 
     fn should_continue(&self) -> bool {
+        // Auto mode may read one backup past end_date as a lookahead so the
+        // previous backup can be archived against its next real backup. The
+        // lookahead backup itself does not produce an archive index here.
         !self.done
             && (self.current_date <= self.end_date
                 || matches!(
@@ -643,20 +646,21 @@ pub fn archive_cluster_backup(
     );
 
     let path = PathBuf::from(&config.data_dir).join("stores");
+    let archive_current_backup = |backup_date, old| {
+        remove_dir_if_exists(&path).unwrap();
+        archive_backup_files(
+            config.clone(),
+            pd_client.clone(),
+            dfs.clone(),
+            cluster_id,
+            path.clone(),
+            backup_date,
+            skip_keyspace_ids.clone(),
+            old,
+        )
+    };
     loop {
-        if !state.advance(dfs.as_ref(), |backup_date, old| {
-            remove_dir_if_exists(&path).unwrap();
-            archive_backup_files(
-                config.clone(),
-                pd_client.clone(),
-                dfs.clone(),
-                cluster_id,
-                path.clone(),
-                backup_date,
-                skip_keyspace_ids.clone(),
-                old,
-            )
-        })? {
+        if !state.advance(dfs.as_ref(), archive_current_backup)? {
             break;
         }
     }
@@ -710,6 +714,9 @@ fn archive_backup_files(
     if let Some(old_archive_backup) = old {
         write_archive_packages_and_index(config, &pd_client, dfs, old_archive_backup, &files)?
     }
+    // get_daily_incremental_backups lists under backup_date's daily prefix, and
+    // IncrementalBackupFile parses created_at from that same path. Store the
+    // parsed date so ArchiveBackup stays tied to the selected meta file.
     Ok(ArchiveBackup::new(
         back_file.created_at().date_naive(),
         file_name,
