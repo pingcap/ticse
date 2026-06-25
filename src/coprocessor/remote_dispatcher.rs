@@ -91,6 +91,19 @@ fn should_fallback_to_local(err: &Error) -> bool {
     matches!(err, Error::RemoteNetwork(_))
 }
 
+// Mixed RemoteNetwork/RemoteServiceUnavailable retries are common when a
+// cop-worker repeatedly restarts. Let the transport failure make the exhausted
+// retry window fallback-eligible without treating pure HTTP status failures as
+// fallback signals.
+fn exhausted_remote_dispatch_error(err: Error, has_remote_network_error: bool) -> Error {
+    if has_remote_network_error && matches!(&err, Error::RemoteServiceUnavailable(_)) {
+        return Error::RemoteNetwork(format!(
+            "remote transport error observed during dispatch retry; last error: {err:?}"
+        ));
+    }
+    err
+}
+
 pub(crate) fn remote_cop_request_tag(snap: &SnapAccess, req_ctx: &ReqContext) -> String {
     format!(
         "ks{}:{}:{}:{}",
@@ -979,6 +992,7 @@ impl RemoteDagDispatcher {
             RETRY_MAX_DELAY,
             COP_WORKER_FAILSAFE_MAX_ATTEMPTS.saturating_sub(1),
         );
+        let mut has_remote_network_error = false;
         for attempt in 1..=COP_WORKER_FAILSAFE_MAX_ATTEMPTS {
             match remote_request(
                 &self.remote_ctx,
@@ -991,6 +1005,7 @@ impl RemoteDagDispatcher {
             {
                 Ok(data) => return Ok(data),
                 Err(err @ Error::RemoteNetwork(_) | err @ Error::RemoteServiceUnavailable(_)) => {
+                    has_remote_network_error |= matches!(&err, Error::RemoteNetwork(_));
                     let dur_left: Duration =
                         deadline.check().map_err(|_| Error::DeadlineExceeded)?;
 
@@ -999,7 +1014,10 @@ impl RemoteDagDispatcher {
                         self.tag, err, attempt, COP_WORKER_FAILSAFE_MAX_ATTEMPTS, dur_left,
                     );
                     if attempt >= COP_WORKER_FAILSAFE_MAX_ATTEMPTS {
-                        return Err(err);
+                        return Err(exhausted_remote_dispatch_error(
+                            err,
+                            has_remote_network_error,
+                        ));
                     }
                     if let Ok(delay) = backoff.next_delay() {
                         if dur_left <= delay {
@@ -1453,6 +1471,28 @@ mod tests {
         assert!(!should_fallback_to_local(&Error::Other(
             "remote execution failed".to_owned()
         )));
+    }
+
+    #[test]
+    fn test_exhausted_remote_dispatch_error_keeps_pure_service_unavailable() {
+        let err = exhausted_remote_dispatch_error(
+            Error::RemoteServiceUnavailable("queue full".to_owned()),
+            false,
+        );
+
+        assert!(matches!(err, Error::RemoteServiceUnavailable(_)));
+        assert!(!should_fallback_to_local(&err));
+    }
+
+    #[test]
+    fn test_exhausted_remote_dispatch_error_fallback_when_retry_window_saw_network_error() {
+        let err = exhausted_remote_dispatch_error(
+            Error::RemoteServiceUnavailable("queue full".to_owned()),
+            true,
+        );
+
+        assert!(matches!(err, Error::RemoteNetwork(_)));
+        assert!(should_fallback_to_local(&err));
     }
 
     #[allow(clippy::too_many_arguments)]
