@@ -6,6 +6,7 @@
 #![test_runner(test_util::run_tests)]
 #![feature(custom_test_frameworks)]
 
+pub mod cdc_chaos;
 pub mod client;
 pub mod cluster;
 pub mod copr;

@@ -765,10 +765,29 @@ impl LocalTidb {
         artifact_dir: PathBuf,
         log_level: String,
     ) -> Self {
-        fs::create_dir_all(&data_dir).unwrap();
-        fs::create_dir_all(&artifact_dir).unwrap();
         let port = unused_local_port();
         let status_port = unused_local_port();
+        Self::start_with_ports(
+            bin_path,
+            data_dir,
+            artifact_dir,
+            log_level,
+            port,
+            status_port,
+        )
+    }
+
+    /// Starts a local TiDB from the specified binary path and fixed ports.
+    pub fn start_with_ports(
+        bin_path: PathBuf,
+        data_dir: PathBuf,
+        artifact_dir: PathBuf,
+        log_level: String,
+        port: u16,
+        status_port: u16,
+    ) -> Self {
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&artifact_dir).unwrap();
         let bin_path = bin_path.to_string_lossy().into_owned();
         let config_file = artifact_dir.join("local-tidb.toml");
         fs::write(
@@ -802,6 +821,11 @@ impl LocalTidb {
             status_port,
             handle,
         }
+    }
+
+    /// Returns the HTTP status port used by this local TiDB.
+    pub fn status_port(&self) -> u16 {
+        self.status_port
     }
 
     /// Returns MySQL connection parameters for the local TiDB.

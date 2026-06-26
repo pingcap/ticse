@@ -124,7 +124,7 @@ pub struct CdcServer {
 }
 
 /// Configuration for the TiCDC server process used by integration tests.
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct CdcServerConfig {
     pub enable_legacy_safepoint: bool,
@@ -216,6 +216,54 @@ impl CdcServer {
         )
         .await
         .unwrap_or_else(|e| panic!("wait TiCDC healthy at {url} failed: {}", e));
+    }
+
+    /// Waits until TiCDC reports the expected live capture count.
+    pub async fn wait_capture_count(&self, expected: usize, timeout: Duration) {
+        let client = self.http_client.clone();
+        let url = format!("http://{}/api/v2/captures", self.addr);
+        try_wait_result_async(
+            || {
+                let client = client.clone();
+                let url = url.clone();
+                Box::pin(async move {
+                    let body = dispatch_http(&client, Method::GET, &url, None).await?;
+                    let count = capture_count_from_body(&body)?;
+                    if count == expected {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "capture count {count} != expected {expected}: body {body}"
+                        ))
+                    }
+                })
+            },
+            timeout.as_secs() as usize,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("wait TiCDC captures at {url} failed: {}", e));
+    }
+
+    /// Restarts the supervised TiCDC process and runs `on_stopped` after the
+    /// old process exits but before the replacement process is spawned.
+    pub fn restart_gracefully_with_boundary<F>(&self, on_stopped: F)
+    where
+        F: FnOnce(),
+    {
+        self.handle
+            .request_restart_with_boundary_for_test(on_stopped)
+            .unwrap_or_else(|e| panic!("gracefully restart CDC at {} failed: {}", self.addr, e));
+    }
+
+    /// Kills and recreates the supervised TiCDC process using the same spawn
+    /// specification and address.
+    pub fn restart_brutally_with_boundary<F>(&self, on_stopped: F)
+    where
+        F: FnOnce(),
+    {
+        self.handle
+            .request_force_restart_for_test(on_stopped)
+            .unwrap_or_else(|e| panic!("brutally restart CDC at {} failed: {}", self.addr, e));
     }
 
     /// Stops the TiCDC process and waits for supervisor shutdown.
@@ -347,35 +395,32 @@ impl CdcCli {
 
     /// Waits until a changefeed reaches the normal state.
     pub async fn wait_changefeed_normal(&self, changefeed_id: &str) {
-        let client = self.client.clone();
-        let url = self.changefeed_query_url(changefeed_id);
-        let changefeed_id = changefeed_id.to_string();
-        let display_changefeed_id = changefeed_id.clone();
-        try_wait_result_async(
-            move || {
-                let client = client.clone();
-                let url = url.clone();
-                Box::pin(async move {
-                    let info = query_changefeed(&client, &url).await?;
-                    if info.state == "normal" {
-                        Ok(())
-                    } else {
-                        Err(format!(
-                            "changefeed {} is not normal: state {}, checkpoint {}, error {:?}",
-                            info.id, info.state, info.checkpoint_ts, info.error
-                        ))
-                    }
-                })
-            },
-            CHANGEFEED_WAIT_TIMEOUT.as_secs() as usize,
-        )
-        .await
-        .unwrap_or_else(|e| {
-            panic!(
-                "wait changefeed {display_changefeed_id} normal failed: {}",
-                e
-            )
-        });
+        self.wait_changefeed_state_in(changefeed_id, &["normal"])
+            .await;
+    }
+
+    /// Pauses a keyspace-scoped changefeed.
+    pub async fn pause_changefeed(&self, changefeed_id: &str) {
+        self.post_changefeed_action(changefeed_id, "pause", None)
+            .await;
+    }
+
+    /// Resumes a keyspace-scoped changefeed without overriding its checkpoint.
+    pub async fn resume_changefeed(&self, changefeed_id: &str) {
+        self.post_changefeed_action(changefeed_id, "resume", Some("{}".to_string()))
+            .await;
+    }
+
+    /// Waits until a changefeed reaches the stopped state.
+    pub async fn wait_changefeed_stopped(&self, changefeed_id: &str) {
+        self.wait_changefeed_state_in(changefeed_id, &["stopped"])
+            .await;
+    }
+
+    /// Waits until a changefeed is owned by TiCDC scheduling/retry paths.
+    pub async fn wait_changefeed_normal_pending_or_warning(&self, changefeed_id: &str) {
+        self.wait_changefeed_state_in(changefeed_id, &["normal", "pending", "warning"])
+            .await;
     }
 
     /// Waits until a changefeed checkpoint reaches the specified timestamp.
@@ -502,6 +547,107 @@ impl CdcCli {
             .append_pair("keyspace", &self.keyspace_name);
         url.into()
     }
+
+    fn changefeed_action_url(&self, changefeed_id: &str, action: &str) -> String {
+        let mut url = Url::parse(&format!("http://{}/api/v2/changefeeds", self.cdc_addr)).unwrap();
+        url.path_segments_mut()
+            .unwrap()
+            .push(changefeed_id)
+            .push(action);
+        url.query_pairs_mut()
+            .append_pair("keyspace", &self.keyspace_name);
+        url.into()
+    }
+
+    async fn post_changefeed_action(
+        &self,
+        changefeed_id: &str,
+        action: &'static str,
+        body: Option<String>,
+    ) {
+        let client = self.client.clone();
+        let url = self.changefeed_action_url(changefeed_id, action);
+        let display_url = url.clone();
+        let changefeed_id = changefeed_id.to_string();
+        let display_changefeed_id = changefeed_id.clone();
+        try_wait_result_async(
+            move || {
+                let client = client.clone();
+                let url = url.clone();
+                let body = body.clone();
+                let changefeed_id = changefeed_id.clone();
+                Box::pin(async move {
+                    let resp = dispatch_http_raw(&client, Method::POST, &url, body).await?;
+                    if resp.status.is_success() {
+                        Ok(())
+                    } else {
+                        assert!(
+                            is_retryable_changefeed_action_error(&resp.body),
+                            "{action} changefeed failed: url {url}, changefeed {}, status {}, response {}",
+                            changefeed_id,
+                            resp.status,
+                            resp.body,
+                        );
+                        Err(format!(
+                            "POST {url}: status {}, body {}",
+                            resp.status, resp.body
+                        ))
+                    }
+                })
+            },
+            CHANGEFEED_WAIT_TIMEOUT.as_secs() as usize,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "{action} changefeed {display_changefeed_id} via {display_url} failed: {}",
+                e
+            )
+        });
+    }
+
+    async fn wait_changefeed_state_in(
+        &self,
+        changefeed_id: &str,
+        expected_states: &'static [&str],
+    ) {
+        let client = self.client.clone();
+        let url = self.changefeed_query_url(changefeed_id);
+        let changefeed_id = changefeed_id.to_string();
+        let display_changefeed_id = changefeed_id.clone();
+        try_wait_result_async(
+            move || {
+                let client = client.clone();
+                let url = url.clone();
+                Box::pin(async move {
+                    let info = query_changefeed(&client, &url).await?;
+                    assert!(
+                        info.state != "failed",
+                        "changefeed {} failed: checkpoint {}, error {:?}",
+                        info.id,
+                        info.checkpoint_ts,
+                        info.error,
+                    );
+                    if expected_states.contains(&info.state.as_str()) {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "changefeed {} state {} not in {:?}: checkpoint {}, error {:?}",
+                            info.id, info.state, expected_states, info.checkpoint_ts, info.error
+                        ))
+                    }
+                })
+            },
+            CHANGEFEED_WAIT_TIMEOUT.as_secs() as usize,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "wait changefeed {display_changefeed_id} states {:?} failed: {}",
+                expected_states, e
+            )
+        });
+    }
 }
 
 async fn query_changefeed(
@@ -566,6 +712,22 @@ struct ChangefeedListResp {
     items: Vec<serde_json::Value>,
 }
 
+fn capture_count_from_body(body: &str) -> std::result::Result<usize, String> {
+    let value = serde_json::from_str::<serde_json::Value>(body)
+        .map_err(|e| format!("parse captures response failed: body {body}, err {e}"))?;
+    if let Some(items) = value.as_array() {
+        return Ok(items.len());
+    }
+    if let Some(items) = value.get("items").and_then(serde_json::Value::as_array) {
+        return Ok(items.len());
+    }
+    if let Some(total) = value.get("total").and_then(serde_json::Value::as_u64) {
+        return usize::try_from(total)
+            .map_err(|_| format!("capture total does not fit usize: {total}"));
+    }
+    Err(format!("unsupported captures response body: {body}"))
+}
+
 #[derive(Debug, Deserialize)]
 struct ChangefeedDetailInfo {
     id: String,
@@ -627,6 +789,12 @@ fn is_retryable_keyspace_query_error(body: &str) -> bool {
 }
 
 fn is_retryable_delete_changefeed_error(body: &str) -> bool {
+    parse_ticdc_openapi_error(body)
+        .map(|openapi_error| openapi_error.is_initializing_error())
+        .unwrap_or(false)
+}
+
+fn is_retryable_changefeed_action_error(body: &str) -> bool {
     parse_ticdc_openapi_error(body)
         .map(|openapi_error| openapi_error.is_initializing_error())
         .unwrap_or(false)
@@ -881,6 +1049,24 @@ mod tests {
             cli.changefeed_query_url("cf 1/a"),
             "http://127.0.0.1:8300/api/v2/changefeeds/cf%201%2Fa?keyspace=ks+1%2Fa"
         );
+        assert_eq!(
+            cli.changefeed_action_url("cf 1/a", "resume"),
+            "http://127.0.0.1:8300/api/v2/changefeeds/cf%201%2Fa/resume?keyspace=ks+1%2Fa"
+        );
+    }
+
+    #[test]
+    fn test_capture_count_response_cases() {
+        assert_eq!(
+            capture_count_from_body(r#"[{"id":"a"},{"id":"b"}]"#).unwrap(),
+            2
+        );
+        assert_eq!(
+            capture_count_from_body(r#"{"items":[{"id":"a"}],"total":1}"#).unwrap(),
+            1
+        );
+        assert_eq!(capture_count_from_body(r#"{"total":3}"#).unwrap(), 3);
+        capture_count_from_body(r#"{"captures":[]}"#).unwrap_err();
     }
 
     #[test]

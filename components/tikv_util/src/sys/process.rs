@@ -5,6 +5,7 @@ use std::os::unix::process::CommandExt;
 use std::{
     fmt, io,
     os::unix::process::ExitStatusExt,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus},
     sync::{
@@ -282,6 +283,16 @@ enum SupervisorCmd {
     Restart {
         reply: SyncSender<SupervisorResult<()>>,
     },
+    RestartWithBoundary {
+        stopped: SyncSender<SupervisorResult<()>>,
+        continue_rx: Receiver<()>,
+        reply: SyncSender<SupervisorResult<()>>,
+    },
+    ForceRestartForTest {
+        stopped: SyncSender<SupervisorResult<()>>,
+        continue_rx: Receiver<()>,
+        reply: SyncSender<SupervisorResult<()>>,
+    },
 }
 
 /// A synchronous control handle for a watcher thread that owns a child process.
@@ -328,11 +339,85 @@ impl ChildSupervisorHandle {
             .map_err(|_| self.channel_closed("waiting for restart reply"))?
     }
 
+    /// Requests an in-place restart and runs `on_stopped` after the old child
+    /// exits but before the replacement child is spawned.
+    pub fn request_restart_with_boundary_for_test<F>(&self, on_stopped: F) -> SupervisorResult<()>
+    where
+        F: FnOnce(),
+    {
+        self.request_restart_with_boundary_impl(on_stopped, false)
+    }
+
+    /// Requests an expected SIGKILL restart and runs `on_stopped` after the old
+    /// child is reaped but before the replacement child is spawned.
+    pub fn request_force_restart_for_test<F>(&self, on_stopped: F) -> SupervisorResult<()>
+    where
+        F: FnOnce(),
+    {
+        self.request_restart_with_boundary_impl(on_stopped, true)
+    }
+
     /// Requests a stop and then joins the watcher thread.
     pub fn stop_and_join(self, reason: StopReason) -> SupervisorResult<()> {
         let stop_res = self.request_stop(reason);
         let join_res = self.join();
         stop_res.and(join_res)
+    }
+
+    fn request_restart_with_boundary_impl<F>(
+        &self,
+        on_stopped: F,
+        force: bool,
+    ) -> SupervisorResult<()>
+    where
+        F: FnOnce(),
+    {
+        let (stopped_tx, stopped_rx) = mpsc::sync_channel(0);
+        let (continue_tx, continue_rx) = mpsc::sync_channel(0);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(0);
+        let op = if force {
+            "force restart"
+        } else {
+            "restart with boundary"
+        };
+        let cmd = if force {
+            SupervisorCmd::ForceRestartForTest {
+                stopped: stopped_tx,
+                continue_rx,
+                reply: reply_tx,
+            }
+        } else {
+            SupervisorCmd::RestartWithBoundary {
+                stopped: stopped_tx,
+                continue_rx,
+                reply: reply_tx,
+            }
+        };
+        self.tx
+            .send(cmd)
+            .map_err(|_| self.channel_closed("sending restart boundary command"))?;
+        if let Err(err) = stopped_rx
+            .recv()
+            .map_err(|_| self.channel_closed("waiting for restart boundary"))?
+        {
+            let _ = reply_rx.recv();
+            return Err(err);
+        }
+
+        let boundary_res = catch_unwind(AssertUnwindSafe(on_stopped));
+        let _ = continue_tx.send(());
+        if let Err(panic_err) = boundary_res {
+            let _ = reply_rx.recv();
+            resume_unwind(panic_err);
+        }
+
+        reply_rx
+            .recv()
+            .map_err(|_| self.channel_closed("waiting for restart boundary reply"))?
+            .map_err(|err| {
+                info!("supervised child {op} failed"; "err" => ?err);
+                err
+            })
     }
 
     /// Joins the watcher thread after it has already been stopped.
@@ -429,6 +514,34 @@ impl ChildSupervisor {
                         (Ok(()), Err(err)) => return Err(err),
                     }
                 }
+                Ok(SupervisorCmd::RestartWithBoundary {
+                    stopped,
+                    continue_rx,
+                    reply,
+                }) => {
+                    let res = self.restart_child_with_boundary(stopped, continue_rx, false);
+                    let send_res =
+                        self.send_reply(reply, res.clone(), "sending restart boundary reply");
+                    match (res, send_res) {
+                        (Ok(()), Ok(())) => {}
+                        (Err(err), _) => return Err(err),
+                        (Ok(()), Err(err)) => return Err(err),
+                    }
+                }
+                Ok(SupervisorCmd::ForceRestartForTest {
+                    stopped,
+                    continue_rx,
+                    reply,
+                }) => {
+                    let res = self.restart_child_with_boundary(stopped, continue_rx, true);
+                    let send_res =
+                        self.send_reply(reply, res.clone(), "sending force restart reply");
+                    match (res, send_res) {
+                        (Ok(()), Ok(())) => {}
+                        (Err(err), _) => return Err(err),
+                        (Ok(()), Err(err)) => return Err(err),
+                    }
+                }
                 Err(RecvTimeoutError::Timeout) => self.poll_child()?,
                 Err(RecvTimeoutError::Disconnected) => {
                     return self.stop_after_command_disconnect();
@@ -508,11 +621,123 @@ impl ChildSupervisor {
 
     fn restart_child(&mut self) -> SupervisorResult<()> {
         self.stop_child(StopReason::Restart)?;
-        let child = spawn_child(&self.spawn_spec)?;
+        let child = self.spawn_replacement_child()?;
         self.pid.store(child.id(), Ordering::Relaxed);
         self.child = child;
         self.state = ChildState::Running;
         Ok(())
+    }
+
+    fn restart_child_with_boundary(
+        &mut self,
+        stopped: SyncSender<SupervisorResult<()>>,
+        continue_rx: Receiver<()>,
+        force: bool,
+    ) -> SupervisorResult<()> {
+        let stop_res = if force {
+            self.force_restart_stop_for_test()
+        } else {
+            self.stop_child(StopReason::Restart)
+        };
+        if let Err(err) = stop_res {
+            self.send_reply(stopped, Err(err.clone()), "sending restart boundary")?;
+            return Err(err);
+        }
+        self.send_reply(stopped, Ok(()), "sending restart boundary")?;
+        continue_rx.recv().map_err(|_| {
+            self.failure(ProcessFailureKind::ChannelClosed {
+                op: "waiting for restart boundary continuation",
+            })
+        })?;
+        let child = self.spawn_replacement_child()?;
+        self.pid.store(child.id(), Ordering::Relaxed);
+        self.child = child;
+        self.state = ChildState::Running;
+        Ok(())
+    }
+
+    fn spawn_replacement_child(&self) -> SupervisorResult<Child> {
+        let deadline = Instant::now() + self.spawn_spec.config.stop_timeout;
+        loop {
+            let err = match spawn_child(&self.spawn_spec) {
+                Ok(mut child) => {
+                    thread::sleep(self.spawn_spec.config.poll_interval);
+                    match child.try_wait() {
+                        Ok(None) => return Ok(child),
+                        Ok(Some(status)) => self.failure_with_pid(
+                            Some(child.id()),
+                            ProcessFailureKind::UnexpectedExit {
+                                status: observe_exit(status),
+                            },
+                        ),
+                        Err(err) => self.failure_with_pid(
+                            Some(child.id()),
+                            ProcessFailureKind::WaitFailed {
+                                op: "try_wait after replacement spawn",
+                                error: err.to_string(),
+                            },
+                        ),
+                    }
+                }
+                Err(err) => err,
+            };
+            if Instant::now() >= deadline {
+                return Err(err);
+            }
+            thread::sleep(self.spawn_spec.config.stop_poll_interval);
+        }
+    }
+
+    fn force_restart_stop_for_test(&mut self) -> SupervisorResult<()> {
+        if let Some(status) = self
+            .child
+            .try_wait()
+            .map_err(|err| self.wait_failed("try_wait before force restart", err))?
+        {
+            return Err(self.failure(ProcessFailureKind::UnexpectedExit {
+                status: observe_exit(status),
+            }));
+        }
+
+        if let Err(err) = send_signal_to_child(&self.child, Signal::SIGKILL) {
+            if err == Errno::ESRCH {
+                let status = self.child.wait().map_err(|wait_err| {
+                    self.wait_failed("wait after force restart ESRCH", wait_err)
+                })?;
+                return Err(self.failure(ProcessFailureKind::UnexpectedExit {
+                    status: observe_exit(status),
+                }));
+            }
+            return Err(self.failure(ProcessFailureKind::SignalFailed {
+                reason: StopReason::Restart,
+                signal: "SIGKILL",
+                error: err.to_string(),
+            }));
+        }
+
+        let deadline = Instant::now() + self.spawn_spec.config.force_kill_reap_timeout;
+        loop {
+            match self
+                .child
+                .try_wait()
+                .map_err(|err| self.wait_failed("try_wait during force restart", err))?
+            {
+                Some(status) if status.signal() == Some(Signal::SIGKILL as i32) => return Ok(()),
+                Some(status) => {
+                    return Err(self.failure(ProcessFailureKind::BadStopExit {
+                        reason: StopReason::Restart,
+                        status: observe_exit(status),
+                    }));
+                }
+                None if Instant::now() >= deadline => {
+                    return Err(self.failure(ProcessFailureKind::StopTimeout {
+                        reason: StopReason::Restart,
+                        timeout: self.spawn_spec.config.force_kill_reap_timeout,
+                    }));
+                }
+                None => thread::sleep(self.spawn_spec.config.stop_poll_interval),
+            }
+        }
     }
 
     fn validate_stop_exit(&self, reason: StopReason, status: ExitStatus) -> SupervisorResult<()> {
@@ -549,10 +774,14 @@ impl ChildSupervisor {
     }
 
     fn failure(&self, failure: ProcessFailureKind) -> ProcessFailure {
+        self.failure_with_pid(Some(self.child.id()), failure)
+    }
+
+    fn failure_with_pid(&self, pid: Option<u32>, failure: ProcessFailureKind) -> ProcessFailure {
         ProcessFailure {
             owner: self.spawn_spec.owner,
             process_name: self.spawn_spec.process_name.clone(),
-            pid: Some(self.child.id()),
+            pid,
             log_file: self.spawn_spec.log_file.clone(),
             failure,
         }
@@ -932,6 +1161,102 @@ mod tests {
     }
 
     #[test]
+    fn test_restart_with_boundary_runs_before_respawn() {
+        let dir = tempfile::Builder::new()
+            .prefix("rep-local-provider-boundary-")
+            .tempdir()
+            .unwrap();
+        let run_file = dir.path().join("run-count");
+        let script = format!(
+            concat!(
+                "import signal, sys, time\n",
+                "from pathlib import Path\n",
+                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n",
+                "path = Path({run_file:?})\n",
+                "count = int(path.read_text()) if path.exists() else 0\n",
+                "path.write_text(str(count + 1))\n",
+                "while True:\n",
+                "    time.sleep(1)\n",
+            ),
+            run_file = run_file,
+        );
+        let spec = test_spawn_spec("rep-cdc", &script, &dir);
+        let handle = spawn_supervisor(spec).unwrap();
+        wait_for_path(&run_file, Duration::from_secs(1));
+        assert_eq!(std::fs::read_to_string(&run_file).unwrap(), "1");
+
+        handle
+            .request_restart_with_boundary_for_test(|| {
+                assert_eq!(std::fs::read_to_string(&run_file).unwrap(), "1");
+            })
+            .unwrap();
+        wait_for_file_content(&run_file, "2", Duration::from_secs(1));
+        handle.stop_and_join(StopReason::Destroy).unwrap();
+    }
+
+    #[test]
+    fn test_restart_with_boundary_propagates_stop_failure() {
+        let dir = tempfile::Builder::new()
+            .prefix("rep-local-provider-boundary-fail-")
+            .tempdir()
+            .unwrap();
+        let script = "import sys\nsys.exit(0)\n";
+        let spec = test_spawn_spec("rep-cdc", script, &dir);
+        let handle = spawn_supervisor(spec).unwrap();
+        let err = handle
+            .request_restart_with_boundary_for_test(|| panic!("boundary must not run"))
+            .unwrap_err();
+        assert!(matches!(
+            err.failure,
+            ProcessFailureKind::UnexpectedExit { .. } | ProcessFailureKind::BadStopExit { .. }
+        ));
+        assert!(matches!(handle.join(), Err(ProcessFailure { .. })));
+    }
+
+    #[test]
+    fn test_force_restart_accepts_expected_sigkill() {
+        let dir = tempfile::Builder::new()
+            .prefix("rep-local-provider-force-boundary-")
+            .tempdir()
+            .unwrap();
+        let run_file = dir.path().join("run-count");
+        let script = format!(
+            concat!(
+                "import signal, sys, time\n",
+                "from pathlib import Path\n",
+                "path = Path({run_file:?})\n",
+                "count = int(path.read_text()) if path.exists() else 0\n",
+                "path.write_text(str(count + 1))\n",
+                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n",
+                "while True:\n",
+                "    time.sleep(1)\n",
+            ),
+            run_file = run_file,
+        );
+        let spec = test_spawn_spec("rep-cdc", &script, &dir);
+        let handle = spawn_supervisor(spec).unwrap();
+        wait_for_path(&run_file, Duration::from_secs(1));
+        handle.request_force_restart_for_test(|| {}).unwrap();
+        wait_for_file_content(&run_file, "2", Duration::from_secs(1));
+        handle.stop_and_join(StopReason::Destroy).unwrap();
+    }
+
+    fn wait_for_file_content(path: &std::path::Path, expected: &str, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if std::fs::read_to_string(path).unwrap_or_default() == expected {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!(
+            "timed out waiting for {} to contain {expected:?}, got {:?}",
+            path.display(),
+            std::fs::read_to_string(path).ok()
+        );
+    }
+
+    #[test]
     fn test_request_stop_reports_channel_disconnect() {
         let (tx, reply_rx) = mpsc::channel::<SupervisorCmd>();
         drop(reply_rx);
@@ -986,7 +1311,9 @@ mod tests {
                         }))
                         .unwrap();
                 }
-                SupervisorCmd::Restart { .. } => panic!("unexpected restart command"),
+                SupervisorCmd::Restart { .. }
+                | SupervisorCmd::RestartWithBoundary { .. }
+                | SupervisorCmd::ForceRestartForTest { .. } => panic!("unexpected restart command"),
             }
             thread::sleep(Duration::from_millis(100));
             joined_for_thread.store(1, Ordering::Relaxed);
