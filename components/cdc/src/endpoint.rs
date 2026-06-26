@@ -6,8 +6,8 @@ use std::{
     collections::{BTreeMap, BinaryHeap},
     fmt,
     sync::{
-        Arc, Mutex as StdMutex,
         atomic::{AtomicBool, AtomicIsize, Ordering},
+        Arc, Mutex as StdMutex,
     },
     time::Duration,
 };
@@ -31,7 +31,7 @@ use kvproto::{
 use online_config::{ConfigChange, OnlineConfig};
 use pd_client::PdClient;
 use raftstore::coprocessor::{CmdBatch, ObserveId};
-use resolved_ts::{LeadershipResolver, resolve_by_raft};
+use resolved_ts::{resolve_by_raft, LeadershipResolver};
 use rfstore::{router::CdcHandle, store::StoreRegionMeta};
 use security::SecurityManager;
 use tikv::{
@@ -53,14 +53,14 @@ use tokio::runtime::{Builder, Runtime};
 use txn_types::{Key, TimeStamp, TxnExtra, TxnExtraScheduler};
 
 use crate::{
-    CdcObserver, Error,
     channel::{CdcEvent, SendError},
-    delegate::{Delegate, Downstream, DownstreamId, DownstreamState, MiniLock, on_init_downstream},
+    delegate::{on_init_downstream, Delegate, Downstream, DownstreamId, DownstreamState, MiniLock},
     initializer::Initializer,
     metrics::*,
     old_value::{OldValueCache, OldValueCallback},
     scan_scheduler::{DispatchedScanJob, ScanJob, ScanPriority, ScanScheduler, ScanSlotKind},
     service::{Conn, ConnId, RequestId},
+    CdcObserver, Error,
 };
 
 const METRICS_FLUSH_INTERVAL: u64 = 1_000; // 1s
@@ -891,6 +891,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
 
         let region_id = request.region_id;
         let request_id = RequestId(request.request_id);
+        let changefeed_id = request.get_changefeed_id().to_owned();
         let conn_id = downstream.conn_id;
         let downstream_id = downstream.id;
         let downstream_state = downstream.get_state();
@@ -1057,9 +1058,17 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                 scan_task_counter: self.scan_task_counter.clone(),
             },
         ));
+        info!("cdc region scan task submitted";
+            "changefeed_id" => changefeed_id.as_str(),
+            "priority" => scan_priority.as_str(),
+            "region_id" => region_id,
+            "request_id" => ?request_id,
+            "conn_id" => ?conn_id,
+            "downstream_id" => ?downstream_id);
         self.dispatch_scan_jobs();
-        info!("cdc register region"; "downstream_id" => ?downstream_id,
-            "region_id" => region_id, "request_id" => ?request_id, "conn_id" => ?conn_id);
+        info!("cdc register region"; "changefeed_id" => changefeed_id.as_str(),
+            "downstream_id" => ?downstream_id, "region_id" => region_id,
+            "request_id" => ?request_id, "conn_id" => ?conn_id);
     }
 
     pub fn on_multi_batch(&mut self, multi: Vec<CmdBatch>, old_value_cb: OldValueCallback) {
@@ -1435,7 +1444,7 @@ pub mod tests {
 
     use engine_rocks::RocksEngine;
     use futures::executor::block_on;
-    use kvengine::test_engine::{TestEngine, new_test_engine_api_v2};
+    use kvengine::test_engine::{new_test_engine_api_v2, TestEngine};
     use kvproto::{
         cdcpb::{Event_oneof_event, Header},
         errorpb::Error as ErrorHeader,
@@ -1450,13 +1459,13 @@ pub mod tests {
     use tikv::server::DEFAULT_CLUSTER_ID;
     use tikv_util::{
         config::{ReadableDuration, ReadableSize},
-        worker::{ReceiverWrapper, dummy_scheduler},
+        worker::{dummy_scheduler, ReceiverWrapper},
     };
 
     use super::*;
     use crate::{
         channel,
-        delegate::{ObservedRange, post_init_downstream},
+        delegate::{post_init_downstream, ObservedRange},
         recv_timeout,
     };
 
