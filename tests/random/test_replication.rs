@@ -33,11 +33,11 @@ use crate::{test_tidb::*, *};
 const TEST_DURATION: Duration = Duration::from_secs(120);
 const LOCAL_TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(90);
 
+const KEYSPACE_COUNT: usize = 1;
 const KEYSPACE_ID: u32 = 1;
 
 // Interval for TiCDC to generate sync points.
-// Depends on CSE branch https://github.com/pingcap/tiflow/pull/12354.
-const SYNC_POINT_INTERVAL: Duration = Duration::from_secs(5);
+const SYNC_POINT_INTERVAL: Duration = Duration::from_secs(30);
 
 // Wait up to WAIT_SYNC_TIMEOUT for replication to sync to current timestamp.
 const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(300);
@@ -76,16 +76,22 @@ fn test_random_replication() {
     // Start local provider in advance.
     let rep_dir_copy = rep_dir.clone();
     let rep_log_level = switches.rep_log_level.clone();
+    let rep_cdc_newarch = switches.rep_cdc_newarch;
     let local_provider_task = runtime.spawn_blocking(move || {
-        let mut local_provider =
-            LocalProvider::new(KEYSPACE_ID, rep_dir_copy, 6000, rep_log_level, false);
+        let mut local_provider = LocalProvider::new(
+            KEYSPACE_ID,
+            rep_dir_copy,
+            6000,
+            rep_log_level,
+            rep_cdc_newarch,
+        );
         local_provider.start(LOCAL_TIDB_HEALTHY_TIMEOUT);
         local_provider
     });
 
     let (_temp_dir, oss, dfs_conf) = prepare_dfs("oss_");
     let security_conf = new_security_config();
-    let tc = prepare_tidb_cluster(&security_conf, &switches);
+    let tc = prepare_tidb_cluster(&security_conf, &switches, KEYSPACE_COUNT);
     let mut cluster = prepare_cluster(
         &dfs_conf,
         &security_conf,
@@ -97,7 +103,14 @@ fn test_random_replication() {
     let keyspace_manager = cluster.keyspace_manager().clone();
 
     let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
-    start_components(&tc, tikv_worker_addr, &switches, &dfs_conf, &runtime);
+    start_components(
+        &tc,
+        tikv_worker_addr,
+        &switches,
+        &dfs_conf,
+        &runtime,
+        KEYSPACE_COUNT,
+    );
 
     let pd_client = cluster.get_pure_pd_client();
     let client = cluster.new_client();
@@ -123,15 +136,15 @@ fn test_random_replication() {
     let create_table = format!(
         "create table `test`.`{table_name}` (id int primary key, col_i int, col_s varchar(1024))"
     );
-    block_on(sqlx::query(&create_table).execute(&pool)).unwrap();
+    block_on(crate::sql_util::query(&create_table).execute(&pool)).unwrap();
     let create_dummy_table = "create table `test`.`dummy_table` (id int primary key)";
     // To work around that sync_diff_inspector will fail if no table in downstream.
-    block_on(sqlx::query(create_dummy_table).execute(&pool)).unwrap();
+    block_on(crate::sql_util::query(create_dummy_table).execute(&pool)).unwrap();
 
     let select_table_id = format!(
         "select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = '{table_name}'"
     );
-    let row = block_on(sqlx::query(&select_table_id).fetch_one(&pool)).unwrap();
+    let row = block_on(crate::sql_util::query(&select_table_id).fetch_one(&pool)).unwrap();
     let table_id: i64 = row.get("tidb_table_id");
     info!("table id of `{}`: {}", table_name, table_id);
     let val_fn = generate_random_string("rep".to_string());
@@ -140,7 +153,7 @@ fn test_random_replication() {
     for i in 1..=5 {
         let val = String::from_utf8(val_fn(1000)).unwrap();
         let sql = format!("insert into `{table_name}` values ({i}, {i}, '{val}')");
-        block_on(sqlx::query(&sql).execute(&pool)).unwrap();
+        block_on(crate::sql_util::query(&sql).execute(&pool)).unwrap();
     }
 
     // Start replication worker.
@@ -240,10 +253,10 @@ fn test_random_replication() {
         Utc::now().format("%Y%m%d-%H:%M:%S")
     );
     runtime
-        .block_on(sqlx::query(&insert_tikv_gc_safepoint).execute(&pool_downstream))
+        .block_on(crate::sql_util::query(&insert_tikv_gc_safepoint).execute(&pool_downstream))
         .unwrap();
     // To work around that sync_diff_inspector will fail if no table in downstream.
-    block_on(sqlx::query(create_dummy_table).execute(&pool_downstream)).unwrap();
+    block_on(crate::sql_util::query(create_dummy_table).execute(&pool_downstream)).unwrap();
 
     // Add task.
     let sink_uri = "mysql://root@127.0.0.1:9001".to_string();
@@ -257,11 +270,12 @@ fn test_random_replication() {
         replica_config: ChangefeedReplicaConfig {
             enable_sync_point: true,
             sync_point_interval: format!("{}s", SYNC_POINT_INTERVAL.as_secs()),
+            ignore_ineligible_table: Some(true),
             ..Default::default()
         },
     };
     let add_task_body = serde_json::to_string(&task_params).unwrap();
-    let add_task_tolerated_errs = ["replication worker not ready", "start_ts too large"];
+    let worker_not_ready_error = "replication worker not ready";
     let resp = must_wait_result(
         || {
             // Wait for replication worker to initialize (recover from backup).
@@ -271,13 +285,17 @@ fn test_random_replication() {
                 "POST",
                 add_task_body.clone(),
             )
-            .map_err(|err| {
+            .or_else(|err| {
+                if is_create_changefeed_already_exists_error(&err) {
+                    return Ok(String::new());
+                }
                 assert!(
-                    add_task_tolerated_errs.iter().any(|x| err.contains(x)),
+                    err.contains(worker_not_ready_error)
+                        || is_retryable_create_changefeed_error(&err),
                     "add task failed: {:?}",
                     err
                 );
-                err
+                Err(err)
             })
         },
         30,
@@ -314,6 +332,7 @@ fn test_random_replication() {
         upstream,
         downstream,
         check_tables,
+        None,
         SYNC_POINT_INTERVAL,
         switches.rep_log_level.clone(),
     );
@@ -371,7 +390,7 @@ fn test_random_replication() {
     for i in 6..=10 {
         let val = String::from_utf8(val_fn(1000)).unwrap();
         let sql = format!("insert into `{table_name}` values ({i}, {i}, '{val}')");
-        block_on(sqlx::query(&sql).execute(&pool)).unwrap();
+        block_on(crate::sql_util::query(&sql).execute(&pool)).unwrap();
         thread::sleep(Duration::from_millis(500));
     }
 
@@ -477,7 +496,7 @@ fn test_random_replication() {
     let row_key_1 = encode_pd_table_key(table_id, 1);
     for i in 1..=10 {
         let sql = format!("update `{table_name}` set col_i = col_i + 1 where id = {i}");
-        block_on(sqlx::query(&sql).execute(&pool)).unwrap();
+        block_on(crate::sql_util::query(&sql).execute(&pool)).unwrap();
         thread::sleep(Duration::from_millis(500));
     }
     info!(
@@ -495,7 +514,7 @@ fn test_random_replication() {
     let update_count = 20;
     for _ in 0..update_count {
         let sql = format!("update `{table_name}` set col_i = col_i + 1");
-        block_on(sqlx::query(&sql).execute(&pool)).unwrap();
+        block_on(crate::sql_util::query(&sql).execute(&pool)).unwrap();
     }
 
     // Restart the replication worker.
@@ -506,7 +525,7 @@ fn test_random_replication() {
     info!("delete workload");
     for i in 4..=8 {
         let sql = format!("delete from `{table_name}` where id = {i}");
-        block_on(sqlx::query(&sql).execute(&pool)).unwrap();
+        block_on(crate::sql_util::query(&sql).execute(&pool)).unwrap();
         thread::sleep(Duration::from_millis(500));
     }
     thread::sleep(Duration::from_secs(5));
@@ -556,7 +575,7 @@ fn test_random_replication() {
     );
 
     let query2 = format!("select id, col_i from {table_name}");
-    let result = block_on(sqlx::query(&query2).fetch_all(&pool_downstream)).unwrap();
+    let result = block_on(crate::sql_util::query(&query2).fetch_all(&pool_downstream)).unwrap();
     for row in result.iter() {
         let id: i32 = row.get("id");
         let col_i: i32 = row.get("col_i");

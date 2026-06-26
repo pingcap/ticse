@@ -340,10 +340,7 @@ pub fn sync_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
         })
         .unwrap_or(false)
         {
-            return Err(io::Error::new(
-                ErrorKind::Other,
-                "injected: file_system::sync_dir_error",
-            ));
+            return Err(io::Error::other("injected: file_system::sync_dir_error"));
         }
     }
 

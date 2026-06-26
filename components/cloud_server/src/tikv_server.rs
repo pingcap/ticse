@@ -56,12 +56,14 @@ use overload_protector::{OverloadProtector, OverloadProtectorWorker};
 use pd_client::{
     INVALID_ID, PdClient, RpcClient,
     keyspace::init_keyspace_manager,
-    metrics::{init_store_size_metric, store_size_gauge_vec},
+    metrics::{init_keyspace_size_metric, init_store_size_metric, store_size_gauge_vec},
     pd_control::PdControl,
 };
 use prometheus::labels;
 use protobuf::Message;
-use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost, store::TxnExt};
+#[cfg(feature = "testexport")]
+use raftstore::store::TxnExt;
+use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost};
 use resource_control::{
     CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
     TotalCpuSubscriber, TransferLeaderLimiter, TransferLeaderSubscriber,
@@ -444,10 +446,11 @@ impl TikvServer {
             })
             .unwrap();
 
-        // Lock in the store-size metric schema before anything can emit it;
+        // Lock in storage-size metric schemas before anything can emit them;
         // pre-warm the keyspace cache only when emitting names.
         let use_keyspace_name = config.pd.report_store_size_with_keyspace_name;
         init_store_size_metric(use_keyspace_name);
+        init_keyspace_size_metric(use_keyspace_name);
         let mut pd_config = config.pd.clone();
         if use_keyspace_name {
             pd_config.load_all_keyspaces_on_start = true;

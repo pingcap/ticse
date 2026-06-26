@@ -37,9 +37,7 @@ pub fn flush_engine_properties(kv_engine: &Engine, _name: &str) {
         cf_level_files: cf_level_num_files,
         cf_level_sizes: cf_level_total_sizes,
         index_size,
-        in_mem_index_size: _, // Exported by PdRunner::handle_store_heartbeat
         filter_size,
-        in_mem_filter_size: _, // Exported by PdRunner::handle_store_heartbeat
         open_files,
         max_ts,
         entries,
