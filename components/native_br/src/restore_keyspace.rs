@@ -13,9 +13,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::{
-    ActiveLayout, ApiV2, KeyspaceId, KeyspaceIdentity, NamespaceId, api_v2::TXN_KEY_PREFIX,
-};
+use api_version::{ActiveLayout, ApiV2, KeyspaceId, KeyspaceIdentity, NamespaceId};
 use bytes::Bytes;
 use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, KeyspaceEncryptionConfig, MasterKey,
@@ -117,8 +115,6 @@ pub struct RestoreKeyspaceIdentity {
 }
 
 impl RestoreKeyspaceIdentity {
-    const API_V3_PREFIX_LEN: usize = 8;
-
     pub fn new(namespace_id: u32, keyspace_id: u32) -> Result<Self> {
         let _ = checked_keyspace_id(keyspace_id)?;
         Ok(Self {
@@ -148,38 +144,14 @@ impl RestoreKeyspaceIdentity {
         ))
     }
 
-    fn api_v3_keyspace_start(self) -> Result<Vec<u8>> {
-        let keyspace_id = checked_keyspace_id(self.keyspace_id)?;
-        let mut start = Vec::with_capacity(Self::API_V3_PREFIX_LEN);
-        start.push(TXN_KEY_PREFIX);
-        start.extend_from_slice(&self.namespace_id.to_be_bytes());
-        start.extend_from_slice(&keyspace_id.get().to_be_bytes()[1..4]);
-        Ok(start)
-    }
-
     fn keyspace_range(self) -> Result<(Vec<u8>, Vec<u8>)> {
-        if self.namespace_id == 0 {
-            return Ok(ActiveLayout::keyspace_range(self.to_layout_identity()?));
-        }
-
-        let start = self.api_v3_keyspace_start()?;
-        let end = u64::from_be_bytes([
-            start[0], start[1], start[2], start[3], start[4], start[5], start[6], start[7],
-        ])
-        .wrapping_add(1)
-        .to_be_bytes()
-        .to_vec();
-        Ok((start, end))
+        Ok(ActiveLayout::keyspace_range(self.to_layout_identity()?))
     }
 
     fn keyspace_prefix_len(self) -> Result<usize> {
-        if self.namespace_id == 0 {
-            return Ok(ActiveLayout::keyspace_prefix_len(
-                self.to_layout_identity()?,
-            ));
-        }
-
-        Ok(Self::API_V3_PREFIX_LEN)
+        Ok(ActiveLayout::keyspace_prefix_len(
+            self.to_layout_identity()?,
+        ))
     }
 
     fn is_default_keyspace(self) -> Result<bool> {
@@ -195,6 +167,15 @@ fn checked_keyspace_id(keyspace_id: u32) -> Result<KeyspaceId> {
             err
         ))
     })
+}
+
+fn ranges_overlap(
+    left_start: &[u8],
+    left_end: &[u8],
+    right_start: &[u8],
+    right_end: &[u8],
+) -> bool {
+    left_start < right_end && right_start < left_end
 }
 
 impl fmt::Display for RestoreKeyspaceIdentity {
@@ -1839,7 +1820,12 @@ impl BackupCluster {
             assert_eq!(region_id, meta.shard_id);
 
             let snap = meta.get_snapshot();
-            if keyspace_start <= snap.get_outer_start() && snap.get_outer_end() <= keyspace_end {
+            if ranges_overlap(
+                keyspace_start,
+                keyspace_end,
+                snap.get_outer_start(),
+                snap.get_outer_end(),
+            ) {
                 let shard = Self::create_backup_shard(rf, store_id, region_id, peer_id, meta)?;
                 debug!("{} collect_keyspace_shards", shard.tag(); "inner_key_off" => shard.inner_key_off());
                 prefix_shards.push(shard);
@@ -4267,7 +4253,46 @@ mod tests {
     }
 
     #[test]
-    fn test_apiv3_restore_target_range_uses_bare_boundary_but_rewrites_to_apiv3_target() {
+    fn test_apiv3_restore_identity_uses_keyspace_boundary_range() {
+        const NAMESPACE_ID: u32 = 81;
+        const KEYSPACE_ID: u32 = 0x100272;
+
+        let identity = RestoreKeyspaceIdentity::new(NAMESPACE_ID, KEYSPACE_ID).unwrap();
+        let (start, end) = identity.keyspace_range().unwrap();
+        let (bare_start, bare_end) =
+            BackupCluster::bare_keyspace_boundary_range(KEYSPACE_ID).unwrap();
+
+        assert_eq!((start, end), (bare_start, bare_end));
+        assert_eq!(identity.keyspace_prefix_len().unwrap(), KEYSPACE_PREFIX_LEN);
+    }
+
+    #[test]
+    fn test_restore_range_overlap_accepts_covering_full_shard() {
+        let requested_start = vec![b'x', 0x10, 0x02, 0x72];
+        let requested_end = vec![b'x', 0x10, 0x02, 0x73];
+
+        assert!(ranges_overlap(
+            &requested_start,
+            &requested_end,
+            &[],
+            GLOBAL_SHARD_END_KEY
+        ));
+        assert!(ranges_overlap(
+            &requested_start,
+            &requested_end,
+            &[b'x', 0x10, 0x02, 0x72, b'a'],
+            &[b'x', 0x10, 0x02, 0x72, b'z']
+        ));
+        assert!(!ranges_overlap(
+            &requested_start,
+            &requested_end,
+            &[b'x', 0x10, 0x02, 0x73],
+            &[b'x', 0x10, 0x02, 0x74]
+        ));
+    }
+
+    #[test]
+    fn test_apiv3_restore_target_range_uses_keyspace_boundary() {
         const NAMESPACE_ID: u32 = 81;
         const SOURCE_KEYSPACE_ID: u32 = 0x1002fd;
         const TARGET_KEYSPACE_ID: u32 = 0x100307;
@@ -4324,13 +4349,13 @@ mod tests {
             cluster.target_region_range().unwrap(),
             (bare_target_start.clone(), bare_target_end.clone())
         );
-        assert_ne!(cluster.target_region_range().unwrap().0, target_start);
-        assert_ne!(cluster.target_region_range().unwrap().1, target_end);
+        assert_eq!(cluster.target_region_range().unwrap().0, target_start);
+        assert_eq!(cluster.target_region_range().unwrap().1, target_end);
         assert_eq!(
             cluster.target_inner_key_off(),
             target_keyspace_identity.keyspace_prefix_len().unwrap()
         );
-        assert_ne!(cluster.target_inner_key_off(), KEYSPACE_PREFIX_LEN);
+        assert_eq!(cluster.target_inner_key_off(), KEYSPACE_PREFIX_LEN);
     }
 
     #[test]
