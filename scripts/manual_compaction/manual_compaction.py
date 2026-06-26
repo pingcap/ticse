@@ -216,32 +216,39 @@ def get_store_status_address(pd_addrs, store_id, ssl_ctx, timeout, use_tls, stor
 def get_region_engine_stats(base_url, region_id, ssl_ctx, timeout):
     """
     GET /kvengine/{region_id} from a TiKV status address.
-    Returns a dict with 'active', 'entries', 'old_entries' (supports both
-    snake_case and kebab-case field names).
+    Returns a dict with 'active', 'entries', 'old_entries', and 'tombs',
+    normalizing the status API's 'old-entries' field to 'old_entries'.
     """
     url = f"{base_url}/kvengine/{region_id}"
     data = http_get(url, ssl_ctx, timeout)
     active = data.get("active", False)
-    entries = data.get("entries", data.get("entries", 0))
-    old_entries = data.get("old_entries", data.get("old-entries", 0))
-    return {"active": active, "entries": entries, "old_entries": old_entries}
+    entries = data.get("entries", 0)
+    old_entries = data.get("old-entries", 0)
+    tombs = data.get("tombs", data.get("tombstones", 0))
+    return {
+        "active": active,
+        "entries": entries,
+        "old_entries": old_entries,
+        "tombs": tombs,
+    }
 
 
 def is_eligible(stats, old_ratio_threshold):
     """
     Return True if the region should be compacted:
       - region is active
-      - total entries > 0
-      - old_entries / total > threshold
+      - entries + old_entries > 0
+      - (tombs + old_entries) / (entries + old_entries) > threshold
     """
     if not stats.get("active"):
         return False, "inactive"
     entries = stats.get("entries", 0)
-    old_entries = stats.get("old_entries", 0)
+    old_entries = stats.get("old_entries", stats.get("old-entries", 0))
+    tombs = stats.get("tombs", 0)
     total = entries + old_entries
     if total == 0:
         return False, "zero-entries"
-    ratio = old_entries / total
+    ratio = (tombs + old_entries) / total
     if ratio <= old_ratio_threshold:
         return False, f"below-threshold ({ratio:.3f} <= {old_ratio_threshold})"
     return True, None
@@ -432,9 +439,10 @@ def run_compaction(args, pd_addrs, ssl_ctx):
                     counters["dry_run_would_trigger"] += 1
                     logger.info(
                         "[dry-run] Would compact region %s on store %s (%s) "
-                        "(entries=%s, old_entries=%s)",
+                        "(entries=%s, old-entries=%s, tombs=%s)",
                         region_id, leader_store_id, base_url,
                         stats.get("entries"), stats.get("old_entries"),
+                        stats.get("tombs"),
                     )
                 else:
                     compact_url = f"{base_url}/major-compact"
@@ -447,25 +455,28 @@ def run_compaction(args, pd_addrs, ssl_ctx):
                             counters["triggered"] += 1
                             logger.info(
                                 "Compaction triggered for region %s on store %s (%s) "
-                                "(entries=%s, old_entries=%s)",
+                                "(entries=%s, old-entries=%s, tombs=%s)",
                                 region_id, leader_store_id, base_url,
                                 stats.get("entries"), stats.get("old_entries"),
+                                stats.get("tombs"),
                             )
                         else:
                             counters["trigger_failures"] += 1
                             logger.warning(
                                 "Compaction POST returned HTTP %s for region %s: %s "
-                                "(entries=%s, old_entries=%s)",
+                                "(entries=%s, old-entries=%s, tombs=%s)",
                                 status, region_id, body[:200],
                                 stats.get("entries"), stats.get("old_entries"),
+                                stats.get("tombs"),
                             )
                     except Exception as exc:
                         counters["trigger_failures"] += 1
                         logger.warning(
                             "Compaction POST failed for region %s: %s "
-                            "(entries=%s, old_entries=%s)",
+                            "(entries=%s, old-entries=%s, tombs=%s)",
                             region_id, exc,
                             stats.get("entries"), stats.get("old_entries"),
+                            stats.get("tombs"),
                         )
 
                 last_region_id = region_id
@@ -668,7 +679,7 @@ Examples:
         type=float,
         default=DEFAULT_OLD_RATIO,
         help=(
-            f"Trigger compaction when old_entries/(entries+old_entries) > this value "
+            f"Trigger compaction when (tombs+old-entries)/(entries+old-entries) > this value "
             f"(default: {DEFAULT_OLD_RATIO})"
         ),
     )
