@@ -3009,6 +3009,21 @@ impl BackupCluster {
         runtime: &Runtime,
     ) -> Result<()> {
         let (target_keyspace_start, target_keyspace_end) = self.target_region_range()?;
+        let boundary_split_keys =
+            keyspace_boundary_split_keys(&target_keyspace_start, &target_keyspace_end);
+        if !boundary_split_keys.is_empty() {
+            info!(
+                "{} split target keyspace boundary regions",
+                self.tag();
+                "keys" => ?boundary_split_keys,
+            );
+            self.split_regions_with_retry(
+                boundary_split_keys,
+                true,
+                config.timeout_split_regions.0,
+                runtime,
+            )?;
+        }
         let target_regions = runtime.block_on(get_target_regions_with_retry(
             self.pd_client.as_ref(),
             &target_keyspace_start,
@@ -3706,6 +3721,17 @@ fn verify_regions_boundary(start_key: &[u8], end_key: &[u8], regions: &[RawRegio
     }
 
     Ok(())
+}
+
+fn keyspace_boundary_split_keys(start_key: &[u8], end_key: &[u8]) -> Vec<Vec<u8>> {
+    let mut keys = vec![];
+    if !start_key.is_empty() {
+        keys.push(start_key.to_vec());
+    }
+    if !end_key.is_empty() && !end_key.iter().all(|b| *b == u8::MAX) && end_key != start_key {
+        keys.push(end_key.to_vec());
+    }
+    keys
 }
 
 fn restore_snapshots(
@@ -4730,6 +4756,22 @@ mod tests {
     fn test_align_target_regions() {
         test_align_target_regions_helper(false);
         test_align_target_regions_helper(true);
+    }
+
+    #[test]
+    fn test_keyspace_boundary_split_keys() {
+        assert_eq!(
+            keyspace_boundary_split_keys(&[b'x', 0, 0, 1], &[b'x', 0, 0, 2]),
+            vec![vec![b'x', 0, 0, 1], vec![b'x', 0, 0, 2]]
+        );
+        assert_eq!(
+            keyspace_boundary_split_keys(&[], &[b'x', 0, 0, 2]),
+            vec![vec![b'x', 0, 0, 2]]
+        );
+        assert_eq!(
+            keyspace_boundary_split_keys(&[b'x', 0, 0, 1], &[u8::MAX; 8]),
+            vec![vec![b'x', 0, 0, 1]]
+        );
     }
 
     fn test_align_target_regions_helper(inner_key_off_enabled: bool) {

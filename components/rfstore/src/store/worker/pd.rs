@@ -1097,6 +1097,15 @@ impl PdRunner {
             if ActiveLayout::is_whole_keyspace_range(&raw_start, &raw_end) {
                 let identity =
                     ActiveLayout::parse_keyspace_identity(&raw_start).unwrap_or_default();
+                #[cfg(feature = "api-v3-only")]
+                if identity.namespace_id().get() == 0 {
+                    warn!(
+                        "skip keyspace encryption config lookup for namespace-less APIV3 physical keyspace split";
+                        "region" => tag,
+                        "keyspace_id" => identity.keyspace_id().get(),
+                    );
+                    continue;
+                }
                 let keyspace_id = identity.keyspace_id().get();
                 match pd_client
                     .get_keyspace_encryption_by_identity(identity.namespace_id().get(), keyspace_id)

@@ -32,7 +32,7 @@ cloud-azure = ["encryption_export/cloud-azure", "sst_importer/cloud-azure"]
 testexport = ["raftstore/testexport", "api_version/testexport"]
 cloud-storage-grpc = ["sst_importer/cloud-storage-grpc"]
 cloud-storage-dylib = ["sst_importer/cloud-storage-dylib"]
-api-v3-only = ["api_version/api-v3-only", "kvengine/api-v3-only"]
+api-v3-only = ["api_version/api-v3-only", "kvengine/api-v3-only", "rfstore/api-v3-only"]
 
 # Usage: set environment variable RUST_LOG (e.g, export RUST_LOG="info,raft=debug")
 # Ref: https://docs.rs/env_logger/latest/env_logger/#enabling-logging
