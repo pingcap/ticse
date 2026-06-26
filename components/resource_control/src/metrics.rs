@@ -222,7 +222,15 @@ lazy_static! {
     pub static ref CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM: HistogramVec =
         register_histogram_vec!(
             "tikv_cpu_throttle_request_cpu_time_seconds",
-            "Histogram of CPU time per throttled request",
+            "Histogram of best-available CPU time per throttled request",
+            &["keyspace_id"]
+        )
+        .unwrap();
+
+    pub static ref CPU_THROTTLE_REQUEST_DAG_MAIN_CPU_TIME_HISTOGRAM: HistogramVec =
+        register_histogram_vec!(
+            "tikv_cpu_throttle_request_dag_main_cpu_time_seconds",
+            "Histogram of DAG main execution CPU time per throttled request",
             &["keyspace_id"]
         )
         .unwrap();
@@ -230,7 +238,7 @@ lazy_static! {
     pub static ref CPU_THROTTLE_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM: HistogramVec =
         register_histogram_vec!(
             "tikv_cpu_throttle_request_actual_to_estimated_ratio",
-            "Histogram of actual CPU time to estimated ratio per request",
+            "Histogram of DAG main execution CPU time to estimated ratio per request",
             &["keyspace_id"]
         )
         .unwrap();

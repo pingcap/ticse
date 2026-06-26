@@ -1,6 +1,6 @@
 // Copyright 2024 PingCAP, Inc.
 
-use std::{assert_matches::assert_matches, fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{fs, path::PathBuf, sync::Arc, time::Duration};
 
 use bytes::{Buf, Bytes};
 use kvengine::{
@@ -24,6 +24,7 @@ use kvengine::{
         sstable::{self},
     },
 };
+use matches::assert_matches;
 use proptest::prelude::*;
 use rand::prelude::*;
 use rstest::rstest;

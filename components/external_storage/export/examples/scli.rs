@@ -3,7 +3,7 @@
 
 use std::{
     fs::{self, File},
-    io::{Error, ErrorKind, Result},
+    io::{Error, Result},
     path::Path,
 };
 
@@ -94,7 +94,7 @@ fn create_cloud_storage(opt: &Opt) -> Result<StorageBackend> {
     if let Some(bucket_name) = &opt.bucket {
         bucket.bucket = bucket_name.to_string();
     } else {
-        return Err(Error::new(ErrorKind::Other, "missing bucket"));
+        return Err(Error::other("missing bucket"));
     }
     if let Some(prefix) = &opt.prefix {
         bucket.prefix = prefix.to_string();
@@ -116,22 +116,18 @@ fn create_s3_storage(opt: &Opt) -> Result<StorageBackend> {
     let mut config = S3::default();
 
     if let Some(credential_file) = &opt.credential_file {
-        let ini = Ini::load_from_file(credential_file).map_err(|e| {
-            Error::new(
-                ErrorKind::Other,
-                format!("Failed to parse credential file as ini: {}", e),
-            )
-        })?;
+        let ini = Ini::load_from_file(credential_file)
+            .map_err(|e| Error::other(format!("Failed to parse credential file as ini: {}", e)))?;
         let props = ini
             .section(Some("default"))
-            .ok_or_else(|| Error::new(ErrorKind::Other, "fail to parse section"))?;
+            .ok_or_else(|| Error::other("fail to parse section"))?;
         config.access_key = props
             .get("aws_access_key_id")
-            .ok_or_else(|| Error::new(ErrorKind::Other, "fail to parse credential"))?
+            .ok_or_else(|| Error::other("fail to parse credential"))?
             .clone();
         config.secret_access_key = props
             .get("aws_secret_access_key")
-            .ok_or_else(|| Error::new(ErrorKind::Other, "fail to parse credential"))?
+            .ok_or_else(|| Error::other("fail to parse credential"))?
             .clone();
     }
 
@@ -141,12 +137,12 @@ fn create_s3_storage(opt: &Opt) -> Result<StorageBackend> {
     if let Some(region) = &opt.region {
         config.region = region.to_string();
     } else {
-        return Err(Error::new(ErrorKind::Other, "missing region"));
+        return Err(Error::other("missing region"));
     }
     if let Some(bucket) = &opt.bucket {
         config.bucket = bucket.to_string();
     } else {
-        return Err(Error::new(ErrorKind::Other, "missing bucket"));
+        return Err(Error::other("missing bucket"));
     }
     if let Some(prefix) = &opt.prefix {
         config.prefix = prefix.to_string();
@@ -154,7 +150,7 @@ fn create_s3_storage(opt: &Opt) -> Result<StorageBackend> {
     #[cfg(feature = "cloud-aws")]
     return Ok(make_s3_backend(config));
     #[cfg(not(feature = "cloud-aws"))]
-    return Err(Error::new(ErrorKind::Other, "missing feature"));
+    return Err(Error::other("missing feature"));
 }
 
 fn create_gcs_storage(opt: &Opt) -> Result<StorageBackend> {
@@ -169,7 +165,7 @@ fn create_gcs_storage(opt: &Opt) -> Result<StorageBackend> {
     if let Some(bucket) = &opt.bucket {
         config.bucket = bucket.to_string();
     } else {
-        return Err(Error::new(ErrorKind::Other, "missing bucket"));
+        return Err(Error::other("missing bucket"));
     }
     if let Some(prefix) = &opt.prefix {
         config.prefix = prefix.to_string();
@@ -177,29 +173,25 @@ fn create_gcs_storage(opt: &Opt) -> Result<StorageBackend> {
     #[cfg(feature = "cloud-gcp")]
     return Ok(make_gcs_backend(config));
     #[cfg(not(feature = "cloud-gcp"))]
-    return Err(Error::new(ErrorKind::Other, "missing feature"));
+    return Err(Error::other("missing feature"));
 }
 
 fn create_azure_storage(opt: &Opt) -> Result<StorageBackend> {
     let mut config = AzureBlobStorage::default();
 
     if let Some(credential_file) = &opt.credential_file {
-        let ini = Ini::load_from_file(credential_file).map_err(|e| {
-            Error::new(
-                ErrorKind::Other,
-                format!("Failed to parse credential file as ini: {}", e),
-            )
-        })?;
+        let ini = Ini::load_from_file(credential_file)
+            .map_err(|e| Error::other(format!("Failed to parse credential file as ini: {}", e)))?;
         let props = ini
             .section(Some("default"))
-            .ok_or_else(|| Error::new(ErrorKind::Other, "fail to parse section"))?;
+            .ok_or_else(|| Error::other("fail to parse section"))?;
         config.account_name = props
             .get("azure_storage_name")
-            .ok_or_else(|| Error::new(ErrorKind::Other, "fail to parse credential"))?
+            .ok_or_else(|| Error::other("fail to parse credential"))?
             .clone();
         config.shared_key = props
             .get("azure_storage_key")
-            .ok_or_else(|| Error::new(ErrorKind::Other, "fail to parse credential"))?
+            .ok_or_else(|| Error::other("fail to parse credential"))?
             .clone();
     }
     if let Some(endpoint) = &opt.endpoint {
@@ -208,7 +200,7 @@ fn create_azure_storage(opt: &Opt) -> Result<StorageBackend> {
     if let Some(bucket) = &opt.bucket {
         config.bucket = bucket.to_string();
     } else {
-        return Err(Error::new(ErrorKind::Other, "missing bucket"));
+        return Err(Error::other("missing bucket"));
     }
     if let Some(prefix) = &opt.prefix {
         config.prefix = prefix.to_string();
@@ -216,7 +208,7 @@ fn create_azure_storage(opt: &Opt) -> Result<StorageBackend> {
     #[cfg(feature = "cloud-azure")]
     return Ok(make_azblob_backend(config));
     #[cfg(not(feature = "cloud-azure"))]
-    return Err(Error::new(ErrorKind::Other, "missing feature"));
+    return Err(Error::other("missing feature"));
 }
 
 fn process() -> Result<()> {

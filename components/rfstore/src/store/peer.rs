@@ -5,6 +5,7 @@ use std::{
     cell::RefCell,
     cmp,
     collections::VecDeque,
+    convert::TryFrom,
     mem,
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant as StdInstant},
@@ -67,11 +68,10 @@ use tikv_util::{
     Either, box_err,
     codec::bytes::decode_bytes,
     debug, error, info,
-    time::{Instant, duration_to_sec, monotonic_raw_now},
+    time::{Instant, Timespec, duration_to_sec, monotonic_raw_now},
     warn,
     worker::Scheduler,
 };
-use time::Timespec;
 use trace_event::types::TraceContext;
 use tracker::GLOBAL_TRACKERS;
 use txn_types::{Key, WriteBatchFlags};
@@ -2159,7 +2159,7 @@ impl Peer {
                     // calculate its commit-log-duration.
                     ctx.current_time.replace(monotonic_raw_now());
                     ctx.raft_metrics.commit_log.observe(duration_to_sec(
-                        (ctx.current_time.unwrap() - propose_time).to_std().unwrap(),
+                        Duration::try_from(ctx.current_time.unwrap() - propose_time).unwrap(),
                     ));
                     self.maybe_renew_leader_lease(propose_time, ctx, None);
                     lease_to_be_updated = false;
@@ -3330,7 +3330,9 @@ impl Peer {
             cb.read_tracker().map(|tracker| {
                 GLOBAL_TRACKERS.with_tracker(tracker, |t| {
                     t.metrics.read_index_confirm_wait_nanos =
-                        (time - read.propose_time).to_std().unwrap().as_nanos() as u64;
+                        Duration::try_from(time - read.propose_time)
+                            .unwrap()
+                            .as_nanos() as u64;
                 })
             });
             // leader reports key is locked

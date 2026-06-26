@@ -639,7 +639,9 @@ pub(crate) async fn prepare_tidb_variables(
         for &(var, value) in &variables {
             let sql = format!("SET GLOBAL {} = {}", var, value as i64);
             info!("{}: TiDB var: {}", keyspace_id, sql);
-            conn.execute(sql.as_str()).await.unwrap();
+            conn.execute(crate::sql_util::audited_sql(&sql))
+                .await
+                .unwrap();
         }
         conn.detach(); // Drop the connection, as we set global variables only.
     }
@@ -649,7 +651,10 @@ pub(crate) async fn prepare_tidb_variables(
         let pool = connect_tidb(tc, keyspace_manager, keyspace_id).await;
         for &(var, expect) in &variables {
             let sql = format!("SELECT @@{var}");
-            let row = pool.fetch_one(sql.as_str()).await.unwrap();
+            let row = pool
+                .fetch_one(crate::sql_util::audited_sql(&sql))
+                .await
+                .unwrap();
             let val: i64 = row.get(0);
             info!("{}: TiDB var: {} = {}", keyspace_id, var, val);
             assert_eq!(val, expect as i64, "{} {} {}", sql, val, expect);
@@ -1067,7 +1072,7 @@ where
 {
     let query = "SELECT TIDB_TABLE_ID, TIDB_STORAGE_CLASS FROM INFORMATION_SCHEMA.TABLES \
                        WHERE TABLE_SCHEMA = ? and TABLE_NAME = ? LIMIT 1";
-    let row = sqlx::query(query)
+    let row = crate::sql_util::query(query)
         .bind(db)
         .bind(table)
         .fetch_one(executor)
