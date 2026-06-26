@@ -99,7 +99,7 @@ pub enum FileSegmentPosition {
 
 #[derive(Clone)]
 pub enum FileSegmentData {
-    InMem(Arc<InMemSegmentData>),
+    InMem(Bytes),
     InStore,
 }
 
@@ -114,38 +114,29 @@ impl fmt::Debug for FileSegmentData {
 
 impl FileSegmentData {
     pub(crate) fn in_memory(data: Bytes, memory_permit: OwnedSemaphorePermit) -> Self {
-        Self::InMem(Arc::new(InMemSegmentData::new(data, memory_permit)))
+        Self::InMem(Bytes::from_owner(SegmentBytesWithPermit {
+            bytes: data,
+            _memory_permit: memory_permit,
+        }))
     }
 
     pub fn memory_size(&self) -> i64 {
         match self {
-            Self::InMem(data) => data.memory_size(),
+            Self::InMem(data) => data.len() as i64,
             Self::InStore => 0,
         }
     }
 }
 
-/// In-memory segment bytes plus the semaphore permit that accounts for them.
-pub struct InMemSegmentData {
-    data: Bytes,
+// Keep the memory admission permit alive for every clone of the segment bytes.
+struct SegmentBytesWithPermit {
+    bytes: Bytes,
     _memory_permit: OwnedSemaphorePermit,
 }
 
-impl InMemSegmentData {
-    fn new(data: Bytes, memory_permit: OwnedSemaphorePermit) -> Self {
-        Self {
-            data,
-            _memory_permit: memory_permit,
-        }
-    }
-
-    /// Returns the cached segment bytes.
-    pub fn bytes(&self) -> &Bytes {
-        &self.data
-    }
-
-    fn memory_size(&self) -> i64 {
-        self.data.len() as i64
+impl AsRef<[u8]> for SegmentBytesWithPermit {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes.as_ref()
     }
 }
 
@@ -438,5 +429,33 @@ mod tests {
         segments.set_segment_data_from_mem_to_store(ident).unwrap();
         assert_eq!(segments.memory_size(), 0);
         let _permit = semaphore.try_acquire_many_owned(10).unwrap();
+    }
+
+    #[test]
+    fn test_segment_handle_keeps_memory_permit_after_cache_entry_removed() {
+        let segments = LocalSegmentMap::default();
+        let ident = FileSegmentIdent::new(1, 0, 10);
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(10));
+        let permit = semaphore
+            .clone()
+            .try_acquire_many_owned(10)
+            .expect("permit should be available");
+
+        segments.set_segment_data(
+            ident,
+            FileSegmentData::in_memory(Bytes::from(vec![0; 10]), permit),
+        );
+        let handle = match segments.get_segment(ident).unwrap() {
+            FileSegmentData::InMem(data) => SegmentHandle::from_bytes(ident.file_id, data.clone()),
+            FileSegmentData::InStore => unreachable!(),
+        };
+
+        let removed = segments.remove(ident);
+        drop(removed);
+        assert_eq!(segments.memory_size(), 0);
+        assert_eq!(semaphore.available_permits(), 0);
+
+        drop(handle);
+        assert_eq!(semaphore.available_permits(), 10);
     }
 }
