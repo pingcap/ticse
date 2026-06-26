@@ -439,7 +439,7 @@ def run_compaction(args, pd_addrs, ssl_ctx):
                     counters["dry_run_would_trigger"] += 1
                     logger.info(
                         "[dry-run] Would compact region %s on store %s (%s) "
-                        "(entries=%s, old-entries=%s, tombs=%s)",
+                        "(entries=%s, old_entries=%s, tombs=%s)",
                         region_id, leader_store_id, base_url,
                         stats.get("entries"), stats.get("old_entries"),
                         stats.get("tombs"),
@@ -455,7 +455,7 @@ def run_compaction(args, pd_addrs, ssl_ctx):
                             counters["triggered"] += 1
                             logger.info(
                                 "Compaction triggered for region %s on store %s (%s) "
-                                "(entries=%s, old-entries=%s, tombs=%s)",
+                                "(entries=%s, old_entries=%s, tombs=%s)",
                                 region_id, leader_store_id, base_url,
                                 stats.get("entries"), stats.get("old_entries"),
                                 stats.get("tombs"),
@@ -464,7 +464,7 @@ def run_compaction(args, pd_addrs, ssl_ctx):
                             counters["trigger_failures"] += 1
                             logger.warning(
                                 "Compaction POST returned HTTP %s for region %s: %s "
-                                "(entries=%s, old-entries=%s, tombs=%s)",
+                                "(entries=%s, old_entries=%s, tombs=%s)",
                                 status, region_id, body[:200],
                                 stats.get("entries"), stats.get("old_entries"),
                                 stats.get("tombs"),
@@ -473,7 +473,7 @@ def run_compaction(args, pd_addrs, ssl_ctx):
                         counters["trigger_failures"] += 1
                         logger.warning(
                             "Compaction POST failed for region %s: %s "
-                            "(entries=%s, old-entries=%s, tombs=%s)",
+                            "(entries=%s, old_entries=%s, tombs=%s)",
                             region_id, exc,
                             stats.get("entries"), stats.get("old_entries"),
                             stats.get("tombs"),
