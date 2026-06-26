@@ -251,7 +251,7 @@ impl CdcServer {
         F: FnOnce(),
     {
         self.handle
-            .request_restart_with_boundary_for_test(on_stopped)
+            .request_restart_with_boundary(on_stopped)
             .unwrap_or_else(|e| panic!("gracefully restart CDC at {} failed: {}", self.addr, e));
     }
 
@@ -262,7 +262,7 @@ impl CdcServer {
         F: FnOnce(),
     {
         self.handle
-            .request_force_restart_for_test(on_stopped)
+            .request_force_restart(on_stopped)
             .unwrap_or_else(|e| panic!("brutally restart CDC at {} failed: {}", self.addr, e));
     }
 

@@ -284,11 +284,7 @@ enum SupervisorCmd {
         reply: SyncSender<SupervisorResult<()>>,
     },
     RestartWithBoundary {
-        stopped: SyncSender<SupervisorResult<()>>,
-        continue_rx: Receiver<()>,
-        reply: SyncSender<SupervisorResult<()>>,
-    },
-    ForceRestartForTest {
+        force: bool,
         stopped: SyncSender<SupervisorResult<()>>,
         continue_rx: Receiver<()>,
         reply: SyncSender<SupervisorResult<()>>,
@@ -341,7 +337,7 @@ impl ChildSupervisorHandle {
 
     /// Requests an in-place restart and runs `on_stopped` after the old child
     /// exits but before the replacement child is spawned.
-    pub fn request_restart_with_boundary_for_test<F>(&self, on_stopped: F) -> SupervisorResult<()>
+    pub fn request_restart_with_boundary<F>(&self, on_stopped: F) -> SupervisorResult<()>
     where
         F: FnOnce(),
     {
@@ -350,7 +346,7 @@ impl ChildSupervisorHandle {
 
     /// Requests an expected SIGKILL restart and runs `on_stopped` after the old
     /// child is reaped but before the replacement child is spawned.
-    pub fn request_force_restart_for_test<F>(&self, on_stopped: F) -> SupervisorResult<()>
+    pub fn request_force_restart<F>(&self, on_stopped: F) -> SupervisorResult<()>
     where
         F: FnOnce(),
     {
@@ -380,21 +376,13 @@ impl ChildSupervisorHandle {
         } else {
             "restart with boundary"
         };
-        let cmd = if force {
-            SupervisorCmd::ForceRestartForTest {
-                stopped: stopped_tx,
-                continue_rx,
-                reply: reply_tx,
-            }
-        } else {
-            SupervisorCmd::RestartWithBoundary {
-                stopped: stopped_tx,
-                continue_rx,
-                reply: reply_tx,
-            }
-        };
         self.tx
-            .send(cmd)
+            .send(SupervisorCmd::RestartWithBoundary {
+                force,
+                stopped: stopped_tx,
+                continue_rx,
+                reply: reply_tx,
+            })
             .map_err(|_| self.channel_closed("sending restart boundary command"))?;
         if let Err(err) = stopped_rx
             .recv()
@@ -515,27 +503,18 @@ impl ChildSupervisor {
                     }
                 }
                 Ok(SupervisorCmd::RestartWithBoundary {
+                    force,
                     stopped,
                     continue_rx,
                     reply,
                 }) => {
-                    let res = self.restart_child_with_boundary(stopped, continue_rx, false);
-                    let send_res =
-                        self.send_reply(reply, res.clone(), "sending restart boundary reply");
-                    match (res, send_res) {
-                        (Ok(()), Ok(())) => {}
-                        (Err(err), _) => return Err(err),
-                        (Ok(()), Err(err)) => return Err(err),
-                    }
-                }
-                Ok(SupervisorCmd::ForceRestartForTest {
-                    stopped,
-                    continue_rx,
-                    reply,
-                }) => {
-                    let res = self.restart_child_with_boundary(stopped, continue_rx, true);
-                    let send_res =
-                        self.send_reply(reply, res.clone(), "sending force restart reply");
+                    let res = self.restart_child_with_boundary(stopped, continue_rx, force);
+                    let reply_op = if force {
+                        "sending force restart reply"
+                    } else {
+                        "sending restart boundary reply"
+                    };
+                    let send_res = self.send_reply(reply, res.clone(), reply_op);
                     match (res, send_res) {
                         (Ok(()), Ok(())) => {}
                         (Err(err), _) => return Err(err),
@@ -635,7 +614,7 @@ impl ChildSupervisor {
         force: bool,
     ) -> SupervisorResult<()> {
         let stop_res = if force {
-            self.force_restart_stop_for_test()
+            self.force_restart_stop()
         } else {
             self.stop_child(StopReason::Restart)
         };
@@ -688,7 +667,7 @@ impl ChildSupervisor {
         }
     }
 
-    fn force_restart_stop_for_test(&mut self) -> SupervisorResult<()> {
+    fn force_restart_stop(&mut self) -> SupervisorResult<()> {
         if let Some(status) = self
             .child
             .try_wait()
@@ -1186,7 +1165,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&run_file).unwrap(), "1");
 
         handle
-            .request_restart_with_boundary_for_test(|| {
+            .request_restart_with_boundary(|| {
                 assert_eq!(std::fs::read_to_string(&run_file).unwrap(), "1");
             })
             .unwrap();
@@ -1204,7 +1183,7 @@ mod tests {
         let spec = test_spawn_spec("rep-cdc", script, &dir);
         let handle = spawn_supervisor(spec).unwrap();
         let err = handle
-            .request_restart_with_boundary_for_test(|| panic!("boundary must not run"))
+            .request_restart_with_boundary(|| panic!("boundary must not run"))
             .unwrap_err();
         assert!(matches!(
             err.failure,
@@ -1236,7 +1215,7 @@ mod tests {
         let spec = test_spawn_spec("rep-cdc", &script, &dir);
         let handle = spawn_supervisor(spec).unwrap();
         wait_for_path(&run_file, Duration::from_secs(1));
-        handle.request_force_restart_for_test(|| {}).unwrap();
+        handle.request_force_restart(|| {}).unwrap();
         wait_for_file_content(&run_file, "2", Duration::from_secs(1));
         handle.stop_and_join(StopReason::Destroy).unwrap();
     }
@@ -1311,9 +1290,9 @@ mod tests {
                         }))
                         .unwrap();
                 }
-                SupervisorCmd::Restart { .. }
-                | SupervisorCmd::RestartWithBoundary { .. }
-                | SupervisorCmd::ForceRestartForTest { .. } => panic!("unexpected restart command"),
+                SupervisorCmd::Restart { .. } | SupervisorCmd::RestartWithBoundary { .. } => {
+                    panic!("unexpected restart command")
+                }
             }
             thread::sleep(Duration::from_millis(100));
             joined_for_thread.store(1, Ordering::Relaxed);
