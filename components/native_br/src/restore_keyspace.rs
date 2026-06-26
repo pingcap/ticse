@@ -2699,13 +2699,15 @@ impl BackupCluster {
 
         let first_shard = self.get_sorted_shard(0);
         let last_shard = self.get_sorted_shard(self.sorted_shards.len() - 1);
-        if first_shard.start() != self.keyspace_start {
+        if first_shard.start() > self.keyspace_start.as_slice()
+            || first_shard.end() <= self.keyspace_start.as_slice()
+        {
             return Err(box_err!(
                 "start key of first region not match: {:?}",
                 first_shard
             ));
         }
-        if last_shard.end() != self.keyspace_end {
+        if last_shard.end() < self.keyspace_end.as_slice() {
             return Err(box_err!(
                 "end key of last region not match: {:?}",
                 last_shard
@@ -2715,7 +2717,7 @@ impl BackupCluster {
         for shards_id in self.sorted_shards.windows(2) {
             let left = self.get_shard(shards_id[0]).unwrap();
             let right = self.get_shard(shards_id[1]).unwrap();
-            if left.end() != right.start() {
+            if left.end() < right.start() {
                 return Err(box_err!(
                     "region boundary not match: {:?}, {:?}",
                     left,
@@ -4289,6 +4291,91 @@ mod tests {
             &[b'x', 0x10, 0x02, 0x73],
             &[b'x', 0x10, 0x02, 0x74]
         ));
+    }
+
+    fn test_backup_cluster_for_verify(
+        keyspace_start: &[u8],
+        keyspace_end: &[u8],
+        shard_ranges: Vec<(u64, &[u8], &[u8])>,
+    ) -> BackupCluster {
+        const VERIFY_KEYSPACE_ID: u32 = 42;
+
+        let pd_client: Arc<dyn PdClient> = Arc::new(MockPdClient);
+        let mut shards = HashMap::default();
+        let mut sorted_shards = Vec::new();
+        for (id, start, end) in shard_ranges {
+            let mut shard = BackupShard::default();
+            shard.region_id = id;
+            shard.meta.range = ShardRange::new(start, end);
+            sorted_shards.push(id);
+            shards.insert(id, shard);
+        }
+
+        BackupCluster {
+            tag: "test".to_owned(),
+            path: TempDir::new("verify-shards-test")
+                .unwrap()
+                .path()
+                .to_path_buf(),
+            pd_client: pd_client.clone(),
+            pd_control: None,
+            dfs: Arc::new(new_test_s3fs(b"")),
+            security_conf: SecurityConfig::default(),
+            master_key: MasterKey::new(&[0; 32]),
+            keyspace_id: VERIFY_KEYSPACE_ID,
+            target_keyspace_id: VERIFY_KEYSPACE_ID + 1,
+            keyspace_identity: RestoreKeyspaceIdentity::from_keyspace_id(VERIFY_KEYSPACE_ID)
+                .unwrap(),
+            target_keyspace_identity: RestoreKeyspaceIdentity::from_keyspace_id(
+                VERIFY_KEYSPACE_ID + 1,
+            )
+            .unwrap(),
+            keyspace_start: keyspace_start.to_vec(),
+            keyspace_end: keyspace_end.to_vec(),
+            use_bare_keyspace_boundary: true,
+            truncate_ts: 0,
+            archive_reader: None,
+            raft_engines: Default::default(),
+            store_configs: Default::default(),
+            kv_engine: None,
+            shards,
+            raw_metas: Default::default(),
+            store_shards: Default::default(),
+            shards_store_map: None,
+            sorted_shards,
+            shards_need_flush: Default::default(),
+            shards_need_truncate: Default::default(),
+            shards_need_reset_columnar: Default::default(),
+            meta_applier: None,
+            meta_sender: None,
+            tolerated_err: 0,
+            txn_chunk_ids_in_wal: None,
+            load_all_tables: false,
+            id_allocator: Arc::new(PdIdAllocator::new(pd_client)),
+            override_dfs: None,
+        }
+    }
+
+    #[test]
+    fn test_verify_shards_accepts_covering_subrange_shard() {
+        let cluster = test_backup_cluster_for_verify(b"b", b"c", vec![(1, b"", b"z")]);
+
+        cluster.verify_shards().unwrap();
+    }
+
+    #[test]
+    fn test_verify_shards_rejects_uncovered_requested_start() {
+        let cluster = test_backup_cluster_for_verify(b"b", b"e", vec![(1, b"c", b"f")]);
+
+        assert!(cluster.verify_shards().is_err());
+    }
+
+    #[test]
+    fn test_verify_shards_rejects_gap_inside_requested_range() {
+        let cluster =
+            test_backup_cluster_for_verify(b"b", b"f", vec![(1, b"a", b"c"), (2, b"d", b"g")]);
+
+        assert!(cluster.verify_shards().is_err());
     }
 
     #[test]
