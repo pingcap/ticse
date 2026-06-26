@@ -1,7 +1,6 @@
 // Copyright 2024 PingCAP, Inc.
 
 use std::{
-    assert_matches::assert_matches,
     collections::HashMap,
     ops::Range,
     sync::{Arc, Barrier},
@@ -28,6 +27,7 @@ use kvproto::{
     },
     tikvpb::TikvClient,
 };
+use matches::assert_matches;
 use pd_client::PdClient;
 use rstest::rstest;
 use security::{RestfulClient, SecurityConfig, SecurityManager};

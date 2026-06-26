@@ -266,8 +266,7 @@ impl AdaptiveEstimator {
                 last_log_ms: 0,
             });
         if entry.window_id != window_id {
-            if entry.count > 0 {
-                let avg = entry.sum_us / entry.count;
+            if let Some(avg) = entry.sum_us.checked_div(entry.count) {
                 let old_est = entry.estimate_us;
                 let new_est = (entry.estimate_us as f64 * (1.0 - self.alpha)
                     + avg as f64 * self.alpha) as u64;

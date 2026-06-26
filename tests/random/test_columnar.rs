@@ -106,7 +106,7 @@ pub(crate) async fn prepare_columnar(
 
     let decimal_precision: u8 = rand::random::<u8>() % 50 + 10;
     let decimal_points: u8 = rand::random::<u8>() % decimal_precision.min(10);
-    let partition_table = if rand::random::<u8>() % 2 == 0 {
+    let partition_table = if rand::random::<u8>().is_multiple_of(2) {
         format!(
             "partition by KEY() partitions {}",
             rand::random::<u8>() % 4 + 1
@@ -190,7 +190,7 @@ pub(crate) async fn prepare_columnar(
 
     for sql in sqls {
         info!("{} prepare columnar table: executing sql", tag; "sql" => &sql);
-        sqlx::query(&sql).execute(&pool).await.unwrap();
+        crate::sql_util::query(&sql).execute(&pool).await.unwrap();
     }
 
     wait_tiflash_or_columnar_replicas_available(
@@ -229,7 +229,7 @@ async fn trigger_columnar_major_compaction(pool: &Pool<MySql>) {
     let sql =
         format!("alter table `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}` set tiflash replica 0");
     info!("{}: executing sql", tag; "sql" => &sql);
-    sqlx::query(&sql).execute(pool).await.unwrap();
+    crate::sql_util::query(&sql).execute(pool).await.unwrap();
     // wait columnar replica cleared
     tokio::time::sleep(Duration::from_secs(10)).await;
 
@@ -237,7 +237,7 @@ async fn trigger_columnar_major_compaction(pool: &Pool<MySql>) {
     let sql =
         format!("alter table `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}` set tiflash replica 1");
     info!("{}: executing sql", tag; "sql" => &sql);
-    sqlx::query(&sql).execute(pool).await.unwrap();
+    crate::sql_util::query(&sql).execute(pool).await.unwrap();
     // wait columnar replica ready
     wait_tiflash_or_columnar_replicas_available(
         tag,
@@ -477,7 +477,7 @@ async fn insert_delete_random_records(
     let mut conn = pool.acquire().await.context("acquire")?;
     for sql in sqls {
         info!("{} columnar_workload: executing sql", tag; "sql" => sql);
-        match sqlx::query(sql).execute(&mut *conn).await {
+        match crate::sql_util::query(sql).execute(&mut *conn).await {
             Ok(_) => {}
             Err(sqlx::Error::Database(err)) if err.message().contains(DEADLOCK_ERR_MSG) => {
                 info!("{} columnar_workload: ignore deadlock, retry", tag; "sql" => sql, "err" => ?err);
@@ -489,7 +489,7 @@ async fn insert_delete_random_records(
             }
         }
     }
-    match sqlx::query("commit").execute(&mut *conn).await {
+    match crate::sql_util::query("commit").execute(&mut *conn).await {
         Ok(_) => {
             info!(
                 "{} columnar_workload: commit success, insert rows: {}",
@@ -538,21 +538,21 @@ async fn verify_vector_data(
     };
 
     info!("verify_vector_data: execute sql: {}", query_engine(false));
-    let row_result = sqlx::query(&query_engine(false))
+    let row_result = crate::sql_util::query(query_engine(false))
         .fetch_all(&mut *tx)
         .await
         .context("select vector data from row engine")?;
     info!("verify_vector_data: execute sql: {}", query_engine(true));
-    let col_result = sqlx::query(&query_engine(true))
+    let col_result = crate::sql_util::query(query_engine(true))
         .fetch_all(&mut *tx)
         .await
         .context("select vector data from columnar engine")?;
     if row_result.len() != col_result.len() {
-        let all_row_result = sqlx::query(&scan_engine(false))
+        let all_row_result = crate::sql_util::query(scan_engine(false))
             .fetch_all(&mut *tx)
             .await
             .context("select from row engine")?;
-        let all_col_result = sqlx::query(&scan_engine(true))
+        let all_col_result = crate::sql_util::query(scan_engine(true))
             .fetch_all(&mut *tx)
             .await
             .context("select from columnar engine")?;
@@ -617,11 +617,11 @@ async fn verify_vector_data(
         );
         if let Err(err) = compare_rows(row1, row2) {
             if dump_rows {
-                let all_row_result = sqlx::query(&scan_engine(false))
+                let all_row_result = crate::sql_util::query(scan_engine(false))
                     .fetch_all(&mut *tx)
                     .await
                     .context("select from row engine")?;
-                let all_col_result = sqlx::query(&scan_engine(true))
+                let all_col_result = crate::sql_util::query(scan_engine(true))
                     .fetch_all(&mut *tx)
                     .await
                     .context("select from columnar engine")?;
@@ -675,13 +675,13 @@ async fn verify_data(
     };
     // Verify the row count first.
     info!("verify_data: execute sql: {}", query_engine(false));
-    let row_result = sqlx::query(&query_engine(false))
+    let row_result = crate::sql_util::query(query_engine(false))
         .fetch_one(&mut *tx)
         .await
         .context("select count(id) row engine")?;
     let row_count: i64 = row_result.get("count");
     info!("verify_data: execute sql: {}", query_engine(true));
-    let col_result = sqlx::query(&query_engine(true))
+    let col_result = crate::sql_util::query(query_engine(true))
         .fetch_one(&mut *tx)
         .await
         .context("select count(id) col engine")?;
@@ -694,11 +694,11 @@ async fn verify_data(
                 get_engine_hint(use_tiflash, COLUMNAR_TABLE_NAME)
             )
         };
-        let row_result = sqlx::query(&scan_engine(false))
+        let row_result = crate::sql_util::query(scan_engine(false))
             .fetch_all(&mut *tx)
             .await
             .context("select id row engine")?;
-        let col_result = sqlx::query(&scan_engine(true))
+        let col_result = crate::sql_util::query(scan_engine(true))
             .fetch_all(&mut *tx)
             .await
             .context("select id columnar engine")?;
@@ -714,12 +714,12 @@ async fn verify_data(
         }
 
         // Retry the query to check if the same with previous result.
-        let row_result1 = sqlx::query(&query_engine(false))
+        let row_result1 = crate::sql_util::query(query_engine(false))
             .fetch_one(&mut *tx)
             .await
             .context("select count(id) row engine")?;
         let row_count1: i64 = row_result1.get("count");
-        let col_result1 = sqlx::query(&query_engine(true))
+        let col_result1 = crate::sql_util::query(query_engine(true))
             .fetch_one(&mut *tx)
             .await
             .context("select count(id) col engine")?;
@@ -764,11 +764,11 @@ async fn verify_data(
         )
     };
 
-    let row_result = sqlx::query(&scan_engine(false, offset, limit))
+    let row_result = crate::sql_util::query(scan_engine(false, offset, limit))
         .fetch_all(&mut *tx)
         .await
         .context("select * row engine")?;
-    let col_result = sqlx::query(&scan_engine(true, offset, limit))
+    let col_result = crate::sql_util::query(scan_engine(true, offset, limit))
         .fetch_all(&mut *tx)
         .await
         .context("select * columnar engine")?;
@@ -812,7 +812,7 @@ async fn verify_data(
     let upper_bound = rand::random::<u32>() % (u32::MAX - row_count as u32) + row_count as u32;
 
     // Verify the data with condition on primary id.
-    let row_result = sqlx::query(&scan_engine_with_primary_condition(
+    let row_result = crate::sql_util::query(scan_engine_with_primary_condition(
         false,
         lower_bound,
         upper_bound,
@@ -820,7 +820,7 @@ async fn verify_data(
     .fetch_all(&mut *tx)
     .await
     .context("select * row engine with primary condition")?;
-    let col_result = sqlx::query(&scan_engine_with_primary_condition(
+    let col_result = crate::sql_util::query(scan_engine_with_primary_condition(
         true,
         lower_bound,
         upper_bound,
@@ -849,11 +849,11 @@ async fn verify_data(
 
     let condition = generate_complex_where_condition();
     // Verify the data with condition on int_col.
-    let row_result = sqlx::query(&scan_engine_with_condition(false, &condition))
+    let row_result = crate::sql_util::query(scan_engine_with_condition(false, &condition))
         .fetch_all(&mut *tx)
         .await
         .context("select * row engine with primary condition")?;
-    let col_result = sqlx::query(&scan_engine_with_condition(true, &condition))
+    let col_result = crate::sql_util::query(scan_engine_with_condition(true, &condition))
         .fetch_all(&mut *tx)
         .await
         .context("select * columnar engine with primary condition")?;
@@ -1353,7 +1353,7 @@ impl DynamicColumnWorkload {
         );
 
         info!("{} creating dynamic test table: {}", tag, sql);
-        sqlx::query(&sql)
+        crate::sql_util::query(&sql)
             .execute(&self.pool)
             .await
             .with_context(|| "Failed to create dynamic test table")?;
@@ -1363,7 +1363,7 @@ impl DynamicColumnWorkload {
             "ALTER TABLE `{COLUMNAR_DB_NAME}`.`{DYNAMIC_TABLE_NAME}` SET tiflash replica 1"
         );
         info!("{} setting tiflash replica: {}", tag, replica_sql);
-        sqlx::query(&replica_sql)
+        crate::sql_util::query(&replica_sql)
             .execute(&self.pool)
             .await
             .with_context(|| "Failed to set tiflash replica")?;
@@ -1476,7 +1476,7 @@ impl DynamicColumnWorkload {
         );
 
         info!("{} adding column: {}", tag, sql);
-        sqlx::query(&sql)
+        crate::sql_util::query(&sql)
             .execute(&self.pool)
             .await
             .with_context(|| format!("Failed to add column {}", column_name))?;
@@ -1497,7 +1497,7 @@ impl DynamicColumnWorkload {
         );
 
         info!("{} dropping column: {}", tag, sql);
-        sqlx::query(&sql)
+        crate::sql_util::query(&sql)
             .execute(&self.pool)
             .await
             .with_context(|| format!("Failed to drop column {}", column_name))?;
@@ -1517,7 +1517,7 @@ impl DynamicColumnWorkload {
             COLUMNAR_DB_NAME, DYNAMIC_TABLE_NAME, column_name
         );
 
-        let row = sqlx::query(&sql).fetch_one(&self.pool).await?;
+        let row = crate::sql_util::query(&sql).fetch_one(&self.pool).await?;
         let is_nullable: String = row.get("IS_NULLABLE");
         Ok(is_nullable == "NO")
     }
@@ -1539,7 +1539,7 @@ impl DynamicColumnWorkload {
         );
 
         info!("{} modifying column to nullable: {}", tag, sql);
-        sqlx::query(&sql)
+        crate::sql_util::query(&sql)
             .execute(&self.pool)
             .await
             .with_context(|| format!("Failed to modify column {} to nullable", column_name))?;
@@ -1562,7 +1562,7 @@ impl DynamicColumnWorkload {
         // Execute insert SQLs
         for sql in &insert_sqls {
             info!("{} executing insert: {}", tag, sql);
-            match sqlx::query(sql).execute(&self.pool).await {
+            match crate::sql_util::query(sql).execute(&self.pool).await {
                 Ok(_) => {
                     if sql.starts_with("INSERT") {
                         self.max_id.fetch_add(1, Relaxed);
@@ -1577,7 +1577,7 @@ impl DynamicColumnWorkload {
         // Execute delete SQLs
         for sql in &delete_sqls {
             info!("{} executing delete: {}", tag, sql);
-            match sqlx::query(sql).execute(&self.pool).await {
+            match crate::sql_util::query(sql).execute(&self.pool).await {
                 Ok(_) => {}
                 Err(err) => {
                     error!("{} delete failed: {}", tag, err);
@@ -1652,7 +1652,7 @@ impl DynamicColumnWorkload {
 
         for sql in &query_types {
             info!("{} executing query: {}", tag, sql);
-            match sqlx::query(sql).fetch_all(&self.pool).await {
+            match crate::sql_util::query(sql).fetch_all(&self.pool).await {
                 Ok(rows) => {
                     info!("{} query returned {} rows", tag, rows.len());
                 }
@@ -2049,12 +2049,12 @@ impl FulltextSearchWorkload {
             .context("fulltext search begin tx")?;
         let fts_sql = self.build_search_sql(&keyword, "description");
 
-        let fts_rows = sqlx::query(&fts_sql)
+        let fts_rows = crate::sql_util::query(&fts_sql)
             .fetch_all(&mut *tx)
             .await
             .with_context(|| format!("column search keyword {}", keyword))?;
 
-        let fts_count: i64 = sqlx::query(&self.build_count_sql(&keyword, "description"))
+        let fts_count: i64 = crate::sql_util::query(self.build_count_sql(&keyword, "description"))
             .fetch_one(&mut *tx)
             .await
             .with_context(|| format!("column count keyword {}", keyword))?
@@ -2068,7 +2068,7 @@ impl FulltextSearchWorkload {
                 fts_rows.len()
             );
             // Retry the query to check if the result is correct.
-            let new_fts_rows = sqlx::query(&fts_sql)
+            let new_fts_rows = crate::sql_util::query(&fts_sql)
                 .fetch_all(&mut *tx)
                 .await
                 .with_context(|| format!("column search keyword {}", keyword))?;
@@ -2113,7 +2113,7 @@ impl FulltextSearchWorkload {
                 "SELECT id, description FROM `{COLUMNAR_DB_NAME}`.`{FULLTEXT_TABLE_NAME}` WHERE description LIKE '%{}%' COLLATE utf8mb4_general_ci ORDER BY id ASC",
                 keyword
             );
-            let like_rows: Vec<_> = sqlx::query(&like_sql)
+            let like_rows: Vec<_> = crate::sql_util::query(&like_sql)
                 .fetch_all(&mut *tx)
                 .await
                 .with_context(|| format!("like search keyword {}", keyword))?;
@@ -2212,7 +2212,7 @@ impl PartitionTableWorkload {
             "{} creating partition test table with {} partitions: {}",
             tag, self.partition_count, sql
         );
-        sqlx::query(&sql)
+        crate::sql_util::query(&sql)
             .execute(&self.pool)
             .await
             .with_context(|| "Failed to create partition test table")?;
@@ -2222,7 +2222,7 @@ impl PartitionTableWorkload {
             "ALTER TABLE `{COLUMNAR_DB_NAME}`.`{PARTITION_TABLE_NAME}` SET tiflash replica 1"
         );
         info!("{} setting tiflash replica: {}", tag, replica_sql);
-        sqlx::query(&replica_sql)
+        crate::sql_util::query(&replica_sql)
             .execute(&self.pool)
             .await
             .with_context(|| "Failed to set tiflash replica")?;
@@ -2240,7 +2240,7 @@ impl PartitionTableWorkload {
         // Analyze the table to improve query multiple partitions.
         let analyze_sql = format!("ANALYZE TABLE `{COLUMNAR_DB_NAME}`.`{PARTITION_TABLE_NAME}`");
         info!("{} analyzing table: {}", tag, analyze_sql);
-        sqlx::query(&analyze_sql)
+        crate::sql_util::query(&analyze_sql)
             .execute(&self.pool)
             .await
             .with_context(|| "Failed to analyze table")?;
@@ -2338,7 +2338,7 @@ impl PartitionTableWorkload {
         // Execute all SQLs
         for sql in &all_sqls {
             info!("{} executing: {}", tag, sql);
-            match sqlx::query(sql).execute(&self.pool).await {
+            match crate::sql_util::query(sql).execute(&self.pool).await {
                 Ok(_) => {
                     if sql.starts_with("INSERT") {
                         self.max_id.fetch_add(1, Relaxed);
@@ -2374,13 +2374,13 @@ impl PartitionTableWorkload {
             )
         };
 
-        let tikv_count_row = sqlx::query(&count_query(false))
+        let tikv_count_row = crate::sql_util::query(count_query(false))
             .fetch_one(&mut *tx)
             .await
             .context("fetch count from TiKV")?;
         let tikv_count: i64 = tikv_count_row.get("count");
 
-        let tiflash_count_row = sqlx::query(&count_query(true))
+        let tiflash_count_row = crate::sql_util::query(count_query(true))
             .fetch_one(&mut *tx)
             .await
             .context("fetch count from TiFlash")?;
@@ -2424,12 +2424,12 @@ impl PartitionTableWorkload {
             "{} verifying data with id range [{}, {}]",
             tag, id_start, id_end
         );
-        let tikv_rows = sqlx::query(&verify_query(false))
+        let tikv_rows = crate::sql_util::query(verify_query(false))
             .fetch_all(&mut *tx)
             .await
             .context("fetch data from TiKV")?;
 
-        let tiflash_rows = sqlx::query(&verify_query(true))
+        let tiflash_rows = crate::sql_util::query(verify_query(true))
             .fetch_all(&mut *tx)
             .await
             .context("fetch data from TiFlash")?;
@@ -2496,12 +2496,12 @@ impl PartitionTableWorkload {
             )
         };
 
-        let tikv_agg = sqlx::query(&agg_query(false))
+        let tikv_agg = crate::sql_util::query(agg_query(false))
             .fetch_one(&mut *tx)
             .await
             .context("fetch aggregation from TiKV")?;
 
-        let tiflash_agg = sqlx::query(&agg_query(true))
+        let tiflash_agg = crate::sql_util::query(agg_query(true))
             .fetch_one(&mut *tx)
             .await
             .context("fetch aggregation from TiFlash")?;

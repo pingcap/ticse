@@ -3,6 +3,6 @@
 fn main() {
     println!(
         "cargo:rustc-env=TIKV_BUILD_TIME={}",
-        time::now_utc().strftime("%Y-%m-%d %H:%M:%S").unwrap()
+        chrono::Utc::now().format("%Y-%m-%d %H:%M:%S")
     );
 }

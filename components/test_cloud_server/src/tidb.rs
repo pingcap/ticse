@@ -881,7 +881,10 @@ impl LocalTidb {
             "REPLACE INTO mysql.tidb values ('tikv_gc_safe_point', '{} +0000', '')",
             Utc::now().format("%Y%m%d-%H:%M:%S")
         );
-        sqlx::query(&sql).execute(&pool).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 
     /// Stops the local TiDB process.

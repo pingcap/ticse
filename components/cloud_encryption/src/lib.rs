@@ -153,7 +153,8 @@ impl KeyspaceEncryptionConfig {
             region,
             endpoint,
             encryption_context,
-            ..Default::default()
+            #[cfg(feature = "testexport")]
+            bypass_mode_check: false,
         }
     }
 
