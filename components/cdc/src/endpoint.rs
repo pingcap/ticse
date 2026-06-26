@@ -738,6 +738,8 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
 
         let region_id = request.region_id;
         let request_id = RequestId(request.request_id);
+        let checkpoint_ts = request.checkpoint_ts;
+        let region_epoch = request.get_region_epoch().clone();
         let conn_id = downstream.conn_id;
         let downstream_id = downstream.id;
         let downstream_state = downstream.get_state();
@@ -890,6 +892,14 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         };
 
         let cdc_handle = self.cdc_handle.clone();
+        info!("cdc incremental scan task submitted";
+            "scan_task_count" => scan_task_count,
+            "conn_id" => ?conn.get_id(),
+            "request_id" => ?request_id,
+            "region_id" => region_id,
+            "region_epoch" => ?region_epoch,
+            "checkpoint_ts" => checkpoint_ts,
+            "downstream_id" => ?downstream_id);
         self.workers.spawn(async move {
             CDC_SCAN_TASKS.with_label_values(&["total"]).inc();
             match init.initialize(cdc_handle).await {
