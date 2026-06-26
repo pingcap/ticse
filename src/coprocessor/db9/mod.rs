@@ -862,6 +862,20 @@ fn visible_scanned_key_strips_explicit_api_v3_prefix() {
 
 #[cfg(test)]
 #[test]
+fn visible_scanned_key_strips_repeated_explicit_api_v3_prefix() {
+    let prefix = [b'x', 0x10, 0, 7];
+    let mut scanned_key = prefix.to_vec();
+    scanned_key.extend_from_slice(&prefix);
+    scanned_key.extend_from_slice(b"d_user_key");
+
+    assert_eq!(
+        visible_scanned_key_with_prefix(&scanned_key, Some(&prefix)),
+        b"d_user_key"
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn visible_scanned_key_keeps_other_api_v3_keyspace_physical() {
     let expected_prefix = [b'x', 0, 0, 0, 81, 0, 0, 12];
     let other_prefix = [b'x', 0, 0, 0, 81, 0, 0, 13];
@@ -1451,11 +1465,14 @@ fn visible_scanned_key_with_prefix<'a>(
     expected_prefix: Option<&[u8]>,
 ) -> &'a [u8] {
     if let Some(prefix) = expected_prefix {
-        return if scanned_key.starts_with(prefix) {
-            &scanned_key[prefix.len()..]
-        } else {
-            scanned_key
-        };
+        let mut visible_key = scanned_key;
+        for _ in 0..4 {
+            if !visible_key.starts_with(prefix) {
+                break;
+            }
+            visible_key = &visible_key[prefix.len()..];
+        }
+        return visible_key;
     }
     if let Some(prefix) = ActiveLayout::get_keyspace_prefix(scanned_key) {
         &scanned_key[prefix.len()..]
