@@ -679,7 +679,7 @@ Examples:
         type=float,
         default=DEFAULT_OLD_RATIO,
         help=(
-            f"Trigger compaction when (tombs+old-entries)/(entries+old-entries) > this value "
+            f"Trigger compaction when (tombs+old_entries)/(entries+old_entries) > this value "
             f"(default: {DEFAULT_OLD_RATIO})"
         ),
     )
