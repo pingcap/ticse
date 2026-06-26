@@ -21,7 +21,9 @@ use crate::{
 pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = 3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
-pub(crate) const DEFAULT_FILE_GC_COMPACTION_TOMBS_RATIO: f64 = 0.3;
+/// Per-file reclaimable-entries ratio `(tombs + old_entries) / (entries +
+/// old_entries)` that triggers a file-level GC compaction.
+pub(crate) const DEFAULT_FILE_GC_COMPACTION_RATIO: f64 = 0.3;
 // Each level is 10x the size of the one above, so with uniformly distributed
 // keys an upper-level file overlaps about 10x its size in the level below.
 // That 10x is the write amplification a normal size-triggered compaction
@@ -30,10 +32,9 @@ pub(crate) const DEFAULT_FILE_GC_COMPACTION_TOMBS_RATIO: f64 = 0.3;
 // amplification from thin-spread reclaimable data.
 pub(crate) const DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO: f64 = 15.0;
 pub(crate) const DEFAULT_COMPACTION_OLD_DATA_RATIO: f64 = 0.3;
-pub(crate) const DEFAULT_FILE_GC_COMPACTION_OLD_DATA_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_OLD_DATA_SIZE: ReadableSize = ReadableSize::mb(64);
-/// Minimum interval between per-node file-level GC compaction triggers, per
-/// driver. `0` disables the rate limit.
+/// Minimum interval between per-node file-level GC compaction triggers. `0`
+/// disables the rate limit.
 pub(crate) const DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS: u64 = 5;
 
 /// The maximum size of a memtable is limited to 128MB. Otherwise it's possible
@@ -98,15 +99,12 @@ pub struct Config {
     /// The number threshold of tombstone entries to trigger compaction.
     #[online_config(skip)]
     pub compaction_tombs_count: u64,
-    /// Per-file tombs/entries ratio that triggers a tombstone-driven
-    /// compaction. Independent of the shard-aggregate
-    /// `compaction_tombs_ratio` above.
-    pub file_gc_compaction_tombs_ratio: f64,
-    /// Per-file old-version-data/size ratio that triggers an old-version-driven
-    /// compaction. Independent of the shard-aggregate
-    /// `compaction_old_data_ratio` below; more sensitive since any single
-    /// file at this ratio triggers.
-    pub file_gc_compaction_old_data_ratio: f64,
+    /// Per-file reclaimable-entries ratio `(tombs + old_entries) / (entries +
+    /// old_entries)` that triggers a file-level GC compaction. Independent of
+    /// the shard-aggregate `compaction_tombs_ratio` /
+    /// `compaction_old_data_ratio`; more sensitive since any single file at
+    /// this ratio triggers.
+    pub file_gc_compaction_ratio: f64,
     /// Skip a per-file-GC candidate when its lower-level overlap exceeds this
     /// multiple of its own size: thin-spread reclaimable data helps scans
     /// little while the merge pulls in all that lower data. Set very large
@@ -116,12 +114,9 @@ pub struct Config {
     pub compaction_old_data_ratio: f64,
     /// The absolute old-version data size threshold to trigger compaction.
     pub compaction_old_data_size: ReadableSize,
-    /// Minimum interval between tombstone-driven file-level GC compaction
-    /// triggers on a node. `0` disables the rate limit.
-    pub file_gc_compaction_tombstone_min_interval: ReadableDuration,
-    /// Minimum interval between old-version-driven file-level GC compaction
-    /// triggers on a node. `0` disables the rate limit.
-    pub file_gc_compaction_old_version_min_interval: ReadableDuration,
+    /// Minimum interval between file-level GC compaction triggers on a node.
+    /// `0` disables the rate limit.
+    pub file_gc_compaction_min_interval: ReadableDuration,
 
     /// The remote worker address to run analyze and checksum requests.
     pub remote_worker_addr: String,
@@ -283,15 +278,11 @@ impl Default for Config {
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
-            file_gc_compaction_tombs_ratio: DEFAULT_FILE_GC_COMPACTION_TOMBS_RATIO,
-            file_gc_compaction_old_data_ratio: DEFAULT_FILE_GC_COMPACTION_OLD_DATA_RATIO,
+            file_gc_compaction_ratio: DEFAULT_FILE_GC_COMPACTION_RATIO,
             file_gc_compaction_max_overlap_ratio: DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO,
             compaction_old_data_ratio: DEFAULT_COMPACTION_OLD_DATA_RATIO,
             compaction_old_data_size: DEFAULT_COMPACTION_OLD_DATA_SIZE,
-            file_gc_compaction_tombstone_min_interval: ReadableDuration::secs(
-                DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS,
-            ),
-            file_gc_compaction_old_version_min_interval: ReadableDuration::secs(
+            file_gc_compaction_min_interval: ReadableDuration::secs(
                 DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS,
             ),
             table_auto_blacklist_threshold: DEFAULT_TABLE_AUTO_BLACKLIST_THRESHOLD,
@@ -414,19 +405,11 @@ impl Config {
         }
         // Reject values that turn the trigger into a runaway (`0.0`, `NaN`)
         // or a silent no-op (`> 1.0`, infinity).
-        if !self.file_gc_compaction_tombs_ratio.is_finite()
-            || self.file_gc_compaction_tombs_ratio <= 0.0
-            || self.file_gc_compaction_tombs_ratio > 1.0
+        if !self.file_gc_compaction_ratio.is_finite()
+            || self.file_gc_compaction_ratio <= 0.0
+            || self.file_gc_compaction_ratio > 1.0
         {
-            return Err("file-gc-compaction-tombs-ratio must be finite and in (0.0, 1.0]".into());
-        }
-        if !self.file_gc_compaction_old_data_ratio.is_finite()
-            || self.file_gc_compaction_old_data_ratio <= 0.0
-            || self.file_gc_compaction_old_data_ratio > 1.0
-        {
-            return Err(
-                "file-gc-compaction-old-data-ratio must be finite and in (0.0, 1.0]".into(),
-            );
+            return Err("file-gc-compaction-ratio must be finite and in (0.0, 1.0]".into());
         }
         // `0.0` would skip every candidate; `NaN` / infinity would break
         // the guard. No upper bound: very large effectively disables it.
@@ -497,8 +480,7 @@ mod tests {
             cfg.remote_coprocessor_min_process_duration + ReadableDuration::millis(1);
         new_cfg.compaction_old_data_ratio = 0.5;
         new_cfg.compaction_old_data_size = ReadableSize::mb(128);
-        new_cfg.file_gc_compaction_tombs_ratio = 0.5;
-        new_cfg.file_gc_compaction_old_data_ratio = 0.5;
+        new_cfg.file_gc_compaction_ratio = 0.5;
         new_cfg.file_gc_compaction_max_overlap_ratio = 10.0;
         let got: HashSet<String> = cfg.diff(&new_cfg).into_keys().collect();
         let want: HashSet<String> = [
@@ -509,8 +491,7 @@ mod tests {
             "remote_coprocessor_min_process_duration",
             "compaction_old_data_ratio",
             "compaction_old_data_size",
-            "file_gc_compaction_tombs_ratio",
-            "file_gc_compaction_old_data_ratio",
+            "file_gc_compaction_ratio",
             "file_gc_compaction_max_overlap_ratio",
         ]
         .iter()
@@ -554,13 +535,13 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_rejects_invalid_file_gc_compaction_tombs_ratio() {
+    fn test_validate_rejects_invalid_file_gc_compaction_ratio() {
         for invalid_ratio in [0.0, -0.1, 1.1, f64::NAN, f64::INFINITY] {
             let mut cfg = Config::default();
-            cfg.file_gc_compaction_tombs_ratio = invalid_ratio;
+            cfg.file_gc_compaction_ratio = invalid_ratio;
             let err = cfg.validate().unwrap_err().to_string();
             assert!(
-                err.contains("file-gc-compaction-tombs-ratio"),
+                err.contains("file-gc-compaction-ratio"),
                 "unexpected error for {}: {}",
                 invalid_ratio,
                 err
@@ -569,28 +550,7 @@ mod tests {
 
         for valid_ratio in [f64::MIN_POSITIVE, 0.3, 1.0] {
             let mut cfg = Config::default();
-            cfg.file_gc_compaction_tombs_ratio = valid_ratio;
-            cfg.validate().unwrap();
-        }
-    }
-
-    #[test]
-    fn test_validate_rejects_invalid_file_gc_compaction_old_data_ratio() {
-        for invalid_ratio in [0.0, -0.1, 1.1, f64::NAN, f64::INFINITY] {
-            let mut cfg = Config::default();
-            cfg.file_gc_compaction_old_data_ratio = invalid_ratio;
-            let err = cfg.validate().unwrap_err().to_string();
-            assert!(
-                err.contains("file-gc-compaction-old-data-ratio"),
-                "unexpected error for {}: {}",
-                invalid_ratio,
-                err
-            );
-        }
-
-        for valid_ratio in [f64::MIN_POSITIVE, 0.3, 1.0] {
-            let mut cfg = Config::default();
-            cfg.file_gc_compaction_old_data_ratio = valid_ratio;
+            cfg.file_gc_compaction_ratio = valid_ratio;
             cfg.validate().unwrap();
         }
     }

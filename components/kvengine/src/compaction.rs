@@ -1046,44 +1046,37 @@ impl Engine {
         match shard.get_compaction_priority() {
             Some(CompactionPriority::L0 { file_candidate, .. }) => {
                 let label = match file_candidate {
-                    Some((_, FileGcDriver::Tombstone)) => "l0_tombstone",
-                    Some((_, FileGcDriver::OldVersion)) => "l0_old_version",
+                    Some(_) => "l0_file_gc",
                     None => "l0",
                 };
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[label])
                     .inc();
-                self.trigger_l0_compaction(&shard, file_candidate.map(|(id, _)| id))
-                    .await
+                self.trigger_l0_compaction(&shard, file_candidate).await
             }
             Some(CompactionPriority::L1Plus {
-                cf,
-                level,
-                file_driver,
-                ..
+                cf, level, file_gc, ..
             }) => {
-                let label = match file_driver {
-                    Some(driver) => {
-                        let last_level = shard
-                            .get_data()
-                            .get_cf(cf as usize)
-                            .levels
-                            .last()
-                            .unwrap()
-                            .level;
-                        match (driver, level == last_level) {
-                            (FileGcDriver::Tombstone, true) => "l1_plus_tombstone_inplace",
-                            (FileGcDriver::Tombstone, false) => "l1_plus_tombstone",
-                            (FileGcDriver::OldVersion, true) => "l1_plus_old_version_inplace",
-                            (FileGcDriver::OldVersion, false) => "l1_plus_old_version",
-                        }
+                let label = if file_gc {
+                    let last_level = shard
+                        .get_data()
+                        .get_cf(cf as usize)
+                        .levels
+                        .last()
+                        .unwrap()
+                        .level;
+                    if level == last_level {
+                        "l1_plus_file_gc_l3"
+                    } else {
+                        "l1_plus_file_gc"
                     }
-                    None => "l1_plus",
+                } else {
+                    "l1_plus"
                 };
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[label])
                     .inc();
-                self.trigger_l1_plus_compaction(&shard, cf, level, file_driver)
+                self.trigger_l1_plus_compaction(&shard, cf, level, file_gc)
                     .await
             }
             Some(CompactionPriority::Major { is_manual, .. }) => {
@@ -2153,7 +2146,7 @@ impl Engine {
         shard: &Shard,
         cf: isize,
         level: usize,
-        file_driver: Option<FileGcDriver>,
+        file_gc: bool,
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
@@ -2162,8 +2155,8 @@ impl Engine {
         // A last-level pick rewrites in place: there is no lower level, so
         // the pick runs against an empty lower set and the request routes
         // the picked files through the bottom slot (see the encoding below).
-        let is_last_level_inplace = level == last_level;
-        if is_last_level_inplace && file_driver.is_none() {
+        let is_last_level = level == last_level;
+        if is_last_level && !file_gc {
             // Size-driven priorities never target the last level; bail
             // instead of indexing past the level vector.
             error!("{} skip size-driven L{} CF{} at last level", tag, level, cf);
@@ -2175,7 +2168,7 @@ impl Engine {
             return None;
         }
         let no_lower_tables: [sstable::SsTable; 0] = [];
-        let lower_tables: &[sstable::SsTable] = if is_last_level_inplace {
+        let lower_tables: &[sstable::SsTable] = if is_last_level {
             &no_lower_tables
         } else {
             &scf.levels[level].tables
@@ -2194,7 +2187,7 @@ impl Engine {
 
         // Fork on trigger source so the size-driven pick keeps its
         // max-ratio semantics; the shared expansion runs for both.
-        let mut pick = if let Some(driver) = file_driver {
+        let mut pick = if file_gc {
             self.pick_file_gc_l1_plus_input(
                 shard,
                 &upper_level_candidates,
@@ -2202,20 +2195,15 @@ impl Engine {
                 tag,
                 cf,
                 level,
-                driver,
             )?
         } else {
             Self::pick_max_ratio_l1_plus_input(&upper_level_candidates, lower_tables, tag)?
         };
-        let trigger_kind = match file_driver {
-            Some(FileGcDriver::Tombstone) => "tombstone",
-            Some(FileGcDriver::OldVersion) => "old_version",
-            None => "size",
-        };
+        let trigger_kind = if file_gc { "file_gc" } else { "size" };
         // Skip the expansion for the in-place pick: with no lower tables its
         // ratio test degenerates and would swallow the whole level. One
         // tombstone candidate per trigger is enough — the tick re-triggers.
-        if !is_last_level_inplace {
+        if !is_last_level {
             Self::expand_l1_plus_input(&mut pick, &upper_level_candidates, lower_tables);
         }
         // Dropping the candidate's reclaimable data needs no boundary check:
@@ -2249,7 +2237,7 @@ impl Engine {
         let move_down_allowed = level + 1 < last_level;
         if lower_level_table_ids.is_empty()
             && cf as usize == WRITE_CF
-            && (file_driver.is_none() || move_down_allowed)
+            && (!file_gc || move_down_allowed)
         {
             info!("move down L{} CF{} for {}", level, cf, tag);
             // Move down. only write CF benefits from this optimization.
@@ -2294,7 +2282,7 @@ impl Engine {
         // (`level - 1 + 1`) and the apply path delete the inputs from it —
         // no compactor, apply, or meta changes, and older remote compactors
         // handle the request as-is.
-        let (req_level, req_upper_ids, req_lower_ids) = if is_last_level_inplace {
+        let (req_level, req_upper_ids, req_lower_ids) = if is_last_level {
             (level - 1, vec![], upper_level_table_ids)
         } else {
             (level, upper_level_table_ids, lower_level_table_ids)
@@ -2317,7 +2305,7 @@ impl Engine {
             "num_ids" => req.file_ids.len(),
             "input_size" => upper_size + lower_size,
             "trigger" => trigger_kind,
-            "in_place" => is_last_level_inplace,
+            "in_place" => is_last_level,
         );
         Some(self.comp_client.compact(req).await)
     }
@@ -2345,10 +2333,9 @@ impl Engine {
         tag: ShardTag,
         cf: isize,
         level: usize,
-        driver: FileGcDriver,
     ) -> Option<L1PlusInputPick> {
         let gc_safe_point = self.get_gc_safe_point(shard.keyspace_id).into_inner();
-        let ratio_threshold = file_gc_ratio_threshold(&self.opts, driver);
+        let ratio_threshold = file_gc_ratio_threshold(&self.opts);
         let max_overlap_ratio = self.opts.file_gc_compaction_max_overlap_ratio();
         let mut best_idx: Option<usize> = None;
         let mut best_ratio = 0.0_f64;
@@ -2356,7 +2343,7 @@ impl Engine {
             if tbl.max_ts > gc_safe_point {
                 continue;
             }
-            let Some(ratio) = sstable_file_gc_ratio(tbl, driver) else {
+            let Some(ratio) = file_gc_ratio(tbl) else {
                 continue;
             };
             if ratio < ratio_threshold {
@@ -2392,7 +2379,6 @@ impl Engine {
             "{} pick file-gc candidate L{} CF{}",
             tag, level, cf;
             "candidate_id" => tbl.id(),
-            "driver" => ?driver,
             "ratio" => best_ratio,
         );
         Some(L1PlusInputPick {
@@ -3765,122 +3751,75 @@ struct L1PlusInputPick {
     ratio: f64,
 }
 
-/// Why a per-file GC compaction was triggered. Drives the candidate picker's
-/// scoring; the execution path is identical for both drivers.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub enum FileGcDriver {
-    Tombstone,
-    OldVersion,
+/// Per-file reclaimable ratio of an L1+ SSTable: the share of physical entries
+/// a GC compaction can reclaim — tombstones (delete entry + tombstone) plus old
+/// versions. `None` only for an empty file (folds in the divide-by-zero guard).
+pub(crate) fn file_gc_ratio(tbl: &SsTable) -> Option<f64> {
+    let denom = tbl.entries as u64 + tbl.old_entries as u64;
+    (denom != 0).then(|| (tbl.tombs as u64 + tbl.old_entries as u64) as f64 / denom as f64)
 }
 
-/// Per-file reclaimable ratio of an L1+ SSTable for `driver`. `None` when the
-/// denominator is zero, which also folds in the divide-by-zero guard.
-pub(crate) fn sstable_file_gc_ratio(tbl: &SsTable, driver: FileGcDriver) -> Option<f64> {
-    match driver {
-        FileGcDriver::Tombstone => {
-            let entries = tbl.entries as u64;
-            (entries != 0).then(|| tbl.tombs as f64 / entries as f64)
-        }
-        FileGcDriver::OldVersion => {
-            let size = tbl.size();
-            (size != 0).then(|| tbl.old_data_size() as f64 / size as f64)
-        }
-    }
+/// Per-file reclaimable ratio of an L0 file, WRITE_CF only — the L0 counterpart
+/// of `file_gc_ratio`. `None` only for an empty WRITE_CF (folds in the
+/// divide-by-zero guard).
+pub(crate) fn l0_file_gc_ratio(tbl: &sstable::L0Table) -> Option<f64> {
+    let denom = tbl.entries_write_cf() + tbl.old_entries_write_cf();
+    (denom != 0).then(|| (tbl.tombs() + tbl.old_entries_write_cf()) as f64 / denom as f64)
 }
 
-/// Per-file reclaimable ratio of an L0 file for `driver`. The OldVersion
-/// denominator is the whole-file size (all CFs) while the numerator is the
-/// WRITE_CF old-data bytes: a conservative under-estimate that can only
-/// under-trigger, never over-trigger.
-pub(crate) fn l0_file_gc_ratio(tbl: &sstable::L0Table, driver: FileGcDriver) -> Option<f64> {
-    match driver {
-        FileGcDriver::Tombstone => {
-            let entries = tbl.entries_write_cf();
-            (entries != 0).then(|| tbl.tombs() as f64 / entries as f64)
-        }
-        FileGcDriver::OldVersion => {
-            let size = tbl.size();
-            (size != 0).then(|| tbl.old_data_size() as f64 / size as f64)
-        }
-    }
+/// The configured per-file ratio threshold.
+pub(crate) fn file_gc_ratio_threshold(opts: &Options) -> f64 {
+    opts.file_gc_compaction_ratio()
 }
 
-/// The configured per-file ratio threshold for `driver`.
-pub(crate) fn file_gc_ratio_threshold(opts: &Options, driver: FileGcDriver) -> f64 {
-    match driver {
-        FileGcDriver::Tombstone => opts.file_gc_compaction_tombs_ratio(),
-        FileGcDriver::OldVersion => opts.file_gc_compaction_old_data_ratio(),
-    }
+/// Scheduling score for a per-file GC compaction, strictly below foreground
+/// L0/L1 (score > 1.0): with ratio in [0.3, 1.0] this lands in [0.69, 0.90].
+pub(crate) fn file_gc_priority_score(ratio: f64) -> f64 {
+    0.6 + 0.3 * ratio
 }
 
-/// Scheduling score for a per-file GC compaction, in disjoint per-driver bands
-/// strictly below foreground L0/L1 (score > 1.0): with ratio in [0.3, 1.0],
-/// Tombstone lands in [0.69, 0.90] and OldVersion in [0.39, 0.60]. OldVersion
-/// ranks below Tombstone because tombstones mainly hurt scan performance, while
-/// old versions only cost space, so reclaiming space can wait longer.
-pub(crate) fn file_gc_priority_score(ratio: f64, driver: FileGcDriver) -> f64 {
-    match driver {
-        FileGcDriver::Tombstone => 0.6 + 0.3 * ratio,
-        FileGcDriver::OldVersion => 0.3 + 0.3 * ratio,
-    }
-}
-
-/// Per-node rate limiter for file-level GC compaction triggers, one bucket per
-/// driver. It allows at most one trigger per `interval_ns` per node, bounding
+/// Per-node rate limiter for file-level GC compaction triggers. One bucket for
+/// the whole node: it allows at most one trigger per `interval_ns`, bounding
 /// how many reclaim compactions pile into the shared compactor budget.
 pub(crate) struct FileGcCompactionTriggerLimiter {
-    tombstone_last_trigger_ns: AtomicU64,
-    old_version_last_trigger_ns: AtomicU64,
+    last_trigger_ns: AtomicU64,
 }
 
 impl FileGcCompactionTriggerLimiter {
     pub(crate) fn new() -> Self {
         Self {
-            tombstone_last_trigger_ns: AtomicU64::new(0),
-            old_version_last_trigger_ns: AtomicU64::new(0),
+            last_trigger_ns: AtomicU64::new(0),
         }
     }
 
     /// Claim the window and return true when at least `interval_ns` has elapsed
-    /// since the last claimed trigger for `driver`. `interval_ns == 0` disables
-    /// limiting. `now_ns` / `interval_ns` are passed in so the logic is
-    /// clock-free and unit-testable; concurrent callers race via CAS so only
-    /// one wins per window.
-    pub(crate) fn try_trigger(&self, driver: FileGcDriver, now_ns: u64, interval_ns: u64) -> bool {
+    /// since the last claimed trigger. `interval_ns == 0` disables limiting.
+    /// `now_ns` / `interval_ns` are passed in so the logic is clock-free and
+    /// unit-testable; concurrent callers race via CAS so only one wins per
+    /// window.
+    pub(crate) fn try_trigger(&self, now_ns: u64, interval_ns: u64) -> bool {
         if interval_ns == 0 {
             return true;
         }
-        let slot = match driver {
-            FileGcDriver::Tombstone => &self.tombstone_last_trigger_ns,
-            FileGcDriver::OldVersion => &self.old_version_last_trigger_ns,
-        };
-        let last = slot.load(Ordering::Acquire);
+        let last = self.last_trigger_ns.load(Ordering::Acquire);
         // last == 0 means never triggered: always allow the first trigger, even
         // when node uptime (now_ns) is still below interval_ns.
         if last != 0 && now_ns < last.saturating_add(interval_ns) {
             return false;
         }
-        slot.compare_exchange(last, now_ns, Ordering::AcqRel, Ordering::Acquire)
+        self.last_trigger_ns
+            .compare_exchange(last, now_ns, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
 
-    /// Peek whether `driver` is within its rate-limit window without claiming
+    /// Peek whether a trigger is within the rate-limit window without claiming
     /// it, so callers can skip the candidate scan when a trigger could not run
     /// anyway. `interval_ns == 0` disables limiting (never limited).
-    pub(crate) fn is_rate_limited(
-        &self,
-        driver: FileGcDriver,
-        now_ns: u64,
-        interval_ns: u64,
-    ) -> bool {
+    pub(crate) fn is_rate_limited(&self, now_ns: u64, interval_ns: u64) -> bool {
         if interval_ns == 0 {
             return false;
         }
-        let slot = match driver {
-            FileGcDriver::Tombstone => &self.tombstone_last_trigger_ns,
-            FileGcDriver::OldVersion => &self.old_version_last_trigger_ns,
-        };
-        let last = slot.load(Ordering::Acquire);
+        let last = self.last_trigger_ns.load(Ordering::Acquire);
         // Never triggered (last == 0) is never rate-limited; mirror try_trigger.
         last != 0 && now_ns < last.saturating_add(interval_ns)
     }
@@ -3890,19 +3829,19 @@ impl FileGcCompactionTriggerLimiter {
 pub(crate) enum CompactionPriority {
     L0 {
         score: f64,
-        /// Candidate L0 file the picker scopes input from, with the driver that
-        /// selected it. `None` runs the existing all-L0 path.
+        /// Candidate L0 file the picker scopes input from. `None` runs the
+        /// existing all-L0 path.
         #[serde(default)]
-        file_candidate: Option<(u64, FileGcDriver)>,
+        file_candidate: Option<u64>,
     },
     L1Plus {
         cf: isize,
         score: f64,
         level: usize,
-        /// Set by the per-file GC tick: the picker runs the candidate search
-        /// for this driver only. `None` is the size-driven path.
+        /// Set by the per-file GC tick: `true` runs the file-GC candidate
+        /// search, `false` is the size-driven path.
         #[serde(default)]
-        file_driver: Option<FileGcDriver>,
+        file_gc: bool,
     },
     Major {
         score: f64,
@@ -8018,18 +7957,16 @@ mod tests {
         let interval = 5_000_000_000; // 5s in ns.
 
         // First trigger is allowed; an immediate retry within the window is not.
-        assert!(limiter.try_trigger(FileGcDriver::Tombstone, 1_000, interval));
-        assert!(!limiter.try_trigger(FileGcDriver::Tombstone, 1_000 + interval - 1, interval));
+        assert!(limiter.try_trigger(1_000, interval));
+        assert!(!limiter.try_trigger(1_000 + interval - 1, interval));
         // A trigger at exactly one interval later is allowed again.
-        assert!(limiter.try_trigger(FileGcDriver::Tombstone, 1_000 + interval, interval));
-
-        // Buckets are per-driver: OldVersion is unaffected by Tombstone above.
-        assert!(limiter.try_trigger(FileGcDriver::OldVersion, 1_000 + interval, interval));
-        assert!(!limiter.try_trigger(FileGcDriver::OldVersion, 1_000 + interval, interval));
+        assert!(limiter.try_trigger(1_000 + interval, interval));
+        // One shared bucket: a second trigger within the new window is rejected.
+        assert!(!limiter.try_trigger(1_000 + interval + 1, interval));
 
         // interval_ns == 0 disables limiting.
-        assert!(limiter.try_trigger(FileGcDriver::Tombstone, 1_000 + interval, 0));
-        assert!(limiter.try_trigger(FileGcDriver::Tombstone, 1_000 + interval, 0));
+        assert!(limiter.try_trigger(1_000 + interval, 0));
+        assert!(limiter.try_trigger(1_000 + interval, 0));
     }
 
     struct FailingIdAllocator;

@@ -729,6 +729,7 @@ pub struct LevelStatsLite {
     pub lv2plus_entries_write_cf: u64,
     pub lv2plus_data_size: u64,
     pub lv2plus_old_data_size: u64,
+    pub lv2plus_old_entries: u64,
     // The followings are for LOCK_CF & level 1+ only.
     pub lv1plus_min_max_lock_ts: u64,
     // The following are for EXTRA_CF & level 1 only.
@@ -754,6 +755,7 @@ impl LevelStatsLite {
             self.lv2plus_entries_write_cf += other.lv2plus_entries_write_cf;
             self.lv2plus_data_size += other.lv2plus_data_size;
             self.lv2plus_old_data_size += other.lv2plus_old_data_size;
+            self.lv2plus_old_entries += other.lv2plus_old_entries;
             self.columnar_size += other.columnar_size;
             self.columnar_kv_size += other.columnar_kv_size;
         } else if cf == LOCK_CF {
@@ -1222,6 +1224,7 @@ mod tests {
             lv2plus_entries_write_cf: 1500,
             lv2plus_data_size: 2500,
             lv2plus_old_data_size: 750,
+            lv2plus_old_entries: 600,
             lv1plus_min_max_lock_ts: 80,
             lv1_min_max_extra_ts: 30,
             max_ts: 100,
@@ -1247,6 +1250,7 @@ mod tests {
                 lv2plus_entries_write_cf: 3000,
                 lv2plus_data_size: 5000,
                 lv2plus_old_data_size: 1500,
+                lv2plus_old_entries: 1200,
                 lv1plus_min_max_lock_ts: 80,
                 lv1_min_max_extra_ts: 30,
                 max_ts: 110,
@@ -1273,6 +1277,7 @@ mod tests {
                 lv2plus_entries_write_cf: 3000, // unchanged
                 lv2plus_data_size: 5000,        // unchanged
                 lv2plus_old_data_size: 1500,    // unchanged
+                lv2plus_old_entries: 1200,      // unchanged
                 lv1plus_min_max_lock_ts: 60,    // unchanged
                 lv1_min_max_extra_ts: 30,       // unchanged
                 max_ts: 110,                    // unchanged
@@ -1297,6 +1302,7 @@ mod tests {
                 lv2plus_entries_write_cf: 3000, // unchanged
                 lv2plus_data_size: 5000,        // unchanged
                 lv2plus_old_data_size: 1500,    // unchanged
+                lv2plus_old_entries: 1200,      // unchanged
                 lv1plus_min_max_lock_ts: 60,    // unchanged
                 lv1_min_max_extra_ts: 30,       // unchanged
                 max_ts: 130,
@@ -1322,6 +1328,7 @@ mod tests {
                 lv2plus_entries_write_cf: 3000, // unchanged
                 lv2plus_data_size: 5000,        // unchanged
                 lv2plus_old_data_size: 1500,    // unchanged
+                lv2plus_old_entries: 1200,      // unchanged
                 lv1plus_min_max_lock_ts: 60,    // unchanged
                 lv1_min_max_extra_ts: 30,       // unchanged
                 max_ts: 130,                    // unchanged

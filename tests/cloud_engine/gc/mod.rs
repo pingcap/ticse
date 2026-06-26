@@ -444,7 +444,7 @@ fn test_tombstone_check_tick_triggers_tombstone_l0_compaction() {
         // level per trigger (L0 move-down -> L1 move-down -> L2 -> drop at L3),
         // so the test needs several consecutive triggers; the default 5s limit
         // would stretch that past the test window.
-        conf.kvengine.file_gc_compaction_tombstone_min_interval = ReadableDuration::secs(0);
+        conf.kvengine.file_gc_compaction_min_interval = ReadableDuration::secs(0);
     });
     cluster.wait_pd_region_count(1);
     let mut client = cluster.new_client();
@@ -464,12 +464,12 @@ fn test_tombstone_check_tick_triggers_tombstone_l0_compaction() {
         || "flushed L0 table not visible".to_string(),
     );
 
-    let l0_tombstone_triggers = || {
+    let l0_file_gc_triggers = || {
         kvengine::metrics::ENGINE_COMPACTION_TRIGGER_COUNTER
-            .with_label_values(&["l0_tombstone"])
+            .with_label_values(&["l0_file_gc"])
             .get()
     };
-    let triggers_before = l0_tombstone_triggers();
+    let triggers_before = l0_file_gc_triggers();
 
     // Advance the GC safe point past the delete versions so the tombstone
     // gates pass. The default region's keyspace is not registered in the
@@ -494,9 +494,9 @@ fn test_tombstone_check_tick_triggers_tombstone_l0_compaction() {
     // The tombstone tick finds the tombstone L0 candidate and triggers a
     // tombstone-driven L0 compaction.
     must_wait(
-        || l0_tombstone_triggers() > triggers_before,
+        || l0_file_gc_triggers() > triggers_before,
         10,
-        || "tombstone tick did not trigger an L0 tombstone compaction".to_string(),
+        || "tombstone tick did not trigger an L0 file-GC compaction".to_string(),
     );
     // Prove the tombstones are dropped, not merely relocated. The candidate
     // descends one level per trigger; at L2 move-down is no longer allowed, so
@@ -532,7 +532,7 @@ fn test_tombstone_check_tick_triggers_tombstone_l0_compaction() {
     };
     let busy_before = busy_skips();
     let shard = kv.get_shard(region_id).unwrap();
-    assert!(shard.try_set_file_gc_triggered_l0_priority(0, 1.0, kvengine::FileGcDriver::Tombstone));
+    assert!(shard.try_set_file_gc_triggered_l0_priority(0, 1.0));
     must_wait(
         || busy_skips() > busy_before,
         10,
@@ -548,11 +548,11 @@ fn test_file_gc_tick_triggers_old_version_compaction() {
         // Trigger the leader-only file-GC tick fast enough for the test. Must
         // stay >= raft_base_tick_interval (50ms in tests).
         conf.raft_store.file_gc_compaction_check_tick_interval = ReadableDuration::millis(100);
-        // Disable the old-version trigger rate limit so the tick triggers promptly.
-        conf.kvengine.file_gc_compaction_old_version_min_interval = ReadableDuration::secs(0);
-        // Trigger on any non-trivial old-version ratio so the test does not
+        // Disable the trigger rate limit so the tick triggers promptly.
+        conf.kvengine.file_gc_compaction_min_interval = ReadableDuration::secs(0);
+        // Trigger on any non-trivial reclaimable ratio so the test does not
         // depend on the exact file layout.
-        conf.kvengine.file_gc_compaction_old_data_ratio = 0.1;
+        conf.kvengine.file_gc_compaction_ratio = 0.1;
     });
     cluster.wait_pd_region_count(1);
     let mut client = cluster.new_client();
@@ -581,12 +581,12 @@ fn test_file_gc_tick_triggers_old_version_compaction() {
         },
     );
 
-    let l0_old_version_triggers = || {
+    let l0_file_gc_triggers = || {
         kvengine::metrics::ENGINE_COMPACTION_TRIGGER_COUNTER
-            .with_label_values(&["l0_old_version"])
+            .with_label_values(&["l0_file_gc"])
             .get()
     };
-    let triggers_before = l0_old_version_triggers();
+    let triggers_before = l0_file_gc_triggers();
 
     // Advance the GC safe point past both versions so the old-version gates
     // pass. The default region's keyspace is not registered in the test PD, so
@@ -611,9 +611,9 @@ fn test_file_gc_tick_triggers_old_version_compaction() {
     // The old-version tick finds the L0 candidate and triggers an old-version
     // driven L0 compaction.
     must_wait(
-        || l0_old_version_triggers() > triggers_before,
+        || l0_file_gc_triggers() > triggers_before,
         10,
-        || "old-version tick did not trigger an L0 old-version compaction".to_string(),
+        || "old-version tick did not trigger an L0 file-GC compaction".to_string(),
     );
     // Prove the old versions are dropped, not merely relocated. The candidate
     // descends one level per trigger; the L2->L3 merge has no deeper overlap,
@@ -666,7 +666,7 @@ fn test_file_gc_tick_in_place_drops_last_level_tombstones() {
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
         conf.raft_store.file_gc_compaction_check_tick_interval = ReadableDuration::millis(100);
-        conf.kvengine.file_gc_compaction_tombstone_min_interval = ReadableDuration::secs(0);
+        conf.kvengine.file_gc_compaction_min_interval = ReadableDuration::secs(0);
     });
     cluster.wait_pd_region_count(1);
     let mut client = cluster.new_client();
@@ -706,11 +706,22 @@ fn test_file_gc_tick_in_place_drops_last_level_tombstones() {
         },
     );
 
+    // C1: the refresh that ran on the major-compaction apply must have
+    // populated the per-shard wakeup hint from the last-level tombstone file,
+    // so the tick can find it once the safe point advances.
+    assert_ne!(
+        kv.get_shard(region_id)
+            .unwrap()
+            .file_gc_candidate_min_max_ts(),
+        u64::MAX,
+        "major-compacted tombstone file must populate the file-GC wakeup hint"
+    );
+
     // The data is now one L3 file full of tombstones. Advance the safe point so
     // the tick picks it at the last level and rewrites it in place.
     let in_place_triggers = || {
         kvengine::metrics::ENGINE_COMPACTION_TRIGGER_COUNTER
-            .with_label_values(&["l1_plus_tombstone_inplace"])
+            .with_label_values(&["l1_plus_file_gc_l3"])
             .get()
     };
     let triggers_before = in_place_triggers();

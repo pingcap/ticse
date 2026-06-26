@@ -247,14 +247,14 @@ enum FileGcCandidate {
     L0(u64),
 }
 
-/// Outcome of attempting one file-GC driver in the leader tick.
+/// Outcome of the file-GC trigger attempt in the leader tick.
 enum FileGcTickStep {
     /// A compaction was triggered; stop the tick.
     Triggered,
-    /// The priority slot is taken; abandon the whole tick.
+    /// The priority slot is taken; abandon the tick.
     BailTick,
-    /// Nothing triggered for this driver; try the next one.
-    NextDriver,
+    /// No candidate triggered this tick.
+    NoCandidate,
 }
 
 impl<'a> PeerMsgHandler<'a> {
@@ -3425,65 +3425,58 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
-        // Tombstone first, then old-version; within a driver deepest-first
-        // (L1+ accumulates sediment; L0 is drained by size-driven triggers).
-        let mut triggered = false;
-        for driver in [
-            kvengine::FileGcDriver::Tombstone,
-            kvengine::FileGcDriver::OldVersion,
-        ] {
-            match self.try_trigger_file_gc_driver(&shard, gc_safe_point, driver) {
-                FileGcTickStep::Triggered => {
-                    triggered = true;
-                    break;
-                }
-                FileGcTickStep::BailTick => return,
-                FileGcTickStep::NextDriver => {}
-            }
-        }
-        if !triggered {
-            kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
-                .with_label_values(&["no_candidate"])
-                .inc();
-        }
+        // The helper owns the skip counter and bumps exactly one reason on any
+        // non-trigger outcome, so the caller adds nothing here.
+        self.try_trigger_file_gc(&shard, gc_safe_point);
     }
 
-    /// Try to trigger a file-GC compaction for one `driver` on `shard`. Locates
-    /// a candidate (L1+ deepest-first, else L0), then claims the per-node
-    /// rate limit and the shard priority slot only when it will actually
-    /// trigger.
-    fn try_trigger_file_gc_driver(
-        &self,
-        shard: &kvengine::Shard,
-        gc_safe_point: u64,
-        driver: kvengine::FileGcDriver,
-    ) -> FileGcTickStep {
+    /// Try to trigger a file-GC compaction on `shard`. The fast path checks the
+    /// per-shard wakeup hint and the scanned-safe-point marker so an idle shard
+    /// skips the WRITE_CF metadata walk with an O(1) compare. On a real scan it
+    /// locates a candidate (L1+ deepest-first, else L0), then claims the
+    /// per-node rate limit and the shard priority slot only when it will
+    /// actually trigger. Sole owner of the skip counter: it bumps exactly one
+    /// reason on every non-trigger return.
+    fn try_trigger_file_gc(&self, shard: &kvengine::Shard, gc_safe_point: u64) -> FileGcTickStep {
         let bump_skip = |reason: &str| {
             kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
                 .with_label_values(&[reason])
                 .inc();
         };
         let kv = &self.ctx.global.engines.kv;
-        // Skip the candidate scan entirely when this driver is within its
-        // per-node rate-limit window: a trigger could not run anyway, so the
-        // scan would be wasted work on the raftstore thread.
-        if kv.is_file_gc_compaction_trigger_rate_limited(driver) {
-            bump_skip("rate_limited");
-            return FileGcTickStep::NextDriver;
+        // Nothing has matured: no cheap-gate file has `max_ts <= gc_safe_point`,
+        // so no trigger is possible. O(1) compare, no metadata walk.
+        if gc_safe_point < shard.file_gc_candidate_min_max_ts() {
+            bump_skip("no_candidate");
+            return FileGcTickStep::NoCandidate;
         }
-        let candidate = if let Some((level, ratio)) =
-            shard.find_file_gc_candidate_level(gc_safe_point, driver)
-        {
-            Some((FileGcCandidate::L1Plus(level), ratio))
-        } else if let Some((candidate_id, ratio)) =
-            shard.find_file_gc_candidate_l0(gc_safe_point, driver)
-        {
-            Some((FileGcCandidate::L0(candidate_id), ratio))
-        } else {
-            None
-        };
+        // Already walked at this safe point and found nothing pickable; don't
+        // re-walk until the safe point advances or the next refresh resets it.
+        if gc_safe_point <= shard.file_gc_scanned_safe_point() {
+            bump_skip("no_candidate");
+            return FileGcTickStep::NoCandidate;
+        }
+        // Skip the candidate scan entirely when within the per-node rate-limit
+        // window: a trigger could not run anyway. Peek only — do NOT mark
+        // scanned, so the scan still runs once the window opens.
+        if kv.is_file_gc_compaction_trigger_rate_limited() {
+            bump_skip("rate_limited");
+            return FileGcTickStep::NoCandidate;
+        }
+        let candidate =
+            if let Some((level, ratio)) = shard.find_file_gc_candidate_level(gc_safe_point) {
+                Some((FileGcCandidate::L1Plus(level), ratio))
+            } else {
+                shard
+                    .find_file_gc_candidate_l0(gc_safe_point)
+                    .map(|(candidate_id, ratio)| (FileGcCandidate::L0(candidate_id), ratio))
+            };
         let Some((candidate, ratio)) = candidate else {
-            return FileGcTickStep::NextDriver;
+            // We genuinely walked and found nothing pickable; suppress re-walks
+            // until the safe point advances or the next refresh resets this.
+            shard.set_file_gc_scanned_safe_point(gc_safe_point);
+            bump_skip("no_candidate");
+            return FileGcTickStep::NoCandidate;
         };
         // Re-check the priority slot before claiming the rate-limit window, so a
         // window is consumed only when we will actually trigger. A concurrent op
@@ -3492,37 +3485,25 @@ impl<'a> PeerMsgHandler<'a> {
             bump_skip("priority_busy");
             return FileGcTickStep::BailTick;
         }
-        // Per-node rate limit claim: at most one file-GC trigger per interval
-        // per driver. Independent buckets, so a limited Tombstone still lets
-        // OldVersion try this tick.
-        if !kv.try_trigger_file_gc_compaction(driver) {
+        // Per-node rate limit claim: at most one file-GC trigger per interval.
+        if !kv.try_trigger_file_gc_compaction() {
             bump_skip("rate_limited");
-            return FileGcTickStep::NextDriver;
+            return FileGcTickStep::NoCandidate;
         }
         let set = match candidate {
             FileGcCandidate::L1Plus(level) => {
-                shard.try_set_file_gc_triggered_l1_plus_priority(level, ratio, driver)
+                shard.try_set_file_gc_triggered_l1_plus_priority(level, ratio)
             }
             FileGcCandidate::L0(candidate_id) => {
-                shard.try_set_file_gc_triggered_l0_priority(candidate_id, ratio, driver)
+                shard.try_set_file_gc_triggered_l0_priority(candidate_id, ratio)
             }
         };
         if !set {
-            // Lost the priority slot in the narrow gap since the re-check; bail
-            // the whole tick instead of trying the next driver.
+            // Lost the priority slot in the narrow gap since the re-check.
             bump_skip("priority_busy");
             return FileGcTickStep::BailTick;
         }
-        match driver {
-            kvengine::FileGcDriver::Tombstone => {
-                kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TOMBSTONE_RATIO_HISTOGRAM
-                    .observe(ratio);
-            }
-            kvengine::FileGcDriver::OldVersion => {
-                kvengine::metrics::ENGINE_FILE_GC_COMPACTION_OLD_VERSION_RATIO_HISTOGRAM
-                    .observe(ratio);
-            }
-        }
+        kvengine::metrics::ENGINE_FILE_GC_COMPACTION_RATIO_HISTOGRAM.observe(ratio);
         // The trigger counter is bumped at Engine::compact dispatch; bumping
         // here would double-count.
         kv.trigger_compact(shard.id_ver());

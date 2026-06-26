@@ -22,8 +22,7 @@ use crate::{
         DEFAULT_BASE_SIZE, DEFAULT_COMPACTION_OLD_DATA_RATIO, DEFAULT_COMPACTION_OLD_DATA_SIZE,
         DEFAULT_COMPACTION_REQUEST_VERSION, DEFAULT_COMPACTION_TOMBS_COUNT,
         DEFAULT_COMPACTION_TOMBS_RATIO, DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO,
-        DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS, DEFAULT_FILE_GC_COMPACTION_OLD_DATA_RATIO,
-        DEFAULT_FILE_GC_COMPACTION_TOMBS_RATIO,
+        DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS, DEFAULT_FILE_GC_COMPACTION_RATIO,
     },
     ia::util::IaConfig,
     table::{
@@ -99,26 +98,19 @@ pub struct Options {
     pub compaction_tombs_ratio: f64,
     /// The number threshold of tombstone entries to trigger compaction.
     pub compaction_tombs_count: u64,
-    /// Per-file tombs/entries ratio that triggers a tombstone-driven
+    /// Per-file reclaimable-entries ratio that triggers a file-level GC
     /// compaction. f64 bits in an atomic so online config can update it.
-    file_gc_compaction_tombs_ratio: AtomicU64,
-    /// Per-file old-version-data/size ratio that triggers an old-version-driven
-    /// compaction. f64 bits in an atomic so online config can update it.
-    file_gc_compaction_old_data_ratio: AtomicU64,
+    file_gc_compaction_ratio: AtomicU64,
     /// Skip a per-file-GC candidate when its lower-level overlap exceeds this
     /// multiple of its own size. f64 bits in an atomic so online config can
     /// update it.
     file_gc_compaction_max_overlap_ratio: AtomicU64,
     compaction_old_data_ratio_bits: AtomicU64,
     compaction_old_data_size: AtomicU64,
-    /// Per-node minimum interval (ns) between tombstone-driven file-level GC
-    /// compaction triggers. `0` disables the rate limit. Atomic so online
-    /// config can update it.
-    file_gc_compaction_tombstone_min_interval_ns: AtomicU64,
-    /// Per-node minimum interval (ns) between old-version-driven file-level GC
-    /// compaction triggers. `0` disables the rate limit. Atomic so online
-    /// config can update it.
-    file_gc_compaction_old_version_min_interval_ns: AtomicU64,
+    /// Per-node minimum interval (ns) between file-level GC compaction
+    /// triggers. `0` disables the rate limit. Atomic so online config can
+    /// update it.
+    file_gc_compaction_min_interval_ns: AtomicU64,
 
     pub flow_control: FlowControlOptions,
 
@@ -175,12 +167,7 @@ impl Default for Options {
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
-            file_gc_compaction_tombs_ratio: AtomicU64::new(
-                DEFAULT_FILE_GC_COMPACTION_TOMBS_RATIO.to_bits(),
-            ),
-            file_gc_compaction_old_data_ratio: AtomicU64::new(
-                DEFAULT_FILE_GC_COMPACTION_OLD_DATA_RATIO.to_bits(),
-            ),
+            file_gc_compaction_ratio: AtomicU64::new(DEFAULT_FILE_GC_COMPACTION_RATIO.to_bits()),
             file_gc_compaction_max_overlap_ratio: AtomicU64::new(
                 DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO.to_bits(),
             ),
@@ -188,10 +175,7 @@ impl Default for Options {
                 DEFAULT_COMPACTION_OLD_DATA_RATIO.to_bits(),
             ),
             compaction_old_data_size: AtomicU64::new(DEFAULT_COMPACTION_OLD_DATA_SIZE.0),
-            file_gc_compaction_tombstone_min_interval_ns: AtomicU64::new(
-                Duration::from_secs(DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS).as_nanos() as u64,
-            ),
-            file_gc_compaction_old_version_min_interval_ns: AtomicU64::new(
+            file_gc_compaction_min_interval_ns: AtomicU64::new(
                 Duration::from_secs(DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS).as_nanos() as u64,
             ),
             flow_control: Default::default(),
@@ -242,24 +226,12 @@ impl Options {
         self.compaction_old_data_size.store(size, Ordering::Relaxed);
     }
 
-    pub fn file_gc_compaction_tombs_ratio(&self) -> f64 {
-        f64::from_bits(self.file_gc_compaction_tombs_ratio.load(Ordering::Relaxed))
+    pub fn file_gc_compaction_ratio(&self) -> f64 {
+        f64::from_bits(self.file_gc_compaction_ratio.load(Ordering::Relaxed))
     }
 
-    pub fn set_file_gc_compaction_tombs_ratio(&self, ratio: f64) {
-        self.file_gc_compaction_tombs_ratio
-            .store(ratio.to_bits(), Ordering::Relaxed);
-    }
-
-    pub fn file_gc_compaction_old_data_ratio(&self) -> f64 {
-        f64::from_bits(
-            self.file_gc_compaction_old_data_ratio
-                .load(Ordering::Relaxed),
-        )
-    }
-
-    pub fn set_file_gc_compaction_old_data_ratio(&self, ratio: f64) {
-        self.file_gc_compaction_old_data_ratio
+    pub fn set_file_gc_compaction_ratio(&self, ratio: f64) {
+        self.file_gc_compaction_ratio
             .store(ratio.to_bits(), Ordering::Relaxed);
     }
 
@@ -275,23 +247,13 @@ impl Options {
             .store(ratio.to_bits(), Ordering::Relaxed);
     }
 
-    pub fn file_gc_compaction_tombstone_min_interval_ns(&self) -> u64 {
-        self.file_gc_compaction_tombstone_min_interval_ns
+    pub fn file_gc_compaction_min_interval_ns(&self) -> u64 {
+        self.file_gc_compaction_min_interval_ns
             .load(Ordering::Relaxed)
     }
 
-    pub fn set_file_gc_compaction_tombstone_min_interval_ns(&self, ns: u64) {
-        self.file_gc_compaction_tombstone_min_interval_ns
-            .store(ns, Ordering::Relaxed);
-    }
-
-    pub fn file_gc_compaction_old_version_min_interval_ns(&self) -> u64 {
-        self.file_gc_compaction_old_version_min_interval_ns
-            .load(Ordering::Relaxed)
-    }
-
-    pub fn set_file_gc_compaction_old_version_min_interval_ns(&self, ns: u64) {
-        self.file_gc_compaction_old_version_min_interval_ns
+    pub fn set_file_gc_compaction_min_interval_ns(&self, ns: u64) {
+        self.file_gc_compaction_min_interval_ns
             .store(ns, Ordering::Relaxed);
     }
 }

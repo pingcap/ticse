@@ -432,7 +432,7 @@ fn test_lost_tombstone_issue() {
         cf: 0,
         score: 2.0,
         level: 1,
-        file_driver: None,
+        file_gc: false,
     };
     let mut guard = shard.compaction_priority.write().unwrap();
     *guard = Some(pri);

@@ -586,19 +586,12 @@ lazy_static! {
     ).unwrap();
     pub static ref ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER: IntCounterVec = register_int_counter_vec!(
         "kv_engine_file_gc_compaction_trigger_skip_counter",
-        "Total number of file-level GC (tombstone/old-version) trigger checks that did not fire, by skip reason",
+        "Total number of file-level GC trigger checks that did not fire, by skip reason",
         &["reason"]
     ).unwrap();
-    pub static ref ENGINE_FILE_GC_COMPACTION_TOMBSTONE_RATIO_HISTOGRAM: Histogram = register_histogram!(
-        "kv_engine_file_gc_compaction_tombstone_ratio",
-        "Distribution of file-level tombstone-to-entry ratio at the moment a tombstone-driven L1Plus compaction is triggered",
-        // Anchor at 0.0 to keep resolution if the ratio threshold is
-        // lowered.
-        linear_buckets(0.0, 0.05, 21).unwrap()
-    ).unwrap();
-    pub static ref ENGINE_FILE_GC_COMPACTION_OLD_VERSION_RATIO_HISTOGRAM: Histogram = register_histogram!(
-        "kv_engine_file_gc_compaction_old_version_ratio",
-        "Distribution of file-level old-version-data-to-size ratio at the moment an old-version-driven L1Plus compaction is triggered",
+    pub static ref ENGINE_FILE_GC_COMPACTION_RATIO_HISTOGRAM: Histogram = register_histogram!(
+        "kv_engine_file_gc_compaction_ratio",
+        "Distribution of the file-level reclaimable-entries ratio at the moment a file-level GC compaction is triggered",
         // Anchor at 0.0 to keep resolution if the ratio threshold is
         // lowered.
         linear_buckets(0.0, 0.05, 21).unwrap()

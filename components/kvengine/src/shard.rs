@@ -143,6 +143,17 @@ pub struct Shard {
     pub(crate) lv2plus_entries_write_cf: AtomicU64, // number of entries in WRITE_CF
     pub(crate) lv2plus_data_size: AtomicU64,
     pub(crate) lv2plus_old_data_size: AtomicU64,
+    pub(crate) lv2plus_old_entries: AtomicU64, // number of old-version entries
+
+    // Per-file GC wakeup hint. Min candidate `max_ts` among files passing the
+    // cheap static gates (ratio >= threshold, in shard bound, non-empty);
+    // u64::MAX = none. Lets the high-frequency leader tick skip the WRITE_CF
+    // metadata walk with an O(1) timestamp compare when nothing is GC-ready.
+    pub(crate) file_gc_candidate_min_max_ts: AtomicU64,
+    // Highest gc_safe_point already scanned against the current hint; suppresses
+    // re-walking metadata every tick once matured-but-unpickable. Reset on
+    // refresh.
+    pub(crate) file_gc_scanned_safe_point: AtomicU64,
 
     // Used for gc lock cf files.
     pub(crate) lv1plus_min_lock_file_max_ts: AtomicU64, // the min max_ts of all lock cf sst files.
@@ -321,6 +332,9 @@ impl Shard {
             lv2plus_entries_write_cf: Default::default(),
             lv2plus_data_size: Default::default(),
             lv2plus_old_data_size: Default::default(),
+            lv2plus_old_entries: Default::default(),
+            file_gc_candidate_min_max_ts: AtomicU64::new(u64::MAX),
+            file_gc_scanned_safe_point: AtomicU64::new(0),
             lv1plus_min_lock_file_max_ts: Default::default(),
             lv1_min_max_extra_ts: Default::default(),
             meta_seq: Default::default(),
@@ -835,6 +849,7 @@ impl Shard {
         );
         store_u64(&self.lv2plus_data_size, lv_stats.lv2plus_data_size);
         store_u64(&self.lv2plus_old_data_size, lv_stats.lv2plus_old_data_size);
+        store_u64(&self.lv2plus_old_entries, lv_stats.lv2plus_old_entries);
         store_u64(
             &self.lv1plus_min_lock_file_max_ts,
             lv_stats.lv1plus_min_max_lock_ts,
@@ -854,6 +869,12 @@ impl Shard {
         *self.store_usage_stats.write().unwrap() = store_usage_stats;
 
         data.refresh_for_limiter(&self.tag());
+
+        // Recompute the per-file-GC wakeup hint from the just-stored stats and
+        // the current file layout, so the leader tick can skip its metadata
+        // walk until a candidate matures. Resets the scanned safe point so a
+        // newly visible candidate is picked up immediately.
+        self.refresh_file_gc_candidate_hint(&data);
     }
 
     pub(crate) fn gen_rand_schedule_del_range_time(&self) -> u64 {
@@ -1391,7 +1412,7 @@ impl Shard {
                     cf: cf_with_highest_score,
                     level: level_with_highest_score,
                     score,
-                    file_driver: None,
+                    file_gc: false,
                 }
             };
             Some(max_pri)
@@ -2185,24 +2206,18 @@ impl Shard {
     /// Find a per-file-GC candidate SST in WRITE_CF levels `1..=last_level`,
     /// deepest level first. Returns `(level_number, max_ratio)`, or `None` on
     /// no hit. Gates per file: `max_ts <= gc_safe_point`, reclaimable ratio
-    /// `>= file_gc_ratio_threshold(driver)`, and above the last level overlap
+    /// `>= file_gc_ratio_threshold`, and above the last level overlap
     /// `<= file_gc_compaction_max_overlap_ratio` of its size.
-    pub fn find_file_gc_candidate_level(
-        &self,
-        gc_safe_point: u64,
-        driver: FileGcDriver,
-    ) -> Option<(usize, f64)> {
+    pub fn find_file_gc_candidate_level(&self, gc_safe_point: u64) -> Option<(usize, f64)> {
         let data = self.get_data();
         let scf = data.get_cf(WRITE_CF);
         let last_level = scf.levels.last()?.level;
-        // The lv2+ counter does not cover L1, so a zero counter only narrows
-        // the scan to L1 instead of skipping the tick.
-        let lv2plus_counter = match driver {
-            FileGcDriver::Tombstone => self.lv2plus_tombs.load(Ordering::Relaxed),
-            FileGcDriver::OldVersion => self.lv2plus_old_data_size.load(Ordering::Relaxed),
-        };
+        // The lv2+ counters do not cover L1, so a zero combined counter only
+        // narrows the scan to L1 instead of skipping the tick.
+        let lv2plus_counter = self.lv2plus_tombs.load(Ordering::Relaxed)
+            + self.lv2plus_old_entries.load(Ordering::Relaxed);
         let deepest_scan_level = if lv2plus_counter == 0 { 1 } else { last_level };
-        let ratio_threshold = file_gc_ratio_threshold(&self.opt, driver);
+        let ratio_threshold = file_gc_ratio_threshold(&self.opt);
         let shard_bound = self.data_bound();
         // Deeper levels rarely trigger size-driven compaction, so reclaimable
         // data piles up there; scan deepest first.
@@ -2216,7 +2231,7 @@ impl Shard {
                 if tbl.max_ts > gc_safe_point {
                     continue;
                 }
-                let Some(ratio) = sstable_file_gc_ratio(tbl, driver) else {
+                let Some(ratio) = file_gc_ratio(tbl) else {
                     continue;
                 };
                 if ratio < ratio_threshold {
@@ -2254,12 +2269,7 @@ impl Shard {
 
     /// Set a per-file-GC L1Plus priority if none is set. Returns true if set;
     /// callers should `trigger_compact` only then.
-    pub fn try_set_file_gc_triggered_l1_plus_priority(
-        &self,
-        level: usize,
-        ratio: f64,
-        driver: FileGcDriver,
-    ) -> bool {
+    pub fn try_set_file_gc_triggered_l1_plus_priority(&self, level: usize, ratio: f64) -> bool {
         {
             let mut priority = self.compaction_priority.write().unwrap();
             if priority.is_some() {
@@ -2268,8 +2278,8 @@ impl Shard {
             *priority = Some(CompactionPriority::L1Plus {
                 cf: WRITE_CF as isize,
                 level,
-                score: file_gc_priority_score(ratio, driver),
-                file_driver: Some(driver),
+                score: file_gc_priority_score(ratio),
+                file_gc: true,
             });
         }
         // Log outside the write lock.
@@ -2277,7 +2287,6 @@ impl Shard {
             "{} trigger file-level GC L1Plus",
             self.tag();
             "level" => level,
-            "driver" => ?driver,
             "ratio" => ratio,
         );
         true
@@ -2289,13 +2298,9 @@ impl Shard {
     /// lots of L1 data: little scan benefit for a large compaction. Unconverted
     /// L0s never qualify; the picker would bail on them every tick until
     /// conversion finishes.
-    pub fn find_file_gc_candidate_l0(
-        &self,
-        gc_safe_point: u64,
-        driver: FileGcDriver,
-    ) -> Option<(u64, f64)> {
+    pub fn find_file_gc_candidate_l0(&self, gc_safe_point: u64) -> Option<(u64, f64)> {
         let data = self.get_data();
-        let ratio_threshold = file_gc_ratio_threshold(&self.opt, driver);
+        let ratio_threshold = file_gc_ratio_threshold(&self.opt);
         let l1_tables = &data.get_cf(WRITE_CF).get_level(1).tables;
         let shard_bound = self.data_bound();
         let mut best: Option<(u64, f64)> = None;
@@ -2316,7 +2321,7 @@ impl Shard {
             if l0.max_ts() > gc_safe_point {
                 continue;
             }
-            let Some(ratio) = l0_file_gc_ratio(l0, driver) else {
+            let Some(ratio) = l0_file_gc_ratio(l0) else {
                 continue;
             };
             if ratio < ratio_threshold {
@@ -2341,31 +2346,103 @@ impl Shard {
     }
 
     /// L0 counterpart of `try_set_file_gc_triggered_l1_plus_priority`,
-    /// carrying the candidate file's ID and driver for the picker.
-    pub fn try_set_file_gc_triggered_l0_priority(
-        &self,
-        candidate_id: u64,
-        ratio: f64,
-        driver: FileGcDriver,
-    ) -> bool {
+    /// carrying the candidate file's ID for the picker.
+    pub fn try_set_file_gc_triggered_l0_priority(&self, candidate_id: u64, ratio: f64) -> bool {
         {
             let mut priority = self.compaction_priority.write().unwrap();
             if priority.is_some() {
                 return false;
             }
             *priority = Some(CompactionPriority::L0 {
-                score: file_gc_priority_score(ratio, driver),
-                file_candidate: Some((candidate_id, driver)),
+                score: file_gc_priority_score(ratio),
+                file_candidate: Some(candidate_id),
             });
         }
         info!(
             "{} trigger file-level GC L0 compaction",
             self.tag();
             "candidate_id" => candidate_id,
-            "driver" => ?driver,
             "ratio" => ratio,
         );
         true
+    }
+
+    /// The per-file-GC wakeup hint: the min candidate `max_ts` among files
+    /// passing the cheap static gates, or `u64::MAX` when none.
+    pub fn file_gc_candidate_min_max_ts(&self) -> u64 {
+        self.file_gc_candidate_min_max_ts.load(Ordering::Relaxed)
+    }
+
+    /// The highest gc_safe_point already scanned against the current hint.
+    pub fn file_gc_scanned_safe_point(&self) -> u64 {
+        self.file_gc_scanned_safe_point.load(Ordering::Relaxed)
+    }
+
+    /// Record that the candidate scan ran at `gc_safe_point` and found nothing
+    /// pickable, so the tick can skip re-walking until the safe point advances
+    /// or the next refresh resets it.
+    pub fn set_file_gc_scanned_safe_point(&self, gc_safe_point: u64) {
+        self.file_gc_scanned_safe_point
+            .store(gc_safe_point, Ordering::Relaxed);
+    }
+
+    /// Recompute the per-file-GC wakeup hint: the min `max_ts` over WRITE_CF
+    /// files passing the cheap static gates (ratio, shard bound, non-empty, and
+    /// for L0 already converted). It omits the expensive overlap gate and the
+    /// `max_ts <= gc_safe_point` gate, so the hint can only wake the tick
+    /// EARLIER than a real trigger, never suppress one. Stores `u64::MAX` when
+    /// nothing qualifies and resets the scanned safe point so a newly visible
+    /// candidate is picked up next tick.
+    fn refresh_file_gc_candidate_hint(&self, data: &ShardData) {
+        let ratio_threshold = file_gc_ratio_threshold(&self.opt);
+        let shard_bound = self.data_bound();
+        let mut min_max_ts = u64::MAX;
+
+        let scf = data.get_cf(WRITE_CF);
+        if let Some(last_level) = scf.levels.last().map(|lh| lh.level) {
+            // Mirror find_file_gc_candidate_level's narrowing: scan L2+ only
+            // when the lv2+ counters show reclaimable data there.
+            let lv2plus_counter = self.lv2plus_tombs.load(Ordering::Relaxed)
+                + self.lv2plus_old_entries.load(Ordering::Relaxed);
+            let deepest_scan_level = if lv2plus_counter == 0 { 1 } else { last_level };
+            for target_level in 1..=deepest_scan_level {
+                for tbl in scf.get_level(target_level).tables.iter() {
+                    if !shard_bound.contains_bound(tbl.data_bound()) || tbl.size() == 0 {
+                        continue;
+                    }
+                    let Some(ratio) = file_gc_ratio(tbl) else {
+                        continue;
+                    };
+                    if ratio >= ratio_threshold {
+                        min_max_ts = min_max_ts.min(tbl.max_ts);
+                    }
+                }
+            }
+        }
+
+        for l0 in &data.l0_tbls {
+            if !shard_bound.contains_bound(l0.data_bound()) || l0.size() == 0 {
+                continue;
+            }
+            if data
+                .col_levels
+                .unconverted_l0s
+                .iter()
+                .any(|u| u.id() == l0.id())
+            {
+                continue;
+            }
+            let Some(ratio) = l0_file_gc_ratio(l0) else {
+                continue;
+            };
+            if ratio >= ratio_threshold {
+                min_max_ts = min_max_ts.min(l0.max_ts());
+            }
+        }
+
+        self.file_gc_candidate_min_max_ts
+            .store(min_max_ts, Ordering::Relaxed);
+        self.file_gc_scanned_safe_point.store(0, Ordering::Relaxed);
     }
 
     fn check_need_gc_lock_file(&self, safe_ts: u64) -> bool {
@@ -3390,6 +3467,7 @@ impl ShardDataCore {
                         stats.lv2plus_entries_write_cf += tbl.entries as u64 / 2;
                         stats.lv2plus_data_size += tbl.size() / 2;
                         stats.lv2plus_old_data_size += tbl.old_data_size() / 2;
+                        stats.lv2plus_old_entries += tbl.old_entries as u64 / 2;
                     }
                 }
             } else {
@@ -3404,6 +3482,7 @@ impl ShardDataCore {
                         stats.lv2plus_entries_write_cf += tbl.entries as u64;
                         stats.lv2plus_data_size += tbl.size();
                         stats.lv2plus_old_data_size += tbl.old_data_size();
+                        stats.lv2plus_old_entries += tbl.old_entries as u64;
                     }
                 } else if cf == LOCK_CF {
                     let max_lock_ts = tbl.get_max_lock_ts();
