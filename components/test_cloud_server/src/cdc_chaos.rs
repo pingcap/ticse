@@ -2,7 +2,9 @@
 // Modifications Copyright 2026 PingCAP, Inc.
 
 use std::{
+    any::Any,
     cmp,
+    marker::PhantomData,
     ops::Range,
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
@@ -31,7 +33,7 @@ pub struct CdcChangefeedRef {
 
 /// Token returned by the random test after it stops one TiKV node.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ActiveTikvChaos {
+pub struct ActivatedTikvChaos {
     pub node_id: u16,
 }
 
@@ -46,8 +48,8 @@ pub struct CdcChaosConfig {
     pub downstream_healthy_timeout: Duration,
     pub changefeed_state_timeout: Duration,
     pub capture_count_timeout: Duration,
-    pub active_chaos_duration_range: Range<Duration>,
-    pub max_active_chaos_per_wave: usize,
+    pub activated_chaos_duration_range: Range<Duration>,
+    pub max_activated_chaos_per_wave: usize,
 }
 
 impl Default for CdcChaosConfig {
@@ -61,8 +63,8 @@ impl Default for CdcChaosConfig {
             downstream_healthy_timeout: Duration::from_secs(60),
             changefeed_state_timeout: Duration::from_secs(60),
             capture_count_timeout: Duration::from_secs(60),
-            active_chaos_duration_range: Duration::from_secs(3)..Duration::from_secs(17),
-            max_active_chaos_per_wave: 2,
+            activated_chaos_duration_range: Duration::from_secs(3)..Duration::from_secs(17),
+            max_activated_chaos_per_wave: 2,
         }
     }
 }
@@ -79,20 +81,20 @@ impl CdcChaosConfig {
             "max_actions_per_wave must be >= 1"
         );
         assert!(
-            self.max_active_chaos_per_wave >= 1,
-            "max_active_chaos_per_wave must be >= 1"
+            self.max_activated_chaos_per_wave >= 1,
+            "max_activated_chaos_per_wave must be >= 1"
         );
         assert!(
-            self.max_active_chaos_per_wave <= self.max_actions_per_wave,
-            "max_active_chaos_per_wave must be <= max_actions_per_wave"
+            self.max_activated_chaos_per_wave <= self.max_actions_per_wave,
+            "max_activated_chaos_per_wave must be <= max_actions_per_wave"
         );
         assert!(
             self.wave_interval_range.start < self.wave_interval_range.end,
             "wave_interval_range must be non-empty"
         );
         assert!(
-            self.active_chaos_duration_range.start < self.active_chaos_duration_range.end,
-            "active_chaos_duration_range must be non-empty"
+            self.activated_chaos_duration_range.start < self.activated_chaos_duration_range.end,
+            "activated_chaos_duration_range must be non-empty"
         );
     }
 }
@@ -118,13 +120,68 @@ pub struct CdcChaosContext<'a> {
     pub client: &'a ClusterClient,
     pub changefeeds: &'a [CdcChangefeedRef],
     pub sync_differs: &'a [SyncDiffer],
-    pub start_tikv_chaos: &'a mut dyn FnMut(Duration) -> Option<ActiveTikvChaos>,
-    pub restore_tikv_chaos: &'a mut dyn FnMut(ActiveTikvChaos),
+    pub start_tikv_chaos: &'a mut dyn FnMut(Duration) -> Option<ActivatedTikvChaos>,
+    pub restore_tikv_chaos: &'a mut dyn FnMut(ActivatedTikvChaos),
     pub remaining_workload_time: Duration,
 }
 
+/// Execution context passed to one concrete CDC chaos action.
+pub struct CdcChaosActionContext<'a, 'ctx> {
+    wave: usize,
+    ctx: &'a mut CdcChaosContext<'ctx>,
+    sync_guard: &'a mut SyncDiffBoundary,
+    remaining: Duration,
+}
+
+/// Pluggable CDC chaos action used by [`CdcChaosController`].
+pub trait CdcChaos: std::fmt::Debug + Sync {
+    /// Stable action name used in logs.
+    fn name(&self) -> &'static str;
+
+    /// Returns whether this action can currently run.
+    fn is_eligible(&self, runtime: &CdcChaosRuntime) -> bool;
+
+    /// Returns whether this action has a start phase and a later restore phase.
+    fn is_activated_chaos(&self) -> bool {
+        false
+    }
+
+    /// Activates this chaos. Returning state schedules a later
+    /// [`Self::deactivate`].
+    fn activate(
+        &'static self,
+        runtime: &mut CdcChaosRuntime,
+        ctx: &mut CdcChaosActionContext<'_, '_>,
+    ) -> Option<Box<dyn Any>>;
+
+    /// Restores this chaos from state returned by [`Self::activate`].
+    fn deactivate(
+        &'static self,
+        _runtime: &mut CdcChaosRuntime,
+        _state: Box<dyn Any>,
+        _started_at: Instant,
+        _restore_deadline: Instant,
+        _ctx: &mut CdcChaosActionContext<'_, '_>,
+    ) {
+        panic!("{} does not support CDC chaos deactivation", self.name());
+    }
+}
+
+/// Provides the chaos candidates used by a controller.
+pub trait CdcChaosCandidateSet {
+    /// Returns all chaos candidates considered by each wave.
+    fn candidates() -> Vec<&'static dyn CdcChaos>;
+}
+
 /// Owns CDC-side processes and runs reusable CDC chaos waves.
-pub struct CdcChaosController {
+pub struct CdcChaosController<C: CdcChaosCandidateSet = DefaultCdcChaosCandidates> {
+    runtime: CdcChaosRuntime,
+    activated: Vec<ActivatedChaos>,
+    chaos_marker: PhantomData<C>,
+}
+
+/// Shared mutable CDC chaos runtime state.
+pub struct CdcChaosRuntime {
     config: CdcChaosConfig,
     cdc_bin: String,
     pd_endpoints: Vec<String>,
@@ -135,13 +192,40 @@ pub struct CdcChaosController {
     active_api_index: usize,
     instances: Vec<CdcInstance>,
     downstream: RestartableLocalTidb,
-    active: Vec<ActiveChaos>,
     stats: CdcChaosStats,
 }
 
 impl CdcChaosController {
     /// Starts the downstream TiDB and the initial TiCDC process set.
     pub fn start(
+        runtime: &Runtime,
+        config: CdcChaosConfig,
+        downstream_bin: PathBuf,
+        downstream_data_dir: PathBuf,
+        artifact_dir: PathBuf,
+        cdc_bin: String,
+        pd_endpoints: Vec<String>,
+        log_level: String,
+        cdc_config: CdcServerConfig,
+    ) -> Self {
+        Self::start_with_chaos(
+            runtime,
+            config,
+            downstream_bin,
+            downstream_data_dir,
+            artifact_dir,
+            cdc_bin,
+            pd_endpoints,
+            log_level,
+            cdc_config,
+        )
+    }
+}
+
+impl<C: CdcChaosCandidateSet> CdcChaosController<C> {
+    /// Starts the downstream TiDB and the initial TiCDC process set for a
+    /// custom chaos action type.
+    pub fn start_with_chaos(
         runtime: &Runtime,
         config: CdcChaosConfig,
         downstream_bin: PathBuf,
@@ -171,35 +255,38 @@ impl CdcChaosController {
         );
         runtime.block_on(first.server.wait_healthy());
         Self {
-            config,
-            cdc_bin,
-            pd_endpoints,
-            log_level,
-            cdc_config,
-            artifact_dir,
-            next_instance_id: 1,
-            active_api_index: 0,
-            instances: vec![first],
-            downstream,
-            active: Vec::new(),
-            stats: CdcChaosStats::default(),
+            runtime: CdcChaosRuntime {
+                config,
+                cdc_bin,
+                pd_endpoints,
+                log_level,
+                cdc_config,
+                artifact_dir,
+                next_instance_id: 1,
+                active_api_index: 0,
+                instances: vec![first],
+                downstream,
+                stats: CdcChaosStats::default(),
+            },
+            activated: Vec::new(),
+            chaos_marker: PhantomData,
         }
     }
 
     /// Creates a TiCDC OpenAPI helper from the current active API endpoint.
     pub fn cdc_cli(&self, keyspace_name: String) -> CdcCli {
-        self.active_server().cdc_cli(keyspace_name)
+        self.runtime.active_server().cdc_cli(keyspace_name)
     }
 
     /// Returns downstream connection parameters, preserving the original sink
     /// port.
     pub fn downstream_conn_params(&self) -> ConnParams {
-        self.downstream.conn_params()
+        self.runtime.downstream.conn_params()
     }
 
     /// Returns a copy of current CDC chaos counters.
     pub fn stats(&self) -> CdcChaosStats {
-        self.stats.clone()
+        self.runtime.stats.clone()
     }
 
     /// Runs one bounded random chaos wave.
@@ -207,290 +294,159 @@ impl CdcChaosController {
         if ctx.remaining_workload_time.is_zero() {
             return;
         }
-        let wave = self.stats.wave_count + 1;
+        let wave = self.runtime.stats.wave_count + 1;
         let wave_start = Instant::now();
         let delay = cmp::min(
-            random_duration(&self.config.wave_interval_range),
+            random_duration(&self.runtime.config.wave_interval_range),
             ctx.remaining_workload_time,
         );
         thread::sleep(delay);
         let remaining = ctx.remaining_workload_time.saturating_sub(delay);
         if remaining.is_zero() {
-            self.stats.wave_count += 1;
+            self.runtime.stats.wave_count += 1;
             info!("cdc chaos wave no-op"; "wave" => wave, "reason" => "no remaining workload time");
             return;
         }
 
         let selected = self.select_actions();
         if selected.is_empty() {
-            self.stats.wave_count += 1;
+            self.runtime.stats.wave_count += 1;
             info!("cdc chaos wave no-op"; "wave" => wave, "reason" => "no eligible action");
             return;
         }
-        info!("cdc chaos wave start"; "wave" => wave, "actions" => ?selected, "cdc_instance_count" => self.instances.len(), "keyspace_count" => ctx.changefeeds.len());
+        let selected_names = selected
+            .iter()
+            .map(|action| action.name())
+            .collect::<Vec<_>>();
+        info!("cdc chaos wave start"; "wave" => wave, "actions" => ?selected_names, "cdc_instance_count" => self.runtime.instances.len(), "keyspace_count" => ctx.changefeeds.len());
 
-        let has_active = selected.iter().any(|action| action.is_two_phase());
+        let has_activated = selected.iter().any(|action| action.is_activated_chaos());
         let mut sync_guard = SyncDiffBoundary::new();
-        if has_active {
+        if has_activated {
             sync_guard.suppress(ctx.runtime, ctx.sync_differs);
         }
 
         for action in selected {
-            self.run_action(wave, action, &mut ctx, &mut sync_guard, remaining);
+            self.activate_chaos(wave, action, &mut ctx, &mut sync_guard, remaining);
         }
 
-        if !self.active.is_empty() {
-            let active_duration = cmp::min(
-                random_duration(&self.config.active_chaos_duration_range),
+        if !self.activated.is_empty() {
+            let activated_duration = cmp::min(
+                random_duration(&self.runtime.config.activated_chaos_duration_range),
                 remaining,
             );
-            thread::sleep(active_duration);
-            self.restore_active(wave, &mut ctx, &mut sync_guard);
+            thread::sleep(activated_duration);
+            self.restore_activated(wave, &mut ctx, &mut sync_guard, remaining);
         }
         sync_guard.release(ctx.runtime, ctx.sync_differs);
-        self.stats.wave_count += 1;
-        info!("cdc chaos wave finished"; "wave" => wave, "duration" => ?wave_start.elapsed(), "stats" => ?self.stats);
+        self.runtime.stats.wave_count += 1;
+        info!("cdc chaos wave finished"; "wave" => wave, "duration" => ?wave_start.elapsed(), "stats" => ?self.runtime.stats);
     }
 
     /// Stops all owned TiCDC instances and the downstream TiDB process.
     pub fn stop(mut self) {
         assert!(
-            self.active.is_empty(),
-            "CDC chaos still has active entries during stop: {:?}",
-            self.active
+            self.activated.is_empty(),
+            "CDC chaos still has activated entries during stop: {:?}",
+            self.activated
         );
-        for instance in self.instances.drain(..) {
+        for instance in self.runtime.instances.drain(..) {
             instance.server.stop();
         }
-        self.downstream.stop();
+        self.runtime.downstream.stop();
     }
 
-    fn run_action(
+    fn activate_chaos(
         &mut self,
         wave: usize,
-        action: CdcChaosAction,
+        chaos: &'static dyn CdcChaos,
         ctx: &mut CdcChaosContext<'_>,
         sync_guard: &mut SyncDiffBoundary,
         remaining: Duration,
     ) {
-        match action {
-            CdcChaosAction::TikvStopStart => self.start_tikv_two_phase(wave, ctx, remaining),
-            CdcChaosAction::ChangefeedPauseResume => {
-                self.start_changefeed_two_phase(wave, ctx, remaining)
-            }
-            CdcChaosAction::CdcScaleOut => self.scale_out_cdc(wave, ctx.runtime),
-            CdcChaosAction::CdcScaleIn => self.scale_in_cdc(wave, ctx.runtime),
-            CdcChaosAction::CdcGracefulRestart => self.restart_cdc(wave, ctx, sync_guard, false),
-            CdcChaosAction::CdcBruteRestart => self.restart_cdc(wave, ctx, sync_guard, true),
-            CdcChaosAction::DownstreamTidbRestart => self.restart_downstream(wave, ctx, sync_guard),
-        }
-    }
-
-    fn start_tikv_two_phase(
-        &mut self,
-        wave: usize,
-        ctx: &mut CdcChaosContext<'_>,
-        remaining: Duration,
-    ) {
-        if self.active.len() >= self.config.max_active_chaos_per_wave {
-            return;
-        }
-        info!("cdc chaos phase start"; "wave" => wave, "action" => "tikv_stop_start", "phase" => "chaos_start");
-        let Some(token) = (ctx.start_tikv_chaos)(remaining) else {
-            info!("cdc chaos action skipped"; "wave" => wave, "action" => "tikv_stop_start");
-            return;
+        let mut action_ctx = CdcChaosActionContext {
+            wave,
+            ctx,
+            sync_guard,
+            remaining,
         };
-        let restore_deadline = Instant::now() + remaining;
-        self.active.push(ActiveChaos::TikvNodeStopped {
-            token,
-            started_at: Instant::now(),
-            restore_deadline,
-        });
-    }
-
-    fn start_changefeed_two_phase(
-        &mut self,
-        wave: usize,
-        ctx: &mut CdcChaosContext<'_>,
-        remaining: Duration,
-    ) {
-        if ctx.changefeeds.is_empty() || self.active.len() >= self.config.max_active_chaos_per_wave
-        {
-            return;
-        }
-        info!("cdc chaos phase start"; "wave" => wave, "action" => "changefeed_pause_resume", "phase" => "chaos_start", "changefeed_count" => ctx.changefeeds.len());
-        for changefeed in ctx.changefeeds {
-            let cli = self.cdc_cli(changefeed.keyspace_name.clone());
-            ctx.runtime.block_on(async {
-                cli.pause_changefeed(&changefeed.changefeed_id).await;
-                cli.wait_changefeed_stopped(&changefeed.changefeed_id).await;
+        if let Some(state) = chaos.activate(&mut self.runtime, &mut action_ctx) {
+            self.activated.push(ActivatedChaos {
+                chaos,
+                state,
+                started_at: Instant::now(),
+                restore_deadline: Instant::now() + remaining,
             });
         }
-        self.active.push(ActiveChaos::ChangefeedsPaused {
-            changefeeds: ctx.changefeeds.to_vec(),
-            started_at: Instant::now(),
-            restore_deadline: Instant::now() + remaining,
-        });
     }
 
-    fn restore_active(
+    fn restore_activated(
         &mut self,
         wave: usize,
         ctx: &mut CdcChaosContext<'_>,
         sync_guard: &mut SyncDiffBoundary,
+        remaining: Duration,
     ) {
-        let active = std::mem::take(&mut self.active);
-        for entry in active {
-            match entry {
-                ActiveChaos::TikvNodeStopped {
-                    token,
-                    started_at,
-                    restore_deadline,
-                } => {
-                    info!("cdc chaos phase start"; "wave" => wave, "action" => "tikv_stop_start", "phase" => "restore", "target" => token.node_id, "active_for" => ?started_at.elapsed(), "restore_deadline" => ?restore_deadline);
-                    (ctx.restore_tikv_chaos)(token);
-                    let resume_ts = ctx.client.get_ts().into_inner();
-                    sync_guard.record_boundary(resume_ts);
-                    self.stats.tikv_restart_count += 1;
-                    self.stats.tikv_two_phase_count += 1;
-                    info!("cdc chaos phase finished"; "wave" => wave, "action" => "tikv_stop_start", "phase" => "restore", "target" => token.node_id, "counter" => self.stats.tikv_two_phase_count);
+        let activated = std::mem::take(&mut self.activated);
+        for entry in activated {
+            let mut action_ctx = CdcChaosActionContext {
+                wave,
+                ctx,
+                sync_guard,
+                remaining,
+            };
+            entry.chaos.deactivate(
+                &mut self.runtime,
+                entry.state,
+                entry.started_at,
+                entry.restore_deadline,
+                &mut action_ctx,
+            );
+        }
+    }
+
+    fn select_actions(&self) -> Vec<&'static dyn CdcChaos> {
+        let mut eligible = self.eligible_actions();
+        if eligible.is_empty() {
+            return eligible;
+        }
+        let max = cmp::min(self.runtime.config.max_actions_per_wave, eligible.len());
+        let count = rand::thread_rng().gen_range(1..=max);
+        eligible.shuffle(&mut rand::thread_rng());
+        eligible.truncate(count);
+        if eligible
+            .iter()
+            .filter(|action| action.is_activated_chaos())
+            .count()
+            > self.runtime.config.max_activated_chaos_per_wave
+        {
+            let mut activated_seen = 0;
+            eligible.retain(|action| {
+                if !action.is_activated_chaos() {
+                    return true;
                 }
-                ActiveChaos::ChangefeedsPaused {
-                    changefeeds,
-                    started_at,
-                    restore_deadline,
-                } => {
-                    let resume_ts = ctx.client.get_ts().into_inner();
-                    sync_guard.record_boundary(resume_ts);
-                    info!("cdc chaos phase start"; "wave" => wave, "action" => "changefeed_pause_resume", "phase" => "restore", "resume_ts" => resume_ts, "active_for" => ?started_at.elapsed(), "restore_deadline" => ?restore_deadline);
-                    for changefeed in &changefeeds {
-                        let cli = self.cdc_cli(changefeed.keyspace_name.clone());
-                        ctx.runtime.block_on(async {
-                            cli.resume_changefeed(&changefeed.changefeed_id).await;
-                            cli.wait_changefeed_normal_pending_or_warning(
-                                &changefeed.changefeed_id,
-                            )
-                            .await;
-                            cli.wait_changefeed_normal(&changefeed.changefeed_id).await;
-                        });
-                    }
-                    self.stats.changefeed_pause_resume_count += 1;
-                    self.stats.changefeed_two_phase_count += 1;
-                    info!("cdc chaos phase finished"; "wave" => wave, "action" => "changefeed_pause_resume", "phase" => "restore", "counter" => self.stats.changefeed_two_phase_count);
-                }
-            }
+                activated_seen += 1;
+                activated_seen <= self.runtime.config.max_activated_chaos_per_wave
+            });
         }
+        eligible
     }
 
-    fn scale_out_cdc(&mut self, wave: usize, runtime: &Runtime) {
-        if self.instances.len() >= self.config.max_cdc_servers {
-            return;
-        }
-        let id = self.next_instance_id;
-        self.next_instance_id += 1;
-        info!("cdc chaos action start"; "wave" => wave, "action" => "cdc_scale_out", "count" => self.instances.len());
-        let instance = CdcInstance::start(
-            id,
-            &self.artifact_dir,
-            &self.cdc_bin,
-            &self.pd_endpoints,
-            &self.log_level,
-            &self.cdc_config,
-        );
-        runtime.block_on(instance.server.wait_healthy());
-        self.instances.push(instance);
-        runtime.block_on(
-            self.active_server()
-                .wait_capture_count(self.instances.len(), self.config.capture_count_timeout),
-        );
-        self.stats.cdc_scale_out_count += 1;
-        info!("cdc chaos action finished"; "wave" => wave, "action" => "cdc_scale_out", "counter" => self.stats.cdc_scale_out_count);
+    fn eligible_actions(&self) -> Vec<&'static dyn CdcChaos> {
+        C::candidates()
+            .into_iter()
+            .filter(|action| action.is_eligible(&self.runtime))
+            .collect()
+    }
+}
+
+impl CdcChaosRuntime {
+    fn active_server(&self) -> &CdcServer {
+        &self.instances[self.active_api_index].server
     }
 
-    fn scale_in_cdc(&mut self, wave: usize, runtime: &Runtime) {
-        if self.instances.len() <= self.config.min_cdc_servers {
-            return;
-        }
-        let mut rng = rand::thread_rng();
-        let index = rng.gen_range(0..self.instances.len());
-        info!("cdc chaos action start"; "wave" => wave, "action" => "cdc_scale_in", "target" => self.instances[index].id, "count" => self.instances.len());
-        let removed = self.instances.swap_remove(index);
-        if self.active_api_index == index || self.active_api_index >= self.instances.len() {
-            self.active_api_index = 0;
-        }
-        removed.server.stop();
-        runtime.block_on(
-            self.active_server()
-                .wait_capture_count(self.instances.len(), self.config.capture_count_timeout),
-        );
-        self.stats.cdc_scale_in_count += 1;
-        info!("cdc chaos action finished"; "wave" => wave, "action" => "cdc_scale_in", "counter" => self.stats.cdc_scale_in_count);
-    }
-
-    fn restart_cdc(
-        &mut self,
-        wave: usize,
-        ctx: &CdcChaosContext<'_>,
-        sync_guard: &mut SyncDiffBoundary,
-        brute: bool,
-    ) {
-        let mut rng = rand::thread_rng();
-        let index = rng.gen_range(0..self.instances.len());
-        let action = if brute {
-            "cdc_brute_restart"
-        } else {
-            "cdc_graceful_restart"
-        };
-        info!("cdc chaos action start"; "wave" => wave, "action" => action, "target" => self.instances[index].id);
-        let mut boundary_ts = None;
-        let server = &self.instances[index].server;
-        let on_stopped = || {
-            let resume_ts = ctx.client.get_ts().into_inner();
-            boundary_ts = Some(resume_ts);
-            if !sync_guard.is_suppressed() {
-                skip_all(ctx.runtime, ctx.sync_differs, resume_ts);
-            }
-        };
-        if brute {
-            server.restart_brutally_with_boundary(on_stopped);
-        } else {
-            server.restart_gracefully_with_boundary(on_stopped);
-        }
-        if let Some(ts) = boundary_ts {
-            sync_guard.record_boundary(ts);
-        }
-        ctx.runtime.block_on(server.wait_healthy());
-        self.wait_changefeeds_normal(ctx);
-        if brute {
-            self.stats.cdc_brute_restart_count += 1;
-            info!("cdc chaos action finished"; "wave" => wave, "action" => action, "counter" => self.stats.cdc_brute_restart_count);
-        } else {
-            self.stats.cdc_graceful_restart_count += 1;
-            info!("cdc chaos action finished"; "wave" => wave, "action" => action, "counter" => self.stats.cdc_graceful_restart_count);
-        }
-    }
-
-    fn restart_downstream(
-        &mut self,
-        wave: usize,
-        ctx: &CdcChaosContext<'_>,
-        sync_guard: &mut SyncDiffBoundary,
-    ) {
-        info!("cdc chaos action start"; "wave" => wave, "action" => "downstream_tidb_restart");
-        let mut boundary_ts = None;
-        self.downstream.restart(ctx.runtime, || {
-            let resume_ts = ctx.client.get_ts().into_inner();
-            boundary_ts = Some(resume_ts);
-            if !sync_guard.is_suppressed() {
-                skip_all(ctx.runtime, ctx.sync_differs, resume_ts);
-            }
-        });
-        if let Some(ts) = boundary_ts {
-            sync_guard.record_boundary(ts);
-        }
-        self.wait_changefeeds_normal(ctx);
-        self.stats.downstream_tidb_restart_count += 1;
-        info!("cdc chaos action finished"; "wave" => wave, "action" => "downstream_tidb_restart", "counter" => self.stats.downstream_tidb_restart_count);
+    fn cdc_cli(&self, keyspace_name: String) -> CdcCli {
+        self.active_server().cdc_cli(keyspace_name)
     }
 
     fn wait_changefeeds_normal(&self, ctx: &CdcChaosContext<'_>) {
@@ -499,54 +455,6 @@ impl CdcChaosController {
             ctx.runtime
                 .block_on(cli.wait_changefeed_normal(&changefeed.changefeed_id));
         }
-    }
-
-    fn select_actions(&self) -> Vec<CdcChaosAction> {
-        let mut eligible = self.eligible_actions();
-        if eligible.is_empty() {
-            return eligible;
-        }
-        let max = cmp::min(self.config.max_actions_per_wave, eligible.len());
-        let count = rand::thread_rng().gen_range(1..=max);
-        eligible.shuffle(&mut rand::thread_rng());
-        eligible.truncate(count);
-        if eligible
-            .iter()
-            .filter(|action| action.is_two_phase())
-            .count()
-            > self.config.max_active_chaos_per_wave
-        {
-            let mut active_seen = 0;
-            eligible.retain(|action| {
-                if !action.is_two_phase() {
-                    return true;
-                }
-                active_seen += 1;
-                active_seen <= self.config.max_active_chaos_per_wave
-            });
-        }
-        eligible
-    }
-
-    fn eligible_actions(&self) -> Vec<CdcChaosAction> {
-        let mut actions = vec![
-            CdcChaosAction::TikvStopStart,
-            CdcChaosAction::CdcGracefulRestart,
-            CdcChaosAction::CdcBruteRestart,
-            CdcChaosAction::DownstreamTidbRestart,
-            CdcChaosAction::ChangefeedPauseResume,
-        ];
-        if self.instances.len() < self.config.max_cdc_servers {
-            actions.push(CdcChaosAction::CdcScaleOut);
-        }
-        if self.instances.len() > self.config.min_cdc_servers {
-            actions.push(CdcChaosAction::CdcScaleIn);
-        }
-        actions
-    }
-
-    fn active_server(&self) -> &CdcServer {
-        &self.instances[self.active_api_index].server
     }
 }
 
@@ -705,34 +613,346 @@ impl RestartableLocalTidb {
     }
 }
 
+struct ActivatedChaos {
+    chaos: &'static dyn CdcChaos,
+    state: Box<dyn Any>,
+    started_at: Instant,
+    restore_deadline: Instant,
+}
+
+impl std::fmt::Debug for ActivatedChaos {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActivatedChaos")
+            .field("chaos", &self.chaos.name())
+            .field("started_at", &self.started_at)
+            .field("restore_deadline", &self.restore_deadline)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Default mixed CDC chaos candidate set used by random CDC tests.
 #[derive(Debug)]
-enum ActiveChaos {
-    TikvNodeStopped {
-        token: ActiveTikvChaos,
-        started_at: Instant,
-        restore_deadline: Instant,
-    },
-    ChangefeedsPaused {
-        changefeeds: Vec<CdcChangefeedRef>,
-        started_at: Instant,
-        restore_deadline: Instant,
-    },
+pub struct DefaultCdcChaosCandidates;
+
+impl CdcChaosCandidateSet for DefaultCdcChaosCandidates {
+    fn candidates() -> Vec<&'static dyn CdcChaos> {
+        vec![
+            &*RESTART_TIKV,
+            &*RESTART_CDC_GRACEFULLY,
+            &*RESTART_CDC_BRUTALLY,
+            &*RESTART_DOWNSTREAM,
+            &*PAUSE_RESUME_CHANGEFEED,
+            &*SCALE_OUT_CDC,
+            &*SCALE_IN_CDC,
+        ]
+    }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CdcChaosAction {
-    TikvStopStart,
-    CdcScaleOut,
-    CdcScaleIn,
-    CdcGracefulRestart,
-    CdcBruteRestart,
-    DownstreamTidbRestart,
-    ChangefeedPauseResume,
+lazy_static::lazy_static! {
+    static ref RESTART_TIKV: RestartTikv = RestartTikv;
+    static ref SCALE_OUT_CDC: ScaleOutCdc = ScaleOutCdc;
+    static ref SCALE_IN_CDC: ScaleInCdc = ScaleInCdc;
+    static ref RESTART_CDC_GRACEFULLY: RestartCdc = RestartCdc { brute: false };
+    static ref RESTART_CDC_BRUTALLY: RestartCdc = RestartCdc { brute: true };
+    static ref RESTART_DOWNSTREAM: RestartDownstream = RestartDownstream;
+    static ref PAUSE_RESUME_CHANGEFEED: PauseResumeChangefeed = PauseResumeChangefeed;
 }
 
-impl CdcChaosAction {
-    fn is_two_phase(self) -> bool {
-        matches!(self, Self::TikvStopStart | Self::ChangefeedPauseResume)
+/// Stops one TiKV node and restores it later in the same wave.
+#[derive(Debug)]
+pub struct RestartTikv;
+
+struct RestartTikvState {
+    token: ActivatedTikvChaos,
+}
+
+impl CdcChaos for RestartTikv {
+    fn name(&self) -> &'static str {
+        "tikv_stop_start"
+    }
+
+    fn is_eligible(&self, _runtime: &CdcChaosRuntime) -> bool {
+        true
+    }
+
+    fn is_activated_chaos(&self) -> bool {
+        true
+    }
+
+    fn activate(
+        &'static self,
+        _runtime: &mut CdcChaosRuntime,
+        ctx: &mut CdcChaosActionContext<'_, '_>,
+    ) -> Option<Box<dyn Any>> {
+        info!("cdc chaos phase start"; "wave" => ctx.wave, "action" => self.name(), "phase" => "chaos_start");
+        let Some(token) = (ctx.ctx.start_tikv_chaos)(ctx.remaining) else {
+            info!("cdc chaos action skipped"; "wave" => ctx.wave, "action" => self.name());
+            return None;
+        };
+        Some(Box::new(RestartTikvState { token }))
+    }
+
+    fn deactivate(
+        &'static self,
+        runtime: &mut CdcChaosRuntime,
+        state: Box<dyn Any>,
+        started_at: Instant,
+        restore_deadline: Instant,
+        ctx: &mut CdcChaosActionContext<'_, '_>,
+    ) {
+        let state = *state.downcast::<RestartTikvState>().unwrap();
+        info!("cdc chaos phase start"; "wave" => ctx.wave, "action" => self.name(), "phase" => "restore", "target" => state.token.node_id, "activated_for" => ?started_at.elapsed(), "restore_deadline" => ?restore_deadline);
+        (ctx.ctx.restore_tikv_chaos)(state.token);
+        let resume_ts = ctx.ctx.client.get_ts().into_inner();
+        ctx.sync_guard.record_boundary(resume_ts);
+        runtime.stats.tikv_restart_count += 1;
+        runtime.stats.tikv_two_phase_count += 1;
+        info!("cdc chaos phase finished"; "wave" => ctx.wave, "action" => self.name(), "phase" => "restore", "target" => state.token.node_id, "counter" => runtime.stats.tikv_two_phase_count);
+    }
+}
+
+/// Starts one extra TiCDC process.
+#[derive(Debug)]
+pub struct ScaleOutCdc;
+
+impl CdcChaos for ScaleOutCdc {
+    fn name(&self) -> &'static str {
+        "cdc_scale_out"
+    }
+
+    fn is_eligible(&self, runtime: &CdcChaosRuntime) -> bool {
+        runtime.instances.len() < runtime.config.max_cdc_servers
+    }
+
+    fn activate(
+        &'static self,
+        runtime: &mut CdcChaosRuntime,
+        ctx: &mut CdcChaosActionContext<'_, '_>,
+    ) -> Option<Box<dyn Any>> {
+        let id = runtime.next_instance_id;
+        runtime.next_instance_id += 1;
+        info!("cdc chaos action start"; "wave" => ctx.wave, "action" => self.name(), "count" => runtime.instances.len());
+        let instance = CdcInstance::start(
+            id,
+            &runtime.artifact_dir,
+            &runtime.cdc_bin,
+            &runtime.pd_endpoints,
+            &runtime.log_level,
+            &runtime.cdc_config,
+        );
+        ctx.ctx.runtime.block_on(instance.server.wait_healthy());
+        runtime.instances.push(instance);
+        ctx.ctx
+            .runtime
+            .block_on(runtime.active_server().wait_capture_count(
+                runtime.instances.len(),
+                runtime.config.capture_count_timeout,
+            ));
+        runtime.stats.cdc_scale_out_count += 1;
+        info!("cdc chaos action finished"; "wave" => ctx.wave, "action" => self.name(), "counter" => runtime.stats.cdc_scale_out_count);
+        None
+    }
+}
+
+/// Stops one running TiCDC process.
+#[derive(Debug)]
+pub struct ScaleInCdc;
+
+impl CdcChaos for ScaleInCdc {
+    fn name(&self) -> &'static str {
+        "cdc_scale_in"
+    }
+
+    fn is_eligible(&self, runtime: &CdcChaosRuntime) -> bool {
+        runtime.instances.len() > runtime.config.min_cdc_servers
+    }
+
+    fn activate(
+        &'static self,
+        runtime: &mut CdcChaosRuntime,
+        ctx: &mut CdcChaosActionContext<'_, '_>,
+    ) -> Option<Box<dyn Any>> {
+        let mut rng = rand::thread_rng();
+        let index = rng.gen_range(0..runtime.instances.len());
+        info!("cdc chaos action start"; "wave" => ctx.wave, "action" => self.name(), "target" => runtime.instances[index].id, "count" => runtime.instances.len());
+        let removed = runtime.instances.swap_remove(index);
+        if runtime.active_api_index == index || runtime.active_api_index >= runtime.instances.len()
+        {
+            runtime.active_api_index = 0;
+        }
+        removed.server.stop();
+        ctx.ctx
+            .runtime
+            .block_on(runtime.active_server().wait_capture_count(
+                runtime.instances.len(),
+                runtime.config.capture_count_timeout,
+            ));
+        runtime.stats.cdc_scale_in_count += 1;
+        info!("cdc chaos action finished"; "wave" => ctx.wave, "action" => self.name(), "counter" => runtime.stats.cdc_scale_in_count);
+        None
+    }
+}
+
+/// Restarts one TiCDC process.
+#[derive(Debug)]
+pub struct RestartCdc {
+    brute: bool,
+}
+
+impl CdcChaos for RestartCdc {
+    fn name(&self) -> &'static str {
+        if self.brute {
+            "cdc_brute_restart"
+        } else {
+            "cdc_graceful_restart"
+        }
+    }
+
+    fn is_eligible(&self, _runtime: &CdcChaosRuntime) -> bool {
+        true
+    }
+
+    fn activate(
+        &'static self,
+        runtime: &mut CdcChaosRuntime,
+        ctx: &mut CdcChaosActionContext<'_, '_>,
+    ) -> Option<Box<dyn Any>> {
+        let mut rng = rand::thread_rng();
+        let index = rng.gen_range(0..runtime.instances.len());
+        info!("cdc chaos action start"; "wave" => ctx.wave, "action" => self.name(), "target" => runtime.instances[index].id);
+        let mut boundary_ts = None;
+        let server = &runtime.instances[index].server;
+        let on_stopped = || {
+            let resume_ts = ctx.ctx.client.get_ts().into_inner();
+            boundary_ts = Some(resume_ts);
+            if !ctx.sync_guard.is_suppressed() {
+                skip_all(ctx.ctx.runtime, ctx.ctx.sync_differs, resume_ts);
+            }
+        };
+        if self.brute {
+            server.restart_brutally_with_boundary(on_stopped);
+        } else {
+            server.restart_gracefully_with_boundary(on_stopped);
+        }
+        if let Some(ts) = boundary_ts {
+            ctx.sync_guard.record_boundary(ts);
+        }
+        ctx.ctx.runtime.block_on(server.wait_healthy());
+        runtime.wait_changefeeds_normal(ctx.ctx);
+        if self.brute {
+            runtime.stats.cdc_brute_restart_count += 1;
+            info!("cdc chaos action finished"; "wave" => ctx.wave, "action" => self.name(), "counter" => runtime.stats.cdc_brute_restart_count);
+        } else {
+            runtime.stats.cdc_graceful_restart_count += 1;
+            info!("cdc chaos action finished"; "wave" => ctx.wave, "action" => self.name(), "counter" => runtime.stats.cdc_graceful_restart_count);
+        }
+        None
+    }
+}
+
+/// Restarts the downstream TiDB process while preserving sink ports.
+#[derive(Debug)]
+pub struct RestartDownstream;
+
+impl CdcChaos for RestartDownstream {
+    fn name(&self) -> &'static str {
+        "downstream_tidb_restart"
+    }
+
+    fn is_eligible(&self, _runtime: &CdcChaosRuntime) -> bool {
+        true
+    }
+
+    fn activate(
+        &'static self,
+        runtime: &mut CdcChaosRuntime,
+        ctx: &mut CdcChaosActionContext<'_, '_>,
+    ) -> Option<Box<dyn Any>> {
+        info!("cdc chaos action start"; "wave" => ctx.wave, "action" => self.name());
+        let mut boundary_ts = None;
+        runtime.downstream.restart(ctx.ctx.runtime, || {
+            let resume_ts = ctx.ctx.client.get_ts().into_inner();
+            boundary_ts = Some(resume_ts);
+            if !ctx.sync_guard.is_suppressed() {
+                skip_all(ctx.ctx.runtime, ctx.ctx.sync_differs, resume_ts);
+            }
+        });
+        if let Some(ts) = boundary_ts {
+            ctx.sync_guard.record_boundary(ts);
+        }
+        runtime.wait_changefeeds_normal(ctx.ctx);
+        runtime.stats.downstream_tidb_restart_count += 1;
+        info!("cdc chaos action finished"; "wave" => ctx.wave, "action" => self.name(), "counter" => runtime.stats.downstream_tidb_restart_count);
+        None
+    }
+}
+
+/// Pauses all changefeeds and resumes them later in the same wave.
+#[derive(Debug)]
+pub struct PauseResumeChangefeed;
+
+struct PauseResumeChangefeedState {
+    changefeeds: Vec<CdcChangefeedRef>,
+}
+
+impl CdcChaos for PauseResumeChangefeed {
+    fn name(&self) -> &'static str {
+        "changefeed_pause_resume"
+    }
+
+    fn is_eligible(&self, _runtime: &CdcChaosRuntime) -> bool {
+        true
+    }
+
+    fn is_activated_chaos(&self) -> bool {
+        true
+    }
+
+    fn activate(
+        &'static self,
+        runtime: &mut CdcChaosRuntime,
+        ctx: &mut CdcChaosActionContext<'_, '_>,
+    ) -> Option<Box<dyn Any>> {
+        if ctx.ctx.changefeeds.is_empty() {
+            return None;
+        }
+        info!("cdc chaos phase start"; "wave" => ctx.wave, "action" => self.name(), "phase" => "chaos_start", "changefeed_count" => ctx.ctx.changefeeds.len());
+        for changefeed in ctx.ctx.changefeeds {
+            let cli = runtime.cdc_cli(changefeed.keyspace_name.clone());
+            ctx.ctx.runtime.block_on(async {
+                cli.pause_changefeed(&changefeed.changefeed_id).await;
+                cli.wait_changefeed_stopped(&changefeed.changefeed_id).await;
+            });
+        }
+        Some(Box::new(PauseResumeChangefeedState {
+            changefeeds: ctx.ctx.changefeeds.to_vec(),
+        }))
+    }
+
+    fn deactivate(
+        &'static self,
+        runtime: &mut CdcChaosRuntime,
+        state: Box<dyn Any>,
+        started_at: Instant,
+        restore_deadline: Instant,
+        ctx: &mut CdcChaosActionContext<'_, '_>,
+    ) {
+        let state = *state.downcast::<PauseResumeChangefeedState>().unwrap();
+        let resume_ts = ctx.ctx.client.get_ts().into_inner();
+        ctx.sync_guard.record_boundary(resume_ts);
+        info!("cdc chaos phase start"; "wave" => ctx.wave, "action" => self.name(), "phase" => "restore", "resume_ts" => resume_ts, "activated_for" => ?started_at.elapsed(), "restore_deadline" => ?restore_deadline);
+        for changefeed in &state.changefeeds {
+            let cli = runtime.cdc_cli(changefeed.keyspace_name.clone());
+            ctx.ctx.runtime.block_on(async {
+                cli.resume_changefeed(&changefeed.changefeed_id).await;
+                cli.wait_changefeed_normal_pending_or_warning(&changefeed.changefeed_id)
+                    .await;
+                cli.wait_changefeed_normal(&changefeed.changefeed_id).await;
+            });
+        }
+        runtime.stats.changefeed_pause_resume_count += 1;
+        runtime.stats.changefeed_two_phase_count += 1;
+        info!("cdc chaos phase finished"; "wave" => ctx.wave, "action" => self.name(), "phase" => "restore", "counter" => runtime.stats.changefeed_two_phase_count);
     }
 }
 

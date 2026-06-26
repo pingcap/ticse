@@ -12,7 +12,7 @@ use rand::prelude::SliceRandom;
 use sqlx::ConnectOptions;
 use test_cloud_server::{
     cdc_chaos::{
-        ActiveTikvChaos, CdcChangefeedRef, CdcChaosConfig, CdcChaosContext, CdcChaosController,
+        ActivatedTikvChaos, CdcChangefeedRef, CdcChaosConfig, CdcChaosContext, CdcChaosController,
     },
     keyspace::KeyspaceManager,
     oss::prepare_dfs,
@@ -178,7 +178,7 @@ fn test_random_cdc() {
 
     {
         let cluster_cell = RefCell::new(&mut cluster);
-        let mut start_tikv_chaos = |remaining: Duration| -> Option<ActiveTikvChaos> {
+        let mut start_tikv_chaos = |remaining: Duration| -> Option<ActivatedTikvChaos> {
             if remaining < Duration::from_secs(1) {
                 return None;
             }
@@ -187,12 +187,12 @@ fn test_random_cdc() {
             let node_id = nodes.choose(&mut rand::thread_rng()).copied()?;
             let force_stop = rand::random::<bool>();
             cluster.stop_node_force(node_id, force_stop);
-            Some(ActiveTikvChaos { node_id })
+            Some(ActivatedTikvChaos { node_id })
         };
-        let mut restore_tikv_chaos = |active: ActiveTikvChaos| {
+        let mut restore_tikv_chaos = |activated: ActivatedTikvChaos| {
             cluster_cell
                 .borrow_mut()
-                .start_node(active.node_id, |_, _| {});
+                .start_node(activated.node_id, |_, _| {});
         };
         while start_time.saturating_elapsed() < test_duration {
             let remaining = test_duration.saturating_sub(start_time.saturating_elapsed());
