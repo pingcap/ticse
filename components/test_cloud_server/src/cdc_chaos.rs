@@ -19,7 +19,7 @@ use tokio::runtime::Runtime;
 use crate::{
     client::ClusterClient,
     sync_diff_inspector::SyncDiffer,
-    ticdc::{CdcCli, CdcServer, CdcServerConfig},
+    ticdc::{CdcCli, CdcServerConfig, TicdcCluster},
     tidb::{ConnParams, LocalTidb},
     util::unused_local_port,
 };
@@ -183,14 +183,7 @@ pub struct CdcChaosController<C: CdcChaosCandidateSet = DefaultCdcChaosCandidate
 /// Shared mutable CDC chaos runtime state.
 pub struct CdcChaosRuntime {
     config: CdcChaosConfig,
-    cdc_bin: String,
-    pd_endpoints: Vec<String>,
-    log_level: String,
-    cdc_config: CdcServerConfig,
-    artifact_dir: PathBuf,
-    next_instance_id: usize,
-    active_api_index: usize,
-    instances: Vec<CdcInstance>,
+    cdc_cluster: TicdcCluster,
     downstream: RestartableLocalTidb,
     stats: CdcChaosStats,
 }
@@ -245,26 +238,18 @@ impl<C: CdcChaosCandidateSet> CdcChaosController<C> {
             log_level.clone(),
             config.downstream_healthy_timeout,
         );
-        let first = CdcInstance::start(
-            0,
-            &artifact_dir,
-            &cdc_bin,
-            &pd_endpoints,
-            &log_level,
-            &cdc_config,
+        let cdc_cluster = TicdcCluster::start(
+            runtime,
+            artifact_dir,
+            cdc_bin,
+            pd_endpoints,
+            log_level,
+            cdc_config,
         );
-        runtime.block_on(first.server.wait_healthy());
         Self {
             runtime: CdcChaosRuntime {
                 config,
-                cdc_bin,
-                pd_endpoints,
-                log_level,
-                cdc_config,
-                artifact_dir,
-                next_instance_id: 1,
-                active_api_index: 0,
-                instances: vec![first],
+                cdc_cluster,
                 downstream,
                 stats: CdcChaosStats::default(),
             },
@@ -275,7 +260,7 @@ impl<C: CdcChaosCandidateSet> CdcChaosController<C> {
 
     /// Creates a TiCDC OpenAPI helper from the current active API endpoint.
     pub fn cdc_cli(&self, keyspace_name: String) -> CdcCli {
-        self.runtime.active_server().cdc_cli(keyspace_name)
+        self.runtime.cdc_cluster.cdc_cli(keyspace_name)
     }
 
     /// Returns downstream connection parameters, preserving the original sink
@@ -318,7 +303,7 @@ impl<C: CdcChaosCandidateSet> CdcChaosController<C> {
             .iter()
             .map(|action| action.name())
             .collect::<Vec<_>>();
-        info!("cdc chaos wave start"; "wave" => wave, "actions" => ?selected_names, "cdc_instance_count" => self.runtime.instances.len(), "keyspace_count" => ctx.changefeeds.len());
+        info!("cdc chaos wave start"; "wave" => wave, "actions" => ?selected_names, "cdc_instance_count" => self.runtime.cdc_cluster.server_count(), "keyspace_count" => ctx.changefeeds.len());
 
         let has_activated = selected.iter().any(|action| action.is_activated_chaos());
         let mut sync_guard = SyncDiffBoundary::new();
@@ -344,16 +329,19 @@ impl<C: CdcChaosCandidateSet> CdcChaosController<C> {
     }
 
     /// Stops all owned TiCDC instances and the downstream TiDB process.
-    pub fn stop(mut self) {
+    pub fn stop(self) {
         assert!(
             self.activated.is_empty(),
             "CDC chaos still has activated entries during stop: {:?}",
             self.activated
         );
-        for instance in self.runtime.instances.drain(..) {
-            instance.server.stop();
-        }
-        self.runtime.downstream.stop();
+        let CdcChaosRuntime {
+            cdc_cluster,
+            downstream,
+            ..
+        } = self.runtime;
+        cdc_cluster.stop();
+        downstream.stop();
     }
 
     fn activate_chaos(
@@ -441,12 +429,8 @@ impl<C: CdcChaosCandidateSet> CdcChaosController<C> {
 }
 
 impl CdcChaosRuntime {
-    fn active_server(&self) -> &CdcServer {
-        &self.instances[self.active_api_index].server
-    }
-
     fn cdc_cli(&self, keyspace_name: String) -> CdcCli {
-        self.active_server().cdc_cli(keyspace_name)
+        self.cdc_cluster.cdc_cli(keyspace_name)
     }
 
     fn wait_changefeeds_normal(&self, ctx: &CdcChaosContext<'_>) {
@@ -455,34 +439,6 @@ impl CdcChaosRuntime {
             ctx.runtime
                 .block_on(cli.wait_changefeed_normal(&changefeed.changefeed_id));
         }
-    }
-}
-
-struct CdcInstance {
-    id: usize,
-    server: CdcServer,
-}
-
-impl CdcInstance {
-    fn start(
-        id: usize,
-        artifact_dir: &std::path::Path,
-        cdc_bin: &str,
-        pd_endpoints: &[String],
-        log_level: &str,
-        config: &CdcServerConfig,
-    ) -> Self {
-        let data_dir = artifact_dir.join(format!("cdc-{id}"));
-        let log_file = artifact_dir.join(format!("cdc-{id}.log"));
-        let server = CdcServer::start(
-            data_dir,
-            log_file,
-            cdc_bin.to_string(),
-            pd_endpoints.to_vec(),
-            log_level.to_string(),
-            config.clone(),
-        );
-        Self { id, server }
     }
 }
 
@@ -721,7 +677,7 @@ impl CdcChaos for ScaleOutCdc {
     }
 
     fn is_eligible(&self, runtime: &CdcChaosRuntime) -> bool {
-        runtime.instances.len() < runtime.config.max_cdc_servers
+        runtime.cdc_cluster.server_count() < runtime.config.max_cdc_servers
     }
 
     fn activate(
@@ -729,25 +685,10 @@ impl CdcChaos for ScaleOutCdc {
         runtime: &mut CdcChaosRuntime,
         ctx: &mut CdcChaosActionContext<'_, '_>,
     ) -> Option<Box<dyn Any>> {
-        let id = runtime.next_instance_id;
-        runtime.next_instance_id += 1;
-        info!("cdc chaos action start"; "wave" => ctx.wave, "action" => self.name(), "count" => runtime.instances.len());
-        let instance = CdcInstance::start(
-            id,
-            &runtime.artifact_dir,
-            &runtime.cdc_bin,
-            &runtime.pd_endpoints,
-            &runtime.log_level,
-            &runtime.cdc_config,
-        );
-        ctx.ctx.runtime.block_on(instance.server.wait_healthy());
-        runtime.instances.push(instance);
-        ctx.ctx
-            .runtime
-            .block_on(runtime.active_server().wait_capture_count(
-                runtime.instances.len(),
-                runtime.config.capture_count_timeout,
-            ));
+        info!("cdc chaos action start"; "wave" => ctx.wave, "action" => self.name(), "count" => runtime.cdc_cluster.server_count());
+        runtime
+            .cdc_cluster
+            .scale_out(ctx.ctx.runtime, runtime.config.capture_count_timeout);
         runtime.stats.cdc_scale_out_count += 1;
         info!("cdc chaos action finished"; "wave" => ctx.wave, "action" => self.name(), "counter" => runtime.stats.cdc_scale_out_count);
         None
@@ -764,7 +705,7 @@ impl CdcChaos for ScaleInCdc {
     }
 
     fn is_eligible(&self, runtime: &CdcChaosRuntime) -> bool {
-        runtime.instances.len() > runtime.config.min_cdc_servers
+        runtime.cdc_cluster.server_count() > runtime.config.min_cdc_servers
     }
 
     fn activate(
@@ -772,23 +713,12 @@ impl CdcChaos for ScaleInCdc {
         runtime: &mut CdcChaosRuntime,
         ctx: &mut CdcChaosActionContext<'_, '_>,
     ) -> Option<Box<dyn Any>> {
-        let mut rng = rand::thread_rng();
-        let index = rng.gen_range(0..runtime.instances.len());
-        info!("cdc chaos action start"; "wave" => ctx.wave, "action" => self.name(), "target" => runtime.instances[index].id, "count" => runtime.instances.len());
-        let removed = runtime.instances.swap_remove(index);
-        if runtime.active_api_index == index || runtime.active_api_index >= runtime.instances.len()
-        {
-            runtime.active_api_index = 0;
-        }
-        removed.server.stop();
-        ctx.ctx
-            .runtime
-            .block_on(runtime.active_server().wait_capture_count(
-                runtime.instances.len(),
-                runtime.config.capture_count_timeout,
-            ));
+        info!("cdc chaos action start"; "wave" => ctx.wave, "action" => self.name(), "count" => runtime.cdc_cluster.server_count());
+        let removed_id = runtime
+            .cdc_cluster
+            .scale_in(ctx.ctx.runtime, runtime.config.capture_count_timeout);
         runtime.stats.cdc_scale_in_count += 1;
-        info!("cdc chaos action finished"; "wave" => ctx.wave, "action" => self.name(), "counter" => runtime.stats.cdc_scale_in_count);
+        info!("cdc chaos action finished"; "wave" => ctx.wave, "action" => self.name(), "target" => removed_id, "counter" => runtime.stats.cdc_scale_in_count);
         None
     }
 }
@@ -818,10 +748,10 @@ impl CdcChaos for RestartCdc {
         ctx: &mut CdcChaosActionContext<'_, '_>,
     ) -> Option<Box<dyn Any>> {
         let mut rng = rand::thread_rng();
-        let index = rng.gen_range(0..runtime.instances.len());
-        info!("cdc chaos action start"; "wave" => ctx.wave, "action" => self.name(), "target" => runtime.instances[index].id);
+        let index = rng.gen_range(0..runtime.cdc_cluster.server_count());
+        let (target_id, server) = runtime.cdc_cluster.server_at(index);
+        info!("cdc chaos action start"; "wave" => ctx.wave, "action" => self.name(), "target" => target_id);
         let mut boundary_ts = None;
-        let server = &runtime.instances[index].server;
         let on_stopped = || {
             let resume_ts = ctx.ctx.client.get_ts().into_inner();
             boundary_ts = Some(resume_ts);

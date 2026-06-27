@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use grpcio::{ChannelBuilder, EnvBuilder, Environment};
 use hyper::{Body, Method, Request, Response, http::StatusCode, service::service_fn};
 use pd_client::PdClient;
+use rand::Rng;
 use replication_worker::{KeyspaceService, KeyspaceStates};
 use security::{HttpClient, SecurityConfig, SecurityManager};
 use serde_derive::{Deserialize, Serialize};
@@ -22,7 +23,7 @@ use test_pd_client::{PdClientExt, PdWrapper, TestPdClient};
 use tikv_util::sys::process::{
     ChildSupervisorHandle, ProcessSpawnSpec, StopReason, spawn_supervisor,
 };
-use tokio::sync::oneshot;
+use tokio::{runtime::Runtime, sync::oneshot};
 use url::Url;
 
 use crate::{
@@ -271,6 +272,148 @@ impl CdcServer {
         self.handle
             .stop_and_join(StopReason::Destroy)
             .unwrap_or_else(|e| panic!("stop CDC failed: {}", e));
+    }
+}
+
+/// A test TiCDC cluster that owns multiple supervised TiCDC server processes.
+pub struct TicdcCluster {
+    cdc_bin: String,
+    pd_endpoints: Vec<String>,
+    log_level: String,
+    config: CdcServerConfig,
+    artifact_dir: PathBuf,
+    next_instance_id: usize,
+    active_api_index: usize,
+    instances: Vec<CdcInstance>,
+}
+
+impl TicdcCluster {
+    /// Starts a TiCDC cluster with one initial server process.
+    pub fn start(
+        runtime: &Runtime,
+        artifact_dir: PathBuf,
+        cdc_bin: String,
+        pd_endpoints: Vec<String>,
+        log_level: String,
+        config: CdcServerConfig,
+    ) -> Self {
+        let first = CdcInstance::start(
+            0,
+            &artifact_dir,
+            &cdc_bin,
+            &pd_endpoints,
+            &log_level,
+            &config,
+        );
+        runtime.block_on(first.server.wait_healthy());
+        Self {
+            cdc_bin,
+            pd_endpoints,
+            log_level,
+            config,
+            artifact_dir,
+            next_instance_id: 1,
+            active_api_index: 0,
+            instances: vec![first],
+        }
+    }
+
+    /// Returns the number of live TiCDC server processes.
+    pub fn server_count(&self) -> usize {
+        self.instances.len()
+    }
+
+    /// Returns the current active TiCDC server used for OpenAPI calls.
+    pub fn active_server(&self) -> &CdcServer {
+        &self.instances[self.active_api_index].server
+    }
+
+    /// Creates a TiCDC OpenAPI helper from the current active API endpoint.
+    pub fn cdc_cli(&self, keyspace_name: String) -> CdcCli {
+        self.active_server().cdc_cli(keyspace_name)
+    }
+
+    /// Returns a TiCDC server by index together with its stable test instance
+    /// id.
+    pub fn server_at(&self, index: usize) -> (usize, &CdcServer) {
+        let instance = &self.instances[index];
+        (instance.id, &instance.server)
+    }
+
+    /// Starts one extra TiCDC server and waits until all captures observe it.
+    pub fn scale_out(&mut self, runtime: &Runtime, capture_count_timeout: Duration) {
+        let id = self.next_instance_id;
+        self.next_instance_id += 1;
+        let instance = CdcInstance::start(
+            id,
+            &self.artifact_dir,
+            &self.cdc_bin,
+            &self.pd_endpoints,
+            &self.log_level,
+            &self.config,
+        );
+        runtime.block_on(instance.server.wait_healthy());
+        self.instances.push(instance);
+        runtime.block_on(
+            self.active_server()
+                .wait_capture_count(self.instances.len(), capture_count_timeout),
+        );
+    }
+
+    /// Stops one random TiCDC server and waits until the remaining captures
+    /// agree.
+    pub fn scale_in(&mut self, runtime: &Runtime, capture_count_timeout: Duration) -> usize {
+        assert!(
+            self.instances.len() > 1,
+            "cannot scale in a TiCDC cluster with fewer than two servers"
+        );
+        let index = rand::thread_rng().gen_range(0..self.instances.len());
+        let removed = self.instances.swap_remove(index);
+        if self.active_api_index == index || self.active_api_index >= self.instances.len() {
+            self.active_api_index = 0;
+        }
+        let removed_id = removed.id;
+        removed.server.stop();
+        runtime.block_on(
+            self.active_server()
+                .wait_capture_count(self.instances.len(), capture_count_timeout),
+        );
+        removed_id
+    }
+
+    /// Stops all owned TiCDC server processes.
+    pub fn stop(mut self) {
+        for instance in self.instances.drain(..) {
+            instance.server.stop();
+        }
+    }
+}
+
+struct CdcInstance {
+    id: usize,
+    server: CdcServer,
+}
+
+impl CdcInstance {
+    fn start(
+        id: usize,
+        artifact_dir: &std::path::Path,
+        cdc_bin: &str,
+        pd_endpoints: &[String],
+        log_level: &str,
+        config: &CdcServerConfig,
+    ) -> Self {
+        let data_dir = artifact_dir.join(format!("cdc-{id}"));
+        let log_file = artifact_dir.join(format!("cdc-{id}.log"));
+        let server = CdcServer::start(
+            data_dir,
+            log_file,
+            cdc_bin.to_string(),
+            pd_endpoints.to_vec(),
+            log_level.to_string(),
+            config.clone(),
+        );
+        Self { id, server }
     }
 }
 
