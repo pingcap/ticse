@@ -425,6 +425,31 @@ fn should_skip_duplicated_keyspace_prefix_for_rollback(tag: PeerTag, key: &[u8])
     true
 }
 
+#[inline]
+fn should_skip_missing_nested_txn_lock_for_replay(
+    tag: PeerTag,
+    key: &[u8],
+    old_commit_ts: u64,
+) -> bool {
+    if old_commit_ts != 0 {
+        return false;
+    }
+    let Some(prefix) = ActiveLayout::get_keyspace_prefix(key) else {
+        return false;
+    };
+    let inner = &key[prefix.len()..];
+    if !ActiveLayout::get_keyspace_prefix(inner).is_some_and(|inner_prefix| inner_prefix != prefix)
+    {
+        return false;
+    }
+    warn!(
+        "{} commit replay: skip missing nested txn lock",
+        tag;
+        "key" => %Value::key(key),
+    );
+    true
+}
+
 impl Applier {
     pub(crate) fn new_from_peer(peer: &PeerFsm) -> Self {
         let reg = MsgRegistration::new(&peer.peer);
@@ -730,6 +755,9 @@ impl Applier {
             UserMeta::from_slice(item.user_meta()).commit_ts
         };
         if old_commit_ts != commit_ts {
+            if should_skip_missing_nested_txn_lock_for_replay(self.tag(), key, old_commit_ts) {
+                return vec![];
+            }
             panic!(
                 "{} failed to get lock for key {:?}, snap_write_sequence: {}, snap_files: {:?}, log_index:{}",
                 snap.get_tag(),
@@ -4339,6 +4367,37 @@ mod tests {
             snap.get(LOCK_CF, &double_prefixed_key, 0).get_value(),
             lock.as_slice()
         );
+    }
+
+    #[test]
+    fn test_commit_replay_skips_missing_nested_txn_lock() {
+        ::test_util::init_log_for_test();
+
+        let prefix = ActiveLayout::keyspace_start_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(0xaa).unwrap(),
+        );
+        let mut nested_txn_key = prefix.clone();
+        nested_txn_key.extend_from_slice(b"x\0\0\0");
+        nested_txn_key.extend_from_slice(&prefix);
+        nested_txn_key.extend_from_slice(b"d_\0\0\0\0\0\0\0\x01_sys_next_table_id");
+        assert!(should_skip_missing_nested_txn_lock_for_replay(
+            PeerTag::default(),
+            &nested_txn_key,
+            0,
+        ));
+
+        let mut normal_table_key = prefix;
+        normal_table_key.extend_from_slice(b"t\0\0\0\0\0\0\0\x01");
+        assert!(!should_skip_missing_nested_txn_lock_for_replay(
+            PeerTag::default(),
+            &normal_table_key,
+            0,
+        ));
+        assert!(!should_skip_missing_nested_txn_lock_for_replay(
+            PeerTag::default(),
+            &nested_txn_key,
+            42,
+        ));
     }
 
     #[test]
