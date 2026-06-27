@@ -75,10 +75,16 @@ impl CommandExt for AcquirePessimisticLock {
 impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock {
     #[maybe_async]
     async fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
-        if self.allow_lock_with_conflict {
-            // Fair locking (allow_lock_with_conflict) is not supported on cloud-engine.
+        if self.allow_lock_with_conflict && self.keys.len() > 1 {
+            // Currently multiple keys with `allow_lock_with_conflict` set is not supported.
             return Err(Error::from(ErrorInner::Other(box_err!(
-                "allow_lock_with_conflict is not supported on cloud-engine"
+                "multiple keys in a single request with allow_lock_with_conflict set is not allowed"
+            ))));
+        }
+        if self.allow_lock_with_conflict && self.keys.iter().any(|(_, _, is_shared)| *is_shared) {
+            // Shared locks do not support fair-lock resuming.
+            return Err(Error::from(ErrorInner::Other(box_err!(
+                "shared pessimistic lock does not support allow_lock_with_conflict"
             ))));
         }
 
@@ -329,6 +335,48 @@ mod tests {
         )
     }
 
+    fn process_multi_key_acquire_pessimistic_lock(
+        engine: &mut impl Engine,
+        keys: Vec<&[u8]>,
+        start_ts: u64,
+        for_update_ts: u64,
+        allow_lock_with_conflict: bool,
+    ) -> Result<WriteResult> {
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let lock_mgr = MockLockManager::new();
+        let txn_status_cache = TxnStatusCache::new_for_test();
+        let mut statistics = Statistics::default();
+        AcquirePessimisticLock::new(
+            keys.into_iter()
+                .map(|key| (Key::from_raw(key), false, false))
+                .collect(),
+            b"pk".to_vec(),
+            start_ts.into(),
+            1000,
+            false,
+            for_update_ts.into(),
+            None,
+            false,
+            TimeStamp::zero(),
+            false,
+            false,
+            allow_lock_with_conflict,
+            Context::default(),
+        )
+        .cmd
+        .process_write(
+            snapshot,
+            WriteContext {
+                lock_mgr: &lock_mgr,
+                concurrency_manager: ConcurrencyManager::new(TimeStamp::zero()),
+                extra_op: ExtraOp::Noop,
+                statistics: &mut statistics,
+                async_apply_prewrite: false,
+                txn_status_cache: &txn_status_cache,
+            },
+        )
+    }
+
     fn process_acquire_pessimistic_lock(
         engine: &mut impl Engine,
         key: &[u8],
@@ -457,8 +505,68 @@ mod tests {
         match err {
             Error(box ErrorInner::Other(err)) => {
                 assert!(
-                    err.to_string()
-                        .contains("allow_lock_with_conflict is not supported on cloud-engine"),
+                    err.to_string().contains(
+                        "shared pessimistic lock does not support allow_lock_with_conflict"
+                    ),
+                    "unexpected error: {:?}",
+                    err
+                );
+            }
+            err => panic!("unexpected error: {:?}", err),
+        }
+    }
+
+    #[test]
+    fn test_exclusive_lock_acquire_allows_lock_with_conflict() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        must_prewrite_put(&mut engine, b"k", b"v1", b"k", 10);
+        must_commit(&mut engine, b"k", 10, 20);
+
+        let result = process_acquire_pessimistic_lock(&mut engine, b"k", 30, true, false).unwrap();
+
+        pessimistic_lock_results(&result).0[0].assert_empty();
+    }
+
+    #[test]
+    fn test_exclusive_lock_acquire_returns_locked_with_conflict() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        must_prewrite_put(&mut engine, b"k", b"v1", b"k", 10);
+        must_commit(&mut engine, b"k", 10, 20);
+
+        let result = process_acquire_pessimistic_lock_with_options(
+            &mut engine,
+            b"k",
+            30,
+            15,
+            false,
+            false,
+            true,
+            false,
+        )
+        .unwrap();
+
+        pessimistic_lock_results(&result).0[0].assert_locked_with_conflict(Some(b"v1"), 20);
+    }
+
+    #[test]
+    fn test_multi_key_acquire_rejects_allow_lock_with_conflict() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let err = match process_multi_key_acquire_pessimistic_lock(
+            &mut engine,
+            vec![b"k1".as_ref(), b"k2".as_ref()],
+            5,
+            5,
+            true,
+        ) {
+            Ok(_) => panic!("expected multi-key allow_lock_with_conflict to be rejected"),
+            Err(err) => err,
+        };
+        match err {
+            Error(box ErrorInner::Other(err)) => {
+                assert!(
+                    err.to_string().contains(
+                        "multiple keys in a single request with allow_lock_with_conflict set is not allowed"
+                    ),
                     "unexpected error: {:?}",
                     err
                 );

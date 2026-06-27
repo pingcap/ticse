@@ -44,10 +44,10 @@ use tikv::{
     forward_duplex, forward_unary,
     server::{Proxy, load_statistics::ThreadLoadPool, metrics::*},
     storage::{
-        SecondaryLocksStatus, Storage, TxnStatus,
+        PessimisticLockResults, Result as StorageResult, SecondaryLocksStatus, Storage, TxnStatus,
         errors::{
             extract_committed, extract_key_error, extract_key_errors, extract_region_error,
-            map_kv_pairs,
+            extract_region_error_from_error, map_kv_pairs,
         },
         kv::Engine,
         lock_manager::LockManager,
@@ -2221,6 +2221,38 @@ macro_rules! txn_command_future {
     };
 }
 
+fn apply_acquire_pessimistic_lock_response(
+    wake_up_mode: PessimisticLockWakeUpMode,
+    v: StorageResult<StorageResult<PessimisticLockResults>>,
+    resp: &mut PessimisticLockResponse,
+) {
+    match v {
+        Ok(Ok(res)) => match wake_up_mode {
+            PessimisticLockWakeUpMode::WakeUpModeForceLock => {
+                let (results, error) = res.into_pb();
+                resp.set_results(results.into());
+                if let Some(e) = error {
+                    if let Some(region_error) = extract_region_error_from_error(e.0.as_ref()) {
+                        resp.set_region_error(region_error);
+                    } else {
+                        resp.set_errors(vec![extract_key_error(e.0.as_ref())].into());
+                    }
+                }
+            }
+            PessimisticLockWakeUpMode::WakeUpModeNormal => {
+                match res.try_into_legacy_values_and_not_founds() {
+                    Ok((values, not_founds)) => {
+                        resp.set_values(values.into());
+                        resp.set_not_founds(not_founds);
+                    }
+                    Err(e) => resp.set_errors(vec![e.extract_key_error()].into()),
+                }
+            }
+        },
+        Err(e) | Ok(Err(e)) => resp.set_errors(vec![extract_key_error(&e)].into()),
+    }
+}
+
 txn_command_future!(future_prewrite, PrewriteRequest, PrewriteResponse, (v, resp, tracker) {{
     if let Ok(v) = &v {
         resp.set_min_commit_ts(v.min_commit_ts.into_inner());
@@ -2228,18 +2260,17 @@ txn_command_future!(future_prewrite, PrewriteRequest, PrewriteResponse, (v, resp
     }
     resp.set_errors(extract_key_errors(v.map(|v| v.locks)).into());
 }});
-txn_command_future!(future_acquire_pessimistic_lock, PessimisticLockRequest, PessimisticLockResponse, (v, resp, tracker) {
-    match v {
-        Ok(Ok(res)) => match res.try_into_legacy_values_and_not_founds() {
-            Ok((values, not_founds)) => {
-                resp.set_values(values.into());
-                resp.set_not_founds(not_founds);
-            }
-            Err(e) => resp.set_errors(vec![e.extract_key_error()].into()),
-        },
-        Err(e) | Ok(Err(e)) => resp.set_errors(vec![extract_key_error(&e)].into()),
+txn_command_future!(
+    future_acquire_pessimistic_lock,
+    PessimisticLockRequest,
+    PessimisticLockResponse,
+    (req) {
+        let wake_up_mode = req.get_wake_up_mode();
+    };
+    (v, resp, tracker) {
+        apply_acquire_pessimistic_lock_response(wake_up_mode, v, &mut resp);
     }
-});
+);
 txn_command_future!(future_pessimistic_rollback, PessimisticRollbackRequest, PessimisticRollbackResponse, (v, resp, tracker) {
     resp.set_errors(extract_key_errors(v).into())
 });
@@ -2456,9 +2487,45 @@ mod tests {
     use std::thread;
 
     use futures::{channel::oneshot, executor::block_on};
+    use tikv::storage::{
+        PessimisticLockKeyResult as StoragePessimisticLockKeyResult, PessimisticLockResults,
+        Result as StorageResult,
+    };
     use tikv_util::sys::thread::StdThreadBuildWrapper;
+    use txn_types::TimeStamp;
 
     use super::*;
+
+    #[test]
+    fn test_force_lock_response_uses_structured_locked_with_conflict_result() {
+        let storage_res: StorageResult<StorageResult<PessimisticLockResults>> =
+            Ok(Ok(PessimisticLockResults(vec![
+                StoragePessimisticLockKeyResult::LockedWithConflict {
+                    value: Some(b"v1".to_vec()),
+                    conflict_ts: TimeStamp::from(42),
+                },
+            ])));
+        let mut resp = PessimisticLockResponse::default();
+
+        apply_acquire_pessimistic_lock_response(
+            PessimisticLockWakeUpMode::WakeUpModeForceLock,
+            storage_res,
+            &mut resp,
+        );
+
+        assert!(resp.get_errors().is_empty());
+        assert!(resp.get_values().is_empty());
+        assert!(resp.get_not_founds().is_empty());
+        assert_eq!(resp.get_results().len(), 1);
+        let result = &resp.get_results()[0];
+        assert_eq!(
+            result.get_field_type(),
+            PessimisticLockKeyResultType::LockResultLockedWithConflict
+        );
+        assert_eq!(result.get_value(), b"v1");
+        assert!(result.get_existence());
+        assert_eq!(result.get_locked_with_conflict_ts(), 42);
+    }
 
     #[test]
     fn test_poll_future_notify_with_slow_source() {
