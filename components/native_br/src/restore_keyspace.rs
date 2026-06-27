@@ -3017,9 +3017,8 @@ impl BackupCluster {
                 self.tag();
                 "keys" => ?boundary_split_keys,
             );
-            self.split_regions_with_retry(
+            self.split_keyspace_boundary_regions_with_retry(
                 boundary_split_keys,
-                true,
                 config.timeout_split_regions.0,
                 runtime,
             )?;
@@ -3073,6 +3072,44 @@ impl BackupCluster {
             self.split_regions_with_retry(split_keys, false, timeout, runtime)?;
         }
         Ok(())
+    }
+
+    fn split_keyspace_boundary_regions_with_retry(
+        &self,
+        raw_keys: Vec<Vec<u8>>,
+        timeout: Duration,
+        runtime: &Runtime,
+    ) -> Result<()> {
+        match self.split_regions_with_retry(raw_keys, true, timeout, runtime) {
+            Ok(()) => Ok(()),
+            Err(Error::SpitRegionsError(pd_client::Error::SplitRegionsNotFinished {
+                regions_id,
+                finished_percent,
+            })) => {
+                warn!(
+                    "{} keyspace boundary split returned unfinished; verifying target boundaries",
+                    self.tag();
+                    "regions_id" => ?regions_id,
+                    "finished_percent" => finished_percent,
+                );
+                let (target_keyspace_start, target_keyspace_end) = self.target_region_range()?;
+                let regions = runtime.block_on(get_target_regions_with_retry(
+                    self.pd_client.as_ref(),
+                    &target_keyspace_start,
+                    &target_keyspace_end,
+                    timeout,
+                ))?;
+                info!(
+                    "{} keyspace boundary split verified by target regions",
+                    self.tag();
+                    "region_count" => regions.len(),
+                    "start" => ?target_keyspace_start,
+                    "end" => ?target_keyspace_end,
+                );
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn split_regions_with_retry(
@@ -4772,6 +4809,27 @@ mod tests {
             keyspace_boundary_split_keys(&[b'x', 0, 0, 1], &[u8::MAX; 8]),
             vec![vec![b'x', 0, 0, 1]]
         );
+    }
+
+    #[test]
+    fn test_verify_regions_boundary_accepts_exact_keyspace_range() {
+        let start = vec![b'x', 0, 0, 1];
+        let middle = vec![b'x', 0, 0, 2];
+        let end = vec![b'x', 0, 0, 3];
+        let regions = vec![
+            RawRegion {
+                raw_start: start.clone(),
+                raw_end: middle.clone(),
+                ..Default::default()
+            },
+            RawRegion {
+                raw_start: middle,
+                raw_end: end.clone(),
+                ..Default::default()
+            },
+        ];
+
+        verify_regions_boundary(&start, &end, &regions).unwrap();
     }
 
     fn test_align_target_regions_helper(inner_key_off_enabled: bool) {
