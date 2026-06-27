@@ -453,6 +453,13 @@ lazy_static! {
     };
     pub static ref SCHED_STAGE_COUNTER_VEC: SchedStageCounterVec =
         auto_flush_from!(SCHED_STAGE_COUNTER, SchedStageCounterVec);
+    pub static ref PESSIMISTIC_LOCK_LEGACY_RESULT_ERROR_COUNTER: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_storage_pessimistic_lock_legacy_result_error_total",
+            "Total number of invalid pessimistic-lock result shapes observed while building legacy responses.",
+            &["reason"]
+        )
+        .unwrap();
     pub static ref ASYNC_RESOLVE_LOCK_DISPATCH_COUNTER_VEC: IntCounterVec =
         register_int_counter_vec!(
             "tikv_scheduler_async_resolve_lock_dispatch_total",
