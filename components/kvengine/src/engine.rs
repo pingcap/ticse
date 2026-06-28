@@ -955,6 +955,11 @@ impl EngineCore {
         Ok(())
     }
 
+    /// Build engine SSTs for the restore path that ingests legacy `RocksDB`
+    /// data (sole caller: `convert_sst`). The source writes one version per
+    /// user key, so finishing an SST purely by size never splits a key across
+    /// files — file-level GC compaction depends on this, since it drops a
+    /// single same-level file's reclaimable data without a boundary check.
     pub fn build_ingest_files(
         &self,
         shard_id: u64,
@@ -1006,6 +1011,8 @@ impl EngineCore {
             while iter.valid() {
                 builder.add(iter.key(), &iter.value(), None)?;
                 iter.next();
+                // Cut by size only — safe because the source is single-version
+                // per key (see fn doc); a cut never splits a key's versions.
                 if builder.estimated_size() > max_table_size || !iter.valid() {
                     info!("builder estimated_size {}", builder.estimated_size());
                     let mut buf = Vec::with_capacity(builder.estimated_size());

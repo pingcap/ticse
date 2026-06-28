@@ -508,8 +508,9 @@ pub struct Config {
     //  - compaction to gc tombstone
     pub maintenance_tick_interval: ReadableDuration,
 
-    /// Interval of the leader-side tick that scans for tombstone candidate SSTs
-    /// and enqueues a tombstone-driven compaction.
+    /// Interval of the leader-side tick that scans for file-level GC candidate
+    /// SSTs (tombstone-heavy or old-version-heavy) and enqueues a file-level GC
+    /// compaction. `0s` disables the tick.
     pub file_gc_compaction_check_tick_interval: ReadableDuration,
 
     /// Interval (ms) to update GC safe point (aka update_safe_ts_interval).

@@ -2202,15 +2202,17 @@ impl Engine {
         let trigger_kind = if file_gc { "file_gc" } else { "size" };
         // Skip the expansion for the in-place pick: with no lower tables its
         // ratio test degenerates and would swallow the whole level. One
-        // tombstone candidate per trigger is enough — the tick re-triggers.
+        // reclaimable candidate per trigger is enough — the tick re-triggers.
         if !is_last_level {
             Self::expand_l1_plus_input(&mut pick, &upper_level_candidates, lower_tables);
         }
-        // Dropping the candidate's reclaimable data needs no boundary check:
-        // every producer writes all versions of a key into one file, and
-        // compaction rotates output SSTs only at key boundaries, so a key's
-        // versions never span two same-level files — no sibling holds an older
-        // PUT of a key dropped here.
+        // Dropping the candidate's reclaimable data needs no boundary check: a
+        // user key's versions never span two same-level files. Both producers of
+        // L1+ SSTs respect this — compaction rotates output only at key
+        // boundaries (`compact_for_cf`), and ingest restores from legacy RocksDB
+        // writing one version per key (`build_ingest_files`), so its size-based
+        // cut never splits a key. No sibling at the same level holds an older PUT
+        // of a key dropped here.
         let L1PlusInputPick {
             upper_left_idx,
             upper_right_idx,
