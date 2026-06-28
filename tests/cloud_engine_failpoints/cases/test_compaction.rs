@@ -3,13 +3,12 @@
 
 use std::{thread, time::Duration};
 
+use futures::executor::block_on;
+use pd_client::PdClient;
 use test_cloud_server::{ServerCluster, must_wait};
-use tikv_util::{
-    config::{ReadableDuration, ReadableSize},
-    time::Instant,
-};
+use tikv_util::config::{ReadableDuration, ReadableSize};
 
-use super::{i_to_key, i_to_val};
+use super::{i_to_key, i_to_keyspace_key, i_to_val};
 use crate::cases::alloc_node_id;
 
 #[test]
@@ -90,15 +89,23 @@ fn test_resume_failed_file_gc_compaction() {
         cfg.raft_store.file_gc_compaction_check_tick_interval = ReadableDuration::millis(100);
         cfg.kvengine.file_gc_compaction_min_interval = ReadableDuration::secs(0);
     });
+    // Use a registered keyspace so the GC safe point can be set through PD
+    // below, rather than injected into the engine cache directly.
+    let keyspace_id =
+        block_on(cluster.create_keyspace(&Default::default(), Duration::from_secs(10)));
+    let pd_client = cluster.get_pd_client();
+
     let compact_fp = "kvengine_compact";
     fail::cfg(compact_fp, "return").unwrap();
 
     let mut client = cluster.new_client();
+    client.split_keyspace(keyspace_id);
+    let gen_key = i_to_keyspace_key(keyspace_id);
     // Put then delete within one mem-table generation, flush once: a single
     // tombstone-heavy L0 that only the file-GC tick can compact.
-    client.put_kv(0..100, i_to_key, i_to_val);
-    client.del_kv(0..100, i_to_key);
-    let region_id = client.get_region_id(&i_to_key(0));
+    client.put_kv(0..100, &gen_key, i_to_val);
+    client.del_kv(0..100, &gen_key);
+    let region_id = client.get_region_id(&gen_key(0));
     cluster.flush_memtable(region_id).unwrap();
     assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)));
     let kv = cluster.get_kvengine(node_id);
@@ -111,22 +118,13 @@ fn test_resume_failed_file_gc_compaction() {
     assert!(tombs_before > 0);
 
     // Advance the GC safe point past the deletes so the tick wants to compact.
-    let keyspace_id = kv.get_shard(region_id).unwrap().range.keyspace_id;
-    let gc_safe_point = client.get_ts().into_inner();
-    let now = Instant::now();
-    let mut gc_states = txn_types::ClusterGcStates::new(std::collections::HashMap::default(), now);
-    gc_states.keyspace_gc_states.insert(
-        keyspace_id,
-        txn_types::GcState::new(
-            keyspace_id,
-            true,
-            gc_safe_point.into(),
-            gc_safe_point.into(),
-            vec![],
-            now,
-        ),
-    );
-    kv.update_cluster_gc_states_cache(gc_states);
+    // Set it through PD instead of injecting the engine cache directly: the
+    // store's periodic gc-states refresh re-fetches from PD, so a PD-backed
+    // safe point survives the whole test instead of being wiped mid-run.
+    let safe_point = client.get_ts();
+    block_on(pd_client.advance_txn_safe_point(keyspace_id, safe_point)).unwrap();
+    block_on(pd_client.advance_gc_safe_point(keyspace_id, safe_point)).unwrap();
+    block_on(cluster.update_gc_states_immediately()).unwrap();
 
     // Every triggered compaction fails, so no data is dropped.
     thread::sleep(Duration::from_secs(2));
