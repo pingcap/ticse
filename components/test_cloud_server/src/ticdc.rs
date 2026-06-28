@@ -219,32 +219,6 @@ impl CdcServer {
         .unwrap_or_else(|e| panic!("wait TiCDC healthy at {url} failed: {}", e));
     }
 
-    /// Waits until TiCDC reports the expected live capture count.
-    pub async fn wait_capture_count(&self, expected: usize, timeout: Duration) {
-        let client = self.http_client.clone();
-        let url = format!("http://{}/api/v2/captures", self.addr);
-        try_wait_result_async(
-            || {
-                let client = client.clone();
-                let url = url.clone();
-                Box::pin(async move {
-                    let body = dispatch_http(&client, Method::GET, &url, None).await?;
-                    let count = capture_count_from_body(&body)?;
-                    if count == expected {
-                        Ok(())
-                    } else {
-                        Err(format!(
-                            "capture count {count} != expected {expected}: body {body}"
-                        ))
-                    }
-                })
-            },
-            timeout.as_secs() as usize,
-        )
-        .await
-        .unwrap_or_else(|e| panic!("wait TiCDC captures at {url} failed: {}", e));
-    }
-
     /// Restarts the supervised TiCDC process and runs `on_stopped` after the
     /// old process exits but before the replacement process is spawned.
     pub fn restart_gracefully_with_boundary<F>(&self, on_stopped: F)
@@ -333,6 +307,34 @@ impl TicdcCluster {
         self.active_server().cdc_cli(keyspace_name)
     }
 
+    /// Waits until the active TiCDC endpoint reports the expected live capture
+    /// count for the cluster.
+    pub async fn wait_capture_count(&self, expected: usize, timeout: Duration) {
+        let server = self.active_server();
+        let client = server.http_client.clone();
+        let url = format!("http://{}/api/v2/captures", server.addr);
+        try_wait_result_async(
+            || {
+                let client = client.clone();
+                let url = url.clone();
+                Box::pin(async move {
+                    let body = dispatch_http(&client, Method::GET, &url, None).await?;
+                    let count = capture_count_from_body(&body)?;
+                    if count == expected {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "capture count {count} != expected {expected}: body {body}"
+                        ))
+                    }
+                })
+            },
+            timeout.as_secs() as usize,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("wait TiCDC captures at {url} failed: {}", e));
+    }
+
     /// Returns a TiCDC server by index together with its stable test instance
     /// id.
     pub fn server_at(&self, index: usize) -> (usize, &CdcServer) {
@@ -354,10 +356,7 @@ impl TicdcCluster {
         );
         runtime.block_on(instance.server.wait_healthy());
         self.instances.push(instance);
-        runtime.block_on(
-            self.active_server()
-                .wait_capture_count(self.instances.len(), capture_count_timeout),
-        );
+        runtime.block_on(self.wait_capture_count(self.instances.len(), capture_count_timeout));
     }
 
     /// Stops one random TiCDC server and waits until the remaining captures
@@ -374,10 +373,7 @@ impl TicdcCluster {
         }
         let removed_id = removed.id;
         removed.server.stop();
-        runtime.block_on(
-            self.active_server()
-                .wait_capture_count(self.instances.len(), capture_count_timeout),
-        );
+        runtime.block_on(self.wait_capture_count(self.instances.len(), capture_count_timeout));
         removed_id
     }
 
