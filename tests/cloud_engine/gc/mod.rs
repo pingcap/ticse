@@ -12,7 +12,7 @@ use kvproto::raft_cmdpb::{RaftCmdRequest, RaftRequestHeader};
 use pd_client::PdClient;
 use rand::Rng;
 use rfstore::store::rlog::*;
-use test_cloud_server::{MajorCompactionTarget, ServerCluster, must_wait};
+use test_cloud_server::{MajorCompactionTarget, ServerCluster, client::RequestOptions, must_wait};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
@@ -137,6 +137,10 @@ fn gen_key(i: usize) -> Vec<u8> {
 
 fn gen_val(i: usize) -> Vec<u8> {
     format!("val_{:08}", i).into_bytes()
+}
+
+fn gen_val2(i: usize) -> Vec<u8> {
+    format!("val2_{:08}", i).into_bytes()
 }
 
 #[test]
@@ -523,6 +527,32 @@ fn test_tombstone_check_tick_triggers_tombstone_l0_compaction() {
         },
     );
 
+    // No resurrection: every deleted key must read as not-found after the drop.
+    // A keep/drop bug that dropped the tombstone while keeping the put would
+    // surface the old value here.
+    for i in [0usize, 50, 99] {
+        let (val, _) = client
+            .get_key_version_opt(
+                &gen_key(i),
+                u64::MAX,
+                Instant::now(),
+                &RequestOptions::default(),
+            )
+            .unwrap();
+        assert!(
+            val.is_none(),
+            "deleted key {} resurrected after file-GC: {:?}",
+            i,
+            val
+        );
+    }
+    // file-GC must compact at the injected safe point, never beyond it (else it
+    // could drop data newer than the safe point).
+    assert!(
+        kv.get_max_used_gc_safe_point(region_id) <= gc_safe_point.into(),
+        "file-GC used a safe point beyond the injected one"
+    );
+
     // With a priority parked on the shard, the next tick must yield with a
     // `priority_busy` skip instead of stacking another trigger.
     let busy_skips = || {
@@ -564,7 +594,7 @@ fn test_file_gc_tick_triggers_old_version_compaction() {
     // old-version data). A single L0 never trips the size-driven trigger, so
     // only the old-version tick can compact it.
     client.put_kv(0..10, gen_key, gen_val);
-    client.put_kv(0..10, gen_key, gen_val);
+    client.put_kv(0..10, gen_key, gen_val2);
     let region_id = client.get_region_id(&gen_key(0));
     cluster.flush_memtable(region_id).unwrap();
     assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)));
@@ -639,6 +669,25 @@ fn test_file_gc_tick_triggers_old_version_compaction() {
             )
         },
     );
+    // The latest value survives the old-version drop — a value read-back, not
+    // just an entries>0 count. Dropping the latest version would surface v1 or
+    // not-found here.
+    for i in 0..10usize {
+        let (val, _) = client
+            .get_key_version_opt(
+                &gen_key(i),
+                u64::MAX,
+                Instant::now(),
+                &RequestOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            val,
+            Some(gen_val2(i)),
+            "old-version file-GC dropped the latest value of key {}",
+            i
+        );
+    }
     cluster.stop();
 }
 
