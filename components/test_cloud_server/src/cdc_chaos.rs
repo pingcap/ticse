@@ -6,7 +6,6 @@ use std::{
     cmp,
     marker::PhantomData,
     ops::Range,
-    panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     thread,
     time::{Duration, Instant},
@@ -21,7 +20,6 @@ use crate::{
     sync_diff_inspector::SyncDiffer,
     ticdc::{CdcCli, CdcServerConfig, TicdcCluster},
     tidb::{ConnParams, LocalTidb},
-    util::unused_local_port,
 };
 
 /// Keyspace-scoped changefeed metadata used by CDC chaos actions.
@@ -184,7 +182,7 @@ pub struct CdcChaosController<C: CdcChaosCandidateSet = DefaultCdcChaosCandidate
 pub struct CdcChaosRuntime {
     config: CdcChaosConfig,
     cdc_cluster: TicdcCluster,
-    downstream: RestartableLocalTidb,
+    downstream: LocalTidb,
     stats: CdcChaosStats,
 }
 
@@ -230,14 +228,13 @@ impl<C: CdcChaosCandidateSet> CdcChaosController<C> {
         cdc_config: CdcServerConfig,
     ) -> Self {
         config.validate();
-        let downstream = RestartableLocalTidb::start(
-            runtime,
+        let downstream = runtime.block_on(LocalTidb::start(
             downstream_bin,
             downstream_data_dir,
             artifact_dir.clone(),
             log_level.clone(),
             config.downstream_healthy_timeout,
-        );
+        ));
         let cdc_cluster = TicdcCluster::start(
             runtime,
             artifact_dir,
@@ -438,133 +435,6 @@ impl CdcChaosRuntime {
             let cli = self.cdc_cli(changefeed.keyspace_name.clone());
             ctx.runtime
                 .block_on(cli.wait_changefeed_normal(&changefeed.changefeed_id));
-        }
-    }
-}
-
-struct RestartableLocalTidb {
-    bin_path: PathBuf,
-    data_dir: PathBuf,
-    artifact_dir: PathBuf,
-    log_level: String,
-    port: u16,
-    status_port: u16,
-    healthy_timeout: Duration,
-    current: Option<LocalTidb>,
-}
-
-impl RestartableLocalTidb {
-    fn start(
-        runtime: &Runtime,
-        bin_path: PathBuf,
-        data_dir: PathBuf,
-        artifact_dir: PathBuf,
-        log_level: String,
-        healthy_timeout: Duration,
-    ) -> Self {
-        let port = unused_local_port();
-        let status_port = unused_local_port();
-        let current = Self::start_current(
-            runtime,
-            &bin_path,
-            &data_dir,
-            &artifact_dir,
-            &log_level,
-            port,
-            status_port,
-            healthy_timeout,
-        );
-        Self {
-            bin_path,
-            data_dir,
-            artifact_dir,
-            log_level,
-            port,
-            status_port,
-            healthy_timeout,
-            current: Some(current),
-        }
-    }
-
-    fn conn_params(&self) -> ConnParams {
-        self.current.as_ref().unwrap().conn_params()
-    }
-
-    fn restart<F>(&mut self, runtime: &Runtime, on_stopped: F)
-    where
-        F: FnOnce(),
-    {
-        let current = self.current.take().unwrap();
-        current.stop();
-        on_stopped();
-        let current = Self::start_current(
-            runtime,
-            &self.bin_path,
-            &self.data_dir,
-            &self.artifact_dir,
-            &self.log_level,
-            self.port,
-            self.status_port,
-            self.healthy_timeout,
-        );
-        self.current = Some(current);
-    }
-
-    fn stop(mut self) {
-        if let Some(current) = self.current.take() {
-            current.stop();
-        }
-    }
-
-    fn start_current(
-        runtime: &Runtime,
-        bin_path: &std::path::Path,
-        data_dir: &std::path::Path,
-        artifact_dir: &std::path::Path,
-        log_level: &str,
-        port: u16,
-        status_port: u16,
-        healthy_timeout: Duration,
-    ) -> LocalTidb {
-        let start = Instant::now();
-        loop {
-            let tidb = match catch_unwind(AssertUnwindSafe(|| {
-                LocalTidb::start_with_ports(
-                    bin_path.to_path_buf(),
-                    data_dir.to_path_buf(),
-                    artifact_dir.to_path_buf(),
-                    log_level.to_string(),
-                    port,
-                    status_port,
-                )
-            })) {
-                Ok(tidb) => tidb,
-                Err(panic_err) if start.elapsed() < healthy_timeout => {
-                    info!("retry local TiDB start with preserved ports"; "port" => port, "status_port" => status_port, "elapsed" => ?start.elapsed());
-                    drop(panic_err);
-                    thread::sleep(Duration::from_millis(100));
-                    continue;
-                }
-                Err(panic_err) => std::panic::resume_unwind(panic_err),
-            };
-            match catch_unwind(AssertUnwindSafe(|| {
-                runtime.block_on(async {
-                    tidb.wait_healthy(healthy_timeout).await;
-                    tidb.init_gc_safe_point().await;
-                });
-            })) {
-                Ok(()) => return tidb,
-                Err(panic_err) if start.elapsed() < healthy_timeout => {
-                    info!("retry local TiDB health check with preserved ports"; "port" => port, "status_port" => status_port, "elapsed" => ?start.elapsed());
-                    tidb.stop();
-                    drop(panic_err);
-                    thread::sleep(Duration::from_millis(100));
-                }
-                Err(panic_err) => {
-                    tidb.stop();
-                    std::panic::resume_unwind(panic_err);
-                }
-            }
         }
     }
 }
@@ -800,13 +670,19 @@ impl CdcChaos for RestartDownstream {
     ) -> Option<Box<dyn Any>> {
         info!("cdc chaos action start"; "wave" => ctx.wave, "action" => self.name());
         let mut boundary_ts = None;
-        runtime.downstream.restart(ctx.ctx.runtime, || {
-            let resume_ts = ctx.ctx.client.get_ts().into_inner();
-            boundary_ts = Some(resume_ts);
-            if !ctx.sync_guard.is_suppressed() {
-                skip_all(ctx.ctx.runtime, ctx.ctx.sync_differs, resume_ts);
-            }
-        });
+        let action_runtime = ctx.ctx.runtime;
+        action_runtime.block_on(runtime.downstream.restart(
+            runtime.config.downstream_healthy_timeout,
+            || async {
+                let resume_ts = ctx.ctx.client.get_ts().into_inner();
+                boundary_ts = Some(resume_ts);
+                if !ctx.sync_guard.is_suppressed() {
+                    for sync_differ in ctx.ctx.sync_differs {
+                        sync_differ.skip_until(resume_ts).await;
+                    }
+                }
+            },
+        ));
         if let Some(ts) = boundary_ts {
             ctx.sync_guard.record_boundary(ts);
         }

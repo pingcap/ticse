@@ -1,18 +1,22 @@
 // Copyright 2024 PingCAP, Inc.
 
 use std::{
-    fs, ops,
+    fs,
+    future::Future,
+    ops,
+    panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     process::{
         Child, Command, {self},
     },
     sync::Arc,
-    time::Duration,
+    thread,
+    time::{Duration, Instant as StdInstant},
 };
 
 use chrono::Utc;
 use dashmap::DashMap;
-use futures::executor::block_on;
+use futures::{FutureExt, executor::block_on};
 use grpcio::EnvBuilder;
 use kvengine::dfs::DFSConfig;
 use kvproto::metapb;
@@ -29,7 +33,10 @@ use tikv_util::{
     box_err,
     config::ReadableDuration,
     info,
-    sys::process::{ChildSupervisorHandle, ProcessSpawnSpec, StopReason, spawn_supervisor},
+    sys::process::{
+        ChildSupervisorHandle, ProcessFailure, ProcessFailureKind, ProcessSpawnSpec, StopReason,
+        spawn_supervisor,
+    },
     time::Instant,
     warn,
 };
@@ -752,18 +759,24 @@ impl ConnParams {
 
 /// Local unistore TiDB process used by tests that need a standalone MySQL sink.
 pub struct LocalTidb {
+    bin_path: PathBuf,
+    data_dir: PathBuf,
+    artifact_dir: PathBuf,
+    log_level: String,
     port: u16,
     status_port: u16,
-    handle: ChildSupervisorHandle,
+    handle: Option<ChildSupervisorHandle>,
+    start_count: usize,
 }
 
 impl LocalTidb {
     /// Starts a local TiDB from the specified binary path.
-    pub fn start(
+    pub async fn start(
         bin_path: PathBuf,
         data_dir: PathBuf,
         artifact_dir: PathBuf,
         log_level: String,
+        healthy_timeout: Duration,
     ) -> Self {
         let port = unused_local_port();
         let status_port = unused_local_port();
@@ -774,53 +787,33 @@ impl LocalTidb {
             log_level,
             port,
             status_port,
+            healthy_timeout,
         )
+        .await
     }
 
     /// Starts a local TiDB from the specified binary path and fixed ports.
-    pub fn start_with_ports(
+    pub async fn start_with_ports(
         bin_path: PathBuf,
         data_dir: PathBuf,
         artifact_dir: PathBuf,
         log_level: String,
         port: u16,
         status_port: u16,
+        healthy_timeout: Duration,
     ) -> Self {
-        fs::create_dir_all(&data_dir).unwrap();
-        fs::create_dir_all(&artifact_dir).unwrap();
-        let bin_path = bin_path.to_string_lossy().into_owned();
-        let config_file = artifact_dir.join("local-tidb.toml");
-        fs::write(
-            &config_file,
-            toml::to_string(&LocalTidbConfig::default()).unwrap(),
-        )
-        .unwrap();
-        let log_file = artifact_dir.join("local-tidb.log");
-        let slow_log_file = artifact_dir.join("local-tidb-slow.log");
-        let spec = ProcessSpawnSpec::new(
-            "local tidb",
-            "local-tidb",
-            "local-tidb-proc",
+        let mut tidb = Self {
             bin_path,
-            vec![
-                "--store=unistore".to_string(),
-                format!("--path={}", data_dir.join("data").display()),
-                format!("-P={port}"),
-                format!("--status={status_port}"),
-                format!("--log-file={}", log_file.display()),
-                format!("--log-slow-query={}", slow_log_file.display()),
-                format!("-L={log_level}"),
-                format!("--config={}", config_file.display()),
-            ],
-            log_file,
-        );
-        let handle =
-            spawn_supervisor(spec).unwrap_or_else(|e| panic!("start local TiDB failed: {}", e));
-        Self {
+            data_dir,
+            artifact_dir,
+            log_level,
             port,
             status_port,
-            handle,
-        }
+            handle: None,
+            start_count: 0,
+        };
+        tidb.start_with_retry(healthy_timeout).await;
+        tidb
     }
 
     /// Returns the HTTP status port used by this local TiDB.
@@ -866,6 +859,10 @@ impl LocalTidb {
 
     /// Initializes the GC safe point so TiCDC can create downstream metadata.
     pub async fn init_gc_safe_point(&self) {
+        if self.start_count != 0 {
+            return;
+        }
+
         let opts = sqlx::mysql::MySqlConnectOptions::new()
             .host("127.0.0.1")
             .port(self.port)
@@ -887,12 +884,153 @@ impl LocalTidb {
             .unwrap();
     }
 
-    /// Stops the local TiDB process.
-    pub fn stop(self) {
-        self.handle
-            .stop_and_join(StopReason::Destroy)
-            .unwrap_or_else(|e| panic!("stop local TiDB failed: {}", e));
+    /// Restarts the local TiDB with the same MySQL and status ports.
+    pub async fn restart<F, Fut>(&mut self, healthy_timeout: Duration, on_stopped: F)
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        self.stop_if_started();
+        on_stopped().await;
+        self.start_with_retry(healthy_timeout).await;
     }
+
+    /// Stops the local TiDB process.
+    pub fn stop(mut self) {
+        self.stop_if_started();
+    }
+
+    async fn start_with_retry(&mut self, healthy_timeout: Duration) {
+        self.stop_if_started();
+        let start = StdInstant::now();
+        loop {
+            let log_file = self.artifact_dir.join("local-tidb.log");
+            let log_offset = fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
+            match spawn_supervisor(self.spawn_spec()) {
+                Ok(handle) => {
+                    self.handle = Some(handle);
+                }
+                Err(err) if self.should_retry_start_error(&err, start, healthy_timeout) => {
+                    info!("retry local TiDB start with preserved ports"; "port" => self.port, "status_port" => self.status_port, "elapsed" => ?start.elapsed(), "err" => ?err);
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                Err(err) => panic!("start local TiDB failed: {}", err),
+            }
+
+            let health_check_timeout = healthy_timeout / 2;
+            match AssertUnwindSafe(async {
+                self.wait_healthy(health_check_timeout).await;
+                self.init_gc_safe_point().await;
+            })
+            .catch_unwind()
+            .await
+            {
+                Ok(()) => {}
+                Err(panic_err)
+                    if self.should_retry_port_in_use_log(
+                        &log_file,
+                        log_offset,
+                        start,
+                        healthy_timeout,
+                    ) =>
+                {
+                    info!("retry local TiDB health check with preserved ports"; "port" => self.port, "status_port" => self.status_port, "elapsed" => ?start.elapsed());
+                    self.stop_if_started();
+                    drop(panic_err);
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                Err(panic_err) => {
+                    self.stop_if_started();
+                    std::panic::resume_unwind(panic_err);
+                }
+            }
+
+            self.start_count += 1;
+            return;
+        }
+    }
+
+    fn stop_if_started(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle
+                .stop_and_join(StopReason::Destroy)
+                .unwrap_or_else(|e| panic!("stop local TiDB failed: {}", e));
+        }
+    }
+
+    fn spawn_spec(&self) -> ProcessSpawnSpec {
+        fs::create_dir_all(&self.data_dir).unwrap();
+        fs::create_dir_all(&self.artifact_dir).unwrap();
+        let config_file = self.artifact_dir.join("local-tidb.toml");
+        fs::write(
+            &config_file,
+            toml::to_string(&LocalTidbConfig::default()).unwrap(),
+        )
+        .unwrap();
+        let log_file = self.artifact_dir.join("local-tidb.log");
+        let slow_log_file = self.artifact_dir.join("local-tidb-slow.log");
+        ProcessSpawnSpec::new(
+            "local tidb",
+            "local-tidb",
+            "local-tidb-proc",
+            self.bin_path.to_string_lossy().into_owned(),
+            vec![
+                "--store=unistore".to_string(),
+                format!("--path={}", self.data_dir.join("data").display()),
+                format!("-P={}", self.port),
+                format!("--status={}", self.status_port),
+                format!("--log-file={}", log_file.display()),
+                format!("--log-slow-query={}", slow_log_file.display()),
+                format!("-L={}", self.log_level),
+                format!("--config={}", config_file.display()),
+            ],
+            log_file,
+        )
+    }
+
+    fn should_retry_start_error(
+        &self,
+        err: &ProcessFailure,
+        start: StdInstant,
+        healthy_timeout: Duration,
+    ) -> bool {
+        self.start_count > 0 && start.elapsed() < healthy_timeout && is_port_in_use_start_error(err)
+    }
+
+    fn should_retry_port_in_use_log(
+        &self,
+        log_file: &Path,
+        log_offset: u64,
+        start: StdInstant,
+        healthy_timeout: Duration,
+    ) -> bool {
+        self.start_count > 0
+            && start.elapsed() < healthy_timeout
+            && fs::read_to_string(log_file)
+                .map(|log| {
+                    log.get(usize::try_from(log_offset).unwrap_or(usize::MAX)..)
+                        .map(is_port_in_use_message)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false)
+    }
+}
+
+fn is_port_in_use_start_error(err: &ProcessFailure) -> bool {
+    match err.failure_kind() {
+        ProcessFailureKind::SpawnFailed { error, .. } => is_port_in_use_message(error),
+        ProcessFailureKind::UnexpectedExit { .. } => fs::read_to_string(err.log_file())
+            .map(|log| is_port_in_use_message(&log))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn is_port_in_use_message(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("address already in use") || message.contains("eaddrinuse")
 }
 
 #[derive(Default, Serialize)]
