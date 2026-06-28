@@ -373,7 +373,7 @@ impl<C: CdcChaosCandidateSet> CdcChaosController<C> {
         remaining: Duration,
     ) {
         let activated = std::mem::take(&mut self.activated);
-        for entry in activated {
+        for entry in activated.into_iter().rev() {
             let mut action_ctx = CdcChaosActionContext {
                 wave,
                 ctx,
@@ -414,6 +414,7 @@ impl<C: CdcChaosCandidateSet> CdcChaosController<C> {
                 activated_seen <= self.runtime.config.max_activated_chaos_per_wave
             });
         }
+        order_selected_actions(&mut eligible);
         eligible
     }
 
@@ -454,6 +455,10 @@ impl std::fmt::Debug for ActivatedChaos {
             .field("restore_deadline", &self.restore_deadline)
             .finish_non_exhaustive()
     }
+}
+
+fn order_selected_actions(actions: &mut [&'static dyn CdcChaos]) {
+    actions.sort_by_key(|action| action.name() == PAUSE_RESUME_CHANGEFEED.name());
 }
 
 /// Default mixed CDC chaos candidate set used by random CDC tests.
@@ -850,5 +855,16 @@ mod tests {
         boundary.release(&runtime, &[]);
         assert!(!boundary.suppressed);
         assert_eq!(boundary.release_ts, None);
+    }
+
+    #[test]
+    fn test_order_selected_actions_runs_pause_resume_last() {
+        let mut actions: Vec<&'static dyn CdcChaos> =
+            vec![&*PAUSE_RESUME_CHANGEFEED, &*RESTART_CDC_BRUTALLY];
+
+        order_selected_actions(&mut actions);
+
+        assert_eq!(actions[0].name(), RESTART_CDC_BRUTALLY.name());
+        assert_eq!(actions[1].name(), PAUSE_RESUME_CHANGEFEED.name());
     }
 }
