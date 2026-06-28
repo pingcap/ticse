@@ -3390,7 +3390,9 @@ impl<'a> PeerMsgHandler<'a> {
 
     fn on_file_gc_compaction_check_tick(&mut self) {
         self.ticker.schedule(PEER_TICK_FILE_GC_COMPACTION_CHECK);
-        // Only the leader can propose ChangeSet to raft.
+        // Only the leader can propose ChangeSet to raft. Not counted as a
+        // skip: a follower tick is not a trigger check, and counting every one
+        // would swamp the counter with no diagnostic value.
         if !self.peer.is_leader() {
             return;
         }
@@ -3405,19 +3407,25 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         let Some(shard) = kv.get_shard(self.region_id()) else {
+            kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
+                .with_label_values(&["no_shard"])
+                .inc();
             return;
         };
         // `Engine::compact` bails on inactive / not-yet-flushed shards and
         // clobbers any priority we set.
         if !shard.ready_to_compact() {
+            kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
+                .with_label_values(&["shard_not_ready"])
+                .inc();
             return;
         }
         // Yield to in-flight compaction, existing priority, and pending
         // higher-priority ops (mirrors `Shard::check_need_gc_compaction`).
         let skip_reason = if shard.is_compacting() {
-            Some("compacting")
+            Some("compaction_in_flight")
         } else if shard.has_compaction_priority() {
-            Some("priority_busy")
+            Some("compaction_already_queued")
         } else if shard.has_pending_manual_major_compaction()
             || !shard.get_del_prefixes().is_empty()
             || shard.get_truncate_ts().is_some()
@@ -3453,16 +3461,24 @@ impl<'a> PeerMsgHandler<'a> {
                 .inc();
         };
         let kv = &self.ctx.global.engines.kv;
-        // Nothing has matured: no cheap-gate file has `max_ts <= gc_safe_point`,
-        // so no trigger is possible. O(1) compare, no metadata walk.
-        if gc_safe_point < shard.file_gc_candidate_min_max_ts() {
-            bump_skip("no_candidate");
+        // The wakeup hint is the min `max_ts` among files passing the cheap
+        // static gates; `u64::MAX` means no file passes the ratio gate, so
+        // nothing is worth compacting. O(1) compare, no metadata walk.
+        let hint = shard.file_gc_candidate_min_max_ts();
+        if hint == u64::MAX {
+            bump_skip("no_candidate_below_ratio");
+            return FileGcTickStep::NoCandidate;
+        }
+        // A ratio-passing file exists, but its data is still newer than the
+        // safe point, so nothing is reclaimable yet. O(1) compare, no walk.
+        if gc_safe_point < hint {
+            bump_skip("no_candidate_above_safe_point");
             return FileGcTickStep::NoCandidate;
         }
         // Already walked at this safe point and found nothing pickable; don't
         // re-walk until the safe point advances or the next refresh resets it.
         if gc_safe_point <= shard.file_gc_scanned_safe_point() {
-            bump_skip("no_candidate");
+            bump_skip("no_candidate_skip_safe_point");
             return FileGcTickStep::NoCandidate;
         }
         // Skip the candidate scan entirely when within the per-node rate-limit
@@ -3481,17 +3497,18 @@ impl<'a> PeerMsgHandler<'a> {
                     .map(|(candidate_id, ratio)| (FileGcCandidate::L0(candidate_id), ratio))
             };
         let Some((candidate, ratio)) = candidate else {
-            // We genuinely walked and found nothing pickable; suppress re-walks
-            // until the safe point advances or the next refresh resets this.
+            // Reaching the scan means the hint matured a ratio-passing file;
+            // the overlap-bloat gate is the only per-file gate the hint omits,
+            // so a scan that picks nothing was blocked by that gate.
             shard.set_file_gc_scanned_safe_point(gc_safe_point);
-            bump_skip("no_candidate");
+            bump_skip("no_candidate_overlap_gated");
             return FileGcTickStep::NoCandidate;
         };
         // Re-check the priority slot before claiming the rate-limit window, so a
         // window is consumed only when we will actually trigger. A concurrent op
         // may have taken the slot since the tick-start check.
         if shard.has_compaction_priority() {
-            bump_skip("priority_busy");
+            bump_skip("compaction_already_queued");
             return FileGcTickStep::BailTick;
         }
         // Per-node rate limit claim: at most one file-GC trigger per interval.
@@ -3509,7 +3526,7 @@ impl<'a> PeerMsgHandler<'a> {
         };
         if !set {
             // Lost the priority slot in the narrow gap since the re-check.
-            bump_skip("priority_busy");
+            bump_skip("compaction_already_queued");
             return FileGcTickStep::BailTick;
         }
         kvengine::metrics::ENGINE_FILE_GC_COMPACTION_RATIO_HISTOGRAM.observe(ratio);

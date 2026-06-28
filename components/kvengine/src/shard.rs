@@ -145,7 +145,7 @@ pub struct Shard {
     pub(crate) lv2plus_old_data_size: AtomicU64,
     pub(crate) lv2plus_old_entries: AtomicU64, // number of old-version entries
 
-    // Per-file GC wakeup hint. Min candidate `max_ts` among files passing the
+    // File-level GC wakeup hint. Min candidate `max_ts` among files passing the
     // cheap static gates (ratio >= threshold, in shard bound, non-empty);
     // u64::MAX = none. Lets the high-frequency leader tick skip the WRITE_CF
     // metadata walk with an O(1) timestamp compare when nothing is GC-ready.
@@ -870,7 +870,7 @@ impl Shard {
 
         data.refresh_for_limiter(&self.tag());
 
-        // Recompute the per-file-GC wakeup hint from the just-stored stats and
+        // Recompute the file-level GC wakeup hint from the just-stored stats and
         // the current file layout, so the leader tick can skip its metadata
         // walk until a candidate matures. Resets the scanned safe point so a
         // newly visible candidate is picked up immediately.
@@ -2203,10 +2203,10 @@ impl Shard {
         false
     }
 
-    /// Find a per-file-GC candidate SST in WRITE_CF levels `1..=last_level`,
-    /// deepest level first. Returns `(level_number, max_ratio)`, or `None` on
-    /// no hit. Gates per file: `max_ts <= gc_safe_point`, reclaimable ratio
-    /// `>= file_gc_ratio_threshold`, and above the last level overlap
+    /// Find a file-level GC candidate SST in WRITE_CF levels `1..=last_level`,
+    /// deepest level first. Returns `(level, max_ratio)`, or `None` on no hit.
+    /// File-level gates: `max_ts <= gc_safe_point`, ratio
+    /// `>= file_gc_compaction_ratio`, and above the last level overlap
     /// `<= file_gc_compaction_max_overlap_ratio` of its size.
     pub fn find_file_gc_candidate_level(&self, gc_safe_point: u64) -> Option<(usize, f64)> {
         let data = self.get_data();
@@ -2217,7 +2217,7 @@ impl Shard {
         let lv2plus_counter = self.lv2plus_tombs.load(Ordering::Relaxed)
             + self.lv2plus_old_entries.load(Ordering::Relaxed);
         let deepest_scan_level = if lv2plus_counter == 0 { 1 } else { last_level };
-        let ratio_threshold = file_gc_ratio_threshold(&self.opt);
+        let ratio_threshold = self.opt.file_gc_compaction_ratio();
         let shard_bound = self.data_bound();
         // Deeper levels rarely trigger size-driven compaction, so reclaimable
         // data piles up there; scan deepest first.
@@ -2267,7 +2267,7 @@ impl Shard {
         None
     }
 
-    /// Set a per-file-GC L1Plus priority if none is set. Returns true if set;
+    /// Set a file-level GC L1Plus priority if none is set. Returns true if set;
     /// callers should `trigger_compact` only then.
     pub fn try_set_file_gc_triggered_l1_plus_priority(&self, level: usize, ratio: f64) -> bool {
         {
@@ -2300,7 +2300,7 @@ impl Shard {
     /// conversion finishes.
     pub fn find_file_gc_candidate_l0(&self, gc_safe_point: u64) -> Option<(u64, f64)> {
         let data = self.get_data();
-        let ratio_threshold = file_gc_ratio_threshold(&self.opt);
+        let ratio_threshold = self.opt.file_gc_compaction_ratio();
         let l1_tables = &data.get_cf(WRITE_CF).get_level(1).tables;
         let shard_bound = self.data_bound();
         let mut best: Option<(u64, f64)> = None;
@@ -2367,7 +2367,7 @@ impl Shard {
         true
     }
 
-    /// The per-file-GC wakeup hint: the min candidate `max_ts` among files
+    /// The file-level GC wakeup hint: the min candidate `max_ts` among files
     /// passing the cheap static gates, or `u64::MAX` when none.
     pub fn file_gc_candidate_min_max_ts(&self) -> u64 {
         self.file_gc_candidate_min_max_ts.load(Ordering::Relaxed)
@@ -2386,7 +2386,7 @@ impl Shard {
             .store(gc_safe_point, Ordering::Relaxed);
     }
 
-    /// Recompute the per-file-GC wakeup hint: the min `max_ts` over WRITE_CF
+    /// Recompute the file-level GC wakeup hint: the min `max_ts` over WRITE_CF
     /// files passing the cheap static gates (ratio, shard bound, non-empty, and
     /// for L0 already converted). It omits the expensive overlap gate and the
     /// `max_ts <= gc_safe_point` gate, so the hint can only wake the tick
@@ -2394,7 +2394,7 @@ impl Shard {
     /// nothing qualifies and resets the scanned safe point so a newly visible
     /// candidate is picked up next tick.
     fn refresh_file_gc_candidate_hint(&self, data: &ShardData) {
-        let ratio_threshold = file_gc_ratio_threshold(&self.opt);
+        let ratio_threshold = self.opt.file_gc_compaction_ratio();
         let shard_bound = self.data_bound();
         let mut min_max_ts = u64::MAX;
 

@@ -522,17 +522,10 @@ impl EngineCore {
         self.engine_id.load(Ordering::Acquire)
     }
 
-    /// The per-node minimum interval (ns) between file-level GC triggers, read
-    /// live from `opts` so online config changes take effect immediately; `0`
-    /// disables the limit.
-    fn file_gc_compaction_min_interval_ns(&self) -> u64 {
-        self.opts.file_gc_compaction_min_interval_ns()
-    }
-
     /// Per-node rate limit for file-level GC compaction triggers. Returns true
     /// and claims the window when a trigger is allowed; `0` disables the limit.
     pub fn try_trigger_file_gc_compaction(&self) -> bool {
-        let interval_ns = self.file_gc_compaction_min_interval_ns();
+        let interval_ns = self.opts.file_gc_compaction_min_interval_ns();
         let now_ns = timespec_to_ns(monotonic_raw_now());
         self.file_gc_compaction_trigger_limiter
             .try_trigger(now_ns, interval_ns)
@@ -542,7 +535,7 @@ impl EngineCore {
     /// claiming it, so the tick can skip the candidate scan when a trigger
     /// could not run anyway.
     pub fn is_file_gc_compaction_trigger_rate_limited(&self) -> bool {
-        let interval_ns = self.file_gc_compaction_min_interval_ns();
+        let interval_ns = self.opts.file_gc_compaction_min_interval_ns();
         let now_ns = timespec_to_ns(monotonic_raw_now());
         self.file_gc_compaction_trigger_limiter
             .is_rate_limited(now_ns, interval_ns)

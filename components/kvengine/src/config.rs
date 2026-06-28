@@ -21,7 +21,7 @@ use crate::{
 pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = 3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
-/// Per-file reclaimable-entries ratio `(tombs + old_entries) / (entries +
+/// File-level reclaimable-entries ratio `(tombs + old_entries) / (entries +
 /// old_entries)` that triggers a file-level GC compaction.
 pub(crate) const DEFAULT_FILE_GC_COMPACTION_RATIO: f64 = 0.3;
 // Each level is 10x the size of the one above, so with uniformly distributed
@@ -99,13 +99,13 @@ pub struct Config {
     /// The number threshold of tombstone entries to trigger compaction.
     #[online_config(skip)]
     pub compaction_tombs_count: u64,
-    /// Per-file reclaimable-entries ratio `(tombs + old_entries) / (entries +
+    /// File-level reclaimable-entries ratio `(tombs + old_entries) / (entries +
     /// old_entries)` that triggers a file-level GC compaction. Independent of
     /// the shard-aggregate `compaction_tombs_ratio` /
     /// `compaction_old_data_ratio`; more sensitive since any single file at
     /// this ratio triggers.
     pub file_gc_compaction_ratio: f64,
-    /// Skip a per-file-GC candidate when its lower-level overlap exceeds this
+    /// Skip a file-level GC candidate when its lower-level overlap exceeds this
     /// multiple of its own size: thin-spread reclaimable data helps scans
     /// little while the merge pulls in all that lower data. Set very large
     /// to disable.

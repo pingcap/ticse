@@ -98,10 +98,10 @@ pub struct Options {
     pub compaction_tombs_ratio: f64,
     /// The number threshold of tombstone entries to trigger compaction.
     pub compaction_tombs_count: u64,
-    /// Per-file reclaimable-entries ratio that triggers a file-level GC
+    /// File-level reclaimable-entries ratio that triggers a file-level GC
     /// compaction. f64 bits in an atomic so online config can update it.
     file_gc_compaction_ratio: AtomicU64,
-    /// Skip a per-file-GC candidate when its lower-level overlap exceeds this
+    /// Skip a file-level GC candidate when its lower-level overlap exceeds this
     /// multiple of its own size. f64 bits in an atomic so online config can
     /// update it.
     file_gc_compaction_max_overlap_ratio: AtomicU64,

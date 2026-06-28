@@ -1852,7 +1852,7 @@ impl Engine {
         Ok(Some(cs))
     }
 
-    /// Pick the L0 input set for a per-file-GC-driven L0 compaction: the
+    /// Pick the L0 input set for a file-level GC-driven L0 compaction: the
     /// candidate's transitive overlap set.
     /// Returns older-first indices, or `None` if the candidate
     /// disappeared, is unconverted, or an unconverted L0 overlaps the
@@ -1866,7 +1866,7 @@ impl Engine {
         let candidate_idx = data.l0_tbls.iter().position(|l| l.id() == candidate_id)?;
         if unconverted_l0s.contains(&candidate_id) {
             info!(
-                "{} per-file-gc L0 candidate {} is unconverted, skip",
+                "{} file-level gc L0 candidate {} is unconverted, skip",
                 tag, candidate_id
             );
             return None;
@@ -1928,7 +1928,7 @@ impl Engine {
         Some(in_set)
     }
 
-    /// Decide which L0 tables to compact: candidate-scoped for per-file-GC
+    /// Decide which L0 tables to compact: candidate-scoped for file-level GC
     /// triggers, otherwise the existing all-L0 path.
     fn select_l0_input_indices(
         data: &ShardData,
@@ -2230,7 +2230,7 @@ impl Engine {
             .iter()
             .map(|t| t.id())
             .collect();
-        // A per-file-GC pick above `last_level - 1` takes the
+        // A file-level GC pick above `last_level - 1` takes the
         // metadata-only move-down: the moved file stays inside the tick's
         // scan range and is re-picked one level lower on the next trigger.
         // From `last_level - 1` down, move-down would only defer the drop
@@ -2323,7 +2323,7 @@ impl Engine {
         upper_size as f64 / lower_size as f64
     }
 
-    /// Per-file-GC candidate pick for L1Plus. Re-checks the
+    /// File-level GC candidate pick for L1Plus. Re-checks the
     /// `find_file_gc_candidate_level` gates because the candidate may have
     /// been compacted away between tick and pick; on miss returns `None`
     /// instead of falling through to a low-value size pick.
@@ -2337,7 +2337,7 @@ impl Engine {
         level: usize,
     ) -> Option<L1PlusInputPick> {
         let gc_safe_point = self.get_gc_safe_point(shard.keyspace_id).into_inner();
-        let ratio_threshold = file_gc_ratio_threshold(&self.opts);
+        let ratio_threshold = self.opts.file_gc_compaction_ratio();
         let max_overlap_ratio = self.opts.file_gc_compaction_max_overlap_ratio();
         let mut best_idx: Option<usize> = None;
         let mut best_ratio = 0.0_f64;
@@ -3753,28 +3753,24 @@ struct L1PlusInputPick {
     ratio: f64,
 }
 
-/// Per-file reclaimable ratio of an L1+ SSTable: the share of physical entries
-/// a GC compaction can reclaim — tombstones (delete entry + tombstone) plus old
-/// versions. `None` only for an empty file (folds in the divide-by-zero guard).
+/// File-level reclaimable ratio of an L1+ SSTable: the share of physical
+/// entries a GC compaction can reclaim — tombstones (delete entry + tombstone)
+/// plus old versions. `None` only for an empty file (folds in the
+/// divide-by-zero guard).
 pub(crate) fn file_gc_ratio(tbl: &SsTable) -> Option<f64> {
     let denom = tbl.entries as u64 + tbl.old_entries as u64;
     (denom != 0).then(|| (tbl.tombs as u64 + tbl.old_entries as u64) as f64 / denom as f64)
 }
 
-/// Per-file reclaimable ratio of an L0 file, WRITE_CF only — the L0 counterpart
-/// of `file_gc_ratio`. `None` only for an empty WRITE_CF (folds in the
-/// divide-by-zero guard).
+/// File-level reclaimable ratio of an L0 file, WRITE_CF only — the L0
+/// counterpart of `file_gc_ratio`. `None` only for an empty WRITE_CF (folds in
+/// the divide-by-zero guard).
 pub(crate) fn l0_file_gc_ratio(tbl: &sstable::L0Table) -> Option<f64> {
     let denom = tbl.entries_write_cf() + tbl.old_entries_write_cf();
     (denom != 0).then(|| (tbl.tombs() + tbl.old_entries_write_cf()) as f64 / denom as f64)
 }
 
-/// The configured per-file ratio threshold.
-pub(crate) fn file_gc_ratio_threshold(opts: &Options) -> f64 {
-    opts.file_gc_compaction_ratio()
-}
-
-/// Scheduling score for a per-file GC compaction, strictly below foreground
+/// Scheduling score for a file-level GC compaction, strictly below foreground
 /// L0/L1 (score > 1.0): with ratio in [0.3, 1.0] this lands in [0.69, 0.90].
 pub(crate) fn file_gc_priority_score(ratio: f64) -> f64 {
     0.6 + 0.3 * ratio
@@ -3840,7 +3836,7 @@ pub(crate) enum CompactionPriority {
         cf: isize,
         score: f64,
         level: usize,
-        /// Set by the per-file GC tick: `true` runs the file-GC candidate
+        /// Set by the file-level GC tick: `true` runs the file-GC candidate
         /// search, `false` is the size-driven path.
         #[serde(default)]
         file_gc: bool,
