@@ -3395,6 +3395,15 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         let kv = &self.ctx.global.engines.kv;
+        // Skip when disk space is critically low: a reclaim compaction writes
+        // new SSTs before deleting the inputs, so triggering one here would
+        // worsen the pressure. Mirrors `check_gc_compaction`.
+        if kv.is_critical_low_space() {
+            kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
+                .with_label_values(&["critical_low_space"])
+                .inc();
+            return;
+        }
         let Some(shard) = kv.get_shard(self.region_id()) else {
             return;
         };
