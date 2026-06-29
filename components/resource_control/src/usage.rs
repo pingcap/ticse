@@ -333,6 +333,7 @@ impl ResourceUsage {
             })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn total(&self) -> usize {
         self.keyspace_usages.total() + self.global_usages.total()
     }
