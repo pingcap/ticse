@@ -219,6 +219,30 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref RESOURCE_CONTROL_GLOBAL_USAGE_SAMPLES: IntGauge = register_int_gauge!(
+        "tikv_resource_control_global_usage_samples",
+        "Current number of global resource control usage samples kept in memory"
+    )
+    .unwrap();
+
+    pub static ref RESOURCE_CONTROL_KEYSPACE_USAGE_SAMPLES: IntGauge = register_int_gauge!(
+        "tikv_resource_control_keyspace_usage_samples",
+        "Current number of keyspace resource control usage samples kept in memory"
+    )
+    .unwrap();
+
+    pub static ref RESOURCE_CONTROL_TOTAL_USAGE_SAMPLES: IntGauge = register_int_gauge!(
+        "tikv_resource_control_total_usage_samples",
+        "Current total number of resource control usage samples kept in memory"
+    )
+    .unwrap();
+
+    pub static ref RESOURCE_CONTROL_TICKS_TOTAL: IntCounter = register_int_counter!(
+        "tikv_resource_control_ticks_total",
+        "Total number of resource control event hub ticks"
+    )
+    .unwrap();
+
     pub static ref CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM: HistogramVec =
         register_histogram_vec!(
             "tikv_cpu_throttle_request_cpu_time_seconds",
