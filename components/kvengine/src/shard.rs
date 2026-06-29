@@ -2222,9 +2222,8 @@ impl Shard {
         // data piles up there; scan deepest first.
         for target_level in (1..=deepest_scan_level).rev() {
             // A last-level full drop emits an empty change set; peers whose
-            // is_move_down lacks the empty-top_deletes guard (pre-PR #3200)
-            // panic on it. Gate the whole L3 path until the cluster is fully
-            // upgraded.
+            // is_move_down lacks the empty-top_deletes guard panic on it. Gate
+            // the whole L3 path until the cluster is fully upgraded.
             if target_level == last_level && !self.opt.file_gc_compaction_allow_l3() {
                 continue;
             }

@@ -120,8 +120,7 @@ pub struct Config {
     /// Allow file-level GC to run the last-level (L3) in-place rewrite. Off by
     /// default for rolling-upgrade safety: a full drop emits an empty change
     /// set that crashes peers whose `is_move_down` lacks the
-    /// empty-`top_deletes` guard (pre-PR #3200). Flip on once no such peer
-    /// remains.
+    /// empty-`top_deletes` guard. Flip on once no such peer remains.
     pub file_gc_compaction_allow_l3: bool,
 
     /// The remote worker address to run analyze and checksum requests.
