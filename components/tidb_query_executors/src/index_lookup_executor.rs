@@ -705,6 +705,7 @@ impl<S: Storage> TableTask<S> {
             self.key_ranges,
             None,
             scan_limiter,
+            true,
         )
     }
 }
