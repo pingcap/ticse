@@ -2908,6 +2908,9 @@ impl<'a> StoreMsgHandler<'a> {
                         }
                     }
                 }
+                ConfChangeType::AddWitness => {
+                    unimplemented!("AddWitness not supported in Phase 0");
+                }
             }
         }
 

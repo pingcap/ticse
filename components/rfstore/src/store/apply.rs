@@ -3109,6 +3109,9 @@ pub(crate) fn region_apply_conf_change(
                     None => unreachable!(),
                 }
             }
+            (_, ConfChangeType::AddWitness) => {
+                unimplemented!("AddWitness not supported in Phase 0");
+            }
         }
         confchange_cmd_metric::inc_success(change_type);
     }

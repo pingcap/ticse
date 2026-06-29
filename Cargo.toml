@@ -204,9 +204,9 @@ tokio = { workspace = true }
 zipf = { workspace = true }
 
 [patch.crates-io]
-# TODO: remove this when new raft-rs is published.
-raft = { git = "https://github.com/tikv/raft-rs", branch = "master" }
-raft-proto = { git = "https://github.com/tikv/raft-rs", branch = "master" }
+# TODO: remove this when Extended Raft (with witness/subterm/replication-set) is published.
+raft = { path = "/Users/genius/project/raft-rs" }
+raft-proto = { path = "/Users/genius/project/raft-rs/proto" }
 protobuf = { git = "https://github.com/pingcap/rust-protobuf", branch = "v2.8" }
 protobuf-codegen = { git = "https://github.com/pingcap/rust-protobuf", branch = "v2.8" }
 

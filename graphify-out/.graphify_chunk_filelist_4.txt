@@ -1,0 +1,15 @@
+/Users/genius/project/cloud-storage-engine/doc/features/images/rfengine_design/files_on_S3.png
+/Users/genius/project/cloud-storage-engine/doc/features/images/rfengine_design/keyspace_restore.png
+/Users/genius/project/cloud-storage-engine/doc/features/images/rfengine_design/lightweight_backup.png
+/Users/genius/project/cloud-storage-engine/doc/features/images/rfengine_design/manifest_format.png
+/Users/genius/project/cloud-storage-engine/doc/features/images/rfengine_design/rlog_format.png
+/Users/genius/project/cloud-storage-engine/doc/features/images/rfengine_design/snapshot.png
+/Users/genius/project/cloud-storage-engine/doc/features/images/rfengine_design/wal_compaction.png
+/Users/genius/project/cloud-storage-engine/doc/features/images/rfengine_design/wal_files.png
+/Users/genius/project/cloud-storage-engine/doc/features/images/rfengine_design/wal_format.png
+/Users/genius/project/cloud-storage-engine/doc/features/images/rfengine_design/write_batch.png
+/Users/genius/project/cloud-storage-engine/images/cncf-white.png
+/Users/genius/project/cloud-storage-engine/images/cncf.png
+/Users/genius/project/cloud-storage-engine/images/contribution-map.png
+/Users/genius/project/cloud-storage-engine/images/monitor-architecture.png
+/Users/genius/project/cloud-storage-engine/images/multi-thread-raftstore.png

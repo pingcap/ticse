@@ -1,0 +1,15 @@
+/Users/genius/project/cloud-storage-engine/.github/ISSUE_TEMPLATE/bug-report.md
+/Users/genius/project/cloud-storage-engine/.github/ISSUE_TEMPLATE/development-task.md
+/Users/genius/project/cloud-storage-engine/.github/ISSUE_TEMPLATE/feature-request.md
+/Users/genius/project/cloud-storage-engine/.github/ISSUE_TEMPLATE/question.md
+/Users/genius/project/cloud-storage-engine/.github/pull_request_template.md
+/Users/genius/project/cloud-storage-engine/.github/workflows/cd.yml
+/Users/genius/project/cloud-storage-engine/.github/workflows/ci.yml
+/Users/genius/project/cloud-storage-engine/.github/workflows/dco.yml
+/Users/genius/project/cloud-storage-engine/.github/workflows/integrations.yml
+/Users/genius/project/cloud-storage-engine/.github/workflows/random-test.yml
+/Users/genius/project/cloud-storage-engine/.github/workflows/unit-test.yml
+/Users/genius/project/cloud-storage-engine/CHANGELOG.md
+/Users/genius/project/cloud-storage-engine/CODE_COMMENT_STYLE.md
+/Users/genius/project/cloud-storage-engine/CODE_OF_CONDUCT.md
+/Users/genius/project/cloud-storage-engine/CONTRIBUTING.md
