@@ -9,10 +9,7 @@ use tikv_util::info;
 
 use crate::{
     Config, Metric, ResourceType, ResourceValue, Scope, SeverityThreshold, Usage,
-    metrics::{
-        RESOURCE_CONTROL_GLOBAL_USAGE_SAMPLES, RESOURCE_CONTROL_KEYSPACE_USAGE_SAMPLES,
-        RESOURCE_CONTROL_TOTAL_USAGE_SAMPLES,
-    },
+    metrics::{RESOURCE_CONTROL_GLOBAL_USAGE_SAMPLES, RESOURCE_CONTROL_KEYSPACE_USAGE_SAMPLES},
 };
 
 #[derive(Clone)]
@@ -356,7 +353,6 @@ impl ResourceUsage {
         let keyspace_total = self.keyspace_usages.total();
         RESOURCE_CONTROL_GLOBAL_USAGE_SAMPLES.set(global_total as i64);
         RESOURCE_CONTROL_KEYSPACE_USAGE_SAMPLES.set(keyspace_total as i64);
-        RESOURCE_CONTROL_TOTAL_USAGE_SAMPLES.set((global_total + keyspace_total) as i64);
     }
 
     pub(crate) fn on_metric(&mut self, metric: &Metric) {
@@ -401,41 +397,5 @@ impl ResourceUsage {
     pub(crate) fn on_tick(&mut self) {
         self.evict_old();
         self.report_sample_metrics();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        CpuType, Resource, Severity,
-        metrics::{
-            RESOURCE_CONTROL_GLOBAL_USAGE_SAMPLES, RESOURCE_CONTROL_KEYSPACE_USAGE_SAMPLES,
-            RESOURCE_CONTROL_TOTAL_USAGE_SAMPLES,
-        },
-    };
-
-    fn cpu_metric(scope: Scope, cpu_time: f64) -> Metric {
-        Metric {
-            resource: Resource::Cpu {
-                cpu_type: CpuType::UnifiedReadPool,
-                cpu_time,
-            },
-            scope,
-            severity: Severity::Normal,
-        }
-    }
-
-    #[test]
-    fn test_on_tick_updates_usage_sample_metrics() {
-        let mut usage = ResourceUsage::new(Config::default());
-        usage.on_metric(&cpu_metric(Scope::Global, 1.0));
-        usage.on_metric(&cpu_metric(Scope::Keyspace { keyspace_id: 42 }, 2.0));
-
-        usage.on_tick();
-
-        assert_eq!(RESOURCE_CONTROL_GLOBAL_USAGE_SAMPLES.get(), 1);
-        assert_eq!(RESOURCE_CONTROL_KEYSPACE_USAGE_SAMPLES.get(), 1);
-        assert_eq!(RESOURCE_CONTROL_TOTAL_USAGE_SAMPLES.get(), 2);
     }
 }

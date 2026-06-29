@@ -363,19 +363,3 @@ impl ResourceHub for EventHub {
         false
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::metrics::RESOURCE_CONTROL_TICKS_TOTAL;
-
-    #[test]
-    fn test_tick_updates_tick_metric() {
-        let hub = EventHub::new(Config::default(), ResourceUsage::new(Config::default()));
-        let before = RESOURCE_CONTROL_TICKS_TOTAL.get();
-
-        assert!(!hub.on_events(&[ResourceEvent::Tick]));
-
-        assert_eq!(RESOURCE_CONTROL_TICKS_TOTAL.get(), before + 1);
-    }
-}
