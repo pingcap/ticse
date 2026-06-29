@@ -93,38 +93,25 @@ impl KeyspaceManager {
             let pd_client = self.pd_client.clone();
             let manager = self.clone();
             std::thread::spawn(move || {
-                // Use get_all_keyspaces with start_id and limit=1 to fetch single keyspace
-                if let Ok(keyspaces) = pd_client.get_all_keyspaces(Some(keyspace_id), Some(1)) {
-                    // Only update cache if we got exactly one keyspace and its ID matches
-                    if let Some(meta) = keyspaces.first() {
-                        if meta.get_id() == keyspace_id {
-                            let name = meta.get_name().to_string();
-                            // Update global cache
-                            manager
-                                .global_cache
-                                .write()
-                                .unwrap()
-                                .insert(keyspace_id, Arc::new(name));
-                        } else {
-                            // Keyspace name by id not found. This can happen in two cases:
-                            // 1. Deleted keyspace: Currently, merging the region metadata of a
-                            //    deleted keyspace with regions from other keyspaces is not
-                            //    supported, so the region metadata will persist and will query
-                            //    keyspace id during PD heartbeat.
-                            // 2. Maximum range region: The region with the maximum range has a
-                            //    range of [last_valid_keyspace_id + 1, infinity). This region will
-                            //    also fail to find a keyspace id.
-                            // Note: The minimum range region (start key is empty) does not have
-                            // this problem because its keyspace is
-                            // EMPTY_KEY (keyspace is none), so it
-                            // will not call the keyspace name lookup request.
-                            info!(
-                                "keyspace name by id not found: requested {}, got {}",
-                                keyspace_id,
-                                meta.get_id()
-                            );
-                        }
-                    }
+                if let Ok(meta) = pd_client.load_keyspace_by_id(keyspace_id) {
+                    let name = meta.get_name().to_string();
+                    manager
+                        .global_cache
+                        .write()
+                        .unwrap()
+                        .insert(keyspace_id, Arc::new(name));
+                } else {
+                    // Keyspace name by id not found. This can happen in two cases:
+                    // 1. Deleted keyspace: Currently, merging the region metadata of a deleted
+                    //    keyspace with regions from other keyspaces is not supported, so the region
+                    //    metadata will persist and will query keyspace id during PD heartbeat.
+                    // 2. Maximum range region: The region with the maximum range has a range of
+                    //    [last_valid_keyspace_id + 1, infinity). This region will also fail to find
+                    //    a keyspace id.
+                    // Note: The minimum range region (start key is empty) does not have
+                    // this problem because its keyspace is EMPTY_KEY (keyspace is none), so
+                    // it will not call the keyspace name lookup request.
+                    info!("keyspace name by id not found"; "keyspace_id" => keyspace_id);
                 }
                 manager.pd_fetch_in_progress.store(false, Ordering::Release);
             });
@@ -183,6 +170,7 @@ mod tests {
 
     use kvproto::keyspacepb::KeyspaceMeta;
     use security::{GetSecurityManager, SecurityManager};
+    use tikv_util::box_err;
 
     use super::*;
     use crate::Result;
@@ -271,6 +259,20 @@ mod tests {
 
             Ok(result)
         }
+
+        fn load_keyspace_by_id(&self, keyspace_id: u32) -> Result<KeyspaceMeta> {
+            self.call_count.fetch_add(1, Ordering::SeqCst);
+
+            if self.sleep_on_call {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+
+            self.keyspaces
+                .iter()
+                .find(|k| k.get_id() == keyspace_id)
+                .cloned()
+                .ok_or_else(|| crate::Error::Other(box_err!("keyspace not found: {}", keyspace_id)))
+        }
     }
 
     fn create_test_keyspace(id: u32, name: &str) -> KeyspaceMeta {
@@ -301,7 +303,7 @@ mod tests {
         assert_eq!(*to_keyspace_name(1).unwrap(), "test1");
         assert_eq!(*to_keyspace_name(2).unwrap(), "test2");
 
-        // Verify only one call to get_all_keyspaces was made
+        // Verify only one call to PD was made during eager loading.
         assert_eq!(mock_client.get_call_count(), 1);
     }
 
@@ -324,7 +326,7 @@ mod tests {
         assert_eq!(to_keyspace_name(1), None);
         assert_eq!(to_keyspace_name(2), None);
 
-        // Verify only one call to get_all_keyspaces was made
+        // Verify no PD call was made when eager loading is disabled.
         assert_eq!(mock_client.get_call_count(), 0);
     }
 
@@ -404,8 +406,8 @@ mod tests {
         // Second lookup should return the actual name
         assert_eq!(*to_keyspace_name(1).unwrap(), "test1");
 
-        // Verify that get_all_keyspaces was called twice: first for preload, then for
-        // fetch specific keyspace
+        // Verify that PD was called twice: first for preload, then for fetch
+        // specific keyspace.
         assert_eq!(mock_client.get_call_count(), 2);
     }
 
@@ -438,8 +440,8 @@ mod tests {
 
         std::thread::sleep(std::time::Duration::from_millis(200));
 
-        // Verify that get_all_keyspaces was called only three times: first for preload,
-        // then for fetch specific keyspace
+        // Verify that PD was called only twice: first for preload, then for
+        // fetch specific keyspace.
         assert_eq!(mock_client.get_call_count(), 2);
     }
 }

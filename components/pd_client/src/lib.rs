@@ -801,6 +801,10 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    fn load_keyspace_by_id(&self, _keyspace_id: u32) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+        unimplemented!();
+    }
+
     /// Get keyspaces from the keyspace manager. The name `get_all_keyspaces` is
     /// somewhat misleading, as it does not return all keyspaces, but only a
     /// subset of them.
