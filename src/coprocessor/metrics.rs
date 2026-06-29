@@ -107,10 +107,19 @@ lazy_static! {
     pub static ref COPR_REQ_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
         "tikv_coprocessor_request_duration_seconds",
         "Bucketed histogram of coprocessor request duration",
+        &["req"],
+        exponential_buckets(0.00001, 2.0, 26).unwrap()
+    )
+    .unwrap();
+    pub static ref COPR_KEYSPACE_REQ_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
+        "tikv_coprocessor_keyspace_request_duration_seconds",
+        "Bucketed histogram of coprocessor request duration by keyspace",
         &["req", "keyspace_id"],
         exponential_buckets(0.00001, 2.0, 26).unwrap()
     )
     .unwrap();
+    pub static ref COPR_REQ_HISTOGRAM_STATIC: CoprReqHistogram =
+        auto_flush_from!(COPR_REQ_HISTOGRAM_VEC, CoprReqHistogram);
     pub static ref COPR_REQ_HANDLE_TIME: HistogramVec = register_histogram_vec!(
         "tikv_coprocessor_request_handle_seconds",
         "Bucketed histogram of coprocessor handle request duration",
@@ -232,50 +241,72 @@ lazy_static! {
         auto_flush_from!(MEM_LOCK_CHECK_HISTOGRAM_VEC, MemLockCheckHistogramVec);
 }
 
-struct LocalCoprReqDurationMetric {
+const COPR_KEYSPACE_REQ_DURATION_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+const COPR_KEYSPACE_REQ_DURATION_IDLE_DURATION: Duration = Duration::from_secs(600);
+
+struct LocalCoprKeyspaceReqDurationMetric {
     duration: LocalHistogram,
+    last_updated_at: Instant,
 }
 
-impl LocalCoprReqDurationMetric {
+impl LocalCoprKeyspaceReqDurationMetric {
     fn new(req: &str, keyspace_id: &str) -> Self {
         Self {
-            duration: COPR_REQ_HISTOGRAM_VEC
+            duration: COPR_KEYSPACE_REQ_HISTOGRAM_VEC
                 .with_label_values(&[req, keyspace_id])
                 .local(),
+            last_updated_at: Instant::now_coarse(),
         }
+    }
+
+    fn observe(&mut self, duration_secs: f64) {
+        self.duration.observe(duration_secs);
+        self.last_updated_at = Instant::now_coarse();
+    }
+
+    fn flush(&self) {
+        self.duration.flush();
     }
 }
 
 thread_local! {
-    static COPR_REQ_DURATION_METRICS_MAP: RefCell<HashMap<(ReqTag, u32), LocalCoprReqDurationMetric>> =
+    static COPR_KEYSPACE_REQ_DURATION_METRICS_MAP: RefCell<HashMap<(ReqTag, u32), LocalCoprKeyspaceReqDurationMetric>> =
         RefCell::new(HashMap::default());
-    static LAST_COPR_REQ_DURATION_FLUSH_TIME: Cell<Instant> = Cell::new(Instant::now_coarse());
+    static LAST_COPR_KEYSPACE_REQ_DURATION_FLUSH_TIME: Cell<Instant> = Cell::new(Instant::now_coarse());
 }
 
-/// Records coprocessor request duration with the request keyspace label.
+/// Records coprocessor request duration and the per-keyspace breakdown.
 pub fn record_copr_req_duration(req: ReqTag, keyspace_id: u32, duration_secs: f64) {
-    let need_flush = LAST_COPR_REQ_DURATION_FLUSH_TIME.with(|last_flush_time| {
+    COPR_REQ_HISTOGRAM_STATIC.get(req).observe(duration_secs);
+
+    let need_flush = LAST_COPR_KEYSPACE_REQ_DURATION_FLUSH_TIME.with(|last_flush_time| {
         let now = Instant::now_coarse();
-        if now - last_flush_time.get() > Duration::from_secs(1) {
+        if now.saturating_duration_since(last_flush_time.get())
+            > COPR_KEYSPACE_REQ_DURATION_FLUSH_INTERVAL
+        {
             last_flush_time.set(now);
             true
         } else {
             false
         }
     });
-    COPR_REQ_DURATION_METRICS_MAP.with(|map| {
+    COPR_KEYSPACE_REQ_DURATION_METRICS_MAP.with(|map| {
         let mut map = map.borrow_mut();
         let metrics = map
             .entry((req, keyspace_id))
             .or_insert_with_key(|(req, keyspace_id)| {
                 let keyspace_id = keyspace_id.to_string();
-                LocalCoprReqDurationMetric::new(req.get_str(), &keyspace_id)
+                LocalCoprKeyspaceReqDurationMetric::new(req.get_str(), &keyspace_id)
             });
-        metrics.duration.observe(duration_secs);
+        metrics.observe(duration_secs);
         if need_flush {
-            for metrics in map.values_mut() {
-                metrics.duration.flush();
-            }
+            let now = Instant::now_coarse();
+            map.retain(|_, metrics| {
+                metrics.flush();
+                now.saturating_duration_since(metrics.last_updated_at)
+                    <= COPR_KEYSPACE_REQ_DURATION_IDLE_DURATION
+            });
+            map.shrink_to_fit();
         }
     });
 }

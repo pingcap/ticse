@@ -249,6 +249,13 @@ lazy_static! {
     pub static ref GRPC_MSG_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
         "tikv_grpc_msg_duration_seconds",
         "Bucketed histogram of grpc server messages",
+        &["type"],
+        exponential_buckets(5e-5, 2.0, 22).unwrap() // 50us ~ 104s
+    )
+    .unwrap();
+    pub static ref GRPC_KEYSPACE_MSG_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
+        "tikv_grpc_keyspace_msg_duration_seconds",
+        "Bucketed histogram of grpc server messages by keyspace",
         &["type", "keyspace_id"],
         exponential_buckets(5e-5, 2.0, 22).unwrap() // 50us ~ 104s
     )
@@ -303,6 +310,10 @@ lazy_static! {
 }
 
 lazy_static! {
+    pub static ref GRPC_MSG_HISTOGRAM_STATIC: GrpcMsgHistogramVec =
+        auto_flush_from!(GRPC_MSG_HISTOGRAM_VEC, GrpcMsgHistogramVec);
+    pub static ref GRPC_MSG_HISTOGRAM_GLOBAL: GrpcMsgHistogramGlobal =
+        GrpcMsgHistogramGlobal::from(&GRPC_MSG_HISTOGRAM_VEC);
     pub static ref GC_COMMAND_COUNTER_VEC_STATIC: GcCommandCounterVec =
         auto_flush_from!(GC_COMMAND_COUNTER_VEC, GcCommandCounterVec);
     pub static ref SNAP_TASK_COUNTER_STATIC: SnapTaskCounterVec =
@@ -485,87 +496,87 @@ lazy_static! {
         auto_flush_from!(RAFT_MESSAGE_DURATION_VEC, RaftMessageDurationVec);
 }
 
-const UNKNOWN_KEYSPACE_ID_LABEL: &str = "unknown";
+const GRPC_KEYSPACE_MSG_DURATION_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+const GRPC_KEYSPACE_MSG_DURATION_IDLE_DURATION: Duration = Duration::from_secs(600);
 
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
-enum KeyspaceIdLabel {
-    Known(u32),
-    Unknown,
-}
-
-impl KeyspaceIdLabel {
-    fn to_label(self) -> String {
-        match self {
-            KeyspaceIdLabel::Known(keyspace_id) => keyspace_id.to_string(),
-            KeyspaceIdLabel::Unknown => UNKNOWN_KEYSPACE_ID_LABEL.to_owned(),
-        }
-    }
-}
-
-struct LocalGrpcMsgDurationMetric {
+struct LocalGrpcKeyspaceMsgDurationMetric {
     duration: LocalHistogram,
+    last_updated_at: Instant,
 }
 
-impl LocalGrpcMsgDurationMetric {
+impl LocalGrpcKeyspaceMsgDurationMetric {
     fn new(msg_type: &str, keyspace_id: &str) -> Self {
         Self {
-            duration: GRPC_MSG_HISTOGRAM_VEC
+            duration: GRPC_KEYSPACE_MSG_HISTOGRAM_VEC
                 .with_label_values(&[msg_type, keyspace_id])
                 .local(),
+            last_updated_at: Instant::now_coarse(),
         }
+    }
+
+    fn observe(&mut self, duration_secs: f64) {
+        self.duration.observe(duration_secs);
+        self.last_updated_at = Instant::now_coarse();
+    }
+
+    fn flush(&self) {
+        self.duration.flush();
     }
 }
 
 thread_local! {
-    static GRPC_MSG_DURATION_METRICS_MAP: RefCell<HashMap<(GrpcTypeKind, KeyspaceIdLabel), LocalGrpcMsgDurationMetric>> =
+    static GRPC_KEYSPACE_MSG_DURATION_METRICS_MAP: RefCell<HashMap<(GrpcTypeKind, u32), LocalGrpcKeyspaceMsgDurationMetric>> =
         RefCell::new(HashMap::default());
-    static LAST_GRPC_MSG_DURATION_FLUSH_TIME: Cell<Instant> = Cell::new(Instant::now_coarse());
+    static LAST_GRPC_KEYSPACE_MSG_DURATION_FLUSH_TIME: Cell<Instant> = Cell::new(Instant::now_coarse());
 }
 
-fn record_grpc_msg_duration_with_label(
-    msg_type: GrpcTypeKind,
-    keyspace_id: KeyspaceIdLabel,
-    duration_secs: f64,
-) {
-    let need_flush = LAST_GRPC_MSG_DURATION_FLUSH_TIME.with(|last_flush_time| {
+fn record_grpc_keyspace_msg_duration(msg_type: GrpcTypeKind, keyspace_id: u32, duration_secs: f64) {
+    let need_flush = LAST_GRPC_KEYSPACE_MSG_DURATION_FLUSH_TIME.with(|last_flush_time| {
         let now = Instant::now_coarse();
-        if now - last_flush_time.get() > Duration::from_secs(1) {
+        if now.saturating_duration_since(last_flush_time.get())
+            > GRPC_KEYSPACE_MSG_DURATION_FLUSH_INTERVAL
+        {
             last_flush_time.set(now);
             true
         } else {
             false
         }
     });
-    GRPC_MSG_DURATION_METRICS_MAP.with(|map| {
+    GRPC_KEYSPACE_MSG_DURATION_METRICS_MAP.with(|map| {
         let mut map = map.borrow_mut();
         let metrics =
             map.entry((msg_type, keyspace_id))
                 .or_insert_with_key(|(msg_type, keyspace_id)| {
-                    let keyspace_id = keyspace_id.to_label();
-                    LocalGrpcMsgDurationMetric::new(msg_type.get_str(), &keyspace_id)
+                    let keyspace_id = keyspace_id.to_string();
+                    LocalGrpcKeyspaceMsgDurationMetric::new(msg_type.get_str(), &keyspace_id)
                 });
-        metrics.duration.observe(duration_secs);
+        metrics.observe(duration_secs);
         if need_flush {
-            for metrics in map.values_mut() {
-                metrics.duration.flush();
-            }
+            let now = Instant::now_coarse();
+            map.retain(|_, metrics| {
+                metrics.flush();
+                now.saturating_duration_since(metrics.last_updated_at)
+                    <= GRPC_KEYSPACE_MSG_DURATION_IDLE_DURATION
+            });
+            map.shrink_to_fit();
         }
     });
 }
 
 /// Records gRPC message duration for requests with a kvrpc keyspace context.
 pub fn record_grpc_msg_duration(msg_type: GrpcTypeKind, keyspace_id: u32, duration_secs: f64) {
-    record_grpc_msg_duration_with_label(
-        msg_type,
-        KeyspaceIdLabel::Known(keyspace_id),
-        duration_secs,
-    );
+    GRPC_MSG_HISTOGRAM_STATIC
+        .get(msg_type)
+        .observe(duration_secs);
+    record_grpc_keyspace_msg_duration(msg_type, keyspace_id, duration_secs);
 }
 
 /// Records gRPC message duration for requests that do not carry a kvrpc
 /// keyspace context.
 pub fn record_grpc_msg_duration_unknown(msg_type: GrpcTypeKind, duration_secs: f64) {
-    record_grpc_msg_duration_with_label(msg_type, KeyspaceIdLabel::Unknown, duration_secs);
+    GRPC_MSG_HISTOGRAM_STATIC
+        .get(msg_type)
+        .observe(duration_secs);
 }
 
 make_auto_flush_static_metric! {
