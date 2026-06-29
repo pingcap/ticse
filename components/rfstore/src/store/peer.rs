@@ -1056,6 +1056,33 @@ impl Peer {
             &mut ctx.global.trans
         };
         for msg in msgs {
+            // Witness messages don't have the `message` field set, so handle them
+            // separately to avoid reading incorrect msg_type metrics.
+            if msg.has_witness_msg() {
+                let msg_type = msg.get_witness_msg().get_msg_type();
+                let to_peer_id = msg.get_to_peer().get_id();
+                debug!(
+                    "send witness msg";
+                    "tag" => self.tag(),
+                    "peer_id" => self.peer.get_id(),
+                    "msg_type" => ?msg_type,
+                    "to" => to_peer_id,
+                );
+                if let Err(e) = trans.send(msg) {
+                    debug!(
+                        "failed to send witness msg";
+                        "tag" => self.tag(),
+                        "peer_id" => self.peer.get_id(),
+                        "to" => to_peer_id,
+                        "err" => %e,
+                    );
+                    ctx.raft_metrics.send_message.add(msg_type, false);
+                } else {
+                    ctx.raft_metrics.send_message.add(msg_type, true);
+                }
+                continue;
+            }
+
             let msg_type = msg.get_message().get_msg_type();
             if msg_type == MessageType::MsgSnapshot {
                 let snap_index = msg.get_message().get_snapshot().get_metadata().get_index();
@@ -1201,6 +1228,41 @@ impl Peer {
             }
         }
         raft_msgs
+    }
+
+    /// Builds RaftMessages from Extended Raft witness messages.
+    pub fn build_witness_raft_messages(
+        &mut self,
+        msgs: Vec<eraftpb::WitnessMessage>,
+    ) -> Vec<RaftMessage> {
+        let mut raft_msgs = Vec::with_capacity(msgs.len());
+        for msg in msgs {
+            if let Some(m) = self.build_witness_raft_message(msg) {
+                raft_msgs.push(m);
+            }
+        }
+        raft_msgs
+    }
+
+    fn build_witness_raft_message(&self, msg: eraftpb::WitnessMessage) -> Option<RaftMessage> {
+        let mut send_msg = self.prepare_raft_message();
+
+        let to_peer = match self.get_peer_from_cache(msg.get_to()) {
+            Some(p) => p,
+            None => {
+                warn!(
+                    "failed to look up witness recipient peer";
+                    "tag" => self.tag(),
+                    "peer_id" => self.peer.get_id(),
+                    "to_peer" => msg.get_to(),
+                );
+                return None;
+            }
+        };
+
+        send_msg.set_to_peer(to_peer);
+        send_msg.set_witness_msg(msg);
+        Some(send_msg)
     }
 
     /// Steps the raft message.
@@ -2055,12 +2117,21 @@ impl Peer {
             }
         }
         let mut persist_messages = self.build_raft_messages(ctx, ready.take_persisted_messages());
+        // Build witness messages but defer sending until persistence is confirmed.
+        let mut witness_raft_msgs = self.build_witness_raft_messages(ready.take_witness_messages());
+
         if !ready.snapshot().is_empty() {
-            self.mut_store().on_apply_snapshot_msgs = std::mem::take(&mut persist_messages);
+            let snapshot_msgs = std::mem::take(&mut persist_messages);
+            self.mut_store().on_apply_snapshot_msgs = snapshot_msgs
+                .into_iter()
+                .chain(witness_raft_msgs.drain(..))
+                .collect();
         }
+
         if ctx.worker_type == WorkerType::Idle {
             // avoid persist ready message to wake up idle peer.
             self.send_raft_messages(ctx, persist_messages);
+            self.send_raft_messages(ctx, witness_raft_msgs);
             let ready_number = ready.number();
             self.raft_group.advance_append_async(ready);
             self.on_persist_ready(ctx, ready_number);
@@ -2072,6 +2143,7 @@ impl Peer {
             peer_id: self.peer_id(),
             _commit_idx: self.get_store().commit_index(),
             raft_messages: persist_messages,
+            witness_raft_messages: witness_raft_msgs,
         });
         self.raft_group.advance_append_async(ready);
         let handle_end = tikv_util::time::Instant::now_coarse();

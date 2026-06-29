@@ -2593,7 +2593,11 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
+        let witness_msgs = ready.witness_raft_messages;
         self.fsm.peer.on_persist_ready(self.ctx, ready.ready_number);
+        if !witness_msgs.is_empty() {
+            self.fsm.peer.send_raft_messages(self.ctx, witness_msgs);
+        }
     }
 
     pub(crate) fn on_prepared_change_set(

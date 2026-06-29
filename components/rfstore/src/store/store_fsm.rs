@@ -2392,6 +2392,7 @@ impl<'a> StoreMsgHandler<'a> {
                 }
             }
         }
+
         let region_epoch = msg.get_region_epoch();
         let tag = PeerTag::new(
             self.ctx.store_id(),
@@ -2405,6 +2406,20 @@ impl<'a> StoreMsgHandler<'a> {
                 "to_store_id" => msg.get_to_peer().get_store_id(),
                 "tag" => tag,
             );
+            return;
+        }
+
+        // Witness messages are routed to witness processing (Phase 2).
+        // Checked after store_id validation so misrouted messages are rejected.
+        if msg.has_witness_msg() {
+            debug!(
+                "received witness message";
+                "region_id" => msg.get_region_id(),
+                "from_peer" => msg.get_from_peer().get_id(),
+                "to_peer" => msg.get_to_peer().get_id(),
+                "msg_type" => ?msg.get_witness_msg().get_msg_type(),
+            );
+            // TODO(Phase 2): Route to Witness::process()
             return;
         }
 
