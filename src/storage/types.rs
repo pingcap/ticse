@@ -427,9 +427,15 @@ impl PessimisticLockResults {
                 }
                 Ok(PessimisticLockLegacyValues::new(values, not_founds))
             }
-            PessimisticLockKeyResult::Waiting
-            | PessimisticLockKeyResult::LockedWithConflict { .. } => {
-                Err(unsupported_legacy_result_error(&self.0[0]).unwrap())
+            PessimisticLockKeyResult::Waiting => Err(invalid_legacy_pessimistic_lock_result(
+                "waiting",
+                "unexpected Waiting pessimistic-lock result in legacy response",
+            )),
+            PessimisticLockKeyResult::LockedWithConflict { .. } => {
+                Err(invalid_legacy_pessimistic_lock_result(
+                    "locked_with_conflict",
+                    "unexpected LockedWithConflict pessimistic-lock result in legacy response",
+                ))
             }
             PessimisticLockKeyResult::Failed(_) => unreachable!(),
         }
