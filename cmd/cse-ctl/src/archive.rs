@@ -15,7 +15,7 @@ use kvengine::{
 use native_br::{
     archive::{
         ArchiveConfig, ArchiveReader, DEFAULT_MAX_ARCHIVE_FILE_SIZE, LOAD_FILE_CONCURRENCY,
-        SkipNoMetaDays, archive_with_cfg,
+        archive_with_cfg,
     },
     common::INCREMENTAL_BACKUP_FOLDER_FORMAT,
 };
@@ -62,9 +62,9 @@ pub struct ArchiveArgs {
     /// Concurrency on number of TiKV stores when perform restoration.
     #[clap(long, default_value_t = 3)]
     pub store_concurrency: usize,
-    /// Skip days without cluster backup meta.
-    #[clap(long, default_value_t = SkipNoMetaDays::default())]
-    pub skip_no_meta_days: SkipNoMetaDays,
+    /// Deprecated and ignored.
+    #[clap(long, default_value_t = 0)]
+    pub skip_no_meta_days: usize,
     /// Skip abnormal shards, use `,` to separate multiple shard ids
     #[clap(long)]
     pub skip_abnormal_shards: Option<String>,
