@@ -3399,7 +3399,8 @@ impl<'a> PeerMsgHandler<'a> {
         let kv = &self.ctx.global.engines.kv;
         // Skip when disk space is critically low: a reclaim compaction writes
         // new SSTs before deleting the inputs, so triggering one here would
-        // worsen the pressure. Mirrors `check_gc_compaction`.
+        // worsen the pressure. Mirrors `check_gc_compaction`. Counted because it
+        // means file-GC is held off node-wide while reclaimable data piles up.
         if kv.is_critical_low_space() {
             kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
                 .with_label_values(&["critical_low_space"])
@@ -3407,53 +3408,39 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         let Some(shard) = kv.get_shard(self.region_id()) else {
-            kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
-                .with_label_values(&["no_shard"])
-                .inc();
             return;
         };
         // `Engine::compact` bails on inactive / not-yet-flushed shards and
         // clobbers any priority we set.
         if !shard.ready_to_compact() {
-            kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
-                .with_label_values(&["shard_not_ready"])
-                .inc();
             return;
         }
         // Yield to in-flight compaction, existing priority, and pending
-        // higher-priority ops (mirrors `Shard::check_need_gc_compaction`).
-        let skip_reason = if shard.is_compacting() {
-            Some("compaction_in_flight")
-        } else if shard.has_compaction_priority() {
-            Some("compaction_already_queued")
-        } else if shard.has_pending_manual_major_compaction()
+        // higher-priority ops (mirrors `Shard::check_need_gc_compaction`). Not
+        // counted: these are expected, per-tick-persistent yields whose counts
+        // would swamp the skip counter with no diagnostic value.
+        if shard.is_compacting()
+            || shard.has_compaction_priority()
+            || shard.has_pending_manual_major_compaction()
             || !shard.get_del_prefixes().is_empty()
             || shard.get_truncate_ts().is_some()
             || shard.get_trim_over_bound()
         {
-            Some("pending_higher_priority")
-        } else {
-            None
-        };
-        if let Some(reason) = skip_reason {
-            kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
-                .with_label_values(&[reason])
-                .inc();
             return;
         }
         let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
-        // The helper owns the skip counter and bumps exactly one reason on any
-        // non-trigger outcome, so the caller adds nothing here.
         self.try_trigger_file_gc(&shard, gc_safe_point);
     }
 
     /// Try to trigger a file-GC compaction on `shard`. The fast path checks the
-    /// per-shard wakeup hint and the scanned-safe-point marker so an idle shard
-    /// skips the WRITE_CF metadata walk with an O(1) compare. On a real scan it
-    /// locates a candidate (L1+ deepest-first, else L0), then claims the
-    /// per-node rate limit and the shard priority slot only when it will
-    /// actually trigger. Sole owner of the skip counter: it bumps exactly one
-    /// reason on every non-trigger return.
+    /// per-shard wakeup hint so an idle shard skips the WRITE_CF metadata walk
+    /// with an O(1) compare. On a real scan it locates a candidate (L1+
+    /// deepest-first, else L0), then claims the per-node rate limit and the
+    /// shard priority slot only when it will actually trigger. Only the two
+    /// "had work but was blocked" outcomes -- `overlap_gated` and
+    /// `rate_limited` -- bump the skip counter; the expected "no work /
+    /// yielded" outcomes return silently to keep the counter a clean
+    /// blocked-work signal.
     fn try_trigger_file_gc(&self, shard: &kvengine::Shard, gc_safe_point: u64) -> FileGcTickStep {
         let bump_skip = |reason: &str| {
             kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
@@ -3462,28 +3449,22 @@ impl<'a> PeerMsgHandler<'a> {
         };
         let kv = &self.ctx.global.engines.kv;
         // The wakeup hint is the min `max_ts` among files passing the cheap
-        // static gates; `u64::MAX` means no file passes the ratio gate, so
-        // nothing is worth compacting. O(1) compare, no metadata walk.
+        // static gates. `u64::MAX` means either no file passes the ratio gate,
+        // or the last scan parked the hint there after finding every matured
+        // candidate overlap-gated; both mean nothing to trigger. O(1) compare,
+        // no metadata walk. A refresh recomputes it from the live layout.
         let hint = shard.file_gc_candidate_min_max_ts();
         if hint == u64::MAX {
-            bump_skip("no_candidate_below_ratio");
             return FileGcTickStep::NoCandidate;
         }
         // A ratio-passing file exists, but its data is still newer than the
         // safe point, so nothing is reclaimable yet. O(1) compare, no walk.
         if gc_safe_point < hint {
-            bump_skip("no_candidate_above_safe_point");
-            return FileGcTickStep::NoCandidate;
-        }
-        // Already walked at this safe point and found nothing pickable; don't
-        // re-walk until the safe point advances or the next refresh resets it.
-        if gc_safe_point <= shard.file_gc_scanned_safe_point() {
-            bump_skip("no_candidate_skip_safe_point");
             return FileGcTickStep::NoCandidate;
         }
         // Skip the candidate scan entirely when within the per-node rate-limit
-        // window: a trigger could not run anyway. Peek only — do NOT mark
-        // scanned, so the scan still runs once the window opens.
+        // window: a trigger could not run anyway. Peek only -- do NOT park the
+        // hint, so the scan still runs once the window opens.
         if kv.is_file_gc_compaction_trigger_rate_limited() {
             bump_skip("rate_limited");
             return FileGcTickStep::NoCandidate;
@@ -3497,18 +3478,20 @@ impl<'a> PeerMsgHandler<'a> {
                     .map(|(candidate_id, ratio)| (FileGcCandidate::L0(candidate_id), ratio))
             };
         let Some((candidate, ratio)) = candidate else {
-            // Reaching the scan means the hint matured a ratio-passing file;
-            // the overlap-bloat gate is the only per-file gate the hint omits,
-            // so a scan that picks nothing was blocked by that gate.
-            shard.set_file_gc_scanned_safe_point(gc_safe_point);
-            bump_skip("no_candidate_overlap_gated");
+            // The hint guarantees a matured ratio-passing file, and overlap is
+            // the only per-file gate the scan adds beyond the hint, so an empty
+            // scan was almost always blocked by the overlap-bloat gate (in a
+            // rare race the candidate was compacted away between the last
+            // refresh and this scan). Park the hint at `u64::MAX` so later ticks
+            // skip the redundant walk until a refresh recomputes it.
+            shard.set_file_gc_candidate_min_max_ts(u64::MAX);
+            bump_skip("overlap_gated");
             return FileGcTickStep::NoCandidate;
         };
         // Re-check the priority slot before claiming the rate-limit window, so a
         // window is consumed only when we will actually trigger. A concurrent op
         // may have taken the slot since the tick-start check.
         if shard.has_compaction_priority() {
-            bump_skip("compaction_already_queued");
             return FileGcTickStep::BailTick;
         }
         // Per-node rate limit claim: at most one file-GC trigger per interval.
@@ -3526,7 +3509,6 @@ impl<'a> PeerMsgHandler<'a> {
         };
         if !set {
             // Lost the priority slot in the narrow gap since the re-check.
-            bump_skip("compaction_already_queued");
             return FileGcTickStep::BailTick;
         }
         kvengine::metrics::ENGINE_FILE_GC_COMPACTION_RATIO_HISTOGRAM.observe(ratio);

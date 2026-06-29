@@ -146,14 +146,12 @@ pub struct Shard {
     pub(crate) lv2plus_old_entries: AtomicU64, // number of old-version entries
 
     // File-level GC wakeup hint. Min candidate `max_ts` among files passing the
-    // cheap static gates (ratio >= threshold, in shard bound, non-empty);
-    // u64::MAX = none. Lets the high-frequency leader tick skip the WRITE_CF
-    // metadata walk with an O(1) timestamp compare when nothing is GC-ready.
+    // cheap static gates (ratio >= threshold, in shard bound, non-empty).
+    // `u64::MAX` = no candidate, or parked by a scan that found every matured
+    // candidate overlap-gated; either way the high-frequency leader tick skips
+    // the WRITE_CF metadata walk with an O(1) compare. A refresh recomputes it
+    // from the live layout, so a newly reclaimable file reopens the scan.
     pub(crate) file_gc_candidate_min_max_ts: AtomicU64,
-    // Highest gc_safe_point already scanned against the current hint; suppresses
-    // re-walking metadata every tick once matured-but-unpickable. Reset on
-    // refresh.
-    pub(crate) file_gc_scanned_safe_point: AtomicU64,
 
     // Used for gc lock cf files.
     pub(crate) lv1plus_min_lock_file_max_ts: AtomicU64, // the min max_ts of all lock cf sst files.
@@ -334,7 +332,6 @@ impl Shard {
             lv2plus_old_data_size: Default::default(),
             lv2plus_old_entries: Default::default(),
             file_gc_candidate_min_max_ts: AtomicU64::new(u64::MAX),
-            file_gc_scanned_safe_point: AtomicU64::new(0),
             lv1plus_min_lock_file_max_ts: Default::default(),
             lv1_min_max_extra_ts: Default::default(),
             meta_seq: Default::default(),
@@ -2358,31 +2355,27 @@ impl Shard {
     }
 
     /// The file-level GC wakeup hint: the min candidate `max_ts` among files
-    /// passing the cheap static gates, or `u64::MAX` when none.
+    /// passing the cheap static gates, or `u64::MAX` when none qualify or the
+    /// hint was parked by an overlap-gated scan.
     pub fn file_gc_candidate_min_max_ts(&self) -> u64 {
         self.file_gc_candidate_min_max_ts.load(Ordering::Relaxed)
     }
 
-    /// The highest gc_safe_point already scanned against the current hint.
-    pub fn file_gc_scanned_safe_point(&self) -> u64 {
-        self.file_gc_scanned_safe_point.load(Ordering::Relaxed)
-    }
-
-    /// Record that the candidate scan ran at `gc_safe_point` and found nothing
-    /// pickable, so the tick can skip re-walking until the safe point advances
-    /// or the next refresh resets it.
-    pub fn set_file_gc_scanned_safe_point(&self, gc_safe_point: u64) {
-        self.file_gc_scanned_safe_point
-            .store(gc_safe_point, Ordering::Relaxed);
+    /// Park the wakeup hint (at `u64::MAX`) after a scan found every matured
+    /// candidate overlap-gated, so the tick skips the redundant WRITE_CF walk
+    /// until the next refresh recomputes it from the live layout.
+    pub fn set_file_gc_candidate_min_max_ts(&self, max_ts: u64) {
+        self.file_gc_candidate_min_max_ts
+            .store(max_ts, Ordering::Relaxed);
     }
 
     /// Recompute the file-level GC wakeup hint: the min `max_ts` over WRITE_CF
     /// files passing the cheap static gates (ratio, shard bound, non-empty, and
     /// for L0 already converted). It omits the expensive overlap gate and the
     /// `max_ts <= gc_safe_point` gate, so the hint can only wake the tick
-    /// EARLIER than a real trigger, never suppress one. Stores `u64::MAX` when
-    /// nothing qualifies and resets the scanned safe point so a newly visible
-    /// candidate is picked up next tick.
+    /// EARLIER than a real trigger, never suppress one. The recomputed value
+    /// overwrites any `u64::MAX` parked by an earlier overlap-gated scan, so a
+    /// newly reclaimable candidate is picked up next tick.
     fn refresh_file_gc_candidate_hint(&self, data: &ShardData) {
         let ratio_threshold = self.opt.file_gc_compaction_ratio();
         let mut min_max_ts = u64::MAX;
@@ -2425,7 +2418,6 @@ impl Shard {
 
         self.file_gc_candidate_min_max_ts
             .store(min_max_ts, Ordering::Relaxed);
-        self.file_gc_scanned_safe_point.store(0, Ordering::Relaxed);
     }
 
     fn check_need_gc_lock_file(&self, safe_ts: u64) -> bool {

@@ -1764,16 +1764,17 @@ fn test_file_gc_hint_is_a_safe_lower_bound_for_the_finder() {
 }
 
 #[test]
-fn test_refresh_resets_file_gc_scanned_safe_point() {
+fn test_refresh_recomputes_parked_file_gc_hint() {
     let engine = new_engine_with_ratio(0.3);
     let l2 = build_sst_with_tombs(&engine, 1230, 0, 200, 60, 2);
     let shard = install_layout(&engine, vec![], vec![(2, vec![l2])]);
-    shard.set_file_gc_scanned_safe_point(500);
-    assert_eq!(shard.file_gc_scanned_safe_point(), 500);
-    // A refresh (every file-set mutation routes through one) must clear the
-    // marker so a newly visible candidate is scanned again.
+    // Park the hint at u64::MAX, as an overlap-gated scan does.
+    shard.set_file_gc_candidate_min_max_ts(u64::MAX);
+    assert_eq!(shard.file_gc_candidate_min_max_ts(), u64::MAX);
+    // A refresh (every file-set mutation routes through one) recomputes the
+    // hint from the live layout, so a reclaimable file reopens the scan.
     shard.refresh_estimated_size_and_entries();
-    assert_eq!(shard.file_gc_scanned_safe_point(), 0);
+    assert_eq!(shard.file_gc_candidate_min_max_ts(), 200);
 }
 
 #[test]
