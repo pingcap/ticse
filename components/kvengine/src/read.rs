@@ -1028,11 +1028,11 @@ impl SnapAccessCore {
         let snap = cs.mut_snapshot();
         let mut properties = pb::Properties::new();
         properties.shard_id = self.get_tag().id_ver.id;
-        if let Some(encryption_key) = &self.encryption_key
-            && encryption_key.key_type == KEY_TYPE_AES_256_CTR_LEGACY
-        {
-            properties.mut_keys().push(ENCRYPTION_KEY.to_string());
-            properties.mut_values().push(encryption_key.export());
+        if let Some(encryption_key) = &self.encryption_key {
+            if encryption_key.key_type == KEY_TYPE_AES_256_CTR_LEGACY {
+                properties.mut_keys().push(ENCRYPTION_KEY.to_string());
+                properties.mut_values().push(encryption_key.export());
+            }
         }
         if let Some(encryption_meta_bytes) = &self.encryption_meta_bytes {
             properties.mut_keys().push(ENCRYPTION_META_KEY.to_string());

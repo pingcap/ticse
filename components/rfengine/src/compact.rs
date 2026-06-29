@@ -296,14 +296,14 @@ pub(crate) fn write_raft_log_files(
         while i + count < raft_logs.len() {
             let op = &raft_logs[i + count];
             let size = (op.encoded_len() as u32) + 4 /* checksum */;
-            if let Some(new_off) = log_end_off.checked_add(size)
-                && new_off <= rlog_file_size
-            {
-                log_end_off = new_off;
-                count += 1;
-            } else {
-                break;
+            if let Some(new_off) = log_end_off.checked_add(size) {
+                if new_off <= rlog_file_size {
+                    log_end_off = new_off;
+                    count += 1;
+                    continue;
+                }
             }
+            break;
         }
         if count == 0 {
             // If even one entry would exceeds `rlog_file_size`,
