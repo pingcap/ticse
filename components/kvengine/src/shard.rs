@@ -2218,7 +2218,6 @@ impl Shard {
             + self.lv2plus_old_entries.load(Ordering::Relaxed);
         let deepest_scan_level = if lv2plus_counter == 0 { 1 } else { last_level };
         let ratio_threshold = self.opt.file_gc_compaction_ratio();
-        let shard_bound = self.data_bound();
         // Deeper levels rarely trigger size-driven compaction, so reclaimable
         // data piles up there; scan deepest first.
         for target_level in (1..=deepest_scan_level).rev() {
@@ -2232,9 +2231,6 @@ impl Shard {
             let lh = scf.get_level(target_level);
             let mut max_ratio = 0.0_f64;
             for tbl in lh.tables.iter() {
-                if !shard_bound.contains_bound(tbl.data_bound()) {
-                    continue;
-                }
                 if tbl.max_ts > gc_safe_point {
                     continue;
                 }
@@ -2245,9 +2241,6 @@ impl Shard {
                     continue;
                 }
                 let candidate_size = tbl.size();
-                if candidate_size == 0 {
-                    continue;
-                }
                 // The last level rewrites in place with no lower-level
                 // input, so the overlap-bloat gate only applies above it.
                 if target_level < last_level {
@@ -2309,14 +2302,8 @@ impl Shard {
         let data = self.get_data();
         let ratio_threshold = self.opt.file_gc_compaction_ratio();
         let l1_tables = &data.get_cf(WRITE_CF).get_level(1).tables;
-        let shard_bound = self.data_bound();
         let mut best: Option<(u64, f64)> = None;
         for l0 in &data.l0_tbls {
-            // Skip split-leftover L0s outside the shard range, mirroring the
-            // L1+ scanner; such files are handled by the split-L0 priority.
-            if !shard_bound.contains_bound(l0.data_bound()) {
-                continue;
-            }
             if data
                 .col_levels
                 .unconverted_l0s
@@ -2335,9 +2322,6 @@ impl Shard {
                 continue;
             }
             let candidate_size = l0.size();
-            if candidate_size == 0 {
-                continue;
-            }
             let (left, right) = l0.data_bound().get_overlap_data_sets(l1_tables);
             let overlap_size: u64 = l1_tables[left..right].iter().map(|t| t.size()).sum();
             if (overlap_size as f64 / candidate_size as f64)
@@ -2402,7 +2386,6 @@ impl Shard {
     /// candidate is picked up next tick.
     fn refresh_file_gc_candidate_hint(&self, data: &ShardData) {
         let ratio_threshold = self.opt.file_gc_compaction_ratio();
-        let shard_bound = self.data_bound();
         let mut min_max_ts = u64::MAX;
 
         let scf = data.get_cf(WRITE_CF);
@@ -2414,9 +2397,6 @@ impl Shard {
             let deepest_scan_level = if lv2plus_counter == 0 { 1 } else { last_level };
             for target_level in 1..=deepest_scan_level {
                 for tbl in scf.get_level(target_level).tables.iter() {
-                    if !shard_bound.contains_bound(tbl.data_bound()) || tbl.size() == 0 {
-                        continue;
-                    }
                     let Some(ratio) = file_gc_ratio(tbl) else {
                         continue;
                     };
@@ -2428,9 +2408,6 @@ impl Shard {
         }
 
         for l0 in &data.l0_tbls {
-            if !shard_bound.contains_bound(l0.data_bound()) || l0.size() == 0 {
-                continue;
-            }
             if data
                 .col_levels
                 .unconverted_l0s

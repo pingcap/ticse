@@ -1411,7 +1411,8 @@ fn test_compact_dispatch_size_driven_at_last_level_bails() {
 }
 
 // ---------------------------------------------------------------------------
-// Shard-bound filter: split-leftover L0s outside the shard range are skipped.
+// Split-leftover files: the finder and the wakeup hint no longer apply a
+// shard-bound filter, so out-of-bound files are considered like any other.
 // ---------------------------------------------------------------------------
 
 /// A shard whose range is narrowed to `[i_to_outer_key(lo),
@@ -1448,24 +1449,38 @@ fn install_single_l0(shard: &Shard, l0: L0Table) {
 }
 
 #[test]
-fn test_candidate_l0_skips_out_of_bound_split_leftover() {
+fn test_candidate_l0_considers_out_of_bound_split_leftover() {
     let engine = new_engine_with_ratio(0.3);
-    // An all-tombstone, gc-able L0 below the shard range [key20, key80): it
-    // passes every gate except the shard-bound filter, so it must be skipped.
+    // An all-tombstone, gc-able L0 below the shard range [key20, key80). The
+    // finder no longer applies a shard-bound filter, so this split-leftover is
+    // now considered like any other reclaimable file.
     let out_shard = new_narrow_range_shard(&engine, 20, 80);
     install_single_l0(&out_shard, build_l0_with_tombs(&engine, 901, 0, 10, 50, 1));
     assert!(
-        out_shard.find_file_gc_candidate_l0(100).is_none(),
-        "out-of-bound split-leftover L0 must be skipped"
+        out_shard.find_file_gc_candidate_l0(100).is_some(),
+        "out-of-bound split-leftover L0 is now considered"
     );
 
-    // Positive control: the same kind of L0 inside the range is found, proving
-    // the skip above is the shard-bound filter, not another gate.
+    // An in-bound L0 is found just the same.
     let in_shard = new_narrow_range_shard(&engine, 20, 80);
     install_single_l0(&in_shard, build_l0_with_tombs(&engine, 902, 30, 70, 50, 1));
     assert!(
         in_shard.find_file_gc_candidate_l0(100).is_some(),
         "in-bound L0 should still be found"
+    );
+}
+
+#[test]
+fn test_file_gc_hint_includes_out_of_bound_split_leftover() {
+    let engine = new_engine_with_ratio(0.3);
+    // The wakeup hint no longer applies a shard-bound filter either, so an
+    // out-of-bound split-leftover feeds the hint like any other file.
+    let out_shard = new_narrow_range_shard(&engine, 20, 80);
+    install_single_l0(&out_shard, build_l0_with_tombs(&engine, 903, 0, 10, 55, 1));
+    assert_eq!(
+        out_shard.file_gc_candidate_min_max_ts(),
+        55,
+        "out-of-bound split-leftover now contributes to the wakeup hint"
     );
 }
 
