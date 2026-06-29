@@ -1572,33 +1572,22 @@ impl PdClient for RpcClient {
 
     fn get_keyspace_encryption(&self, keyspace_id: u32) -> Result<KeyspaceEncryptionConfig> {
         let _timer = PD_REQUEST_HISTOGRAM_VEC
-            .with_label_values(&["get_all_keyspace"])
+            .with_label_values(&["get_keyspace_encryption"])
             .start_coarse_timer();
-        let mut req = keyspacepb::GetAllKeyspacesRequest::default();
-        req.set_header(self.header());
-        req.set_start_id(keyspace_id);
-        req.set_limit(1);
-        let resp = sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, option| {
-            let keyspace_client = KeyspaceClient::new(client.client.channel().clone());
-            keyspace_client.get_all_keyspaces_opt(&req, option)
-        })?;
-        check_resp_header(resp.get_header())?;
-        if let Some(keyspace_meta) = resp.get_keyspaces().first() {
-            if let Some(encryption_cfg) = keyspace_meta.get_config().get("encryption") {
-                let cfg = KeyspaceEncryptionConfig::from_pd_config_value(encryption_cfg).map_err(
-                    |err| {
-                        Error::Other(
-                            format!(
-                                "invalid PD keyspace encryption config JSON for keyspace {}: {}",
-                                keyspace_id, err
-                            )
-                            .into(),
+        let keyspace_meta = self.load_keyspace_by_id(keyspace_id)?;
+        if let Some(encryption_cfg) = keyspace_meta.get_config().get("encryption") {
+            let cfg =
+                KeyspaceEncryptionConfig::from_pd_config_value(encryption_cfg).map_err(|err| {
+                    Error::Other(
+                        format!(
+                            "invalid PD keyspace encryption config JSON for keyspace {}: {}",
+                            keyspace_id, err
                         )
-                    },
-                )?;
-                info!("got keyspace {} encryption config {:?}", keyspace_id, cfg);
-                return Ok(cfg);
-            }
+                        .into(),
+                    )
+                })?;
+            info!("got keyspace {} encryption config {:?}", keyspace_id, cfg);
+            return Ok(cfg);
         }
         Ok(KeyspaceEncryptionConfig::default())
     }
@@ -1616,6 +1605,29 @@ impl PdClient for RpcClient {
         })?;
         check_resp_header(resp.get_header())?;
         Ok(resp.take_keyspace())
+    }
+
+    fn load_keyspace_by_id(&self, keyspace_id: u32) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+        let _timer = PD_REQUEST_HISTOGRAM_VEC
+            .with_label_values(&["load_keyspace_by_id"])
+            .start_coarse_timer();
+        let mut req = keyspacepb::LoadKeyspaceByIdRequest::default();
+        req.set_header(self.header());
+        req.set_id(keyspace_id);
+        let mut resp = sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, option| {
+            let keyspace_client = KeyspaceClient::new(client.client.channel().clone());
+            keyspace_client.load_keyspace_by_id_opt(&req, option)
+        })?;
+        check_resp_header(resp.get_header())?;
+        let meta = resp.take_keyspace();
+        if meta.get_id() != keyspace_id {
+            return Err(Error::Other(box_err!(
+                "keyspace not found: requested {}, got {}",
+                keyspace_id,
+                meta.get_id()
+            )));
+        }
+        Ok(meta)
     }
 
     fn get_all_keyspaces(
@@ -1644,21 +1656,7 @@ impl PdClient for RpcClient {
         keyspace_id: u32,
         config: HashMap<String, Option<String>>,
     ) -> PdFuture<()> {
-        let meta = match self.get_all_keyspaces(Some(keyspace_id), Some(1)) {
-            Ok(mut metas) => match metas.pop() {
-                Some(m) if m.get_id() == keyspace_id => Ok(m),
-                Some(m) => Err(Error::Other(box_err!(
-                    "keyspace not found: requested {}, got {}",
-                    keyspace_id,
-                    m.get_id()
-                ))),
-                None => Err(Error::Other(box_err!(
-                    "keyspace not found: {}",
-                    keyspace_id
-                ))),
-            },
-            Err(e) => Err(e),
-        };
+        let meta = self.load_keyspace_by_id(keyspace_id);
         let meta = match meta {
             Ok(m) => {
                 if m.get_name().is_empty() {

@@ -799,17 +799,14 @@ impl EncryptionConfChangeManager {
         &self,
         keyspace_id: u32,
     ) -> Result<kvproto::keyspacepb::KeyspaceMeta, EncryptionConfChangeError> {
-        let mut metas = self
+        let meta = self
             .inner
             .pd_client
-            .get_all_keyspaces(Some(keyspace_id), Some(1))
+            .load_keyspace_by_id(keyspace_id)
             .map_err(|e| {
-                EncryptionConfChangeError::failed(format!("get_all_keyspaces failed: {}", e))
+                EncryptionConfChangeError::failed(format!("load_keyspace_by_id failed: {}", e))
             })?;
 
-        let meta = metas
-            .pop()
-            .ok_or(EncryptionConfChangeError::KeyspaceNotFound(keyspace_id))?;
         if meta.get_id() != keyspace_id {
             return Err(EncryptionConfChangeError::KeyspaceNotFound(keyspace_id));
         }
@@ -1780,11 +1777,15 @@ mod tests {
     impl GetSecurityManager for KeyspaceMetaPdClient {}
 
     impl PdClient for KeyspaceMetaPdClient {
-        fn get_all_keyspaces(
+        fn load_keyspace_by_id(
             &self,
-            _start_id: Option<u32>,
-            _limit: Option<u32>,
-        ) -> pd_client::Result<Vec<kvproto::keyspacepb::KeyspaceMeta>> {
+            keyspace_id: u32,
+        ) -> pd_client::Result<kvproto::keyspacepb::KeyspaceMeta> {
+            if keyspace_id != self.keyspace_id {
+                return Err(pd_client::Error::Other(
+                    format!("keyspace not found: {}", keyspace_id).into(),
+                ));
+            }
             let mut meta = kvproto::keyspacepb::KeyspaceMeta::default();
             meta.set_id(self.keyspace_id);
             meta.set_name(format!("test_{}", self.keyspace_id));
@@ -1808,7 +1809,7 @@ mod tests {
                     owner_store_id.to_string(),
                 );
             }
-            Ok(vec![meta])
+            Ok(meta)
         }
     }
 
