@@ -69,8 +69,6 @@ pub enum PeerMsg {
     Idle(PeerInbox),
     WakeUp(PeerInbox),
     StoreMsgForWakeUp(StoreMsg),
-    /// Witness message from leader/candidate (Extended Raft).
-    WitnessMessage(eraftpb::WitnessMessage),
 }
 
 impl PeerMsg {
@@ -123,7 +121,6 @@ impl PeerMsg {
             PeerMsg::Idle(_) => "Idle",
             PeerMsg::WakeUp(_) => "WakeUp",
             PeerMsg::StoreMsgForWakeUp(_) => "StoreMsgForWakeUp",
-            PeerMsg::WitnessMessage(_) => "WitnessMessage",
         }
     }
 
@@ -146,7 +143,6 @@ impl PeerMsg {
             PeerMsg::Idle(_) => 14,
             PeerMsg::WakeUp(_) => 15,
             PeerMsg::StoreMsgForWakeUp(_) => 16,
-            PeerMsg::WitnessMessage(_) => 18,
         }
     }
 }

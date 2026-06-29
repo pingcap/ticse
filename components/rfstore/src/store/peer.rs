@@ -629,9 +629,6 @@ pub(crate) struct Peer {
     pub(crate) encryption_key: Option<EncryptionKey>,
     pub(crate) encryption_buf: Vec<u8>,
     pub(crate) last_active_time: tikv_util::time::Instant,
-    /// Witness processor for witness peers. `None` for normal voter/learner
-    /// peers.
-    pub(crate) witness: Option<raft::Witness>,
     // TODO: finished the implementation of read_progress
     pub read_progress: Arc<RegionReadProgress>,
     pub txn_extra_op: Arc<AtomicCell<TxnExtraOp>>,
@@ -703,11 +700,6 @@ impl Peer {
         let keyspace_id =
             ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()).unwrap_or_default();
         let wait_snapshot_ack_timeout = cfg.raft_base_tick_interval.0 * WAIT_SNAPSHOT_ACK_TICKS;
-        let witness = if peer.get_is_witness() {
-            Some(raft::Witness::new(peer.get_id()))
-        } else {
-            None
-        };
         let mut peer = Peer {
             peer,
             region_id: region.get_id(),
@@ -764,7 +756,6 @@ impl Peer {
             encryption_key,
             encryption_buf: vec![],
             last_active_time: tikv_util::time::Instant::now_coarse(),
-            witness,
             read_progress: Arc::new(RegionReadProgress::new(
                 region,
                 applied_index,
@@ -783,25 +774,6 @@ impl Peer {
 
     pub(crate) fn tag(&self) -> PeerTag {
         self.get_store().tag()
-    }
-
-    /// Returns true if this peer is a witness peer.
-    pub(crate) fn is_witness(&self) -> bool {
-        self.peer.get_is_witness()
-    }
-
-    /// Ensures the witness processor is initialized if this peer has
-    /// `is_witness=true`. Called after region metadata updates (e.g.,
-    /// ConfChange transition to witness).
-    pub(crate) fn maybe_init_witness(&mut self) {
-        if self.peer.get_is_witness() && self.witness.is_none() {
-            self.witness = Some(raft::Witness::new(self.peer_id()));
-            info!(
-                "initialized witness processor";
-                "tag" => self.tag(),
-                "peer_id" => self.peer_id(),
-            );
-        }
     }
 
     pub(crate) fn term(&self) -> u64 {
@@ -1291,77 +1263,6 @@ impl Peer {
         send_msg.set_to_peer(to_peer);
         send_msg.set_witness_msg(msg);
         Some(send_msg)
-    }
-
-    /// Processes a `WitnessMessage` received from the leader/candidate.
-    ///
-    /// This is called instead of `step()` for witness peers. The witness
-    /// processor updates its internal state and may produce a response that
-    /// must be sent back via the Transport.
-    pub(crate) fn process_witness_msg(
-        &mut self,
-        ctx: &mut RaftContext,
-        witness_msg: eraftpb::WitnessMessage,
-    ) {
-        let from_peer_id = witness_msg.get_from();
-
-        let response = match self.witness.as_mut() {
-            Some(w) => w.process(&witness_msg),
-            None => {
-                error!(
-                    "received witness message but peer is not a witness";
-                    "tag" => self.tag(),
-                    "peer_id" => self.peer_id(),
-                );
-                return;
-            }
-        };
-
-        match response {
-            Some(raft::WitnessResponse::Persist(state)) => {
-                // TODO: persist via WitnessStorage in a later phase.
-                // For now, the in-memory witness state is already updated by process().
-                debug!(
-                    "witness state updated";
-                    "tag" => self.tag(),
-                    "peer_id" => self.peer_id(),
-                    "term" => state.get_state().get_term(),
-                    "last_log_index" => state.get_last_log_index(),
-                    "last_log_subterm" => state.get_last_log_subterm(),
-                );
-            }
-            Some(raft::WitnessResponse::VoteGrant(grant)) => {
-                let witness_term = self.witness.as_ref().unwrap().term;
-                let mut resp_msg = eraftpb::Message::default();
-                resp_msg.set_msg_type(eraftpb::MessageType::MsgRequestVoteResponse);
-                resp_msg.set_to(from_peer_id);
-                resp_msg.set_from(self.peer_id());
-                resp_msg.set_term(witness_term);
-                resp_msg.set_reject(!grant);
-
-                let mut raft_msg = self.prepare_raft_message();
-                if let Some(to_peer) = self.get_peer_from_cache(from_peer_id) {
-                    raft_msg.set_to_peer(to_peer);
-                    raft_msg.set_message(resp_msg);
-                    let msgs = vec![raft_msg];
-                    self.send_raft_messages(ctx, msgs);
-                } else {
-                    warn!(
-                        "failed to look up candidate peer for vote response";
-                        "tag" => self.tag(),
-                        "peer_id" => self.peer_id(),
-                        "candidate" => from_peer_id,
-                    );
-                }
-            }
-            None => {
-                debug!(
-                    "witness message produced no response";
-                    "tag" => self.tag(),
-                    "peer_id" => self.peer_id(),
-                );
-            }
-        }
     }
 
     /// Steps the raft message.
@@ -3947,8 +3848,7 @@ impl Peer {
                 }
                 (ConfChangeType::RemoveNode, _)
                 | (ConfChangeType::AddNode, PeerRole::Voter)
-                | (ConfChangeType::AddLearnerNode, PeerRole::Learner)
-                | (ConfChangeType::AddWitness, PeerRole::Voter) => {}
+                | (ConfChangeType::AddLearnerNode, PeerRole::Learner) => {}
                 _ => {
                     return Err(box_err!(
                         "{} invalid conf change request: {:?}",

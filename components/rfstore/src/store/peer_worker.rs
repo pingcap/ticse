@@ -673,7 +673,6 @@ impl RaftWorker {
             PeerMsg::Idle(_) => {}
             PeerMsg::WakeUp(_) => {}
             PeerMsg::StoreMsgForWakeUp(_) => unreachable!("included in wakeup"),
-            PeerMsg::WitnessMessage(_) => {}
         }
     }
 

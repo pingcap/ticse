@@ -42,7 +42,6 @@ make_auto_flush_static_metric! {
         add_peer,
         remove_peer,
         add_learner,
-        add_witness,
         batch_split : "batch-split",
         prepare_merge,
         commit_merge,

@@ -3109,17 +3109,9 @@ pub(crate) fn region_apply_conf_change(
                     None => unreachable!(),
                 }
             }
-            (_, ConfChangeType::AddWitness) => match find_peer_mut(&mut region, store_id) {
-                Some(exist_peer) => {
-                    exist_peer.set_is_witness(true);
-                }
-                None => {
-                    let mut peer = peer.clone();
-                    peer.set_role(PeerRole::Voter);
-                    peer.set_is_witness(true);
-                    region.mut_peers().push(peer);
-                }
-            },
+            (_, ConfChangeType::AddWitness) => {
+                unimplemented!("AddWitness not supported in Phase 0");
+            }
         }
         confchange_cmd_metric::inc_success(change_type);
     }

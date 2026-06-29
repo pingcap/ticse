@@ -2371,7 +2371,7 @@ impl<'a> StoreMsgHandler<'a> {
         Ok(CheckMsgStatus::NewPeer)
     }
 
-    fn on_raft_message(&mut self, mut msg: RaftMessage) {
+    fn on_raft_message(&mut self, msg: RaftMessage) {
         let region_id = msg.get_region_id();
         if let Some(black_list) = self.ctx.store_meta.lock().unwrap().black_list.as_ref() {
             if black_list.is_region_blocked(region_id) {
@@ -2409,7 +2409,7 @@ impl<'a> StoreMsgHandler<'a> {
             return;
         }
 
-        // Witness messages are routed to the peer's witness processor.
+        // Witness messages are routed to witness processing (Phase 2).
         // Checked after store_id validation so misrouted messages are rejected.
         if msg.has_witness_msg() {
             debug!(
@@ -2419,13 +2419,7 @@ impl<'a> StoreMsgHandler<'a> {
                 "to_peer" => msg.get_to_peer().get_id(),
                 "msg_type" => ?msg.get_witness_msg().get_msg_type(),
             );
-
-            let region_id = msg.get_region_id();
-            let witness_msg = msg.take_witness_msg();
-            self.ctx
-                .global
-                .router
-                .send(region_id, PeerMsg::WitnessMessage(witness_msg));
+            // TODO(Phase 2): Route to Witness::process()
             return;
         }
 
@@ -2930,12 +2924,7 @@ impl<'a> StoreMsgHandler<'a> {
                     }
                 }
                 ConfChangeType::AddWitness => {
-                    // Add witness peer to tracking (similar to AddNode/AddLearnerNode).
-                    peer_fsm.peer.peer_heartbeats.insert(peer_id, now);
-                    if peer_fsm.peer.is_leader() {
-                        need_ping = true;
-                        peer_fsm.peer.peers_start_pending_time.push((peer_id, now));
-                    }
+                    unimplemented!("AddWitness not supported in Phase 0");
                 }
             }
         }
@@ -3024,7 +3013,6 @@ impl<'a> StoreMsgHandler<'a> {
             }
             peer_fsm.peer.insert_peer_cache(peer);
         }
-        peer_fsm.peer.maybe_init_witness();
     }
 
     fn on_destroy_peer(&mut self, region_id: u64, merged_target: Option<Region>) {
