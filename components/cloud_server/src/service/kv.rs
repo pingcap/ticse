@@ -2225,10 +2225,12 @@ txn_command_future!(future_prewrite, PrewriteRequest, PrewriteResponse, (v, resp
 }});
 txn_command_future!(future_acquire_pessimistic_lock, PessimisticLockRequest, PessimisticLockResponse, (v, resp, tracker) {
     match v {
-        Ok(Ok(res)) => {
-            let (values, not_founds) = res.into_legacy_values_and_not_founds();
-            resp.set_values(values.into());
-            resp.set_not_founds(not_founds);
+        Ok(Ok(res)) => match res.try_into_legacy_values_and_not_founds() {
+            Ok(legacy) => {
+                resp.set_values(legacy.values.into());
+                resp.set_not_founds(legacy.not_founds);
+            }
+            Err(e) => resp.set_errors(vec![e.extract_key_error()].into()),
         },
         Err(e) | Ok(Err(e)) => resp.set_errors(vec![extract_key_error(&e)].into()),
     }
