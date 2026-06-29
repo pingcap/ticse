@@ -245,6 +245,7 @@ fn build_kvengine_executor(
         black_box(ranges.to_vec()),
         Some(kvengine_snap),
         None,
+        true,
     )
     .unwrap();
     let warmup_batch = block_on(executor.next_batch(1));

@@ -359,12 +359,25 @@ fn can_resume_by_scanned_range_only(exec_descriptors: &[tipb::Executor]) -> bool
     ) {
         return false;
     }
+    if scan.get_tp() == ExecType::TypeTableScan
+        && table_scan_uses_cse_columnar_features(scan.get_tbl_scan())
+    {
+        return false;
+    }
     rest.iter().all(|ed| {
         matches!(
             ed.get_tp(),
             ExecType::TypeSelection | ExecType::TypeProjection
         )
     })
+}
+
+fn table_scan_uses_cse_columnar_features(table_scan: &tipb::TableScan) -> bool {
+    // CSE reuses TiFlash TableScan fields for columnar-only execution. These
+    // paths cannot be resumed from only a row-store scanned range.
+    table_scan.has_deprecated_ann_query()
+        || !table_scan.get_used_columnar_indexes().is_empty()
+        || !table_scan.get_pushed_down_filter_conditions().is_empty()
 }
 
 #[allow(clippy::explicit_counter_loop)]
@@ -377,6 +390,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     scan_limiter: Option<Arc<dyn ScanLimiter>>,
     config: Arc<EvalConfig>,
     snap: Option<kvengine::SnapAccess>,
+    allow_columnar_scanner: bool,
 ) -> Result<(
     Box<dyn BatchExecutor<StorageStats = S::Statistics>>,
     Vec<BatchExecType>,
@@ -409,6 +423,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     ranges,
                     snap,
                     scan_limiter.clone(),
+                    allow_columnar_scanner,
                 )?
                 .collect_summary(summary_slot_index),
             )
@@ -780,6 +795,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             scan_limiter,
             config.clone(),
             snap,
+            paging_size_bytes.is_none(),
         )?;
 
         let req_encode_type = req.get_encode_type();
@@ -1448,6 +1464,42 @@ mod tests {
         exec
     }
 
+    fn table_scan_with_deprecated_ann_query_descriptor() -> Executor {
+        let mut exec = table_scan_descriptor(1, vec![column_with_type(1, FieldTypeTp::Long)]);
+        exec.mut_tbl_scan()
+            .set_deprecated_ann_query(AnnQueryInfo::default());
+        exec
+    }
+
+    fn table_scan_with_pushed_down_filter_descriptor() -> Executor {
+        let mut exec = table_scan_descriptor(1, vec![column_with_type(1, FieldTypeTp::Long)]);
+        exec.mut_tbl_scan().set_pushed_down_filter_conditions(
+            vec![ExprDefBuilder::column_ref(0, FieldTypeTp::Long).build()].into(),
+        );
+        exec
+    }
+
+    fn table_scan_with_columnar_index_descriptor(index: ColumnarIndexInfo) -> Executor {
+        let mut exec = table_scan_descriptor(1, vec![column_with_type(1, FieldTypeTp::Long)]);
+        exec.mut_tbl_scan()
+            .set_used_columnar_indexes(vec![index].into());
+        exec
+    }
+
+    fn vector_index_info() -> ColumnarIndexInfo {
+        let mut index = ColumnarIndexInfo::default();
+        index.set_index_type(ColumnarIndexType::TypeVector);
+        index.set_ann_query_info(AnnQueryInfo::default());
+        index
+    }
+
+    fn fts_index_info() -> ColumnarIndexInfo {
+        let mut index = ColumnarIndexInfo::default();
+        index.set_index_type(ColumnarIndexType::TypeFulltext);
+        index.set_fts_query_info(FtsQueryInfo::default());
+        index
+    }
+
     type IndexLookupExecutor = BatchIndexLookUpExecutor<
         MockStorage,
         BoxedExecutor,
@@ -1588,6 +1640,18 @@ mod tests {
             2,
             vec![column_with_type(1, FieldTypeTp::Long)],
         )]));
+        assert!(!can_resume_by_scanned_range_only(&[
+            table_scan_with_deprecated_ann_query_descriptor()
+        ]));
+        assert!(!can_resume_by_scanned_range_only(&[
+            table_scan_with_pushed_down_filter_descriptor()
+        ]));
+        assert!(!can_resume_by_scanned_range_only(&[
+            table_scan_with_columnar_index_descriptor(vector_index_info())
+        ]));
+        assert!(!can_resume_by_scanned_range_only(&[
+            table_scan_with_columnar_index_descriptor(fts_index_info())
+        ]));
         assert!(!can_resume_by_scanned_range_only(&[]));
         assert!(!can_resume_by_scanned_range_only(&[selection_descriptor(
             vec![ExprDefBuilder::column_ref(0, FieldTypeTp::Long).build()],
@@ -1621,6 +1685,24 @@ mod tests {
 
         let runner = build_runner_for_test_with_paging_size_bytes(dag, Some(100)).unwrap();
         assert_eq!(runner.paging_size_bytes, None);
+    }
+
+    #[test]
+    fn test_paging_size_bytes_is_dropped_for_columnar_only_table_scan() {
+        for scan in [
+            table_scan_with_deprecated_ann_query_descriptor(),
+            table_scan_with_pushed_down_filter_descriptor(),
+            table_scan_with_columnar_index_descriptor(vector_index_info()),
+            table_scan_with_columnar_index_descriptor(fts_index_info()),
+        ] {
+            let mut dag = DagRequest::default();
+            dag.set_executors(vec![scan].into());
+            dag.set_output_offsets(vec![0]);
+            dag.set_encode_type(EncodeType::TypeChunk);
+
+            let runner = build_runner_for_test_with_paging_size_bytes(dag, Some(100)).unwrap();
+            assert_eq!(runner.paging_size_bytes, None);
+        }
     }
 
     fn build_simple_result_for_test(cols: Vec<VectorValue>) -> BatchExecuteResult {
@@ -1770,6 +1852,7 @@ mod tests {
                 None,
                 Arc::new(cfg.clone()),
                 None,
+                true,
             )?;
             Ok(executor)
         }
