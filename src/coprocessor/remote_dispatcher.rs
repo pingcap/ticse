@@ -226,6 +226,13 @@ enum RemoteDecisionReason {
     ForceOffload,
     NoCpuSignal,
     LegacyRule,
+    NoSnapshot,
+    NoWorker,
+    IndexSmallPaging,
+    LazyNoHistory,
+    LazyBelowThreshold,
+    NotLazyLimit,
+    BlocksTooSmall,
 }
 
 pub trait CopWorkerProvider: Send + Sync {
@@ -313,16 +320,16 @@ impl RemoteContext {
         stats.push(total_size, processed_duration);
     }
 
-    pub fn should_offload(
+    pub(crate) fn should_offload(
         &self,
         pattern: &str,
         min_blocks_size: usize,
         min_process_duration: Duration,
-    ) -> bool {
+    ) -> LazyClass {
         if let Some(stats) = self.lazy_remote_patterns.get(pattern) {
             stats.should_offload(min_blocks_size, min_process_duration)
         } else {
-            false
+            LazyClass::NoHistory
         }
     }
 
@@ -404,7 +411,11 @@ impl RemoteContext {
 }
 
 fn record_remote_decision(reason: RemoteDecisionReason, is_remote: bool, cpu_ratio: Option<f64>) {
-    COPR_REMOTE_TOTAL_CPU_RATIO.set(cpu_ratio.unwrap_or(f64::NAN));
+    // Only the CPU-arbitration path carries a ratio; bail-out reasons pass None and
+    // must not clobber the gauge to NaN on the high-QPS local fall-through path.
+    if let Some(cpu_ratio) = cpu_ratio {
+        COPR_REMOTE_TOTAL_CPU_RATIO.set(cpu_ratio);
+    }
     COPR_REMOTE_DECISION_TOTAL
         .with_label_values(&[if is_remote { "remote" } else { "local" }, reason.as_str()])
         .inc();
@@ -418,6 +429,13 @@ impl RemoteDecisionReason {
             RemoteDecisionReason::ForceOffload => "load_aware_force_offload",
             RemoteDecisionReason::NoCpuSignal => "no_cpu_signal",
             RemoteDecisionReason::LegacyRule => "legacy_rule",
+            RemoteDecisionReason::NoSnapshot => "no_snapshot",
+            RemoteDecisionReason::NoWorker => "no_worker",
+            RemoteDecisionReason::IndexSmallPaging => "index_small_paging",
+            RemoteDecisionReason::LazyNoHistory => "lazy_no_history",
+            RemoteDecisionReason::LazyBelowThreshold => "lazy_below_threshold",
+            RemoteDecisionReason::NotLazyLimit => "not_lazy_limit",
+            RemoteDecisionReason::BlocksTooSmall => "blocks_too_small",
         }
     }
 }
@@ -431,12 +449,25 @@ pub(crate) fn try_remote_dag_handler(
 ) -> Option<Box<dyn RequestHandler>> {
     let remote_ctx = remote_ctx?;
     let lazy_remote_pattern =
-        evaluate_remote_dag_static_candidate(dag, req_ctx, &remote_ctx, paging_size)?;
+        match evaluate_remote_dag_static_candidate(dag, req_ctx, &remote_ctx, paging_size) {
+            Ok(pattern) => pattern,
+            Err(reason) => {
+                record_remote_decision(reason, false, None);
+                return None;
+            }
+        };
     let start_ts = req_ctx.txn_start_ts.into_inner();
-    let snap = snap.cloned()?;
-    let worker_addr = remote_ctx
+    let Some(snap) = snap.cloned() else {
+        record_remote_decision(RemoteDecisionReason::NoSnapshot, false, None);
+        return None;
+    };
+    let Some(worker_addr) = remote_ctx
         .cop_worker_provider
-        .get(snap.get_keyspace_id(), start_ts)?;
+        .get(snap.get_keyspace_id(), start_ts)
+    else {
+        record_remote_decision(RemoteDecisionReason::NoWorker, false, None);
+        return None;
+    };
     let keyspace_id = snap.get_keyspace_id();
     let kv_cfg = remote_ctx.kvengine_config.value();
     let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
@@ -458,6 +489,7 @@ pub(crate) fn try_remote_dag_handler(
     // Drop the read guard so remote_ctx can move into RemoteDagDispatcher::new.
     drop(kv_cfg);
     if blocks_size < min_blocks_size {
+        record_remote_decision(RemoteDecisionReason::BlocksTooSmall, false, None);
         return None;
     }
     if !remote_ctx.should_remote_based_on_load(blocks_size, ranges.len()) {
@@ -644,34 +676,35 @@ fn evaluate_remote_dag_static_candidate<'a>(
     req_ctx: &'a ReqContext,
     remote_ctx: &'a RemoteContext,
     paging_size: Option<u64>,
-) -> Option<&'a str> {
+) -> std::result::Result<&'a str, RemoteDecisionReason> {
     if let Some(paging_size) = paging_size {
         if is_index_full_scan(dag) && paging_size <= REMOTE_MIN_PAGING_SIZE {
             // Do not offload index full scan with small paging size because the upper layer
             // operator may quickly finish the query.
-            return None;
+            return Err(RemoteDecisionReason::IndexSmallPaging);
         }
     }
     if let Some(lazy_remote_pattern) = &req_ctx.lazy_remote_pattern {
         // Dag that extracts lazy remote pattern should be offloaded to remote
         // coprocessor based on actual execution cost.
         let kv_cfg = remote_ctx.kvengine_config.value();
-        if !remote_ctx.should_offload(
+        match remote_ctx.should_offload(
             lazy_remote_pattern,
             kv_cfg.remote_coprocessor_min_blocks_size,
             kv_cfg.remote_coprocessor_min_process_duration.0,
         ) {
-            return None;
+            LazyClass::Offload => Ok(lazy_remote_pattern.as_str()),
+            LazyClass::NoHistory => Err(RemoteDecisionReason::LazyNoHistory),
+            LazyClass::BelowThreshold => Err(RemoteDecisionReason::LazyBelowThreshold),
         }
-        Some(lazy_remote_pattern)
     } else {
         let last_executor = dag.get_executors().last().unwrap();
         if last_executor.has_limit() {
             // Do not offload coprocessor with limit because the actual cost may be much
             // smaller.
-            return None;
+            return Err(RemoteDecisionReason::NotLazyLimit);
         }
-        Some("")
+        Ok("")
     }
 }
 
@@ -697,7 +730,7 @@ pub(crate) fn estimate_remote_dag_dispatch_extra_bytes(
     {
         return 0;
     }
-    if evaluate_remote_dag_static_candidate(dag, req_ctx, remote_ctx, paging_size).is_none() {
+    if evaluate_remote_dag_static_candidate(dag, req_ctx, remote_ctx, paging_size).is_err() {
         return 0;
     }
     estimate_remote_dispatch_extra_bytes(req_ctx, dag.compute_size() as usize)
@@ -1002,6 +1035,13 @@ struct ProcessStat {
     duration: Duration,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LazyClass {
+    Offload,
+    NoHistory,
+    BelowThreshold,
+}
+
 impl RemotePatternStats {
     fn push(&mut self, total_size: usize, process_duration: Duration) {
         self.process_stats.push_back(ProcessStat {
@@ -1013,15 +1053,19 @@ impl RemotePatternStats {
         }
     }
 
-    fn should_offload(&self, threshold_size: usize, threshold_dur: Duration) -> bool {
+    fn should_offload(&self, threshold_size: usize, threshold_dur: Duration) -> LazyClass {
         if self.process_stats.len() < 2 {
-            return false;
+            return LazyClass::NoHistory;
         }
         let sum_size: usize = self.process_stats.iter().map(|x| x.size).sum();
         let avg_size = sum_size / self.process_stats.len();
         let sum_duration: Duration = self.process_stats.iter().map(|stat| stat.duration).sum();
         let avg_duration = sum_duration / self.process_stats.len() as u32;
-        avg_size > threshold_size || avg_duration > threshold_dur
+        if avg_size > threshold_size || avg_duration > threshold_dur {
+            LazyClass::Offload
+        } else {
+            LazyClass::BelowThreshold
+        }
     }
 }
 
@@ -1255,35 +1299,41 @@ mod tests {
         let cfg_min_blocks = 100;
         let cfg_min_dur = Duration::from_millis(10);
         remote_ctx.report_lazy_remote_pattern(tbl_pattern.clone(), 101, long_process_dur);
-        assert!(!remote_ctx.should_offload(&tbl_pattern, cfg_min_blocks, cfg_min_dur));
+        assert_eq!(
+            remote_ctx.should_offload(&tbl_pattern, cfg_min_blocks, cfg_min_dur),
+            LazyClass::NoHistory
+        );
         remote_ctx.report_lazy_remote_pattern(tbl_pattern.clone(), 101, long_process_dur);
-        assert!(remote_ctx.should_offload(&tbl_pattern, cfg_min_blocks, cfg_min_dur));
+        assert_eq!(
+            remote_ctx.should_offload(&tbl_pattern, cfg_min_blocks, cfg_min_dur),
+            LazyClass::Offload
+        );
         #[derive(Debug)]
         struct Case {
             processed_size: usize,
             process_duration: Duration,
-            should_offload: bool,
+            expected: LazyClass,
         }
         let cases = vec![
             Case {
                 processed_size: 50,
                 process_duration: short_process_dur,
-                should_offload: false,
+                expected: LazyClass::BelowThreshold,
             },
             Case {
                 processed_size: 50,
                 process_duration: long_process_dur,
-                should_offload: true,
+                expected: LazyClass::Offload,
             },
             Case {
                 processed_size: 101,
                 process_duration: short_process_dur,
-                should_offload: true,
+                expected: LazyClass::Offload,
             },
             Case {
                 processed_size: 101,
                 process_duration: long_process_dur,
-                should_offload: true,
+                expected: LazyClass::Offload,
             },
         ];
         for case in cases {
@@ -1296,7 +1346,7 @@ mod tests {
             }
             assert_eq!(
                 remote_ctx.should_offload(&tbl_pattern, cfg_min_blocks, cfg_min_dur),
-                case.should_offload,
+                case.expected,
                 "case: {:?}",
                 case
             );
