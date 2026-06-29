@@ -54,6 +54,8 @@ pub mod kv;
 pub mod lock_manager;
 pub(crate) mod metrics;
 pub use metrics::SCHED_WRITE_FLOW_GAUGE;
+#[cfg(feature = "testexport")]
+pub use metrics::TXN_FILE_LOCK_REJECT_IN_NORMAL_PATH_COUNTER;
 pub mod mvcc;
 pub mod txn;
 
@@ -6410,7 +6412,7 @@ mod tests {
             .unwrap();
         rx.recv().unwrap();
 
-        let mut h = lock_blocked(&[key.clone()], 105, start_ts.into_inner(), 0);
+        let mut h = lock_blocked(std::slice::from_ref(&key), 105, start_ts.into_inner(), 0);
 
         // Not expire
         storage

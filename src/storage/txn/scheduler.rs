@@ -1975,16 +1975,19 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                             _ => None,
                         })
                         .collect::<Vec<_>>();
-                    if let Some(txn_file) = to_be_write.txn_file.as_ref()
-                        && txn_types::parse_non_shared_lock(txn_file.txn_file_ref.get_lock_val_prefix())
-                            .is_ok_and(|lock| !lock.for_update_ts.is_zero())
-                    {
-                        removed_pessimistic_locks.extend(
-                            Self::mark_txn_file_pessimistic_locks_deleted(
-                                txn_file.txn_file_ref.start_ts.into(),
-                                locks,
-                            ),
-                        );
+                    if let Some(txn_file) = to_be_write.txn_file.as_ref() {
+                        if txn_types::parse_non_shared_lock(
+                            txn_file.txn_file_ref.get_lock_val_prefix(),
+                        )
+                        .is_ok_and(|lock| !lock.for_update_ts.is_zero())
+                        {
+                            removed_pessimistic_locks.extend(
+                                Self::mark_txn_file_pessimistic_locks_deleted(
+                                    txn_file.txn_file_ref.start_ts.into(),
+                                    locks,
+                                ),
+                            );
+                        }
                     }
                     removed_pessimistic_locks
                 }

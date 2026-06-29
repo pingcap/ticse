@@ -877,7 +877,7 @@ fn test_restore_archived_keyspace_impl(
         security: security_config.clone(),
         ..Default::default()
     };
-    archive_config.check_data_dir();
+    let _archive_temp_dir = archive_config.check_data_dir();
 
     // Import, backup and archive every day.
     let begin_archive_date =

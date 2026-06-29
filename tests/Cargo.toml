@@ -149,6 +149,7 @@ libc = { workspace = true }
 load_data = { workspace = true }
 log = { workspace = true }
 log_wrappers = { workspace = true }
+matches = { workspace = true }
 merged_engine = { workspace = true }
 more-asserts = { workspace = true }
 native_br = { workspace = true }
@@ -179,11 +180,11 @@ tidb_query_expr = { workspace = true }
 tikv = { workspace = true }
 tikv-client = { workspace = true }
 tikv_util = { workspace = true }
-time = { workspace = true }
 tipb = { workspace = true }
 toml = { workspace = true }
 tracker = { workspace = true }
 txn_types = { workspace = true }
+url = { workspace = true }
 uuid = { workspace = true }
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
 
@@ -236,5 +237,4 @@ tipb_helper = { workspace = true }
 tokio = { workspace = true }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
-criterion-perf-events = "0.1"
-perfcnt = "0.7"
+criterion-linux-perf = "0.1"

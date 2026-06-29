@@ -18,6 +18,7 @@ use protobuf::Message;
 use rfenginepb::ClusterBackupMeta;
 use security::SecurityConfig;
 use serde::{Deserialize, Serialize};
+use tempfile::TempDir;
 use tikv_util::{config::ReadableSize, error, info, mpsc::Receiver, time::Instant, warn};
 
 use crate::{
@@ -190,7 +191,8 @@ pub const ARCHIVE_INDEX_FORMAT_V2: u32 = 2;
 // |          object file n          |
 // +---------------------------------+
 
-pub fn archive_with_cfg(config: ArchiveConfig) -> Result<()> {
+pub fn archive_with_cfg(mut config: ArchiveConfig) -> Result<()> {
+    let _temp_dir = config.check_data_dir();
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
     let dfs_conf = config.dfs.clone();
     let dfs = new_dfs_from_config(dfs_conf);
@@ -262,11 +264,16 @@ impl ArchiveConfig {
         }
     }
 
-    pub fn check_data_dir(&mut self) {
+    pub fn check_data_dir(&mut self) -> Option<TempDir> {
         if self.data_dir.is_empty() {
-            let data_dir = tempdir::TempDir::new(ARCHIVE_PATH_PREFIX).unwrap();
-            let data_path = data_dir.path().to_path_buf();
-            self.data_dir = data_path.to_str().unwrap().to_string();
+            let data_dir = tempfile::Builder::new()
+                .prefix(ARCHIVE_PATH_PREFIX)
+                .tempdir()
+                .unwrap();
+            self.data_dir = data_dir.path().to_str().unwrap().to_string();
+            Some(data_dir)
+        } else {
+            None
         }
     }
 }
@@ -446,12 +453,13 @@ impl ArchiveState {
 }
 
 pub fn archive_cluster_backup(
-    config: ArchiveConfig,
+    mut config: ArchiveConfig,
     pd_client: Arc<dyn PdClient>,
     dfs: Arc<dyn Dfs>,
     begin_archive_date: NaiveDate,
     end_archive_date: NaiveDate,
 ) -> Result<()> {
+    let _temp_dir = config.check_data_dir();
     let cluster_id = pd_client.get_cluster_id()?;
 
     let skip_keyspace_ids = if let Some(skip_keyspace_names) = &config.skip_keyspace_names {

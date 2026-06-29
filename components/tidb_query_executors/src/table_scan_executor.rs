@@ -395,7 +395,6 @@ impl ScanExecutorImpl for TableScanExecutorImpl {
                 // due to lifetime restriction.
                 if !self.is_column_filled[*handle_index] {
                     columns[*handle_index].mut_decoded().push_int(Some(handle));
-                    decoded_columns += 1;
                     self.is_column_filled[*handle_index] = true;
                 }
             }
@@ -413,7 +412,6 @@ impl ScanExecutorImpl for TableScanExecutorImpl {
                 if let Some(&index) = index {
                     if !self.is_column_filled[index] {
                         columns[index].mut_raw().push(datum);
-                        decoded_columns += 1;
                         self.is_column_filled[index] = true;
                     }
                 }
@@ -908,7 +906,7 @@ mod tests {
                 ci
             },
         ];
-        let schema = vec![
+        let schema = [
             FieldTypeTp::LongLong.into(),
             FieldTypeTp::LongLong.into(),
             FieldTypeTp::LongLong.into(),

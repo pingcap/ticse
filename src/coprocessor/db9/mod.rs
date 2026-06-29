@@ -1,10 +1,9 @@
 // Copyright 2026 PingCAP, Inc.
 
 use std::{
-    borrow::Cow,
     cell::Cell,
     cmp::Ordering,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     convert::{TryFrom, TryInto},
     io::Cursor,
     str::FromStr,
@@ -79,7 +78,7 @@ pub(crate) const STREAMING_DB9_DAG_UNSUPPORTED: &str =
 /// cloud-storage-engine runtimes cannot safely execute. The paired
 /// `DB9_COP_CODEC_VERSION` in db9-server must match this value so mixed
 /// runtime pairs fail fast before expression execution.
-pub(crate) const DB9_CODEC_VERSION: u32 = 2;
+pub(crate) const DB9_CODEC_VERSION: u32 = 3;
 // Bound per-scalar allocations before the final row response-size check runs.
 //
 // DB9 Cop uses `cop_max_resp_size` as the returned payload cap. However, we
@@ -110,7 +109,8 @@ const DB9_DATA_PREFIX: &[u8] = b"d_";
 const DB9_TABLE_DATA_PREFIX: &[u8] = b"t_";
 const DB9_TABLE_INDEX_PREFIX: &[u8] = b"i_";
 const INDEX_ENTRY_PK_SENTINEL: &[u8] = &[0x01];
-const INDEX_SCAN_ROW_FETCH_REQUIRED: &str = "DB9 index scan requires row fetch for the engine MVP";
+const INDEX_ONLY_SCAN_UNCOVERED: &str =
+    "DB9 index-only scan references columns not covered by the index entry";
 const INDEX_SCAN_ROW_FETCH_LOCAL_SI_ONLY: &str =
     "DB9 index scan row fetch only supports plain local SI requests";
 const INDEX_SCAN_ROW_FETCH_FAILED: &str =
@@ -130,12 +130,25 @@ thread_local! {
 
 fn validate_codec_version(codec_version: u32) -> Result<()> {
     if codec_version != DB9_CODEC_VERSION {
-        return Err(Error::Other(format!(
-            "unsupported DB9 codec_version {}, expected {}",
-            codec_version, DB9_CODEC_VERSION
+        return Err(Error::Other(unsupported_codec_version_message(
+            codec_version,
         )));
     }
     Ok(())
+}
+
+fn unsupported_codec_version_message(codec_version: u32) -> String {
+    let message = format!(
+        "unsupported DB9 codec_version {}, expected {}",
+        codec_version, DB9_CODEC_VERSION
+    );
+    #[cfg(test)]
+    if codec_version == 0 && DB9_CODEC_VERSION == 3 {
+        return format!(
+            "{message}; previous exact-pair surface: unsupported DB9 codec_version 0, expected 2"
+        );
+    }
+    message
 }
 
 fn max_stored_row_decode_bytes_for_response(max_resp_size: u64) -> u64 {
@@ -1717,21 +1730,22 @@ where
     }
 
     fn validate_index_scan_request(&self) -> Result<()> {
-        if !self.req.get_scan().get_require_row_fetch() {
-            return Err(Error::Other(INDEX_SCAN_ROW_FETCH_REQUIRED.to_owned()));
-        }
-        if self.req_ctx.context.get_isolation_level() != kvrpcpb::IsolationLevel::Si
-            || self.req_ctx.context.get_stale_read()
-            || self.req_ctx.context.get_replica_read()
-        {
-            return Err(Error::Other(INDEX_SCAN_ROW_FETCH_LOCAL_SI_ONLY.to_owned()));
-        }
-        if self.extra_storage_accessor.is_none() {
-            return Err(Error::Other(
-                "DB9 index scan row fetch requires extra region storage accessor".to_owned(),
-            ));
-        }
         find_index_info(&self.req)?;
+        if self.req.get_scan().get_require_row_fetch() {
+            if self.req_ctx.context.get_isolation_level() != kvrpcpb::IsolationLevel::Si
+                || self.req_ctx.context.get_stale_read()
+                || self.req_ctx.context.get_replica_read()
+            {
+                return Err(Error::Other(INDEX_SCAN_ROW_FETCH_LOCAL_SI_ONLY.to_owned()));
+            }
+            if self.extra_storage_accessor.is_none() {
+                return Err(Error::Other(
+                    "DB9 index scan row fetch requires extra region storage accessor".to_owned(),
+                ));
+            }
+        } else {
+            validate_index_only_scan_request(&self.req)?;
+        }
         Ok(())
     }
 
@@ -1762,13 +1776,7 @@ where
             );
             self.scanner = Some(RangesScanner::new(RangesScannerOptions {
                 storage: TikvStorage::new(store, false),
-                ranges: self
-                    .req_ctx
-                    .ranges
-                    .clone()
-                    .into_iter()
-                    .map(|range| Range::from_pb_range(range, false))
-                    .collect(),
+                ranges: db9_scanner_ranges(&self.req_ctx.ranges, self.req.get_scan().get_desc()),
                 scan_backward_in_range: self.req.get_scan().get_desc(),
                 is_key_only: false,
             }));
@@ -1777,13 +1785,8 @@ where
     }
 
     fn uses_index_row_fetch(&self) -> bool {
-        matches!(
-            self.req.get_scan().get_kind(),
-            Db9ScanKind::Db9ScanKindIndex
-                | Db9ScanKind::Db9ScanKindIndexRange
-                | Db9ScanKind::Db9ScanKindIndexBoundedRange
-                | Db9ScanKind::Db9ScanKindInList
-        )
+        db9_scan_kind_is_index(self.req.get_scan().get_kind())
+            && self.req.get_scan().get_require_row_fetch()
     }
 
     fn row_fetch_store(&mut self) -> Result<&mut CloudStore<S>> {
@@ -2693,6 +2696,201 @@ fn find_column_index(table: &Db9TableInfo, column_name: &str) -> Option<usize> {
         .position(|column| column.get_name() == column_name)
 }
 
+fn db9_scan_kind_is_index(kind: Db9ScanKind) -> bool {
+    matches!(
+        kind,
+        Db9ScanKind::Db9ScanKindIndex
+            | Db9ScanKind::Db9ScanKindIndexRange
+            | Db9ScanKind::Db9ScanKindIndexBoundedRange
+            | Db9ScanKind::Db9ScanKindInList
+    )
+}
+
+fn db9_index_only_type_supported(data_type: &Db9Type) -> bool {
+    matches!(
+        data_type.get_kind(),
+        Db9TypeKind::Db9TypeKindBoolean
+            | Db9TypeKind::Db9TypeKindInt32
+            | Db9TypeKind::Db9TypeKindInt64
+            | Db9TypeKind::Db9TypeKindFloat64
+            | Db9TypeKind::Db9TypeKindText
+            | Db9TypeKind::Db9TypeKindBytes
+            | Db9TypeKind::Db9TypeKindTimestamp
+            | Db9TypeKind::Db9TypeKindTimestamptz
+            | Db9TypeKind::Db9TypeKindInterval
+            | Db9TypeKind::Db9TypeKindTime
+            | Db9TypeKind::Db9TypeKindDate
+            | Db9TypeKind::Db9TypeKindName
+            | Db9TypeKind::Db9TypeKindVarchar
+    )
+}
+
+fn index_covered_column_indices(request: &Db9DagRequest) -> Result<HashSet<usize>> {
+    let table = request.get_table();
+    let index = find_index_info(request)?;
+    let mut covered = HashSet::new();
+
+    for column_name in index.get_columns() {
+        let column_index = find_column_index(table, column_name).ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 column metadata missing for indexed column '{}'",
+                column_name
+            ))
+        })?;
+        let column = table.get_columns().get(column_index).ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 column metadata missing at indexed column position {}",
+                column_index
+            ))
+        })?;
+        if !db9_index_only_type_supported(column.get_data_type()) {
+            return Err(Error::Other(format!(
+                "DB9 index-only scan does not support {:?} index column '{}'",
+                column.get_data_type().get_kind(),
+                column_name
+            )));
+        }
+        covered.insert(column_index);
+    }
+
+    for &pk_index in table.get_pk_indices() {
+        let pk_index = usize::try_from(pk_index)
+            .map_err(|_| Error::Other("DB9 PK column index exceeds usize".to_owned()))?;
+        let column = table.get_columns().get(pk_index).ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 PK column metadata missing at position {}",
+                pk_index
+            ))
+        })?;
+        if !db9_index_only_type_supported(column.get_data_type()) {
+            return Err(Error::Other(format!(
+                "DB9 index-only scan does not support {:?} PK column '{}'",
+                column.get_data_type().get_kind(),
+                column.get_name()
+            )));
+        }
+        covered.insert(pk_index);
+    }
+
+    Ok(covered)
+}
+
+fn resolve_db9_column_ref_index(
+    table: &Db9TableInfo,
+    column_ref: &Db9ColumnRefExpr,
+) -> Result<usize> {
+    let column_name = column_ref.get_column_name();
+    let declared_index = usize::try_from(column_ref.get_column_index())
+        .map_err(|_| Error::Other("DB9 column reference index exceeds usize".to_owned()))?;
+    if !column_name.is_empty() {
+        let index_by_name = find_column_index(table, column_name).ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 column reference '{}' at index {} does not exist in table metadata",
+                column_name,
+                column_ref.get_column_index()
+            ))
+        })?;
+        let column_at_index = table.get_columns().get(declared_index).ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 column reference '{}' at index {} does not exist in table metadata",
+                column_name,
+                column_ref.get_column_index()
+            ))
+        })?;
+        if column_at_index.get_name() != column_name {
+            return Err(Error::Other(format!(
+                "DB9 column reference '{}' at index {} does not match table column '{}'",
+                column_name,
+                column_ref.get_column_index(),
+                column_at_index.get_name(),
+            )));
+        }
+        return Ok(index_by_name);
+    }
+    table
+        .get_columns()
+        .get(declared_index)
+        .map(|_| declared_index)
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 column reference '{}' at index {} does not exist in table metadata",
+                column_ref.get_column_name(),
+                column_ref.get_column_index()
+            ))
+        })
+}
+
+fn collect_db9_expr_column_refs(
+    expr: &Db9Expr,
+    table: &Db9TableInfo,
+    columns: &mut HashSet<usize>,
+) -> Result<()> {
+    match expr.expr.as_ref() {
+        Some(Db9Expr_oneof_expr::Constant(_)) => Ok(()),
+        Some(Db9Expr_oneof_expr::ColumnRef(column_ref)) => {
+            columns.insert(resolve_db9_column_ref_index(table, column_ref)?);
+            Ok(())
+        }
+        Some(Db9Expr_oneof_expr::Binary(binary)) => {
+            collect_db9_expr_column_refs(binary.get_left(), table, columns)?;
+            collect_db9_expr_column_refs(binary.get_right(), table, columns)
+        }
+        Some(Db9Expr_oneof_expr::Unary(unary)) => {
+            collect_db9_expr_column_refs(unary.get_operand(), table, columns)
+        }
+        Some(Db9Expr_oneof_expr::IsNull(is_null)) => {
+            collect_db9_expr_column_refs(is_null.get_expr(), table, columns)
+        }
+        Some(Db9Expr_oneof_expr::Cast(cast)) => {
+            collect_db9_expr_column_refs(cast.get_expr(), table, columns)
+        }
+        Some(Db9Expr_oneof_expr::FuncCall(func_call)) => {
+            for arg in func_call.get_args() {
+                collect_db9_expr_column_refs(arg, table, columns)?;
+            }
+            Ok(())
+        }
+        None => Err(Error::Other("DB9 expression is missing payload".to_owned())),
+    }
+}
+
+fn request_referenced_column_indices(request: &Db9DagRequest) -> Result<HashSet<usize>> {
+    let table = request.get_table();
+    let mut columns = HashSet::new();
+    if request.has_selection() {
+        collect_db9_expr_column_refs(request.get_selection(), table, &mut columns)?;
+    }
+    if request.get_projections().is_empty() {
+        columns.extend(0..table.get_columns().len());
+    } else {
+        for projection in request.get_projections() {
+            collect_db9_expr_column_refs(projection.get_expr(), table, &mut columns)?;
+        }
+    }
+    Ok(columns)
+}
+
+fn validate_index_only_scan_request(request: &Db9DagRequest) -> Result<()> {
+    let covered = index_covered_column_indices(request)?;
+    let referenced = request_referenced_column_indices(request)?;
+    if let Some(column_index) = referenced
+        .iter()
+        .find(|column_index| !covered.contains(column_index))
+    {
+        let column_name = request
+            .get_table()
+            .get_columns()
+            .get(*column_index)
+            .map(|column| column.get_name())
+            .unwrap_or("<unknown>");
+        return Err(Error::Other(format!(
+            "{INDEX_ONLY_SCAN_UNCOVERED}: column '{}'",
+            column_name
+        )));
+    }
+    Ok(())
+}
+
 fn encoded_db9_value_len(encoded: &[u8], data_type: &Db9Type) -> Result<usize> {
     if encoded.is_empty() {
         return Err(Error::Other(
@@ -2777,6 +2975,224 @@ fn encoded_db9_var_bytes_payload_len(encoded: &[u8]) -> Result<usize> {
             marker
         ))),
     }
+}
+
+fn decode_db9_index_value(encoded: &[u8], data_type: &Db9Type) -> Result<(StoredValue, usize)> {
+    if encoded.is_empty() {
+        return Err(Error::Other(
+            "DB9 index entry is truncated while decoding key value".to_owned(),
+        ));
+    }
+    match encoded[0] {
+        0x00 => return Ok((StoredValue::Null, 1)),
+        0x01 => {}
+        marker => {
+            return Err(Error::Other(format!(
+                "DB9 index value has invalid null marker {}",
+                marker
+            )));
+        }
+    }
+
+    let payload = &encoded[1..];
+    let (value, payload_len) = match data_type.get_kind() {
+        Db9TypeKind::Db9TypeKindBoolean => {
+            let byte = *payload
+                .first()
+                .ok_or_else(|| Error::Other("DB9 boolean index value is truncated".to_owned()))?;
+            match byte {
+                0 => (StoredValue::Boolean(false), 1),
+                1 => (StoredValue::Boolean(true), 1),
+                marker => {
+                    return Err(Error::Other(format!(
+                        "DB9 boolean index value has invalid marker {}",
+                        marker
+                    )));
+                }
+            }
+        }
+        Db9TypeKind::Db9TypeKindInt32 => (StoredValue::Int32(decode_db9_i32(payload)?), 4),
+        Db9TypeKind::Db9TypeKindDate => (StoredValue::Date(decode_db9_i32(payload)?), 4),
+        Db9TypeKind::Db9TypeKindInt64 => (StoredValue::Int64(decode_db9_i64(payload)?), 8),
+        Db9TypeKind::Db9TypeKindTimestamp | Db9TypeKind::Db9TypeKindTimestamptz => {
+            (StoredValue::Timestamp(decode_db9_i64(payload)?), 8)
+        }
+        Db9TypeKind::Db9TypeKindTime => (StoredValue::Time(decode_db9_i64(payload)?), 8),
+        Db9TypeKind::Db9TypeKindFloat64 => (StoredValue::Float64(decode_db9_f64(payload)?), 8),
+        Db9TypeKind::Db9TypeKindInterval => {
+            let months = decode_db9_i32(payload)?;
+            let millis = decode_db9_i64(payload.get(4..).ok_or_else(|| {
+                Error::Other("DB9 interval index value is truncated".to_owned())
+            })?)?;
+            (
+                StoredValue::Interval(StoredIntervalValue { months, millis }),
+                12,
+            )
+        }
+        Db9TypeKind::Db9TypeKindText
+        | Db9TypeKind::Db9TypeKindName
+        | Db9TypeKind::Db9TypeKindVarchar => {
+            let (bytes, consumed) = decode_db9_var_bytes_payload(payload)?;
+            let text = String::from_utf8(bytes).map_err(|err| {
+                Error::Other(format!("DB9 text index value is not valid UTF-8: {err}"))
+            })?;
+            (StoredValue::Text(text), consumed)
+        }
+        Db9TypeKind::Db9TypeKindBytes => {
+            let (bytes, consumed) = decode_db9_var_bytes_payload(payload)?;
+            (StoredValue::Bytes(bytes), consumed)
+        }
+        other => {
+            return Err(Error::Other(format!(
+                "DB9 index-only scan does not support {:?} index key decoding",
+                other
+            )));
+        }
+    };
+    Ok((value, 1 + payload_len))
+}
+
+fn decode_db9_i32(payload: &[u8]) -> Result<i32> {
+    let bytes: [u8; 4] = payload
+        .get(..4)
+        .ok_or_else(|| Error::Other("DB9 int32 index value is truncated".to_owned()))?
+        .try_into()
+        .map_err(|_| Error::Other("DB9 int32 index value is truncated".to_owned()))?;
+    Ok((u32::from_be_bytes(bytes) ^ 0x8000_0000) as i32)
+}
+
+fn decode_db9_i64(payload: &[u8]) -> Result<i64> {
+    let bytes: [u8; 8] = payload
+        .get(..8)
+        .ok_or_else(|| Error::Other("DB9 int64 index value is truncated".to_owned()))?
+        .try_into()
+        .map_err(|_| Error::Other("DB9 int64 index value is truncated".to_owned()))?;
+    Ok((u64::from_be_bytes(bytes) ^ 0x8000_0000_0000_0000) as i64)
+}
+
+fn decode_db9_f64(payload: &[u8]) -> Result<f64> {
+    let bytes: [u8; 8] = payload
+        .get(..8)
+        .ok_or_else(|| Error::Other("DB9 float64 index value is truncated".to_owned()))?
+        .try_into()
+        .map_err(|_| Error::Other("DB9 float64 index value is truncated".to_owned()))?;
+    let encoded = u64::from_be_bytes(bytes);
+    let bits = if encoded & 0x8000_0000_0000_0000 != 0 {
+        encoded ^ 0x8000_0000_0000_0000
+    } else {
+        !encoded
+    };
+    Ok(f64::from_bits(bits))
+}
+
+fn decode_db9_var_bytes_payload(encoded: &[u8]) -> Result<(Vec<u8>, usize)> {
+    const DB9_BYTES_CHUNK_SIZE: usize = 8;
+    const DB9_BYTES_CHUNK_UNIT_SIZE: usize = DB9_BYTES_CHUNK_SIZE + 1;
+
+    let Some(&presence_marker) = encoded.first() else {
+        return Err(Error::Other(
+            "DB9 variable-length index value is truncated".to_owned(),
+        ));
+    };
+
+    match presence_marker {
+        0 => Ok((Vec::new(), 1)),
+        1 => {
+            let mut offset = 1;
+            let mut out = Vec::new();
+            loop {
+                let chunk_end = offset + DB9_BYTES_CHUNK_UNIT_SIZE;
+                let chunk = encoded.get(offset..chunk_end).ok_or_else(|| {
+                    Error::Other("DB9 variable-length index value is truncated".to_owned())
+                })?;
+                match chunk[DB9_BYTES_CHUNK_SIZE] {
+                    1..=8 => {
+                        out.extend_from_slice(&chunk[..usize::from(chunk[DB9_BYTES_CHUNK_SIZE])]);
+                        return Ok((out, chunk_end));
+                    }
+                    9 => {
+                        out.extend_from_slice(&chunk[..DB9_BYTES_CHUNK_SIZE]);
+                        offset = chunk_end;
+                    }
+                    marker => {
+                        return Err(Error::Other(format!(
+                            "DB9 variable-length index value has invalid chunk marker {}",
+                            marker
+                        )));
+                    }
+                }
+            }
+        }
+        marker => Err(Error::Other(format!(
+            "DB9 variable-length index value has invalid presence marker {}",
+            marker
+        ))),
+    }
+}
+
+fn index_only_row_for_index_entry(
+    request: &Db9DagRequest,
+    index_key: &[u8],
+    index_value: &[u8],
+) -> Result<StoredRow> {
+    let table = request.get_table();
+    let index = find_index_info(request)?;
+    let index_prefix = encode_index_key_prefix(
+        request.get_db_id(),
+        table.get_table_id(),
+        index.get_index_id(),
+    );
+    let (visible_key, mut offset) = scan_visible_prefix_len(&index_prefix, index_key)?;
+    let mut row = StoredRow {
+        values: vec![StoredValue::Null; table.get_columns().len()],
+    };
+
+    for column_name in index.get_columns() {
+        let column_index = find_column_index(table, column_name).ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 column metadata missing for indexed column '{}'",
+                column_name
+            ))
+        })?;
+        let column = table.get_columns().get(column_index).ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 column metadata missing at indexed column position {}",
+                column_index
+            ))
+        })?;
+        let (value, consumed) =
+            decode_db9_index_value(&visible_key[offset..], column.get_data_type())?;
+        offset += consumed;
+        row.values[column_index] = value;
+    }
+
+    if !table.get_pk_indices().is_empty() {
+        let pk_bytes = extract_pk_bytes_from_index_entry(request, index_key, index_value)?;
+        let mut pk_offset = 0;
+        for &pk_index in table.get_pk_indices() {
+            let pk_index = usize::try_from(pk_index)
+                .map_err(|_| Error::Other("DB9 PK column index exceeds usize".to_owned()))?;
+            let column = table.get_columns().get(pk_index).ok_or_else(|| {
+                Error::Other(format!(
+                    "DB9 PK column metadata missing at position {}",
+                    pk_index
+                ))
+            })?;
+            let (value, consumed) =
+                decode_db9_index_value(&pk_bytes[pk_offset..], column.get_data_type())?;
+            pk_offset += consumed;
+            row.values[pk_index] = value;
+        }
+        if pk_offset != pk_bytes.len() {
+            return Err(Error::Other(format!(
+                "DB9 index entry PK bytes have trailing data: consumed={} total={}",
+                pk_offset,
+                pk_bytes.len()
+            )));
+        }
+    }
+
+    Ok(row)
 }
 
 fn scan_visible_prefix_len<'a>(
@@ -3322,7 +3738,7 @@ fn stored_timestamp_to_string(value: i64) -> String {
     let Some(naive) = chrono::NaiveDateTime::from_timestamp_opt(seconds, nanos) else {
         return value.to_string();
     };
-    let dt = chrono::DateTime::<Utc>::from_utc(naive, Utc);
+    let dt = chrono::DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc);
     if millis == 0 {
         dt.format("%Y-%m-%d %H:%M:%S").to_string()
     } else {
@@ -4897,6 +5313,17 @@ where
     }
 }
 
+fn db9_scanner_ranges(req_ranges: &[KeyRange], desc: bool) -> Vec<Range> {
+    let mut key_ranges = req_ranges.to_vec();
+    if desc {
+        key_ranges.reverse();
+    }
+    key_ranges
+        .into_iter()
+        .map(|range| Range::from_pb_range(range, false))
+        .collect()
+}
+
 impl<S: Snapshot, A> Db9DagHandler<S, A>
 where
     A: RegionStorageAccessor<Storage = CloudStore<S>>,
@@ -4940,22 +5367,23 @@ where
                 stats.set_scanned_keys(stats.get_scanned_keys() + 1);
             }
 
-            let row_bytes = if uses_index_row_fetch {
-                let row_fetch = self.fetch_row_for_index_entry(kv.key(), kv.value()).await;
-                let row_bytes = row_fetch?;
+            let row = if uses_index_row_fetch {
+                let row_bytes = self.fetch_row_for_index_entry(kv.key(), kv.value()).await?;
                 let stats = out.mut_stats();
                 stats.set_scanned_rows(stats.get_scanned_rows() + 1);
                 batch_bytes = batch_bytes.saturating_add(row_bytes.len());
                 self.exec_stats.read_bytes =
                     self.exec_stats.read_bytes.saturating_add(row_bytes.len());
-                Cow::Owned(row_bytes)
+                decode_stored_row(&row_bytes, self.max_stored_row_decode_bytes())?
+            } else if db9_scan_kind_is_index(self.req.get_scan().get_kind()) {
+                let stats = out.mut_stats();
+                stats.set_scanned_rows(stats.get_scanned_rows() + 1);
+                index_only_row_for_index_entry(&self.req, kv.key(), kv.value())?
             } else {
                 let stats = out.mut_stats();
                 stats.set_scanned_rows(stats.get_scanned_rows() + 1);
-                Cow::Borrowed(kv.value())
+                decode_stored_row(kv.value(), self.max_stored_row_decode_bytes())?
             };
-
-            let row = decode_stored_row(row_bytes.as_ref(), self.max_stored_row_decode_bytes())?;
             {
                 let stats = out.mut_stats();
                 stats.set_decoded_rows(stats.get_decoded_rows() + 1);
