@@ -26,6 +26,7 @@ use futures::{
 use grpcio::{ClientSStreamReceiver, EnvBuilder, Environment, WriteFlags};
 use http::Method;
 use kvproto::{
+    errorpb::ErrorType,
     keyspacepb,
     keyspacepb_grpc::KeyspaceClient,
     metapb,
@@ -73,7 +74,7 @@ fn should_fallback_to_get_all_keyspaces(err: &Error) -> bool {
 }
 
 fn keyspace_not_found(keyspace_id: u32) -> Error {
-    Error::Other(box_err!("keyspace not found: {}", keyspace_id))
+    Error::KeyspaceNotFound(keyspace_id)
 }
 
 fn ensure_exact_keyspace(
@@ -81,11 +82,10 @@ fn ensure_exact_keyspace(
     meta: kvproto::keyspacepb::KeyspaceMeta,
 ) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
     if meta.get_id() != keyspace_id {
-        return Err(Error::Other(box_err!(
-            "keyspace not found: requested {}, got {}",
-            keyspace_id,
-            meta.get_id()
-        )));
+        return Err(Error::KeyspaceIdMismatch {
+            requested: keyspace_id,
+            returned: meta.get_id(),
+        });
     }
     Ok(meta)
 }
@@ -306,6 +306,11 @@ impl RpcClient {
             let keyspace_client = KeyspaceClient::new(client.client.channel().clone());
             keyspace_client.load_keyspace_by_id_opt(&req, option)
         })?;
+        if resp.get_header().has_error()
+            && resp.get_header().get_error().get_type() == ErrorType::EntryNotFound
+        {
+            return Err(keyspace_not_found(keyspace_id));
+        }
         check_resp_header(resp.get_header())?;
         ensure_exact_keyspace(keyspace_id, resp.take_keyspace())
     }

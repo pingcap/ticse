@@ -170,7 +170,6 @@ mod tests {
 
     use kvproto::keyspacepb::KeyspaceMeta;
     use security::{GetSecurityManager, SecurityManager};
-    use tikv_util::box_err;
 
     use super::*;
     use crate::Result;
@@ -271,7 +270,7 @@ mod tests {
                 .iter()
                 .find(|k| k.get_id() == keyspace_id)
                 .cloned()
-                .ok_or_else(|| crate::Error::Other(box_err!("keyspace not found: {}", keyspace_id)))
+                .ok_or(crate::Error::KeyspaceNotFound(keyspace_id))
         }
     }
 
