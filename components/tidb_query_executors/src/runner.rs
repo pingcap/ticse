@@ -2741,6 +2741,84 @@ mod tests {
     }
 
     #[test]
+    fn test_paging_size_bytes_stop_conditions() {
+        // One matrix over the budget stop conditions of the handle_request loop:
+        // which budget (row, byte, or none) stops the scan first, and whether a
+        // resumable range is returned. The budgets are independent — whichever
+        // threshold is reached first wins.
+        fn run_case(
+            paging_size: Option<u64>,
+            paging_size_bytes: Option<u64>,
+            bytes_per_batch: Vec<usize>,
+            expected_chunks: usize,
+            expect_range: bool,
+            case: &str,
+        ) {
+            let mut runner = build_simple_runner_for_test();
+            runner.paging_size = paging_size;
+            runner.paging_size_bytes = paging_size_bytes;
+            let mut mock_executor = MockExecutor::new(
+                vec![FieldTypeTp::Long.into()],
+                vec![
+                    build_n_rows_int_result(0, 1),
+                    build_n_rows_int_result(10, 1),
+                    {
+                        let mut result = build_n_rows_int_result(100, 1);
+                        result.is_drained = Ok(BatchExecIsDrain::Drain);
+                        result
+                    },
+                ],
+            );
+            mock_executor.set_scanned_bytes_per_batch(bytes_per_batch);
+            mock_executor.scanned_range = Some((b"a".to_vec(), b"z".to_vec()).into());
+            runner.out_most_executor = Box::new(mock_executor);
+
+            let (resp, range) = block_on(runner.handle_request()).unwrap();
+            assert_eq!(expected_chunks, resp.get_chunks().len(), "{}", case);
+            assert_eq!(expect_range, range.is_some(), "{}", case);
+        }
+
+        // Both budgets set: 1000 + 1000 bytes >= 1500 stops the second batch
+        // while only 2 of the 100 budgeted rows are returned.
+        run_case(
+            Some(100),
+            Some(1500),
+            vec![1000, 1000, 1000],
+            2,
+            true,
+            "The byte budget should stop the scan first",
+        );
+        // Both budgets set: the first batch already returns 1 >= 1 rows while the
+        // byte budget is far away.
+        run_case(
+            Some(1),
+            Some(1_000_000),
+            vec![100, 100, 100],
+            1,
+            true,
+            "The row budget should stop the scan first",
+        );
+        // Byte budget present but not reached: natural drain returns no range.
+        run_case(
+            None,
+            Some(100_000),
+            vec![100, 100, 100],
+            3,
+            false,
+            "Natural drain before the byte budget must not return a range",
+        );
+        // Byte budget disabled: large increments must not stop the scan.
+        run_case(
+            None,
+            None,
+            vec![10_000, 10_000, 10_000],
+            3,
+            false,
+            "A disabled byte budget must not limit scanning",
+        );
+    }
+
+    #[test]
     fn test_is_executor_under_parent_tp() {
         fn new_executor(tp: ExecType, parent_idx: u32) -> Executor {
             let mut exec = Executor::default();
