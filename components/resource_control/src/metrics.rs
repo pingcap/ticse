@@ -231,12 +231,6 @@ lazy_static! {
     )
     .unwrap();
 
-    pub static ref RESOURCE_CONTROL_TOTAL_USAGE_SAMPLES: IntGauge = register_int_gauge!(
-        "tikv_resource_control_total_usage_samples",
-        "Current total number of resource control usage samples kept in memory"
-    )
-    .unwrap();
-
     pub static ref RESOURCE_CONTROL_TICKS_TOTAL: IntCounter = register_int_counter!(
         "tikv_resource_control_ticks_total",
         "Total number of resource control event hub ticks"
