@@ -45,7 +45,7 @@ pub const CDC_BIN_ENV_KEY: &str = "CDC_BIN";
 const CDC_HEALTHY_TIMEOUT: Duration = Duration::from_secs(60);
 const CDC_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const CHANGEFEED_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
-const CDC_GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(120);
+const CDC_GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(60);
 
 // Ref: https://docs.pingcap.com/tidb/stable/ticdc-open-api-v2/#parameter-descriptions.
 #[rustfmt::skip]
