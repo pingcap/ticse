@@ -43,6 +43,7 @@ const MSG_COORDINATOR_NOT_INITIALIZED: &str = "coordinator is not fully initiali
 pub const CDC_BIN_ENV_KEY: &str = "CDC_BIN";
 
 const CDC_HEALTHY_TIMEOUT: Duration = Duration::from_secs(60);
+const CDC_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const CHANGEFEED_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 // Ref: https://docs.pingcap.com/tidb/stable/ticdc-open-api-v2/#parameter-descriptions.
@@ -832,14 +833,22 @@ async fn dispatch_http_raw(
         .uri(url)
         .body(body.unwrap_or_default().into())
         .unwrap();
-    let resp = client
-        .request(req)
+    let resp = tokio::time::timeout(CDC_HTTP_REQUEST_TIMEOUT, client.request(req))
         .await
+        .map_err(|_| {
+            format!("{method} {url}: request timed out after {CDC_HTTP_REQUEST_TIMEOUT:?}")
+        })?
         .map_err(|e| format!("{method} {url}: failed to send request: {e}"))?;
     let status = resp.status();
-    let body = hyper::body::to_bytes(resp.into_body())
-        .await
-        .map_err(|e| format!("{method} {url}: failed to read response body: {e}"))?;
+    let body = tokio::time::timeout(
+        CDC_HTTP_REQUEST_TIMEOUT,
+        hyper::body::to_bytes(resp.into_body()),
+    )
+    .await
+    .map_err(|_| {
+        format!("{method} {url}: response body timed out after {CDC_HTTP_REQUEST_TIMEOUT:?}")
+    })?
+    .map_err(|e| format!("{method} {url}: failed to read response body: {e}"))?;
     let body = String::from_utf8(body.to_vec())
         .map_err(|e| format!("{method} {url}: invalid utf-8 response: {e}"))?;
     Ok(HttpResponseText { status, body })
