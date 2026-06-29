@@ -111,6 +111,9 @@ pub struct Options {
     /// triggers. `0` disables the rate limit. Atomic so online config can
     /// update it.
     file_gc_compaction_min_interval_ns: AtomicU64,
+    /// Allow the last-level (L3) in-place file-level GC rewrite. Off by default
+    /// for rolling-upgrade safety. Atomic so online config can update it.
+    file_gc_compaction_allow_l3: AtomicBool,
 
     pub flow_control: FlowControlOptions,
 
@@ -178,6 +181,7 @@ impl Default for Options {
             file_gc_compaction_min_interval_ns: AtomicU64::new(
                 Duration::from_secs(DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS).as_nanos() as u64,
             ),
+            file_gc_compaction_allow_l3: AtomicBool::new(false),
             flow_control: Default::default(),
             txn_file_worker_pool_size: 16,
             ia: Default::default(),
@@ -255,6 +259,15 @@ impl Options {
     pub fn set_file_gc_compaction_min_interval_ns(&self, ns: u64) {
         self.file_gc_compaction_min_interval_ns
             .store(ns, Ordering::Relaxed);
+    }
+
+    pub fn file_gc_compaction_allow_l3(&self) -> bool {
+        self.file_gc_compaction_allow_l3.load(Ordering::Relaxed)
+    }
+
+    pub fn set_file_gc_compaction_allow_l3(&self, allow: bool) {
+        self.file_gc_compaction_allow_l3
+            .store(allow, Ordering::Relaxed);
     }
 }
 

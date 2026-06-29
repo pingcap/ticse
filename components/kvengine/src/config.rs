@@ -117,6 +117,12 @@ pub struct Config {
     /// Minimum interval between file-level GC compaction triggers on a node.
     /// `0` disables the rate limit.
     pub file_gc_compaction_min_interval: ReadableDuration,
+    /// Allow file-level GC to run the last-level (L3) in-place rewrite. Off by
+    /// default for rolling-upgrade safety: a full drop emits an empty change
+    /// set that crashes peers whose `is_move_down` lacks the
+    /// empty-`top_deletes` guard (pre-PR #3200). Flip on once no such peer
+    /// remains.
+    pub file_gc_compaction_allow_l3: bool,
 
     /// The remote worker address to run analyze and checksum requests.
     pub remote_worker_addr: String,
@@ -285,6 +291,7 @@ impl Default for Config {
             file_gc_compaction_min_interval: ReadableDuration::secs(
                 DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS,
             ),
+            file_gc_compaction_allow_l3: false,
             table_auto_blacklist_threshold: DEFAULT_TABLE_AUTO_BLACKLIST_THRESHOLD,
             keyspace_auto_blacklist_threshold: DEFAULT_KEYSPACE_AUTO_BLACKLIST_THRESHOLD,
             remote_worker_addr: "".to_string(),

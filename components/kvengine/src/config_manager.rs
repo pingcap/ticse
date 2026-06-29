@@ -147,6 +147,7 @@ impl ConfigManager for KvEngineConfigManager {
             || change.contains_key("file_gc_compaction_max_overlap_ratio");
         let update_file_gc_trigger_interval =
             change.contains_key("file_gc_compaction_min_interval");
+        let update_file_gc_allow_l3 = change.contains_key("file_gc_compaction_allow_l3");
         self.config.update(|c| {
             let mut updated = c.clone();
             updated.update(change)?;
@@ -173,6 +174,11 @@ impl ConfigManager for KvEngineConfigManager {
             self.opts.set_file_gc_compaction_min_interval_ns(
                 cfg.file_gc_compaction_min_interval.0.as_nanos() as u64,
             );
+        }
+        if update_file_gc_allow_l3 {
+            let cfg = self.config.value();
+            self.opts
+                .set_file_gc_compaction_allow_l3(cfg.file_gc_compaction_allow_l3);
         }
         if let Some(side_effects) = ia_side_effects {
             self.apply_ia_side_effects(side_effects);

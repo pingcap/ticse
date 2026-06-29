@@ -716,6 +716,9 @@ fn test_file_gc_tick_in_place_drops_last_level_tombstones() {
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
         conf.raft_store.file_gc_compaction_check_tick_interval = ReadableDuration::millis(100);
         conf.kvengine.file_gc_compaction_min_interval = ReadableDuration::secs(0);
+        // The last-level in-place rewrite is off by default for rolling-upgrade
+        // safety; enable it so this test exercises the L3 drop path.
+        conf.kvengine.file_gc_compaction_allow_l3 = true;
     });
     cluster.wait_pd_region_count(1);
     let mut client = cluster.new_client();

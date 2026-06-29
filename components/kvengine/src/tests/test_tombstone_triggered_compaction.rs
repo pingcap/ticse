@@ -34,6 +34,10 @@ fn new_engine_with_ratio(ratio: f64) -> TestEngine {
     let (engine, _) =
         new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
             opts.set_file_gc_compaction_ratio(ratio);
+            // Exercise the full file-GC behavior including the last-level (L3)
+            // in-place rewrite. Production defaults this off for rolling-upgrade
+            // safety; the gate itself is covered by the dedicated L3-gate tests.
+            opts.set_file_gc_compaction_allow_l3(true);
         });
     engine
 }
@@ -1300,6 +1304,69 @@ fn test_compact_dispatch_tombstone_last_level_inplace_drops_all_tombstones() {
     assert!(comp.get_top_deletes().is_empty());
     assert!(comp.get_bottom_deletes().contains(&711));
     assert!(comp.get_table_creates().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Rolling-upgrade compatibility: the `file_gc_compaction_allow_l3` gate must
+// stop the producer from emitting the empty change set that crashes a peer
+// still on release-nextgen-20251011 (no PR #3200 guard in `is_move_down`).
+// ---------------------------------------------------------------------------
+
+/// The pre-PR#3200 `is_move_down` (release-nextgen-20251011 meta.rs:1688): no
+/// empty-`top_deletes` guard, so it indexes `top_deletes[0]` whenever
+/// `top_deletes.len() == table_creates.len()`. An L3 full drop emits exactly
+/// `top_deletes=[]`, `table_creates=[]`, so `0 == 0` holds and the index
+/// panics.
+fn is_move_down_pre_pr3200(comp: &kvenginepb::Compaction) -> bool {
+    comp.get_top_deletes().len() == comp.get_table_creates().len()
+        && comp.get_top_deletes()[0] == comp.get_table_creates()[0].id
+}
+
+#[test]
+#[should_panic(expected = "index out of bounds")]
+fn test_pre_pr3200_is_move_down_panics_on_full_drop_change_set() {
+    // The L3 full drop's change set: empty top_deletes AND empty table_creates
+    // (the candidate rides in bottom_deletes). This is the exact input that
+    // crashes an un-upgraded peer.
+    let mut comp = kvenginepb::Compaction::new();
+    comp.set_bottom_deletes(vec![711]);
+    is_move_down_pre_pr3200(&comp);
+}
+
+#[test]
+fn test_l3_gate_blocks_the_full_drop_change_set() {
+    // With L3 enabled the last-level full drop produces the empty/empty change
+    // set that test_pre_pr3200_is_move_down_panics_on_full_drop_change_set shows
+    // crashes an un-upgraded peer.
+    let engine = new_engine_with_ratio(0.3);
+    let all_tombstones = build_sst_with_tombs(&engine, 811, 0, 200, 50, 1);
+    let shard = install_layout(&engine, vec![], vec![(3, vec![all_tombstones])]);
+    set_gc_safe_point(&engine, 100);
+    let (level, ratio) = shard
+        .find_file_gc_candidate_level(100)
+        .expect("L3 enabled: last-level candidate is found");
+    assert_eq!(level, 3);
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(level, ratio));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().is_empty());
+    assert!(comp.get_table_creates().is_empty());
+
+    // With L3 gated off (production default) the finder never selects the
+    // last-level candidate, so the producer never emits that change set.
+    let (engine_off, _) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
+            opts.set_file_gc_compaction_ratio(0.3);
+        });
+    let off_tombstones = build_sst_with_tombs(&engine_off, 812, 0, 200, 50, 1);
+    let shard_off = install_layout(&engine_off, vec![], vec![(3, vec![off_tombstones])]);
+    set_gc_safe_point(&engine_off, 100);
+    assert!(
+        shard_off.find_file_gc_candidate_level(100).is_none(),
+        "L3 gate off: the last-level full-drop candidate must not be selected"
+    );
 }
 
 #[test]
