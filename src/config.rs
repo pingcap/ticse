@@ -11,7 +11,7 @@ use std::{
     convert::TryFrom,
     error::Error,
     fs,
-    io::{Error as IoError, ErrorKind, Write},
+    io::{Error as IoError, Write},
     path::Path,
     str,
     sync::{Arc, RwLock},
@@ -1709,7 +1709,7 @@ macro_rules! readpool_config {
                 invalid_cfg.max_tasks_per_worker_high = 1;
                 assert!(invalid_cfg.validate().is_err());
                 invalid_cfg.max_tasks_per_worker_high = 100;
-                cfg.validate().unwrap();
+                invalid_cfg.validate().unwrap();
 
                 let mut invalid_cfg = cfg.clone();
                 invalid_cfg.max_tasks_per_worker_normal = 0;
@@ -1717,7 +1717,7 @@ macro_rules! readpool_config {
                 invalid_cfg.max_tasks_per_worker_normal = 1;
                 assert!(invalid_cfg.validate().is_err());
                 invalid_cfg.max_tasks_per_worker_normal = 100;
-                cfg.validate().unwrap();
+                invalid_cfg.validate().unwrap();
 
                 let mut invalid_cfg = cfg.clone();
                 invalid_cfg.max_tasks_per_worker_low = 0;
@@ -1725,7 +1725,7 @@ macro_rules! readpool_config {
                 invalid_cfg.max_tasks_per_worker_low = 1;
                 assert!(invalid_cfg.validate().is_err());
                 invalid_cfg.max_tasks_per_worker_low = 100;
-                cfg.validate().unwrap();
+                invalid_cfg.validate().unwrap();
 
                 let mut invalid_but_unified = cfg.clone();
                 invalid_but_unified.use_unified_pool = Some(true);
@@ -3465,13 +3465,10 @@ pub fn write_config<P: AsRef<Path>>(path: P, content: &[u8]) -> CfgResult<()> {
     let tmp_cfg_path = match path.as_ref().parent() {
         Some(p) => p.join(TMP_CONFIG_FILE),
         None => {
-            return Err(Box::new(IoError::new(
-                ErrorKind::Other,
-                format!(
-                    "failed to get parent path of config file: {}",
-                    path.as_ref().display()
-                ),
-            )));
+            return Err(Box::new(IoError::other(format!(
+                "failed to get parent path of config file: {}",
+                path.as_ref().display()
+            ))));
         }
     };
     {
@@ -3640,35 +3637,32 @@ fn to_toml_encode(change: HashMap<String, String>) -> CfgResult<HashMap<String, 
     fn helper(mut fields: Vec<String>, typed: &ConfigChange) -> CfgResult<bool> {
         if let Some(field) = fields.pop() {
             match typed.get(&field) {
-                None | Some(ConfigValue::Skip) => Err(Box::new(IoError::new(
-                    ErrorKind::Other,
-                    format!("failed to get field: {}", field),
-                ))),
+                None | Some(ConfigValue::Skip) => Err(Box::new(IoError::other(format!(
+                    "failed to get field: {}",
+                    field
+                )))),
                 Some(ConfigValue::Module(m)) => helper(fields, m),
                 Some(c) => {
                     if !fields.is_empty() {
-                        return Err(Box::new(IoError::new(
-                            ErrorKind::Other,
-                            format!("unexpect fields: {:?}", fields),
-                        )));
+                        return Err(Box::new(IoError::other(format!(
+                            "unexpect fields: {:?}",
+                            fields
+                        ))));
                     }
                     match c {
                         ConfigValue::Duration(_)
                         | ConfigValue::Size(_)
                         | ConfigValue::String(_) => Ok(true),
-                        ConfigValue::None => Err(Box::new(IoError::new(
-                            ErrorKind::Other,
-                            format!("unexpect none field: {:?}", c),
-                        ))),
+                        ConfigValue::None => Err(Box::new(IoError::other(format!(
+                            "unexpect none field: {:?}",
+                            c
+                        )))),
                         _ => Ok(false),
                     }
                 }
             }
         } else {
-            Err(Box::new(IoError::new(
-                ErrorKind::Other,
-                "failed to get field",
-            )))
+            Err(Box::new(IoError::other("failed to get field")))
         }
     }
     let mut dst = HashMap::new();

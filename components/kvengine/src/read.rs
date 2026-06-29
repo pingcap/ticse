@@ -57,8 +57,8 @@ use crate::{
         columnar::{
             Block, ColumnarConcatReader, ColumnarFile, ColumnarFilterReader, ColumnarMergeReader,
             ColumnarMvccReader, ColumnarPackCleanReader, ColumnarReader, ColumnarRowTableReader,
-            ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID, RowMvccReader,
-            VERSION_COL_ID, decode_exclusive_end_int_handle, filter::TableScanCtx,
+            ColumnarRuntimeStats, ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
+            RowMvccReader, VERSION_COL_ID, decode_exclusive_end_int_handle, filter::TableScanCtx,
         },
         fts::{
             FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache,
@@ -1028,11 +1028,11 @@ impl SnapAccessCore {
         let snap = cs.mut_snapshot();
         let mut properties = pb::Properties::new();
         properties.shard_id = self.get_tag().id_ver.id;
-        if let Some(encryption_key) = &self.encryption_key
-            && encryption_key.key_type == KEY_TYPE_AES_256_CTR_LEGACY
-        {
-            properties.mut_keys().push(ENCRYPTION_KEY.to_string());
-            properties.mut_values().push(encryption_key.export());
+        if let Some(encryption_key) = &self.encryption_key {
+            if encryption_key.key_type == KEY_TYPE_AES_256_CTR_LEGACY {
+                properties.mut_keys().push(ENCRYPTION_KEY.to_string());
+                properties.mut_values().push(encryption_key.export());
+            }
         }
         if let Some(encryption_meta_bytes) = &self.encryption_meta_bytes {
             properties.mut_keys().push(ENCRYPTION_META_KEY.to_string());
@@ -2830,6 +2830,8 @@ pub struct CloudColumnarReaders {
     current_block: Option<BlockResult>,
     read_limit: Option<usize>,
     finished: bool,
+    runtime_stats: ColumnarRuntimeStats,
+    concurrent_runtime_stats: Option<Arc<Mutex<ColumnarRuntimeStats>>>,
 }
 
 impl CloudColumnarReaders {
@@ -2885,6 +2887,8 @@ impl CloudColumnarReaders {
             current_block: None,
             read_limit: None,
             finished: false,
+            runtime_stats: ColumnarRuntimeStats::default(),
+            concurrent_runtime_stats: None,
         })
     }
 
@@ -2954,6 +2958,19 @@ impl CloudColumnarReaders {
 
     fn need_concurrency(&self) -> bool {
         self.concurrency > 0
+    }
+
+    pub fn runtime_stats(&self) -> ColumnarRuntimeStats {
+        let mut stats = self.runtime_stats;
+        if let Some(reader) = self.reader.as_ref() {
+            let reader_stats = reader.runtime_stats();
+            stats.merge(&reader_stats);
+        }
+        if let Some(shared_stats) = self.concurrent_runtime_stats.as_ref() {
+            let shared = shared_stats.lock().unwrap();
+            stats.merge(&shared);
+        }
+        stats
     }
 
     pub fn ffi_read_block(&mut self, read_limit: usize) -> Result<usize> {
@@ -3062,6 +3079,8 @@ impl CloudColumnarReaders {
 
         let (tx, rx) = mpsc::bounded(self.concurrency * 2);
         self.read_limit = Some(read_limit);
+        let shared_stats = Arc::new(Mutex::new(ColumnarRuntimeStats::default()));
+        self.concurrent_runtime_stats = Some(Arc::clone(&shared_stats));
 
         let tables = std::mem::take(&mut self.tables);
         if tables.is_empty() {
@@ -3090,6 +3109,7 @@ impl CloudColumnarReaders {
             let scan_ctx = self.scan_ctx.clone();
             let active_workers = Arc::clone(&active_workers);
             let runtime = self.runtime.clone();
+            let shared_stats = Arc::clone(&shared_stats);
 
             self.runtime.spawn_blocking(move || {
                 let send_finished = Self::worker_loop(
@@ -3104,6 +3124,7 @@ impl CloudColumnarReaders {
                     &fts_query,
                     start_ts,
                     read_limit,
+                    &shared_stats,
                 );
 
                 let prev = active_workers.fetch_sub(1, Ordering::AcqRel);
@@ -3129,6 +3150,7 @@ impl CloudColumnarReaders {
         fts_query: &Option<clara_fts::Query>,
         start_ts: u64,
         read_limit: usize,
+        shared_stats: &Arc<Mutex<ColumnarRuntimeStats>>,
     ) -> bool {
         while let Some(table_ctx) = Self::pop_table(queue) {
             if !Self::process_table(
@@ -3143,6 +3165,7 @@ impl CloudColumnarReaders {
                 ann_query,
                 fts_query,
                 start_ts,
+                shared_stats,
             ) {
                 return false;
             }
@@ -3167,6 +3190,7 @@ impl CloudColumnarReaders {
         ann_query: &Option<Arc<tipb::AnnQueryInfo>>,
         fts_query: &Option<clara_fts::Query>,
         start_ts: u64,
+        shared_stats: &Arc<Mutex<ColumnarRuntimeStats>>,
     ) -> bool {
         let mut reader = match CloudColumnarReader::new(
             runtime.clone(),
@@ -3198,7 +3222,10 @@ impl CloudColumnarReaders {
             }
         };
 
-        Self::stream_table_blocks(&mut reader, read_limit, tx)
+        let keep_running = Self::stream_table_blocks(&mut reader, read_limit, tx);
+        let reader_stats = reader.runtime_stats();
+        shared_stats.lock().unwrap().merge(&reader_stats);
+        keep_running
     }
 
     fn stream_table_blocks(
@@ -3268,6 +3295,10 @@ impl CloudColumnarReaders {
         loop {
             let read_count = self.reader.as_mut().unwrap().ffi_read_block(read_limit)?;
             if read_count == 0 {
+                if let Some(drained_reader) = self.reader.take() {
+                    let reader_stats = drained_reader.runtime_stats();
+                    self.runtime_stats.merge(&reader_stats);
+                }
                 if self.tables.is_empty() {
                     return Ok(0);
                 }
@@ -3386,9 +3417,7 @@ pub struct CloudColumnarReader {
     keyspace_id: u32,
     ia_ctx: IaCtx,
     inited: bool,
-
-    read_block_cost: f64,
-    serialize_cost: f64,
+    runtime_stats: ColumnarRuntimeStats,
 }
 
 impl CloudColumnarReader {
@@ -3540,8 +3569,7 @@ impl CloudColumnarReader {
             block,
             schema: schema.clone(),
             keyspace_id: snap_access.get_keyspace_id(),
-            read_block_cost: 0.0,
-            serialize_cost: 0.0,
+            runtime_stats: ColumnarRuntimeStats::default(),
             ia_ctx,
             inited: false,
         };
@@ -3550,6 +3578,16 @@ impl CloudColumnarReader {
     }
 
     fn init(&mut self) -> Result<()> {
+        let init_start = Instant::now_coarse();
+        let (remote_segments, total_segments) = self.reader.get_remote_segment_stats()?;
+        self.runtime_stats.remote_segments = self
+            .runtime_stats
+            .remote_segments
+            .saturating_add(remote_segments as u64);
+        self.runtime_stats.total_segments = self
+            .runtime_stats
+            .total_segments
+            .saturating_add(total_segments as u64);
         if let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx {
             let ia_mgr = ia_mgr.clone();
             let start = Instant::now_coarse();
@@ -3566,12 +3604,22 @@ impl CloudColumnarReader {
                         format!("prefetch_ia_remote_segments failed: {:?}", e).into(),
                     )
                 })?;
+            let prefetch_elapsed = start.saturating_elapsed();
+            self.runtime_stats.prefetch_ns = self
+                .runtime_stats
+                .prefetch_ns
+                .saturating_add(prefetch_elapsed.as_nanos().min(u128::from(u64::MAX)) as u64);
             COLUMNAR_PREFETCH_HISTOGRAM.observe(start.saturating_elapsed_secs());
             COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM.observe(prefetch.unwrap_or(1.0) * 100.0);
         }
         let rt = self.runtime.clone();
         rt.block_on(self.update_range_handle())?;
         self.inited = true;
+        let init_elapsed = init_start.saturating_elapsed();
+        self.runtime_stats.init_reader_ns = self
+            .runtime_stats
+            .init_reader_ns
+            .saturating_add(init_elapsed.as_nanos().min(u128::from(u64::MAX)) as u64);
         Ok(())
     }
 
@@ -3617,7 +3665,11 @@ impl CloudColumnarReader {
         let start = Instant::now_coarse();
         let rt = self.runtime.clone();
         let ret = rt.block_on(self.read_block_with_range(read_limit));
-        self.read_block_cost += start.saturating_elapsed_secs();
+        let read_elapsed = start.saturating_elapsed();
+        self.runtime_stats.read_block_ns = self
+            .runtime_stats
+            .read_block_ns
+            .saturating_add(read_elapsed.as_nanos().min(u128::from(u64::MAX)) as u64);
         ret
     }
 
@@ -3646,7 +3698,11 @@ impl CloudColumnarReader {
             Self::is_unsigned(col_info),
             col_info.get_column_len() as usize,
         );
-        self.serialize_cost += start.saturating_elapsed_secs();
+        let serialize_elapsed = start.saturating_elapsed();
+        self.runtime_stats.serialize_ns = self
+            .runtime_stats
+            .serialize_ns
+            .saturating_add(serialize_elapsed.as_nanos().min(u128::from(u64::MAX)) as u64);
         data
     }
 
@@ -3660,7 +3716,11 @@ impl CloudColumnarReader {
             Self::is_unsigned(col_info),
             col_info.get_column_len() as usize,
         );
-        self.serialize_cost += start.saturating_elapsed_secs();
+        let serialize_elapsed = start.saturating_elapsed();
+        self.runtime_stats.serialize_ns = self
+            .runtime_stats
+            .serialize_ns
+            .saturating_add(serialize_elapsed.as_nanos().min(u128::from(u64::MAX)) as u64);
         data
     }
 
@@ -3690,12 +3750,23 @@ impl CloudColumnarReader {
                 col_info.get_column_len() as usize,
             );
         }
-        self.serialize_cost += start.saturating_elapsed_secs();
+        let serialize_elapsed = start.saturating_elapsed();
+        self.runtime_stats.serialize_ns = self
+            .runtime_stats
+            .serialize_ns
+            .saturating_add(serialize_elapsed.as_nanos().min(u128::from(u64::MAX)) as u64);
         data
     }
 
     pub fn physical_table_id(&self) -> i64 {
         self.schema.table_id
+    }
+
+    pub fn runtime_stats(&self) -> ColumnarRuntimeStats {
+        let mut stats = self.runtime_stats;
+        let reader_stats = self.reader.runtime_stats();
+        stats.merge(&reader_stats);
+        stats
     }
 
     #[cfg(any(test, feature = "testexport"))]
@@ -3720,9 +3791,13 @@ impl CloudColumnarReader {
 
 impl Drop for CloudColumnarReader {
     fn drop(&mut self) {
+        let stats = self.runtime_stats();
         info!(
             "{} CloudColumnarReader dropped, table_id: {} read_block_cost: {:.3}s, serialize_cost: {:.3}s",
-            self.tag, self.schema.table_id, self.read_block_cost, self.serialize_cost
+            self.tag,
+            self.schema.table_id,
+            stats.read_block_ns as f64 / 1_000_000_000.0,
+            stats.serialize_ns as f64 / 1_000_000_000.0
         );
     }
 }

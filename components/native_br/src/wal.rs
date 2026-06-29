@@ -584,7 +584,7 @@ mod tests {
     use proptest::{prelude::*, test_runner::TestCaseResult};
     use rand::prelude::*;
     use rfengine::{ChunkHeader, CompressionType};
-    use tempdir::TempDir;
+    use tempfile::Builder as TempDirBuilder;
 
     use super::*;
 
@@ -599,7 +599,10 @@ mod tests {
 
     fn test_local_wal_chunks_impl(arb: ArbWalChunks, local_obj: bool) -> TestCaseResult {
         // println!("{:?}", arb);
-        let dir = TempDir::new("test_local_wal_chunks").unwrap();
+        let dir = TempDirBuilder::new()
+            .prefix("test_local_wal_chunks")
+            .tempdir()
+            .unwrap();
         let assembled = arb.assembled.clone();
         let local_wal_chunks = if local_obj {
             make_local_wal_chunks(arb, dir.path())

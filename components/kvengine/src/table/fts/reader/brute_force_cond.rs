@@ -198,14 +198,14 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
         {
             let score_col = &mut block.columns[SCORE_COLUMN_IDX];
 
-            if let Some(top_k) = self.top_k
-                && self.score_results.len() > top_k as usize
-            {
-                self.score_results
-                    .select_nth_unstable_by(top_k as usize, |a, b| {
-                        b.score.partial_cmp(&a.score).unwrap()
-                    });
-                self.score_results.truncate(top_k as usize);
+            if let Some(top_k) = self.top_k {
+                if self.score_results.len() > top_k as usize {
+                    self.score_results
+                        .select_nth_unstable_by(top_k as usize, |a, b| {
+                            b.score.partial_cmp(&a.score).unwrap()
+                        });
+                    self.score_results.truncate(top_k as usize);
+                }
             }
 
             for result in &self.score_results {
@@ -273,14 +273,14 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
                 .search(&mut self.score_results)
                 .map_err(|e| Error::Other(e.to_string()))?;
 
-            if let Some(top_k) = self.top_k
-                && self.score_results.len() > top_k as usize
-            {
-                self.score_results
-                    .select_nth_unstable_by(top_k as usize, |a, b| {
-                        b.score.partial_cmp(&a.score).unwrap()
-                    });
-                self.score_results.truncate(top_k as usize);
+            if let Some(top_k) = self.top_k {
+                if self.score_results.len() > top_k as usize {
+                    self.score_results
+                        .select_nth_unstable_by(top_k as usize, |a, b| {
+                            b.score.partial_cmp(&a.score).unwrap()
+                        });
+                    self.score_results.truncate(top_k as usize);
+                }
             }
 
             for result in &self.score_results {
@@ -400,6 +400,11 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceCondReader<R
     }
 
     #[inline]
+    fn get_remote_segment_stats(&self) -> crate::table::Result<(usize, usize)> {
+        self.inner.get_remote_segment_stats()
+    }
+
+    #[inline]
     async fn try_read_block(&mut self, block: &mut Block, limit: usize) -> Result<(usize, bool)> {
         // TODO: Currently there are double TopK when unindexed data are very few
         // (indexed part already satisfy TopK).
@@ -446,6 +451,11 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceCondReader<R
         }
         let kept = self.transform_block(block)?;
         Ok((kept, drained))
+    }
+
+    #[inline]
+    fn runtime_stats(&self) -> crate::table::columnar::ColumnarRuntimeStats {
+        self.inner.runtime_stats()
     }
 }
 

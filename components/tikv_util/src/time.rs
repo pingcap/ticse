@@ -5,6 +5,7 @@ pub use std::time::Duration;
 use std::{
     cell::RefCell,
     cmp::Ordering,
+    convert::TryInto,
     ops::{Add, AddAssign, Sub, SubAssign},
     sync::mpsc::{self, Sender},
     thread::{self, Builder, JoinHandle},
@@ -12,7 +13,7 @@ use std::{
 };
 
 use async_speed_limit::clock::{BlockingClock, Clock, StandardClock};
-use time::{Duration as TimeDuration, Timespec};
+use time::Duration as TimeDuration;
 
 /// Returns the monotonic raw time since some unspecified starting point.
 pub use self::inner::monotonic_raw_now;
@@ -24,6 +25,72 @@ const MILLISECONDS_PER_SECOND: u64 = 1_000;
 const MICROSECONDS_PER_SECOND: u64 = 1_000_000;
 const NANOSECONDS_PER_MILLISECOND: u64 = 1_000_000;
 const NANOSECONDS_PER_MICROSECOND: u64 = 1_000;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct Timespec {
+    pub sec: i64,
+    pub nsec: i32,
+}
+
+impl Timespec {
+    pub fn new(sec: i64, nsec: i32) -> Self {
+        Self::from_total_nanos((sec as i128) * NANOSECONDS_PER_SECOND as i128 + nsec as i128)
+    }
+
+    fn from_total_nanos(total_nanos: i128) -> Self {
+        let sec = total_nanos.div_euclid(NANOSECONDS_PER_SECOND as i128);
+        let nsec = total_nanos.rem_euclid(NANOSECONDS_PER_SECOND as i128) as i32;
+        Self {
+            sec: sec as i64,
+            nsec,
+        }
+    }
+
+    fn total_nanos(self) -> i128 {
+        (self.sec as i128) * NANOSECONDS_PER_SECOND as i128 + self.nsec as i128
+    }
+}
+
+impl Add<TimeDuration> for Timespec {
+    type Output = Timespec;
+
+    fn add(self, rhs: TimeDuration) -> Self::Output {
+        let delta = rhs.whole_nanoseconds();
+        Self::from_total_nanos(self.total_nanos() + delta)
+    }
+}
+
+impl Sub<TimeDuration> for Timespec {
+    type Output = Timespec;
+
+    fn sub(self, rhs: TimeDuration) -> Self::Output {
+        let delta = rhs.whole_nanoseconds();
+        Self::from_total_nanos(self.total_nanos() - delta)
+    }
+}
+
+impl Sub<Timespec> for Timespec {
+    type Output = TimeDuration;
+
+    fn sub(self, rhs: Timespec) -> Self::Output {
+        let sec = self
+            .sec
+            .checked_sub(rhs.sec)
+            .expect("overflow when subtracting timespec seconds");
+        let nsec = i64::from(self.nsec) - i64::from(rhs.nsec);
+        TimeDuration::seconds(sec)
+            .checked_add(TimeDuration::nanoseconds(nsec))
+            .expect("overflow when subtracting timespecs")
+    }
+}
+
+impl From<Instant> for Timespec {
+    fn from(instant: Instant) -> Timespec {
+        match instant {
+            Instant::Monotonic(t) | Instant::MonotonicCoarse(t) => t,
+        }
+    }
+}
 
 /// Converts Duration to milliseconds.
 #[inline]
@@ -56,6 +123,26 @@ pub fn duration_to_us(d: Duration) -> u64 {
 #[inline]
 pub fn timespec_to_ns(t: Timespec) -> u64 {
     (t.sec as u64) * NANOSECONDS_PER_SECOND + t.nsec as u64
+}
+
+#[inline]
+pub fn get_time() -> Timespec {
+    let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    Timespec::new(dur.as_secs() as i64, dur.subsec_nanos() as i32)
+}
+
+fn to_std_duration(duration: TimeDuration) -> Duration {
+    duration.try_into().unwrap()
+}
+
+fn to_time_duration(duration: Duration) -> TimeDuration {
+    duration.try_into().unwrap()
+}
+
+/// Returns a monotonic timestamp in nanoseconds.
+#[inline]
+pub fn precise_time_ns() -> u64 {
+    timespec_to_ns(monotonic_raw_now())
 }
 
 /// Converts Duration to nanoseconds.
@@ -222,27 +309,36 @@ impl Drop for Monitor {
 
 #[cfg(not(target_os = "linux"))]
 mod inner {
-    use time::{self, Timespec};
+    use std::{sync::OnceLock, time::Instant};
 
-    use super::NANOSECONDS_PER_SECOND;
+    use super::Timespec;
+
+    #[inline]
+    fn monotonic_elapsed() -> Timespec {
+        static MONOTONIC_ORIGIN: OnceLock<Instant> = OnceLock::new();
+
+        // `time::precise_time_ns()` became a `SystemTime` compatibility shim in
+        // time 0.2, so keep a process-local monotonic origin on non-Linux.
+        let elapsed = MONOTONIC_ORIGIN.get_or_init(Instant::now).elapsed();
+        Timespec::new(
+            i64::try_from(elapsed.as_secs()).expect("monotonic clock overflow"),
+            elapsed.subsec_nanos() as i32,
+        )
+    }
 
     pub fn monotonic_raw_now() -> Timespec {
         // TODO Add monotonic raw clock time impl for macos and windows
-        // Currently use `time::get_precise_ns()` instead.
-        let ns = time::precise_time_ns();
-        let s = ns / NANOSECONDS_PER_SECOND;
-        let ns = ns % NANOSECONDS_PER_SECOND;
-        Timespec::new(s as i64, ns as i32)
+        monotonic_elapsed()
     }
 
     pub fn monotonic_now() -> Timespec {
         // TODO Add monotonic clock time impl for macos and windows
-        monotonic_raw_now()
+        monotonic_elapsed()
     }
 
     pub fn monotonic_coarse_now() -> Timespec {
         // TODO Add monotonic coarse clock time impl for macos and windows
-        monotonic_raw_now()
+        monotonic_elapsed()
     }
 }
 
@@ -250,7 +346,7 @@ mod inner {
 mod inner {
     use std::io;
 
-    use time::Timespec;
+    use super::Timespec;
 
     #[inline]
     pub fn monotonic_raw_now() -> Timespec {
@@ -378,7 +474,7 @@ impl Instant {
 
     pub(crate) fn elapsed_duration(later: Timespec, earlier: Timespec) -> Duration {
         if later >= earlier {
-            (later - earlier).to_std().unwrap()
+            to_std_duration(later - earlier)
         } else {
             panic!(
                 "monotonic time jumped back, {:.9} -> {:.9}",
@@ -390,7 +486,7 @@ impl Instant {
 
     pub(crate) fn saturating_elapsed_duration(later: Timespec, earlier: Timespec) -> Duration {
         if later >= earlier {
-            (later - earlier).to_std().unwrap()
+            to_std_duration(later - earlier)
         } else {
             error!(
                 "monotonic time jumped back, {:.3} -> {:.3}",
@@ -456,10 +552,8 @@ impl Add<Duration> for Instant {
 
     fn add(self, other: Duration) -> Instant {
         match self {
-            Instant::Monotonic(t) => Instant::Monotonic(t + TimeDuration::from_std(other).unwrap()),
-            Instant::MonotonicCoarse(t) => {
-                Instant::MonotonicCoarse(t + TimeDuration::from_std(other).unwrap())
-            }
+            Instant::Monotonic(t) => Instant::Monotonic(t + to_time_duration(other)),
+            Instant::MonotonicCoarse(t) => Instant::MonotonicCoarse(t + to_time_duration(other)),
         }
     }
 }
@@ -475,10 +569,8 @@ impl Sub<Duration> for Instant {
 
     fn sub(self, other: Duration) -> Instant {
         match self {
-            Instant::Monotonic(t) => Instant::Monotonic(t - TimeDuration::from_std(other).unwrap()),
-            Instant::MonotonicCoarse(t) => {
-                Instant::MonotonicCoarse(t - TimeDuration::from_std(other).unwrap())
-            }
+            Instant::Monotonic(t) => Instant::Monotonic(t - to_time_duration(other)),
+            Instant::MonotonicCoarse(t) => Instant::MonotonicCoarse(t - to_time_duration(other)),
         }
     }
 }

@@ -54,7 +54,7 @@ use rfstore::store::{
 };
 use security::SecurityConfig;
 use slog_global::{debug, error, info, warn};
-use tempdir::TempDir;
+use tempfile::Builder as TempDirBuilder;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
 use tikv_util::{
     HandyRwLock, backoff::ExponentialBackoff, box_err, box_try, config::AbsoluteOrPercentSize,
@@ -367,7 +367,7 @@ pub fn restore_keyspace(
     let (working_path, _guard) = match working_path {
         Some(path) => (path, None),
         None => {
-            let temp_dir = box_try!(TempDir::new(WORKING_PATH_PREFIX));
+            let temp_dir = box_try!(TempDirBuilder::new().prefix(WORKING_PATH_PREFIX).tempdir());
             let path = temp_dir.path().to_path_buf();
             (path, Some(temp_dir))
         }
@@ -423,8 +423,8 @@ pub fn restore_keyspace(
     );
 
     reporter.report_step(RestoreStep::ExtractBackupShards);
-    if truncate_ts.is_some() {
-        check_backup_meta_ts(&cluster_backup, truncate_ts.unwrap())?;
+    if let Some(truncate_ts) = truncate_ts {
+        check_backup_meta_ts(&cluster_backup, truncate_ts)?;
     }
     let truncate_ts = truncate_ts.unwrap_or(cluster_backup.backup_ts);
     let opt = BackupClusterOptions {
@@ -3535,10 +3535,10 @@ async fn request_restore_snapshot(
                     warn!("restore snapshot encounters generic error."; "err" => ?err);
                     Duration::from_millis(500)
                 };
-                if let Some(limiter) = limiter.as_ref()
-                    && estimated_restore_size > 0
-                {
-                    limiter.unconsume(estimated_restore_size);
+                if let Some(limiter) = limiter.as_ref() {
+                    if estimated_restore_size > 0 {
+                        limiter.unconsume(estimated_restore_size);
+                    }
                 }
                 tokio::time::sleep(sleep_dur).await;
                 last_err = Some(Err(Error::HttpPbError(status, err)));
@@ -3553,10 +3553,10 @@ async fn request_restore_snapshot(
                 metrics::NATIVE_BR_RESTORE_ERROR
                     .with_label_values(&["restore_snapshot::unknown_internal"]);
                 last_err = Some(Err(box_err!(err_msg)));
-                if let Some(limiter) = limiter.as_ref()
-                    && estimated_restore_size > 0
-                {
-                    limiter.unconsume(estimated_restore_size);
+                if let Some(limiter) = limiter.as_ref() {
+                    if estimated_restore_size > 0 {
+                        limiter.unconsume(estimated_restore_size);
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 continue 'retry;
@@ -3715,7 +3715,7 @@ mod tests {
     use api_version::api_v2::KEYSPACE_PREFIX_LEN;
     use kvengine::dfs::test_util::new_test_s3fs;
     use security::{GetSecurityManager, SecurityConfig};
-    use tempdir::TempDir;
+    use tempfile::Builder as TempDirBuilder;
 
     use super::*;
 
@@ -3803,7 +3803,10 @@ mod tests {
             ..Default::default()
         };
         let packed = new_test_packed_backup(KEYSPACE_ID);
-        let dir = TempDir::new("packed-master-key").unwrap();
+        let dir = TempDirBuilder::new()
+            .prefix("packed-master-key")
+            .tempdir()
+            .unwrap();
 
         let cluster = BackupCluster::of_packed(
             &packed,

@@ -1170,13 +1170,11 @@ impl ColumnBuffer {
 
     pub fn length(&self) -> usize {
         match self.kind {
-            ColumnBufferKind::Materialized => {
-                if self.fixed_size > 0 {
-                    self.data_buf.len() / self.fixed_size
-                } else {
-                    self.offsets.len() - 1
-                }
-            }
+            ColumnBufferKind::Materialized => self
+                .data_buf
+                .len()
+                .checked_div(self.fixed_size)
+                .unwrap_or_else(|| self.offsets.len() - 1),
             ColumnBufferKind::Const { len, .. } => len,
         }
     }
@@ -1194,6 +1192,15 @@ impl ColumnBuffer {
                 }
             }
         }
+    }
+
+    pub fn total_byte_size(&self) -> u64 {
+        let offsets_size = if self.fixed_size == 0 {
+            (self.offsets.len() * std::mem::size_of::<u32>()) as u64
+        } else {
+            0
+        };
+        self.data_buf.len() as u64 + offsets_size + self.nulls.len() as u64
     }
 
     // Used by proxy.
@@ -1220,12 +1227,11 @@ impl ColumnBuffer {
             }
             ColumnBufferKind::Const { len, is_null } => {
                 let value_len = if is_null { 0 } else { self.data_buf.len() };
-                if value_len == 0 {
-                    len
-                } else {
-                    let rows_fit = std::cmp::max(1, size_limit / value_len);
-                    std::cmp::min(len, from_idx + rows_fit)
-                }
+                let Some(rows_fit) = size_limit.checked_div(value_len) else {
+                    return len;
+                };
+                let rows_fit = std::cmp::max(1, rows_fit);
+                std::cmp::min(len, from_idx + rows_fit)
             }
         }
     }
@@ -1999,6 +2005,14 @@ impl Block {
 
     pub fn length(&self) -> usize {
         self.handles.length()
+    }
+
+    pub fn total_byte_size(&self) -> u64 {
+        let mut size = self.handles.total_byte_size() + self.versions.total_byte_size();
+        for col in &self.columns {
+            size = size.saturating_add(col.total_byte_size());
+        }
+        size
     }
 
     pub fn get_handle_buf(&self) -> &ColumnBuffer {
