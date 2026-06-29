@@ -321,6 +321,9 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::StoreMsgForWakeUp(store_msg) => {
                     self.ctx.global.router.send_store(store_msg);
                 }
+                PeerMsg::WitnessMessage(msg) => {
+                    self.on_witness_message(msg);
+                }
             }
         }
     }
@@ -954,6 +957,20 @@ impl<'a> PeerMsgHandler<'a> {
             self.fsm.peer.heartbeat_pd(self.ctx, true);
         }
         result
+    }
+
+    /// Handles a witness message by routing it to the peer's witness processor.
+    fn on_witness_message(&mut self, msg: eraftpb::WitnessMessage) {
+        if !self.fsm.peer.is_witness() {
+            warn!(
+                "received witness message but peer is not a witness";
+                "tag" => self.peer.tag(),
+                "peer_id" => self.fsm.peer_id(),
+                "msg_type" => ?msg.get_msg_type(),
+            );
+            return;
+        }
+        self.fsm.peer.process_witness_msg(self.ctx, msg);
     }
 
     fn on_extra_message(&mut self, mut msg: RaftMessage) {
