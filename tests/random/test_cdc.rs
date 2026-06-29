@@ -220,17 +220,16 @@ fn test_random_cdc() {
         runtime.block_on(check_tpcc_for_keyspace(&keyspace_manager, &tpc_bin, case));
     }
 
-    // Wait until every changefeed reaches the verification timestamp.
+    // Verify final downstream consistency with syncpoint-based sync-diff. A raw
+    // TSO is not enough here: TiCDC can only emit syncpoints for checkpoints it
+    // actually advances to, so create a small replicated marker after taking the
+    // verification boundary.
     let verify_ts = client.get_ts().into_inner();
-    for case in &cases {
-        let cdc_cli = cdc_chaos.cdc_cli(case.keyspace_name.clone());
-        runtime.block_on(cdc_cli.wait_changefeed_checkpoint(
-            &case.changefeed_id,
-            verify_ts,
-            WAIT_SYNC_TIMEOUT,
-        ));
-    }
-    // Verify final downstream consistency with syncpoint-based sync-diff.
+    runtime.block_on(async {
+        for case in &cases {
+            write_final_verify_marker(case, verify_ts).await;
+        }
+    });
     for (case, sync_differ) in cases.iter().zip(sync_differs.iter()) {
         info!("wait sync-diff final consistency"; "keyspace_id" => case.keyspace_id, "verify_ts" => verify_ts);
         sync_differ.must_wait_sync_to(
@@ -389,6 +388,28 @@ async fn check_tpcc_for_keyspace(
     let lock = keyspace_manager.get_keyspace_lock(case.keyspace_id);
     let _guard = lock.shared_lock().await;
     new_tpcc(case, tpc_bin).check().await.unwrap();
+}
+
+async fn write_final_verify_marker(case: &CdcKeyspaceCase, verify_ts: u64) {
+    let pool = connect_upstream_pool(case).await;
+    let table = format!("`{}`.`cdc_final_verify_marker`", case.tpcc_database);
+    let create_marker_table = format!(
+        "CREATE TABLE IF NOT EXISTS {table} (\
+            id BIGINT PRIMARY KEY, \
+            verify_ts BIGINT UNSIGNED NOT NULL, \
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP\
+        )"
+    );
+    crate::sql_util::query(&create_marker_table)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let upsert_marker = format!("REPLACE INTO {table} (id, verify_ts) VALUES (1, {verify_ts})");
+    crate::sql_util::query(&upsert_marker)
+        .execute(&pool)
+        .await
+        .unwrap();
 }
 
 fn spawn_tpcc_for_keyspace(

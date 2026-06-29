@@ -44,7 +44,8 @@ pub const CDC_BIN_ENV_KEY: &str = "CDC_BIN";
 
 const CDC_HEALTHY_TIMEOUT: Duration = Duration::from_secs(60);
 const CDC_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-const CHANGEFEED_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+const CHANGEFEED_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
+const CDC_GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(120);
 
 // Ref: https://docs.pingcap.com/tidb/stable/ticdc-open-api-v2/#parameter-descriptions.
 #[rustfmt::skip]
@@ -169,7 +170,7 @@ impl CdcServer {
         fs::write(&config_file, toml::to_string(&config).unwrap())
             .unwrap_or_else(|e| panic!("write CDC config {} failed: {}", config_file.display(), e));
         args.push(format!("--config={}", config_file.display()));
-        let spec = ProcessSpawnSpec::new(
+        let mut spec = ProcessSpawnSpec::new(
             "random cdc",
             "cdc",
             "random-cdc-proc",
@@ -177,6 +178,7 @@ impl CdcServer {
             args,
             log_file,
         );
+        spec.config_mut().stop_timeout = CDC_GRACEFUL_STOP_TIMEOUT;
         let handle = spawn_supervisor(spec).unwrap_or_else(|e| panic!("start CDC failed: {}", e));
         let http_client = SecurityManager::new(&SecurityConfig::default())
             .unwrap()
