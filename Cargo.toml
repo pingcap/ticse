@@ -422,7 +422,7 @@ txn_types = { path = "components/txn_types", default-features = false }
 # External libs
 grpcio = { version = "0.10.4", features = [
     "nightly",
-    "openssl-vendored",
+    "openssl",
     "protobuf-codec",
 ], default-features = false }
 grpcio-health = { version = "0.10.4", features = [
@@ -530,7 +530,7 @@ encoding_rs = { git = "https://github.com/xiongjiwei/encoding_rs.git", rev = "68
 enum_dispatch = { version = "0.3.8", default-features = true }
 etcd-client = { git = "https://github.com/pingcap/etcd-client", rev = "14a6f8731f1890d5fd2f6e16a9f0d0a306b0599e", features = [
     "pub-response-field",
-    "tls-openssl-vendored",
+    "tls-openssl",
 ], default-features = true }
 fail = { version = "0.5", default-features = true }
 farmhash = { version = "1.1.5", default-features = true }

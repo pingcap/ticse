@@ -40,8 +40,8 @@ futures-sink = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", features = ["channel", "compat", "io", "sink"] }
 getrandom = { version = "0.2", default-features = false, features = ["std"] }
-grpcio = { version = "0.10", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
-grpcio-sys = { version = "0.10", default-features = false, features = ["openssl-vendored"] }
+grpcio = { version = "0.10", default-features = false, features = ["nightly", "openssl", "protobuf-codec"] }
+grpcio-sys = { version = "0.10", default-features = false, features = ["openssl"] }
 half = { version = "2", default-features = false, features = ["num-traits"] }
 hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
 hashbrown-582f2526e08bb6a0 = { package = "hashbrown", version = "0.14", features = ["raw"] }
@@ -64,7 +64,6 @@ num-iter = { version = "0.1", default-features = false, features = ["i128", "std
 num-rational = { version = "0.4", default-features = false, features = ["num-bigint-std", "std"] }
 num-traits = { version = "0.2", features = ["i128", "libm"] }
 once_cell = { version = "1" }
-openssl = { version = "0.10", features = ["vendored"] }
 percent-encoding = { version = "2" }
 phf_shared = { version = "0.11" }
 prost = { version = "0.11" }
@@ -131,8 +130,8 @@ futures-sink = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", features = ["channel", "compat", "io", "sink"] }
 getrandom = { version = "0.2", default-features = false, features = ["std"] }
-grpcio = { version = "0.10", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
-grpcio-sys = { version = "0.10", default-features = false, features = ["openssl-vendored"] }
+grpcio = { version = "0.10", default-features = false, features = ["nightly", "openssl", "protobuf-codec"] }
+grpcio-sys = { version = "0.10", default-features = false, features = ["openssl"] }
 half = { version = "2", default-features = false, features = ["num-traits"] }
 hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
 hashbrown-582f2526e08bb6a0 = { package = "hashbrown", version = "0.14", features = ["raw"] }
@@ -155,7 +154,6 @@ num-iter = { version = "0.1", default-features = false, features = ["i128", "std
 num-rational = { version = "0.4", default-features = false, features = ["num-bigint-std", "std"] }
 num-traits = { version = "0.2", features = ["i128", "libm"] }
 once_cell = { version = "1" }
-openssl = { version = "0.10", features = ["vendored"] }
 percent-encoding = { version = "2" }
 phf_shared = { version = "0.11" }
 proc-macro2 = { version = "1", features = ["span-locations"] }
