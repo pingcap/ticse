@@ -46,7 +46,10 @@ use super::{
     BucketStat, Config, Error, FeatureGate, PdClient, PdFuture, REQUEST_TIMEOUT, RegionInfo,
     RegionStat, Result, UnixSecs,
     metrics::*,
-    util::{Client, PdConnector, call_option_inner, check_resp_header, sync_request},
+    util::{
+        Client, PdConnector, call_option_inner, check_resp_header, grpc_error_is_unimplemented,
+        sync_request,
+    },
 };
 use crate::{BucketMeta, LEADER_CHANGE_RETRY};
 
@@ -63,6 +66,39 @@ fn map_get_all_keyspaces_gc_states_error(err: grpcio::Error) -> Error {
         }
         err => Error::Grpc(err),
     }
+}
+
+fn should_fallback_to_get_all_keyspaces(err: &Error) -> bool {
+    matches!(err, Error::Incompatible) || grpc_error_is_unimplemented(err)
+}
+
+fn keyspace_not_found(keyspace_id: u32) -> Error {
+    Error::Other(box_err!("keyspace not found: {}", keyspace_id))
+}
+
+fn ensure_exact_keyspace(
+    keyspace_id: u32,
+    meta: kvproto::keyspacepb::KeyspaceMeta,
+) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+    if meta.get_id() != keyspace_id {
+        return Err(Error::Other(box_err!(
+            "keyspace not found: requested {}, got {}",
+            keyspace_id,
+            meta.get_id()
+        )));
+    }
+    Ok(meta)
+}
+
+fn take_exact_keyspace(
+    keyspace_id: u32,
+    metas: Vec<kvproto::keyspacepb::KeyspaceMeta>,
+) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+    let meta = metas
+        .into_iter()
+        .next()
+        .ok_or_else(|| keyspace_not_found(keyspace_id))?;
+    ensure_exact_keyspace(keyspace_id, meta)
 }
 
 pub struct RpcClient {
@@ -257,6 +293,29 @@ impl RpcClient {
         let mut header = pdpb::RequestHeader::default();
         header.set_cluster_id(self.cluster_id);
         header
+    }
+
+    fn load_keyspace_by_id_via_rpc(
+        &self,
+        keyspace_id: u32,
+    ) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+        let mut req = keyspacepb::LoadKeyspaceByIdRequest::default();
+        req.set_header(self.header());
+        req.set_id(keyspace_id);
+        let mut resp = sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, option| {
+            let keyspace_client = KeyspaceClient::new(client.client.channel().clone());
+            keyspace_client.load_keyspace_by_id_opt(&req, option)
+        })?;
+        check_resp_header(resp.get_header())?;
+        ensure_exact_keyspace(keyspace_id, resp.take_keyspace())
+    }
+
+    fn load_keyspace_by_id_from_all_keyspaces(
+        &self,
+        keyspace_id: u32,
+    ) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+        let metas = self.get_all_keyspaces(Some(keyspace_id), Some(1))?;
+        take_exact_keyspace(keyspace_id, metas)
     }
 
     /// Gets the leader of PD.
@@ -1611,23 +1670,19 @@ impl PdClient for RpcClient {
         let _timer = PD_REQUEST_HISTOGRAM_VEC
             .with_label_values(&["load_keyspace_by_id"])
             .start_coarse_timer();
-        let mut req = keyspacepb::LoadKeyspaceByIdRequest::default();
-        req.set_header(self.header());
-        req.set_id(keyspace_id);
-        let mut resp = sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, option| {
-            let keyspace_client = KeyspaceClient::new(client.client.channel().clone());
-            keyspace_client.load_keyspace_by_id_opt(&req, option)
-        })?;
-        check_resp_header(resp.get_header())?;
-        let meta = resp.take_keyspace();
-        if meta.get_id() != keyspace_id {
-            return Err(Error::Other(box_err!(
-                "keyspace not found: requested {}, got {}",
-                keyspace_id,
-                meta.get_id()
-            )));
+
+        match self.load_keyspace_by_id_via_rpc(keyspace_id) {
+            Ok(meta) => Ok(meta),
+            Err(e) if should_fallback_to_get_all_keyspaces(&e) => {
+                info!(
+                    "LoadKeyspaceByID is unavailable, falling back to GetAllKeyspaces";
+                    "keyspace_id" => keyspace_id,
+                    "err" => ?e,
+                );
+                self.load_keyspace_by_id_from_all_keyspaces(keyspace_id)
+            }
+            Err(e) => Err(e),
         }
-        Ok(meta)
     }
 
     fn get_all_keyspaces(
@@ -1790,5 +1845,40 @@ mod tests {
             }
             err => panic!("unexpected error: {:?}", err),
         }
+    }
+
+    #[test]
+    fn test_load_keyspace_by_id_falls_back_only_for_unsupported_rpc() {
+        assert!(should_fallback_to_get_all_keyspaces(&Error::Incompatible));
+
+        let err = Error::Grpc(GrpcError::RpcFailure(RpcStatus::with_message(
+            RpcStatusCode::UNIMPLEMENTED,
+            "unknown method LoadKeyspaceByID".to_owned(),
+        )));
+        assert!(should_fallback_to_get_all_keyspaces(&err));
+
+        let err = Error::Grpc(GrpcError::RpcFailure(RpcStatus::with_message(
+            RpcStatusCode::UNAVAILABLE,
+            "temporary unavailable".to_owned(),
+        )));
+        assert!(!should_fallback_to_get_all_keyspaces(&err));
+    }
+
+    #[test]
+    fn test_take_exact_keyspace_rejects_empty_or_next_id() {
+        let mut meta = kvproto::keyspacepb::KeyspaceMeta::default();
+        meta.set_id(10);
+        assert_eq!(take_exact_keyspace(10, vec![meta]).unwrap().get_id(), 10);
+
+        let err = take_exact_keyspace(10, vec![]).unwrap_err();
+        assert!(err.to_string().contains("keyspace not found: 10"));
+
+        let mut next_meta = kvproto::keyspacepb::KeyspaceMeta::default();
+        next_meta.set_id(11);
+        let err = take_exact_keyspace(10, vec![next_meta]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("keyspace not found: requested 10, got 11")
+        );
     }
 }
