@@ -2396,7 +2396,7 @@ impl PdClient for TestPdClient {
             .cluster
             .rl()
             .get_keyspace_info(keyspace_id)
-            .ok_or_else(|| Error::Other(format!("keyspace not found: {}", keyspace_id).into()))?;
+            .ok_or(Error::KeyspaceNotFound(keyspace_id))?;
         self.keyspace_meta_from_info(info)
     }
 
@@ -2431,9 +2431,7 @@ impl PdClient for TestPdClient {
     ) -> PdFuture<()> {
         let keyspace_exists = self.cluster.rl().get_keyspace_info(keyspace_id).is_some();
         if !keyspace_exists {
-            return Box::pin(err(Error::Other(
-                format!("keyspace not found: {}", keyspace_id).into(),
-            )));
+            return Box::pin(err(Error::KeyspaceNotFound(keyspace_id)));
         }
 
         {

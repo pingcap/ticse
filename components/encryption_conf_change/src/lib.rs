@@ -804,7 +804,11 @@ impl EncryptionConfChangeManager {
             .pd_client
             .load_keyspace_by_id(keyspace_id)
             .map_err(|e| {
-                EncryptionConfChangeError::failed(format!("load_keyspace_by_id failed: {}", e))
+                if e.is_keyspace_not_found() {
+                    EncryptionConfChangeError::KeyspaceNotFound(keyspace_id)
+                } else {
+                    EncryptionConfChangeError::failed(format!("load_keyspace_by_id failed: {}", e))
+                }
             })?;
 
         if meta.get_id() != keyspace_id {
@@ -1782,9 +1786,7 @@ mod tests {
             keyspace_id: u32,
         ) -> pd_client::Result<kvproto::keyspacepb::KeyspaceMeta> {
             if keyspace_id != self.keyspace_id {
-                return Err(pd_client::Error::Other(
-                    format!("keyspace not found: {}", keyspace_id).into(),
-                ));
+                return Err(pd_client::Error::KeyspaceNotFound(keyspace_id));
             }
             let mut meta = kvproto::keyspacepb::KeyspaceMeta::default();
             meta.set_id(self.keyspace_id);
@@ -1818,6 +1820,21 @@ mod tests {
             .enable_time()
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn test_load_keyspace_encryption_status_classifies_missing_keyspace() {
+        let pd_client: Arc<dyn PdClient> = Arc::new(KeyspaceMetaPdClient {
+            keyspace_id: 9,
+            current_file_id: 0,
+            next_file_id: 0,
+            encryption_config: None,
+            owner_store_id: None,
+        });
+        let mgr = EncryptionConfChangeManager::new(pd_client, OwnerCheckMode::Disabled);
+
+        let err = mgr.load_keyspace_encryption_status_from_pd(10).unwrap_err();
+        assert!(err.is_keyspace_not_found(), "unexpected error: {}", err);
     }
 
     #[test]
