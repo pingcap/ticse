@@ -300,8 +300,6 @@ pub struct PersistReady {
     pub(crate) ready_number: u64,
     pub(crate) _commit_idx: u64,
     pub(crate) raft_messages: Vec<RaftMessage>,
-    /// Witness messages that must be sent **after** the ready is persisted.
-    pub(crate) witness_raft_messages: Vec<RaftMessage>,
 }
 
 /// IOTask contains I/O tasks which need to be persisted to raft db.

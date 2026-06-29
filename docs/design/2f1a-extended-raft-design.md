@@ -1,7 +1,7 @@
 # 2F1A (Extended Raft Witness) 设计文档
 
 > 状态：Draft v3
-> 日期：2026-06-29
+> 日期：2025-06-27
 > 组件：raft-rs, CSE rfstore, PD
 
 ## 1. 背景与目标
