@@ -52,9 +52,10 @@ use resource_control::{
     CPU_THROTTLE_LOW_PRIORITY_DAG_WAIT_DURATION_HISTOGRAM,
     CPU_THROTTLE_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM,
     CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM, CPU_THROTTLE_REQUEST_DAG_MAIN_CPU_TIME_HISTOGRAM,
-    CPU_TOKEN_RETRY_COUNT, CPU_TOKEN_WAIT_DURATION_HISTOGRAM, CpuTokenCheckFuture, CpuTokenError,
-    CpuTokenHandle, KeyspaceReadLimiter, Metric, REQUEST_WAIT_HISTOGRAM_VEC, ReadLimiter, Resource,
-    ResourceController, ResourceEvent, ResourcePublisher, Scope, Severity, ThrottleError,
+    CPU_TOKEN_RETRY_COUNT, CPU_TOKEN_WAIT_DURATION_COUNTER, CPU_TOKEN_WAIT_DURATION_HISTOGRAM,
+    CpuTokenCheckFuture, CpuTokenError, CpuTokenHandle, KeyspaceReadLimiter, Metric,
+    REQUEST_WAIT_HISTOGRAM_VEC, ReadLimiter, Resource, ResourceController, ResourceEvent,
+    ResourcePublisher, Scope, Severity, ThrottleError,
 };
 use resource_metering::{
     FutureExt, ResourceTagFactory, StreamExt, record_logical_read_bytes, record_network_in_bytes,
@@ -100,7 +101,7 @@ use crate::{
         tracker::Tracker,
         *,
     },
-    read_pool::{ReadPoolHandle, ReadPoolTaskPollCpuRecorder},
+    read_pool::{ReadPoolHandle, ReadPoolTaskMetricsContext, ReadPoolTaskPollCpuRecorder},
     server::Config,
     storage::{
         self, Engine, Snapshot,
@@ -321,6 +322,17 @@ fn is_low_priority_dag_request(
     matches!(request_type, RequestType::CoprocessorDag)
         && matches!(priority, kvrpcpb::CommandPri::Low)
         && read_limiter.is_low_priority_dag_cpu_throttle_enabled()
+}
+
+fn record_cpu_token_wait_duration_total(
+    keyspace_id: &str,
+    wait_type: &str,
+    result: &str,
+    duration: Duration,
+) {
+    CPU_TOKEN_WAIT_DURATION_COUNTER
+        .with_label_values(&[keyspace_id, wait_type, result])
+        .inc_by(duration_to_us(duration));
 }
 
 thread_local! {
@@ -616,6 +628,12 @@ impl<E: Engine> Endpoint<E> {
                     CPU_TOKEN_WAIT_DURATION_HISTOGRAM
                         .with_label_values(&[&keyspace_id_str, "success"])
                         .observe(wait_duration.as_secs_f64());
+                    record_cpu_token_wait_duration_total(
+                        &keyspace_id_str,
+                        "admission",
+                        "success",
+                        wait_duration,
+                    );
                     if is_low_priority_dag {
                         let total_wait_duration =
                             low_priority_keyspace_wait_duration + wait_duration;
@@ -662,6 +680,12 @@ impl<E: Engine> Endpoint<E> {
                         CPU_TOKEN_WAIT_DURATION_HISTOGRAM
                             .with_label_values(&[&keyspace_id_str, "timeout"])
                             .observe(wait_duration.as_secs_f64());
+                        record_cpu_token_wait_duration_total(
+                            &keyspace_id_str,
+                            "admission",
+                            "timeout",
+                            wait_duration,
+                        );
                         if is_low_priority_dag {
                             let total_wait_duration =
                                 low_priority_keyspace_wait_duration + wait_duration;
@@ -1595,6 +1619,7 @@ impl<E: Engine> Endpoint<E> {
                 ))
             })
         });
+        let task_metrics = ReadPoolTaskMetricsContext::new(keyspace_id, req_tag.get_str());
         let future = Self::handle_unary_request_impl(
             self.semaphore.clone(),
             tracker,
@@ -1622,6 +1647,7 @@ impl<E: Engine> Endpoint<E> {
             priority,
             task_id,
             poll_cpu_recorder.map(|recorder| recorder as Arc<dyn ReadPoolTaskPollCpuRecorder>),
+            task_metrics,
         );
         TrackedFuture::new(async move {
             res?;
@@ -1951,6 +1977,8 @@ impl<E: Engine> Endpoint<E> {
             .new_tag_with_key_ranges(&req_ctx.context, key_ranges);
         let mut allocated_bytes = resource_tag.approximate_heap_size();
         let task_id = req_ctx.build_task_id();
+        let task_metrics =
+            ReadPoolTaskMetricsContext::new(req_ctx.context.get_keyspace_id(), r.req_tag.get_str());
         let tracker = Box::new(Tracker::new(req_ctx, r.req_tag, self.slow_log_threshold));
         allocated_bytes += tracker.approximate_mem_size();
         let request_memory_quota_guard =
@@ -1978,6 +2006,7 @@ impl<E: Engine> Endpoint<E> {
             priority,
             task_id,
             None,
+            task_metrics,
         )?;
         Ok(rx)
     }
@@ -2028,6 +2057,8 @@ impl<E: Engine> Endpoint<E> {
         let check_mem_res = Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx);
         let priority = req_ctx.context.get_priority();
         let task_id = req_ctx.build_task_id();
+        let task_metrics =
+            ReadPoolTaskMetricsContext::new(req_ctx.context.get_keyspace_id(), "delegate");
         // Legacy path from
         // https://github.com/tidbcloud/cloud-storage-engine/pull/698,
         // superseded by the HTTP-based `RemoteDagDispatcher` in
@@ -2043,7 +2074,7 @@ impl<E: Engine> Endpoint<E> {
         );
         let res = self
             .read_pool
-            .spawn_handle(
+            .spawn_handle_with_metrics(
                 async move {
                     check_mem_res?;
                     let snapshot =
@@ -2066,6 +2097,7 @@ impl<E: Engine> Endpoint<E> {
                 },
                 priority,
                 task_id,
+                task_metrics,
             )
             .map_err(|_| Error::MaxPendingTasksExceeded);
         async move {
@@ -2086,6 +2118,7 @@ impl<E: Engine> Endpoint<E> {
         priority: kvrpcpb::CommandPri,
         task_id: u64,
         poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
+        task_metrics: ReadPoolTaskMetricsContext,
     ) -> Result<()>
     where
         F: Future<Output = ()> + Send + 'static,
@@ -2102,7 +2135,13 @@ impl<E: Engine> Endpoint<E> {
             drop(request_memory_quota_guard);
         });
         self.read_pool
-            .spawn_with_poll_cpu_recorder(fut, priority, task_id, poll_cpu_recorder)
+            .spawn_with_poll_cpu_recorder_and_metrics(
+                fut,
+                priority,
+                task_id,
+                poll_cpu_recorder,
+                Some(task_metrics),
+            )
             .map_err(|_| Error::MaxPendingTasksExceeded)
     }
 

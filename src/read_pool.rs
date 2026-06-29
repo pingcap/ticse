@@ -2,7 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fmt,
     future::Future,
     pin::Pin,
@@ -14,13 +14,14 @@ use std::{
     time::Duration,
 };
 
+use collections::HashMap;
 use cpu_time::ThreadTime;
 use file_system::{IoType, set_io_type};
 use futures::{channel::oneshot, future::TryFutureExt};
 use kvproto::kvrpcpb::CommandPri;
 use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResult};
 use pin_project::pin_project;
-use prometheus::{IntCounter, IntGauge};
+use prometheus::{IntCounter, IntGauge, local::LocalHistogram};
 use thiserror::Error;
 use tikv_util::{
     sys::{SysQuota, cpu_time::ProcessStat, thread::ThreadBuildWrapper},
@@ -52,6 +53,8 @@ const READ_POOL_THREAD_LOW_THRESHOLD: f64 = 0.7;
 // avg running tasks per-thread that indicates read-pool is busy
 const RUNNING_TASKS_PER_THREAD_THRESHOLD: i64 = 3;
 const TOKIO_REPORTER_TICK_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+const READ_POOL_TASK_METRICS_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+const READ_POOL_TASK_METRICS_IDLE_DURATION: Duration = Duration::from_secs(600);
 
 pub enum ReadPool {
     FuturePools {
@@ -85,16 +88,52 @@ pub trait ReadPoolTaskPollCpuRecorder: fmt::Debug + Send + Sync {
     fn finish(&self) {}
 }
 
+/// Identifies a read-pool task for per-keyspace task latency metrics.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ReadPoolTaskMetricsContext {
+    keyspace_id: u32,
+    task_type: &'static str,
+}
+
+impl ReadPoolTaskMetricsContext {
+    /// Creates a metrics context with a bounded static task type label.
+    pub fn new(keyspace_id: u32, task_type: &'static str) -> Self {
+        Self {
+            keyspace_id,
+            task_type,
+        }
+    }
+}
+
 #[pin_project(PinnedDrop)]
 pub struct ObserveReadPoolTaskFuture<F> {
     #[pin]
     delegate: F,
     recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
+    task_metrics: Option<ReadPoolTaskMetricsContext>,
+    spawn_time: Instant,
+    last_poll_end_time: Option<Instant>,
+    total_poll_cpu_time: Duration,
+    total_wait_time: Duration,
+    completed: bool,
 }
 
 impl<F> ObserveReadPoolTaskFuture<F> {
-    fn new(delegate: F, recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>) -> Self {
-        Self { delegate, recorder }
+    fn new(
+        delegate: F,
+        recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
+        task_metrics: Option<ReadPoolTaskMetricsContext>,
+    ) -> Self {
+        Self {
+            delegate,
+            recorder,
+            task_metrics,
+            spawn_time: Instant::now(),
+            last_poll_end_time: None,
+            total_poll_cpu_time: Duration::ZERO,
+            total_wait_time: Duration::ZERO,
+            completed: false,
+        }
     }
 }
 
@@ -103,10 +142,38 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        let timer = this.recorder.as_ref().map(|_| ThreadTime::now());
+        let observe_metrics = this.task_metrics.is_some();
+        let timer = (this.recorder.is_some() || observe_metrics).then(ThreadTime::now);
+        let poll_start_time = observe_metrics.then(Instant::now);
+        let wait_time = poll_start_time.map(|poll_start_time| {
+            if let Some(last_poll_end_time) = this.last_poll_end_time {
+                poll_start_time.saturating_duration_since(*last_poll_end_time)
+            } else {
+                poll_start_time.saturating_duration_since(*this.spawn_time)
+            }
+        });
         let res = this.delegate.poll(cx);
-        if let (Some(timer), Some(recorder)) = (timer, this.recorder.as_ref()) {
-            recorder.observe_poll_cpu_time(timer.elapsed());
+        let poll_cpu_time = timer.map(|timer| timer.elapsed());
+        if let (Some(poll_cpu_time), Some(recorder)) = (poll_cpu_time, this.recorder.as_ref()) {
+            recorder.observe_poll_cpu_time(poll_cpu_time);
+        }
+        if let (Some(task_metrics), Some(poll_start_time), Some(wait_time)) =
+            (*this.task_metrics, poll_start_time, wait_time)
+        {
+            let poll_wall_time = poll_start_time.saturating_elapsed();
+            let poll_cpu_time = poll_cpu_time.unwrap_or_default();
+            record_read_pool_task_slice_metrics(
+                task_metrics,
+                poll_cpu_time,
+                poll_wall_time,
+                wait_time,
+            );
+            *this.total_poll_cpu_time += poll_cpu_time;
+            *this.total_wait_time += wait_time;
+            *this.last_poll_end_time = Some(Instant::now());
+            if res.is_ready() {
+                *this.completed = true;
+            }
         }
         res
     }
@@ -115,10 +182,172 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
 #[pin_project::pinned_drop]
 impl<F> PinnedDrop for ObserveReadPoolTaskFuture<F> {
     fn drop(self: Pin<&mut Self>) {
-        if let Some(recorder) = &self.project().recorder {
+        let this = self.project();
+        if let (Some(task_metrics), Some(last_poll_end_time)) =
+            (*this.task_metrics, *this.last_poll_end_time)
+        {
+            let now = Instant::now();
+            let task_wall_time = now.saturating_duration_since(*this.spawn_time);
+            let mut task_wait_time = *this.total_wait_time;
+            if !*this.completed {
+                let pending_wait_time = now.saturating_duration_since(last_poll_end_time);
+                task_wait_time += pending_wait_time;
+            }
+            record_read_pool_task_metrics(
+                task_metrics,
+                *this.total_poll_cpu_time,
+                task_wall_time,
+                task_wait_time,
+            );
+        }
+        if let Some(recorder) = this.recorder.as_ref() {
             recorder.finish();
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum ReadPoolTaskMetricScope {
+    Task,
+    TaskSlice,
+}
+
+struct LocalReadPoolTaskMetrics {
+    cpu_time: LocalHistogram,
+    wall_time: LocalHistogram,
+    wait_time: LocalHistogram,
+    last_updated_at: Instant,
+}
+
+impl LocalReadPoolTaskMetrics {
+    fn new(scope: ReadPoolTaskMetricScope, task_metrics: ReadPoolTaskMetricsContext) -> Self {
+        let keyspace_id = task_metrics.keyspace_id.to_string();
+        let label_values = &[task_metrics.task_type, keyspace_id.as_str()];
+        let (cpu_time, wall_time, wait_time) = match scope {
+            ReadPoolTaskMetricScope::Task => (
+                READ_POOL_TASK_CPU_TIME_HISTOGRAM
+                    .with_label_values(label_values)
+                    .local(),
+                READ_POOL_TASK_WALL_TIME_HISTOGRAM
+                    .with_label_values(label_values)
+                    .local(),
+                READ_POOL_TASK_WAIT_TIME_HISTOGRAM
+                    .with_label_values(label_values)
+                    .local(),
+            ),
+            ReadPoolTaskMetricScope::TaskSlice => (
+                READ_POOL_TASK_SLICE_CPU_TIME_HISTOGRAM
+                    .with_label_values(label_values)
+                    .local(),
+                READ_POOL_TASK_SLICE_WALL_TIME_HISTOGRAM
+                    .with_label_values(label_values)
+                    .local(),
+                READ_POOL_TASK_SLICE_WAIT_TIME_HISTOGRAM
+                    .with_label_values(label_values)
+                    .local(),
+            ),
+        };
+        Self {
+            cpu_time,
+            wall_time,
+            wait_time,
+            last_updated_at: Instant::now_coarse(),
+        }
+    }
+
+    fn observe(&mut self, cpu_time: Duration, wall_time: Duration, wait_time: Duration) {
+        self.cpu_time.observe(cpu_time.as_secs_f64());
+        self.wall_time.observe(wall_time.as_secs_f64());
+        self.wait_time.observe(wait_time.as_secs_f64());
+        self.last_updated_at = Instant::now_coarse();
+    }
+
+    fn flush(&self) {
+        self.cpu_time.flush();
+        self.wall_time.flush();
+        self.wait_time.flush();
+    }
+}
+
+type LocalReadPoolTaskMetricsKey = (ReadPoolTaskMetricScope, ReadPoolTaskMetricsContext);
+
+thread_local! {
+    static LOCAL_READ_POOL_TASK_METRICS: RefCell<HashMap<LocalReadPoolTaskMetricsKey, LocalReadPoolTaskMetrics>> =
+        RefCell::new(HashMap::default());
+    static LAST_READ_POOL_TASK_METRICS_FLUSH_TIME: Cell<Instant> = Cell::new(Instant::now_coarse());
+}
+
+fn record_read_pool_task_metrics(
+    task_metrics: ReadPoolTaskMetricsContext,
+    cpu_time: Duration,
+    wall_time: Duration,
+    wait_time: Duration,
+) {
+    record_read_pool_task_metrics_by_scope(
+        ReadPoolTaskMetricScope::Task,
+        task_metrics,
+        cpu_time,
+        wall_time,
+        wait_time,
+    );
+}
+
+fn record_read_pool_task_slice_metrics(
+    task_metrics: ReadPoolTaskMetricsContext,
+    cpu_time: Duration,
+    wall_time: Duration,
+    wait_time: Duration,
+) {
+    record_read_pool_task_metrics_by_scope(
+        ReadPoolTaskMetricScope::TaskSlice,
+        task_metrics,
+        cpu_time,
+        wall_time,
+        wait_time,
+    );
+}
+
+fn record_read_pool_task_metrics_by_scope(
+    scope: ReadPoolTaskMetricScope,
+    task_metrics: ReadPoolTaskMetricsContext,
+    cpu_time: Duration,
+    wall_time: Duration,
+    wait_time: Duration,
+) {
+    LOCAL_READ_POOL_TASK_METRICS.with(|local_metrics| {
+        let mut local_metrics = local_metrics.borrow_mut();
+        local_metrics
+            .entry((scope, task_metrics))
+            .or_insert_with(|| LocalReadPoolTaskMetrics::new(scope, task_metrics))
+            .observe(cpu_time, wall_time, wait_time);
+        maybe_flush_read_pool_task_metrics(&mut local_metrics);
+    });
+}
+
+fn maybe_flush_read_pool_task_metrics(
+    local_metrics: &mut HashMap<LocalReadPoolTaskMetricsKey, LocalReadPoolTaskMetrics>,
+) {
+    let need_flush = LAST_READ_POOL_TASK_METRICS_FLUSH_TIME.with(|last_flush_time| {
+        let now = Instant::now_coarse();
+        if now.saturating_duration_since(last_flush_time.get())
+            < READ_POOL_TASK_METRICS_FLUSH_INTERVAL
+        {
+            return false;
+        }
+        last_flush_time.set(now);
+        true
+    });
+    if !need_flush {
+        return;
+    }
+
+    let now = Instant::now_coarse();
+    local_metrics.retain(|_, metric| {
+        metric.flush();
+        now.saturating_duration_since(metric.last_updated_at)
+            <= READ_POOL_TASK_METRICS_IDLE_DURATION
+    });
+    local_metrics.shrink_to_fit();
 }
 
 impl ReadPool {
@@ -215,9 +444,45 @@ impl ReadPoolHandle {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        if let Some(recorder) = poll_cpu_recorder {
+        self.spawn_with_poll_cpu_recorder_and_metrics(f, priority, task_id, poll_cpu_recorder, None)
+    }
+
+    /// Spawns a read-pool task and records per-keyspace task metrics.
+    pub fn spawn_with_metrics<F>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        task_id: u64,
+        task_metrics: ReadPoolTaskMetricsContext,
+    ) -> Result<(), ReadPoolError>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.spawn_with_poll_cpu_recorder_and_metrics(
+            f,
+            priority,
+            task_id,
+            None,
+            Some(task_metrics),
+        )
+    }
+
+    /// Spawns a read-pool task with both poll CPU recording and per-keyspace
+    /// task metrics.
+    pub fn spawn_with_poll_cpu_recorder_and_metrics<F>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        task_id: u64,
+        poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
+        task_metrics: Option<ReadPoolTaskMetricsContext>,
+    ) -> Result<(), ReadPoolError>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        if poll_cpu_recorder.is_some() || task_metrics.is_some() {
             self.spawn_inner(
-                ObserveReadPoolTaskFuture::new(f, Some(recorder)),
+                ObserveReadPoolTaskFuture::new(f, poll_cpu_recorder, task_metrics),
                 priority,
                 task_id,
             )
@@ -321,6 +586,50 @@ impl ReadPoolHandle {
         self.spawn_handle_with_poll_cpu_recorder(f, priority, task_id, None)
     }
 
+    /// Spawns a read-pool task with a result handle and per-keyspace task
+    /// metrics.
+    pub fn spawn_handle_with_metrics<F, T>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        task_id: u64,
+        task_metrics: ReadPoolTaskMetricsContext,
+    ) -> impl Future<Output = Result<T, ReadPoolError>>
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.spawn_handle_with_poll_cpu_recorder_and_metrics(
+            f,
+            priority,
+            task_id,
+            None,
+            Some(task_metrics),
+        )
+    }
+
+    /// Spawns a read-pool task with a result handle and optional per-keyspace
+    /// task metrics.
+    pub fn spawn_handle_with_optional_metrics<F, T>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        task_id: u64,
+        task_metrics: Option<ReadPoolTaskMetricsContext>,
+    ) -> impl Future<Output = Result<T, ReadPoolError>>
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.spawn_handle_with_poll_cpu_recorder_and_metrics(
+            f,
+            priority,
+            task_id,
+            None,
+            task_metrics,
+        )
+    }
+
     pub fn spawn_handle_with_poll_cpu_recorder<F, T>(
         &self,
         f: F,
@@ -332,8 +641,31 @@ impl ReadPoolHandle {
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
+        self.spawn_handle_with_poll_cpu_recorder_and_metrics(
+            f,
+            priority,
+            task_id,
+            poll_cpu_recorder,
+            None,
+        )
+    }
+
+    /// Spawns a result-bearing read-pool task with poll CPU recording and
+    /// per-keyspace metrics.
+    pub fn spawn_handle_with_poll_cpu_recorder_and_metrics<F, T>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        task_id: u64,
+        poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
+        task_metrics: Option<ReadPoolTaskMetricsContext>,
+    ) -> impl Future<Output = Result<T, ReadPoolError>>
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
         let (tx, rx) = oneshot::channel::<T>();
-        let res = self.spawn_with_poll_cpu_recorder(
+        let res = self.spawn_with_poll_cpu_recorder_and_metrics(
             async move {
                 let res = f.await;
                 let _ = tx.send(res);
@@ -341,6 +673,7 @@ impl ReadPoolHandle {
             priority,
             task_id,
             poll_cpu_recorder,
+            task_metrics,
         );
         async move {
             res?;
@@ -873,6 +1206,51 @@ mod metrics {
             &["name"]
         )
         .unwrap();
+        pub static ref READ_POOL_TASK_CPU_TIME_HISTOGRAM: HistogramVec = register_histogram_vec!(
+            "tikv_readpool_task_cpu_time_seconds",
+            "Bucketed histogram of read-pool task CPU time by keyspace",
+            &["type", "keyspace_id"],
+            exponential_buckets(1e-6, 2.0, 28).unwrap()
+        )
+        .unwrap();
+        pub static ref READ_POOL_TASK_WALL_TIME_HISTOGRAM: HistogramVec = register_histogram_vec!(
+            "tikv_readpool_task_wall_time_seconds",
+            "Bucketed histogram of read-pool task wall time by keyspace",
+            &["type", "keyspace_id"],
+            exponential_buckets(1e-6, 2.0, 28).unwrap()
+        )
+        .unwrap();
+        pub static ref READ_POOL_TASK_WAIT_TIME_HISTOGRAM: HistogramVec = register_histogram_vec!(
+            "tikv_readpool_task_wait_time_seconds",
+            "Bucketed histogram of read-pool task wait time by keyspace",
+            &["type", "keyspace_id"],
+            exponential_buckets(1e-6, 2.0, 28).unwrap()
+        )
+        .unwrap();
+        pub static ref READ_POOL_TASK_SLICE_CPU_TIME_HISTOGRAM: HistogramVec =
+            register_histogram_vec!(
+                "tikv_readpool_task_slice_cpu_time_seconds",
+                "Bucketed histogram of read-pool task slice CPU time by keyspace",
+                &["type", "keyspace_id"],
+                exponential_buckets(1e-6, 2.0, 28).unwrap()
+            )
+            .unwrap();
+        pub static ref READ_POOL_TASK_SLICE_WALL_TIME_HISTOGRAM: HistogramVec =
+            register_histogram_vec!(
+                "tikv_readpool_task_slice_wall_time_seconds",
+                "Bucketed histogram of read-pool task slice wall time by keyspace",
+                &["type", "keyspace_id"],
+                exponential_buckets(1e-6, 2.0, 28).unwrap()
+            )
+            .unwrap();
+        pub static ref READ_POOL_TASK_SLICE_WAIT_TIME_HISTOGRAM: HistogramVec =
+            register_histogram_vec!(
+                "tikv_readpool_task_slice_wait_time_seconds",
+                "Bucketed histogram of read-pool task slice wait time by keyspace",
+                &["type", "keyspace_id"],
+                exponential_buckets(1e-6, 2.0, 28).unwrap()
+            )
+            .unwrap();
     }
 }
 
@@ -1021,6 +1399,7 @@ mod tests {
                 }
             },
             Some(recorder_trait),
+            None,
         ));
 
         assert!(recorder.observed_nanos.load(Ordering::SeqCst) > 0);
