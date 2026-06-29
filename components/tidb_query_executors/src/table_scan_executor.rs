@@ -50,13 +50,20 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         key_ranges: Vec<KeyRange>,
         snap: Option<SnapAccess>,
         scan_limiter: Option<Arc<dyn ScanLimiter>>,
+        allow_columnar_scanner: bool,
     ) -> Result<Self> {
-        let columnar_scanner = build_columnar_scanner(
-            snap.as_ref(),
-            &key_ranges,
-            &table_scan,
-            storage.get_read_ts(),
-        )?;
+        // Byte-budget paging relies on row-store scanned range and byte
+        // accounting. CSE columnar scans use different batch boundaries.
+        let columnar_scanner = if allow_columnar_scanner {
+            build_columnar_scanner(
+                snap.as_ref(),
+                &key_ranges,
+                &table_scan,
+                storage.get_read_ts(),
+            )?
+        } else {
+            None
+        };
 
         let columns_info = table_scan.take_columns();
         let primary_column_ids = table_scan.get_primary_column_ids().to_vec();
@@ -760,6 +767,7 @@ mod tests {
             ranges,
             None,
             None,
+            true,
         )
         .unwrap();
 
@@ -842,6 +850,7 @@ mod tests {
             vec![helper.whole_table_range()],
             None,
             None,
+            true,
         )
         .unwrap()
         .collect_summary(1);
@@ -984,6 +993,7 @@ mod tests {
                 ],
                 None,
                 None,
+                true,
             )
             .unwrap();
 
@@ -1090,6 +1100,7 @@ mod tests {
                 ],
                 None,
                 None,
+                true,
             )
             .unwrap();
 
@@ -1137,6 +1148,7 @@ mod tests {
                 ],
                 None,
                 None,
+                true,
             )
             .unwrap();
 
@@ -1178,6 +1190,7 @@ mod tests {
                 ],
                 None,
                 None,
+                true,
             )
             .unwrap();
 
@@ -1216,6 +1229,7 @@ mod tests {
                 vec![key_range_point[1].clone(), key_range_point[2].clone()],
                 None,
                 None,
+                true,
             )
             .unwrap();
 
@@ -1236,6 +1250,7 @@ mod tests {
                 vec![key_range_point[2].clone(), key_range_point[0].clone()],
                 None,
                 None,
+                true,
             )
             .unwrap();
 
@@ -1269,6 +1284,7 @@ mod tests {
                 vec![key_range_point[1].clone()],
                 None,
                 None,
+                true,
             )
             .unwrap();
 
@@ -1318,6 +1334,7 @@ mod tests {
             vec![key_range],
             None,
             None,
+            true,
         )
         .unwrap();
 
@@ -1426,6 +1443,7 @@ mod tests {
             vec![key_range],
             None,
             None,
+            true,
         )
         .unwrap();
 
@@ -1606,6 +1624,7 @@ mod tests {
             vec![key_range],
             None,
             None,
+            true,
         )
         .unwrap();
 
