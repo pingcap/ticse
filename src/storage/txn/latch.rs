@@ -227,10 +227,6 @@ impl TxnFileLatchTarget {
             TxnFileLatchTarget::Missing { .. } => false,
         }
     }
-
-    pub fn is_txn_file_command(&self) -> bool {
-        true
-    }
 }
 
 /// Latches which are used for concurrency control in the scheduler.

@@ -16,10 +16,10 @@ use kvenginepb::TxnFileRef;
 use kvproto::{
     errorpb,
     kvrpcpb::{CommandPri, WriteConflictReason},
-    metapb,
 };
 use log_wrappers::Value as LogValue;
 use protobuf::Message;
+use raftstore::coprocessor::{RegionInfoAccessor, RegionInfoProvider};
 use tikv_kv::{Snapshot, TxnFileWriteData, WriteData};
 use tikv_util::Either;
 use txn_types::{Key, LockType, TimeStamp, Write, WriteType};
@@ -92,6 +92,24 @@ enum TxnFileLockCompare {
     Mismatch,
 }
 
+#[derive(Clone)]
+pub(crate) struct TxnFileCommandContext {
+    region_info_accessor: Option<RegionInfoAccessor>,
+    max_txn_file_locks_per_region: usize,
+}
+
+impl TxnFileCommandContext {
+    pub(crate) fn new(
+        region_info_accessor: Option<RegionInfoAccessor>,
+        max_txn_file_locks_per_region: usize,
+    ) -> Self {
+        Self {
+            region_info_accessor,
+            max_txn_file_locks_per_region,
+        }
+    }
+}
+
 pub struct TxnFileCommand {
     start_ts: u64,
     txn_file_lock: Option<TxnFileLockSnapshot>,
@@ -99,7 +117,7 @@ pub struct TxnFileCommand {
     pub lock_prefix: Option<txn_types::Lock>,
     pub inner_cmd: Option<Box<Command>>,
 
-    max_txn_file_locks_per_region: usize,
+    context: TxnFileCommandContext,
 }
 
 impl TxnFileCommand {
@@ -109,7 +127,7 @@ impl TxnFileCommand {
         inner_cmd: Command,
         start_ts: u64,
         txn_file_lock: Option<TxnFileLockSnapshot>,
-        max_txn_file_locks_per_region: usize,
+        context: TxnFileCommandContext,
     ) -> Command {
         let lock_prefix = if txn_file_lock
             .as_ref()
@@ -137,7 +155,7 @@ impl TxnFileCommand {
             start_ts,
             lock_prefix,
             txn_file_lock,
-            max_txn_file_locks_per_region,
+            context,
         })
     }
 
@@ -284,7 +302,7 @@ impl TxnFileCommand {
         cmd: Command,
         snapshot: S,
         txn_chunk_manager: TxnChunkManager,
-        max_txn_file_locks_per_region: usize,
+        context: TxnFileCommandContext,
     ) -> Result<Command> {
         let snap = snapshot.get_kvengine_snap().unwrap();
         let start_ts = Self::command_start_ts(&cmd);
@@ -307,12 +325,7 @@ impl TxnFileCommand {
         } else {
             Self::build_txn_file_lock_snapshot(snap, start_ts, Self::command_user_meta(&cmd))
         };
-        Ok(Self::new(
-            cmd,
-            start_ts,
-            txn_file_lock,
-            max_txn_file_locks_per_region,
-        ))
+        Ok(Self::new(cmd, start_ts, txn_file_lock, context))
     }
 
     fn build_txn_file_lock_snapshot(
@@ -412,7 +425,7 @@ impl TxnFileCommand {
         {
             return TxnFileLockCompare::Mismatch;
         }
-        if lhs_file.shard_ver() != rhs_file.shard_ver() {
+        if lhs.txn_file_ref.shard_ver != rhs.txn_file_ref.shard_ver {
             return TxnFileLockCompare::ShardVersionMismatch;
         }
         if lhs_file.chunk_ids() == rhs_file.chunk_ids()
@@ -426,18 +439,42 @@ impl TxnFileCommand {
         }
     }
 
-    fn stale_command_region_error() -> Error {
+    fn stale_command_region_error(start_ts: u64) -> Error {
         let mut err = errorpb::Error::default();
+        err.set_message(format!(
+            "txn-file command observed stale lock metadata for start_ts {}",
+            start_ts
+        ));
         err.set_stale_command(errorpb::StaleCommand::default());
         kv::Error::from(kv::ErrorInner::Request(err)).into()
     }
 
-    fn epoch_not_match_region_error() -> Error {
+    fn epoch_not_match_region_error(&self, region_id: u64) -> Error {
         let mut err = errorpb::Error::default();
         let mut epoch_not_match = errorpb::EpochNotMatch::default();
-        let mut region = metapb::Region::default();
-        region.set_id(1);
-        epoch_not_match.mut_current_regions().push(region);
+        let current_region = self
+            .context
+            .region_info_accessor
+            .as_ref()
+            .and_then(|accessor| {
+                accessor
+                    .find_region_by_id(region_id)
+                    .map(|info| info.region)
+            });
+        if let Some(region) = current_region {
+            err.set_message(format!(
+                "txn-file lock region version changed for start_ts {} in region {}; current is {}",
+                self.start_ts,
+                region.get_id(),
+                region.get_region_epoch().get_version(),
+            ));
+            epoch_not_match.mut_current_regions().push(region);
+        } else {
+            err.set_message(format!(
+                "txn-file lock region version changed for start_ts {} in region {}",
+                self.start_ts, region_id
+            ));
+        }
         err.set_epoch_not_match(epoch_not_match);
         kv::Error::from(kv::ErrorInner::Request(err)).into()
     }
@@ -474,8 +511,10 @@ impl TxnFileCommand {
                 }
                 Ok(())
             }
-            TxnFileLockCompare::ShardVersionMismatch => Err(Self::epoch_not_match_region_error()),
-            TxnFileLockCompare::Mismatch => Err(Self::stale_command_region_error()),
+            TxnFileLockCompare::ShardVersionMismatch => {
+                Err(self.epoch_not_match_region_error(cmd.ctx().get_region_id()))
+            }
+            TxnFileLockCompare::Mismatch => Err(Self::stale_command_region_error(self.start_ts)),
         }
     }
 
@@ -635,7 +674,7 @@ impl TxnFileCommand {
                     self.txn_file().start_ts(),
                     self.txn_file().id().shard_id,
                     snap_access.get_lock_txn_files(),
-                    self.max_txn_file_locks_per_region,
+                    self.context.max_txn_file_locks_per_region,
                 ) {
                     return Err(err.into());
                 }
@@ -737,7 +776,7 @@ impl TxnFileCommand {
                     self.txn_file().start_ts(),
                     self.txn_file().id().shard_id,
                     snap_access.get_lock_txn_files(),
-                    self.max_txn_file_locks_per_region,
+                    self.context.max_txn_file_locks_per_region,
                 ) {
                     return Err(err.into());
                 }
@@ -1427,7 +1466,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
                     false,
                     "missing txn-file lock must not emit txn-file metadata"
                 );
-                return Err(Self::stale_command_region_error());
+                return Err(Self::stale_command_region_error(self.start_ts));
             };
             write_data.txn_file = Some(TxnFileWriteData {
                 txn_file_ref: lock.txn_file_ref.clone(),
@@ -1471,70 +1510,6 @@ impl std::fmt::Debug for TxnFileCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self)
     }
-}
-
-#[cfg(feature = "testexport")]
-pub fn assert_txn_file_stale_lock_metadata_detection_cases() {
-    fn make_snapshot(
-        start_ts: u64,
-        shard_id: u64,
-        shard_ver: u64,
-        lock_prefix: Vec<u8>,
-    ) -> TxnFileLockSnapshot {
-        let txn_ctx = TxnCtx::new(
-            bytes::Bytes::new(),
-            lock_prefix.into(),
-            0,
-            InnerKey::from_inner_buf(b""),
-            InnerKey::from_inner_buf(kvengine::GLOBAL_SHARD_END_KEY),
-        );
-        let txn_file = TxnFile::new(
-            TxnFileId::new(shard_id, shard_ver, start_ts),
-            vec![],
-            txn_ctx,
-        )
-        .unwrap();
-        let mut txn_file_ref = TxnFileRef::new();
-        txn_file_ref.set_start_ts(txn_file.start_ts());
-        txn_file_ref.set_shard_ver(txn_file.shard_ver());
-        txn_file_ref.set_inner_lower_bound(txn_file.lower_bound().to_vec());
-        txn_file_ref.set_inner_upper_bound(txn_file.upper_bound().to_vec());
-        txn_file_ref.set_lock_val_prefix(txn_file.get_lock_val_prefix().to_vec());
-        TxnFileLockSnapshot {
-            txn_file_ref,
-            txn_file,
-        }
-    }
-
-    let base = make_snapshot(42, 1, 1, vec![1]);
-    let different_prefix = make_snapshot(42, 1, 1, vec![2]);
-    let different_shard_id = make_snapshot(42, 2, 1, vec![1]);
-    let different_shard_ver = make_snapshot(42, 1, 2, vec![1]);
-
-    assert_eq!(
-        TxnFileCommand::compare_optional_txn_file_lock(None, None),
-        TxnFileLockCompare::Same
-    );
-    assert_eq!(
-        TxnFileCommand::compare_optional_txn_file_lock(None, Some(&base)),
-        TxnFileLockCompare::Mismatch
-    );
-    assert_eq!(
-        TxnFileCommand::compare_optional_txn_file_lock(Some(&base), None),
-        TxnFileLockCompare::Mismatch
-    );
-    assert_eq!(
-        TxnFileCommand::compare_optional_txn_file_lock(Some(&base), Some(&different_prefix)),
-        TxnFileLockCompare::Mismatch
-    );
-    assert_eq!(
-        TxnFileCommand::compare_optional_txn_file_lock(Some(&base), Some(&different_shard_id)),
-        TxnFileLockCompare::Mismatch
-    );
-    assert_eq!(
-        TxnFileCommand::compare_optional_txn_file_lock(Some(&base), Some(&different_shard_ver)),
-        TxnFileLockCompare::ShardVersionMismatch
-    );
 }
 
 pub(crate) fn command_chunks_to_load(cmd: &Command) -> &[u64] {
@@ -1900,6 +1875,9 @@ mod tests {
         test_engine::{ApplyTask, TestEngine, new_test_engine},
     };
     use kvenginepb::TxnFileRefs;
+    use kvproto::metapb;
+    use raft::StateRole;
+    use raftstore::coprocessor::RegionInfo;
     use tikv_util::{deadline::Deadline, mpsc};
 
     use super::*;
@@ -2045,10 +2023,10 @@ mod tests {
                 txn_file_ref,
                 txn_file,
             }),
+            context: TxnFileCommandContext::new(None, usize::MAX),
             modified: false,
             lock_prefix: None,
             inner_cmd: None,
-            max_txn_file_locks_per_region: usize::MAX,
         }
     }
 
@@ -2056,16 +2034,18 @@ mod tests {
         TxnFileCommand {
             start_ts,
             txn_file_lock: None,
+            context: TxnFileCommandContext::new(None, usize::MAX),
             modified: false,
             lock_prefix: None,
             inner_cmd: None,
-            max_txn_file_locks_per_region: usize::MAX,
         }
     }
 
     fn test_rollback_command(start_ts: u64) -> Command {
+        let mut ctx = kvproto::kvrpcpb::Context::default();
+        ctx.set_region_id(1);
         Command::Rollback(Rollback {
-            ctx: Default::default(),
+            ctx,
             deadline: Deadline::from_now(
                 crate::storage::txn::scheduler::DEFAULT_EXECUTION_DURATION_LIMIT,
             ),
@@ -2078,6 +2058,8 @@ mod tests {
     #[derive(Debug)]
     enum ExpectedRegionError {
         StaleCommand,
+        EpochNotMatch { current_region_id: u64 },
+        EpochNotMatchWithoutCurrentRegion,
     }
 
     fn assert_region_error(err: Error, expected: ExpectedRegionError) {
@@ -2095,8 +2077,109 @@ mod tests {
                     "region_err: {:?}",
                     region_err
                 );
+                assert!(
+                    region_err
+                        .get_message()
+                        .contains("txn-file command observed stale lock metadata"),
+                    "region_err: {:?}",
+                    region_err
+                );
+            }
+            ExpectedRegionError::EpochNotMatch { current_region_id } => {
+                assert!(
+                    region_err.has_epoch_not_match(),
+                    "region_err: {:?}",
+                    region_err
+                );
+                let current_regions = region_err.get_epoch_not_match().get_current_regions();
+                assert_eq!(current_regions.len(), 1, "region_err: {:?}", region_err);
+                assert_eq!(current_regions[0].get_id(), current_region_id);
+            }
+            ExpectedRegionError::EpochNotMatchWithoutCurrentRegion => {
+                assert!(
+                    region_err.has_epoch_not_match(),
+                    "region_err: {:?}",
+                    region_err
+                );
+                assert!(
+                    region_err
+                        .get_epoch_not_match()
+                        .get_current_regions()
+                        .is_empty(),
+                    "region_err: {:?}",
+                    region_err
+                );
+                assert!(
+                    region_err.get_message().contains("has no current region"),
+                    "region_err: {:?}",
+                    region_err
+                );
             }
         }
+    }
+
+    #[test]
+    fn test_txn_file_stale_lock_metadata_detection_cases() {
+        fn make_snapshot(
+            start_ts: u64,
+            shard_id: u64,
+            shard_ver: u64,
+            lock_prefix: Vec<u8>,
+        ) -> TxnFileLockSnapshot {
+            let txn_ctx = TxnCtx::new(
+                Bytes::new(),
+                lock_prefix.into(),
+                0,
+                InnerKey::from_inner_buf(b""),
+                InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+            );
+            let txn_file = TxnFile::new(
+                TxnFileId::new(shard_id, shard_ver, start_ts),
+                vec![],
+                txn_ctx,
+            )
+            .unwrap();
+            let mut txn_file_ref = TxnFileRef::new();
+            txn_file_ref.set_start_ts(txn_file.start_ts());
+            txn_file_ref.set_shard_ver(txn_file.shard_ver());
+            txn_file_ref.set_inner_lower_bound(txn_file.lower_bound().to_vec());
+            txn_file_ref.set_inner_upper_bound(txn_file.upper_bound().to_vec());
+            txn_file_ref.set_lock_val_prefix(txn_file.get_lock_val_prefix().to_vec());
+            TxnFileLockSnapshot {
+                txn_file_ref,
+                txn_file,
+            }
+        }
+
+        let base = make_snapshot(42, 1, 1, vec![1]);
+        let different_prefix = make_snapshot(42, 1, 1, vec![2]);
+        let different_shard_id = make_snapshot(42, 2, 1, vec![1]);
+        let different_shard_ver = make_snapshot(42, 1, 2, vec![1]);
+
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_lock(None, None),
+            TxnFileLockCompare::Same
+        );
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_lock(None, Some(&base)),
+            TxnFileLockCompare::Mismatch
+        );
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_lock(Some(&base), None),
+            TxnFileLockCompare::Mismatch
+        );
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_lock(Some(&base), Some(&different_prefix)),
+            TxnFileLockCompare::Mismatch
+        );
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_lock(Some(&base), Some(&different_shard_id)),
+            TxnFileLockCompare::Mismatch
+        );
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_lock(Some(&base), Some(&different_shard_ver)),
+            TxnFileLockCompare::ShardVersionMismatch
+        );
     }
 
     #[test]
@@ -2217,6 +2300,16 @@ mod tests {
         ));
         assert_eq!(
             TxnFileCommand::compare_optional_txn_file_lock(Some(&base), Some(&different_shard_ver)),
+            TxnFileLockCompare::ShardVersionMismatch
+        );
+
+        let mut different_ref_shard_ver = base.clone();
+        different_ref_shard_ver.txn_file_ref.set_shard_ver(2);
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_lock(
+                Some(&base),
+                Some(&different_ref_shard_ver)
+            ),
             TxnFileLockCompare::ShardVersionMismatch
         );
     }
@@ -2354,6 +2447,52 @@ mod tests {
                 Some(&txn_file_lock_snapshot(different_shard_ver)),
             ),
             TxnFileLockCompare::ShardVersionMismatch,
+        );
+
+        let mut current_region = metapb::Region::default();
+        current_region.set_id(1);
+        current_region.mut_region_epoch().set_version(1);
+        let region_info_accessor =
+            RegionInfoAccessor::new_with_regions_for_test(vec![RegionInfo::new(
+                current_region,
+                StateRole::Leader,
+                0,
+            )]);
+        let stale_shard_version_lock = build_test_txn_file_with_id(
+            &engine,
+            TxnFileId::new(1, 2, start_ts),
+            &[(10, 20)],
+            make_test_lock_prefix(engine.key_builder().i_to_outer_key(10), start_ts, 43),
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        );
+        let mut stale_shard_version = new_test_txn_file_command(stale_shard_version_lock);
+        stale_shard_version.context =
+            TxnFileCommandContext::new(Some(region_info_accessor), usize::MAX);
+        assert_region_error(
+            stale_shard_version
+                .validate_and_refresh_non_prewrite_lock(&snap_with_lock, &cmd)
+                .unwrap_err(),
+            ExpectedRegionError::EpochNotMatch {
+                current_region_id: 1,
+            },
+        );
+
+        let stale_shard_version_lock_without_region = build_test_txn_file_with_id(
+            &engine,
+            TxnFileId::new(1, 2, start_ts),
+            &[(10, 20)],
+            make_test_lock_prefix(engine.key_builder().i_to_outer_key(10), start_ts, 43),
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        );
+        let mut stale_shard_version_without_region =
+            new_test_txn_file_command(stale_shard_version_lock_without_region);
+        assert_region_error(
+            stale_shard_version_without_region
+                .validate_and_refresh_non_prewrite_lock(&snap_with_lock, &cmd)
+                .unwrap_err(),
+            ExpectedRegionError::EpochNotMatchWithoutCurrentRegion,
         );
     }
 

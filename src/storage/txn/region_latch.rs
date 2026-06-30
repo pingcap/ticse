@@ -7,7 +7,10 @@ use dashmap::DashMap;
 use parking_lot::{Mutex, MutexGuard};
 use tikv_util::deadline::Deadline;
 
-use crate::storage::txn::{Lock, latch::Latch};
+use crate::storage::txn::{
+    Lock,
+    latch::{Latch, TxnFileLatchTarget},
+};
 
 #[derive(Debug)]
 pub struct WakeupTask {
@@ -169,8 +172,7 @@ struct RegionTxnLatch {
 #[derive(Debug)]
 struct TxnFileLatch {
     start_ts: u64,
-    txn_file_latch: Option<crate::storage::txn::latch::TxnFileLatchTarget>, /* `None` for normal
-                                                                             * task. */
+    txn_file_latch: Option<TxnFileLatchTarget>, // `None` for normal task.
     cid: u64,
     deadline: Option<Deadline>,
 }

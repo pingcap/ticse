@@ -2665,11 +2665,6 @@ mod tests {
                 "start_ts changed",
             ),
             (
-                "shard_ver",
-                new_clone_with_ref_test_ref(3, 2, vec![1, 2, 3]),
-                "shard_ver changed",
-            ),
-            (
                 "chunk_ids",
                 new_clone_with_ref_test_ref(3, 1, vec![2, 1, 3]),
                 "chunk_ids changed",
@@ -2681,6 +2676,19 @@ mod tests {
             let err = txn_file.clone_with_ref(&txn_file_ref).unwrap_err();
             assert!(err.to_string().contains(expected_err), "{}: {}", case, err);
         }
+    }
+
+    #[test]
+    fn test_txn_file_clone_with_ref_allows_shard_version_change() {
+        let txn_file = new_clone_with_ref_test_txn_file();
+        let txn_file_ref = new_clone_with_ref_test_ref(3, 2, vec![1, 2, 3]);
+
+        let cloned = txn_file.clone_with_ref(&txn_file_ref).unwrap();
+
+        assert_eq!(cloned.id().shard_id, txn_file.id().shard_id);
+        assert_eq!(cloned.shard_ver(), 2);
+        assert_eq!(cloned.start_ts(), txn_file.start_ts());
+        assert_eq!(cloned.chunk_ids(), txn_file.chunk_ids());
     }
 
     #[derive(Debug)]
