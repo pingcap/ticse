@@ -79,37 +79,37 @@ Therefore the issue is real.
 Change `TxnFileCommand` to store the build-time txn-file lock as a single optional value. A small wrapper is preferred over `Option<(TxnFileRef, TxnFile)>` because it names the invariant that the reference and loaded file are one consistent snapshot observation.
 
 ```rust
-struct TxnFileLockSnapshot {
+struct TxnFileSnapshot {
     txn_file_ref: TxnFileRef,
     txn_file: TxnFile,
 }
 
 pub struct TxnFileCommand {
     start_ts: u64,
-    txn_file_lock: Option<TxnFileLockSnapshot>,
+    txn_file_snapshot: Option<TxnFileSnapshot>,
     // existing command fields...
 }
 ```
 
 The meaning is:
 
-- `Some(lock)`: snapshot A observed a txn-file lock, or a prewrite request built a new txn-file lock.
+- `Some(snapshot)`: snapshot A observed a txn-file lock, or a prewrite request built a new txn-file lock.
 - `None`: snapshot A did not observe the txn-file lock for a non-prewrite txn-file command.
 
-Keeping the pair inside one wrapper removes impossible states such as `Some(TxnFileRef)` with `None` `TxnFile`, and makes stale validation a comparison between two optional lock snapshots.
+Keeping the pair inside one wrapper removes impossible states such as `Some(TxnFileRef)` with `None` `TxnFile`, and makes stale validation a comparison between two optional txn-file snapshots.
 
-`TxnFileCommand` must keep a stable `start_ts` independent of `txn_file_lock`. `CommandExt::ts()`, logging, metrics, latch metadata, process-time lookups, and user-meta construction must read this field instead of `txn_file_ref.start_ts`, because missing-lock commands no longer have a build-time `TxnFileRef`.
+`TxnFileCommand` must keep a stable `start_ts` independent of `txn_file_snapshot`. `CommandExt::ts()`, logging, metrics, latch metadata, process-time lookups, and user-meta construction must read this field instead of `txn_file_ref.start_ts`, because missing-lock commands no longer have a build-time `TxnFileRef`.
 
-For prewrite builders, continue to construct a new `TxnFileRef` from the request chunks and region bounds, load the prepared chunks, and store `Some(TxnFileLockSnapshot { ... })`. This preserves the existing creation/merge path.
+For prewrite builders, continue to construct a new `TxnFileRef` from the request chunks and region bounds, load the prepared chunks, and store `Some(TxnFileSnapshot { ... })`. This preserves the existing creation/merge path.
 
-For non-prewrite builders, replace `build_txn_file_ref_from_region` with a helper that returns `Option<TxnFileLockSnapshot>`:
+For non-prewrite builders, replace `build_txn_file_ref_from_region` with a helper that returns `Option<TxnFileSnapshot>`:
 
 ```rust
-fn build_txn_file_lock_snapshot(
+fn build_txn_file_snapshot(
     snap: &SnapAccess,
     start_ts: u64,
     user_meta: Option<UserMeta>,
-) -> Option<TxnFileLockSnapshot> {
+) -> Option<TxnFileSnapshot> {
     let txn_file = snap.get_lock_txn_file(start_ts)?;
 
     let mut txn_file_ref = TxnFileRef::new();
@@ -123,7 +123,7 @@ fn build_txn_file_lock_snapshot(
         txn_file_ref.set_user_meta(user_meta.to_array().to_vec());
     }
 
-    Some(TxnFileLockSnapshot { txn_file_ref, txn_file })
+    Some(TxnFileSnapshot { txn_file_ref, txn_file })
 }
 ```
 
@@ -137,7 +137,7 @@ When the helper returns `None`, the command must carry no synthetic `TxnFileRef`
 
 For these commands:
 
-- `txn_file_lock` remains `Some` after building from request chunks.
+- `txn_file_snapshot` remains `Some` after building from request chunks.
 - Existing `process_prewrite` / `process_pessimistic_prewrite` logic remains authoritative.
 - Existing `try_merge_txn_file_locks` behavior remains unchanged, including use of an existing lock prefix when a same-transaction lock is merged.
 - Existing duplicate prewrite, region-merge, and `storage.max-txn-file-locks-per-region` handling remains unchanged.
@@ -145,26 +145,26 @@ For these commands:
 
 Prewrite continues to be the only path that may create or merge live txn-file lock coverage without returning `StaleCommand` for build/process differences.
 
-### 3. Validate build-time lock state against process-time lock state
+### 3. Validate build-time txn-file snapshot against process-time txn-file snapshot
 
-At the beginning of `TxnFileCommand::process_write`, after taking the process snapshot but before command-specific logic and before `self.modified` can generate `WriteData`, non-prewrite txn-file commands build the process-time lock snapshot from `snap.get_lock_txn_file(self.start_ts)` and compare it with the build-time optional lock snapshot:
+At the beginning of `TxnFileCommand::process_write`, after taking the process snapshot but before command-specific logic and before `self.modified` can generate `WriteData`, non-prewrite txn-file commands build the process-time txn-file snapshot from `snap.get_lock_txn_file(self.start_ts)` and compare it with the build-time optional txn-file snapshot:
 
 ```text
-build-time lock:   self.txn_file_lock.as_ref()
-process-time lock: current_txn_file_lock_snapshot(snap, self.start_ts).as_ref()
+build-time snapshot:   self.txn_file_snapshot.as_ref()
+process-time snapshot: current_txn_file_snapshot(snap, self.start_ts).as_ref()
 ```
 
-If the two optional lock snapshots are not equal, classify the mismatch before returning. A shard-version mismatch means the command was built against stale shard metadata, so return `EpochNotMatch`; other lock-state mismatches return `StaleCommand`:
+If the two optional txn-file snapshots are not equal, classify the mismatch before returning. A shard-version mismatch means the command was built against stale shard metadata, so return `EpochNotMatch`; other lock-state mismatches return `StaleCommand`:
 
 ```rust
-match compare_optional_txn_file_lock(self.txn_file_lock.as_ref(), current_lock.as_ref()) {
-    TxnFileLockCompare::Same => {}
-    TxnFileLockCompare::ShardVersionMismatch => return Err(epoch_not_match_region_error()),
-    TxnFileLockCompare::Mismatch => return Err(stale_command_region_error()),
+match compare_optional_txn_file_snapshot(self.txn_file_snapshot.as_ref(), current_snapshot.as_ref()) {
+    TxnFileSnapshotCompare::Same => {}
+    TxnFileSnapshotCompare::ShardVersionMismatch => return Err(epoch_not_match_region_error()),
+    TxnFileSnapshotCompare::Mismatch => return Err(stale_command_region_error()),
 }
 ```
 
-This avoids separate command logic for `None` vs `Some` and `Some` vs `None`; both are simply optional-value inequality. When both sides are `None`, equality succeeds and the command continues with existing missing-lock behavior. In that case the command must not emit `WriteData.txn_file`, because there is no live txn-file reference to persist.
+This avoids separate command logic for `None` vs `Some` and `Some` vs `None`; both are simply optional-snapshot inequality. When both sides are `None`, equality succeeds and the command continues with existing missing-lock behavior. In that case the command must not emit `WriteData.txn_file`, because there is no live txn-file reference to persist.
 
 This check must run for:
 
@@ -180,11 +180,11 @@ It must not run for:
 - `Prewrite`
 - `PrewritePessimistic`
 
-After equality passes for `Some(lock)` on both sides, refresh `self.txn_file_lock` from the process snapshot before executing command-specific logic. This keeps persistence based on snapshot B while proving the build-time latch coverage was still valid. Existing methods that currently read or mutate `self.txn_file_ref` and `self.txn_file` should read or mutate the refreshed `TxnFileLockSnapshot` instead.
+After equality passes for `Some(snapshot)` on both sides, refresh `self.txn_file_snapshot` from the process snapshot before executing command-specific logic. This keeps persistence based on snapshot B while proving the build-time latch coverage was still valid. Existing methods that currently read or mutate `self.txn_file_ref` and `self.txn_file` should read or mutate the refreshed `TxnFileSnapshot` instead.
 
 ### 4. Define equality using txn-file lock identity and current metadata
 
-Two `TxnFileLockSnapshot` values are equal when all of the following match:
+Two `TxnFileSnapshot` values are equal when all of the following match:
 
 - `start_ts`
 - `TxnFileId.shard_id`
@@ -210,7 +210,7 @@ The equality helper should be allocation-light:
 
 `TaskContext::new` requires every write command to produce a write lock. Today `TxnFileCommand::gen_lock` achieves that by setting `Lock.txn_file = Some(self.txn_file.clone())`.
 
-After `TxnFileCommand::txn_file_lock` becomes optional, a missing-lock command must not accidentally become a read/no-op latch. The implementation should keep a txn-file write-latch marker for missing-lock commands while keeping persistence metadata as `None`.
+After `TxnFileCommand::txn_file_snapshot` becomes optional, a missing-lock command must not accidentally become a read/no-op latch. The implementation should keep a txn-file write-latch marker for missing-lock commands while keeping persistence metadata as `None`.
 
 Use a scheduler-only latch target instead of fabricating a dummy `TxnFile`:
 
@@ -242,17 +242,17 @@ pub struct Lock {
 
 The behavior is:
 
-- `TxnFileCommand::txn_file_lock: Option<TxnFileLockSnapshot>` remains the build-time observed lock and persistence/process comparison input.
+- `TxnFileCommand::txn_file_snapshot: Option<TxnFileSnapshot>` remains the build-time observed lock and persistence/process comparison input.
 - `TxnFileCommand::gen_lock` uses:
-  - `Some(TxnFileLatchTarget::Present(lock.txn_file.clone()))` when `self.txn_file_lock` is `Some(lock)`;
-  - `Some(TxnFileLatchTarget::Missing { start_ts: self.start_ts })` when `self.txn_file_lock` is `None`.
+- `Some(TxnFileLatchTarget::Present(snapshot.txn_file.clone()))` when `self.txn_file_snapshot` is `Some(snapshot)`;
+  - `Some(TxnFileLatchTarget::Missing { start_ts: self.start_ts })` when `self.txn_file_snapshot` is `None`.
 - `Lock::is_write_lock()` treats `txn_file_latch.is_some()` as a write lock.
 - `GlobalLatches::acquire` and `GlobalLatches::release` treat `txn_file_latch.is_some()` as the txn-file latch path.
 - `RegionTxnLatch::acquire_txn_lock` treats both `Present` and `Missing` as txn-file commands, so txn-file commands still serialize with one another.
 - `RegionTxnLatch::conflict_with_txn_latch` calls `TxnFileLatchTarget::key_hash_exists`; a missing-lock marker never conflicts with normal per-key commands because it has no known key coverage.
 - `RegionTxnLatch::release_txn_lock` must compare `start_ts` and `cid` as it does today and must not require a `Present(TxnFile)` target.
 
-The missing-lock latch marker exists only for scheduler serialization. It must not be written to `TxnFileRef`, must not be exposed through `TxnFileCommand::txn_file_lock`, must not be used by transaction logic, and must not hide the `None` state from the process-time stale check.
+The missing-lock latch marker exists only for scheduler serialization. It must not be written to `TxnFileRef`, must not be exposed through `TxnFileCommand::txn_file_snapshot`, must not be used by transaction logic, and must not hide the `None` state from the process-time stale check.
 
 This preserves region txn-latch ordering between txn-file commands and prevents a missing-lock command from racing with a txn-file prewrite after its process snapshot is taken. It intentionally does not block normal per-key commands, because no build-time txn-file coverage exists to compare against their key hashes.
 
@@ -296,7 +296,7 @@ For non-prewrite commands:
 - If stale validation fails because `shard_ver` changed, return `EpochNotMatch` and emit no `WriteData`.
 - If stale validation fails for any other lock-state mismatch, return `StaleCommand` and emit no `WriteData`.
 - If both build and process snapshots are `None`, preserve existing missing-lock command behavior and emit no txn-file metadata.
-- If validation passes with `Some`, any final commit/rollback/heartbeat/check-status/resolve update must be built from the refreshed process-time `TxnFileLockSnapshot`.
+- If validation passes with `Some`, any final commit/rollback/heartbeat/check-status/resolve update must be built from the refreshed process-time `TxnFileSnapshot`.
 
 This prevents the old whole-region synthetic reference from reaching `Peer::preprocess_txn_file_ref`, `Applier::exec_txn_file_ref`, or `Engine::write_txn_file_ref`.
 
@@ -350,7 +350,7 @@ Therefore these retryable region errors are safe only because this design return
 - **Region merge expands same transaction lock coverage**: differing chunk IDs or bounds returns `StaleCommand` for non-prewrite commands. Prewrite still uses `try_merge_txn_file_locks`.
 - **Lock disappears between snapshots**: return `StaleCommand`, retry, then process the new missing-lock state.
 - **Lock appears between snapshots**: return `StaleCommand`, retry, then latch/process the real txn-file lock.
-- **Both snapshots miss the lock**: optional lock snapshots are equal; preserve existing command semantics and emit no synthetic txn-file metadata.
+- **Both snapshots miss the lock**: optional txn-file snapshots are equal; preserve existing command semantics and emit no synthetic txn-file metadata.
 - **Build snapshot has a lock but process snapshot has the same chunks with a newer lock prefix**: return `StaleCommand`, because TTL/min-commit-ts updates must not be lost.
 - **Process snapshot has the same lock but a different shard version**: return `EpochNotMatch`; retry will refresh region metadata and rebuild against the current shard metadata, avoiding `Peer::preprocess_txn_file_ref` epoch mismatch caused by stale command metadata.
 - **Missing-lock latch marker is first in `RegionTxnLatch`**: normal per-key commands do not conflict with it, but later txn-file commands still queue behind it. This is intentional because no missing-lock coverage can be matched against normal key hashes.
@@ -361,7 +361,7 @@ Add targeted coverage near existing txn-file tests rather than creating a new su
 
 ### Unit tests in `src/storage/txn/commands/txn_file.rs`
 
-- `test_optional_txn_file_lock_snapshot_equality`: one table-driven test for the full optional equality matrix:
+- `test_optional_txn_file_snapshot_equality`: one table-driven test for the full optional equality matrix:
   - `None` vs `None` is equal.
   - `None` vs `Some` is not equal.
   - `Some` vs `None` is not equal.
@@ -371,8 +371,8 @@ Add targeted coverage near existing txn-file tests rather than creating a new su
   - `Some` vs `Some` with different `lock_val_prefix` is not equal.
   - `Some` vs `Some` with different `shard_id` is not equal and returns the non-epoch mismatch result.
   - `Some` vs `Some` with different `shard_ver` returns the epoch mismatch result.
-- `test_missing_txn_file_lock_build_state`: non-prewrite builder returns `None` instead of synthesized whole-region metadata.
-- `test_missing_txn_file_lock_does_not_emit_txn_file_ref`: when build and process snapshots both miss the lock, `process_write` preserves the command result but leaves `WriteData.txn_file` as `None`.
+- `test_missing_txn_file_snapshot_build_state`: non-prewrite builder returns `None` instead of synthesized whole-region metadata.
+- `test_missing_txn_file_snapshot_does_not_emit_txn_file_ref`: when build and process snapshots both miss the lock, `process_write` preserves the command result but leaves `WriteData.txn_file` as `None`.
 
 ### Unit tests in `src/storage/txn/region_latch.rs`
 
@@ -415,4 +415,4 @@ Relevant existing tests to extend or mirror:
 
 ## Summary
 
-The issue exists because txn-file commands latch and carry persistence metadata from snapshot A but execute transaction logic on snapshot B. The fix is to make missing txn-file locks explicit with one optional build-time lock snapshot, validate that optional value against the process-time lock snapshot for non-prewrite commands, and return a retryable region error before any write is proposed when they differ: `EpochNotMatch` for shard-version mismatch, otherwise `StaleCommand`. Prewrite remains the creation/merge path, and scheduler latch invariants must be preserved with a non-persisted missing-lock latch marker.
+The issue exists because txn-file commands latch and carry persistence metadata from snapshot A but execute transaction logic on snapshot B. The fix is to make missing txn-file locks explicit with one optional build-time txn-file snapshot, validate that optional value against the process-time txn-file snapshot for non-prewrite commands, and return a retryable region error before any write is proposed when they differ: `EpochNotMatch` for shard-version mismatch, otherwise `StaleCommand`. Prewrite remains the creation/merge path, and scheduler latch invariants must be preserved with a non-persisted missing-lock latch marker.
