@@ -1320,6 +1320,7 @@ impl TikvServer {
     }
 
     fn init_metrics_flusher(&mut self, fetcher: BytesFetcher) {
+        self.raw_engines.kv.spawn_file_gc_obsolete_metrics();
         let mut io_metrics = IoMetricsManager::new(fetcher);
         let mut mem_trace_metrics = MemoryTraceManager::default();
         mem_trace_metrics.register_provider(MEMTRACE_RFSTORE.clone());

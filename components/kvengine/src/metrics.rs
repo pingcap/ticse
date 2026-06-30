@@ -596,6 +596,28 @@ lazy_static! {
         // lowered.
         linear_buckets(0.0, 0.05, 21).unwrap()
     ).unwrap();
+    // Always-on file-GC obsolete-data gauges. Set by the per-node obsolete
+    // sweep; read each family against its own knob's line, never summed.
+    pub static ref ENGINE_FILE_GC_OBSOLETE_RATIO_OLD_BYTES: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_file_gc_obsolete_ratio_old_bytes",
+        "On-disk old-version bytes (WRITE_CF) across all mature obsolete files, bucketed by reclaim ratio. Read file_gc_compaction_ratio as a line: bytes below it are what lowering it could reclaim",
+        &["reclaim_ratio_bucket"]
+    ).unwrap();
+    pub static ref ENGINE_FILE_GC_OBSOLETE_RATIO_TOMBS: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_file_gc_obsolete_ratio_tombs",
+        "Delete tombstones (WRITE_CF) across the same mature obsolete files, bucketed by reclaim ratio; the scan-cost view of the same population",
+        &["reclaim_ratio_bucket"]
+    ).unwrap();
+    pub static ref ENGINE_FILE_GC_OVERLAP_GATED_OLD_BYTES: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_file_gc_overlap_gated_old_bytes",
+        "On-disk old-version bytes (WRITE_CF) in mature ratio-passing files suppressed by the overlap gate, bucketed by overlap ratio; a bucket is what raising file_gc_compaction_max_overlap_ratio to its ceiling would reclaim",
+        &["overlap_ratio_bucket"]
+    ).unwrap();
+    pub static ref ENGINE_FILE_GC_OVERLAP_GATED_TOMBS: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_file_gc_overlap_gated_tombs",
+        "Delete tombstones (WRITE_CF) in the same overlap-gated files, bucketed by overlap ratio; the scan-cost view of the same population",
+        &["overlap_ratio_bucket"]
+    ).unwrap();
     pub static ref ENGINE_DUPLICATED_CHANGE_SET_COUNTER: IntCounter = register_int_counter!(
         "kv_engine_duplicated_changeset_counter",
         "Total number of kvengine duplicated change set",

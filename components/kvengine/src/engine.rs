@@ -451,6 +451,20 @@ impl Engine {
         self.join_workers();
     }
 
+    /// Start the always-on file-GC obsolete-data metrics flusher on a
+    /// dedicated thread. It is detached (not a joined worker) and holds only a
+    /// `Weak<EngineCore>`, so it never blocks `close()` or engine teardown.
+    pub fn spawn_file_gc_obsolete_metrics(&self) {
+        let weak = Arc::downgrade(&self.core);
+        let listener = self.meta_change_listener.clone();
+        thread::Builder::new()
+            .name("file-gc-obsolete-metrics".to_string())
+            .spawn_wrapper(move || {
+                crate::file_gc_obsolete::run_obsolete_metrics_flusher(weak, listener)
+            })
+            .unwrap();
+    }
+
     /// Updates the memtables usages in bytes.
     pub fn update_memtables_usage(&self, size: u64) {
         let tag = ShardTag::new(self.get_engine_id(), IdVer::default());

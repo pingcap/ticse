@@ -17,6 +17,7 @@ use txn_types::{ClusterGcStates, GcState};
 use crate::{
     EXTRA_CF, Engine, LOCK_CF, Shard, WRITE_CF,
     compaction::CompactionPriority,
+    file_gc_obsolete::FileGcObsoleteStats,
     shard::{ShardCf, ShardCfBuilder, ShardDataBuilder, ShardRange},
     table,
     table::{
@@ -1794,4 +1795,99 @@ fn test_file_gc_hint_matches_finder_for_l2_old_version_file() {
     assert!(ratio >= 0.3);
     // The hint sees the same file, so it never suppresses this trigger.
     assert_eq!(shard.file_gc_candidate_min_max_ts(), 60);
+}
+
+// ---------------------------------------------------------------------------
+// File-GC obsolete-data gauges: classify_write_cf_obsolete + flusher retention.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_classify_write_cf_obsolete_ratio_and_maturity() {
+    let engine = new_engine_with_ratio(0.3);
+    // Mature 50%-tombstone SST at L2 -> reclaim ratio 0.5 -> bucket "0.5-0.6".
+    let tomb_sst = build_sst_with_tombs(&engine, 201, 0, 200, 50, 2);
+    let tomb_count = tomb_sst.tombs as u64;
+    let tomb_old_bytes = tomb_sst.old_data_size();
+    // Immature SST (max_ts 300 > safe point 100) -> skipped entirely.
+    let immature = build_sst_with_old_versions(&engine, 202, 1000, 1100, 300);
+    install_layout(&engine, vec![], vec![(2, vec![tomb_sst, immature])]);
+
+    let shard = engine.get_shard(1).unwrap();
+    let mut stats = FileGcObsoleteStats::default();
+    shard.classify_write_cf_obsolete(100, &mut stats);
+
+    // The mature tomb file lands in bucket 5 with its exact tombstone count and
+    // zero old-version bytes (it is pure tombstones).
+    assert_eq!(stats.obsolete_ratio_tombs[5], tomb_count);
+    assert_eq!(stats.obsolete_ratio_old_bytes[5], tomb_old_bytes);
+    // The immature file contributes to no bucket.
+    assert_eq!(
+        stats.obsolete_ratio_tombs.iter().sum::<u64>(),
+        tomb_count,
+        "immature file must be skipped"
+    );
+    // Low overlap over an empty L3 -> not overlap-gated.
+    assert_eq!(stats.overlap_gated_tombs.iter().sum::<u64>(), 0);
+}
+
+#[test]
+fn test_classify_write_cf_obsolete_overlap_gated_projection() {
+    let engine = new_engine_with_ratio(0.3);
+    // Tiny ratio-passing candidate at L2 over huge L3 -> overlap far above cap.
+    let candidate = build_sst_with_tombs(&engine, 210, 0, 60, 50, 2);
+    let candidate_count = candidate.tombs as u64;
+    let lower = build_huge_lower_ssts(&engine, 211);
+    install_layout(&engine, vec![], vec![(2, vec![candidate]), (3, lower)]);
+
+    let shard = engine.get_shard(1).unwrap();
+    let mut stats = FileGcObsoleteStats::default();
+    shard.classify_write_cf_obsolete(100, &mut stats);
+
+    // It passes the ratio gate (0.5) but the overlap gate blocks it, so it
+    // lands in the overlap family -- and also in the ratio family, the two
+    // being projections of the same file.
+    assert_eq!(
+        stats.overlap_gated_tombs.iter().sum::<u64>(),
+        candidate_count
+    );
+    assert_eq!(stats.obsolete_ratio_tombs[5], candidate_count);
+}
+
+#[test]
+fn test_obsolete_metrics_flush_does_not_retain_engine_or_shard() {
+    let engine = new_engine_with_ratio(0.3);
+    let weak = Arc::downgrade(&engine.core);
+    let baseline = Arc::strong_count(&engine.core);
+    let listener = engine.meta_change_listener.clone();
+
+    // One flush with chunk_size 1 and a long post-chunk sleep, so there is a
+    // wide window in which the flusher is sleeping and must hold no strong ref.
+    let weak_for_thread = weak.clone();
+    let handle = std::thread::spawn(move || {
+        crate::file_gc_obsolete::flush_obsolete_metrics_once(
+            &weak_for_thread,
+            listener.as_ref(),
+            1,
+            std::time::Duration::from_secs(3),
+        );
+    });
+
+    // Land inside the post-chunk sleep: the engine and every shard ref are
+    // already dropped there, so the strong count is back to its baseline.
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    assert_eq!(
+        Arc::strong_count(&engine.core),
+        baseline,
+        "flusher must not retain a strong engine ref across its sleep"
+    );
+
+    // Drop the engine fully (TestEngine::drop closes + joins workers). The
+    // flusher holds only a Weak, so EngineCore is freed at once.
+    drop(engine);
+    assert!(
+        weak.upgrade().is_none(),
+        "flusher retained the engine across its sleep"
+    );
+
+    handle.join().unwrap();
 }

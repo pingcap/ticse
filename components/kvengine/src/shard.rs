@@ -32,6 +32,7 @@ use txn_types::TimeStamp;
 
 use crate::{
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
+    file_gc_obsolete::FileGcObsoleteStats,
     ia::{
         ia_auto_file::TransitResult, ia_file::IaFile, manager::IaManager, types::FileSegmentIdent,
     },
@@ -2352,6 +2353,99 @@ impl Shard {
             "ratio" => ratio,
         );
         true
+    }
+
+    /// Bucket this shard's WRITE_CF obsolete data (delete tombstones + old
+    /// versions) for the file-GC tuning gauges, mirroring
+    /// `find_file_gc_candidate_level` / `find_file_gc_candidate_l0`. Immature
+    /// files (max_ts above the safe point) are not yet reclaimable, so they
+    /// are skipped; overlap is computed only for ratio-passing files.
+    pub(crate) fn classify_write_cf_obsolete(
+        &self,
+        gc_safe_point: u64,
+        stats: &mut FileGcObsoleteStats,
+    ) {
+        let ratio_threshold = self.opt.file_gc_compaction_ratio();
+        let overlap_cap = self.opt.file_gc_compaction_max_overlap_ratio();
+        let data = self.get_data();
+        let scf = data.get_cf(WRITE_CF);
+        let Some(last_level) = scf.levels.last().map(|lh| lh.level) else {
+            // WRITE_CF always has CF_LEVELS levels; this only guards a
+            // level-less shard, where the L0 path's get_level(1) would panic.
+            return;
+        };
+        // L1..=last_level. The last level rewrites in place (no overlap gate);
+        // the diagnostic walks it even when allow_l3 is off, since deep levels
+        // are where obsolete data piles up.
+        for level in 1..=last_level {
+            let lh = scf.get_level(level);
+            for tbl in lh.tables.iter() {
+                if tbl.tombs == 0 && tbl.old_entries == 0 {
+                    continue; // clean file, cheap early-out
+                }
+                if tbl.max_ts > gc_safe_point {
+                    continue;
+                }
+                let Some(ratio) = file_gc_ratio(tbl) else {
+                    continue;
+                };
+                let overlap = if ratio >= ratio_threshold && level < last_level {
+                    let lower_level = scf.get_level(level + 1);
+                    let (left, right) = tbl.data_bound().get_overlap_data_sets(&lower_level.tables);
+                    let overlap_size: u64 = lower_level.tables[left..right]
+                        .iter()
+                        .map(|t| t.size())
+                        .sum();
+                    overlap_size as f64 / tbl.size().max(1) as f64
+                } else {
+                    0.0
+                };
+                stats.add(
+                    ratio,
+                    ratio_threshold,
+                    overlap,
+                    overlap_cap,
+                    tbl.old_data_size(),
+                    tbl.tombs as u64,
+                );
+            }
+        }
+        // L0: lower level is L1; skip unconverted L0s like the picker.
+        let l1_tables = &scf.get_level(1).tables;
+        for l0 in &data.l0_tbls {
+            if l0.tombs() == 0 && l0.old_entries_write_cf() == 0 {
+                continue;
+            }
+            if data
+                .col_levels
+                .unconverted_l0s
+                .iter()
+                .any(|u| u.id() == l0.id())
+            {
+                continue;
+            }
+            if l0.max_ts() > gc_safe_point {
+                continue;
+            }
+            let Some(ratio) = l0_file_gc_ratio(l0) else {
+                continue;
+            };
+            let overlap = if ratio >= ratio_threshold {
+                let (left, right) = l0.data_bound().get_overlap_data_sets(l1_tables);
+                let overlap_size: u64 = l1_tables[left..right].iter().map(|t| t.size()).sum();
+                overlap_size as f64 / l0.size().max(1) as f64
+            } else {
+                0.0
+            };
+            stats.add(
+                ratio,
+                ratio_threshold,
+                overlap,
+                overlap_cap,
+                l0.old_data_size_write_cf(),
+                l0.tombs(),
+            );
+        }
     }
 
     /// The file-level GC wakeup hint: the min candidate `max_ts` among files
