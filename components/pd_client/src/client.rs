@@ -26,11 +26,12 @@ use futures::{
 use grpcio::{ClientSStreamReceiver, EnvBuilder, Environment, WriteFlags};
 use http::Method;
 use kvproto::{
-    errorpb::ErrorType,
     keyspacepb,
     keyspacepb_grpc::KeyspaceClient,
     metapb,
-    pdpb::{self, EventType, LoadGlobalConfigRequest, Member, WatchGcSafePointV2Response},
+    pdpb::{
+        self, ErrorType, EventType, LoadGlobalConfigRequest, Member, WatchGcSafePointV2Response,
+    },
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
 };
 use security::{GetSecurityManager, RestfulClient, SecurityManager};
