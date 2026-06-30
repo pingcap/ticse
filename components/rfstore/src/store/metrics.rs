@@ -305,6 +305,26 @@ lazy_static! {
             &["type"]
         ).unwrap();
 
+        pub static ref CSE_WITNESS_MESSAGE_COUNT: IntCounter = register_int_counter!(
+        "tikv_rfstore_witness_message_total",
+        "Total number of witness messages processed"
+    )
+    .unwrap();
+
+    pub static ref CSE_WITNESS_STORAGE_OP_LATENCY: HistogramVec = register_histogram_vec!(
+        "tikv_rfstore_witness_storage_op_latency_seconds",
+        "Bucketed histogram of witness storage operation latency",
+        &["op"],
+        exponential_buckets(0.00001, 2.0, 26).unwrap()
+    )
+    .unwrap();
+
+    pub static ref CSE_WITNESS_STORAGE_OP_FAILED: IntCounter = register_int_counter!(
+        "tikv_rfstore_witness_storage_op_failed_total",
+        "Total number of failed witness storage operations"
+    )
+    .unwrap();
+
 }
 
 #[inline]

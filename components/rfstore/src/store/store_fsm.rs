@@ -2916,7 +2916,9 @@ impl<'a> StoreMsgHandler<'a> {
                     // ConfChange's peer protobuf, which may omit is_witness.
                     if old_witness_peer_ids.contains(&peer_id) {
                         if let Some(storage) = &self.ctx.raft_ctx.global.witness_storage {
+                            let op_start = Instant::now_coarse();
                             if let Err(e) = storage.delete(peer_fsm.peer.region_id) {
+                                CSE_WITNESS_STORAGE_OP_FAILED.inc();
                                 warn!(
                                     "failed to clean up witness storage on RemoveNode";
                                     "tag" => peer_fsm.peer.tag(),
@@ -2924,6 +2926,9 @@ impl<'a> StoreMsgHandler<'a> {
                                     "error" => ?e,
                                 );
                             }
+                            CSE_WITNESS_STORAGE_OP_LATENCY
+                                .with_label_values(&["delete"])
+                                .observe(op_start.saturating_elapsed().as_secs_f64());
                         }
                     }
                     // We only care remove itself now.
@@ -3108,6 +3113,7 @@ impl<'a> StoreMsgHandler<'a> {
                 e
             );
         }
+        let tag = peer_fsm.peer.tag();
         if let Err(e) = peer_fsm.peer.destroy(&mut self.ctx.raft_wb, merged_target) {
             // If not panic here, the peer will be recreated in the next restart,
             // then it will be gc again. But if some overlap region is created
@@ -3115,6 +3121,25 @@ impl<'a> StoreMsgHandler<'a> {
             // data too.
             panic!("{} destroy err {:?}", peer_fsm.peer.tag(), e);
         }
+
+        // Clean up witness state. delete() is idempotent, so always call
+        // it to avoid orphaning state from prior failed cleanups.
+        if let Some(storage) = &self.ctx.raft_ctx.global.witness_storage {
+            let op_start = Instant::now_coarse();
+            if let Err(e) = storage.delete(region_id) {
+                CSE_WITNESS_STORAGE_OP_FAILED.inc();
+                warn!(
+                    "failed to clean up witness storage on region destroy";
+                    "tag" => &tag,
+                    "region_id" => region_id,
+                    "error" => ?e,
+                );
+            }
+            CSE_WITNESS_STORAGE_OP_LATENCY
+                .with_label_values(&["delete"])
+                .observe(op_start.saturating_elapsed().as_secs_f64());
+        }
+
         // Some places use `force_send().unwrap()` if the StoreMeta lock is held.
         // So in here, it's necessary to held the StoreMeta lock when closing the
         // router.

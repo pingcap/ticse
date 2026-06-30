@@ -83,8 +83,9 @@ use crate::{
     errors::*,
     store::{
         metrics::{
-            RAFT_ENTRY_CRYPT_DURATION, STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE,
-            record_txn_file_split_denied,
+            CSE_WITNESS_MESSAGE_COUNT, CSE_WITNESS_STORAGE_OP_FAILED,
+            CSE_WITNESS_STORAGE_OP_LATENCY, RAFT_ENTRY_CRYPT_DURATION,
+            STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE, record_txn_file_split_denied,
         },
         witness_storage::StorageVersion,
     },
@@ -1943,10 +1944,16 @@ impl Peer {
         };
 
         for msg in witness_msgs {
+            CSE_WITNESS_MESSAGE_COUNT.inc();
             let witness_id = msg.to;
 
             // Load existing witness state (or create a new one for first contact).
-            let (mut witness, version) = match storage.load(self.region_id) {
+            let op_start = tikv_util::time::Instant::now_coarse();
+            let load_result = storage.load(self.region_id);
+            CSE_WITNESS_STORAGE_OP_LATENCY
+                .with_label_values(&["load"])
+                .observe(op_start.saturating_elapsed().as_secs_f64());
+            let (mut witness, version) = match load_result {
                 Ok(Some((hs, ver))) => {
                     let mut w = Witness::new(witness_id);
                     w.restore(&hs);
@@ -1954,6 +1961,7 @@ impl Peer {
                 }
                 Ok(None) => (Witness::new(witness_id), StorageVersion::initial()),
                 Err(e) => {
+                    CSE_WITNESS_STORAGE_OP_FAILED.inc();
                     warn!(
                         "failed to load witness state";
                         "tag" => self.tag(),
@@ -1968,6 +1976,7 @@ impl Peer {
 
             match witness.process(&msg) {
                 Some(WitnessResponse::Persist(hs)) => {
+                    let op_start = tikv_util::time::Instant::now_coarse();
                     match storage.cas_save(self.region_id, &hs, &version) {
                         Ok(true) => {}
                         Ok(false) => {
@@ -1980,6 +1989,7 @@ impl Peer {
                             );
                         }
                         Err(e) => {
+                            CSE_WITNESS_STORAGE_OP_FAILED.inc();
                             warn!(
                                 "failed to persist witness state";
                                 "tag" => self.tag(),
@@ -1988,12 +1998,16 @@ impl Peer {
                             );
                         }
                     }
+                    CSE_WITNESS_STORAGE_OP_LATENCY
+                        .with_label_values(&["save"])
+                        .observe(op_start.saturating_elapsed().as_secs_f64());
                 }
                 Some(WitnessResponse::VoteGrant(grant)) => {
                     // For a real vote (not pre-vote), the witness must persist
                     // its updated hard state so it doesn't double-vote.
                     if grant && !is_pre_vote {
                         let hs = witness.to_hard_state();
+                        let op_start = tikv_util::time::Instant::now_coarse();
                         match storage.cas_save(self.region_id, &hs, &version) {
                             Ok(true) => {}
                             Ok(false) => {
@@ -2002,6 +2016,7 @@ impl Peer {
                                 continue;
                             }
                             Err(e) => {
+                                CSE_WITNESS_STORAGE_OP_FAILED.inc();
                                 warn!(
                                     "failed to persist witness vote state";
                                     "tag" => self.tag(),
@@ -2011,6 +2026,9 @@ impl Peer {
                                 continue;
                             }
                         }
+                        CSE_WITNESS_STORAGE_OP_LATENCY
+                            .with_label_values(&["save"])
+                            .observe(op_start.saturating_elapsed().as_secs_f64());
                     }
 
                     // Build the vote-response message and inject locally.
