@@ -464,7 +464,7 @@ impl IaManagerCore {
             return Ok(());
         }
 
-        let data = {
+        let segment_data = {
             let _loading_guard = self.loading_segments.get_locked(ident).await;
 
             // Check cache again. Another thread may have filled the cache.
@@ -478,19 +478,20 @@ impl IaManagerCore {
             let (data, memory_permit) = self
                 .read_segment_from_remote(ident, ftype, keyspace_id, deadline, dfs)
                 .await?;
-            self.segments.set_segment_data(
-                ident,
-                FileSegmentData::in_memory(data.clone(), memory_permit),
-            );
+            let segment_data = FileSegmentData::in_memory(data, memory_permit);
+            self.segments.set_segment_data(ident, segment_data.clone());
 
             self.loading_segments.remove(&ident);
 
-            data
+            segment_data
         };
 
         self.fifo.read(ident, false)?;
 
-        read_at.read_from_segment_bytes(ident, &data);
+        match segment_data {
+            FileSegmentData::InMem(data) => read_at.read_from_segment_bytes(ident, &data),
+            FileSegmentData::InStore => unreachable!("remote reads always return in-memory data"),
+        }
         collect_ia_remote_read_stats.miss();
         Ok(())
     }
@@ -1113,6 +1114,93 @@ pub mod tests {
         let buf = read_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         mgr.runtime_handle().block_on(read_handle).unwrap();
         assert_eq!(buf, [1; 10]);
+    }
+
+    #[test]
+    fn test_cop_held_l0_segment_handle_keeps_memory_permit_after_fifo_eviction() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fs = Arc::new(InMemFs::new());
+        for file_id in 1_u64..=4 {
+            runtime
+                .block_on(fs.create(
+                    file_id,
+                    Bytes::from(vec![file_id as u8; 10]),
+                    Options::default().with_type(FileType::Sst),
+                ))
+                .unwrap();
+        }
+
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 10,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 100,
+                },
+            })
+            .segment_size(10)
+            .dfs_concurrency(1, 1)
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
+
+        let mut handles = Vec::new();
+        for file_id in 1_u64..=3 {
+            let ident = FileSegmentIdent::new(file_id, 0, 10);
+            let mgr_for_read = mgr.clone();
+            let handle = mgr.runtime_handle().block_on(async move {
+                mgr_for_read
+                    .get_segment_handle(ident, FileType::Sst, None)
+                    .await
+                    .unwrap()
+            });
+            handles.push(handle);
+            let mgr_for_flush = mgr.clone();
+            mgr.runtime_handle()
+                .block_on(async move { mgr_for_flush.flush_tasks(Duration::from_secs(1)).await })
+                .unwrap();
+        }
+
+        let first_ident = FileSegmentIdent::new(1, 0, 10);
+        assert!(!mgr.contains_segment(first_ident));
+        assert_eq!(mgr.core.local_segment_memory_limiter.available_permits(), 0);
+
+        let blocked_ident = FileSegmentIdent::new(4, 0, 10);
+        let mgr_for_read = mgr.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        let read_handle = mgr.runtime_handle().spawn(async move {
+            started_tx.send(()).unwrap();
+            let mut buf = [0; 10];
+            let mut read_at = ReadAt::new(&mut buf, 0, false);
+            mgr_for_read
+                .read_segment(blocked_ident, FileType::Sst, None, None, &mut read_at, None)
+                .await
+                .unwrap();
+            read_tx.send(buf).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(matches!(
+            read_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+
+        // L0 is cached as a whole-file segment for remote cop. The first handle
+        // simulates a cop request holding L0 bytes whose cache entry has already
+        // been evicted. Dropping it should release the permit and unblock the
+        // next remote read.
+        drop(handles.remove(0));
+        let buf = read_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        mgr.runtime_handle().block_on(read_handle).unwrap();
+        assert_eq!(buf, [4; 10]);
     }
 
     #[test]
