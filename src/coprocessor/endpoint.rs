@@ -5,7 +5,7 @@ use std::{
     borrow::Cow,
     cell::RefCell,
     collections::HashMap,
-    fmt::Display,
+    fmt::{self, Display},
     future::Future,
     iter::FromIterator,
     marker::PhantomData,
@@ -13,7 +13,7 @@ use std::{
     ops::Deref,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -51,9 +51,9 @@ use resource_control::{
     CPU_THROTTLE_LOW_PRIORITY_DAG_REQUEST_CPU_TIME_HISTOGRAM,
     CPU_THROTTLE_LOW_PRIORITY_DAG_WAIT_DURATION_HISTOGRAM,
     CPU_THROTTLE_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM,
-    CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM, CPU_TOKEN_RETRY_COUNT,
-    CPU_TOKEN_WAIT_DURATION_HISTOGRAM, CpuTokenCheckFuture, CpuTokenError, CpuTokenHandle,
-    KeyspaceReadLimiter, Metric, REQUEST_WAIT_HISTOGRAM_VEC, ReadLimiter, Resource,
+    CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM, CPU_THROTTLE_REQUEST_DAG_MAIN_CPU_TIME_HISTOGRAM,
+    CPU_TOKEN_RETRY_COUNT, CPU_TOKEN_WAIT_DURATION_HISTOGRAM, CpuTokenCheckFuture, CpuTokenError,
+    CpuTokenHandle, KeyspaceReadLimiter, Metric, REQUEST_WAIT_HISTOGRAM_VEC, ReadLimiter, Resource,
     ResourceController, ResourceEvent, ResourcePublisher, Scope, Severity, ThrottleError,
 };
 use resource_metering::{
@@ -100,7 +100,7 @@ use crate::{
         tracker::Tracker,
         *,
     },
-    read_pool::ReadPoolHandle,
+    read_pool::{ReadPoolHandle, ReadPoolTaskPollCpuRecorder},
     server::Config,
     storage::{
         self, Engine, Snapshot,
@@ -208,13 +208,21 @@ pub(crate) fn finalize_cpu_throttle_metrics(
     metrics: &CpuThrottleMetricsContext,
     cpu_token_handle: &Arc<CpuTokenHandle>,
     cpu_time: Duration,
+    record_actual_usage: bool,
 ) {
     let cpu_elapsed_us = cpu_time.as_micros() as u64;
-    cpu_token_handle.record_actual_usage(cpu_elapsed_us);
+    if record_actual_usage {
+        cpu_token_handle.record_actual_usage(cpu_elapsed_us);
+    }
     let keyspace_id_str = metrics.keyspace_id.to_string();
-    CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM
+    CPU_THROTTLE_REQUEST_DAG_MAIN_CPU_TIME_HISTOGRAM
         .with_label_values(&[&keyspace_id_str])
         .observe(cpu_elapsed_us as f64 / 1_000_000.0);
+    if record_actual_usage {
+        CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM
+            .with_label_values(&[&keyspace_id_str])
+            .observe(cpu_elapsed_us as f64 / 1_000_000.0);
+    }
     if metrics.is_low_priority_dag {
         CPU_THROTTLE_LOW_PRIORITY_DAG_REQUEST_CPU_TIME_HISTOGRAM
             .observe(cpu_elapsed_us as f64 / 1_000_000.0);
@@ -233,7 +241,7 @@ pub(crate) fn finalize_cpu_throttle_metrics(
     }
 
     // Final check: allocate more if needed (non-blocking).
-    if cpu_elapsed_us > cpu_token_handle.allocated() {
+    if record_actual_usage && cpu_elapsed_us > cpu_token_handle.allocated() {
         let additional_us = cpu_elapsed_us - cpu_token_handle.allocated();
         if !cpu_token_handle.allocate_more(additional_us) {
             let now_secs = Instant::now_coarse().second().max(0) as u64;
@@ -250,6 +258,9 @@ pub(crate) fn finalize_cpu_throttle_metrics(
     }
 
     // Publish keyspace CPU metric before dropping the handle.
+    if !record_actual_usage {
+        return;
+    }
     let actual_cpu_us = cpu_token_handle.actual_used();
     let cpu_time_secs = actual_cpu_us as f64 / 1_000_000.0;
     if let Some(resource_publisher) = &metrics.resource_publisher {
@@ -335,6 +346,116 @@ fn should_log_additional_cpu_token_warn(now_secs: u64) -> bool {
     }
 }
 
+struct CoprReadPoolPollCpuRecorder {
+    keyspace_id: u32,
+    region_id: u64,
+    resource_debug: bool,
+    token_handle: Mutex<Option<Arc<CpuTokenHandle>>>,
+    poll_cpu_us: AtomicU64,
+    finished: AtomicBool,
+    resource_publisher: Arc<dyn ResourcePublisher>,
+}
+
+impl fmt::Debug for CoprReadPoolPollCpuRecorder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CoprReadPoolPollCpuRecorder")
+            .field("keyspace_id", &self.keyspace_id)
+            .field("region_id", &self.region_id)
+            .field("poll_cpu_us", &self.poll_cpu_us.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
+}
+
+impl CoprReadPoolPollCpuRecorder {
+    fn new(
+        keyspace_id: u32,
+        region_id: u64,
+        resource_debug: bool,
+        resource_publisher: Arc<dyn ResourcePublisher>,
+    ) -> Self {
+        Self {
+            keyspace_id,
+            region_id,
+            resource_debug,
+            token_handle: Mutex::new(None),
+            poll_cpu_us: AtomicU64::new(0),
+            finished: AtomicBool::new(false),
+            resource_publisher,
+        }
+    }
+
+    fn set_token_handle(&self, token_handle: Arc<CpuTokenHandle>) {
+        *self.token_handle.lock().unwrap() = Some(token_handle);
+    }
+}
+
+impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
+    fn observe_poll_cpu_time(&self, cpu_time: Duration) {
+        self.poll_cpu_us
+            .fetch_add(duration_to_us(cpu_time), Ordering::AcqRel);
+    }
+
+    fn finish(&self) {
+        if self.finished.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
+        let poll_cpu_us = self.poll_cpu_us.load(Ordering::Acquire);
+        if poll_cpu_us == 0 {
+            return;
+        }
+
+        let Some(token_handle) = self.token_handle.lock().unwrap().clone() else {
+            return;
+        };
+
+        let keyspace_id = self.keyspace_id.to_string();
+        CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM
+            .with_label_values(&[&keyspace_id])
+            .observe(poll_cpu_us as f64 / 1_000_000.0);
+
+        token_handle.record_actual_usage(poll_cpu_us);
+        let actual_cpu_us = token_handle.actual_used();
+        if actual_cpu_us > token_handle.allocated() {
+            let additional_us = actual_cpu_us - token_handle.allocated();
+            if !token_handle.allocate_more(additional_us) {
+                let now_secs = Instant::now_coarse().second().max(0) as u64;
+                if should_log_additional_cpu_token_warn(now_secs) {
+                    tikv_util::warn!(
+                        "[CPU throttle] Failed to allocate additional CPU tokens after read-pool task execution";
+                        "keyspace_id" => self.keyspace_id,
+                        "allocated_us" => token_handle.allocated(),
+                        "actual_us" => actual_cpu_us,
+                        "poll_cpu_us" => poll_cpu_us,
+                        "additional_needed_us" => additional_us,
+                    );
+                }
+            }
+        }
+
+        let cpu_time_secs = poll_cpu_us as f64 / 1_000_000.0;
+        if self.resource_debug {
+            info!(
+                "[CPU throttle] Publishing read-pool task poll CPU metric";
+                "keyspace_id" => self.keyspace_id,
+                "region_id" => self.region_id,
+                "actual_cpu_us" => poll_cpu_us,
+                "cpu_time_secs" => cpu_time_secs,
+            );
+        }
+        self.resource_publisher
+            .publish(ResourceEvent::CollectMetric(Metric {
+                resource: Resource::Cpu {
+                    cpu_type: resource_control::CpuType::UnifiedReadPool,
+                    cpu_time: cpu_time_secs,
+                },
+                scope: Scope::Keyspace {
+                    keyspace_id: self.keyspace_id,
+                },
+                severity: Severity::Normal,
+            }));
+    }
+}
 /// A pool to build and run Coprocessor request handlers.
 #[derive(Clone)]
 pub struct Endpoint<E: Engine> {
@@ -1163,6 +1284,7 @@ impl<E: Engine> Endpoint<E> {
         remote_ctx: Option<RemoteContext>,
         tracker_token: TrackerToken,
         resource_publisher: Option<Arc<dyn ResourcePublisher>>,
+        poll_cpu_recorder: Option<Arc<CoprReadPoolPollCpuRecorder>>,
         read_limiter: Option<ReadLimiter>,
         keyspace_read_limiter: Option<KeyspaceReadLimiter>,
         resource_dry_run: bool,
@@ -1251,7 +1373,7 @@ impl<E: Engine> Endpoint<E> {
             .as_ref()
             .filter(|_| !is_remote && matches!(request_type, RequestType::CoprocessorDag))
         {
-            Self::allocate_dag_cpu_tokens(
+            let (handle, estimated_cpu_us) = Self::allocate_dag_cpu_tokens(
                 &tracker.req_ctx,
                 read_limiter,
                 keyspace_read_limiter.as_ref(),
@@ -1259,7 +1381,11 @@ impl<E: Engine> Endpoint<E> {
                 resource_debug,
                 priority,
             )
-            .await?
+            .await?;
+            if let (Some(recorder), Some(handle)) = (&poll_cpu_recorder, &handle) {
+                recorder.set_token_handle(handle.clone());
+            }
+            (handle, estimated_cpu_us)
         } else {
             (None, None)
         };
@@ -1320,7 +1446,12 @@ impl<E: Engine> Endpoint<E> {
         .await?;
 
         if let Some(ref handle) = cpu_token_handle {
-            finalize_cpu_throttle_metrics(&cpu_metrics_ctx, handle, cpu_time);
+            finalize_cpu_throttle_metrics(
+                &cpu_metrics_ctx,
+                handle,
+                cpu_time,
+                poll_cpu_recorder.is_none(),
+            );
         }
 
         // Keep the handle alive so it gets dropped and tokens are returned
@@ -1402,8 +1533,10 @@ impl<E: Engine> Endpoint<E> {
     ) -> impl Future<Output = Result<MemoryTraceGuard<coppb::Response>>> {
         let remote_dispatch_precharge_bytes = r.remote_dispatch_precharge_bytes;
         let req_ctx = r.req_ctx;
+        let req_tag = r.req_tag;
         let priority = req_ctx.context.get_priority();
         let keyspace_id = req_ctx.context.keyspace_id;
+        let region_id = req_ctx.context.region_id;
         let task_id = req_ctx.build_task_id();
         let key_ranges: Vec<_> = req_ctx
             .ranges
@@ -1447,6 +1580,21 @@ impl<E: Engine> Endpoint<E> {
         let (tx, rx) = oneshot::channel();
         let request_memory_quota_guard =
             Arc::new(Mutex::new(OwnedAllocated::new(self.memory_quota.clone())));
+        let poll_cpu_recorder = read_limiter.as_ref().and_then(|read_limiter| {
+            if !read_limiter.is_cpu_throttle_enabled()
+                || !matches!(req_tag, ReqTag::select | ReqTag::index)
+            {
+                return None;
+            }
+            resource_publisher.as_ref().map(|publisher| {
+                Arc::new(CoprReadPoolPollCpuRecorder::new(
+                    keyspace_id,
+                    region_id,
+                    resource_debug,
+                    publisher.clone(),
+                ))
+            })
+        });
         let future = Self::handle_unary_request_impl(
             self.semaphore.clone(),
             tracker,
@@ -1456,6 +1604,7 @@ impl<E: Engine> Endpoint<E> {
             remote_ctx,
             tracker_token,
             resource_publisher,
+            poll_cpu_recorder.clone(),
             read_limiter,
             keyspace_read_limiter,
             resource_dry_run,
@@ -1472,6 +1621,7 @@ impl<E: Engine> Endpoint<E> {
             request_memory_quota_guard,
             priority,
             task_id,
+            poll_cpu_recorder.map(|recorder| recorder as Arc<dyn ReadPoolTaskPollCpuRecorder>),
         );
         TrackedFuture::new(async move {
             res?;
@@ -1827,6 +1977,7 @@ impl<E: Engine> Endpoint<E> {
             request_memory_quota_guard,
             priority,
             task_id,
+            None,
         )?;
         Ok(rx)
     }
@@ -1934,6 +2085,7 @@ impl<E: Engine> Endpoint<E> {
         request_memory_quota_guard: SharedOwnedAllocated,
         priority: kvrpcpb::CommandPri,
         task_id: u64,
+        poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
     ) -> Result<()>
     where
         F: Future<Output = ()> + Send + 'static,
@@ -1950,7 +2102,7 @@ impl<E: Engine> Endpoint<E> {
             drop(request_memory_quota_guard);
         });
         self.read_pool
-            .spawn(fut, priority, task_id)
+            .spawn_with_poll_cpu_recorder(fut, priority, task_id, poll_cpu_recorder)
             .map_err(|_| Error::MaxPendingTasksExceeded)
     }
 
@@ -2921,6 +3073,7 @@ mod tests {
             copr.remote_ctx.clone(),
             tracker_token,
             copr.resource_publisher.clone(),
+            None,
             read_limiter_override.or_else(|| copr.read_limiter.clone()),
             keyspace_read_limiter,
             false,
