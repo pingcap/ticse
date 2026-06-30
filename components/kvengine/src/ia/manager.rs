@@ -475,10 +475,9 @@ impl IaManagerCore {
                 return Ok(());
             }
 
-            let (data, memory_permit) = self
+            let segment_data = self
                 .read_segment_from_remote(ident, ftype, keyspace_id, deadline, dfs)
                 .await?;
-            let segment_data = FileSegmentData::in_memory(data, memory_permit);
             self.segments.set_segment_data(ident, segment_data.clone());
 
             self.loading_segments.remove(&ident);
@@ -503,7 +502,7 @@ impl IaManagerCore {
         keyspace_id: Option<u32>,
         deadline: Option<Deadline>,
         dfs: Option<&dyn Dfs>,
-    ) -> Result<(Bytes, OwnedSemaphorePermit)> {
+    ) -> Result<FileSegmentData> {
         let _permit = self.acquire_concurrency_permit(keyspace_id).await;
         if deadline.is_some_and(|d| d.check().is_err()) {
             return Err(Error::DeadlineExceeded(format!(
@@ -541,7 +540,7 @@ impl IaManagerCore {
         let _enter = dfs.get_runtime().enter();
         let data = dfs.read_file(ident.file_id, opts).await?;
         remote_read_charge.commit();
-        Ok((data, memory_permit))
+        Ok(FileSegmentData::in_memory(data, memory_permit))
     }
 
     async fn acquire_remote_read_memory(
