@@ -9,7 +9,8 @@ FROM hub.pingcap.net/kvaas/tidb-next-gen:latest as tidb-next-gen
 FROM hub.pingcap.net/keyspace/pd:${PD_VERSION} as pd
 FROM hub.pingcap.net/keyspace/tiflash:${TIFLASH_VERSION} as tiflash
 FROM hub.pingcap.net/kvaas/go-tpc:small-size as go-tpc
-FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/ticdc/image:${TICDC_VERSION} as ticdc
+FROM hub.pingcap.net/kvaas/ticdc:${TICDC_VERSION} as ticdc
+# FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/ticdc/image:${TICDC_VERSION} as ticdc
 FROM hub.pingcap.net/tikv/pd/image:${REP_COMPONENT_VERSION} as rep-pd
 
 # Hacked tidb-tools image to workaround https://github.com/tidbcloud/cloud-storage-engine/issues/3628
