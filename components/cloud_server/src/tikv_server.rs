@@ -85,7 +85,7 @@ use sst_importer::SstImporter;
 use tikv::{
     config::{ConfigController, LogConfigManager, MemoryConfigManager, TikvConfig},
     coprocessor,
-    read_pool::{ReadPoolConfigManager, build_tokio_pool, build_yatp_read_pool},
+    read_pool::{ReadPool, ReadPoolConfigManager, build_tokio_pool, build_yatp_read_pool},
     server::{
         CPU_CORES_QUOTA_GAUGE, DEFAULT_CLUSTER_ID, MEMORY_LIMIT_GAUGE,
         config::{Config as ServerConfig, ServerConfigManager},
@@ -862,6 +862,18 @@ impl TikvServer {
                 raft_kv.clone(),
             )
         };
+
+        match &unified_read_pool {
+            ReadPool::Yatp {
+                fairness_recorder: Some(recorder),
+                ..
+            } => {
+                self.resource_controller
+                    .set_read_fairness_recorder(Some(recorder.clone()));
+            }
+            _ => {}
+        }
+
         cfg_controller.register(
             tikv::config::Module::Readpool,
             Box::new(ReadPoolConfigManager::new(

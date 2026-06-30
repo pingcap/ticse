@@ -1431,6 +1431,7 @@ pub struct UnifiedReadPoolConfig {
     pub auto_adjust_pool_size: bool,
     // FIXME: Add more configs when they are effective in yatp
     pub use_tokio: bool,
+    pub enable_keyspace_fairness: bool,
 }
 
 impl UnifiedReadPoolConfig {
@@ -1463,7 +1464,10 @@ impl UnifiedReadPoolConfig {
         }
         // disable auto_adjust_pool_size when tokio is used.
         if self.use_tokio && self.auto_adjust_pool_size {
-            return Err("aauto_adjust_pool_size is not supported when tokio is used".into());
+            return Err("auto_adjust_pool_size is not supported when tokio is used".into());
+        }
+        if self.use_tokio && self.enable_keyspace_fairness {
+            return Err("enable_keyspace_fairness is not supported when tokio is used".into());
         }
         Ok(())
     }
@@ -1484,6 +1488,7 @@ impl Default for UnifiedReadPoolConfig {
             max_tasks_per_worker: DEFAULT_READPOOL_MAX_TASKS_PER_WORKER,
             auto_adjust_pool_size: false,
             use_tokio: true,
+            enable_keyspace_fairness: false,
         }
     }
 }
@@ -1501,6 +1506,7 @@ mod unified_read_pool_tests {
             max_tasks_per_worker: 2000,
             auto_adjust_pool_size: false,
             use_tokio: true,
+            enable_keyspace_fairness: false,
         };
         cfg.validate().unwrap();
         let cfg = UnifiedReadPoolConfig {
@@ -1846,6 +1852,7 @@ mod readpool_tests {
             max_tasks_per_worker: 0,
             auto_adjust_pool_size: false,
             use_tokio: true,
+            enable_keyspace_fairness: false,
         };
         unified.validate().unwrap_err();
         let storage = StorageReadPoolConfig {
@@ -2750,6 +2757,20 @@ impl TikvConfig {
         self.log.validate()?;
         self.readpool.validate()?;
         self.storage.validate()?;
+        if self.readpool.unified.enable_keyspace_fairness && !self.resource_control.enabled {
+            if !self.resource_control.enabled {
+                return Err(
+                    "readpool.unified.enable-keyspace-fairness requires resource-control.enabled"
+                        .into(),
+                );
+            }
+            if !self.resource_control.cpu_throttle.enabled {
+                return Err(
+                    "readpool.unified.enable-keyspace-fairness requires resource-control.cpu_throttle.enabled"
+                        .into(),
+                );
+            }
+        }
 
         if self.cfg_path.is_empty() {
             self.cfg_path = Path::new(&self.storage.data_dir)

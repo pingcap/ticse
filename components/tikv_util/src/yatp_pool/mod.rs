@@ -5,25 +5,60 @@ mod future_pool;
 mod metrics;
 mod tokio_pool;
 
-use std::sync::Arc;
+use std::{
+    array,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+};
 
+use crossbeam::queue::SegQueue;
 use fail::fail_point;
 pub use future_pool::{Full, FuturePool};
 use prometheus::{Histogram, local::LocalHistogram};
+use rand::prelude::*;
 pub use tokio_pool::{ScalableTokioHandle, ScalableTokioRuntime};
 use yatp::{
     ThreadPool,
     pool::{CloneRunnerBuilder, Local, Runner},
-    queue::{QueueType, TaskCell as _, multilevel},
+    queue::{
+        self, CustomBuilder, CustomConfig, Extras, PopResult, QueueType, TaskCell as _,
+        TaskQueue as YatpTaskQueue, multilevel,
+    },
     task::future::{Runner as FutureRunner, TaskCell},
 };
 
 use crate::{
+    fairness::{GroupInnerQueue, MultiGroupFairQueue},
     thread_group::GroupProperties,
     time::{Duration, Instant},
 };
 
 pub(crate) const TICK_INTERVAL: Duration = Duration::from_secs(1);
+const TASK_METADATA_KEYSPACE_ID_VERSION: u8 = 1;
+const TASK_METADATA_KEYSPACE_ID_LEN: usize = 5;
+const DEFAULT_TASK_KEYSPACE_ID: u32 = 0;
+
+pub fn set_task_keyspace_id(extras: &mut Extras, keyspace_id: u32) {
+    let mut metadata = Vec::with_capacity(TASK_METADATA_KEYSPACE_ID_LEN);
+    metadata.push(TASK_METADATA_KEYSPACE_ID_VERSION);
+    metadata.extend_from_slice(&keyspace_id.to_be_bytes());
+    extras.set_metadata(metadata);
+}
+
+fn task_keyspace_id_from_metadata(metadata: &[u8]) -> u32 {
+    if metadata.len() != TASK_METADATA_KEYSPACE_ID_LEN
+        || metadata[0] != TASK_METADATA_KEYSPACE_ID_VERSION
+    {
+        return DEFAULT_TASK_KEYSPACE_ID;
+    }
+    u32::from_be_bytes([metadata[1], metadata[2], metadata[3], metadata[4]])
+}
+
+fn task_keyspace_id(task_cell: &mut TaskCell) -> u32 {
+    task_keyspace_id_from_metadata(task_cell.mut_extras().metadata())
+}
 
 fn tick_interval() -> Duration {
     fail_point!("mock_tick_interval", |_| { Duration::from_millis(1) });
@@ -287,6 +322,15 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
             .build_with_queue_and_runner(QueueType::Multilevel(multilevel_builder), runner_builder)
     }
 
+    pub fn build_keyspace_fair_pool(&mut self) -> ThreadPool<TaskCell> {
+        let (builder, read_pool_runner) = self.create_builder();
+        let name = self.name_prefix.as_deref().unwrap_or("yatp_pool");
+        let queue = Arc::new(KeyspaceFairnessYatpQueue::new());
+        let custom_builder = CustomBuilder::new(CustomConfig::default().name(Some(name)), queue);
+        let runner_builder = custom_builder.runner_builder(CloneRunnerBuilder(read_pool_runner));
+        builder.build_with_queue_and_runner(QueueType::Custom(custom_builder), runner_builder)
+    }
+
     fn create_builder(&mut self) -> (yatp::Builder, YatpPoolRunner<T>) {
         let name = self.name_prefix.as_deref().unwrap_or("yatp_pool");
         let mut builder = yatp::Builder::new(thd_name!(name));
@@ -310,6 +354,147 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
             schedule_wait_duration,
         );
         (builder, read_pool_runner)
+    }
+}
+
+struct MultiLevelInnerQueue {
+    level_manager: multilevel::TaskLevelManager,
+    levels: [SegQueue<TaskCell>; multilevel::LEVEL_NUM],
+    len: AtomicUsize,
+}
+
+impl Default for MultiLevelInnerQueue {
+    fn default() -> Self {
+        Self {
+            level_manager: multilevel::TaskLevelManager::new(
+                [Duration::from_millis(5), Duration::from_millis(100)],
+                Some(Duration::from_secs(10)),
+            ),
+            levels: array::from_fn(|_| SegQueue::new()),
+            len: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl GroupInnerQueue<TaskCell> for MultiLevelInnerQueue {
+    fn push(&self, mut task_cell: TaskCell) {
+        self.level_manager.adjust_task_level(&mut task_cell);
+        let level = task_cell.mut_extras().current_level() as usize;
+        self.levels[level].push(task_cell);
+        self.len.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn pop(&self) -> Option<TaskCell> {
+        let expected_level = self.next_level();
+        for level in expected_level..expected_level + multilevel::LEVEL_NUM {
+            if let Some(task_cell) = self.levels[level % multilevel::LEVEL_NUM].pop() {
+                self.len.fetch_sub(1, Ordering::AcqRel);
+                return Some(task_cell);
+            }
+        }
+        None
+    }
+
+    fn len(&self) -> usize {
+        self.len.load(Ordering::Acquire)
+    }
+}
+
+impl MultiLevelInnerQueue {
+    const CHANCE_RATIO: u32 = 4;
+    const LEVEL0_CHANCE: f64 = 0.8;
+
+    fn next_level(&self) -> usize {
+        let mut rng = thread_rng();
+        if rng.gen::<f64>() < Self::LEVEL0_CHANCE {
+            0
+        } else {
+            (1..multilevel::LEVEL_NUM - 1)
+                .find(|_| rng.gen_ratio(Self::CHANCE_RATIO, Self::CHANCE_RATIO + 1))
+                .unwrap_or(multilevel::LEVEL_NUM - 1)
+        }
+    }
+}
+
+struct KeyspaceFairnessYatpQueue {
+    inner: MultiGroupFairQueue<u64, TaskCell, MultiLevelInnerQueue>,
+    last_cleanup_secs: AtomicU64,
+}
+
+impl KeyspaceFairnessYatpQueue {
+    const MAX_KEYSPACE_INACTIVE_SECS: u64 = 120;
+    const KEYSPACE_FAIR_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
+    const KEYSPACE_FAIR_MAX_VT_LAG: u64 = 1_000_000;
+
+    pub fn new() -> Self {
+        Self {
+            inner: MultiGroupFairQueue::new(
+                Self::MAX_KEYSPACE_INACTIVE_SECS,
+                MultiLevelInnerQueue::default,
+            ),
+            last_cleanup_secs: AtomicU64::new(now_coarse_secs()),
+        }
+    }
+
+    fn remove_inactive_groups_if_needed(&self) {
+        let now_secs = now_coarse_secs();
+        let last_cleanup_secs = self.last_cleanup_secs.load(Ordering::Relaxed);
+        if now_secs.saturating_sub(last_cleanup_secs)
+            < Self::KEYSPACE_FAIR_CLEANUP_INTERVAL.as_secs()
+        {
+            return;
+        }
+        if self
+            .last_cleanup_secs
+            .compare_exchange(
+                last_cleanup_secs,
+                now_secs,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return;
+        }
+        self.inner
+            .remove_inactive_groups(Self::MAX_KEYSPACE_INACTIVE_SECS);
+    }
+}
+
+fn now_coarse_secs() -> u64 {
+    Instant::now_coarse().second().max(0) as u64
+}
+
+impl YatpTaskQueue<TaskCell> for KeyspaceFairnessYatpQueue {
+    fn push(&self, mut task_cell: TaskCell) {
+        self.remove_inactive_groups_if_needed();
+        let keyspace_id = task_keyspace_id(&mut task_cell);
+        self.inner.push(u64::from(keyspace_id), task_cell);
+    }
+
+    fn pop(&self) -> PopResult<TaskCell> {
+        match self.inner.pop() {
+            Some(mut task_cell) => {
+                let schedule_time = task_cell
+                    .mut_extras()
+                    .schedule_time()
+                    .unwrap_or_else(std::time::Instant::now);
+                PopResult::Ready(queue::Pop {
+                    task_cell,
+                    schedule_time,
+                    from_local: false,
+                })
+            }
+            None => PopResult::Empty,
+        }
+    }
+
+    fn drain(&self) {
+        self.inner.drain();
+    }
+
+    fn has_ready_task(&self) -> bool {
+        !self.inner.is_empty()
     }
 }
 

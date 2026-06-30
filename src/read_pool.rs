@@ -23,6 +23,7 @@ use pin_project::pin_project;
 use prometheus::{IntCounter, IntGauge};
 use thiserror::Error;
 use tikv_util::{
+    fairness::FairnessRecorder,
     sys::{SysQuota, cpu_time::ProcessStat, thread::ThreadBuildWrapper},
     time::Instant,
     worker::{Runnable, RunnableWithTimer, Scheduler, Worker},
@@ -31,6 +32,7 @@ use tikv_util::{
     },
 };
 use tracker::TrackedFuture;
+use txn_types::DEFAULT_KEYSPACE_ID;
 use yatp::{
     metrics::MULTILEVEL_LEVEL_ELAPSED, pool::Remote, queue::Extras, task::future::TaskCell,
 };
@@ -61,6 +63,7 @@ pub enum ReadPool {
     },
     Yatp {
         pool: yatp::ThreadPool<TaskCell>,
+        fairness_recorder: Option<Arc<dyn FairnessRecorder<u32>>>,
         running_tasks: IntGauge,
         running_threads: IntGauge,
         max_tasks: Arc<AtomicUsize>,
@@ -78,8 +81,10 @@ pub enum ReadPool {
 
 /// Consumer for read-pool task poll CPU time.
 pub trait ReadPoolTaskPollCpuRecorder: fmt::Debug + Send + Sync {
+    fn before_poll(&self);
+
     /// Records thread CPU time consumed by one poll call.
-    fn observe_poll_cpu_time(&self, cpu_time: Duration);
+    fn observe_poll_time(&self, wall_time: Duration, cpu_time: Duration);
 
     /// Called when read-pool task observation finishes.
     fn finish(&self) {}
@@ -103,11 +108,15 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        let timer = this.recorder.as_ref().map(|_| ThreadTime::now());
+        let recorder = this.recorder.as_ref();
+        let timer = recorder.map(|_| (Instant::now(), ThreadTime::now()));
+        recorder.inspect(|r| r.before_poll());
         let res = this.delegate.poll(cx);
-        if let (Some(timer), Some(recorder)) = (timer, this.recorder.as_ref()) {
-            recorder.observe_poll_cpu_time(timer.elapsed());
-        }
+        recorder.inspect(|recorder| {
+            timer.inspect(|(wall, cpu)| {
+                recorder.observe_poll_time(wall.elapsed(), cpu.elapsed());
+            });
+        });
         res
     }
 }
@@ -135,6 +144,7 @@ impl ReadPool {
             },
             ReadPool::Yatp {
                 pool,
+                fairness_recorder: _,
                 running_tasks,
                 running_threads,
                 max_tasks,
@@ -202,7 +212,7 @@ impl ReadPoolHandle {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.spawn_inner(f, priority, task_id)
+        self.spawn_inner(f, priority, task_id, None)
     }
 
     pub fn spawn_with_poll_cpu_recorder<F>(
@@ -210,6 +220,7 @@ impl ReadPoolHandle {
         f: F,
         priority: CommandPri,
         task_id: u64,
+        keyspace_id: u32,
         poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
     ) -> Result<(), ReadPoolError>
     where
@@ -220,16 +231,24 @@ impl ReadPoolHandle {
                 ObserveReadPoolTaskFuture::new(f, Some(recorder)),
                 priority,
                 task_id,
+                Some(keyspace_id),
             )
         } else {
-            self.spawn_inner(f, priority, task_id)
+            self.spawn_inner(f, priority, task_id, Some(keyspace_id))
         }
     }
 
-    fn spawn_inner<F>(&self, f: F, priority: CommandPri, task_id: u64) -> Result<(), ReadPoolError>
+    fn spawn_inner<F>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        task_id: u64,
+        keyspace_id: Option<u32>,
+    ) -> Result<(), ReadPoolError>
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        let keyspace_id = keyspace_id.unwrap_or(DEFAULT_KEYSPACE_ID);
         match self {
             ReadPoolHandle::FuturePools {
                 read_pool_high,
@@ -267,7 +286,8 @@ impl ReadPoolHandle {
                     CommandPri::Normal => None,
                     CommandPri::Low => Some(2),
                 };
-                let extras = Extras::new_multilevel(task_id, fixed_level);
+                let mut extras = Extras::new_multilevel(task_id, fixed_level);
+                yatp_pool::set_task_keyspace_id(&mut extras, keyspace_id);
                 let task_cell = TaskCell::new(
                     TrackedFuture::new(async move {
                         f.await;
@@ -318,7 +338,21 @@ impl ReadPoolHandle {
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        self.spawn_handle_with_poll_cpu_recorder(f, priority, task_id, None)
+        self.spawn_handle_inner(f, priority, task_id, None, None)
+    }
+
+    pub fn spawn_handle_with_keyspace_id<F, T>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        task_id: u64,
+        keyspace_id: u32,
+    ) -> impl Future<Output = Result<T, ReadPoolError>>
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.spawn_handle_inner(f, priority, task_id, Some(keyspace_id), None)
     }
 
     pub fn spawn_handle_with_poll_cpu_recorder<F, T>(
@@ -332,7 +366,23 @@ impl ReadPoolHandle {
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
+        self.spawn_handle_inner(f, priority, task_id, None, poll_cpu_recorder)
+    }
+
+    fn spawn_handle_inner<F, T>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        task_id: u64,
+        keyspace_id: Option<u32>,
+        poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
+    ) -> impl Future<Output = Result<T, ReadPoolError>>
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
         let (tx, rx) = oneshot::channel::<T>();
+        let keyspace_id = keyspace_id.unwrap_or(DEFAULT_KEYSPACE_ID);
         let res = self.spawn_with_poll_cpu_recorder(
             async move {
                 let res = f.await;
@@ -340,6 +390,7 @@ impl ReadPoolHandle {
             },
             priority,
             task_id,
+            keyspace_id,
             poll_cpu_recorder,
         );
         async move {
@@ -457,7 +508,7 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
     let unified_read_pool_name = get_unified_read_pool_name();
     let mut builder = YatpPoolBuilder::new(ReporterTicker { reporter });
     let raftkv = Arc::new(Mutex::new(engine));
-    let pool = builder
+    builder
         .name_prefix(&unified_read_pool_name)
         .stack_size(config.stack_size.0 as usize)
         .thread_count(
@@ -475,13 +526,19 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
         })
         .before_stop(|| unsafe {
             destroy_tls_engine::<E>();
-        })
-        .build_multi_level_pool();
+        });
+
+    let pool = if config.enable_keyspace_fairness {
+        builder.build_keyspace_fair_pool();
+    } else {
+        builder.build_multi_level_pool();
+    };
     let max_tasks = config
         .max_tasks_per_worker
         .saturating_mul(config.max_thread_count);
     ReadPool::Yatp {
         pool,
+        fairness_recorder: None,
         running_tasks: UNIFIED_READ_POOL_RUNNING_TASKS
             .with_label_values(&[&unified_read_pool_name]),
         running_threads: UNIFIED_READ_POOL_RUNNING_THREADS
@@ -995,7 +1052,9 @@ mod tests {
     }
 
     impl ReadPoolTaskPollCpuRecorder for TestPollCpuRecorder {
-        fn observe_poll_cpu_time(&self, cpu_time: Duration) {
+        fn before_poll(&self) {}
+
+        fn observe_poll_time(&self, wall_time: Duration, cpu_time: Duration) {
             self.observed_nanos
                 .fetch_add(cpu_time.as_nanos() as u64, Ordering::SeqCst);
         }

@@ -72,6 +72,7 @@ use tikv_util::{
     codec::bytes::encode_bytes,
     config::VersionTrack,
     deadline::set_deadline_exceeded_busy_error,
+    fairness::FairnessRecorder,
     memory::{MemoryQuota, OwnedAllocated},
     quota_limiter::{CpuObserveFuture, QuotaLimiter},
     store::find_peer,
@@ -351,6 +352,7 @@ struct CoprReadPoolPollCpuRecorder {
     region_id: u64,
     resource_debug: bool,
     token_handle: Mutex<Option<Arc<CpuTokenHandle>>>,
+    fairness_recorder: Option<Arc<dyn FairnessRecorder<u32>>>,
     poll_cpu_us: AtomicU64,
     finished: AtomicBool,
     resource_publisher: Arc<dyn ResourcePublisher>,
@@ -372,12 +374,14 @@ impl CoprReadPoolPollCpuRecorder {
         region_id: u64,
         resource_debug: bool,
         resource_publisher: Arc<dyn ResourcePublisher>,
+        fairness_recorder: Option<Arc<dyn FairnessRecorder<u32>>>,
     ) -> Self {
         Self {
             keyspace_id,
             region_id,
             resource_debug,
             token_handle: Mutex::new(None),
+            fairness_recorder,
             poll_cpu_us: AtomicU64::new(0),
             finished: AtomicBool::new(false),
             resource_publisher,
@@ -390,9 +394,18 @@ impl CoprReadPoolPollCpuRecorder {
 }
 
 impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
-    fn observe_poll_cpu_time(&self, cpu_time: Duration) {
+    fn before_poll(&self) {
+        self.fairness_recorder.inspect(|r| {
+            r.increase_vt(self.keyspace_id, 0);
+        });
+    }
+
+    fn observe_poll_time(&self, wall_time: Duration, cpu_time: Duration) {
         self.poll_cpu_us
             .fetch_add(duration_to_us(cpu_time), Ordering::AcqRel);
+        self.fairness_recorder.inspect(|r| {
+            r.increase_vt(self.keyspace_id, wall_time.as_micros() as u64);
+        });
     }
 
     fn finish(&self) {
@@ -443,8 +456,9 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
                 "cpu_time_secs" => cpu_time_secs,
             );
         }
-        self.resource_publisher
-            .publish(ResourceEvent::CollectMetric(Metric {
+
+        if let Some(publisher) = self.resource_publisher {
+            publisher.publish(ResourceEvent::CollectMetric(Metric {
                 resource: Resource::Cpu {
                     cpu_type: resource_control::CpuType::UnifiedReadPool,
                     cpu_time: cpu_time_secs,
@@ -454,6 +468,7 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
                 },
                 severity: Severity::Normal,
             }));
+        }
     }
 }
 /// A pool to build and run Coprocessor request handlers.
@@ -503,6 +518,7 @@ pub struct Endpoint<E: Engine> {
     pub resource_publisher: Option<Arc<dyn ResourcePublisher>>,
     pub resource_controller: Option<ResourceController>,
     pub read_limiter: Option<ReadLimiter>,
+    pub read_fairness_recorder: Option<Arc<dyn FairnessRecorder<u32>>>,
 
     status_addr: String,
 }
@@ -790,6 +806,7 @@ impl<E: Engine> Endpoint<E> {
             resource_publisher: None,
             resource_controller: None,
             read_limiter: None,
+            read_fairness_recorder: None,
             status_addr,
             max_resp_size: Arc::new(AtomicU64::new(cfg.cop_max_resp_size.0)),
         }
@@ -831,9 +848,11 @@ impl<E: Engine> Endpoint<E> {
     pub fn set_resource_controller(&mut self, mut controller: ResourceController) {
         self.resource_publisher = Some(controller.publisher());
         self.read_limiter = controller.get_read_limiter();
+        self.read_fairness_recorder = controller.get_read_fairness_recorder();
         info!(
-            "Coprocessor endpoint set resource controller, read_limiter: {}, debug: {}",
+            "Coprocessor endpoint set resource controller, read_limiter: {}, fairness_recorder: {}, debug: {}",
             self.read_limiter.is_some(),
+            self.fairness_recorder.is_some(),
             controller.get_debug()
         );
         self.resource_controller = Some(controller);
@@ -1592,6 +1611,7 @@ impl<E: Engine> Endpoint<E> {
                     region_id,
                     resource_debug,
                     publisher.clone(),
+                    self.read_fairness_recorder.clone(),
                 ))
             })
         });
@@ -1621,6 +1641,7 @@ impl<E: Engine> Endpoint<E> {
             request_memory_quota_guard,
             priority,
             task_id,
+            keyspace_id,
             poll_cpu_recorder.map(|recorder| recorder as Arc<dyn ReadPoolTaskPollCpuRecorder>),
         );
         TrackedFuture::new(async move {
@@ -1941,6 +1962,7 @@ impl<E: Engine> Endpoint<E> {
         let req_ctx = r.req_ctx;
         let (tx, rx) = mpsc::channel::<Result<coppb::Response>>(self.stream_channel_size);
         let priority = req_ctx.context.get_priority();
+        let keyspace_id = req_ctx.context.keyspace_id;
         let key_ranges: Vec<_> = req_ctx
             .ranges
             .iter()
@@ -1977,6 +1999,7 @@ impl<E: Engine> Endpoint<E> {
             request_memory_quota_guard,
             priority,
             task_id,
+            keyspace_id,
             None,
         )?;
         Ok(rx)
@@ -2027,6 +2050,7 @@ impl<E: Engine> Endpoint<E> {
         );
         let check_mem_res = Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx);
         let priority = req_ctx.context.get_priority();
+        let keyspace_id = req_ctx.context.keyspace_id;
         let task_id = req_ctx.build_task_id();
         // Legacy path from
         // https://github.com/tidbcloud/cloud-storage-engine/pull/698,
@@ -2043,7 +2067,7 @@ impl<E: Engine> Endpoint<E> {
         );
         let res = self
             .read_pool
-            .spawn_handle(
+            .spawn_handle_with_keyspace_id(
                 async move {
                     check_mem_res?;
                     let snapshot =
@@ -2066,6 +2090,7 @@ impl<E: Engine> Endpoint<E> {
                 },
                 priority,
                 task_id,
+                keyspace_id,
             )
             .map_err(|_| Error::MaxPendingTasksExceeded);
         async move {
@@ -2085,6 +2110,7 @@ impl<E: Engine> Endpoint<E> {
         request_memory_quota_guard: SharedOwnedAllocated,
         priority: kvrpcpb::CommandPri,
         task_id: u64,
+        keyspace_id: u32,
         poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
     ) -> Result<()>
     where
@@ -2102,7 +2128,7 @@ impl<E: Engine> Endpoint<E> {
             drop(request_memory_quota_guard);
         });
         self.read_pool
-            .spawn_with_poll_cpu_recorder(fut, priority, task_id, poll_cpu_recorder)
+            .spawn_with_poll_cpu_recorder(fut, priority, task_id, keyspace_id, poll_cpu_recorder)
             .map_err(|_| Error::MaxPendingTasksExceeded)
     }
 

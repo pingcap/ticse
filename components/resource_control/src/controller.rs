@@ -2,7 +2,10 @@
 
 use std::{sync::Arc, thread};
 
-use tikv_util::{info, mpsc};
+use tikv_util::{
+    fairness::{FairnessRecorder, VirtualTimeRecorder},
+    info, mpsc,
+};
 
 use crate::{
     Config, EventHub, EventPublisher, MAX_BATCH_SIZE, ReadLimiter, ResourceCollector,
@@ -15,6 +18,7 @@ pub struct ResourceController {
     pub(crate) publisher: Arc<dyn ResourcePublisher>,
     pub(crate) event_hub: EventHub,
     pub(crate) read_limiter: Option<ReadLimiter>,
+    pub(crate) read_fairness_recorder: Option<Arc<dyn FairnessRecorder<u32>>>,
     pub(crate) transfer_leader_limiter: Option<TransferLeaderLimiter>,
     pub(crate) total_cpu_monitor: Arc<TotalCpuMonitor>,
     pub(crate) dir: String,
@@ -35,6 +39,7 @@ impl ResourceController {
             publisher,
             event_hub,
             read_limiter: None,
+            read_fairness_recorder: None,
             transfer_leader_limiter: None,
             total_cpu_monitor: Arc::new(TotalCpuMonitor::default()),
             dir: String::new(),
@@ -60,6 +65,14 @@ impl ResourceController {
 
     pub fn get_read_limiter(&mut self) -> Option<ReadLimiter> {
         self.read_limiter.clone()
+    }
+
+    pub fn set_read_fairness_recorder(&mut self, recorder: Option<Arc<dyn FairnessRecorder<u32>>>) {
+        self.read_fairness_recorder = recorder;
+    }
+
+    pub fn get_read_fairness_recorder(&self) -> Option<Arc<dyn FairnessRecorder<u32>>> {
+        self.read_fairness_recorder.clone()
     }
 
     pub fn set_transfer_leader_limiter(&mut self, transfer_leader_limiter: TransferLeaderLimiter) {
