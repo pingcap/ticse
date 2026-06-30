@@ -67,9 +67,10 @@ impl Default for DownstreamId {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum DownstreamState {
     /// It's just created and rejects change events and resolved timestamps.
+    #[default]
     Uninitialized,
     /// It has got a snapshot for incremental scan, and change events will be
     /// accepted. However, it still rejects resolved timestamps.
@@ -78,12 +79,6 @@ pub enum DownstreamState {
     /// now.
     Normal,
     Stopped,
-}
-
-impl Default for DownstreamState {
-    fn default() -> Self {
-        Self::Uninitialized
-    }
 }
 
 /// Should only be called when it's uninitialized or stopped. Return false if
@@ -911,21 +906,22 @@ impl Delegate {
                     *needs_old_value = None;
                 }
 
-                if *lock_count_modify != 0 && downstream.lock_heap.is_some() {
-                    let lock_heap = downstream.lock_heap.as_mut().unwrap();
-                    match lock_heap.entry(v.start_ts.into()) {
-                        BTreeMapEntry::Vacant(x) => {
-                            x.insert(*lock_count_modify);
-                        }
-                        BTreeMapEntry::Occupied(mut x) => {
-                            *x.get_mut() += *lock_count_modify;
-                            assert!(
-                                *x.get() >= 0,
-                                "lock_count_modify should never be negative, start_ts: {}",
-                                v.start_ts
-                            );
-                            if *x.get() == 0 {
-                                x.remove();
+                if *lock_count_modify != 0 {
+                    if let Some(lock_heap) = downstream.lock_heap.as_mut() {
+                        match lock_heap.entry(v.start_ts.into()) {
+                            BTreeMapEntry::Vacant(x) => {
+                                x.insert(*lock_count_modify);
+                            }
+                            BTreeMapEntry::Occupied(mut x) => {
+                                *x.get_mut() += *lock_count_modify;
+                                assert!(
+                                    *x.get() >= 0,
+                                    "lock_count_modify should never be negative, start_ts: {}",
+                                    v.start_ts
+                                );
+                                if *x.get() == 0 {
+                                    x.remove();
+                                }
                             }
                         }
                     }
@@ -1621,7 +1617,7 @@ mod tests {
 
     #[test]
     fn test_observed_range() {
-        for case in vec![
+        for case in [
             (b"".as_slice(), b"".as_slice(), false),
             (b"a", b"", false),
             (b"", b"b", false),

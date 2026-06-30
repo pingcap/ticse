@@ -648,7 +648,7 @@ mod tests {
     impl io::Write for FailingWriter {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             if self.fail_on_write {
-                return Err(io::Error::new(io::ErrorKind::Other, "write failed"));
+                return Err(io::Error::other("write failed"));
             }
             Ok(buf.len())
         }
@@ -711,7 +711,12 @@ mod tests {
             || Ok(BytesMut::new().writer()),
         )
         .await;
-        assert!(matches!(res, Err(Error::HyperError(_))));
+        assert!(matches!(
+            res,
+            Err(Error::SecurityHttpClientError(
+                security::HttpClientError::Hyper(_)
+            ))
+        ));
     }
 
     #[rstest::rstest]

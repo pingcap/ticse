@@ -233,26 +233,26 @@ impl Preprocessor {
                     get_affect_memtable_for_recover_entry(entry, peer_tag, base_version, shard_ver);
                 progress.persist_progress.update(log_index, affect_memtable);
 
-                if let Some(cmd) = cmd
-                    && cmd.has_custom_request()
-                {
-                    let custom_req = cmd.get_custom_request();
-                    if !rlog::is_txn_file_ref(custom_req.get_data()) {
-                        continue;
-                    }
-                    if let Err(err) =
-                        preprocessor_ref.preprocess_txn_file_ref(ctx, entry, custom_req)
-                    {
-                        warn!(
-                            "{} Preprocessor.recover: preprocess txn file ref failed", tag;
-                            "log_idx" => entry.index,
-                            "err" => ?err,
-                        );
-                        if !matches!(err, RfStoreError::EpochNotMatch(..)) {
-                            return Err(box_err!(err));
+                if let Some(cmd) = cmd {
+                    if cmd.has_custom_request() {
+                        let custom_req = cmd.get_custom_request();
+                        if !rlog::is_txn_file_ref(custom_req.get_data()) {
+                            continue;
                         }
-                    } else {
-                        txn_file_log_idxes.push(entry.index);
+                        if let Err(err) =
+                            preprocessor_ref.preprocess_txn_file_ref(ctx, entry, custom_req)
+                        {
+                            warn!(
+                                "{} Preprocessor.recover: preprocess txn file ref failed", tag;
+                                "log_idx" => entry.index,
+                                "err" => ?err,
+                            );
+                            if !matches!(err, RfStoreError::EpochNotMatch(..)) {
+                                return Err(box_err!(err));
+                            }
+                        } else {
+                            txn_file_log_idxes.push(entry.index);
+                        }
                     }
                 }
             }

@@ -562,6 +562,10 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsJoinReader<R> {
             .await
     }
 
+    fn get_remote_segment_stats(&self) -> crate::table::Result<(usize, usize)> {
+        self.inner.get_remote_segment_stats()
+    }
+
     async fn try_read_block(
         &mut self,
         block: &mut Block,
@@ -589,8 +593,7 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsJoinReader<R> {
             );
         }
 
-        let has_deleted_rows = block.versions.is_nullable()
-            && block.versions.nulls[..read_rows].iter().any(|&b| b == 1);
+        let has_deleted_rows = block.versions.has_null_in_range(0, read_rows);
 
         // Fast path: pre-fill columns that can be copied wholesale from inner (no NULLs
         // and not common-handle PK columns).
@@ -614,7 +617,7 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsJoinReader<R> {
                     continue;
                 }
                 let inner_col = &self.inner_block.columns[inner_idx];
-                if inner_col.is_nullable() && inner_col.nulls[..read_rows].iter().any(|&b| b == 1) {
+                if inner_col.has_null_in_range(0, read_rows) {
                     continue;
                 }
                 block.columns[out_idx].append(inner_col, 0, read_rows);
@@ -673,7 +676,7 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsJoinReader<R> {
             if need_row {
                 row_lookup = self.load_row_value(handle, version).await?;
                 if matches!(row_lookup, RowLookup::Deleted) && block.versions.is_nullable() {
-                    block.versions.nulls[row] = 1;
+                    block.versions.set_null(row, true);
                     is_deleted = true;
                 }
                 if !matches!(row_lookup, RowLookup::Found) {
@@ -833,6 +836,10 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsJoinReader<R> {
         }
 
         Ok((read_rows, drained))
+    }
+
+    fn runtime_stats(&self) -> crate::table::columnar::ColumnarRuntimeStats {
+        self.inner.runtime_stats()
     }
 }
 

@@ -531,14 +531,20 @@ impl IaManagerCore {
                 "acquire remote read memory timeout: {ident}"
             )));
         }
-        let dfs = dfs.unwrap_or_else(|| self.fs.deref());
-
         let opts = dfs::Options::default()
             .with_type(ftype)
             .with_start_off(ident.start_off)
             .with_end_off(ident.end_off);
-        let _enter = dfs.get_runtime().enter();
-        let data = dfs.read_file(ident.file_id, opts).await?;
+        let data = if let Some(dfs) = dfs {
+            dfs.read_file(ident.file_id, opts).await?
+        } else {
+            let dfs = self.fs.clone();
+            let runtime = dfs.get_runtime().handle().clone();
+            runtime
+                .spawn(async move { dfs.read_file(ident.file_id, opts).await })
+                .await
+                .map_err(|err| Error::Other(err.to_string()))??
+        };
         remote_read_charge.commit();
         Ok(FileSegmentData::in_memory(data, memory_permit))
     }
