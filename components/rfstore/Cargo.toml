@@ -62,6 +62,7 @@ resource_control = { workspace = true }
 resource_metering = { workspace = true }
 rfengine = { workspace = true }
 schema = { workspace = true }
+security = { workspace = true }
 serde = { workspace = true }
 serde_derive = { workspace = true }
 serde_with = { workspace = true }
@@ -88,7 +89,6 @@ yatp = { workspace = true }
 file_system = { workspace = true }
 kvengine = { workspace = true, features = ["testexport"] }
 rstest = { workspace = true }
-security = { workspace = true }
 tempfile = { workspace = true }
 test_pd_client = { workspace = true }
 test_util = { workspace = true }

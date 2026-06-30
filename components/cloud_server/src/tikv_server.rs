@@ -1019,9 +1019,10 @@ impl TikvServer {
         // Wire witness storage into the raft batch system before spawning.
         // Clusters not using 2F1A witness mode will log a warning and continue
         // without witness storage (None).
-        if let Some(witness_storage) =
-            rfstore::store::witness_storage::create_etcd_witness_storage(&self.config.pd.endpoints)
-        {
+        if let Some(witness_storage) = rfstore::store::witness_storage::create_etcd_witness_storage(
+            &self.config.pd.endpoints,
+            &self.config.security,
+        ) {
             self.system
                 .as_mut()
                 .unwrap()

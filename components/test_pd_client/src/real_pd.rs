@@ -86,6 +86,10 @@ impl PdClientExt for pd_client::RpcClient {
     fn must_add_peer(&self, _region_id: u64, _peer: metapb::Peer) {
         unimplemented!()
     }
+
+    fn must_add_witness(&self, _region_id: u64, _peer: metapb::Peer) {
+        unimplemented!()
+    }
 }
 
 /// Wrap for `TestPdClient` as well as the test PD server to provide RPC

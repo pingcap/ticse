@@ -2785,6 +2785,33 @@ impl<'a> StoreMsgHandler<'a> {
                 new_peer.peer.insert_peer_cache(p.clone());
             }
 
+            // Initialize witness storage for child regions that have witness peers.
+            // The witness peer is inherited from parent's ConfState during split.
+            // Each child needs its own empty WitnessHardState because last_log_index
+            // starts from 0 for the new region.
+            if new_region.get_peers().iter().any(|p| p.get_is_witness()) {
+                if let Some(storage) = &self.ctx.global.witness_storage {
+                    let empty_state = raft_proto::eraftpb::WitnessHardState::new();
+                    let op_start = Instant::now_coarse();
+                    if let Err(e) = storage.cas_save(
+                        new_region_id,
+                        &empty_state,
+                        &witness_storage::StorageVersion::initial(),
+                    ) {
+                        CSE_WITNESS_STORAGE_OP_FAILED.inc();
+                        warn!(
+                            "failed to initialize witness state for child region";
+                            "tag" => &tag,
+                            "region_id" => new_region_id,
+                            "error" => ?e,
+                        );
+                    }
+                    CSE_WITNESS_STORAGE_OP_LATENCY
+                        .with_label_values(&["save"])
+                        .observe(op_start.saturating_elapsed().as_secs_f64());
+                }
+            }
+
             // New peer derive write flow from parent region,
             // this will be used by balance write flow.
             new_peer.peer.peer_stat = peer_fsm.peer.peer_stat.clone();

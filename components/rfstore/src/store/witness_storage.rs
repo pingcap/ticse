@@ -9,6 +9,7 @@ use std::{
 use futures::executor::block_on;
 use protobuf::Message;
 use raft_proto::eraftpb::WitnessHardState;
+use security::SecurityConfig;
 use tikv_util::warn;
 
 use crate::errors::{Error, Result};
@@ -147,8 +148,26 @@ impl EtcdWitnessStorage {
 ///
 /// Returns `None` (with a warning log) if the etcd connection fails, so that
 /// clusters not using 2F1A witness mode can still start without etcd access.
-pub fn create_etcd_witness_storage(endpoints: &[String]) -> Option<Arc<dyn WitnessStorage>> {
-    match block_on(etcd_client::Client::connect(endpoints, None)) {
+pub fn create_etcd_witness_storage(
+    endpoints: &[String],
+    security_config: &SecurityConfig,
+) -> Option<Arc<dyn WitnessStorage>> {
+    let opts = if security_config.ca_path.is_empty() {
+        etcd_client::ConnectOptions::new()
+    } else {
+        match security_config.load_certs() {
+            Ok((ca, cert, key)) => etcd_client::ConnectOptions::new().with_openssl_tls(
+                etcd_client::OpenSslClientConfig::default()
+                    .ca_cert_pem(&ca)
+                    .client_cert_pem_and_key(&cert, &key),
+            ),
+            Err(e) => {
+                warn!("failed to load TLS certs for witness storage; witness mode disabled"; "err" => ?e);
+                return None;
+            }
+        }
+    };
+    match block_on(etcd_client::Client::connect(endpoints, Some(opts))) {
         Ok(client) => Some(Arc::new(EtcdWitnessStorage::new(client))),
         Err(e) => {
             warn!("failed to connect to etcd for witness storage; witness mode disabled"; "err" => ?e);

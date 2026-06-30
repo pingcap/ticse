@@ -145,6 +145,10 @@ enum Operator {
     LeaveJoint {
         policy: SchedulePolicy,
     },
+    AddWitness {
+        peer: metapb::Peer,
+        policy: SchedulePolicy,
+    },
     JointConfChange {
         add_peers: Vec<metapb::Peer>,
         to_add_peers: Vec<metapb::Peer>,
@@ -281,6 +285,9 @@ impl Operator {
                 policy, ref keys, ..
             } => new_split_region(policy, keys.clone()),
             Operator::LeaveJoint { .. } => new_pd_change_peer_v2(vec![]),
+            Operator::AddWitness { ref peer, .. } => {
+                new_pd_change_peer_v2(vec![change_peer(ConfChangeType::AddWitness, peer.clone())])
+            }
             Operator::JointConfChange {
                 ref to_add_peers,
                 ref remove_peers,
@@ -367,6 +374,17 @@ impl Operator {
                     p.get_role() != PeerRole::IncomingVoter
                         && p.get_role() != PeerRole::DemotingVoter
                 }) || !policy.schedule()
+            }
+            Operator::AddWitness {
+                ref peer,
+                ref mut policy,
+            } => {
+                let finished = region
+                    .get_peers()
+                    .iter()
+                    .any(|p| p.get_id() == peer.get_id() && p.get_is_witness())
+                    && !cluster.pending_peers.contains_key(&peer.get_id());
+                finished || !policy.schedule()
             }
             Operator::JointConfChange {
                 ref add_peers,
@@ -1466,6 +1484,32 @@ impl TestPdClient {
         self.must_have_peer(region_id, peer);
     }
 
+    pub fn add_witness(&self, region_id: u64, peer: metapb::Peer) {
+        let op = Operator::AddWitness {
+            peer,
+            policy: SchedulePolicy::TillSuccess,
+        };
+        self.schedule_operator(region_id, op);
+    }
+
+    pub fn must_add_witness(&self, region_id: u64, peer: metapb::Peer) {
+        self.add_witness(region_id, peer.clone());
+        for _ in 0..pd_test_wait_retry_count() {
+            sleep_ms(10);
+            let region = match block_on(self.get_region_by_id(region_id)).unwrap() {
+                Some(region) => region,
+                None => continue,
+            };
+            if let Some(p) = find_peer(&region, peer.get_store_id()) {
+                if p.get_id() == peer.get_id() && p.get_is_witness() {
+                    return;
+                }
+            }
+        }
+        let region = block_on(self.get_region_by_id(region_id)).unwrap();
+        panic!("region {:?} has no witness peer {:?}", region, peer);
+    }
+
     pub fn must_joint_confchange(
         &self,
         region_id: u64,
@@ -2558,6 +2602,10 @@ impl PdClientExt for TestPdClient {
     fn must_add_peer(&self, region_id: u64, peer: metapb::Peer) {
         self.add_peer(region_id, peer.clone());
         self.must_have_peer(region_id, peer);
+    }
+
+    fn must_add_witness(&self, region_id: u64, peer: metapb::Peer) {
+        TestPdClient::must_add_witness(self, region_id, peer);
     }
 }
 
