@@ -1,7 +1,7 @@
 // Copyright 2023 PingCAP, Inc.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     default::Default,
     fs,
     ops::Deref,
@@ -97,11 +97,48 @@ pub struct StsConfig {
     pub limit_memory: f64,
     pub storage_size_gb: usize,
     pub node_group: String,
-    // `node_selector_key` and `node_selector_value` are used to select node accurately.
+    // Deprecated: use `node_selectors` for one or more selectors. Keep these
+    // fields for existing configs.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub node_selector_key: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub node_selector_value: String,
     // The following fields are used to configure the load-data-worker.
     pub worker_num: usize,
+    /// Extra node selectors added to the generated StatefulSet pod template.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_selectors: BTreeMap<String, String>,
+}
+
+impl StsConfig {
+    fn build_node_selector(&self) -> BTreeMap<String, String> {
+        let mut node_selector = BTreeMap::new();
+        if !self.node_selector_key.is_empty() && !self.node_selector_value.is_empty() {
+            node_selector.insert(
+                self.node_selector_key.clone(),
+                self.node_selector_value.clone(),
+            );
+        }
+        node_selector.extend(self.node_selectors.clone());
+        if !self.node_group.is_empty() {
+            node_selector.insert(
+                K8S_NODE_SELECTOR_NODE_NAME_KEY.to_string(),
+                self.node_group.clone(),
+            );
+        }
+        node_selector
+    }
+}
+
+fn merge_node_selector(
+    node_selector: &mut Option<BTreeMap<String, String>>,
+    extra_node_selector: BTreeMap<String, String>,
+) {
+    if !extra_node_selector.is_empty() {
+        node_selector
+            .get_or_insert_with(BTreeMap::new)
+            .extend(extra_node_selector);
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -910,22 +947,13 @@ impl WorkerScaler {
         pod_metadata.labels = Some(labels);
         let pod_template_spec = pod_template.spec.as_mut().unwrap();
 
+        merge_node_selector(
+            &mut pod_template_spec.node_selector,
+            sts_config.build_node_selector(),
+        );
         if !sts_config.node_group.is_empty() {
-            let node_selector = if !sts_config.node_selector_key.is_empty()
-                && !sts_config.node_selector_value.is_empty()
-            {
-                json!({
-                    K8S_NODE_SELECTOR_NODE_NAME_KEY: sts_config.node_group,
-                    sts_config.node_selector_key: sts_config.node_selector_value,
-                })
-            } else {
-                json!({
-                    K8S_NODE_SELECTOR_NODE_NAME_KEY: sts_config.node_group,
-                })
-            };
-            pod_template_spec.node_selector = Some(serde_json::from_value(node_selector).unwrap());
             let tolerations = pod_template_spec.tolerations.as_mut().unwrap();
-            tolerations.first_mut().unwrap().value = Some(sts_config.node_group);
+            tolerations.first_mut().unwrap().value = Some(sts_config.node_group.clone());
         }
 
         let pod_container = pod_template_spec.containers.first_mut().unwrap();
@@ -1068,22 +1096,13 @@ impl WorkerScaler {
         pod_metadata.labels = Some(labels);
         let pod_template_spec = pod_template.spec.as_mut().unwrap();
 
+        merge_node_selector(
+            &mut pod_template_spec.node_selector,
+            sts_config.build_node_selector(),
+        );
         if !sts_config.node_group.is_empty() {
-            let node_selector = if !sts_config.node_selector_key.is_empty()
-                && !sts_config.node_selector_value.is_empty()
-            {
-                json!({
-                    K8S_NODE_SELECTOR_NODE_NAME_KEY: sts_config.node_group,
-                    sts_config.node_selector_key: sts_config.node_selector_value,
-                })
-            } else {
-                json!({
-                    K8S_NODE_SELECTOR_NODE_NAME_KEY: sts_config.node_group,
-                })
-            };
-            pod_template_spec.node_selector = Some(serde_json::from_value(node_selector).unwrap());
             let tolerations = pod_template_spec.tolerations.as_mut().unwrap();
-            tolerations.first_mut().unwrap().value = Some(sts_config.node_group);
+            tolerations.first_mut().unwrap().value = Some(sts_config.node_group.clone());
         }
 
         let pod_container = pod_template_spec.containers.first_mut().unwrap();
@@ -2089,9 +2108,10 @@ mod tests {
     use rand::prelude::*;
 
     use crate::worker_scaler::{
-        SharedWorkerPod, StsConfig, WORKER_SCALER_QUERY_FAILURES_LIMIT, WorkerPod, WorkerScaler,
-        WorkerScalerConfig, find_sts_config, gen_default_shared_sts_configs,
-        gen_default_sts_configs, get_shared_sts_config, new_worker_pod_name, new_worker_svc_name,
+        K8S_NODE_SELECTOR_NODE_NAME_KEY, SharedWorkerPod, StsConfig,
+        WORKER_SCALER_QUERY_FAILURES_LIMIT, WorkerPod, WorkerScaler, WorkerScalerConfig,
+        find_sts_config, gen_default_shared_sts_configs, gen_default_sts_configs,
+        get_shared_sts_config, merge_node_selector, new_worker_pod_name, new_worker_svc_name,
         parse_task_id_by_pod_name, parse_task_id_by_pvc_name,
     };
 
@@ -2429,6 +2449,85 @@ mod tests {
             let target_sts_config = default_sts_configs.get(&key).unwrap().clone();
             assert_eq!(sts_config, target_sts_config);
         }
+    }
+
+    #[test]
+    fn test_sts_config_build_node_selector() {
+        let mut node_selectors = std::collections::BTreeMap::new();
+        node_selectors.insert("disk-type".to_string(), "nvme".to_string());
+        node_selectors.insert(
+            K8S_NODE_SELECTOR_NODE_NAME_KEY.to_string(),
+            "overridden".to_string(),
+        );
+
+        let sts_config = StsConfig {
+            node_group: "dedicated".to_string(),
+            node_selector_key: "legacy-key".to_string(),
+            node_selector_value: "legacy-value".to_string(),
+            node_selectors,
+            ..Default::default()
+        };
+
+        let node_selector = sts_config.build_node_selector();
+        assert_eq!(node_selector.get("disk-type").unwrap(), "nvme");
+        assert_eq!(node_selector.get("legacy-key").unwrap(), "legacy-value");
+        assert_eq!(
+            node_selector.get(K8S_NODE_SELECTOR_NODE_NAME_KEY).unwrap(),
+            "dedicated"
+        );
+    }
+
+    #[test]
+    fn test_sts_config_deserializes_multiple_node_selectors() {
+        let toml = r#"
+request-cpu = 1.0
+limit-cpu = 1.0
+worker-num = 1
+
+[node-selectors]
+disk-type = "nvme"
+"topology.kubernetes.io/zone" = "us-west-2a"
+"#;
+        let sts_config: StsConfig = toml::from_str(toml).unwrap();
+
+        let node_selector = sts_config.build_node_selector();
+        assert_eq!(node_selector.get("disk-type").unwrap(), "nvme");
+        assert_eq!(
+            node_selector.get("topology.kubernetes.io/zone").unwrap(),
+            "us-west-2a"
+        );
+    }
+
+    #[test]
+    fn test_merge_node_selector_preserves_template_selectors() {
+        let mut template_node_selector = std::collections::BTreeMap::new();
+        template_node_selector.insert("template-key".to_string(), "template-value".to_string());
+        template_node_selector.insert("overridden-key".to_string(), "template-value".to_string());
+
+        let mut extra_node_selector = std::collections::BTreeMap::new();
+        extra_node_selector.insert("extra-key".to_string(), "extra-value".to_string());
+        extra_node_selector.insert("overridden-key".to_string(), "extra-value".to_string());
+
+        let mut node_selector = Some(template_node_selector);
+        merge_node_selector(&mut node_selector, extra_node_selector);
+
+        let node_selector = node_selector.unwrap();
+        assert_eq!(node_selector.get("template-key").unwrap(), "template-value");
+        assert_eq!(node_selector.get("extra-key").unwrap(), "extra-value");
+        assert_eq!(node_selector.get("overridden-key").unwrap(), "extra-value");
+    }
+
+    #[test]
+    fn test_sts_config_serializes_legacy_node_selector_when_set() {
+        let sts_config = StsConfig {
+            node_selector_key: "legacy-key".to_string(),
+            node_selector_value: "legacy-value".to_string(),
+            ..Default::default()
+        };
+
+        let dumped = toml::to_string_pretty(&sts_config).unwrap();
+        assert!(dumped.contains("node-selector-key = 'legacy-key'"));
+        assert!(dumped.contains("node-selector-value = 'legacy-value'"));
     }
 
     #[test]
