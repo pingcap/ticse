@@ -3908,7 +3908,8 @@ impl Peer {
                 }
                 (ConfChangeType::RemoveNode, _)
                 | (ConfChangeType::AddNode, PeerRole::Voter)
-                | (ConfChangeType::AddLearnerNode, PeerRole::Learner) => {}
+                | (ConfChangeType::AddLearnerNode, PeerRole::Learner)
+                | (ConfChangeType::AddWitness, PeerRole::Voter) => {}
                 _ => {
                     return Err(box_err!(
                         "{} invalid conf change request: {:?}",
@@ -3939,7 +3940,10 @@ impl Peer {
                 ));
             }
 
-            if current_voter.contains(peer.get_id()) || change_type == ConfChangeType::AddNode {
+            if current_voter.contains(peer.get_id())
+                || change_type == ConfChangeType::AddNode
+                || change_type == ConfChangeType::AddWitness
+            {
                 only_learner_change = false;
             }
         }

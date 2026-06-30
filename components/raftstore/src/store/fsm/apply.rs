@@ -57,31 +57,21 @@ pub mod confchange_cmd_metric {
     use crate::store::metrics::PEER_ADMIN_CMD_COUNTER;
 
     pub fn inc_all(cct: ConfChangeType) {
-        // Phase 0: AddWitness is not implemented yet; ignore for metrics.
-        if let ConfChangeType::AddWitness = cct {
-            return;
-        }
         let metrics = match cct {
             ConfChangeType::AddNode => &PEER_ADMIN_CMD_COUNTER.add_peer,
             ConfChangeType::RemoveNode => &PEER_ADMIN_CMD_COUNTER.remove_peer,
             ConfChangeType::AddLearnerNode => &PEER_ADMIN_CMD_COUNTER.add_learner,
-            // AddWitness is filtered out above.
-            _ => unreachable!(),
+            ConfChangeType::AddWitness => &PEER_ADMIN_CMD_COUNTER.add_witness,
         };
         metrics.all.inc();
     }
 
     pub fn inc_success(cct: ConfChangeType) {
-        // Phase 0: AddWitness is not implemented yet; ignore for metrics.
-        if let ConfChangeType::AddWitness = cct {
-            return;
-        }
         let metrics = match cct {
             ConfChangeType::AddNode => &PEER_ADMIN_CMD_COUNTER.add_peer,
             ConfChangeType::RemoveNode => &PEER_ADMIN_CMD_COUNTER.remove_peer,
             ConfChangeType::AddLearnerNode => &PEER_ADMIN_CMD_COUNTER.add_learner,
-            // AddWitness is filtered out above.
-            _ => unreachable!(),
+            ConfChangeType::AddWitness => &PEER_ADMIN_CMD_COUNTER.add_witness,
         };
         metrics.success.inc();
     }

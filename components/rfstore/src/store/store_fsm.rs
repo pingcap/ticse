@@ -2897,6 +2897,19 @@ impl<'a> StoreMsgHandler<'a> {
                             .retain(|&(p, _)| p != peer_id);
                     }
                     peer_fsm.peer.remove_peer_from_cache(peer_id);
+                    // If the removed peer is a witness, clean up its etcd state.
+                    if peer.get_is_witness() {
+                        if let Some(storage) = &self.ctx.raft_ctx.global.witness_storage {
+                            if let Err(e) = storage.delete(peer_fsm.peer.region_id) {
+                                warn!(
+                                    "failed to clean up witness storage on RemoveNode";
+                                    "tag" => peer_fsm.peer.tag(),
+                                    "region_id" => peer_fsm.peer.region_id,
+                                    "error" => ?e,
+                                );
+                            }
+                        }
+                    }
                     // We only care remove itself now.
                     if self.ctx.store_id() == store_id {
                         if peer_fsm.peer.peer_id() == peer_id {
@@ -2911,7 +2924,15 @@ impl<'a> StoreMsgHandler<'a> {
                     }
                 }
                 ConfChangeType::AddWitness => {
-                    unimplemented!("AddWitness not supported in Phase 0");
+                    // Witness is a pure logical entity — no Peer/PeerFsm created.
+                    // The witness peer exists only in region metadata (is_witness=true).
+                    // WitnessStorage state is lazily created on first Witness::process().
+                    info!(
+                        "witness peer added to region (no physical peer created)";
+                        "tag" => peer_fsm.peer.tag(),
+                        "peer_id" => peer_id,
+                        "store_id" => store_id,
+                    );
                 }
             }
         }

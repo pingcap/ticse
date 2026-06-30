@@ -37,11 +37,12 @@ make_auto_flush_static_metric! {
         txn_file_ref,
     }
 
-    pub label_enum AdminCmdType {
+        pub label_enum AdminCmdType {
         conf_change,
         add_peer,
         remove_peer,
         add_learner,
+        add_witness,
         batch_split : "batch-split",
         prepare_merge,
         commit_merge,

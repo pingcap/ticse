@@ -3109,8 +3109,26 @@ pub(crate) fn region_apply_conf_change(
                     None => unreachable!(),
                 }
             }
-            (_, ConfChangeType::AddWitness) => {
-                unimplemented!("AddWitness not supported in Phase 0");
+            (None, ConfChangeType::AddWitness) => {
+                // Witness is a pure logical entity. Add it to the region's peer
+                // list with is_witness=true for metadata purposes only.
+                // No physical Peer is created — witness has no Raft state machine.
+                let mut peer = peer.clone();
+                peer.set_is_witness(true);
+                match kind {
+                    ConfChangeKind::Simple => peer.set_role(PeerRole::Voter),
+                    ConfChangeKind::EnterJoint => peer.set_role(PeerRole::IncomingVoter),
+                    _ => unreachable!(),
+                }
+                region.mut_peers().push(peer);
+            }
+            (Some(_), ConfChangeType::AddWitness) => {
+                return Err(box_err!(
+                    "{} can not add duplicated witness {:?} to region {:?}",
+                    tag,
+                    peer,
+                    old_region
+                ));
             }
         }
         confchange_cmd_metric::inc_success(change_type);
