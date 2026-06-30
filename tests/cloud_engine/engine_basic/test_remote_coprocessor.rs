@@ -1,16 +1,20 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, mpsc},
+    time::Duration,
+};
 
 use codec::prelude::NumberEncoder;
 use futures::executor::block_on;
 use kvengine::{
-    ShardStats, SnapAccess, WRITE_CF,
+    ShardStats, SnapAccess, TableRef, WRITE_CF,
     context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
     dfs::{Dfs, new_dfs_from_config},
     ia::{
-        manager::IaManager,
+        manager::{IaManager, QueueOptions},
         util::{IaCapacity, IaManagerOptionsBuilder},
     },
     table::{
@@ -358,6 +362,95 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
         total_chunk_size
     ); // the consume_sample is called due to read bytes quota
     dag_test.check_ia();
+}
+
+#[test]
+fn test_remote_cop_l0_snapshot_holds_ia_segment_permit_until_drop() {
+    let make_rows = |start, end| -> Vec<(i64, Option<String>, i64)> {
+        (start..end)
+            .map(|id| (id, Some(format!("v:{id}")), 1))
+            .collect()
+    };
+    let write_and_flush_l0 = |dag_test: &mut DagTest<'_>, start, end| {
+        let rows = make_rows(start, end);
+        let row_refs: Vec<_> = rows
+            .iter()
+            .map(|(id, name, count)| (*id, name.as_deref(), *count))
+            .collect();
+        dag_test.insert_and_commit(&row_refs);
+        dag_test.flush_memtable();
+    };
+    let count_l0_tables = |snap_access: &SnapAccess| {
+        let mut l0_count = 0;
+        snap_access.iter_tables(WRITE_CF, |table| {
+            if matches!(table, TableRef::L0(_)) {
+                l0_count += 1;
+            }
+        });
+        l0_count
+    };
+
+    let product = ProductTable::new();
+    let mut dag_test = DagTest::new(&product);
+
+    // Build persisted L0 files before enabling the test IA manager. Constructing
+    // the remote cop snapshot below will load these L0 files through IA.
+    write_and_flush_l0(&mut dag_test, 0, 20);
+    write_and_flush_l0(&mut dag_test, 100, 120);
+    write_and_flush_l0(&mut dag_test, 200, 220);
+
+    let held_snapshot = dag_test.fetch_snapshot(
+        dag_test.get_ts().into_inner(),
+        vec![dag_test.get_key_range(0, 220)],
+    );
+    let held_l0_sizes = held_snapshot.l0_sizes();
+    assert_eq!(held_l0_sizes.len(), 3);
+    let held_total_size: u64 = held_l0_sizes.iter().sum();
+    let segment_size = *held_l0_sizes.iter().min().unwrap() as i64;
+    let small_queue_cap = held_total_size as i64 - segment_size * 2;
+    assert!(
+        small_queue_cap >= *held_l0_sizes.iter().max().unwrap() as i64,
+        "small_queue_cap must hold the largest L0: cap {}, sizes {:?}",
+        small_queue_cap,
+        held_l0_sizes
+    );
+
+    // The held cop snapshot consumes the entire local segment memory quota. The
+    // disk-backed main queue keeps evicted cache entries from holding permits.
+    dag_test.setup_ia_with_manual_capacity(
+        small_queue_cap,
+        held_total_size as i64 * 10,
+        segment_size,
+    );
+    let held_snap_access = dag_test.construct_snap_access("held-l0-snapshot", held_snapshot);
+    assert_eq!(count_l0_tables(&held_snap_access), 3);
+    dag_test.flush_ia_tasks();
+
+    // A later cop snapshot over another L0 file must wait until the first
+    // request-owned snapshot drops its permit-backed L0 bytes.
+    write_and_flush_l0(&mut dag_test, 300, 320);
+    let blocked_snapshot = dag_test.fetch_snapshot(
+        dag_test.get_ts().into_inner(),
+        vec![dag_test.get_key_range(300, 320)],
+    );
+    assert_eq!(blocked_snapshot.l0_sizes().len(), 1);
+    let (started_rx, result_rx, join_handle) =
+        dag_test.spawn_construct_snap_access("blocked-l0-snapshot", blocked_snapshot);
+
+    started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(matches!(
+        result_rx.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+
+    drop(held_snap_access);
+    let unblocked_snap_access = result_rx
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap()
+        .unwrap();
+    dag_test.ctx.rt.block_on(join_handle).unwrap();
+    assert_eq!(count_l0_tables(&unblocked_snap_access), 1);
 }
 
 #[rstest]
@@ -2311,6 +2404,17 @@ impl DagTestSnapshot {
             self.cs, self.ctx, rows_count
         );
     }
+
+    fn l0_sizes(&self) -> Vec<u64> {
+        let mut change_set = kvenginepb::ChangeSet::default();
+        change_set.merge_from_bytes(&self.cs).unwrap();
+        change_set
+            .get_snapshot()
+            .get_l0_creates()
+            .iter()
+            .map(|l0| l0.size as u64)
+            .collect()
+    }
 }
 
 #[derive(Default)]
@@ -2643,6 +2747,18 @@ impl<'a> DagTest<'a> {
         assert_eq!(to_insert, 0);
     }
 
+    fn flush_memtable(&mut self) {
+        let key = self.get_key_range_all().get_start().to_vec();
+        let region_id = self.client.get_region_id(&key);
+        self.cluster.flush_memtable(region_id).unwrap();
+        assert!(
+            self.cluster
+                .wait_for_memtable_flushed(region_id, Duration::from_secs(10)),
+            "memtable not flushed for region {}",
+            region_id
+        );
+    }
+
     fn fetch_snapshot(
         &mut self,
         start_ts: u64,
@@ -2755,9 +2871,13 @@ impl<'a> DagTest<'a> {
         key_ranges: Vec<coppb::KeyRange>,
     ) -> SnapAccess {
         let snapshot = self.fetch_snapshot(start_ts, key_ranges);
+        self.construct_snap_access("snapshot", snapshot)
+    }
+
+    fn construct_snap_access(&self, tag: &str, snapshot: DagTestSnapshot) -> SnapAccess {
         let f = async {
             SnapAccess::construct_snapshot(
-                "snapshot",
+                tag,
                 &self.snap_ctx,
                 &snapshot.memtable_rows,
                 &snapshot.cs,
@@ -2769,6 +2889,39 @@ impl<'a> DagTest<'a> {
         self.ctx.rt.block_on(f).0
     }
 
+    fn spawn_construct_snap_access(
+        &self,
+        tag: &'static str,
+        snapshot: DagTestSnapshot,
+    ) -> (
+        mpsc::Receiver<()>,
+        mpsc::Receiver<Result<SnapAccess, String>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let snap_ctx = self.snap_ctx.clone();
+        let mem_limiter = self.mem_limiter.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let join_handle = self.ctx.rt.handle().spawn(async move {
+            started_tx.send(()).unwrap();
+            let result = SnapAccess::construct_snapshot(
+                tag,
+                &snap_ctx,
+                &snapshot.memtable_rows,
+                &snapshot.cs,
+                mem_limiter,
+            )
+            .await
+            .map(|(snap_access, guard)| {
+                drop(guard);
+                snap_access
+            })
+            .map_err(|err| err.to_string());
+            result_tx.send(result).unwrap();
+        });
+        (started_rx, result_rx, join_handle)
+    }
+
     pub fn setup_ia(&mut self, enable: bool) {
         let ia_ctx = if enable {
             let path = self.ctx.temp_dir.path();
@@ -2777,26 +2930,65 @@ impl<'a> DagTest<'a> {
                 vec![path.join("seg")],
                 (1000 * IA_SEGMENT_SIZE as u64).into(),
             );
-            let opts = IaManagerOptionsBuilder::default()
-                .capacity(cap)
-                .segment_size(IA_SEGMENT_SIZE)
-                .freq_update_interval(Duration::from_secs(1))
-                .build()
-                .unwrap();
-            let ia_mgr = IaManager::new(
-                opts,
-                self.ctx.dfs.clone(),
-                None,
-                self.ctx.rt.handle().clone().into(),
-            )
-            .unwrap();
-            let meta_path = path.join("meta");
-            std::fs::create_dir_all(&meta_path).unwrap();
-            IaCtx::Enabled(ia_mgr, Arc::new(vec![meta_path]))
+            self.new_ia_ctx(cap, IA_SEGMENT_SIZE, None)
         } else {
             IaCtx::Disabled(self.snap_ctx.ia_ctx.transition_limiter())
         };
         self.snap_ctx.ia_ctx = ia_ctx;
+    }
+
+    fn setup_ia_with_manual_capacity(
+        &mut self,
+        small_queue_cap: i64,
+        main_queue_cap: i64,
+        segment_size: i64,
+    ) {
+        let cap = IaCapacity::Manual {
+            small_queue: QueueOptions {
+                paths: vec![],
+                cap: small_queue_cap,
+            },
+            main_queue: QueueOptions {
+                paths: vec![self.ctx.temp_dir.path().join("seg-main")],
+                cap: main_queue_cap,
+            },
+        };
+        self.snap_ctx.ia_ctx = self.new_ia_ctx(cap, segment_size, Some((1, 1)));
+    }
+
+    fn new_ia_ctx(
+        &self,
+        cap: IaCapacity,
+        segment_size: i64,
+        dfs_concurrency: Option<(usize, usize)>,
+    ) -> IaCtx {
+        let mut opts_builder = IaManagerOptionsBuilder::default()
+            .capacity(cap)
+            .segment_size(segment_size)
+            .freq_update_interval(Duration::from_secs(1));
+        if let Some((global, per_keyspace)) = dfs_concurrency {
+            opts_builder = opts_builder.dfs_concurrency(global, per_keyspace);
+        }
+        let opts = opts_builder.build().unwrap();
+        let ia_mgr = IaManager::new(
+            opts,
+            self.ctx.dfs.clone(),
+            None,
+            self.ctx.rt.handle().clone().into(),
+        )
+        .unwrap();
+        let meta_path = self.ctx.temp_dir.path().join("meta");
+        std::fs::create_dir_all(&meta_path).unwrap();
+        IaCtx::Enabled(ia_mgr, Arc::new(vec![meta_path]))
+    }
+
+    fn flush_ia_tasks(&self) {
+        if let IaCtx::Enabled(mgr, _) = &self.snap_ctx.ia_ctx {
+            self.ctx
+                .rt
+                .block_on(mgr.flush_tasks(Duration::from_secs(1)))
+                .unwrap();
+        }
     }
 
     // Check IA logics have been reached.
