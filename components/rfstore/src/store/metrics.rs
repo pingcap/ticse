@@ -325,6 +325,13 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref CSE_WITNESS_VOTE_LATENCY: Histogram = register_histogram!(
+        "tikv_rfstore_witness_vote_latency_seconds",
+        "Witness vote processing latency (includes etcd read/write)",
+        exponential_buckets(0.001, 2.0, 14).unwrap()
+    )
+    .unwrap();
+
 }
 
 #[inline]

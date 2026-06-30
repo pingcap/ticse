@@ -1,10 +1,15 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, convert::TryInto, sync::Mutex};
+use std::{
+    collections::HashMap,
+    convert::TryInto,
+    sync::{Arc, Mutex},
+};
 
 use futures::executor::block_on;
 use protobuf::Message;
 use raft_proto::eraftpb::WitnessHardState;
+use tikv_util::warn;
 
 use crate::errors::{Error, Result};
 
@@ -134,6 +139,21 @@ impl EtcdWitnessStorage {
     /// Builds the etcd key for a region's witness state.
     fn key(region_id: u64) -> String {
         format!("/cse/witness/{}/state", region_id)
+    }
+}
+
+/// Creates an etcd-backed witness storage by connecting to the given PD
+/// endpoints.
+///
+/// Returns `None` (with a warning log) if the etcd connection fails, so that
+/// clusters not using 2F1A witness mode can still start without etcd access.
+pub fn create_etcd_witness_storage(endpoints: &[String]) -> Option<Arc<dyn WitnessStorage>> {
+    match block_on(etcd_client::Client::connect(endpoints, None)) {
+        Ok(client) => Some(Arc::new(EtcdWitnessStorage::new(client))),
+        Err(e) => {
+            warn!("failed to connect to etcd for witness storage; witness mode disabled"; "err" => ?e);
+            None
+        }
     }
 }
 

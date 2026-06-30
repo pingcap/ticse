@@ -1015,6 +1015,19 @@ impl TikvServer {
                 self.config.coprocessor.region_bucket_size,
             )
             .unwrap_or_else(|e| fatal!("failed to validate raftstore config {}", e));
+
+        // Wire witness storage into the raft batch system before spawning.
+        // Clusters not using 2F1A witness mode will log a warning and continue
+        // without witness storage (None).
+        if let Some(witness_storage) =
+            rfstore::store::witness_storage::create_etcd_witness_storage(&self.config.pd.endpoints)
+        {
+            self.system
+                .as_mut()
+                .unwrap()
+                .set_witness_storage(witness_storage);
+        }
+
         let mut node = Node::new(
             self.system.take().unwrap(),
             &server_config.value().clone(),

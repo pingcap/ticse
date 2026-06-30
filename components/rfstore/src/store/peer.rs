@@ -84,7 +84,7 @@ use crate::{
     store::{
         metrics::{
             CSE_WITNESS_MESSAGE_COUNT, CSE_WITNESS_STORAGE_OP_FAILED,
-            CSE_WITNESS_STORAGE_OP_LATENCY, RAFT_ENTRY_CRYPT_DURATION,
+            CSE_WITNESS_STORAGE_OP_LATENCY, CSE_WITNESS_VOTE_LATENCY, RAFT_ENTRY_CRYPT_DURATION,
             STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE, record_txn_file_split_denied,
         },
         witness_storage::StorageVersion,
@@ -1945,6 +1945,17 @@ impl Peer {
 
         for msg in witness_msgs {
             CSE_WITNESS_MESSAGE_COUNT.inc();
+
+            let is_vote = matches!(
+                msg.msg_type,
+                MessageType::MsgRequestVote | MessageType::MsgRequestPreVote
+            );
+            let vote_start = if is_vote {
+                Some(tikv_util::time::Instant::now_coarse())
+            } else {
+                None
+            };
+
             let witness_id = msg.to;
 
             // Load existing witness state (or create a new one for first contact).
@@ -2057,6 +2068,10 @@ impl Peer {
                 None => {
                     // Stale or irrelevant message — ignore.
                 }
+            }
+
+            if let Some(start) = vote_start {
+                CSE_WITNESS_VOTE_LATENCY.observe(start.saturating_elapsed().as_secs_f64());
             }
         }
     }

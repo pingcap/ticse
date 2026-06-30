@@ -109,6 +109,7 @@ pub struct RaftBatchSystem {
     join_handles: Vec<JoinHandle<()>>,
     io_sender: Option<Sender<Option<IoWorkerTask>>>,
     apply_pool: Option<tikv_util::yatp_pool::FuturePool>,
+    witness_storage: Option<Arc<dyn witness_storage::WitnessStorage>>,
 }
 
 impl RaftBatchSystem {
@@ -127,11 +128,20 @@ impl RaftBatchSystem {
             join_handles: vec![],
             io_sender: None,
             apply_pool: None,
+            witness_storage: None,
         }
     }
 
     pub fn router(&self) -> RaftRouter {
         self.router.clone()
+    }
+
+    /// Sets the witness storage backend (e.g. `EtcdWitnessStorage`).
+    ///
+    /// Must be called before `spawn()`. If not called, witness messages are
+    /// dropped in production.
+    pub fn set_witness_storage(&mut self, storage: Arc<dyn witness_storage::WitnessStorage>) {
+        self.witness_storage = Some(storage);
     }
 
     // TODO: reduce arguments
@@ -277,7 +287,7 @@ impl RaftBatchSystem {
                 busy_apply_peers: HashSet::default(),
                 completed_apply_peers_count: Some(0),
             })),
-            witness_storage: None,
+            witness_storage: self.witness_storage.take(),
         };
         let mut region_peers = {
             let mut store_meta_guard = store_meta.lock().unwrap();
