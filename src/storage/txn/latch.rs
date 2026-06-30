@@ -122,8 +122,8 @@ pub struct Lock {
 
     pub checked_txn_cid: u64,
 
-    /// If txn_file_latch is some, then required_hashes would be empty.
-    pub txn_file_latch: Option<TxnFileLatchTarget>,
+    /// If txn_file is some, then required_hashes would be empty.
+    pub txn_file: Option<TxnFileLatchTarget>,
 
     pub count_added: bool,
 
@@ -169,7 +169,7 @@ impl Lock {
             required_hashes,
             keyspace_id,
             owned_count: 0,
-            txn_file_latch: None,
+            txn_file: None,
             region_id: 0,
             start_ts: 0,
             checked_txn_cid: 0,
@@ -205,7 +205,7 @@ impl Lock {
     }
 
     pub fn is_write_lock(&self) -> bool {
-        !self.required_hashes.is_empty() || self.txn_file_latch.is_some()
+        !self.required_hashes.is_empty() || self.txn_file.is_some()
     }
 }
 

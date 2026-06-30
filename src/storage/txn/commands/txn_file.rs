@@ -227,48 +227,6 @@ impl TxnFileCommand {
         txn_file_ref
     }
 
-    fn command_start_ts(cmd: &Command) -> u64 {
-        match cmd {
-            Command::Prewrite(req) => req.start_ts.into_inner(),
-            Command::PrewritePessimistic(req) => req.start_ts.into_inner(),
-            Command::Commit(req) => req.lock_ts.into_inner(),
-            Command::Rollback(req) => req.start_ts.into_inner(),
-            Command::TxnHeartBeat(req) => req.start_ts.into_inner(),
-            Command::CheckTxnStatus(req) => req.ts().into_inner(),
-            Command::ResolveLockLite(req) => req.ts().into_inner(),
-            Command::ResolveLock(req) => req
-                .txn_file_status
-                .iter()
-                .next()
-                .map(|(txn_id, _)| txn_id.into_inner())
-                .expect("txn-file resolve lock must contain txn_file_status"),
-            _ => unreachable!("unexpected command {:?}", cmd),
-        }
-    }
-
-    fn command_user_meta(cmd: &Command) -> Option<UserMeta> {
-        match cmd {
-            Command::Commit(req) => Some(UserMeta::new(
-                req.lock_ts.into_inner(),
-                req.commit_ts.into_inner(),
-            )),
-            Command::Rollback(req) => Some(UserMeta::new(req.start_ts.into_inner(), 0)),
-            Command::ResolveLockLite(req) => Some(UserMeta::new(
-                req.start_ts.into_inner(),
-                req.commit_ts.into_inner(),
-            )),
-            Command::ResolveLock(req) => {
-                req.txn_file_status
-                    .iter()
-                    .next()
-                    .map(|(txn_id, commit_ts)| {
-                        UserMeta::new(txn_id.into_inner(), commit_ts.into_inner())
-                    })
-            }
-            _ => None,
-        }
-    }
-
     fn is_prewrite_cmd(cmd: &Command) -> bool {
         matches!(cmd, Command::Prewrite(_) | Command::PrewritePessimistic(_))
     }
@@ -358,125 +316,6 @@ impl TxnFileCommand {
         } else {
             key.to_vec()
         }
-    }
-
-    fn lock_snapshot(&self) -> &TxnFileLockSnapshot {
-        self.txn_file_lock
-            .as_ref()
-            .expect("txn-file lock snapshot is required for this command path")
-    }
-
-    fn lock_snapshot_mut(&mut self) -> MvccResult<&mut TxnFileLockSnapshot> {
-        let start_ts = self.start_ts;
-        self.txn_file_lock.as_mut().ok_or_else(|| {
-            ErrorInner::TxnLockNotFound {
-                start_ts: start_ts.into(),
-                commit_ts: TimeStamp::zero(),
-                key: vec![],
-            }
-            .into()
-        })
-    }
-
-    fn txn_file(&self) -> &TxnFile {
-        &self.lock_snapshot().txn_file
-    }
-
-    fn set_lock_val_prefix(&mut self, lock_val_prefix: Vec<u8>) -> MvccResult<()> {
-        let snapshot = self.lock_snapshot_mut()?;
-        snapshot.txn_file_ref.set_lock_val_prefix(lock_val_prefix);
-        snapshot.txn_file = snapshot.txn_file.clone_with_ref(&snapshot.txn_file_ref)?;
-        Ok(())
-    }
-
-    fn set_user_meta_and_lock_val_prefix(
-        &mut self,
-        user_meta: UserMeta,
-        lock_val_prefix: Vec<u8>,
-    ) -> MvccResult<()> {
-        let snapshot = self.lock_snapshot_mut()?;
-        snapshot
-            .txn_file_ref
-            .set_user_meta(user_meta.to_array().to_vec());
-        snapshot.txn_file_ref.set_lock_val_prefix(lock_val_prefix);
-        snapshot.txn_file = snapshot.txn_file.clone_with_ref(&snapshot.txn_file_ref)?;
-        Ok(())
-    }
-
-    fn compare_optional_txn_file_lock(
-        lhs: Option<&TxnFileLockSnapshot>,
-        rhs: Option<&TxnFileLockSnapshot>,
-    ) -> TxnFileLockCompare {
-        match (lhs, rhs) {
-            (None, None) => TxnFileLockCompare::Same,
-            (Some(lhs), Some(rhs)) => Self::compare_txn_file_lock(lhs, rhs),
-            _ => TxnFileLockCompare::Mismatch,
-        }
-    }
-
-    fn compare_txn_file_lock(
-        lhs: &TxnFileLockSnapshot,
-        rhs: &TxnFileLockSnapshot,
-    ) -> TxnFileLockCompare {
-        let lhs_file = &lhs.txn_file;
-        let rhs_file = &rhs.txn_file;
-        if lhs_file.start_ts() != rhs_file.start_ts()
-            || lhs_file.id().shard_id != rhs_file.id().shard_id
-        {
-            return TxnFileLockCompare::Mismatch;
-        }
-        if lhs.txn_file_ref.shard_ver != rhs.txn_file_ref.shard_ver {
-            return TxnFileLockCompare::ShardVersionMismatch;
-        }
-        if lhs_file.chunk_ids() == rhs_file.chunk_ids()
-            && lhs_file.lower_bound() == rhs_file.lower_bound()
-            && lhs_file.upper_bound() == rhs_file.upper_bound()
-            && lhs_file.get_lock_val_prefix() == rhs_file.get_lock_val_prefix()
-        {
-            TxnFileLockCompare::Same
-        } else {
-            TxnFileLockCompare::Mismatch
-        }
-    }
-
-    fn stale_command_region_error(start_ts: u64) -> Error {
-        let mut err = errorpb::Error::default();
-        err.set_message(format!(
-            "txn-file command observed stale lock metadata for start_ts {}",
-            start_ts
-        ));
-        err.set_stale_command(errorpb::StaleCommand::default());
-        kv::Error::from(kv::ErrorInner::Request(err)).into()
-    }
-
-    fn epoch_not_match_region_error(&self, region_id: u64) -> Error {
-        let mut err = errorpb::Error::default();
-        let mut epoch_not_match = errorpb::EpochNotMatch::default();
-        let current_region = self
-            .context
-            .region_info_accessor
-            .as_ref()
-            .and_then(|accessor| {
-                accessor
-                    .find_region_by_id(region_id)
-                    .map(|info| info.region)
-            });
-        if let Some(region) = current_region {
-            err.set_message(format!(
-                "txn-file lock region version changed for start_ts {} in region {}; current is {}",
-                self.start_ts,
-                region.get_id(),
-                region.get_region_epoch().get_version(),
-            ));
-            epoch_not_match.mut_current_regions().push(region);
-        } else {
-            err.set_message(format!(
-                "txn-file lock region version changed for start_ts {} in region {}",
-                self.start_ts, region_id
-            ));
-        }
-        err.set_epoch_not_match(epoch_not_match);
-        kv::Error::from(kv::ErrorInner::Request(err)).into()
     }
 
     fn validate_and_refresh_non_prewrite_lock(
@@ -1378,7 +1217,7 @@ impl CommandExt for TxnFileCommand {
             region_id: self.inner_cmd.as_ref().unwrap().ctx().region_id,
             start_ts: self.start_ts,
             checked_txn_cid: 0,
-            txn_file_latch: Some(match self.txn_file_lock.as_ref() {
+            txn_file: Some(match self.txn_file_lock.as_ref() {
                 Some(lock) => TxnFileLatchTarget::Present(lock.txn_file.clone()),
                 None => TxnFileLatchTarget::Missing {
                     start_ts: self.start_ts,
@@ -1509,6 +1348,171 @@ impl std::fmt::Display for TxnFileCommand {
 impl std::fmt::Debug for TxnFileCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self)
+    }
+}
+
+// Helpers:
+impl TxnFileCommand {
+    fn command_start_ts(cmd: &Command) -> u64 {
+        match cmd {
+            Command::Prewrite(req) => req.start_ts.into_inner(),
+            Command::PrewritePessimistic(req) => req.start_ts.into_inner(),
+            Command::Commit(req) => req.lock_ts.into_inner(),
+            Command::Rollback(req) => req.start_ts.into_inner(),
+            Command::TxnHeartBeat(req) => req.start_ts.into_inner(),
+            Command::CheckTxnStatus(req) => req.ts().into_inner(),
+            Command::ResolveLockLite(req) => req.ts().into_inner(),
+            Command::ResolveLock(req) => req
+                .txn_file_status
+                .iter()
+                .next()
+                .map(|(txn_id, _)| txn_id.into_inner())
+                .expect("txn-file resolve lock must contain txn_file_status"),
+            _ => unreachable!("unexpected command {:?}", cmd),
+        }
+    }
+
+    fn command_user_meta(cmd: &Command) -> Option<UserMeta> {
+        match cmd {
+            Command::Commit(req) => Some(UserMeta::new(
+                req.lock_ts.into_inner(),
+                req.commit_ts.into_inner(),
+            )),
+            Command::Rollback(req) => Some(UserMeta::new(req.start_ts.into_inner(), 0)),
+            Command::ResolveLockLite(req) => Some(UserMeta::new(
+                req.start_ts.into_inner(),
+                req.commit_ts.into_inner(),
+            )),
+            Command::ResolveLock(req) => Some(
+                req.txn_file_status
+                    .iter()
+                    .next()
+                    .map(|(txn_id, commit_ts)| {
+                        UserMeta::new(txn_id.into_inner(), commit_ts.into_inner())
+                    })
+                    .expect("txn-file resolve lock must contain txn_file_status"),
+            ),
+            _ => None,
+        }
+    }
+
+    fn lock_snapshot(&self) -> &TxnFileLockSnapshot {
+        self.txn_file_lock
+            .as_ref()
+            .expect("txn-file lock snapshot is required for this command path")
+    }
+
+    fn lock_snapshot_mut(&mut self) -> MvccResult<&mut TxnFileLockSnapshot> {
+        let start_ts = self.start_ts;
+        self.txn_file_lock.as_mut().ok_or_else(|| {
+            ErrorInner::TxnLockNotFound {
+                start_ts: start_ts.into(),
+                commit_ts: TimeStamp::zero(),
+                key: vec![],
+            }
+            .into()
+        })
+    }
+
+    fn txn_file(&self) -> &TxnFile {
+        &self.lock_snapshot().txn_file
+    }
+
+    fn set_lock_val_prefix(&mut self, lock_val_prefix: Vec<u8>) -> MvccResult<()> {
+        let snapshot = self.lock_snapshot_mut()?;
+        snapshot.txn_file_ref.set_lock_val_prefix(lock_val_prefix);
+        snapshot.txn_file = snapshot.txn_file.clone_with_ref(&snapshot.txn_file_ref)?;
+        Ok(())
+    }
+
+    fn set_user_meta_and_lock_val_prefix(
+        &mut self,
+        user_meta: UserMeta,
+        lock_val_prefix: Vec<u8>,
+    ) -> MvccResult<()> {
+        let snapshot = self.lock_snapshot_mut()?;
+        snapshot
+            .txn_file_ref
+            .set_user_meta(user_meta.to_array().to_vec());
+        snapshot.txn_file_ref.set_lock_val_prefix(lock_val_prefix);
+        snapshot.txn_file = snapshot.txn_file.clone_with_ref(&snapshot.txn_file_ref)?;
+        Ok(())
+    }
+
+    fn compare_optional_txn_file_lock(
+        lhs: Option<&TxnFileLockSnapshot>,
+        rhs: Option<&TxnFileLockSnapshot>,
+    ) -> TxnFileLockCompare {
+        match (lhs, rhs) {
+            (None, None) => TxnFileLockCompare::Same,
+            (Some(lhs), Some(rhs)) => Self::compare_txn_file_lock(lhs, rhs),
+            _ => TxnFileLockCompare::Mismatch,
+        }
+    }
+
+    fn compare_txn_file_lock(
+        lhs: &TxnFileLockSnapshot,
+        rhs: &TxnFileLockSnapshot,
+    ) -> TxnFileLockCompare {
+        let lhs_file = &lhs.txn_file;
+        let rhs_file = &rhs.txn_file;
+        if lhs_file.start_ts() != rhs_file.start_ts()
+            || lhs_file.id().shard_id != rhs_file.id().shard_id
+        {
+            return TxnFileLockCompare::Mismatch;
+        }
+        if lhs.txn_file_ref.shard_ver != rhs.txn_file_ref.shard_ver {
+            return TxnFileLockCompare::ShardVersionMismatch;
+        }
+        if lhs_file.chunk_ids() == rhs_file.chunk_ids()
+            && lhs_file.lower_bound() == rhs_file.lower_bound()
+            && lhs_file.upper_bound() == rhs_file.upper_bound()
+            && lhs_file.get_lock_val_prefix() == rhs_file.get_lock_val_prefix()
+        {
+            TxnFileLockCompare::Same
+        } else {
+            TxnFileLockCompare::Mismatch
+        }
+    }
+
+    fn stale_command_region_error(start_ts: u64) -> Error {
+        let mut err = errorpb::Error::default();
+        err.set_message(format!(
+            "txn-file command observed stale lock metadata for start_ts {}",
+            start_ts
+        ));
+        err.set_stale_command(errorpb::StaleCommand::default());
+        kv::Error::from(kv::ErrorInner::Request(err)).into()
+    }
+
+    fn epoch_not_match_region_error(&self, region_id: u64) -> Error {
+        let mut err = errorpb::Error::default();
+        let mut epoch_not_match = errorpb::EpochNotMatch::default();
+        let current_region = self
+            .context
+            .region_info_accessor
+            .as_ref()
+            .and_then(|accessor| {
+                accessor
+                    .find_region_by_id(region_id)
+                    .map(|info| info.region)
+            });
+        if let Some(region) = current_region {
+            err.set_message(format!(
+                "txn-file lock region version changed for start_ts {} in region {}; current is {}",
+                self.start_ts,
+                region.get_id(),
+                region.get_region_epoch().get_version(),
+            ));
+            epoch_not_match.mut_current_regions().push(region);
+        } else {
+            err.set_message(format!(
+                "txn-file lock region version changed for start_ts {} in region {}",
+                self.start_ts, region_id
+            ));
+        }
+        err.set_epoch_not_match(epoch_not_match);
+        kv::Error::from(kv::ErrorInner::Request(err)).into()
     }
 }
 
