@@ -357,9 +357,20 @@ fn start_server_impl(
     // could sum past pod RSS limit and OOM under cop full-scan / checksum.
     let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
     let cop_block_cache_size = config.cop_block_cache_size.0;
-    let memory_limiter_cap = memory_upper_threshold.saturating_sub(cop_block_cache_size);
+    let ia_enabled = config.is_ia_enabled();
+    // Subtract the cop block cache only when IA is enabled: the coprocessor-
+    // worker's remote DAG reads actually fill it, so the limiter must leave
+    // room or cache + in-flight bytes OOM the pod. With IA disabled (tikv-
+    // worker analyze/checksum/compaction read fill_cache=false) it stays empty;
+    // subtracting its 20% would just waste budget and cut memory utilization.
+    let memory_limiter_cap = if ia_enabled {
+        memory_upper_threshold.saturating_sub(cop_block_cache_size)
+    } else {
+        memory_upper_threshold
+    };
     info!(
         "memory limiter cap derived";
+        "ia_enabled" => ia_enabled,
         "memory_upper_threshold" => memory_upper_threshold,
         "cop_block_cache_size" => cop_block_cache_size,
         "memory_limiter_cap" => memory_limiter_cap,
@@ -1100,7 +1111,10 @@ impl Default for Config {
             push_metrics_interval: ReadableDuration::secs(30),
             read_columnar: false,
             memory_upper_threshold: AbsoluteOrPercentSize::Percent(80.0),
-            strict_file_memory_quota: AbsoluteOrPercentSize::Percent(60.0),
+            // Only the IA-disabled tikv-worker honors this quota; it never fills
+            // the cop block cache, so 80% is a safe bound that keeps memory
+            // utilization high.
+            strict_file_memory_quota: AbsoluteOrPercentSize::Percent(80.0),
             strict_file_memory_quota_wait_timeout: ReadableDuration::secs(2),
             local_gc: LocalGcConfig::default(),
             replication_worker: ReplicationWorkerConfig::default(),
