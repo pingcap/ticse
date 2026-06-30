@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use crossbeam::utils::CachePadded;
 use dashmap::DashMap;
-use kvengine::table::TxnFile;
 use parking_lot::{Mutex, MutexGuard};
 use tikv_util::deadline::Deadline;
 
@@ -74,7 +73,7 @@ impl GlobalLatches {
                 .or_insert(Arc::new(Mutex::new(RegionTxnLatch::default())))
                 .clone();
             let mut guard = region_latch.lock();
-            if lock.txn_file.is_some() {
+            if lock.txn_file_latch.is_some() {
                 return guard.acquire_txn_lock(lock, who);
             }
             if guard.conflict_with_txn_latch(lock, who) {
@@ -123,7 +122,7 @@ impl GlobalLatches {
             .or_insert(Arc::new(Mutex::new(RegionTxnLatch::default())))
             .clone();
         let mut guard = region_latch.lock();
-        if lock.txn_file.is_some() {
+        if lock.txn_file_latch.is_some() {
             return guard.release_txn_lock(lock, who);
         }
         let mut wakeup_list = vec![];
@@ -170,7 +169,8 @@ struct RegionTxnLatch {
 #[derive(Debug)]
 struct TxnFileLatch {
     start_ts: u64,
-    txn_file: Option<TxnFile>, // `None` for normal task.
+    txn_file_latch: Option<crate::storage::txn::latch::TxnFileLatchTarget>, /* `None` for normal
+                                                                             * task. */
     cid: u64,
     deadline: Option<Deadline>,
 }
@@ -179,7 +179,7 @@ impl TxnFileLatch {
     fn from_lock(lock: &Lock, who: u64) -> Self {
         Self {
             start_ts: lock.start_ts,
-            txn_file: lock.txn_file.clone(),
+            txn_file_latch: lock.txn_file_latch.clone(),
             cid: who,
             deadline: lock.deadline,
         }
@@ -193,7 +193,7 @@ impl TxnFileLatch {
 impl RegionTxnLatch {
     fn acquire_txn_lock(&mut self, lock: &mut Lock, who: u64) -> bool {
         debug!("acquire_txn_lock {}", who; "lock" => ?lock);
-        debug_assert!(lock.txn_file.is_some());
+        debug_assert!(lock.txn_file_latch.is_some());
         if self
             .waiting_tasks
             .first()
@@ -202,16 +202,16 @@ impl RegionTxnLatch {
             self.waiting_tasks.push(TxnFileLatch::from_lock(lock, who));
         }
         let first_task = self.waiting_tasks.first().unwrap();
-        debug_assert!(first_task.txn_file.is_some());
+        debug_assert!(first_task.txn_file_latch.is_some());
         first_task.cid == who && self.before_txn_cmd_count == 0
     }
 
     fn conflict_with_txn_latch(&mut self, lock: &mut Lock, who: u64) -> bool {
         if let Some(txn_file_latch) = self.waiting_tasks.first() {
-            let txn_file = txn_file_latch.txn_file.as_ref().unwrap_or_else(|| {
+            let txn_file_latch = txn_file_latch.txn_file_latch.as_ref().unwrap_or_else(|| {
                 panic!("not a txn latch: {:?}", txn_file_latch);
             });
-            if txn_file.key_hash_exists(&lock.required_hashes) {
+            if txn_file_latch.key_hash_exists(&lock.required_hashes) {
                 // If the lock conflict with the txn latch, it waits for the txn file.
                 self.waiting_tasks.push(TxnFileLatch::from_lock(lock, who));
                 return true;
@@ -237,7 +237,7 @@ impl RegionTxnLatch {
         let waiting_tasks = std::mem::take(&mut self.waiting_tasks);
         let mut wakeup_list = vec![];
         for task in waiting_tasks.into_iter().skip(1) {
-            if task.txn_file.is_some() && !task.deadline_exceeded() {
+            if task.txn_file_latch.is_some() && !task.deadline_exceeded() {
                 if self.waiting_tasks.is_empty() && self.before_txn_cmd_count == 0 {
                     // Wake up the first txn task in waiting_tasks.
                     wakeup_list.push(WakeupTask::new(task.cid, task.deadline));
@@ -263,13 +263,14 @@ mod tests {
         GLOBAL_SHARD_END_KEY, UserMeta,
         table::{
             InnerKey, OP_PUT, PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunk, TxnChunkBuilder,
-            TxnCtx, TxnFileId, file::InMemFile, sstable::BlockCache,
+            TxnCtx, TxnFile, TxnFileId, file::InMemFile, sstable::BlockCache,
         },
         util::test_util::KeyBuilder,
     };
     use txn_types::Key;
 
     use super::*;
+    use crate::storage::txn::latch::TxnFileLatchTarget;
 
     const KEYSPACE_ID: u32 = 42;
 
@@ -374,6 +375,34 @@ mod tests {
         assert!(global_latches.acquire(&mut txn_lock_2, txn_lock_2_cid));
     }
 
+    #[test]
+    fn test_missing_txn_file_latch_target_behavior() {
+        let kb = KeyBuilder::new(KEYSPACE_ID, "t_");
+        let global_latches = GlobalLatches::new(1024);
+
+        let mut missing_txn_lock = Lock::new(KEYSPACE_ID, &[], None);
+        missing_txn_lock.set_region_id_start_ts(1, 42);
+        missing_txn_lock.txn_file_latch = Some(TxnFileLatchTarget::Missing { start_ts: 42 });
+        assert!(missing_txn_lock.is_write_lock());
+        assert!(global_latches.acquire(&mut missing_txn_lock, 1));
+
+        let mut normal_lock = make_normal_lock(&kb.i_to_key(20), 100);
+        assert!(global_latches.acquire(&mut normal_lock, 2));
+
+        let lower_bound = InnerKey::from_inner_buf(b"");
+        let upper_bound = InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY);
+        let txn_file = make_txn_file(100, 200, 43, lower_bound, upper_bound, &kb);
+        let mut present_txn_lock = make_txn_lock(txn_file);
+        assert!(!global_latches.acquire(&mut present_txn_lock, 3));
+
+        let wakes = global_latches.release(&missing_txn_lock, 1, None);
+        assert!(wakes.is_empty());
+
+        let wakes = global_latches.release(&normal_lock, 2, None);
+        assert_eq!(wakes, vec![WakeupTask::new(3, None)]);
+        assert!(global_latches.acquire(&mut present_txn_lock, 3));
+    }
+
     fn make_txn_file(
         start: usize,
         end: usize,
@@ -422,7 +451,7 @@ mod tests {
     fn make_txn_lock(txn_file: TxnFile) -> Lock {
         let mut lock = Lock::new(KEYSPACE_ID, &[], None);
         lock.set_region_id_start_ts(1, txn_file.start_ts());
-        lock.txn_file = Some(txn_file);
+        lock.txn_file_latch = Some(TxnFileLatchTarget::Present(txn_file));
         lock
     }
 }

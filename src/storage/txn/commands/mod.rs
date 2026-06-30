@@ -54,6 +54,8 @@ pub use resolve_lock_readphase::ResolveLockReadPhase;
 pub use rollback::Rollback;
 use tikv_util::{Either, deadline::Deadline};
 use tracker::RequestType;
+#[cfg(feature = "testexport")]
+pub use txn_file::assert_txn_file_stale_lock_metadata_detection_cases;
 pub use txn_heart_beat::TxnHeartBeat;
 use txn_types::{Key, TimeStamp, Value, Write};
 

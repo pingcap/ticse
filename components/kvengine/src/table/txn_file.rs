@@ -265,21 +265,20 @@ impl TxnFile {
         }
     }
 
-    /// Clones this txn file with a rebuilt transaction context derived from the
-    /// given reference while reusing the already-loaded chunk handles.
+    /// Clones this txn file with rebuilt metadata derived from the given
+    /// reference while reusing the already-loaded chunk handles.
+    ///
+    /// The shard version may advance when a txn-file lock survives region
+    /// topology changes such as merge. The transaction identity and chunk list
+    /// must stay unchanged, but the cloned file should carry the refreshed
+    /// shard version from the new reference so later persistence targets
+    /// the current shard metadata.
     pub fn clone_with_ref(&self, txn_file_ref: &kvenginepb::TxnFileRef) -> Result<Self> {
         if txn_file_ref.start_ts != self.start_ts() {
             return Err(Error::Other(format!(
                 "txn file start_ts changed: {} -> {}",
                 self.start_ts(),
                 txn_file_ref.start_ts
-            )));
-        }
-        if txn_file_ref.shard_ver != self.shard_ver() {
-            return Err(Error::Other(format!(
-                "txn file shard_ver changed: {} -> {}",
-                self.shard_ver(),
-                txn_file_ref.shard_ver
             )));
         }
         if !self
@@ -294,8 +293,9 @@ impl TxnFile {
                 txn_file_ref.get_chunk_ids()
             )));
         }
+        let id = TxnFileId::new(self.id.shard_id, txn_file_ref.shard_ver, self.id.start_ts);
         Self::new(
-            self.id,
+            id,
             self.chunks.clone(),
             TxnCtx::from_txn_file_ref(txn_file_ref),
         )

@@ -932,6 +932,12 @@ Specific cautions:
   rollback /
   check-txn-status / resolve-lock / resolve-lock-lite cleanup paths
   unblocked for existing txn-file locks.
+- Non-prewrite txn-file commands compare the build-time optional txn-file lock
+  snapshot with the process-time snapshot before emitting `WriteData.txn_file`.
+  Missing build-time locks must stay explicit; do not reintroduce synthetic
+  whole-region `TxnFileRef` metadata. The missing-lock scheduler latch marker is
+  only for txn-file command ordering and must never be persisted or used as lock
+  coverage for normal per-key commands.
 - rfstore now schedules txn-file active resolve only from the leader
   maintenance tick, using preprocessed `ShardMeta` and the preprocessed region
   start key as synthetic routing metadata; split rejection paths must stay
