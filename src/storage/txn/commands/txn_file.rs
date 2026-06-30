@@ -128,35 +128,22 @@ impl TxnFileCommand {
         start_ts: u64,
         txn_file_lock: Option<TxnFileLockSnapshot>,
         context: TxnFileCommandContext,
-    ) -> Command {
-        let lock_prefix = if txn_file_lock
+    ) -> Result<Command> {
+        let lock_prefix = txn_file_lock
             .as_ref()
-            .is_none_or(|lock| lock.txn_file_ref.lock_val_prefix.is_empty())
-        {
-            None
-        } else {
-            // Txn-file transactions themselves stay non-shared in the current
-            // rollout, so the persisted lock prefix must remain an ordinary
-            // `Lock` even though conflict reads can now observe shared-lock
-            // wrappers from other transactions in LOCK_CF.
-            let txn_file_ref = &txn_file_lock.as_ref().unwrap().txn_file_ref;
-            Some(
-                txn_types::parse_non_shared_lock(&txn_file_ref.lock_val_prefix)
-                    .expect("invariant: txn-file lock prefix is non-shared"),
-            )
-        };
+            .map_or(Ok(None), |lock| Self::build_lock_prefix(&lock.txn_file_ref))?;
         debug!(
             "new txn file command {:?}, start_ts {}, txn_file_lock {:?}, lock {:?}",
             inner_cmd, start_ts, txn_file_lock, lock_prefix
         );
-        Command::TxnFile(TxnFileCommand {
+        Ok(Command::TxnFile(TxnFileCommand {
             inner_cmd: Some(Box::new(inner_cmd)),
             modified: false,
             start_ts,
             lock_prefix,
             txn_file_lock,
             context,
-        })
+        }))
     }
 
     pub fn priority(&self) -> CommandPri {
@@ -283,7 +270,7 @@ impl TxnFileCommand {
         } else {
             Self::build_txn_file_lock_snapshot(snap, start_ts, Self::command_user_meta(&cmd))
         };
-        Ok(Self::new(cmd, start_ts, txn_file_lock, context))
+        Self::new(cmd, start_ts, txn_file_lock, context)
     }
 
     fn build_txn_file_lock_snapshot(
@@ -334,20 +321,10 @@ impl TxnFileCommand {
         ) {
             TxnFileLockCompare::Same => {
                 self.txn_file_lock = current_lock;
-                if let Some(lock) = self.txn_file_lock.as_ref() {
-                    self.lock_prefix = if lock.txn_file_ref.lock_val_prefix.is_empty() {
-                        None
-                    } else {
-                        let parsed_lock =
-                            txn_types::parse_non_shared_lock(&lock.txn_file_ref.lock_val_prefix)
-                                .map_err(|err| -> Error {
-                                    box_err!("invalid txn-file lock prefix: {}", err)
-                                })?;
-                        Some(parsed_lock)
-                    };
-                } else {
-                    self.lock_prefix = None;
-                }
+                self.lock_prefix = self
+                    .txn_file_lock
+                    .as_ref()
+                    .map_or(Ok(None), |lock| Self::build_lock_prefix(&lock.txn_file_ref))?;
                 Ok(())
             }
             TxnFileLockCompare::ShardVersionMismatch => {
@@ -1394,6 +1371,23 @@ impl TxnFileCommand {
             ),
             _ => None,
         }
+    }
+
+    fn build_lock_prefix(txn_file_ref: &TxnFileRef) -> Result<Option<txn_types::Lock>> {
+        if txn_file_ref.lock_val_prefix.is_empty() {
+            return Ok(None);
+        }
+
+        // Txn-file transactions themselves stay non-shared in the current
+        // rollout, so the persisted lock prefix must remain an ordinary
+        // `Lock` even though conflict reads can now observe shared-lock
+        // wrappers from other transactions in LOCK_CF.
+        txn_types::parse_non_shared_lock(&txn_file_ref.lock_val_prefix)
+            .map(Some)
+            .map_err(|err| -> Error {
+                debug_assert!(false, "invalid txn-file lock prefix: {:?}", err);
+                box_err!("invalid txn-file lock prefix: {}", err)
+            })
     }
 
     fn lock_snapshot(&self) -> &TxnFileLockSnapshot {
