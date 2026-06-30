@@ -934,11 +934,9 @@ Specific cautions:
   unblocked for existing txn-file locks.
 - Non-prewrite txn-file commands compare the build-time optional txn-file
   snapshot with the process-time snapshot before emitting `WriteData.txn_file`.
-  When present, the command snapshot starts from live txn-file lock metadata
-  (`lock_val_prefix` set). The command-local `TxnFileRef` may already carry
-  the target `user_meta` for commit, rollback, or resolve commands, but it is
-  still treated as a live-lock snapshot until a finalizing path clears
-  `lock_val_prefix`. Finalizing paths such as commit, rollback, and expired
+  When present, the command snapshot starts from live txn-file lock metadata:
+  `lock_val_prefix` is set and `user_meta` stays empty so the snapshot is still
+  classified as locked. Finalizing paths such as commit, rollback, and expired
   check-txn-status convert that same snapshot into committed or rolled-back
   metadata by setting `user_meta` and clearing `lock_val_prefix`; prewrite,
   heartbeat, min-commit-ts pushes, missing-lock, and no-op paths must not be

@@ -268,16 +268,12 @@ impl TxnFileCommand {
                 txn_file,
             })
         } else {
-            Self::build_txn_file_snapshot(&cmd, snap, start_ts)
+            Self::build_txn_file_snapshot(snap, start_ts)
         };
         Self::new(cmd, start_ts, txn_file_snapshot, context)
     }
 
-    fn build_txn_file_snapshot(
-        cmd: &Command,
-        snap: &SnapAccess,
-        start_ts: u64,
-    ) -> Option<TxnFileSnapshot> {
+    fn build_txn_file_snapshot(snap: &SnapAccess, start_ts: u64) -> Option<TxnFileSnapshot> {
         let txn_file = snap.get_lock_txn_file(start_ts)?;
         let mut txn_file_ref = TxnFileRef::new();
         txn_file_ref.set_start_ts(start_ts);
@@ -286,11 +282,6 @@ impl TxnFileCommand {
         txn_file_ref.set_inner_lower_bound(Self::prepend_keyspace(txn_file.lower_bound(), snap));
         txn_file_ref.set_inner_upper_bound(Self::prepend_keyspace(txn_file.upper_bound(), snap));
         txn_file_ref.set_lock_val_prefix(txn_file.get_lock_val_prefix().to_vec());
-        let user_meta = Self::command_user_meta(cmd, start_ts);
-        if let Some(user_meta) = user_meta {
-            assert_eq!(user_meta.start_ts, start_ts);
-            txn_file_ref.set_user_meta(user_meta.to_array().to_vec());
-        }
         Some(TxnFileSnapshot {
             txn_file_ref,
             txn_file,
@@ -315,7 +306,7 @@ impl TxnFileCommand {
         if Self::is_prewrite_cmd(cmd) {
             return Ok(());
         }
-        let current_snapshot = Self::build_txn_file_snapshot(cmd, snap, self.start_ts);
+        let current_snapshot = Self::build_txn_file_snapshot(snap, self.start_ts);
         match Self::compare_optional_txn_file_snapshot(
             self.txn_file_snapshot.as_ref(),
             current_snapshot.as_ref(),
@@ -1354,27 +1345,6 @@ impl TxnFileCommand {
         }
     }
 
-    fn command_user_meta(cmd: &Command, start_ts: u64) -> Option<UserMeta> {
-        match cmd {
-            Command::Commit(req) => Some(UserMeta::new(
-                req.lock_ts.into_inner(),
-                req.commit_ts.into_inner(),
-            )),
-            Command::Rollback(req) => Some(UserMeta::new(req.start_ts.into_inner(), 0)),
-            Command::ResolveLockLite(req) => Some(UserMeta::new(
-                req.start_ts.into_inner(),
-                req.commit_ts.into_inner(),
-            )),
-            Command::ResolveLock(req) => Some(
-                req.txn_file_status
-                    .get(&start_ts.into())
-                    .map(|commit_ts| UserMeta::new(start_ts, commit_ts.into_inner()))
-                    .expect("txn-file resolve lock must contain txn_file_status"),
-            ),
-            _ => None,
-        }
-    }
-
     fn build_lock_prefix(txn_file_ref: &TxnFileRef) -> Result<Option<txn_types::Lock>> {
         if txn_file_ref.lock_val_prefix.is_empty() {
             return Ok(None);
@@ -2343,11 +2313,86 @@ mod tests {
     fn test_missing_txn_file_snapshot_build_state() {
         let (engine, _tx) = new_test_engine();
         let snap = engine.get_snap_access(1).unwrap();
-        let cmd = test_rollback_command(42);
 
-        let missing = TxnFileCommand::build_txn_file_snapshot(&cmd, &snap, 42);
+        let missing = TxnFileCommand::build_txn_file_snapshot(&snap, 42);
 
         assert!(missing.is_none());
+    }
+
+    #[test]
+    fn test_build_txn_file_snapshot_keeps_lock_state() {
+        let (engine, applier_tx) = new_test_engine();
+        let start_ts = 42;
+        let primary = engine.key_builder().i_to_outer_key(10);
+        let lock_prefix = make_test_lock_prefix(primary, start_ts, 43);
+        let txn_file = build_test_txn_file(
+            &engine,
+            start_ts,
+            &[(10, 20)],
+            lock_prefix.clone(),
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        );
+        apply_lock_txn_file(&txn_file, &applier_tx);
+        let snap = engine.get_snap_access(1).unwrap();
+
+        let snapshot = TxnFileCommand::build_txn_file_snapshot(&snap, start_ts).unwrap();
+
+        assert!(snapshot.txn_file_ref.get_user_meta().is_empty());
+        assert_eq!(
+            snapshot.txn_file_ref.get_lock_val_prefix(),
+            lock_prefix.as_slice()
+        );
+        assert_eq!(
+            snapshot.txn_file.get_lock_val_prefix(),
+            lock_prefix.as_slice()
+        );
+    }
+
+    #[test]
+    fn test_lock_prefix_update_keeps_snapshot_locked() {
+        let (engine, applier_tx) = new_test_engine();
+        let start_ts = 42;
+        let primary = engine.key_builder().i_to_outer_key(10);
+        let original_lock_prefix = make_test_lock_prefix(primary.clone(), start_ts, 43);
+        let updated_lock_prefix = make_test_lock_prefix(primary, start_ts, 88);
+        let txn_file = build_test_txn_file(
+            &engine,
+            start_ts,
+            &[(10, 20)],
+            original_lock_prefix,
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        );
+        apply_lock_txn_file(&txn_file, &applier_tx);
+        let snap = engine.get_snap_access(1).unwrap();
+        let snapshot = TxnFileCommand::build_txn_file_snapshot(&snap, start_ts).unwrap();
+        let mut cmd = TxnFileCommand {
+            start_ts,
+            txn_file_snapshot: Some(snapshot),
+            context: TxnFileCommandContext::new(None, usize::MAX),
+            modified: false,
+            lock_prefix: None,
+            inner_cmd: None,
+        };
+
+        cmd.set_lock_val_prefix(updated_lock_prefix.clone())
+            .unwrap();
+
+        assert!(
+            cmd.txn_file_snapshot()
+                .txn_file_ref
+                .get_user_meta()
+                .is_empty()
+        );
+        assert_eq!(
+            cmd.txn_file_snapshot().txn_file_ref.get_lock_val_prefix(),
+            updated_lock_prefix.as_slice()
+        );
+        assert_eq!(
+            cmd.txn_file().get_lock_val_prefix(),
+            updated_lock_prefix.as_slice()
+        );
     }
 
     #[test]
@@ -2515,7 +2560,7 @@ mod tests {
             new_test_txn_file_command(stale_shard_version_lock_without_region);
         assert_region_error(
             stale_shard_version_without_region
-                .validate_and_refresh_non_prewrite_lock(&cmd, snap_with_lock)
+                .validate_and_refresh_non_prewrite_lock(&cmd, &snap_with_lock)
                 .unwrap_err(),
             ExpectedRegionError::EpochNotMatchWithoutCurrentRegion,
         );
