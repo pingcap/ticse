@@ -28,6 +28,7 @@ pub mod store_fsm;
 pub mod ticker;
 pub mod transport;
 pub mod util;
+pub mod witness_storage;
 pub mod worker;
 
 #[cfg(test)]

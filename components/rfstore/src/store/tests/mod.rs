@@ -211,6 +211,7 @@ fn new_test_raft_ctx(
             busy_apply_peers: HashSet::default(),
             completed_apply_peers_count: Some(0),
         })),
+        witness_storage: None,
     };
     RaftContext::new(global_ctx, WorkerType::Main)
 }

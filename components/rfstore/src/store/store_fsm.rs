@@ -277,6 +277,7 @@ impl RaftBatchSystem {
                 busy_apply_peers: HashSet::default(),
                 completed_apply_peers_count: Some(0),
             })),
+            witness_storage: None,
         };
         let mut region_peers = {
             let mut store_meta_guard = store_meta.lock().unwrap();
@@ -1047,6 +1048,7 @@ pub(crate) struct GlobalContext {
     pub(crate) engine_total_bytes_written: Arc<AtomicU64>,
     pub(crate) engine_total_keys_written: Arc<AtomicU64>,
     pub(crate) busy_apply_status: Arc<Mutex<BusyApplyStatus>>,
+    pub(crate) witness_storage: Option<Arc<dyn witness_storage::WitnessStorage>>,
 }
 
 pub(crate) struct BusyApplyStatus {

@@ -8536,6 +8536,7 @@ dependencies = [
  "engine_rocks",
  "engine_traits",
  "error_code",
+ "etcd-client",
  "fail 0.5.0",
  "file_system",
  "fs2",

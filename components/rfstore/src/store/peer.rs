@@ -44,7 +44,7 @@ use pd_client::{BucketMeta, BucketStat, new_bucket_write_stats, simple_merge_buc
 use protobuf::Message;
 use raft::{
     self, Changer, INVALID_ID, INVALID_INDEX, LightReady, ProgressState, ProgressTracker, RawNode,
-    Ready, SnapshotStatus, StateRole, Storage,
+    Ready, SnapshotStatus, StateRole, Storage, Witness, WitnessResponse,
 };
 use raft_proto::{
     eraftpb::{ConfChangeType, Entry, MessageType},
@@ -81,9 +81,12 @@ use super::*;
 use crate::{
     RaftRouter,
     errors::*,
-    store::metrics::{
-        RAFT_ENTRY_CRYPT_DURATION, STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE,
-        record_txn_file_split_denied,
+    store::{
+        metrics::{
+            RAFT_ENTRY_CRYPT_DURATION, STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE,
+            record_txn_file_split_denied,
+        },
+        witness_storage::StorageVersion,
     },
 };
 
@@ -1915,6 +1918,131 @@ impl Peer {
         }
     }
 
+    /// Processes witness messages from `Ready` locally.
+    ///
+    /// Witness is a pure logical entity — no physical peer, no gRPC.
+    /// Each `WitnessMessage` emitted by raft-rs is processed via
+    /// [`Witness::process`], with state persisted to `WitnessStorage`
+    /// (etcd). Vote responses are injected back into raft via `step()`.
+    fn handle_witness_messages(&mut self, ctx: &mut RaftContext, ready: &mut Ready) {
+        let witness_msgs = ready.take_witness_messages();
+        if witness_msgs.is_empty() {
+            return;
+        }
+        let storage = match &ctx.global.witness_storage {
+            Some(s) => s,
+            None => {
+                warn!(
+                    "witness messages present but no witness storage configured; dropping";
+                    "tag" => self.tag(),
+                    "region_id" => self.region_id,
+                    "count" => witness_msgs.len(),
+                );
+                return;
+            }
+        };
+
+        for msg in witness_msgs {
+            let witness_id = msg.to;
+
+            // Load existing witness state (or create a new one for first contact).
+            let (mut witness, version) = match storage.load(self.region_id) {
+                Ok(Some((hs, ver))) => {
+                    let mut w = Witness::new(witness_id);
+                    w.restore(&hs);
+                    (w, ver)
+                }
+                Ok(None) => (Witness::new(witness_id), StorageVersion::initial()),
+                Err(e) => {
+                    warn!(
+                        "failed to load witness state";
+                        "tag" => self.tag(),
+                        "region_id" => self.region_id,
+                        "error" => ?e,
+                    );
+                    continue;
+                }
+            };
+
+            let is_pre_vote = msg.msg_type == MessageType::MsgRequestPreVote;
+
+            match witness.process(&msg) {
+                Some(WitnessResponse::Persist(hs)) => {
+                    match storage.cas_save(self.region_id, &hs, &version) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            // CAS version mismatch — another write raced ahead;
+                            // the state will be refreshed on the next message.
+                            debug!(
+                                "witness state CAS mismatch, will retry on next message";
+                                "tag" => self.tag(),
+                                "region_id" => self.region_id,
+                            );
+                        }
+                        Err(e) => {
+                            warn!(
+                                "failed to persist witness state";
+                                "tag" => self.tag(),
+                                "region_id" => self.region_id,
+                                "error" => ?e,
+                            );
+                        }
+                    }
+                }
+                Some(WitnessResponse::VoteGrant(grant)) => {
+                    // For a real vote (not pre-vote), the witness must persist
+                    // its updated hard state so it doesn't double-vote.
+                    if grant && !is_pre_vote {
+                        let hs = witness.to_hard_state();
+                        match storage.cas_save(self.region_id, &hs, &version) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                // CAS failed — another write changed the state;
+                                // discard this vote to avoid inconsistency.
+                                continue;
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "failed to persist witness vote state";
+                                    "tag" => self.tag(),
+                                    "region_id" => self.region_id,
+                                    "error" => ?e,
+                                );
+                                continue;
+                            }
+                        }
+                    }
+
+                    // Build the vote-response message and inject locally.
+                    let mut resp = eraftpb::Message::default();
+                    // Use the matching response type: raft-rs drops a
+                    // MsgRequestVoteResponse while in PreCandidate state, and
+                    // vice-versa, so the type must match the original request.
+                    if is_pre_vote {
+                        resp.set_msg_type(MessageType::MsgRequestPreVoteResponse);
+                    } else {
+                        resp.set_msg_type(MessageType::MsgRequestVoteResponse);
+                    }
+                    resp.from = msg.to;
+                    resp.to = msg.from;
+                    resp.term = witness.term;
+                    resp.reject = !grant;
+                    if let Err(e) = self.raft_group.step(resp) {
+                        warn!(
+                            "failed to step witness vote response";
+                            "tag" => self.tag(),
+                            "region_id" => self.region_id,
+                            "error" => ?e,
+                        );
+                    }
+                }
+                None => {
+                    // Stale or irrelevant message — ignore.
+                }
+            }
+        }
+    }
+
     pub(crate) fn handle_raft_ready(
         &mut self,
         ctx: &mut RaftContext,
@@ -2054,6 +2182,10 @@ impl Peer {
                 self.heartbeat_pd(ctx, true)
             }
         }
+
+        // Process witness messages locally (Extended Raft 2F1A).
+        self.handle_witness_messages(ctx, &mut ready);
+
         let mut persist_messages = self.build_raft_messages(ctx, ready.take_persisted_messages());
         if !ready.snapshot().is_empty() {
             self.mut_store().on_apply_snapshot_msgs = std::mem::take(&mut persist_messages);
