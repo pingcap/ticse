@@ -1944,6 +1944,7 @@ dependencies = [
  "thiserror 1.0.44",
  "tikv_util",
  "tokio",
+ "volcengine",
  "workspace-hack",
  "zeroize",
 ]
@@ -5142,6 +5143,7 @@ dependencies = [
  "txn_types",
  "url",
  "usearch",
+ "volcengine",
  "workspace-hack",
  "xorf",
  "zipf",
@@ -11964,6 +11966,27 @@ name = "vlog"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2266fcb904c50fb17fda4c9a751a1715629ecf8b21f4c9d78b4890fb71525d71"
+
+[[package]]
+name = "volcengine"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "aws",
+ "base64 0.13.0",
+ "chrono",
+ "hex 0.4.3",
+ "hmac 0.12.1",
+ "hyper 0.14.26",
+ "hyper-tls",
+ "rusoto_credential",
+ "serde",
+ "serde_json",
+ "sha2 0.10.8",
+ "thiserror 1.0.69",
+ "url",
+ "workspace-hack",
+]
 
 [[package]]
 name = "vsimd"

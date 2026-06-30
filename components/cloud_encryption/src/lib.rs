@@ -518,6 +518,7 @@ pub enum KmsVendor {
     Aws,
     Aliyun,
     Tencentcloud,
+    Volcengine,
     Test,
 }
 
@@ -603,7 +604,7 @@ impl MasterKeyConfig {
                     cloud::EncryptedKey::new(key_pair.encrypted.into_inner())?;
                 Ok((master_key, master_key_ciphertext))
             }
-            Some(KmsVendor::Tencentcloud) => {
+            Some(KmsVendor::Tencentcloud) | Some(KmsVendor::Volcengine) => {
                 Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
             }
             Some(KmsVendor::Test) => {
@@ -679,6 +680,16 @@ impl MasterKeyConfig {
                 Ok(MasterKey::new_with_kms_vendor(
                     &master_key_plain_text,
                     KmsVendor::Tencentcloud,
+                ))
+            }
+            Some(KmsVendor::Volcengine) => {
+                let master_key_plain_text =
+                    volcengine::decrypt_master_key(&self.cipher_text, &self.region, &self.endpoint)
+                        .await
+                        .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
+                Ok(MasterKey::new_with_kms_vendor(
+                    &master_key_plain_text,
+                    KmsVendor::Volcengine,
                 ))
             }
             Some(KmsVendor::Test) => {
@@ -1658,6 +1669,7 @@ mod tests {
             ("aliyun", KmsVendor::Aliyun),
             ("Aliyun", KmsVendor::Aliyun),
             ("tencentcloud", KmsVendor::Tencentcloud),
+            ("volcengine", KmsVendor::Volcengine),
             ("test", KmsVendor::Test),
         ];
 

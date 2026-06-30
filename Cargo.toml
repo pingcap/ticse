@@ -241,6 +241,7 @@ members = [
     "components/cloud/azure",
     "components/cloud/gcp",
     "components/cloud/tencentcloud",
+    "components/cloud/volcengine",
     "components/cloud_encryption",
     "components/cloud_server",
     "components/cloud_worker",
@@ -382,6 +383,7 @@ schema = { path = "components/schema" }
 security = { path = "components/security", default-features = false }
 sst_importer = { path = "components/sst_importer" }
 tencentcloud = { path = "components/cloud/tencentcloud" }
+volcengine = { path = "components/cloud/volcengine" }
 test_coprocessor = { path = "components/test_coprocessor", default-features = false }
 test_cloud_server = { path = "components/test_cloud_server" }
 test_pd = { path = "components/test_pd" }
