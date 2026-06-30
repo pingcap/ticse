@@ -840,7 +840,7 @@ async fn test_data_block_offsets_aligned_and_segmented_mmap_roundtrip() -> Resul
 
     // No leading padding in a data block. The first entry starts at offset=0.
     let data_block_1 = packed_file.cached_data_block_at(1).await?;
-    assert_eq!(data_block_1.unsafe_offsets[0], 0);
+    assert_eq!(data_block_1.offsets.get(0), 0);
 
     // "Segment shift" simulation: put each data block in its own mmap segment,
     // so the returned bytes do not share the same base address as the file.
@@ -870,6 +870,69 @@ async fn test_data_block_offsets_aligned_and_segmented_mmap_roundtrip() -> Resul
         assert!(lp.has_newer_version(&IntPk::encode(1), 0, 20).await?);
         assert!(lp.has_newer_version(&IntPk::encode(2), 0, 20).await?);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_packed_file_reads_from_unaligned_segment_offset() -> Result<()> {
+    let entry_len = {
+        let mut buffer = Vec::new();
+        let mut builder = PackedFileBuilder::new(
+            Cursor::new(&mut buffer),
+            PackedFileBuilderOptions {
+                block_size: 1024 * 1024,
+                checksum_type: ChecksumType::Crc32c,
+            },
+        );
+        builder.start_lp(1, 0, false, b"lp_a")?;
+        builder.add_pk_common(b"pk_a", 10, false)?;
+        builder.finish_lp(&dummy_tantivy_dir())?;
+        builder.written_size() as usize
+    };
+    assert!(entry_len > 0);
+
+    let mut buffer = Vec::new();
+    let mut builder = PackedFileBuilder::new(
+        Cursor::new(&mut buffer),
+        PackedFileBuilderOptions {
+            block_size: entry_len * 2,
+            checksum_type: ChecksumType::Crc32c,
+        },
+    );
+
+    for (lp_key, pk) in [
+        (b"lp_a".as_slice(), b"pk_a".as_slice()),
+        (b"lp_b".as_slice(), b"pk_b".as_slice()),
+        (b"lp_c".as_slice(), b"pk_c".as_slice()),
+    ] {
+        builder.start_lp(1, 0, false, lp_key)?;
+        builder.add_pk_common(pk, 10, false)?;
+        builder.finish_lp(&dummy_tantivy_dir())?;
+    }
+    builder.finish(SnapVersion::zero())?;
+
+    let packed_file = PackedFile::from_buffer(&buffer)?;
+    assert_eq!(packed_file.n_data_blocks()?, 2);
+    let data_block_offsets = packed_file
+        .get_index_block()?
+        .get_data_block_offsets()
+        .to_vec();
+    let second_data_block_offset = data_block_offsets[1] as u64;
+    assert!(second_data_block_offset > 0);
+    assert_eq!(second_data_block_offset % 8, 0);
+
+    let segmented_file = Arc::new(SegmentedMmapFile::new(
+        20240630,
+        Bytes::copy_from_slice(&buffer),
+        vec![0, second_data_block_offset - 1, buffer.len() as u64],
+    ));
+    let packed_file = PackedFile::new(segmented_file, FtsCache::disabled())?;
+
+    let lp = packed_file.cached_get_lp(b"lp_c").await?.unwrap();
+    let lp = lp.as_common_lp().unwrap();
+    assert_eq!(lp.lp_key().as_ref(), b"lp_c");
+    assert_eq!(lp.encoded_pk_at(0).as_ref(), b"pk_c");
+    assert_eq!(lp.version_at(0), 10);
     Ok(())
 }
 
