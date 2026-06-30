@@ -81,11 +81,6 @@ enum TxnFileLockMergeResult {
 
 #[derive(Clone, Debug)]
 struct TxnFileSnapshot {
-    // A command-local snapshot of txn-file metadata and the loaded txn file.
-    // It represents a live lock while `lock_val_prefix` is set, even when
-    // commit/rollback user-meta has already been staged on the command-local
-    // `TxnFileRef`. It becomes finalized commit/rollback metadata only after
-    // the lock prefix is cleared.
     txn_file_ref: TxnFileRef,
     txn_file: TxnFile,
 }
@@ -273,15 +268,15 @@ impl TxnFileCommand {
                 txn_file,
             })
         } else {
-            Self::build_txn_file_snapshot(snap, start_ts, Self::command_user_meta(&cmd))
+            Self::build_txn_file_snapshot(&cmd, snap, start_ts)
         };
         Self::new(cmd, start_ts, txn_file_snapshot, context)
     }
 
     fn build_txn_file_snapshot(
+        cmd: &Command,
         snap: &SnapAccess,
         start_ts: u64,
-        user_meta: Option<UserMeta>,
     ) -> Option<TxnFileSnapshot> {
         let txn_file = snap.get_lock_txn_file(start_ts)?;
         let mut txn_file_ref = TxnFileRef::new();
@@ -291,7 +286,9 @@ impl TxnFileCommand {
         txn_file_ref.set_inner_lower_bound(Self::prepend_keyspace(txn_file.lower_bound(), snap));
         txn_file_ref.set_inner_upper_bound(Self::prepend_keyspace(txn_file.upper_bound(), snap));
         txn_file_ref.set_lock_val_prefix(txn_file.get_lock_val_prefix().to_vec());
+        let user_meta = Self::command_user_meta(cmd, start_ts);
         if let Some(user_meta) = user_meta {
+            assert_eq!(user_meta.start_ts, start_ts);
             txn_file_ref.set_user_meta(user_meta.to_array().to_vec());
         }
         Some(TxnFileSnapshot {
@@ -312,14 +309,13 @@ impl TxnFileCommand {
 
     fn validate_and_refresh_non_prewrite_lock(
         &mut self,
-        snap: &SnapAccess,
         cmd: &Command,
+        snap: &SnapAccess,
     ) -> Result<()> {
         if Self::is_prewrite_cmd(cmd) {
             return Ok(());
         }
-        let current_snapshot =
-            Self::build_txn_file_snapshot(snap, self.start_ts, Self::command_user_meta(cmd));
+        let current_snapshot = Self::build_txn_file_snapshot(cmd, snap, self.start_ts);
         match Self::compare_optional_txn_file_snapshot(
             self.txn_file_snapshot.as_ref(),
             current_snapshot.as_ref(),
@@ -1229,7 +1225,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
         let ctx = cmd.ctx().clone();
         debug!("txn file process write"; "cmd" => ?cmd, "start_ts" => self.start_ts, "txn_file_snapshot" => ?self.txn_file_snapshot, "ctx" => ?ctx, "snap" => ?snap);
 
-        self.validate_and_refresh_non_prewrite_lock(snap, &cmd)?;
+        self.validate_and_refresh_non_prewrite_lock(&cmd, snap)?;
 
         let mut txn = if matches!(cmd.as_ref(), Command::Commit(_)) {
             MvccTxn::new_with_backup_ts(self.ts(), context.concurrency_manager, false)
@@ -1358,7 +1354,7 @@ impl TxnFileCommand {
         }
     }
 
-    fn command_user_meta(cmd: &Command) -> Option<UserMeta> {
+    fn command_user_meta(cmd: &Command, start_ts: u64) -> Option<UserMeta> {
         match cmd {
             Command::Commit(req) => Some(UserMeta::new(
                 req.lock_ts.into_inner(),
@@ -1371,11 +1367,8 @@ impl TxnFileCommand {
             )),
             Command::ResolveLock(req) => Some(
                 req.txn_file_status
-                    .iter()
-                    .next()
-                    .map(|(txn_id, commit_ts)| {
-                        UserMeta::new(txn_id.into_inner(), commit_ts.into_inner())
-                    })
+                    .get(&start_ts.into())
+                    .map(|commit_ts| UserMeta::new(start_ts, commit_ts.into_inner()))
                     .expect("txn-file resolve lock must contain txn_file_status"),
             ),
             _ => None,
@@ -2350,9 +2343,9 @@ mod tests {
     fn test_missing_txn_file_snapshot_build_state() {
         let (engine, _tx) = new_test_engine();
         let snap = engine.get_snap_access(1).unwrap();
+        let cmd = test_rollback_command(42);
 
-        let missing =
-            TxnFileCommand::build_txn_file_snapshot(&snap, 42, Some(UserMeta::new(42, 43)));
+        let missing = TxnFileCommand::build_txn_file_snapshot(&cmd, &snap, 42);
 
         assert!(missing.is_none());
     }
@@ -2444,7 +2437,7 @@ mod tests {
         let mut missing_build = new_missing_test_txn_file_command(start_ts);
         assert_region_error(
             missing_build
-                .validate_and_refresh_non_prewrite_lock(&snap_with_lock, &cmd)
+                .validate_and_refresh_non_prewrite_lock(&cmd, &snap_with_lock)
                 .unwrap_err(),
             ExpectedRegionError::StaleCommand,
         );
@@ -2460,7 +2453,7 @@ mod tests {
         let mut changed_prefix = new_test_txn_file_command(stale_build_lock);
         assert_region_error(
             changed_prefix
-                .validate_and_refresh_non_prewrite_lock(&snap_with_lock, &cmd)
+                .validate_and_refresh_non_prewrite_lock(&cmd, &snap_with_lock)
                 .unwrap_err(),
             ExpectedRegionError::StaleCommand,
         );
@@ -2503,7 +2496,7 @@ mod tests {
             TxnFileCommandContext::new(Some(region_info_accessor), usize::MAX);
         assert_region_error(
             stale_shard_version
-                .validate_and_refresh_non_prewrite_lock(&snap_with_lock, &cmd)
+                .validate_and_refresh_non_prewrite_lock(&cmd, &snap_with_lock)
                 .unwrap_err(),
             ExpectedRegionError::EpochNotMatch {
                 current_region_id: 1,
@@ -2522,7 +2515,7 @@ mod tests {
             new_test_txn_file_command(stale_shard_version_lock_without_region);
         assert_region_error(
             stale_shard_version_without_region
-                .validate_and_refresh_non_prewrite_lock(&snap_with_lock, &cmd)
+                .validate_and_refresh_non_prewrite_lock(&cmd, snap_with_lock)
                 .unwrap_err(),
             ExpectedRegionError::EpochNotMatchWithoutCurrentRegion,
         );
@@ -2537,7 +2530,7 @@ mod tests {
 
         let mut both_missing = new_missing_test_txn_file_command(start_ts);
         both_missing
-            .validate_and_refresh_non_prewrite_lock(&snap_without_lock, &cmd)
+            .validate_and_refresh_non_prewrite_lock(&cmd, &snap_without_lock)
             .unwrap();
         assert!(both_missing.txn_file_snapshot.is_none());
         assert!(both_missing.lock_prefix.is_none());
@@ -2554,7 +2547,7 @@ mod tests {
         let mut missing_process = new_test_txn_file_command(build_lock);
         assert_region_error(
             missing_process
-                .validate_and_refresh_non_prewrite_lock(&snap_without_lock, &cmd)
+                .validate_and_refresh_non_prewrite_lock(&cmd, &snap_without_lock)
                 .unwrap_err(),
             ExpectedRegionError::StaleCommand,
         );
