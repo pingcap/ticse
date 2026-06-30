@@ -75,6 +75,13 @@ fn should_fallback_to_get_all_keyspaces(err: &Error) -> bool {
     matches!(err, Error::Incompatible) || grpc_error_is_unimplemented(err)
 }
 
+// Runtime encryption probes historically treated a missing keyspace as
+// unencrypted. Explicit keyspace config changes still load the keyspace meta
+// directly and surface KeyspaceNotFound to callers.
+fn should_use_default_keyspace_encryption(err: &Error) -> bool {
+    err.is_keyspace_not_found()
+}
+
 fn keyspace_not_found(keyspace_id: u32) -> Error {
     Error::KeyspaceNotFound(keyspace_id)
 }
@@ -1640,7 +1647,18 @@ impl PdClient for RpcClient {
         let _timer = PD_REQUEST_HISTOGRAM_VEC
             .with_label_values(&["get_keyspace_encryption"])
             .start_coarse_timer();
-        let keyspace_meta = self.load_keyspace_by_id(keyspace_id)?;
+        let keyspace_meta = match self.load_keyspace_by_id(keyspace_id) {
+            Ok(meta) => meta,
+            Err(e) if should_use_default_keyspace_encryption(&e) => {
+                debug!(
+                    "keyspace is missing, use default encryption config";
+                    "keyspace_id" => keyspace_id,
+                    "err" => ?e,
+                );
+                return Ok(KeyspaceEncryptionConfig::default());
+            }
+            Err(e) => return Err(e),
+        };
         if let Some(encryption_cfg) = keyspace_meta.get_config().get("encryption") {
             let cfg =
                 KeyspaceEncryptionConfig::from_pd_config_value(encryption_cfg).map_err(|err| {
@@ -1869,6 +1887,10 @@ mod tests {
             "temporary unavailable".to_owned(),
         )));
         assert!(!should_fallback_to_get_all_keyspaces(&err));
+
+        let err = Error::KeyspaceNotFound(7);
+        assert!(!should_fallback_to_get_all_keyspaces(&err));
+        assert!(should_use_default_keyspace_encryption(&err));
     }
 
     #[test]
