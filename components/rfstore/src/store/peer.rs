@@ -2184,6 +2184,13 @@ impl Peer {
         }
 
         // Process witness messages locally (Extended Raft 2F1A).
+        //
+        // Witness vote responses injected via raft_group.step(resp) are processed
+        // internally by raft and will NOT appear in the current Ready's messages.
+        // They are emitted in the *next* ready cycle's messages after the next
+        // advance(). This is correct behavior — calling handle_witness_messages
+        // here ensures injected responses are stepped before the next
+        // advance(), so their effect is reflected in the subsequent Ready.
         self.handle_witness_messages(ctx, &mut ready);
 
         let mut persist_messages = self.build_raft_messages(ctx, ready.take_persisted_messages());

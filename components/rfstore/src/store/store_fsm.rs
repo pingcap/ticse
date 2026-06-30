@@ -2869,6 +2869,19 @@ impl<'a> StoreMsgHandler<'a> {
             // Please take a look at test case
             // test_redundant_conf_change_by_snapshot.
         }
+        // Capture witness peer IDs from the region before it is updated below.
+        // After update_region, removed peers are gone from the peer list, so we
+        // must look them up beforehand to know whether a RemoveNode target was
+        // a witness (PD may not set is_witness on the ConfChange request).
+        let old_witness_peer_ids: HashSet<u64> = peer_fsm
+            .peer
+            .region()
+            .get_peers()
+            .iter()
+            .filter(|p| p.get_is_witness())
+            .map(|p| p.get_id())
+            .collect();
+
         self.update_region(&mut peer_fsm, cp.region, RegionChangeReason::ChangePeer);
 
         fail_point!("change_peer_after_update_region");
@@ -2897,8 +2910,11 @@ impl<'a> StoreMsgHandler<'a> {
                             .retain(|&(p, _)| p != peer_id);
                     }
                     peer_fsm.peer.remove_peer_from_cache(peer_id);
-                    // If the removed peer is a witness, clean up its etcd state.
-                    if peer.get_is_witness() {
+                    // If the removed peer was a witness, clean up its etcd state.
+                    // Cross-check the region's peer list (captured before the
+                    // conf change was applied) rather than relying on the
+                    // ConfChange's peer protobuf, which may omit is_witness.
+                    if old_witness_peer_ids.contains(&peer_id) {
                         if let Some(storage) = &self.ctx.raft_ctx.global.witness_storage {
                             if let Err(e) = storage.delete(peer_fsm.peer.region_id) {
                                 warn!(
