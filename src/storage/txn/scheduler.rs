@@ -102,7 +102,8 @@ use crate::{
             },
             commands::{
                 self, Command, ReleasedLocks, ResolveLockReadPhase, ResponsePolicy, WriteContext,
-                WriteResult, WriteResultLockInfo, txn_file, txn_file::TxnFileCommand,
+                WriteResult, WriteResultLockInfo, txn_file,
+                txn_file::{TxnFileCommand, TxnFileCommandContext},
             },
             flow_controller::{FlowControlHelper, FlowController},
             latch::Lock,
@@ -2450,11 +2451,15 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                             }
                         }
 
+                        let txn_file_cmd_context = TxnFileCommandContext::new(
+                            sched.inner.region_info_accessor.clone(),
+                            max_txn_file_locks_per_region,
+                        );
                         let txn_file_cmd = match TxnFileCommand::try_from(
                             cmd,
                             snapshot,
                             manager,
-                            max_txn_file_locks_per_region,
+                            txn_file_cmd_context,
                         ) {
                             Ok(txn_file_cmd) => txn_file_cmd,
                             Err(err) => {

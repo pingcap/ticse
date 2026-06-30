@@ -265,21 +265,20 @@ impl TxnFile {
         }
     }
 
-    /// Clones this txn file with a rebuilt transaction context derived from the
-    /// given reference while reusing the already-loaded chunk handles.
+    /// Clones this txn file with rebuilt metadata derived from the given
+    /// reference while reusing the already-loaded chunk handles.
+    ///
+    /// The shard version may advance when a txn-file lock survives region
+    /// topology changes such as merge. The transaction identity and chunk list
+    /// must stay unchanged, but the cloned file should carry the refreshed
+    /// shard version from the new reference so later persistence targets
+    /// the current shard metadata.
     pub fn clone_with_ref(&self, txn_file_ref: &kvenginepb::TxnFileRef) -> Result<Self> {
         if txn_file_ref.start_ts != self.start_ts() {
             return Err(Error::Other(format!(
                 "txn file start_ts changed: {} -> {}",
                 self.start_ts(),
                 txn_file_ref.start_ts
-            )));
-        }
-        if txn_file_ref.shard_ver != self.shard_ver() {
-            return Err(Error::Other(format!(
-                "txn file shard_ver changed: {} -> {}",
-                self.shard_ver(),
-                txn_file_ref.shard_ver
             )));
         }
         if !self
@@ -294,8 +293,9 @@ impl TxnFile {
                 txn_file_ref.get_chunk_ids()
             )));
         }
+        let id = TxnFileId::new(self.id.shard_id, txn_file_ref.shard_ver, self.id.start_ts);
         Self::new(
-            self.id,
+            id,
             self.chunks.clone(),
             TxnCtx::from_txn_file_ref(txn_file_ref),
         )
@@ -2665,11 +2665,6 @@ mod tests {
                 "start_ts changed",
             ),
             (
-                "shard_ver",
-                new_clone_with_ref_test_ref(3, 2, vec![1, 2, 3]),
-                "shard_ver changed",
-            ),
-            (
                 "chunk_ids",
                 new_clone_with_ref_test_ref(3, 1, vec![2, 1, 3]),
                 "chunk_ids changed",
@@ -2681,6 +2676,19 @@ mod tests {
             let err = txn_file.clone_with_ref(&txn_file_ref).unwrap_err();
             assert!(err.to_string().contains(expected_err), "{}: {}", case, err);
         }
+    }
+
+    #[test]
+    fn test_txn_file_clone_with_ref_allows_shard_version_change() {
+        let txn_file = new_clone_with_ref_test_txn_file();
+        let txn_file_ref = new_clone_with_ref_test_ref(3, 2, vec![1, 2, 3]);
+
+        let cloned = txn_file.clone_with_ref(&txn_file_ref).unwrap();
+
+        assert_eq!(cloned.id().shard_id, txn_file.id().shard_id);
+        assert_eq!(cloned.shard_ver(), 2);
+        assert_eq!(cloned.start_ts(), txn_file.start_ts());
+        assert_eq!(cloned.chunk_ids(), txn_file.chunk_ids());
     }
 
     #[derive(Debug)]
