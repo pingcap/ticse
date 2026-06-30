@@ -8,13 +8,14 @@ use kvengine::{ENCRYPTION_META_KEY, Shard, dfs};
 use kvproto::metapb;
 use protobuf::Message;
 use rfstore::{
-    RaftRouter, RaftStoreRouter,
+    RaftStoreRouter,
     store::{Callback, StoreMsg},
 };
 use tikv_util::future::paired_future_callback;
 
 use super::{
-    EncryptionMetaSyncLatestRequest, EncryptionMetaSyncLatestResponse, StatusServer, make_response,
+    EncryptionMetaSyncLatestRequest, EncryptionMetaSyncLatestResponse, StatusContext, StatusServer,
+    make_response,
 };
 
 #[derive(Debug)]
@@ -146,8 +147,7 @@ fn validate_master_key_match(
 impl StatusServer {
     pub(super) async fn sync_latest_encryption_meta(
         req: Request<Body>,
-        engine: kvengine::Engine,
-        router: RaftRouter,
+        ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let body = hyper::body::to_bytes(req.into_body()).await?;
 
@@ -161,10 +161,11 @@ impl StatusServer {
             }
         };
 
-        let (shard, existing_meta) = match Self::get_shard_and_encryption_meta(&engine, &request) {
-            Ok(res) => res,
-            Err(e) => return Ok(make_response(e.status_code(), e.to_string())),
-        };
+        let (shard, existing_meta) =
+            match Self::get_shard_and_encryption_meta(&ctx.kvengine, &request) {
+                Ok(res) => res,
+                Err(e) => return Ok(make_response(e.status_code(), e.to_string())),
+            };
 
         match Self::validate_request(&request, &shard, existing_meta.as_ref()) {
             Ok(SyncCheck::AlreadySynced {
@@ -186,7 +187,7 @@ impl StatusServer {
             Err(e) => return Ok(make_response(e.status_code(), e.to_string())),
         };
 
-        let (new_meta_bytes, new_meta) = match Self::get_new_meta(&engine, &request).await {
+        let (new_meta_bytes, new_meta) = match Self::get_new_meta(&ctx.kvengine, &request).await {
             Ok(res) => res,
             Err(e) => return Ok(make_response(e.status_code(), e.to_string())),
         };
@@ -206,7 +207,7 @@ impl StatusServer {
         let callback = Callback::write(Box::new(move |res| {
             cb(res);
         }));
-        router.send_store_msg(StoreMsg::ProposeEngineChangeSet {
+        ctx.router.send_store_msg(StoreMsg::ProposeEngineChangeSet {
             region_id: request.region_id,
             cs,
             expected_region_epoch: Some({

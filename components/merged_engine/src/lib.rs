@@ -1,6 +1,5 @@
 // Copyright 2025 PingCAP, Inc.
 
-#![feature(let_chains)]
 #![feature(box_patterns)]
 
 mod bootstrap;
@@ -70,7 +69,7 @@ use rfengine::{
 };
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::{
-    RaftRouter,
+    RaftRouter, RaftRouterReceiver, raft_router_peer_channel,
     store::{
         AffectMemtable, Applier, ApplyContext, ApplyMsgs, MetaChangeListener, PdIdAllocator,
         PeerMsg, PeerTag, PreprocessContext, PreprocessRef, PreprocessResult, PreprocessScene,
@@ -543,7 +542,7 @@ pub struct MergedEngine {
     installable_region_bootstraps: HashMap<u64 /* region_id */, InstallableRegionBootstrap>,
     newly_bootstrapped_regions: Vec<u64>,
     pending_merge_states: HashMap<u64 /* source_region_id */, MergeState>,
-    peer_receiver: mpsc::Receiver<(u64, Box<PeerMsg>)>,
+    peer_receiver: RaftRouterReceiver,
     _store_receiver: mpsc::Receiver<StoreMsg>, // applier never send store message.
     router: RaftRouter,
     cop_host: CoprocessorHost,
@@ -744,7 +743,7 @@ impl MergedEngine {
             box_try!(Self::destroy_regions_on_startup(&raft, tombstone_regions));
 
         let (store_sender, store_receiver) = mpsc::unbounded();
-        let (peer_sender, peer_receiver) = mpsc::unbounded();
+        let (peer_sender, peer_receiver) = raft_router_peer_channel(0);
         let router = RaftRouter::new(peer_sender, store_sender);
         Ok(Self {
             ctx,
@@ -1264,32 +1263,35 @@ impl MergedEngine {
                     });
 
                     // Depends on other region.
-                    if let Some(box parent) = &shard_meta.parent
-                        && parent.id != region_id
-                    {
-                        let parent_tag = parent.tag();
-                        let parent_peer_id = *region_peers_map.get(&parent.id).unwrap_or_else(|| {
-                            panic!("{} recover_from_backup: parent region not found, origin: {}, parent: {}", tag, origin_tag, parent_tag);
-                        });
-                        // The state value of parent version should be the latest. It's safe to
-                        // overwrite.
-                        let state_keys = [raft_state_key(parent.ver), region_state_key(parent.ver)];
-                        for k in state_keys {
-                            let state_val = origin.get_state(parent_peer_id, &k).unwrap_or_else(|| {
-                                panic!("{} recover_from_backup: parent state key not found, origin: {}, parent: {}", tag, origin_tag, parent_tag);
-                            });
-                            update_peer_state_without_engine_meta(
-                                &mut raft_wb,
-                                &k,
-                                &state_val,
-                                merged_store_id,
-                                parent.id,
-                                keyspace_id,
-                            );
-                        }
+                    if let Some(box parent) = &shard_meta.parent {
+                        if parent.id != region_id {
+                            let parent_tag = parent.tag();
+                            let parent_peer_id =
+                                *region_peers_map.get(&parent.id).unwrap_or_else(|| {
+                                    panic!("{} recover_from_backup: parent region not found, origin: {}, parent: {}", tag, origin_tag, parent_tag);
+                                });
+                            // The state value of parent version should be the latest. It's safe to
+                            // overwrite.
+                            let state_keys =
+                                [raft_state_key(parent.ver), region_state_key(parent.ver)];
+                            for k in state_keys {
+                                let state_val =
+                                    origin.get_state(parent_peer_id, &k).unwrap_or_else(|| {
+                                        panic!("{} recover_from_backup: parent state key not found, origin: {}, parent: {}", tag, origin_tag, parent_tag);
+                                    });
+                                update_peer_state_without_engine_meta(
+                                    &mut raft_wb,
+                                    &k,
+                                    &state_val,
+                                    merged_store_id,
+                                    parent.id,
+                                    keyspace_id,
+                                );
+                            }
 
-                        debug!("{} recover_from_backup: set parent states", tag;
-                            "origin" => %origin_tag, "parent" => %parent_tag, "parent_peer" => parent_peer_id);
+                            debug!("{} recover_from_backup: set parent states", tag;
+                                "origin" => %origin_tag, "parent" => %parent_tag, "parent_peer" => parent_peer_id);
+                        }
                     }
 
                     region_progress.update_commit_index(origin_commit);
@@ -1698,19 +1700,20 @@ impl MergedEngine {
                 let origin_region_state = origin_wb.get_latest_peer_state(peer_id);
 
                 let merged_bootstrap_exists = self.merged_bootstrap_exists(region_id);
-                if !merged_bootstrap_exists
-                    && let Some(region_state) = origin_region_state.as_ref()
-                    && !peer_is_skippable(region_state)
-                {
-                    self.observe_origin_region_bootstrap_for_peer_moving_in(
-                        merged_store_id,
-                        store_id,
-                        &origin_wb,
-                        region_id,
-                        peer_id,
-                        region_state,
-                        target_stores,
-                    );
+                if !merged_bootstrap_exists {
+                    if let Some(region_state) = origin_region_state.as_ref() {
+                        if !peer_is_skippable(region_state) {
+                            self.observe_origin_region_bootstrap_for_peer_moving_in(
+                                merged_store_id,
+                                store_id,
+                                &origin_wb,
+                                region_id,
+                                peer_id,
+                                region_state,
+                                target_stores,
+                            );
+                        }
+                    }
                 }
 
                 let progress = match self.region_progresses.entry(region_id) {

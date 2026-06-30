@@ -56,7 +56,7 @@ use overload_protector::{OverloadProtector, OverloadProtectorWorker};
 use pd_client::{
     INVALID_ID, PdClient, RpcClient,
     keyspace::init_keyspace_manager,
-    metrics::{init_store_size_metric, store_size_gauge_vec},
+    metrics::{init_keyspace_size_metric, init_store_size_metric, store_size_gauge_vec},
     pd_control::PdControl,
 };
 use prometheus::labels;
@@ -93,7 +93,7 @@ use tikv::{
     },
     storage::{
         SCHED_WRITE_FLOW_GAUGE,
-        config_manager::StorageConfigManger,
+        config_manager::StorageConfigManager,
         txn::flow_controller::{CLOUD_MIN_THROTTLE_SPEED, FlowController},
     },
     tikv_build_version,
@@ -446,10 +446,11 @@ impl TikvServer {
             })
             .unwrap();
 
-        // Lock in the store-size metric schema before anything can emit it;
+        // Lock in storage-size metric schemas before anything can emit them;
         // pre-warm the keyspace cache only when emitting names.
         let use_keyspace_name = config.pd.report_store_size_with_keyspace_name;
         init_store_size_metric(use_keyspace_name);
+        init_keyspace_size_metric(use_keyspace_name);
         let mut pd_config = config.pd.clone();
         if use_keyspace_name {
             pd_config.load_all_keyspaces_on_start = true;
@@ -457,7 +458,8 @@ impl TikvServer {
         init_keyspace_manager(pd_client.clone(), &pd_config);
         let mut to_stop: Vec<Box<dyn Stop>> = Vec::new();
         if config.resource_control.get_cpu_throttle_enabled()
-            && config.resource_control.cpu_throttle.enable_pd_service_limit
+            && (config.resource_control.cpu_throttle.enable_pd_service_limit
+                || config.resource_control.cpu_throttle.tenant_max_cpu_ratio > 0.0)
         {
             if let Some(read_limiter) = resource_controller.get_read_limiter() {
                 if let Some(manager) = read_limiter.get_cpu_throttle_manager() {
@@ -990,7 +992,8 @@ impl TikvServer {
 
         cfg_controller.register(
             tikv::config::Module::Storage,
-            Box::new(StorageConfigManger::new(
+            Box::new(StorageConfigManager::new(
+                storage.get_engine(),
                 storage.get_concurrency_manager(),
                 self.io_rate_limiter.clone(),
                 storage.get_scheduler(),
@@ -1063,6 +1066,7 @@ impl TikvServer {
         let kvengine_config_manager = Box::new(KvEngineConfigManager::new(
             kvengine_config,
             self.raw_engines.kv.ia_ctx().clone(),
+            self.raw_engines.kv.opts.clone(),
         ));
 
         // Create server
@@ -1552,6 +1556,8 @@ impl TikvServer {
         kv_opts.compaction_request_version = conf.kvengine.compaction_request_version;
         kv_opts.compaction_tombs_ratio = conf.kvengine.compaction_tombs_ratio;
         kv_opts.compaction_tombs_count = conf.kvengine.compaction_tombs_count;
+        kv_opts.set_compaction_old_data_ratio(conf.kvengine.compaction_old_data_ratio);
+        kv_opts.set_compaction_old_data_size(conf.kvengine.compaction_old_data_size.0);
         kv_opts.for_restore = for_restore;
 
         kv_opts.dfs_load_concurrency_per_request = conf.kvengine.dfs_load_concurrency_per_request;

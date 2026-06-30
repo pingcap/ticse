@@ -121,6 +121,18 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref CPU_THROTTLE_TENANT_CAP_RATIO: Gauge = register_gauge!(
+        "tikv_cpu_throttle_tenant_cap_ratio",
+        "Current uniform per-tenant CPU cap ratio (0 means disabled)"
+    )
+    .unwrap();
+
+    pub static ref CPU_THROTTLE_TENANT_CAP_QUOTA_US: IntGauge = register_int_gauge!(
+        "tikv_cpu_throttle_tenant_cap_quota_us",
+        "Computed uniform per-tenant CPU cap quota in microseconds per refill interval"
+    )
+    .unwrap();
+
     pub static ref CPU_THROTTLE_FAIR_ALLOCATIONS: IntCounterVec = register_int_counter_vec!(
         "tikv_cpu_throttle_fair_allocations_total",
         "Total fair allocation triggers when global CPU > threshold",
@@ -207,10 +219,36 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref RESOURCE_CONTROL_GLOBAL_USAGE_SAMPLES: IntGauge = register_int_gauge!(
+        "tikv_resource_control_global_usage_samples",
+        "Current number of global resource control usage samples kept in memory"
+    )
+    .unwrap();
+
+    pub static ref RESOURCE_CONTROL_KEYSPACE_USAGE_SAMPLES: IntGauge = register_int_gauge!(
+        "tikv_resource_control_keyspace_usage_samples",
+        "Current number of keyspace resource control usage samples kept in memory"
+    )
+    .unwrap();
+
+    pub static ref RESOURCE_CONTROL_TICKS_TOTAL: IntCounter = register_int_counter!(
+        "tikv_resource_control_ticks_total",
+        "Total number of resource control event hub ticks"
+    )
+    .unwrap();
+
     pub static ref CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM: HistogramVec =
         register_histogram_vec!(
             "tikv_cpu_throttle_request_cpu_time_seconds",
-            "Histogram of CPU time per throttled request",
+            "Histogram of best-available CPU time per throttled request",
+            &["keyspace_id"]
+        )
+        .unwrap();
+
+    pub static ref CPU_THROTTLE_REQUEST_DAG_MAIN_CPU_TIME_HISTOGRAM: HistogramVec =
+        register_histogram_vec!(
+            "tikv_cpu_throttle_request_dag_main_cpu_time_seconds",
+            "Histogram of DAG main execution CPU time per throttled request",
             &["keyspace_id"]
         )
         .unwrap();
@@ -218,7 +256,7 @@ lazy_static! {
     pub static ref CPU_THROTTLE_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM: HistogramVec =
         register_histogram_vec!(
             "tikv_cpu_throttle_request_actual_to_estimated_ratio",
-            "Histogram of actual CPU time to estimated ratio per request",
+            "Histogram of DAG main execution CPU time to estimated ratio per request",
             &["keyspace_id"]
         )
         .unwrap();

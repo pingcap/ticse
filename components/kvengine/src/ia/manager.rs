@@ -31,6 +31,7 @@ use crate::{
     ia::{
         flow_control::IaIoRateLimiter,
         queue::S3FifoHandle,
+        transition::TransitionLimiter,
         types::{
             FileSegmentData, FileSegmentIdent, FileSegmentPosition, GuardMap, LocalSegmentMap,
             SegmentHandle, TableMetaInfo,
@@ -221,6 +222,9 @@ pub struct IaManagerOptions {
     pub remote_read_max_throughput: ReadableSize,
     pub local_write_max_throughput: ReadableSize,
     pub io_rate_limiter_refill_period: Duration,
+    pub transition_max_throughput: ReadableSize,
+    pub transition_max_regions: usize,
+    pub transition_wait_timeout: Duration,
 }
 
 impl IaManagerOptions {
@@ -278,6 +282,11 @@ impl IaManager {
             opts.local_write_max_throughput,
             opts.io_rate_limiter_refill_period,
         );
+        let transition_limiter = TransitionLimiter::new(
+            opts.transition_max_throughput,
+            opts.transition_max_regions,
+            opts.transition_wait_timeout,
+        );
         let main_store = new_local_store(
             opts.main_queue.paths.clone(),
             opts.fd_cache_capacity,
@@ -324,6 +333,7 @@ impl IaManager {
             local_segment_memory_limiter,
             local_segment_memory_cap,
             io_limiter,
+            transition_limiter,
             last_persist_manifest_time: AtomicI64::new(Instant::now_coarse().second()),
             sync_read_counter: Arc::new(()),
         });
@@ -355,6 +365,7 @@ pub struct IaManagerCore {
     local_segment_memory_limiter: Arc<Semaphore>,
     local_segment_memory_cap: i64,
     io_limiter: IaIoRateLimiter,
+    transition_limiter: TransitionLimiter,
 
     last_persist_manifest_time: AtomicI64,
 
@@ -520,14 +531,20 @@ impl IaManagerCore {
                 "acquire remote read memory timeout: {ident}"
             )));
         }
-        let dfs = dfs.unwrap_or_else(|| self.fs.deref());
-
         let opts = dfs::Options::default()
             .with_type(ftype)
             .with_start_off(ident.start_off)
             .with_end_off(ident.end_off);
-        let _enter = dfs.get_runtime().enter();
-        let data = dfs.read_file(ident.file_id, opts).await?;
+        let data = if let Some(dfs) = dfs {
+            dfs.read_file(ident.file_id, opts).await?
+        } else {
+            let dfs = self.fs.clone();
+            let runtime = dfs.get_runtime().handle().clone();
+            runtime
+                .spawn(async move { dfs.read_file(ident.file_id, opts).await })
+                .await
+                .map_err(|err| Error::Other(err.to_string()))??
+        };
         remote_read_charge.commit();
         Ok((data, memory_permit))
     }
@@ -841,6 +858,12 @@ impl IaManagerCore {
     pub fn update_local_write_rate_limit(&self, local_write_max_throughput: ReadableSize) {
         self.io_limiter
             .update_local_write(local_write_max_throughput);
+    }
+
+    /// Returns the per-store limiter used by storage-class transition
+    /// materialization.
+    pub fn transition_limiter(&self) -> TransitionLimiter {
+        self.transition_limiter.clone()
     }
 
     #[inline]

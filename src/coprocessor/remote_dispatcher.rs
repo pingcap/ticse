@@ -24,7 +24,7 @@ use kvproto::{
 };
 use protobuf::Message;
 use resource_control::TotalCpuMonitor;
-use security::SecurityManager;
+use security::{HttpClientOptions, SecurityManager};
 use tidb_query_common::execute_stats::ExecSummary;
 use tikv_alloc::MemoryTraceGuard;
 use tikv_kv::Statistics;
@@ -255,7 +255,7 @@ impl RemoteContext {
         status_addr: String,
     ) -> Self {
         let client = security_mgr
-            .http_client(hyper::Client::builder().pool_max_idle_per_host(0).clone())
+            .http_client_with_options(HttpClientOptions::default().pool_max_idle_per_host(0))
             .unwrap();
         let cop_worker_provider = Arc::new(StaticCopWorkerProvider {
             config: kvengine_config.clone(),
@@ -565,6 +565,29 @@ pub(crate) fn try_remote_db9_handler(
     )
 }
 
+pub(crate) fn unsupported_remote_db9_request_reason(db9: &Db9DagRequest) -> Option<&'static str> {
+    // This guard is mirrored by the server-side dispatcher, which falls back
+    // to local execution. The remote worker still keeps the same checks as a
+    // hard fail-closed boundary for malformed or future-regressed callers.
+    if db9.has_limit() {
+        return Some("remote DB9 cop does not support pushed LIMIT requests");
+    }
+    // Index scans require base-table row fetches. The remote snapshot only covers
+    // the index key ranges, and the worker uses StubAccessor::none(), so any
+    // cross-region row fetch silently returns a miss. Keep the worker path
+    // fail-closed even if a caller forgets to screen these requests first.
+    if matches!(
+        db9.get_scan().get_kind(),
+        Db9ScanKind::Db9ScanKindIndex
+            | Db9ScanKind::Db9ScanKindIndexRange
+            | Db9ScanKind::Db9ScanKindIndexBoundedRange
+            | Db9ScanKind::Db9ScanKindInList
+    ) {
+        return Some("remote DB9 cop does not support index scan requests");
+    }
+    None
+}
+
 fn build_remote_dag_request(
     dag: &DagRequest,
     req_ctx: &ReqContext,
@@ -653,20 +676,7 @@ fn evaluate_remote_dag_static_candidate<'a>(
 }
 
 fn is_remote_db9_static_candidate(db9: &Db9DagRequest) -> bool {
-    if db9.has_limit() {
-        return false;
-    }
-    // Index scans require base-table row fetches. The remote snapshot only covers
-    // the index key ranges, and the worker uses StubAccessor::none(), so any
-    // cross-region row fetch silently returns a miss. Reject index scans here to
-    // avoid unpredictable results in production.
-    !matches!(
-        db9.get_scan().get_kind(),
-        Db9ScanKind::Db9ScanKindIndex
-            | Db9ScanKind::Db9ScanKindIndexRange
-            | Db9ScanKind::Db9ScanKindIndexBoundedRange
-            | Db9ScanKind::Db9ScanKindInList
-    )
+    unsupported_remote_db9_request_reason(db9).is_none()
 }
 
 pub(crate) fn estimate_remote_dag_dispatch_extra_bytes(
