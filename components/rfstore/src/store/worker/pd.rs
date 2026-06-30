@@ -955,6 +955,9 @@ pub struct PdRunner {
     scheduler: Scheduler<PdTask>,
 
     // region_id -> CPU time breakdown accumulated for region heartbeat reporting.
+    // Region heartbeat is sent by the leader, but these counters follow the
+    // same local-peer scope as read bytes/keys/query stats and may include
+    // follower or stale reads served by this store.
     region_cpu_records_since_region_heartbeat: HashMap<u64, RegionCpuRecord>,
     // region_id -> CPU time breakdown accumulated for store heartbeat peer stats.
     region_cpu_records_since_store_heartbeat: HashMap<u64, RegionCpuRecord>,
