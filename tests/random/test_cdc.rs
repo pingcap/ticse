@@ -27,7 +27,7 @@ use crate::{Running, TPCC_COUNTER, test_tidb::*, test_tpc::check_tpc_binary, *};
 
 const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(300);
 const NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(180);
-const SYNC_POINT_INTERVAL: Duration = Duration::from_secs(30);
+const SYNC_POINT_INTERVAL: Duration = Duration::from_secs(5);
 const TPCC_WAREHOUSES: usize = 2;
 const TPCC_MAX_PROCS: usize = 1;
 const TPCC_THREADS: usize = 4;
@@ -175,6 +175,13 @@ fn test_random_cdc() {
             )
         })
         .collect::<Vec<_>>();
+
+    // Wait until sync-diff can read syncpoint metadata before injecting chaos.
+    runtime.block_on(async {
+        for sync_differ in &sync_differs {
+            sync_differ.wait_ready().await;
+        }
+    });
 
     {
         let cluster_cell = RefCell::new(&mut cluster);
