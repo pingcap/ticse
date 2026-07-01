@@ -11,13 +11,19 @@ use std::{
 };
 
 use bytes::Bytes;
-use tikv_util::time::Instant;
+use online_config::{ConfigManager, OnlineConfig};
+use tikv_util::{config::VersionTrack, time::Instant};
 use txn_types::{ClusterGcStates, GcState};
 
 use crate::{
-    EXTRA_CF, Engine, LOCK_CF, Shard, WRITE_CF,
-    compaction::CompactionPriority,
-    file_gc_obsolete::FileGcObsoleteStats,
+    EXTRA_CF, Engine, LOCK_CF, ObsoleteFileBuckets, Shard, WRITE_CF,
+    compaction::{
+        CompactionPriority, FileGcCompactionTriggerLimiter, file_gc_priority_score, file_gc_ratio,
+        l0_file_gc_ratio,
+    },
+    config::Config,
+    config_manager::KvEngineConfigManager,
+    context::IaCtx,
     shard::{ShardCf, ShardCfBuilder, ShardDataBuilder, ShardRange},
     table,
     table::{
@@ -1074,6 +1080,37 @@ fn test_compact_dispatch_size_driven_l0_all_path() {
     assert!(comp.get_bottom_deletes().contains(&524));
 }
 
+// Size-driven L0 keeps the metadata-only move-down. A movable split L0 over an
+// empty L1 must move down with its id preserved. This is the `None`
+// (size-driven) arm of the `candidate: Option<u64>` parameter the file-GC work
+// threaded through `trigger_l0_compaction`, so it must behave exactly as
+// before.
+#[test]
+fn test_compact_dispatch_size_driven_l0_moves_down_movable_split_l0() {
+    let engine = new_engine_with_ratio(0.3);
+    let movable = build_split_l0_with_tombs(&engine, 8021, 0, 200, 50, 0);
+    let shard = install_layout(&engine, vec![movable], vec![]);
+    {
+        let mut priority = shard.compaction_priority.write().unwrap();
+        *priority = Some(CompactionPriority::L0 {
+            score: 2.0,
+            file_candidate: None,
+        });
+    }
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert_eq!(comp.get_level(), 0);
+    assert!(comp.get_top_deletes().contains(&8021));
+    // Metadata-only move-down: the same file id is re-created one level down at L1.
+    assert!(
+        comp.get_table_creates()
+            .iter()
+            .any(|t| t.get_id() == 8021 && t.get_level() == 1)
+    );
+}
+
 #[test]
 fn test_compact_dispatch_tombstone_l1_moves_down_when_l2_empty() {
     let engine = new_engine_with_ratio(0.3);
@@ -1217,6 +1254,275 @@ fn test_compact_dispatch_size_driven_l1_plus_expands_to_neighbors() {
             id
         );
     }
+}
+
+// Size-driven L1+ seeds on the max upper/lower ratio table and stops the shared
+// expansion once folding a neighbor would drop the ratio. With a non-empty
+// lower this is the path the file-GC refactor must leave untouched: only the
+// high-ratio seed and its overlapping lower file are rewritten, the low-ratio
+// neighbors and their lower files stay out. `require_lower_overlap` is `false`
+// here, so the neighbor-overlap gate added for file-GC must not fire.
+#[test]
+fn test_compact_dispatch_size_driven_l1_plus_seeds_on_max_ratio_and_stops_expansion() {
+    let engine = new_engine_with_ratio(0.3);
+    // Only the middle L2 table overlaps a tiny L3 file, so its upper/lower ratio
+    // dwarfs the two flanking tables that each sit over a full-size L3 file.
+    let left = build_sst_with_tombs(&engine, 8001, 0, 50, 50, 0);
+    let mid = build_sst_with_tombs(&engine, 8002, 100, 400, 50, 0);
+    let right = build_sst_with_tombs(&engine, 8003, 450, 500, 50, 0);
+    // L3 holds older versions; cross-level same-version overlap is invalid MVCC.
+    let left_low = build_sst_with_tombs(&engine, 8004, 0, 50, 40, 0);
+    let mid_low = build_sst_with_tombs(&engine, 8005, 200, 210, 40, 0);
+    let right_low = build_sst_with_tombs(&engine, 8006, 450, 500, 40, 0);
+    let shard = install_layout(
+        &engine,
+        vec![],
+        vec![
+            (2, vec![left, mid, right]),
+            (3, vec![left_low, mid_low, right_low]),
+        ],
+    );
+    {
+        let mut priority = shard.compaction_priority.write().unwrap();
+        *priority = Some(CompactionPriority::L1Plus {
+            cf: WRITE_CF as isize,
+            level: 2,
+            score: 1.5,
+            file_gc: false,
+        });
+    }
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    // Only the seed and its overlapping lower file are inputs.
+    assert!(comp.get_top_deletes().contains(&8002));
+    assert!(
+        !comp.get_top_deletes().contains(&8001) && !comp.get_top_deletes().contains(&8003),
+        "low-ratio neighbors must not be absorbed: top_deletes={:?}",
+        comp.get_top_deletes()
+    );
+    assert!(comp.get_bottom_deletes().contains(&8005));
+    assert!(
+        !comp.get_bottom_deletes().contains(&8004) && !comp.get_bottom_deletes().contains(&8006),
+        "neighbor lower files must not be inputs: bottom_deletes={:?}",
+        comp.get_bottom_deletes()
+    );
+    // Non-empty lower means a rewrite, not a move-down: no output reuses the id.
+    assert!(comp.get_table_creates().iter().all(|t| t.get_id() != 8002));
+}
+
+// Size-driven L1+ batches a whole disjoint level into one move-down. Three
+// disjoint L2 tables over an empty L3 expand into a single metadata-only
+// move-down that preserves every id. This is the behavior the file-GC
+// `require_lower_overlap` gate must keep for the size-driven (`false`) path:
+// disjoint neighbors are still folded in to batch the free whole-level
+// move-down.
+#[test]
+fn test_compact_dispatch_size_driven_l1_plus_moves_down_multiple_files_preserving_ids() {
+    let engine = new_engine_with_ratio(0.3);
+    let a = build_sst_with_tombs(&engine, 8011, 0, 50, 50, 0);
+    let b = build_sst_with_tombs(&engine, 8012, 100, 150, 50, 0);
+    let c = build_sst_with_tombs(&engine, 8013, 200, 250, 50, 0);
+    let shard = install_layout(&engine, vec![], vec![(2, vec![a, b, c])]);
+    {
+        let mut priority = shard.compaction_priority.write().unwrap();
+        *priority = Some(CompactionPriority::L1Plus {
+            cf: WRITE_CF as isize,
+            level: 2,
+            score: 1.5,
+            file_gc: false,
+        });
+    }
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    for id in [8011, 8012, 8013] {
+        assert!(
+            comp.get_top_deletes().contains(&id),
+            "table {} should move down",
+            id
+        );
+        // Metadata-only move-down: every id is re-created one level down at L3.
+        assert!(
+            comp.get_table_creates()
+                .iter()
+                .any(|t| t.get_id() == id && t.get_level() == 3),
+            "table {} should be re-created at L3",
+            id
+        );
+    }
+}
+
+// Size-driven L1+ bails cleanly when its upper level is empty. The empty-upper
+// guard predates the file-GC work; lock it so the refactored trigger keeps
+// returning `None` instead of indexing an empty level.
+#[test]
+fn test_compact_dispatch_size_driven_l1_plus_none_when_upper_empty() {
+    let engine = new_engine_with_ratio(0.3);
+    // Only L3 holds data, so the L2 upper level for a level-2 trigger is empty.
+    let lower = build_sst_with_tombs(&engine, 8051, 0, 100, 40, 0);
+    let shard = install_layout(&engine, vec![], vec![(3, vec![lower])]);
+    {
+        let mut priority = shard.compaction_priority.write().unwrap();
+        *priority = Some(CompactionPriority::L1Plus {
+            cf: WRITE_CF as isize,
+            level: 2,
+            score: 1.5,
+            file_gc: false,
+        });
+    }
+    assert!(run_compact(&engine, &shard).is_none());
+}
+
+// File-GC must not absorb same-level neighbors that share no lower file with
+// the seed. Three adjacent L2 files -- clean left/right around a
+// tombstone-dense middle seed -- over an empty L3. The seed shares no lower
+// file with either neighbor, so the clean cut compacts the seed alone. The
+// shared size-driven expansion would instead swallow both clean neighbors
+// (empty lower -> ratio degenerates to the growing upper size) and rewrite the
+// whole region for nothing.
+#[test]
+fn test_compact_dispatch_file_gc_l1_plus_does_not_absorb_disjoint_neighbors() {
+    let engine = new_engine_with_ratio(0.3);
+    let left = build_sst_with_tombs(&engine, 741, 1, 50, 50, 0);
+    let seed = build_sst_with_tombs(&engine, 742, 50, 80, 50, 2);
+    let right = build_sst_with_tombs(&engine, 743, 80, 100, 50, 0);
+    let shard = install_layout(&engine, vec![], vec![(2, vec![left, seed, right])]);
+    set_gc_safe_point(&engine, 100);
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(2, 0.5));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(
+        comp.get_top_deletes().contains(&742),
+        "the seed must be compacted"
+    );
+    assert!(
+        !comp.get_top_deletes().contains(&741) && !comp.get_top_deletes().contains(&743),
+        "clean neighbors sharing no lower file must not be absorbed: top_deletes={:?}",
+        comp.get_top_deletes()
+    );
+}
+
+// File-GC SHOULD fold in same-level neighbors that share the lower file it must
+// rewrite. Same three L2 files, but one wide L3 file overlaps all three:
+// rewriting it for the seed alone would leave it overlapping the neighbors, so
+// the clean cut pulls them in. Locks this behavior so the disjoint-neighbor fix
+// does not over-restrict.
+#[test]
+fn test_compact_dispatch_file_gc_l1_plus_folds_in_neighbors_sharing_lower() {
+    let engine = new_engine_with_ratio(0.3);
+    let left = build_sst_with_tombs(&engine, 751, 1, 50, 50, 0);
+    let seed = build_sst_with_tombs(&engine, 752, 50, 80, 50, 2);
+    let right = build_sst_with_tombs(&engine, 753, 80, 100, 50, 0);
+    // The L3 file holds older versions of the same keys, as a real LSM layers
+    // them; same-version overlap across levels would be invalid MVCC.
+    let lower = build_sst_with_tombs(&engine, 760, 1, 100, 40, 0);
+    let shard = install_layout(
+        &engine,
+        vec![],
+        vec![(2, vec![left, seed, right]), (3, vec![lower])],
+    );
+    set_gc_safe_point(&engine, 100);
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(2, 0.5));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    for id in [751, 752, 753] {
+        assert!(
+            comp.get_top_deletes().contains(&id),
+            "neighbor {} sharing the lower file must be folded in: top_deletes={:?}",
+            id,
+            comp.get_top_deletes()
+        );
+    }
+    assert!(
+        comp.get_bottom_deletes().contains(&760),
+        "the shared lower file must be an input"
+    );
+}
+
+// File-GC must not over-select even when the seed has a real lower file. The
+// seed overlaps its own L3 file; the clean left/right neighbors overlap no L3
+// file. `require_lower_overlap` keeps the rewrite to the seed plus its lower
+// file -- folding the disjoint clean neighbors would be pure write
+// amplification.
+#[test]
+fn test_compact_dispatch_file_gc_l1_plus_keeps_seed_alone_with_nonempty_disjoint_lower() {
+    let engine = new_engine_with_ratio(0.3);
+    let left = build_sst_with_tombs(&engine, 8031, 1, 50, 50, 0);
+    let seed = build_sst_with_tombs(&engine, 8032, 50, 80, 50, 2);
+    let right = build_sst_with_tombs(&engine, 8033, 80, 100, 50, 0);
+    // Older-version lower file overlapping the seed only.
+    let seed_low = build_sst_with_tombs(&engine, 8034, 50, 80, 40, 0);
+    let shard = install_layout(
+        &engine,
+        vec![],
+        vec![(2, vec![left, seed, right]), (3, vec![seed_low])],
+    );
+    set_gc_safe_point(&engine, 100);
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(2, 0.5));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(
+        comp.get_top_deletes().contains(&8032),
+        "the seed must be compacted"
+    );
+    assert_eq!(
+        comp.get_top_deletes().len(),
+        1,
+        "only the seed must be an upper input: top_deletes={:?}",
+        comp.get_top_deletes()
+    );
+    assert!(
+        comp.get_bottom_deletes().contains(&8034),
+        "the seed's lower file must be rewritten"
+    );
+}
+
+// File-GC expansion is directional: it folds in only the neighbors that share
+// the lower file it must rewrite and stops at the first neighbor that does not.
+// A wide L3 file overlaps the left neighbor and the seed but not the right
+// neighbor, so the pick folds left, keeps the shared lower, and excludes right.
+#[test]
+fn test_compact_dispatch_file_gc_l1_plus_folds_only_lower_sharing_neighbor() {
+    let engine = new_engine_with_ratio(0.3);
+    let left = build_sst_with_tombs(&engine, 8041, 1, 50, 50, 0);
+    let seed = build_sst_with_tombs(&engine, 8042, 50, 80, 50, 2);
+    let right = build_sst_with_tombs(&engine, 8043, 80, 100, 50, 0);
+    // Older-version lower file spanning left + seed but not right.
+    let wide_low = build_sst_with_tombs(&engine, 8044, 1, 80, 40, 0);
+    let shard = install_layout(
+        &engine,
+        vec![],
+        vec![(2, vec![left, seed, right]), (3, vec![wide_low])],
+    );
+    set_gc_safe_point(&engine, 100);
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(2, 0.5));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(
+        comp.get_top_deletes().contains(&8041) && comp.get_top_deletes().contains(&8042),
+        "the lower-sharing left neighbor and the seed must be folded in: top_deletes={:?}",
+        comp.get_top_deletes()
+    );
+    assert!(
+        !comp.get_top_deletes().contains(&8043),
+        "the disjoint right neighbor must be excluded: top_deletes={:?}",
+        comp.get_top_deletes()
+    );
+    assert!(
+        comp.get_bottom_deletes().contains(&8044),
+        "the shared lower file must be an input"
+    );
 }
 
 #[test]
@@ -1483,6 +1789,126 @@ fn test_file_gc_hint_includes_out_of_bound_split_leftover() {
         55,
         "out-of-bound split-leftover now contributes to the wakeup hint"
     );
+}
+
+/// Install a WRITE_CF `(level -> ssts)` layout into a detached shard, used for
+/// the post-split out-of-bound dispatch tests where the shard range is narrow.
+fn install_write_cf_levels(shard: &Shard, write_cf: Vec<(usize, Vec<SsTable>)>) {
+    let mut write_cf_builder = ShardCfBuilder::new(WRITE_CF);
+    for (level, ssts) in write_cf {
+        for sst in ssts {
+            write_cf_builder.add_table(sst, level);
+        }
+    }
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_cfs([
+        write_cf_builder.build(),
+        ShardCf::new(LOCK_CF),
+        ShardCf::new(EXTRA_CF),
+    ]);
+    builder.set_persisted_version(SnapVersion::new(100, 100));
+    shard.set_data(builder.build());
+    shard.refresh_estimated_size_and_entries();
+}
+
+#[test]
+fn test_compact_dispatch_file_gc_l1_plus_reclaims_interior_past_split_leftover() {
+    let engine = new_engine_with_ratio(0.3);
+    // The shard owns [key100, key200). A clean split-leftover file straddles
+    // the left edge, so the whole L2 level reads as out-of-bound. An
+    // all-tombstone interior file sits fully inside the range and is gc-able.
+    // `find_file_gc_candidate_level` no longer applies a shard-bound filter, so
+    // it flags L2 on the interior file; the dispatch must reclaim that interior
+    // file instead of collapsing the candidate set to the clean boundary file
+    // and bailing.
+    let boundary_leftover = build_sst_with_tombs(&engine, 950, 80, 120, 50, 0);
+    let interior_candidate = build_sst_with_tombs(&engine, 951, 130, 170, 50, 1);
+    let shard = Arc::new(new_narrow_range_shard(&engine, 100, 200));
+    install_write_cf_levels(
+        &shard,
+        vec![(2, vec![boundary_leftover, interior_candidate])],
+    );
+    shard.set_active(true);
+    shard.initial_flushed.store(true, Ordering::Release);
+    set_gc_safe_point(&engine, 100);
+
+    let (level, ratio) = shard
+        .find_file_gc_candidate_level(100)
+        .expect("find_file_gc_candidate_level sees the interior candidate past the leftover");
+    assert_eq!(level, 2);
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(level, ratio));
+
+    let cs = run_compact(&engine, &shard)
+        .expect("file-GC must pick the in-bound interior candidate, not bail on the leftover")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    // The interior candidate is reclaimed; the clean leftover stays untouched.
+    assert!(comp.get_top_deletes().contains(&951));
+    assert!(!comp.get_top_deletes().contains(&950));
+}
+
+// Right-edge mirror of the interior reclaim test. The clean split-leftover
+// straddles the UPPER edge, so the level reads out-of-bound on the high side --
+// the clamping's take-last branch, which would collapse the candidate set to
+// the clean boundary file. File-GC must still reclaim the in-bound interior
+// file.
+#[test]
+fn test_compact_dispatch_file_gc_l1_plus_reclaims_interior_before_right_split_leftover() {
+    let engine = new_engine_with_ratio(0.3);
+    // The shard owns [key100, key200). The interior all-tombstone candidate is
+    // fully in-bound; a clean split-leftover straddles the right edge, so the
+    // first table is in-bound (take-last path), not the first (take-first path).
+    let interior_candidate = build_sst_with_tombs(&engine, 952, 120, 160, 50, 1);
+    let boundary_leftover = build_sst_with_tombs(&engine, 953, 180, 220, 50, 0);
+    let shard = Arc::new(new_narrow_range_shard(&engine, 100, 200));
+    install_write_cf_levels(
+        &shard,
+        vec![(2, vec![interior_candidate, boundary_leftover])],
+    );
+    shard.set_active(true);
+    shard.initial_flushed.store(true, Ordering::Release);
+    set_gc_safe_point(&engine, 100);
+
+    let (level, ratio) = shard
+        .find_file_gc_candidate_level(100)
+        .expect("find_file_gc_candidate_level sees the interior candidate before the leftover");
+    assert_eq!(level, 2);
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(level, ratio));
+
+    let cs = run_compact(&engine, &shard)
+        .expect("file-GC must pick the in-bound interior candidate, not bail on the leftover")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().contains(&952));
+    assert!(!comp.get_top_deletes().contains(&953));
+}
+
+// L0 counterpart end-to-end: the L0 path has no shard-bound clamping, so an
+// out-of-bound split-leftover candidate must be reclaimed through the full
+// dispatch, not just seen by the finder.
+#[test]
+fn test_compact_dispatch_file_gc_l0_reclaims_out_of_bound_split_leftover() {
+    let engine = new_engine_with_ratio(0.3);
+    // The shard owns [key20, key80). An all-tombstone, gc-able L0 straddles the
+    // left edge (out-of-bound), the only L0 with an empty L1 below it.
+    let leftover = build_l0_with_tombs(&engine, 954, 0, 30, 50, 1);
+    let shard = Arc::new(new_narrow_range_shard(&engine, 20, 80));
+    install_single_l0(&shard, leftover);
+    shard.set_active(true);
+    shard.initial_flushed.store(true, Ordering::Release);
+    set_gc_safe_point(&engine, 100);
+
+    let (candidate_id, ratio) = shard
+        .find_file_gc_candidate_l0(100)
+        .expect("find_file_gc_candidate_l0 sees the out-of-bound split-leftover");
+    assert_eq!(candidate_id, 954);
+    assert!(shard.try_set_file_gc_triggered_l0_priority(candidate_id, ratio));
+
+    let cs = run_compact(&engine, &shard)
+        .expect("file-GC must reclaim the out-of-bound L0, not bail")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().contains(&954));
 }
 
 // ---------------------------------------------------------------------------
@@ -1775,7 +2201,50 @@ fn test_refresh_recomputes_parked_file_gc_hint() {
     // A refresh (every file-set mutation routes through one) recomputes the
     // hint from the live layout, so a reclaimable file reopens the scan.
     shard.refresh_estimated_size_and_entries();
-    assert_eq!(shard.file_gc_candidate_min_max_ts(), 200);
+    assert_eq!(shard.file_gc_candidate_min_max_ts(), 60);
+}
+
+#[test]
+fn test_refresh_candidate_hint_recomputes_parked_hint() {
+    let engine = new_engine_with_ratio(0.3);
+    let l2 = build_sst_with_tombs(&engine, 1231, 0, 200, 60, 2);
+    let shard = install_layout(&engine, vec![], vec![(2, vec![l2])]);
+    // The live layout has a reclaimable candidate, so the hint is set.
+    let live_hint = shard.file_gc_candidate_min_max_ts();
+    assert_ne!(live_hint, u64::MAX);
+    // Park the hint at u64::MAX, as an overlap-gated scan does.
+    shard.set_file_gc_candidate_min_max_ts(u64::MAX);
+    // The leader tick calls this public entry after an online config change;
+    // it must recompute the hint from the live layout under the read lock.
+    shard.refresh_candidate_hint();
+    assert_eq!(shard.file_gc_candidate_min_max_ts(), live_hint);
+}
+
+#[test]
+fn test_park_keeps_a_hint_refreshed_after_the_tick_read_it() {
+    let engine = new_engine_with_ratio(0.3);
+    let l2 = build_sst_with_tombs(&engine, 1260, 0, 200, 60, 2);
+    let shard = install_layout(&engine, vec![], vec![(2, vec![l2])]);
+    // The tick reads the hint before it scans.
+    let observed = shard.file_gc_candidate_min_max_ts();
+    assert_eq!(observed, 60);
+    // A concurrent refresh recomputes a fresh hint before the tick parks.
+    shard.set_file_gc_candidate_min_max_ts(70);
+    // Parking against the stale observed value must leave the fresh hint, not
+    // clobber it to u64::MAX.
+    shard.park_file_gc_candidate_hint(observed);
+    assert_eq!(shard.file_gc_candidate_min_max_ts(), 70);
+}
+
+#[test]
+fn test_park_sets_max_when_the_hint_is_unchanged() {
+    let engine = new_engine_with_ratio(0.3);
+    let l2 = build_sst_with_tombs(&engine, 1261, 0, 200, 60, 2);
+    let shard = install_layout(&engine, vec![], vec![(2, vec![l2])]);
+    let observed = shard.file_gc_candidate_min_max_ts();
+    // No refresh raced, so the park applies.
+    shard.park_file_gc_candidate_hint(observed);
+    assert_eq!(shard.file_gc_candidate_min_max_ts(), u64::MAX);
 }
 
 #[test]
@@ -1797,97 +2266,805 @@ fn test_file_gc_hint_matches_finder_for_l2_old_version_file() {
     assert_eq!(shard.file_gc_candidate_min_max_ts(), 60);
 }
 
-// ---------------------------------------------------------------------------
-// File-GC obsolete-data gauges: classify_write_cf_obsolete + flusher retention.
-// ---------------------------------------------------------------------------
-
 #[test]
-fn test_classify_write_cf_obsolete_ratio_and_maturity() {
-    let engine = new_engine_with_ratio(0.3);
-    // Mature 50%-tombstone SST at L2 -> reclaim ratio 0.5 -> bucket "0.5-0.6".
-    let tomb_sst = build_sst_with_tombs(&engine, 201, 0, 200, 50, 2);
-    let tomb_count = tomb_sst.tombs as u64;
-    let tomb_old_bytes = tomb_sst.old_data_size();
-    // Immature SST (max_ts 300 > safe point 100) -> skipped entirely.
-    let immature = build_sst_with_old_versions(&engine, 202, 1000, 1100, 300);
-    install_layout(&engine, vec![], vec![(2, vec![tomb_sst, immature])]);
+fn test_file_gc_hint_mirrors_allow_l3_gate() {
+    // A reclaimable file only at the last level. The hint must mirror the
+    // finder's allow_l3 gate: counted when L3 is on, ignored when L3 is gated
+    // off (production default), so an idle shard is not woken for a scan the
+    // finder would always reject.
 
-    let shard = engine.get_shard(1).unwrap();
-    let mut stats = FileGcObsoleteStats::default();
-    shard.classify_write_cf_obsolete(100, &mut stats);
+    // L3 enabled: the last-level file sets the hint, and the finder picks it.
+    let engine_on = new_engine_with_ratio(0.3);
+    let on_file = build_sst_with_tombs(&engine_on, 813, 0, 200, 60, 1);
+    let shard_on = install_layout(&engine_on, vec![], vec![(3, vec![on_file])]);
+    assert_eq!(shard_on.file_gc_candidate_min_max_ts(), 60);
+    assert!(shard_on.find_file_gc_candidate_level(100).is_some());
 
-    // The mature tomb file lands in bucket 5 with its exact tombstone count and
-    // zero old-version bytes (it is pure tombstones).
-    assert_eq!(stats.obsolete_ratio_tombs[5], tomb_count);
-    assert_eq!(stats.obsolete_ratio_old_bytes[5], tomb_old_bytes);
-    // The immature file contributes to no bucket.
-    assert_eq!(
-        stats.obsolete_ratio_tombs.iter().sum::<u64>(),
-        tomb_count,
-        "immature file must be skipped"
-    );
-    // Low overlap over an empty L3 -> not overlap-gated.
-    assert_eq!(stats.overlap_gated_tombs.iter().sum::<u64>(), 0);
+    // L3 gated off: the lv2+ counter still routes the scan to the last level,
+    // but the allow_l3 gate now excludes it, so the hint parks at u64::MAX and
+    // the finder agrees there is nothing to do.
+    let (engine_off, _) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
+            opts.set_file_gc_compaction_ratio(0.3);
+        });
+    let off_file = build_sst_with_tombs(&engine_off, 814, 0, 200, 60, 1);
+    let shard_off = install_layout(&engine_off, vec![], vec![(3, vec![off_file])]);
+    assert!(shard_off.lv2plus_tombs.load(Ordering::Relaxed) > 0);
+    assert_eq!(shard_off.file_gc_candidate_min_max_ts(), u64::MAX);
+    assert!(shard_off.find_file_gc_candidate_level(100).is_none());
 }
 
 #[test]
-fn test_classify_write_cf_obsolete_overlap_gated_projection() {
+fn test_file_gc_hint_excludes_overlap_gated_l0() {
+    // An L0 file that passes ratio but is L1-overlap-gated must not enter the
+    // hint, mirroring find_file_gc_candidate_l0. Otherwise it would wake the
+    // tick for a scan the finder always rejects.
+    let engine = new_engine_with_ratio(0.3);
+    let gated = build_l0_with_tombs(&engine, 960, 0, 60, 50, 1);
+    let l1 = build_huge_lower_ssts(&engine, 961);
+    let shard = install_layout(&engine, vec![gated], vec![(1, l1)]);
+    assert_eq!(shard.file_gc_candidate_min_max_ts(), u64::MAX);
+    assert!(shard.find_file_gc_candidate_l0(100).is_none());
+}
+
+#[test]
+fn test_file_gc_overlap_gated_files_do_not_bury_later_candidates() {
+    // A (ts=10) and C (ts=30) are overlap-gated at L1; B (ts=20) and D (ts=40)
+    // are eligible at the last level. The hint must skip A/C and track the
+    // earliest eligible file, so B then D each trigger as the safe point
+    // advances. The pre-fix ratio-only hint took A's ts=10, scanned empty, and
+    // parked at u64::MAX, burying both B and D.
+    let engine = new_engine_with_ratio(0.3);
+    let a = build_sst_with_tombs(&engine, 901, 0, 60, 10, 1);
+    let b = build_sst_with_tombs(&engine, 902, 200, 260, 20, 1);
+    let c = build_sst_with_tombs(&engine, 903, 100, 160, 30, 1);
+    let d = build_sst_with_tombs(&engine, 904, 300, 360, 40, 1);
+    let huge = build_huge_lower_ssts(&engine, 910);
+    let shard = install_layout(
+        &engine,
+        vec![],
+        vec![(1, vec![a, c]), (2, huge), (3, vec![b, d])],
+    );
+
+    // The hint points at the earliest eligible file B, not the gated A.
+    assert_eq!(shard.file_gc_candidate_min_max_ts(), 20);
+    assert!(shard.find_file_gc_candidate_level(10).is_none());
+
+    // First trigger: B reclaimed at the last level.
+    let (level, ratio) = shard
+        .find_file_gc_candidate_level(20)
+        .expect("B must be the first candidate");
+    assert_eq!(level, 3);
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(level, ratio));
+    set_gc_safe_point(&engine, 20);
+    let cs = run_compact(&engine, &shard)
+        .expect("first compaction picked")
+        .expect("first compaction succeeded");
+    assert!(cs.get_compaction().get_bottom_deletes().contains(&902));
+
+    // Reinstall the post-compaction layout (B gone). A and C are still gated,
+    // so the hint advances to D rather than parking at u64::MAX.
+    let a = build_sst_with_tombs(&engine, 921, 0, 60, 10, 1);
+    let c = build_sst_with_tombs(&engine, 923, 100, 160, 30, 1);
+    let d = build_sst_with_tombs(&engine, 924, 300, 360, 40, 1);
+    let huge = build_huge_lower_ssts(&engine, 930);
+    let shard = install_layout(
+        &engine,
+        vec![],
+        vec![(1, vec![a, c]), (2, huge), (3, vec![d])],
+    );
+    assert_eq!(shard.file_gc_candidate_min_max_ts(), 40);
+    assert!(shard.find_file_gc_candidate_level(30).is_none());
+
+    // Second trigger: D reclaimed, proving it was never buried.
+    let (level, ratio) = shard
+        .find_file_gc_candidate_level(40)
+        .expect("D must be the second candidate");
+    assert_eq!(level, 3);
+    *shard.compaction_priority.write().unwrap() = None;
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(level, ratio));
+    set_gc_safe_point(&engine, 40);
+    let cs = run_compact(&engine, &shard)
+        .expect("second compaction picked")
+        .expect("second compaction succeeded");
+    assert!(cs.get_compaction().get_bottom_deletes().contains(&924));
+}
+
+// ---------------------------------------------------------------------------
+// File-GC obsolete-file distribution: classify_write_cf_obsolete.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_classify_write_cf_obsolete_counts() {
+    let engine = new_engine_with_ratio(0.3);
+    // 50%-tombstone SST at L2 -> obsolete ratio 0.5 -> ratio bucket 5; zero
+    // old-data-size -> size bucket 0; ratio-passing over empty L3 -> overlap
+    // bucket 0.
+    let tomb_sst = build_sst_with_tombs(&engine, 201, 0, 200, 50, 2);
+    // A clean SST (no tombstones, no old versions) -> early-out, not counted.
+    let clean = build_sst_with_tombs(&engine, 202, 1000, 1100, 50, 0);
+    install_layout(&engine, vec![], vec![(2, vec![tomb_sst, clean])]);
+
+    let shard = engine.get_shard(1).unwrap();
+    let mut buckets = ObsoleteFileBuckets::default();
+    shard.classify_write_cf_obsolete(&mut buckets);
+
+    // Only the obsolete file is counted, once in each distribution.
+    assert_eq!(
+        buckets.ratio.iter().sum::<u64>(),
+        1,
+        "clean file must be skipped"
+    );
+    assert_eq!(buckets.ratio[5], 1);
+    assert_eq!(buckets.size.iter().sum::<u64>(), 1);
+    assert_eq!(buckets.size[0], 1);
+    assert_eq!(buckets.overlap.iter().sum::<u64>(), 1);
+    assert_eq!(buckets.overlap[0], 1);
+}
+
+#[test]
+fn test_classify_write_cf_obsolete_overlap_above_cap() {
     let engine = new_engine_with_ratio(0.3);
     // Tiny ratio-passing candidate at L2 over huge L3 -> overlap far above cap.
     let candidate = build_sst_with_tombs(&engine, 210, 0, 60, 50, 2);
-    let candidate_count = candidate.tombs as u64;
     let lower = build_huge_lower_ssts(&engine, 211);
     install_layout(&engine, vec![], vec![(2, vec![candidate]), (3, lower)]);
 
     let shard = engine.get_shard(1).unwrap();
-    let mut stats = FileGcObsoleteStats::default();
-    shard.classify_write_cf_obsolete(100, &mut stats);
+    let mut buckets = ObsoleteFileBuckets::default();
+    shard.classify_write_cf_obsolete(&mut buckets);
 
-    // It passes the ratio gate (0.5) but the overlap gate blocks it, so it
-    // lands in the overlap family -- and also in the ratio family, the two
-    // being projections of the same file.
+    // The candidate is counted once in the overlap distribution, in a bucket
+    // above the default cap (15x): nothing in the <15x buckets.
+    assert_eq!(buckets.overlap.iter().sum::<u64>(), 1);
     assert_eq!(
-        stats.overlap_gated_tombs.iter().sum::<u64>(),
-        candidate_count
+        buckets.overlap[0] + buckets.overlap[1] + buckets.overlap[2],
+        0
     );
-    assert_eq!(stats.obsolete_ratio_tombs[5], candidate_count);
+    // It also shows in the ratio distribution (ratio 0.5).
+    assert_eq!(buckets.ratio[5], 1);
 }
 
+// ---------------------------------------------------------------------------
+// Expansion boundaries: skipped bottom tables, multi-lower picks, partial
+// overlap
+// ---------------------------------------------------------------------------
+
+// File-GC right expansion stops at a skipped bottom table. The neighbor
+// overlaps a lower file, but a different lower file lies between it and the
+// seed's lower that neither covers; folding the neighbor would skip that bottom
+// table, so the shared `left > pick.lower_right_idx` guard breaks the
+// expansion.
 #[test]
-fn test_obsolete_metrics_flush_does_not_retain_engine_or_shard() {
+fn test_compact_dispatch_file_gc_l1_plus_right_expansion_stops_at_gap() {
     let engine = new_engine_with_ratio(0.3);
-    let weak = Arc::downgrade(&engine.core);
-    let baseline = Arc::strong_count(&engine.core);
-    let listener = engine.meta_change_listener.clone();
-
-    // One flush with chunk_size 1 and a long post-chunk sleep, so there is a
-    // wide window in which the flusher is sleeping and must hold no strong ref.
-    let weak_for_thread = weak.clone();
-    let handle = std::thread::spawn(move || {
-        crate::file_gc_obsolete::flush_obsolete_metrics_once(
-            &weak_for_thread,
-            listener.as_ref(),
-            1,
-            std::time::Duration::from_secs(3),
-        );
-    });
-
-    // Land inside the post-chunk sleep: the engine and every shard ref are
-    // already dropped there, so the strong count is back to its baseline.
-    std::thread::sleep(std::time::Duration::from_millis(800));
+    let seed = build_sst_with_tombs(&engine, 8101, 50, 80, 50, 2);
+    let neighbor = build_sst_with_tombs(&engine, 8102, 300, 350, 50, 0);
+    let low_seed = build_sst_with_tombs(&engine, 8103, 50, 80, 40, 0);
+    let low_gap = build_sst_with_tombs(&engine, 8104, 150, 200, 40, 0);
+    let low_nb = build_sst_with_tombs(&engine, 8105, 300, 350, 40, 0);
+    let shard = install_layout(
+        &engine,
+        vec![],
+        vec![
+            (2, vec![seed, neighbor]),
+            (3, vec![low_seed, low_gap, low_nb]),
+        ],
+    );
+    set_gc_safe_point(&engine, 100);
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(2, 0.5));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().contains(&8101));
     assert_eq!(
-        Arc::strong_count(&engine.core),
-        baseline,
-        "flusher must not retain a strong engine ref across its sleep"
+        comp.get_top_deletes().len(),
+        1,
+        "the gap must stop expansion: top_deletes={:?}",
+        comp.get_top_deletes()
     );
-
-    // Drop the engine fully (TestEngine::drop closes + joins workers). The
-    // flusher holds only a Weak, so EngineCore is freed at once.
-    drop(engine);
+    assert!(comp.get_bottom_deletes().contains(&8103));
     assert!(
-        weak.upgrade().is_none(),
-        "flusher retained the engine across its sleep"
+        !comp.get_bottom_deletes().contains(&8104) && !comp.get_bottom_deletes().contains(&8105),
+        "the gap and the neighbor's lower file must stay out: bottom_deletes={:?}",
+        comp.get_bottom_deletes()
     );
+}
 
-    handle.join().unwrap();
+// File-GC left expansion stops at a skipped bottom table (mirror of the right
+// case): the shared `right < pick.lower_left_idx` guard breaks the leftward
+// expansion.
+#[test]
+fn test_compact_dispatch_file_gc_l1_plus_left_expansion_stops_at_gap() {
+    let engine = new_engine_with_ratio(0.3);
+    let neighbor = build_sst_with_tombs(&engine, 8111, 50, 100, 50, 0);
+    let seed = build_sst_with_tombs(&engine, 8112, 300, 330, 50, 2);
+    let low_nb = build_sst_with_tombs(&engine, 8113, 50, 100, 40, 0);
+    let low_gap = build_sst_with_tombs(&engine, 8114, 150, 200, 40, 0);
+    let low_seed = build_sst_with_tombs(&engine, 8115, 300, 330, 40, 0);
+    let shard = install_layout(
+        &engine,
+        vec![],
+        vec![
+            (2, vec![neighbor, seed]),
+            (3, vec![low_nb, low_gap, low_seed]),
+        ],
+    );
+    set_gc_safe_point(&engine, 100);
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(2, 0.5));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().contains(&8112));
+    assert_eq!(
+        comp.get_top_deletes().len(),
+        1,
+        "the gap must stop expansion: top_deletes={:?}",
+        comp.get_top_deletes()
+    );
+    assert!(comp.get_bottom_deletes().contains(&8115));
+}
+
+// Size-driven expansion respects the same skipped-bottom-table guard. Here
+// `require_lower_overlap` is false, so only the shared gap guard applies --
+// this locks that the file-GC param did not change the size-driven boundary.
+#[test]
+fn test_compact_dispatch_size_driven_l1_plus_expansion_stops_at_gap() {
+    let engine = new_engine_with_ratio(0.3);
+    let seed = build_sst_with_tombs(&engine, 8121, 50, 80, 50, 0);
+    let neighbor = build_sst_with_tombs(&engine, 8122, 300, 350, 50, 0);
+    // A tiny lower under the seed gives it the max ratio; a full-size lower
+    // under the neighbor keeps the neighbor's ratio low.
+    let low_seed = build_sst_with_tombs(&engine, 8123, 50, 60, 40, 0);
+    let low_gap = build_sst_with_tombs(&engine, 8124, 150, 200, 40, 0);
+    let low_nb = build_sst_with_tombs(&engine, 8125, 300, 350, 40, 0);
+    let shard = install_layout(
+        &engine,
+        vec![],
+        vec![
+            (2, vec![seed, neighbor]),
+            (3, vec![low_seed, low_gap, low_nb]),
+        ],
+    );
+    {
+        let mut priority = shard.compaction_priority.write().unwrap();
+        *priority = Some(CompactionPriority::L1Plus {
+            cf: WRITE_CF as isize,
+            level: 2,
+            score: 1.5,
+            file_gc: false,
+        });
+    }
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(
+        comp.get_top_deletes().contains(&8121),
+        "size-driven seeds on the max-ratio table"
+    );
+    assert!(
+        !comp.get_top_deletes().contains(&8122),
+        "the gap stops size-driven expansion too: top_deletes={:?}",
+        comp.get_top_deletes()
+    );
+}
+
+// A file-GC candidate spanning several lower files pulls every overlapping
+// lower file into the rewrite, so no lower file is left straddling the output.
+#[test]
+fn test_compact_dispatch_file_gc_l1_plus_includes_all_overlapping_lower_files() {
+    let engine = new_engine_with_ratio(0.3);
+    let seed = build_sst_with_tombs(&engine, 8131, 0, 300, 50, 2);
+    let low_a = build_sst_with_tombs(&engine, 8132, 0, 100, 40, 0);
+    let low_b = build_sst_with_tombs(&engine, 8133, 100, 200, 40, 0);
+    let low_c = build_sst_with_tombs(&engine, 8134, 200, 300, 40, 0);
+    let shard = install_layout(
+        &engine,
+        vec![],
+        vec![(2, vec![seed]), (3, vec![low_a, low_b, low_c])],
+    );
+    set_gc_safe_point(&engine, 100);
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(2, 0.5));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().contains(&8131));
+    for id in [8132, 8133, 8134] {
+        assert!(
+            comp.get_bottom_deletes().contains(&id),
+            "lower file {} overlapping the seed must be an input: bottom={:?}",
+            id,
+            comp.get_bottom_deletes()
+        );
+    }
+}
+
+// A neighbor that only partially overlaps the shared lower file is still folded
+// in: leaving it out would leave the rewritten lower file straddling it. The
+// neighbor extends past the lower file's upper bound but shares its lower half.
+#[test]
+fn test_compact_dispatch_file_gc_l1_plus_folds_partially_overlapping_neighbor() {
+    let engine = new_engine_with_ratio(0.3);
+    let seed = build_sst_with_tombs(&engine, 8141, 50, 100, 50, 2);
+    let neighbor = build_sst_with_tombs(&engine, 8142, 100, 250, 50, 0);
+    // The lower file spans the seed fully and the neighbor's lower half only.
+    let wide_low = build_sst_with_tombs(&engine, 8143, 50, 200, 40, 0);
+    let shard = install_layout(
+        &engine,
+        vec![],
+        vec![(2, vec![seed, neighbor]), (3, vec![wide_low])],
+    );
+    set_gc_safe_point(&engine, 100);
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(2, 0.5));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(
+        comp.get_top_deletes().contains(&8141) && comp.get_top_deletes().contains(&8142),
+        "the partially-overlapping neighbor must be folded in: top_deletes={:?}",
+        comp.get_top_deletes()
+    );
+    assert!(comp.get_bottom_deletes().contains(&8143));
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers: rate limiter, scheduling score, reclaimable ratio
+// ---------------------------------------------------------------------------
+
+// The per-node trigger limiter allows the first trigger, refuses a second
+// inside the window, allows again once the window elapses, and disables on
+// interval 0.
+#[test]
+fn test_file_gc_trigger_rate_limiter_bounds_frequency() {
+    let limiter = FileGcCompactionTriggerLimiter::new();
+    let interval = 1_000u64;
+    // First trigger is always allowed and claims the window.
+    assert!(limiter.try_trigger(5_000, interval));
+    // A second trigger inside the window is refused, and peeks as limited.
+    assert!(!limiter.try_trigger(5_500, interval));
+    assert!(limiter.is_rate_limited(5_500, interval));
+    // Once the window elapses the next trigger is allowed again.
+    assert!(!limiter.is_rate_limited(6_000, interval));
+    assert!(limiter.try_trigger(6_000, interval));
+    // interval == 0 disables limiting entirely.
+    assert!(limiter.try_trigger(6_001, 0));
+    assert!(!limiter.is_rate_limited(6_001, 0));
+}
+
+// The file-GC scheduling score never reaches the foreground L0/L1 range (>
+// 1.0), so a reclaim compaction can never preempt user-facing compaction.
+#[test]
+fn test_file_gc_priority_score_stays_below_foreground() {
+    assert!((file_gc_priority_score(0.3) - 0.69).abs() < 1e-9);
+    assert!((file_gc_priority_score(1.0) - 0.90).abs() < 1e-9);
+    assert!(file_gc_priority_score(1.0) < 1.0);
+    let file_gc = CompactionPriority::L1Plus {
+        cf: WRITE_CF as isize,
+        level: 2,
+        score: file_gc_priority_score(1.0),
+        file_gc: true,
+    };
+    let foreground = CompactionPriority::L1Plus {
+        cf: WRITE_CF as isize,
+        level: 2,
+        score: 1.5,
+        file_gc: false,
+    };
+    assert!(file_gc.score() < foreground.score());
+}
+
+// The reclaimable ratio counts both tombstones and old versions over the live
+// entry count: all-tombstone is 1.0, a clean single-version file is 0.0, and a
+// two-versions-per-key file is about half. The L0 helper uses the same formula.
+#[test]
+fn test_file_gc_ratio_counts_tombstones_and_old_versions() {
+    let engine = new_engine_with_ratio(0.3);
+    let all_tomb = build_sst_with_tombs(&engine, 8161, 0, 100, 50, 1);
+    assert!((file_gc_ratio(&all_tomb).unwrap() - 1.0).abs() < 1e-9);
+    let clean = build_sst_with_tombs(&engine, 8162, 0, 100, 50, 0);
+    assert!(file_gc_ratio(&clean).unwrap().abs() < 1e-9);
+    let old_ver = build_sst_with_old_versions(&engine, 8163, 0, 100, 50);
+    let r = file_gc_ratio(&old_ver).unwrap();
+    assert!(r > 0.4 && r < 0.6, "old-version ratio out of range: {}", r);
+    let l0_all_tomb = build_l0_with_tombs(&engine, 8164, 0, 100, 50, 1);
+    assert!((l0_file_gc_ratio(&l0_all_tomb).unwrap() - 1.0).abs() < 1e-9);
+}
+
+// ---------------------------------------------------------------------------
+// Old-version last-level in-place rewrite
+// ---------------------------------------------------------------------------
+
+// A last-level file whose keys each carry an old plus a new version: the
+// in-place rewrite drops the old versions but keeps the latest, so it still
+// produces output (unlike an all-tombstone drop that produces nothing).
+#[test]
+fn test_compact_dispatch_old_version_last_level_inplace_keeps_latest() {
+    let engine = new_engine_with_ratio(0.3);
+    let last_level = engine
+        .get_shard(1)
+        .unwrap()
+        .get_data()
+        .get_cf(WRITE_CF)
+        .levels
+        .last()
+        .unwrap()
+        .level;
+    let candidate = build_sst_with_old_versions(&engine, 8151, 0, 200, 50);
+    let shard = install_layout(&engine, vec![], vec![(last_level, vec![candidate])]);
+    set_gc_safe_point(&engine, 100);
+    let (level, ratio) = shard
+        .find_file_gc_candidate_level(100)
+        .expect("old-version last-level hit");
+    assert_eq!(level, last_level);
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(level, ratio));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    // In-place encoding: empty upper slot, candidate in the bottom slot at
+    // last_level - 1 so the output writes back to the last level.
+    assert_eq!(comp.get_level() as usize, last_level - 1);
+    assert!(comp.get_top_deletes().is_empty());
+    assert!(comp.get_bottom_deletes().contains(&8151));
+    // The latest versions survive, so the rewrite produces output.
+    assert!(!comp.get_table_creates().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Online config change end-to-end: real dispatch path changes finder behavior
+// ---------------------------------------------------------------------------
+
+// Lowering the ratio through the real `KvEngineConfigManager::dispatch` path
+// lets the finder accept a candidate the previous high ratio rejected.
+#[test]
+fn test_online_lowering_ratio_enables_finder_candidate() {
+    let engine = new_engine_with_ratio(0.9);
+    let candidate = build_sst_with_tombs(&engine, 8171, 0, 200, 50, 2);
+    let lower = build_sst_with_tombs(&engine, 8172, 0, 20, 40, 0);
+    let shard = install_layout(
+        &engine,
+        vec![],
+        vec![(2, vec![candidate]), (3, vec![lower])],
+    );
+    set_gc_safe_point(&engine, 100);
+    // At ratio 0.9 the 50%-tombstone candidate is below threshold.
+    assert!(shard.find_file_gc_candidate_level(100).is_none());
+    let cfg = Config {
+        file_gc_compaction_ratio: 0.9,
+        file_gc_compaction_allow_l3: true,
+        ..Default::default()
+    };
+    let new_cfg = Config {
+        file_gc_compaction_ratio: 0.3,
+        ..cfg.clone()
+    };
+    let change = cfg.diff(&new_cfg);
+    let mut manager = KvEngineConfigManager::new(
+        Arc::new(VersionTrack::new(cfg.clone())),
+        IaCtx::disabled(&cfg.ia),
+        engine.opts.clone(),
+    );
+    manager.dispatch(change).unwrap();
+    assert_eq!(engine.opts.file_gc_compaction_ratio(), 0.3);
+    // The finder now accepts the candidate the high ratio used to reject.
+    assert_eq!(
+        shard.find_file_gc_candidate_level(100).map(|(l, _)| l),
+        Some(2)
+    );
+}
+
+// Flipping `allow_l3` on through the real dispatch path exposes a last-level
+// candidate the production default (off) keeps gated.
+#[test]
+fn test_online_enabling_allow_l3_exposes_last_level_candidate() {
+    let (engine, _) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
+            opts.set_file_gc_compaction_ratio(0.3);
+            opts.set_file_gc_compaction_allow_l3(false);
+        });
+    let last_level = engine
+        .get_shard(1)
+        .unwrap()
+        .get_data()
+        .get_cf(WRITE_CF)
+        .levels
+        .last()
+        .unwrap()
+        .level;
+    let candidate = build_sst_with_tombs(&engine, 8181, 0, 200, 50, 2);
+    let shard = install_layout(&engine, vec![], vec![(last_level, vec![candidate])]);
+    set_gc_safe_point(&engine, 100);
+    // allow_l3 off: the last-level candidate is gated.
+    assert!(shard.find_file_gc_candidate_level(100).is_none());
+    let cfg = Config {
+        file_gc_compaction_ratio: 0.3,
+        ..Default::default()
+    };
+    let new_cfg = Config {
+        file_gc_compaction_allow_l3: true,
+        ..cfg.clone()
+    };
+    let change = cfg.diff(&new_cfg);
+    let mut manager = KvEngineConfigManager::new(
+        Arc::new(VersionTrack::new(cfg.clone())),
+        IaCtx::disabled(&cfg.ia),
+        engine.opts.clone(),
+    );
+    manager.dispatch(change).unwrap();
+    assert!(engine.opts.file_gc_compaction_allow_l3());
+    assert_eq!(
+        shard.find_file_gc_candidate_level(100).map(|(l, _)| l),
+        Some(last_level)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// LSM invariant: a file-GC rewrite leaves no same-level overlap
+// ---------------------------------------------------------------------------
+
+// The rewrite output spans the whole candidate range, so any lower file inside
+// that range that was NOT taken as an input would overlap the output once
+// applied. The candidate spans three overlapping L3 files plus a disjoint L3
+// sibling: all three overlapping files must be absorbed and the sibling left
+// out, so the rewritten L3 stays non-overlapping. (The companion MVCC-ordering
+// invariant -- a newer version never sits below an older one -- is proven at
+// the data level by the cross-level resurrection integration test.)
+#[test]
+fn test_file_gc_l1_plus_absorbs_all_overlapping_lower_keeps_disjoint_sibling() {
+    let engine = new_engine_with_ratio(0.3);
+    let seed = build_sst_with_tombs(&engine, 8201, 0, 300, 50, 2);
+    let low_a = build_sst_with_tombs(&engine, 8202, 0, 100, 40, 0);
+    let low_b = build_sst_with_tombs(&engine, 8203, 100, 200, 40, 0);
+    let low_c = build_sst_with_tombs(&engine, 8204, 200, 300, 40, 0);
+    let sibling = build_sst_with_tombs(&engine, 8205, 400, 500, 40, 0);
+    let shard = install_layout(
+        &engine,
+        vec![],
+        vec![(2, vec![seed]), (3, vec![low_a, low_b, low_c, sibling])],
+    );
+    set_gc_safe_point(&engine, 100);
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(2, 0.5));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().contains(&8201));
+    assert_eq!(
+        comp.get_top_deletes().len(),
+        1,
+        "only the seed is the upper input: {:?}",
+        comp.get_top_deletes()
+    );
+    // Every lower file overlapping the candidate range is absorbed.
+    for id in [8202, 8203, 8204] {
+        assert!(
+            comp.get_bottom_deletes().contains(&id),
+            "overlapping lower {} must be absorbed: {:?}",
+            id,
+            comp.get_bottom_deletes()
+        );
+    }
+    // The disjoint sibling is left out, so it cannot overlap the output.
+    assert!(
+        !comp.get_bottom_deletes().contains(&8205),
+        "disjoint sibling must not be touched: {:?}",
+        comp.get_bottom_deletes()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Move-down eligibility and lower-gap edge cases
+// ---------------------------------------------------------------------------
+
+// A multi-CF-format L0 (magic != SPLIT_L0) can never move down, even with no
+// overlap: `try_move_down_l0` bails when no L0 is `is_write_cf_only`. So a lone
+// regular L0 candidate is rewritten to L1 (fresh id), not relocated -- unlike
+// the split-L0 move-down.
+#[test]
+fn test_compact_dispatch_file_gc_l0_multi_cf_rewrites_not_moves_down() {
+    let engine = new_engine_with_ratio(0.3);
+    // build_l0_with_tombs produces a regular (multi-CF-format) L0; empty L1.
+    let candidate = build_l0_with_tombs(&engine, 8301, 0, 200, 50, 2);
+    let shard = install_layout(&engine, vec![candidate], vec![]);
+    set_gc_safe_point(&engine, 100);
+    let (candidate_id, ratio) = shard
+        .find_file_gc_candidate_l0(100)
+        .expect("expected L0 candidate");
+    assert_eq!(candidate_id, 8301);
+    assert!(shard.try_set_file_gc_triggered_l0_priority(candidate_id, ratio));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().contains(&8301));
+    // Rewritten, not moved: no output reuses the candidate id.
+    assert!(comp.get_table_creates().iter().all(|t| t.get_id() != 8301));
+}
+
+// A multi-CF-format L0 that overlaps L1 is likewise rewritten, merging the L1
+// overlap into the output.
+#[test]
+fn test_compact_dispatch_file_gc_l0_multi_cf_with_l1_overlap_rewrites() {
+    let engine = new_engine_with_ratio(0.3);
+    let candidate = build_l0_with_tombs(&engine, 8311, 0, 200, 50, 2);
+    let l1 = build_sst_with_tombs(&engine, 8312, 0, 20, 40, 0);
+    let shard = install_layout(&engine, vec![candidate], vec![(1, vec![l1])]);
+    set_gc_safe_point(&engine, 100);
+    let (candidate_id, ratio) = shard
+        .find_file_gc_candidate_l0(100)
+        .expect("expected L0 candidate");
+    assert_eq!(candidate_id, 8311);
+    assert!(shard.try_set_file_gc_triggered_l0_priority(candidate_id, ratio));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().contains(&8311));
+    assert!(comp.get_bottom_deletes().contains(&8312));
+    assert!(comp.get_table_creates().iter().all(|t| t.get_id() != 8311));
+}
+
+// A split-L0 candidate blocked from move-down specifically by an overlapping
+// sibling split-L0 (`overlap_below_l0`), forcing a rewrite of the overlap set.
+// The sibling is movable on its own, but the candidate is not, so the dispatch
+// drops the sibling move-down and rewrites the candidate instead.
+#[test]
+fn test_compact_dispatch_file_gc_l0_overlap_below_blocks_move_down() {
+    let engine = new_engine_with_ratio(0.3);
+    // Candidate (all-tomb, higher ratio) overlaps an older split-L0 sibling.
+    let candidate = build_split_l0_with_tombs(&engine, 8341, 50, 150, 60, 1);
+    let sibling = build_split_l0_with_tombs(&engine, 8342, 100, 200, 50, 2);
+    let shard = install_layout(&engine, vec![candidate, sibling], vec![]);
+    set_gc_safe_point(&engine, 100);
+    let (candidate_id, ratio) = shard
+        .find_file_gc_candidate_l0(100)
+        .expect("expected L0 candidate");
+    assert_eq!(candidate_id, 8341);
+    assert!(shard.try_set_file_gc_triggered_l0_priority(candidate_id, ratio));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().contains(&8341));
+    // Rewritten (merging the overlapping sibling), not moved: id not preserved.
+    assert!(comp.get_table_creates().iter().all(|t| t.get_id() != 8341));
+}
+
+// Multi-lower pick AND neighbor folding at once: the seed spans two L3 files,
+// and the left neighbor shares the first of them. The rewrite must fold the
+// neighbor in and take both lower files.
+#[test]
+fn test_compact_dispatch_file_gc_l1_plus_folds_neighbor_over_multi_lower() {
+    let engine = new_engine_with_ratio(0.3);
+    let neighbor = build_sst_with_tombs(&engine, 8321, 0, 50, 50, 0);
+    let seed = build_sst_with_tombs(&engine, 8322, 50, 150, 50, 2);
+    // Two older L3 files under the seed; low_a also underlies the neighbor.
+    let low_a = build_sst_with_tombs(&engine, 8323, 0, 80, 40, 0);
+    let low_b = build_sst_with_tombs(&engine, 8324, 80, 150, 40, 0);
+    let shard = install_layout(
+        &engine,
+        vec![],
+        vec![(2, vec![neighbor, seed]), (3, vec![low_a, low_b])],
+    );
+    set_gc_safe_point(&engine, 100);
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(2, 0.5));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(
+        comp.get_top_deletes().contains(&8321) && comp.get_top_deletes().contains(&8322),
+        "the neighbor sharing the first lower file must be folded in: {:?}",
+        comp.get_top_deletes()
+    );
+    for id in [8323, 8324] {
+        assert!(
+            comp.get_bottom_deletes().contains(&id),
+            "both overlapping lower files must be inputs: {:?}",
+            comp.get_bottom_deletes()
+        );
+    }
+}
+
+// A file-gc candidate that overlaps NO lower file while the lower level is
+// non-empty: the pick takes the candidate alone with an empty lower slot, and
+// the disjoint lower file stays untouched.
+#[test]
+fn test_compact_dispatch_file_gc_l1_plus_candidate_in_lower_gap() {
+    let engine = new_engine_with_ratio(0.3);
+    let candidate = build_sst_with_tombs(&engine, 8331, 100, 150, 50, 2);
+    // A non-empty L3 that lies entirely beyond the candidate's range.
+    let far_low = build_sst_with_tombs(&engine, 8332, 500, 600, 40, 0);
+    let shard = install_layout(
+        &engine,
+        vec![],
+        vec![(2, vec![candidate]), (3, vec![far_low])],
+    );
+    set_gc_safe_point(&engine, 100);
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(2, 0.5));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().contains(&8331));
+    assert!(
+        !comp.get_bottom_deletes().contains(&8332),
+        "the disjoint lower file must not be an input: {:?}",
+        comp.get_bottom_deletes()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Driver dispatch and maturity boundary
+// ---------------------------------------------------------------------------
+
+// Old-version driver through the full L0 dispatch (finder-only was covered).
+#[test]
+fn test_compact_dispatch_old_version_l0_rewrites_candidate() {
+    let engine = new_engine_with_ratio(0.1);
+    let l0 = build_l0_with_old_versions(&engine, 8401, 0, 200, 50);
+    let shard = install_layout(&engine, vec![l0], vec![]);
+    set_gc_safe_point(&engine, 100);
+    let (candidate_id, ratio) = shard
+        .find_file_gc_candidate_l0(100)
+        .expect("expected old-version L0 candidate");
+    assert_eq!(candidate_id, 8401);
+    assert!(shard.try_set_file_gc_triggered_l0_priority(candidate_id, ratio));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    assert!(cs.get_compaction().get_top_deletes().contains(&8401));
+}
+
+// Unified driver (mixed tombstones + old versions) through the full L1+
+// dispatch (finder-only was covered).
+#[test]
+fn test_compact_dispatch_unified_l1_plus_rewrites_candidate() {
+    let engine = new_engine_with_ratio(0.3);
+    let mixed = build_sst_mixed_tombs_and_old(&engine, 8411, 0, 500, 50);
+    let lower = build_sst_with_tombs(&engine, 8412, 0, 20, 40, 0);
+    let shard = install_layout(&engine, vec![], vec![(2, vec![mixed]), (3, vec![lower])]);
+    set_gc_safe_point(&engine, 100);
+    let (level, ratio) = shard
+        .find_file_gc_candidate_level(100)
+        .expect("expected unified-ratio candidate");
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(level, ratio));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    assert!(cs.get_compaction().get_top_deletes().contains(&8411));
+}
+
+// Maturity boundary: the gate is `max_ts > safe_point`, so max_ts == safe_point
+// is mature and max_ts == safe_point + 1 is too new. file_a is picked, file_b
+// is skipped.
+#[test]
+fn test_file_gc_maturity_boundary_at_exact_safe_point() {
+    let engine = new_engine_with_ratio(0.3);
+    let file_a = build_sst_with_tombs(&engine, 8421, 0, 100, 100, 2);
+    let file_b = build_sst_with_tombs(&engine, 8423, 200, 300, 101, 2);
+    let shard = install_layout(&engine, vec![], vec![(2, vec![file_a, file_b])]);
+    set_gc_safe_point(&engine, 100);
+    let (level, ratio) = shard
+        .find_file_gc_candidate_level(100)
+        .expect("max_ts == safe point is mature and must be found");
+    assert_eq!(level, 2);
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(level, ratio));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(
+        comp.get_top_deletes().contains(&8421),
+        "max_ts == safe point must be compacted"
+    );
+    assert!(
+        !comp.get_top_deletes().contains(&8423),
+        "max_ts == safe point + 1 must be skipped"
+    );
 }
