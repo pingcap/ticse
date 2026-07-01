@@ -146,7 +146,8 @@ pub struct Shard {
     pub(crate) lv2plus_old_entries: AtomicU64, // number of old-version entries
 
     // File-level GC wakeup hint. Min candidate `max_ts` among files passing the
-    // cheap static gates (ratio >= threshold, in shard bound, non-empty).
+    // cheap static gates (ratio >= threshold and lower-level overlap within
+    // limit; L0 must be converted).
     // `u64::MAX` = no candidate, or parked by a scan that found every matured
     // candidate overlap-gated; either way the high-frequency leader tick skips
     // the WRITE_CF metadata walk with an O(1) compare. A refresh recomputes it
@@ -869,9 +870,9 @@ impl Shard {
         data.refresh_for_limiter(&self.tag());
 
         // Recompute the file-level GC wakeup hint from the just-stored stats and
-        // the current file layout, so the leader tick can skip its metadata
-        // walk until a candidate matures. Resets the scanned safe point so a
-        // newly visible candidate is picked up immediately.
+        // the current file layout, so the leader tick can skip its metadata walk
+        // until a candidate matures. Un-parks a hint parked at u64::MAX by an
+        // overlap-gated scan, so a newly visible candidate is picked up at once.
         self.refresh_file_gc_candidate_hint(&data);
     }
 
@@ -2212,9 +2213,7 @@ impl Shard {
         candidate_size: u64,
         lower_tables: &[SsTable],
     ) -> bool {
-        let (left, right) = bound.get_overlap_data_sets(lower_tables);
-        let overlap_size: u64 = lower_tables[left..right].iter().map(|t| t.size()).sum();
-        (overlap_size as f64 / candidate_size as f64)
+        file_gc_overlap_ratio(bound, candidate_size, lower_tables)
             <= self.opt.file_gc_compaction_max_overlap_ratio()
     }
 
@@ -2224,7 +2223,7 @@ impl Shard {
     /// (`max_ts <= gc_safe_point`) and the last-level allow_l3 gate are the
     /// caller's. `find_file_gc_candidate_level` and the wakeup hint share this
     /// so their per-file gates cannot drift.
-    fn file_gc_l1plus_static_ratio(
+    fn evaluate_file_gc_l1plus_ratio(
         &self,
         scf: &ShardCf,
         tbl: &SsTable,
@@ -2250,7 +2249,7 @@ impl Shard {
     /// candidate: converted, ratio passes, and its L1 overlap stays within the
     /// limit. Maturity is the caller's. Shared by `find_file_gc_candidate_l0`
     /// and the wakeup hint.
-    fn file_gc_l0_static_ratio(&self, data: &ShardData, l0: &L0Table) -> Option<f64> {
+    fn evaluate_file_gc_l0_ratio(&self, data: &ShardData, l0: &L0Table) -> Option<f64> {
         if data
             .col_levels
             .unconverted_l0s
@@ -2301,7 +2300,7 @@ impl Shard {
                     continue;
                 }
                 let Some(ratio) =
-                    self.file_gc_l1plus_static_ratio(scf, tbl, target_level, last_level)
+                    self.evaluate_file_gc_l1plus_ratio(scf, tbl, target_level, last_level)
                 else {
                     continue;
                 };
@@ -2355,7 +2354,7 @@ impl Shard {
             if l0.max_ts() > gc_safe_point {
                 continue;
             }
-            let Some(ratio) = self.file_gc_l0_static_ratio(&data, l0) else {
+            let Some(ratio) = self.evaluate_file_gc_l0_ratio(&data, l0) else {
                 continue;
             };
             if best.is_none_or(|(_, r)| ratio > r) {
@@ -2419,13 +2418,7 @@ impl Shard {
                 if ratio >= ratio_threshold {
                     let overlap = if level < last_level {
                         let lower_level = scf.get_level(level + 1);
-                        let (left, right) =
-                            tbl.data_bound().get_overlap_data_sets(&lower_level.tables);
-                        let overlap_size: u64 = lower_level.tables[left..right]
-                            .iter()
-                            .map(|t| t.size())
-                            .sum();
-                        overlap_size as f64 / tbl.size().max(1) as f64
+                        file_gc_overlap_ratio(tbl.data_bound(), tbl.size(), &lower_level.tables)
                     } else {
                         0.0
                     };
@@ -2454,9 +2447,8 @@ impl Shard {
             buckets.size[size_bucket(l0.old_data_size_write_cf())] += 1;
             buckets.ratio[ratio_bucket(ratio)] += 1;
             if ratio >= ratio_threshold {
-                let (left, right) = l0.data_bound().get_overlap_data_sets(l1_tables);
-                let overlap_size: u64 = l1_tables[left..right].iter().map(|t| t.size()).sum();
-                buckets.overlap[overlap_bucket(overlap_size as f64 / l0.size().max(1) as f64)] += 1;
+                let overlap = file_gc_overlap_ratio(l0.data_bound(), l0.size(), l1_tables);
+                buckets.overlap[overlap_bucket(overlap)] += 1;
             }
         }
     }
@@ -2500,15 +2492,16 @@ impl Shard {
 
     /// Recompute the file-level GC wakeup hint: the min `max_ts` over WRITE_CF
     /// files passing every static file-GC gate (ratio, overlap, allow_l3, and
-    /// for L0 already converted) via the same `file_gc_*_static_ratio` helpers
-    /// `find_file_gc_candidate_level` and `find_file_gc_candidate_l0` use,
-    /// leaving out only maturity (`max_ts <= gc_safe_point`,
-    /// which the tick applies against the advancing safe point). So the hint is
-    /// the smallest safe point at which a scan will find a trigger; `u64::MAX`
-    /// means no file can ever trigger under the current layout. Sharing the
-    /// helpers keeps the hint and `find_file_gc_candidate_level` /
-    /// `find_file_gc_candidate_l0` from drifting -- a stricter hint would drop
-    /// a real trigger, a looser one would park live candidates.
+    /// for L0 already converted) via the same `evaluate_file_gc_*_ratio`
+    /// helpers `find_file_gc_candidate_level` and
+    /// `find_file_gc_candidate_l0` use, leaving out only maturity (`max_ts
+    /// <= gc_safe_point`, which the tick applies against the advancing safe
+    /// point). So the hint is the smallest safe point at which a scan will
+    /// find a trigger; `u64::MAX` means no file can ever trigger under the
+    /// current layout. Sharing the helpers keeps the hint and
+    /// `find_file_gc_candidate_level` / `find_file_gc_candidate_l0` from
+    /// drifting -- a stricter hint would drop a real trigger, a looser one
+    /// would park live candidates.
     fn refresh_file_gc_candidate_hint(&self, data: &ShardData) {
         let mut min_max_ts = u64::MAX;
 
@@ -2528,7 +2521,7 @@ impl Shard {
                 }
                 for tbl in scf.get_level(target_level).tables.iter() {
                     if self
-                        .file_gc_l1plus_static_ratio(scf, tbl, target_level, last_level)
+                        .evaluate_file_gc_l1plus_ratio(scf, tbl, target_level, last_level)
                         .is_some()
                     {
                         min_max_ts = min_max_ts.min(tbl.max_ts);
@@ -2538,7 +2531,7 @@ impl Shard {
         }
 
         for l0 in &data.l0_tbls {
-            if self.file_gc_l0_static_ratio(data, l0).is_some() {
+            if self.evaluate_file_gc_l0_ratio(data, l0).is_some() {
                 min_max_ts = min_max_ts.min(l0.max_ts());
             }
         }

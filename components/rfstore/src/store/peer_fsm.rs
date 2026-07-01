@@ -247,16 +247,6 @@ enum FileGcCandidate {
     L0(u64),
 }
 
-/// Outcome of the file-GC trigger attempt in the leader tick.
-enum FileGcTickStep {
-    /// A compaction was triggered; stop the tick.
-    Triggered,
-    /// The priority slot is taken; abandon the tick.
-    BailTick,
-    /// No candidate triggered this tick.
-    NoCandidate,
-}
-
 impl<'a> PeerMsgHandler<'a> {
     pub(crate) fn new(fsm: &'a mut PeerFsm, ctx: &'a mut RaftContext) -> PeerMsgHandler<'a> {
         PeerMsgHandler { fsm, ctx }
@@ -3459,7 +3449,7 @@ impl<'a> PeerMsgHandler<'a> {
     /// `rate_limited` outcome bumps the skip counter here; the other
     /// "no work / yielded" outcomes (including a stale hint that parks) return
     /// silently to keep the counter a clean blocked-work signal.
-    fn try_trigger_file_gc(&self, shard: &kvengine::Shard, gc_safe_point: u64) -> FileGcTickStep {
+    fn try_trigger_file_gc(&self, shard: &kvengine::Shard, gc_safe_point: u64) {
         let bump_skip = |reason: &str| {
             kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
                 .with_label_values(&[reason])
@@ -3474,19 +3464,19 @@ impl<'a> PeerMsgHandler<'a> {
         // from the live layout.
         let hint = shard.file_gc_candidate_min_max_ts();
         if hint == u64::MAX {
-            return FileGcTickStep::NoCandidate;
+            return;
         }
         // A static-eligible file exists, but its data is still newer than the
         // safe point, so nothing is reclaimable yet. O(1) compare, no walk.
         if gc_safe_point < hint {
-            return FileGcTickStep::NoCandidate;
+            return;
         }
         // Skip the candidate scan entirely when within the per-node rate-limit
         // window: a trigger could not run anyway. Peek only -- do NOT park the
         // hint, so the scan still runs once the window opens.
         if kv.is_file_gc_compaction_trigger_rate_limited() {
             bump_skip("rate_limited");
-            return FileGcTickStep::NoCandidate;
+            return;
         }
         let candidate =
             if let Some((level, ratio)) = shard.find_file_gc_candidate_level(gc_safe_point) {
@@ -3497,35 +3487,25 @@ impl<'a> PeerMsgHandler<'a> {
                     .map(|(candidate_id, ratio)| (FileGcCandidate::L0(candidate_id), ratio))
             };
         let Some((candidate, ratio)) = candidate else {
-            // The hint mirrors every static gate the candidate scan
-            // (`find_file_gc_candidate_level` then `find_file_gc_candidate_l0`)
-            // applies, so once `safe_point >= hint` the scan normally finds the
-            // file that set the hint. An empty scan means the hint disagrees
-            // with what the scan now sees -- a stale hint. Two transient causes:
-            //   - An online knob change (ratio / overlap / allow_l3) tightened a gate: the
-            //     scan applies the new value while the hint still reflects the old one,
-            //     until this shard's staggered refresh recomputes it (bounded by the
-            //     refresh window).
-            //   - A compaction or flush committed (and recomputed the hint) between this
-            //     tick reading the hint and the scan reading the layout, so the scan saw a
-            //     newer snapshot. Rare.
-            // Both self-heal on the next refresh. Park at `u64::MAX` so later
-            // ticks skip the redundant walk until then -- but only if no
-            // refresh recomputed the hint since this tick read it, so the
-            // compare-exchange does not clobber a fresh candidate.
+            // safe_point >= hint yet the scan found nothing: a stale hint. The
+            // hint shares every static gate with the scan, so this is only
+            // transient -- an online knob tightened a gate, or a compaction/flush
+            // changed the layout between the hint read and the scan. Both self-heal
+            // on the next refresh; park the hint to skip redundant walks until then
+            // (park_file_gc_candidate_hint CASes so a fresh value is left intact).
             shard.park_file_gc_candidate_hint(hint);
-            return FileGcTickStep::NoCandidate;
+            return;
         };
         // Re-check the priority slot before claiming the rate-limit window, so a
         // window is consumed only when we will actually trigger. A concurrent op
         // may have taken the slot since the tick-start check.
         if shard.has_compaction_priority() {
-            return FileGcTickStep::BailTick;
+            return;
         }
         // Per-node rate limit claim: at most one file-GC trigger per interval.
         if !kv.try_trigger_file_gc_compaction() {
             bump_skip("rate_limited");
-            return FileGcTickStep::NoCandidate;
+            return;
         }
         let set = match candidate {
             FileGcCandidate::L1Plus(level) => {
@@ -3537,13 +3517,12 @@ impl<'a> PeerMsgHandler<'a> {
         };
         if !set {
             // Lost the priority slot in the narrow gap since the re-check.
-            return FileGcTickStep::BailTick;
+            return;
         }
         kvengine::metrics::ENGINE_FILE_GC_COMPACTION_RATIO_HISTOGRAM.observe(ratio);
         // The trigger counter is bumped at Engine::compact dispatch; bumping
         // here would double-count.
         kv.trigger_compact(shard.id_ver());
-        FileGcTickStep::Triggered
     }
 
     fn maybe_destroy(&mut self) {

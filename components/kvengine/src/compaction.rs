@@ -1893,6 +1893,9 @@ impl Engine {
         in_set.insert(candidate_idx);
         let mut lo: Vec<u8> = (*data.l0_tbls[candidate_idx].smallest()).to_vec();
         let mut hi: Vec<u8> = (*data.l0_tbls[candidate_idx].biggest()).to_vec();
+        // Fixed-point over the L0 set: each pass adds >=1 file or stops, so it
+        // runs at most l0_tbls.len() times (bounded by the L0 stall threshold),
+        // each pass scanning all L0s -- O(n^2) on a small n.
         loop {
             let mut added = false;
             for (i, l0) in data.l0_tbls.iter().enumerate() {
@@ -1977,19 +1980,19 @@ impl Engine {
             info!("{} zero L0 tables", tag);
             return None;
         }
+        // Adopt the metadata-only move-down for a size-driven trigger, or a
+        // file-GC trigger whose candidate is in the moved set. Rewriting a
+        // movable file is wasted: l0_compact keeps every tombstone either
+        // way, and a deeper L1Plus compaction drops them, so take the move.
         if let Some(res) = self.try_move_down_l0(shard, &data) {
-            // Without the move the L0->L1 compaction keeps every tombstone
-            // (l0_compact hardcodes keep_latest_obsolete_tombstone); after
-            // the move the deeper L1Plus compactions drop them.
             let candidate_moved =
                 candidate.is_none_or(|id| res.get_compaction().get_top_deletes().contains(&id));
             if candidate_moved {
                 info!("{} move down l0", tag);
                 return Some(Ok(res));
             }
-            // The candidate itself is not movable (multi-CF file, older
-            // overlap below, or L1 overlap): drop the metadata-only change
-            // set and run the rewrite on the candidate instead.
+            // Candidate not movable (multi-CF, older overlap below, or L1
+            // overlap): discard the move-down and rewrite it instead.
         }
         let unconverted_l0s: HashSet<u64> = data.get_unconverted_l0s().iter().cloned().collect();
         let l0_input_indices =
@@ -2213,13 +2216,6 @@ impl Engine {
         if !is_last_level {
             Self::expand_l1_plus_input(&mut pick, &upper_level_candidates, lower_tables, file_gc);
         }
-        // Dropping the candidate's reclaimable data needs no boundary check: a
-        // user key's versions never span two same-level files. Both producers of
-        // L1+ SSTs respect this — compaction rotates output only at key
-        // boundaries (`compact_for_cf`), and ingest restores from legacy RocksDB
-        // writing one version per key (`build_ingest_files`), so its size-based
-        // cut never splits a key. No sibling at the same level holds an older PUT
-        // of a key dropped here.
         let L1PlusInputPick {
             upper_left_idx,
             upper_right_idx,
@@ -2324,6 +2320,8 @@ impl Engine {
     }
 
     fn calc_ratio(upper_size: u64, lower_size: u64) -> f64 {
+        // No lower data to write against (a free move-down): report the upper
+        // size so an empty-lower pick outranks any real overlap.
         if lower_size == 0 {
             return upper_size as f64;
         }
@@ -2358,13 +2356,8 @@ impl Engine {
             if ratio < ratio_threshold {
                 continue;
             }
-            let candidate_size = tbl.size();
-            if candidate_size == 0 {
-                continue;
-            }
-            let (left, right) = tbl.data_bound().get_overlap_data_sets(lower_tables);
-            let overlap_size: u64 = lower_tables[left..right].iter().map(|t| t.size()).sum();
-            if (overlap_size as f64 / candidate_size as f64) > max_overlap_ratio {
+            if file_gc_overlap_ratio(tbl.data_bound(), tbl.size(), lower_tables) > max_overlap_ratio
+            {
                 continue;
             }
             if ratio > best_ratio {
@@ -3771,6 +3764,19 @@ struct L1PlusInputPick {
     lower_right_idx: usize,
     lower_size: u64,
     ratio: f64,
+}
+
+/// Overlap ratio of a file-GC candidate against `lower_tables`:
+/// `overlap-size / candidate-size`. Shared by the overlap gate, the picker
+/// re-check, and the obsolete-file diagnostic so all read the identical value.
+pub(crate) fn file_gc_overlap_ratio(
+    bound: DataBound<'_>,
+    candidate_size: u64,
+    lower_tables: &[SsTable],
+) -> f64 {
+    let (left, right) = bound.get_overlap_data_sets(lower_tables);
+    let overlap_size: u64 = lower_tables[left..right].iter().map(|t| t.size()).sum();
+    overlap_size as f64 / candidate_size.max(1) as f64
 }
 
 /// File-level reclaimable ratio of an L1+ SSTable: the share of physical

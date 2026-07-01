@@ -417,8 +417,9 @@ impl Config {
         {
             return Err("file-gc-compaction-ratio must be finite and in (0.0, 1.0]".into());
         }
-        // `0.0` would skip every candidate; `NaN` / infinity would break
-        // the guard. No upper bound: very large effectively disables it.
+        // `0.0` would skip every candidate with any lower overlap; `NaN` /
+        // infinity would break the guard. No upper bound: very large
+        // effectively disables it.
         if !self.file_gc_compaction_max_overlap_ratio.is_finite()
             || self.file_gc_compaction_max_overlap_ratio <= 0.0
         {
