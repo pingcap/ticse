@@ -21,16 +21,35 @@ pub(crate) type OldValueCallback = Box<
 #[derive(Default)]
 pub struct OldValueCacheSizePolicy(usize);
 
+// Conservative floor for tiny entries. Even `OldValue::None` still retains the
+// HashMap entry, LRU trace record, duplicated key, boxed record allocation, and
+// allocator overhead.
 const OLD_VALUE_CACHE_MIN_ENTRY_SIZE: usize = 256;
+
+// Hashbrown/std HashMap stores one control byte per bucket. This is part of
+// the raw table metadata, separate from the bucket payload.
 const HASH_TABLE_CONTROL_BYTES: usize = 1;
+
+// Approximate the effective bucket overhead caused by the current hash table
+// load factor. The 7/8 load factor is implementation-based, not a public API
+// contract, but is suitable for retained-memory estimation.
 const HASH_TABLE_LOAD_FACTOR_NUMERATOR: usize = 8;
 const HASH_TABLE_LOAD_FACTOR_DENOMINATOR: usize = 7;
+
+// Per-bucket payload retained by the HashMap entry: the map key, the value
+// tuple, the pointer from ValueEntry to the LRU trace record, and the control
+// byte. Heap allocations owned by Key and OldValue are charged separately.
 const HASH_TABLE_BUCKET_BYTES: usize = std::mem::size_of::<Key>()
     + std::mem::size_of::<(OldValue, Option<MutationType>)>()
     + std::mem::size_of::<usize>()
     + HASH_TABLE_CONTROL_BYTES;
+
+// HashMap entry overhead after spreading buckets by the estimated load factor.
 const HASH_TABLE_ENTRY_BYTES: usize = (HASH_TABLE_BUCKET_BYTES * HASH_TABLE_LOAD_FACTOR_NUMERATOR)
     .div_ceil(HASH_TABLE_LOAD_FACTOR_DENOMINATOR);
+
+// The boxed LRU trace record stores a cloned Key plus prev/next links. The
+// cloned key's heap allocation is charged by `2 * key.approximate_heap_size()`.
 const TRACE_RECORD_BYTES: usize = std::mem::size_of::<Key>() + 2 * std::mem::size_of::<usize>();
 
 fn old_value_heap_size(old_value: &OldValue) -> usize {
