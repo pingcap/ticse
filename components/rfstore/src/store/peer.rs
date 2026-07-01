@@ -1960,7 +1960,12 @@ impl Peer {
 
             // Load existing witness state (or create a new one for first contact).
             let op_start = tikv_util::time::Instant::now_coarse();
-            let load_result = storage.load(self.region_id);
+            let load_result = (|| {
+                fail_point!("witness_load_err", |_| {
+                    Err(box_err!("witness_load_err failpoint"))
+                });
+                storage.load(self.region_id)
+            })();
             CSE_WITNESS_STORAGE_OP_LATENCY
                 .with_label_values(&["load"])
                 .observe(op_start.saturating_elapsed().as_secs_f64());
@@ -1988,7 +1993,20 @@ impl Peer {
             match witness.process(&msg) {
                 Some(WitnessResponse::Persist(hs)) => {
                     let op_start = tikv_util::time::Instant::now_coarse();
-                    match storage.cas_save(self.region_id, &hs, &version) {
+                    let cas_result = (|| {
+                        fail_point!("witness_cas_save_err", |_| {
+                            Err(box_err!("witness_cas_save_err failpoint"))
+                        });
+                        if let Some(ms) = fail::eval("witness_cas_save_delay", |t| {
+                            t.and_then(|s: String| s.parse::<u64>().ok())
+                        })
+                        .flatten()
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(ms));
+                        }
+                        storage.cas_save(self.region_id, &hs, &version)
+                    })();
+                    match cas_result {
                         Ok(true) => {}
                         Ok(false) => {
                             // CAS version mismatch — another write raced ahead;
@@ -2019,7 +2037,20 @@ impl Peer {
                     if grant && !is_pre_vote {
                         let hs = witness.to_hard_state();
                         let op_start = tikv_util::time::Instant::now_coarse();
-                        match storage.cas_save(self.region_id, &hs, &version) {
+                        let cas_result = (|| {
+                            fail_point!("witness_cas_save_err", |_| {
+                                Err(box_err!("witness_cas_save_err failpoint"))
+                            });
+                            if let Some(ms) = fail::eval("witness_cas_save_delay", |t| {
+                                t.and_then(|s: String| s.parse::<u64>().ok())
+                            })
+                            .flatten()
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(ms));
+                            }
+                            storage.cas_save(self.region_id, &hs, &version)
+                        })();
+                        match cas_result {
                             Ok(true) => {}
                             Ok(false) => {
                                 // CAS failed — another write changed the state;
@@ -2056,6 +2087,10 @@ impl Peer {
                     resp.to = msg.from;
                     resp.term = witness.term;
                     resp.reject = !grant;
+                    // Crash simulation: CAS succeeded but step hasn't happened.
+                    fail_point!("witness_after_cas_before_step", |_| {
+                        panic!("witness_after_cas_before_step failpoint");
+                    });
                     if let Err(e) = self.raft_group.step(resp) {
                         warn!(
                             "failed to step witness vote response";

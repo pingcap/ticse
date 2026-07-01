@@ -167,6 +167,7 @@ pub struct Cluster<T: Simulator> {
     pub sim: Arc<RwLock<T>>,
     pub pd_client: Arc<TestPdClient>,
     security_manager: Arc<SecurityManager>,
+    witness_storage: Option<Arc<dyn rfstore::store::witness_storage::WitnessStorage>>,
 }
 
 impl<T: Simulator> Cluster<T> {
@@ -210,7 +211,17 @@ impl<T: Simulator> Cluster<T> {
             sim,
             pd_client,
             security_manager,
+            witness_storage: None,
         }
+    }
+
+    /// Sets the witness storage for 2F1A (Extended Raft) testing.
+    /// Must be called before `run_node()`.
+    pub fn set_witness_storage(
+        &mut self,
+        storage: Arc<dyn rfstore::store::witness_storage::WitnessStorage>,
+    ) {
+        self.witness_storage = Some(storage);
     }
 
     // To destroy temp dir later.
@@ -288,7 +299,10 @@ impl<T: Simulator> Cluster<T> {
 
             // Initialize raftstore channels.
             let conf = Arc::new(VersionTrack::new(self.cfg.raft_store.clone()));
-            let system = RaftBatchSystem::new(&engines, conf);
+            let mut system = RaftBatchSystem::new(&engines, conf);
+            if let Some(ws) = &self.witness_storage {
+                system.set_witness_storage(ws.clone());
+            }
             let router = system.router();
 
             let store_meta = StoreMeta::new(PENDING_MSG_CAP);
@@ -372,7 +386,10 @@ impl<T: Simulator> Cluster<T> {
             .unwrap();
         // Initialize raftstore channels.
         let conf = Arc::new(VersionTrack::new(self.cfg.raft_store.clone()));
-        let system = RaftBatchSystem::new(&engines, conf);
+        let mut system = RaftBatchSystem::new(&engines, conf);
+        if let Some(ws) = &self.witness_storage {
+            system.set_witness_storage(ws.clone());
+        }
         let router = system.router();
 
         let mut cfg = self.cfg.clone();

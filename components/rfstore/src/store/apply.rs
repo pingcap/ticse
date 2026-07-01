@@ -4636,4 +4636,107 @@ mod tests {
             panic_message
         );
     }
+
+    fn build_region_with_voters(peer_ids: &[(u64, u64)]) -> Region {
+        // peer_ids: list of (peer_id, store_id)
+        let mut region = Region::default();
+        region.set_id(1);
+        region.mut_region_epoch().set_conf_ver(1);
+        region.mut_region_epoch().set_version(1);
+        for &(peer_id, store_id) in peer_ids {
+            let mut peer = metapb::Peer::default();
+            peer.set_id(peer_id);
+            peer.set_store_id(store_id);
+            peer.set_role(PeerRole::Voter);
+            region.mut_peers().push(peer);
+        }
+        region
+    }
+
+    fn build_add_witness_change(peer_id: u64, store_id: u64) -> ChangePeerRequest {
+        let mut req = ChangePeerRequest::default();
+        req.set_change_type(ConfChangeType::AddWitness);
+        let mut peer = metapb::Peer::default();
+        peer.set_id(peer_id);
+        peer.set_store_id(store_id);
+        req.set_peer(peer);
+        req
+    }
+
+    #[test]
+    fn test_region_apply_conf_change_add_witness_simple() {
+        let region = build_region_with_voters(&[(1, 1), (2, 2)]);
+        let old_conf_ver = region.get_region_epoch().get_conf_ver();
+        let change = build_add_witness_change(3, 0);
+        let tag = PeerTag::default();
+
+        let new_region = region_apply_conf_change(&region, &[change], 1, tag)
+            .expect("conf change should succeed");
+
+        assert_eq!(new_region.get_peers().len(), 3);
+        let witness = new_region
+            .get_peers()
+            .iter()
+            .find(|p| p.get_id() == 3)
+            .unwrap();
+        assert!(witness.get_is_witness());
+        assert_eq!(witness.get_role(), PeerRole::Voter);
+        assert_eq!(
+            new_region.get_region_epoch().get_conf_ver(),
+            old_conf_ver + 1
+        );
+    }
+
+    #[test]
+    fn test_region_apply_conf_change_add_witness_joint() {
+        let region = build_region_with_voters(&[(1, 1), (2, 2)]);
+        let old_conf_ver = region.get_region_epoch().get_conf_ver();
+        let changes = [
+            build_add_witness_change(3, 0),
+            build_add_witness_change(4, 5),
+        ];
+        let tag = PeerTag::default();
+
+        let new_region = region_apply_conf_change(&region, &changes, 1, tag)
+            .expect("conf change should succeed");
+
+        assert_eq!(new_region.get_peers().len(), 4);
+        let witness3 = new_region
+            .get_peers()
+            .iter()
+            .find(|p| p.get_id() == 3)
+            .unwrap();
+        assert!(witness3.get_is_witness());
+        assert_eq!(witness3.get_role(), PeerRole::IncomingVoter);
+        let witness4 = new_region
+            .get_peers()
+            .iter()
+            .find(|p| p.get_id() == 4)
+            .unwrap();
+        assert!(witness4.get_is_witness());
+        assert_eq!(witness4.get_role(), PeerRole::IncomingVoter);
+        assert_eq!(
+            new_region.get_region_epoch().get_conf_ver(),
+            old_conf_ver + 2
+        );
+    }
+
+    #[test]
+    fn test_region_apply_conf_change_add_witness_duplicate() {
+        // Region already has a peer at store_id 0 (existing witness).
+        let mut region = build_region_with_voters(&[(1, 1), (2, 2)]);
+        let mut existing = metapb::Peer::default();
+        existing.set_id(10);
+        existing.set_store_id(0);
+        existing.set_is_witness(true);
+        existing.set_role(PeerRole::Voter);
+        region.mut_peers().push(existing);
+
+        let change = build_add_witness_change(20, 0);
+        let tag = PeerTag::default();
+
+                let result = region_apply_conf_change(&region, &[change], 1, tag);
+        // Adding a witness that already exists should fail.
+        result.unwrap_err();
+    }
 }

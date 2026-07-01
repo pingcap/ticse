@@ -6,6 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use fail::fail_point;
 use protobuf::Message;
 use raft_proto::eraftpb::WitnessHardState;
 use security::SecurityConfig;
@@ -228,6 +229,11 @@ impl WitnessStorage for EtcdWitnessStorage {
     }
 
     fn delete(&self, region_id: u64) -> Result<()> {
+        fail_point!("witness_delete_err", |_| {
+            Err(Error::Other(Box::new(std::io::Error::other(
+                "witness_delete_err failpoint",
+            ))))
+        });
         let key = Self::key(region_id);
         let mut client = self.client.lock().unwrap();
         self.rt
@@ -558,5 +564,113 @@ mod tests {
         // (the witness set witness.vote = 1, but it was not persisted).
         let (hs, _) = storage.load(region_id).unwrap().unwrap();
         assert_eq!(hs.get_state().get_vote(), 0);
+    }
+
+    #[test]
+    fn test_in_memory_cas_concurrent_race() {
+        // Two threads race to CAS the same region with the same expected
+        // version; exactly one should succeed.
+        let storage = Arc::new(InMemoryWitnessStorage::new());
+        let region_id = 1;
+        let hs = WitnessHardState::default();
+        let expected = StorageVersion::initial();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+
+        let storage1 = storage.clone();
+        let storage2 = storage.clone();
+        let barrier1 = barrier.clone();
+        let barrier2 = barrier.clone();
+        let hs1 = hs.clone();
+        let hs2 = hs.clone();
+        let expected1 = expected.clone();
+        let expected2 = expected.clone();
+
+        let h1 = std::thread::spawn(move || {
+            barrier1.wait();
+            storage1.cas_save(region_id, &hs1, &expected1).unwrap()
+        });
+        let h2 = std::thread::spawn(move || {
+            barrier2.wait();
+            storage2.cas_save(region_id, &hs2, &expected2).unwrap()
+        });
+
+        let r1 = h1.join().unwrap();
+        let r2 = h2.join().unwrap();
+        assert!(
+            r1 ^ r2,
+            "exactly one CAS must succeed, got {} and {}",
+            r1,
+            r2
+        );
+    }
+
+    #[test]
+    fn test_in_memory_load_returns_correct_content() {
+        // Verify that load returns a WitnessHardState whose fields exactly
+        // match what was written (not just existence).
+        let storage = InMemoryWitnessStorage::new();
+        let region_id = 1;
+
+        let mut hs = WitnessHardState::default();
+        let mut inner = raft_proto::eraftpb::HardState::default();
+        inner.term = 5;
+        inner.vote = 2;
+        inner.commit = 10;
+        hs.set_state(inner);
+        hs.last_log_index = 7;
+        hs.last_log_term = 3;
+        hs.last_log_subterm = 1;
+        hs.lead = 4;
+        hs.replication_set = vec![1, 2, 3];
+
+        storage
+            .cas_save(region_id, &hs, &StorageVersion::initial())
+            .unwrap();
+        let (loaded, _) = storage.load(region_id).unwrap().unwrap();
+
+        assert_eq!(loaded.get_state().get_term(), 5);
+        assert_eq!(loaded.get_state().get_vote(), 2);
+        assert_eq!(loaded.get_state().get_commit(), 10);
+        assert_eq!(loaded.last_log_index, 7);
+        assert_eq!(loaded.last_log_term, 3);
+        assert_eq!(loaded.last_log_subterm, 1);
+        assert_eq!(loaded.lead, 4);
+        assert_eq!(loaded.replication_set, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn test_in_memory_multiple_regions_isolated() {
+        // Witness state for different region_ids must be fully isolated.
+        let storage = InMemoryWitnessStorage::new();
+
+        // Write region 1 with initial version.
+        let ok1 = storage
+            .cas_save(1, &WitnessHardState::default(), &StorageVersion::initial())
+            .unwrap();
+        assert!(ok1);
+
+        // Region 2 should still see no state.
+        assert!(storage.load(2).unwrap().is_none());
+
+        // A CAS for region 2 with initial version should succeed independently.
+        let ok2 = storage
+            .cas_save(2, &WitnessHardState::default(), &StorageVersion::initial())
+            .unwrap();
+        assert!(ok2);
+
+        // Region 1's version (counter = 1) must not interfere with region 2
+        // (also counter = 1, but tracked separately).
+        let (_, v1) = storage.load(1).unwrap().unwrap();
+        let (_, v2) = storage.load(2).unwrap().unwrap();
+        let rev1 = u64::from_le_bytes(v1.0.as_slice().try_into().unwrap());
+        let rev2 = u64::from_le_bytes(v2.0.as_slice().try_into().unwrap());
+        assert_eq!(rev1, 1);
+        assert_eq!(rev2, 1);
+
+        // Deleting region 1 must not affect region 2.
+        storage.delete(1).unwrap();
+        assert!(storage.load(1).unwrap().is_none());
+        assert!(storage.load(2).unwrap().is_some());
     }
 }

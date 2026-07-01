@@ -608,7 +608,9 @@ impl<
 
 #[cfg(test)]
 mod tests {
+    use kvproto::metapb::PeerRole;
     use protobuf::Message;
+    use raftstore::store::util::conf_state_from_region;
     use tikv_util::sys::thread::StdThreadBuildWrapper;
 
     use super::*;
@@ -675,5 +677,82 @@ mod tests {
             decoded.get(&22).unwrap().write_to_bytes().unwrap(),
             meta2.write_to_bytes().unwrap()
         );
+    }
+
+    #[test]
+    fn test_conf_state_from_region_witness() {
+        fn make_voter(id: u64) -> metapb::Peer {
+            let mut peer = metapb::Peer::default();
+            peer.set_id(id);
+            peer.set_role(PeerRole::Voter);
+            peer
+        }
+
+        fn make_witness(id: u64, role: PeerRole) -> metapb::Peer {
+            let mut peer = metapb::Peer::default();
+            peer.set_id(id);
+            peer.set_role(role);
+            peer.set_is_witness(true);
+            peer
+        }
+
+        fn make_learner(id: u64) -> metapb::Peer {
+            let mut peer = metapb::Peer::default();
+            peer.set_id(id);
+            peer.set_role(PeerRole::Learner);
+            peer
+        }
+
+        let mut region = metapb::Region::default();
+
+        // Case 1: Voter + is_witness.
+        region.mut_peers().push(make_voter(1));
+        region.mut_peers().push(make_voter(2));
+        region.mut_peers().push(make_witness(3, PeerRole::Voter));
+        let cs = conf_state_from_region(&region);
+        assert_eq!(cs.witness, 3);
+        assert_eq!(cs.witness_outgoing, 0);
+
+        // Case 2: IncomingVoter + is_witness (joint state).
+        let mut region = metapb::Region::default();
+        region.mut_peers().push(make_voter(1));
+        region.mut_peers().push(make_voter(2));
+        region
+            .mut_peers()
+            .push(make_witness(3, PeerRole::IncomingVoter));
+        let cs = conf_state_from_region(&region);
+        assert_eq!(cs.witness, 3);
+        assert_eq!(cs.witness_outgoing, 0);
+
+        // Case 3: DemotingVoter + is_witness (joint state).
+        let mut region = metapb::Region::default();
+        region.mut_peers().push(make_voter(1));
+        region.mut_peers().push(make_voter(2));
+        region
+            .mut_peers()
+            .push(make_witness(3, PeerRole::DemotingVoter));
+        let cs = conf_state_from_region(&region);
+        assert_eq!(cs.witness, 0);
+        assert_eq!(cs.witness_outgoing, 3);
+
+        // Case 4: No witness at all.
+        let mut region = metapb::Region::default();
+        region.mut_peers().push(make_voter(1));
+        region.mut_peers().push(make_voter(2));
+        region.mut_peers().push(make_voter(3));
+        let cs = conf_state_from_region(&region);
+        assert_eq!(cs.witness, 0);
+        assert_eq!(cs.witness_outgoing, 0);
+
+        // Case 5: Mixed — witness Voter coexists with a plain Learner.
+        let mut region = metapb::Region::default();
+        region.mut_peers().push(make_voter(1));
+        region.mut_peers().push(make_voter(2));
+        region.mut_peers().push(make_witness(3, PeerRole::Voter));
+        region.mut_peers().push(make_learner(4));
+        let cs = conf_state_from_region(&region);
+        assert_eq!(cs.witness, 3);
+        assert_eq!(cs.witness_outgoing, 0);
+        assert!(cs.get_learners().contains(&4));
     }
 }
