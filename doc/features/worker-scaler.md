@@ -39,8 +39,11 @@ shared-idle-pod-expire-sec = 600
 # request-memory = 15
 # limit-memory = 15
 # node-group = ""
-# node-selector-key = ""
-# node-selector-value = ""
+#
+# [worker-scaler.shared-sts-config.node-selectors]
+# # Optional extra Kubernetes node selectors. Multiple selectors are supported.
+# # "dedicated.tidbcloud.com/storage" = "nvme"
+# # "topology.kubernetes.io/zone" = "us-west-2a"
 ```
 
 - The `run` option runs the Worker-Scaler within a `tikv-worker` process.
@@ -59,6 +62,7 @@ shared-idle-pod-expire-sec = 600
 - The `shared-max-tasks-per-pod` is the soft cap for concurrently running tasks per shared pod.
 - The `shared-idle-pod-expire-sec` controls how long an idle shared pod must stay idle before it can be scaled down.
 - The `shared-sts-config` provides a dedicated StatefulSet spec for `ldw-shared`; if omitted (or invalid), the scaler falls back to built-in shared defaults (`request-cpu=4`, `limit-cpu=4`, `request-memory=15Gi`, `limit-memory=15Gi`, `storage-size-gb=64`, `worker-num=1`).
+- `node-selectors` under each StatefulSet config adds extra Kubernetes node selectors to the generated pod template. Deprecated `node-selector-key` and `node-selector-value` are still accepted for compatibility, but `node-selectors` should be used for new configs.
 
 ## Implementation
 

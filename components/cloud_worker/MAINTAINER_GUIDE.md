@@ -597,6 +597,8 @@ Resource sizing logic:
 - CPU requests are capped by `worker_max_cores`.
 - Memory defaults to 4x CPU when not explicitly set.
 - Storage defaults to `data_size / worker_num * 3` with a minimum.
+- Node placement can use `node_group` and additional `node_selectors`
+  in each StatefulSet config.
 
 Why a StatefulSet:
 - It simplifies per-task volume management.
