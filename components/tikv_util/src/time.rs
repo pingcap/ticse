@@ -309,7 +309,7 @@ impl Drop for Monitor {
 
 #[cfg(not(target_os = "linux"))]
 mod inner {
-        use std::{convert::TryFrom, sync::OnceLock, time::Instant};
+    use std::{convert::TryFrom, sync::OnceLock, time::Instant};
 
     use super::Timespec;
 

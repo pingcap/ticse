@@ -1,55 +1,51 @@
-# Spec: 2F1A Phase 0 — 设计与工程准备
+# Spec: Phase 5 — EtcdWitnessStorage Production Wiring + Metrics Completion
 
 ## Goal
-将 CSE 的 raft-rs 依赖切换到 Extended Raft 版本，确保编译通过且现有测试无回归。
+Wire `EtcdWitnessStorage` into the production startup path so that witness messages are actually processed instead of dropped, and add the remaining feasible witness metrics from design doc §7.
+
+## Background
+The CSE rfstore already has:
+- `EtcdWitnessStorage` implementation (etcd-backed, CAS via mod_revision)
+- `handle_witness_messages()` in `peer.rs` that processes witness messages
+- `GlobalContext.witness_storage: Option<Arc<dyn WitnessStorage>>` — currently always `None`
+
+When `witness_storage` is `None`, `handle_witness_messages()` logs a warning and drops all witness messages. This means 2F1A doesn't actually work in production.
+
+The fix: create an etcd client from PD endpoints at startup, wrap in `EtcdWitnessStorage`, and set it in `GlobalContext`.
 
 ## Acceptance Criteria
 
-### L1 — Structural (must pass before L2)
-- [ ] raft-rs 依赖指向 Extended Raft 版本（本地路径或 fork） — Verify: `grep -n "raft.*path\|raft.*git" Cargo.toml` 显示扩展版路径
-- [ ] `make build` 编译通过 — Verify: `make build` 退出码 0
-- [ ] rfstore crate 编译通过 — Verify: `cargo build -p rfstore` 退出码 0
-- [ ] raft-rs 扩展类型可见 — Verify: `grep -rn "AddWitness\|WitnessMessage\|WitnessHardState" ~/.cargo/registry/src/*/raft-*/src/` 或编译产物中有对应类型
+### Task T1: Wire EtcdWitnessStorage into GlobalContext
 
-### L2 — Behavioral (validates correctness)
-- [ ] rfstore 现有单元测试无回归 — Verify: `cargo test -p rfstore 2>&1 | tail -5` 显示全部通过
-- [ ] raft-rs 自带的 witness 集成测试通过 — Verify: extended raft-rs `cargo test` 在依赖切换前已验证
-- [ ] 现有 integration tests 不因 raft-rs 切换而 break — Verify: `cargo test -p rfstore --test '*' 2>&1` 无新失败
+#### L1 — Structural
+- [ ] `RaftBatchSystem::spawn()` accepts witness_storage parameter or creates it internally — Verify: `grep "witness_storage" components/rfstore/src/store/store_fsm.rs`
+- [ ] Production startup path creates `EtcdWitnessStorage` from PD endpoints — Verify: `grep "EtcdWitnessStorage" components/cloud_server/src/ -r`
+- [ ] Test code (`tests/mod.rs`) can inject `InMemoryWitnessStorage` — Verify: `grep "witness_storage" components/rfstore/src/store/tests/mod.rs`
+
+#### L2 — Behavioral
+- [ ] `cargo check --package rfstore` passes — Verify: `cargo check --package rfstore`
+- [ ] `cargo check --package cloud_server` passes — Verify: `cargo check --package cloud_server`
+- [ ] Unit test: `GlobalContext` with `Some(witness_storage)` processes messages instead of dropping — Verify: existing witness message tests with InMemoryWitnessStorage
+
+### Task T2: Add witness vote latency metric
+
+#### L1 — Structural
+- [ ] New histogram metric `tikv_rfstore_witness_vote_latency_seconds` defined in `metrics.rs` — Verify: `grep "vote_latency" components/rfstore/src/store/metrics.rs`
+- [ ] Vote operations in `handle_witness_messages()` timed with the new metric — Verify: `grep "vote_latency" components/rfstore/src/store/peer.rs`
+
+#### L2 — Behavioral
+- [ ] `cargo check --package rfstore` passes — Verify: `cargo check --package rfstore`
 
 ## Constraints
-- 不修改 raft-rs 源码（它是外部依赖）
-- 只修改 CSE 仓库中的文件
-- 保持 `[patch.crates-io]` 模式，不改变 workspace 结构
-- 如果扩展版 raft-rs 引入了 breaking change（如新的必填 trait method），需要在 rfstore 中适配
-- 用户指南初稿是可选的，优先保证编译通过
+- CSE is Rust. Build with `cargo check`, test with `cargo test`.
+- Do NOT change the `spawn()` function signature to accept more parameters if it's already too long — consider alternatives (e.g., builder pattern, or pass witness_storage through RaftBatchSystem fields).
+- The etcd client creation should NOT panic on startup if PD is temporarily unreachable — use lazy initialization or graceful fallback (set to None with a warning).
+- Witness storage is optional: clusters without 2F1A should work fine with witness_storage = None.
+- Follow existing code patterns. Prefer minimal changes.
+- Do NOT run multiple `cargo` commands concurrently.
 
 ## Out of Scope
-- rfstore 中的 witness 功能实现（Phase 1）
-- PD 改动（Phase 3）
-- RaftMessage proto 扩展（Phase 1）
-- 性能测试
-
-## Implementation Notes
-
-### 依赖切换方式
-当前 Cargo.toml `[patch.crates-io]`:
-```
-raft = { git = "https://github.com/tikv/raft-rs", branch = "master" }
-raft-proto = { git = "https://github.com/tikv/raft-rs", branch = "master" }
-```
-需要改为指向 `~/project/raft-rs` 的扩展版。由于 raft-rs 是 workspace（raft + proto），需要：
-- `raft = { path = "/Users/genius/project/raft-rs" }`
-- `raft-proto = { path = "/Users/genius/project/raft-rs/proto" }`
-
-### 可能的编译问题
-- 扩展版 eraftpb.proto 新增了 `ConfChangeType::AddWitness = 3`，可能导致 CSE 中的 match 语句缺少分支（`store_fsm.rs:2880`, `apply.rs:3007`）
-- `Ready` 结构体可能有新字段（`witness_messages`）
-- `raw_node.rs` 可能有新 API
-
-### 文件影响范围
-- `Cargo.toml` — 依赖切换
-- 可能的编译修复文件（由 Generator 自行发现）：
-  - `components/rfstore/src/store/store_fsm.rs` — ConfChangeType match
-  - `components/rfstore/src/store/apply.rs` — ConfChangeType match
-  - `components/rfstore/src/store/peer_fsm.rs` — Ready 处理
-  - `components/rfstore/src/store/peer.rs` — raft API 使用
+- Metrics requiring raft-rs internal state (subterm, replication_set_changes, degraded_regions) — deferred
+- Integration tests requiring a running etcd instance
+- PD-side changes (those are in pd-cse repo)
+- 2F1A ↔ 3F online switching (§3.5, deferred)

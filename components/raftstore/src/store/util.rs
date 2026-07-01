@@ -746,15 +746,28 @@ pub fn conf_state_from_region(region: &metapb::Region) -> ConfState {
             PeerRole::Voter => {
                 conf_state.mut_voters().push(p.get_id());
                 conf_state.mut_voters_outgoing().push(p.get_id());
+                // Extended Raft: track the witness voter so that raft-rs
+                // initializes ProgressTracker.conf.witnesses correctly.
+                if p.get_is_witness() {
+                    conf_state.witness = p.get_id();
+                }
             }
             PeerRole::Learner => conf_state.mut_learners().push(p.get_id()),
             role => {
                 in_joint = true;
                 match role {
-                    PeerRole::IncomingVoter => conf_state.mut_voters().push(p.get_id()),
+                    PeerRole::IncomingVoter => {
+                        conf_state.mut_voters().push(p.get_id());
+                        if p.get_is_witness() {
+                            conf_state.witness = p.get_id();
+                        }
+                    }
                     PeerRole::DemotingVoter => {
                         conf_state.mut_voters_outgoing().push(p.get_id());
                         conf_state.mut_learners_next().push(p.get_id());
+                        if p.get_is_witness() {
+                            conf_state.witness_outgoing = p.get_id();
+                        }
                     }
                     _ => unreachable!(),
                 }

@@ -6,7 +6,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use futures::executor::block_on;
 use protobuf::Message;
 use raft_proto::eraftpb::WitnessHardState;
 use security::SecurityConfig;
@@ -127,13 +126,15 @@ impl WitnessStorage for InMemoryWitnessStorage {
 /// comparing `mod_revision` to prevent lost updates.
 pub struct EtcdWitnessStorage {
     client: Mutex<etcd_client::Client>,
+    rt: tokio::runtime::Runtime,
 }
 
 impl EtcdWitnessStorage {
     /// Creates a new etcd witness storage from an existing client.
-    pub fn new(client: etcd_client::Client) -> Self {
+    pub fn new(client: etcd_client::Client, rt: tokio::runtime::Runtime) -> Self {
         Self {
             client: Mutex::new(client),
+            rt,
         }
     }
 
@@ -167,8 +168,15 @@ pub fn create_etcd_witness_storage(
             }
         }
     };
-    match block_on(etcd_client::Client::connect(endpoints, Some(opts))) {
-        Ok(client) => Some(Arc::new(EtcdWitnessStorage::new(client))),
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            warn!("failed to create tokio runtime for witness storage; witness mode disabled"; "err" => ?e);
+            return None;
+        }
+    };
+    match rt.block_on(etcd_client::Client::connect(endpoints, Some(opts))) {
+        Ok(client) => Some(Arc::new(EtcdWitnessStorage::new(client, rt))),
         Err(e) => {
             warn!("failed to connect to etcd for witness storage; witness mode disabled"; "err" => ?e);
             None
@@ -180,8 +188,10 @@ impl WitnessStorage for EtcdWitnessStorage {
     fn load(&self, region_id: u64) -> Result<Option<(WitnessHardState, StorageVersion)>> {
         let key = Self::key(region_id);
         let mut client = self.client.lock().unwrap();
-        let resp =
-            block_on(client.get(key.clone(), None)).map_err(|e| Error::Other(Box::new(e)))?;
+        let resp = self
+            .rt
+            .block_on(client.get(key.clone(), None))
+            .map_err(|e| Error::Other(Box::new(e)))?;
         match resp.kvs().first() {
             Some(kv) => {
                 let hs = protobuf::parse_from_bytes::<WitnessHardState>(kv.value())?;
@@ -210,14 +220,19 @@ impl WitnessStorage for EtcdWitnessStorage {
             .and_then(vec![etcd_client::TxnOp::put(key, value, None)])
             .or_else(vec![]);
         let mut client = self.client.lock().unwrap();
-        let resp = block_on(client.txn(txn)).map_err(|e| Error::Other(Box::new(e)))?;
+        let resp = self
+            .rt
+            .block_on(client.txn(txn))
+            .map_err(|e| Error::Other(Box::new(e)))?;
         Ok(resp.succeeded())
     }
 
     fn delete(&self, region_id: u64) -> Result<()> {
         let key = Self::key(region_id);
         let mut client = self.client.lock().unwrap();
-        block_on(client.delete(key, None)).map_err(|e| Error::Other(Box::new(e)))?;
+        self.rt
+            .block_on(client.delete(key, None))
+            .map_err(|e| Error::Other(Box::new(e)))?;
         Ok(())
     }
 }

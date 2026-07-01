@@ -173,6 +173,13 @@ ifeq ($(TIKV_BUILD_RUSTC_TARGET),aarch64-unknown-linux-gnu)
 export RUSTFLAGS := $(RUSTFLAGS) -Ctarget-feature=-outline-atomics
 endif
 
+# On macOS arm64, Homebrew's default OpenSSL is 3.x which lacks legacy symbols
+# (EVP_CIPHER_nid, SSL_get_peer_certificate) needed by rocksdb-sys and grpcio-sys.
+# Force the linker to find OpenSSL 1.1 first.
+ifeq ($(shell uname -s),Darwin)
+export RUSTFLAGS := $(RUSTFLAGS) -L native=/opt/homebrew/opt/openssl@1.1/lib
+endif
+
 # Almost all the rules in this Makefile are PHONY
 # Declaring a rule as PHONY could improve correctness
 # But probably instead just improves performance by a little bit
