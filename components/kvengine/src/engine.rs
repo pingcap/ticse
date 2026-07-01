@@ -692,14 +692,20 @@ impl EngineCore {
         Ok(())
     }
 
+    /// Returns a snapshot after requiring its encryption key to be ready.
+    ///
+    /// This unchecked legacy API panics if the key cannot be made ready. New
+    /// callers should prefer [`Self::get_snap_access_checked`] so they can
+    /// return an error instead; existing callers will be migrated gradually.
     pub fn get_snap_access(&self, id: u64) -> Option<SnapAccess> {
         self.get_shard(id).map(|shard| shard.new_snap_access())
     }
 
-    /// Returns a checked snapshot for the specified shard version.
+    /// Returns a snapshot for the specified shard version after requiring its
+    /// encryption key to be ready.
     ///
-    /// The checked variant reports encryption-key readiness failures instead
-    /// of panicking, so production request paths can surface a normal error.
+    /// This checked API returns encryption-key readiness failures to the
+    /// caller instead of panicking.
     pub fn get_snap_access_checked(&self, id: u64, ver: u64) -> Result<Option<SnapAccess>> {
         let Some(shard) = self.get_shard(id) else {
             return Ok(None);

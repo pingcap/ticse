@@ -4280,7 +4280,7 @@ pub mod tests {
             offset = next_offset;
         }
         file_builder.add_table(table_builder);
-        let (file_data, _) = file_builder.build();
+        let (file_data, _) = file_builder.build().unwrap();
         Arc::new(InMemFile::new(file_id, file_data.into()))
     }
 

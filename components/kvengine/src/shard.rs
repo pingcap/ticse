@@ -2250,12 +2250,11 @@ impl Shard {
         *guard = data
     }
 
-    /// Returns a snapshot whose encryption key is ready for decryption.
+    /// Returns a snapshot after requiring its encryption key to be ready.
     ///
-    /// This infallible API preserves legacy callsites, but it still fails
-    /// closed: if the shard holds a pending CMEK key that cannot be
-    /// resolved, it panics instead of allowing reads to silently return
-    /// incomplete data.
+    /// This unchecked legacy API panics if the key cannot be made ready. New
+    /// callers should prefer [`Self::new_snap_access_checked`] so they can
+    /// return an error instead; existing callers will be migrated gradually.
     pub fn new_snap_access(&self) -> SnapAccess {
         self.ensure_encryption_key_ready().unwrap_or_else(|err| {
             panic!(
