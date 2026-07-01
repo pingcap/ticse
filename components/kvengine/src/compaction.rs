@@ -2175,7 +2175,14 @@ impl Engine {
         };
         let shard_bound = shard.data_bound();
         let upper_level_bound = upper_level.get_data_bound().unwrap();
-        let upper_level_candidates = if !shard_bound.contains_bound(upper_level_bound) {
+        let upper_level_candidates = if file_gc {
+            // `find_file_gc_candidate_level` scans every table with no
+            // shard-bound filter, so it can flag this level on an in-bound
+            // interior file. Collapsing to the boundary file would hide that
+            // candidate and leave it unreclaimed, so pass the full set on;
+            // `pick_file_gc_l1_plus_input` then drops any file that does not qualify.
+            upper_level.tables.clone()
+        } else if !shard_bound.contains_bound(upper_level_bound) {
             if upper_level.tables.first().unwrap().smallest() < shard_bound.lower_bound {
                 Arc::new(vec![upper_level.tables.first().unwrap().clone()])
             } else {
@@ -2204,7 +2211,7 @@ impl Engine {
         // ratio test degenerates and would swallow the whole level. One
         // reclaimable candidate per trigger is enough — the tick re-triggers.
         if !is_last_level {
-            Self::expand_l1_plus_input(&mut pick, &upper_level_candidates, lower_tables);
+            Self::expand_l1_plus_input(&mut pick, &upper_level_candidates, lower_tables, file_gc);
         }
         // Dropping the candidate's reclaimable data needs no boundary check: a
         // user key's versions never span two same-level files. Both producers of
@@ -2433,6 +2440,11 @@ impl Engine {
         pick: &mut L1PlusInputPick,
         candidates: &[sstable::SsTable],
         lower_tables: &[sstable::SsTable],
+        // File-GC only: refuse a neighbor that overlaps no lower file. With an
+        // empty/disjoint lower the ratio degenerates to the upper size and would
+        // rewrite unrelated clean files; size-driven keeps that behavior to batch
+        // a free whole-level move-down.
+        require_lower_overlap: bool,
     ) {
         // Expand to left to include more tops as long as the ratio doesn't decrease and
         // the total size do not exceed maxCompactionExpandSize.
@@ -2440,6 +2452,11 @@ impl Engine {
         for i in (0..cur_upper_left_idx).rev() {
             let t = &candidates[i];
             let (left, right) = t.data_bound().get_overlap_data_sets(lower_tables);
+            if require_lower_overlap && left >= right {
+                // Shares no lower file with the merge: folding it in is pure
+                // write amplification.
+                break;
+            }
             if right < pick.lower_left_idx {
                 // A bottom table is skipped, we can compact in another run.
                 break;
@@ -2463,6 +2480,9 @@ impl Engine {
         for i in cur_upper_right_idx..candidates.len() {
             let t = &candidates[i];
             let (left, right) = t.data_bound().get_overlap_data_sets(lower_tables);
+            if require_lower_overlap && left >= right {
+                break;
+            }
             if left > pick.lower_right_idx {
                 // A bottom table is skipped, we can compact in another run.
                 break;
@@ -3827,8 +3847,8 @@ impl FileGcCompactionTriggerLimiter {
 pub(crate) enum CompactionPriority {
     L0 {
         score: f64,
-        /// Candidate L0 file the picker scopes input from. `None` runs the
-        /// existing all-L0 path.
+        /// Candidate L0 file `pick_candidate_l0_input_indices` scopes input
+        /// from. `None` runs the existing all-L0 path.
         #[serde(default)]
         file_candidate: Option<u64>,
     },
@@ -5639,6 +5659,14 @@ async fn compact_for_cf(
             if !last_key.is_empty() {
                 // Check if we need to rotate to a new SST or blob table.
                 if sst_builder.estimated_size() > sst_config.max_table_size {
+                    // Rotation happens only here, in the new-key branch, so the
+                    // persisted SST's biggest key (`last_key`) never equals the
+                    // next SST's smallest (`key`): a key's versions stay in one
+                    // file.
+                    debug_assert!(
+                        key.deref() != last_key,
+                        "compaction split a user key's versions across two output SSTs"
+                    );
                     cnt += 1;
                     persist_sst(
                         cur_sst_id,

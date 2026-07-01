@@ -584,40 +584,6 @@ lazy_static! {
         "Total number of kvengine compaction with a label of compaction type triggered",
         &["type"]
     ).unwrap();
-    pub static ref ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER: IntCounterVec = register_int_counter_vec!(
-        "kv_engine_file_gc_compaction_trigger_skip_counter",
-        "Total number of file-level GC trigger checks that did not fire, by skip reason",
-        &["reason"]
-    ).unwrap();
-    pub static ref ENGINE_FILE_GC_COMPACTION_RATIO_HISTOGRAM: Histogram = register_histogram!(
-        "kv_engine_file_gc_compaction_ratio",
-        "Distribution of the file-level reclaimable-entries ratio at the moment a file-level GC compaction is triggered",
-        // Anchor at 0.0 to keep resolution if the ratio threshold is
-        // lowered.
-        linear_buckets(0.0, 0.05, 21).unwrap()
-    ).unwrap();
-    // Always-on file-GC obsolete-data gauges. Set by the per-node obsolete
-    // sweep; read each family against its own knob's line, never summed.
-    pub static ref ENGINE_FILE_GC_OBSOLETE_RATIO_OLD_BYTES: IntGaugeVec = register_int_gauge_vec!(
-        "kv_engine_file_gc_obsolete_ratio_old_bytes",
-        "On-disk old-version bytes (WRITE_CF) across all mature obsolete files, bucketed by reclaim ratio. Read file_gc_compaction_ratio as a line: bytes below it are what lowering it could reclaim",
-        &["reclaim_ratio_bucket"]
-    ).unwrap();
-    pub static ref ENGINE_FILE_GC_OBSOLETE_RATIO_TOMBS: IntGaugeVec = register_int_gauge_vec!(
-        "kv_engine_file_gc_obsolete_ratio_tombs",
-        "Delete tombstones (WRITE_CF) across the same mature obsolete files, bucketed by reclaim ratio; the scan-cost view of the same population",
-        &["reclaim_ratio_bucket"]
-    ).unwrap();
-    pub static ref ENGINE_FILE_GC_OVERLAP_GATED_OLD_BYTES: IntGaugeVec = register_int_gauge_vec!(
-        "kv_engine_file_gc_overlap_gated_old_bytes",
-        "On-disk old-version bytes (WRITE_CF) in mature ratio-passing files suppressed by the overlap gate, bucketed by overlap ratio; a bucket is what raising file_gc_compaction_max_overlap_ratio to its ceiling would reclaim",
-        &["overlap_ratio_bucket"]
-    ).unwrap();
-    pub static ref ENGINE_FILE_GC_OVERLAP_GATED_TOMBS: IntGaugeVec = register_int_gauge_vec!(
-        "kv_engine_file_gc_overlap_gated_tombs",
-        "Delete tombstones (WRITE_CF) in the same overlap-gated files, bucketed by overlap ratio; the scan-cost view of the same population",
-        &["overlap_ratio_bucket"]
-    ).unwrap();
     pub static ref ENGINE_DUPLICATED_CHANGE_SET_COUNTER: IntCounter = register_int_counter!(
         "kv_engine_duplicated_changeset_counter",
         "Total number of kvengine duplicated change set",
@@ -676,6 +642,43 @@ lazy_static! {
 
     pub static ref ENGINE_SST_CRYPT_DURATION_STATIC: SSTCryptDurationVec =
         auto_flush_from!(ENGINE_SST_CRYPT_DURATION_VEC, SSTCryptDurationVec);
+}
+
+// Keep file-GC metrics in their own `lazy_static!` block. The macro is a
+// TT-muncher whose recursion depth grows with the item count, so folding these
+// back into the big block above pushes `opts!` past the default recursion
+// limit. A separate block avoids a crate-wide `#![recursion_limit]` bump.
+lazy_static! {
+    pub static ref ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_file_gc_compaction_trigger_skip_counter",
+        "Total number of file-level GC trigger checks that did not fire, by skip reason",
+        &["reason"]
+    ).unwrap();
+    pub static ref ENGINE_FILE_GC_COMPACTION_RATIO_HISTOGRAM: Histogram = register_histogram!(
+        "kv_engine_file_gc_compaction_ratio",
+        "Distribution of the file-level reclaimable-entries ratio at the moment a file-level GC compaction is triggered",
+        // Anchor at 0.0 to keep resolution if the ratio threshold is
+        // lowered.
+        linear_buckets(0.0, 0.05, 21).unwrap()
+    ).unwrap();
+    // File-GC obsolete-file distribution gauges, set by
+    // collect_store_usage_stats. Each bucket value is the number of WRITE_CF
+    // obsolete files whose attribute falls in that bucket.
+    pub static ref ENGINE_FILE_GC_OBSOLETE_SIZE: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_file_gc_obsolete_size",
+        "Number of WRITE_CF obsolete files bucketed by old-data-size; non-zero counts in the high buckets are few-but-large files holding large disk",
+        &["size_bucket"]
+    ).unwrap();
+    pub static ref ENGINE_FILE_GC_OBSOLETE_RATIO: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_file_gc_obsolete_ratio",
+        "Number of WRITE_CF obsolete files bucketed by obsolete ratio; read file_gc_compaction_ratio as a line, files left of it are stuck on the ratio gate",
+        &["ratio_bucket"]
+    ).unwrap();
+    pub static ref ENGINE_FILE_GC_OBSOLETE_OVERLAP: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_file_gc_obsolete_overlap",
+        "Number of WRITE_CF ratio-passing obsolete files bucketed by overlap ratio; read file_gc_compaction_max_overlap_ratio as a line, files right of it are stuck on the overlap gate",
+        &["overlap_bucket"]
+    ).unwrap();
 }
 
 pub(crate) fn elapsed_secs(t: Instant) -> f64 {

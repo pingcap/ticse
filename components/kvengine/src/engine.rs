@@ -451,20 +451,6 @@ impl Engine {
         self.join_workers();
     }
 
-    /// Start the always-on file-GC obsolete-data metrics flusher on a
-    /// dedicated thread. It is detached (not a joined worker) and holds only a
-    /// `Weak<EngineCore>`, so it never blocks `close()` or engine teardown.
-    pub fn spawn_file_gc_obsolete_metrics(&self) {
-        let weak = Arc::downgrade(&self.core);
-        let listener = self.meta_change_listener.clone();
-        thread::Builder::new()
-            .name("file-gc-obsolete-metrics".to_string())
-            .spawn_wrapper(move || {
-                crate::file_gc_obsolete::run_obsolete_metrics_flusher(weak, listener)
-            })
-            .unwrap();
-    }
-
     /// Updates the memtables usages in bytes.
     pub fn update_memtables_usage(&self, size: u64) {
         let tag = ShardTag::new(self.get_engine_id(), IdVer::default());
@@ -1008,6 +994,10 @@ impl EngineCore {
             ingest_files.mut_blob_creates().push(blob_create);
         }
 
+        // Tracks the previous output SST's biggest user key, to assert the cut
+        // never splits a key's versions across two files (see fn doc).
+        #[cfg(debug_assertions)]
+        let mut prev_file_biggest: Option<Vec<u8>> = None;
         iter.rewind();
         while iter.valid() {
             if fids.is_empty() {
@@ -1024,6 +1014,14 @@ impl EngineCore {
                     info!("builder estimated_size {}", builder.estimated_size());
                     let mut buf = Vec::with_capacity(builder.estimated_size());
                     let res = builder.finish(0, &mut buf)?;
+                    #[cfg(debug_assertions)]
+                    {
+                        debug_assert!(
+                            prev_file_biggest.as_deref() != Some(res.smallest.as_slice()),
+                            "a user key's versions must not span two output SSTs"
+                        );
+                        prev_file_biggest = Some(res.biggest.clone());
+                    }
                     let level = meta.get_ingest_level(DataBound::new(
                         InnerKey::from_inner_buf(&res.smallest),
                         InnerKey::from_inner_buf(&res.biggest),

@@ -6,7 +6,10 @@ use std::sync::Arc;
 
 use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, Result as CfgResult};
 use slog_global::warn;
-use tikv_util::config::{ReadableDuration, ReadableSize, VersionTrack};
+use tikv_util::{
+    config::{ReadableDuration, ReadableSize, VersionTrack},
+    time::{monotonic_raw_now, timespec_to_ns},
+};
 
 use crate::{
     config::Config as KvEngineConfig, context::IaCtx, ia::transition::TransitionLimiter,
@@ -179,6 +182,10 @@ impl ConfigManager for KvEngineConfigManager {
             let cfg = self.config.value();
             self.opts
                 .set_file_gc_compaction_allow_l3(cfg.file_gc_compaction_allow_l3);
+        }
+        if update_file_gc_ratio_opts || update_file_gc_allow_l3 {
+            self.opts
+                .set_file_gc_compaction_config_changed_at(timespec_to_ns(monotonic_raw_now()));
         }
         if let Some(side_effects) = ia_side_effects {
             self.apply_ia_side_effects(side_effects);
@@ -461,6 +468,34 @@ mod tests {
             opts.file_gc_compaction_min_interval_ns(),
             ReadableDuration::secs(7).0.as_nanos() as u64
         );
+    }
+
+    #[test]
+    fn test_dispatch_stamps_changed_at_only_for_hint_knobs() {
+        let cfg = KvEngineConfig::default();
+
+        // A ratio change feeds the candidate hint, so it stamps the marker the
+        // leader tick reads to refresh stale hints on write-idle shards.
+        let (_, opts, mut manager) = new_manager(cfg.clone());
+        assert_eq!(opts.file_gc_compaction_config_changed_at(), 0);
+        let mut new_cfg = cfg.clone();
+        new_cfg.file_gc_compaction_ratio = 0.5;
+        manager.dispatch(cfg.diff(&new_cfg)).unwrap();
+        assert_ne!(opts.file_gc_compaction_config_changed_at(), 0);
+
+        // allow_l3 also feeds the hint.
+        let (_, opts, mut manager) = new_manager(cfg.clone());
+        let mut new_cfg = cfg.clone();
+        new_cfg.file_gc_compaction_allow_l3 = !cfg.file_gc_compaction_allow_l3;
+        manager.dispatch(cfg.diff(&new_cfg)).unwrap();
+        assert_ne!(opts.file_gc_compaction_config_changed_at(), 0);
+
+        // The trigger interval does not feed the hint, so it must not stamp.
+        let (_, opts, mut manager) = new_manager(cfg.clone());
+        let mut new_cfg = cfg.clone();
+        new_cfg.file_gc_compaction_min_interval = ReadableDuration::secs(7);
+        manager.dispatch(cfg.diff(&new_cfg)).unwrap();
+        assert_eq!(opts.file_gc_compaction_config_changed_at(), 0);
     }
 
     #[test]

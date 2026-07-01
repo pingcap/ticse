@@ -3390,13 +3390,32 @@ impl<'a> PeerMsgHandler<'a> {
 
     fn on_file_gc_compaction_check_tick(&mut self) {
         self.ticker.schedule(PEER_TICK_FILE_GC_COMPACTION_CHECK);
+        let kv = &self.ctx.global.engines.kv;
+        // An online file-GC knob change leaves the cached wakeup hint stale, so
+        // recompute it on the staggered slot. Do it before the leader gate: a
+        // follower must also refresh in the window so it carries a fresh hint into
+        // a later leadership -- the leader-only path below would never rebuild it.
+        let changed_at = kv.opts.file_gc_compaction_config_changed_at();
+        if changed_at != 0 {
+            if let Some(shard) = kv.get_shard(self.region_id()) {
+                let now = tikv_util::time::timespec_to_ns(tikv_util::time::monotonic_raw_now());
+                let tick_ns = self
+                    .ctx
+                    .cfg
+                    .file_gc_compaction_check_tick_interval
+                    .0
+                    .as_nanos() as u64;
+                if should_refresh_file_gc_hint(shard.id, now, changed_at, tick_ns) {
+                    shard.refresh_candidate_hint();
+                }
+            }
+        }
         // Only the leader can propose ChangeSet to raft. Not counted as a
         // skip: a follower tick is not a trigger check, and counting every one
         // would swamp the counter with no diagnostic value.
         if !self.peer.is_leader() {
             return;
         }
-        let kv = &self.ctx.global.engines.kv;
         // Skip when disk space is critically low: a reclaim compaction writes
         // new SSTs before deleting the inputs, so triggering one here would
         // worsen the pressure. Mirrors `check_gc_compaction`. Counted because it
@@ -3436,11 +3455,10 @@ impl<'a> PeerMsgHandler<'a> {
     /// per-shard wakeup hint so an idle shard skips the WRITE_CF metadata walk
     /// with an O(1) compare. On a real scan it locates a candidate (L1+
     /// deepest-first, else L0), then claims the per-node rate limit and the
-    /// shard priority slot only when it will actually trigger. Only the two
-    /// "had work but was blocked" outcomes -- `overlap_gated` and
-    /// `rate_limited` -- bump the skip counter; the expected "no work /
-    /// yielded" outcomes return silently to keep the counter a clean
-    /// blocked-work signal.
+    /// shard priority slot only when it will actually trigger. Only the
+    /// `rate_limited` outcome bumps the skip counter here; the other
+    /// "no work / yielded" outcomes (including a stale hint that parks) return
+    /// silently to keep the counter a clean blocked-work signal.
     fn try_trigger_file_gc(&self, shard: &kvengine::Shard, gc_safe_point: u64) -> FileGcTickStep {
         let bump_skip = |reason: &str| {
             kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
@@ -3448,16 +3466,17 @@ impl<'a> PeerMsgHandler<'a> {
                 .inc();
         };
         let kv = &self.ctx.global.engines.kv;
-        // The wakeup hint is the min `max_ts` among files passing the cheap
-        // static gates. `u64::MAX` means either no file passes the ratio gate,
-        // or the last scan parked the hint there after finding every matured
-        // candidate overlap-gated; both mean nothing to trigger. O(1) compare,
-        // no metadata walk. A refresh recomputes it from the live layout.
+        // The wakeup hint is the min `max_ts` among files passing every static
+        // gate `find_file_gc_candidate_level` and `find_file_gc_candidate_l0`
+        // apply. `u64::MAX` means either no file qualifies, or the last
+        // scan parked the hint there after a stale-hint race; both mean nothing
+        // to trigger. O(1) compare, no metadata walk. A refresh recomputes it
+        // from the live layout.
         let hint = shard.file_gc_candidate_min_max_ts();
         if hint == u64::MAX {
             return FileGcTickStep::NoCandidate;
         }
-        // A ratio-passing file exists, but its data is still newer than the
+        // A static-eligible file exists, but its data is still newer than the
         // safe point, so nothing is reclaimable yet. O(1) compare, no walk.
         if gc_safe_point < hint {
             return FileGcTickStep::NoCandidate;
@@ -3478,14 +3497,23 @@ impl<'a> PeerMsgHandler<'a> {
                     .map(|(candidate_id, ratio)| (FileGcCandidate::L0(candidate_id), ratio))
             };
         let Some((candidate, ratio)) = candidate else {
-            // The hint guarantees a matured ratio-passing file, and overlap is
-            // the only per-file gate the scan adds beyond the hint, so an empty
-            // scan was almost always blocked by the overlap-bloat gate (in a
-            // rare race the candidate was compacted away between the last
-            // refresh and this scan). Park the hint at `u64::MAX` so later ticks
-            // skip the redundant walk until a refresh recomputes it.
-            shard.set_file_gc_candidate_min_max_ts(u64::MAX);
-            bump_skip("overlap_gated");
+            // The hint mirrors every static gate the candidate scan
+            // (`find_file_gc_candidate_level` then `find_file_gc_candidate_l0`)
+            // applies, so once `safe_point >= hint` the scan normally finds the
+            // file that set the hint. An empty scan means the hint disagrees
+            // with what the scan now sees -- a stale hint. Two transient causes:
+            //   - An online knob change (ratio / overlap / allow_l3) tightened a gate: the
+            //     scan applies the new value while the hint still reflects the old one,
+            //     until this shard's staggered refresh recomputes it (bounded by the
+            //     refresh window).
+            //   - A compaction or flush committed (and recomputed the hint) between this
+            //     tick reading the hint and the scan reading the layout, so the scan saw a
+            //     newer snapshot. Rare.
+            // Both self-heal on the next refresh. Park at `u64::MAX` so later
+            // ticks skip the redundant walk until then -- but only if no
+            // refresh recomputed the hint since this tick read it, so the
+            // compare-exchange does not clobber a fresh candidate.
+            shard.park_file_gc_candidate_hint(hint);
             return FileGcTickStep::NoCandidate;
         };
         // Re-check the priority slot before claiming the rate-limit window, so a
@@ -3905,4 +3933,92 @@ fn lock_infos_to_key_errors(lock_infos: Vec<kvrpcpb::LockInfo>) -> Vec<kvrpcpb::
         key_errors.push(key_error);
     }
     key_errors
+}
+
+/// File-GC check ticks over which replicas stagger their candidate-hint refresh
+/// after an online config change, so the refreshes do not all land on one tick.
+const FILE_GC_HINT_REFRESH_TICK_WINDOW: u64 = 20;
+
+/// Whether a shard refreshes its file-GC candidate hint on this tick.
+/// After an online knob change at `changed_at_ns`, each shard refreshes once
+/// within the `FILE_GC_HINT_REFRESH_TICK_WINDOW`-tick window, on a tick chosen
+/// by `shard_id`. Staggering refreshes only a fraction of the shards per tick,
+/// which smooths the work and keeps a config change's performance impact small.
+fn should_refresh_file_gc_hint(
+    shard_id: u64,
+    now_ns: u64,
+    changed_at_ns: u64,
+    tick_ns: u64,
+) -> bool {
+    if changed_at_ns == 0 || tick_ns == 0 {
+        return false;
+    }
+    let elapsed_ticks = now_ns.saturating_sub(changed_at_ns) / tick_ns;
+    elapsed_ticks < FILE_GC_HINT_REFRESH_TICK_WINDOW
+        && shard_id % FILE_GC_HINT_REFRESH_TICK_WINDOW == elapsed_ticks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Across the whole window each shard refreshes exactly once, on the tick
+    // selected by `shard_id % WINDOW`. That selection is the stagger: which
+    // tick a shard lands on is spread out by its id.
+    #[test]
+    fn test_file_gc_hint_refresh_fires_once_per_shard_staggered() {
+        let tick_ns = 1_000;
+        let changed_at = tick_ns; // non-zero so the decision is enabled
+        for shard_id in 0..(2 * FILE_GC_HINT_REFRESH_TICK_WINDOW) {
+            let mut fired_on = Vec::new();
+            for cycle in 0..FILE_GC_HINT_REFRESH_TICK_WINDOW {
+                // Sample mid-tick so integer division lands inside `cycle`.
+                let now = changed_at + cycle * tick_ns + tick_ns / 2;
+                if should_refresh_file_gc_hint(shard_id, now, changed_at, tick_ns) {
+                    fired_on.push(cycle);
+                }
+            }
+            assert_eq!(
+                fired_on,
+                vec![shard_id % FILE_GC_HINT_REFRESH_TICK_WINDOW],
+                "shard {} must refresh once, on its staggered tick",
+                shard_id
+            );
+        }
+    }
+
+    // On any single tick only the shards whose id selects that tick refresh, so
+    // the per-tick burst is ~1/WINDOW of the shards, not all at once.
+    #[test]
+    fn test_file_gc_hint_refresh_spreads_load_across_ticks() {
+        let tick_ns = 1_000;
+        let changed_at = tick_ns;
+        let shard_count = 100u64;
+        for cycle in 0..FILE_GC_HINT_REFRESH_TICK_WINDOW {
+            let now = changed_at + cycle * tick_ns + tick_ns / 2;
+            let refreshing = (0..shard_count)
+                .filter(|&id| should_refresh_file_gc_hint(id, now, changed_at, tick_ns))
+                .count() as u64;
+            assert_eq!(refreshing, shard_count / FILE_GC_HINT_REFRESH_TICK_WINDOW);
+        }
+    }
+
+    // The decision is off with no recorded change, with ticks disabled, and
+    // once the window has elapsed, so a stale stamp cannot refresh forever.
+    #[test]
+    fn test_file_gc_hint_refresh_off_on_guards_and_after_window() {
+        let tick_ns = 1_000;
+        let changed_at = tick_ns;
+        // No recorded change.
+        assert!(!should_refresh_file_gc_hint(0, changed_at, 0, tick_ns));
+        // Ticks disabled.
+        assert!(!should_refresh_file_gc_hint(0, changed_at, changed_at, 0));
+        // Past the window: no shard refreshes again (self-expiring).
+        let after = changed_at + FILE_GC_HINT_REFRESH_TICK_WINDOW * tick_ns + tick_ns / 2;
+        for shard_id in 0..(2 * FILE_GC_HINT_REFRESH_TICK_WINDOW) {
+            assert!(!should_refresh_file_gc_hint(
+                shard_id, after, changed_at, tick_ns
+            ));
+        }
+    }
 }

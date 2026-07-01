@@ -27,7 +27,6 @@ pub mod context;
 pub mod dfs;
 pub mod engine;
 mod error;
-mod file_gc_obsolete;
 pub mod flush;
 pub mod ia;
 pub mod limiter;

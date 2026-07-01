@@ -105,6 +105,10 @@ pub struct Options {
     /// multiple of its own size. f64 bits in an atomic so online config can
     /// update it.
     file_gc_compaction_max_overlap_ratio: AtomicU64,
+    /// Monotonic-ns time of the last online change to a file-GC knob the
+    /// candidate hint depends on (`0` = never). Leaders recompute their hint
+    /// within a window after this.
+    file_gc_compaction_config_changed_at: AtomicU64,
     compaction_old_data_ratio_bits: AtomicU64,
     compaction_old_data_size: AtomicU64,
     /// Per-node minimum interval (ns) between file-level GC compaction
@@ -174,6 +178,7 @@ impl Default for Options {
             file_gc_compaction_max_overlap_ratio: AtomicU64::new(
                 DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO.to_bits(),
             ),
+            file_gc_compaction_config_changed_at: AtomicU64::new(0),
             compaction_old_data_ratio_bits: AtomicU64::new(
                 DEFAULT_COMPACTION_OLD_DATA_RATIO.to_bits(),
             ),
@@ -237,6 +242,16 @@ impl Options {
     pub fn set_file_gc_compaction_ratio(&self, ratio: f64) {
         self.file_gc_compaction_ratio
             .store(ratio.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn file_gc_compaction_config_changed_at(&self) -> u64 {
+        self.file_gc_compaction_config_changed_at
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn set_file_gc_compaction_config_changed_at(&self, ts: u64) {
+        self.file_gc_compaction_config_changed_at
+            .store(ts, Ordering::Relaxed);
     }
 
     pub fn file_gc_compaction_max_overlap_ratio(&self) -> f64 {

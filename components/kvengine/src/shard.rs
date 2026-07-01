@@ -32,7 +32,6 @@ use txn_types::TimeStamp;
 
 use crate::{
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
-    file_gc_obsolete::FileGcObsoleteStats,
     ia::{
         ia_auto_file::TransitResult, ia_file::IaFile, manager::IaManager, types::FileSegmentIdent,
     },
@@ -864,6 +863,7 @@ impl Shard {
         store_usage_stats.ia.data_size = lv_stats.ia_data_size;
         store_usage_stats.ia.kv_size = lv_stats.ia_kv_size;
         store_usage_stats.ia.num_shards = usize::from(sc_spec.is_specified());
+        self.classify_write_cf_obsolete(&mut store_usage_stats.obsolete_file_buckets);
         *self.store_usage_stats.write().unwrap() = store_usage_stats;
 
         data.refresh_for_limiter(&self.tag());
@@ -2201,6 +2201,75 @@ impl Shard {
         false
     }
 
+    /// Whether a file-GC candidate's overlap with `lower_tables` stays within
+    /// `file_gc_compaction_max_overlap_ratio`. Shared by
+    /// `find_file_gc_candidate_level`, `find_file_gc_candidate_l0`, and the
+    /// wakeup hint so all three apply the identical overlap gate; a mismatch
+    /// would wake a tick the candidate scan rejects, or hide a real candidate.
+    fn file_gc_overlap_within_limit(
+        &self,
+        bound: DataBound<'_>,
+        candidate_size: u64,
+        lower_tables: &[SsTable],
+    ) -> bool {
+        let (left, right) = bound.get_overlap_data_sets(lower_tables);
+        let overlap_size: u64 = lower_tables[left..right].iter().map(|t| t.size()).sum();
+        (overlap_size as f64 / candidate_size as f64)
+            <= self.opt.file_gc_compaction_max_overlap_ratio()
+    }
+
+    /// The reclaim ratio of an L1+ WRITE_CF file at `level` if it is a static
+    /// file-GC candidate: ratio passes and, above the last level, its
+    /// lower-level overlap stays within the limit. Maturity
+    /// (`max_ts <= gc_safe_point`) and the last-level allow_l3 gate are the
+    /// caller's. `find_file_gc_candidate_level` and the wakeup hint share this
+    /// so their per-file gates cannot drift.
+    fn file_gc_l1plus_static_ratio(
+        &self,
+        scf: &ShardCf,
+        tbl: &SsTable,
+        level: usize,
+        last_level: usize,
+    ) -> Option<f64> {
+        let ratio = file_gc_ratio(tbl)?;
+        if ratio < self.opt.file_gc_compaction_ratio() {
+            return None;
+        }
+        // The last level rewrites in place with no lower-level input, so the
+        // overlap-bloat gate only applies above it.
+        if level < last_level {
+            let lower = scf.get_level(level + 1);
+            if !self.file_gc_overlap_within_limit(tbl.data_bound(), tbl.size(), &lower.tables) {
+                return None;
+            }
+        }
+        Some(ratio)
+    }
+
+    /// The reclaim ratio of an L0 WRITE_CF file if it is a static file-GC
+    /// candidate: converted, ratio passes, and its L1 overlap stays within the
+    /// limit. Maturity is the caller's. Shared by `find_file_gc_candidate_l0`
+    /// and the wakeup hint.
+    fn file_gc_l0_static_ratio(&self, data: &ShardData, l0: &L0Table) -> Option<f64> {
+        if data
+            .col_levels
+            .unconverted_l0s
+            .iter()
+            .any(|u| u.id() == l0.id())
+        {
+            return None;
+        }
+        let ratio = l0_file_gc_ratio(l0)?;
+        if ratio < self.opt.file_gc_compaction_ratio() {
+            return None;
+        }
+        let l1_tables = &data.get_cf(WRITE_CF).get_level(1).tables;
+        if !self.file_gc_overlap_within_limit(l0.data_bound(), l0.size(), l1_tables) {
+            return None;
+        }
+        Some(ratio)
+    }
+
     /// Find a file-level GC candidate SST in WRITE_CF levels `1..=last_level`,
     /// deepest level first. Returns `(level, max_ratio)`, or `None` on no hit.
     /// File-level gates: `max_ts <= gc_safe_point`, ratio
@@ -2215,7 +2284,6 @@ impl Shard {
         let lv2plus_counter = self.lv2plus_tombs.load(Ordering::Relaxed)
             + self.lv2plus_old_entries.load(Ordering::Relaxed);
         let deepest_scan_level = if lv2plus_counter == 0 { 1 } else { last_level };
-        let ratio_threshold = self.opt.file_gc_compaction_ratio();
         // Deeper levels rarely trigger size-driven compaction, so reclaimable
         // data piles up there; scan deepest first.
         for target_level in (1..=deepest_scan_level).rev() {
@@ -2228,31 +2296,15 @@ impl Shard {
             let lh = scf.get_level(target_level);
             let mut max_ratio = 0.0_f64;
             for tbl in lh.tables.iter() {
+                // Maturity is the only gate beyond the shared static gate.
                 if tbl.max_ts > gc_safe_point {
                     continue;
                 }
-                let Some(ratio) = file_gc_ratio(tbl) else {
+                let Some(ratio) =
+                    self.file_gc_l1plus_static_ratio(scf, tbl, target_level, last_level)
+                else {
                     continue;
                 };
-                if ratio < ratio_threshold {
-                    continue;
-                }
-                let candidate_size = tbl.size();
-                // The last level rewrites in place with no lower-level
-                // input, so the overlap-bloat gate only applies above it.
-                if target_level < last_level {
-                    let lower_level = scf.get_level(target_level + 1);
-                    let (left, right) = tbl.data_bound().get_overlap_data_sets(&lower_level.tables);
-                    let overlap_size: u64 = lower_level.tables[left..right]
-                        .iter()
-                        .map(|t| t.size())
-                        .sum();
-                    if (overlap_size as f64 / candidate_size as f64)
-                        > self.opt.file_gc_compaction_max_overlap_ratio()
-                    {
-                        continue;
-                    }
-                }
                 if ratio > max_ratio {
                     max_ratio = ratio;
                 }
@@ -2293,39 +2345,19 @@ impl Shard {
     /// ratio)` of the highest-ratio qualifying L0Table, or `None`. The
     /// L1-overlap gate skips files whose reclaimable data spreads thin over
     /// lots of L1 data: little scan benefit for a large compaction. Unconverted
-    /// L0s never qualify; the picker would bail on them every tick until
-    /// conversion finishes.
+    /// L0s never qualify; `pick_candidate_l0_input_indices` would bail on them
+    /// every tick until conversion finishes.
     pub fn find_file_gc_candidate_l0(&self, gc_safe_point: u64) -> Option<(u64, f64)> {
         let data = self.get_data();
-        let ratio_threshold = self.opt.file_gc_compaction_ratio();
-        let l1_tables = &data.get_cf(WRITE_CF).get_level(1).tables;
         let mut best: Option<(u64, f64)> = None;
         for l0 in &data.l0_tbls {
-            if data
-                .col_levels
-                .unconverted_l0s
-                .iter()
-                .any(|u| u.id() == l0.id())
-            {
-                continue;
-            }
+            // Maturity is the only gate beyond the shared static gate.
             if l0.max_ts() > gc_safe_point {
                 continue;
             }
-            let Some(ratio) = l0_file_gc_ratio(l0) else {
+            let Some(ratio) = self.file_gc_l0_static_ratio(&data, l0) else {
                 continue;
             };
-            if ratio < ratio_threshold {
-                continue;
-            }
-            let candidate_size = l0.size();
-            let (left, right) = l0.data_bound().get_overlap_data_sets(l1_tables);
-            let overlap_size: u64 = l1_tables[left..right].iter().map(|t| t.size()).sum();
-            if (overlap_size as f64 / candidate_size as f64)
-                > self.opt.file_gc_compaction_max_overlap_ratio()
-            {
-                continue;
-            }
             if best.is_none_or(|(_, r)| ratio > r) {
                 best = Some((l0.id(), ratio));
             }
@@ -2334,7 +2366,7 @@ impl Shard {
     }
 
     /// L0 counterpart of `try_set_file_gc_triggered_l1_plus_priority`,
-    /// carrying the candidate file's ID for the picker.
+    /// carrying the candidate file's ID for `pick_candidate_l0_input_indices`.
     pub fn try_set_file_gc_triggered_l0_priority(&self, candidate_id: u64, ratio: f64) -> bool {
         {
             let mut priority = self.compaction_priority.write().unwrap();
@@ -2355,18 +2387,14 @@ impl Shard {
         true
     }
 
-    /// Bucket this shard's WRITE_CF obsolete data (delete tombstones + old
-    /// versions) for the file-GC tuning gauges, mirroring
-    /// `find_file_gc_candidate_level` / `find_file_gc_candidate_l0`. Immature
-    /// files (max_ts above the safe point) are not yet reclaimable, so they
-    /// are skipped; overlap is computed only for ratio-passing files.
-    pub(crate) fn classify_write_cf_obsolete(
-        &self,
-        gc_safe_point: u64,
-        stats: &mut FileGcObsoleteStats,
-    ) {
+    /// Count this shard's WRITE_CF obsolete files (delete tombstones + old
+    /// versions) into the size / ratio / overlap distributions, mirroring
+    /// `find_file_gc_candidate_level` / `find_file_gc_candidate_l0`. There is
+    /// no maturity gate: it counts all obsolete files, not just GC-eligible
+    /// ones, because this runs in a per-shard refresh with no GC safe
+    /// point. Overlap is counted only for ratio-passing files.
+    pub(crate) fn classify_write_cf_obsolete(&self, buckets: &mut ObsoleteFileBuckets) {
         let ratio_threshold = self.opt.file_gc_compaction_ratio();
-        let overlap_cap = self.opt.file_gc_compaction_max_overlap_ratio();
         let data = self.get_data();
         let scf = data.get_cf(WRITE_CF);
         let Some(last_level) = scf.levels.last().map(|lh| lh.level) else {
@@ -2383,34 +2411,30 @@ impl Shard {
                 if tbl.tombs == 0 && tbl.old_entries == 0 {
                     continue; // clean file, cheap early-out
                 }
-                if tbl.max_ts > gc_safe_point {
-                    continue;
-                }
                 let Some(ratio) = file_gc_ratio(tbl) else {
                     continue;
                 };
-                let overlap = if ratio >= ratio_threshold && level < last_level {
-                    let lower_level = scf.get_level(level + 1);
-                    let (left, right) = tbl.data_bound().get_overlap_data_sets(&lower_level.tables);
-                    let overlap_size: u64 = lower_level.tables[left..right]
-                        .iter()
-                        .map(|t| t.size())
-                        .sum();
-                    overlap_size as f64 / tbl.size().max(1) as f64
-                } else {
-                    0.0
-                };
-                stats.add(
-                    ratio,
-                    ratio_threshold,
-                    overlap,
-                    overlap_cap,
-                    tbl.old_data_size(),
-                    tbl.tombs as u64,
-                );
+                buckets.size[size_bucket(tbl.old_data_size())] += 1;
+                buckets.ratio[ratio_bucket(ratio)] += 1;
+                if ratio >= ratio_threshold {
+                    let overlap = if level < last_level {
+                        let lower_level = scf.get_level(level + 1);
+                        let (left, right) =
+                            tbl.data_bound().get_overlap_data_sets(&lower_level.tables);
+                        let overlap_size: u64 = lower_level.tables[left..right]
+                            .iter()
+                            .map(|t| t.size())
+                            .sum();
+                        overlap_size as f64 / tbl.size().max(1) as f64
+                    } else {
+                        0.0
+                    };
+                    buckets.overlap[overlap_bucket(overlap)] += 1;
+                }
             }
         }
-        // L0: lower level is L1; skip unconverted L0s like the picker.
+        // L0: lower level is L1; skip unconverted L0s like
+        // `pick_candidate_l0_input_indices`.
         let l1_tables = &scf.get_level(1).tables;
         for l0 in &data.l0_tbls {
             if l0.tombs() == 0 && l0.old_entries_write_cf() == 0 {
@@ -2424,27 +2448,16 @@ impl Shard {
             {
                 continue;
             }
-            if l0.max_ts() > gc_safe_point {
-                continue;
-            }
             let Some(ratio) = l0_file_gc_ratio(l0) else {
                 continue;
             };
-            let overlap = if ratio >= ratio_threshold {
+            buckets.size[size_bucket(l0.old_data_size_write_cf())] += 1;
+            buckets.ratio[ratio_bucket(ratio)] += 1;
+            if ratio >= ratio_threshold {
                 let (left, right) = l0.data_bound().get_overlap_data_sets(l1_tables);
                 let overlap_size: u64 = l1_tables[left..right].iter().map(|t| t.size()).sum();
-                overlap_size as f64 / l0.size().max(1) as f64
-            } else {
-                0.0
-            };
-            stats.add(
-                ratio,
-                ratio_threshold,
-                overlap,
-                overlap_cap,
-                l0.old_data_size_write_cf(),
-                l0.tombs(),
-            );
+                buckets.overlap[overlap_bucket(overlap_size as f64 / l0.size().max(1) as f64)] += 1;
+            }
         }
     }
 
@@ -2455,23 +2468,48 @@ impl Shard {
         self.file_gc_candidate_min_max_ts.load(Ordering::Relaxed)
     }
 
-    /// Park the wakeup hint (at `u64::MAX`) after a scan found every matured
-    /// candidate overlap-gated, so the tick skips the redundant WRITE_CF walk
-    /// until the next refresh recomputes it from the live layout.
+    /// Unconditionally set the wakeup hint. Production parks via
+    /// `park_file_gc_candidate_hint`; this raw setter is for forcing the hint
+    /// in tests.
     pub fn set_file_gc_candidate_min_max_ts(&self, max_ts: u64) {
         self.file_gc_candidate_min_max_ts
             .store(max_ts, Ordering::Relaxed);
     }
 
+    /// Park the wakeup hint at `u64::MAX` after an empty scan, but only if it
+    /// still holds `observed` (read before the scan). A concurrent refresh may
+    /// have recomputed a fresh candidate `max_ts` in between; the
+    /// compare-exchange leaves that fresh value instead of clobbering it, so a
+    /// race cannot strand a real candidate until the next refresh.
+    pub fn park_file_gc_candidate_hint(&self, observed: u64) {
+        let _ = self.file_gc_candidate_min_max_ts.compare_exchange(
+            observed,
+            u64::MAX,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Recompute the candidate hint under the current config. Pub entry for the
+    /// leader tick after an online config change; the walk and `data` are
+    /// crate-private, so it cannot be inlined at the rfstore call site.
+    pub fn refresh_candidate_hint(&self) {
+        let guard = self.data.read().unwrap();
+        self.refresh_file_gc_candidate_hint(&guard);
+    }
+
     /// Recompute the file-level GC wakeup hint: the min `max_ts` over WRITE_CF
-    /// files passing the cheap static gates (ratio, shard bound, non-empty, and
-    /// for L0 already converted). It omits the expensive overlap gate and the
-    /// `max_ts <= gc_safe_point` gate, so the hint can only wake the tick
-    /// EARLIER than a real trigger, never suppress one. The recomputed value
-    /// overwrites any `u64::MAX` parked by an earlier overlap-gated scan, so a
-    /// newly reclaimable candidate is picked up next tick.
+    /// files passing every static file-GC gate (ratio, overlap, allow_l3, and
+    /// for L0 already converted) via the same `file_gc_*_static_ratio` helpers
+    /// `find_file_gc_candidate_level` and `find_file_gc_candidate_l0` use,
+    /// leaving out only maturity (`max_ts <= gc_safe_point`,
+    /// which the tick applies against the advancing safe point). So the hint is
+    /// the smallest safe point at which a scan will find a trigger; `u64::MAX`
+    /// means no file can ever trigger under the current layout. Sharing the
+    /// helpers keeps the hint and `find_file_gc_candidate_level` /
+    /// `find_file_gc_candidate_l0` from drifting -- a stricter hint would drop
+    /// a real trigger, a looser one would park live candidates.
     fn refresh_file_gc_candidate_hint(&self, data: &ShardData) {
-        let ratio_threshold = self.opt.file_gc_compaction_ratio();
         let mut min_max_ts = u64::MAX;
 
         let scf = data.get_cf(WRITE_CF);
@@ -2482,11 +2520,17 @@ impl Shard {
                 + self.lv2plus_old_entries.load(Ordering::Relaxed);
             let deepest_scan_level = if lv2plus_counter == 0 { 1 } else { last_level };
             for target_level in 1..=deepest_scan_level {
+                // Mirror `find_file_gc_candidate_level`'s last-level allow_l3
+                // gate so a shard with only last-level data is not woken for an
+                // always-empty scan.
+                if target_level == last_level && !self.opt.file_gc_compaction_allow_l3() {
+                    continue;
+                }
                 for tbl in scf.get_level(target_level).tables.iter() {
-                    let Some(ratio) = file_gc_ratio(tbl) else {
-                        continue;
-                    };
-                    if ratio >= ratio_threshold {
+                    if self
+                        .file_gc_l1plus_static_ratio(scf, tbl, target_level, last_level)
+                        .is_some()
+                    {
                         min_max_ts = min_max_ts.min(tbl.max_ts);
                     }
                 }
@@ -2494,18 +2538,7 @@ impl Shard {
         }
 
         for l0 in &data.l0_tbls {
-            if data
-                .col_levels
-                .unconverted_l0s
-                .iter()
-                .any(|u| u.id() == l0.id())
-            {
-                continue;
-            }
-            let Some(ratio) = l0_file_gc_ratio(l0) else {
-                continue;
-            };
-            if ratio >= ratio_threshold {
+            if self.file_gc_l0_static_ratio(data, l0).is_some() {
                 min_max_ts = min_max_ts.min(l0.max_ts());
             }
         }

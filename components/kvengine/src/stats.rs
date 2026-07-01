@@ -17,8 +17,9 @@ use crate::{
     CF_LEVELS, COLUMNAR_LEVELS, EXTRA_CF, IdVer, LOCK_CF, LevelHandler, MajorCompactionType,
     NUM_CFS, WRITE_CF,
     metrics::{
-        ENGINE_OPEN_FILES, ENGINE_REGION_HUGE_L0_TABLE_BYTES_HISTOGRAM,
-        ENGINE_REGION_HUGE_MEM_TABLE_BYTES_HISTOGRAM,
+        ENGINE_FILE_GC_OBSOLETE_OVERLAP, ENGINE_FILE_GC_OBSOLETE_RATIO,
+        ENGINE_FILE_GC_OBSOLETE_SIZE, ENGINE_OPEN_FILES,
+        ENGINE_REGION_HUGE_L0_TABLE_BYTES_HISTOGRAM, ENGINE_REGION_HUGE_MEM_TABLE_BYTES_HISTOGRAM,
     },
     table::{BoundedDataSet, DataBound, InnerKey},
 };
@@ -68,12 +69,85 @@ pub struct EngineStats {
 
 pub(crate) const MAX_CF_STATS_LEVELS: usize = CF_LEVELS[WRITE_CF];
 
+// File-GC obsolete-file distribution: bucket boundaries, labels, and the
+// per-shard count arrays. Single source of truth for the
+// `kv_engine_file_gc_obsolete_*` gauges.
+pub(crate) const SIZE_BUCKETS: [&str; 8] = [
+    "<1MB",
+    "1-4MB",
+    "4-16MB",
+    "16-64MB",
+    "64-256MB",
+    "256MB-1GB",
+    "1-4GB",
+    ">4GB",
+];
+pub(crate) const RATIO_BUCKETS: [&str; 10] = [
+    "0-0.1", "0.1-0.2", "0.2-0.3", "0.3-0.4", "0.4-0.5", "0.5-0.6", "0.6-0.7", "0.7-0.8",
+    "0.8-0.9", "0.9-1.0",
+];
+pub(crate) const OVERLAP_BUCKETS: [&str; 7] = [
+    "<5x", "5-10x", "10-15x", "15-20x", "20-30x", "30-50x", ">50x",
+];
+
+pub(crate) fn size_bucket(bytes: u64) -> usize {
+    const MB: u64 = 1 << 20;
+    const GB: u64 = 1 << 30;
+    if bytes < MB {
+        0
+    } else if bytes < 4 * MB {
+        1
+    } else if bytes < 16 * MB {
+        2
+    } else if bytes < 64 * MB {
+        3
+    } else if bytes < 256 * MB {
+        4
+    } else if bytes < GB {
+        5
+    } else if bytes < 4 * GB {
+        6
+    } else {
+        7
+    }
+}
+
+pub(crate) fn ratio_bucket(ratio: f64) -> usize {
+    ((ratio * 10.0) as usize).min(9)
+}
+
+pub(crate) fn overlap_bucket(overlap: f64) -> usize {
+    if overlap < 5.0 {
+        0
+    } else if overlap < 10.0 {
+        1
+    } else if overlap < 15.0 {
+        2
+    } else if overlap < 20.0 {
+        3
+    } else if overlap < 30.0 {
+        4
+    } else if overlap < 50.0 {
+        5
+    } else {
+        6
+    }
+}
+
+#[derive(Default, Debug, Clone, PartialEq)]
+pub struct ObsoleteFileBuckets {
+    pub size: [u64; 8],
+    pub ratio: [u64; 10],
+    pub overlap: [u64; 7],
+}
+
 #[derive(Default, Debug, Clone, PartialEq)]
 pub(crate) struct ShardStoreUsageStats {
     pub l0_table_size: u64,
     pub total_data_size: u64,
     pub ia: StorageClassStats,
     pub cf_level_sizes: [[u64; MAX_CF_STATS_LEVELS]; NUM_CFS],
+    pub obsolete_file_buckets: ObsoleteFileBuckets,
 }
 
 #[derive(Default, Debug, Clone, PartialEq)]
@@ -83,6 +157,7 @@ pub struct StoreUsageStats {
     pub ia: StorageClassStats,
     pub ready_destroy_range_shards: Vec<IdVer>,
     pub cf_level_sizes: [[u64; MAX_CF_STATS_LEVELS]; NUM_CFS],
+    pub obsolete_file_buckets: ObsoleteFileBuckets,
 }
 
 impl EngineStats {
@@ -272,6 +347,21 @@ impl super::Engine {
                     store_stats.cf_level_sizes[cf][level] += cached_stats.cf_level_sizes[cf][level];
                 }
             }
+            let store_obsolete = &mut store_stats.obsolete_file_buckets;
+            let shard_obsolete = &cached_stats.obsolete_file_buckets;
+            for (acc, c) in store_obsolete.size.iter_mut().zip(&shard_obsolete.size) {
+                *acc += c;
+            }
+            for (acc, c) in store_obsolete.ratio.iter_mut().zip(&shard_obsolete.ratio) {
+                *acc += c;
+            }
+            for (acc, c) in store_obsolete
+                .overlap
+                .iter_mut()
+                .zip(&shard_obsolete.overlap)
+            {
+                *acc += c;
+            }
 
             let ready_to_destroy_range = {
                 let pending_ops = shard.pending_ops.read().unwrap();
@@ -298,6 +388,22 @@ impl super::Engine {
         }
         if let Some(region_huge_l0_table_bytes) = region_huge_l0_table_bytes {
             region_huge_l0_table_bytes.flush();
+        }
+        let obsolete = &store_stats.obsolete_file_buckets;
+        for (i, &label) in SIZE_BUCKETS.iter().enumerate() {
+            ENGINE_FILE_GC_OBSOLETE_SIZE
+                .with_label_values(&[label])
+                .set(obsolete.size[i] as i64);
+        }
+        for (i, &label) in RATIO_BUCKETS.iter().enumerate() {
+            ENGINE_FILE_GC_OBSOLETE_RATIO
+                .with_label_values(&[label])
+                .set(obsolete.ratio[i] as i64);
+        }
+        for (i, &label) in OVERLAP_BUCKETS.iter().enumerate() {
+            ENGINE_FILE_GC_OBSOLETE_OVERLAP
+                .with_label_values(&[label])
+                .set(obsolete.overlap[i] as i64);
         }
         store_stats
     }
