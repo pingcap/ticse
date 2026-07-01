@@ -91,6 +91,32 @@ fn should_fallback_to_local(err: &Error) -> bool {
     matches!(err, Error::RemoteNetwork(_))
 }
 
+fn remote_fallback_reason(err: &Error) -> &'static str {
+    match err {
+        Error::RemoteNetwork(_) => "remote_network",
+        _ => "unknown",
+    }
+}
+
+#[derive(Default)]
+struct RemoteDispatchRetryState {
+    has_remote_network_error: bool,
+    retryable_attempts: usize,
+}
+
+impl RemoteDispatchRetryState {
+    fn record_retryable_error(&mut self, err: &Error) {
+        self.retryable_attempts += 1;
+        if matches!(err, Error::RemoteNetwork(_)) {
+            self.has_remote_network_error = true;
+        }
+    }
+
+    fn should_fallback_to_local(&self) -> bool {
+        self.has_remote_network_error && self.retryable_attempts >= COP_WORKER_FAILSAFE_MAX_ATTEMPTS
+    }
+}
+
 // Mixed RemoteNetwork/RemoteServiceUnavailable retries are common when a
 // cop-worker repeatedly restarts. Let the transport failure make the exhausted
 // retry window fallback-eligible without treating pure HTTP status failures as
@@ -866,6 +892,9 @@ impl RequestHandler for RemoteThenLocalFallbackDagHandler {
             Ok(resp) => Ok(resp),
             Err(err) if should_fallback_to_local(&err) => {
                 Self::set_tracker_is_remote(false);
+                COPR_REMOTE_FALLBACK_TOTAL
+                    .with_label_values(&[remote_fallback_reason(&err)])
+                    .inc();
                 warn!(
                     "{} remote cop-worker is unreachable; fall back to local",
                     self.remote_tag;
@@ -987,13 +1016,9 @@ impl RemoteDagDispatcher {
         );
         let req_body = Bytes::from(req_body);
 
-        let mut backoff = ExponentialBackoff::new(
-            RETRY_BASE_DELAY,
-            RETRY_MAX_DELAY,
-            COP_WORKER_FAILSAFE_MAX_ATTEMPTS.saturating_sub(1),
-        );
-        let mut has_remote_network_error = false;
-        for attempt in 1..=COP_WORKER_FAILSAFE_MAX_ATTEMPTS {
+        let mut backoff = ExponentialBackoff::new(RETRY_BASE_DELAY, RETRY_MAX_DELAY, usize::MAX);
+        let mut retry_state = RemoteDispatchRetryState::default();
+        loop {
             match remote_request(
                 &self.remote_ctx,
                 &self.worker_addr,
@@ -1005,31 +1030,41 @@ impl RemoteDagDispatcher {
             {
                 Ok(data) => return Ok(data),
                 Err(err @ Error::RemoteNetwork(_) | err @ Error::RemoteServiceUnavailable(_)) => {
-                    has_remote_network_error |= matches!(&err, Error::RemoteNetwork(_));
+                    retry_state.record_retryable_error(&err);
                     let dur_left: Duration =
                         deadline.check().map_err(|_| Error::DeadlineExceeded)?;
 
-                    debug!(
-                        "{} dispatch remote coprocessor error {:?}, attempt {}/{}, {:?} until deadline",
-                        self.tag, err, attempt, COP_WORKER_FAILSAFE_MAX_ATTEMPTS, dur_left,
+                    warn!(
+                        "{} dispatch remote coprocessor error {:?}, retry {}/{}, remote network observed {}, {:?} until deadline",
+                        self.tag,
+                        err,
+                        retry_state.retryable_attempts,
+                        COP_WORKER_FAILSAFE_MAX_ATTEMPTS,
+                        retry_state.has_remote_network_error,
+                        dur_left,
                     );
-                    if attempt >= COP_WORKER_FAILSAFE_MAX_ATTEMPTS {
-                        return Err(exhausted_remote_dispatch_error(
-                            err,
-                            has_remote_network_error,
-                        ));
+                    if retry_state.should_fallback_to_local() {
+                        return Err(exhausted_remote_dispatch_error(err, true));
                     }
-                    if let Ok(delay) = backoff.next_delay() {
-                        if dur_left <= delay {
-                            continue;
+                    match backoff.next_delay() {
+                        Ok(delay) => {
+                            if dur_left <= delay {
+                                sleep_async(dur_left).await;
+                                return Err(Error::DeadlineExceeded);
+                            }
+                            sleep_async(delay).await;
                         }
-                        sleep_async(delay).await;
+                        Err(_) => {
+                            return Err(exhausted_remote_dispatch_error(
+                                err,
+                                retry_state.has_remote_network_error,
+                            ));
+                        }
                     }
                 }
                 Err(err) => return Err(err),
             }
         }
-        unreachable!()
     }
 }
 
@@ -1493,6 +1528,58 @@ mod tests {
 
         assert!(matches!(err, Error::RemoteNetwork(_)));
         assert!(should_fallback_to_local(&err));
+    }
+
+    #[test]
+    fn test_remote_dispatch_retry_state_keeps_pure_service_unavailable_out_of_fallback_window() {
+        let mut retry_state = RemoteDispatchRetryState::default();
+        for _ in 0..COP_WORKER_FAILSAFE_MAX_ATTEMPTS * 2 {
+            retry_state
+                .record_retryable_error(&Error::RemoteServiceUnavailable("queue full".to_owned()));
+        }
+
+        assert!(!retry_state.has_remote_network_error);
+        assert_eq!(
+            retry_state.retryable_attempts,
+            COP_WORKER_FAILSAFE_MAX_ATTEMPTS * 2
+        );
+        assert!(!retry_state.should_fallback_to_local());
+    }
+
+    #[test]
+    fn test_remote_dispatch_retry_state_falls_back_when_retry_window_saw_network_error() {
+        let mut retry_state = RemoteDispatchRetryState::default();
+        for _ in 1..COP_WORKER_FAILSAFE_MAX_ATTEMPTS {
+            retry_state
+                .record_retryable_error(&Error::RemoteServiceUnavailable("queue full".to_owned()));
+        }
+
+        retry_state.record_retryable_error(&Error::RemoteNetwork("connection reset".to_owned()));
+        assert!(retry_state.has_remote_network_error);
+        assert_eq!(
+            retry_state.retryable_attempts,
+            COP_WORKER_FAILSAFE_MAX_ATTEMPTS
+        );
+        assert!(retry_state.should_fallback_to_local());
+    }
+
+    #[test]
+    fn test_remote_dispatch_retry_state_counts_network_before_service_unavailable() {
+        let mut retry_state = RemoteDispatchRetryState::default();
+        retry_state.record_retryable_error(&Error::RemoteNetwork("connection reset".to_owned()));
+        assert_eq!(retry_state.retryable_attempts, 1);
+        assert!(!retry_state.should_fallback_to_local());
+
+        for _ in 1..COP_WORKER_FAILSAFE_MAX_ATTEMPTS {
+            retry_state
+                .record_retryable_error(&Error::RemoteServiceUnavailable("queue full".to_owned()));
+        }
+        assert!(retry_state.has_remote_network_error);
+        assert_eq!(
+            retry_state.retryable_attempts,
+            COP_WORKER_FAILSAFE_MAX_ATTEMPTS
+        );
+        assert!(retry_state.should_fallback_to_local());
     }
 
     #[allow(clippy::too_many_arguments)]
