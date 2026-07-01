@@ -66,11 +66,10 @@ use tikv_util::{
     spawn_anonymous_thread_with,
     store::{find_peer, find_peer_mut, remove_peer},
     sys::thread::StdThreadBuildWrapper,
-    time::{Instant, InstantExt, duration_to_sec},
+    time::{Instant, InstantExt, Timespec, duration_to_sec},
     txn_debug, warn,
     worker::Scheduler,
 };
-use time::Timespec;
 use tracker::GLOBAL_TRACKERS;
 use txn_types::{Key, LockType, Write, WriteRef, WriteType};
 

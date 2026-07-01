@@ -1,7 +1,6 @@
 // Copyright 2023 PingCAP, Inc.
 
 use std::{
-    assert_matches::assert_matches,
     iter::FromIterator,
     path::{Path, PathBuf},
     sync::Arc,
@@ -12,6 +11,7 @@ use std::{
 use api_version::ApiV2;
 use chrono::Utc;
 use kvengine::dfs::{DFSConfig, new_dfs_from_config};
+use matches::assert_matches;
 use native_br::{
     backup, backup_worker, common::get_all_incremental_backups, error::Error as BrError, restore,
     restore::RestoreConfig, restore_keyspace,

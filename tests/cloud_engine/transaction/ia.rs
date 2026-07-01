@@ -1,11 +1,12 @@
 // Copyright 2025 PingCAP, Inc.
 
-use std::{assert_matches::assert_matches, convert::TryInto, time::Duration};
+use std::{convert::TryInto, time::Duration};
 
 use bytes::Bytes;
 use futures::{executor::block_on, future::try_join_all};
 use kvengine::ia::util::IaConfig;
 use kvproto::kvrpcpb;
+use matches::assert_matches;
 use rstest::rstest;
 use schema::schema::{StorageClass, StorageClassSpec};
 use test_cloud_server::{

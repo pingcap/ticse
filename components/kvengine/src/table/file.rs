@@ -210,7 +210,7 @@ impl Deref for MmapData {
 impl MmapData {
     pub fn to_aligned(self) -> MmapData {
         match self {
-            MmapData::InMem(data) if data.as_ptr() as usize % 8 != 0 => {
+            MmapData::InMem(data) if !(data.as_ptr() as usize).is_multiple_of(8) => {
                 let mut avec = AVec::<u8, ConstAlign<8>>::with_capacity(8, data.len());
                 avec.extend_from_slice(&data);
                 MmapData::AlignedInMem(avec)
@@ -533,7 +533,7 @@ impl<T> Default for TtlCache<T> {
 
 impl<T> TtlCache<T> {
     pub fn new(t: Arc<T>) -> Self {
-        let now_ns = time::precise_time_ns();
+        let now_ns = tikv_util::time::precise_time_ns();
         Self {
             access_ns: AtomicU64::new(now_ns),
             data: Mutex::new(Some(t)),
@@ -544,7 +544,7 @@ impl<T> TtlCache<T> {
         &self,
         init: impl FnOnce() -> std::result::Result<T, E>,
     ) -> std::result::Result<Arc<T>, E> {
-        let now_ns = time::precise_time_ns();
+        let now_ns = tikv_util::time::precise_time_ns();
         self.access_ns.store(now_ns, Relaxed);
         let mut guard = self.data.lock().unwrap();
         if guard.is_none() {
@@ -556,7 +556,7 @@ impl<T> TtlCache<T> {
 
     pub fn expire(&self, dur_secs: u64) {
         let access_ns = self.access_ns.load(Relaxed);
-        let now_ns = time::precise_time_ns();
+        let now_ns = tikv_util::time::precise_time_ns();
         let dur_nanos = dur_secs * 1_000_000_000;
         if access_ns > 0 && now_ns.saturating_sub(access_ns) > dur_nanos {
             if let Ok(mut data) = self.data.try_lock() {
@@ -613,7 +613,7 @@ impl FdCache {
     }
 
     pub fn get(&self, file_id: u64, path: &Path) -> table::Result<Arc<std::fs::File>> {
-        let now_ns = time::precise_time_ns();
+        let now_ns = tikv_util::time::precise_time_ns();
         match self.cache.get_value_or_guard(&file_id, None) {
             GuardResult::Value(v) => {
                 v.touch(now_ns);
@@ -630,7 +630,7 @@ impl FdCache {
     }
 
     pub fn insert(&self, file_id: u64, file: Arc<std::fs::File>) {
-        let now_ns = time::precise_time_ns();
+        let now_ns = tikv_util::time::precise_time_ns();
         self.cache
             .insert(file_id, Arc::new(CachedFd::new(file, now_ns)));
     }
@@ -648,7 +648,7 @@ impl FdCache {
         let Some(fd) = self.cache.peek(&file_id) else {
             return;
         };
-        let now_ns = time::precise_time_ns();
+        let now_ns = tikv_util::time::precise_time_ns();
         if fd.is_expired(now_ns, ttl_secs) {
             self.remove(file_id);
         }
@@ -686,13 +686,13 @@ mod tests {
                 base_vec.push(i as u8);
             }
             base_bytes = Bytes::from(base_vec);
-            if base_bytes.as_ptr() as usize % 8 == 0 {
+            if (base_bytes.as_ptr() as usize).is_multiple_of(8) {
                 break;
             }
         }
         let aligned_bytes = base_bytes.slice(0..8);
 
-        assert_eq!(aligned_bytes.as_ptr() as usize % 8, 0);
+        assert!((aligned_bytes.as_ptr() as usize).is_multiple_of(8));
 
         let mmap_data = MmapData::InMem(aligned_bytes);
         let result = mmap_data.to_aligned();
@@ -711,7 +711,7 @@ mod tests {
         // position
 
         let unaligned_bytes = base_bytes.slice(1..9); // Start from index 1 to make it likely unaligned
-        assert!(unaligned_bytes.as_ptr() as usize % 8 != 0);
+        assert!(!(unaligned_bytes.as_ptr() as usize).is_multiple_of(8));
 
         // Verify the data is not 8-byte aligned (this might not always be true, but
         // we'll test the behavior)

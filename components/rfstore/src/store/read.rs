@@ -18,9 +18,8 @@ use raftstore::store::{
 };
 use tikv_util::{
     debug, error,
-    time::{ThreadReadId, monotonic_raw_now},
+    time::{ThreadReadId, Timespec, monotonic_raw_now},
 };
-use time::Timespec;
 use trace_event::types::TraceContext;
 use tracker::GLOBAL_TRACKERS;
 

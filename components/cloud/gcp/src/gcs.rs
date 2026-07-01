@@ -13,7 +13,7 @@ use futures_util::{
     io::{self as async_io, AsyncRead, Cursor},
     stream::{StreamExt, TryStreamExt},
 };
-use http::HeaderValue;
+use http::{HeaderValue, Version};
 use hyper::{Body, Client, Request, Response, StatusCode, client::HttpConnector};
 use hyper_tls::HttpsConnector;
 pub use kvproto::brpb::{CloudDynamic, Gcs as InputConfig};
@@ -22,7 +22,7 @@ use tame_gcs::{
     objects::{InsertObjectOptional, Metadata, Object},
     types::{BucketName, ObjectId},
 };
-use tame_oauth::gcp::{ServiceAccountAccess, ServiceAccountInfo, TokenOrRequest};
+use tame_oauth::gcp::{ServiceAccountInfo, ServiceAccountProvider, TokenOrRequest, TokenProvider};
 use tikv_util::{
     stream::{AsyncReadAsSyncStreamOfBytes, RetryError, error_stream},
     time::Instant,
@@ -125,12 +125,9 @@ impl BlobConfig for Config {
     }
 
     fn url(&self) -> io::Result<url::Url> {
-        self.bucket.url("gcs").map_err(|s| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                format!("error creating bucket url: {}", s),
-            )
-        })
+        self.bucket
+            .url("gcs")
+            .map_err(|s| io::Error::other(format!("error creating bucket url: {}", s)))
     }
 }
 
@@ -138,7 +135,7 @@ impl BlobConfig for Config {
 #[derive(Clone)]
 pub struct GcsStorage {
     config: Config,
-    svc_access: Option<Arc<ServiceAccountAccess>>,
+    svc_access: Option<Arc<ServiceAccountProvider>>,
     client: Client<HttpsConnector<HttpConnector>, Body>,
 }
 
@@ -160,8 +157,10 @@ impl<T, E: Display> ResultExt for Result<T, E> {
 #[derive(Debug)]
 enum RequestError {
     Hyper(hyper::Error, String),
+    Http(http::Error, String),
     OAuth(tame_oauth::Error, String),
     Gcs(tame_gcs::Error),
+    InvalidHeaderValue(http::header::InvalidHeaderValue, String),
     InvalidEndpoint(http::uri::InvalidUri),
 }
 
@@ -172,13 +171,86 @@ impl From<http::uri::InvalidUri> for RequestError {
 }
 
 fn status_code_error(code: StatusCode, msg: String) -> RequestError {
-    RequestError::OAuth(tame_oauth::Error::HttpStatus(code), msg)
+    RequestError::OAuth(tame_oauth::Error::HttpStatus(to_oauth_status(code)), msg)
+}
+
+fn to_oauth_status(code: StatusCode) -> http1::StatusCode {
+    http1::StatusCode::from_u16(code.as_u16()).unwrap_or(http1::StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn from_oauth_version(version: http1::Version) -> Version {
+    match version {
+        http1::Version::HTTP_09 => Version::HTTP_09,
+        http1::Version::HTTP_10 => Version::HTTP_10,
+        http1::Version::HTTP_11 => Version::HTTP_11,
+        http1::Version::HTTP_2 => Version::HTTP_2,
+        http1::Version::HTTP_3 => Version::HTTP_3,
+        _ => Version::HTTP_11,
+    }
+}
+
+fn to_oauth_version(version: Version) -> http1::Version {
+    match version {
+        Version::HTTP_09 => http1::Version::HTTP_09,
+        Version::HTTP_10 => http1::Version::HTTP_10,
+        Version::HTTP_11 => http1::Version::HTTP_11,
+        Version::HTTP_2 => http1::Version::HTTP_2,
+        Version::HTTP_3 => http1::Version::HTTP_3,
+        _ => http1::Version::HTTP_11,
+    }
+}
+
+fn to_hyper_request(request: http1::Request<Vec<u8>>) -> Result<Request<Body>, RequestError> {
+    let (parts, body) = request.into_parts();
+    let mut builder = Request::builder()
+        .method(parts.method.as_str())
+        .uri(parts.uri.to_string())
+        .version(from_oauth_version(parts.version));
+
+    for (name, value) in &parts.headers {
+        builder = builder.header(name.as_str(), value.as_bytes());
+    }
+
+    builder
+        .body(Body::from(body))
+        .map_err(|e| RequestError::Http(e, "build OAuth token request".to_string()))
+}
+
+fn to_oauth_response(
+    parts: http::response::Parts,
+    body: hyper::body::Bytes,
+) -> Result<http1::Response<hyper::body::Bytes>, RequestError> {
+    let mut builder = http1::Response::builder()
+        .status(parts.status.as_u16())
+        .version(to_oauth_version(parts.version));
+
+    for (name, value) in &parts.headers {
+        builder = builder.header(name.as_str(), value.as_bytes());
+    }
+
+    builder.body(body).map_err(|e| {
+        RequestError::OAuth(
+            tame_oauth::Error::Http(e),
+            "build OAuth token response".to_string(),
+        )
+    })
+}
+
+fn to_hyper_header_value(
+    value: http1::HeaderValue,
+    msg: &'static str,
+) -> Result<HeaderValue, RequestError> {
+    HeaderValue::from_bytes(value.as_bytes())
+        .map_err(|e| RequestError::InvalidHeaderValue(e, msg.to_string()))
 }
 
 impl From<RequestError> for io::Error {
     fn from(err: RequestError) -> Self {
         match err {
             RequestError::Hyper(e, msg) => {
+                Self::new(io::ErrorKind::InvalidInput, format!("HTTP {}: {}", msg, e))
+            }
+            RequestError::Http(e, msg) => {
                 Self::new(io::ErrorKind::InvalidInput, format!("HTTP {}: {}", msg, e))
             }
             RequestError::OAuth(tame_oauth::Error::Io(e), _) => e,
@@ -191,7 +263,7 @@ impl From<RequestError> for io::Error {
                     _ => Self::new(io::ErrorKind::InvalidInput, fmt),
                 }
             }
-            RequestError::OAuth(tame_oauth::Error::AuthError(e), msg) => Self::new(
+            RequestError::OAuth(tame_oauth::Error::Auth(e), msg) => Self::new(
                 io::ErrorKind::PermissionDenied,
                 format!("authorization failed: {}: {}", msg, e),
             ),
@@ -202,6 +274,10 @@ impl From<RequestError> for io::Error {
             RequestError::Gcs(e) => Self::new(
                 io::ErrorKind::InvalidInput,
                 format!("invalid GCS request: {}", e),
+            ),
+            RequestError::InvalidHeaderValue(e, msg) => Self::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid HTTP header value: {}: {}", msg, e),
             ),
             RequestError::InvalidEndpoint(e) => Self::new(
                 io::ErrorKind::InvalidInput,
@@ -222,9 +298,11 @@ impl RetryError for RequestError {
                     || e.is_body_write_aborted()
             }
             // See https://cloud.google.com/storage/docs/exponential-backoff.
-            Self::OAuth(tame_oauth::Error::HttpStatus(StatusCode::TOO_MANY_REQUESTS), _) => true,
-            Self::OAuth(tame_oauth::Error::HttpStatus(StatusCode::REQUEST_TIMEOUT), _) => true,
-            Self::OAuth(tame_oauth::Error::HttpStatus(status), _) => status.is_server_error(),
+            Self::OAuth(tame_oauth::Error::HttpStatus(status), _) => {
+                status.as_u16() == StatusCode::TOO_MANY_REQUESTS.as_u16()
+                    || status.as_u16() == StatusCode::REQUEST_TIMEOUT.as_u16()
+                    || status.is_server_error()
+            }
             // Consider everything else not retryable.
             _ => false,
         }
@@ -244,7 +322,7 @@ impl GcsStorage {
     pub fn new(config: Config) -> io::Result<GcsStorage> {
         let svc_access = if let Some(si) = &config.svc_info {
             Some(
-                ServiceAccountAccess::new(si.clone())
+                ServiceAccountProvider::new(si.clone())
                     .or_invalid_input("invalid credentials_blob")?,
             )
         } else {
@@ -270,7 +348,7 @@ impl GcsStorage {
         &self,
         req: &mut Request<Body>,
         scope: tame_gcs::Scopes,
-        svc_access: Arc<ServiceAccountAccess>,
+        svc_access: Arc<ServiceAccountProvider>,
     ) -> Result<(), RequestError> {
         let token_or_request = svc_access
             .get_token(&[scope])
@@ -284,7 +362,7 @@ impl GcsStorage {
             } => {
                 let res = self
                     .client
-                    .request(request.map(From::from))
+                    .request(to_hyper_request(request)?)
                     .await
                     .map_err(|e| RequestError::Hyper(e, "set auth request".to_owned()))?;
                 if !res.status().is_success() {
@@ -298,16 +376,16 @@ impl GcsStorage {
                     .await
                     .map_err(|e| RequestError::Hyper(e, "set auth body".to_owned()))?;
                 svc_access
-                    .parse_token_response(scope_hash, Response::from_parts(parts, body))
+                    .parse_token_response(scope_hash, to_oauth_response(parts, body)?)
                     .map_err(|e| RequestError::OAuth(e, "set auth parse token".to_string()))?
             }
         };
-        req.headers_mut().insert(
-            http::header::AUTHORIZATION,
-            token
-                .try_into()
-                .map_err(|e| RequestError::OAuth(e, "set auth add auth header".to_string()))?,
-        );
+        let auth_header = token
+            .try_into()
+            .map_err(|e| RequestError::OAuth(e, "set auth add auth header".to_string()))
+            .and_then(|value| to_hyper_header_value(value, "set auth add auth header"))?;
+        req.headers_mut()
+            .insert(http::header::AUTHORIZATION, auth_header);
 
         Ok(())
     }
@@ -373,10 +451,7 @@ impl GcsStorage {
                 .and_then(|response| async {
                     if response.status().is_success() {
                         Ok(response.into_body().map_err(|e| {
-                            io::Error::new(
-                                io::ErrorKind::Other,
-                                format!("download from GCS error: {}", e),
-                            )
+                            io::Error::other(format!("download from GCS error: {}", e))
                         }))
                     } else {
                         Err(status_code_error(

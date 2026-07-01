@@ -60,6 +60,7 @@ criterion = "0.3"
 engine_rocks = { workspace = true }
 engine_traits = { workspace = true }
 kvengine = { workspace = true, features = ["testexport"] }
+matches = { workspace = true }
 test_cloud_server = { workspace = true, features = ["testexport"] }
 test_pd_client = { workspace = true }
 test_raftstore = { workspace = true }

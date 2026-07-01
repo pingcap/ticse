@@ -88,9 +88,11 @@ impl TinyMeta {
     pub fn marshal(&self) -> Result<Vec<u8>> {
         let include_segment_offsets = self.segment_offsets.is_some();
         let segment_offsets_len = self.segment_offsets.as_ref().map_or(0, Vec::len);
-        let flag = include_segment_offsets
-            .then_some(TinyMetaFlags::SEGMENT_OFFSETS)
-            .unwrap_or_default();
+        let flag = if include_segment_offsets {
+            TinyMetaFlags::SEGMENT_OFFSETS
+        } else {
+            Default::default()
+        };
 
         // file_id + flag + footer_and_properties.len + footer_and_properties +
         // [segment_offsets.len + segment_offsets]
@@ -637,10 +639,10 @@ pub struct MetaPackScheduler {
 
 impl MetaPackScheduler {
     pub fn try_pack(&self, meta: TinyMeta) {
-        if let Err(err) = self.tx.try_send(MetaPackTask::Pack(meta))
-            && !err.is_disconnected()
-        {
-            warn!("MetaPacker pack request dropped: {:?}", err);
+        if let Err(err) = self.tx.try_send(MetaPackTask::Pack(meta)) {
+            if !err.is_disconnected() {
+                warn!("MetaPacker pack request dropped: {:?}", err);
+            }
         }
     }
 }

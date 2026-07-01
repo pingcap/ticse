@@ -22,12 +22,11 @@ use fail::fail_point;
 use file_system::IoType;
 use futures::future::try_join_all;
 use http::StatusCode;
-use hyper::Client;
 use itertools::{Either, Itertools};
 use kvenginepb::{self as pb, ColumnarCreate, fts::TableIndexId};
 use pb::{BlobCreate, TableCreate, VectorIndexFile};
 use protobuf::Message;
-use security::SecurityManager;
+use security::{HttpClientOptions, SecurityManager};
 use slog_global::{error, warn};
 use table::{
     columnar::{ColumnarFile, ColumnarTableReader},
@@ -170,7 +169,7 @@ impl CompactionClient {
     ) -> Self {
         let remote_compactors = RemoteCompactors::new(remote_url);
         let client = security_mgr
-            .http_client(Client::builder().pool_max_idle_per_host(0).clone())
+            .http_client_with_options(HttpClientOptions::default().pool_max_idle_per_host(0))
             .unwrap();
         Self {
             dfs,
@@ -330,7 +329,8 @@ impl CompactionClient {
                         if delay.is_ok() {
                             if matches!(e, RemoteCompactorIsBusy(_)) {
                                 remote_compactor = self.get_remote_compactor();
-                            } else if !remote_compactor.permanent && bo.current_attempts() % 3 == 0
+                            } else if !remote_compactor.permanent
+                                && bo.current_attempts().is_multiple_of(3)
                             {
                                 self.delete_remote_compactor(&remote_compactor);
                                 remote_compactor = self.get_remote_compactor();
@@ -7193,10 +7193,13 @@ async fn build_vector_index_file(
 ) -> Result<VectorIndexFile> {
     let buf = vec_builder.build()?;
     let file_id = id_allocator.alloc_id().await?;
-    let fs = &ctx.dfs;
-    let _enter = fs.get_runtime().enter();
-    fs.create(file_id, buf.into(), opts.with_type(FileType::VectorIndex))
-        .await?;
+    let fs = ctx.dfs.clone();
+    let opts = opts.with_type(FileType::VectorIndex);
+    let runtime = fs.get_runtime().handle().clone();
+    runtime
+        .spawn(async move { fs.create(file_id, buf.into(), opts).await })
+        .await
+        .map_err(|err| Error::Other(Box::new(err)))??;
     let vec_idx_file = new_vector_index_file_pb(
         file_id,
         update_vec_idx.snap_version,

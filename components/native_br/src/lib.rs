@@ -1,6 +1,5 @@
 // Copyright 2023 PingCAP, Inc.
 
-#![feature(let_chains)]
 #[macro_use]
 extern crate serde_derive;
 
