@@ -905,7 +905,15 @@ impl StatusServer {
                     }
                 }
                 let start = Instant::now_coarse();
-                let snap_access = shard.new_snap_access();
+                let snap_access = match shard.new_snap_access_checked() {
+                    Ok(snap_access) => snap_access,
+                    Err(err) => {
+                        return Ok(make_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            err.to_string(),
+                        ));
+                    }
+                };
                 let outer_start = if query_pairs.contains_key("start_key") {
                     match hex::decode(query_pairs.get("start_key").unwrap().to_string()) {
                         Ok(v) => std::cmp::max(v.into(), shard.outer_start.clone()),

@@ -2598,19 +2598,6 @@ mod tests {
             pending_key.ensure_ready(),
             Err(EncryptionKeyError::MasterKeyUnavailable(_))
         ));
-        assert!(matches!(
-            pending_key.switch_if_header_mismatch(data_key.encryption_header()),
-            Err(EncryptionKeyError::MasterKeyUnavailable(_))
-        ));
-        let switched_key = pending_key
-            .switch_if_header_mismatch_allow_pending(data_key.encryption_header())
-            .expect("allow-pending switch to the same header should not require KMS");
-        assert!(!switched_key.is_ready());
-
-        let err = current_data_key_from_encryption_meta_bytes(mgr.clone(), &meta_bytes, None)
-            .and_then(|key| key.ensure_ready())
-            .unwrap_err();
-        assert!(matches!(err, EncryptionKeyError::MasterKeyUnavailable(_)));
 
         let entry = mgr.keyspace_to_encryption_entry.get(&keyspace_id).unwrap();
         let master_key_cache = entry

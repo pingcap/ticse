@@ -187,9 +187,19 @@ impl SnapAccess {
         ctx: &SnapCtx,
         change_set: pb::ChangeSet,
         mem_tbls: Vec<CfTable>,
+        encryption_key: Option<EncryptionKey>,
     ) -> Result<Self> {
-        let core =
-            Arc::new(SnapAccessCore::from_change_set(tag, ctx, change_set, mem_tbls, true).await?);
+        let core = Arc::new(
+            SnapAccessCore::from_change_set_with_encryption_key(
+                tag,
+                ctx,
+                change_set,
+                mem_tbls,
+                true,
+                encryption_key,
+            )
+            .await?,
+        );
         Ok(Self { core })
     }
 
@@ -228,7 +238,16 @@ impl SnapAccess {
             ctx.encryption_key_manager.clone(),
             &ctx.master_key,
             ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
-        );
+        )
+        .map(|key| {
+            key.ensure_ready().map_err(|err| {
+                Error::RemoteRead(format!(
+                    "[CMEK] KMS key is unavailable for remote snapshot {}; reject read before accessing encrypted data: {}",
+                    tag, err
+                ))
+            })
+        })
+        .transpose()?;
 
         let shard_id = change_set.shard_id;
         let shard_ver = change_set.shard_ver;
@@ -237,10 +256,12 @@ impl SnapAccess {
             shard_ver,
             mem_table_data,
             &ctx.txn_chunk_manager,
-            encryption_key,
+            encryption_key.clone(),
         )
         .await?;
-        let snap = Self::from_change_set_and_memtable_data(tag, ctx, change_set, mem_tbls).await?;
+        let snap =
+            Self::from_change_set_and_memtable_data(tag, ctx, change_set, mem_tbls, encryption_key)
+                .await?;
         Ok((snap, mem_limiter_guard))
     }
 
@@ -429,8 +450,38 @@ impl SnapAccessCore {
         mem_tbls: Vec<CfTable>,
         write_cf_only: bool,
     ) -> Result<Self> {
-        let shard = Shard::from_change_set(tag, ctx, change_set, mem_tbls, write_cf_only).await?;
+        Self::from_change_set_with_encryption_key(
+            tag,
+            ctx,
+            change_set,
+            mem_tbls,
+            write_cf_only,
+            None,
+        )
+        .await
+    }
+
+    async fn from_change_set_with_encryption_key(
+        tag: &str,
+        ctx: &SnapCtx,
+        change_set: pb::ChangeSet,
+        mem_tbls: Vec<CfTable>,
+        write_cf_only: bool,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<Self> {
+        let shard = Shard::from_change_set_with_encryption_key(
+            tag,
+            ctx,
+            change_set,
+            mem_tbls,
+            write_cf_only,
+            encryption_key.clone(),
+        )
+        .await?;
         let mut ret = Self::new(&shard);
+        if let Some(encryption_key) = encryption_key {
+            ret.encryption_key = Some(encryption_key);
+        }
         ret.fts_delta_cache = ctx.fts_delta_cache.clone();
         Ok(ret)
     }

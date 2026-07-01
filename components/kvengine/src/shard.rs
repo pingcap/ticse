@@ -446,8 +446,27 @@ impl Shard {
         tag: &str,
         ctx: &SnapCtx,
         change_set: pb::ChangeSet,
+        mem_tbls: Vec<CfTable>,
+        write_cf_only: bool,
+    ) -> Result<Self> {
+        Self::from_change_set_with_encryption_key(
+            tag,
+            ctx,
+            change_set,
+            mem_tbls,
+            write_cf_only,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn from_change_set_with_encryption_key(
+        tag: &str,
+        ctx: &SnapCtx,
+        change_set: pb::ChangeSet,
         mut mem_tbls: Vec<CfTable>,
         write_cf_only: bool,
+        encryption_key_override: Option<EncryptionKey>,
     ) -> Result<Self> {
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();
@@ -461,12 +480,14 @@ impl Shard {
             if !write_cf_only {
                 lock_txn_file_refs = collect_snap_lock_txn_file_refs(snap);
             }
-            encryption_key_from_shard_properties(
-                snap.get_properties(),
-                ctx.encryption_key_manager.clone(),
-                &ctx.master_key,
-                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
-            )
+            encryption_key_override.or_else(|| {
+                encryption_key_from_shard_properties(
+                    snap.get_properties(),
+                    ctx.encryption_key_manager.clone(),
+                    &ctx.master_key,
+                    ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
+                )
+            })
         } else {
             None
         };
@@ -2242,8 +2263,29 @@ impl Shard {
         *guard = data
     }
 
+    /// Returns a snapshot whose encryption key is ready for decryption.
+    ///
+    /// This infallible API preserves legacy callsites, but it still fails
+    /// closed: if the shard holds a pending CMEK key that cannot be
+    /// resolved, it panics instead of allowing reads to silently return
+    /// incomplete data.
     pub fn new_snap_access(&self) -> SnapAccess {
+        self.ensure_encryption_key_ready().unwrap_or_else(|err| {
+            panic!(
+                "[CMEK] {} failed to create snapshot because KMS key is unavailable: {}",
+                self.tag(),
+                err
+            )
+        });
         SnapAccess::new(self)
+    }
+
+    /// Returns a snapshot, reporting encryption-key readiness failures.
+    ///
+    /// This is the fallible counterpart of [`Self::new_snap_access`].
+    pub fn new_snap_access_checked(&self) -> Result<SnapAccess> {
+        self.ensure_encryption_key_ready()?;
+        Ok(SnapAccess::new(self))
     }
 
     pub fn get_writable_mem_table_state(
@@ -2405,6 +2447,43 @@ impl Shard {
 
     pub fn set_encryption_key(&self, encryption_key: Option<EncryptionKey>) {
         *self.encryption_key.write().unwrap() = encryption_key;
+    }
+
+    /// Ensures the shard-held encryption key can decrypt data.
+    ///
+    /// If the key is pending because KMS was unavailable during metadata load,
+    /// this resolves it and replaces that exact pending holder with the ready
+    /// key. Concurrent metadata updates are not overwritten.
+    pub(crate) fn ensure_encryption_key_ready(&self) -> Result<()> {
+        loop {
+            let Some(encryption_key) = self.get_encryption_key() else {
+                return Ok(());
+            };
+            if encryption_key.is_ready() {
+                return Ok(());
+            }
+
+            let ready_key = encryption_key.ensure_ready().map_err(|err| {
+                Error::RemoteRead(format!(
+                    "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject read before accessing encrypted data: {}",
+                    self.range.keyspace_id,
+                    self.tag(),
+                    err
+                ))
+            })?;
+
+            let mut guard = self.encryption_key.write().unwrap();
+            let Some(current_key) = guard.as_ref() else {
+                return Ok(());
+            };
+            if current_key.is_ready() {
+                return Ok(());
+            }
+            if Arc::ptr_eq(&current_key.core, &encryption_key.core) {
+                *guard = Some(ready_key);
+                return Ok(());
+            }
+        }
     }
 
     pub fn is_encrypted(&self) -> bool {

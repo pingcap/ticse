@@ -2453,10 +2453,11 @@ impl Applier {
             true,  // include_region
         )
         .and_then(|_| {
-            ctx.engine
+            let shard = ctx
+                .engine
                 .get_shard(region_id)
-                .map(|s| s.new_snap_access())
-                .ok_or(Error::KvEngineError(kvengine::Error::ShardNotFound))
+                .ok_or(Error::KvEngineError(kvengine::Error::ShardNotFound))?;
+            shard.new_snap_access_checked().map_err(Error::from)
         }) {
             Ok(s) => ReadResponse {
                 response: Default::default(),

@@ -696,6 +696,20 @@ impl EngineCore {
         self.get_shard(id).map(|shard| shard.new_snap_access())
     }
 
+    /// Returns a checked snapshot for the specified shard version.
+    ///
+    /// The checked variant reports encryption-key readiness failures instead
+    /// of panicking, so production request paths can surface a normal error.
+    pub fn get_snap_access_checked(&self, id: u64, ver: u64) -> Result<Option<SnapAccess>> {
+        let Some(shard) = self.get_shard(id) else {
+            return Ok(None);
+        };
+        if shard.ver != ver {
+            return Ok(None);
+        }
+        Ok(Some(shard.new_snap_access_checked()?))
+    }
+
     pub fn get_shard(&self, id: u64) -> Option<Arc<Shard>> {
         let shards = self.shards.pin();
         shards.get(&id).cloned()
