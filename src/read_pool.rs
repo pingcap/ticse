@@ -8,7 +8,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -23,6 +23,7 @@ use pin_project::pin_project;
 use prometheus::{IntCounter, IntGauge};
 use thiserror::Error;
 use tikv_util::{
+    fairness::FairnessRecorder,
     sys::{SysQuota, cpu_time::ProcessStat, thread::ThreadBuildWrapper},
     time::Instant,
     worker::{Runnable, RunnableWithTimer, Scheduler, Worker},
@@ -61,6 +62,9 @@ pub enum ReadPool {
     },
     Yatp {
         pool: yatp::ThreadPool<TaskCell>,
+        fairness_recorder: Option<Arc<dyn FairnessRecorder<u32>>>,
+        fairness_use_wall_time: Arc<AtomicBool>,
+        fairness_slice_precharge_us: Arc<AtomicU64>,
         running_tasks: IntGauge,
         running_threads: IntGauge,
         max_tasks: Arc<AtomicUsize>,
@@ -89,12 +93,41 @@ pub trait ReadPoolTaskPollCpuRecorder: fmt::Debug + Send + Sync {
 pub struct ObserveReadPoolTaskFuture<F> {
     #[pin]
     delegate: F,
-    recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
+    keyspace_id: u32,
+    fairness_recorder: Option<Arc<dyn FairnessRecorder<u32>>>,
+    fairness_use_wall_time: bool,
+    fairness_slice_precharge_us: u64,
+    poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
 }
 
 impl<F> ObserveReadPoolTaskFuture<F> {
-    fn new(delegate: F, recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>) -> Self {
-        Self { delegate, recorder }
+    fn new(delegate: F, keyspace_id: u32) -> Self {
+        Self {
+            delegate,
+            keyspace_id,
+            fairness_recorder: None,
+            fairness_use_wall_time: false,
+            fairness_slice_precharge_us: 0,
+            poll_cpu_recorder: None,
+        }
+    }
+
+    fn set_fairness_recorder(
+        &mut self,
+        fairness_recorder: Option<Arc<dyn FairnessRecorder<u32>>>,
+        use_wall_time: bool,
+        slice_precharge_us: u64,
+    ) {
+        self.fairness_recorder = fairness_recorder;
+        self.fairness_use_wall_time = use_wall_time;
+        self.fairness_slice_precharge_us = slice_precharge_us;
+    }
+
+    fn set_poll_cpu_recorder(
+        &mut self,
+        poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
+    ) {
+        self.poll_cpu_recorder = poll_cpu_recorder
     }
 }
 
@@ -103,10 +136,32 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        let timer = this.recorder.as_ref().map(|_| ThreadTime::now());
+        if this.fairness_recorder.is_none() && this.poll_cpu_recorder.is_none() {
+            return this.delegate.poll(cx);
+        }
+        let keyspace_id = *this.keyspace_id;
+        let fairness_use_wall_time = *this.fairness_use_wall_time;
+        let fairness_slice_precharge_us = *this.fairness_slice_precharge_us;
+        let cpu_timer = ThreadTime::now();
+        let wall_timer = Instant::now();
+        if fairness_slice_precharge_us > 0 {
+            if let Some(recorder) = this.fairness_recorder.as_ref() {
+                recorder.increase_vt(keyspace_id, fairness_slice_precharge_us);
+            }
+        }
         let res = this.delegate.poll(cx);
-        if let (Some(timer), Some(recorder)) = (timer, this.recorder.as_ref()) {
-            recorder.observe_poll_cpu_time(timer.elapsed());
+        let cpu_time = cpu_timer.elapsed();
+        let wall_time = wall_timer.saturating_elapsed();
+        if let Some(recorder) = this.poll_cpu_recorder.as_ref() {
+            recorder.observe_poll_cpu_time(cpu_time);
+        }
+        if let Some(recorder) = this.fairness_recorder.as_ref() {
+            let used_us = if fairness_use_wall_time {
+                wall_time.as_micros()
+            } else {
+                cpu_time.as_micros()
+            } as u64;
+            recorder.increase_vt(keyspace_id, used_us);
         }
         res
     }
@@ -115,7 +170,7 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
 #[pin_project::pinned_drop]
 impl<F> PinnedDrop for ObserveReadPoolTaskFuture<F> {
     fn drop(self: Pin<&mut Self>) {
-        if let Some(recorder) = &self.project().recorder {
+        if let Some(recorder) = &self.project().poll_cpu_recorder {
             recorder.finish();
         }
     }
@@ -135,12 +190,18 @@ impl ReadPool {
             },
             ReadPool::Yatp {
                 pool,
+                fairness_recorder,
+                fairness_use_wall_time,
+                fairness_slice_precharge_us,
                 running_tasks,
                 running_threads,
                 max_tasks,
                 pool_size,
             } => ReadPoolHandle::Yatp {
                 remote: pool.remote().clone(),
+                fairness_recorder: fairness_recorder.clone(),
+                fairness_use_wall_time: fairness_use_wall_time.clone(),
+                fairness_slice_precharge_us: fairness_slice_precharge_us.clone(),
                 running_tasks: running_tasks.clone(),
                 running_threads: running_threads.clone(),
                 max_tasks: max_tasks.clone(),
@@ -182,6 +243,9 @@ pub enum ReadPoolHandle {
     },
     Yatp {
         remote: Remote<TaskCell>,
+        fairness_recorder: Option<Arc<dyn FairnessRecorder<u32>>>,
+        fairness_use_wall_time: Arc<AtomicBool>,
+        fairness_slice_precharge_us: Arc<AtomicU64>,
         running_tasks: IntGauge,
         running_threads: IntGauge,
         max_tasks: Arc<AtomicUsize>,
@@ -198,38 +262,48 @@ pub enum ReadPoolHandle {
 }
 
 impl ReadPoolHandle {
-    pub fn spawn<F>(&self, f: F, priority: CommandPri, task_id: u64) -> Result<(), ReadPoolError>
+    pub fn spawn<F>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        keyspace_id: u32,
+        task_id: u64,
+    ) -> Result<(), ReadPoolError>
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.spawn_inner(f, priority, task_id)
+        self.spawn_inner(f, priority, keyspace_id, task_id, None)
     }
 
     pub fn spawn_with_poll_cpu_recorder<F>(
         &self,
         f: F,
         priority: CommandPri,
+        keyspace_id: u32,
         task_id: u64,
         poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
     ) -> Result<(), ReadPoolError>
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        if let Some(recorder) = poll_cpu_recorder {
-            self.spawn_inner(
-                ObserveReadPoolTaskFuture::new(f, Some(recorder)),
-                priority,
-                task_id,
-            )
-        } else {
-            self.spawn_inner(f, priority, task_id)
-        }
+        self.spawn_inner(f, priority, keyspace_id, task_id, poll_cpu_recorder)
     }
 
-    fn spawn_inner<F>(&self, f: F, priority: CommandPri, task_id: u64) -> Result<(), ReadPoolError>
+    fn spawn_inner<F>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        keyspace_id: u32,
+        task_id: u64,
+        poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
+    ) -> Result<(), ReadPoolError>
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        let mut f = ObserveReadPoolTaskFuture::new(f, keyspace_id);
+        if poll_cpu_recorder.is_some() {
+            f.set_poll_cpu_recorder(poll_cpu_recorder)
+        }
         match self {
             ReadPoolHandle::FuturePools {
                 read_pool_high,
@@ -246,6 +320,9 @@ impl ReadPoolHandle {
             }
             ReadPoolHandle::Yatp {
                 remote,
+                fairness_recorder,
+                fairness_use_wall_time,
+                fairness_slice_precharge_us,
                 running_tasks,
                 max_tasks,
                 ..
@@ -267,7 +344,15 @@ impl ReadPoolHandle {
                     CommandPri::Normal => None,
                     CommandPri::Low => Some(2),
                 };
-                let extras = Extras::new_multilevel(task_id, fixed_level);
+                let mut extras = Extras::new_multilevel(task_id, fixed_level);
+                yatp_pool::set_task_keyspace_id(&mut extras, keyspace_id);
+                if fairness_recorder.is_some() {
+                    f.set_fairness_recorder(
+                        fairness_recorder.clone(),
+                        fairness_use_wall_time.load(Ordering::Relaxed),
+                        fairness_slice_precharge_us.load(Ordering::Relaxed),
+                    );
+                }
                 let task_cell = TaskCell::new(
                     TrackedFuture::new(async move {
                         f.await;
@@ -312,19 +397,21 @@ impl ReadPoolHandle {
         &self,
         f: F,
         priority: CommandPri,
+        keyspace_id: u32,
         task_id: u64,
     ) -> impl Future<Output = Result<T, ReadPoolError>>
     where
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        self.spawn_handle_with_poll_cpu_recorder(f, priority, task_id, None)
+        self.spawn_handle_with_poll_cpu_recorder(f, priority, keyspace_id, task_id, None)
     }
 
     pub fn spawn_handle_with_poll_cpu_recorder<F, T>(
         &self,
         f: F,
         priority: CommandPri,
+        keyspace_id: u32,
         task_id: u64,
         poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
     ) -> impl Future<Output = Result<T, ReadPoolError>>
@@ -339,6 +426,7 @@ impl ReadPoolHandle {
                 let _ = tx.send(res);
             },
             priority,
+            keyspace_id,
             task_id,
             poll_cpu_recorder,
         );
@@ -413,6 +501,26 @@ impl ReadPoolHandle {
             }
         }
     }
+
+    fn set_fairness_use_wall_time(&self, use_wall_time: bool) {
+        if let ReadPoolHandle::Yatp {
+            fairness_use_wall_time,
+            ..
+        } = self
+        {
+            fairness_use_wall_time.store(use_wall_time, Ordering::Relaxed);
+        }
+    }
+
+    fn set_fairness_slice_precharge_us(&self, slice_precharge_us: u64) {
+        if let ReadPoolHandle::Yatp {
+            fairness_slice_precharge_us,
+            ..
+        } = self
+        {
+            fairness_slice_precharge_us.store(slice_precharge_us, Ordering::Relaxed);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -457,7 +565,7 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
     let unified_read_pool_name = get_unified_read_pool_name();
     let mut builder = YatpPoolBuilder::new(ReporterTicker { reporter });
     let raftkv = Arc::new(Mutex::new(engine));
-    let pool = builder
+    builder
         .name_prefix(&unified_read_pool_name)
         .stack_size(config.stack_size.0 as usize)
         .thread_count(
@@ -475,13 +583,24 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
         })
         .before_stop(|| unsafe {
             destroy_tls_engine::<E>();
-        })
-        .build_multi_level_pool();
+        });
+
+    let (pool, fairness_recorder) = if config.keyspace_fairness.enabled {
+        let (pool, recorder) = builder.build_keyspace_fair_pool();
+        (pool, Some(recorder))
+    } else {
+        (builder.build_multi_level_pool(), None)
+    };
     let max_tasks = config
         .max_tasks_per_worker
         .saturating_mul(config.max_thread_count);
     ReadPool::Yatp {
         pool,
+        fairness_recorder,
+        fairness_use_wall_time: Arc::new(AtomicBool::new(config.keyspace_fairness.use_wall_time)),
+        fairness_slice_precharge_us: Arc::new(AtomicU64::new(
+            config.keyspace_fairness.slice_precharge_us,
+        )),
         running_tasks: UNIFIED_READ_POOL_RUNNING_TASKS
             .with_label_values(&[&unified_read_pool_name]),
         running_threads: UNIFIED_READ_POOL_RUNNING_THREADS
@@ -667,6 +786,12 @@ impl Runnable for ReadPoolConfigRunner {
                     self.cur_thread_count = self.core_thread_count;
                 }
             }
+            Task::KeyspaceFairnessUseWallTime(s) => {
+                self.handle.set_fairness_use_wall_time(s);
+            }
+            Task::KeyspaceFairnessSlicePrechargeUs(s) => {
+                self.handle.set_fairness_slice_precharge_us(s);
+            }
         }
     }
 }
@@ -748,6 +873,8 @@ impl ReadPoolConfigRunner {
 enum Task {
     PoolSize(usize),
     AutoAdjust(bool),
+    KeyspaceFairnessUseWallTime(bool),
+    KeyspaceFairnessSlicePrechargeUs(u64),
 }
 
 impl std::fmt::Display for Task {
@@ -755,6 +882,12 @@ impl std::fmt::Display for Task {
         match self {
             Task::PoolSize(s) => write!(f, "PoolSize({})", *s),
             Task::AutoAdjust(s) => write!(f, "AutoAdjust({})", *s),
+            Task::KeyspaceFairnessUseWallTime(s) => {
+                write!(f, "KeyspaceFairnessUseWallTime({})", *s)
+            }
+            Task::KeyspaceFairnessSlicePrechargeUs(s) => {
+                write!(f, "KeyspaceFairnessSlicePrechargeUs({})", *s)
+            }
         }
     }
 }
@@ -804,6 +937,20 @@ impl ConfigManager for ReadPoolConfigManager {
             }
             if let Some(ConfigValue::Bool(b)) = unified.get("auto_adjust_pool_size") {
                 self.scheduler.schedule(Task::AutoAdjust(*b))?;
+            }
+            if let Some(ConfigValue::Module(keyspace_fairness)) = unified.get("keyspace_fairness") {
+                if let Some(ConfigValue::Bool(use_wall_time)) =
+                    keyspace_fairness.get("use_wall_time")
+                {
+                    self.scheduler
+                        .schedule(Task::KeyspaceFairnessUseWallTime(*use_wall_time))?;
+                }
+                if let Some(ConfigValue::U64(slice_precharge_us)) =
+                    keyspace_fairness.get("slice_precharge_us")
+                {
+                    self.scheduler
+                        .schedule(Task::KeyspaceFairnessSlicePrechargeUs(*slice_precharge_us))?;
+                }
             }
         }
         info!(
@@ -950,13 +1097,15 @@ fn try_tick_reporter_ticker_if_due() {
 mod tests {
     use std::{
         sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicU64, AtomicUsize, Ordering},
+            mpsc,
         },
         thread,
         time::{Duration, Instant},
     };
 
+    use api_version::api_v2::DEFAULT_KEYSPACE_ID;
     use futures::{channel::oneshot, executor::block_on};
     use kvproto::{kvrpcpb::KeyRange, metapb::Peer, pdpb::QueryKind};
     use raftstore::store::{ReadStats, WriteStats};
@@ -1005,6 +1154,63 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct TestFairnessRecorder {
+        charges: Mutex<Vec<(u32, u64)>>,
+    }
+
+    impl FairnessRecorder<u32> for TestFairnessRecorder {
+        fn increase_vt(&self, keyspace_id: u32, vt: u64) {
+            self.charges.lock().unwrap().push((keyspace_id, vt));
+        }
+    }
+
+    impl TestFairnessRecorder {
+        fn total_vt(&self) -> u64 {
+            self.charges.lock().unwrap().iter().map(|(_, vt)| *vt).sum()
+        }
+
+        fn charges(&self) -> Vec<(u32, u64)> {
+            self.charges.lock().unwrap().clone()
+        }
+    }
+
+    fn keyspace_fairness_yatp_config() -> UnifiedReadPoolConfig {
+        UnifiedReadPoolConfig {
+            min_thread_count: 1,
+            max_thread_count: 1,
+            max_tasks_per_worker: 10,
+            use_tokio: false,
+            keyspace_fairness: crate::config::FairnessConfig {
+                enabled: true,
+                use_wall_time: false,
+                slice_precharge_us: 0,
+            },
+            ..Default::default()
+        }
+    }
+
+    fn yatp_fairness_recorder(handle: &ReadPoolHandle) -> Arc<dyn FairnessRecorder<u32>> {
+        match handle {
+            ReadPoolHandle::Yatp {
+                fairness_recorder: Some(fairness_recorder),
+                ..
+            } => fairness_recorder.clone(),
+            _ => unreachable!(),
+        }
+    }
+
+    fn wait_until(timeout: Duration, cond: impl Fn() -> bool) {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            if cond() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(cond());
+    }
+
     #[test]
     fn test_read_pool_task_poll_cpu_recorder_observes_and_finishes_once() {
         let recorder = Arc::new(TestPollCpuRecorder {
@@ -1012,19 +1218,299 @@ mod tests {
             finishes: AtomicUsize::new(0),
         });
         let recorder_trait = recorder.clone() as Arc<dyn ReadPoolTaskPollCpuRecorder>;
-
-        block_on(ObserveReadPoolTaskFuture::new(
+        let mut f = ObserveReadPoolTaskFuture::new(
             async {
                 let start = ThreadTime::now();
                 while start.elapsed() < Duration::from_millis(5) {
                     std::hint::black_box(());
                 }
             },
-            Some(recorder_trait),
-        ));
+            0,
+        );
+        f.set_poll_cpu_recorder(Some(recorder_trait));
+        block_on(f);
 
         assert!(recorder.observed_nanos.load(Ordering::SeqCst) > 0);
         assert_eq!(recorder.finishes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_read_pool_task_fairness_recorder_observes_precharge_and_cpu_time() {
+        const KEYSPACE_ID: u32 = 42;
+        const SLICE_PRECHARGE_US: u64 = 7;
+        let fairness_recorder = Arc::new(TestFairnessRecorder::default());
+        let poll_cpu_recorder = Arc::new(TestPollCpuRecorder {
+            observed_nanos: AtomicU64::new(0),
+            finishes: AtomicUsize::new(0),
+        });
+        let mut f = ObserveReadPoolTaskFuture::new(
+            async {
+                let start = ThreadTime::now();
+                while start.elapsed() < Duration::from_millis(5) {
+                    std::hint::black_box(());
+                }
+            },
+            KEYSPACE_ID,
+        );
+        f.set_fairness_recorder(
+            Some(fairness_recorder.clone() as Arc<dyn FairnessRecorder<u32>>),
+            false,
+            SLICE_PRECHARGE_US,
+        );
+        f.set_poll_cpu_recorder(Some(
+            poll_cpu_recorder.clone() as Arc<dyn ReadPoolTaskPollCpuRecorder>
+        ));
+
+        block_on(f);
+
+        let charges = fairness_recorder.charges();
+        assert!(
+            charges.contains(&(KEYSPACE_ID, SLICE_PRECHARGE_US)),
+            "{:?}",
+            charges
+        );
+        assert!(
+            charges.len() >= 2 && fairness_recorder.total_vt() > SLICE_PRECHARGE_US,
+            "{:?}",
+            charges
+        );
+        assert!(
+            charges
+                .iter()
+                .all(|(keyspace_id, _)| *keyspace_id == KEYSPACE_ID),
+            "{:?}",
+            charges
+        );
+        assert!(poll_cpu_recorder.observed_nanos.load(Ordering::SeqCst) > 0);
+        assert_eq!(poll_cpu_recorder.finishes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_read_pool_task_fairness_recorder_can_use_wall_time() {
+        const KEYSPACE_ID: u32 = 7;
+        const SLEEP_TIME: Duration = Duration::from_millis(20);
+
+        let wall_time_recorder = Arc::new(TestFairnessRecorder::default());
+        let mut f = ObserveReadPoolTaskFuture::new(
+            async {
+                std::thread::sleep(SLEEP_TIME);
+            },
+            KEYSPACE_ID,
+        );
+        f.set_fairness_recorder(
+            Some(wall_time_recorder.clone() as Arc<dyn FairnessRecorder<u32>>),
+            true,
+            0,
+        );
+        block_on(f);
+
+        let cpu_time_recorder = Arc::new(TestFairnessRecorder::default());
+        let mut f = ObserveReadPoolTaskFuture::new(
+            async {
+                std::thread::sleep(SLEEP_TIME);
+            },
+            KEYSPACE_ID,
+        );
+        f.set_fairness_recorder(
+            Some(cpu_time_recorder.clone() as Arc<dyn FairnessRecorder<u32>>),
+            false,
+            0,
+        );
+        block_on(f);
+
+        assert!(
+            wall_time_recorder.total_vt() >= 10_000,
+            "{}",
+            wall_time_recorder.total_vt()
+        );
+        assert!(
+            cpu_time_recorder.total_vt() < 10_000,
+            "{}",
+            cpu_time_recorder.total_vt()
+        );
+    }
+
+    #[test]
+    fn test_yatp_read_pool_builds_keyspace_fairness_recorder_from_config() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let config = UnifiedReadPoolConfig {
+            min_thread_count: 1,
+            max_thread_count: 1,
+            max_tasks_per_worker: 10,
+            use_tokio: false,
+            keyspace_fairness: crate::config::FairnessConfig {
+                enabled: false,
+                use_wall_time: false,
+                slice_precharge_us: 0,
+            },
+            ..Default::default()
+        };
+        match build_yatp_read_pool(&config, DummyReporter, engine) {
+            ReadPool::Yatp {
+                fairness_recorder,
+                fairness_use_wall_time,
+                fairness_slice_precharge_us,
+                ..
+            } => {
+                assert!(fairness_recorder.is_none());
+                assert!(!fairness_use_wall_time.load(Ordering::Relaxed));
+                assert_eq!(fairness_slice_precharge_us.load(Ordering::Relaxed), 0);
+            }
+            _ => unreachable!(),
+        }
+
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let config = UnifiedReadPoolConfig {
+            keyspace_fairness: crate::config::FairnessConfig {
+                enabled: true,
+                use_wall_time: true,
+                slice_precharge_us: 123,
+            },
+            ..config
+        };
+        match build_yatp_read_pool(&config, DummyReporter, engine) {
+            ReadPool::Yatp {
+                fairness_recorder,
+                fairness_use_wall_time,
+                fairness_slice_precharge_us,
+                ..
+            } => {
+                assert!(fairness_recorder.is_some());
+                assert!(fairness_use_wall_time.load(Ordering::Relaxed));
+                assert_eq!(fairness_slice_precharge_us.load(Ordering::Relaxed), 123);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn test_yatp_read_pool_keyspace_fairness_config_can_change_online() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let config = UnifiedReadPoolConfig {
+            keyspace_fairness: crate::config::FairnessConfig {
+                slice_precharge_us: 1,
+                ..keyspace_fairness_yatp_config().keyspace_fairness
+            },
+            ..keyspace_fairness_yatp_config()
+        };
+        let pool = build_yatp_read_pool(&config, DummyReporter, engine);
+        let handle = pool.handle();
+
+        handle.set_fairness_use_wall_time(true);
+        handle.set_fairness_slice_precharge_us(456);
+
+        match handle {
+            ReadPoolHandle::Yatp {
+                fairness_use_wall_time,
+                fairness_slice_precharge_us,
+                ..
+            } => {
+                assert!(fairness_use_wall_time.load(Ordering::Relaxed));
+                assert_eq!(fairness_slice_precharge_us.load(Ordering::Relaxed), 456);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn test_read_pool_config_manager_dispatches_keyspace_fairness_online_config() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let pool = build_yatp_read_pool(&keyspace_fairness_yatp_config(), DummyReporter, engine);
+        let handle = pool.handle();
+        let observed_handle = handle.clone();
+        let worker = Worker::new("test-read-pool-config-manager-keyspace-fairness");
+        let mut manager = ReadPoolConfigManager::new(handle, &worker, 1, false);
+
+        let mut keyspace_fairness = ConfigChange::default();
+        keyspace_fairness.insert("use_wall_time".to_owned(), ConfigValue::Bool(true));
+        keyspace_fairness.insert("slice_precharge_us".to_owned(), ConfigValue::U64(789));
+        let mut unified = ConfigChange::default();
+        unified.insert(
+            "keyspace_fairness".to_owned(),
+            ConfigValue::Module(keyspace_fairness),
+        );
+        let mut change = ConfigChange::default();
+        change.insert("unified".to_owned(), ConfigValue::Module(unified));
+
+        manager.dispatch(change).unwrap();
+
+        match observed_handle {
+            ReadPoolHandle::Yatp {
+                fairness_use_wall_time,
+                fairness_slice_precharge_us,
+                ..
+            } => wait_until(Duration::from_secs(5), || {
+                fairness_use_wall_time.load(Ordering::Relaxed)
+                    && fairness_slice_precharge_us.load(Ordering::Relaxed) == 789
+            }),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn test_yatp_read_pool_spawn_routes_task_by_keyspace_metadata() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let pool = build_yatp_read_pool(&keyspace_fairness_yatp_config(), DummyReporter, engine);
+        let handle = pool.handle();
+        let recorder = yatp_fairness_recorder(&handle);
+        let (warmup_tx, warmup_rx) = mpsc::channel();
+        handle
+            .spawn(
+                async move {
+                    warmup_tx.send(()).unwrap();
+                },
+                CommandPri::Normal,
+                1,
+                0,
+            )
+            .unwrap();
+        warmup_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        recorder.increase_vt(1, 1_000_000);
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (order_tx, order_rx) = mpsc::channel();
+
+        handle
+            .spawn(
+                async move {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                },
+                CommandPri::Normal,
+                1,
+                1,
+            )
+            .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let order_tx_1 = order_tx.clone();
+        handle
+            .spawn(
+                async move {
+                    order_tx_1.send(1).unwrap();
+                },
+                CommandPri::Normal,
+                1,
+                2,
+            )
+            .unwrap();
+        let order_tx_2 = order_tx.clone();
+        handle
+            .spawn(
+                async move {
+                    order_tx_2.send(2).unwrap();
+                },
+                CommandPri::Normal,
+                2,
+                3,
+            )
+            .unwrap();
+
+        release_tx.send(()).unwrap();
+
+        assert_eq!(order_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
+        assert_eq!(order_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
     }
 
     #[test]
@@ -1071,6 +1557,7 @@ mod tests {
                     completed.fetch_add(1, Ordering::SeqCst);
                 },
                 CommandPri::Normal,
+                DEFAULT_KEYSPACE_ID,
                 task_id as u64,
             );
             res.unwrap();
@@ -1136,6 +1623,7 @@ mod tests {
                     completed.fetch_add(1, Ordering::SeqCst);
                 },
                 CommandPri::Normal,
+                DEFAULT_KEYSPACE_ID,
                 task_id as u64,
             );
             res.unwrap();
@@ -1194,11 +1682,15 @@ mod tests {
         let (task4, _tx4) = gen_task();
         let (task5, _tx5) = gen_task();
 
-        handle.spawn(task1, CommandPri::Normal, 1).unwrap();
-        handle.spawn(task2, CommandPri::Normal, 2).unwrap();
+        handle
+            .spawn(task1, CommandPri::Normal, DEFAULT_KEYSPACE_ID, 1)
+            .unwrap();
+        handle
+            .spawn(task2, CommandPri::Normal, DEFAULT_KEYSPACE_ID, 2)
+            .unwrap();
 
         thread::sleep(Duration::from_millis(300));
-        match handle.spawn(task3, CommandPri::Normal, 3) {
+        match handle.spawn(task3, CommandPri::Normal, DEFAULT_KEYSPACE_ID, 3) {
             Err(ReadPoolError::UnifiedReadPoolFull) => {}
             _ => panic!("should return full error"),
         }
@@ -1206,10 +1698,12 @@ mod tests {
         handle.scale_pool_size(3);
         assert_eq!(handle.get_normal_pool_size(), 3);
 
-        handle.spawn(task4, CommandPri::Normal, 4).unwrap();
+        handle
+            .spawn(task4, CommandPri::Normal, DEFAULT_KEYSPACE_ID, 4)
+            .unwrap();
 
         thread::sleep(Duration::from_millis(300));
-        match handle.spawn(task5, CommandPri::Normal, 5) {
+        match handle.spawn(task5, CommandPri::Normal, DEFAULT_KEYSPACE_ID, 5) {
             Err(ReadPoolError::UnifiedReadPoolFull) => {}
             _ => panic!("should return full error"),
         }
@@ -1243,11 +1737,15 @@ mod tests {
         let (task4, _tx4) = gen_task();
         let (task5, _tx5) = gen_task();
 
-        handle.spawn(task1, CommandPri::Normal, 1).unwrap();
-        handle.spawn(task2, CommandPri::Normal, 2).unwrap();
+        handle
+            .spawn(task1, CommandPri::Normal, DEFAULT_KEYSPACE_ID, 1)
+            .unwrap();
+        handle
+            .spawn(task2, CommandPri::Normal, DEFAULT_KEYSPACE_ID, 2)
+            .unwrap();
 
         thread::sleep(Duration::from_millis(300));
-        match handle.spawn(task3, CommandPri::Normal, 3) {
+        match handle.spawn(task3, CommandPri::Normal, DEFAULT_KEYSPACE_ID, 3) {
             Err(ReadPoolError::UnifiedReadPoolFull) => {}
             _ => panic!("should return full error"),
         }
@@ -1259,10 +1757,12 @@ mod tests {
         handle.scale_pool_size(1);
         assert_eq!(handle.get_normal_pool_size(), 1);
 
-        handle.spawn(task4, CommandPri::Normal, 4).unwrap();
+        handle
+            .spawn(task4, CommandPri::Normal, DEFAULT_KEYSPACE_ID, 4)
+            .unwrap();
 
         thread::sleep(Duration::from_millis(300));
-        match handle.spawn(task5, CommandPri::Normal, 5) {
+        match handle.spawn(task5, CommandPri::Normal, DEFAULT_KEYSPACE_ID, 5) {
             Err(ReadPoolError::UnifiedReadPoolFull) => {}
             _ => panic!("should return full error"),
         }
