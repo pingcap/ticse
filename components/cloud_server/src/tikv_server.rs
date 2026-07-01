@@ -61,7 +61,9 @@ use pd_client::{
 };
 use prometheus::labels;
 use protobuf::Message;
-use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost, store::TxnExt};
+#[cfg(feature = "testexport")]
+use raftstore::store::TxnExt;
+use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost};
 use resource_control::{
     CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
     TotalCpuSubscriber, TransferLeaderLimiter, TransferLeaderSubscriber,
@@ -985,13 +987,20 @@ impl TikvServer {
         ReplicaReadLockChecker::new(self.concurrency_manager.clone())
             .register(self.coprocessor_host.as_mut().unwrap());
 
+        let storage_scheduler = storage.get_scheduler();
+        storage_scheduler.update_write_admission_config(&self.config.resource_control);
+        self.resource_controller.register_subscriber(
+            ResourceType::Write,
+            storage_scheduler.write_admission_subscriber(),
+        );
+
         cfg_controller.register(
             tikv::config::Module::Storage,
             Box::new(StorageConfigManager::new(
                 storage.get_engine(),
                 storage.get_concurrency_manager(),
                 self.io_rate_limiter.clone(),
-                storage.get_scheduler(),
+                storage_scheduler,
                 self.config.storage.use_separated_scheduler_pool,
             )),
         );
