@@ -3117,10 +3117,13 @@ pub mod v1x {
         loop {
             let (files, more, next_start_after) =
                 dfs.list(&start_key, Some("backup/"), None).await?;
-            for file in files {
-                if let Some(backup) = IncrementalBackupFile::try_from_full_path(&file.key) {
-                    last_backup = Some(backup);
-                }
+            if let Some(backup) = files
+                .into_iter()
+                .rev()
+                .filter_map(|file| IncrementalBackupFile::try_from_full_path(&file.key))
+                .next()
+            {
+                last_backup = Some(backup);
             }
 
             if !more {
