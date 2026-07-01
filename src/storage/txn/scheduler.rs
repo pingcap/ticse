@@ -2471,6 +2471,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                                 return;
                             }
                         };
+                        fail::fail_point!("txn::before_schedule_txn_file_cmd");
                         txn_file_cmd.incr_cmd_metric();
                         sched.schedule_command(Some(cid), txn_file_cmd, callback, prepared_latches);
                     }
