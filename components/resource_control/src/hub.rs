@@ -14,7 +14,7 @@ use tikv_util::info;
 
 use crate::{
     AtomicDuration, Config, GlobalInstantUsages, Metric, ResourceEvent, ResourceSubscriber,
-    ResourceType, ResourceUsage, Scope, TimeUnit, Usages,
+    ResourceType, ResourceUsage, Scope, TimeUnit, Usages, metrics::RESOURCE_CONTROL_TICKS_TOTAL,
 };
 
 #[async_trait::async_trait]
@@ -317,9 +317,7 @@ impl EventHub {
                     data.collect_metrics(metrics);
                     metrics.clear();
                 }
-                if self.get_debug() {
-                    info!("resource control event hub tick");
-                }
+                RESOURCE_CONTROL_TICKS_TOTAL.inc();
                 data.on_tick();
             }
             ResourceEvent::Stop => {
