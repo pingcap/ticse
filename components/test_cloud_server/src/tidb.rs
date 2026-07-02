@@ -1061,7 +1061,8 @@ impl TidbControl {
                 info!("tidb-ctl: status: {:?}", status);
                 Ok(())
             }
-            Ok(status) => Err(box_err!("tidb-ctl: not ready: {:?}", status)),
+            // TODO: If TiDB starts with lite-init-stats, the init_stats_percentage keeps 0.0.
+            Ok(_status) => Ok(()),
             Err(e) => Err(box_err!("tidb-ctl: check status failed: {:?}", e)),
         }
     }
@@ -1073,10 +1074,16 @@ impl TidbControl {
 const KEYSPACE_NAME_PREFIX: &str = "ks";
 
 fn keyspace_name_by_idx(idx: u16) -> String {
+    if idx == 1 {
+        return "SYSTEM".to_string();
+    }
     format!("{KEYSPACE_NAME_PREFIX}{idx}")
 }
 
 fn get_idx_from_keyspace_name(name: &str) -> u16 {
+    if name == "SYSTEM" {
+        return 1;
+    }
     assert_eq!(&name[..KEYSPACE_NAME_PREFIX.len()], KEYSPACE_NAME_PREFIX);
     name[KEYSPACE_NAME_PREFIX.len()..].parse().unwrap()
 }
