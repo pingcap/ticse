@@ -59,7 +59,10 @@ use crate::{
     },
     Iterator, LOCK_CF, WRITE_CF, dfs,
     dfs::FileType,
-    metrics::{ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TRIGGER_COUNTER},
+    metrics::{
+        ENGINE_COLUMNAR_MAJOR_COMPACTION_BYTES_TOTAL, ENGINE_COLUMNAR_MAJOR_COMPACTION_TOTAL,
+        ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TRIGGER_COUNTER,
+    },
     shard::DeletePrefixes,
     table::{
         BoundedDataSet, ChecksumType, DataBound, InnerKey, OwnedInnerKey, SnapVersion,
@@ -4436,9 +4439,13 @@ pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
             );
         }
         CompactionType::ColumnarMajor(columnar_major_compaction) => {
-            cs.set_columnar_compaction(
-                columnar_major_compact(ctx, columnar_major_compaction, &mut id_allocator).await?,
-            );
+            match columnar_major_compact(ctx, columnar_major_compaction, &mut id_allocator).await {
+                Ok(pb) => cs.set_columnar_compaction(pb),
+                Err(e) => {
+                    observe_columnar_major_failure();
+                    return Err(e);
+                }
+            }
         }
         CompactionType::VectorIndex(update_vec_idx) => {
             cs.set_update_vector_index(
@@ -4902,12 +4909,20 @@ async fn compact_destroy_range_for_columnar(
                 tx.clone(),
                 columnar_build_opts,
                 id_allocator,
+                None,
             )
             .await?;
         }
         if file_builder.num_tables() > 0 {
             cnt += 1;
-            persist_columnar_file(level, &mut file_builder, tx.clone(), ctx.dfs.clone(), opts);
+            persist_columnar_file(
+                level,
+                &mut file_builder,
+                tx.clone(),
+                ctx.dfs.clone(),
+                opts,
+                None,
+            );
         }
     }
     let mut errors = vec![];
@@ -5153,12 +5168,20 @@ async fn compact_truncate_ts_for_columnar(
                 tx.clone(),
                 columnar_build_opts,
                 id_allocator,
+                None,
             )
             .await?;
         }
         if file_builder.num_tables() > 0 {
             cnt += 1;
-            persist_columnar_file(level, &mut file_builder, tx.clone(), ctx.dfs.clone(), opts);
+            persist_columnar_file(
+                level,
+                &mut file_builder,
+                tx.clone(),
+                ctx.dfs.clone(),
+                opts,
+                None,
+            );
         }
     }
     let mut errors = vec![];
@@ -5456,12 +5479,20 @@ async fn compact_trim_over_bound_for_columnar(
                 tx.clone(),
                 columnar_build_opts,
                 id_allocator,
+                None,
             )
             .await?;
         }
         if file_builder.num_tables() > 0 {
             cnt += 1;
-            persist_columnar_file(level, &mut file_builder, tx.clone(), ctx.dfs.clone(), opts);
+            persist_columnar_file(
+                level,
+                &mut file_builder,
+                tx.clone(),
+                ctx.dfs.clone(),
+                opts,
+                None,
+            );
         }
     }
 
@@ -5568,15 +5599,59 @@ fn persist_blob_table(
     });
 }
 
+#[derive(Default)]
+struct ColumnarMajorCompactionStats {
+    input_kv_from_sst: u64,
+    input_kv_from_columnar: u64,
+    output_compressed_from_sst: u64,
+    output_compressed_from_columnar: u64,
+}
+
+fn observe_columnar_major_success(stats: &ColumnarMajorCompactionStats) {
+    if stats.input_kv_from_sst > 0 {
+        ENGINE_COLUMNAR_MAJOR_COMPACTION_BYTES_TOTAL
+            .with_label_values(&["input_kv", "sst"])
+            .inc_by(stats.input_kv_from_sst);
+    }
+    if stats.input_kv_from_columnar > 0 {
+        ENGINE_COLUMNAR_MAJOR_COMPACTION_BYTES_TOTAL
+            .with_label_values(&["input_kv", "columnar"])
+            .inc_by(stats.input_kv_from_columnar);
+    }
+    if stats.output_compressed_from_sst > 0 {
+        ENGINE_COLUMNAR_MAJOR_COMPACTION_BYTES_TOTAL
+            .with_label_values(&["output_compressed", "sst"])
+            .inc_by(stats.output_compressed_from_sst);
+    }
+    if stats.output_compressed_from_columnar > 0 {
+        ENGINE_COLUMNAR_MAJOR_COMPACTION_BYTES_TOTAL
+            .with_label_values(&["output_compressed", "columnar"])
+            .inc_by(stats.output_compressed_from_columnar);
+    }
+    ENGINE_COLUMNAR_MAJOR_COMPACTION_TOTAL
+        .with_label_values(&["success"])
+        .inc();
+}
+
+fn observe_columnar_major_failure() {
+    ENGINE_COLUMNAR_MAJOR_COMPACTION_TOTAL
+        .with_label_values(&["failure"])
+        .inc();
+}
+
 fn persist_columnar_file(
     target_lvl: u32,
     builder: &mut ColumnarFileBuilder,
     tx: mpsc::Sender<dfs::Result<pb::ColumnarCreate>>,
     fs: Arc<dyn dfs::Dfs>,
     opts: dfs::Options,
+    output_compressed_bytes: Option<&mut u64>,
 ) {
     let id = builder.file_id;
     let (buf, meta_offset) = builder.build();
+    if let Some(output_compressed_bytes) = output_compressed_bytes {
+        *output_compressed_bytes += buf.len() as u64;
+    }
     let columnar_create = new_columnar_create_pb(
         id,
         target_lvl,
@@ -6127,6 +6202,7 @@ async fn compact_table_for_columnar(
     tx: mpsc::Sender<dfs::Result<pb::ColumnarCreate>>,
     columnar_config: &ColumnarTableBuildOptions,
     id_allocator: &mut LocalIdAllocator,
+    mut output_compressed_bytes: Option<&mut u64>,
 ) -> Result<()> {
     let fs = &ctx.dfs;
     let opts = dfs::Options::default()
@@ -6150,7 +6226,14 @@ async fn compact_table_for_columnar(
         if estimated_size > columnar_config.max_columnar_table_size {
             file_builder.add_table(tbl_builder);
             *cnt += 1;
-            persist_columnar_file(target_lvl, file_builder, tx.clone(), fs.clone(), opts);
+            persist_columnar_file(
+                target_lvl,
+                file_builder,
+                tx.clone(),
+                fs.clone(),
+                opts,
+                output_compressed_bytes.as_deref_mut(),
+            );
             file_builder.reset(id_allocator.alloc_id().await?);
             tbl_builder = ColumnarTableBuilder::new(
                 schema.clone(),
@@ -6186,6 +6269,7 @@ async fn transform_for_columnar(
     snap_version: Option<SnapVersion>,
     columnar_config: &ColumnarTableBuildOptions,
     id_allocator: &mut LocalIdAllocator,
+    stats: &mut ColumnarMajorCompactionStats,
 ) -> Result<Vec<ColumnarCreate>> {
     let fs = &ctx.dfs;
     let opts = dfs::Options::default()
@@ -6230,12 +6314,20 @@ async fn transform_for_columnar(
             tx.clone(),
             columnar_config,
             id_allocator,
+            Some(&mut stats.output_compressed_from_sst),
         )
         .await?;
     }
     if file_builder.num_tables() > 0 {
         cnt += 1;
-        persist_columnar_file(target_lvl, &mut file_builder, tx, fs.clone(), opts);
+        persist_columnar_file(
+            target_lvl,
+            &mut file_builder,
+            tx,
+            fs.clone(),
+            opts,
+            Some(&mut stats.output_compressed_from_sst),
+        );
     }
     let mut errors = vec![];
     let mut columnar_creates = Vec::with_capacity(cnt);
@@ -6261,6 +6353,7 @@ async fn columnar_major_compact_for_add_tables(
     major_compaction: &ColumnarMajorCompaction,
     id_allocator: &mut LocalIdAllocator,
     schema_file: SchemaFile,
+    stats: &mut ColumnarMajorCompactionStats,
 ) -> Result<pb::TableChange> {
     let mut table_changes = pb::TableChange::new();
     let fs = &ctx.dfs;
@@ -6301,6 +6394,7 @@ async fn columnar_major_compact_for_add_tables(
     if tbls.is_empty() {
         return Ok(table_changes);
     }
+    stats.input_kv_from_sst = tbls.iter().map(|t| t.kv_size).sum();
     let snap_version = if major_compaction.target_level == 2 {
         None
     } else {
@@ -6321,6 +6415,7 @@ async fn columnar_major_compact_for_add_tables(
         snap_version,
         &major_compaction.columnar_config,
         id_allocator,
+        stats,
     )
     .await?;
     for columnar_create in columnar_creates {
@@ -6334,6 +6429,7 @@ async fn columnar_major_compact_for_clear_tables(
     major_compaction: &ColumnarMajorCompaction,
     id_allocator: &mut LocalIdAllocator,
     schema_file: SchemaFile,
+    stats: &mut ColumnarMajorCompactionStats,
 ) -> Result<pb::TableChange> {
     let mut table_changes = pb::TableChange::new();
     let fs = &ctx.dfs;
@@ -6371,6 +6467,7 @@ async fn columnar_major_compact_for_clear_tables(
 
         let file = columnar_files.remove(&file_id).unwrap();
         let columnar_table = ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone())?;
+        stats.input_kv_from_columnar += columnar_table.get_estimated_kv_size() as u64;
         let mut overlap_tables = schema_file
             .overlap_columnar_tables(columnar_table.get_smallest(), columnar_table.get_biggest());
         if overlap_tables.is_empty() {
@@ -6412,6 +6509,7 @@ async fn columnar_major_compact_for_clear_tables(
                 tx.clone(),
                 &major_compaction.columnar_config,
                 id_allocator,
+                Some(&mut stats.output_compressed_from_columnar),
             )
             .await?;
         }
@@ -6423,6 +6521,7 @@ async fn columnar_major_compact_for_clear_tables(
                 tx.clone(),
                 ctx.dfs.clone(),
                 opts,
+                Some(&mut stats.output_compressed_from_columnar),
             );
         }
     }
@@ -6449,6 +6548,7 @@ async fn columnar_major_compact(
     major_compaction: &ColumnarMajorCompaction,
     id_allocator: &mut LocalIdAllocator,
 ) -> Result<pb::ColumnarCompaction> {
+    let mut stats = ColumnarMajorCompactionStats::default();
     let mut ret = pb::ColumnarCompaction::new();
     ret.set_snap_version(major_compaction.snap_version.into_inner());
     ret.set_target_level(major_compaction.target_level);
@@ -6461,6 +6561,7 @@ async fn columnar_major_compact(
             tbl_delete.set_id(file_id);
             columnar_changes.mut_columnar_deletes().push(tbl_delete);
         }
+        observe_columnar_major_success(&stats);
         return Ok(ret);
     }
     // Set row l0s for filter the new flushed l0 tables during apply major
@@ -6493,19 +6594,25 @@ async fn columnar_major_compact(
             major_compaction,
             id_allocator,
             schema_file.clone(),
+            &mut stats,
         )
         .await?
     } else {
         pb::TableChange::new()
     };
-    let mut clear_table_changes = if !table_ids_to_clear.is_empty()
-        && !major_compaction.old_columnar_tables.is_empty()
-    {
-        columnar_major_compact_for_clear_tables(ctx, major_compaction, id_allocator, schema_file)
+    let mut clear_table_changes =
+        if !table_ids_to_clear.is_empty() && !major_compaction.old_columnar_tables.is_empty() {
+            columnar_major_compact_for_clear_tables(
+                ctx,
+                major_compaction,
+                id_allocator,
+                schema_file,
+                &mut stats,
+            )
             .await?
-    } else {
-        pb::TableChange::new()
-    };
+        } else {
+            pb::TableChange::new()
+        };
 
     let columnar_changes = ret.mut_columnar_change();
     columnar_changes.set_columnar_creates(add_table_changes.take_columnar_creates());
@@ -6518,6 +6625,7 @@ async fn columnar_major_compact(
         "{} columnar_major_compaction, tbl_changes: {:?}",
         tag, columnar_changes
     );
+    observe_columnar_major_success(&stats);
     Ok(ret)
 }
 
@@ -6626,12 +6734,13 @@ async fn convert_row_file_to_columnar_file(
             tx.clone(),
             &columnar_compaction.columnar_config,
             id_allocator,
+            None,
         )
         .await?;
     }
     if file_builder.num_tables() > 0 {
         cnt += 1;
-        persist_columnar_file(0, &mut file_builder, tx, ctx.dfs.clone(), opts);
+        persist_columnar_file(0, &mut file_builder, tx, ctx.dfs.clone(), opts, None);
     }
     let change = ret.mut_columnar_change();
     let mut errors = vec![];
@@ -6765,12 +6874,13 @@ async fn compact_columnar_l0_files(
             tx.clone(),
             &columnar_compaction.columnar_config,
             id_allocator,
+            None,
         )
         .await?;
     }
     if file_builder.num_tables() > 0 {
         cnt += 1;
-        persist_columnar_file(1, &mut file_builder, tx, ctx.dfs.clone(), opts);
+        persist_columnar_file(1, &mut file_builder, tx, ctx.dfs.clone(), opts, None);
     }
     let tbl_changes = ret.mut_columnar_change();
     let mut errors = vec![];
@@ -6924,12 +7034,13 @@ async fn compact_columnar_l1_files(
             tx.clone(),
             &columnar_compaction.columnar_config,
             id_allocator,
+            None,
         )
         .await?;
     }
     if file_builder.num_tables() > 0 {
         cnt += 1;
-        persist_columnar_file(2, &mut file_builder, tx, ctx.dfs.clone(), opts);
+        persist_columnar_file(2, &mut file_builder, tx, ctx.dfs.clone(), opts, None);
     }
     let tbl_changes = ret.mut_columnar_change();
     let mut errors = vec![];
@@ -7054,12 +7165,13 @@ async fn compact_all_columnar_files(
             tx.clone(),
             &columnar_compaction.columnar_config,
             id_allocator,
+            None,
         )
         .await?;
     }
     if file_builder.num_tables() > 0 {
         cnt += 1;
-        persist_columnar_file(2, &mut file_builder, tx, ctx.dfs.clone(), opts);
+        persist_columnar_file(2, &mut file_builder, tx, ctx.dfs.clone(), opts, None);
     }
 
     let tbl_changes = ret.mut_columnar_change();
