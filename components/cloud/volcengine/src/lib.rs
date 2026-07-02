@@ -107,7 +107,8 @@ enum VolcengineError {
 
 struct EndpointParts {
     request_url: String,
-    canonical_host: String,
+    // Used both as the literal `Host` header and as the canonical host in the
+    // signature, so the two always agree.
     host_header: String,
     path: String,
 }
@@ -353,7 +354,7 @@ fn build_signed_request(
         service,
         region,
         &x_date,
-        &endpoint.canonical_host,
+        &endpoint.host_header,
         &endpoint.path,
         query,
         content_type,
@@ -388,10 +389,12 @@ fn parse_endpoint(endpoint: &str, query: &str) -> Result<EndpointParts, Volcengi
     let host = url
         .host_str()
         .ok_or_else(|| VolcengineError::InvalidResponse("missing endpoint host".to_owned()))?;
-    let default_port = url.port_or_known_default();
+    // `Url::port()` is `None` when the port equals the scheme default (the
+    // parser normalizes it away), so any `Some` here is a non-default port
+    // that must be kept in the `Host` header.
     let host_header = match url.port() {
-        Some(port) if Some(port) != default_port => format!("{}:{}", host, port),
-        _ => host.to_owned(),
+        Some(port) => format!("{}:{}", host, port),
+        None => host.to_owned(),
     };
     let path = if url.path().is_empty() {
         "/".to_owned()
@@ -401,7 +404,6 @@ fn parse_endpoint(endpoint: &str, query: &str) -> Result<EndpointParts, Volcengi
     let request_url = format!("{}?{}", url.as_str(), query);
     Ok(EndpointParts {
         request_url,
-        canonical_host: host_header.clone(),
         host_header,
         path,
     })
@@ -565,7 +567,7 @@ mod tests {
 
     use super::{
         DecryptRequest, build_authorization, build_form_encoded, build_kms_endpoint,
-        build_sts_endpoint, build_sts_request,
+        build_sts_endpoint, build_sts_request, parse_endpoint,
     };
 
     #[test]
@@ -613,6 +615,9 @@ mod tests {
 
     #[test]
     fn test_build_authorization_signature() {
+        // Expected signatures are computed by an independent implementation of
+        // the Volcengine signing algorithm; they pin the exact algorithm, not
+        // just the output shape.
         let auth = build_authorization(
             "AKLTtest",
             "c2VjcmV0",
@@ -626,13 +631,62 @@ mod tests {
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             None,
         );
-        assert!(auth.starts_with(
+        assert_eq!(
+            auth,
             "HMAC-SHA256 Credential=AKLTtest/20260323/cn-beijing/kms/request, \
-             SignedHeaders=content-type;host;x-content-sha256;x-date, Signature="
-        ));
-        let signature = auth.rsplit("Signature=").next().unwrap();
-        assert_eq!(signature.len(), 64);
-        assert!(signature.bytes().all(|b| b.is_ascii_hexdigit()));
+             SignedHeaders=content-type;host;x-content-sha256;x-date, \
+             Signature=1fab8e1fcb692fe214645e8c8bc13df56680502f1c8926acf271fd4a74445a48"
+        );
+    }
+
+    #[test]
+    fn test_build_authorization_signature_with_session_token() {
+        let auth = build_authorization(
+            "AKLTtest",
+            "c2VjcmV0",
+            "kms",
+            "cn-beijing",
+            "20260323T140151Z",
+            "kms.cn-beijing.volcengineapi.com",
+            "/",
+            "Action=Decrypt&Version=2021-02-18",
+            "application/json",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            Some("SESSIONTOKEN123"),
+        );
+        assert_eq!(
+            auth,
+            "HMAC-SHA256 Credential=AKLTtest/20260323/cn-beijing/kms/request, \
+             SignedHeaders=content-type;host;x-content-sha256;x-date;x-security-token, \
+             Signature=517db06ca764b0763691c6a1f9da61844c1bb58f2288de81355c564225a66687"
+        );
+    }
+
+    #[test]
+    fn test_parse_endpoint_default_port_is_omitted_from_host() {
+        let parts = parse_endpoint(
+            "https://kms.cn-beijing.volcengineapi.com/",
+            "Action=Decrypt&Version=2021-02-18",
+        )
+        .unwrap();
+        assert_eq!(parts.host_header, "kms.cn-beijing.volcengineapi.com");
+        assert_eq!(parts.path, "/");
+        assert_eq!(
+            parts.request_url,
+            "https://kms.cn-beijing.volcengineapi.com/?Action=Decrypt&Version=2021-02-18"
+        );
+
+        // An explicit default port is normalized away by the URL parser.
+        let parts = parse_endpoint("https://example.com:443/path", "q=1").unwrap();
+        assert_eq!(parts.host_header, "example.com");
+    }
+
+    #[test]
+    fn test_parse_endpoint_non_default_port_is_kept_in_host() {
+        let parts = parse_endpoint("https://example.com:8443/path", "q=1").unwrap();
+        assert_eq!(parts.host_header, "example.com:8443");
+        assert_eq!(parts.path, "/path");
+        assert_eq!(parts.request_url, "https://example.com:8443/path?q=1");
     }
 
     #[test]
