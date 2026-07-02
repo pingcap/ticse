@@ -9068,6 +9068,10 @@ mod tests {
             let _ = std::fs::remove_file(&path_for_fp);
         })
         .unwrap();
+        // Clean up on scope exit so the failpoint does not leak to other tests
+        // even if `local_compact` panics (the exact failure mode under test).
+        use tikv_util::defer;
+        defer! { fail::remove("l0_compact_after_load_input_files") }
 
         let req = CompactionRequest {
             engine_id: 1,
@@ -9104,8 +9108,6 @@ mod tests {
         };
 
         let result = rt.block_on(local_compact(&ctx));
-
-        fail::remove("l0_compact_after_load_input_files");
 
         assert!(
             result.is_ok(),
