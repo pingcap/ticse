@@ -1,13 +1,15 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use pd_client::PdClient;
 use raft::eraftpb::ConfChangeType;
-use rfstore::store::witness_storage::{InMemoryWitnessStorage, WitnessStorage};
+use raft_proto::eraftpb::WitnessHardState;
+use rfstore::store::witness_storage::{InMemoryWitnessStorage, StorageVersion, WitnessStorage};
+use test_pd_client::PdClientExt;
 use test_raftstore::{new_peer, sleep_ms};
 use test_rfstore::*;
-use tikv_util::store::new_witness_peer;
+use tikv_util::{box_err, future::block_on_timeout, store::new_witness_peer};
 use txn_types::Key;
 
 /// Tests that a witness peer can be added to a running 2-voter cluster via
@@ -834,4 +836,329 @@ fn test_joint_consensus_2f1a_to_3f() {
     assert_eq!(cluster.get(b"k3"), Some(b"v3".to_vec()));
     assert_eq!(cluster.get(b"k1"), Some(b"v1".to_vec()));
     assert_eq!(cluster.get(b"k2"), Some(b"v2".to_vec()));
+}
+
+// ---------------------------------------------------------------------------
+// L2 Boundary Tests: Split Degradation (D1), Leader Transfer (J5),
+//                    Witness Storage Key Cleanup (D6)
+// ---------------------------------------------------------------------------
+
+/// Tests that child regions after a split all inherit the witness and can
+/// degrade independently when a voter is killed (D1).
+#[test]
+fn test_split_degradation() {
+    let (mut cluster, ws, _r1) = setup_2f1a_with_witness();
+    let pd_client = Arc::clone(&cluster.pd_client);
+
+    // Write to both halves of the key range before split.
+    cluster.must_put(b"k1", b"v1");
+    cluster.must_put(b"k3", b"v3");
+
+    // Split the region at "k2".
+    let region = cluster.pd_client.get_region(b"k1").unwrap();
+    let split_key = Key::from_raw(b"k2").into_encoded();
+    cluster.must_split(&region, &split_key);
+    sleep_ms(200);
+
+    // Verify both child regions have witness peers.
+    let left = pd_client.get_region(b"k1").unwrap();
+    let right = pd_client.get_region(b"k3").unwrap();
+    assert_ne!(left.get_id(), right.get_id(), "regions should be split");
+    assert!(
+        left.get_peers().iter().any(|p| p.get_is_witness()),
+        "left child should have a witness peer"
+    );
+    assert!(
+        right.get_peers().iter().any(|p| p.get_is_witness()),
+        "right child should have a witness peer"
+    );
+
+    // Kill 1 voter — both children should degrade through witness quorum.
+    let voters = voter_store_ids(&cluster, left.get_id());
+    cluster.stop_node(voters[0]);
+    sleep_ms(500);
+
+    // Verify BOTH regions still serve writes.
+    cluster.must_put(b"k0", b"v0");
+    cluster.must_put(b"k4", b"v4");
+    assert_eq!(cluster.get(b"k0"), Some(b"v0".to_vec()));
+    assert_eq!(cluster.get(b"k4"), Some(b"v4".to_vec()));
+
+    // Witness storage should track state for both child regions.
+    let ws_left = ws.load(left.get_id()).expect("load left region ok");
+    let ws_right = ws.load(right.get_id()).expect("load right region ok");
+    assert!(
+        ws_left.is_some(),
+        "witness state for region {}",
+        left.get_id()
+    );
+    assert!(
+        ws_right.is_some(),
+        "witness state for region {}",
+        right.get_id()
+    );
+}
+
+/// Tests that leader transfer only goes to voters, never to the witness
+/// peer (J5).
+#[test]
+fn test_leader_transfer_with_witness() {
+    let (mut cluster, _ws, r1) = setup_2f1a_with_witness();
+    let pd_client = Arc::clone(&cluster.pd_client);
+
+    // Write initial data to ensure leader election has settled.
+    cluster.must_put(b"k1", b"v1");
+    assert_eq!(cluster.get(b"k1"), Some(b"v1".to_vec()));
+
+    // Identify the current leader and the other voter.
+    let leader = cluster.leader_of_region(r1).unwrap();
+    let region = pd_client.get_region(b"k1").unwrap();
+    let other_voter = region
+        .get_peers()
+        .iter()
+        .find(|p| !p.get_is_witness() && p.get_store_id() != leader.get_store_id())
+        .unwrap_or_else(|| panic!("expected a second voter peer: {:?}", region));
+
+    // Transfer leader to the other voter.
+    cluster.must_transfer_leader(
+        r1,
+        new_peer(other_voter.get_store_id(), other_voter.get_id()),
+    );
+    sleep_ms(200);
+
+    // Verify the leader is now the other voter.
+    let leader_after = cluster.leader_of_region(r1).unwrap();
+    assert_eq!(
+        leader_after.get_store_id(),
+        other_voter.get_store_id(),
+        "leader should be on the other voter store"
+    );
+
+    // Verify the witness (store_id=0) is never the leader.
+    assert_ne!(
+        leader_after.get_store_id(),
+        0,
+        "witness peer (store_id=0) should never be leader"
+    );
+
+    // Verify the cluster still serves writes after the transfer.
+    cluster.must_put(b"k2", b"v2");
+    assert_eq!(cluster.get(b"k2"), Some(b"v2".to_vec()));
+    assert_eq!(cluster.get(b"k1"), Some(b"v1".to_vec()));
+}
+
+/// Tests that witness storage is cleaned up after the witness peer is
+/// removed (D6).
+#[test]
+fn test_witness_storage_key_cleanup() {
+    let (mut cluster, ws, r1) = setup_2f1a_with_witness();
+    let pd_client = Arc::clone(&cluster.pd_client);
+
+    // Write data and give witness messages time to propagate.
+    cluster.must_put(b"k1", b"v1");
+    assert_eq!(cluster.get(b"k1"), Some(b"v1".to_vec()));
+    sleep_ms(500);
+
+    // Verify witness storage has been populated for this region.
+    let stored = ws.load(r1).expect("load should not error");
+    assert!(
+        stored.is_some(),
+        "witness storage should contain state for region {}",
+        r1
+    );
+
+    // Remove the witness peer.
+    let region = pd_client.get_region(b"k1").unwrap();
+    let witness_peer = region
+        .get_peers()
+        .iter()
+        .find(|p| p.get_is_witness())
+        .unwrap_or_else(|| panic!("region should have a witness peer: {:?}", region))
+        .clone();
+    pd_client.must_remove_peer(r1, witness_peer);
+
+    // Wait for cleanup to propagate.
+    sleep_ms(500);
+
+    // Verify witness storage entry is cleaned up.
+    //
+    // NOTE: If this assertion fails, the cleanup path may not call
+    // `WitnessStorage::delete()`. `EtcdWitnessStorage` has the
+    // `witness_delete_err` failpoint for this path, but the remove-peer
+    // handler may not trigger it for `InMemoryWitnessStorage`.
+    let after = ws.load(r1).expect("load should not error");
+    assert!(
+        after.is_none(),
+        "witness storage should be cleaned up after witness removal for region {}",
+        r1
+    );
+
+    // Verify the cluster still works normally without the witness (2F mode).
+    cluster.must_put(b"k2", b"v2");
+    assert_eq!(cluster.get(b"k2"), Some(b"v2".to_vec()));
+    assert_eq!(cluster.get(b"k1"), Some(b"v1".to_vec()));
+}
+
+// ---------------------------------------------------------------------------
+// P3-T1: Failing Witness Storage Boundary Tests (F1, F3, G1)
+// ---------------------------------------------------------------------------
+
+/// A `WitnessStorage` implementation that always returns errors.
+/// Used to test cluster behavior when the witness storage backend fails.
+struct FailingWitnessStorage;
+
+impl WitnessStorage for FailingWitnessStorage {
+    fn load(&self, _region_id: u64) -> rfstore::Result<Option<(WitnessHardState, StorageVersion)>> {
+        Err(rfstore::Error::Other(box_err!(
+            "intentional storage failure"
+        )))
+    }
+
+    fn cas_save(
+        &self,
+        _region_id: u64,
+        _state: &WitnessHardState,
+        _expected: &StorageVersion,
+    ) -> rfstore::Result<bool> {
+        Err(rfstore::Error::Other(box_err!("intentional CAS failure")))
+    }
+
+    fn delete(&self, _region_id: u64) -> rfstore::Result<()> {
+        Err(rfstore::Error::Other(box_err!(
+            "intentional delete failure"
+        )))
+    }
+}
+
+/// Sets up a 2F1A cluster with `FailingWitnessStorage` wired in.
+///
+/// Unlike `setup_2f1a_with_witness`, no `Arc<InMemoryWitnessStorage>` is
+/// returned because `FailingWitnessStorage` has no observable state.
+fn setup_2f1a_with_failing_witness() -> (Cluster<NodeCluster>, u64) {
+    let count = 3;
+    let mut cluster = new_node_cluster(0, count);
+    let pd_client = Arc::clone(&cluster.pd_client);
+    pd_client.disable_default_operator();
+
+    let ws: Arc<dyn WitnessStorage> = Arc::new(FailingWitnessStorage);
+    cluster.set_witness_storage(ws);
+
+    let r1 = cluster.run_conf_change();
+    pd_client.must_add_peer(r1, new_peer(2, 2));
+    let witness_peer_id = pd_client.alloc_id().unwrap();
+    pd_client.must_add_witness(r1, new_witness_peer(0, witness_peer_id));
+
+    (cluster, r1)
+}
+
+/// Tests that a failing witness storage causes cascade failure: when a
+/// voter is killed in a 2F1A cluster, the remaining voter cannot reach
+/// quorum through the witness because CAS fails (F1, P0).
+#[test]
+fn test_cascade_failure() {
+    let (mut cluster, r1) = setup_2f1a_with_failing_witness();
+
+    // In the healthy state the cluster works because witness storage is
+    // not needed for 2-voter quorum.
+    cluster.must_put(b"k1", b"v1");
+    assert_eq!(cluster.get(b"k1"), Some(b"v1".to_vec()));
+
+    // Kill one voter — the remaining voter needs witness votes but the
+    // witness storage returns errors on every CAS/load.
+    let voters = voter_store_ids(&cluster, r1);
+    assert_eq!(voters.len(), 2);
+    cluster.stop_node(voters[0]);
+    sleep_ms(500);
+
+    // Writes should fail because witness CAS cannot succeed.
+    let rx = cluster.async_put(b"k2", b"v2").unwrap();
+    block_on_timeout(rx, Duration::from_secs(3)).unwrap_err();
+}
+
+/// Tests that a 2F1A cluster with `FailingWitnessStorage` works normally
+/// when both voters are alive — the witness storage is not exercised in
+/// the healthy state (F3).
+#[test]
+fn test_failing_witness_storage_2f_works() {
+    let (mut cluster, _r1) = setup_2f1a_with_failing_witness();
+
+    // Both voters alive — writes succeed without touching witness storage.
+    cluster.must_put(b"k1", b"v1");
+    assert_eq!(cluster.get(b"k1"), Some(b"v1".to_vec()));
+    cluster.must_put(b"k2", b"v2");
+    assert_eq!(cluster.get(b"k2"), Some(b"v2".to_vec()));
+}
+
+/// Tests that degradation fails when the witness storage is broken: after
+/// killing a voter in a 2F1A cluster with `FailingWitnessStorage`, the
+/// surviving voter cannot obtain witness quorum because CAS returns errors
+/// (F3).
+#[test]
+fn test_failing_witness_storage_degradation_fails() {
+    let (mut cluster, r1) = setup_2f1a_with_failing_witness();
+
+    // Healthy state works.
+    cluster.must_put(b"k1", b"v1");
+    assert_eq!(cluster.get(b"k1"), Some(b"v1".to_vec()));
+
+    // Kill the follower voter — witness CAS will fail.
+    let leader = cluster.leader_of_region(r1).unwrap();
+    let follower = voter_store_ids(&cluster, r1)
+        .into_iter()
+        .find(|&s| s != leader.get_store_id())
+        .unwrap();
+    cluster.stop_node(follower);
+    sleep_ms(500);
+
+    // Writes should fail because witness CAS cannot succeed.
+    let rx = cluster.async_put(b"k2", b"v2").unwrap();
+    block_on_timeout(rx, Duration::from_secs(3)).unwrap_err();
+}
+
+/// Tests that a single shared `InMemoryWitnessStorage` correctly tracks
+/// witness state for multiple regions independently. Both regions can
+/// degrade through witness quorum without interference (G1).
+#[test]
+fn test_multi_region_shared_witness_storage() {
+    let (mut cluster, ws, _r1) = setup_2f1a_with_witness();
+
+    // Write to both halves of the key range before split.
+    cluster.must_put(b"k1", b"v1");
+    cluster.must_put(b"k3", b"v3");
+
+    // Split to create a second region sharing the same witness storage.
+    let region = cluster.pd_client.get_region(b"k1").unwrap();
+    let split_key = Key::from_raw(b"k2").into_encoded();
+    cluster.must_split(&region, &split_key);
+    sleep_ms(200);
+
+    let left = cluster.pd_client.get_region(b"k1").unwrap();
+    let right = cluster.pd_client.get_region(b"k3").unwrap();
+    assert_ne!(left.get_id(), right.get_id(), "regions should be split");
+
+    // Kill one voter — both regions must degrade independently through the
+    // same shared witness storage.
+    let voters = voter_store_ids(&cluster, left.get_id());
+    cluster.stop_node(voters[0]);
+    sleep_ms(500);
+
+    // Both regions still serve writes through witness quorum.
+    cluster.must_put(b"k0", b"v0");
+    cluster.must_put(b"k4", b"v4");
+    assert_eq!(cluster.get(b"k0"), Some(b"v0".to_vec()));
+    assert_eq!(cluster.get(b"k4"), Some(b"v4".to_vec()));
+
+    // Verify witness storage has independent entries per region.
+    let ws_left = ws.load(left.get_id()).expect("load left region ok");
+    let ws_right = ws.load(right.get_id()).expect("load right region ok");
+    assert!(
+        ws_left.is_some(),
+        "witness state for region {}",
+        left.get_id()
+    );
+    assert!(
+        ws_right.is_some(),
+        "witness state for region {}",
+        right.get_id()
+    );
 }

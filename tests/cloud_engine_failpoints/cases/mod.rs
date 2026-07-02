@@ -26,6 +26,7 @@ mod test_local_file_gc;
 mod test_sst_io_error;
 
 mod test_in_memory_pessimistic_lock;
+mod test_witness_failpoints;
 
 pub use test_cloud_server::{alloc_node_id, alloc_node_id_vec};
 use tidb_query_datatype::codec::table;
