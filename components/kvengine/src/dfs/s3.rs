@@ -2565,4 +2565,66 @@ mod tests {
             err_msg,
         );
     }
+
+    #[test]
+    fn test_cloud_provider_from_endpoint() {
+        assert_eq!(
+            CloudProvider::from_endpoint("https://s3.us-west-2.amazonaws.com"),
+            CloudProvider::Aws
+        );
+        assert_eq!(
+            CloudProvider::from_endpoint("https://oss-cn-beijing-internal.aliyuncs.com"),
+            CloudProvider::Aliyun
+        );
+        assert_eq!(
+            CloudProvider::from_endpoint("https://cos.ap-beijing.myqcloud.com"),
+            CloudProvider::Tencentcloud
+        );
+        // Volcengine public and internal TOS endpoints.
+        assert_eq!(
+            CloudProvider::from_endpoint("https://tos-s3-cn-beijing.volces.com"),
+            CloudProvider::Volcengine
+        );
+        assert_eq!(
+            CloudProvider::from_endpoint("https://tos-s3-cn-beijing.ivolces.com"),
+            CloudProvider::Volcengine
+        );
+        assert_eq!(
+            CloudProvider::from_endpoint("http://127.0.0.1:9000"),
+            CloudProvider::Unknown
+        );
+    }
+
+    #[test]
+    fn test_volcengine_storage_class_is_always_standard() {
+        let provider = CloudProvider::Volcengine;
+        for storage_class in [
+            StorageClass::Standard,
+            StorageClass::InfrequentAccess,
+            StorageClass::GlacierInstantRetrieval,
+            StorageClass::IntelligentTiering,
+            StorageClass::Default,
+        ] {
+            assert_eq!(
+                provider.storage_class_str(storage_class),
+                STORAGE_CLASS_STANDARD
+            );
+        }
+    }
+
+    #[test]
+    fn test_volcengine_add_provider_header_normalizes_storage_class() {
+        let provider = CloudProvider::Volcengine;
+        let region = rusoto_core::Region::Custom {
+            name: "cn-beijing".to_owned(),
+            endpoint: "https://tos-s3-cn-beijing.volces.com".to_owned(),
+        };
+        let mut req = SignedRequest::new("PUT", "s3", &region, "/bucket/key");
+        // Even if the caller asks for a non-standard class, Volcengine requests
+        // must carry x-amz-storage-class: STANDARD.
+        provider.add_provider_header(&mut req, "x-amz-storage-class", STORAGE_CLASS_STANDARD_IA);
+        let values = req.headers().get("x-amz-storage-class").unwrap();
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0], STORAGE_CLASS_STANDARD.as_bytes());
+    }
 }
