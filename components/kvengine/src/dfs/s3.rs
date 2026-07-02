@@ -103,6 +103,7 @@ pub enum CloudProvider {
     Aws,
     Aliyun,
     Tencentcloud,
+    Volcengine,
     Unknown,
 }
 
@@ -116,6 +117,8 @@ impl CloudProvider {
             CloudProvider::Aliyun
         } else if lower.contains(tencentcloud::DOMAIN_STRING) {
             CloudProvider::Tencentcloud
+        } else if lower.contains(volcengine::DOMAIN_STRING) {
+            CloudProvider::Volcengine
         } else {
             CloudProvider::Unknown
         }
@@ -124,7 +127,7 @@ impl CloudProvider {
     /// Returns the provider-specific header prefix.
     pub fn header_prefix(&self) -> &'static str {
         match self {
-            CloudProvider::Aws => "x-amz-",
+            CloudProvider::Aws | CloudProvider::Volcengine => "x-amz-",
             CloudProvider::Aliyun => "x-oss-",
             CloudProvider::Tencentcloud => "x-cos-",
             _ => "x-amz-",
@@ -169,6 +172,15 @@ impl CloudProvider {
                 StorageClass::GlacierInstantRetrieval => COS_STORAGE_CLASS_ARCHIVE,
                 StorageClass::IntelligentTiering => COS_STORAGE_CLASS_INTELLIGENT_TIERING,
                 StorageClass::Default => COS_STORAGE_CLASS_DEFAULT,
+            },
+            // Volcengine internal TOS only bills the standard class (its tiering is
+            // a wrapper with no real cold/hot separation), so pin every class to it.
+            CloudProvider::Volcengine => match storage_class {
+                StorageClass::Standard => STORAGE_CLASS_STANDARD,
+                StorageClass::InfrequentAccess => STORAGE_CLASS_STANDARD,
+                StorageClass::GlacierInstantRetrieval => STORAGE_CLASS_STANDARD,
+                StorageClass::IntelligentTiering => STORAGE_CLASS_STANDARD,
+                StorageClass::Default => STORAGE_CLASS_STANDARD,
             },
             _ => match storage_class {
                 StorageClass::Standard => STORAGE_CLASS_STANDARD,
@@ -306,6 +318,9 @@ impl S3FsCore {
                 } else if endpoint.contains(tencentcloud::DOMAIN_STRING) {
                     let tc_provider = tencentcloud::new_credential_provider().unwrap();
                     rusoto_core::Client::new_with(tc_provider, http_client)
+                } else if endpoint.contains(volcengine::DOMAIN_STRING) {
+                    let volc_provider = volcengine::new_credential_provider().unwrap();
+                    rusoto_core::Client::new_with(volc_provider, http_client)
                 } else {
                     rusoto_core::Client::new_with(default_provider, http_client)
                 }
@@ -321,6 +336,9 @@ impl S3FsCore {
                 } else if endpoint.contains(tencentcloud::DOMAIN_STRING) {
                     let tc_provider = tencentcloud::new_credential_provider().unwrap();
                     rusoto_core::Client::new_with(tc_provider, http_client)
+                } else if endpoint.contains(volcengine::DOMAIN_STRING) {
+                    let volc_provider = volcengine::new_credential_provider().unwrap();
+                    rusoto_core::Client::new_with(volc_provider, http_client)
                 } else {
                     rusoto_core::Client::new_with(default_provider, http_client)
                 }
@@ -465,6 +483,10 @@ impl S3FsCore {
 
     fn is_on_tencentcloud(&self) -> bool {
         self.provider == CloudProvider::Tencentcloud
+    }
+
+    fn is_on_volcengine(&self) -> bool {
+        self.provider == CloudProvider::Volcengine
     }
 
     pub fn storage_class_str(&self, storage_class: StorageClass) -> &'static str {
@@ -1080,7 +1102,11 @@ impl S3FsCore {
                 req.add_header("x-amz-tagging", &tagging.to_url_encoded());
             }
             if let Some(storage_class) = storage_class.as_ref() {
-                if self.is_on_aws() || self.is_on_aliyun() || self.is_on_tencentcloud() {
+                if self.is_on_aws()
+                    || self.is_on_aliyun()
+                    || self.is_on_tencentcloud()
+                    || self.is_on_volcengine()
+                {
                     self.provider.add_provider_header(
                         &mut req,
                         "x-amz-storage-class",
@@ -1299,7 +1325,11 @@ impl S3FsCore {
                 req.add_header("x-amz-tagging-directive", "REPLACE");
             }
             if let Some(target_storage_class) = target_storage_class.as_ref() {
-                if self.is_on_aws() || self.is_on_aliyun() || self.is_on_tencentcloud() {
+                if self.is_on_aws()
+                    || self.is_on_aliyun()
+                    || self.is_on_tencentcloud()
+                    || self.is_on_volcengine()
+                {
                     self.provider.add_provider_header(
                         &mut req,
                         "x-amz-storage-class",
@@ -1558,15 +1588,18 @@ impl Dfs for S3Fs {
     /// And the file would be permanently removed after `gc_lifetime`. See
     /// `DfsGc`.
     async fn remove(&self, file_id: u64, file_len: Option<u64>, opts: Options) {
-        // Only AWS / OSS / COS supports storage class.
-        let target_storage_class =
-            if self.is_on_aws() || self.is_on_aliyun() || self.is_on_tencentcloud() {
-                let new_storage_class = self.choose_storage_class_for_removed_files(file_len);
-                (new_storage_class != self.storage_class_str(StorageClass::Default))
-                    .then_some(new_storage_class)
-            } else {
-                None
-            };
+        // Only AWS / OSS / COS / TOS supports storage class.
+        let target_storage_class = if self.is_on_aws()
+            || self.is_on_aliyun()
+            || self.is_on_tencentcloud()
+            || self.is_on_volcengine()
+        {
+            let new_storage_class = self.choose_storage_class_for_removed_files(file_len);
+            (new_storage_class != self.storage_class_str(StorageClass::Default))
+                .then_some(new_storage_class)
+        } else {
+            None
+        };
         let target_tagging = Tagging::new_single_deleted();
         let file_key = self.file_key(file_id, opts.file_type);
         let _ = self
@@ -1582,9 +1615,13 @@ impl Dfs for S3Fs {
     /// Permanently remove the file on S3.
     /// This method should be used by `DfsGc` ONLY to meet GC rules.
     async fn permanently_remove(&self, file_id: u64, opts: Options) -> crate::dfs::Result<()> {
-        if self.is_on_aws() || self.is_on_aliyun() || self.is_on_tencentcloud() {
+        if self.is_on_aws()
+            || self.is_on_aliyun()
+            || self.is_on_tencentcloud()
+            || self.is_on_volcengine()
+        {
             return Err(Error::Other(format!(
-                "{} permanently_remove is forbidden on AWS / alibaba cloud / tencent cloud",
+                "{} permanently_remove is forbidden on AWS / alibaba cloud / tencent cloud / volcengine",
                 file_id
             )));
         }
@@ -2285,5 +2322,67 @@ mod tests {
         // HTTP 400 (Bad Request) should NOT be retryable.
         let err = make_unknown_error::<rusoto_s3::GetObjectError>(StatusCode::BAD_REQUEST);
         assert!(!s3fs.is_err_retryable(&err));
+    }
+
+    #[test]
+    fn test_cloud_provider_from_endpoint() {
+        assert_eq!(
+            CloudProvider::from_endpoint("https://s3.us-west-2.amazonaws.com"),
+            CloudProvider::Aws
+        );
+        assert_eq!(
+            CloudProvider::from_endpoint("https://oss-cn-beijing-internal.aliyuncs.com"),
+            CloudProvider::Aliyun
+        );
+        assert_eq!(
+            CloudProvider::from_endpoint("https://cos.ap-beijing.myqcloud.com"),
+            CloudProvider::Tencentcloud
+        );
+        // Volcengine public and internal TOS endpoints.
+        assert_eq!(
+            CloudProvider::from_endpoint("https://tos-s3-cn-beijing.volces.com"),
+            CloudProvider::Volcengine
+        );
+        assert_eq!(
+            CloudProvider::from_endpoint("https://tos-s3-cn-beijing.ivolces.com"),
+            CloudProvider::Volcengine
+        );
+        assert_eq!(
+            CloudProvider::from_endpoint("http://127.0.0.1:9000"),
+            CloudProvider::Unknown
+        );
+    }
+
+    #[test]
+    fn test_volcengine_storage_class_is_always_standard() {
+        let provider = CloudProvider::Volcengine;
+        for storage_class in [
+            StorageClass::Standard,
+            StorageClass::InfrequentAccess,
+            StorageClass::GlacierInstantRetrieval,
+            StorageClass::IntelligentTiering,
+            StorageClass::Default,
+        ] {
+            assert_eq!(
+                provider.storage_class_str(storage_class),
+                STORAGE_CLASS_STANDARD
+            );
+        }
+    }
+
+    #[test]
+    fn test_volcengine_add_provider_header_normalizes_storage_class() {
+        let provider = CloudProvider::Volcengine;
+        let region = rusoto_core::Region::Custom {
+            name: "cn-beijing".to_owned(),
+            endpoint: "https://tos-s3-cn-beijing.volces.com".to_owned(),
+        };
+        let mut req = SignedRequest::new("PUT", "s3", &region, "/bucket/key");
+        // Even if the caller asks for a non-standard class, Volcengine requests
+        // must carry x-amz-storage-class: STANDARD.
+        provider.add_provider_header(&mut req, "x-amz-storage-class", STORAGE_CLASS_STANDARD_IA);
+        let values = req.headers().get("x-amz-storage-class").unwrap();
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0], STORAGE_CLASS_STANDARD.as_bytes());
     }
 }

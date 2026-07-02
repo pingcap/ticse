@@ -4669,6 +4669,7 @@ dependencies = [
  "txn_types",
  "url",
  "usearch",
+ "volcengine",
  "xorf",
  "zipf 7.0.1",
  "zstd-sys",
@@ -8179,6 +8180,7 @@ dependencies = [
  "tencentcloud",
  "thiserror 1.0.69",
  "tikv_util",
+ "volcengine",
 ]
 
 [[package]]
@@ -10811,6 +10813,27 @@ name = "void"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a02e4885ed3bc0f2de90ea6dd45ebcbb66dacffe03547fadbb0eeae2770887d"
+
+[[package]]
+name = "volcengine"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "aws",
+ "base64 0.13.0",
+ "chrono",
+ "cloud_encryption",
+ "hex 0.4.3",
+ "hmac 0.12.1",
+ "hyper",
+ "hyper-tls",
+ "rusoto_credential",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+ "url",
+]
 
 [[package]]
 name = "vsimd"

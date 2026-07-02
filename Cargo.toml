@@ -251,6 +251,7 @@ members = [
   "components/cloud/azure",
   "components/cloud/gcp",
   "components/cloud/tencentcloud",
+  "components/cloud/volcengine",
   "components/cloud_encryption",
   "components/codec",
   "components/collections",
@@ -328,6 +329,7 @@ default-members = ["raftstore-proxy"]
 [workspace.dependencies]
 aliyun = { path = "components/cloud/aliyun" }
 tencentcloud = { path = "components/cloud/tencentcloud" }
+volcengine = { path = "components/cloud/volcengine" }
 api_version = { path = "components/api_version" }
 aws = { path = "components/cloud/aws" }
 azure = { path = "components/cloud/azure" }
