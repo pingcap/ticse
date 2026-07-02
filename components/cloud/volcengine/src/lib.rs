@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::{fs, sync::Arc};
+use std::{collections::BTreeMap, fs, sync::Arc};
 
 use async_trait::async_trait;
 use aws::ActiveRefreshingProvider;
@@ -79,6 +79,10 @@ struct StsCredentials {
 struct DecryptRequest<'a> {
     #[serde(rename = "CiphertextBlob")]
     ciphertext_blob: &'a str,
+    // Volcengine KMS wants EncryptionContext as a JSON-object-shaped string nested
+    // inside the request body, not as a nested JSON object.
+    #[serde(rename = "EncryptionContext", skip_serializing_if = "Option::is_none")]
+    encryption_context: Option<&'a str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -195,6 +199,7 @@ pub async fn decrypt_master_key(
     cipher_text: &str,
     region: &str,
     endpoint: &str,
+    encryption_context: &BTreeMap<String, String>,
 ) -> Result<Vec<u8>, CredentialsError> {
     let provider = AssumeRoleWithOidcProvider::new()?;
     let region = if region.is_empty() {
@@ -203,8 +208,16 @@ pub async fn decrypt_master_key(
         region.to_owned()
     };
     let creds = provider.credentials().await?;
+    let encryption_context_json = if encryption_context.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(encryption_context).map_err(|e| {
+            CredentialsError::new(format!("serialize EncryptionContext failed: {}", e))
+        })?)
+    };
     let payload = DecryptRequest {
         ciphertext_blob: cipher_text,
+        encryption_context: encryption_context_json.as_deref(),
     };
     let payload = serde_json::to_string(&payload)
         .map_err(|e| CredentialsError::new(format!("serialize kms request failed: {}", e)))?;
@@ -548,9 +561,11 @@ fn format_request_id(request_id: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::{
-        build_authorization, build_form_encoded, build_kms_endpoint, build_sts_endpoint,
-        build_sts_request,
+        DecryptRequest, build_authorization, build_form_encoded, build_kms_endpoint,
+        build_sts_endpoint, build_sts_request,
     };
 
     #[test]
@@ -618,5 +633,37 @@ mod tests {
         let signature = auth.rsplit("Signature=").next().unwrap();
         assert_eq!(signature.len(), 64);
         assert!(signature.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn test_decrypt_request_omits_encryption_context_when_absent() {
+        let req = DecryptRequest {
+            ciphertext_blob: "cGxhaW50ZXh0",
+            encryption_context: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&req).unwrap(),
+            r#"{"CiphertextBlob":"cGxhaW50ZXh0"}"#
+        );
+    }
+
+    #[test]
+    fn test_decrypt_request_serializes_encryption_context_as_json_string() {
+        let context = BTreeMap::from([
+            ("tenant".to_owned(), "acme".to_owned()),
+            ("purpose".to_owned(), "cmek".to_owned()),
+        ]);
+        let context_json = serde_json::to_string(&context).unwrap();
+        let req = DecryptRequest {
+            ciphertext_blob: "cGxhaW50ZXh0",
+            encryption_context: Some(&context_json),
+        };
+        // EncryptionContext must be a JSON string nested in the request body (a
+        // string whose *value* happens to be JSON), not a nested JSON object,
+        // per Volcengine's KMS Decrypt API contract.
+        assert_eq!(
+            serde_json::to_string(&req).unwrap(),
+            r#"{"CiphertextBlob":"cGxhaW50ZXh0","EncryptionContext":"{\"purpose\":\"cmek\",\"tenant\":\"acme\"}"}"#
+        );
     }
 }
