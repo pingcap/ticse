@@ -4735,7 +4735,7 @@ mod tests {
         let change = build_add_witness_change(20, 0);
         let tag = PeerTag::default();
 
-                let result = region_apply_conf_change(&region, &[change], 1, tag);
+        let result = region_apply_conf_change(&region, &[change], 1, tag);
         // Adding a witness that already exists should fail.
         result.unwrap_err();
     }
