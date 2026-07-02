@@ -339,6 +339,9 @@ impl ReadPoolHandle {
                 }
 
                 running_tasks.inc();
+                // With keyspace fairness enabled, this fixed level only affects
+                // ordering inside the keyspace selected by the outer fair queue.
+                // `High` does not bypass virtual-time ordering across keyspaces.
                 let fixed_level = match priority {
                     CommandPri::High => Some(0),
                     CommandPri::Normal => None,

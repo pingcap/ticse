@@ -513,6 +513,7 @@ impl YatpKeyspaceFairQueue {
     const MAX_KEYSPACE_INACTIVE_SECS: u64 = 120;
     const KEYSPACE_FAIR_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
     const KEYSPACE_FAIR_MAX_VT_LAG: u64 = 1_000_000;
+    const KEYSPACE_GROUP_COUNT_WARN_THRESHOLD: usize = 1000;
 
     pub fn new() -> Self {
         Self {
@@ -548,8 +549,21 @@ impl YatpKeyspaceFairQueue {
         {
             return;
         }
+        let group_count_before_cleanup = self.inner.group_count();
         self.inner
             .remove_inactive_groups(Self::MAX_KEYSPACE_INACTIVE_SECS);
+
+        if group_count_before_cleanup > Self::KEYSPACE_GROUP_COUNT_WARN_THRESHOLD {
+            let group_count_after_cleanup = self.inner.group_count();
+            warn!(
+                "too many keyspace groups in keyspace fair read pool";
+                "group_count" => group_count_before_cleanup,
+                "removed_group_count" => group_count_before_cleanup
+                    .saturating_sub(group_count_after_cleanup),
+                "remaining_group_count" => group_count_after_cleanup,
+                "threshold" => Self::KEYSPACE_GROUP_COUNT_WARN_THRESHOLD,
+            );
+        }
     }
 }
 
@@ -633,6 +647,18 @@ mod tests {
     fn pop_task_id(queue: &YatpKeyspaceFairQueue) -> u64 {
         match queue.pop() {
             PopResult::Ready(mut task) => task.task_cell.mut_extras().task_id(),
+            PopResult::Pending { .. } => panic!("keyspace fair queue should not delay tasks"),
+            PopResult::Empty => panic!("keyspace fair queue should have a ready task"),
+        }
+    }
+
+    fn pop_task_id_and_keyspace(queue: &YatpKeyspaceFairQueue) -> (u64, u32) {
+        match queue.pop() {
+            PopResult::Ready(mut task) => {
+                let task_id = task.task_cell.mut_extras().task_id();
+                let keyspace_id = task_keyspace_id(&mut task.task_cell);
+                (task_id, keyspace_id)
+            }
             PopResult::Pending { .. } => panic!("keyspace fair queue should not delay tasks"),
             PopResult::Empty => panic!("keyspace fair queue should have a ready task"),
         }
@@ -796,6 +822,42 @@ mod tests {
         assert_eq!(pop_task_id(&queue), 2);
         assert_eq!(pop_task_id(&queue), 1);
         assert!(queue.pop().is_empty());
+    }
+
+    #[test]
+    fn test_keyspace_fair_queue_selects_victim_after_concurrent_noisy_tasks_are_charged() {
+        const NOISY_KEYSPACE_ID: u32 = 1;
+        const VICTIM_KEYSPACE_ID: u32 = 2;
+        const WORKER_COUNT: u64 = 8;
+        const NOISY_TASK_CHARGE_US: u64 = 10;
+
+        let queue = YatpKeyspaceFairQueue::new();
+        let recorder = queue.get_fairness_recorder();
+
+        for task_id in 0..=WORKER_COUNT {
+            queue.push(new_test_task(task_id, Some(NOISY_KEYSPACE_ID)));
+        }
+        queue.push(new_test_task(100, Some(VICTIM_KEYSPACE_ID)));
+        recorder.increase_vt(VICTIM_KEYSPACE_ID, 1);
+
+        // Simulate workers popping before any popped noisy task reports its CPU
+        // charge. The noisy keyspace can overshoot within this worker window.
+        let mut popped_noisy_tasks = 0;
+        for _ in 0..WORKER_COUNT {
+            let (_, keyspace_id) = pop_task_id_and_keyspace(&queue);
+            if keyspace_id == NOISY_KEYSPACE_ID {
+                popped_noisy_tasks += 1;
+            }
+        }
+        assert_eq!(popped_noisy_tasks, WORKER_COUNT);
+
+        for _ in 0..popped_noisy_tasks {
+            recorder.increase_vt(NOISY_KEYSPACE_ID, NOISY_TASK_CHARGE_US);
+        }
+
+        // Once the popped noisy tasks are charged, the remaining queued noisy
+        // task should no longer starve the victim keyspace.
+        assert_eq!(pop_task_id_and_keyspace(&queue), (100, VICTIM_KEYSPACE_ID));
     }
 
     #[test]
