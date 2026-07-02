@@ -689,10 +689,14 @@ impl MasterKeyConfig {
                 ))
             }
             Some(KmsVendor::Volcengine) => {
-                let master_key_plain_text =
-                    volcengine::decrypt_master_key(&self.cipher_text, &self.region, &self.endpoint)
-                        .await
-                        .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
+                let master_key_plain_text = volcengine::decrypt_master_key(
+                    &self.cipher_text,
+                    &self.region,
+                    &self.endpoint,
+                    &self.encryption_context,
+                )
+                .await
+                .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
                 Ok(MasterKey::new_with_kms_vendor(
                     &master_key_plain_text,
                     KmsVendor::Volcengine,
