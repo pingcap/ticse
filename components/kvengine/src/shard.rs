@@ -2123,6 +2123,18 @@ impl Shard {
     ///
     /// Due to high costs of major compaction, the current strategies are
     /// relatively conservative.
+    ///
+    /// Row-store (SST) obsolete data -- tombstones and old versions -- is
+    /// normally reclaimed per file by file-level GC compaction
+    /// (`find_file_gc_candidate_level` / `find_file_gc_candidate_l0`). So for
+    /// row-store this shard-aggregate major chiefly acts as the fallback for
+    /// what file-level GC leaves behind: a file whose lower-level overlap
+    /// exceeds `file_gc_compaction_max_overlap_ratio` (skipped to bound
+    /// write amplification), and last-level data while
+    /// `file_gc_compaction_allow_l3` is off (usually only during a rolling
+    /// upgrade). Blob bytes, which file-level GC never reclaims, are also
+    /// freed by any major, but their trigger lives in
+    /// `refresh_compaction_priority`, not here.
     pub fn check_need_gc_compaction(&self, gc_safe_point: u64, gc_lock_extra: bool) -> bool {
         if self.is_compacting()
             || self.get_compaction_priority().is_some()
