@@ -663,6 +663,7 @@ impl TidbClusterCore {
             // shared metadata before per-keyspace workloads start.
             self.tidb
                 .start(0, &pd_endpoints, log_level, options.clone());
+            self.tidb.must_healthy(0, timeout).await;
         }
         // Start from 1 as keyspace 0 is reserved.
         for idx in 1..=count {
