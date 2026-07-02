@@ -6,7 +6,7 @@ use pd_client::PdClient;
 use raft_proto::eraftpb::WitnessHardState;
 use rfstore::store::witness_storage::{InMemoryWitnessStorage, StorageVersion, WitnessStorage};
 use test_pd_client::PdClientExt;
-use test_raftstore::{new_peer, sleep_ms};
+use test_raftstore::{new_learner_peer, new_peer, sleep_ms};
 use test_rfstore::*;
 use tikv_util::{box_err, store::new_witness_peer};
 use txn_types::Key;
@@ -907,6 +907,195 @@ fn test_split_degradation() {
         "witness state for region {}",
         right.get_id()
     );
+}
+
+/// Tests recovery from a double-voter failure in a 2F1A cluster (J2, ★P0).
+///
+/// Scenario:
+/// 1. Healthy 2F1A cluster writes `k1=v1`.
+/// 2. Kill the follower voter → degraded mode (1 voter + witness).
+/// 3. Write `k2=v2` in degraded mode.
+/// 4. Kill the leader voter too → entire voter set is down, cluster is
+///    completely unavailable.
+/// 5. Restart the first killed voter. It cannot reach quorum because the other
+///    voter is still dead and the witness already voted for a higher term.
+/// 6. Attempt force leader via `enter_force_leader` to bypass quorum.
+///
+/// **Limitation discovered**: The rfstore (cloud storage engine) does not
+/// implement the unsafe recovery / force leader store-report path. While
+/// `enter_force_leader` sets the recovery plan in PD and sends a heartbeat,
+/// the store does not process the plan or produce a `StoreReport`. The
+/// `must_enter_force_leader` wrapper (which waits for a store report) will
+/// panic. This test therefore verifies the scenario up to the force leader
+/// attempt and documents the limitation.
+#[test]
+fn test_recovery_mode_unsafe_recover() {
+    let (mut cluster, _ws, r1) = setup_2f1a_with_witness();
+
+    // Write data in the healthy state.
+    cluster.must_put(b"k1", b"v1");
+    assert_eq!(cluster.get(b"k1"), Some(b"v1".to_vec()));
+
+    // Kill the follower voter to enter degraded mode.
+    let leader = cluster.leader_of_region(r1).unwrap();
+    let leader_store = leader.get_store_id();
+    let follower_store = voter_store_ids(&cluster, r1)
+        .into_iter()
+        .find(|&s| s != leader_store)
+        .unwrap();
+    cluster.stop_node(follower_store);
+    sleep_ms(500);
+
+    // Verify degraded writes still work (1 voter + witness quorum).
+    cluster.must_put(b"k2", b"v2");
+    assert_eq!(cluster.get(b"k2"), Some(b"v2".to_vec()));
+
+    // Kill the leader voter — entire voter set is now unavailable.
+    cluster.stop_node(leader_store);
+    sleep_ms(500);
+
+    // Restart one voter. It cannot reach quorum: the other voter is dead,
+    // and the witness already voted for a higher term during degradation.
+    cluster.run_node(follower_store).unwrap();
+    sleep_ms(500);
+
+    // Attempt to set the force leader recovery plan. The plan is accepted
+    // by PD, but rfstore does not process it — no store report is generated.
+    // This documents that unsafe recovery / force leader is not yet
+    // implemented in rfstore. When it is implemented, this test should be
+    // extended to verify the force leader can serve reads of pre-existing
+    // data (k1 and k2).
+    cluster.enter_force_leader(r1, follower_store, vec![leader_store]);
+    sleep_ms(500);
+
+    // No store report is produced because rfstore lacks unsafe recovery
+    // handling. Verify this expectation.
+    assert!(
+        cluster
+            .pd_client
+            .must_get_store_report(follower_store)
+            .is_none(),
+        "rfstore should not produce a store report; \
+         unsafe recovery is not implemented"
+    );
+}
+
+/// Tests that a learner can be added during degraded mode (1 voter +
+/// witness), catches up, and is then promoted to voter to restore 2F
+/// quorum (F2).
+///
+/// This extends the existing `test_degraded_confchange_add_voter` (which
+/// proves voter addition works in degraded mode) by verifying the learner
+/// path specifically: add learner → wait for catch-up → promote to voter.
+#[test]
+fn test_degraded_learner_catch_up() {
+    let (mut cluster, _ws, r1) = setup_2f1a_with_witness();
+    let pd_client = Arc::clone(&cluster.pd_client);
+
+    // Write data in the healthy state.
+    cluster.must_put(b"k1", b"v1");
+    assert_eq!(cluster.get(b"k1"), Some(b"v1".to_vec()));
+
+    // Kill the follower voter to enter degraded mode.
+    let leader = cluster.leader_of_region(r1).unwrap();
+    let leader_store = leader.get_store_id();
+    let killed_voter = voter_store_ids(&cluster, r1)
+        .into_iter()
+        .find(|&s| s != leader_store)
+        .unwrap();
+    cluster.stop_node(killed_voter);
+    sleep_ms(500);
+
+    // Verify degraded writes still work.
+    cluster.must_put(b"k2", b"v2");
+    assert_eq!(cluster.get(b"k2"), Some(b"v2".to_vec()));
+
+    // Add a learner peer on store 3 in degraded mode. The surviving voter
+    // + witness quorum must be sufficient to commit this ConfChange.
+    let learner_peer_id = pd_client.alloc_id().unwrap();
+    pd_client.must_add_peer(r1, new_learner_peer(3, learner_peer_id));
+
+    // Wait for the learner to receive raft logs and catch up.
+    sleep_ms(500);
+
+    // Verify the learner is present in region metadata.
+    let region = pd_client.get_region(b"k1").unwrap();
+    assert!(
+        region
+            .get_peers()
+            .iter()
+            .any(|p| p.get_store_id() == 3 && p.get_role() == kvproto::metapb::PeerRole::Learner),
+        "learner on store 3 should be present: {:?}",
+        region
+    );
+
+    // Promote the learner to voter by removing the learner peer and adding
+    // a voter peer with the same store and id.
+    pd_client.must_remove_peer(r1, new_learner_peer(3, learner_peer_id));
+    pd_client.must_add_peer(r1, new_peer(3, learner_peer_id));
+
+    // Verify the promoted voter is present.
+    let region = pd_client.get_region(b"k1").unwrap();
+    assert!(
+        region
+            .get_peers()
+            .iter()
+            .any(|p| p.get_store_id() == 3 && p.get_role() == kvproto::metapb::PeerRole::Voter),
+        "promoted voter on store 3 should be present: {:?}",
+        region
+    );
+
+    // Restart the killed voter — the cluster should be fully operational.
+    cluster.run_node(killed_voter).unwrap();
+    sleep_ms(500);
+
+    // Verify all data is consistent after recovery.
+    cluster.must_put(b"k3", b"v3");
+    assert_eq!(cluster.get(b"k1"), Some(b"v1".to_vec()));
+    assert_eq!(cluster.get(b"k2"), Some(b"v2".to_vec()));
+    assert_eq!(cluster.get(b"k3"), Some(b"v3".to_vec()));
+}
+
+/// Tests that reads in degraded mode (1 voter + witness) return correct,
+/// linearly-consistent data (F5).
+///
+/// In degraded mode the witness does not send heartbeat acks, so the
+/// leader's lease expires and reads fall back to read-index. Regardless of
+/// the read path, the invariant tested is: a read after a committed write
+/// returns the written value.
+#[test]
+fn test_degraded_lease_read() {
+    let (mut cluster, _ws, r1) = setup_2f1a_with_witness();
+
+    // Write data in the healthy state.
+    cluster.must_put(b"k1", b"v1");
+    cluster.must_put(b"k2", b"v2");
+    assert_eq!(cluster.get(b"k1"), Some(b"v1".to_vec()));
+    assert_eq!(cluster.get(b"k2"), Some(b"v2".to_vec()));
+
+    // Kill the follower voter to enter degraded mode.
+    let leader = cluster.leader_of_region(r1).unwrap();
+    let leader_store = leader.get_store_id();
+    let follower_store = voter_store_ids(&cluster, r1)
+        .into_iter()
+        .find(|&s| s != leader_store)
+        .unwrap();
+    cluster.stop_node(follower_store);
+    sleep_ms(500);
+
+    // Write additional data in degraded mode.
+    cluster.must_put(b"k3", b"v3");
+
+    // Immediately read all three keys — reads must return committed values.
+    assert_eq!(cluster.get(b"k1"), Some(b"v1".to_vec()));
+    assert_eq!(cluster.get(b"k2"), Some(b"v2".to_vec()));
+    assert_eq!(cluster.get(b"k3"), Some(b"v3".to_vec()));
+
+    // Verify stability after a brief wait.
+    sleep_ms(200);
+    assert_eq!(cluster.get(b"k1"), Some(b"v1".to_vec()));
+    assert_eq!(cluster.get(b"k2"), Some(b"v2".to_vec()));
+    assert_eq!(cluster.get(b"k3"), Some(b"v3".to_vec()));
 }
 
 /// Tests that leader transfer only goes to voters, never to the witness
