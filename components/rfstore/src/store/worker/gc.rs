@@ -326,6 +326,41 @@ impl GcRunner {
             .map_err(|_| kvengine::Error::Other(format!("invalid file name {}", key).into()))
     }
 
+    fn not_found_ctx(err: &kvengine::Error) -> Option<&str> {
+        match err {
+            kvengine::Error::Io { err, ctx, .. } if err.kind() == std::io::ErrorKind::NotFound => {
+                Some(ctx.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    fn handle_benign_not_found(path: &Path, err: &kvengine::Error, during_remove: bool) -> bool {
+        let Some(ctx) = Self::not_found_ctx(err) else {
+            return false;
+        };
+
+        // NotFound errors are benign race conditions, continue processing other files.
+        let file_id = kvengine::parse_file_id_from_path(path);
+        LOCAL_FILE_GC_ERRORS.with_label_values(&["not_found"]).inc();
+        if during_remove {
+            info!(
+                "file not found during removal, may have been deleted by another thread";
+                "path" => ?path,
+                "ctx" => ctx,
+                "file_id" => ?file_id
+            );
+        } else {
+            info!(
+                "file not found, may have been deleted by another thread";
+                "path" => ?path,
+                "ctx" => ctx,
+                "file_id" => ?file_id
+            );
+        }
+        true
+    }
+
     fn remove_garbage_files_normal(
         &mut self,
         collect_normal_files: &[PathBuf],
@@ -357,21 +392,12 @@ impl GcRunner {
                 skip_gc_file_ids,
             ) {
                 Ok(pending) => pending_gc_file_count += pending,
-                Err(kvengine::Error::Io { err, ctx, .. })
-                    if err.kind() == std::io::ErrorKind::NotFound =>
-                {
-                    // NotFound errors are benign race conditions, continue processing other files.
-                    let file_id = kvengine::parse_file_id_from_path(path);
-                    LOCAL_FILE_GC_ERRORS.with_label_values(&["not_found"]).inc();
-                    info!(
-                        "file not found, may have been deleted by another thread";
-                        "path" => ?path,
-                        "ctx" => ctx,
-                        "file_id" => ?file_id
-                    );
-                    continue;
+                Err(e) => {
+                    if Self::handle_benign_not_found(path, &e, false) {
+                        continue;
+                    }
+                    return Err(e);
                 }
-                Err(e) => return Err(e),
             }
         }
         Ok(pending_gc_file_count)
@@ -503,7 +529,8 @@ impl GcRunner {
         if skip_gc_file_ids.contains(&id) {
             return Ok(0);
         }
-        let meta = fs::metadata(path).table_ctx(id, metadata_ctx)?;
+        let path_str = path.to_str().unwrap_or_default();
+        let meta = fs::metadata(path).with_ctx(|| format!("{metadata_ctx}:{id}: {path_str}"))?;
         if !self.is_old_file(meta) {
             return Ok(1);
         }
@@ -623,21 +650,12 @@ impl GcRunner {
                 &txn_chunk_manager,
             ) {
                 Ok(pending) => pending_gc_file_count += pending,
-                Err(kvengine::Error::Io { err, ctx, .. })
-                    if err.kind() == std::io::ErrorKind::NotFound =>
-                {
-                    // NotFound errors are benign race conditions, continue processing other files.
-                    let file_id = kvengine::parse_file_id_from_path(path);
-                    LOCAL_FILE_GC_ERRORS.with_label_values(&["not_found"]).inc();
-                    info!(
-                        "file not found during removal, may have been deleted by another thread";
-                        "path" => ?path,
-                        "ctx" => ctx,
-                        "file_id" => ?file_id
-                    );
-                    continue;
+                Err(e) => {
+                    if Self::handle_benign_not_found(path, &e, true) {
+                        continue;
+                    }
+                    return Err(e);
                 }
-                Err(e) => return Err(e),
             }
         }
         Ok(pending_gc_file_count)
@@ -751,7 +769,7 @@ fn ia_gc_config_for_timeout(timeout: Duration) -> IaGcConfig {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{io, time::Duration};
 
     use super::*;
 
@@ -773,5 +791,23 @@ mod tests {
             IaGcConfig::new_for_test().segment_interval
         );
         assert_eq!(config.tmp_lifetime, IaGcConfig::new_for_test().tmp_lifetime);
+    }
+
+    #[test]
+    fn test_not_found_ctx_for_io_error() {
+        let err = kvengine::Error::Io {
+            err: io::Error::new(io::ErrorKind::NotFound, "tmp gone"),
+            ctx: "gc.tmp.metadata".to_string(),
+        };
+        assert_eq!(GcRunner::not_found_ctx(&err), Some("gc.tmp.metadata"));
+    }
+
+    #[test]
+    fn test_not_found_ctx_for_non_not_found_error() {
+        let err = kvengine::Error::Io {
+            err: io::Error::new(io::ErrorKind::PermissionDenied, "permission denied"),
+            ctx: "gc.tmp.metadata".to_string(),
+        };
+        assert_eq!(GcRunner::not_found_ctx(&err), None);
     }
 }
