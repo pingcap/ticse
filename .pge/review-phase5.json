@@ -1,0 +1,37 @@
+{
+  "findings": [
+    {
+      "title": "Fix accidental indentation regression in CSE_WITNESS_STORAGE_OP_FAILED",
+      "body": "The diff changed the leading whitespace on the `CSE_WITNESS_STORAGE_OP_FAILED` static ref declaration from 4 spaces to 12 spaces (`            pub static ref ...`). This is an accidental formatting regression — every other entry in the `lazy_static!` block uses 4-space indentation. While it compiles, it will fail the project's mandatory `make format` and `make clippy` gates, which the guidelines require to pass cleanly. Restore to 4-space indentation.",
+      "confidence_score": 0.95,
+      "priority": 2,
+      "code_location": {
+        "absolute_file_path": "components/rfstore/src/store/metrics.rs",
+        "line_range": {"start": 322, "end": 324}
+      }
+    },
+    {
+      "title": "Pass TLS/security config to etcd connect in create_etcd_witness_storage",
+      "body": "`create_etcd_witness_storage` calls `etcd_client::Client::connect(endpoints, None)`, passing `None` for `ConnectOptions`. The existing `native_br` pattern (`generate_etcd_connect_opt(&security)`) shows production etcd connections need `ConnectOptions` from `SecurityConfig`. In any TLS-enabled cluster, this call will fail to connect, silently disabling witness mode (returns `None` → warning log) with no explicit user signal. `SecurityConfig` is available in `tikv_server.rs` as `self.config.security` and should be threaded into the factory function.",
+      "confidence_score": 0.8,
+      "priority": 2,
+      "code_location": {
+        "absolute_file_path": "components/rfstore/src/store/witness_storage.rs",
+        "line_range": {"start": 149, "end": 160}
+      }
+    },
+    {
+      "title": "Vote latency histogram skips error and early-exit paths",
+      "body": "The `CSE_WITNESS_VOTE_LATENCY` observation at the end of the loop body is skipped by several `continue` statements earlier in the loop (load failure ~line 1977, CAS mismatch ~line 2033, save error ~line 2043). This biases the histogram toward successful cases only, systematically excluding the slowest failure scenarios. The metric doc says \"includes etcd read/write\" but it only measures the happy path. Consider observing before each `continue` or restructuring with a guard pattern.",
+      "confidence_score": 0.75,
+      "priority": 3,
+      "code_location": {
+        "absolute_file_path": "components/rfstore/src/store/peer.rs",
+        "line_range": {"start": 2069, "end": 2073}
+      }
+    }
+  ],
+  "overall_correctness": "patch is incorrect",
+  "overall_explanation": "The startup wiring, thread-safety of Arc<dyn WitnessStorage>, graceful fallback, and vote latency timing are structurally sound. However, two P2 issues block clean merge: an accidental indentation regression that fails format/clippy gates, and missing TLS/security options that silently break witness mode on secured clusters. A P3 metric-bias issue on error paths is also worth addressing.",
+  "overall_confidence_score": 0.85
+}

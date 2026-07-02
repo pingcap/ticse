@@ -2007,15 +2007,21 @@ impl Peer {
                         storage.cas_save(self.region_id, &hs, &version)
                     })();
                     match cas_result {
-                        Ok(true) => {}
+                        Ok(true) => {
+                            // CAS succeeded: activate shortcut replication so
+                            // subsequent commits synthesize the witness ack
+                            // without further storage I/O.
+                            self.raft_group.confirm_witness_append(witness_id);
+                        }
                         Ok(false) => {
-                            // CAS version mismatch — another write raced ahead;
-                            // the state will be refreshed on the next message.
+                            // CAS version mismatch — another write raced ahead.
+                            // Reset pending so maybe_commit retries on next tick.
                             debug!(
                                 "witness state CAS mismatch, will retry on next message";
                                 "tag" => self.tag(),
                                 "region_id" => self.region_id,
                             );
+                            self.raft_group.reject_witness_append(witness_id);
                         }
                         Err(e) => {
                             CSE_WITNESS_STORAGE_OP_FAILED.inc();
@@ -2025,6 +2031,7 @@ impl Peer {
                                 "region_id" => self.region_id,
                                 "error" => ?e,
                             );
+                            self.raft_group.reject_witness_append(witness_id);
                         }
                     }
                     CSE_WITNESS_STORAGE_OP_LATENCY
