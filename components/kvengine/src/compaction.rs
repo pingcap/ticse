@@ -6481,6 +6481,10 @@ async fn l0_compact(
         ctx.for_restore,
     )
     .await?;
+    // Test-only injection point that mimics local file GC removing an input
+    // file in the window between loading it and reading its footer. Used by the
+    // GC-vs-compaction race regression test.
+    fail_point!("l0_compact_after_load_input_files");
     let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
     l0_tbls.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
     // Track input kv_size from source L0 tables.
@@ -8986,6 +8990,128 @@ mod tests {
             err_msg.contains("alloc id"),
             "unexpected error: {}",
             err_msg
+        );
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[derive(Default)]
+    struct SeqIdAllocator {
+        next: std::sync::atomic::AtomicU64,
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[async_trait]
+    impl IdAllocator for SeqIdAllocator {
+        fn alloc_id(&self, count: usize) -> Result<Vec<u64>> {
+            // Start well above the input/output ids used by the test to avoid
+            // any collision.
+            let start = 2_000_000
+                + self
+                    .next
+                    .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
+            Ok((start..start + count as u64).collect())
+        }
+        async fn alloc_id_async(&self, count: usize) -> Result<Vec<u64>> {
+            self.alloc_id(count)
+        }
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn build_l0_sst_bytes(id: u64) -> bytes::Bytes {
+        use crate::table::Value;
+        let mut builder = L0Builder::new(id, 4096, 1u64.into(), ChecksumType::Crc32, None);
+        for i in 0u64..128 {
+            let key = format!("key{:010}", i).into_bytes();
+            let inner = InnerKey::from_inner_buf(&key);
+            let val = Value::new_with_meta_version(0, i + 1, 0, "v".as_bytes());
+            builder.add(WRITE_CF, inner, &val, None).unwrap();
+        }
+        let (_, data) = builder.finish().unwrap();
+        data
+    }
+
+    // Reproduces the local-file GC vs. stale-compaction race that panics at
+    // `files_to_l0_tables` (it `unwrap()`s `Err(NotFound)`).
+    //
+    // The failpoint `l0_compact_after_load_input_files` mimics local file GC
+    // deleting an input SST in the window after the compaction loads it but
+    // before it reads the table footer.
+    //
+    // Background: the eager-open path keeps the fd in a per-file `FdCache`, so
+    // an unlinked-after-open file should still be readable. Whether that holds
+    // depends on the `FdCache` capacity actually retaining the fd; if it does
+    // not, the read falls back to re-`open`ing the unlinked path and panics.
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn test_local_compaction_input_file_gc_race() {
+        // Matches the file id from the production incident for traceability.
+        const INPUT_ID: u64 = 467188975580217487;
+
+        let data = build_l0_sst_bytes(INPUT_ID);
+
+        // Publish the input file both to DFS and to the local cache dir, as a
+        // real node has it after flush/apply. Use InMemFs's own runtime so the
+        // runtime is created and dropped in a sync context.
+        let fs: Arc<dyn dfs::Dfs> = Arc::new(dfs::InMemFs::new());
+        let rt = fs.get_runtime();
+        rt.block_on(fs.create(INPUT_ID, data.clone(), dfs::Options::default()))
+            .unwrap();
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local_dir = tmp.path().to_path_buf();
+        let file_path = local_dir.join(new_sst_filename(INPUT_ID));
+        std::fs::write(&file_path, &data).unwrap();
+
+        // GC removes the local input file once compaction has loaded it.
+        let path_for_fp = file_path.clone();
+        fail::cfg_callback("l0_compact_after_load_input_files", move || {
+            let _ = std::fs::remove_file(&path_for_fp);
+        })
+        .unwrap();
+
+        let req = CompactionRequest {
+            engine_id: 1,
+            shard_id: 906,
+            shard_ver: 1,
+            outer_start: vec![],
+            outer_end: vec![0xff; 8],
+            inner_key_off: 0,
+            file_ids: (900_000u64..900_032).collect(),
+            compaction_tp: CompactionType::L0(L0Compaction {
+                gc_safe_point: 0,
+                l0_tables: vec![INPUT_ID],
+                multi_cf_l1_tables: vec![vec![]; NUM_CFS],
+                sst_config: TableBuilderOptions::default(),
+                bt_config: None,
+            }),
+            compactor_version: CURRENT_COMPACTOR_VERSION,
+            gc_safe_point: 0,
+            exported_encryption_key: vec![],
+            exported_encryption_meta: vec![],
+            input_size: 0,
+        };
+
+        let ctx = CompactionCtx {
+            req: Arc::new(req),
+            dfs: fs.clone(),
+            compression_lvl: 0,
+            checksum_type: ChecksumType::Crc32,
+            id_allocator: Arc::new(SeqIdAllocator::default()),
+            encryption_key: None,
+            local_dirs: vec![local_dir.clone()],
+            for_restore: false,
+            columnar_meta_cache: ColumnarMetaCache::default(),
+        };
+
+        let result = rt.block_on(local_compact(&ctx));
+
+        fail::remove("l0_compact_after_load_input_files");
+
+        assert!(
+            result.is_ok(),
+            "local_compact must tolerate the GC-removed input file, but \
+             failed: {:?}",
+            result.err()
         );
     }
 
