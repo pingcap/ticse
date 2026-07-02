@@ -593,19 +593,21 @@ lazy_static! {
         "Total number of kvengine compaction with a label of compaction result",
         &["result"]
     ).unwrap();
-    pub static ref ENGINE_COLUMNAR_MAJOR_COMPACTION_BYTES_TOTAL: IntCounterVec =
+    pub static ref ENGINE_COMPACTION_PROCESS_BYTES_TOTAL: IntCounterVec =
         register_int_counter_vec!(
-            "kv_engine_columnar_major_compaction_bytes_total",
-            "Total bytes processed by columnar major compaction",
-            &["phase", "source"]
+            "kv_engine_compaction_process_bytes_total",
+            "Total bytes processed by compaction",
+            &["type", "kind", "format"]
         )
         .unwrap();
-    pub static ref ENGINE_COLUMNAR_MAJOR_COMPACTION_TOTAL: IntCounterVec = register_int_counter_vec!(
-        "kv_engine_columnar_major_compaction_total",
-        "Total number of columnar major compaction runs",
-        &["result"]
-    )
-    .unwrap();
+    pub static ref ENGINE_COMPACTION_TASK_HANDLED_INPUT_THROUGHPUT: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_compaction_task_handled_input_throughput",
+            "Per-task compaction handled input kv size throughput in bytes per second",
+            &["type"],
+            exponential_buckets(1024.0, 2.0, 22).unwrap()
+        )
+        .unwrap();
     pub static ref COLUMNAR_PREFETCH_HISTOGRAM: Histogram = register_histogram!(
         "kv_engine_columnar_prefetch_duration_seconds",
         "Bucketed histogram of columnar prefetch segments duration",

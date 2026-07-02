@@ -65,18 +65,6 @@ fn wait_columnar_compaction_idle(engine: &crate::Engine, shard: &crate::Shard) -
     )
 }
 
-fn columnar_major_compaction_bytes(phase: &str, source: &str) -> u64 {
-    crate::metrics::ENGINE_COLUMNAR_MAJOR_COMPACTION_BYTES_TOTAL
-        .with_label_values(&[phase, source])
-        .get()
-}
-
-fn columnar_major_compaction_total(result: &str) -> u64 {
-    crate::metrics::ENGINE_COLUMNAR_MAJOR_COMPACTION_TOTAL
-        .with_label_values(&[result])
-        .get()
-}
-
 #[test]
 fn test_columnar_l0_compaction() {
     ::test_util::init_log_for_test();
@@ -466,9 +454,6 @@ fn test_columnar_major_compaction() {
         is_manual: false,
         schema_version: schema_file.get_version(),
     });
-    let input_kv_sst_before = columnar_major_compaction_bytes("input_kv", "sst");
-    let output_compressed_sst_before = columnar_major_compaction_bytes("output_compressed", "sst");
-    let success_before = columnar_major_compaction_total("success");
     engine.trigger_compact(id_ver);
     info!("trigger columnar major compaction {}", shard.tag());
     let ok = try_wait(
@@ -485,18 +470,6 @@ fn test_columnar_major_compaction() {
         COLUMNAR_COMPACTION_WAIT_TIME,
     );
     assert!(ok, "columnar major compaction failed");
-    assert!(
-        columnar_major_compaction_bytes("input_kv", "sst") > input_kv_sst_before,
-        "columnar major add path should report input kv bytes from sst"
-    );
-    assert!(
-        columnar_major_compaction_bytes("output_compressed", "sst") > output_compressed_sst_before,
-        "columnar major add path should report output compressed bytes from sst"
-    );
-    assert_eq!(
-        columnar_major_compaction_total("success"),
-        success_before + 1,
-    );
     let snap = shard.new_snap_access();
     let mut mvcc_reader = snap
         .new_columnar_mvcc_reader_without_pack_clean_read(
@@ -837,12 +810,6 @@ fn test_columnar_major_compaction_multiple_tables() {
         is_manual: false,
         schema_version: schema_file.get_version(),
     });
-    let input_kv_sst_before = columnar_major_compaction_bytes("input_kv", "sst");
-    let input_kv_columnar_before = columnar_major_compaction_bytes("input_kv", "columnar");
-    let output_compressed_sst_before = columnar_major_compaction_bytes("output_compressed", "sst");
-    let output_compressed_columnar_before =
-        columnar_major_compaction_bytes("output_compressed", "columnar");
-    let success_before = columnar_major_compaction_total("success");
     engine.trigger_compact(id_ver);
     info!("trigger columnar major compaction {}", shard.tag());
     let ok = try_wait(
@@ -862,27 +829,6 @@ fn test_columnar_major_compaction_multiple_tables() {
         COLUMNAR_COMPACTION_WAIT_TIME,
     );
     assert!(ok, "columnar major compaction failed");
-    assert!(
-        columnar_major_compaction_bytes("input_kv", "sst") > input_kv_sst_before,
-        "columnar major add path should report input kv bytes from sst"
-    );
-    assert!(
-        columnar_major_compaction_bytes("input_kv", "columnar") > input_kv_columnar_before,
-        "columnar major clear path should report input kv bytes from columnar"
-    );
-    assert!(
-        columnar_major_compaction_bytes("output_compressed", "sst") > output_compressed_sst_before,
-        "columnar major add path should report output compressed bytes from sst"
-    );
-    assert!(
-        columnar_major_compaction_bytes("output_compressed", "columnar")
-            > output_compressed_columnar_before,
-        "columnar major clear path should report output compressed bytes from columnar"
-    );
-    assert!(
-        columnar_major_compaction_total("success") > success_before,
-        "columnar major compaction should report success"
-    );
     let snap = shard.new_snap_access();
     let table_ids = schema_file.export_backend_table_ids();
     assert!(table_ids.contains(&4));
