@@ -52,7 +52,7 @@ pub const DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 1;
 pub const LOAD_AWARE_RATIO_LOWER_BOUND: f64 = 0.0;
 pub const LOAD_AWARE_RATIO_UPPER_BOUND: f64 = 1.0;
 
-pub const DEFAULT_FD_CACHE_CAPCITY: usize = 200000;
+pub const DEFAULT_FD_CACHE_CAPACITY: usize = 200000;
 
 // If the number of panic regions of a table exceeds this threshold, the table
 // will be auto blacklisted.
@@ -317,7 +317,7 @@ impl Default for Config {
             dfs_load_concurrency_per_request: 16,
             // Default memory ratio: 25% of system memory.
             dfs_load_memory_ratio: 0.25,
-            fd_cache_capacity: DEFAULT_FD_CACHE_CAPCITY,
+            fd_cache_capacity: DEFAULT_FD_CACHE_CAPACITY,
             value_cache_capacity: 0.into(),
             value_cache_double_check: false,
             columnar_meta_cache_capacity: AbsoluteOrPercentSize::Percent(0.2),
