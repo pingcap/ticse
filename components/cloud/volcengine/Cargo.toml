@@ -10,7 +10,7 @@ aws = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
 hex = { workspace = true }
-hmac = { workspace = true }
+hmac = "0.12"
 hyper = { workspace = true }
 hyper-tls = { workspace = true }
 rusoto_credential = { workspace = true }
