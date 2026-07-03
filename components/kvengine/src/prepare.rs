@@ -335,21 +335,18 @@ impl EngineCore {
         if let Some(snap) = snap {
             self.collect_snap_ids(snap, &mut ids);
             lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(snap));
-            encryption_key = encryption_key_ref_from_shard_properties(
+            encryption_key = try_encryption_key_from_shard_properties(
                 snap.get_properties(),
                 self.encryption_key_manager.clone(),
                 &self.master_key,
                 ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
             )
-            .map(|key_ref| {
-                key_ref.resolve_ready_key().map_err(|err| {
-                    Error::RemoteRead(format!(
-                        "[CMEK] KMS key is unavailable while preparing snapshot for shard {}:{}: {}",
-                        cs.shard_id, cs.shard_ver, err
-                    ))
-                })
-            })
-            .transpose()?;
+            .map_err(|err| {
+                Error::RemoteRead(format!(
+                    "[CMEK] KMS key is unavailable while preparing snapshot for shard {}:{}: {}",
+                    cs.shard_id, cs.shard_ver, err
+                ))
+            })?;
             prepare_type = FilePrepareType::from_snapshot(snap);
             if snap.has_schema_meta() {
                 schema_meta = Some(snap.get_schema_meta());

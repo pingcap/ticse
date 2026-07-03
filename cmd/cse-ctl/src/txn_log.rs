@@ -184,7 +184,7 @@ fn parse_txn_log(tag: PeerTag, filter: &dyn LogFilter, entries: &[Entry]) -> Vec
             continue;
         }
         let mut buf = vec![];
-        let req = rfstore::store::parse_raft_cmd(tag, e, None, &mut buf);
+        let req = rfstore::store::parse_raft_cmd(tag, e, None, None, &mut buf);
         if let Some(cl) = rlog::get_custom_log(&req) {
             match cl.get_type() {
                 rlog::CustomRaftLogType::Prewrite => cl.iterate_lock(|k, v| {

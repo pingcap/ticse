@@ -18,7 +18,7 @@ use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, EncryptionKeyRef, EncryptionMethod, MasterKey,
-    current_data_key_ref_from_encryption_meta_bytes,
+    current_data_key_from_encryption_meta_bytes, current_data_key_ref_from_encryption_meta_bytes,
 };
 use kvenginepb::{self as pb, TxnFileRef};
 use quick_cache::sync::Cache;
@@ -160,7 +160,8 @@ pub struct Shard {
 
     pub(crate) compaction_priority: RwLock<Option<CompactionPriority>>,
 
-    pub(crate) encryption_key: RwLock<Option<EncryptionKeyRef>>,
+    pub(crate) encryption_key: RwLock<Option<EncryptionKey>>,
+    pub(crate) pending_encryption_key_ref: RwLock<Option<EncryptionKeyRef>>,
 
     // outdated_schema_ver is used to record the last schema outdated error in convert L0 to
     // columnar if the schema is not updated, we skip retrying the convert.
@@ -278,16 +279,25 @@ impl Shard {
         master_key: &MasterKey,
         encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Self {
-        let encryption_key = encryption_key_ref_from_shard_properties(
+        let loaded_encryption_key = encryption_key_or_ref_from_shard_properties(
             props,
             encryption_key_manager.clone(),
             master_key,
             Some(range.keyspace_id),
         );
-        if let Some(encryption_key) = &encryption_key {
-            let _ = encryption_key_manager
-                .register_current_key_ref_for_shard(props.shard_id, encryption_key.clone());
-        }
+        let (encryption_key, pending_encryption_key_ref) = match loaded_encryption_key {
+            Some(LoadedEncryptionKey::Ready(encryption_key)) => {
+                let _ = encryption_key_manager
+                    .register_current_key_for_shard(props.shard_id, encryption_key.clone());
+                (Some(encryption_key), None)
+            }
+            Some(LoadedEncryptionKey::Pending(key_ref)) => {
+                let _ = encryption_key_manager
+                    .register_current_key_ref_for_shard(props.shard_id, key_ref.clone());
+                (None, Some(key_ref))
+            }
+            None => (None, None),
+        };
         let limiter = RegionLimiter::new(
             opt.flow_control.region_memtable_limiter_options(),
             opt.flow_control.region_l0table_limiter_options(),
@@ -327,6 +337,7 @@ impl Shard {
             write_sequence: Default::default(),
             compaction_priority: RwLock::new(None),
             encryption_key: encryption_key.into(),
+            pending_encryption_key_ref: pending_encryption_key_ref.into(),
             outdated_schema_ver: Default::default(),
             checked_schema_ver: Default::default(),
             last_transit_storage_class_instant_sec: AtomicI64::new(now.second()),
@@ -474,29 +485,34 @@ impl Shard {
         if mem_tbls.is_empty() {
             mem_tbls.push(CfTable::new());
         }
-        let encryption_key_ref = if cs.has_snapshot() {
+        let encryption_key = if cs.has_snapshot() {
             let snap = cs.get_snapshot();
             ids = Self::collect_ids_from_snapshot(snap, ctx.prepare_type);
             if !write_cf_only {
                 lock_txn_file_refs = collect_snap_lock_txn_file_refs(snap);
             }
-            encryption_key_override
-                .map(EncryptionKeyRef::from_ready_key)
-                .or_else(|| {
-                    encryption_key_ref_from_shard_properties(
-                        snap.get_properties(),
-                        ctx.encryption_key_manager.clone(),
-                        &ctx.master_key,
-                        ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
-                    )
-                })
+            if encryption_key_override.is_some() {
+                Ok(encryption_key_override)
+            } else {
+                try_encryption_key_from_shard_properties(
+                    snap.get_properties(),
+                    ctx.encryption_key_manager.clone(),
+                    &ctx.master_key,
+                    ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
+                )
+            }
+            .map_err(|err| {
+                Error::RemoteRead(format!(
+                    "[CMEK] KMS key is unavailable while loading snapshot {}; reject before accessing encrypted data: {}",
+                    tag, err
+                ))
+            })
         } else {
-            None
-        };
-        let encryption_key = encryption_key_ref
-            .as_ref()
-            .map(|key_ref| {
-                key_ref.resolve_ready_key().map_err(|err| {
+            Ok(None)
+        }?;
+        let encryption_key = encryption_key
+            .map(|key| {
+                key.ensure_ready().map_err(|err| {
                     Error::RemoteRead(format!(
                         "[CMEK] KMS key is unavailable while loading snapshot {}; reject before accessing encrypted data: {}",
                         tag, err
@@ -2451,30 +2467,63 @@ impl Shard {
     }
 
     pub fn get_encryption_key_checked(&self) -> Result<Option<EncryptionKey>> {
-        self.get_encryption_key_ref()
-            .map(|key_ref| {
-                key_ref.resolve_ready_key().map_err(|err| {
-                    Error::RemoteRead(format!(
-                        "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject read before accessing encrypted data: {}",
-                        self.range.keyspace_id,
-                        self.tag(),
-                        err
-                    ))
-                })
-            })
-            .transpose()
+        if let Some(encryption_key) = self.encryption_key.read().unwrap().clone() {
+            return Ok(Some(encryption_key));
+        }
+        let Some(pending_key_ref) = self.pending_encryption_key_ref.read().unwrap().clone() else {
+            return Ok(None);
+        };
+        let encryption_key = pending_key_ref.resolve_ready_key().map_err(|err| {
+            Error::RemoteRead(format!(
+                "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject read before accessing encrypted data: {}",
+                self.range.keyspace_id,
+                self.tag(),
+                err
+            ))
+        })?;
+        let mut ready_guard = self.encryption_key.write().unwrap();
+        let mut pending_guard = self.pending_encryption_key_ref.write().unwrap();
+        if pending_guard
+            .as_ref()
+            .map(|key_ref| key_ref.encryption_header())
+            == Some(pending_key_ref.encryption_header())
+        {
+            *ready_guard = Some(encryption_key.clone());
+            *pending_guard = None;
+        }
+        Ok(Some(encryption_key))
     }
 
-    pub fn get_encryption_key_ref(&self) -> Option<EncryptionKeyRef> {
-        self.encryption_key.read().unwrap().clone()
+    /// Returns the unresolved encryption key reference, if metadata was loaded
+    /// without resolving the data key through KMS.
+    pub fn get_pending_encryption_key_ref(&self) -> Option<EncryptionKeyRef> {
+        self.pending_encryption_key_ref.read().unwrap().clone()
+    }
+
+    /// Returns the shard's ready key or unresolved key reference.
+    ///
+    /// This is for replay paths that may need to parse encrypted raft entries
+    /// but should not require KMS until decryption is actually needed.
+    pub fn get_unresolved_or_ready_encryption_key(
+        &self,
+    ) -> (Option<EncryptionKey>, Option<EncryptionKeyRef>) {
+        self.encryption_key
+            .read()
+            .unwrap()
+            .clone()
+            .map(|key| (Some(key), None))
+            .unwrap_or_else(|| (None, self.get_pending_encryption_key_ref()))
     }
 
     pub fn set_encryption_key(&self, encryption_key: Option<EncryptionKey>) {
-        self.set_encryption_key_ref(encryption_key.map(EncryptionKeyRef::from_ready_key));
+        *self.encryption_key.write().unwrap() = encryption_key;
+        *self.pending_encryption_key_ref.write().unwrap() = None;
     }
 
-    pub fn set_encryption_key_ref(&self, encryption_key: Option<EncryptionKeyRef>) {
-        *self.encryption_key.write().unwrap() = encryption_key;
+    /// Stores an unresolved key reference and clears any previously ready key.
+    pub fn set_pending_encryption_key_ref(&self, key_ref: Option<EncryptionKeyRef>) {
+        *self.encryption_key.write().unwrap() = None;
+        *self.pending_encryption_key_ref.write().unwrap() = key_ref;
     }
 
     /// Ensures the shard-held encryption key can decrypt data.
@@ -2484,6 +2533,7 @@ impl Shard {
 
     pub fn is_encrypted(&self) -> bool {
         self.encryption_key.read().unwrap().is_some()
+            || self.pending_encryption_key_ref.read().unwrap().is_some()
     }
 
     // When recover is called multiple times, the write_sequence may be smaller than
@@ -2623,7 +2673,18 @@ impl Shard {
     }
 }
 
-/// Returns the encryption key for a shard from its properties.
+/// A transient result used while loading shard encryption properties.
+///
+/// Long-lived runtime state should store ready `EncryptionKey` separately from
+/// unresolved `EncryptionKeyRef`.
+pub enum LoadedEncryptionKey {
+    /// The key has plaintext and can be used immediately.
+    Ready(EncryptionKey),
+    /// The metadata is registered, but plaintext still needs KMS resolution.
+    Pending(EncryptionKeyRef),
+}
+
+/// Returns the ready encryption key for a shard from its properties.
 /// - `ENCRYPTION_META_KEY` is the additive CMEK format.
 /// - `ENCRYPTION_KEY` is the legacy exported-key format.
 ///
@@ -2637,25 +2698,64 @@ pub fn encryption_key_from_shard_properties(
     legacy_master_key: &MasterKey,
     keyspace_id: Option<u32>,
 ) -> Option<EncryptionKey> {
-    encryption_key_ref_from_shard_properties(
+    try_encryption_key_from_shard_properties(
         props,
         encryption_key_manager,
         legacy_master_key,
         keyspace_id,
     )
-    .map(|key_ref| {
-        key_ref
-            .resolve_ready_key()
-            .expect("failed to get key from shard properties")
-    })
+    .expect("failed to get key from shard properties")
 }
 
-pub fn encryption_key_ref_from_shard_properties(
+/// Returns a ready encryption key from shard properties.
+///
+/// Unlike `encryption_key_or_ref_from_shard_properties`, this contacts KMS for
+/// CMEK metadata and returns an error if the key cannot be resolved.
+pub fn try_encryption_key_from_shard_properties(
     props: &kvenginepb::Properties,
     encryption_key_manager: Arc<EncryptionKeyManager>,
     legacy_master_key: &MasterKey,
     keyspace_id: Option<u32>,
-) -> Option<EncryptionKeyRef> {
+) -> cloud_encryption::Result<Option<EncryptionKey>> {
+    let encryption_meta = get_shard_property(ENCRYPTION_META_KEY, props);
+    let legacy_key = get_shard_property(ENCRYPTION_KEY, props);
+
+    if encryption_meta.is_some() && legacy_key.is_some() {
+        warn!(
+            "shard carries both encryption property formats, prefer ENCRYPTION_META_KEY";
+            "shard_id" => props.shard_id,
+            "preferred" => ENCRYPTION_META_KEY,
+            "ignored" => ENCRYPTION_KEY,
+        );
+    }
+
+    let Some((mode, value)) = encryption_meta
+        .map(|value| (EncryptionMethod::Metadata, value))
+        .or_else(|| legacy_key.map(|value| (EncryptionMethod::Legacy, value)))
+    else {
+        return Ok(None);
+    };
+    encryption_key_manager.set_mode_if_unset(mode);
+
+    match mode {
+        EncryptionMethod::Metadata => {
+            current_data_key_from_encryption_meta_bytes(encryption_key_manager, &value, keyspace_id)
+                .map(Some)
+        }
+        EncryptionMethod::Legacy => legacy_master_key.decrypt_encryption_key(&value).map(Some),
+    }
+}
+
+/// Loads shard encryption properties without requiring KMS availability.
+///
+/// Legacy exported keys are returned as ready keys. CMEK metadata is only
+/// registered and returned as an unresolved `EncryptionKeyRef`.
+pub fn encryption_key_or_ref_from_shard_properties(
+    props: &kvenginepb::Properties,
+    encryption_key_manager: Arc<EncryptionKeyManager>,
+    legacy_master_key: &MasterKey,
+    keyspace_id: Option<u32>,
+) -> Option<LoadedEncryptionKey> {
     let encryption_meta = get_shard_property(ENCRYPTION_META_KEY, props);
     let legacy_key = get_shard_property(ENCRYPTION_KEY, props);
 
@@ -2679,8 +2779,9 @@ pub fn encryption_key_ref_from_shard_properties(
             &value,
             keyspace_id,
         )
+        .map(LoadedEncryptionKey::Pending)
         .expect("failed to get key ref from ENCRYPTION_META_KEY"),
-        EncryptionMethod::Legacy => EncryptionKeyRef::from_ready_key(
+        EncryptionMethod::Legacy => LoadedEncryptionKey::Ready(
             legacy_master_key
                 .decrypt_encryption_key(&value)
                 .expect("failed to get key from ENCRYPTION_KEY"),

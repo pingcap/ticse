@@ -2252,9 +2252,7 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
         None,
     )
     .unwrap();
-    fsm.peer.encryption_key = Some(cloud_encryption::EncryptionKeyRef::from_ready_key(
-        key1.clone(),
-    ));
+    fsm.peer.encryption_key = Some(key1.clone());
 
     // Before preprocess, key manager only knows meta1, so switching to meta2's
     // header should fail.
@@ -2339,9 +2337,7 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
         None,
     )
     .unwrap();
-    fsm.peer.encryption_key = Some(cloud_encryption::EncryptionKeyRef::from_ready_key(
-        key1.clone(),
-    ));
+    fsm.peer.encryption_key = Some(key1.clone());
 
     let region_id = fsm.peer.region().get_id();
     let ver = fsm.peer.get_store().shard_meta.as_ref().unwrap().ver;

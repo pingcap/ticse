@@ -323,7 +323,7 @@ impl Engine {
                             Some(shard.range.keyspace_id),
                         ) {
                             Ok(key_ref) => {
-                                shard.set_encryption_key_ref(Some(key_ref.clone()));
+                                shard.set_pending_encryption_key_ref(Some(key_ref.clone()));
                                 let _ = self
                                     .encryption_key_manager
                                     .register_current_key_ref_for_shard(shard.id, key_ref);

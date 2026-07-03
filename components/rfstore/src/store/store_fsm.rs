@@ -3499,7 +3499,20 @@ impl<'a> StoreMsgHandler<'a> {
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
 
         // Reload encryption_key from peer's store
-        peer_fsm.peer.encryption_key = peer_fsm.peer.get_store().get_encryption_key();
+        match peer_fsm.peer.get_store().get_encryption_key() {
+            Some(kvengine::LoadedEncryptionKey::Ready(encryption_key)) => {
+                peer_fsm.peer.encryption_key = Some(encryption_key);
+                peer_fsm.peer.pending_encryption_key_ref = None;
+            }
+            Some(kvengine::LoadedEncryptionKey::Pending(key_ref)) => {
+                peer_fsm.peer.encryption_key = None;
+                peer_fsm.peer.pending_encryption_key_ref = Some(key_ref);
+            }
+            None => {
+                peer_fsm.peer.encryption_key = None;
+                peer_fsm.peer.pending_encryption_key_ref = None;
+            }
+        }
 
         info!(
             "{} store_fsm::on_sync_encryption_meta_result: encryption_key updated",

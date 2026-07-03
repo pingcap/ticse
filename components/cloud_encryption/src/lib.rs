@@ -257,144 +257,66 @@ pub struct EncryptionKey {
 /// `resolve_ready_key` before using it for encryption or decryption.
 #[derive(Clone)]
 pub struct EncryptionKeyRef {
-    inner: EncryptionKeyRefInner,
-}
-
-#[derive(Clone)]
-enum EncryptionKeyRefInner {
-    Ready(EncryptionKey),
-    Metadata {
-        keyspace_id: u32,
-        data_key_id: u32,
-        key_manager: Arc<EncryptionKeyManager>,
-    },
+    keyspace_id: u32,
+    data_key_id: u32,
+    key_manager: Arc<EncryptionKeyManager>,
 }
 
 impl std::fmt::Debug for EncryptionKeyRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.inner {
-            EncryptionKeyRefInner::Ready(key) => f.debug_tuple("ready").field(key).finish(),
-            EncryptionKeyRefInner::Metadata {
-                keyspace_id,
-                data_key_id,
-                ..
-            } => f
-                .debug_struct("encryption_key_ref")
-                .field("keyspace_id", keyspace_id)
-                .field("data_key_id", data_key_id)
-                .finish(),
-        }
+        f.debug_struct("encryption_key_ref")
+            .field("keyspace_id", &self.keyspace_id)
+            .field("data_key_id", &self.data_key_id)
+            .finish()
     }
 }
 
 impl EncryptionKeyRef {
-    /// Creates a key reference from an already usable encryption key.
-    pub fn from_ready_key(key: EncryptionKey) -> Self {
-        Self {
-            inner: EncryptionKeyRefInner::Ready(key),
-        }
-    }
-
     fn from_metadata(
         key_manager: Arc<EncryptionKeyManager>,
         keyspace_id: u32,
         data_key_id: u32,
     ) -> Self {
         Self {
-            inner: EncryptionKeyRefInner::Metadata {
-                keyspace_id,
-                data_key_id,
-                key_manager,
-            },
+            keyspace_id,
+            data_key_id,
+            key_manager,
         }
     }
 
-    /// Returns the keyspace ID when this reference is keyspace-aware.
+    /// Returns the keyspace ID for this unresolved key reference.
     pub fn keyspace_id(&self) -> Option<u32> {
-        match &self.inner {
-            EncryptionKeyRefInner::Ready(key) => key.keyspace_id,
-            EncryptionKeyRefInner::Metadata { keyspace_id, .. } => Some(*keyspace_id),
-        }
+        Some(self.keyspace_id)
     }
 
     /// Returns the data key ID represented by this reference.
     pub fn get_key_id(&self) -> Result<u32> {
-        match &self.inner {
-            EncryptionKeyRefInner::Ready(key) => key.get_key_id(),
-            EncryptionKeyRefInner::Metadata { data_key_id, .. } => Ok(*data_key_id),
-        }
+        Ok(self.data_key_id)
     }
 
     /// Returns the raft-log encryption header for this key reference.
     pub fn encryption_header(&self) -> u32 {
-        match &self.inner {
-            EncryptionKeyRefInner::Ready(key) => key.encryption_header(),
-            EncryptionKeyRefInner::Metadata { data_key_id, .. } => {
-                ((ENCRYPTION_DATA_FORMAT as u32) << 24) | data_key_id
-            }
-        }
+        ((ENCRYPTION_DATA_FORMAT as u32) << 24) | self.data_key_id
     }
 
     /// Resolves this reference into an immediately usable encryption key.
     pub fn resolve_ready_key(&self) -> Result<EncryptionKey> {
-        let result = match &self.inner {
-            EncryptionKeyRefInner::Ready(key) => Ok(key.clone()),
-            EncryptionKeyRefInner::Metadata {
-                keyspace_id,
-                data_key_id,
-                key_manager,
-            } => key_manager
-                .get_data_key_by_header(
-                    *keyspace_id,
-                    ((ENCRYPTION_DATA_FORMAT as u32) << 24) | data_key_id,
-                )
-                .map(|key| key.with_key_manager(key_manager.clone())),
-        };
+        let result = self
+            .key_manager
+            .get_data_key_by_header(self.keyspace_id, self.encryption_header())
+            .map(|key| key.with_key_manager(self.key_manager.clone()));
         EncryptionKey::observe_key_result(&result);
         result
     }
 
     /// Returns a ready key matching `encryption_header`.
     pub fn switch_if_header_mismatch(&self, encryption_header: u32) -> Result<EncryptionKey> {
-        if self.encryption_header() == encryption_header {
-            return self.resolve_ready_key();
-        }
-        self.switch_ref_if_header_mismatch(encryption_header)?
-            .resolve_ready_key()
-    }
-
-    /// Returns a key reference matching `encryption_header` without contacting
-    /// KMS.
-    pub fn switch_ref_if_header_mismatch(&self, encryption_header: u32) -> Result<Self> {
-        if self.encryption_header() == encryption_header {
-            return Ok(self.clone());
-        }
-        let (key_manager, keyspace_id) = match self {
-            Self {
-                inner: EncryptionKeyRefInner::Ready(key),
-            } => {
-                let key_manager = key.key_manager.clone().ok_or_else(|| {
-                    EncryptionKeyError::InvalidEncryptionState(
-                        "encryption key manager is not attached to the encryption key".into(),
-                    )
-                })?;
-                let keyspace_id = key.keyspace_id.ok_or_else(|| {
-                    EncryptionKeyError::InvalidEncryptionState(
-                        "keyspace id is not attached to the encryption key".into(),
-                    )
-                })?;
-                (key_manager, keyspace_id)
-            }
-            Self {
-                inner:
-                    EncryptionKeyRefInner::Metadata {
-                        key_manager,
-                        keyspace_id,
-                        ..
-                    },
-            } => (key_manager.clone(), *keyspace_id),
-        };
-        key_manager.get_data_key_ref_by_header(keyspace_id, encryption_header)
+        let result = self
+            .key_manager
+            .get_data_key_by_header(self.keyspace_id, encryption_header)
+            .map(|key| key.with_key_manager(self.key_manager.clone()));
+        EncryptionKey::observe_key_result(&result);
+        result
     }
 }
 
@@ -1321,7 +1243,23 @@ impl EncryptionKeyManager {
 
     /// Registers the current encryption key used by a shard (region).
     pub fn register_current_key_for_shard(&self, shard_id: u64, k: EncryptionKey) -> Result<()> {
-        self.register_current_key_ref_for_shard(shard_id, EncryptionKeyRef::from_ready_key(k))
+        let Some(keyspace_id) = k.keyspace_id else {
+            return Err(EncryptionKeyError::InvalidEncryptionState(
+                "keyspace id is not attached to the encryption key".into(),
+            ));
+        };
+        if k.get_type() == KEY_TYPE_AES_256_CTR_LEGACY {
+            // We don't expect the EncryptionKeyManager to deal with legacy keys.
+            return Ok(());
+        }
+        self.register_current_key_ref_for_shard_inner(
+            shard_id,
+            RegisteredEncryptionKeyRef {
+                keyspace_id,
+                data_key_id: k.get_key_id()?,
+                unencrypted: k.get_type() == KEY_TYPE_UNENCRYPTED,
+            },
+        )
     }
 
     /// Registers the current encryption key reference used by a shard (region).
@@ -1335,22 +1273,10 @@ impl EncryptionKeyManager {
                 "keyspace id is not attached to the encryption key".into(),
             ));
         };
-        let k = match &key_ref.inner {
-            EncryptionKeyRefInner::Ready(k) => Some(k),
-            EncryptionKeyRefInner::Metadata { .. } => None,
-        };
-        if k.map(|k| k.get_type() == KEY_TYPE_AES_256_CTR_LEGACY)
-            .unwrap_or(false)
-        {
-            // We don't expect the EncryptionKeyManager to deal with legacy keys.
-            return Ok(());
-        }
         let registered_ref = RegisteredEncryptionKeyRef {
             keyspace_id,
             data_key_id: key_ref.get_key_id()?,
-            unencrypted: k
-                .map(|k| k.get_type() == KEY_TYPE_UNENCRYPTED)
-                .unwrap_or(false),
+            unencrypted: false,
         };
         self.register_current_key_ref_for_shard_inner(shard_id, registered_ref)
     }
@@ -1518,49 +1444,6 @@ impl EncryptionKeyManager {
                         ))
                     })?;
                 entry.get_data_key(data_key_id)
-            }
-            _ => Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
-                "unsupported encryption header {:#010x}",
-                encryption_header
-            ))),
-        }
-    }
-
-    fn get_data_key_ref_by_header(
-        self: &Arc<Self>,
-        keyspace_id: u32,
-        encryption_header: u32,
-    ) -> Result<EncryptionKeyRef> {
-        if encryption_header == 0 {
-            return Ok(EncryptionKeyRef::from_ready_key(
-                EncryptionKey::new_unencrypted_key().with_keyspace_id(keyspace_id),
-            ));
-        }
-        let encryption_format = (encryption_header >> 24) as u8;
-        match encryption_format {
-            ENCRYPTION_DATA_FORMAT_LEGACY => {
-                Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
-                    "legacy encryption header {:#010x} is unsupported by EncryptionKeyManager",
-                    encryption_header
-                )))
-            }
-            ENCRYPTION_DATA_FORMAT => {
-                let data_key_id = encryption_header & 0x00FF_FFFF;
-                let entry = self
-                    .keyspace_to_encryption_entry
-                    .get(&keyspace_id)
-                    .ok_or_else(|| {
-                        EncryptionKeyError::InvalidEncryptionState(format!(
-                            "encryption info unknown for keyspace {}",
-                            keyspace_id
-                        ))
-                    })?;
-                entry.validate_data_key_exists(data_key_id)?;
-                Ok(EncryptionKeyRef::from_metadata(
-                    self.clone(),
-                    keyspace_id,
-                    data_key_id,
-                ))
             }
             _ => Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
                 "unsupported encryption header {:#010x}",
@@ -1817,21 +1700,6 @@ impl KeyspaceEncryptionEntry {
             .read()
             .expect("RwLock on encryption meta is poisoned");
         self.resolve_data_key_from_meta(m.as_ref(), data_key_id)
-    }
-
-    fn validate_data_key_exists(&self, data_key_id: u32) -> Result<()> {
-        let m = self
-            .meta
-            .read()
-            .expect("RwLock on encryption meta is poisoned");
-        if m.data_keys.contains_key(&data_key_id) {
-            Ok(())
-        } else {
-            Err(EncryptionKeyError::DataKeyMissing(
-                data_key_id,
-                self.keyspace_id,
-            ))
-        }
     }
 
     /// Resolves the requested data key from the provided metadata and caches it
