@@ -83,8 +83,31 @@ const SMALL_FILE_THRESHOLD_BYTES: u64 = 1024 * 1024; // 1MB
 const DEFAULT_UPLOAD_PART_SIZE: usize = 5 * 1024 * 1024;
 
 /// Options for streaming uploads to S3.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct UploadOptions {}
+#[derive(Clone, Copy, Debug)]
+pub struct UploadOptions {
+    part_size: usize,
+}
+
+impl Default for UploadOptions {
+    fn default() -> Self {
+        Self {
+            part_size: DEFAULT_UPLOAD_PART_SIZE,
+        }
+    }
+}
+
+impl UploadOptions {
+    /// Set the multipart upload part size. If multipart upload is needed, the
+    /// value must be at least S3's 5 MiB minimum part size.
+    pub fn with_part_size(mut self, part_size: usize) -> Self {
+        self.part_size = part_size;
+        self
+    }
+
+    fn part_size(&self) -> usize {
+        self.part_size
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageClass {
@@ -1146,7 +1169,7 @@ impl S3FsCore {
         &self,
         key: String,
         mut reader: R,
-        _opts: UploadOptions,
+        opts: UploadOptions,
     ) -> crate::dfs::Result<()>
     where
         R: AsyncRead + Unpin + Send,
@@ -1155,35 +1178,48 @@ impl S3FsCore {
             return Err(Error::ReadOnly);
         }
 
+        let part_size = opts.part_size();
+        if part_size == 0 {
+            return Err(Error::Other(
+                "multipart upload part_size is zero".to_string(),
+            ));
+        }
+
+        let (first_part, first_part_reaches_eof) =
+            Self::read_upload_part(&mut reader, part_size).await?;
+        if first_part_reaches_eof && first_part.len() < part_size {
+            return self
+                .put_object_with_options(
+                    key.clone(),
+                    Bytes::from(first_part),
+                    key,
+                    None,
+                    Some(self.storage_class_str(StorageClass::Default)),
+                    None,
+                )
+                .await;
+        }
+        if part_size < DEFAULT_UPLOAD_PART_SIZE {
+            return Err(Error::Other(format!(
+                "multipart upload part_size {} is smaller than S3 minimum {}",
+                part_size, DEFAULT_UPLOAD_PART_SIZE
+            )));
+        }
+
         let upload_id = self
             .create_multipart_upload(&key, Some(self.storage_class_str(StorageClass::Default)))
             .await?;
         let upload_res = async {
             let mut parts = Vec::new();
             let mut part_number = 1;
+            let mut data = first_part;
+            let mut reaches_eof = first_part_reaches_eof;
 
             loop {
-                let mut data = vec![0; DEFAULT_UPLOAD_PART_SIZE];
-                let mut data_len = 0;
-                while data_len < data.len() {
-                    let read = reader.read(&mut data[data_len..]).await?;
-                    if read == 0 {
-                        break;
-                    }
-                    data_len += read;
-                }
-
-                if data_len == 0 {
-                    if part_number == 1 {
-                        let part = self
-                            .upload_part(&key, &upload_id, part_number, Bytes::new())
-                            .await?;
-                        parts.push(part);
-                    }
+                if data.is_empty() {
                     break;
                 }
 
-                data.truncate(data_len);
                 let part = self
                     .upload_part(&key, &upload_id, part_number, Bytes::from(data))
                     .await?;
@@ -1196,6 +1232,14 @@ impl S3FsCore {
                         key
                     )));
                 }
+
+                if reaches_eof {
+                    break;
+                }
+
+                let part = Self::read_upload_part(&mut reader, part_size).await?;
+                data = part.0;
+                reaches_eof = part.1;
             }
 
             self.complete_multipart_upload(&key, &upload_id, parts)
@@ -1214,6 +1258,26 @@ impl S3FsCore {
         }
 
         Ok(())
+    }
+
+    async fn read_upload_part<R>(
+        reader: &mut R,
+        part_size: usize,
+    ) -> std::io::Result<(Vec<u8>, bool)>
+    where
+        R: AsyncRead + Unpin + Send,
+    {
+        let mut data = vec![0; part_size];
+        let mut data_len = 0;
+        while data_len < part_size {
+            let read = reader.read(&mut data[data_len..]).await?;
+            if read == 0 {
+                data.truncate(data_len);
+                return Ok((data, true));
+            }
+            data_len += read;
+        }
+        Ok((data, false))
     }
 
     async fn abort_multipart_upload(&self, key: &str, upload_id: &str) -> crate::dfs::Result<()> {

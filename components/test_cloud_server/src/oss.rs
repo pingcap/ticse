@@ -71,6 +71,7 @@ struct ServiceContext {
     tagging: Mutex<HashMap<String, Tagging>>, // file path -> Tagging
     multipart_uploads: Arc<Mutex<HashMap<String, MultipartUpload>>>,
     next_upload_id: Arc<AtomicU64>,
+    upload_part_count: Arc<AtomicU64>,
     upload_part_error_part: Arc<AtomicU64>,
     upload_part_error_count: Arc<AtomicU32>,
     delay_ms: Arc<AtomicU32>,
@@ -184,6 +185,7 @@ pub struct ObjectStorageService {
     copy_error_count: Arc<AtomicU32>,
     multipart_uploads: Arc<Mutex<HashMap<String, MultipartUpload>>>,
     next_upload_id: Arc<AtomicU64>,
+    upload_part_count: Arc<AtomicU64>,
     upload_part_error_part: Arc<AtomicU64>,
     upload_part_error_count: Arc<AtomicU32>,
 }
@@ -213,6 +215,7 @@ impl ObjectStorageService {
             copy_error_count: Default::default(),
             multipart_uploads: Default::default(),
             next_upload_id: Arc::new(AtomicU64::new(1)),
+            upload_part_count: Default::default(),
             upload_part_error_part: Default::default(),
             upload_part_error_count: Default::default(),
         }
@@ -256,6 +259,16 @@ impl ObjectStorageService {
     /// aborted.
     pub fn incomplete_multipart_upload_count(&self) -> usize {
         self.multipart_uploads.lock().unwrap().len()
+    }
+
+    pub fn multipart_upload_started_count(&self) -> u64 {
+        self.next_upload_id
+            .load(Ordering::Relaxed)
+            .saturating_sub(1)
+    }
+
+    pub fn upload_part_count(&self) -> u64 {
+        self.upload_part_count.load(Ordering::Relaxed)
     }
 
     /// Remove objects under `prefix` whose modified time is older than
@@ -535,6 +548,7 @@ impl ObjectStorageService {
             );
         }
         upload.parts.insert(part_number, body_content);
+        ctx.upload_part_count.fetch_add(1, Ordering::Relaxed);
 
         Ok(Response::builder()
             .status(StatusCode::OK)
@@ -1134,6 +1148,7 @@ impl ObjectStorageService {
             tagging: Default::default(),
             multipart_uploads: self.multipart_uploads.clone(),
             next_upload_id: self.next_upload_id.clone(),
+            upload_part_count: self.upload_part_count.clone(),
             upload_part_error_part: self.upload_part_error_part.clone(),
             upload_part_error_count: self.upload_part_error_count.clone(),
             delay_ms: self.delay_ms.clone(),
@@ -1737,7 +1752,8 @@ mod tests {
 
     #[test]
     fn test_oss_s3fs_upload_multipart() {
-        const OBJECT_SIZE: usize = 5 * 1024 * 1024 + 123;
+        const PART_SIZE: usize = 6 * 1024 * 1024;
+        const OBJECT_SIZE: usize = PART_SIZE * 2 - 1;
 
         let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_upload_multipart");
         let bucket = dfs_config.s3_bucket.clone();
@@ -1750,13 +1766,44 @@ mod tests {
 
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let bytes = Cursor::new(data.clone());
-            s3fs.upload(key.clone(), bytes, UploadOptions::default())
-                .await
-                .unwrap();
+            let opts = UploadOptions::default().with_part_size(PART_SIZE);
+            s3fs.upload(key.clone(), bytes, opts).await.unwrap();
         });
 
         let uploaded = fs::read(oss.store_path.join(bucket).join(key)).unwrap();
         assert_eq!(uploaded, data);
+        assert_eq!(oss.multipart_upload_started_count(), 1);
+        assert_eq!(oss.upload_part_count(), 2);
+
+        drop(s3fs);
+        oss.graceful_shutdown();
+    }
+
+    #[test]
+    fn test_oss_s3fs_upload_uses_put_object_when_smaller_than_part_size() {
+        const DEFAULT_PART_SIZE: usize = 5 * 1024 * 1024;
+        const PART_SIZE: usize = 6 * 1024 * 1024;
+        const OBJECT_SIZE: usize = DEFAULT_PART_SIZE + 123;
+
+        let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_upload_small_object");
+        let bucket = dfs_config.s3_bucket.clone();
+        let prefix = dfs_config.prefix.clone();
+        let s3fs = S3Fs::new_from_config(dfs_config);
+        let key = format!("{}/small/object.bin", prefix);
+        let data = (0..OBJECT_SIZE)
+            .map(|idx| (idx % 251) as u8)
+            .collect::<Vec<_>>();
+
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let bytes = Cursor::new(data.clone());
+            let opts = UploadOptions::default().with_part_size(PART_SIZE);
+            s3fs.upload(key.clone(), bytes, opts).await.unwrap();
+        });
+
+        let uploaded = fs::read(oss.store_path.join(bucket).join(key)).unwrap();
+        assert_eq!(uploaded, data);
+        assert_eq!(oss.multipart_upload_started_count(), 0);
+        assert_eq!(oss.upload_part_count(), 0);
 
         drop(s3fs);
         oss.graceful_shutdown();
