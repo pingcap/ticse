@@ -2344,16 +2344,20 @@ async fn load_table_files_from_dfs(
     Ok(files)
 }
 
+// Reading an input table may fail, e.g. the local file is removed by local
+// file GC because the compaction is stale, or the file is corrupted. Return
+// an error to abort the compaction instead of panicking; the retry will
+// re-plan from the current shard meta.
 fn files_to_l0_tables(
     files: Vec<Arc<dyn File>>,
     encryption_key: Option<EncryptionKey>,
-) -> Vec<sstable::L0Table> {
+) -> Result<Vec<sstable::L0Table>> {
     files
         .into_iter()
         .map(|f| {
-            sstable::L0Table::new(f, BlockCache::None, false, encryption_key.clone())
-                .unwrap()
-                .unwrap()
+            let id = f.id();
+            sstable::L0Table::new(f, BlockCache::None, false, encryption_key.clone())?
+                .ok_or_else(|| -> Error { box_err!("unexpected empty L0 table {}", id) })
         })
         .collect()
 }
@@ -2361,17 +2365,23 @@ fn files_to_l0_tables(
 fn files_to_tables(
     files: Vec<Arc<dyn File>>,
     encryption_key: Option<EncryptionKey>,
-) -> Vec<sstable::SsTable> {
+) -> Result<Vec<sstable::SsTable>> {
     files
         .into_iter()
-        .map(|f| sstable::SsTable::new(f, BlockCache::None, encryption_key.clone()).unwrap())
+        .map(|f| {
+            Ok(sstable::SsTable::new(
+                f,
+                BlockCache::None,
+                encryption_key.clone(),
+            )?)
+        })
         .collect()
 }
 
-fn files_to_columnar_tables(files: Vec<Arc<dyn File>>) -> Vec<ColumnarFile> {
+fn files_to_columnar_tables(files: Vec<Arc<dyn File>>) -> Result<Vec<ColumnarFile>> {
     files
         .into_iter()
-        .map(|f| ColumnarFile::open(f).unwrap())
+        .map(|f| Ok(ColumnarFile::open(f)?))
         .collect()
 }
 
@@ -3913,7 +3923,11 @@ async fn l0_compact(
         ctx.for_restore,
     )
     .await?;
-    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
+    // Test-only injection point that mimics local file GC removing an input
+    // file in the window between loading it and reading its footer. Used by
+    // the GC-vs-compaction race regression test.
+    fail_point!("l0_compact_after_load_input_files");
+    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone())?;
     l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
     let mut comp = pb::Compaction::new();
     comp.set_top_deletes(l0_compaction.l0_tables.clone());
@@ -3938,7 +3952,7 @@ async fn l0_compact(
             ctx.for_restore,
         )
         .await?;
-        let mut l1_tbls = files_to_tables(l1_files, ctx.encryption_key.clone());
+        let mut l1_tbls = files_to_tables(l1_files, ctx.encryption_key.clone())?;
         l1_tbls.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
         let mut iters: Vec<Box<dyn table::Iterator>> = vec![];
         for l0_tbl in &l0_tbls {
@@ -3991,7 +4005,7 @@ async fn l1_plus_compact(
         ctx.for_restore,
     )
     .await?;
-    let mut upper_tables = files_to_tables(upper_files, ctx.encryption_key.clone());
+    let mut upper_tables = files_to_tables(upper_files, ctx.encryption_key.clone())?;
     upper_tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
     let lower_files = load_table_files(
         &l1_plus_compaction.lower_level,
@@ -4001,7 +4015,7 @@ async fn l1_plus_compact(
         ctx.for_restore,
     )
     .await?;
-    let mut lower_tables = files_to_tables(lower_files, ctx.encryption_key.clone());
+    let mut lower_tables = files_to_tables(lower_files, ctx.encryption_key.clone())?;
     lower_tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
     let upper_iter = Box::new(ConcatIterator::new_with_tables(upper_tables, false, false));
     let lower_iter = Box::new(ConcatIterator::new_with_tables(lower_tables, false, false));
@@ -4050,7 +4064,7 @@ async fn major_compact(
         ctx.for_restore,
     )
     .await?;
-    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
+    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone())?;
     l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
     l0_tbls.iter().for_each(|tbl| {
         let mut tbl_delete = pb::TableDelete::new();
@@ -4086,7 +4100,7 @@ async fn major_compact(
                     ctx.for_restore,
                 )
                 .await?;
-                let mut tables = files_to_tables(files, ctx.encryption_key.clone());
+                let mut tables = files_to_tables(files, ctx.encryption_key.clone())?;
                 tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
                 let level_concat_iter =
                     Box::new(ConcatIterator::new_with_tables(tables, false, false));
@@ -4285,7 +4299,7 @@ async fn columnar_major_compact_for_add_tables(
         ctx.for_restore,
     )
     .await?;
-    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
+    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone())?;
     l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
     let mut tbls = vec![];
     let mut smallest: Option<Vec<u8>> = None;
@@ -4310,7 +4324,7 @@ async fn columnar_major_compact_for_add_tables(
             ctx.for_restore,
         )
         .await?;
-        let mut tables = files_to_tables(files, ctx.encryption_key.clone());
+        let mut tables = files_to_tables(files, ctx.encryption_key.clone())?;
         tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
         tables.iter().for_each(|tbl| {
             if smallest.is_none() || smallest.as_ref().unwrap().deref() > tbl.smallest().deref() {
@@ -4599,7 +4613,7 @@ async fn convert_row_file_to_columnar_file(
         ctx.for_restore,
     )
     .await?;
-    let l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
+    let l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone())?;
     let smallest = l0_tbls.iter().map(|l0| l0.smallest()).min().unwrap();
     let biggest = l0_tbls.iter().map(|l0| l0.biggest()).max().unwrap();
     let overlap_tables = schema_file.overlap_columnar_tables(smallest, biggest);
@@ -4733,7 +4747,7 @@ async fn compact_columnar_l0_files(
         false,
     )
     .await?;
-    let col_tbls = files_to_columnar_tables(col_files);
+    let col_tbls = files_to_columnar_tables(col_files)?;
     let snap_version = col_tbls
         .iter()
         .map(|f| f.get_l0_version().unwrap())
@@ -4869,7 +4883,7 @@ async fn compact_columnar_l1_files(
     if l1_tbl_files.is_empty() {
         return Ok(ret);
     }
-    let l1_tbls = files_to_columnar_tables(l1_tbl_files);
+    let l1_tbls = files_to_columnar_tables(l1_tbl_files)?;
     let mut smallest = l1_tbls.iter().map(|f| f.get_smallest()).min().unwrap();
     let mut biggest = l1_tbls.iter().map(|f| f.get_biggest()).max().unwrap();
     for tbl in &l1_tbls {
@@ -4887,7 +4901,7 @@ async fn compact_columnar_l1_files(
         false,
     )
     .await?;
-    let mut l2_tbls = files_to_columnar_tables(l2_tbl_files);
+    let mut l2_tbls = files_to_columnar_tables(l2_tbl_files)?;
     l2_tbls.sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()));
     for tbl in &l2_tbls {
         smallest = smallest.min(tbl.get_smallest());
@@ -5458,6 +5472,122 @@ mod tests {
             err_msg.contains("alloc id"),
             "unexpected error: {}",
             err_msg
+        );
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[derive(Default)]
+    struct SeqIdAllocator {
+        next: std::sync::atomic::AtomicU64,
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[async_trait]
+    impl IdAllocator for SeqIdAllocator {
+        fn alloc_id(&self, count: usize) -> Result<Vec<u64>> {
+            // Start well above the input/output ids used by the test to avoid
+            // any collision.
+            let start = 2_000_000
+                + self
+                    .next
+                    .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
+            Ok((start..start + count as u64).collect())
+        }
+        async fn alloc_id_async(&self, count: usize) -> Result<Vec<u64>> {
+            self.alloc_id(count)
+        }
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn build_l0_sst_bytes(id: u64) -> bytes::Bytes {
+        use crate::table::Value;
+        let mut builder = L0Builder::new(id, 4096, 1, ChecksumType::Crc32, None);
+        for i in 0u64..128 {
+            let key = format!("key{:010}", i).into_bytes();
+            let inner = InnerKey::from_inner_buf(&key);
+            let val = Value::new_with_meta_version(0, i + 1, 0, "v".as_bytes());
+            builder.add(WRITE_CF, inner, &val, None).unwrap();
+        }
+        let (_, data) = builder.finish().unwrap();
+        data
+    }
+
+    // Reproduce local file GC deleting a stale compaction input in the window
+    // after it has been loaded but before its footer is read (issue #5429).
+    // The compaction must abort with an error instead of panicking the
+    // process; the compaction runner then retries and re-plans from the
+    // current shard meta, dropping the stale compaction.
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn test_local_compaction_input_file_gc_race() {
+        // Matches the file id from the production incident for traceability.
+        const INPUT_ID: u64 = 467188975580217487;
+
+        let data = build_l0_sst_bytes(INPUT_ID);
+
+        // Publish the input file both to DFS and to the local cache dir, as a
+        // real node has it after flush/apply.
+        let fs: Arc<dyn dfs::Dfs> = Arc::new(dfs::InMemFs::new());
+        let runtime = fs.get_runtime();
+        runtime
+            .block_on(fs.create(INPUT_ID, data.clone(), dfs::Options::default()))
+            .unwrap();
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let local_dir = temp_dir.path().to_path_buf();
+        let file_path = local_dir.join(new_sst_filename(INPUT_ID));
+        std::fs::write(&file_path, &data).unwrap();
+
+        // GC removes the local input file once compaction has loaded it.
+        let path_for_failpoint = file_path.clone();
+        fail::cfg_callback("l0_compact_after_load_input_files", move || {
+            let _ = std::fs::remove_file(&path_for_failpoint);
+        })
+        .unwrap();
+        // Clean up on scope exit so the failpoint does not leak to other tests
+        // even if `local_compact` panics (the historical failure mode).
+        use tikv_util::defer;
+        defer! { fail::remove("l0_compact_after_load_input_files") }
+
+        let request = CompactionRequest {
+            engine_id: 1,
+            shard_id: 906,
+            shard_ver: 1,
+            outer_start: vec![],
+            outer_end: vec![0xff; 8],
+            inner_key_off: 0,
+            file_ids: (900_000u64..900_032).collect(),
+            compaction_tp: CompactionType::L0(L0Compaction {
+                gc_safe_point: 0,
+                l0_tables: vec![INPUT_ID],
+                multi_cf_l1_tables: vec![vec![]; NUM_CFS],
+                sst_config: TableBuilderOptions::default(),
+                bt_config: None,
+            }),
+            compactor_version: CURRENT_COMPACTOR_VERSION,
+            gc_safe_point: 0,
+            exported_encryption_key: vec![],
+            exported_encryption_meta: vec![],
+            input_size: 0,
+        };
+        let ctx = CompactionCtx {
+            req: Arc::new(request),
+            dfs: fs.clone(),
+            compression_lvl: 0,
+            checksum_type: ChecksumType::Crc32,
+            id_allocator: Arc::new(SeqIdAllocator::default()),
+            encryption_key: None,
+            local_dir: Some(local_dir),
+            for_restore: false,
+        };
+
+        let result = runtime.block_on(local_compact(&ctx));
+
+        let err = result.expect_err("a GC-removed input must abort the compaction with an error");
+        assert!(
+            format!("{:?}", err).contains("local.get_file"),
+            "unexpected error: {:?}",
+            err
         );
     }
 }
