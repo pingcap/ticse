@@ -1481,6 +1481,14 @@ impl<E: Engine> Endpoint<E> {
             request_type = tracker.req_info.request_type;
             is_remote = tracker.req_info.is_remote;
         });
+        if is_remote {
+            if let Some(recorder) = &poll_cpu_recorder {
+                let recorder = recorder.clone();
+                handler.set_fallback_cpu_token_observer(Box::new(move |handle| {
+                    recorder.set_token_handle(handle);
+                }));
+            }
+        }
         let priority = tracker.req_ctx.context.get_priority();
         let is_low_priority_dag = !is_remote
             && read_limiter.as_ref().is_some_and(|limiter| {

@@ -66,6 +66,8 @@ const REMOTE_LOAD_STATE_UNDECIDED: u8 = 0;
 const REMOTE_LOAD_STATE_LOCAL_PREFERRED: u8 = 1;
 const REMOTE_LOAD_STATE_REMOTE_ALLOWED: u8 = 2;
 
+type FallbackCpuTokenObserver = Box<dyn FnOnce(Arc<CpuTokenHandle>) + Send>;
+
 #[derive(Clone)]
 pub struct FallbackLocalAdmission {
     pub(crate) cpu_token_handle: Arc<CpuTokenHandle>,
@@ -789,6 +791,7 @@ pub(crate) struct RemoteThenLocalFallbackDagHandler {
     local: Option<Box<dyn RequestHandler>>,
     local_builder: Option<Box<dyn FnOnce() -> Result<Box<dyn RequestHandler>> + Send>>,
     fallback_admission: Option<FallbackAdmission>,
+    fallback_cpu_token_observer: Option<FallbackCpuTokenObserver>,
     remote_tag: String,
 }
 
@@ -804,6 +807,7 @@ impl RemoteThenLocalFallbackDagHandler {
             local: None,
             local_builder: Some(local_builder),
             fallback_admission,
+            fallback_cpu_token_observer: None,
             remote_tag,
         }
     }
@@ -834,10 +838,17 @@ impl RemoteThenLocalFallbackDagHandler {
 
     async fn handle_local_request(
         admission: Option<FallbackLocalAdmission>,
+        cpu_token_observer: Option<FallbackCpuTokenObserver>,
         local: &mut dyn RequestHandler,
     ) -> Result<MemoryTraceGuard<Response>> {
         let Some(admission) = admission else {
             return local.handle_request().await;
+        };
+        let record_actual_usage = if let Some(observer) = cpu_token_observer {
+            observer(admission.cpu_token_handle.clone());
+            false
+        } else {
+            true
         };
 
         let cpu_metrics_ctx = crate::coprocessor::endpoint::CpuThrottleMetricsContext {
@@ -871,7 +882,7 @@ impl RemoteThenLocalFallbackDagHandler {
             &cpu_metrics_ctx,
             &admission.cpu_token_handle,
             cpu_time,
-            true,
+            record_actual_usage,
         );
         result
     }
@@ -893,11 +904,16 @@ impl RequestHandler for RemoteThenLocalFallbackDagHandler {
                     "err" => ?err
                 );
                 let admission = self.run_fallback_admission().await?;
+                let cpu_token_observer = self.fallback_cpu_token_observer.take();
                 let local = self.build_local()?;
-                Self::handle_local_request(admission, local.as_mut()).await
+                Self::handle_local_request(admission, cpu_token_observer, local.as_mut()).await
             }
             Err(err) => Err(err),
         }
+    }
+
+    fn set_fallback_cpu_token_observer(&mut self, observer: FallbackCpuTokenObserver) {
+        self.fallback_cpu_token_observer = Some(observer);
     }
 
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
@@ -1361,8 +1377,8 @@ mod tests {
 
     use codec::number::NumberEncoder;
     use resource_control::{
-        Metric, Resource, ResourceController, ResourceEvent, ResourceType, Scope, Severity,
-        TotalCpuSubscriber,
+        Config, Metric, ReadLimiter, Resource, ResourceController, ResourceEvent, ResourceType,
+        Scope, Severity, TotalCpuSubscriber,
     };
     use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
     use tikv_util::config::ReadableDuration;
@@ -1461,6 +1477,71 @@ mod tests {
         assert_eq!(remote_calls.load(Ordering::SeqCst), 1);
         assert_eq!(local_builds.load(Ordering::SeqCst), 1);
         assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_remote_then_local_fallback_observes_fallback_cpu_token() {
+        let remote_calls = Arc::new(AtomicUsize::new(0));
+        let local_calls = Arc::new(AtomicUsize::new(0));
+        let observed_token = Arc::new(AtomicUsize::new(0));
+        let read_limiter = ReadLimiter::new(Config::default());
+        let cpu_token_handle = Arc::new(
+            read_limiter
+                .try_allocate_cpu(
+                    1,
+                    1000,
+                    std::time::Instant::now() + std::time::Duration::from_secs(5),
+                )
+                .unwrap(),
+        );
+
+        let remote = Box::new(ErrRequestHandler {
+            calls: remote_calls.clone(),
+            err: Error::RemoteNetwork("mock network error".to_string()),
+        });
+        let local_builder = {
+            let local_calls = local_calls.clone();
+            Box::new(move || Ok(Box::new(OkRequestHandler { calls: local_calls }) as _))
+        };
+        let fallback_admission = {
+            let cpu_token_handle = cpu_token_handle.clone();
+            Box::new(move || {
+                let cpu_token_handle = cpu_token_handle.clone();
+                Box::pin(async move {
+                    Ok(Some(FallbackLocalAdmission {
+                        cpu_token_handle,
+                        keyspace_id: 1,
+                        region_id: 2,
+                        peer: None,
+                        estimated_cpu_us: Some(1000),
+                        is_low_priority_dag: false,
+                        resource_publisher: None,
+                        resource_debug: false,
+                    }))
+                }) as FallbackAdmissionFuture
+            }) as FallbackAdmission
+        };
+
+        let mut handler = RemoteThenLocalFallbackDagHandler::new(
+            remote,
+            local_builder,
+            Some(fallback_admission),
+            "ks1:2:3:4".to_owned(),
+        );
+        let expected_token = cpu_token_handle.clone();
+        let observed_token_for_observer = observed_token.clone();
+        handler.set_fallback_cpu_token_observer(Box::new(move |token| {
+            if Arc::ptr_eq(&token, &expected_token) {
+                observed_token_for_observer.store(1, Ordering::SeqCst);
+            }
+        }));
+
+        handler.handle_request().await.unwrap();
+
+        assert_eq!(remote_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(observed_token.load(Ordering::SeqCst), 1);
+        assert_eq!(cpu_token_handle.actual_used(), 0);
     }
 
     #[tokio::test]
