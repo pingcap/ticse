@@ -1581,6 +1581,7 @@ mod tests {
         assert_eq!(req.get_start_ts(), req_ctx.txn_start_ts.into_inner());
         assert_eq!(req.get_data(), dag.write_to_bytes().unwrap().as_slice());
         assert_eq!(req.get_paging_size(), u32::MAX as u64);
+        assert_eq!(req.get_paging_size_bytes(), 0);
     }
 
     #[test]
@@ -1593,6 +1594,7 @@ mod tests {
         assert_eq!(req.get_start_ts(), req_ctx.txn_start_ts.into_inner());
         assert_eq!(req.get_data(), db9.write_to_bytes().unwrap().as_slice());
         assert_eq!(req.get_paging_size(), 0);
+        assert_eq!(req.get_paging_size_bytes(), 0);
     }
 
     #[test]
@@ -1674,7 +1676,7 @@ mod tests {
             .mut_executors()
             .push(new_table_scan_executor(1, vec![1, 2, 3]));
         assert_eq!(
-            estimate_remote_dag_dispatch_extra_bytes(&select_dag, &req_ctx, Some(&local_ctx), None),
+            estimate_remote_dag_dispatch_extra_bytes(&select_dag, &req_ctx, Some(&local_ctx), None,),
             0
         );
         let mut full_scan_db9 = Db9DagRequest::default();
