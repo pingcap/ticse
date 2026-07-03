@@ -43,6 +43,17 @@ make_static_metric! {
         },
     }
 
+    pub struct StoreCpuPoolGaugeVec: IntGauge {
+        "pool" => {
+            unified_read,
+            scheduler,
+        },
+        "source" => {
+            store_level,
+            region_sum,
+        },
+    }
+
     pub struct RaftRouterDroppedCounterVec: IntCounter {
         "type" => {
             full,
@@ -197,6 +208,13 @@ lazy_static! {
             "Is raft process busy or not",
             &["type"]
         ).unwrap();
+
+    pub static ref STORE_CPU_POOL_GAUGE_VEC: StoreCpuPoolGaugeVec = register_static_int_gauge_vec!(
+        StoreCpuPoolGaugeVec,
+        "tikv_rfstore_cpu_pool_usage",
+        "CPU usage comparison between store-level thread stats and region-level resource metering per thread pool.",
+        &["pool", "source"]
+    ).unwrap();
 
     pub static ref STORE_RAFT_APPLY_AHEAD_PERSIST_HISTOGRAM: Histogram = register_histogram!(
         "tikv_raft_apply_ahead_of_persist",
