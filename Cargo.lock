@@ -10703,6 +10703,7 @@ dependencies = [
  "regex",
  "reqwest",
  "resource_control",
+ "resource_metering",
  "rfengine",
  "rfstore",
  "rstest",
