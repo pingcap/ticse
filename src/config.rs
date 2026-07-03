@@ -1888,9 +1888,7 @@ impl ReadPoolConfig {
     }
 
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
-        if self.is_unified_pool_enabled() {
-            self.unified.validate()?;
-        }
+        self.unified.validate()?;
         self.storage.validate()?;
         self.coprocessor.validate()?;
         Ok(())
@@ -1903,7 +1901,8 @@ mod readpool_tests {
 
     #[test]
     fn test_unified_disabled() {
-        // Allow invalid yatp config when yatp is not used.
+        // The cloud_server binary always builds the unified read pool, so the
+        // unified config must be valid even when legacy gates are disabled.
         let unified = UnifiedReadPoolConfig {
             min_thread_count: 0,
             max_thread_count: 0,
@@ -1930,7 +1929,7 @@ mod readpool_tests {
             coprocessor,
         };
         assert!(!cfg.is_unified_pool_enabled());
-        cfg.validate().unwrap();
+        cfg.validate().unwrap_err();
 
         // Storage and coprocessor config must be valid when yatp is not used.
         let unified = UnifiedReadPoolConfig::default();
@@ -1952,6 +1951,33 @@ mod readpool_tests {
         };
         assert!(!invalid_cfg.is_unified_pool_enabled());
         invalid_cfg.validate().unwrap_err();
+    }
+
+    #[test]
+    fn test_keyspace_fairness_validated_when_unified_gate_is_disabled() {
+        let cfg = ReadPoolConfig {
+            unified: UnifiedReadPoolConfig {
+                use_tokio: false,
+                keyspace_fairness: FairnessConfig {
+                    enabled: true,
+                    slice_precharge_us: MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US + 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            storage: StorageReadPoolConfig {
+                use_unified_pool: Some(false),
+                ..Default::default()
+            },
+            coprocessor: CoprReadPoolConfig {
+                use_unified_pool: Some(false),
+                ..Default::default()
+            },
+        };
+
+        assert!(!cfg.is_unified_pool_enabled());
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("slice-precharge-us"));
     }
 
     #[test]
@@ -2816,8 +2842,7 @@ impl TikvConfig {
         self.log.validate()?;
         self.readpool.validate()?;
         self.storage.validate()?;
-        if self.readpool.is_unified_pool_enabled()
-            && self.readpool.unified.keyspace_fairness.enabled
+        if self.readpool.unified.keyspace_fairness.enabled
             && !self.storage.use_separated_scheduler_pool
         {
             return Err(
@@ -4868,6 +4893,16 @@ mod tests {
 
         cfg.storage.use_separated_scheduler_pool = true;
         cfg.validate().unwrap();
+
+        let mut legacy_gate_cfg = TikvConfig::default();
+        legacy_gate_cfg.readpool.storage.use_unified_pool = Some(false);
+        legacy_gate_cfg.readpool.coprocessor.use_unified_pool = Some(false);
+        legacy_gate_cfg.readpool.unified.use_tokio = false;
+        legacy_gate_cfg.readpool.unified.keyspace_fairness.enabled = true;
+        legacy_gate_cfg.resource_control.enabled = false;
+        legacy_gate_cfg.storage.use_separated_scheduler_pool = false;
+        let err = legacy_gate_cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("scheduler pool is merged with read pool"));
     }
 
     #[test]
