@@ -19,7 +19,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage};
 use fail::fail_point;
 use futures::{
-    StreamExt,
+    StreamExt, TryStreamExt,
     io::{AsyncRead, AsyncReadExt},
 };
 use http::StatusCode;
@@ -80,18 +80,23 @@ pub const COS_STORAGE_CLASS_INTELLIGENT_TIERING: &str = "MAZ_INTELLIGENT_TIERING
 const AWS_DOMAIN_STRING: &str = "amazonaws.com";
 
 const SMALL_FILE_THRESHOLD_BYTES: u64 = 1024 * 1024; // 1MB
-const DEFAULT_UPLOAD_PART_SIZE: usize = 5 * 1024 * 1024;
+const MIN_UPLOAD_PART_SIZE: usize = 5 * 1024 * 1024;
+const DEFAULT_UPLOAD_PART_SIZE: usize = 256 * 1024 * 1024;
+const DEFAULT_UPLOAD_CONCURRENCY: usize = 8;
+const UPLOAD_READ_CHUNK_SIZE: usize = 1024 * 1024;
 
 /// Options for streaming uploads to S3.
 #[derive(Clone, Copy, Debug)]
 pub struct UploadOptions {
     part_size: usize,
+    upload_concurrency: usize,
 }
 
 impl Default for UploadOptions {
     fn default() -> Self {
         Self {
             part_size: DEFAULT_UPLOAD_PART_SIZE,
+            upload_concurrency: DEFAULT_UPLOAD_CONCURRENCY,
         }
     }
 }
@@ -104,8 +109,18 @@ impl UploadOptions {
         self
     }
 
+    /// Set the maximum number of parts uploaded concurrently.
+    pub fn with_upload_concurrency(mut self, upload_concurrency: usize) -> Self {
+        self.upload_concurrency = upload_concurrency;
+        self
+    }
+
     fn part_size(&self) -> usize {
         self.part_size
+    }
+
+    fn upload_concurrency(&self) -> usize {
+        self.upload_concurrency
     }
 }
 
@@ -1179,9 +1194,15 @@ impl S3FsCore {
         }
 
         let part_size = opts.part_size();
+        let upload_concurrency = opts.upload_concurrency();
         if part_size == 0 {
             return Err(Error::Other(
                 "multipart upload part_size is zero".to_string(),
+            ));
+        }
+        if upload_concurrency == 0 {
+            return Err(Error::Other(
+                "multipart upload_concurrency is zero".to_string(),
             ));
         }
 
@@ -1199,10 +1220,10 @@ impl S3FsCore {
                 )
                 .await;
         }
-        if part_size < DEFAULT_UPLOAD_PART_SIZE {
+        if part_size < MIN_UPLOAD_PART_SIZE {
             return Err(Error::Other(format!(
                 "multipart upload part_size {} is smaller than S3 minimum {}",
-                part_size, DEFAULT_UPLOAD_PART_SIZE
+                part_size, MIN_UPLOAD_PART_SIZE
             )));
         }
 
@@ -1210,38 +1231,39 @@ impl S3FsCore {
             .create_multipart_upload(&key, Some(self.storage_class_str(StorageClass::Default)))
             .await?;
         let upload_res = async {
-            let mut parts = Vec::new();
-            let mut part_number = 1;
-            let mut data = first_part;
-            let mut reaches_eof = first_part_reaches_eof;
+            let key_for_stream = key.clone();
+            let part_stream = futures::stream::try_unfold(
+                (reader, 1, Some((first_part, first_part_reaches_eof))),
+                move |(mut reader, part_number, pending_part)| {
+                    let key_for_stream = key_for_stream.clone();
+                    async move {
+                        let (data, reaches_eof) = match pending_part {
+                            Some(part) => part,
+                            None => Self::read_upload_part(&mut reader, part_size).await?,
+                        };
+                        if data.is_empty() {
+                            return Ok(None);
+                        }
+                        if part_number > 10_000 {
+                            return Err(Error::Other(format!(
+                                "multipart upload {} exceeds 10000 parts",
+                                key_for_stream
+                            )));
+                        }
 
-            loop {
-                if data.is_empty() {
-                    break;
-                }
-
-                let part = self
-                    .upload_part(&key, &upload_id, part_number, Bytes::from(data))
-                    .await?;
-                parts.push(part);
-                part_number += 1;
-
-                if part_number > 10_000 {
-                    return Err(Error::Other(format!(
-                        "multipart upload {} exceeds 10000 parts",
-                        key
-                    )));
-                }
-
-                if reaches_eof {
-                    break;
-                }
-
-                let part = Self::read_upload_part(&mut reader, part_size).await?;
-                data = part.0;
-                reaches_eof = part.1;
-            }
-
+                        let next_part = reaches_eof.then_some((Vec::new(), true));
+                        Ok(Some((
+                            (part_number, Bytes::from(data)),
+                            (reader, part_number + 1, next_part),
+                        )))
+                    }
+                },
+            );
+            let parts = part_stream
+                .map_ok(|(part_number, data)| self.upload_part(&key, &upload_id, part_number, data))
+                .try_buffered(upload_concurrency)
+                .try_collect()
+                .await?;
             self.complete_multipart_upload(&key, &upload_id, parts)
                 .await
         }
@@ -1267,15 +1289,17 @@ impl S3FsCore {
     where
         R: AsyncRead + Unpin + Send,
     {
-        let mut data = vec![0; part_size];
-        let mut data_len = 0;
-        while data_len < part_size {
+        let mut data = Vec::with_capacity(part_size.min(UPLOAD_READ_CHUNK_SIZE));
+        while data.len() < part_size {
+            let data_len = data.len();
+            let read_len = (part_size - data_len).min(UPLOAD_READ_CHUNK_SIZE);
+            data.resize(data_len + read_len, 0);
             let read = reader.read(&mut data[data_len..]).await?;
             if read == 0 {
                 data.truncate(data_len);
                 return Ok((data, true));
             }
-            data_len += read;
+            data.truncate(data_len + read);
         }
         Ok((data, false))
     }
@@ -2686,7 +2710,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        dfs::{FileType, test_util::new_test_s3fs},
+        dfs::{FileType, KVENGINE_DFS_REQUEST_COUNTER_VEC, test_util::new_test_s3fs},
         table::{
             file::{File, LocalFile},
             sstable::new_filename,
@@ -3108,24 +3132,70 @@ mod tests {
         assert_eq!(values[0], STORAGE_CLASS_STANDARD.as_bytes());
     }
 
+    #[derive(Clone, Copy, Debug)]
+    struct PlaygroundRpcSnapshot {
+        create_multipart_upload: u64,
+        upload_part: u64,
+        complete_multipart_upload: u64,
+        put: u64,
+        head: u64,
+    }
+
+    impl PlaygroundRpcSnapshot {
+        fn capture() -> Self {
+            KVENGINE_DFS_REQUEST_COUNTER.flush();
+            Self {
+                create_multipart_upload: Self::request_count("create_multipart_upload"),
+                upload_part: Self::request_count("upload_part"),
+                complete_multipart_upload: Self::request_count("complete_multipart_upload"),
+                put: Self::request_count("put"),
+                head: Self::request_count("head"),
+            }
+        }
+
+        fn request_count(api: &str) -> u64 {
+            KVENGINE_DFS_REQUEST_COUNTER_VEC
+                .with_label_values(&[api, "unknown"])
+                .get()
+        }
+
+        fn delta(self, before: Self) -> Self {
+            Self {
+                create_multipart_upload: self
+                    .create_multipart_upload
+                    .saturating_sub(before.create_multipart_upload),
+                upload_part: self.upload_part.saturating_sub(before.upload_part),
+                complete_multipart_upload: self
+                    .complete_multipart_upload
+                    .saturating_sub(before.complete_multipart_upload),
+                put: self.put.saturating_sub(before.put),
+                head: self.head.saturating_sub(before.head),
+            }
+        }
+    }
+
     #[test]
-    #[ignore = "playground: uploads a 100MiB object to real S3"]
-    fn test_playground_real_s3_upload_100mib_random_file() {
+    #[ignore = "playground: uploads three 1000MiB objects to real S3"]
+    fn test_playground_real_s3_upload_1000mib_random_file_metrics() {
         use rand::RngCore;
 
-        const FILE_SIZE: usize = 100 * 1024 * 1024;
-        const CHUNK_SIZE: usize = 1024 * 1024;
+        const MIB: usize = 1024 * 1024;
+        const FILE_SIZE: usize = 1000 * MIB;
+        const CHUNK_SIZE: usize = 8 * MIB;
+        const UPLOAD_CONCURRENCY: usize = 8;
 
         let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("s3fs-upload-100mib-random.bin");
+        let file_path = temp_dir.path().join("s3fs-upload-1000mib-random.bin");
         let mut file = std::fs::File::create(&file_path).unwrap();
         let mut chunk = vec![0; CHUNK_SIZE];
         let mut rng = rand::thread_rng();
         let mut written = 0;
+        println!("playground_generate_file file_size_mib=1000");
         while written < FILE_SIZE {
+            let write_len = (FILE_SIZE - written).min(CHUNK_SIZE);
             rng.fill_bytes(&mut chunk);
-            file.write_all(&chunk).unwrap();
-            written += chunk.len();
+            file.write_all(&chunk[..write_len]).unwrap();
+            written += write_len;
         }
         drop(file);
 
@@ -3133,7 +3203,6 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let key = format!("playground/upload-part-s3/{}-100mib-random.bin", suffix);
         let s3fs = S3Fs::new(
             "playground".to_owned(),
             "https://s3.us-west-2.amazonaws.com".to_owned(),
@@ -3145,14 +3214,36 @@ mod tests {
             false,
         );
 
-        s3fs.get_runtime().block_on(async {
-            let file = std::fs::File::open(&file_path).unwrap();
-            let reader = futures::io::AllowStdIo::new(file);
-            s3fs.upload(key.clone(), reader, UploadOptions::default())
-                .await
-                .unwrap();
-            let object_size = s3fs.object_size(key.clone(), key.clone()).await.unwrap();
-            assert_eq!(object_size, FILE_SIZE as u64, "uploaded key: {}", key);
-        });
+        for part_size_mib in [10, 256, 2000] {
+            let key = format!(
+                "playground/upload-part-s3/{}-part-{}mib-1000mib-random.bin",
+                suffix, part_size_mib
+            );
+            let part_size = part_size_mib * MIB;
+            let before = PlaygroundRpcSnapshot::capture();
+            let started = std::time::Instant::now();
+
+            s3fs.get_runtime().block_on(async {
+                let file = std::fs::File::open(&file_path).unwrap();
+                let reader = futures::io::AllowStdIo::new(file);
+                let opts = UploadOptions::default()
+                    .with_part_size(part_size)
+                    .with_upload_concurrency(UPLOAD_CONCURRENCY);
+                s3fs.upload(key.clone(), reader, opts).await.unwrap();
+                let object_size = s3fs.object_size(key.clone(), key.clone()).await.unwrap();
+                assert_eq!(object_size, FILE_SIZE as u64, "uploaded key: {}", key);
+            });
+
+            let elapsed = started.elapsed();
+            let rpc_delta = PlaygroundRpcSnapshot::capture().delta(before);
+            println!(
+                "playground_upload_result part_size_mib={} upload_concurrency={} elapsed_secs={:.3} rpc={:?} key={}",
+                part_size_mib,
+                UPLOAD_CONCURRENCY,
+                elapsed.as_secs_f64(),
+                rpc_delta,
+                key,
+            );
+        }
     }
 }

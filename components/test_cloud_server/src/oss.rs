@@ -72,6 +72,8 @@ struct ServiceContext {
     multipart_uploads: Arc<Mutex<HashMap<String, MultipartUpload>>>,
     next_upload_id: Arc<AtomicU64>,
     upload_part_count: Arc<AtomicU64>,
+    active_upload_part_count: Arc<AtomicU64>,
+    max_active_upload_part_count: Arc<AtomicU64>,
     upload_part_error_part: Arc<AtomicU64>,
     upload_part_error_count: Arc<AtomicU32>,
     delay_ms: Arc<AtomicU32>,
@@ -86,7 +88,30 @@ struct ServiceContext {
     copy_error_count: Arc<AtomicU32>,
 }
 
+struct ActiveUploadPartGuard {
+    active_upload_part_count: Arc<AtomicU64>,
+}
+
+impl Drop for ActiveUploadPartGuard {
+    fn drop(&mut self) {
+        self.active_upload_part_count
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl ServiceContext {
+    fn enter_upload_part(&self) -> ActiveUploadPartGuard {
+        let active = self
+            .active_upload_part_count
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        self.max_active_upload_part_count
+            .fetch_max(active, Ordering::Relaxed);
+        ActiveUploadPartGuard {
+            active_upload_part_count: self.active_upload_part_count.clone(),
+        }
+    }
+
     fn _add_tag(&self, file_path: String, key: String, value: String) {
         self.tagging
             .lock()
@@ -186,6 +211,8 @@ pub struct ObjectStorageService {
     multipart_uploads: Arc<Mutex<HashMap<String, MultipartUpload>>>,
     next_upload_id: Arc<AtomicU64>,
     upload_part_count: Arc<AtomicU64>,
+    active_upload_part_count: Arc<AtomicU64>,
+    max_active_upload_part_count: Arc<AtomicU64>,
     upload_part_error_part: Arc<AtomicU64>,
     upload_part_error_count: Arc<AtomicU32>,
 }
@@ -216,6 +243,8 @@ impl ObjectStorageService {
             multipart_uploads: Default::default(),
             next_upload_id: Arc::new(AtomicU64::new(1)),
             upload_part_count: Default::default(),
+            active_upload_part_count: Default::default(),
+            max_active_upload_part_count: Default::default(),
             upload_part_error_part: Default::default(),
             upload_part_error_count: Default::default(),
         }
@@ -269,6 +298,10 @@ impl ObjectStorageService {
 
     pub fn upload_part_count(&self) -> u64 {
         self.upload_part_count.load(Ordering::Relaxed)
+    }
+
+    pub fn max_active_upload_part_count(&self) -> u64 {
+        self.max_active_upload_part_count.load(Ordering::Relaxed)
     }
 
     /// Remove objects under `prefix` whose modified time is older than
@@ -527,6 +560,8 @@ impl ObjectStorageService {
                     .unwrap());
             }
         }
+        let _active_upload_part = ctx.enter_upload_part();
+        ctx.do_delay().await;
         let (parts, body) = req.into_parts();
         let mut body_content = Vec::new();
         body.try_for_each(|bytes| {
@@ -1149,6 +1184,8 @@ impl ObjectStorageService {
             multipart_uploads: self.multipart_uploads.clone(),
             next_upload_id: self.next_upload_id.clone(),
             upload_part_count: self.upload_part_count.clone(),
+            active_upload_part_count: self.active_upload_part_count.clone(),
+            max_active_upload_part_count: self.max_active_upload_part_count.clone(),
             upload_part_error_part: self.upload_part_error_part.clone(),
             upload_part_error_count: self.upload_part_error_count.clone(),
             delay_ms: self.delay_ms.clone(),
@@ -1753,9 +1790,10 @@ mod tests {
     #[test]
     fn test_oss_s3fs_upload_multipart() {
         const PART_SIZE: usize = 6 * 1024 * 1024;
-        const OBJECT_SIZE: usize = PART_SIZE * 2 - 1;
+        const OBJECT_SIZE: usize = PART_SIZE * 3 - 1;
 
         let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_upload_multipart");
+        oss.set_delay(Duration::from_millis(100));
         let bucket = dfs_config.s3_bucket.clone();
         let prefix = dfs_config.prefix.clone();
         let s3fs = S3Fs::new_from_config(dfs_config);
@@ -1766,24 +1804,26 @@ mod tests {
 
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let bytes = Cursor::new(data.clone());
-            let opts = UploadOptions::default().with_part_size(PART_SIZE);
+            let opts = UploadOptions::default()
+                .with_part_size(PART_SIZE)
+                .with_upload_concurrency(2);
             s3fs.upload(key.clone(), bytes, opts).await.unwrap();
         });
 
         let uploaded = fs::read(oss.store_path.join(bucket).join(key)).unwrap();
         assert_eq!(uploaded, data);
         assert_eq!(oss.multipart_upload_started_count(), 1);
-        assert_eq!(oss.upload_part_count(), 2);
+        assert_eq!(oss.upload_part_count(), 3);
+        assert_eq!(oss.max_active_upload_part_count(), 2);
 
         drop(s3fs);
         oss.graceful_shutdown();
     }
 
     #[test]
-    fn test_oss_s3fs_upload_uses_put_object_when_smaller_than_part_size() {
-        const DEFAULT_PART_SIZE: usize = 5 * 1024 * 1024;
-        const PART_SIZE: usize = 6 * 1024 * 1024;
-        const OBJECT_SIZE: usize = DEFAULT_PART_SIZE + 123;
+    fn test_oss_s3fs_upload_default_uses_put_object_for_small_object() {
+        const S3_MIN_PART_SIZE: usize = 5 * 1024 * 1024;
+        const OBJECT_SIZE: usize = S3_MIN_PART_SIZE + 123;
 
         let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_upload_small_object");
         let bucket = dfs_config.s3_bucket.clone();
@@ -1796,8 +1836,9 @@ mod tests {
 
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let bytes = Cursor::new(data.clone());
-            let opts = UploadOptions::default().with_part_size(PART_SIZE);
-            s3fs.upload(key.clone(), bytes, opts).await.unwrap();
+            s3fs.upload(key.clone(), bytes, UploadOptions::default())
+                .await
+                .unwrap();
         });
 
         let uploaded = fs::read(oss.store_path.join(bucket).join(key)).unwrap();
@@ -1826,8 +1867,8 @@ mod tests {
         oss.set_upload_part_error(2, 1);
         let upload_result = tokio::runtime::Runtime::new().unwrap().block_on(async {
             let bytes = Cursor::new(data);
-            s3fs.upload(key.clone(), bytes, UploadOptions::default())
-                .await
+            let opts = UploadOptions::default().with_part_size(5 * 1024 * 1024);
+            s3fs.upload(key.clone(), bytes, opts).await
         });
 
         assert!(upload_result.is_err());
