@@ -2685,7 +2685,7 @@ pub fn encryption_state_from_shard_properties(
         EncryptionMethod::Legacy => legacy_master_key
             .decrypt_encryption_key(&value)
             .map(EncryptionState::Ready)
-            .unwrap_or_else(EncryptionState::from_error),
+            .unwrap_or_else(|err| EncryptionState::from_error(keyspace_id, err)),
     }
 }
 

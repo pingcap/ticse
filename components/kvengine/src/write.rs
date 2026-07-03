@@ -322,10 +322,11 @@ impl Engine {
                             v.chunk(),
                             Some(shard.range.keyspace_id),
                         );
-                        if let EncryptionState::Invalid { err } = &key_state {
+                        if let EncryptionState::Invalid { keyspace_id, err } = &key_state {
                             warn!(
                                 "{} kvengine::write: invalid encryption meta",
                                 shard.tag();
+                                "keyspace_id" => ?keyspace_id,
                                 "err" => err,
                             );
                         }

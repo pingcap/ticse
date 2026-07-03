@@ -267,6 +267,7 @@ pub enum EncryptionState {
         key_manager: Arc<EncryptionKeyManager>,
     },
     Invalid {
+        keyspace_id: Option<u32>,
         err: String,
     },
     #[default]
@@ -286,9 +287,10 @@ impl std::fmt::Debug for EncryptionState {
                 .field("keyspace_id", keyspace_id)
                 .field("data_key_id", data_key_id)
                 .finish(),
-            Self::Invalid { err } => f
-                .debug_tuple("invalid_encryption_state")
-                .field(err)
+            Self::Invalid { keyspace_id, err } => f
+                .debug_struct("invalid_encryption_state")
+                .field("keyspace_id", keyspace_id)
+                .field("err", err)
                 .finish(),
             Self::Disabled => f.write_str("encryption_disabled"),
         }
@@ -309,8 +311,9 @@ impl EncryptionState {
     }
 
     /// Records an encryption metadata error as a runtime state.
-    pub fn from_error(err: EncryptionKeyError) -> Self {
+    pub fn from_error(keyspace_id: Option<u32>, err: EncryptionKeyError) -> Self {
         Self::Invalid {
+            keyspace_id,
             err: err.to_string(),
         }
     }
@@ -320,7 +323,7 @@ impl EncryptionState {
         match self {
             Self::Ready(key) => key.keyspace_id,
             Self::Pending { keyspace_id, .. } => Some(*keyspace_id),
-            Self::Invalid { .. } => None,
+            Self::Invalid { keyspace_id, .. } => *keyspace_id,
             Self::Disabled => None,
         }
     }
@@ -368,7 +371,9 @@ impl EncryptionState {
             } => key_manager
                 .get_data_key_by_header(*keyspace_id, self.encryption_header().unwrap())
                 .map(|key| key.with_key_manager(key_manager.clone())),
-            Self::Invalid { err } => Err(EncryptionKeyError::InvalidEncryptionState(err.clone())),
+            Self::Invalid { err, .. } => {
+                Err(EncryptionKeyError::InvalidEncryptionState(err.clone()))
+            }
             Self::Disabled => return Ok(None),
         };
         EncryptionKey::observe_key_result(&result);
@@ -384,7 +389,9 @@ impl EncryptionState {
                 *self = Self::Ready(key.clone());
                 Ok(Some(key))
             }
-            Self::Invalid { err } => Err(EncryptionKeyError::InvalidEncryptionState(err.clone())),
+            Self::Invalid { err, .. } => {
+                Err(EncryptionKeyError::InvalidEncryptionState(err.clone()))
+            }
             Self::Disabled => Ok(None),
         }
     }
@@ -404,7 +411,9 @@ impl EncryptionState {
                 EncryptionKey::observe_key_result(&result);
                 result
             }
-            Self::Invalid { err } => Err(EncryptionKeyError::InvalidEncryptionState(err.clone())),
+            Self::Invalid { err, .. } => {
+                Err(EncryptionKeyError::InvalidEncryptionState(err.clone()))
+            }
             Self::Disabled => Err(EncryptionKeyError::InvalidEncryptionState(
                 "encryption key is missing".into(),
             )),
@@ -1176,12 +1185,29 @@ pub fn encryption_state_from_meta_bytes(
     let result = m.register_encryption_meta_if_needed(encryption_meta_bytes, keyspace_id);
     let (_, incoming, data_key_id) = match result {
         Ok(result) => result,
-        Err(err) => return EncryptionState::from_error(err),
+        Err(err) => {
+            let keyspace_id = encryption_meta_keyspace_id(encryption_meta_bytes, keyspace_id);
+            return EncryptionState::from_error(keyspace_id, err);
+        }
     };
     let target_keyspace_id = keyspace_id
         .filter(|keyspace_id| *keyspace_id > 0)
         .unwrap_or_else(|| incoming.get_keyspace_id());
     EncryptionState::pending_from_metadata(m, target_keyspace_id, data_key_id)
+}
+
+fn encryption_meta_keyspace_id(
+    encryption_meta_bytes: &[u8],
+    keyspace_id: Option<u32>,
+) -> Option<u32> {
+    if keyspace_id.is_some_and(|keyspace_id| keyspace_id > 0) {
+        return keyspace_id;
+    }
+
+    let mut incoming = kvenginepb::EncryptionMeta::default();
+    incoming.merge_from_bytes(encryption_meta_bytes).ok()?;
+    let incoming_keyspace_id = incoming.get_keyspace_id();
+    (incoming_keyspace_id > 0).then_some(incoming_keyspace_id)
 }
 
 /// A singleton that manages encryption keys across all keyspaces.
@@ -1386,6 +1412,12 @@ impl EncryptionKeyManager {
         shard_id: u64,
         key_state: &EncryptionState,
     ) -> Result<()> {
+        if matches!(
+            key_state,
+            EncryptionState::Invalid { .. } | EncryptionState::Disabled
+        ) {
+            return Ok(());
+        }
         let Some(keyspace_id) = key_state.keyspace_id() else {
             return Ok(());
         };
@@ -2688,9 +2720,17 @@ mod tests {
     #[test]
     fn test_invalid_encryption_meta_bytes_return_error() {
         let mgr = Arc::new(EncryptionKeyManager::new_for_test());
-        let err = current_data_key_from_encryption_meta_bytes(mgr, b"not-a-valid-meta", None)
-            .expect_err("invalid bytes should return error");
+        let err =
+            current_data_key_from_encryption_meta_bytes(mgr.clone(), b"not-a-valid-meta", None)
+                .expect_err("invalid bytes should return error");
         assert!(matches!(err, EncryptionKeyError::InvalidEncryptionMeta(_)));
+
+        let key_state = encryption_state_from_meta_bytes(mgr, b"not-a-valid-meta", Some(42));
+        assert_eq!(key_state.keyspace_id(), Some(42));
+        assert!(matches!(
+            key_state.resolve_ready_key(),
+            Err(EncryptionKeyError::InvalidEncryptionState(_))
+        ));
     }
 
     #[test]
@@ -2771,11 +2811,18 @@ mod tests {
         meta.mut_current().data_key_id = 1;
         meta.mut_data_keys()
             .insert(1, kvenginepb::DataKey::default());
+        let meta_bytes = meta.write_to_bytes().unwrap();
 
-        let err =
-            current_data_key_from_encryption_meta_bytes(mgr, &meta.write_to_bytes().unwrap(), None)
-                .expect_err("missing master key should return error");
+        let err = current_data_key_from_encryption_meta_bytes(mgr.clone(), &meta_bytes, None)
+            .expect_err("missing master key should return error");
         assert!(matches!(err, EncryptionKeyError::InvalidEncryptionMeta(_)));
+
+        let key_state = encryption_state_from_meta_bytes(mgr, &meta_bytes, None);
+        assert_eq!(key_state.keyspace_id(), Some(42));
+        assert!(matches!(
+            key_state.resolve_ready_key(),
+            Err(EncryptionKeyError::InvalidEncryptionState(_))
+        ));
     }
 
     #[test]

@@ -1112,11 +1112,14 @@ impl Applier {
                                     cs.get_property_value(),
                                     ApiV2::get_u32_keyspace_id_by_key(self.region.get_start_key()),
                                 );
-                                if let EncryptionState::Invalid { err } = &self.encryption_state {
+                                if let EncryptionState::Invalid { keyspace_id, err } =
+                                    &self.encryption_state
+                                {
                                     warn!(
                                         "{} exec custom log: invalid encryption meta",
                                         self.tag();
                                         "log_index" => log_index,
+                                        "keyspace_id" => ?keyspace_id,
                                         "err" => err,
                                     );
                                 }

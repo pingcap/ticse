@@ -2626,11 +2626,12 @@ impl PreprocessRef<'_> {
                     meta_bytes,
                     Some(keyspace_id),
                 );
-                if let EncryptionState::Invalid { err } = &key_state {
+                if let EncryptionState::Invalid { keyspace_id, err } = &key_state {
                     warn!(
                         "[CMEK] preprocess change set: invalid encryption meta";
                         "region" => tag,
                         "seq" => entry.index,
+                        "keyspace_id" => ?keyspace_id,
                         "err" => err,
                     );
                 }
