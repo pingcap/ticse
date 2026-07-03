@@ -510,6 +510,21 @@ impl Builder {
         self.smallest.as_slice()
     }
 
+    /// Number of latest-version entries added (debug attribution).
+    pub fn num_entries(&self) -> usize {
+        self.key_hashes.len()
+    }
+
+    /// Number of old-version entries added (debug attribution).
+    pub fn num_old_entries(&self) -> u32 {
+        self.old_entries
+    }
+
+    /// Number of latest-version tombstone entries added (debug attribution).
+    pub fn num_tombs(&self) -> u32 {
+        self.tombs
+    }
+
     pub fn get_biggest(&self) -> &[u8] {
         self.biggest.as_slice()
     }

@@ -738,3 +738,54 @@ lazy_static! {
     )
     .unwrap();
 }
+
+// Debug instrumentation for the file-GC L3 in-place reclaim + IA segment-load
+// stall investigation. Kept in a dedicated `lazy_static!` block to avoid
+// pushing the big block above past the macro recursion limit.
+lazy_static! {
+    // IA cache-miss segment load latency (lock-wait + remote fetch). This is the
+    // suspected park point when a cold-block read hangs on the IA path.
+    pub static ref ENGINE_IA_SEGMENT_LOAD_DURATION_HISTOGRAM: Histogram = register_histogram!(
+        "kv_engine_ia_segment_load_duration_seconds",
+        "Histogram of IA segment load duration (loading-lock wait + remote fetch) on the cache-miss path",
+        exponential_buckets(5e-5, 2.0, 22).unwrap() // 50us ~ 100s
+    )
+    .unwrap();
+    // Which branch resolved the SST IA segment offsets. `source` values:
+    // tiny_meta_from_ia_file / tiny_meta_from_auto_ia / tiny_meta_none (packed at
+    // build time), open_tiny_meta_hit / open_generate (resolved at open time).
+    pub static ref ENGINE_IA_SEGMENT_OFFSETS_SOURCE_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_ia_segment_offsets_source_total",
+        "Total number of IA SST segment-offsets resolutions by source branch",
+        &["source"]
+    )
+    .unwrap();
+    // Generated IA segment boundaries were empty / had fewer than two entries /
+    // were inconsistent with the footer. This is the leading stall hypothesis.
+    pub static ref ENGINE_IA_SEGMENT_BOUNDARY_INVALID_COUNTER: IntCounter = register_int_counter!(
+        "kv_engine_ia_segment_boundary_invalid_total",
+        "Total number of IA SST segment-offset generations that produced invalid or inconsistent boundaries",
+    )
+    .unwrap();
+    // A segment-map lookup found no cached mapping for a file id (the
+    // "missing IA mapping" alternative hypothesis).
+    pub static ref ENGINE_IA_LOCAL_SEGMENT_MAP_MISS_COUNTER: IntCounter = register_int_counter!(
+        "kv_engine_ia_local_segment_map_miss_total",
+        "Total number of IA local-segment-map lookups that found no cached segment mapping",
+    )
+    .unwrap();
+    // Segment eviction from the S3-FIFO cache.
+    pub static ref ENGINE_IA_SEGMENT_EVICTION_COUNTER: IntCounter = register_int_counter!(
+        "kv_engine_ia_segment_eviction_total",
+        "Total number of IA cache segments evicted",
+    )
+    .unwrap();
+    // Per-block SST load latency (block-cache hit or file/IA fetch), the
+    // block-level read choke point.
+    pub static ref ENGINE_SST_BLOCK_LOAD_DURATION_HISTOGRAM: Histogram = register_histogram!(
+        "kv_engine_sst_block_load_duration_seconds",
+        "Histogram of SST block load duration, covering block-cache hit and file/IA fetch",
+        exponential_buckets(5e-5, 2.0, 22).unwrap() // 50us ~ 100s
+    )
+    .unwrap();
+}

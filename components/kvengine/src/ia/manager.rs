@@ -39,16 +39,20 @@ use crate::{
         util::{LocalStore, new_local_store},
     },
     metrics::{
-        ENGINE_IA_MAIN_QUEUE_CAPACITY, ENGINE_IA_MANAGER_SEGMENTS_MEMORY_CAPACITY,
+        ENGINE_IA_LOCAL_SEGMENT_MAP_MISS_COUNTER, ENGINE_IA_MAIN_QUEUE_CAPACITY,
+        ENGINE_IA_MANAGER_SEGMENTS_MEMORY_CAPACITY,
         ENGINE_IA_MANAGER_SEGMENTS_MEMORY_WAIT_DURATION, ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT,
         ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS, ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM,
-        ENGINE_IA_SMALL_QUEUE_CAPACITY,
+        ENGINE_IA_SEGMENT_LOAD_DURATION_HISTOGRAM, ENGINE_IA_SMALL_QUEUE_CAPACITY,
     },
     table::{Error, Result, file::FdCache},
-    try_some,
 };
 
 const MANIFEST_PERSIST_INTERVAL: Duration = Duration::from_secs(60);
+
+/// A single IA segment load (loading-lock wait + remote fetch) slower than this
+/// is logged with the file id. This is the suspected stall park point.
+const IA_SLOW_SEGMENT_LOAD_THRESHOLD: Duration = Duration::from_millis(200);
 
 const SMALL_QUEUE_MIN_SEGMENT_COUNT: i64 = 64;
 const MAIN_QUEUE_MIN_SEGMENT_COUNT: i64 = 256;
@@ -464,8 +468,12 @@ impl IaManagerCore {
             return Ok(());
         }
 
+        // Time the whole cache-miss load: the loading-lock wait and the remote
+        // fetch are the two suspected park points for the cold-read stall.
+        let load_start = Instant::now_coarse();
         let data = {
             let _loading_guard = self.loading_segments.get_locked(ident).await;
+            let lock_wait = load_start.saturating_elapsed();
 
             // Check cache again. Another thread may have filled the cache.
             if let Some(()) = self.read_segment_from_cache(ident, read_at)? {
@@ -475,9 +483,20 @@ impl IaManagerCore {
                 return Ok(());
             }
 
-            let (data, memory_permit) = self
+            let fetch_start = Instant::now_coarse();
+            let remote_res = self
                 .read_segment_from_remote(ident, ftype, keyspace_id, deadline, dfs)
-                .await?;
+                .await;
+            if let Err(err) = &remote_res {
+                warn!("read segment: remote load failed";
+                    "ident" => %ident,
+                    "file_id" => ident.file_id,
+                    "size" => ident.size(),
+                    "lock_wait_ms" => lock_wait.as_millis() as u64,
+                    "fetch_ms" => fetch_start.saturating_elapsed().as_millis() as u64,
+                    "err" => ?err);
+            }
+            let (data, memory_permit) = remote_res?;
             self.segments.set_segment_data(
                 ident,
                 FileSegmentData::in_memory(data.clone(), memory_permit),
@@ -487,6 +506,16 @@ impl IaManagerCore {
 
             data
         };
+
+        let load_elapsed = load_start.saturating_elapsed();
+        ENGINE_IA_SEGMENT_LOAD_DURATION_HISTOGRAM.observe(load_elapsed.as_secs_f64());
+        if load_elapsed >= IA_SLOW_SEGMENT_LOAD_THRESHOLD {
+            warn!("read segment: slow segment load";
+                "ident" => %ident,
+                "file_id" => ident.file_id,
+                "size" => ident.size(),
+                "load_ms" => load_elapsed.as_millis() as u64);
+        }
 
         self.fifo.read(ident, false)?;
 
@@ -594,7 +623,12 @@ impl IaManagerCore {
         ident: FileSegmentIdent,
         read_at: &mut ReadAt<'_>,
     ) -> Result<Option<()>> {
-        let segment_data = try_some!(self.segments.get_segment(ident));
+        let Some(segment_data) = self.segments.get_segment(ident) else {
+            // No cached mapping for this file's segment: the normal miss path,
+            // but also the signal for the "missing IA mapping" alternative.
+            ENGINE_IA_LOCAL_SEGMENT_MAP_MISS_COUNTER.inc();
+            return Ok(None);
+        };
         let res = match &segment_data {
             FileSegmentData::InMem(data) => {
                 read_at.read_from_segment_bytes(ident, data.bytes());
@@ -620,7 +654,13 @@ impl IaManagerCore {
         if read_at.need_segment_handle {
             match self.main_store.handle(ident.file_id, &local_filename)? {
                 Some(handle) => read_at.set_handle(handle),
-                None => return Ok(None),
+                None => {
+                    // Segment was mapped InStore but its local file is gone: a
+                    // genuine missing IA mapping, not the normal cache miss.
+                    warn!("read segment from local: InStore mapping but local file missing";
+                        "ident" => %ident, "file_id" => ident.file_id);
+                    return Ok(None);
+                }
             }
         }
         if read_at.buf.is_empty() {

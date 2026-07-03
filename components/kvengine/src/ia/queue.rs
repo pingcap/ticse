@@ -26,7 +26,7 @@ use crate::{
         manager::SegmentDataContext,
         types::{FileSegmentData, FileSegmentIdent},
     },
-    metrics::ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE,
+    metrics::{ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE, ENGINE_IA_SEGMENT_EVICTION_COUNTER},
     table::{Error, Result},
 };
 
@@ -268,6 +268,7 @@ impl S3Fifo {
     }
 
     fn evict_item(&self, ident: FileSegmentIdent) {
+        ENGINE_IA_SEGMENT_EVICTION_COUNTER.inc();
         match self.segment_data_ctx.remove_segment_data(ident) {
             None => {
                 warn!("evict item: skip, not cached"; "ident" => %ident);

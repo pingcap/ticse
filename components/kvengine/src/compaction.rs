@@ -2288,6 +2288,22 @@ impl Engine {
         // no compactor, apply, or meta changes, and older remote compactors
         // handle the request as-is.
         let (req_level, req_upper_ids, req_lower_ids) = if is_last_level {
+            // File-GC L3 in-place reclaim: the picked last-level files are
+            // rewritten in place (routed through the bottom slot with an empty
+            // upper set). Log the reclaim target for the stall investigation.
+            let picked = &upper_level_candidates[upper_left_idx..upper_right_idx];
+            info!(
+                "{} file-gc L3 in-place reclaim", tag;
+                "cf" => cf as i64,
+                "level" => level,
+                "req_level" => level - 1,
+                "num_files" => picked.len(),
+                "file_ids" => ?upper_level_table_ids,
+                "entries" => picked.iter().map(|t| t.entries as u64).sum::<u64>(),
+                "old_entries" => picked.iter().map(|t| t.old_entries as u64).sum::<u64>(),
+                "tombs" => picked.iter().map(|t| t.tombs as u64).sum::<u64>(),
+                "size" => picked.iter().map(|t| t.size()).sum::<u64>(),
+            );
             (level - 1, vec![], upper_level_table_ids)
         } else {
             (level, upper_level_table_ids, lower_level_table_ids)
@@ -5507,6 +5523,26 @@ fn persist_sst(
             return;
         }
     };
+    // Attribute the output SST for the file-GC / L3 in-place stall
+    // investigation. Only file-GC / old-version outputs carry an old_data
+    // section, so `has_old_data` tags them distinctly. The footer is the last
+    // FOOTER_SIZE bytes of the built buffer.
+    let mut footer = sstable::Footer::default();
+    let footer_start = buf.len().saturating_sub(sstable::builder::FOOTER_SIZE);
+    footer.unmarshal(&buf[footer_start..]);
+    info!("persist_sst output";
+        "file_id" => id,
+        "cf" => cf,
+        "target_level" => target_lvl,
+        "is_l3" => target_lvl == 3,
+        "entries" => builder.num_entries(),
+        "old_entries" => builder.num_old_entries(),
+        "tombs" => builder.num_tombs(),
+        "data_len" => footer.data_len(),
+        "old_data_len" => footer.old_data_len(),
+        "index_len" => footer.index_len(),
+        "old_index_len" => footer.old_index_len(),
+        "has_old_data" => footer.old_data_len() > 0);
     let tbl_create = new_table_create_pb(
         id,
         target_lvl,

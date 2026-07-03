@@ -23,7 +23,7 @@ use super::{builder::*, iterator::TableIterator};
 use crate::{
     IoContext, WRITE_CF,
     ia::{ia_auto_file::IaAutoFile, ia_file::IaFile, types::FileSegmentIdent},
-    metrics::ENGINE_SST_CRYPT_DURATION_STATIC,
+    metrics::{ENGINE_SST_BLOCK_LOAD_DURATION_HISTOGRAM, ENGINE_SST_CRYPT_DURATION_STATIC},
     next_version, next_version_async,
     table::{
         file::File,
@@ -35,6 +35,11 @@ use crate::{
 
 // higher level ttl is longer than lower level.
 const SMALL_VALUE_SIZE: u64 = 96;
+
+/// A single SST block load slower than this is logged with the file id. Block
+/// loads that hit the block cache are ~0, so this only fires on a slow file/IA
+/// fetch.
+const SLOW_BLOCK_LOAD_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// The SSTable format:
 /// +-------------------+
@@ -574,8 +579,22 @@ impl SsTableCore {
         } else {
             self.start_off as usize + self.footer.data_len() - addr.curr_off as usize
         };
-        self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache)
-            .await
+        // Per-block read choke point: block-cache hits are ~0, cache misses
+        // include the file/IA fetch, so this histogram shows the bimodal split.
+        let load_start = tikv_util::time::Instant::now_coarse();
+        let res = self
+            .load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache)
+            .await;
+        let elapsed = load_start.saturating_elapsed();
+        ENGINE_SST_BLOCK_LOAD_DURATION_HISTOGRAM.observe(elapsed.as_secs_f64());
+        if elapsed >= SLOW_BLOCK_LOAD_THRESHOLD {
+            warn!("slow sst block load";
+                "file_id" => self.id(),
+                "block_pos" => pos,
+                "length" => length,
+                "elapsed_ms" => elapsed.as_millis() as u64);
+        }
+        res
     }
 
     fn load_block_by_addr_len(
@@ -709,8 +728,22 @@ impl SsTableCore {
         } else {
             self.start_off as usize + self.footer.index_offset as usize - addr.curr_off as usize
         };
-        self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache)
-            .await
+        // Old-version block read: the path a cold read of never-read old rows
+        // takes after an L3 in-place reclaim, so time it separately.
+        let load_start = tikv_util::time::Instant::now_coarse();
+        let res = self
+            .load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache)
+            .await;
+        let elapsed = load_start.saturating_elapsed();
+        ENGINE_SST_BLOCK_LOAD_DURATION_HISTOGRAM.observe(elapsed.as_secs_f64());
+        if elapsed >= SLOW_BLOCK_LOAD_THRESHOLD {
+            warn!("slow sst old block load";
+                "file_id" => self.id(),
+                "block_pos" => pos,
+                "length" => length,
+                "elapsed_ms" => elapsed.as_millis() as u64);
+        }
+        res
     }
 
     fn get_filter(&self) -> Arc<BinaryFuse8> {

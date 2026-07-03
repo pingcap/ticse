@@ -29,7 +29,10 @@ use crate::{
     IoContext,
     dfs::FileType,
     error::Result as KvResult,
-    metrics::{META_PACK_ACTION_COUNTER_VEC, META_PACKER_METAS_COUNT},
+    metrics::{
+        ENGINE_IA_SEGMENT_OFFSETS_SOURCE_COUNTER, META_PACK_ACTION_COUNTER_VEC,
+        META_PACKER_METAS_COUNT,
+    },
     table::{
         Error, Result, sstable,
         sstable::{SsTable, validate_checksum},
@@ -300,14 +303,35 @@ impl SstTinyMeta {
         buf.put_slice(properties_data);
         footer.marshal(&mut buf);
 
+        let id = sstable.id();
+        // Record which backing file the segment offsets came from so a
+        // build-time "no offsets packed" case is attributable later.
+        let from_ia_file = sstable.try_get_ia_file().is_some();
+        let from_auto_ia = sstable.try_get_auto_ia_file().is_some();
         let segment_offsets = sstable
             .try_get_ia_file()
-            .and_then(|f| Self::convert_segment_offsets(sstable.id(), &f.segment_offsets))
+            .and_then(|f| Self::convert_segment_offsets(id, &f.segment_offsets))
             .or_else(|| {
-                sstable.try_get_auto_ia_file().and_then(|f| {
-                    Self::convert_segment_offsets(sstable.id(), &f.ia_file.segment_offsets)
-                })
+                sstable
+                    .try_get_auto_ia_file()
+                    .and_then(|f| Self::convert_segment_offsets(id, &f.ia_file.segment_offsets))
             });
+        let source = if from_ia_file {
+            "tiny_meta_from_ia_file"
+        } else if from_auto_ia {
+            "tiny_meta_from_auto_ia"
+        } else {
+            "tiny_meta_none"
+        };
+        ENGINE_IA_SEGMENT_OFFSETS_SOURCE_COUNTER
+            .with_label_values(&[source])
+            .inc();
+        info!("tiny meta from sstable: segment offsets source";
+            "file_id" => id,
+            "source" => source,
+            "num_offsets" => segment_offsets.as_ref().map_or(0, Vec::len),
+            "data_len" => footer.data_len(),
+            "old_data_len" => footer.old_data_len());
 
         Self {
             inner: TinyMeta {

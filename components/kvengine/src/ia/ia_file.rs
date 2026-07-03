@@ -24,7 +24,10 @@ use crate::{
         manager::{IaManager, ReadAt},
         types::{FileSegmentIdent, FileSegmentPosition, TABLE_META_LOCAL_FILE_SUFFIX},
     },
-    metrics::{ENGINE_IA_SYNC_READ_COUNTER, PREPARE_COUNTER_VEC},
+    metrics::{
+        ENGINE_IA_SEGMENT_BOUNDARY_INVALID_COUNTER, ENGINE_IA_SEGMENT_OFFSETS_SOURCE_COUNTER,
+        ENGINE_IA_SYNC_READ_COUNTER, PREPARE_COUNTER_VEC,
+    },
     new_blob_filename, new_columnar_filename, new_fts_dedicated_filename, new_fts_packed_filename,
     new_sst_filename, new_vector_index_filename,
     table::{
@@ -138,6 +141,13 @@ impl IaFile {
             Some(segment_offsets) if segment_offsets.len() >= 2 => {
                 // Require at least two offsets to avoid out-of-bounds in align_to_segment.
                 PREPARE_COUNTER_VEC.tiny_meta_segment_offsets_hit.inc();
+                ENGINE_IA_SEGMENT_OFFSETS_SOURCE_COUNTER
+                    .with_label_values(&["open_tiny_meta_hit"])
+                    .inc();
+                info!("{} open for sst: use persisted tiny-meta segment offsets", id;
+                    "num_offsets" => segment_offsets.len(),
+                    "data_len" => footer.data_len(),
+                    "old_data_len" => footer.old_data_len());
                 f.segment_offsets = segment_offsets
                     .iter()
                     .map(|&offset| u64::from(offset))
@@ -148,10 +158,16 @@ impl IaFile {
                     "{} open for sst: invalid tiny meta segment offsets: {:?}",
                     id, segment_offsets
                 );
+                ENGINE_IA_SEGMENT_OFFSETS_SOURCE_COUNTER
+                    .with_label_values(&["open_generate"])
+                    .inc();
                 debug_assert!(false);
                 f.generate_segment_offsets_for_sst(&footer)?;
             }
             None => {
+                ENGINE_IA_SEGMENT_OFFSETS_SOURCE_COUNTER
+                    .with_label_values(&["open_generate"])
+                    .inc();
                 f.generate_segment_offsets_for_sst(&footer)?;
             }
         }
@@ -175,7 +191,20 @@ impl IaFile {
         builder.push_from_sstable_idx(&idx);
         builder.push_boundary(footer.data_len() as u64);
 
+        let mut old_idx_num_blocks = 0usize;
         if footer.old_data_len() > 0 {
+            // Leading stall hypothesis: an L3 in-place rewrite yields a footer
+            // with old_data present but no/empty old_index, so the boundaries
+            // below come out invalid and a cold-block read hangs.
+            if footer.old_index_len() == 0 {
+                ENGINE_IA_SEGMENT_BOUNDARY_INVALID_COUNTER.inc();
+                warn!("generate segment offsets: old_data present but old_index empty";
+                    "file_id" => self.id,
+                    "data_len" => footer.data_len(),
+                    "old_data_len" => footer.old_data_len(),
+                    "old_index_offset" => footer.old_index_offset,
+                    "old_index_len" => footer.old_index_len());
+            }
             debug_assert!(footer.old_index_len() > 0);
             let old_idx_data =
                 self.read_table_meta(footer.old_index_offset as u64, footer.old_index_len())?;
@@ -186,11 +215,45 @@ impl IaFile {
                 None,
             )?;
             let old_idx = sstable::Index::new(old_idx_data)?;
+            old_idx_num_blocks = old_idx.num_blocks();
             builder.push_from_sstable_idx(&old_idx);
             builder.push_boundary((footer.data_len() + footer.old_data_len()) as u64);
         }
 
         self.segment_offsets = builder.finish();
+
+        // Flag boundaries that would break align_to_segment: fewer than two
+        // entries or a non-strictly-increasing sequence make every read fail or
+        // hang on the IA segment-load path.
+        let strictly_increasing = self
+            .segment_offsets
+            .windows(2)
+            .all(|pair| pair[0] < pair[1]);
+        if self.segment_offsets.len() < 2 || !strictly_increasing {
+            ENGINE_IA_SEGMENT_BOUNDARY_INVALID_COUNTER.inc();
+            warn!("generate segment offsets: invalid boundaries";
+                "file_id" => self.id,
+                "num_boundaries" => self.segment_offsets.len(),
+                "strictly_increasing" => strictly_increasing,
+                "min" => self.segment_offsets.first().copied().unwrap_or(0),
+                "max" => self.segment_offsets.last().copied().unwrap_or(0),
+                "data_len" => footer.data_len(),
+                "old_data_len" => footer.old_data_len(),
+                "old_index_offset" => footer.old_index_offset,
+                "old_index_len" => footer.old_index_len(),
+                "old_idx_num_blocks" => old_idx_num_blocks);
+        }
+
+        info!("generate segment offsets for sst";
+            "file_id" => self.id,
+            "num_boundaries" => self.segment_offsets.len(),
+            "min" => self.segment_offsets.first().copied().unwrap_or(0),
+            "max" => self.segment_offsets.last().copied().unwrap_or(0),
+            "data_len" => footer.data_len(),
+            "old_data_len" => footer.old_data_len(),
+            "old_index_offset" => footer.old_index_offset,
+            "old_index_len" => footer.old_index_len(),
+            "old_idx_num_blocks" => old_idx_num_blocks);
         debug!("generate segment offsets: {:?}", self.segment_offsets; "file_id" => self.id);
         Ok(())
     }
