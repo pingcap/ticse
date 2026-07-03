@@ -18,7 +18,10 @@ use bstr::ByteSlice;
 use bytes::{BufMut, Bytes, BytesMut};
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage};
 use fail::fail_point;
-use futures::StreamExt;
+use futures::{
+    StreamExt,
+    io::{AsyncRead, AsyncReadExt},
+};
 use http::StatusCode;
 use hyper_tls::HttpsConnector;
 use rusoto_core::{
@@ -28,8 +31,9 @@ use rusoto_core::{
     signature::SignedRequest,
 };
 use rusoto_s3::{
-    CopyObjectError, DeleteObjectError, GetObjectError, GetObjectTaggingError, HeadObjectError,
-    ListObjectsV2Error, PutObjectError,
+    AbortMultipartUploadError, CompleteMultipartUploadError, CopyObjectError,
+    CreateMultipartUploadError, DeleteObjectError, GetObjectError, GetObjectTaggingError,
+    HeadObjectError, ListObjectsV2Error, PutObjectError, UploadPartError,
 };
 use tikv_util::{
     box_join_err,
@@ -76,6 +80,11 @@ pub const COS_STORAGE_CLASS_INTELLIGENT_TIERING: &str = "MAZ_INTELLIGENT_TIERING
 const AWS_DOMAIN_STRING: &str = "amazonaws.com";
 
 const SMALL_FILE_THRESHOLD_BYTES: u64 = 1024 * 1024; // 1MB
+const DEFAULT_UPLOAD_PART_SIZE: usize = 5 * 1024 * 1024;
+
+/// Options for streaming uploads to S3.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UploadOptions {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageClass {
@@ -280,6 +289,19 @@ impl S3Fs {
         self.core
             .removed_files_to_ia
             .store(removed_files_to_ia, Ordering::Relaxed);
+    }
+
+    /// Uploads an object by reading data from `reader`.
+    pub async fn upload<R>(
+        &self,
+        key: String,
+        reader: R,
+        opts: UploadOptions,
+    ) -> crate::dfs::Result<()>
+    where
+        R: AsyncRead + Unpin + Send,
+    {
+        self.core.upload(key, reader, opts).await
     }
 }
 
@@ -1104,6 +1126,394 @@ impl S3FsCore {
             .await
     }
 
+    async fn upload<R>(
+        &self,
+        key: String,
+        mut reader: R,
+        _opts: UploadOptions,
+    ) -> crate::dfs::Result<()>
+    where
+        R: AsyncRead + Unpin + Send,
+    {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+
+        let upload_id = self
+            .create_multipart_upload(&key, Some(self.storage_class_str(StorageClass::Default)))
+            .await?;
+        let upload_res = async {
+            let mut parts = Vec::new();
+            let mut part_number = 1;
+
+            loop {
+                let mut data = vec![0; DEFAULT_UPLOAD_PART_SIZE];
+                let mut data_len = 0;
+                while data_len < data.len() {
+                    let read = reader.read(&mut data[data_len..]).await?;
+                    if read == 0 {
+                        break;
+                    }
+                    data_len += read;
+                }
+
+                if data_len == 0 {
+                    if part_number == 1 {
+                        let part = self
+                            .upload_part(&key, &upload_id, part_number, Bytes::new())
+                            .await?;
+                        parts.push(part);
+                    }
+                    break;
+                }
+
+                data.truncate(data_len);
+                let part = self
+                    .upload_part(&key, &upload_id, part_number, Bytes::from(data))
+                    .await?;
+                parts.push(part);
+                part_number += 1;
+
+                if part_number > 10_000 {
+                    return Err(Error::Other(format!(
+                        "multipart upload {} exceeds 10000 parts",
+                        key
+                    )));
+                }
+            }
+
+            self.complete_multipart_upload(&key, &upload_id, parts)
+                .await
+        }
+        .await;
+
+        if let Err(err) = upload_res {
+            if let Err(abort_err) = self.abort_multipart_upload(&key, &upload_id).await {
+                warn!(
+                    "failed to abort multipart upload {} upload_id {}, err {:?}",
+                    key, upload_id, abort_err
+                );
+            }
+            return Err(err);
+        }
+
+        Ok(())
+    }
+
+    async fn abort_multipart_upload(&self, key: &str, upload_id: &str) -> crate::dfs::Result<()> {
+        let mut retry_cnt = 0;
+        let metrics_file_type = MetricsFileType::from(get_file_type_from_key(key));
+        let start_time_with_retry = Instant::now();
+        loop {
+            let start_time = Instant::now();
+            let mut req = self.new_request("DELETE", key);
+            let mut params = Params::new();
+            params.put("uploadId", upload_id);
+            req.set_params(params);
+
+            match self
+                .dispatch(req, AbortMultipartUploadError::from_response)
+                .await
+            {
+                Ok(_) => {
+                    let duration = start_time.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY
+                        .put
+                        .get(metrics_file_type)
+                        .observe(duration.as_secs_f64());
+                    KVENGINE_DFS_LATENCY_WITH_RETRY
+                        .put
+                        .get(metrics_file_type)
+                        .observe(start_time_with_retry.saturating_elapsed().as_secs_f64());
+                    KVENGINE_DFS_REQUEST_COUNTER
+                        .put
+                        .get(metrics_file_type)
+                        .inc();
+                    return Ok(());
+                }
+                Err(err)
+                    if self.is_err_retryable(&err) && retry_cnt < self.opts.max_retry_count =>
+                {
+                    KVENGINE_DFS_RETRY_COUNTER.put.get(metrics_file_type).inc();
+                    retry_cnt += 1;
+                    let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
+                    tokio::time::sleep(retry_sleep).await;
+                    warn!(
+                        "retry abort multipart upload {} upload_id {}, error {:?}, retry cnt {}, retry after {:?}",
+                        key, upload_id, err, retry_cnt, retry_sleep
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
+    async fn create_multipart_upload(
+        &self,
+        key: &str,
+        storage_class: Option<&str>,
+    ) -> crate::dfs::Result<String> {
+        let mut retry_cnt = 0;
+        let metrics_file_type = MetricsFileType::from(get_file_type_from_key(key));
+        let start_time_with_retry = Instant::now();
+        loop {
+            let start_time = Instant::now();
+            let mut req = self.new_request("POST", key);
+            let mut params = Params::new();
+            params.put_key("uploads");
+            req.set_params(params);
+            if let Some(storage_class) = storage_class {
+                if self.is_on_aws()
+                    || self.is_on_aliyun()
+                    || self.is_on_tencentcloud()
+                    || self.is_on_volcengine()
+                {
+                    self.provider.add_provider_header(
+                        &mut req,
+                        "x-amz-storage-class",
+                        storage_class,
+                    );
+                } else {
+                    debug!(
+                        "{} ignore storage_class {} which is not supported by {}",
+                        key, storage_class, self.hostname
+                    );
+                }
+            }
+
+            let err = match self
+                .dispatch(req, CreateMultipartUploadError::from_response)
+                .await
+            {
+                Ok(mut resp) => match self.read_body(&mut resp, false).await {
+                    Ok(body) => {
+                        let body_str = body.to_str().map_err(|err| {
+                            Error::S3(format!(
+                                "create multipart upload {} got non-utf8 response: {:?}",
+                                key, err
+                            ))
+                        })?;
+                        let result: InitiateMultipartUploadResult =
+                            quick_xml::de::from_str(body_str).map_err(|err| {
+                                Error::S3(format!(
+                                    "failed to parse create multipart upload {} response: {:?}",
+                                    key, err
+                                ))
+                            })?;
+                        if result.upload_id.is_empty() {
+                            return Err(Error::S3(format!(
+                                "create multipart upload {} response misses upload id",
+                                key
+                            )));
+                        }
+
+                        let duration = start_time.saturating_elapsed();
+                        KVENGINE_DFS_LATENCY
+                            .put
+                            .get(metrics_file_type)
+                            .observe(duration.as_secs_f64());
+                        KVENGINE_DFS_LATENCY_WITH_RETRY
+                            .put
+                            .get(metrics_file_type)
+                            .observe(start_time_with_retry.saturating_elapsed().as_secs_f64());
+                        KVENGINE_DFS_REQUEST_COUNTER
+                            .put
+                            .get(metrics_file_type)
+                            .inc();
+
+                        return Ok(result.upload_id);
+                    }
+                    Err(err) => err.into(),
+                },
+                Err(err) => err,
+            };
+
+            if self.is_err_retryable(&err) && retry_cnt < self.opts.max_retry_count {
+                KVENGINE_DFS_RETRY_COUNTER.put.get(metrics_file_type).inc();
+                retry_cnt += 1;
+                let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
+                tokio::time::sleep(retry_sleep).await;
+                warn!(
+                    "retry create multipart upload {}, error {:?}, retry cnt {}, retry after {:?}",
+                    key, err, retry_cnt, retry_sleep
+                );
+                continue;
+            }
+            return Err(err.into());
+        }
+    }
+
+    async fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u64,
+        data: Bytes,
+    ) -> crate::dfs::Result<CompletedPart> {
+        let mut retry_cnt = 0;
+        let data_len = data.len();
+        let file_type = get_file_type_from_key(key);
+        let start_time_with_retry = Instant::now();
+        loop {
+            let start_time = Instant::now();
+            let mut req = self.new_request("PUT", key);
+            let mut params = Params::new();
+            params.put("partNumber", part_number.to_string());
+            params.put("uploadId", upload_id);
+            req.set_params(params);
+            req.add_header("Content-Length", &format!("{}", data_len));
+            let payload = data.clone();
+            let stream = futures::stream::once(async move { Ok(payload) });
+            req.set_payload_stream(rusoto_core::ByteStream::new(stream));
+            let data_mb = data_len as u32 / (1024 * 1024);
+            let timeout = self.opts.dispatch_timeout.0 + self.opts.write_timeout_per_mb.0 * data_mb;
+
+            let result = self
+                .dispatch_with_timeout(req, timeout, UploadPartError::from_response)
+                .await;
+            match result {
+                Ok(resp) => {
+                    let e_tag = resp.headers.get("ETag").cloned().ok_or_else(|| {
+                        Error::S3(format!(
+                            "upload part {} for {} got 200 without ETag",
+                            part_number, key
+                        ))
+                    })?;
+                    let duration = start_time.saturating_elapsed();
+                    KVENGINE_DFS_THROUGHPUT
+                        .s3
+                        .put
+                        .get(MetricsFileType::from(file_type))
+                        .inc_by(data_len as u64);
+                    KVENGINE_DFS_LATENCY
+                        .put
+                        .get(MetricsFileType::from(file_type))
+                        .observe(duration.as_secs_f64());
+                    KVENGINE_DFS_LATENCY_WITH_RETRY
+                        .put
+                        .get(MetricsFileType::from(file_type))
+                        .observe(start_time_with_retry.saturating_elapsed().as_secs_f64());
+                    KVENGINE_DFS_REQUEST_COUNTER
+                        .put
+                        .get(MetricsFileType::from(file_type))
+                        .inc();
+
+                    return Ok(CompletedPart { part_number, e_tag });
+                }
+                Err(err)
+                    if self.is_err_retryable(&err) && retry_cnt < self.opts.max_retry_count =>
+                {
+                    KVENGINE_DFS_RETRY_COUNTER
+                        .put
+                        .get(MetricsFileType::from(file_type))
+                        .inc();
+                    retry_cnt += 1;
+                    let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
+                    tokio::time::sleep(retry_sleep).await;
+                    warn!(
+                        "retry upload part {} for {}, error {:?}, retry cnt {}, retry after {:?}",
+                        part_number, key, err, retry_cnt, retry_sleep
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
+    async fn complete_multipart_upload(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: Vec<CompletedPart>,
+    ) -> crate::dfs::Result<()> {
+        let mut retry_cnt = 0;
+        let metrics_file_type = MetricsFileType::from(get_file_type_from_key(key));
+        let start_time_with_retry = Instant::now();
+        let upload = CompleteMultipartUpload { part: parts };
+        let body = quick_xml::se::to_string(&upload).map_err(|err| {
+            Error::S3(format!(
+                "failed to serialize complete multipart upload {} request: {:?}",
+                key, err
+            ))
+        })?;
+
+        loop {
+            let start_time = Instant::now();
+            let mut req = self.new_request("POST", key);
+            let mut params = Params::new();
+            params.put("uploadId", upload_id);
+            req.set_params(params);
+            req.add_header("Content-Length", &format!("{}", body.len()));
+            req.set_payload(Some(body.as_bytes().to_vec()));
+
+            let body_err = match self
+                .dispatch(req, CompleteMultipartUploadError::from_response)
+                .await
+            {
+                Ok(mut resp) => match self
+                    .read_body(&mut resp, false)
+                    .await
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                {
+                    Ok(body_str) if body_str.contains("<CompleteMultipartUploadResult") => None,
+                    Ok(body_str) => Some(format!(
+                        "complete multipart upload {} got 200 without CompleteMultipartUploadResult: {}",
+                        key, body_str,
+                    )),
+                    Err(err) => Some(format!(
+                        "failed to read complete multipart upload {} response body: {:?}",
+                        key, err,
+                    )),
+                },
+                Err(err) => {
+                    if !self.is_err_retryable(&err) {
+                        return Err(err.into());
+                    }
+                    Some(format!(
+                        "failed to complete multipart upload {} upload_id {}, err {:?}",
+                        key, upload_id, err,
+                    ))
+                }
+            };
+
+            if let Some(err_msg) = body_err {
+                if retry_cnt < self.opts.max_retry_count {
+                    KVENGINE_DFS_RETRY_COUNTER.put.get(metrics_file_type).inc();
+                    retry_cnt += 1;
+                    let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
+                    tokio::time::sleep(retry_sleep).await;
+                    warn!(
+                        "retry complete multipart upload {}, retry count {}, retry after {:?}, err: {}",
+                        key, retry_cnt, retry_sleep, err_msg,
+                    );
+                    continue;
+                }
+                return Err(Error::S3(format!(
+                    "failed to complete multipart upload {} upload_id {}, reach max retry count {}, err: {}",
+                    key, upload_id, self.opts.max_retry_count, err_msg,
+                )));
+            }
+
+            let duration = start_time.saturating_elapsed();
+            KVENGINE_DFS_LATENCY
+                .put
+                .get(metrics_file_type)
+                .observe(duration.as_secs_f64());
+            KVENGINE_DFS_LATENCY_WITH_RETRY
+                .put
+                .get(metrics_file_type)
+                .observe(start_time_with_retry.saturating_elapsed().as_secs_f64());
+            KVENGINE_DFS_REQUEST_COUNTER
+                .put
+                .get(metrics_file_type)
+                .inc();
+
+            return Ok(());
+        }
+    }
+
     async fn put_object_with_options(
         &self,
         key: String,
@@ -1923,6 +2333,29 @@ pub struct ListObjects {
 #[serde(rename_all = "PascalCase")]
 pub struct CommonPrefix {
     pub prefix: String,
+}
+
+#[derive(Default, Debug, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "PascalCase")]
+struct InitiateMultipartUploadResult {
+    upload_id: String,
+}
+
+#[derive(Clone, Default, Debug, Serialize)]
+#[serde(default)]
+#[serde(rename_all = "PascalCase")]
+struct CompleteMultipartUpload {
+    part: Vec<CompletedPart>,
+}
+
+#[derive(Clone, Default, Debug, Serialize)]
+#[serde(default)]
+#[serde(rename_all = "PascalCase")]
+struct CompletedPart {
+    part_number: u64,
+    #[serde(rename = "ETag")]
+    e_tag: String,
 }
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
