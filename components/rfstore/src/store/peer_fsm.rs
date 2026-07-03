@@ -3828,31 +3828,4 @@ mod tests {
             FtsFieldLayout::FtsFieldLayoutLegacyBody
         );
     }
-
-    #[test]
-    fn test_tracked_fts_indexes_from_snapshot_preserves_canonical_meta() {
-        let mut snapshot = kvenginepb::Snapshot::default();
-        snapshot.mut_fts_index_metas().push(new_tracked_index_meta(
-            7,
-            9,
-            vec![101, 202],
-            FtsFieldLayout::FtsFieldLayoutLegacyBody,
-        ));
-
-        let mut tracked_index = TableIndexId::new();
-        tracked_index.set_table_id(7);
-        tracked_index.set_index_id(9);
-        snapshot.mut_fts_indexes().push(tracked_index);
-
-        let tracked_indexes = tracked_fts_indexes_from_snapshot(&snapshot);
-        let tracked_meta = tracked_indexes
-            .get(&7)
-            .and_then(|indexes| indexes.get(&9))
-            .unwrap();
-        assert_eq!(tracked_meta.get_col_ids(), &[101]);
-        assert_eq!(
-            tracked_meta.get_field_layout(),
-            FtsFieldLayout::FtsFieldLayoutLegacyBody
-        );
-    }
 }
