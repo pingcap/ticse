@@ -2217,7 +2217,13 @@ impl Engine {
         // ratio test degenerates and would swallow the whole level. One
         // reclaimable candidate per trigger is enough — the tick re-triggers.
         if !is_bottommost_level {
-            Self::expand_l1_plus_input(&mut pick, &upper_level_candidates, lower_tables, file_gc);
+            Self::expand_l1_plus_input(
+                &mut pick,
+                &upper_level_candidates,
+                lower_tables,
+                file_gc,
+                MAX_COMPACTION_EXPAND_SIZE,
+            );
         }
         let L1PlusInputPick {
             upper_left_idx,
@@ -2441,9 +2447,10 @@ impl Engine {
         // rewrite unrelated clean files; size-driven keeps that behavior to batch
         // a free whole-level move-down.
         require_lower_overlap: bool,
+        max_expand_size: u64,
     ) {
-        // Expand to left to include more tops as long as the ratio doesn't decrease and
-        // the total size do not exceed maxCompactionExpandSize.
+        // Expand to left to include more tops as long as the ratio doesn't decrease
+        // and the total size stays under `max_expand_size`.
         let cur_upper_left_idx = pick.upper_left_idx;
         for i in (0..cur_upper_left_idx).rev() {
             let t = &candidates[i];
@@ -2461,7 +2468,7 @@ impl Engine {
             let new_lower_size =
                 Self::sum_tbl_size(&lower_tables[left..pick.lower_left_idx]) + pick.lower_size;
             let new_ratio = Self::calc_ratio(new_upper_size, new_lower_size);
-            if new_ratio > pick.ratio {
+            if new_ratio > pick.ratio && (new_upper_size + new_lower_size) < max_expand_size {
                 pick.upper_left_idx -= 1;
                 pick.lower_left_idx = left;
                 pick.upper_size = new_upper_size;
@@ -2471,7 +2478,7 @@ impl Engine {
             }
         }
         // Expand to right to include more tops as long as the ratio doesn't decrease
-        // and the total size do not exceeds maxCompactionExpandSize.
+        // and the total size stays under `max_expand_size`.
         let cur_upper_right_idx = pick.upper_right_idx;
         for i in cur_upper_right_idx..candidates.len() {
             let t = &candidates[i];
@@ -2487,9 +2494,7 @@ impl Engine {
             let new_lower_size =
                 Self::sum_tbl_size(&lower_tables[pick.lower_right_idx..right]) + pick.lower_size;
             let new_ratio = Self::calc_ratio(new_upper_size, new_lower_size);
-            if new_ratio > pick.ratio
-                && (new_upper_size + new_lower_size) < MAX_COMPACTION_EXPAND_SIZE
-            {
+            if new_ratio > pick.ratio && (new_upper_size + new_lower_size) < max_expand_size {
                 pick.upper_right_idx += 1;
                 pick.lower_right_idx = right;
                 pick.upper_size = new_upper_size;
@@ -7985,6 +7990,48 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
+
+    // The leftward expansion must stop once folding in the next same-level
+    // neighbor would push the merge past `max_expand_size`, mirroring the
+    // rightward cap. With no lower tables the ratio equals the growing upper
+    // size, so the size cap is the only thing that can halt the leftward walk.
+    #[test]
+    fn test_expand_l1_plus_input_left_respects_max_expand_size() {
+        use crate::table::sstable::test_util::build_test_table_with_kvs;
+
+        // Three candidates with ascending, disjoint key ranges, each a few KB.
+        let payload = "v".repeat(1024);
+        let kvs = |prefix: char| -> Vec<(String, String)> {
+            (0..8)
+                .map(|i| (format!("{prefix}{i:04}"), payload.clone()))
+                .collect()
+        };
+        let c0 = build_test_table_with_kvs(&kvs('a'));
+        let c1 = build_test_table_with_kvs(&kvs('b'));
+        let c2 = build_test_table_with_kvs(&kvs('c'));
+        let (s0, s1, s2) = (c0.size(), c1.size(), c2.size());
+        let candidates = vec![c0, c1, c2];
+
+        // Seed on the rightmost candidate; the leftward walk visits c1 then c0.
+        let mut pick = L1PlusInputPick {
+            upper_left_idx: 2,
+            upper_right_idx: 3,
+            upper_size: s2,
+            lower_left_idx: 0,
+            lower_right_idx: 0,
+            lower_size: 0,
+            ratio: Engine::calc_ratio(s2, 0),
+        };
+        // Cap admits c1 (s2 + s1) but not c0 (s2 + s1 + s0): stop after one step.
+        let cap = s2 + s1 + s0 / 2;
+        Engine::expand_l1_plus_input(&mut pick, &candidates, &candidates[0..0], false, cap);
+
+        assert_eq!(
+            pick.upper_left_idx, 1,
+            "left expansion must stop at the size cap; got {}",
+            pick.upper_left_idx
+        );
+    }
 
     #[test]
     fn test_file_gc_compaction_trigger_limiter() {
