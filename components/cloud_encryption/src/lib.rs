@@ -388,6 +388,25 @@ impl EncryptionKeyState {
         }
     }
 
+    /// Returns a ready key matching `encryption_header` and caches it when it
+    /// resolves this state's current pending data key.
+    pub fn switch_if_header_mismatch_and_cache(
+        &mut self,
+        encryption_header: u32,
+    ) -> Result<EncryptionKey> {
+        let should_cache_current = match self {
+            Self::Pending { data_key_id, .. } => {
+                (((ENCRYPTION_DATA_FORMAT as u32) << 24) | *data_key_id) == encryption_header
+            }
+            _ => false,
+        };
+        let key = self.switch_if_header_mismatch(encryption_header)?;
+        if should_cache_current {
+            *self = Self::Ready(key.clone());
+        }
+        Ok(key)
+    }
+
     /// Returns true if two states refer to the same keyspace/data-key identity.
     pub fn matches_key_identity(&self, other: &Self) -> bool {
         self.keyspace_id() == other.keyspace_id() && self.data_key_id() == other.data_key_id()

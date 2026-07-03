@@ -1749,22 +1749,8 @@ impl TxnChunkBuilder {
         self.idx_buf.put_u32_le(checksum);
     }
 
-    fn build_blocks(&mut self, output: &mut Vec<u8>) -> Result<()> {
-        if self.encryption_key.is_some() {
-            if self
-                .encryption_key
-                .as_ref()
-                .is_some_and(|key| !key.is_ready())
-            {
-                let encryption_key = self
-                    .encryption_key
-                    .as_ref()
-                    .unwrap()
-                    .ensure_ready()
-                    .map_err(|e| Error::Other(format!("encryption key is not ready: {}", e)))?;
-                self.encryption_key = Some(encryption_key);
-            }
-            let encryption_key = self.encryption_key.as_ref().unwrap();
+    fn build_blocks(&self, output: &mut Vec<u8>) {
+        if let Some(encryption_key) = &self.encryption_key {
             for (i, &start) in self.block_offsets.iter().enumerate() {
                 let end = if i + 1 < self.block_offsets.len() {
                     self.block_offsets[i + 1]
@@ -1777,10 +1763,9 @@ impl TxnChunkBuilder {
         } else {
             output.extend_from_slice(&self.data_buf);
         }
-        Ok(())
     }
 
-    pub fn finish(&mut self, data_buf: &mut Vec<u8>) -> Result<()> {
+    pub fn finish(&mut self, data_buf: &mut Vec<u8>) {
         if self.block.length() > 0 {
             self.finish_block();
         }
@@ -1800,7 +1785,7 @@ impl TxnChunkBuilder {
             + props.len()
             + TXN_FILE_CHUNK_FOOTER_SIZE;
         data_buf.reserve(size);
-        self.build_blocks(data_buf)?;
+        self.build_blocks(data_buf);
         data_buf.extend_from_slice(&self.idx_buf);
         data_buf.extend_from_slice(&bucket_buf);
         data_buf.extend_from_slice(&entry_buf);
@@ -1819,7 +1804,6 @@ impl TxnChunkBuilder {
             magic: TXN_FILE_MAGIC,
         };
         footer.marshal(data_buf);
-        Ok(())
     }
 }
 
@@ -2359,7 +2343,7 @@ mod tests {
             );
         }
         let mut chunk_data = vec![];
-        chunk_builder.finish(&mut chunk_data).unwrap();
+        chunk_builder.finish(&mut chunk_data);
         let chunk_file = Arc::new(InMemFile::new(id, chunk_data.into()));
         TxnChunk::new(chunk_file, BlockCache::None, enc_key.cloned()).unwrap()
     }

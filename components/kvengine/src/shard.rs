@@ -445,27 +445,8 @@ impl Shard {
         tag: &str,
         ctx: &SnapCtx,
         change_set: pb::ChangeSet,
-        mem_tbls: Vec<CfTable>,
-        write_cf_only: bool,
-    ) -> Result<Self> {
-        Self::from_change_set_with_encryption_key(
-            tag,
-            ctx,
-            change_set,
-            mem_tbls,
-            write_cf_only,
-            None,
-        )
-        .await
-    }
-
-    pub(crate) async fn from_change_set_with_encryption_key(
-        tag: &str,
-        ctx: &SnapCtx,
-        change_set: pb::ChangeSet,
         mut mem_tbls: Vec<CfTable>,
         write_cf_only: bool,
-        encryption_key_override: Option<EncryptionKey>,
     ) -> Result<Self> {
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();
@@ -479,16 +460,12 @@ impl Shard {
             if !write_cf_only {
                 lock_txn_file_refs = collect_snap_lock_txn_file_refs(snap);
             }
-            if encryption_key_override.is_some() {
-                Ok(encryption_key_override)
-            } else {
-                try_encryption_key_from_shard_properties(
-                    snap.get_properties(),
-                    ctx.encryption_key_manager.clone(),
-                    &ctx.master_key,
-                    ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
-                )
-            }
+            try_encryption_key_from_shard_properties(
+                snap.get_properties(),
+                ctx.encryption_key_manager.clone(),
+                &ctx.master_key,
+                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
+            )
             .map_err(|err| {
                 Error::RemoteRead(format!(
                     "[CMEK] KMS key is unavailable while loading snapshot {}; reject before accessing encrypted data: {}",
@@ -498,16 +475,6 @@ impl Shard {
         } else {
             Ok(None)
         }?;
-        let encryption_key = encryption_key
-            .map(|key| {
-                key.ensure_ready().map_err(|err| {
-                    Error::RemoteRead(format!(
-                        "[CMEK] KMS key is unavailable while loading snapshot {}; reject before accessing encrypted data: {}",
-                        tag, err
-                    ))
-                })
-            })
-            .transpose()?;
         if let IaCtx::Enabled(ia_mgr, _) = &ctx.ia_ctx {
             let mut added_files = HashSet::new();
             // For cached files, we prepare with the meta data directly to reduce latency.

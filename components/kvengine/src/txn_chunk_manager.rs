@@ -778,7 +778,7 @@ mod tests {
             );
         }
         let mut buf = vec![];
-        chunk_builder.finish(&mut buf).unwrap();
+        chunk_builder.finish(&mut buf);
         buf
     }
 }

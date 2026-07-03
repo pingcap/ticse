@@ -4483,17 +4483,7 @@ impl Peer {
         };
         let propose_index = self.next_proposal_index();
         let data = if ctx.contains(ProposalContext::ENCRYPTED) {
-            let encryption_key = self
-                .resolve_encryption_key()?
-                .unwrap()
-                .ensure_ready()
-                .map_err(|e| -> tikv_util::errors::BoxError {
-                    box_err!(
-                        "encryption key is not ready for keyspace {}: {}",
-                        self.keyspace_id,
-                        e
-                    )
-                })?;
+            let encryption_key = self.resolve_encryption_key()?.unwrap();
             let buf = &mut self.encryption_buf;
             buf.truncate(0);
             req.write_to_vec(buf)?;

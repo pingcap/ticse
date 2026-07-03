@@ -266,7 +266,6 @@ impl CompactionClient {
                     &req.exported_encryption_meta,
                     Some(req.keyspace_id()),
                 )
-                .and_then(|key| key.ensure_ready())
                 .map_err(|e| -> Error { box_err!("invalid exported encryption meta: {}", e) })?,
             )
         } else if !req.exported_encryption_key.is_empty() {
@@ -5150,22 +5149,7 @@ fn persist_columnar_file(
     opts: dfs::Options,
 ) {
     let id = builder.file_id;
-    let (buf, meta_offset) = match builder.build() {
-        Ok(result) => result,
-        Err(err) => {
-            let runtime = fs.get_runtime();
-            runtime.spawn(async move {
-                let _ = tx
-                    .send(Err(dfs::Error::Other(format!(
-                        "failed to build columnar file {}: {}",
-                        id, err
-                    ))))
-                    .await
-                    .map_err(|e| warn!("{} persist_columnar_file: {:?}", id, e));
-            });
-            return;
-        }
-    };
+    let (buf, meta_offset) = builder.build();
     let columnar_create = new_columnar_create_pb(
         id,
         target_lvl,

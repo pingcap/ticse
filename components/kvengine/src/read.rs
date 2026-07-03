@@ -187,19 +187,9 @@ impl SnapAccess {
         ctx: &SnapCtx,
         change_set: pb::ChangeSet,
         mem_tbls: Vec<CfTable>,
-        encryption_key: Option<EncryptionKey>,
     ) -> Result<Self> {
-        let core = Arc::new(
-            SnapAccessCore::from_change_set_with_encryption_key(
-                tag,
-                ctx,
-                change_set,
-                mem_tbls,
-                true,
-                encryption_key,
-            )
-            .await?,
-        );
+        let core =
+            Arc::new(SnapAccessCore::from_change_set(tag, ctx, change_set, mem_tbls, true).await?);
         Ok(Self { core })
     }
 
@@ -256,9 +246,7 @@ impl SnapAccess {
             encryption_key.clone(),
         )
         .await?;
-        let snap =
-            Self::from_change_set_and_memtable_data(tag, ctx, change_set, mem_tbls, encryption_key)
-                .await?;
+        let snap = Self::from_change_set_and_memtable_data(tag, ctx, change_set, mem_tbls).await?;
         Ok((snap, mem_limiter_guard))
     }
 
@@ -447,38 +435,8 @@ impl SnapAccessCore {
         mem_tbls: Vec<CfTable>,
         write_cf_only: bool,
     ) -> Result<Self> {
-        Self::from_change_set_with_encryption_key(
-            tag,
-            ctx,
-            change_set,
-            mem_tbls,
-            write_cf_only,
-            None,
-        )
-        .await
-    }
-
-    async fn from_change_set_with_encryption_key(
-        tag: &str,
-        ctx: &SnapCtx,
-        change_set: pb::ChangeSet,
-        mem_tbls: Vec<CfTable>,
-        write_cf_only: bool,
-        encryption_key: Option<EncryptionKey>,
-    ) -> Result<Self> {
-        let shard = Shard::from_change_set_with_encryption_key(
-            tag,
-            ctx,
-            change_set,
-            mem_tbls,
-            write_cf_only,
-            encryption_key.clone(),
-        )
-        .await?;
+        let shard = Shard::from_change_set(tag, ctx, change_set, mem_tbls, write_cf_only).await?;
         let mut ret = Self::new(&shard);
-        if let Some(encryption_key) = encryption_key {
-            ret.encryption_key = Some(encryption_key);
-        }
         ret.fts_delta_cache = ctx.fts_delta_cache.clone();
         Ok(ret)
     }
@@ -4468,7 +4426,7 @@ mod tests {
                             ref_store.put(key, commit_ts, val.clone());
                         }
                         let mut chunk_data = vec![];
-                        builder.finish(&mut chunk_data).unwrap();
+                        builder.finish(&mut chunk_data);
 
                         let opts = dfs::Options::default().with_type(dfs::FileType::TxnChunk);
                         block_on(dfs.create(next_txn_chunk_id, chunk_data.clone().into(), opts))

@@ -382,9 +382,7 @@ async fn execute_remote_compaction(
             ctx.encryption_key_manager.clone(),
             &comp_req.exported_encryption_meta,
             Some(comp_req.keyspace_id()),
-        )
-        .and_then(|key| key.ensure_ready())
-        {
+        ) {
             Ok(key) => Some(key),
             Err(e) => {
                 let is_key_unavailable = e.is_key_unavailable();

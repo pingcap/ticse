@@ -216,8 +216,7 @@ pub(crate) async fn load_encryption_key_for_keyspace(
                 encryption_key_manager,
                 meta_bytes.as_ref(),
                 Some(keyspace_id),
-            )
-            .and_then(|key| key.ensure_ready())?;
+            )?;
             info!(
                 "CMEK encryption key found for keyspace via PD/DFS";
                 "keyspace_id" => keyspace_id,

@@ -1728,7 +1728,7 @@ mod tests {
         }
 
         let mut buf = vec![];
-        chunk_builder.finish(&mut buf).unwrap();
+        chunk_builder.finish(&mut buf);
         let runtime = engine.fs.get_runtime();
         let fs = engine.fs.clone();
         let opts = dfs::Options::default().with_type(FileType::TxnChunk);

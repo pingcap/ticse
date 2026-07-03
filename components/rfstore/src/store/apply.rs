@@ -1353,10 +1353,10 @@ impl Applier {
     }
 
     pub(crate) fn parse_cmd(&mut self, entry: &eraftpb::Entry) -> RaftCmdRequest {
-        parse_raft_cmd(
+        crate::store::util::parse_raft_cmd_with_encryption_state(
             self.tag(),
             entry,
-            &self.encryption_key_state,
+            &mut self.encryption_key_state,
             &mut self.decryption_buf,
         )
     }
@@ -2133,16 +2133,6 @@ impl Applier {
                 ))
             });
             let res = encryption_key.and_then(|encryption_key| {
-                let encryption_key = encryption_key
-                    .map(|key| {
-                        key.ensure_ready().map_err(|err| {
-                            kvengine::Error::RemoteRead(format!(
-                                "[CMEK] KMS key is unavailable while preparing change set for region {}: {}",
-                                id, err
-                            ))
-                        })
-                    })
-                    .transpose()?;
                 engine.prepare_change_set(
                     cs,
                     PrepareOpts {
@@ -2232,16 +2222,6 @@ impl Applier {
                 ))
             });
             let res = encryption_key.and_then(|encryption_key| {
-                let encryption_key = encryption_key
-                    .map(|key| {
-                        key.ensure_ready().map_err(|err| {
-                            kvengine::Error::RemoteRead(format!(
-                                "[CMEK] KMS key is unavailable while preparing commit merge for region {}: {}",
-                                region_id, err
-                            ))
-                        })
-                    })
-                    .transpose()?;
                 engine.prepare_change_set(
                     source,
                     PrepareOpts {
@@ -2379,14 +2359,6 @@ impl Applier {
                     "{} KMS key is unavailable while preparing txn file, err {}, txn_file_ref {:?}, entry_index {}",
                     tag, err, txn_file_ref, entry_index
                 )
-            });
-            let encryption_key = encryption_key.map(|encryption_key| {
-                encryption_key.ensure_ready().unwrap_or_else(|err| {
-                    panic!(
-                        "{} encryption key is not ready while preparing txn file, err {}, txn_file_ref {:?}, entry_index {}",
-                        tag, err, txn_file_ref, entry_index
-                    )
-                })
             });
             let prepare_encryption_key = encryption_key.clone();
             if let Err(err) = txn_chunk_manager
@@ -3859,7 +3831,7 @@ mod tests {
         }
 
         let mut buf = vec![];
-        chunk_builder.finish(&mut buf).unwrap();
+        chunk_builder.finish(&mut buf);
         let runtime = engine.fs.get_runtime();
         let fs = engine.fs.clone();
         let opts = kvengine::dfs::Options::default().with_type(FileType::TxnChunk);
