@@ -2236,7 +2236,7 @@ impl Shard {
     /// Returns a snapshot after requiring its encryption key to be ready.
     ///
     /// This unchecked legacy API panics if the key cannot be made ready. New
-    /// callers should prefer [`Self::new_snap_access_checked`] so they can
+    /// callers should prefer [`Self::try_new_snap_access`] so they can
     /// return an error instead; existing callers will be migrated gradually.
     pub fn new_snap_access(&self) -> SnapAccess {
         self.ensure_encryption_key_ready().unwrap_or_else(|err| {
@@ -2252,7 +2252,7 @@ impl Shard {
     /// Returns a snapshot, reporting encryption-key readiness failures.
     ///
     /// This is the fallible counterpart of [`Self::new_snap_access`].
-    pub fn new_snap_access_checked(&self) -> Result<SnapAccess> {
+    pub fn try_new_snap_access(&self) -> Result<SnapAccess> {
         self.ensure_encryption_key_ready()?;
         Ok(SnapAccess::new(self))
     }

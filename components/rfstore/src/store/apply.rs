@@ -2485,7 +2485,7 @@ impl Applier {
                 .engine
                 .get_shard(region_id)
                 .ok_or(Error::KvEngineError(kvengine::Error::ShardNotFound))?;
-            shard.new_snap_access_checked().map_err(Error::from)
+            shard.try_new_snap_access().map_err(Error::from)
         }) {
             Ok(s) => ReadResponse {
                 response: Default::default(),

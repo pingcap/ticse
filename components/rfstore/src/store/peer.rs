@@ -5147,7 +5147,7 @@ impl ReadExecutor for RaftContext {
             .global
             .engines
             .kv
-            .get_snap_access_checked(region_id, region_ver)?
+            .try_get_snap_access(region_id, region_ver)?
         {
             return Ok(RegionSnapshot::from_snapshot(
                 snap,
