@@ -16,7 +16,7 @@ use std::{
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::Bytes;
 use cloud_encryption::{
-    EncryptionKey, EncryptionKeyManager, EncryptionKeyRef, KeyspaceEncryptionConfig, MasterKey,
+    EncryptionKey, EncryptionKeyManager, EncryptionKeyState, KeyspaceEncryptionConfig, MasterKey,
     master_key_encryption_context,
 };
 use cloud_server::{RestoreShardResponse, TikvServer};
@@ -3018,19 +3018,16 @@ impl BackupCluster {
                         )
                     })?;
 
+                let encryption_key_state =
+                    EncryptionKeyState::from_ready_key_option(encryption_key.clone());
                 let mut chunk_ids = Vec::new();
                 for e in entries {
                     if e.data.is_empty() || e.entry_type != eraftpb::EntryType::EntryNormal {
                         continue;
                     }
 
-                    let req = parse_raft_cmd(
-                        peer_tag,
-                        &e,
-                        encryption_key.as_ref(),
-                        None,
-                        &mut decryption_buf,
-                    );
+                    let req =
+                        parse_raft_cmd(peer_tag, &e, &encryption_key_state, &mut decryption_buf);
                     if req.get_header().get_region_epoch().version != meta.shard_ver {
                         continue;
                     }
@@ -3615,8 +3612,7 @@ struct PeerPreprocessor {
     pending_merge_state: Option<MergeState>,
     want_rollback_merge_peers: HashSet<u64>,
     learner_skip_idx: u64,
-    encryption_key: Option<EncryptionKey>,
-    pending_encryption_key_ref: Option<EncryptionKeyRef>,
+    encryption_key_state: EncryptionKeyState,
 }
 
 impl PeerPreprocessor {
@@ -3662,8 +3658,7 @@ impl PeerPreprocessor {
             pending_merge_state: merge_state,
             want_rollback_merge_peers: HashSet::default(),
             learner_skip_idx: 0,
-            encryption_key: None,
-            pending_encryption_key_ref: None,
+            encryption_key_state: EncryptionKeyState::None,
         }
     }
 
@@ -3682,8 +3677,7 @@ impl PeerPreprocessor {
             pending_merge_state: &mut self.pending_merge_state,
             want_rollback_merge_peers: &mut self.want_rollback_merge_peers,
             learner_skip_idx: &mut self.learner_skip_idx,
-            encryption_key: &mut self.encryption_key,
-            pending_encryption_key_ref: &mut self.pending_encryption_key_ref,
+            encryption_key_state: &mut self.encryption_key_state,
         }
     }
 }

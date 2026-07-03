@@ -2429,14 +2429,12 @@ impl MergedEngine {
         preprocess_ref: PreprocessRef<'_>,
         applied_index: u64,
     ) -> Applier {
-        let (encryption_key, pending_encryption_key_ref) =
-            shard.get_unresolved_or_ready_encryption_key();
+        let encryption_key_state = shard.get_encryption_key_state();
         let term_val = shard.get_property(TERM_KEY).unwrap();
         let term = term_val.chunk().get_u64_le();
         Applier::new_for_replication(
             preprocess_ref.region.clone(),
-            encryption_key,
-            pending_encryption_key_ref,
+            encryption_key_state,
             RaftApplyState::new(applied_index, term),
         )
     }

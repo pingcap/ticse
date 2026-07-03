@@ -15,7 +15,7 @@ use api_version::ApiV2;
 use bitflags::bitflags;
 use bytes::{Buf, BufMut};
 use cloud_encryption::{
-    EncryptionKey, EncryptionKeyRef, current_data_key_ref_from_encryption_meta_bytes,
+    EncryptionKey, EncryptionKeyState, current_data_key_state_from_encryption_meta_bytes,
 };
 use collections::{HashMap, HashSet};
 use crossbeam::atomic::AtomicCell;
@@ -23,7 +23,7 @@ use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
     ENCRYPTION_KEY, ENCRYPTION_META_KEY, FilePrepareType, LARGE_NUM_COLUMNAR_TABLES_IN_SHARD,
-    LoadedEncryptionKey, STORAGE_CLASS_KEY, ShardMeta, encryption_key_or_ref_from_shard_properties,
+    STORAGE_CLASS_KEY, ShardMeta, encryption_key_state_from_shard_properties,
     metrics::ENGINE_DUPLICATED_CHANGE_SET_COUNTER,
     set_shard_property,
     table::InnerKey,
@@ -628,8 +628,7 @@ pub(crate) struct Peer {
     /// index for busy-on-apply checking.
     pub last_fetch_leader_committed_idx_time: Option<Instant>,
 
-    pub(crate) encryption_key: Option<EncryptionKey>,
-    pub(crate) pending_encryption_key_ref: Option<EncryptionKeyRef>,
+    pub(crate) encryption_key_state: EncryptionKeyState,
     pub(crate) encryption_buf: Vec<u8>,
     pub(crate) last_active_time: tikv_util::time::Instant,
     // TODO: finished the implementation of read_progress
@@ -698,12 +697,7 @@ impl Peer {
 
         let region_tag = format!("[{}:{}:]", store_id, region.clone().get_id());
         let logger = slog_global::get_global().new(slog::o!("region" => region_tag));
-        let loaded_encryption_key = ps.get_encryption_key();
-        let (encryption_key, pending_encryption_key_ref) = match loaded_encryption_key {
-            Some(LoadedEncryptionKey::Ready(encryption_key)) => (Some(encryption_key), None),
-            Some(LoadedEncryptionKey::Pending(key_ref)) => (None, Some(key_ref)),
-            None => (None, None),
-        };
+        let encryption_key_state = ps.get_encryption_key_state();
         let raft_group = RawNode::new(&raft_cfg, ps, &logger)?;
         let keyspace_id =
             ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()).unwrap_or_default();
@@ -761,8 +755,7 @@ impl Peer {
             busy_on_apply: Some(false),
             last_leader_committed_idx: None,
             last_fetch_leader_committed_idx_time: None,
-            encryption_key,
-            pending_encryption_key_ref,
+            encryption_key_state,
             encryption_buf: vec![],
             last_active_time: tikv_util::time::Instant::now_coarse(),
             read_progress: Arc::new(RegionReadProgress::new(
@@ -789,47 +782,25 @@ impl Peer {
         self.raft_group.raft.term
     }
 
-    fn set_loaded_encryption_key(&mut self, loaded_key: Option<LoadedEncryptionKey>) {
-        match loaded_key {
-            Some(LoadedEncryptionKey::Ready(encryption_key)) => {
-                self.encryption_key = Some(encryption_key);
-                self.pending_encryption_key_ref = None;
-            }
-            Some(LoadedEncryptionKey::Pending(key_ref)) => {
-                self.encryption_key = None;
-                self.pending_encryption_key_ref = Some(key_ref);
-            }
-            None => {
-                self.encryption_key = None;
-                self.pending_encryption_key_ref = None;
-            }
-        }
+    fn set_encryption_key_state(&mut self, key_state: EncryptionKeyState) {
+        self.encryption_key_state = key_state;
     }
 
     fn has_encryption_key(&self) -> bool {
-        self.encryption_key.is_some() || self.pending_encryption_key_ref.is_some()
+        self.encryption_key_state.is_encrypted()
     }
 
     fn resolve_encryption_key(&mut self) -> Result<Option<EncryptionKey>> {
-        if let Some(encryption_key) = &self.encryption_key {
-            return Ok(Some(encryption_key.clone()));
-        }
-        let Some(key_ref) = &self.pending_encryption_key_ref else {
-            return Ok(None);
-        };
-        let encryption_key =
-            key_ref
-                .resolve_ready_key()
-                .map_err(|e| -> tikv_util::errors::BoxError {
-                    box_err!(
-                        "encryption key is not ready for keyspace {}: {}",
-                        self.keyspace_id,
-                        e
-                    )
-                })?;
-        self.encryption_key = Some(encryption_key.clone());
-        self.pending_encryption_key_ref = None;
-        Ok(Some(encryption_key))
+        Ok(self
+            .encryption_key_state
+            .resolve_ready_key_and_cache()
+            .map_err(|e| -> tikv_util::errors::BoxError {
+                box_err!(
+                    "encryption key is not ready for keyspace {}: {}",
+                    self.keyspace_id,
+                    e
+                )
+            })?)
     }
 
     pub fn maybe_add_want_rollback_merge_peer(&mut self, peer_id: u64, extra_msg: &ExtraMessage) {
@@ -2076,8 +2047,7 @@ impl Peer {
         {
             self.last_applying_idx = snap_res.snap_last_index;
             self.mut_store().preprocessed_region = None;
-            let loaded_encryption_key = self.get_store().get_encryption_key();
-            self.set_loaded_encryption_key(loaded_encryption_key);
+            self.set_encryption_key_state(self.get_store().get_encryption_key_state());
             // The peer may change from learner to voter after snapshot persisted.
             let peer = self
                 .region()
@@ -2165,8 +2135,7 @@ impl Peer {
             ctx.apply_msgs.msgs.push(ApplyMsg::Registration(reg));
             ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
                 cs: change_set,
-                encryption_key: self.encryption_key.clone(),
-                pending_encryption_key_ref: self.pending_encryption_key_ref.clone(),
+                encryption_key_state: self.encryption_key_state.clone(),
                 reload_snap: None,
                 prepare_type: FilePrepareType::Local {
                     transit_from_ia: false,
@@ -2654,31 +2623,21 @@ impl PreprocessRef<'_> {
                     "empty encryption meta should have been rejected at preprocess stage"
                 );
                 let keyspace_id = self.shard_meta().range.keyspace_id;
-                match current_data_key_ref_from_encryption_meta_bytes(
+                match current_data_key_state_from_encryption_meta_bytes(
                     kv.get_encryption_key_manager(),
                     meta_bytes,
                     Some(keyspace_id),
                 ) {
-                    Ok(key_ref) => match key_ref.get_key_id() {
-                        Ok(data_key_id) => {
-                            *self.encryption_key = None;
-                            *self.pending_encryption_key_ref = Some(key_ref);
-                            info!(
-                                "[CMEK] preprocess change set: encryption_key updated";
-                                "region" => tag,
-                                "seq" => entry.index,
-                                "data_key_id" => data_key_id,
-                            );
-                        }
-                        Err(e) => {
-                            warn!(
-                                "[CMEK] preprocess change set: encryption key missing data key id, keep previous";
-                                "region" => tag,
-                                "seq" => entry.index,
-                                "err" => ?e,
-                            );
-                        }
-                    },
+                    Ok(key_state) => {
+                        let data_key_id = key_state.data_key_id();
+                        *self.encryption_key_state = key_state;
+                        info!(
+                            "[CMEK] preprocess change set: encryption_key updated";
+                            "region" => tag,
+                            "seq" => entry.index,
+                            "data_key_id" => ?data_key_id,
+                        );
+                    }
                     Err(e) => {
                         warn!(
                             "[CMEK] preprocess change set: failed to update encryption_key from encryption meta, keep previous";
@@ -2698,8 +2657,7 @@ impl PreprocessRef<'_> {
 
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
             cs,
-            encryption_key: self.encryption_key.clone(),
-            pending_encryption_key_ref: self.pending_encryption_key_ref.clone(),
+            encryption_key_state: self.encryption_key_state.clone(),
             reload_snap,
             prepare_type,
         });
@@ -2745,13 +2703,13 @@ impl PreprocessRef<'_> {
         if let Some(en) = ctx.kv() {
             let keyspace_id =
                 ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()).unwrap_or_default();
-            let encryption_key = encryption_key_or_ref_from_shard_properties(
+            let encryption_key_state = encryption_key_state_from_shard_properties(
                 snap.get_properties(),
                 en.get_encryption_key_manager(),
                 &en.get_master_key(),
                 Some(keyspace_id),
             );
-            self.set_loaded_encryption_key(encryption_key);
+            self.set_encryption_key_state(encryption_key_state);
         }
 
         // Set pending truncate raft log to trigger TiFlash acquiring latest snapshot.
@@ -2948,25 +2906,16 @@ impl PreprocessRef<'_> {
         // Update peer's encryption_key when split a whole keyspace with encryption
         // enabled.
         if let Some(en) = ctx.kv() {
-            let encryption_key = encryption_key_or_ref_from_shard_properties(
+            let encryption_key_state = encryption_key_state_from_shard_properties(
                 &new_meta.get_properties_pb(),
                 en.get_encryption_key_manager(),
                 &en.get_master_key(),
                 Some(new_meta.range.keyspace_id),
             );
-            self.set_loaded_encryption_key(encryption_key);
+            self.set_encryption_key_state(encryption_key_state);
         }
         let region_id = self.region_id();
-        if let Some(k) = self
-            .encryption_key
-            .as_ref()
-            .and_then(|key| key.get_key_id().ok())
-            .or_else(|| {
-                self.pending_encryption_key_ref
-                    .as_ref()
-                    .and_then(|key_ref| key_ref.get_key_id().ok())
-            })
-        {
+        if let Some(k) = self.encryption_key_state.data_key_id() {
             info!(
                 "[CMEK] PreprocessRef::update_meta_on_version_change region {} encryption key id {:?}",
                 region_id, k
@@ -3213,8 +3162,7 @@ impl PreprocessRef<'_> {
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareTxnFile {
             txn_file_ref,
             commit_index: entry.index,
-            encryption_key: self.encryption_key.clone(),
-            pending_encryption_key_ref: self.pending_encryption_key_ref.clone(),
+            encryption_key_state: self.encryption_key_state.clone(),
         });
         Ok(())
     }
@@ -5358,8 +5306,7 @@ pub struct PreprocessRef<'a> {
     pub want_rollback_merge_peers: &'a mut HashSet<u64>,
     pub learner_skip_idx: &'a mut u64,
 
-    pub encryption_key: &'a mut Option<EncryptionKey>,
-    pub pending_encryption_key_ref: &'a mut Option<EncryptionKeyRef>,
+    pub encryption_key_state: &'a mut EncryptionKeyState,
 }
 
 impl<'a> PreprocessRef<'a> {
@@ -5375,8 +5322,7 @@ impl<'a> PreprocessRef<'a> {
             want_rollback_merge_peers,
             preprocessed_index,
             learner_skip_idx,
-            encryption_key,
-            pending_encryption_key_ref,
+            encryption_key_state,
         ) = (
             &mut peer.peer,
             &mut peer.last_committed_split_idx,
@@ -5385,8 +5331,7 @@ impl<'a> PreprocessRef<'a> {
             &mut peer.want_rollback_merge_peers,
             &mut peer.preprocessed_index,
             &mut peer.learner_skip_idx,
-            &mut peer.encryption_key,
-            &mut peer.pending_encryption_key_ref,
+            &mut peer.encryption_key_state,
         );
 
         let store = peer.raft_group.mut_store();
@@ -5411,26 +5356,12 @@ impl<'a> PreprocessRef<'a> {
             pending_merge_state,
             want_rollback_merge_peers,
             learner_skip_idx,
-            encryption_key,
-            pending_encryption_key_ref,
+            encryption_key_state,
         }
     }
 
-    fn set_loaded_encryption_key(&mut self, loaded_key: Option<LoadedEncryptionKey>) {
-        match loaded_key {
-            Some(LoadedEncryptionKey::Ready(encryption_key)) => {
-                *self.encryption_key = Some(encryption_key);
-                *self.pending_encryption_key_ref = None;
-            }
-            Some(LoadedEncryptionKey::Pending(key_ref)) => {
-                *self.encryption_key = None;
-                *self.pending_encryption_key_ref = Some(key_ref);
-            }
-            None => {
-                *self.encryption_key = None;
-                *self.pending_encryption_key_ref = None;
-            }
-        }
+    fn set_encryption_key_state(&mut self, key_state: EncryptionKeyState) {
+        *self.encryption_key_state = key_state;
     }
 
     fn get_preprocessed_region(&self) -> &metapb::Region {

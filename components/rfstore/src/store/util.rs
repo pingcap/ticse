@@ -14,7 +14,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut};
-use cloud_encryption::{EncryptionKey, EncryptionKeyRef};
+use cloud_encryption::EncryptionKeyState;
 use futures::executor::block_on;
 use futures_util::compat::Future01CompatExt;
 use kvenginepb::EncryptionMeta;
@@ -232,8 +232,7 @@ pub fn parse_data_at<T: Message + Default>(data: &[u8], index: u64, tag: PeerTag
 pub fn parse_raft_cmd(
     tag: PeerTag,
     entry: &eraftpb::Entry,
-    encryption_key: Option<&EncryptionKey>,
-    pending_encryption_key_ref: Option<&EncryptionKeyRef>,
+    encryption_key_state: &EncryptionKeyState,
     decryption_buf: &mut Vec<u8>,
 ) -> RaftCmdRequest {
     let mut data = entry.get_data();
@@ -242,18 +241,14 @@ pub fn parse_raft_cmd(
     if proposal_ctx.contains(ProposalContext::ENCRYPTED) {
         let timer = tikv_util::time::Instant::now_coarse();
         let encryption_header = data.get_u32();
-        let encryption_key = match encryption_key {
-            Some(encryption_key) => encryption_key.switch_if_header_mismatch(encryption_header),
-            None => pending_encryption_key_ref
-                .unwrap()
-                .switch_if_header_mismatch(encryption_header),
-        }
-        .unwrap_or_else(|err| {
-            panic!(
-                "{} encryption key is not ready while decrypting raft entry {}: {}",
-                tag, entry.index, err
-            )
-        });
+        let encryption_key = encryption_key_state
+            .switch_if_header_mismatch(encryption_header)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "{} encryption key is not ready while decrypting raft entry {}: {}",
+                    tag, entry.index, err
+                )
+            });
         decryption_buf.truncate(0);
         encryption_key.decrypt(data, tag.id_ver.id(), entry.index as u32, decryption_buf);
         if !encryption_key.is_noop() {

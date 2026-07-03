@@ -3,10 +3,9 @@
 use std::sync::Arc;
 
 use bytes::Buf;
-use cloud_encryption::{EncryptionKey, EncryptionKeyRef, MasterKey};
+use cloud_encryption::{EncryptionKeyState, MasterKey};
 use kvengine::{
-    GLOBAL_SHARD_END_KEY, LoadedEncryptionKey, ShardMeta, ShardTag,
-    encryption_key_or_ref_from_shard_properties,
+    GLOBAL_SHARD_END_KEY, ShardMeta, ShardTag, encryption_key_state_from_shard_properties,
 };
 use kvproto::{metapb, raft_cmdpb::RaftCmdRequest, raft_serverpb::MergeState};
 use raft_proto::eraftpb::{Entry, HardState};
@@ -35,8 +34,7 @@ pub(crate) struct Preprocessor {
     pending_merge_state: Option<MergeState>,
     want_rollback_merge_peers: collections::HashSet<u64>,
     learner_skip_idx: u64,
-    encryption_key: Option<EncryptionKey>,
-    pending_encryption_key_ref: Option<EncryptionKeyRef>,
+    encryption_key_state: EncryptionKeyState,
 }
 
 impl Preprocessor {
@@ -47,17 +45,12 @@ impl Preprocessor {
         master_key: &MasterKey,
         encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
     ) -> Self {
-        let loaded_encryption_key = encryption_key_or_ref_from_shard_properties(
+        let encryption_key_state = encryption_key_state_from_shard_properties(
             &shard_meta.get_properties_pb(),
             encryption_key_manager,
             master_key,
             Some(shard_meta.range.keyspace_id),
         );
-        let (encryption_key, pending_encryption_key_ref) = match loaded_encryption_key {
-            Some(LoadedEncryptionKey::Ready(encryption_key)) => (Some(encryption_key), None),
-            Some(LoadedEncryptionKey::Pending(key_ref)) => (None, Some(key_ref)),
-            None => (None, None),
-        };
         let mut region = metapb::Region::default();
         region.set_id(shard_meta.id);
         let epoch = region.mut_region_epoch();
@@ -106,8 +99,7 @@ impl Preprocessor {
             pending_merge_state: merge_state,
             want_rollback_merge_peers: collections::HashSet::default(),
             learner_skip_idx: raft_index,
-            encryption_key,
-            pending_encryption_key_ref,
+            encryption_key_state,
         }
     }
 
@@ -158,8 +150,7 @@ impl Preprocessor {
             pending_merge_state: &mut self.pending_merge_state,
             want_rollback_merge_peers: &mut self.want_rollback_merge_peers,
             learner_skip_idx: &mut self.learner_skip_idx,
-            encryption_key: &mut self.encryption_key,
-            pending_encryption_key_ref: &mut self.pending_encryption_key_ref,
+            encryption_key_state: &mut self.encryption_key_state,
         }
     }
 
