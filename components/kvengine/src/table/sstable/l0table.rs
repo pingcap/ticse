@@ -290,6 +290,16 @@ impl L0TableCore {
         self.cfs[WRITE_CF].as_ref().map_or(0, |t| t.entries as u64)
     }
 
+    pub fn old_entries_write_cf(&self) -> u64 {
+        self.cfs[WRITE_CF]
+            .as_ref()
+            .map_or(0, |t| t.old_entries as u64)
+    }
+
+    pub fn old_data_size_write_cf(&self) -> u64 {
+        self.cfs[WRITE_CF].as_ref().map_or(0, |t| t.old_data_size())
+    }
+
     pub fn kv_size(&self) -> u64 {
         self.kv_size
     }

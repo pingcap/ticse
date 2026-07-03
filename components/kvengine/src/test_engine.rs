@@ -102,6 +102,19 @@ pub fn new_test_engine_opt(
     )
 }
 
+pub fn new_test_engine_opt_with_custom_options(
+    enable_inner_key_off: bool,
+    block_size: usize,
+    key_prefix: &str,
+    customize: impl FnOnce(&mut Options),
+) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    let tmp_dir = TempDir::new().unwrap();
+    let mut opts = new_test_options(tmp_dir.path(), enable_inner_key_off, block_size);
+    customize(&mut opts);
+    let tester = EngineTester::new_with_options(enable_inner_key_off, tmp_dir, opts);
+    new_test_engine_with_tester(tester, enable_inner_key_off, key_prefix)
+}
+
 fn new_test_engine_with_tester(
     tester: EngineTester,
     enable_inner_key_off: bool,

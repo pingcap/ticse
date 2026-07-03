@@ -536,6 +536,9 @@ impl RaftBatchSystem {
         let router = self.router.clone();
         bg_worker
             .spawn_interval_task(get_update_storage_stats_interval(), move || {
+                // Publish the file-GC obsolete-file distribution gauges from the
+                // per-shard buckets cached during Shard::refresh_states.
+                engines.kv.flush_file_gc_obsolete_metrics();
                 let kv_size = engines.kv.get_engine_used_size().expect("kvengine");
                 let raft_size = engines
                     .raft
