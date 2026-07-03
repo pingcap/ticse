@@ -323,10 +323,12 @@ impl Engine {
                             Some(shard.range.keyspace_id),
                         ) {
                             Ok(key_state) => {
-                                shard.set_encryption_key_state(key_state.clone());
+                                shard.set_encryption_state(key_state.clone());
                                 let _ = self
                                     .encryption_key_manager
-                                    .register_current_key_state_for_shard(shard.id, &key_state);
+                                    .register_current_encryption_state_for_shard(
+                                        shard.id, &key_state,
+                                    );
                             }
                             Err(e) => {
                                 warn!(

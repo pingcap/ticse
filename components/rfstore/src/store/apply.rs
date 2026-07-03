@@ -15,7 +15,7 @@ use std::{
 
 use api_version::{ApiV2, api_v2::is_whole_keyspace_range};
 use bytes::{Buf, Bytes};
-use cloud_encryption::{EncryptionKeyState, try_current_data_key_from_encryption_meta_bytes};
+use cloud_encryption::{EncryptionState, try_current_data_key_from_encryption_meta_bytes};
 use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
@@ -27,7 +27,7 @@ use kvengine::{
         BoundedDataSet, EntryChecker, InnerKey, PessimisticAction, TxnFile,
         memtable::WriteBatchEntry,
     },
-    try_encryption_key_state_from_shard_properties,
+    try_encryption_state_from_shard_properties,
     util::PropertiesHelper,
 };
 use kvenginepb::{TxnFileRef, TxnFileRefs};
@@ -334,7 +334,7 @@ pub struct Applier {
 
     buckets: Option<BucketStat>,
 
-    encryption_key_state: EncryptionKeyState,
+    encryption_state: EncryptionState,
     decryption_buf: Vec<u8>,
 
     /// Shard is waiting to be active/inactive until the raft logs of previous
@@ -430,7 +430,7 @@ impl Applier {
 
     pub fn new_from_reg(reg: MsgRegistration) -> Self {
         let mut applier = Self::default(reg.peer, reg.region, reg.apply_state);
-        applier.encryption_key_state = reg.encryption_key_state;
+        applier.encryption_state = reg.encryption_state;
         applier.term = reg.term;
         applier.apply_generation = reg.apply_generation;
         applier
@@ -448,7 +448,7 @@ impl Applier {
                 applied_index: 5,
                 applied_index_term: 1,
             },
-            encryption_key_state: EncryptionKeyState::None,
+            encryption_state: EncryptionState::None,
             decryption_buf: vec![],
             shard_pending_active: None,
             trace: ApplyMemoryTrace::default(),
@@ -509,8 +509,8 @@ impl Applier {
             .clone();
         let encryption_key = snap.get_encryption_key();
         let mut applier = Self::default(peer, region, apply_state);
-        applier.encryption_key_state =
-            encryption_key.map_or(EncryptionKeyState::None, EncryptionKeyState::Ready);
+        applier.encryption_state =
+            encryption_key.map_or(EncryptionState::None, EncryptionState::Ready);
         applier.snap = Some(snap);
         applier.term = RAFT_INIT_LOG_TERM;
         applier
@@ -518,12 +518,12 @@ impl Applier {
 
     pub fn new_for_replication(
         region: metapb::Region,
-        encryption_key_state: EncryptionKeyState,
+        encryption_state: EncryptionState,
         apply_state: RaftApplyState,
     ) -> Self {
         let peer = region.peers.first().cloned().unwrap();
         let mut applier = Self::default(peer, region, apply_state);
-        applier.encryption_key_state = encryption_key_state;
+        applier.encryption_state = encryption_state;
         applier.term = apply_state.applied_index_term;
         applier.apply_generation = 0;
         applier
@@ -537,7 +537,7 @@ impl Applier {
             region,
             apply_state,
             snap: None,
-            encryption_key_state: EncryptionKeyState::None,
+            encryption_state: EncryptionState::None,
             decryption_buf: vec![],
             shard_pending_active: None,
             trace: ApplyMemoryTrace::default(),
@@ -1108,7 +1108,7 @@ impl Applier {
                         if is_property_change_set(&cs) {
                             wb.set_property(cs.get_property_key(), cs.get_property_value());
                             if cs.get_property_key() == ENCRYPTION_META_KEY {
-                                self.encryption_key_state =
+                                self.encryption_state =
                                     try_current_data_key_from_encryption_meta_bytes(
                                         ctx.engine.get_encryption_key_manager(),
                                         cs.get_property_value(),
@@ -1116,7 +1116,7 @@ impl Applier {
                                             self.region.get_start_key(),
                                         ),
                                     )
-                                    .unwrap_or(EncryptionKeyState::None);
+                                    .unwrap_or(EncryptionState::None);
                                 info!(
                                     "{} exec custom log: encryption_key updated after sync",
                                     self.tag();
@@ -1356,7 +1356,7 @@ impl Applier {
         crate::store::util::parse_raft_cmd_with_encryption_state(
             self.tag(),
             entry,
-            &mut self.encryption_key_state,
+            &mut self.encryption_state,
             &mut self.decryption_buf,
         )
     }
@@ -1566,13 +1566,13 @@ impl Applier {
         } = pending_split.unwrap();
         // Applier `encryption_key` should be updated after split to a whole keyspace
         // with encryption enabled.
-        let encryption_key_state = if let Some(properties) = cs
+        let encryption_state = if let Some(properties) = cs
             .get_split()
             .get_new_shards()
             .iter()
             .find(|s| s.get_shard_id() == self.region_id())
         {
-            try_encryption_key_state_from_shard_properties(
+            try_encryption_state_from_shard_properties(
                 properties,
                 ctx.engine.get_encryption_key_manager(),
                 &ctx.engine.get_master_key(),
@@ -1580,7 +1580,7 @@ impl Applier {
             )
             .expect("failed to get key state from shard properties")
         } else {
-            EncryptionKeyState::None
+            EncryptionState::None
         };
         let mut resp = AdminResponse::default();
         if let Err(err) = ctx
@@ -1595,7 +1595,7 @@ impl Applier {
                 err
             );
         }
-        self.encryption_key_state = encryption_key_state;
+        self.encryption_state = encryption_state;
 
         self.snap.take(); // snapshot is outdated.
         // clear the cache here or the locks doesn't belong to the new range would never
@@ -1975,7 +1975,7 @@ impl Applier {
             // Applier encryption_key may be updated after branching with encryption
             // enabled.
             let snap = cs.get_restore_shard();
-            self.encryption_key_state = try_encryption_key_state_from_shard_properties(
+            self.encryption_state = try_encryption_state_from_shard_properties(
                 snap.get_properties(),
                 ctx.engine.get_encryption_key_manager(),
                 &ctx.engine.get_master_key(),
@@ -2103,7 +2103,7 @@ impl Applier {
         &mut self,
         ctx: &mut ApplyContext,
         cs: kvenginepb::ChangeSet,
-        encryption_key_state: EncryptionKeyState,
+        encryption_state: EncryptionState,
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
         prepare_type: FilePrepareType,
@@ -2126,7 +2126,7 @@ impl Applier {
         spawn_anonymous_thread_with!(move || {
             let id = cs.shard_id;
             tikv_util::set_current_region(id);
-            let encryption_key = encryption_key_state.resolve_ready_key().map_err(|err| {
+            let encryption_key = encryption_state.resolve_ready_key().map_err(|err| {
                 kvengine::Error::RemoteRead(format!(
                     "[CMEK] KMS key is unavailable while preparing change set for region {}: {}",
                     id, err
@@ -2212,10 +2212,10 @@ impl Applier {
 
         let region_id = self.region_id();
         let router = ctx.router.as_ref().unwrap().clone();
-        let encryption_key_state = self.encryption_key_state.clone();
+        let encryption_state = self.encryption_state.clone();
         spawn_anonymous_thread_with!(move || {
             tikv_util::set_current_region(source.shard_id);
-            let encryption_key = encryption_key_state.resolve_ready_key().map_err(|err| {
+            let encryption_key = encryption_state.resolve_ready_key().map_err(|err| {
                 kvengine::Error::RemoteRead(format!(
                     "[CMEK] KMS key is unavailable while preparing commit merge for region {}: {}",
                     region_id, err
@@ -2328,7 +2328,7 @@ impl Applier {
         ctx: &mut ApplyContext,
         txn_file_ref: TxnFileRef,
         entry_index: u64,
-        encryption_key_state: EncryptionKeyState,
+        encryption_state: EncryptionState,
     ) {
         let tag = self.tag();
         self.paused_apply_queue
@@ -2354,7 +2354,7 @@ impl Applier {
                 .with_label_values(&["txn"])
                 .observe(duration_to_sec(start.saturating_elapsed()));
             fail_point!("before_prepare_txn_file_worker", |_| {});
-            let encryption_key = encryption_key_state.resolve_ready_key().unwrap_or_else(|err| {
+            let encryption_key = encryption_state.resolve_ready_key().unwrap_or_else(|err| {
                 panic!(
                     "{} KMS key is unavailable while preparing txn file, err {}, txn_file_ref {:?}, entry_index {}",
                     tag, err, txn_file_ref, entry_index
@@ -2555,14 +2555,14 @@ impl Applier {
             }
             ApplyMsg::PrepareChangeSet {
                 cs,
-                encryption_key_state,
+                encryption_state,
                 reload_snap,
                 prepare_type,
             } => {
                 self.handle_prepare_change_set(
                     ctx,
                     cs,
-                    encryption_key_state,
+                    encryption_state,
                     reload_snap,
                     prepare_type,
                 );
@@ -2594,9 +2594,9 @@ impl Applier {
             ApplyMsg::PrepareTxnFile {
                 txn_file_ref,
                 commit_index,
-                encryption_key_state,
+                encryption_state,
             } => {
-                self.handle_prepare_txn_file(ctx, txn_file_ref, commit_index, encryption_key_state);
+                self.handle_prepare_txn_file(ctx, txn_file_ref, commit_index, encryption_state);
             }
             ApplyMsg::ResumeTxnFile {
                 commit_index,
@@ -3774,7 +3774,7 @@ pub mod test_util {
             &mut ctx,
             new_test_txn_file_ref(vec![11, 12]),
             9,
-            EncryptionKeyState::None,
+            EncryptionState::None,
         );
         let old_generation = applier.apply_generation;
 
@@ -3784,7 +3784,7 @@ pub mod test_util {
             apply_generation: old_generation + 1,
             apply_state: applier.apply_state,
             region: applier.region.clone(),
-            encryption_key_state: EncryptionKeyState::None,
+            encryption_state: EncryptionState::None,
         };
         applier.handle_registration(reg);
 
@@ -3792,7 +3792,7 @@ pub mod test_util {
             &mut ctx,
             new_test_txn_file_ref(vec![21, 22]),
             12,
-            EncryptionKeyState::None,
+            EncryptionState::None,
         );
         applier.handle_resume_txn_file(&mut ctx, 9, old_generation, new_test_txn_file(9));
 

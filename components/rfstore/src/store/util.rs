@@ -14,7 +14,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut};
-use cloud_encryption::{EncryptionKey, EncryptionKeyState};
+use cloud_encryption::{EncryptionKey, EncryptionState};
 use futures::executor::block_on;
 use futures_util::compat::Future01CompatExt;
 use kvenginepb::EncryptionMeta;
@@ -235,16 +235,16 @@ pub fn parse_raft_cmd(
     encryption_key: Option<&EncryptionKey>,
     decryption_buf: &mut Vec<u8>,
 ) -> RaftCmdRequest {
-    let mut encryption_key_state = encryption_key.map_or(EncryptionKeyState::None, |key| {
-        EncryptionKeyState::Ready(key.clone())
+    let mut encryption_state = encryption_key.map_or(EncryptionState::None, |key| {
+        EncryptionState::Ready(key.clone())
     });
-    parse_raft_cmd_with_encryption_state(tag, entry, &mut encryption_key_state, decryption_buf)
+    parse_raft_cmd_with_encryption_state(tag, entry, &mut encryption_state, decryption_buf)
 }
 
 pub fn parse_raft_cmd_with_encryption_state(
     tag: PeerTag,
     entry: &eraftpb::Entry,
-    encryption_key_state: &mut EncryptionKeyState,
+    encryption_state: &mut EncryptionState,
     decryption_buf: &mut Vec<u8>,
 ) -> RaftCmdRequest {
     let mut data = entry.get_data();
@@ -253,7 +253,7 @@ pub fn parse_raft_cmd_with_encryption_state(
     if proposal_ctx.contains(ProposalContext::ENCRYPTED) {
         let timer = tikv_util::time::Instant::now_coarse();
         let encryption_header = data.get_u32();
-        let encryption_key = encryption_key_state
+        let encryption_key = encryption_state
             .switch_if_header_mismatch_and_cache(encryption_header)
             .unwrap_or_else(|err| {
                 panic!(

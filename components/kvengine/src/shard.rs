@@ -17,7 +17,7 @@ use std::{
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{
-    EncryptionKey, EncryptionKeyManager, EncryptionKeyState, EncryptionMethod, MasterKey,
+    EncryptionKey, EncryptionKeyManager, EncryptionMethod, EncryptionState, MasterKey,
     current_data_key_from_encryption_meta_bytes, try_current_data_key_from_encryption_meta_bytes,
 };
 use kvenginepb::{self as pb, TxnFileRef};
@@ -160,7 +160,7 @@ pub struct Shard {
 
     pub(crate) compaction_priority: RwLock<Option<CompactionPriority>>,
 
-    pub(crate) encryption_key_state: RwLock<EncryptionKeyState>,
+    pub(crate) encryption_state: RwLock<EncryptionState>,
 
     // outdated_schema_ver is used to record the last schema outdated error in convert L0 to
     // columnar if the schema is not updated, we skip retrying the convert.
@@ -278,7 +278,7 @@ impl Shard {
         master_key: &MasterKey,
         encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Self {
-        let encryption_key_state = try_encryption_key_state_from_shard_properties(
+        let encryption_state = try_encryption_state_from_shard_properties(
             props,
             encryption_key_manager.clone(),
             master_key,
@@ -286,7 +286,7 @@ impl Shard {
         )
         .expect("failed to get key state from shard properties");
         let _ = encryption_key_manager
-            .register_current_key_state_for_shard(props.shard_id, &encryption_key_state);
+            .register_current_encryption_state_for_shard(props.shard_id, &encryption_state);
         let limiter = RegionLimiter::new(
             opt.flow_control.region_memtable_limiter_options(),
             opt.flow_control.region_l0table_limiter_options(),
@@ -325,7 +325,7 @@ impl Shard {
             meta_seq: Default::default(),
             write_sequence: Default::default(),
             compaction_priority: RwLock::new(None),
-            encryption_key_state: RwLock::new(encryption_key_state),
+            encryption_state: RwLock::new(encryption_state),
             outdated_schema_ver: Default::default(),
             checked_schema_ver: Default::default(),
             last_transit_storage_class_instant_sec: AtomicI64::new(now.second()),
@@ -2422,7 +2422,7 @@ impl Shard {
     }
 
     pub fn get_encryption_key_checked(&self) -> Result<Option<EncryptionKey>> {
-        let key_state = self.encryption_key_state.read().unwrap().clone();
+        let key_state = self.encryption_state.read().unwrap().clone();
         let encryption_key = key_state.resolve_ready_key().map_err(|err| {
             Error::RemoteRead(format!(
                 "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject read before accessing encrypted data: {}",
@@ -2431,13 +2431,13 @@ impl Shard {
                 err
             ))
         })?;
-        if matches!(key_state, EncryptionKeyState::Pending { .. }) {
+        if matches!(key_state, EncryptionState::Pending { .. }) {
             let Some(encryption_key) = &encryption_key else {
                 return Ok(None);
             };
-            let mut guard = self.encryption_key_state.write().unwrap();
+            let mut guard = self.encryption_state.write().unwrap();
             if guard.matches_key_identity(&key_state) {
-                *guard = EncryptionKeyState::Ready(encryption_key.clone());
+                *guard = EncryptionState::Ready(encryption_key.clone());
             }
         }
         Ok(encryption_key)
@@ -2447,17 +2447,17 @@ impl Shard {
     ///
     /// This is for replay paths that may need to parse encrypted raft entries
     /// but should not require KMS until decryption is actually needed.
-    pub fn get_encryption_key_state(&self) -> EncryptionKeyState {
-        self.encryption_key_state.read().unwrap().clone()
+    pub fn get_encryption_state(&self) -> EncryptionState {
+        self.encryption_state.read().unwrap().clone()
     }
 
     pub fn set_encryption_key(&self, encryption_key: Option<EncryptionKey>) {
-        *self.encryption_key_state.write().unwrap() =
-            encryption_key.map_or(EncryptionKeyState::None, EncryptionKeyState::Ready);
+        *self.encryption_state.write().unwrap() =
+            encryption_key.map_or(EncryptionState::None, EncryptionState::Ready);
     }
 
-    pub fn set_encryption_key_state(&self, key_state: EncryptionKeyState) {
-        *self.encryption_key_state.write().unwrap() = key_state;
+    pub fn set_encryption_state(&self, key_state: EncryptionState) {
+        *self.encryption_state.write().unwrap() = key_state;
     }
 
     /// Ensures the shard-held encryption key can decrypt data.
@@ -2466,7 +2466,7 @@ impl Shard {
     }
 
     pub fn is_encrypted(&self) -> bool {
-        self.encryption_key_state.read().unwrap().is_encrypted()
+        self.encryption_state.read().unwrap().is_encrypted()
     }
 
     // When recover is called multiple times, the write_sequence may be smaller than
@@ -2631,7 +2631,7 @@ pub fn encryption_key_from_shard_properties(
 
 /// Returns a ready encryption key from shard properties.
 ///
-/// Unlike `try_encryption_key_state_from_shard_properties`, this contacts KMS
+/// Unlike `try_encryption_state_from_shard_properties`, this contacts KMS
 /// for CMEK metadata and returns an error if the key cannot be resolved.
 pub fn try_encryption_key_from_shard_properties(
     props: &kvenginepb::Properties,
@@ -2671,13 +2671,13 @@ pub fn try_encryption_key_from_shard_properties(
 /// Loads shard encryption properties without requiring KMS availability.
 ///
 /// Legacy exported keys are returned as ready keys. CMEK metadata is only
-/// registered and returned as a pending `EncryptionKeyState`.
-pub fn try_encryption_key_state_from_shard_properties(
+/// registered and returned as a pending `EncryptionState`.
+pub fn try_encryption_state_from_shard_properties(
     props: &kvenginepb::Properties,
     encryption_key_manager: Arc<EncryptionKeyManager>,
     legacy_master_key: &MasterKey,
     keyspace_id: Option<u32>,
-) -> cloud_encryption::Result<EncryptionKeyState> {
+) -> cloud_encryption::Result<EncryptionState> {
     let encryption_meta = get_shard_property(ENCRYPTION_META_KEY, props);
     let legacy_key = get_shard_property(ENCRYPTION_KEY, props);
 
@@ -2694,7 +2694,7 @@ pub fn try_encryption_key_state_from_shard_properties(
         .map(|value| (EncryptionMethod::Metadata, value))
         .or_else(|| legacy_key.map(|value| (EncryptionMethod::Legacy, value)))
     else {
-        return Ok(EncryptionKeyState::None);
+        return Ok(EncryptionState::None);
     };
     encryption_key_manager.set_mode_if_unset(mode);
 
@@ -2706,7 +2706,7 @@ pub fn try_encryption_key_state_from_shard_properties(
         ),
         EncryptionMethod::Legacy => legacy_master_key
             .decrypt_encryption_key(&value)
-            .map(EncryptionKeyState::Ready),
+            .map(EncryptionState::Ready),
     }
 }
 

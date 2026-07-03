@@ -16,7 +16,7 @@ use std::{
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::Bytes;
 use cloud_encryption::{
-    EncryptionKey, EncryptionKeyManager, EncryptionKeyState, KeyspaceEncryptionConfig, MasterKey,
+    EncryptionKey, EncryptionKeyManager, EncryptionState, KeyspaceEncryptionConfig, MasterKey,
     master_key_encryption_context,
 };
 use cloud_server::{RestoreShardResponse, TikvServer};
@@ -3610,7 +3610,7 @@ struct PeerPreprocessor {
     pending_merge_state: Option<MergeState>,
     want_rollback_merge_peers: HashSet<u64>,
     learner_skip_idx: u64,
-    encryption_key_state: EncryptionKeyState,
+    encryption_state: EncryptionState,
 }
 
 impl PeerPreprocessor {
@@ -3656,7 +3656,7 @@ impl PeerPreprocessor {
             pending_merge_state: merge_state,
             want_rollback_merge_peers: HashSet::default(),
             learner_skip_idx: 0,
-            encryption_key_state: EncryptionKeyState::None,
+            encryption_state: EncryptionState::None,
         }
     }
 
@@ -3675,7 +3675,7 @@ impl PeerPreprocessor {
             pending_merge_state: &mut self.pending_merge_state,
             want_rollback_merge_peers: &mut self.want_rollback_merge_peers,
             learner_skip_idx: &mut self.learner_skip_idx,
-            encryption_key_state: &mut self.encryption_key_state,
+            encryption_state: &mut self.encryption_state,
         }
     }
 }

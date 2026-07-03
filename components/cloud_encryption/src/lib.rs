@@ -257,7 +257,7 @@ pub struct EncryptionKey {
 /// encryption metadata is registered; it must be resolved before encryption or
 /// decryption. `None` means encryption is disabled.
 #[derive(Clone, Default)]
-pub enum EncryptionKeyState {
+pub enum EncryptionState {
     Ready(EncryptionKey),
     Pending {
         keyspace_id: u32,
@@ -268,7 +268,7 @@ pub enum EncryptionKeyState {
     None,
 }
 
-impl std::fmt::Debug for EncryptionKeyState {
+impl std::fmt::Debug for EncryptionState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Ready(key) => f.debug_tuple("ready_encryption_key").field(key).finish(),
@@ -286,7 +286,7 @@ impl std::fmt::Debug for EncryptionKeyState {
     }
 }
 
-impl EncryptionKeyState {
+impl EncryptionState {
     fn pending_from_metadata(
         key_manager: Arc<EncryptionKeyManager>,
         keyspace_id: u32,
@@ -510,17 +510,6 @@ impl EncryptionKey {
         result
     }
 
-    /// Returns a ready key for encryption/decryption.
-    pub fn ensure_ready(&self) -> Result<Self> {
-        if self.is_ready() {
-            Ok(self.clone())
-        } else {
-            Err(EncryptionKeyError::InvalidEncryptionState(
-                "encryption key is missing plaintext".into(),
-            ))
-        }
-    }
-
     fn observe_key_result(result: &Result<Self>) {
         if let Err(err) = &result {
             ENCRYPTION_KEY_UNAVAILABLE_COUNT
@@ -563,7 +552,7 @@ impl EncryptionKeyCore {
             return;
         }
         assert!(
-            self.is_ready(),
+            !self.plain_text.is_empty(),
             "encryption key is missing plaintext while encrypting"
         );
         let mut iv = [0u8; 16];
@@ -586,7 +575,7 @@ impl EncryptionKeyCore {
             return;
         }
         assert!(
-            self.is_ready(),
+            !self.plain_text.is_empty(),
             "encryption key is missing plaintext while decrypting"
         );
         let mut iv = [0u8; 16];
@@ -628,12 +617,6 @@ impl EncryptionKeyCore {
     /// through unchanged.
     pub fn is_noop(&self) -> bool {
         self.key_type == KEY_TYPE_UNENCRYPTED
-    }
-
-    /// Returns true if this key has all material needed for encryption or
-    /// decryption.
-    pub fn is_ready(&self) -> bool {
-        self.is_noop() || !self.plain_text.is_empty()
     }
 
     // Transforms a legacy 64-byte encryption key into a 32-byte data key using
@@ -1161,13 +1144,13 @@ pub fn try_current_data_key_from_encryption_meta_bytes(
     m: Arc<EncryptionKeyManager>,
     encryption_meta_bytes: &[u8],
     keyspace_id: Option<u32>,
-) -> Result<EncryptionKeyState> {
+) -> Result<EncryptionState> {
     let (_, incoming, data_key_id) =
         m.register_encryption_meta_if_needed(encryption_meta_bytes, keyspace_id)?;
     let target_keyspace_id = keyspace_id
         .filter(|keyspace_id| *keyspace_id > 0)
         .unwrap_or_else(|| incoming.get_keyspace_id());
-    Ok(EncryptionKeyState::pending_from_metadata(
+    Ok(EncryptionState::pending_from_metadata(
         m,
         target_keyspace_id,
         data_key_id,
@@ -1371,10 +1354,10 @@ impl EncryptionKeyManager {
     }
 
     /// Registers the current encryption key state used by a shard (region).
-    pub fn register_current_key_state_for_shard(
+    pub fn register_current_encryption_state_for_shard(
         &self,
         shard_id: u64,
-        key_state: &EncryptionKeyState,
+        key_state: &EncryptionState,
     ) -> Result<()> {
         let Some(keyspace_id) = key_state.keyspace_id() else {
             return Ok(());
@@ -2840,7 +2823,6 @@ mod tests {
             .resolve_ready_key()
             .expect("expired failure cache should retry KMS on demand")
             .expect("pending key should resolve to ready key");
-        assert!(ready_key.is_ready());
         assert_eq!(ready_key.core.plain_text, data_key.core.plain_text);
     }
 
