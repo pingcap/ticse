@@ -1,0 +1,22 @@
+[package]
+name = "volcengine"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+async-trait = { workspace = true }
+aws = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
+hex = { workspace = true }
+hmac = "0.12"
+hyper = { workspace = true }
+hyper-tls = { workspace = true }
+rusoto_credential = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+thiserror = { workspace = true }
+url = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../../workspace-hack" }

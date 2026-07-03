@@ -115,6 +115,7 @@ tracker = { workspace = true }
 txn_types = { workspace = true }
 url = { workspace = true }
 usearch = { workspace = true }
+volcengine = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 # xorf = { version = "0.8", features = ["serde"] }
 xorf = { workspace = true }
