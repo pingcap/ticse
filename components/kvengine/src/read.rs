@@ -1139,15 +1139,19 @@ impl SnapAccessCore {
         }
         let vector_indexes_count = vector_indexes.iter().map(|v| v.files.len()).sum::<usize>();
 
-        let fts_tracked_indexes = snap.mut_fts_indexes();
-        for (table_id, index_ids) in self.data.fts_levels.iter_tracked_indexes() {
-            for index_id in index_ids {
+        let mut fts_tracked_indexes = Vec::new();
+        let mut fts_index_metas = Vec::new();
+        for (table_id, index_metas) in self.data.fts_levels.iter_tracked_indexes() {
+            for (index_id, meta) in index_metas {
                 let mut tbl_idx_id = pb::fts::TableIndexId::new();
                 tbl_idx_id.set_table_id(*table_id);
                 tbl_idx_id.set_index_id(*index_id);
                 fts_tracked_indexes.push(tbl_idx_id);
+                fts_index_metas.push(meta.clone());
             }
         }
+        snap.set_fts_indexes(fts_tracked_indexes.into());
+        snap.set_fts_index_metas(fts_index_metas.into());
 
         let fts_l0_files = snap.mut_fts_l0_files();
         for file in self.data.fts_levels.l0() {

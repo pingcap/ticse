@@ -3,7 +3,7 @@
 
 use std::{
     cmp,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::VecDeque,
     mem,
     ops::{Deref, DerefMut},
     sync::{Arc, atomic::Ordering},
@@ -17,7 +17,11 @@ use kvengine::{
     MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE,
     MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR, Shard, TERM_KEY, WRITE_CF_BOTTOM_LEVEL,
     ia::ia_auto_file::report_transitions,
-    table::{DataBound, InnerKey, schema_file::SchemaFile},
+    table::{
+        DataBound, InnerKey,
+        fts::{TrackedFtsIndexMap, new_legacy_tracked_index_meta},
+        schema_file::SchemaFile,
+    },
     table_id::{has_consistent_tracked_fts_indexes, is_table_boundary_key},
 };
 use kvproto::{
@@ -85,6 +89,48 @@ use crate::{
 /// Another choice is using coprocessor batch limit, but 10 should be a good fit
 /// in most case.
 const _MAX_REGIONS_IN_ERROR: usize = 10;
+
+fn tracked_fts_indexes_from_snapshot(snapshot: &kvenginepb::Snapshot) -> TrackedFtsIndexMap {
+    let mut tracked_indexes = TrackedFtsIndexMap::default();
+    for idx in snapshot.get_fts_index_metas() {
+        let meta = idx.clone();
+        tracked_indexes
+            .entry(meta.get_table_id())
+            .or_default()
+            .insert(meta.get_index_id(), meta);
+    }
+    for idx in snapshot.get_fts_indexes() {
+        tracked_indexes
+            .entry(idx.get_table_id())
+            .or_default()
+            .entry(idx.get_index_id())
+            .or_insert_with(|| {
+                new_legacy_tracked_index_meta(idx.get_table_id(), idx.get_index_id())
+            });
+    }
+    tracked_indexes
+}
+
+fn tracked_fts_indexes_from_shard_meta(shard_meta: &kvengine::ShardMeta) -> TrackedFtsIndexMap {
+    let mut tracked_indexes = TrackedFtsIndexMap::default();
+    for indexes in shard_meta.fts_index_metas.values() {
+        for meta in indexes.values() {
+            let meta = meta.clone();
+            tracked_indexes
+                .entry(meta.get_table_id())
+                .or_default()
+                .insert(meta.get_index_id(), meta);
+        }
+    }
+    for &(table_id, index_id) in &shard_meta.fts_indexes {
+        tracked_indexes
+            .entry(table_id)
+            .or_default()
+            .entry(index_id)
+            .or_insert_with(|| new_legacy_tracked_index_meta(table_id, index_id));
+    }
+    tracked_indexes
+}
 
 fn new_read_index_request(
     region_id: u64,
@@ -1323,31 +1369,14 @@ impl<'a> PeerMsgHandler<'a> {
             if source_meta_cs.merge_from_bytes(source_meta).is_err() {
                 return Err(box_err!("failed to get merge source change set from meta"));
             }
-            let source_fts_indexes = {
-                let mut source_fts_indexes: HashMap<i64, HashSet<i64>> = HashMap::new();
-                for idx in source_meta_cs.get_snapshot().get_fts_indexes() {
-                    source_fts_indexes
-                        .entry(idx.get_table_id())
-                        .or_default()
-                        .insert(idx.get_index_id());
-                }
-                source_fts_indexes
-            };
+            let source_fts_indexes =
+                tracked_fts_indexes_from_snapshot(source_meta_cs.get_snapshot());
 
             let Some(target_meta) = self.fsm.get_peer().get_store().shard_meta.as_ref() else {
                 return Ok(());
             };
 
-            let target_fts_indexes = {
-                let mut target_fts_indexes: HashMap<i64, HashSet<i64>> = HashMap::new();
-                for &(table_id, index_id) in &target_meta.fts_indexes {
-                    target_fts_indexes
-                        .entry(table_id)
-                        .or_default()
-                        .insert(index_id);
-                }
-                target_fts_indexes
-            };
+            let target_fts_indexes = tracked_fts_indexes_from_shard_meta(target_meta);
 
             let source_snap = source_meta_cs.get_snapshot();
             let source_data_bound = DataBound::new(
@@ -3753,4 +3782,77 @@ fn lock_infos_to_key_errors(lock_infos: Vec<kvrpcpb::LockInfo>) -> Vec<kvrpcpb::
         key_errors.push(key_error);
     }
     key_errors
+}
+
+#[cfg(test)]
+mod tests {
+    use kvengine::table::fts::new_tracked_index_meta;
+    use kvenginepb::fts::{FtsFieldLayout, TableIndexId};
+
+    use super::{tracked_fts_indexes_from_shard_meta, tracked_fts_indexes_from_snapshot};
+
+    #[test]
+    fn test_tracked_fts_indexes_from_shard_meta_preserves_explicit_meta() {
+        let mut shard_meta = kvengine::ShardMeta::default();
+        shard_meta.fts_indexes.insert((7, 9));
+        shard_meta.fts_index_metas.entry(7).or_default().insert(
+            9,
+            new_tracked_index_meta(7, 9, vec![101], FtsFieldLayout::FtsFieldLayoutColIdString),
+        );
+
+        let tracked_indexes = tracked_fts_indexes_from_shard_meta(&shard_meta);
+        let tracked_meta = tracked_indexes
+            .get(&7)
+            .and_then(|indexes| indexes.get(&9))
+            .unwrap();
+        assert_eq!(tracked_meta.get_col_ids(), &[101]);
+        assert_eq!(
+            tracked_meta.get_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutColIdString
+        );
+    }
+
+    #[test]
+    fn test_tracked_fts_indexes_from_shard_meta_backfills_legacy_meta() {
+        let mut shard_meta = kvengine::ShardMeta::default();
+        shard_meta.fts_indexes.insert((7, 9));
+
+        let tracked_indexes = tracked_fts_indexes_from_shard_meta(&shard_meta);
+        let tracked_meta = tracked_indexes
+            .get(&7)
+            .and_then(|indexes| indexes.get(&9))
+            .unwrap();
+        assert!(tracked_meta.get_col_ids().is_empty());
+        assert_eq!(
+            tracked_meta.get_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutLegacyBody
+        );
+    }
+
+    #[test]
+    fn test_tracked_fts_indexes_from_snapshot_preserves_canonical_meta() {
+        let mut snapshot = kvenginepb::Snapshot::default();
+        snapshot.mut_fts_index_metas().push(new_tracked_index_meta(
+            7,
+            9,
+            vec![101, 202],
+            FtsFieldLayout::FtsFieldLayoutLegacyBody,
+        ));
+
+        let mut tracked_index = TableIndexId::new();
+        tracked_index.set_table_id(7);
+        tracked_index.set_index_id(9);
+        snapshot.mut_fts_indexes().push(tracked_index);
+
+        let tracked_indexes = tracked_fts_indexes_from_snapshot(&snapshot);
+        let tracked_meta = tracked_indexes
+            .get(&7)
+            .and_then(|indexes| indexes.get(&9))
+            .unwrap();
+        assert_eq!(tracked_meta.get_col_ids(), &[101]);
+        assert_eq!(
+            tracked_meta.get_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutLegacyBody
+        );
+    }
 }

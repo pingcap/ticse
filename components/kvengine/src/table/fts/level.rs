@@ -2,13 +2,68 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use kvenginepb::fts::{FtsFieldLayout, FtsTrackedIndexMeta, FullTextIndexDef};
+
 use super::{dedicated_file::EDedicatedFile, packed_file::PackedFile};
 use crate::table::SnapVersion;
+
+pub type TrackedFtsIndexMap =
+    HashMap<i64 /* table_id */, HashMap<i64 /* index_id */, FtsTrackedIndexMeta>>;
+
+pub fn fulltext_index_col_ids(index_def: &FullTextIndexDef) -> Vec<i64> {
+    if !index_def.col_ids.is_empty() {
+        index_def.col_ids.clone()
+    } else if index_def.col_id != 0 {
+        vec![index_def.col_id]
+    } else {
+        Vec::new()
+    }
+}
+
+pub fn new_tracked_index_meta(
+    table_id: i64,
+    index_id: i64,
+    col_ids: Vec<i64>,
+    mut field_layout: FtsFieldLayout,
+) -> FtsTrackedIndexMeta {
+    if field_layout == FtsFieldLayout::FtsFieldLayoutUnspecified {
+        assert!(col_ids.len() <= 1);
+        field_layout = FtsFieldLayout::FtsFieldLayoutLegacyBody;
+    }
+    let mut meta = FtsTrackedIndexMeta::new();
+    meta.set_table_id(table_id);
+    meta.set_index_id(index_id);
+    meta.set_col_ids(col_ids);
+    meta.set_field_layout(field_layout);
+    meta
+}
+
+pub fn new_legacy_tracked_index_meta(table_id: i64, index_id: i64) -> FtsTrackedIndexMeta {
+    new_tracked_index_meta(
+        table_id,
+        index_id,
+        Vec::new(),
+        FtsFieldLayout::FtsFieldLayoutLegacyBody,
+    )
+}
+
+pub fn tracked_index_meta_from_index_def(
+    table_id: i64,
+    index_def: &FullTextIndexDef,
+    field_layout: FtsFieldLayout,
+) -> FtsTrackedIndexMeta {
+    new_tracked_index_meta(
+        table_id,
+        index_def.get_index_id(),
+        fulltext_index_col_ids(index_def),
+        field_layout,
+    )
+}
 
 /// Management structure for FTS files across all levels
 #[derive(Clone, Default)]
 pub struct FtsLevels {
-    tracked_indexes: HashMap<i64 /* table_id */, HashSet<i64 /* index_id */>>,
+    tracked_indexes: TrackedFtsIndexMap,
 
     /// Incremental processing boundary: all L0 data <= this version has been
     /// processed. This enables clean separation between historical and
@@ -205,15 +260,85 @@ impl FtsLevels {
     pub fn has_tracked_index(&self, table_id: i64, index_id: i64) -> bool {
         self.tracked_indexes
             .get(&table_id)
-            .is_some_and(|indexes| indexes.contains(&index_id))
+            .is_some_and(|indexes| indexes.contains_key(&index_id))
     }
 
     /// Add a new FTS index for tracking.
     pub fn track_index(&mut self, table_id: i64, index_id: i64) {
-        self.tracked_indexes
-            .entry(table_id)
-            .or_default()
-            .insert(index_id);
+        self.track_legacy_index(table_id, index_id);
+    }
+
+    /// Add a legacy single-field FTS index for tracking.
+    pub fn track_legacy_index(&mut self, table_id: i64, index_id: i64) {
+        self.track_index_meta(
+            table_id,
+            index_id,
+            new_legacy_tracked_index_meta(table_id, index_id),
+        );
+    }
+
+    /// Add a new FTS index metadata entry for tracking.
+    pub fn track_index_meta(&mut self, table_id: i64, index_id: i64, meta: FtsTrackedIndexMeta) {
+        let mut meta = meta;
+        meta.set_table_id(table_id);
+        meta.set_index_id(index_id);
+
+        let indexes = self.tracked_indexes.entry(table_id).or_default();
+        match indexes.get_mut(&index_id) {
+            Some(existing) => {
+                if existing.get_field_layout() == FtsFieldLayout::FtsFieldLayoutUnspecified {
+                    existing.set_field_layout(meta.get_field_layout());
+                }
+                if existing.get_col_ids().is_empty() && !meta.get_col_ids().is_empty() {
+                    existing.set_col_ids(meta.get_col_ids().to_vec());
+                } else if existing.get_col_ids() != meta.get_col_ids()
+                    || existing.get_field_layout() != meta.get_field_layout()
+                {
+                    debug_assert!(
+                        false,
+                        "tracked FTS metadata changed in place for ({}, {}): {:?} -> {:?}",
+                        table_id, index_id, existing, meta,
+                    );
+                    *existing = meta;
+                }
+            }
+            None => {
+                indexes.insert(index_id, meta);
+            }
+        }
+    }
+
+    /// Try to hydrate missing tracked column ids from the latest schema file.
+    pub fn track_missing_fts_col_ids(
+        &mut self,
+        schema_file: Option<&crate::table::schema_file::SchemaFile>,
+    ) {
+        let Some(schema_file) = schema_file else {
+            return;
+        };
+        for (&table_id, indexes) in &mut self.tracked_indexes {
+            let Some(schema) = schema_file.get_table(table_id) else {
+                continue;
+            };
+            for meta in indexes.values_mut() {
+                if !meta.get_col_ids().is_empty() {
+                    continue;
+                }
+                let Some(index_def) = schema
+                    .fulltext_indexes
+                    .iter()
+                    .find(|index_def| index_def.get_index_id() == meta.get_index_id())
+                else {
+                    continue;
+                };
+                meta.set_col_ids(fulltext_index_col_ids(index_def));
+            }
+        }
+    }
+
+    /// Get tracked metadata for a specific index.
+    pub fn tracked_index_meta(&self, table_id: i64, index_id: i64) -> Option<&FtsTrackedIndexMeta> {
+        self.tracked_indexes.get(&table_id)?.get(&index_id)
     }
 
     /// Remove an FTS index from tracking.
@@ -231,12 +356,25 @@ impl FtsLevels {
     }
 
     /// Iterator over tracked indexes.
-    pub fn iter_tracked_indexes(&self) -> impl Iterator<Item = (&i64, &HashSet<i64>)> {
+    pub fn iter_tracked_indexes(
+        &self,
+    ) -> impl Iterator<Item = (&i64, &HashMap<i64, FtsTrackedIndexMeta>)> {
         self.tracked_indexes.iter()
     }
 
+    /// Iterator over tracked index metadata.
+    pub fn iter_tracked_index_metas(
+        &self,
+    ) -> impl Iterator<Item = (&i64, &i64, &FtsTrackedIndexMeta)> {
+        self.tracked_indexes.iter().flat_map(|(table_id, indexes)| {
+            indexes
+                .iter()
+                .map(move |(index_id, meta)| (table_id, index_id, meta))
+        })
+    }
+
     /// Reference to tracked indexes.
-    pub fn tracked_indexes_ref(&self) -> &HashMap<i64, HashSet<i64>> {
+    pub fn tracked_indexes_ref(&self) -> &TrackedFtsIndexMap {
         &self.tracked_indexes
     }
 
@@ -328,7 +466,7 @@ impl FtsLevels {
         let tracked: HashSet<(i64, i64)> = self
             .iter_tracked_indexes()
             .flat_map(|(table_id, indexes)| {
-                indexes.iter().map(move |index_id| (*table_id, *index_id))
+                indexes.keys().map(move |index_id| (*table_id, *index_id))
             })
             .collect();
         if tracked.is_empty() {
@@ -379,4 +517,39 @@ fn should_remove_l1(file: &PackedFile, tracked: &HashSet<(i64, i64)>) -> bool {
     !tracked
         .iter()
         .any(|pair| *pair >= min_pair && *pair <= max_pair)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tracked_index_meta_from_index_def_uses_layout_specific_col_ids() {
+        let mut index_def = FullTextIndexDef::new();
+        index_def.set_index_id(7);
+        index_def.set_col_id(101);
+        index_def.set_col_ids(vec![101, 202]);
+
+        let legacy_meta = tracked_index_meta_from_index_def(
+            11,
+            &index_def,
+            FtsFieldLayout::FtsFieldLayoutLegacyBody,
+        );
+        assert_eq!(legacy_meta.get_col_ids(), &[101]);
+        assert_eq!(
+            legacy_meta.get_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutLegacyBody
+        );
+
+        let multi_field_meta = tracked_index_meta_from_index_def(
+            11,
+            &index_def,
+            FtsFieldLayout::FtsFieldLayoutColIdString,
+        );
+        assert_eq!(multi_field_meta.get_col_ids(), &[101, 202]);
+        assert_eq!(
+            multi_field_meta.get_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutColIdString
+        );
+    }
 }

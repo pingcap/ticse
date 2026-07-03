@@ -23,7 +23,10 @@ use file_system::IoType;
 use futures::future::try_join_all;
 use http::StatusCode;
 use itertools::{Either, Itertools};
-use kvenginepb::{self as pb, ColumnarCreate, fts::TableIndexId};
+use kvenginepb::{
+    self as pb, ColumnarCreate,
+    fts::{FtsFieldLayout, TableIndexId},
+};
 use pb::{BlobCreate, TableCreate, VectorIndexFile};
 use protobuf::Message;
 use security::{HttpClientOptions, SecurityManager};
@@ -75,8 +78,8 @@ use crate::{
             ColumnarToFtsL0Opts, DedicatedFile, DedicatedFileBuilderOptions, EDedicatedFile,
             FtsBuildOptions, FtsCache, FtsLevels, InplaceResult, InplaceSpec,
             KeyRange as FtsKeyRange, PackedFile, PackedFileBuilderOptions, PackedFileMergeOpt,
-            columnar_to_fts_l0, merge_fts_l0_l1, merge_fts_l2_files, rewrite_dedicated_file,
-            rewrite_packed_file,
+            columnar_to_fts_l0, merge_fts_l0_l1, merge_fts_l2_files, new_legacy_tracked_index_meta,
+            rewrite_dedicated_file, rewrite_packed_file, tracked_index_meta_from_index_def,
         },
         get_local_dir,
         schema_file::SchemaFile,
@@ -97,6 +100,29 @@ const MAJOR_COMPACTION_MIN_REQUEST_VERSION: u32 = 3;
 const MAX_SKIP_L1_TABLES: usize = 16;
 
 const MAX_DELTA_VECTOR_SIZE_PERCENT: usize = 10; // 10% of the max_file_size
+
+fn legacy_tracked_meta_from_schema(
+    schema_file: &SchemaFile,
+    table_id: i64,
+    index_id: i64,
+) -> pb::fts::FtsTrackedIndexMeta {
+    schema_file
+        .get_table(table_id)
+        .and_then(|schema| {
+            schema
+                .fulltext_indexes
+                .iter()
+                .find(|index_def| index_def.get_index_id() == index_id)
+        })
+        .map(|index_def| {
+            tracked_index_meta_from_index_def(
+                table_id,
+                index_def,
+                FtsFieldLayout::FtsFieldLayoutLegacyBody,
+            )
+        })
+        .unwrap_or_else(|| new_legacy_tracked_index_meta(table_id, index_id))
+}
 
 static RETRY_INTERVAL: Duration = Duration::from_secs(600);
 
@@ -2506,9 +2532,16 @@ impl Engine {
                 index_id_msg.set_table_id(table_id);
                 index_id_msg.set_index_id(index_id);
                 fts_update.mut_add_tracked_indexes().push(index_id_msg);
+                fts_update
+                    .mut_add_tracked_index_metas()
+                    .push(legacy_tracked_meta_from_schema(
+                        &schema_file,
+                        table_id,
+                        index_id,
+                    ));
             }
 
-            let num_indexes = fts_update.get_add_tracked_indexes().len();
+            let num_indexes = fts_update.get_add_tracked_index_metas().len();
 
             // Updating tracked index is a small metadata update, so no need to go through
             // the full remote compaction path.
@@ -2655,7 +2688,7 @@ impl Engine {
         let tracked_indexes: Vec<(i64, i64)> = levels
             .iter_tracked_indexes()
             .flat_map(|(table_id, indexes)| {
-                indexes.iter().map(move |index_id| (*table_id, *index_id))
+                indexes.keys().map(move |index_id| (*table_id, *index_id))
             })
             .collect();
 
@@ -6903,7 +6936,7 @@ async fn fts_add_index_update(
     // Process each new index separately to ensure proper partitioning
     let conversion_opts = ColumnarToFtsL0Opts {
         columnar_files: &columnar_files,
-        schema_file,
+        schema_file: schema_file.clone(),
         index_pairs: &req.fts_indexes_to_add,
         encryption_key: ctx.encryption_key.clone(),
         snap_version: req.current_snap_version,
@@ -6916,8 +6949,7 @@ async fn fts_add_index_update(
             box_err!("Failed to convert historical columnar to FTS: {:?}", e)
         })?;
 
-    // Create result protobuf message
-    // FtsAddIndex sets add_tracked_indexes with the new indexes being added
+    // Create result protobuf message.
     let mut ret = pb::FtsUpdate::default();
     // NOTE: Do NOT touch `pending_columnar_l0_ids` here.
     //
@@ -6936,6 +6968,12 @@ async fn fts_add_index_update(
         index_id.set_table_id(info.0);
         index_id.set_index_id(info.1);
         ret.mut_add_tracked_indexes().push(index_id);
+        ret.mut_add_tracked_index_metas()
+            .push(legacy_tracked_meta_from_schema(
+                &schema_file,
+                info.0,
+                info.1,
+            ));
     }
 
     if convert_outputs.is_empty() {
