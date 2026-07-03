@@ -22,6 +22,10 @@ make_auto_flush_static_metric! {
         head,
         copy,
         get_tagging,
+        create_multipart_upload,
+        upload_part,
+        complete_multipart_upload,
+        abort_multipart_upload,
     }
 
     pub label_enum MetricsFileType {

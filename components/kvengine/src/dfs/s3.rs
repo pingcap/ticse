@@ -557,6 +557,22 @@ impl S3FsCore {
         self.provider.storage_class_str(storage_class)
     }
 
+    fn add_storage_class_header(&self, req: &mut SignedRequest, key: &str, storage_class: &str) {
+        if self.is_on_aws()
+            || self.is_on_aliyun()
+            || self.is_on_tencentcloud()
+            || self.is_on_volcengine()
+        {
+            self.provider
+                .add_provider_header(req, "x-amz-storage-class", storage_class);
+        } else {
+            debug!(
+                "{} ignore storage_class {} which is not supported by {}",
+                key, storage_class, self.hostname
+            );
+        }
+    }
+
     /// Check if HTTP status code is retryable.
     ///
     /// Alibaba Cloud OSS retryable errors:
@@ -1218,15 +1234,15 @@ impl S3FsCore {
                 Ok(_) => {
                     let duration = start_time.saturating_elapsed();
                     KVENGINE_DFS_LATENCY
-                        .put
+                        .abort_multipart_upload
                         .get(metrics_file_type)
                         .observe(duration.as_secs_f64());
                     KVENGINE_DFS_LATENCY_WITH_RETRY
-                        .put
+                        .abort_multipart_upload
                         .get(metrics_file_type)
                         .observe(start_time_with_retry.saturating_elapsed().as_secs_f64());
                     KVENGINE_DFS_REQUEST_COUNTER
-                        .put
+                        .abort_multipart_upload
                         .get(metrics_file_type)
                         .inc();
                     return Ok(());
@@ -1234,7 +1250,10 @@ impl S3FsCore {
                 Err(err)
                     if self.is_err_retryable(&err) && retry_cnt < self.opts.max_retry_count =>
                 {
-                    KVENGINE_DFS_RETRY_COUNTER.put.get(metrics_file_type).inc();
+                    KVENGINE_DFS_RETRY_COUNTER
+                        .abort_multipart_upload
+                        .get(metrics_file_type)
+                        .inc();
                     retry_cnt += 1;
                     let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
                     tokio::time::sleep(retry_sleep).await;
@@ -1264,22 +1283,7 @@ impl S3FsCore {
             params.put_key("uploads");
             req.set_params(params);
             if let Some(storage_class) = storage_class {
-                if self.is_on_aws()
-                    || self.is_on_aliyun()
-                    || self.is_on_tencentcloud()
-                    || self.is_on_volcengine()
-                {
-                    self.provider.add_provider_header(
-                        &mut req,
-                        "x-amz-storage-class",
-                        storage_class,
-                    );
-                } else {
-                    debug!(
-                        "{} ignore storage_class {} which is not supported by {}",
-                        key, storage_class, self.hostname
-                    );
-                }
+                self.add_storage_class_header(&mut req, key, storage_class);
             }
 
             let err = match self
@@ -1310,15 +1314,15 @@ impl S3FsCore {
 
                         let duration = start_time.saturating_elapsed();
                         KVENGINE_DFS_LATENCY
-                            .put
+                            .create_multipart_upload
                             .get(metrics_file_type)
                             .observe(duration.as_secs_f64());
                         KVENGINE_DFS_LATENCY_WITH_RETRY
-                            .put
+                            .create_multipart_upload
                             .get(metrics_file_type)
                             .observe(start_time_with_retry.saturating_elapsed().as_secs_f64());
                         KVENGINE_DFS_REQUEST_COUNTER
-                            .put
+                            .create_multipart_upload
                             .get(metrics_file_type)
                             .inc();
 
@@ -1330,7 +1334,10 @@ impl S3FsCore {
             };
 
             if self.is_err_retryable(&err) && retry_cnt < self.opts.max_retry_count {
-                KVENGINE_DFS_RETRY_COUNTER.put.get(metrics_file_type).inc();
+                KVENGINE_DFS_RETRY_COUNTER
+                    .create_multipart_upload
+                    .get(metrics_file_type)
+                    .inc();
                 retry_cnt += 1;
                 let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
                 tokio::time::sleep(retry_sleep).await;
@@ -1353,7 +1360,7 @@ impl S3FsCore {
     ) -> crate::dfs::Result<CompletedPart> {
         let mut retry_cnt = 0;
         let data_len = data.len();
-        let file_type = get_file_type_from_key(key);
+        let metrics_file_type = MetricsFileType::from(get_file_type_from_key(key));
         let start_time_with_retry = Instant::now();
         loop {
             let start_time = Instant::now();
@@ -1383,20 +1390,20 @@ impl S3FsCore {
                     let duration = start_time.saturating_elapsed();
                     KVENGINE_DFS_THROUGHPUT
                         .s3
-                        .put
-                        .get(MetricsFileType::from(file_type))
+                        .upload_part
+                        .get(metrics_file_type)
                         .inc_by(data_len as u64);
                     KVENGINE_DFS_LATENCY
-                        .put
-                        .get(MetricsFileType::from(file_type))
+                        .upload_part
+                        .get(metrics_file_type)
                         .observe(duration.as_secs_f64());
                     KVENGINE_DFS_LATENCY_WITH_RETRY
-                        .put
-                        .get(MetricsFileType::from(file_type))
+                        .upload_part
+                        .get(metrics_file_type)
                         .observe(start_time_with_retry.saturating_elapsed().as_secs_f64());
                     KVENGINE_DFS_REQUEST_COUNTER
-                        .put
-                        .get(MetricsFileType::from(file_type))
+                        .upload_part
+                        .get(metrics_file_type)
                         .inc();
 
                     return Ok(CompletedPart { part_number, e_tag });
@@ -1405,8 +1412,8 @@ impl S3FsCore {
                     if self.is_err_retryable(&err) && retry_cnt < self.opts.max_retry_count =>
                 {
                     KVENGINE_DFS_RETRY_COUNTER
-                        .put
-                        .get(MetricsFileType::from(file_type))
+                        .upload_part
+                        .get(metrics_file_type)
                         .inc();
                     retry_cnt += 1;
                     let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
@@ -1432,12 +1439,14 @@ impl S3FsCore {
         let metrics_file_type = MetricsFileType::from(get_file_type_from_key(key));
         let start_time_with_retry = Instant::now();
         let upload = CompleteMultipartUpload { part: parts };
-        let body = quick_xml::se::to_string(&upload).map_err(|err| {
-            Error::S3(format!(
-                "failed to serialize complete multipart upload {} request: {:?}",
-                key, err
-            ))
-        })?;
+        let body = quick_xml::se::to_string(&upload)
+            .map_err(|err| {
+                Error::S3(format!(
+                    "failed to serialize complete multipart upload {} request: {:?}",
+                    key, err
+                ))
+            })?
+            .into_bytes();
 
         loop {
             let start_time = Instant::now();
@@ -1446,7 +1455,7 @@ impl S3FsCore {
             params.put("uploadId", upload_id);
             req.set_params(params);
             req.add_header("Content-Length", &format!("{}", body.len()));
-            req.set_payload(Some(body.as_bytes().to_vec()));
+            req.set_payload(Some(body.clone()));
 
             let body_err = match self
                 .dispatch(req, CompleteMultipartUploadError::from_response)
@@ -1480,7 +1489,10 @@ impl S3FsCore {
 
             if let Some(err_msg) = body_err {
                 if retry_cnt < self.opts.max_retry_count {
-                    KVENGINE_DFS_RETRY_COUNTER.put.get(metrics_file_type).inc();
+                    KVENGINE_DFS_RETRY_COUNTER
+                        .complete_multipart_upload
+                        .get(metrics_file_type)
+                        .inc();
                     retry_cnt += 1;
                     let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
                     tokio::time::sleep(retry_sleep).await;
@@ -1498,15 +1510,15 @@ impl S3FsCore {
 
             let duration = start_time.saturating_elapsed();
             KVENGINE_DFS_LATENCY
-                .put
+                .complete_multipart_upload
                 .get(metrics_file_type)
                 .observe(duration.as_secs_f64());
             KVENGINE_DFS_LATENCY_WITH_RETRY
-                .put
+                .complete_multipart_upload
                 .get(metrics_file_type)
                 .observe(start_time_with_retry.saturating_elapsed().as_secs_f64());
             KVENGINE_DFS_REQUEST_COUNTER
-                .put
+                .complete_multipart_upload
                 .get(metrics_file_type)
                 .inc();
 
@@ -1547,22 +1559,7 @@ impl S3FsCore {
                 req.add_header("x-amz-tagging", &tagging.to_url_encoded());
             }
             if let Some(storage_class) = storage_class.as_ref() {
-                if self.is_on_aws()
-                    || self.is_on_aliyun()
-                    || self.is_on_tencentcloud()
-                    || self.is_on_volcengine()
-                {
-                    self.provider.add_provider_header(
-                        &mut req,
-                        "x-amz-storage-class",
-                        storage_class,
-                    );
-                } else {
-                    debug!(
-                        "{} ignore storage_class {} which is not supported by {}",
-                        key, storage_class, self.hostname
-                    );
-                }
+                self.add_storage_class_header(&mut req, &key, storage_class);
             }
             if let Some(checksum) = checksum {
                 if self.is_on_aws() {
@@ -1770,22 +1767,7 @@ impl S3FsCore {
                 req.add_header("x-amz-tagging-directive", "REPLACE");
             }
             if let Some(target_storage_class) = target_storage_class.as_ref() {
-                if self.is_on_aws()
-                    || self.is_on_aliyun()
-                    || self.is_on_tencentcloud()
-                    || self.is_on_volcengine()
-                {
-                    self.provider.add_provider_header(
-                        &mut req,
-                        "x-amz-storage-class",
-                        target_storage_class,
-                    );
-                } else {
-                    debug!(
-                        "{} ignore target_storage_class {} which is not supported by {}",
-                        target_key, target_storage_class, self.hostname
-                    );
-                }
+                self.add_storage_class_header(&mut req, target_key, target_storage_class);
             }
             // Dispatch the request; on failure decide whether to retry.
             // S3 CopyObject can return HTTP 200 with an error in the XML body
@@ -2353,8 +2335,9 @@ struct CompleteMultipartUpload {
 #[serde(default)]
 #[serde(rename_all = "PascalCase")]
 struct CompletedPart {
+    #[serde(rename = "$unflatten=PartNumber")]
     part_number: u64,
-    #[serde(rename = "ETag")]
+    #[serde(rename = "$unflatten=ETag")]
     e_tag: String,
 }
 
@@ -3059,5 +3042,53 @@ mod tests {
         let values = req.headers().get("x-amz-storage-class").unwrap();
         assert_eq!(values.len(), 1);
         assert_eq!(values[0], STORAGE_CLASS_STANDARD.as_bytes());
+    }
+
+    #[test]
+    #[ignore = "playground: uploads a 100MiB object to real S3"]
+    fn test_playground_real_s3_upload_100mib_random_file() {
+        use rand::RngCore;
+
+        const FILE_SIZE: usize = 100 * 1024 * 1024;
+        const CHUNK_SIZE: usize = 1024 * 1024;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("s3fs-upload-100mib-random.bin");
+        let mut file = std::fs::File::create(&file_path).unwrap();
+        let mut chunk = vec![0; CHUNK_SIZE];
+        let mut rng = rand::thread_rng();
+        let mut written = 0;
+        while written < FILE_SIZE {
+            rng.fill_bytes(&mut chunk);
+            file.write_all(&chunk).unwrap();
+            written += chunk.len();
+        }
+        drop(file);
+
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let key = format!("playground/upload-part-s3/{}-100mib-random.bin", suffix);
+        let s3fs = S3Fs::new(
+            "playground".to_owned(),
+            "https://s3.us-west-2.amazonaws.com".to_owned(),
+            String::new(),
+            String::new(),
+            "us-west-2".to_owned(),
+            "juncen-test-bucket".to_owned(),
+            ConnOptions::default(),
+            false,
+        );
+
+        s3fs.get_runtime().block_on(async {
+            let file = std::fs::File::open(&file_path).unwrap();
+            let reader = futures::io::AllowStdIo::new(file);
+            s3fs.upload(key.clone(), reader, UploadOptions::default())
+                .await
+                .unwrap();
+            let object_size = s3fs.object_size(key.clone(), key.clone()).await.unwrap();
+            assert_eq!(object_size, FILE_SIZE as u64, "uploaded key: {}", key);
+        });
     }
 }
