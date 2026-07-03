@@ -15,19 +15,18 @@ use std::{
 
 use api_version::{ApiV2, api_v2::is_whole_keyspace_range};
 use bytes::{Buf, Bytes};
-use cloud_encryption::{EncryptionState, try_current_data_key_from_encryption_meta_bytes};
+use cloud_encryption::{EncryptionState, encryption_state_from_meta_bytes};
 use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
     ChangeSet, ENCRYPTION_KEY, ENCRYPTION_META_KEY, EXTRA_CF, Engine, FilePrepareType, LOCK_CF,
     PendingFileType, PrepareOpts, STORAGE_CLASS_KEY, SnapAccess, TRIM_OVER_BOUND,
     TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch,
-    encode_extra_txn_status_key, mvcc,
+    encode_extra_txn_status_key, encryption_state_from_shard_properties, mvcc,
     table::{
         BoundedDataSet, EntryChecker, InnerKey, PessimisticAction, TxnFile,
         memtable::WriteBatchEntry,
     },
-    try_encryption_state_from_shard_properties,
     util::PropertiesHelper,
 };
 use kvenginepb::{TxnFileRef, TxnFileRefs};
@@ -1108,15 +1107,19 @@ impl Applier {
                         if is_property_change_set(&cs) {
                             wb.set_property(cs.get_property_key(), cs.get_property_value());
                             if cs.get_property_key() == ENCRYPTION_META_KEY {
-                                self.encryption_state =
-                                    try_current_data_key_from_encryption_meta_bytes(
-                                        ctx.engine.get_encryption_key_manager(),
-                                        cs.get_property_value(),
-                                        ApiV2::get_u32_keyspace_id_by_key(
-                                            self.region.get_start_key(),
-                                        ),
-                                    )
-                                    .unwrap_or(EncryptionState::Disabled);
+                                self.encryption_state = encryption_state_from_meta_bytes(
+                                    ctx.engine.get_encryption_key_manager(),
+                                    cs.get_property_value(),
+                                    ApiV2::get_u32_keyspace_id_by_key(self.region.get_start_key()),
+                                );
+                                if let EncryptionState::Invalid { err } = &self.encryption_state {
+                                    warn!(
+                                        "{} exec custom log: invalid encryption meta",
+                                        self.tag();
+                                        "log_index" => log_index,
+                                        "err" => err,
+                                    );
+                                }
                                 info!(
                                     "{} exec custom log: encryption_key updated after sync",
                                     self.tag();
@@ -1572,13 +1575,12 @@ impl Applier {
             .iter()
             .find(|s| s.get_shard_id() == self.region_id())
         {
-            try_encryption_state_from_shard_properties(
+            encryption_state_from_shard_properties(
                 properties,
                 ctx.engine.get_encryption_key_manager(),
                 &ctx.engine.get_master_key(),
                 ApiV2::get_u32_keyspace_id_by_key(self.region.get_start_key()),
             )
-            .expect("failed to get key state from shard properties")
         } else {
             EncryptionState::Disabled
         };
@@ -1975,13 +1977,12 @@ impl Applier {
             // Applier encryption_key may be updated after branching with encryption
             // enabled.
             let snap = cs.get_restore_shard();
-            self.encryption_state = try_encryption_state_from_shard_properties(
+            self.encryption_state = encryption_state_from_shard_properties(
                 snap.get_properties(),
                 ctx.engine.get_encryption_key_manager(),
                 &ctx.engine.get_master_key(),
                 ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
-            )
-            .expect("failed to get key state from shard properties");
+            );
             self.region.mut_region_epoch().set_version(cs.shard_ver + 1);
             exec_results.push_back(ExecResult::RestoreShard { cs });
         }

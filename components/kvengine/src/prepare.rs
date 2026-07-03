@@ -335,7 +335,7 @@ impl EngineCore {
         if let Some(snap) = snap {
             self.collect_snap_ids(snap, &mut ids);
             lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(snap));
-            encryption_key = try_encryption_key_from_shard_properties(
+            encryption_key = encryption_key_from_shard_properties(
                 snap.get_properties(),
                 self.encryption_key_manager.clone(),
                 &self.master_key,

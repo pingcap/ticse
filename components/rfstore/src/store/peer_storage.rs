@@ -13,7 +13,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::EncryptionState;
 use collections::HashSet;
 use fail::fail_point;
-use kvengine::{ShardMeta, try_encryption_state_from_shard_properties};
+use kvengine::{ShardMeta, encryption_state_from_shard_properties};
 use kvproto::{
     raft_serverpb::{MergeState, PeerState, RaftMessage},
     *,
@@ -881,13 +881,12 @@ impl PeerStorage {
         let Some(meta) = self.shard_meta.as_ref() else {
             return EncryptionState::Disabled;
         };
-        try_encryption_state_from_shard_properties(
+        encryption_state_from_shard_properties(
             &meta.get_properties_pb(),
             self.engines.kv.get_encryption_key_manager(),
             &self.engines.kv.get_master_key(),
             Some(meta.range.keyspace_id),
         )
-        .expect("failed to get key state from shard properties")
     }
 
     /// Clean async fetch result for a given low index

@@ -31,9 +31,9 @@ use kvengine::{
     ENCRYPTION_KEY, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, IdAllocator, IdVer,
     LoadTableFilterFn, PrepareOpts, ShardMeta, ShardRange, ShardStats, ShardTag,
     dfs::{self, Dfs, FileType},
+    encryption_key_from_shard_properties,
     limiter::StoreLimiter,
     table::{BoundedDataSet, DataBound, InnerKey},
-    try_encryption_key_from_shard_properties,
 };
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
@@ -1456,7 +1456,7 @@ impl BackupCluster {
             )?;
 
             let shard_meta = &self.get_sorted_shard(0).meta;
-            let encryption_key = try_encryption_key_from_shard_properties(
+            let encryption_key = encryption_key_from_shard_properties(
                 &shard_meta.get_properties_pb(),
                 kv_engine.get_encryption_key_manager(),
                 &kv_engine.get_master_key(),
@@ -2971,7 +2971,7 @@ impl BackupCluster {
 
                 let meta = self.raw_metas.get(&shard_id).unwrap();
                 let snap = meta.get_snapshot();
-                let encryption_key = try_encryption_key_from_shard_properties(
+                let encryption_key = encryption_key_from_shard_properties(
                     snap.get_properties(),
                     encryption_manager.clone(),
                     &master_key,

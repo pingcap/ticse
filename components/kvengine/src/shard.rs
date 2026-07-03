@@ -18,7 +18,7 @@ use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, EncryptionMethod, EncryptionState, MasterKey,
-    current_data_key_from_encryption_meta_bytes, try_current_data_key_from_encryption_meta_bytes,
+    current_data_key_from_encryption_meta_bytes, encryption_state_from_meta_bytes,
 };
 use kvenginepb::{self as pb, TxnFileRef};
 use quick_cache::sync::Cache;
@@ -278,13 +278,12 @@ impl Shard {
         master_key: &MasterKey,
         encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Self {
-        let encryption_state = try_encryption_state_from_shard_properties(
+        let encryption_state = encryption_state_from_shard_properties(
             props,
             encryption_key_manager.clone(),
             master_key,
             Some(range.keyspace_id),
-        )
-        .expect("failed to get key state from shard properties");
+        );
         let _ = encryption_key_manager
             .register_current_encryption_state_for_shard(props.shard_id, &encryption_state);
         let limiter = RegionLimiter::new(
@@ -460,7 +459,7 @@ impl Shard {
             if !write_cf_only {
                 lock_txn_file_refs = collect_snap_lock_txn_file_refs(snap);
             }
-            try_encryption_key_from_shard_properties(
+            encryption_key_from_shard_properties(
                 snap.get_properties(),
                 ctx.encryption_key_manager.clone(),
                 &ctx.master_key,
@@ -2606,34 +2605,15 @@ impl Shard {
     }
 }
 
-/// Returns the ready encryption key for a shard from its properties.
+/// Returns a ready encryption key from shard properties.
 /// - `ENCRYPTION_META_KEY` is the additive CMEK format.
 /// - `ENCRYPTION_KEY` is the legacy exported-key format.
 ///
-/// If both properties exist unexpectedly, prefer `ENCRYPTION_META_KEY` and
-/// warn so the shard can keep running while operators investigate. This path
-/// does not treat the process latch as authoritative; it just prefers metadata
-/// first and otherwise falls back to the legacy key.
-pub fn encryption_key_from_shard_properties(
-    props: &kvenginepb::Properties,
-    encryption_key_manager: Arc<EncryptionKeyManager>,
-    legacy_master_key: &MasterKey,
-    keyspace_id: Option<u32>,
-) -> Option<EncryptionKey> {
-    try_encryption_key_from_shard_properties(
-        props,
-        encryption_key_manager,
-        legacy_master_key,
-        keyspace_id,
-    )
-    .expect("failed to get key from shard properties")
-}
-
-/// Returns a ready encryption key from shard properties.
-///
-/// Unlike `try_encryption_state_from_shard_properties`, this contacts KMS
+/// Unlike `encryption_state_from_shard_properties`, this contacts KMS
 /// for CMEK metadata and returns an error if the key cannot be resolved.
-pub fn try_encryption_key_from_shard_properties(
+/// If both properties exist unexpectedly, prefer `ENCRYPTION_META_KEY` and
+/// warn so the shard can keep running while operators investigate.
+pub fn encryption_key_from_shard_properties(
     props: &kvenginepb::Properties,
     encryption_key_manager: Arc<EncryptionKeyManager>,
     legacy_master_key: &MasterKey,
@@ -2672,12 +2652,12 @@ pub fn try_encryption_key_from_shard_properties(
 ///
 /// Legacy exported keys are returned as ready keys. CMEK metadata is only
 /// registered and returned as a pending `EncryptionState`.
-pub fn try_encryption_state_from_shard_properties(
+pub fn encryption_state_from_shard_properties(
     props: &kvenginepb::Properties,
     encryption_key_manager: Arc<EncryptionKeyManager>,
     legacy_master_key: &MasterKey,
     keyspace_id: Option<u32>,
-) -> cloud_encryption::Result<EncryptionState> {
+) -> EncryptionState {
     let encryption_meta = get_shard_property(ENCRYPTION_META_KEY, props);
     let legacy_key = get_shard_property(ENCRYPTION_KEY, props);
 
@@ -2694,19 +2674,18 @@ pub fn try_encryption_state_from_shard_properties(
         .map(|value| (EncryptionMethod::Metadata, value))
         .or_else(|| legacy_key.map(|value| (EncryptionMethod::Legacy, value)))
     else {
-        return Ok(EncryptionState::Disabled);
+        return EncryptionState::Disabled;
     };
     encryption_key_manager.set_mode_if_unset(mode);
 
     match mode {
-        EncryptionMethod::Metadata => try_current_data_key_from_encryption_meta_bytes(
-            encryption_key_manager,
-            &value,
-            keyspace_id,
-        ),
+        EncryptionMethod::Metadata => {
+            encryption_state_from_meta_bytes(encryption_key_manager, &value, keyspace_id)
+        }
         EncryptionMethod::Legacy => legacy_master_key
             .decrypt_encryption_key(&value)
-            .map(EncryptionState::Ready),
+            .map(EncryptionState::Ready)
+            .unwrap_or_else(EncryptionState::from_error),
     }
 }
 

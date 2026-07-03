@@ -223,7 +223,7 @@ impl SnapAccess {
             }
         };
 
-        let encryption_key = try_encryption_key_from_shard_properties(
+        let encryption_key = encryption_key_from_shard_properties(
             snap.get_properties(),
             ctx.encryption_key_manager.clone(),
             &ctx.master_key,

@@ -14,20 +14,17 @@ use std::{
 use api_version::ApiV2;
 use bitflags::bitflags;
 use bytes::{Buf, BufMut};
-use cloud_encryption::{
-    EncryptionKey, EncryptionState, try_current_data_key_from_encryption_meta_bytes,
-};
+use cloud_encryption::{EncryptionKey, EncryptionState, encryption_state_from_meta_bytes};
 use collections::{HashMap, HashSet};
 use crossbeam::atomic::AtomicCell;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
     ENCRYPTION_KEY, ENCRYPTION_META_KEY, FilePrepareType, LARGE_NUM_COLUMNAR_TABLES_IN_SHARD,
-    STORAGE_CLASS_KEY, ShardMeta,
+    STORAGE_CLASS_KEY, ShardMeta, encryption_state_from_shard_properties,
     metrics::ENGINE_DUPLICATED_CHANGE_SET_COUNTER,
     set_shard_property,
     table::InnerKey,
-    try_encryption_state_from_shard_properties,
     util::{PropertiesHelper, estimated_entries_by_table_count},
 };
 use kvproto::{
@@ -2624,30 +2621,27 @@ impl PreprocessRef<'_> {
                     "empty encryption meta should have been rejected at preprocess stage"
                 );
                 let keyspace_id = self.shard_meta().range.keyspace_id;
-                match try_current_data_key_from_encryption_meta_bytes(
+                let key_state = encryption_state_from_meta_bytes(
                     kv.get_encryption_key_manager(),
                     meta_bytes,
                     Some(keyspace_id),
-                ) {
-                    Ok(key_state) => {
-                        let data_key_id = key_state.data_key_id();
-                        *self.encryption_state = key_state;
-                        info!(
-                            "[CMEK] preprocess change set: encryption_key updated";
-                            "region" => tag,
-                            "seq" => entry.index,
-                            "data_key_id" => ?data_key_id,
-                        );
-                    }
-                    Err(e) => {
-                        warn!(
-                            "[CMEK] preprocess change set: failed to update encryption_key from encryption meta, keep previous";
-                            "region" => tag,
-                            "seq" => entry.index,
-                            "err" => ?e,
-                        );
-                    }
+                );
+                if let EncryptionState::Invalid { err } = &key_state {
+                    warn!(
+                        "[CMEK] preprocess change set: invalid encryption meta";
+                        "region" => tag,
+                        "seq" => entry.index,
+                        "err" => err,
+                    );
                 }
+                let data_key_id = key_state.data_key_id();
+                *self.encryption_state = key_state;
+                info!(
+                    "[CMEK] preprocess change set: encryption_key updated";
+                    "region" => tag,
+                    "seq" => entry.index,
+                    "data_key_id" => ?data_key_id,
+                );
             }
         }
         if cs.has_initial_flush() || cs.has_snapshot() || cs.has_restore_shard() {
@@ -2704,13 +2698,12 @@ impl PreprocessRef<'_> {
         if let Some(en) = ctx.kv() {
             let keyspace_id =
                 ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()).unwrap_or_default();
-            let encryption_state = try_encryption_state_from_shard_properties(
+            let encryption_state = encryption_state_from_shard_properties(
                 snap.get_properties(),
                 en.get_encryption_key_manager(),
                 &en.get_master_key(),
                 Some(keyspace_id),
-            )
-            .expect("failed to get key state from shard properties");
+            );
             self.set_encryption_state(encryption_state);
         }
 
@@ -2908,13 +2901,12 @@ impl PreprocessRef<'_> {
         // Update peer's encryption_key when split a whole keyspace with encryption
         // enabled.
         if let Some(en) = ctx.kv() {
-            let encryption_state = try_encryption_state_from_shard_properties(
+            let encryption_state = encryption_state_from_shard_properties(
                 &new_meta.get_properties_pb(),
                 en.get_encryption_key_manager(),
                 &en.get_master_key(),
                 Some(new_meta.range.keyspace_id),
-            )
-            .expect("failed to get key state from shard properties");
+            );
             self.set_encryption_state(encryption_state);
         }
         let region_id = self.region_id();
