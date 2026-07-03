@@ -1,16 +1,23 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{cell::RefCell, mem, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    mem,
+    sync::Arc,
+};
 
 use collections::HashMap;
 use kvproto::{metapb, pdpb::QueryKind};
 use lazy_static::lazy_static;
 use pd_client::BucketMeta;
-use prometheus::*;
+use prometheus::{local::LocalHistogram, *};
 use prometheus_static_metric::*;
 use raftstore::store::{ReadStats, util::build_key_range};
-use tikv_util::memory::MemoryQuota;
+use tikv_util::{
+    memory::MemoryQuota,
+    time::{Duration, Instant},
+};
 
 use crate::{
     server::metrics::{GcKeysCF, GcKeysDetail},
@@ -101,6 +108,13 @@ lazy_static! {
         "tikv_coprocessor_request_duration_seconds",
         "Bucketed histogram of coprocessor request duration",
         &["req"],
+        exponential_buckets(0.00001, 2.0, 26).unwrap()
+    )
+    .unwrap();
+    pub static ref COPR_KEYSPACE_REQ_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
+        "tikv_coprocessor_keyspace_request_duration_seconds",
+        "Bucketed histogram of coprocessor request duration by keyspace",
+        &["req", "keyspace_id"],
         exponential_buckets(0.00001, 2.0, 26).unwrap()
     )
     .unwrap();
@@ -225,6 +239,76 @@ lazy_static! {
         .unwrap();
     pub static ref MEM_LOCK_CHECK_HISTOGRAM_VEC_STATIC: MemLockCheckHistogramVec =
         auto_flush_from!(MEM_LOCK_CHECK_HISTOGRAM_VEC, MemLockCheckHistogramVec);
+}
+
+const COPR_KEYSPACE_REQ_DURATION_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+const COPR_KEYSPACE_REQ_DURATION_IDLE_DURATION: Duration = Duration::from_secs(600);
+
+struct LocalCoprKeyspaceReqDurationMetric {
+    duration: LocalHistogram,
+    last_updated_at: Instant,
+}
+
+impl LocalCoprKeyspaceReqDurationMetric {
+    fn new(req: &str, keyspace_id: &str) -> Self {
+        Self {
+            duration: COPR_KEYSPACE_REQ_HISTOGRAM_VEC
+                .with_label_values(&[req, keyspace_id])
+                .local(),
+            last_updated_at: Instant::now_coarse(),
+        }
+    }
+
+    fn observe(&mut self, duration_secs: f64) {
+        self.duration.observe(duration_secs);
+        self.last_updated_at = Instant::now_coarse();
+    }
+
+    fn flush(&self) {
+        self.duration.flush();
+    }
+}
+
+thread_local! {
+    static COPR_KEYSPACE_REQ_DURATION_METRICS_MAP: RefCell<HashMap<(ReqTag, u32), LocalCoprKeyspaceReqDurationMetric>> =
+        RefCell::new(HashMap::default());
+    static LAST_COPR_KEYSPACE_REQ_DURATION_FLUSH_TIME: Cell<Instant> = Cell::new(Instant::now_coarse());
+}
+
+/// Records coprocessor request duration and the per-keyspace breakdown.
+pub fn record_copr_req_duration(req: ReqTag, keyspace_id: u32, duration_secs: f64) {
+    COPR_REQ_HISTOGRAM_STATIC.get(req).observe(duration_secs);
+
+    let need_flush = LAST_COPR_KEYSPACE_REQ_DURATION_FLUSH_TIME.with(|last_flush_time| {
+        let now = Instant::now_coarse();
+        if now.saturating_duration_since(last_flush_time.get())
+            > COPR_KEYSPACE_REQ_DURATION_FLUSH_INTERVAL
+        {
+            last_flush_time.set(now);
+            true
+        } else {
+            false
+        }
+    });
+    COPR_KEYSPACE_REQ_DURATION_METRICS_MAP.with(|map| {
+        let mut map = map.borrow_mut();
+        let metrics = map
+            .entry((req, keyspace_id))
+            .or_insert_with_key(|(req, keyspace_id)| {
+                let keyspace_id = keyspace_id.to_string();
+                LocalCoprKeyspaceReqDurationMetric::new(req.get_str(), &keyspace_id)
+            });
+        metrics.observe(duration_secs);
+        if need_flush {
+            let now = Instant::now_coarse();
+            map.retain(|_, metrics| {
+                metrics.flush();
+                now.saturating_duration_since(metrics.last_updated_at)
+                    <= COPR_KEYSPACE_REQ_DURATION_IDLE_DURATION
+            });
+            map.shrink_to_fit();
+        }
+    });
 }
 
 make_static_metric! {

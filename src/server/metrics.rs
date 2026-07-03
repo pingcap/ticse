@@ -8,7 +8,11 @@ use std::{
 
 use collections::HashMap;
 use lazy_static::lazy_static;
-use prometheus::{exponential_buckets, local::LocalIntCounter, *};
+use prometheus::{
+    exponential_buckets,
+    local::{LocalHistogram, LocalIntCounter},
+    *,
+};
 use prometheus_static_metric::*;
 use tikv_util::time::Instant;
 
@@ -249,6 +253,13 @@ lazy_static! {
         exponential_buckets(5e-5, 2.0, 22).unwrap() // 50us ~ 104s
     )
     .unwrap();
+    pub static ref GRPC_KEYSPACE_MSG_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
+        "tikv_grpc_keyspace_msg_duration_seconds",
+        "Bucketed histogram of grpc server messages by keyspace",
+        &["type", "keyspace_id"],
+        exponential_buckets(5e-5, 2.0, 22).unwrap() // 50us ~ 104s
+    )
+    .unwrap();
     pub static ref GRPC_BATCH_COMMANDS_WAIT_HISTOGRAM: Histogram = register_histogram!(
         "tikv_grpc_batch_commands_wait_duration_seconds",
         "Bucketed histogram of grpc server batch commands waiting duration",
@@ -483,6 +494,89 @@ lazy_static! {
 lazy_static! {
     pub static ref RAFT_MESSAGE_DURATION: RaftMessageDurationVec =
         auto_flush_from!(RAFT_MESSAGE_DURATION_VEC, RaftMessageDurationVec);
+}
+
+const GRPC_KEYSPACE_MSG_DURATION_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+const GRPC_KEYSPACE_MSG_DURATION_IDLE_DURATION: Duration = Duration::from_secs(600);
+
+struct LocalGrpcKeyspaceMsgDurationMetric {
+    duration: LocalHistogram,
+    last_updated_at: Instant,
+}
+
+impl LocalGrpcKeyspaceMsgDurationMetric {
+    fn new(msg_type: &str, keyspace_id: &str) -> Self {
+        Self {
+            duration: GRPC_KEYSPACE_MSG_HISTOGRAM_VEC
+                .with_label_values(&[msg_type, keyspace_id])
+                .local(),
+            last_updated_at: Instant::now_coarse(),
+        }
+    }
+
+    fn observe(&mut self, duration_secs: f64) {
+        self.duration.observe(duration_secs);
+        self.last_updated_at = Instant::now_coarse();
+    }
+
+    fn flush(&self) {
+        self.duration.flush();
+    }
+}
+
+thread_local! {
+    static GRPC_KEYSPACE_MSG_DURATION_METRICS_MAP: RefCell<HashMap<(GrpcTypeKind, u32), LocalGrpcKeyspaceMsgDurationMetric>> =
+        RefCell::new(HashMap::default());
+    static LAST_GRPC_KEYSPACE_MSG_DURATION_FLUSH_TIME: Cell<Instant> = Cell::new(Instant::now_coarse());
+}
+
+fn record_grpc_keyspace_msg_duration(msg_type: GrpcTypeKind, keyspace_id: u32, duration_secs: f64) {
+    let need_flush = LAST_GRPC_KEYSPACE_MSG_DURATION_FLUSH_TIME.with(|last_flush_time| {
+        let now = Instant::now_coarse();
+        if now.saturating_duration_since(last_flush_time.get())
+            > GRPC_KEYSPACE_MSG_DURATION_FLUSH_INTERVAL
+        {
+            last_flush_time.set(now);
+            true
+        } else {
+            false
+        }
+    });
+    GRPC_KEYSPACE_MSG_DURATION_METRICS_MAP.with(|map| {
+        let mut map = map.borrow_mut();
+        let metrics =
+            map.entry((msg_type, keyspace_id))
+                .or_insert_with_key(|(msg_type, keyspace_id)| {
+                    let keyspace_id = keyspace_id.to_string();
+                    LocalGrpcKeyspaceMsgDurationMetric::new(msg_type.get_str(), &keyspace_id)
+                });
+        metrics.observe(duration_secs);
+        if need_flush {
+            let now = Instant::now_coarse();
+            map.retain(|_, metrics| {
+                metrics.flush();
+                now.saturating_duration_since(metrics.last_updated_at)
+                    <= GRPC_KEYSPACE_MSG_DURATION_IDLE_DURATION
+            });
+            map.shrink_to_fit();
+        }
+    });
+}
+
+/// Records gRPC message duration for requests with a kvrpc keyspace context.
+pub fn record_grpc_msg_duration(msg_type: GrpcTypeKind, keyspace_id: u32, duration_secs: f64) {
+    GRPC_MSG_HISTOGRAM_STATIC
+        .get(msg_type)
+        .observe(duration_secs);
+    record_grpc_keyspace_msg_duration(msg_type, keyspace_id, duration_secs);
+}
+
+/// Records gRPC message duration for requests that do not carry a kvrpc
+/// keyspace context.
+pub fn record_grpc_msg_duration_unknown(msg_type: GrpcTypeKind, duration_secs: f64) {
+    GRPC_MSG_HISTOGRAM_STATIC
+        .get(msg_type)
+        .observe(duration_secs);
 }
 
 make_auto_flush_static_metric! {

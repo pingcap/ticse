@@ -331,9 +331,11 @@ impl<E: Engine> Tracker<E> {
         }
 
         // req time
-        COPR_REQ_HISTOGRAM_STATIC
-            .get(self.req_tag)
-            .observe(time::duration_to_sec(self.req_lifetime));
+        record_copr_req_duration(
+            self.req_tag,
+            self.req_ctx.context.keyspace_id,
+            time::duration_to_sec(self.req_lifetime),
+        );
 
         // wait time
         COPR_REQ_WAIT_TIME_STATIC
