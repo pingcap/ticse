@@ -2108,7 +2108,12 @@ impl Peer {
                     }
                 }
                 None => {
-                    // Stale or irrelevant message — ignore.
+                    // Stale or irrelevant message. If this was an append that
+                    // was pending CAS confirmation, reset the pending flag so
+                    // maybe_commit can retry on the next tick.
+                    if msg.msg_type == MessageType::MsgAppend {
+                        self.raft_group.reject_witness_append(witness_id);
+                    }
                 }
             }
 
