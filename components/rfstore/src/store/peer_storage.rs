@@ -879,7 +879,7 @@ impl PeerStorage {
 
     pub(crate) fn get_encryption_state(&self) -> EncryptionState {
         let Some(meta) = self.shard_meta.as_ref() else {
-            return EncryptionState::None;
+            return EncryptionState::Disabled;
         };
         try_encryption_state_from_shard_properties(
             &meta.get_properties_pb(),

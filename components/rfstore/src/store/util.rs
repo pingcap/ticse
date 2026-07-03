@@ -235,7 +235,7 @@ pub fn parse_raft_cmd(
     encryption_key: Option<&EncryptionKey>,
     decryption_buf: &mut Vec<u8>,
 ) -> RaftCmdRequest {
-    let mut encryption_state = encryption_key.map_or(EncryptionState::None, |key| {
+    let mut encryption_state = encryption_key.map_or(EncryptionState::Disabled, |key| {
         EncryptionState::Ready(key.clone())
     });
     parse_raft_cmd_with_encryption_state(tag, entry, &mut encryption_state, decryption_buf)

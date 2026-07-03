@@ -448,7 +448,7 @@ impl Applier {
                 applied_index: 5,
                 applied_index_term: 1,
             },
-            encryption_state: EncryptionState::None,
+            encryption_state: EncryptionState::Disabled,
             decryption_buf: vec![],
             shard_pending_active: None,
             trace: ApplyMemoryTrace::default(),
@@ -510,7 +510,7 @@ impl Applier {
         let encryption_key = snap.get_encryption_key();
         let mut applier = Self::default(peer, region, apply_state);
         applier.encryption_state =
-            encryption_key.map_or(EncryptionState::None, EncryptionState::Ready);
+            encryption_key.map_or(EncryptionState::Disabled, EncryptionState::Ready);
         applier.snap = Some(snap);
         applier.term = RAFT_INIT_LOG_TERM;
         applier
@@ -537,7 +537,7 @@ impl Applier {
             region,
             apply_state,
             snap: None,
-            encryption_state: EncryptionState::None,
+            encryption_state: EncryptionState::Disabled,
             decryption_buf: vec![],
             shard_pending_active: None,
             trace: ApplyMemoryTrace::default(),
@@ -1116,7 +1116,7 @@ impl Applier {
                                             self.region.get_start_key(),
                                         ),
                                     )
-                                    .unwrap_or(EncryptionState::None);
+                                    .unwrap_or(EncryptionState::Disabled);
                                 info!(
                                     "{} exec custom log: encryption_key updated after sync",
                                     self.tag();
@@ -1580,7 +1580,7 @@ impl Applier {
             )
             .expect("failed to get key state from shard properties")
         } else {
-            EncryptionState::None
+            EncryptionState::Disabled
         };
         let mut resp = AdminResponse::default();
         if let Err(err) = ctx
@@ -3774,7 +3774,7 @@ pub mod test_util {
             &mut ctx,
             new_test_txn_file_ref(vec![11, 12]),
             9,
-            EncryptionState::None,
+            EncryptionState::Disabled,
         );
         let old_generation = applier.apply_generation;
 
@@ -3784,7 +3784,7 @@ pub mod test_util {
             apply_generation: old_generation + 1,
             apply_state: applier.apply_state,
             region: applier.region.clone(),
-            encryption_state: EncryptionState::None,
+            encryption_state: EncryptionState::Disabled,
         };
         applier.handle_registration(reg);
 
@@ -3792,7 +3792,7 @@ pub mod test_util {
             &mut ctx,
             new_test_txn_file_ref(vec![21, 22]),
             12,
-            EncryptionState::None,
+            EncryptionState::Disabled,
         );
         applier.handle_resume_txn_file(&mut ctx, 9, old_generation, new_test_txn_file(9));
 

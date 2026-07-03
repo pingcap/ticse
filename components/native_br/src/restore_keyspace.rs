@@ -3656,7 +3656,7 @@ impl PeerPreprocessor {
             pending_merge_state: merge_state,
             want_rollback_merge_peers: HashSet::default(),
             learner_skip_idx: 0,
-            encryption_state: EncryptionState::None,
+            encryption_state: EncryptionState::Disabled,
         }
     }
 

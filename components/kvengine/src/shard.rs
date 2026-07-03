@@ -2453,7 +2453,7 @@ impl Shard {
 
     pub fn set_encryption_key(&self, encryption_key: Option<EncryptionKey>) {
         *self.encryption_state.write().unwrap() =
-            encryption_key.map_or(EncryptionState::None, EncryptionState::Ready);
+            encryption_key.map_or(EncryptionState::Disabled, EncryptionState::Ready);
     }
 
     pub fn set_encryption_state(&self, key_state: EncryptionState) {
@@ -2694,7 +2694,7 @@ pub fn try_encryption_state_from_shard_properties(
         .map(|value| (EncryptionMethod::Metadata, value))
         .or_else(|| legacy_key.map(|value| (EncryptionMethod::Legacy, value)))
     else {
-        return Ok(EncryptionState::None);
+        return Ok(EncryptionState::Disabled);
     };
     encryption_key_manager.set_mode_if_unset(mode);
 

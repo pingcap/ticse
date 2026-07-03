@@ -255,7 +255,7 @@ pub struct EncryptionKey {
 ///
 /// `Ready` carries a key that can be used immediately. `Pending` only means the
 /// encryption metadata is registered; it must be resolved before encryption or
-/// decryption. `None` means encryption is disabled.
+/// decryption. `Disabled` means encryption is disabled.
 #[derive(Clone, Default)]
 pub enum EncryptionState {
     Ready(EncryptionKey),
@@ -265,7 +265,7 @@ pub enum EncryptionState {
         key_manager: Arc<EncryptionKeyManager>,
     },
     #[default]
-    None,
+    Disabled,
 }
 
 impl std::fmt::Debug for EncryptionState {
@@ -281,7 +281,7 @@ impl std::fmt::Debug for EncryptionState {
                 .field("keyspace_id", keyspace_id)
                 .field("data_key_id", data_key_id)
                 .finish(),
-            Self::None => f.write_str("no_encryption_key"),
+            Self::Disabled => f.write_str("encryption_disabled"),
         }
     }
 }
@@ -304,7 +304,7 @@ impl EncryptionState {
         match self {
             Self::Ready(key) => key.keyspace_id,
             Self::Pending { keyspace_id, .. } => Some(*keyspace_id),
-            Self::None => None,
+            Self::Disabled => None,
         }
     }
 
@@ -313,7 +313,7 @@ impl EncryptionState {
         match self {
             Self::Ready(key) => key.get_key_id().ok(),
             Self::Pending { data_key_id, .. } => Some(*data_key_id),
-            Self::None => None,
+            Self::Disabled => None,
         }
     }
 
@@ -322,7 +322,7 @@ impl EncryptionState {
         match self {
             Self::Ready(key) => !key.is_noop(),
             Self::Pending { .. } => true,
-            Self::None => false,
+            Self::Disabled => false,
         }
     }
 
@@ -333,7 +333,7 @@ impl EncryptionState {
             Self::Pending { data_key_id, .. } => {
                 Some(((ENCRYPTION_DATA_FORMAT as u32) << 24) | data_key_id)
             }
-            Self::None => None,
+            Self::Disabled => None,
         }
     }
 
@@ -348,7 +348,7 @@ impl EncryptionState {
             } => key_manager
                 .get_data_key_by_header(*keyspace_id, self.encryption_header().unwrap())
                 .map(|key| key.with_key_manager(key_manager.clone())),
-            Self::None => return Ok(None),
+            Self::Disabled => return Ok(None),
         };
         EncryptionKey::observe_key_result(&result);
         result.map(Some)
@@ -363,7 +363,7 @@ impl EncryptionState {
                 *self = Self::Ready(key.clone());
                 Ok(Some(key))
             }
-            Self::None => Ok(None),
+            Self::Disabled => Ok(None),
         }
     }
 
@@ -382,7 +382,7 @@ impl EncryptionState {
                 EncryptionKey::observe_key_result(&result);
                 result
             }
-            Self::None => Err(EncryptionKeyError::InvalidEncryptionState(
+            Self::Disabled => Err(EncryptionKeyError::InvalidEncryptionState(
                 "encryption key is missing".into(),
             )),
         }
@@ -493,19 +493,21 @@ impl EncryptionKey {
             return Ok(self.clone());
         }
         ENCRYPTION_KEY_SWITCH_COUNTER.inc();
-        let key_manager = self.key_manager.clone().ok_or_else(|| {
-            EncryptionKeyError::InvalidEncryptionState(
-                "encryption key manager is not attached to the encryption key".into(),
-            )
-        })?;
-        let keyspace_id = self.keyspace_id.ok_or_else(|| {
-            EncryptionKeyError::InvalidEncryptionState(
-                "keyspace id is not attached to the encryption key".into(),
-            )
-        })?;
-        let result = key_manager
-            .get_data_key_by_header(keyspace_id, encryption_header)
-            .map(|key| key.with_key_manager(key_manager));
+        let result = (|| {
+            let key_manager = self.key_manager.clone().ok_or_else(|| {
+                EncryptionKeyError::InvalidEncryptionState(
+                    "encryption key manager is not attached to the encryption key".into(),
+                )
+            })?;
+            let keyspace_id = self.keyspace_id.ok_or_else(|| {
+                EncryptionKeyError::InvalidEncryptionState(
+                    "keyspace id is not attached to the encryption key".into(),
+                )
+            })?;
+            key_manager
+                .get_data_key_by_header(keyspace_id, encryption_header)
+                .map(|key| key.with_key_manager(key_manager))
+        })();
         Self::observe_key_result(&result);
         result
     }
@@ -1116,7 +1118,7 @@ impl Drop for MasterKeyCore {
 
 use protobuf::Message;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RegisteredEncryptionKeyRef {
+struct EncryptionKeyRef {
     keyspace_id: u32,
     data_key_id: u32,
     unencrypted: bool,
@@ -1172,7 +1174,7 @@ pub struct EncryptionKeyManager {
     mode: Mutex<Option<EncryptionMethod>>,
 
     // shard_id -> (keyspace_id, data_key_id)
-    shard_to_current_key: DashMap<u64, RegisteredEncryptionKeyRef>,
+    shard_to_current_key: DashMap<u64, EncryptionKeyRef>,
 
     // keyspace_id -> number of active shards on this store
     keyspace_active_shard_counts: Arc<DashMap<u32, usize>>,
@@ -1345,7 +1347,7 @@ impl EncryptionKeyManager {
         }
         self.register_current_key_ref_for_shard_inner(
             shard_id,
-            RegisteredEncryptionKeyRef {
+            EncryptionKeyRef {
                 keyspace_id,
                 data_key_id: k.get_key_id()?,
                 unencrypted: k.get_type() == KEY_TYPE_UNENCRYPTED,
@@ -1362,7 +1364,7 @@ impl EncryptionKeyManager {
         let Some(keyspace_id) = key_state.keyspace_id() else {
             return Ok(());
         };
-        let registered_ref = RegisteredEncryptionKeyRef {
+        let registered_ref = EncryptionKeyRef {
             keyspace_id,
             data_key_id: key_state.data_key_id().ok_or_else(|| {
                 EncryptionKeyError::InvalidEncryptionState(
@@ -1377,7 +1379,7 @@ impl EncryptionKeyManager {
     fn register_current_key_ref_for_shard_inner(
         &self,
         shard_id: u64,
-        key_state: RegisteredEncryptionKeyRef,
+        key_state: EncryptionKeyRef,
     ) -> Result<()> {
         let keyspace_id = key_state.keyspace_id;
         match self
