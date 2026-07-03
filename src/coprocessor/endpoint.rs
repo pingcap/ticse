@@ -32,8 +32,9 @@ use kvengine::{
     SnapAccess,
 };
 use kvproto::{
-    coprocessor as coppb, errorpb, kvrpcpb, metapb,
+    coprocessor as coppb, errorpb, kvrpcpb,
     kvrpcpb::{ScanDetailV2, TimeDetail, TimeDetailV2},
+    metapb,
 };
 use online_config::ConfigManager;
 use overload_protector::{CopTaskStats, OverloadProtector};
@@ -73,8 +74,10 @@ use crate::{
         interceptors::*,
         metrics::*,
         remote_dispatcher::{
-            estimate_remote_dag_dispatch_extra_bytes, try_remote_dag_handler, RemoteContext,
-            RemoteRequest,
+            estimate_remote_dag_dispatch_extra_bytes, remote_cop_request_tag,
+            try_remote_dag_handler, FallbackAdmission, FallbackAdmissionFuture,
+            FallbackLocalAdmission, RemoteContext, RemoteRequest,
+            RemoteThenLocalFallbackDagHandler,
         },
         tracker::Tracker,
         Error, *,
@@ -819,39 +822,83 @@ impl<E: Engine> Endpoint<E> {
                     remote_ctx.as_ref(),
                     paging_size,
                 );
+                let fallback_read_limiter = self.read_limiter.clone();
+                let fallback_resource_publisher = self.resource_publisher.clone();
+                let (fallback_resource_enabled, fallback_resource_dry_run, fallback_resource_debug) =
+                    self.resource_controller
+                        .as_ref()
+                        .map(|controller| {
+                            (
+                                controller.get_enabled(),
+                                controller.get_dry_run(),
+                                controller.get_debug(),
+                            )
+                        })
+                        .unwrap_or_default();
                 builder = Box::new(move |snap, req_ctx| {
-                    if let Some(handler) = try_remote_dag_handler(
+                    let remote_handler = try_remote_dag_handler(
                         snap.get_kvengine_snap(),
                         &dag,
                         req_ctx,
                         remote_ctx,
                         paging_size,
-                    ) {
+                    );
+                    let remote_tag = snap
+                        .get_kvengine_snap()
+                        .map(|snap| remote_cop_request_tag(snap, req_ctx))
+                        .unwrap_or_else(|| "remote_dag".to_owned());
+
+                    let local_req_ctx = req_ctx.clone();
+                    let local_quota_limiter = quota_limiter.clone();
+                    let local_max_resp_size = max_resp_size;
+                    let local_paging_size = paging_size;
+                    let local_is_cache_enabled = req.get_is_cache_enabled();
+                    let local_batch_row_limit = batch_row_limit;
+                    let local_start_ts = start_ts;
+                    let local_builder = move || {
+                        let data_version = snap.ext().get_data_version();
+                        let store = CloudStore::new(
+                            snap,
+                            local_start_ts,
+                            local_req_ctx.bypass_locks.clone(),
+                            !local_req_ctx.context.get_not_fill_cache(),
+                        );
+                        dag::DagHandlerBuilder::new(
+                            dag,
+                            local_req_ctx.ranges.clone(),
+                            store,
+                            local_req_ctx.deadline,
+                            local_batch_row_limit,
+                            local_is_cache_enabled,
+                            local_paging_size,
+                            local_max_resp_size,
+                            local_quota_limiter,
+                        )
+                        .data_version(data_version)
+                        .build::<F>()
+                    };
+
+                    if let Some(handler) = remote_handler {
                         with_tls_tracker(|tracker| {
                             tracker.req_info.is_remote = true;
                         });
-                        return Ok(handler);
+                        let fallback_admission = Self::build_dag_fallback_admission(
+                            req_ctx,
+                            fallback_read_limiter.clone(),
+                            fallback_resource_publisher.clone(),
+                            fallback_resource_enabled,
+                            fallback_resource_dry_run,
+                            fallback_resource_debug,
+                        );
+                        return Ok(RemoteThenLocalFallbackDagHandler::new(
+                            handler,
+                            Box::new(local_builder),
+                            fallback_admission,
+                            remote_tag,
+                        )
+                        .into_boxed());
                     }
-                    let data_version = snap.ext().get_data_version();
-                    let store = CloudStore::new(
-                        snap,
-                        start_ts,
-                        req_ctx.bypass_locks.clone(),
-                        !req_ctx.context.get_not_fill_cache(),
-                    );
-                    dag::DagHandlerBuilder::new(
-                        dag,
-                        req_ctx.ranges.clone(),
-                        store,
-                        req_ctx.deadline,
-                        batch_row_limit,
-                        req.get_is_cache_enabled(),
-                        paging_size,
-                        max_resp_size,
-                        quota_limiter,
-                    )
-                    .data_version(data_version)
-                    .build::<F>()
+                    local_builder()
                 });
             }
             REQ_TYPE_ANALYZE => {
@@ -1000,6 +1047,59 @@ impl<E: Engine> Endpoint<E> {
         kv::snapshot(engine, snap_ctx).map_err(Error::from)
     }
 
+    fn build_dag_fallback_admission(
+        req_ctx: &ReqContext,
+        read_limiter: Option<ReadLimiter>,
+        resource_publisher: Option<Arc<dyn ResourcePublisher>>,
+        resource_enabled: bool,
+        resource_dry_run: bool,
+        resource_debug: bool,
+    ) -> Option<FallbackAdmission> {
+        if !resource_enabled {
+            return None;
+        }
+
+        let keyspace_read_limiter = read_limiter
+            .as_ref()
+            .and_then(|limiter| limiter.get_limiter(req_ctx.context.keyspace_id));
+        let req_ctx = req_ctx.clone();
+        Some(Box::new(move || {
+            Box::pin(async move {
+                let (handle, estimated_cpu_us_opt) =
+                    if let Some(read_limiter) = read_limiter.as_ref() {
+                        Self::allocate_dag_cpu_tokens(
+                            &req_ctx,
+                            read_limiter,
+                            keyspace_read_limiter.as_ref(),
+                            resource_dry_run,
+                            resource_debug,
+                            req_ctx.context.get_priority(),
+                        )
+                        .await?
+                    } else {
+                        (None, None)
+                    };
+
+                Ok(handle.map(|cpu_token_handle| FallbackLocalAdmission {
+                    cpu_token_handle,
+                    keyspace_id: req_ctx.context.keyspace_id,
+                    region_id: req_ctx.context.region_id,
+                    peer: req_ctx.context.peer.clone().into_option(),
+                    estimated_cpu_us: estimated_cpu_us_opt,
+                    is_low_priority_dag: read_limiter.as_ref().is_some_and(|limiter| {
+                        is_low_priority_dag_request(
+                            limiter,
+                            RequestType::CoprocessorDag,
+                            req_ctx.context.get_priority(),
+                        )
+                    }),
+                    resource_publisher,
+                    resource_debug,
+                }))
+            }) as FallbackAdmissionFuture
+        }))
+    }
+
     /// The real implementation of handling a unary request.
     ///
     /// It first retrieves a snapshot, then builds the `RequestHandler` over the
@@ -1138,7 +1238,6 @@ impl<E: Engine> Endpoint<E> {
             resource_publisher: resource_publisher.clone(),
             resource_debug,
         };
-
         let (cpu_time, deadline_res) = run_with_cpu_token_check(
             handle_request_future,
             semaphore.as_deref(),
@@ -1168,7 +1267,20 @@ impl<E: Engine> Endpoint<E> {
         let processed_size = storage_stats.processed_size;
         let processed_time = Duration::from_nanos(exec_summary.time_processed_ns as u64);
         tracker.collect_storage_statistics(storage_stats);
-        if tracker.req_ctx.lazy_remote_pattern.is_some() && !is_remote {
+        let final_is_remote = {
+            let mut final_is_remote = is_remote;
+            with_tls_tracker(|tracker| {
+                final_is_remote = tracker.req_info.is_remote;
+            });
+            final_is_remote
+        };
+        if is_remote && !final_is_remote {
+            Self::refund_remote_dispatch_precharge_if_local(
+                &request_memory_quota_guard,
+                remote_dispatch_precharge_bytes,
+            );
+        }
+        if tracker.req_ctx.lazy_remote_pattern.is_some() && !final_is_remote {
             COPR_REMOTE_LAZY_PROCESSED_SIZE_HISTOGRAM.observe(processed_size as f64);
             COPR_REMOTE_LAZY_PROCESSED_DURATION_HISTOGRAM.observe(processed_time.as_secs_f64());
         }
@@ -1197,7 +1309,7 @@ impl<E: Engine> Endpoint<E> {
         }
         resp.set_latest_buckets_version(buckets_version);
         if let Some(resource_publisher) = &resource_publisher
-            && !is_remote
+            && !final_is_remote
             && matches!(request_type, RequestType::CoprocessorDag)
             && processed_size > 0
         {
