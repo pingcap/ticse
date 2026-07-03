@@ -1435,6 +1435,12 @@ impl Peer {
             // `RAFT_INIT_LOG_INDEX`(5).
             if progress.matched < truncated_idx {
                 if let Some(p) = self.get_peer_from_cache(id) {
+                    // Witness peers are logical nodes with no physical raft
+                    // progress — their matched index is always 0. Skip them
+                    // so PD does not treat them as pending.
+                    if p.get_is_witness() {
+                        continue;
+                    }
                     pending_peers.push(p);
                     if !self
                         .peers_start_pending_time
