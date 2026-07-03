@@ -1058,14 +1058,14 @@ impl Engine {
                 cf, level, file_gc, ..
             }) => {
                 let label = if file_gc {
-                    let last_level = shard
+                    let bottommost_level = shard
                         .get_data()
                         .get_cf(cf as usize)
                         .levels
                         .last()
                         .unwrap()
                         .level;
-                    if level == last_level {
+                    if level == bottommost_level {
                         "l1_plus_file_gc_l3"
                     } else {
                         "l1_plus_file_gc"
@@ -2154,15 +2154,18 @@ impl Engine {
         let tag = shard.tag();
         let data = shard.get_data();
         let scf = data.get_cf(cf as usize);
-        let last_level = scf.levels.last().unwrap().level;
-        // A last-level pick rewrites in place: there is no lower level, so
+        let bottommost_level = scf.levels.last().unwrap().level;
+        // A bottommost-level pick rewrites in place: there is no lower level, so
         // the pick runs against an empty lower set and the request routes
         // the picked files through the bottom slot (see the encoding below).
-        let is_last_level = level == last_level;
-        if is_last_level && !file_gc {
-            // Size-driven priorities never target the last level; bail
+        let is_bottommost_level = level == bottommost_level;
+        if is_bottommost_level && !file_gc {
+            // Size-driven priorities never target the bottommost level; bail
             // instead of indexing past the level vector.
-            error!("{} skip size-driven L{} CF{} at last level", tag, level, cf);
+            error!(
+                "{} skip size-driven L{} CF{} at bottommost level",
+                tag, level, cf
+            );
             return None;
         }
         let upper_level = &scf.levels[level - 1];
@@ -2171,7 +2174,7 @@ impl Engine {
             return None;
         }
         let no_lower_tables: [sstable::SsTable; 0] = [];
-        let lower_tables: &[sstable::SsTable] = if is_last_level {
+        let lower_tables: &[sstable::SsTable] = if is_bottommost_level {
             &no_lower_tables
         } else {
             &scf.levels[level].tables
@@ -2213,7 +2216,7 @@ impl Engine {
         // Skip the expansion for the in-place pick: with no lower tables its
         // ratio test degenerates and would swallow the whole level. One
         // reclaimable candidate per trigger is enough — the tick re-triggers.
-        if !is_last_level {
+        if !is_bottommost_level {
             Self::expand_l1_plus_input(&mut pick, &upper_level_candidates, lower_tables, file_gc);
         }
         let L1PlusInputPick {
@@ -2233,13 +2236,13 @@ impl Engine {
             .iter()
             .map(|t| t.id())
             .collect();
-        // A file-level GC pick above `last_level - 1` takes the
+        // A file-level GC pick above `bottommost_level - 1` takes the
         // metadata-only move-down: the moved file stays inside the tick's
         // scan range and is re-picked one level lower on the next trigger.
-        // From `last_level - 1` down, move-down would only defer the drop
-        // to a later last-level in-place rewrite, so rewrite right away to
+        // From `bottommost_level - 1` down, move-down would only defer the drop
+        // to a later bottommost-level in-place rewrite, so rewrite right away to
         // drop the reclaimable data in one pass.
-        let move_down_allowed = level + 1 < last_level;
+        let move_down_allowed = level + 1 < bottommost_level;
         if lower_level_table_ids.is_empty()
             && cf as usize == WRITE_CF
             && (!file_gc || move_down_allowed)
@@ -2283,11 +2286,11 @@ impl Engine {
         );
         // The in-place rewrite reuses the plain L1Plus wire format: an empty
         // upper set merged with the picked files in the bottom slot makes
-        // the compactor write the output back to the last level
+        // the compactor write the output back to the bottommost level
         // (`level - 1 + 1`) and the apply path delete the inputs from it —
         // no compactor, apply, or meta changes, and older remote compactors
         // handle the request as-is.
-        let (req_level, req_upper_ids, req_lower_ids) = if is_last_level {
+        let (req_level, req_upper_ids, req_lower_ids) = if is_bottommost_level {
             (level - 1, vec![], upper_level_table_ids)
         } else {
             (level, upper_level_table_ids, lower_level_table_ids)
@@ -2310,7 +2313,7 @@ impl Engine {
             "num_ids" => req.file_ids.len(),
             "input_size" => upper_size + lower_size,
             "trigger" => trigger_kind,
-            "in_place" => is_last_level,
+            "in_place" => is_bottommost_level,
         );
         Some(self.comp_client.compact(req).await)
     }

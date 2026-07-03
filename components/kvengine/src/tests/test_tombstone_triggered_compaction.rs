@@ -41,7 +41,7 @@ fn new_engine_with_ratio(ratio: f64) -> TestEngine {
     let (engine, _) =
         new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
             opts.set_file_gc_compaction_ratio(ratio);
-            // Exercise the full file-GC behavior including the last-level (L3)
+            // Exercise the full file-GC behavior including the bottommost-level (L3)
             // in-place rewrite. Production defaults this off for rolling-upgrade
             // safety; the gate itself is covered by the dedicated L3-gate tests.
             opts.set_file_gc_compaction_allow_l3(true);
@@ -454,7 +454,7 @@ fn test_tombstone_candidate_level_overlap_bloat_skip() {
 fn test_tombstone_candidate_level_prefers_deepest_level() {
     let engine = new_engine_with_ratio(0.3);
     // Candidates at L1 (100%), L2 (100%), and L3 (50%): deepest-first
-    // scanning picks the last level even with the lowest ratio, so files
+    // scanning picks the bottommost level even with the lowest ratio, so files
     // closest to the final dropping rewrite are cleared first.
     let tombstone_candidate_l1 = build_sst_with_tombs(&engine, 140, 0, 200, 50, 1);
     let tombstone_candidate_l2 = build_sst_with_tombs(&engine, 141, 500, 700, 50, 1);
@@ -511,7 +511,7 @@ fn test_tombstone_candidate_level_finds_l1_candidate() {
 fn test_tombstone_candidate_level_hits_last_level() {
     let engine = new_engine_with_ratio(0.3);
     let shard = engine.get_shard(1).unwrap();
-    let last_level = shard
+    let bottommost_level = shard
         .get_data()
         .get_cf(WRITE_CF)
         .levels
@@ -522,14 +522,17 @@ fn test_tombstone_candidate_level_hits_last_level() {
     install_layout(
         &engine,
         vec![],
-        vec![(last_level, vec![tombstone_candidate])],
+        vec![(bottommost_level, vec![tombstone_candidate])],
     );
     let (level, tombs_ratio) = engine
         .get_shard(1)
         .unwrap()
         .find_file_gc_candidate_level(100)
-        .expect("expected last-level tombstone hit");
-    assert_eq!(level, last_level, "last level rewrites in place");
+        .expect("expected bottommost-level tombstone hit");
+    assert_eq!(
+        level, bottommost_level,
+        "bottommost level rewrites in place"
+    );
     assert!(tombs_ratio >= 0.3);
 }
 
@@ -537,7 +540,7 @@ fn test_tombstone_candidate_level_hits_last_level() {
 fn test_tombstone_candidate_level_last_level_still_gated_by_max_ts() {
     let engine = new_engine_with_ratio(0.3);
     // The in-place rewrite drops tombstones outright, so the gc gate must
-    // hold at the last level too: max_ts=200 > gc_safe_point=100.
+    // hold at the bottommost level too: max_ts=200 > gc_safe_point=100.
     let tombstone_candidate = build_sst_with_tombs(&engine, 137, 0, 200, 200, 2);
     install_layout(&engine, vec![], vec![(3, vec![tombstone_candidate])]);
     assert!(
@@ -887,12 +890,12 @@ fn test_compact_dispatch_tombstone_l1_plus_lower_empty_skips_move_down() {
 #[test]
 fn test_compact_dispatch_tombstone_last_level_rewrites_in_place() {
     let engine = new_engine_with_ratio(0.3);
-    // An all-tombstone, gc-able candidate already at the last level. There is
+    // An all-tombstone, gc-able candidate already at the bottommost level. There is
     // no level below it, so the trigger rewrites it in place: the request is
-    // encoded as a plain L1Plus at `last_level - 1` with an empty upper slot
+    // encoded as a plain L1Plus at `bottommost_level - 1` with an empty upper slot
     // and the candidate in the bottom slot, so the output lands back at the
-    // last level and the rewrite drops every tombstone.
-    let last_level = engine
+    // bottommost level and the rewrite drops every tombstone.
+    let bottommost_level = engine
         .get_shard(1)
         .unwrap()
         .get_data()
@@ -905,23 +908,24 @@ fn test_compact_dispatch_tombstone_last_level_rewrites_in_place() {
     let shard = install_layout(
         &engine,
         vec![],
-        vec![(last_level, vec![tombstone_candidate])],
+        vec![(bottommost_level, vec![tombstone_candidate])],
     );
     set_gc_safe_point(&engine, 100);
     let (level, tombs_ratio) = shard
         .find_file_gc_candidate_level(100)
-        .expect("expected last-level tombstone hit");
-    assert_eq!(level, last_level);
+        .expect("expected bottommost-level tombstone hit");
+    assert_eq!(level, bottommost_level);
     assert!(shard.try_set_file_gc_triggered_l1_plus_priority(level, tombs_ratio));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
         .expect("compaction succeeded");
     let comp = cs.get_compaction();
     // In-place encoding: empty upper (top) slot, candidate in the bottom slot,
-    // routed at last_level - 1 so the output writes back to the last level.
+    // routed at bottommost_level - 1 so the output writes back to the bottommost
+    // level.
     assert!(comp.get_top_deletes().is_empty());
     assert!(comp.get_bottom_deletes().contains(&701));
-    assert_eq!(comp.get_level() as usize, last_level - 1);
+    assert_eq!(comp.get_level() as usize, bottommost_level - 1);
     // Every entry was a gc-able tombstone, so the in-place rewrite drops them
     // all and produces no output table.
     assert!(comp.get_table_creates().is_empty());
@@ -1114,7 +1118,7 @@ fn test_compact_dispatch_size_driven_l0_moves_down_movable_split_l0() {
 #[test]
 fn test_compact_dispatch_tombstone_l1_moves_down_when_l2_empty() {
     let engine = new_engine_with_ratio(0.3);
-    // An L1 candidate with empty L2: above last_level-1 the tombstone-driven
+    // An L1 candidate with empty L2: above bottommost_level-1 the tombstone-driven
     // trigger takes the metadata-only move-down so the next tick re-picks
     // the file at L2 for the final dropping rewrite.
     let tombstone_candidate = build_sst_with_tombs(&engine, 601, 0, 200, 50, 2);
@@ -1556,21 +1560,21 @@ fn test_compact_dispatch_tombstone_l1_plus_skips_overlap_bloat_at_pick() {
 }
 
 // ---------------------------------------------------------------------------
-// Dispatch: last-level in-place rewrite
+// Dispatch: bottommost-level in-place rewrite
 // ---------------------------------------------------------------------------
 
 #[test]
 fn test_compact_dispatch_tombstone_last_level_inplace_rewrites_candidate() {
     let engine = new_engine_with_ratio(0.3);
-    // 50% tombstone candidate at the last level: the rewrite reuses the L1Plus
-    // wire format with the candidate in the bottom slot so the output lands back
-    // at L3 and older remote compactors handle the request as-is.
+    // 50% tombstone candidate at the bottommost level: the rewrite reuses the
+    // L1Plus wire format with the candidate in the bottom slot so the output
+    // lands back at L3 and older remote compactors handle the request as-is.
     let tombstone_candidate = build_sst_with_tombs(&engine, 701, 0, 200, 50, 2);
     let shard = install_layout(&engine, vec![], vec![(3, vec![tombstone_candidate])]);
     set_gc_safe_point(&engine, 100);
     let (level, tombs_ratio) = shard
         .find_file_gc_candidate_level(100)
-        .expect("expected last-level hit");
+        .expect("expected bottommost-level hit");
     assert_eq!(level, 3);
     assert!(shard.try_set_file_gc_triggered_l1_plus_priority(level, tombs_ratio));
     let cs = run_compact(&engine, &shard)
@@ -1578,11 +1582,12 @@ fn test_compact_dispatch_tombstone_last_level_inplace_rewrites_candidate() {
         .expect("compaction succeeded");
     let comp = cs.get_compaction();
     // In-place encoding: empty upper slot, candidate in the bottom slot, level
-    // encoded as last_level - 1 so the output level is the last level again.
+    // encoded as bottommost_level - 1 so the output level is the bottommost level
+    // again.
     assert_eq!(comp.get_level(), 2);
     assert!(comp.get_top_deletes().is_empty());
     assert!(comp.get_bottom_deletes().contains(&701));
-    // Rewritten, not moved down: fresh output files stay at the last level.
+    // Rewritten, not moved down: fresh output files stay at the bottommost level.
     assert!(!comp.get_table_creates().is_empty());
     for t in comp.get_table_creates() {
         assert_eq!(t.get_level(), 3);
@@ -1593,14 +1598,14 @@ fn test_compact_dispatch_tombstone_last_level_inplace_rewrites_candidate() {
 #[test]
 fn test_compact_dispatch_tombstone_last_level_inplace_drops_all_tombstones() {
     let engine = new_engine_with_ratio(0.3);
-    // All-tombstone last-level file: with nothing below the last level the
-    // rewrite drops every record and produces no output at all.
+    // All-tombstone bottommost-level file: with nothing below the bottommost level
+    // the rewrite drops every record and produces no output at all.
     let tombstone_candidate = build_sst_with_tombs(&engine, 711, 0, 200, 50, 1);
     let shard = install_layout(&engine, vec![], vec![(3, vec![tombstone_candidate])]);
     set_gc_safe_point(&engine, 100);
     let (level, tombs_ratio) = shard
         .find_file_gc_candidate_level(100)
-        .expect("expected last-level hit");
+        .expect("expected bottommost-level hit");
     assert_eq!(level, 3);
     assert!(tombs_ratio > 0.9);
     assert!(shard.try_set_file_gc_triggered_l1_plus_priority(level, tombs_ratio));
@@ -1642,16 +1647,16 @@ fn test_is_move_down_without_empty_guard_panics_on_full_drop() {
 
 #[test]
 fn test_l3_gate_blocks_the_full_drop_change_set() {
-    // With L3 enabled the last-level full drop produces the empty/empty change
-    // set that test_is_move_down_without_empty_guard_panics_on_full_drop shows
-    // crashes an un-upgraded peer.
+    // With L3 enabled the bottommost-level full drop produces the empty/empty
+    // change set that test_is_move_down_without_empty_guard_panics_on_full_drop
+    // shows crashes an un-upgraded peer.
     let engine = new_engine_with_ratio(0.3);
     let all_tombstones = build_sst_with_tombs(&engine, 811, 0, 200, 50, 1);
     let shard = install_layout(&engine, vec![], vec![(3, vec![all_tombstones])]);
     set_gc_safe_point(&engine, 100);
     let (level, ratio) = shard
         .find_file_gc_candidate_level(100)
-        .expect("L3 enabled: last-level candidate is found");
+        .expect("L3 enabled: bottommost-level candidate is found");
     assert_eq!(level, 3);
     assert!(shard.try_set_file_gc_triggered_l1_plus_priority(level, ratio));
     let cs = run_compact(&engine, &shard)
@@ -1662,7 +1667,7 @@ fn test_l3_gate_blocks_the_full_drop_change_set() {
     assert!(comp.get_table_creates().is_empty());
 
     // With L3 gated off (production default) the finder never selects the
-    // last-level candidate, so the producer never emits that change set.
+    // bottommost-level candidate, so the producer never emits that change set.
     let (engine_off, _) =
         new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
             opts.set_file_gc_compaction_ratio(0.3);
@@ -1672,14 +1677,14 @@ fn test_l3_gate_blocks_the_full_drop_change_set() {
     set_gc_safe_point(&engine_off, 100);
     assert!(
         shard_off.find_file_gc_candidate_level(100).is_none(),
-        "L3 gate off: the last-level full-drop candidate must not be selected"
+        "L3 gate off: the bottommost-level full-drop candidate must not be selected"
     );
 }
 
 #[test]
 fn test_compact_dispatch_tombstone_last_level_single_candidate_no_expansion() {
     let engine = new_engine_with_ratio(0.3);
-    // Two disjoint candidates at the last level: the in-place pick takes
+    // Two disjoint candidates at the bottommost level: the in-place pick takes
     // only the highest-ratio one; the other file waits for the next tick.
     let picked = build_sst_with_tombs(&engine, 721, 0, 200, 50, 1); // 100%
     let waiting = build_sst_with_tombs(&engine, 722, 1000, 1200, 50, 2); // 50%
@@ -1700,7 +1705,7 @@ fn test_compact_dispatch_tombstone_last_level_single_candidate_no_expansion() {
 #[test]
 fn test_compact_dispatch_size_driven_at_last_level_bails() {
     let engine = new_engine_with_ratio(0.3);
-    // Size-driven priorities never legitimately target the last level; a
+    // Size-driven priorities never legitimately target the bottommost level; a
     // stale or hand-crafted one must bail instead of panicking on a missing
     // lower level.
     let tbl = build_sst_with_tombs(&engine, 771, 0, 200, 50, 0);
@@ -2268,19 +2273,19 @@ fn test_file_gc_hint_matches_finder_for_l2_old_version_file() {
 
 #[test]
 fn test_file_gc_hint_mirrors_allow_l3_gate() {
-    // A reclaimable file only at the last level. The hint must mirror the
+    // A reclaimable file only at the bottommost level. The hint must mirror the
     // finder's allow_l3 gate: counted when L3 is on, ignored when L3 is gated
     // off (production default), so an idle shard is not woken for a scan the
     // finder would always reject.
 
-    // L3 enabled: the last-level file sets the hint, and the finder picks it.
+    // L3 enabled: the bottommost-level file sets the hint, and the finder picks it.
     let engine_on = new_engine_with_ratio(0.3);
     let on_file = build_sst_with_tombs(&engine_on, 813, 0, 200, 60, 1);
     let shard_on = install_layout(&engine_on, vec![], vec![(3, vec![on_file])]);
     assert_eq!(shard_on.file_gc_candidate_min_max_ts(), 60);
     assert!(shard_on.find_file_gc_candidate_level(100).is_some());
 
-    // L3 gated off: the lv2+ counter still routes the scan to the last level,
+    // L3 gated off: the lv2+ counter still routes the scan to the bottommost level,
     // but the allow_l3 gate now excludes it, so the hint parks at u64::MAX and
     // the finder agrees there is nothing to do.
     let (engine_off, _) =
@@ -2310,7 +2315,7 @@ fn test_file_gc_hint_excludes_overlap_gated_l0() {
 #[test]
 fn test_file_gc_overlap_gated_files_do_not_bury_later_candidates() {
     // A (ts=10) and C (ts=30) are overlap-gated at L1; B (ts=20) and D (ts=40)
-    // are eligible at the last level. The hint must skip A/C and track the
+    // are eligible at the bottommost level. The hint must skip A/C and track the
     // earliest eligible file, so B then D each trigger as the safe point
     // advances. The pre-fix ratio-only hint took A's ts=10, scanned empty, and
     // parked at u64::MAX, burying both B and D.
@@ -2330,7 +2335,7 @@ fn test_file_gc_overlap_gated_files_do_not_bury_later_candidates() {
     assert_eq!(shard.file_gc_candidate_min_max_ts(), 20);
     assert!(shard.find_file_gc_candidate_level(10).is_none());
 
-    // First trigger: B reclaimed at the last level.
+    // First trigger: B reclaimed at the bottommost level.
     let (level, ratio) = shard
         .find_file_gc_candidate_level(20)
         .expect("B must be the first candidate");
@@ -2676,16 +2681,16 @@ fn test_file_gc_ratio_counts_tombstones_and_old_versions() {
 }
 
 // ---------------------------------------------------------------------------
-// Old-version last-level in-place rewrite
+// Old-version bottommost-level in-place rewrite
 // ---------------------------------------------------------------------------
 
-// A last-level file whose keys each carry an old plus a new version: the
+// A bottommost-level file whose keys each carry an old plus a new version: the
 // in-place rewrite drops the old versions but keeps the latest, so it still
 // produces output (unlike an all-tombstone drop that produces nothing).
 #[test]
 fn test_compact_dispatch_old_version_last_level_inplace_keeps_latest() {
     let engine = new_engine_with_ratio(0.3);
-    let last_level = engine
+    let bottommost_level = engine
         .get_shard(1)
         .unwrap()
         .get_data()
@@ -2695,20 +2700,20 @@ fn test_compact_dispatch_old_version_last_level_inplace_keeps_latest() {
         .unwrap()
         .level;
     let candidate = build_sst_with_old_versions(&engine, 8151, 0, 200, 50);
-    let shard = install_layout(&engine, vec![], vec![(last_level, vec![candidate])]);
+    let shard = install_layout(&engine, vec![], vec![(bottommost_level, vec![candidate])]);
     set_gc_safe_point(&engine, 100);
     let (level, ratio) = shard
         .find_file_gc_candidate_level(100)
-        .expect("old-version last-level hit");
-    assert_eq!(level, last_level);
+        .expect("old-version bottommost-level hit");
+    assert_eq!(level, bottommost_level);
     assert!(shard.try_set_file_gc_triggered_l1_plus_priority(level, ratio));
     let cs = run_compact(&engine, &shard)
         .expect("compaction picked")
         .expect("compaction succeeded");
     let comp = cs.get_compaction();
     // In-place encoding: empty upper slot, candidate in the bottom slot at
-    // last_level - 1 so the output writes back to the last level.
-    assert_eq!(comp.get_level() as usize, last_level - 1);
+    // bottommost_level - 1 so the output writes back to the bottommost level.
+    assert_eq!(comp.get_level() as usize, bottommost_level - 1);
     assert!(comp.get_top_deletes().is_empty());
     assert!(comp.get_bottom_deletes().contains(&8151));
     // The latest versions survive, so the rewrite produces output.
@@ -2758,8 +2763,8 @@ fn test_online_lowering_ratio_enables_finder_candidate() {
     );
 }
 
-// Flipping `allow_l3` on through the real dispatch path exposes a last-level
-// candidate the production default (off) keeps gated.
+// Flipping `allow_l3` on through the real dispatch path exposes a
+// bottommost-level candidate the production default (off) keeps gated.
 #[test]
 fn test_online_enabling_allow_l3_exposes_last_level_candidate() {
     let (engine, _) =
@@ -2767,7 +2772,7 @@ fn test_online_enabling_allow_l3_exposes_last_level_candidate() {
             opts.set_file_gc_compaction_ratio(0.3);
             opts.set_file_gc_compaction_allow_l3(false);
         });
-    let last_level = engine
+    let bottommost_level = engine
         .get_shard(1)
         .unwrap()
         .get_data()
@@ -2777,9 +2782,9 @@ fn test_online_enabling_allow_l3_exposes_last_level_candidate() {
         .unwrap()
         .level;
     let candidate = build_sst_with_tombs(&engine, 8181, 0, 200, 50, 2);
-    let shard = install_layout(&engine, vec![], vec![(last_level, vec![candidate])]);
+    let shard = install_layout(&engine, vec![], vec![(bottommost_level, vec![candidate])]);
     set_gc_safe_point(&engine, 100);
-    // allow_l3 off: the last-level candidate is gated.
+    // allow_l3 off: the bottommost-level candidate is gated.
     assert!(shard.find_file_gc_candidate_level(100).is_none());
     let cfg = Config {
         file_gc_compaction_ratio: 0.3,
@@ -2799,7 +2804,7 @@ fn test_online_enabling_allow_l3_exposes_last_level_candidate() {
     assert!(engine.opts.file_gc_compaction_allow_l3());
     assert_eq!(
         shard.find_file_gc_candidate_level(100).map(|(l, _)| l),
-        Some(last_level)
+        Some(bottommost_level)
     );
 }
 

@@ -2130,7 +2130,7 @@ impl Shard {
     /// row-store this shard-aggregate major chiefly acts as the fallback for
     /// what file-level GC leaves behind: a file whose lower-level overlap
     /// exceeds `file_gc_compaction_max_overlap_ratio` (skipped to bound
-    /// write amplification), and last-level data while
+    /// write amplification), and bottommost-level data while
     /// `file_gc_compaction_allow_l3` is off (usually only during a rolling
     /// upgrade). Blob bytes, which file-level GC never reclaims, are also
     /// freed by any major, but their trigger lives in
@@ -2230,25 +2230,25 @@ impl Shard {
     }
 
     /// The reclaim ratio of an L1+ WRITE_CF file at `level` if it is a static
-    /// file-GC candidate: ratio passes and, above the last level, its
+    /// file-GC candidate: ratio passes and, above the bottommost level, its
     /// lower-level overlap stays within the limit. Maturity
-    /// (`max_ts <= gc_safe_point`) and the last-level allow_l3 gate are the
-    /// caller's. `find_file_gc_candidate_level` and the wakeup hint share this
-    /// so their per-file gates cannot drift.
+    /// (`max_ts <= gc_safe_point`) and the bottommost-level allow_l3 gate are
+    /// the caller's. `find_file_gc_candidate_level` and the wakeup hint
+    /// share this so their per-file gates cannot drift.
     fn evaluate_file_gc_l1plus_ratio(
         &self,
         scf: &ShardCf,
         tbl: &SsTable,
         level: usize,
-        last_level: usize,
+        bottommost_level: usize,
     ) -> Option<f64> {
         let ratio = file_gc_ratio(tbl)?;
         if ratio < self.opt.file_gc_compaction_ratio() {
             return None;
         }
-        // The last level rewrites in place with no lower-level input, so the
+        // The bottommost level rewrites in place with no lower-level input, so the
         // overlap-bloat gate only applies above it.
-        if level < last_level {
+        if level < bottommost_level {
             let lower = scf.get_level(level + 1);
             if !self.file_gc_overlap_within_limit(tbl.data_bound(), tbl.size(), &lower.tables) {
                 return None;
@@ -2281,27 +2281,32 @@ impl Shard {
         Some(ratio)
     }
 
-    /// Find a file-level GC candidate SST in WRITE_CF levels `1..=last_level`,
-    /// deepest level first. Returns `(level, max_ratio)`, or `None` on no hit.
-    /// File-level gates: `max_ts <= gc_safe_point`, ratio
-    /// `>= file_gc_compaction_ratio`, and above the last level overlap
-    /// `<= file_gc_compaction_max_overlap_ratio` of its size.
+    /// Find a file-level GC candidate SST in WRITE_CF levels
+    /// `1..=bottommost_level`, deepest level first. Returns `(level,
+    /// max_ratio)`, or `None` on no hit. File-level gates: `max_ts <=
+    /// gc_safe_point`, ratio `>= file_gc_compaction_ratio`, and above the
+    /// bottommost level overlap `<= file_gc_compaction_max_overlap_ratio`
+    /// of its size.
     pub fn find_file_gc_candidate_level(&self, gc_safe_point: u64) -> Option<(usize, f64)> {
         let data = self.get_data();
         let scf = data.get_cf(WRITE_CF);
-        let last_level = scf.levels.last()?.level;
+        let bottommost_level = scf.levels.last()?.level;
         // The lv2+ counters do not cover L1, so a zero combined counter only
         // narrows the scan to L1 instead of skipping the tick.
         let lv2plus_counter = self.lv2plus_tombs.load(Ordering::Relaxed)
             + self.lv2plus_old_entries.load(Ordering::Relaxed);
-        let deepest_scan_level = if lv2plus_counter == 0 { 1 } else { last_level };
+        let deepest_scan_level = if lv2plus_counter == 0 {
+            1
+        } else {
+            bottommost_level
+        };
         // Deeper levels rarely trigger size-driven compaction, so reclaimable
         // data piles up there; scan deepest first.
         for target_level in (1..=deepest_scan_level).rev() {
-            // A last-level full drop emits an empty change set; peers whose
+            // A bottommost-level full drop emits an empty change set; peers whose
             // is_move_down lacks the empty-top_deletes guard panic on it. Gate
             // the whole L3 path until the cluster is fully upgraded.
-            if target_level == last_level && !self.opt.file_gc_compaction_allow_l3() {
+            if target_level == bottommost_level && !self.opt.file_gc_compaction_allow_l3() {
                 continue;
             }
             let lh = scf.get_level(target_level);
@@ -2312,7 +2317,7 @@ impl Shard {
                     continue;
                 }
                 let Some(ratio) =
-                    self.evaluate_file_gc_l1plus_ratio(scf, tbl, target_level, last_level)
+                    self.evaluate_file_gc_l1plus_ratio(scf, tbl, target_level, bottommost_level)
                 else {
                     continue;
                 };
@@ -2408,15 +2413,15 @@ impl Shard {
         let ratio_threshold = self.opt.file_gc_compaction_ratio();
         let data = self.get_data();
         let scf = data.get_cf(WRITE_CF);
-        let Some(last_level) = scf.levels.last().map(|lh| lh.level) else {
+        let Some(bottommost_level) = scf.levels.last().map(|lh| lh.level) else {
             // WRITE_CF always has CF_LEVELS levels; this only guards a
             // level-less shard, where the L0 path's get_level(1) would panic.
             return;
         };
-        // L1..=last_level. The last level rewrites in place (no overlap gate);
-        // the diagnostic walks it even when allow_l3 is off, since deep levels
-        // are where obsolete data piles up.
-        for level in 1..=last_level {
+        // L1..=bottommost_level. The bottommost level rewrites in place (no overlap
+        // gate); the diagnostic walks it even when allow_l3 is off, since deep
+        // levels are where obsolete data piles up.
+        for level in 1..=bottommost_level {
             let lh = scf.get_level(level);
             for tbl in lh.tables.iter() {
                 if tbl.tombs == 0 && tbl.old_entries == 0 {
@@ -2428,7 +2433,7 @@ impl Shard {
                 buckets.size[size_bucket(tbl.old_data_size())] += 1;
                 buckets.ratio[ratio_bucket(ratio)] += 1;
                 if ratio >= ratio_threshold {
-                    let overlap = if level < last_level {
+                    let overlap = if level < bottommost_level {
                         let lower_level = scf.get_level(level + 1);
                         file_gc_overlap_ratio(tbl.data_bound(), tbl.size(), &lower_level.tables)
                     } else {
@@ -2518,22 +2523,26 @@ impl Shard {
         let mut min_max_ts = u64::MAX;
 
         let scf = data.get_cf(WRITE_CF);
-        if let Some(last_level) = scf.levels.last().map(|lh| lh.level) {
+        if let Some(bottommost_level) = scf.levels.last().map(|lh| lh.level) {
             // Mirror find_file_gc_candidate_level's narrowing: scan L2+ only
             // when the lv2+ counters show reclaimable data there.
             let lv2plus_counter = self.lv2plus_tombs.load(Ordering::Relaxed)
                 + self.lv2plus_old_entries.load(Ordering::Relaxed);
-            let deepest_scan_level = if lv2plus_counter == 0 { 1 } else { last_level };
+            let deepest_scan_level = if lv2plus_counter == 0 {
+                1
+            } else {
+                bottommost_level
+            };
             for target_level in 1..=deepest_scan_level {
-                // Mirror `find_file_gc_candidate_level`'s last-level allow_l3
-                // gate so a shard with only last-level data is not woken for an
+                // Mirror `find_file_gc_candidate_level`'s bottommost-level allow_l3
+                // gate so a shard with only bottommost-level data is not woken for an
                 // always-empty scan.
-                if target_level == last_level && !self.opt.file_gc_compaction_allow_l3() {
+                if target_level == bottommost_level && !self.opt.file_gc_compaction_allow_l3() {
                     continue;
                 }
                 for tbl in scf.get_level(target_level).tables.iter() {
                     if self
-                        .evaluate_file_gc_l1plus_ratio(scf, tbl, target_level, last_level)
+                        .evaluate_file_gc_l1plus_ratio(scf, tbl, target_level, bottommost_level)
                         .is_some()
                     {
                         min_max_ts = min_max_ts.min(tbl.max_ts);
