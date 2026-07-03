@@ -16,7 +16,7 @@ use std::{
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::Bytes;
 use cloud_encryption::{
-    EncryptionKey, EncryptionKeyManager, KeyspaceEncryptionConfig, MasterKey,
+    EncryptionKey, EncryptionKeyManager, EncryptionKeyRef, KeyspaceEncryptionConfig, MasterKey,
     master_key_encryption_context,
 };
 use cloud_server::{RestoreShardResponse, TikvServer};
@@ -31,7 +31,7 @@ use kvengine::{
     ENCRYPTION_KEY, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, IdAllocator, IdVer,
     LoadTableFilterFn, PrepareOpts, ShardMeta, ShardRange, ShardStats, ShardTag,
     dfs::{self, Dfs, FileType},
-    encryption_key_from_shard_properties,
+    encryption_key_ref_from_shard_properties,
     limiter::StoreLimiter,
     table::{BoundedDataSet, DataBound, InnerKey},
 };
@@ -1456,12 +1456,17 @@ impl BackupCluster {
             )?;
 
             let shard_meta = &self.get_sorted_shard(0).meta;
-            let encryption_key = encryption_key_from_shard_properties(
+            let encryption_key = encryption_key_ref_from_shard_properties(
                 &shard_meta.get_properties_pb(),
                 kv_engine.get_encryption_key_manager(),
                 &kv_engine.get_master_key(),
                 Some(shard_meta.range.keyspace_id),
-            );
+            )
+            .map(|key_ref| key_ref.resolve_ready_key())
+            .transpose()
+            .map_err(|err| -> Error {
+                box_err!("failed to resolve encryption key for restore: {}", err)
+            })?;
             // Move shards to meta_applier to apply meta change in `flush_mem_table`.
             // Move back after flush finished.
             let mut shards = mem::take(&mut self.shards);
@@ -2968,12 +2973,19 @@ impl BackupCluster {
 
                 let meta = self.raw_metas.get(&shard_id).unwrap();
                 let snap = meta.get_snapshot();
-                let encryption_key = encryption_key_from_shard_properties(
+                let encryption_key = encryption_key_ref_from_shard_properties(
                     snap.get_properties(),
                     encryption_manager.clone(),
                     &master_key,
                     Some(shard.meta.range.keyspace_id),
-                );
+                )
+                .map(|key_ref| key_ref.resolve_ready_key())
+                .transpose()
+                .map_err(|err| -> Error {
+                    box_err!("failed to resolve encryption key for restore: {}", err)
+                })?;
+                let encryption_key_ref =
+                    encryption_key.clone().map(EncryptionKeyRef::from_ready_key);
                 let tag = ShardTag::new(store_id, IdVer::from_change_set(meta));
                 let peer_tag =
                     PeerTag::new(store_id, RegionIdVer::new(meta.shard_id, meta.shard_ver));
@@ -3018,8 +3030,12 @@ impl BackupCluster {
                         continue;
                     }
 
-                    let req =
-                        parse_raft_cmd(peer_tag, &e, encryption_key.as_ref(), &mut decryption_buf);
+                    let req = parse_raft_cmd(
+                        peer_tag,
+                        &e,
+                        encryption_key_ref.as_ref(),
+                        &mut decryption_buf,
+                    );
                     if req.get_header().get_region_epoch().version != meta.shard_ver {
                         continue;
                     }
@@ -3604,7 +3620,7 @@ struct PeerPreprocessor {
     pending_merge_state: Option<MergeState>,
     want_rollback_merge_peers: HashSet<u64>,
     learner_skip_idx: u64,
-    encryption_key: Option<EncryptionKey>,
+    encryption_key: Option<EncryptionKeyRef>,
 }
 
 impl PeerPreprocessor {

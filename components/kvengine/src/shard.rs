@@ -17,8 +17,8 @@ use std::{
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{
-    EncryptionKey, EncryptionKeyManager, EncryptionMethod, MasterKey,
-    current_data_key_from_encryption_meta_bytes,
+    EncryptionKey, EncryptionKeyManager, EncryptionKeyRef, EncryptionMethod, MasterKey,
+    current_data_key_ref_from_encryption_meta_bytes,
 };
 use kvenginepb::{self as pb, TxnFileRef};
 use quick_cache::sync::Cache;
@@ -160,7 +160,7 @@ pub struct Shard {
 
     pub(crate) compaction_priority: RwLock<Option<CompactionPriority>>,
 
-    pub(crate) encryption_key: RwLock<Option<EncryptionKey>>,
+    pub(crate) encryption_key: RwLock<Option<EncryptionKeyRef>>,
 
     // outdated_schema_ver is used to record the last schema outdated error in convert L0 to
     // columnar if the schema is not updated, we skip retrying the convert.
@@ -278,7 +278,7 @@ impl Shard {
         master_key: &MasterKey,
         encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Self {
-        let encryption_key = encryption_key_from_shard_properties(
+        let encryption_key = encryption_key_ref_from_shard_properties(
             props,
             encryption_key_manager.clone(),
             master_key,
@@ -286,7 +286,7 @@ impl Shard {
         );
         if let Some(encryption_key) = &encryption_key {
             let _ = encryption_key_manager
-                .register_current_key_for_shard(props.shard_id, encryption_key.clone());
+                .register_current_key_ref_for_shard(props.shard_id, encryption_key.clone());
         }
         let limiter = RegionLimiter::new(
             opt.flow_control.region_memtable_limiter_options(),
@@ -474,23 +474,36 @@ impl Shard {
         if mem_tbls.is_empty() {
             mem_tbls.push(CfTable::new());
         }
-        let encryption_key = if cs.has_snapshot() {
+        let encryption_key_ref = if cs.has_snapshot() {
             let snap = cs.get_snapshot();
             ids = Self::collect_ids_from_snapshot(snap, ctx.prepare_type);
             if !write_cf_only {
                 lock_txn_file_refs = collect_snap_lock_txn_file_refs(snap);
             }
-            encryption_key_override.or_else(|| {
-                encryption_key_from_shard_properties(
-                    snap.get_properties(),
-                    ctx.encryption_key_manager.clone(),
-                    &ctx.master_key,
-                    ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
-                )
-            })
+            encryption_key_override
+                .map(EncryptionKeyRef::from_ready_key)
+                .or_else(|| {
+                    encryption_key_ref_from_shard_properties(
+                        snap.get_properties(),
+                        ctx.encryption_key_manager.clone(),
+                        &ctx.master_key,
+                        ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
+                    )
+                })
         } else {
             None
         };
+        let encryption_key = encryption_key_ref
+            .as_ref()
+            .map(|key_ref| {
+                key_ref.resolve_ready_key().map_err(|err| {
+                    Error::RemoteRead(format!(
+                        "[CMEK] KMS key is unavailable while loading snapshot {}; reject before accessing encrypted data: {}",
+                        tag, err
+                    ))
+                })
+            })
+            .transpose()?;
         if let IaCtx::Enabled(ia_mgr, _) = &ctx.ia_ctx {
             let mut added_files = HashSet::new();
             // For cached files, we prepare with the meta data directly to reduce latency.
@@ -2428,48 +2441,45 @@ impl Shard {
     }
 
     pub fn get_encryption_key(&self) -> Option<EncryptionKey> {
+        self.get_encryption_key_checked().unwrap_or_else(|err| {
+            panic!(
+                "[CMEK] {} failed to resolve encryption key: {}",
+                self.tag(),
+                err
+            )
+        })
+    }
+
+    pub fn get_encryption_key_checked(&self) -> Result<Option<EncryptionKey>> {
+        self.get_encryption_key_ref()
+            .map(|key_ref| {
+                key_ref.resolve_ready_key().map_err(|err| {
+                    Error::RemoteRead(format!(
+                        "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject read before accessing encrypted data: {}",
+                        self.range.keyspace_id,
+                        self.tag(),
+                        err
+                    ))
+                })
+            })
+            .transpose()
+    }
+
+    pub fn get_encryption_key_ref(&self) -> Option<EncryptionKeyRef> {
         self.encryption_key.read().unwrap().clone()
     }
 
     pub fn set_encryption_key(&self, encryption_key: Option<EncryptionKey>) {
+        self.set_encryption_key_ref(encryption_key.map(EncryptionKeyRef::from_ready_key));
+    }
+
+    pub fn set_encryption_key_ref(&self, encryption_key: Option<EncryptionKeyRef>) {
         *self.encryption_key.write().unwrap() = encryption_key;
     }
 
     /// Ensures the shard-held encryption key can decrypt data.
-    ///
-    /// If the key is pending because KMS was unavailable during metadata load,
-    /// this resolves it and replaces that exact pending holder with the ready
-    /// key. Concurrent metadata updates are not overwritten.
     pub(crate) fn ensure_encryption_key_ready(&self) -> Result<()> {
-        loop {
-            let Some(encryption_key) = self.get_encryption_key() else {
-                return Ok(());
-            };
-            if encryption_key.is_ready() {
-                return Ok(());
-            }
-
-            let ready_key = encryption_key.ensure_ready().map_err(|err| {
-                Error::RemoteRead(format!(
-                    "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject read before accessing encrypted data: {}",
-                    self.range.keyspace_id,
-                    self.tag(),
-                    err
-                ))
-            })?;
-
-            let mut guard = self.encryption_key.write().unwrap();
-            let Some(current_key) = guard.as_ref() else {
-                return Ok(());
-            };
-            if current_key.is_ready() {
-                return Ok(());
-            }
-            if Arc::ptr_eq(&current_key.core, &encryption_key.core) {
-                *guard = Some(ready_key);
-                return Ok(());
-            }
-        }
+        self.get_encryption_key_checked().map(|_| ())
     }
 
     pub fn is_encrypted(&self) -> bool {
@@ -2627,6 +2637,25 @@ pub fn encryption_key_from_shard_properties(
     legacy_master_key: &MasterKey,
     keyspace_id: Option<u32>,
 ) -> Option<EncryptionKey> {
+    encryption_key_ref_from_shard_properties(
+        props,
+        encryption_key_manager,
+        legacy_master_key,
+        keyspace_id,
+    )
+    .map(|key_ref| {
+        key_ref
+            .resolve_ready_key()
+            .expect("failed to get key from shard properties")
+    })
+}
+
+pub fn encryption_key_ref_from_shard_properties(
+    props: &kvenginepb::Properties,
+    encryption_key_manager: Arc<EncryptionKeyManager>,
+    legacy_master_key: &MasterKey,
+    keyspace_id: Option<u32>,
+) -> Option<EncryptionKeyRef> {
     let encryption_meta = get_shard_property(ENCRYPTION_META_KEY, props);
     let legacy_key = get_shard_property(ENCRYPTION_KEY, props);
 
@@ -2645,13 +2674,17 @@ pub fn encryption_key_from_shard_properties(
     encryption_key_manager.set_mode_if_unset(mode);
 
     Some(match mode {
-        EncryptionMethod::Metadata => {
-            current_data_key_from_encryption_meta_bytes(encryption_key_manager, &value, keyspace_id)
-                .expect("failed to get key from ENCRYPTION_META_KEY")
-        }
-        EncryptionMethod::Legacy => legacy_master_key
-            .decrypt_encryption_key(&value)
-            .expect("failed to get key from ENCRYPTION_KEY"),
+        EncryptionMethod::Metadata => current_data_key_ref_from_encryption_meta_bytes(
+            encryption_key_manager,
+            &value,
+            keyspace_id,
+        )
+        .expect("failed to get key ref from ENCRYPTION_META_KEY"),
+        EncryptionMethod::Legacy => EncryptionKeyRef::from_ready_key(
+            legacy_master_key
+                .decrypt_encryption_key(&value)
+                .expect("failed to get key from ENCRYPTION_KEY"),
+        ),
     })
 }
 

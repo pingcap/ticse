@@ -15,14 +15,14 @@ use std::{
 
 use api_version::{ApiV2, api_v2::is_whole_keyspace_range};
 use bytes::{Buf, Bytes};
-use cloud_encryption::{EncryptionKey, current_data_key_from_encryption_meta_bytes};
+use cloud_encryption::{EncryptionKeyRef, current_data_key_ref_from_encryption_meta_bytes};
 use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
     ChangeSet, ENCRYPTION_KEY, ENCRYPTION_META_KEY, EXTRA_CF, Engine, FilePrepareType, LOCK_CF,
     PendingFileType, PrepareOpts, STORAGE_CLASS_KEY, SnapAccess, TRIM_OVER_BOUND,
     TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch,
-    encode_extra_txn_status_key, encryption_key_from_shard_properties, mvcc,
+    encode_extra_txn_status_key, encryption_key_ref_from_shard_properties, mvcc,
     table::{
         BoundedDataSet, EntryChecker, InnerKey, PessimisticAction, TxnFile,
         memtable::WriteBatchEntry,
@@ -333,7 +333,7 @@ pub struct Applier {
 
     buckets: Option<BucketStat>,
 
-    encryption_key: Option<EncryptionKey>,
+    encryption_key: Option<EncryptionKeyRef>,
     decryption_buf: Vec<u8>,
 
     /// Shard is waiting to be active/inactive until the raft logs of previous
@@ -506,7 +506,9 @@ impl Applier {
                 region.get_peers().first().unwrap()
             })
             .clone();
-        let encryption_key = snap.get_encryption_key();
+        let encryption_key = snap
+            .get_encryption_key()
+            .map(EncryptionKeyRef::from_ready_key);
         let mut applier = Self::default(peer, region, apply_state);
         applier.encryption_key = encryption_key;
         applier.snap = Some(snap);
@@ -516,7 +518,7 @@ impl Applier {
 
     pub fn new_for_replication(
         region: metapb::Region,
-        encryption_key: Option<EncryptionKey>,
+        encryption_key: Option<EncryptionKeyRef>,
         apply_state: RaftApplyState,
     ) -> Self {
         let peer = region.peers.first().cloned().unwrap();
@@ -1106,12 +1108,15 @@ impl Applier {
                         if is_property_change_set(&cs) {
                             wb.set_property(cs.get_property_key(), cs.get_property_value());
                             if cs.get_property_key() == ENCRYPTION_META_KEY {
-                                self.encryption_key = current_data_key_from_encryption_meta_bytes(
-                                    ctx.engine.get_encryption_key_manager(),
-                                    cs.get_property_value(),
-                                    ApiV2::get_u32_keyspace_id_by_key(self.region.get_start_key()),
-                                )
-                                .ok();
+                                self.encryption_key =
+                                    current_data_key_ref_from_encryption_meta_bytes(
+                                        ctx.engine.get_encryption_key_manager(),
+                                        cs.get_property_value(),
+                                        ApiV2::get_u32_keyspace_id_by_key(
+                                            self.region.get_start_key(),
+                                        ),
+                                    )
+                                    .ok();
                                 info!(
                                     "{} exec custom log: encryption_key updated after sync",
                                     self.tag();
@@ -1567,7 +1572,7 @@ impl Applier {
             .iter()
             .find(|s| s.get_shard_id() == self.region_id())
         {
-            encryption_key_from_shard_properties(
+            encryption_key_ref_from_shard_properties(
                 properties,
                 ctx.engine.get_encryption_key_manager(),
                 &ctx.engine.get_master_key(),
@@ -1969,7 +1974,7 @@ impl Applier {
             // Applier encryption_key may be updated after branching with encryption
             // enabled.
             let snap = cs.get_restore_shard();
-            let encryption_key = encryption_key_from_shard_properties(
+            let encryption_key = encryption_key_ref_from_shard_properties(
                 snap.get_properties(),
                 ctx.engine.get_encryption_key_manager(),
                 &ctx.engine.get_master_key(),
@@ -2097,7 +2102,7 @@ impl Applier {
         &mut self,
         ctx: &mut ApplyContext,
         cs: kvenginepb::ChangeSet,
-        encryption_key: Option<EncryptionKey>,
+        encryption_key: Option<EncryptionKeyRef>,
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
         prepare_type: FilePrepareType,
@@ -2120,16 +2125,28 @@ impl Applier {
         spawn_anonymous_thread_with!(move || {
             let id = cs.shard_id;
             tikv_util::set_current_region(id);
-            let res = engine.prepare_change_set(
-                cs,
-                PrepareOpts {
-                    use_direct_io: !is_leader,
-                    prepare_type,
-                    reload_snap,
-                    encryption_key,
-                    ..Default::default()
-                },
-            );
+            let encryption_key = encryption_key
+                .map(|key_ref| {
+                    key_ref.resolve_ready_key().map_err(|err| {
+                        kvengine::Error::RemoteRead(format!(
+                            "[CMEK] KMS key is unavailable while preparing change set for region {}: {}",
+                            id, err
+                        ))
+                    })
+                })
+                .transpose();
+            let res = encryption_key.and_then(|encryption_key| {
+                engine.prepare_change_set(
+                    cs,
+                    PrepareOpts {
+                        use_direct_io: !is_leader,
+                        prepare_type,
+                        reload_snap,
+                        encryption_key,
+                        ..Default::default()
+                    },
+                )
+            });
             router.send(id, PeerMsg::PrepareChangeSetResult(res, peer_id));
         });
     }
@@ -2201,17 +2218,29 @@ impl Applier {
         let encryption_key = self.encryption_key.clone();
         spawn_anonymous_thread_with!(move || {
             tikv_util::set_current_region(source.shard_id);
-            let res = engine.prepare_change_set(
-                source,
-                PrepareOpts {
-                    use_direct_io: !is_leader,
-                    prepare_type: FilePrepareType::Local {
-                        transit_from_ia: false,
-                    }, // reset by snapshot
-                    encryption_key,
-                    ..Default::default()
-                },
-            );
+            let encryption_key = encryption_key
+                .map(|key_ref| {
+                    key_ref.resolve_ready_key().map_err(|err| {
+                        kvengine::Error::RemoteRead(format!(
+                            "[CMEK] KMS key is unavailable while preparing commit merge for region {}: {}",
+                            region_id, err
+                        ))
+                    })
+                })
+                .transpose();
+            let res = encryption_key.and_then(|encryption_key| {
+                engine.prepare_change_set(
+                    source,
+                    PrepareOpts {
+                        use_direct_io: !is_leader,
+                        prepare_type: FilePrepareType::Local {
+                            transit_from_ia: false,
+                        }, // reset by snapshot
+                        encryption_key,
+                        ..Default::default()
+                    },
+                )
+            });
             router.send(
                 region_id,
                 PeerMsg::PrepareCommitMergeResult(res, commit_index),
@@ -2306,7 +2335,7 @@ impl Applier {
         ctx: &mut ApplyContext,
         txn_file_ref: TxnFileRef,
         entry_index: u64,
-        encryption_key: Option<EncryptionKey>,
+        encryption_key: Option<EncryptionKeyRef>,
     ) {
         let tag = self.tag();
         self.paused_apply_queue
@@ -2332,6 +2361,15 @@ impl Applier {
                 .with_label_values(&["txn"])
                 .observe(duration_to_sec(start.saturating_elapsed()));
             fail_point!("before_prepare_txn_file_worker", |_| {});
+            let encryption_key = encryption_key
+                .map(|key_ref| {
+                    key_ref.resolve_ready_key().unwrap_or_else(|err| {
+                        panic!(
+                            "{} KMS key is unavailable while preparing txn file, err {}, txn_file_ref {:?}, entry_index {}",
+                            tag, err, txn_file_ref, entry_index
+                        )
+                    })
+                });
             let prepare_encryption_key = encryption_key.clone();
             if let Err(err) = txn_chunk_manager
                 .prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), prepare_encryption_key)

@@ -2429,7 +2429,7 @@ impl MergedEngine {
         preprocess_ref: PreprocessRef<'_>,
         applied_index: u64,
     ) -> Applier {
-        let encryption_key = shard.get_encryption_key();
+        let encryption_key = shard.get_encryption_key_ref();
         let term_val = shard.get_property(TERM_KEY).unwrap();
         let term = term_val.chunk().get_u64_le();
         Applier::new_for_replication(

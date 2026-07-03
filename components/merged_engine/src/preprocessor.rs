@@ -3,8 +3,10 @@
 use std::sync::Arc;
 
 use bytes::Buf;
-use cloud_encryption::{EncryptionKey, MasterKey};
-use kvengine::{GLOBAL_SHARD_END_KEY, ShardMeta, ShardTag, encryption_key_from_shard_properties};
+use cloud_encryption::{EncryptionKeyRef, MasterKey};
+use kvengine::{
+    GLOBAL_SHARD_END_KEY, ShardMeta, ShardTag, encryption_key_ref_from_shard_properties,
+};
 use kvproto::{metapb, raft_cmdpb::RaftCmdRequest, raft_serverpb::MergeState};
 use raft_proto::eraftpb::{Entry, HardState};
 use rfengine::{RfEngine, WriteBatch};
@@ -32,7 +34,7 @@ pub(crate) struct Preprocessor {
     pending_merge_state: Option<MergeState>,
     want_rollback_merge_peers: collections::HashSet<u64>,
     learner_skip_idx: u64,
-    encryption_key: Option<EncryptionKey>,
+    encryption_key: Option<EncryptionKeyRef>,
 }
 
 impl Preprocessor {
@@ -43,7 +45,7 @@ impl Preprocessor {
         master_key: &MasterKey,
         encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
     ) -> Self {
-        let encryption_key = encryption_key_from_shard_properties(
+        let encryption_key = encryption_key_ref_from_shard_properties(
             &shard_meta.get_properties_pb(),
             encryption_key_manager,
             master_key,

@@ -3,7 +3,7 @@
 
 use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Debug, sync::Arc, time::Duration};
 
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::EncryptionKeyRef;
 use health_controller::{InspectFactor, LatencyInspector};
 use kvengine::{
     FilePrepareType,
@@ -168,7 +168,7 @@ pub(crate) enum ApplyMsg {
     ApplyChangeSet(kvengine::ChangeSet),
     PrepareChangeSet {
         cs: kvenginepb::ChangeSet,
-        encryption_key: Option<EncryptionKey>,
+        encryption_key: Option<EncryptionKeyRef>,
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
         prepare_type: FilePrepareType,
@@ -192,7 +192,7 @@ pub(crate) enum ApplyMsg {
     PrepareTxnFile {
         txn_file_ref: TxnFileRef,
         commit_index: u64,
-        encryption_key: Option<EncryptionKey>,
+        encryption_key: Option<EncryptionKeyRef>,
     },
     ResumeTxnFile {
         commit_index: u64,
@@ -424,7 +424,7 @@ pub struct MsgRegistration {
     pub(crate) apply_state: RaftApplyState,
     pub(crate) region: metapb::Region,
     #[derivative(Debug = "ignore")]
-    pub(crate) encryption_key: Option<EncryptionKey>,
+    pub(crate) encryption_key: Option<EncryptionKeyRef>,
 }
 
 impl MsgRegistration {

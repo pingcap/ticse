@@ -14,7 +14,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::EncryptionKeyRef;
 use futures::executor::block_on;
 use futures_util::compat::Future01CompatExt;
 use kvenginepb::EncryptionMeta;
@@ -232,7 +232,7 @@ pub fn parse_data_at<T: Message + Default>(data: &[u8], index: u64, tag: PeerTag
 pub fn parse_raft_cmd(
     tag: PeerTag,
     entry: &eraftpb::Entry,
-    encryption_key: Option<&EncryptionKey>,
+    encryption_key: Option<&EncryptionKeyRef>,
     decryption_buf: &mut Vec<u8>,
 ) -> RaftCmdRequest {
     let mut data = entry.get_data();

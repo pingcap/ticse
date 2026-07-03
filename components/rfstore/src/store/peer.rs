@@ -14,14 +14,14 @@ use std::{
 use api_version::ApiV2;
 use bitflags::bitflags;
 use bytes::{Buf, BufMut};
-use cloud_encryption::{EncryptionKey, current_data_key_from_encryption_meta_bytes};
+use cloud_encryption::{EncryptionKeyRef, current_data_key_ref_from_encryption_meta_bytes};
 use collections::{HashMap, HashSet};
 use crossbeam::atomic::AtomicCell;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
     ENCRYPTION_KEY, ENCRYPTION_META_KEY, FilePrepareType, LARGE_NUM_COLUMNAR_TABLES_IN_SHARD,
-    STORAGE_CLASS_KEY, ShardMeta, encryption_key_from_shard_properties,
+    STORAGE_CLASS_KEY, ShardMeta, encryption_key_ref_from_shard_properties,
     metrics::ENGINE_DUPLICATED_CHANGE_SET_COUNTER,
     set_shard_property,
     table::InnerKey,
@@ -626,7 +626,7 @@ pub(crate) struct Peer {
     /// index for busy-on-apply checking.
     pub last_fetch_leader_committed_idx_time: Option<Instant>,
 
-    pub(crate) encryption_key: Option<EncryptionKey>,
+    pub(crate) encryption_key: Option<EncryptionKeyRef>,
     pub(crate) encryption_buf: Vec<u8>,
     pub(crate) last_active_time: tikv_util::time::Instant,
     // TODO: finished the implementation of read_progress
@@ -2600,7 +2600,7 @@ impl PreprocessRef<'_> {
                     "empty encryption meta should have been rejected at preprocess stage"
                 );
                 let keyspace_id = self.shard_meta().range.keyspace_id;
-                match current_data_key_from_encryption_meta_bytes(
+                match current_data_key_ref_from_encryption_meta_bytes(
                     kv.get_encryption_key_manager(),
                     meta_bytes,
                     Some(keyspace_id),
@@ -2690,7 +2690,7 @@ impl PreprocessRef<'_> {
         if let Some(en) = ctx.kv() {
             let keyspace_id =
                 ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()).unwrap_or_default();
-            let encryption_key = encryption_key_from_shard_properties(
+            let encryption_key = encryption_key_ref_from_shard_properties(
                 snap.get_properties(),
                 en.get_encryption_key_manager(),
                 &en.get_master_key(),
@@ -2893,7 +2893,7 @@ impl PreprocessRef<'_> {
         // Update peer's encryption_key when split a whole keyspace with encryption
         // enabled.
         if let Some(en) = ctx.kv() {
-            let encryption_key = encryption_key_from_shard_properties(
+            let encryption_key = encryption_key_ref_from_shard_properties(
                 &new_meta.get_properties_pb(),
                 en.get_encryption_key_manager(),
                 &en.get_master_key(),
@@ -4468,25 +4468,18 @@ impl Peer {
         };
         let propose_index = self.next_proposal_index();
         let data = if ctx.contains(ProposalContext::ENCRYPTED) {
-            let refreshed_encryption_key = match self.encryption_key.as_ref() {
-                Some(encryption_key) if !encryption_key.is_ready() => {
-                    let keyspace_id = self.keyspace_id;
-                    Some(encryption_key.ensure_ready().map_err(
-                        |e: cloud_encryption::EncryptionKeyError| -> tikv_util::errors::BoxError {
-                            box_err!(
-                                "encryption key is not ready for keyspace {}: {}",
-                                keyspace_id,
-                                e
-                            )
-                        },
-                    )?)
-                }
-                _ => None,
-            };
-            if let Some(encryption_key) = refreshed_encryption_key {
-                self.encryption_key = Some(encryption_key);
-            }
-            let encryption_key = self.encryption_key.as_ref().unwrap();
+            let encryption_key = self
+                .encryption_key
+                .as_ref()
+                .unwrap()
+                .resolve_ready_key()
+                .map_err(|e| -> tikv_util::errors::BoxError {
+                    box_err!(
+                        "encryption key is not ready for keyspace {}: {}",
+                        self.keyspace_id,
+                        e
+                    )
+                })?;
             let buf = &mut self.encryption_buf;
             buf.truncate(0);
             req.write_to_vec(buf)?;
@@ -5302,7 +5295,7 @@ pub struct PreprocessRef<'a> {
     pub want_rollback_merge_peers: &'a mut HashSet<u64>,
     pub learner_skip_idx: &'a mut u64,
 
-    pub encryption_key: &'a mut Option<EncryptionKey>,
+    pub encryption_key: &'a mut Option<EncryptionKeyRef>,
 }
 
 impl<'a> PreprocessRef<'a> {

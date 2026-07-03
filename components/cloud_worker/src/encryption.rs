@@ -11,7 +11,7 @@ use dashmap::DashMap;
 use encryption_conf_change::KeyspaceEncryptionMetaId;
 use kvengine::{
     dfs::{Dfs, FileType, Options},
-    encryption_key_from_shard_properties,
+    encryption_key_ref_from_shard_properties,
 };
 use lazy_static::lazy_static;
 use load_data::dispatcher::get_shard_meta;
@@ -123,12 +123,14 @@ async fn load_encryption_key_from_shard_meta(
         return Err(box_err!("keyspace range mismatch"));
     }
 
-    let encryption_key = encryption_key_from_shard_properties(
+    let encryption_key = encryption_key_ref_from_shard_properties(
         snapshot.get_properties(),
         encryption_key_manager,
         legacy_master_key,
         Some(keyspace_id),
-    );
+    )
+    .map(|key_ref| key_ref.resolve_ready_key())
+    .transpose()?;
 
     match encryption_key.as_ref() {
         None => {

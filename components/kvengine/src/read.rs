@@ -233,14 +233,14 @@ impl SnapAccess {
             }
         };
 
-        let encryption_key = encryption_key_from_shard_properties(
+        let encryption_key = encryption_key_ref_from_shard_properties(
             snap.get_properties(),
             ctx.encryption_key_manager.clone(),
             &ctx.master_key,
             ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
         )
-        .map(|key| {
-            key.ensure_ready().map_err(|err| {
+        .map(|key_ref| {
+            key_ref.resolve_ready_key().map_err(|err| {
                 Error::RemoteRead(format!(
                     "[CMEK] KMS key is unavailable for remote snapshot {}; reject read before accessing encrypted data: {}",
                     tag, err

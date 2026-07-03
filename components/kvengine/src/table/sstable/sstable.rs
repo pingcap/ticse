@@ -409,7 +409,7 @@ impl SsTableCore {
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(smallest_buf.chunk());
         let encryption_key = encryption_key
             .map(|k| {
-                k.switch_if_header_mismatch_allow_pending(encryption_ver)
+                k.switch_if_header_mismatch(encryption_ver)
                     .map_err(|e| Error::Other(format!("failed to switch encryption key: {}", e)))
             })
             .transpose()?;
