@@ -20,6 +20,7 @@ pub struct FixtureStorage {
     data_view_unsafe: Option<btree_map::Range<'static, Vec<u8>, FixtureValue>>,
     is_backward_scan: bool,
     is_key_only: bool,
+    scanned_bytes: usize,
 }
 
 impl FixtureStorage {
@@ -29,6 +30,7 @@ impl FixtureStorage {
             data_view_unsafe: None,
             is_backward_scan: false,
             is_key_only: false,
+            scanned_bytes: 0,
         }
     }
 }
@@ -85,11 +87,13 @@ impl super::Storage for FixtureStorage {
         match value {
             None => Ok(None),
             Some((k, Ok(v))) => {
-                if !self.is_key_only {
-                    Ok(Some((k.clone(), v.clone())))
+                let value = if !self.is_key_only {
+                    v.clone()
                 } else {
-                    Ok(Some((k.clone(), Vec::new())))
-                }
+                    Vec::new()
+                };
+                self.scanned_bytes += k.len() + value.len();
+                Ok(Some((k.clone(), value)))
             }
             Some((_k, Err(err_producer))) => Err(err_producer()),
         }
@@ -100,17 +104,19 @@ impl super::Storage for FixtureStorage {
         match r {
             None => Ok(None),
             Some(Ok(v)) => {
-                if !is_key_only {
-                    Ok(Some((range.0, v.clone())))
-                } else {
-                    Ok(Some((range.0, Vec::new())))
-                }
+                let value = if !is_key_only { v.clone() } else { Vec::new() };
+                self.scanned_bytes += range.0.len() + value.len();
+                Ok(Some((range.0, value)))
             }
             Some(Err(err_producer)) => Err(err_producer()),
         }
     }
 
     fn collect_statistics(&mut self, _dest: &mut Self::Statistics) {}
+
+    fn scanned_bytes(&self) -> usize {
+        self.scanned_bytes
+    }
 
     fn met_uncacheable_data(&self) -> Option<bool> {
         None
