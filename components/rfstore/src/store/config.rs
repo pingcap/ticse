@@ -508,6 +508,11 @@ pub struct Config {
     //  - compaction to gc tombstone
     pub maintenance_tick_interval: ReadableDuration,
 
+    /// Interval of the leader-side tick that scans for file-level GC candidate
+    /// SSTs (tombstone-heavy or old-version-heavy) and enqueues a file-level GC
+    /// compaction. `0s` disables the tick.
+    pub file_gc_compaction_check_tick_interval: ReadableDuration,
+
     /// Interval (ms) to update GC safe point (aka update_safe_ts_interval).
     /// Controls how frequently the system advances the global GC timestamp for
     /// MVCC.
@@ -691,6 +696,7 @@ impl Default for Config {
             region_split_keys: SPLIT_SIZE_MB * SPLIT_KEYS_PER_MB,
             split_region_max_keys: SPLIT_REGION_MAX_KEYS_DEF,
             maintenance_tick_interval: ReadableDuration::minutes(1),
+            file_gc_compaction_check_tick_interval: ReadableDuration::secs(10),
             update_gc_safe_point_interval: ReadableDuration::secs(60),
             raft_log_gc_no_kv_count: 4,
             min_pending_apply_region_count: 10,
@@ -975,6 +981,19 @@ impl Config {
         if self.local_file_gc_tick_interval.as_millis() < self.raft_base_tick_interval.as_millis() {
             return Err(box_err!(
                 "local_file_gc_tick_interval should be at least than raft_base_tick_interval"
+            ));
+        }
+
+        // `0` is the ticker's "disabled" sentinel; otherwise enforce the
+        // `raft_base_tick_interval` floor so the tick can run.
+        let file_gc_compaction_check_tick_interval_ms =
+            self.file_gc_compaction_check_tick_interval.as_millis();
+        if file_gc_compaction_check_tick_interval_ms > 0
+            && file_gc_compaction_check_tick_interval_ms < self.raft_base_tick_interval.as_millis()
+        {
+            return Err(box_err!(
+                "file_gc_compaction_check_tick_interval should be 0 (disabled) or at least \
+                 raft_base_tick_interval"
             ));
         }
 
@@ -1322,6 +1341,30 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("startup_batch_connected_threshold_percent must be between 1 and 100")
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_file_gc_compaction_check_tick_interval_below_raft_base() {
+        let mut cfg = Config::new();
+        cfg.raft_base_tick_interval = ReadableDuration::secs(5);
+        cfg.file_gc_compaction_check_tick_interval = ReadableDuration::secs(1);
+
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+
+        assert!(
+            err.to_string().contains(
+                "file_gc_compaction_check_tick_interval should be 0 (disabled) or at least raft_base_tick_interval"
+            ),
+            "unexpected error: {}",
+            err
         );
     }
 }
