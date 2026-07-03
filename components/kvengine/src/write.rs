@@ -5,7 +5,7 @@ use std::{cmp, collections::HashMap, iter::Iterator};
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, Bytes};
-use cloud_encryption::current_data_key_state_from_encryption_meta_bytes;
+use cloud_encryption::try_current_data_key_from_encryption_meta_bytes;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use slog_global::info;
@@ -317,7 +317,7 @@ impl Engine {
                         );
                         continue;
                     } else {
-                        match current_data_key_state_from_encryption_meta_bytes(
+                        match try_current_data_key_from_encryption_meta_bytes(
                             self.encryption_key_manager.clone(),
                             v.chunk(),
                             Some(shard.range.keyspace_id),

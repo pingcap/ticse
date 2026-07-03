@@ -3018,8 +3018,9 @@ impl BackupCluster {
                         )
                     })?;
 
-                let encryption_key_state =
-                    EncryptionKeyState::from_ready_key_option(encryption_key.clone());
+                let encryption_key_state = encryption_key
+                    .clone()
+                    .map_or(EncryptionKeyState::None, EncryptionKeyState::Ready);
                 let mut chunk_ids = Vec::new();
                 for e in entries {
                     if e.data.is_empty() || e.entry_type != eraftpb::EntryType::EntryNormal {

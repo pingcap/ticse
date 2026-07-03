@@ -5,7 +5,7 @@ use std::sync::Arc;
 use bytes::Buf;
 use cloud_encryption::{EncryptionKeyState, MasterKey};
 use kvengine::{
-    GLOBAL_SHARD_END_KEY, ShardMeta, ShardTag, encryption_key_state_from_shard_properties,
+    GLOBAL_SHARD_END_KEY, ShardMeta, ShardTag, try_encryption_key_state_from_shard_properties,
 };
 use kvproto::{metapb, raft_cmdpb::RaftCmdRequest, raft_serverpb::MergeState};
 use raft_proto::eraftpb::{Entry, HardState};
@@ -45,12 +45,13 @@ impl Preprocessor {
         master_key: &MasterKey,
         encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
     ) -> Self {
-        let encryption_key_state = encryption_key_state_from_shard_properties(
+        let encryption_key_state = try_encryption_key_state_from_shard_properties(
             &shard_meta.get_properties_pb(),
             encryption_key_manager,
             master_key,
             Some(shard_meta.range.keyspace_id),
-        );
+        )
+        .expect("failed to get key state from shard properties");
         let mut region = metapb::Region::default();
         region.set_id(shard_meta.id);
         let epoch = region.mut_region_epoch();

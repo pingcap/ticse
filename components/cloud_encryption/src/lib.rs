@@ -299,16 +299,6 @@ impl EncryptionKeyState {
         }
     }
 
-    /// Creates a ready key state from an immediately usable encryption key.
-    pub fn from_ready_key(key: EncryptionKey) -> Self {
-        Self::Ready(key)
-    }
-
-    /// Creates `Ready` from `Some(key)` and `None` from `None`.
-    pub fn from_ready_key_option(key: Option<EncryptionKey>) -> Self {
-        key.map(Self::Ready).unwrap_or(Self::None)
-    }
-
     /// Returns the keyspace ID carried by this state, if any.
     pub fn keyspace_id(&self) -> Option<u32> {
         match self {
@@ -1124,7 +1114,7 @@ impl Drop for MasterKeyCore {
 
 use protobuf::Message;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RegisteredEncryptionKeyState {
+struct RegisteredEncryptionKeyRef {
     keyspace_id: u32,
     data_key_id: u32,
     unencrypted: bool,
@@ -1148,7 +1138,7 @@ pub fn current_data_key_from_encryption_meta_bytes(
 
 /// Registers serialized `EncryptionMeta` and returns a pending state for its
 /// current data key without contacting KMS.
-pub fn current_data_key_state_from_encryption_meta_bytes(
+pub fn try_current_data_key_from_encryption_meta_bytes(
     m: Arc<EncryptionKeyManager>,
     encryption_meta_bytes: &[u8],
     keyspace_id: Option<u32>,
@@ -1180,7 +1170,7 @@ pub struct EncryptionKeyManager {
     mode: Mutex<Option<EncryptionMethod>>,
 
     // shard_id -> (keyspace_id, data_key_id)
-    shard_to_current_key: DashMap<u64, RegisteredEncryptionKeyState>,
+    shard_to_current_key: DashMap<u64, RegisteredEncryptionKeyRef>,
 
     // keyspace_id -> number of active shards on this store
     keyspace_active_shard_counts: Arc<DashMap<u32, usize>>,
@@ -1351,9 +1341,9 @@ impl EncryptionKeyManager {
             // We don't expect the EncryptionKeyManager to deal with legacy keys.
             return Ok(());
         }
-        self.register_current_key_state_for_shard_inner(
+        self.register_current_key_ref_for_shard_inner(
             shard_id,
-            RegisteredEncryptionKeyState {
+            RegisteredEncryptionKeyRef {
                 keyspace_id,
                 data_key_id: k.get_key_id()?,
                 unencrypted: k.get_type() == KEY_TYPE_UNENCRYPTED,
@@ -1370,7 +1360,7 @@ impl EncryptionKeyManager {
         let Some(keyspace_id) = key_state.keyspace_id() else {
             return Ok(());
         };
-        let registered_ref = RegisteredEncryptionKeyState {
+        let registered_ref = RegisteredEncryptionKeyRef {
             keyspace_id,
             data_key_id: key_state.data_key_id().ok_or_else(|| {
                 EncryptionKeyError::InvalidEncryptionState(
@@ -1379,13 +1369,13 @@ impl EncryptionKeyManager {
             })?,
             unencrypted: false,
         };
-        self.register_current_key_state_for_shard_inner(shard_id, registered_ref)
+        self.register_current_key_ref_for_shard_inner(shard_id, registered_ref)
     }
 
-    fn register_current_key_state_for_shard_inner(
+    fn register_current_key_ref_for_shard_inner(
         &self,
         shard_id: u64,
-        key_state: RegisteredEncryptionKeyState,
+        key_state: RegisteredEncryptionKeyRef,
     ) -> Result<()> {
         let keyspace_id = key_state.keyspace_id;
         match self
@@ -2506,7 +2496,7 @@ mod tests {
         broken_restore_meta
             .mut_master_key()
             .set_vendor("aws".to_owned());
-        current_data_key_state_from_encryption_meta_bytes(
+        try_current_data_key_from_encryption_meta_bytes(
             mgr.clone(),
             &broken_restore_meta.write_to_bytes().unwrap(),
             Some(keyspace_id),
@@ -2549,7 +2539,7 @@ mod tests {
         broken_restore_meta
             .mut_master_key()
             .set_vendor("unknown-vendor".to_owned());
-        current_data_key_state_from_encryption_meta_bytes(
+        try_current_data_key_from_encryption_meta_bytes(
             mgr.clone(),
             &broken_restore_meta.write_to_bytes().unwrap(),
             Some(keyspace_id),
@@ -2592,7 +2582,7 @@ mod tests {
         broken_restore_meta
             .mut_master_key()
             .set_vendor("aws".to_owned());
-        current_data_key_state_from_encryption_meta_bytes(
+        try_current_data_key_from_encryption_meta_bytes(
             mgr.clone(),
             &broken_restore_meta.write_to_bytes().unwrap(),
             Some(keyspace_id),
@@ -2649,7 +2639,7 @@ mod tests {
         broken_restore_meta
             .mut_master_key()
             .set_vendor("aws".to_owned());
-        current_data_key_state_from_encryption_meta_bytes(
+        try_current_data_key_from_encryption_meta_bytes(
             mgr.clone(),
             &broken_restore_meta.write_to_bytes().unwrap(),
             Some(keyspace_id),
@@ -2789,7 +2779,7 @@ mod tests {
         assert!(err.is_key_unavailable());
 
         let key_state =
-            current_data_key_state_from_encryption_meta_bytes(mgr.clone(), &meta_bytes, None)
+            try_current_data_key_from_encryption_meta_bytes(mgr.clone(), &meta_bytes, None)
                 .expect("metadata load should return a pending key without contacting KMS");
         assert_eq!(key_state.data_key_id(), Some(data_key_id));
         assert_eq!(key_state.keyspace_id(), Some(keyspace_id));
