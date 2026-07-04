@@ -2757,9 +2757,8 @@ async fn compact_destroy_range(
         let file = table_files.remove(&id).unwrap();
         let (data, smallest, biggest, meta_offset) = if level == 0 {
             let t =
-                sstable::L0Table::new(file, BlockCache::None, false, ctx.encryption_key.clone())
-                    .unwrap()
-                    .unwrap();
+                sstable::L0Table::new(file, BlockCache::None, false, ctx.encryption_key.clone())?
+                    .ok_or_else(|| -> Error { box_err!("unexpected empty L0 table {}", id) })?;
             let mut builder = L0Builder::new(
                 new_id,
                 block_size,
@@ -2789,8 +2788,7 @@ async fn compact_destroy_range(
             let (mut l0_create, data) = builder.finish()?;
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
-            let t =
-                sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone()).unwrap();
+            let t = sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone())?;
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -2899,7 +2897,7 @@ async fn compact_destroy_range_for_columnar(
         .await?
         .pop()
         .unwrap();
-        Some(SchemaFile::open(file).unwrap())
+        Some(SchemaFile::open(file)?)
     } else {
         None
     };
@@ -2913,7 +2911,7 @@ async fn compact_destroy_range_for_columnar(
     for &(id, level) in files.iter() {
         let schema_file = schema_file.as_ref().unwrap();
         let file = columnar_files.remove(&id).unwrap();
-        let columnar_file = ColumnarFile::open(file).unwrap();
+        let columnar_file = ColumnarFile::open(file)?;
         let overlap_tables = schema_file
             .overlap_columnar_tables(columnar_file.get_smallest(), columnar_file.get_biggest());
         let mut delete = pb::ColumnarDelete::new();
@@ -3028,9 +3026,8 @@ async fn compact_truncate_ts(
 
         let (data, smallest, biggest, meta_offset) = if level == 0 {
             let t =
-                sstable::L0Table::new(file, BlockCache::None, false, ctx.encryption_key.clone())
-                    .unwrap()
-                    .unwrap();
+                sstable::L0Table::new(file, BlockCache::None, false, ctx.encryption_key.clone())?
+                    .ok_or_else(|| -> Error { box_err!("unexpected empty L0 table {}", id) })?;
             let mut builder = L0Builder::new(
                 new_id,
                 block_size,
@@ -3060,8 +3057,7 @@ async fn compact_truncate_ts(
             let (mut l0_create, data) = builder.finish()?;
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
-            let t =
-                sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone()).unwrap();
+            let t = sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone())?;
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -3160,7 +3156,7 @@ async fn compact_truncate_ts_for_columnar(
         .await?
         .pop()
         .unwrap();
-        Some(SchemaFile::open(file).unwrap())
+        Some(SchemaFile::open(file)?)
     } else {
         None
     };
@@ -3172,7 +3168,7 @@ async fn compact_truncate_ts_for_columnar(
     for &(id, level) in files.iter() {
         let schema_file = schema_file.as_ref().unwrap();
         let file = columnar_files.remove(&id).unwrap();
-        let columnar_file = ColumnarFile::open(file).unwrap();
+        let columnar_file = ColumnarFile::open(file)?;
         let overlap_tables = schema_file
             .overlap_columnar_tables(columnar_file.get_smallest(), columnar_file.get_biggest());
         let mut delete = pb::ColumnarDelete::new();
@@ -3283,9 +3279,8 @@ async fn compact_trim_over_bound(
 
         let (data, smallest, biggest, meta_offset) = if level == 0 {
             let t =
-                sstable::L0Table::new(file, BlockCache::None, false, ctx.encryption_key.clone())
-                    .unwrap()
-                    .unwrap();
+                sstable::L0Table::new(file, BlockCache::None, false, ctx.encryption_key.clone())?
+                    .ok_or_else(|| -> Error { box_err!("unexpected empty L0 table {}", id) })?;
             let mut builder = L0Builder::new(
                 new_id,
                 block_size,
@@ -3313,8 +3308,7 @@ async fn compact_trim_over_bound(
             let (mut l0_create, data) = builder.finish()?;
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
-            let t =
-                sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone()).unwrap();
+            let t = sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone())?;
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -3410,7 +3404,7 @@ async fn compact_trim_over_bound_for_columnar(
         .await?
         .pop()
         .unwrap();
-        Some(SchemaFile::open(file).unwrap())
+        Some(SchemaFile::open(file)?)
     } else {
         None
     };
@@ -3422,7 +3416,7 @@ async fn compact_trim_over_bound_for_columnar(
     for &(id, level) in files.iter() {
         let schema_file = schema_file.as_ref().unwrap();
         let file = columnar_files.remove(&id).unwrap();
-        let columnar_file = ColumnarFile::open(file).unwrap();
+        let columnar_file = ColumnarFile::open(file)?;
         let overlap_tables = schema_file
             .overlap_columnar_tables(columnar_file.get_smallest(), columnar_file.get_biggest());
         let mut delete = pb::ColumnarDelete::new();
