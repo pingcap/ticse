@@ -34,6 +34,7 @@ use std::{
     time::Duration,
 };
 
+use api_version::api_v2::DEFAULT_KEYSPACE_ID;
 use collections::HashMap;
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard, TrackedBackupTs};
 use crossbeam::utils::CachePadded;
@@ -140,12 +141,18 @@ pub enum SchedulerPool {
 }
 
 impl SchedulerPool {
-    pub fn spawn<F>(&self, future: F, priority: CommandPri, cid: u64) -> Result<(), ReadPoolError>
+    pub fn spawn<F>(
+        &self,
+        future: F,
+        priority: CommandPri,
+        keyspace_id: u32,
+        cid: u64,
+    ) -> Result<(), ReadPoolError>
     where
         F: Future<Output = ()> + Send + 'static,
     {
         match self {
-            SchedulerPool::Merged(handle) => handle.spawn(future, priority, cid),
+            SchedulerPool::Merged(handle) => handle.spawn(future, priority, keyspace_id, cid),
             SchedulerPool::Separated(pool) => pool.spawn(future).map_err(ReadPoolError::from),
         }
     }
@@ -943,6 +950,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         tikv_util::set_current_region(region_id);
                         this.finish_with_err(cid, err);
                     },
+                    // This is an internal error completion task. It is not
+                    // associated with a request context that should affect
+                    // keyspace fairness.
+                    DEFAULT_KEYSPACE_ID,
                     cid,
                 );
             }
@@ -1004,24 +1015,24 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         &self.inner.worker_pool
     }
 
-    fn try_spawn<F>(&self, f: F, priority: CommandPri, cid: u64, tag: CommandKind)
+    fn try_spawn<F>(&self, f: F, priority: CommandPri, keyspace_id: u32, cid: u64, tag: CommandKind)
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        if let Err(err) = self.get_sched_pool().spawn(f, priority, cid) {
+        if let Err(err) = self.get_sched_pool().spawn(f, priority, keyspace_id, cid) {
             txn_debug!(trace_event::types::Category::WriteDetails, "try spawn task failed"; "cid" => cid, "err" => ?err);
             SCHED_TOO_BUSY_COUNTER_VEC.get(tag).inc();
             self.finish_with_err(cid, StorageError::from(StorageErrorInner::SchedTooBusy));
         }
     }
 
-    pub fn force_spawn<F>(&self, f: F, cid: u64)
+    pub fn force_spawn<F>(&self, f: F, keyspace_id: u32, cid: u64)
     where
         F: Future<Output = ()> + Send + 'static,
     {
         // Spawn high priority task must succeed.
         self.get_sched_pool()
-            .spawn(f, CommandPri::High, cid)
+            .spawn(f, CommandPri::High, keyspace_id, cid)
             .unwrap()
     }
 
@@ -1036,6 +1047,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         );
         let sched = self.clone();
         let pri = task.cmd.priority();
+        let keyspace_id = task.cmd.ctx().get_keyspace_id();
         let cid = task.cid;
         let tag = task.cmd.tag();
         self.try_spawn(TrackedFuture::new(
@@ -1101,6 +1113,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 }
             }),
             pri,
+            keyspace_id,
             cid,
             tag,
         );
@@ -1458,10 +1471,17 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                                 );
                             }
                         },
+                        // This is an internal delayed wakeup task. The resumed
+                        // lock, if any, will be rescheduled later with its own
+                        // command context.
+                        DEFAULT_KEYSPACE_ID,
                         0,
                     );
                 }
             },
+            // This legacy wakeup task only synthesizes callbacks and schedules
+            // follow-up work; it is not itself tenant request work.
+            DEFAULT_KEYSPACE_ID,
             0,
         );
     }
@@ -2256,6 +2276,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let manager = self.inner.engine.as_ref().unwrap().get_txn_chunk_manager();
         let worker_pool = manager.worker_pool().clone();
         let mut start = Instant::now();
+        let keyspace_id = cmd.ctx().get_keyspace_id();
         // Force spawn as we just re-enqueue the tasks. Besides, as the task has not
         // been inserted to task slot, `finish_with_err` will fail.
         sched.clone().force_spawn(
@@ -2363,6 +2384,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     }
                 }
             },
+            keyspace_id,
             cid,
         );
     }
@@ -2926,6 +2948,7 @@ mod tests {
             .spawn(
                 async { thread::sleep(Duration::from_millis(500)) },
                 CommandPri::Normal,
+                DEFAULT_KEYSPACE_ID,
                 1,
             )
             .unwrap();
