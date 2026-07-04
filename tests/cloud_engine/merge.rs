@@ -1,4 +1,4 @@
-// Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2022 PingCAP, Inc.
 
 use std::{thread, time::Duration};
 
@@ -19,7 +19,6 @@ use crate::{
 
 #[test]
 fn test_region_merge() {
-    test_util::init_log_for_test();
     let node_ids = vec![alloc_node_id(), alloc_node_id(), alloc_node_id()];
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
@@ -51,7 +50,6 @@ fn test_region_merge() {
 /// 3. Isolation disappears
 #[test]
 fn test_region_merge_isolated_peer() {
-    test_util::init_log_for_test();
     let node_ids = vec![
         alloc_node_id(),
         alloc_node_id(),
@@ -131,8 +129,6 @@ fn test_region_merge_isolated_peer() {
 
 #[test]
 fn test_region_split_merge() {
-    test_util::init_log_for_test();
-
     let node_ids = vec![alloc_node_id(), alloc_node_id(), alloc_node_id()];
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
@@ -196,8 +192,6 @@ fn test_region_split_merge() {
 
 #[test]
 fn test_region_merge_with_del_prefixes() {
-    test_util::init_log_for_test();
-
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, _| {});
 
@@ -278,7 +272,6 @@ fn test_region_merge_with_del_prefixes() {
 
 #[test]
 fn test_region_merge_keyspaces() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, _| {});
 

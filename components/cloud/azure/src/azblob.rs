@@ -1,4 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
+
 use std::{env, io, str::FromStr, sync::Arc};
 
 use async_trait::async_trait;
@@ -202,12 +204,9 @@ impl BlobConfig for Config {
     }
 
     fn url(&self) -> io::Result<url::Url> {
-        self.bucket.url("azure").map_err(|s| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                format!("error creating bucket url: {}", s),
-            )
-        })
+        self.bucket
+            .url("azure")
+            .map_err(|s| io::Error::other(format!("error creating bucket url: {}", s)))
     }
 }
 
@@ -631,8 +630,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(feature = "azurite")]
-    // test in Azurite emulator
+    #[ignore = "test in Azurite emulator"]
     async fn test_azblob_storage() {
         use futures_util::stream;
         let mut input = InputConfig::default();

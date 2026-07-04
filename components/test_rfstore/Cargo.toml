@@ -1,0 +1,83 @@
+[package]
+name = "test_rfstore"
+version = "0.1.0"
+edition = "2021"
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+anyhow = "1.0"
+api_version = { workspace = true }
+async-stream = { workspace = true }
+async-trait = { workspace = true }
+backtrace = { workspace = true }
+bstr = { workspace = true }
+builtin_dfs = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+cloud_encryption = { workspace = true }
+cloud_server = { workspace = true }
+cloud_worker = { workspace = true, features = ["testexport"] }
+codec = { workspace = true }
+collections = { workspace = true }
+concurrency_manager = { workspace = true }
+crc32c = { workspace = true }
+crc32fast = { workspace = true }
+crossbeam = { workspace = true }
+dashmap = { workspace = true }
+dyn-clone = { workspace = true }
+encryption = { workspace = true }
+engine_traits = { workspace = true }
+file_system = { workspace = true }
+futures = { workspace = true }
+glob = { workspace = true }
+grpcio = { workspace = true }
+health_controller = { workspace = true }
+hex = "0.4"
+hyper = { version = "0.14", features = ["full"] }
+keys = { workspace = true }
+kvengine = { workspace = true }
+kvproto = { workspace = true }
+lazy_static = { workspace = true }
+load_data = { workspace = true }
+log_wrappers = { workspace = true }
+nix = { workspace = true }
+pd_client = { workspace = true }
+protobuf = { workspace = true }
+raft = { workspace = true }
+raftstore = { workspace = true }
+rand = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+resource_control = { workspace = true }
+resource_metering = { workspace = true }
+rfengine = { workspace = true }
+rfstore = { workspace = true }
+rstest = "0.18"
+security = { workspace = true }
+serde = { workspace = true }
+serde_derive = { workspace = true }
+serde_json = { workspace = true }
+slog = { workspace = true }
+slog-global = { workspace = true }
+sst_importer = { workspace = true }
+tempfile = { workspace = true }
+test_cloud_server = { workspace = true }
+test_pd = { workspace = true }
+test_pd_client = { workspace = true }
+test_raftstore = { workspace = true }
+test_util = { workspace = true }
+thiserror = { workspace = true }
+tidb_query_common = { workspace = true }
+tidb_query_datatype = { workspace = true }
+tikv = { workspace = true }
+tikv-client = { workspace = true }
+tikv_util = { workspace = true }
+tipb = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+toml = { workspace = true }
+trace_event = { workspace = true }
+txn_types = { workspace = true }
+url = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
+zipf = { workspace = true }

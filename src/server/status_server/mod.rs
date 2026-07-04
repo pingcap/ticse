@@ -1,5 +1,5 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 /// Provides profilers for TiKV.
 pub mod profile;
 use std::{
@@ -19,6 +19,7 @@ static TIMER_CANCELED: &str = "tokio timer canceled";
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[allow(dead_code)]
 struct LogLevelRequest {
     pub log_level: LogLevel,
 }

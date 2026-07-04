@@ -1,5 +1,5 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2026 PingCAP, Inc.
 //! This module implements a cache for the status of recent finished
 //! transactions. When a transaction is committed or rolled back, we store the
 //! information in the cache for a while. Later, in some cases, one can find

@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::{error::Error as StdError, future::Future, sync::Arc, time::Duration};
 
@@ -39,6 +39,7 @@ use pd_client::PdClient;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
 use replication_worker::ReplicationScheduler;
+use resource_metering::{FutureExt, ResourceTagFactory};
 use rfstore::store::{PdIdAllocator, RegionSnapshot};
 use security::HttpClient;
 use tikv::{
@@ -91,6 +92,7 @@ pub(crate) struct Context {
     pub txn_chunk_handler: Arc<TxnChunkHandler>,
     pub pd: Arc<dyn PdClient>,
     pub master_key: MasterKey,
+    pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
     pub quota_limiter: Arc<QuotaLimiter>,
     pub block_cache: BlockCache,
     pub columnar_meta_cache: ColumnarMetaCache,
@@ -105,6 +107,10 @@ pub(crate) struct Context {
     pub http_client: Arc<HttpClient>,
     pub remote_cache_ttl: Duration,
     pub write_sst_manager: WriteSstManager,
+    pub resource_tag_factory: ResourceTagFactory,
+    pub rsmeter_pubsub_service: resource_metering::PubSubService,
+    pub strict_file_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
+    pub strict_file_memory_quota_wait_timeout: Duration,
 }
 
 impl Context {
@@ -138,7 +144,10 @@ impl Context {
             ia_ctx: self.ia_ctx.clone(),
             prepare_type,
             read_columnar: self.read_columnar,
+            encryption_key_manager: self.encryption_key_manager.clone(),
             meta_file_cache: self.meta_file_cache.clone(),
+            strict_file_memory_quota: self.strict_file_memory_quota.clone(),
+            strict_file_memory_quota_wait_timeout: self.strict_file_memory_quota_wait_timeout,
         }
     }
 }
@@ -203,6 +212,8 @@ where
                         }
                         #[cfg(debug_assertions)]
                         "/debug/sleep" => handle_sleep(ctx).await,
+                        #[cfg(debug_assertions)]
+                        "/debug/load-data-sleep" => handle_load_data_sleep(ctx).await,
                         native_br::BACKUPS_API_PATH => {
                             native_br::handle_backup(ctx.br_manager.clone(), req).await
                         }
@@ -366,14 +377,34 @@ async fn execute_remote_compaction(
         }
     };
 
-    let encryption_key = if comp_req.exported_encryption_key.is_empty() {
-        None
-    } else {
+    let encryption_key = if !comp_req.exported_encryption_meta.is_empty() {
+        match cloud_encryption::current_data_key_from_encryption_meta_bytes(
+            ctx.encryption_key_manager.clone(),
+            &comp_req.exported_encryption_meta,
+            Some(comp_req.keyspace_id()),
+        ) {
+            Ok(key) => Some(key),
+            Err(e) => {
+                warn!(
+                    "failed to parse exported encryption meta in remote compaction request";
+                    "tag" => comp_req.get_tag(),
+                    "keyspace_id" => comp_req.keyspace_id(),
+                    "err" => %e,
+                );
+                return Ok(hyper::Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(format!("invalid exported encryption meta: {}", e).into())
+                    .unwrap());
+            }
+        }
+    } else if !comp_req.exported_encryption_key.is_empty() {
         Some(
             master_key
                 .decrypt_encryption_key(&comp_req.exported_encryption_key)
                 .unwrap(),
         )
+    } else {
+        None
     };
     let comp_ctx = CompactionCtx {
         req: Arc::new(comp_req),
@@ -486,6 +517,19 @@ async fn handle_sleep(_ctx: Arc<Context>) -> hyper::Result<hyper::Response<hyper
     http_response!(http::StatusCode::OK, "OK")
 }
 
+#[cfg(debug_assertions)]
+async fn handle_load_data_sleep(ctx: Arc<Context>) -> hyper::Result<hyper::Response<hyper::Body>> {
+    let load_data_manager = ctx.load_manager.clone();
+    spawn_and_await(ctx.thread_pool.clone(), async move {
+        info!("sleep for 5 seconds on load-data worker runtime");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        drop(load_data_manager);
+        info!("load-data worker runtime sleep done");
+        http_response!(http::StatusCode::OK, "OK")
+    })
+    .await
+}
+
 /// Ref: https://docs.pingcap.com/tidb/stable/tidb-configuration-file/#copr-req-timeout-new-in-v750
 const DEFAULT_COP_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -525,6 +569,7 @@ async fn handle_remote_coprocessor(
         tokio::time::timeout(timeout, ctx.coprocessor_limiter.acquire_permit(keyspace_id)).await;
     match res {
         Ok(Some(_permit)) => {
+            let resource_tag = ctx.resource_tag_factory.new_tag(cop_req.get_context());
             handle_remote_coprocessor_internal(
                 ctx,
                 cop_req,
@@ -538,6 +583,7 @@ async fn handle_remote_coprocessor(
                 tag,
                 accept_pb,
             )
+            .in_resource_metering_tag(resource_tag)
             .await
         }
         Ok(None) => {
@@ -667,6 +713,19 @@ async fn handle_remote_coprocessor_internal(
         .await;
         drop(mem_limiter_guard);
         if let Err(err) = result {
+            // Strict-file-memory-quota wait timeouts surface as
+            // `Error::Other(String)` after passing through the coprocessor /
+            // iterator layers. Return HTTP 503 so TiKV's remote_dispatcher
+            // maps it to RemoteServiceUnavailable and retries with backoff.
+            // This is an expected fast-fail path, so log at warn level.
+            if is_strict_file_memory_quota_err(&err) {
+                warn!("remote coprocessor hit strict file memory quota limit"; "tag" => &tag, "err" => ?err);
+                let body = hyper::Body::from(format!("{}", err));
+                return Ok(hyper::Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .body(body)
+                    .unwrap());
+            }
             error!("{} remote coprocessor failed, error {:?}", tag, err);
             if accept_pb {
                 let cop_resp = tikv::coprocessor::make_error_response(err);
@@ -799,4 +858,17 @@ fn client_accept_gzip(req: &Request<Body>) -> bool {
         .split(',')
         .map(|s| s.trim())
         .any(|s| s == "gzip" || s.starts_with("gzip;"))
+}
+
+// Detect strict-file-memory-quota wait timeouts. These surface as
+// `Error::Other(String)` after passing through coprocessor / iterator layers,
+// so we match on the Display string. The string is deliberately unique
+// (component-prefixed) to avoid colliding with unrelated "memory" errors
+// elsewhere in the stack. If you change `dfs::Error::MemoryQuotaWaitTimeout`'s
+// Display, update the substring here.
+//
+// TODO: Replace string matching with a typed `MemoryQuotaExceeded` variant on
+// `coprocessor::Error`.
+fn is_strict_file_memory_quota_err<E: std::fmt::Display>(err: &E) -> bool {
+    format!("{}", err).contains("strict file memory quota wait timeout")
 }

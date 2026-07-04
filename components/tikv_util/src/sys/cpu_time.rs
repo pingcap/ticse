@@ -1,4 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 // Modified from https://github.com/rust-lang/cargo/blob/426fae51f39ebf6c545a2c12f78bc09fbfdb7aa9/src/cargo/util/cpu.rs
 // TODO: Maybe use https://github.com/heim-rs/heim is better after https://github.com/heim-rs/heim/issues/233 is fixed.
 
@@ -81,6 +82,10 @@ impl ProcessStat {
             Ok(0.0)
         }
     }
+
+    pub fn total_cpu_time(&self) -> Duration {
+        self.cpu_time
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -109,7 +114,7 @@ mod imp {
                 guest_nice: parts.next()?.parse::<u64>().ok()?,
             })
         })()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "first line of /proc/stat malformed"))
+        .ok_or_else(|| io::Error::other("first line of /proc/stat malformed"))
     }
 
     pub fn cpu_time() -> io::Result<Duration> {
@@ -200,10 +205,7 @@ mod imp {
     use std::io;
 
     pub fn current() -> io::Result<super::LinuxStyleCpuTime> {
-        Err(io::Error::new(
-            io::ErrorKind::Other,
-            "unsupported platform to learn CPU state",
-        ))
+        Err(io::Error::other("unsupported platform to learn CPU state"))
     }
 
     use std::{io, mem, time::Duration};

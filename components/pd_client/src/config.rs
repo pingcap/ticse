@@ -1,4 +1,5 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::error::Error;
 
@@ -46,6 +47,11 @@ pub struct Config {
     ///
     /// Default is false.
     pub load_all_keyspaces_on_start: bool,
+    /// Emit storage-size metrics with `keyspace_name` instead of the legacy
+    /// `keyspace_id` label. Default false keeps Starter / Essential dashboards
+    /// and billing intact; Premium deployments set it to true. Startup-only:
+    /// switching requires a tikv-server restart.
+    pub report_store_size_with_keyspace_name: bool,
 }
 
 impl Default for Config {
@@ -59,6 +65,7 @@ impl Default for Config {
             enable_forwarding: false,
             force_legacy_tso: false,
             load_all_keyspaces_on_start: false,
+            report_store_size_with_keyspace_name: false,
         }
     }
 }

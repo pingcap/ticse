@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::{
     path::{Path, PathBuf},
@@ -17,7 +17,8 @@ use pd_client::PdClient;
 use protobuf::Message;
 use rfenginepb::ClusterBackupMeta;
 use security::SecurityConfig;
-use tikv_util::{error, info, mpsc::Receiver, time::Instant, warn};
+use tempfile::TempDir;
+use tikv_util::{config::ReadableSize, error, info, mpsc::Receiver, time::Instant, warn};
 
 use crate::{
     backup::{IncrementalBackupFile, backup_file_full_path, packed_backup_prefixed},
@@ -27,6 +28,7 @@ use crate::{
         get_all_incremental_backups,
     },
     error::{Error, Result},
+    limiter::ByteLimiter,
     restore::RestoreConfig,
     restore_keyspace::{BackupCluster, RESTORE_RFENGINE_CONCURRENCY},
     wal::WalChunkData,
@@ -188,7 +190,8 @@ pub const ARCHIVE_INDEX_FORMAT_V2: u32 = 2;
 // |          object file n          |
 // +---------------------------------+
 
-pub fn archive_with_cfg(config: ArchiveConfig) -> Result<()> {
+pub fn archive_with_cfg(mut config: ArchiveConfig) -> Result<()> {
+    let _temp_dir = config.check_data_dir();
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
     let dfs_conf = config.dfs.clone();
     let dfs = new_dfs_from_config(dfs_conf);
@@ -209,7 +212,7 @@ pub fn archive_with_cfg(config: ArchiveConfig) -> Result<()> {
     let begin_archive_date = expiration_date
         .checked_add_days(chrono::Days::new(1))
         .unwrap();
-    archive_cluster_backup(config, pd_client, dfs, begin_archive_date, end_archive_date).map(|_| ())
+    archive_cluster_backup(config, pd_client, dfs, begin_archive_date, end_archive_date)
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
@@ -231,6 +234,7 @@ pub struct ArchiveConfig {
     pub dry_run: bool,
     pub fetch_wal_timeout: Duration,
     pub file_types_blacklist: Vec<String>,
+    pub max_throughput: ReadableSize,
 }
 
 impl ArchiveConfig {
@@ -253,14 +257,20 @@ impl ArchiveConfig {
             dry_run: true,
             fetch_wal_timeout: Duration::from_secs(600), // 10 minutes
             file_types_blacklist: vec![],
+            max_throughput: ReadableSize(0),
         }
     }
 
-    pub fn check_data_dir(&mut self) {
+    pub fn check_data_dir(&mut self) -> Option<TempDir> {
         if self.data_dir.is_empty() {
-            let data_dir = tempdir::TempDir::new(ARCHIVE_PATH_PREFIX).unwrap();
-            let data_path = data_dir.path().to_path_buf();
-            self.data_dir = data_path.to_str().unwrap().to_string();
+            let data_dir = tempfile::Builder::new()
+                .prefix(ARCHIVE_PATH_PREFIX)
+                .tempdir()
+                .unwrap();
+            self.data_dir = data_dir.path().to_str().unwrap().to_string();
+            Some(data_dir)
+        } else {
+            None
         }
     }
 }
@@ -269,33 +279,28 @@ impl ArchiveConfig {
 pub struct ArchiveBackup {
     pub date: NaiveDate,
     pub meta_data: Bytes,
-    pub files: HashMap<u64, FileType>,
-    pub shards_count: usize,
+    /// Maps file_id -> (file_type, estimated_size).
+    pub files: HashMap<u64, (FileType, u64)>,
 }
 
 impl ArchiveBackup {
-    pub fn new(
-        date: NaiveDate,
-        meta_data: Bytes,
-        files: HashMap<u64, FileType>,
-        shards_count: usize,
-    ) -> Self {
+    pub fn new(date: NaiveDate, meta_data: Bytes, files: HashMap<u64, (FileType, u64)>) -> Self {
         Self {
             date,
             meta_data,
             files,
-            shards_count,
         }
     }
 }
 
 pub fn archive_cluster_backup(
-    config: ArchiveConfig,
+    mut config: ArchiveConfig,
     pd_client: Arc<dyn PdClient>,
     dfs: Arc<dyn Dfs>,
     begin_archive_date: NaiveDate,
     end_archive_date: NaiveDate,
-) -> Result<usize> /* latest archived shards count */ {
+) -> Result<()> {
+    let _temp_dir = config.check_data_dir();
     let cluster_id = pd_client.get_cluster_id()?;
 
     let skip_keyspace_ids = if let Some(skip_keyspace_names) = &config.skip_keyspace_names {
@@ -406,8 +411,7 @@ pub fn archive_cluster_backup(
         backup_date += chrono::Duration::days(1);
     }
     let _ = remove_dir_if_exists(&path);
-    let shards_count = old.map(|a| a.shards_count).unwrap_or_default();
-    Ok(shards_count)
+    Ok(())
 }
 
 fn remove_dir_if_exists(path: &Path) -> std::io::Result<()> {
@@ -442,7 +446,7 @@ fn archive_backup_files(
     let (meta_file_data, cluster_backup) =
         get_cluster_backup_file_and_meta(dfs.as_ref(), file_name.clone())
             .map_err(|e| Error::DfsError(e))?;
-    let (files, shards_count) = get_cluster_backup_files(
+    let files = get_cluster_backup_files(
         pd_client.clone(),
         dfs.clone(),
         cluster_id,
@@ -473,12 +477,7 @@ fn archive_backup_files(
             )));
         }
     }
-    Ok(ArchiveBackup::new(
-        backup_date,
-        meta_file_data,
-        files,
-        shards_count,
-    ))
+    Ok(ArchiveBackup::new(backup_date, meta_file_data, files))
 }
 
 fn write_archive_packages_and_index(
@@ -486,7 +485,7 @@ fn write_archive_packages_and_index(
     pd_client: &Arc<dyn PdClient>,
     dfs: Arc<dyn Dfs>,
     archive_backup: ArchiveBackup,
-    next_day_files: &HashMap<u64, FileType>,
+    next_day_files: &HashMap<u64, (FileType, u64)>,
 ) -> Result<()> {
     let deleted = get_sorted_deleted_files(
         &archive_backup.files,
@@ -518,6 +517,7 @@ fn write_archive_packages_and_index(
             dfs.clone(),
             format_date.clone(),
             archive_backup.meta_data,
+            config.max_throughput,
         );
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(cluster_backup.stores.len());
         let mut recv_store_wal_rlog_files =
@@ -561,8 +561,8 @@ fn write_archive_packages_and_index(
 }
 
 fn get_sorted_deleted_files(
-    old: &HashMap<u64, FileType>,
-    new: &HashMap<u64, FileType>,
+    old: &HashMap<u64, (FileType, u64)>,
+    new: &HashMap<u64, (FileType, u64)>,
     file_types_blacklist: &[String],
 ) -> Vec<TableFile> {
     let file_types_blacklist = file_types_blacklist
@@ -571,12 +571,13 @@ fn get_sorted_deleted_files(
         .collect::<Vec<_>>();
     let mut deleted: Vec<_> = old
         .iter()
-        .filter_map(|(&file_id, &ftype)| {
+        .filter_map(|(&file_id, &(ftype, size))| {
             (!file_types_blacklist.contains(&ftype) && !new.contains_key(&file_id)).then_some(
                 TableFile {
                     id: file_id,
                     ftype,
                     shard_id: 0,
+                    size,
                 },
             )
         })
@@ -595,10 +596,7 @@ pub(crate) fn get_cluster_backup_files(
     skip_keyspace_ids: Option<HashSet<u32>>,
     path: PathBuf,
     security_conf: SecurityConfig,
-) -> Result<(
-    HashMap<u64, FileType>, // all files
-    usize,                  // shards count
-)> {
+) -> Result<HashMap<u64, (FileType, u64)>> {
     if cluster_backup.cluster_id != cluster_id {
         return Err(Error::ArchiveError(format!(
             "cluster id not match, pd cluster id {}, meta cluster id {}",
@@ -636,7 +634,7 @@ pub(crate) fn get_cluster_backup_files(
         cluster
             .get_all_shard_files(skip_shards, skip_keyspace_ids)
             .into_iter()
-            .map(|f| (f.id, f.ftype)),
+            .map(|f| (f.id, (f.ftype, f.size))),
     );
     let shards_count = cluster.shards_count();
     drop(cluster);
@@ -647,7 +645,7 @@ pub(crate) fn get_cluster_backup_files(
         all_files.len(),
         start_time.saturating_elapsed()
     );
-    Ok((all_files, shards_count))
+    Ok(all_files)
 }
 
 /// Return full path of daily incremental backups in S3.
@@ -1382,6 +1380,7 @@ struct ArchiveWriter {
     buf: Vec<u8>,
     dfs: Arc<dyn Dfs>,
     date: String,
+    limiter: Option<Arc<ByteLimiter>>,
 }
 
 impl ArchiveWriter {
@@ -1391,6 +1390,7 @@ impl ArchiveWriter {
         dfs: Arc<dyn Dfs>,
         date: String,
         meta_data: Bytes,
+        max_throughput: ReadableSize,
     ) -> Self {
         let package_id: u32 = 0;
         let mut buf = Vec::new();
@@ -1405,6 +1405,8 @@ impl ArchiveWriter {
             buf,
             dfs,
             date,
+            limiter: (max_throughput.0 > 0)
+                .then(|| Arc::new(ByteLimiter::new(max_throughput.0, "archive", 0))),
         }
     }
 
@@ -1446,10 +1448,19 @@ impl ArchiveWriter {
             }
             let dfs = self.dfs.clone();
             let tx = result_tx.clone();
+            let limiter = self.limiter.clone();
             self.dfs.get_runtime().spawn(async move {
+                if let Some(ref limiter) = &limiter {
+                    limiter.consume(f.size).await;
+                }
                 let res = dfs
                     .read_file(f.id, Options::default().with_type(f.ftype))
                     .await;
+                if res.is_err() {
+                    if let Some(ref limiter) = &limiter {
+                        limiter.unconsume(f.size);
+                    }
+                }
                 let _ = tx.send(res.map(|sst_data| (f, sst_data)));
             });
             if msg_count < self.concurrency {
@@ -1462,10 +1473,19 @@ impl ArchiveWriter {
             self.recv_table_file_data(&result_rx)?;
         }
         for f in vec_files {
-            let file_data = self.dfs.get_runtime().block_on(
+            if let Some(ref limiter) = &self.limiter {
+                self.dfs.get_runtime().block_on(limiter.consume(f.size));
+            }
+            let res = self.dfs.get_runtime().block_on(
                 self.dfs
                     .read_file(f.id, Options::default().with_type(f.ftype)),
-            )?;
+            );
+            if res.is_err() {
+                if let Some(ref limiter) = &self.limiter {
+                    limiter.unconsume(f.size);
+                }
+            }
+            let file_data = res?;
             self.append_table_file(f, file_data);
         }
         Ok(())
@@ -1507,6 +1527,9 @@ impl ArchiveWriter {
             return;
         }
         let runtime = self.dfs.get_runtime();
+        if let Some(ref limiter) = self.limiter {
+            runtime.block_on(limiter.consume(self.buf.len() as u64));
+        }
         let key = archive_package_key(self.dfs.get_prefix(), self.date.clone(), self.package_id);
         let data = Bytes::from(self.buf.to_vec());
         runtime
@@ -1907,7 +1930,14 @@ mod tests {
         assert!(!meta_data.is_empty());
         let backup_date = chrono::Utc::now().date_naive();
         let format_date = archive_format_date(&backup_date);
-        let mut writer = ArchiveWriter::new(1024, 16, dfs.clone(), format_date.clone(), meta_data);
+        let mut writer = ArchiveWriter::new(
+            1024,
+            16,
+            dfs.clone(),
+            format_date.clone(),
+            meta_data,
+            ReadableSize(0),
+        );
 
         let get_snap_epoch = |i: u64| (i + 10) as u32;
         let get_wal_epoch = |i: u64| (i + 11) as u32;
@@ -1935,6 +1965,7 @@ mod tests {
                 id: file_id,
                 ftype: get_file_type(file_id),
                 shard_id: 0,
+                size: 0,
             });
         }
         writer.append_table_files(files).unwrap();
@@ -2040,8 +2071,14 @@ mod tests {
             let meta_data = Bytes::from(cluster_meta.write_to_bytes().unwrap());
             let backup_date = get_date(j);
             let format_date = archive_format_date(&backup_date);
-            let mut writer =
-                ArchiveWriter::new(512, 16, dfs.clone(), format_date.clone(), meta_data);
+            let mut writer = ArchiveWriter::new(
+                512,
+                16,
+                dfs.clone(),
+                format_date.clone(),
+                meta_data,
+                ReadableSize(0),
+            );
 
             for i in 0..num_stores {
                 let store_id = i;
@@ -2064,6 +2101,7 @@ mod tests {
                     id: file_id,
                     ftype: get_file_type(get_file_id(j, i)),
                     shard_id: 0,
+                    size: 0,
                 });
             }
             writer.append_table_files(files).unwrap();

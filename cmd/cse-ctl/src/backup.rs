@@ -1,4 +1,4 @@
-// Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2022 PingCAP, Inc.
 
 use std::{path::PathBuf, time::Duration};
 
@@ -244,7 +244,7 @@ pub fn execute_show_backup_list(args: ShowBackupListArgs) {
     } else {
         let start = NaiveDateTime::parse_from_str(&args.start, START_TIME_FORMAT)
             .expect("failed to parse start time");
-        DateTime::<Utc>::from_utc(start, Utc)
+        DateTime::<Utc>::from_naive_utc_and_offset(start, Utc)
     };
 
     let (backups, has_more) = rt

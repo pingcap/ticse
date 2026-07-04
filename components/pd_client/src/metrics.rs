@@ -1,4 +1,7 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
+
+use std::sync::OnceLock;
 
 use lazy_static::lazy_static;
 use prometheus::*;
@@ -61,12 +64,6 @@ lazy_static! {
         &["type"]
     )
     .unwrap();
-    pub static ref STORE_SIZE_GAUGE_VEC: IntGaugeVec = register_int_gauge_vec!(
-        "tikv_store_size_bytes",
-        "Size of storage.",
-        &["type", "region_id", "keyspace_id", "storage_class"]
-    )
-    .unwrap();
     pub static ref REGION_READ_KEYS_HISTOGRAM: Histogram = register_histogram!(
         "tikv_region_read_keys",
         "Histogram of keys written for regions",
@@ -125,4 +122,152 @@ lazy_static! {
         "Total number of pending tso requests"
     )
     .unwrap();
+}
+
+// Storage-size metrics expose keyspace labels differently by product:
+// Starter/Essential keep `keyspace_id`; Premium expects `keyspace_name`.
+// Prometheus forbids re-registering the same metric name with a different
+// descriptor, so each schema is chosen once at startup and frozen. Mode and
+// collector live behind a single OnceLock per metric family to avoid any
+// chance of the emitter mode disagreeing with what Prometheus registered.
+struct StoreSizeMetric {
+    use_keyspace_name: bool,
+    vec: IntGaugeVec,
+}
+
+static STORE_SIZE_METRIC: OnceLock<StoreSizeMetric> = OnceLock::new();
+
+struct KeyspaceSizeMetric {
+    use_keyspace_name: bool,
+    vec: IntGaugeVec,
+}
+
+static KEYSPACE_SIZE_METRIC: OnceLock<KeyspaceSizeMetric> = OnceLock::new();
+
+// Starter/Essential: keyspace_id label schema (legacy).
+const STORE_SIZE_LABELS_KEYSPACE_ID: &[&str] =
+    &["type", "region_id", "keyspace_id", "storage_class"];
+// Premium: keyspace_name label schema.
+const STORE_SIZE_LABELS_KEYSPACE_NAME: &[&str] =
+    &["type", "region_id", "keyspace_name", "storage_class"];
+
+const KEYSPACE_SIZE_LABELS_KEYSPACE_ID: &[&str] = &["type", "keyspace_id", "storage_class"];
+const KEYSPACE_SIZE_LABELS_KEYSPACE_NAME: &[&str] = &["type", "keyspace_name", "storage_class"];
+
+fn register_store_size(use_keyspace_name: bool) -> StoreSizeMetric {
+    let labels = if use_keyspace_name {
+        STORE_SIZE_LABELS_KEYSPACE_NAME
+    } else {
+        STORE_SIZE_LABELS_KEYSPACE_ID
+    };
+    StoreSizeMetric {
+        use_keyspace_name,
+        vec: register_int_gauge_vec!("tikv_store_size_bytes", "Size of storage.", labels).unwrap(),
+    }
+}
+
+fn register_keyspace_size(use_keyspace_name: bool) -> KeyspaceSizeMetric {
+    let labels = if use_keyspace_name {
+        KEYSPACE_SIZE_LABELS_KEYSPACE_NAME
+    } else {
+        KEYSPACE_SIZE_LABELS_KEYSPACE_ID
+    };
+    KeyspaceSizeMetric {
+        use_keyspace_name,
+        vec: register_int_gauge_vec!(
+            "tikv_keyspace_size_bytes",
+            "Keyspace-level size of storage.",
+            labels
+        )
+        .unwrap(),
+    }
+}
+
+/// Initialize `tikv_store_size_bytes` with the configured label schema. Must
+/// be called before any emit. Calling twice with the same mode is a no-op;
+/// calling with a different mode after init panics, because Prometheus has
+/// already frozen the descriptor.
+pub fn init_store_size_metric(use_keyspace_name: bool) {
+    let actual = STORE_SIZE_METRIC.get_or_init(|| register_store_size(use_keyspace_name));
+    assert_eq!(
+        actual.use_keyspace_name, use_keyspace_name,
+        "tikv_store_size_bytes already initialized with a different schema"
+    );
+}
+
+/// Initialize `tikv_keyspace_size_bytes` with the configured label schema.
+/// Must be called before any emit. Calling twice with the same mode is a
+/// no-op; calling with a different mode after init panics, because Prometheus
+/// has already frozen the descriptor.
+pub fn init_keyspace_size_metric(use_keyspace_name: bool) {
+    let actual = KEYSPACE_SIZE_METRIC.get_or_init(|| register_keyspace_size(use_keyspace_name));
+    assert_eq!(
+        actual.use_keyspace_name, use_keyspace_name,
+        "tikv_keyspace_size_bytes already initialized with a different schema"
+    );
+}
+
+/// Return whether `tikv_store_size_bytes` uses `keyspace_name`.
+pub fn store_size_uses_keyspace_name() -> bool {
+    STORE_SIZE_METRIC.get().is_some_and(|m| m.use_keyspace_name)
+}
+
+/// Return whether `tikv_keyspace_size_bytes` uses `keyspace_name`.
+pub fn keyspace_size_uses_keyspace_name() -> bool {
+    KEYSPACE_SIZE_METRIC
+        .get()
+        .is_some_and(|m| m.use_keyspace_name)
+}
+
+/// Access the `tikv_store_size_bytes` collector. Falls back to the legacy
+/// `keyspace_id` schema if [`init_store_size_metric`] was never called (test
+/// paths that don't go through cloud_server startup).
+pub fn store_size_gauge_vec() -> &'static IntGaugeVec {
+    &STORE_SIZE_METRIC
+        .get_or_init(|| register_store_size(false))
+        .vec
+}
+
+/// Access the `tikv_keyspace_size_bytes` collector. Falls back to the legacy
+/// `keyspace_id` schema if [`init_keyspace_size_metric`] was never called
+/// (test paths that don't go through cloud_server startup).
+pub fn keyspace_size_gauge_vec() -> &'static IntGaugeVec {
+    &KEYSPACE_SIZE_METRIC
+        .get_or_init(|| register_keyspace_size(false))
+        .vec
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Prometheus's global registry plus `STORE_SIZE_METRIC` is process-wide, so
+    // all assertions about init behavior must run inside one #[test] to keep
+    // ordering deterministic and avoid cross-test contamination.
+    #[test]
+    fn storage_size_metric_init_is_locked_after_first_call() {
+        init_store_size_metric(false);
+        init_keyspace_size_metric(false);
+        assert!(!store_size_uses_keyspace_name());
+        assert!(!keyspace_size_uses_keyspace_name());
+        store_size_gauge_vec()
+            .get_metric_with_label_values(&["used", "1", "5", "standard"])
+            .unwrap();
+        keyspace_size_gauge_vec()
+            .get_metric_with_label_values(&["used", "5", "standard"])
+            .unwrap();
+
+        // Same mode is idempotent.
+        init_store_size_metric(false);
+        init_keyspace_size_metric(false);
+
+        // Switching modes after registration must fail loudly; Prometheus has
+        // already frozen the descriptor and emitters would otherwise drift.
+        let res = std::panic::catch_unwind(|| init_store_size_metric(true));
+        assert!(res.is_err(), "switching schema after init must panic");
+        let res = std::panic::catch_unwind(|| init_keyspace_size_metric(true));
+        assert!(res.is_err(), "switching schema after init must panic");
+        assert!(!store_size_uses_keyspace_name());
+        assert!(!keyspace_size_uses_keyspace_name());
+    }
 }

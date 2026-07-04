@@ -1,4 +1,4 @@
-// Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2022 PingCAP, Inc.
 
 use std::{
     io::Write,
@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand};
 use kvengine::dfs::new_dfs_from_config;
 use native_br::{
@@ -256,6 +256,7 @@ fn execute_restore_keyspace_impl(
         pd_client,
         &runtime,
         args.truncate_ts,
+        None,
         reporter,
         None,
         limiter,
@@ -340,8 +341,12 @@ fn create_limiter(
                 .unwrap_or(ReadableSize(u64::MAX)),
             ..Default::default()
         };
-        let limiter =
-            ThroughputLimiter::new(&rate_limit_cfg, pd_client.clone(), runtime.handle().clone())?;
+        let limiter = ThroughputLimiter::new(
+            &rate_limit_cfg,
+            pd_client.clone(),
+            runtime.handle().clone(),
+            0,
+        )?;
         Some(Arc::new(limiter))
     } else {
         None
@@ -518,9 +523,8 @@ fn show_keyspace(ks: &KeyspaceMeta, indent: usize) {
     println!("{}name: {}", indent, ks.name);
     println!("{}state: {}", indent, ks.state);
 
-    let created_at = NaiveDateTime::from_timestamp_opt(ks.created_at as i64, 0)
+    let created_at = DateTime::<Utc>::from_timestamp(ks.created_at as i64, 0)
         .expect("parse keyspace.created_at failed");
-    let created_at = DateTime::<Utc>::from_utc(created_at, Utc);
     println!("{}created_at: {}", indent, created_at.to_rfc3339());
 
     println!("{}config:", indent);

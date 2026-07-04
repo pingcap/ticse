@@ -1,4 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     cmp, fs,
@@ -85,7 +86,6 @@ fn assert_same_files(mut files1: Vec<kvproto::brpb::File>, mut files2: Vec<kvpro
 
 #[test]
 fn test_backup_and_import() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let update_conf = |_, conf: &mut TikvConfig| {
         conf.backup.sst_max_size = ReadableSize::kb(32);

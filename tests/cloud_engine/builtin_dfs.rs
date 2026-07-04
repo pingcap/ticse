@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use builtin_dfs::{BuiltinDfs, BuiltinDfsFileMeta};
 use bytes::Bytes;
@@ -7,7 +7,6 @@ use hyper::{Body, Client, client::HttpConnector};
 use kvengine::dfs::{Dfs, FileType, Options};
 use pd_client::PdClient;
 use test_cloud_server::{ServerCluster, ServerClusterBuilder, alloc_node_id_vec};
-use test_util::init_log_for_test;
 use tikv::config::TikvConfig;
 use tikv_util::info;
 use tokio::runtime::Runtime;
@@ -25,8 +24,6 @@ struct BuiltinDfsTestContext {
 impl BuiltinDfsTestContext {
     /// Create a new test context with a cluster and BuiltinDfs client.
     fn new() -> Self {
-        test_util::init_log_for_test();
-
         // Start a cluster with builtin DFS
         let nodes = alloc_node_id_vec(1);
         let cluster = ServerClusterBuilder::new(nodes.clone(), |_, conf: &mut TikvConfig| {
@@ -99,7 +96,6 @@ impl BuiltinDfsTestContext {
 /// 4. BuiltinDfs::exists() correctly determines file existence
 #[test]
 fn test_builtin_dfs_meta() {
-    init_log_for_test();
     let ctx = BuiltinDfsTestContext::new();
 
     // Test parameters

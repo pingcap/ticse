@@ -1,4 +1,4 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2024 PingCAP, Inc.
 
 use std::{
     iter::FromIterator,
@@ -46,6 +46,24 @@ use crate::{
 };
 
 const COLUMNAR_COMPACTION_WAIT_TIME: usize = 10;
+const COLUMNAR_COMPACTION_IDLE_WAIT_TIME: usize = 30;
+
+fn wait_columnar_compaction_idle(engine: &crate::Engine, shard: &crate::Shard) -> bool {
+    try_wait(
+        || {
+            let compacting = engine.is_shard_compacting(shard.id);
+            let priority = shard.compaction_priority.read().unwrap().clone();
+            info!(
+                "wait columnar compaction idle {} compacting: {:?}, priority: {:?}",
+                shard.tag(),
+                compacting,
+                priority
+            );
+            compacting == Some(false) && priority.is_none()
+        },
+        COLUMNAR_COMPACTION_IDLE_WAIT_TIME,
+    )
+}
 
 #[test]
 fn test_columnar_l0_compaction() {
@@ -145,7 +163,13 @@ fn test_columnar_l0_compaction() {
     assert!(ok, "columnar l0 compaction failed");
     let snap = shard.new_snap_access();
     let mut mvcc_reader = snap
-        .new_columnar_mvcc_reader(table_id, &schema.columns, None, 500, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            table_id,
+            &schema.columns,
+            None,
+            500,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(mvcc_reader.set_handle_range(&i_to_common_handle(0), &i_to_common_handle(2100)))
@@ -163,7 +187,13 @@ fn test_columnar_l0_compaction() {
     verify_with_ref_rows(&block, &tbl_refs);
 
     let mut mvcc_reader2 = snap
-        .new_columnar_mvcc_reader(table_id2, &schema2.columns, None, 500, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            table_id2,
+            &schema2.columns,
+            None,
+            500,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(mvcc_reader2.set_handle_range(&i_to_common_handle(0), &i_to_common_handle(2100)))
@@ -283,7 +313,13 @@ fn test_columnar_l1_compaction() {
     assert!(ok, "columnar l1 compaction failed");
     let snap = shard.new_snap_access();
     let mut mvcc_reader = snap
-        .new_columnar_mvcc_reader(table_id, &schema.columns, None, 500, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            table_id,
+            &schema.columns,
+            None,
+            500,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(mvcc_reader.set_handle_range(&i_to_common_handle(0), &i_to_common_handle(2100)))
@@ -307,7 +343,13 @@ fn test_columnar_l1_compaction() {
     verify_with_ref_rows(&block, &tbl_refs);
 
     let mut mvcc_reader2 = snap
-        .new_columnar_mvcc_reader(table_id2, &schema2.columns, None, 600, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            table_id2,
+            &schema2.columns,
+            None,
+            600,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(mvcc_reader2.set_handle_range(&i_to_common_handle(0), &i_to_common_handle(2100)))
@@ -430,7 +472,13 @@ fn test_columnar_major_compaction() {
     assert!(ok, "columnar major compaction failed");
     let snap = shard.new_snap_access();
     let mut mvcc_reader = snap
-        .new_columnar_mvcc_reader(table_id, &schema.columns, None, 500, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            table_id,
+            &schema.columns,
+            None,
+            500,
+            None,
+        )
         .unwrap()
         .unwrap();
     // Use a random end int handle
@@ -454,7 +502,7 @@ fn test_columnar_major_compaction() {
     info!("merge_reader read block with {} rows", merge_reader_counts);
     verify_columnar_with_blocks(&row_block, &block);
 
-    let ok = try_wait(|| shard.compaction_priority.read().unwrap().is_none(), 5);
+    let ok = wait_columnar_compaction_idle(&engine, &shard);
     assert!(ok, "wait other compaction failed");
     assert!(shard.get_data().schema_file.is_some());
 
@@ -684,7 +732,13 @@ fn test_columnar_major_compaction_multiple_tables() {
     let verify_columnar_for_table = |schema_file: &SchemaFile, snap: &SnapAccess, table_id: i64| {
         let schema = schema_file.get_table(table_id).unwrap();
         let mut mvcc_reader = snap
-            .new_columnar_mvcc_reader(table_id, &schema.columns, None, 500, None)
+            .new_columnar_mvcc_reader_without_pack_clean_read(
+                table_id,
+                &schema.columns,
+                None,
+                500,
+                None,
+            )
             .unwrap()
             .unwrap();
         // Use a random end int handle
@@ -744,7 +798,7 @@ fn test_columnar_major_compaction_multiple_tables() {
         .unwrap();
     let schema_file = SchemaFile::open(schema_raw_file_2).unwrap();
 
-    let ok = try_wait(|| shard.compaction_priority.read().unwrap().is_none(), 5);
+    let ok = wait_columnar_compaction_idle(&engine, &shard);
     assert!(ok, "wait other compaction failed");
 
     let mut builder = ShardDataBuilder::new(shard.get_data());
@@ -784,7 +838,7 @@ fn test_columnar_major_compaction_multiple_tables() {
         verify_columnar_for_table(&schema_file, &snap, table_id);
     }
 
-    let ok = try_wait(|| shard.compaction_priority.read().unwrap().is_none(), 5);
+    let ok = wait_columnar_compaction_idle(&engine, &shard);
     assert!(ok, "wait other compaction failed");
 
     // Test manual columnar major compaction.
@@ -799,27 +853,16 @@ fn test_columnar_major_compaction_multiple_tables() {
     engine.trigger_compact(id_ver);
     info!("trigger manual columnar major compaction {}", shard.tag());
     let old_file_ids = HashSet::from_iter(shard.get_all_col_files().iter().cloned());
-    let ok = try_wait(
-        || {
-            let new_file_ids = HashSet::from_iter(shard.get_all_col_files().iter().cloned());
-            info!(
-                "wait manual columnar major compaction {} file_ids: {:?}",
-                shard.tag(),
-                new_file_ids
-            );
-            old_file_ids.difference(&new_file_ids).count() == 0
-        },
-        COLUMNAR_COMPACTION_WAIT_TIME,
-    );
-    assert!(ok);
+    let ok = wait_columnar_compaction_idle(&engine, &shard);
+    assert!(ok, "manual columnar major compaction failed");
+    let new_file_ids = HashSet::from_iter(shard.get_all_col_files().iter().cloned());
+    assert_ne!(old_file_ids, new_file_ids);
     let table_ids = shard.get_data().columnar_table_ids.clone();
     let snap = shard.new_snap_access();
     assert_eq!(table_ids, vec![1, 2, 4, 5]);
     for table_id in table_ids {
         verify_columnar_for_table(&schema_file, &snap, table_id);
     }
-    let ok = try_wait(|| shard.compaction_priority.read().unwrap().is_none(), 5);
-    assert!(ok, "wait other compaction failed");
 
     // Remove columnar compaction.
     let data = shard.get_data();
@@ -1053,7 +1096,13 @@ fn test_columnar_truncate_ts() {
     assert!(ok, "columnar truncate_ts compaction failed");
     let snap = shard.new_snap_access();
     let mut mvcc_reader = snap
-        .new_columnar_mvcc_reader(table_id, &schema.columns, None, u64::MAX, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            table_id,
+            &schema.columns,
+            None,
+            u64::MAX,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(mvcc_reader.set_int_handle_range(0, Some(3000))).unwrap();
@@ -1163,7 +1212,13 @@ fn test_columnar_trim_over_bound() {
     shard.initial_flushed.store(true, Ordering::SeqCst);
     let snap = shard.new_snap_access();
     let mut mvcc_reader = snap
-        .new_columnar_mvcc_reader(table_id, &schema.columns, None, u64::MAX, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            table_id,
+            &schema.columns,
+            None,
+            u64::MAX,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(mvcc_reader.set_int_handle_range(0, Some(3000))).unwrap();
@@ -1186,7 +1241,13 @@ fn test_columnar_trim_over_bound() {
     std::thread::sleep(Duration::from_secs(2));
     let snap = shard.new_snap_access();
     let mut mvcc_reader = snap
-        .new_columnar_mvcc_reader(table_id, &schema.columns, None, u64::MAX, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            table_id,
+            &schema.columns,
+            None,
+            u64::MAX,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(mvcc_reader.set_int_handle_range(0, Some(3000))).unwrap();
@@ -1209,7 +1270,13 @@ fn test_columnar_trim_over_bound() {
     }
     // Check old version exists
     let mut mvcc_reader = snap
-        .new_columnar_mvcc_reader(table_id, &schema.columns, None, 300, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            table_id,
+            &schema.columns,
+            None,
+            300,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(mvcc_reader.set_int_handle_range(0, Some(3000))).unwrap();
@@ -1404,7 +1471,13 @@ fn test_columnar_not_nullable_to_nullable() {
     // Read with schema with nullable columns.
     let new_schema = new_schema_with_nullable(table_id, true, true);
     let mut mvcc_reader = snap
-        .new_columnar_mvcc_reader(table_id, &new_schema.columns, None, 500, None)
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            table_id,
+            &new_schema.columns,
+            None,
+            500,
+            None,
+        )
         .unwrap()
         .unwrap();
     block_on(mvcc_reader.set_handle_range(&i_to_common_handle(0), &i_to_common_handle(2100)))

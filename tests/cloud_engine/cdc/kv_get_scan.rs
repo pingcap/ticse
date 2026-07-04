@@ -1,4 +1,4 @@
-// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{str::FromStr, sync::Arc, time::Duration};
 
@@ -18,7 +18,7 @@ use test_cloud_server::{
     ServerClusterBuilder, alloc_node_id_vec, must_wait_result, oss::prepare_dfs,
     ticdc::KeyspaceTestService,
 };
-use test_util::{alloc_port, init_log_for_test};
+use test_util::alloc_port;
 use tikv::config::TikvConfig;
 use tikv_util::{
     codec::{bytes::encode_bytes, number::NumberEncoder},
@@ -45,8 +45,6 @@ fn schema_version_key(keyspace_id: u32) -> Vec<u8> {
 #[case(false)]
 #[case::lazy(true)]
 fn test_replication_worker_kv_get_and_scan(#[case] lazy_load_shards: bool) {
-    init_log_for_test();
-
     let (_tmp_dir, mut oss, dfs_config) = prepare_dfs("test_replication_worker_kv_get_scan_");
 
     let nodes = alloc_node_id_vec(3);

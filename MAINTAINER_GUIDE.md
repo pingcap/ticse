@@ -1,4 +1,4 @@
-# TiKV Cloud Engine Maintainer Architecture Guide
+# Cloud Storage Engine Maintainer Architecture Guide
 
 This guide is a maintainer-oriented architecture document for the cloud engine
 stack in this repository.
@@ -56,7 +56,7 @@ Goals:
 
 Non-goals:
 - Reproducing every config field, API surface, or struct layout.
-- Describing the full TiKV classic engine stack (RocksDB based).
+- Describing the full classic local-storage engine stack (RocksDB based).
 - Explaining TiDB or PD internals beyond their impact on these components.
 
 ## 2. System context and external dependencies
@@ -74,12 +74,12 @@ etcd (via PD):
 - Stores keyspace metadata that native_br backs up and restores.
 - Is treated as raw key-value data to avoid tight coupling to PD versions.
 
-TiDB and TiKV clients:
+TiDB and compatible KV clients:
 - Drive gRPC requests through cloud_server.
-- Expect standard TiKV semantics and error handling.
+- Expect standard transactional KV semantics and error handling.
 
 TiCDC:
-- Connects to replication_worker, not to upstream TiKV stores.
+- Connects to replication_worker, not to upstream CSE nodes.
 - Expects TiCDC ordering semantics, resolved-ts behavior, and error flows.
 
 Object storage (DFS / S3):
@@ -108,7 +108,7 @@ Role:
 - Wires rfstore, rfengine, and kvengine together into a running node.
 
 Why this separation exists:
-- Keeps storage correctness in rfstore and engines, not in the server front end.
+- Keeps storage correctness in rfstore and engines, not in the CSE front end.
 - Allows independent evolution of transport and service wiring.
 - Provides a clean process boundary for testing and recovery behavior.
 
@@ -171,17 +171,17 @@ Key interactions:
 ### cloud_worker
 
 Role:
-- Sidecar process that offloads heavy or specialized tasks from TiKV.
+- Sidecar process that offloads heavy or specialized tasks from CSE nodes.
 - Hosts remote coprocessor, load data, native BR, schema manager, and more.
 - Provides HTTP and optional gRPC surfaces for these services.
 
 Why this separation exists:
-- Avoids dragging heavy dependencies into the core TiKV server.
+- Avoids dragging heavy dependencies into the core CSE runtime.
 - Keeps long-running tasks from blocking data plane request handling.
 - Allows independent scaling of compute-heavy features.
 
 Key interactions:
-- Talks to PD, TiKV stores, and object storage.
+- Talks to PD, CSE nodes, and object storage.
 - Manages caches, limiters, and background loops for offloaded work.
 - Hosts replication_worker and native_br subsystems when enabled.
 
@@ -209,7 +209,7 @@ Role:
 - Exposes TiCDC gRPC and proxies HTTP API requests.
 
 Why this separation exists:
-- CDC logic is complex and benefits from isolation from the TiKV server.
+- CDC logic is complex and benefits from isolation from the main CSE runtime.
 - It reuses engine components without running real Raft.
 - It needs custom ordering guarantees and safe point management.
 
@@ -271,7 +271,7 @@ rfengine stores logs, and kvengine stores user data.
 
 ```ascii
 +------------------+       +------------------------+
-|   TiKV stores    |       |   Object storage (S3)  |
+|  Storage nodes   |       |   Object storage (S3)  |
 | rfengine/kvengine|       | WAL chunks + snapshots |
 +---------+--------+       +-----------+------------+
           |                            ^
@@ -452,13 +452,36 @@ Why this matters:
 - Read amplification and scan workloads can stall if not isolated.
 - The read pool improves tail latency under load.
 
+Keyspace fairness and admission:
+- Keyspace fairness is a Yatp read-pool feature. Do not enable it with the Tokio
+  read pool unless that runtime grows an equivalent custom queue and accounting
+  path.
+- The implementation entry point is `components/tikv_util/src/yatp_pool/mod.rs`.
+  `YatpPoolBuilder::build_keyspace_fair_pool` installs a custom Yatp queue,
+  `YatpKeyspaceFairQueue` routes tasks by keyspace, and
+  `MultiLevelInnerQueue` preserves Yatp-style multilevel priority inside one
+  selected keyspace.
+- `YatpKeyspaceFairQueue` wraps `tikv_util::fairness::MultiGroupFairQueue`.
+  Virtual time is measured in microseconds and is charged by the read-pool
+  execution path, not by queue pop itself.
+- The shared fairness utilities in `tikv_util::fairness` provide bounded
+  scheduler consistency, not strict linearizability. `len()` is a progress hint:
+  after a `push` returns, or after the producer notifies using that return as the
+  boundary, later pops should not report empty while that task remains
+  unpopped. A `pop` racing with an in-progress `push` is allowed to see no ready
+  task.
+- `FairRegistry` and `MultiGroupFairQueue` are designed for a small or moderate
+  number of mostly stable groups, such as active keyspaces. Group creation and
+  cleanup take the registry write lock and should remain rare; per-task or
+  high-churn group keys are a poor fit.
+
 ### 8.3 Remote coprocessor execution
 
 cloud_worker can execute coprocessor requests remotely.
 It provides an HTTP path and an optional gRPC delegate path.
 
 Why remote cop exists:
-- It isolates heavy compute from core TiKV server threads.
+- It isolates heavy compute from core CSE threads.
 - It allows scaling compute independently from storage capacity.
 - It can be deployed where dependencies and caches are better suited.
 
@@ -484,7 +507,7 @@ The worker uses DFS and local caches to produce compaction outputs.
 The resulting ChangeSet is replicated through Raft for all replicas.
 
 Why remote compaction exists:
-- It offloads heavy IO and CPU from the storage node.
+- It offloads heavy IO and CPU from CSE nodes.
 - It allows tighter control over resource usage and scheduling.
 - It makes compaction output portable across replicas.
 
@@ -526,6 +549,9 @@ Why this matters:
 
 Splits and merges are coordinated through Raft proposals.
 rfstore tracks dependents to prevent unsafe truncation or destruction.
+merged_engine must also respect split ordering during replay: a split-created
+child may not enter replay from origin WAL alone and must wait until parent
+split preprocessing has written the child's merged bootstrap.
 
 Why dependents are necessary:
 - After a split, the parent log must be retained until child data is safe.
@@ -638,12 +664,12 @@ Cross-cutting controls:
 ### 12.1 Remote coprocessor
 
 - Handles coprocessor requests via HTTP and optional gRPC delegate.
-- Uses its own runtime and caching to avoid interfering with storage nodes.
+- Uses its own runtime and caching to avoid interfering with CSE nodes.
 - Enforces concurrency and memory limits before heavy processing.
 
 Design rationale:
 - Coprocessor workloads are compute heavy and bursty.
-- Isolating them prevents storage nodes from tail-latency spikes.
+- Isolating them prevents CSE nodes from tail-latency spikes.
 
 ### 12.2 Load data ingestion
 
@@ -675,7 +701,7 @@ Design rationale:
 - Integrates with DFS and local caching.
 
 Design rationale:
-- Large transaction artifacts should not block storage node resources.
+- Large transaction artifacts should not block CSE node resources.
 
 ### 12.6 Replication worker integration
 
@@ -689,6 +715,8 @@ Design rationale:
 
 - Performs local GC for IA segments when enabled.
 - Tied to remote cop enablement and data_dir configuration.
+- Keeps live IA table meta files out of local GC while referenced, and removes
+  not-live IA table meta files according to `local_file_gc_timeout`.
 
 Design rationale:
 - IA GC is only needed when IA tiering is active and remote cop is enabled.
@@ -891,6 +919,8 @@ Key rfengine signals:
 Key rfstore signals:
 - Apply worker queue size indicates apply lag.
 - Raft ready batching and persistence timing indicate IO pressure.
+- `tikv_rfstore_router_raft_message_dropped_total{type=full}` indicates pressure in the
+  main router -> raft worker queue when raft-message backlog is being bounded.
 
 Key kvengine signals:
 - Flush and compaction queue sizes indicate background IO backpressure.
@@ -919,6 +949,24 @@ Specific cautions:
 - merged_engine commit heuristics are CDC correctness boundaries.
 - native_br backup metadata format changes must preserve backward compatibility.
 - cloud_worker runtime changes can alter load-shedding behavior.
+- txn-file admission is split between a scheduler fast path and an authoritative
+  `TxnFileCommand::process_prewrite` check; preserve same-`start_ts`
+  merge/update semantics, keep txn-file prewrite flow-controlled, and keep
+  rollback /
+  check-txn-status / resolve-lock / resolve-lock-lite cleanup paths
+  unblocked for existing txn-file locks.
+- rfstore now schedules txn-file active resolve only from the leader
+  maintenance tick, using preprocessed `ShardMeta` and the preprocessed region
+  start key as synthetic routing metadata; split rejection paths must stay
+  side-effect free.
+- cloud_server's active txn-file resolver runs attempts behind a separate
+  in-runtime admission bound plus the shared concurrency limiter; admission
+  overflow drops the task before start, and exiting attempts return the region
+  to `Ready` immediately.
+- Async txn-file preparation belongs to an applier lifetime, not just to a
+  `(peer_id, log_index)` pair. Snapshot-reset re-registration bumps an
+  in-memory `apply_generation`, and stale-result validation must stay on the
+  applier thread rather than the peer thread.
 
 Testing guidance:
 - Prefer targeted tests in tests/cloud_engine or tests/cloud_engine_failpoints.

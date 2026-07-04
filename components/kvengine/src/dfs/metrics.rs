@@ -1,9 +1,9 @@
-// Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2022 PingCAP, Inc.
 
 use lazy_static::lazy_static;
 use prometheus::{
-    HistogramVec, IntCounterVec, exponential_buckets, register_histogram_vec,
-    register_int_counter_vec,
+    Histogram, HistogramVec, IntCounter, IntCounterVec, exponential_buckets, register_histogram,
+    register_histogram_vec, register_int_counter, register_int_counter_vec,
 };
 use prometheus_static_metric::{auto_flush_from, make_auto_flush_static_metric};
 
@@ -125,6 +125,25 @@ lazy_static! {
         "kv_engine_cachefs_req_count",
         "Count of kvengine cachefs requests hit/miss",
         &["type"]
+    )
+    .unwrap();
+    pub static ref STRICT_FILE_MEMORY_QUOTA_WAIT_TIMEOUT: IntCounter = register_int_counter!(
+        "kv_engine_strict_file_memory_quota_wait_timeout",
+        "Strict file memory quota reservations that exhausted the wait budget and failed",
+    )
+    .unwrap();
+    pub static ref STRICT_FILE_MEMORY_QUOTA_WAIT_SECONDS: Histogram = register_histogram!(
+        "kv_engine_strict_file_memory_quota_wait_seconds",
+        "Time spent waiting for strict file memory quota to free on reserve",
+        exponential_buckets(0.001, 2.0, 14).unwrap()
+    )
+    .unwrap();
+    pub static ref STRICT_FILE_MEMORY_QUOTA_NOHINT_FALLBACK: IntCounter = register_int_counter!(
+        "kv_engine_strict_file_memory_quota_nohint_fallback_total",
+        "cop-worker IA-disabled reads that bypassed the strict file memory quota \
+         because the caller did not provide a size hint (Schema / TxnChunk / Fts). \
+         Expected to stay low-volume; sustained growth means those file types \
+         now contribute meaningful bytes and should be covered by the quota.",
     )
     .unwrap();
 }

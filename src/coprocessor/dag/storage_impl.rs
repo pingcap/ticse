@@ -1,4 +1,5 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use tidb_query_common::storage::{
     IntervalRange, OwnedKvPair, PointRange, Result as QeResult, Storage,
@@ -7,7 +8,7 @@ use txn_types::Key;
 
 use crate::{
     coprocessor::Error,
-    storage::{Scanner, Statistics, Store, mvcc::NewerTsCheckState},
+    storage::{Scanner, Statistics, Store, mvcc::NewerTsCheckState, txn::nextgen_scanned_bytes},
 };
 
 /// A `Storage` implementation over TiKV's storage.
@@ -152,6 +153,17 @@ impl<S: Store> Storage for TikvStorage<S> {
         }
         dest.add(&self.cf_stats_backlog);
         self.cf_stats_backlog = Statistics::default();
+    }
+
+    fn scanned_bytes(&self) -> usize {
+        let mut stats = self.cf_stats_backlog.clone();
+        stats.add(&self.store.incremental_get_statistics());
+        if let Some(scanner) = &self.scanner {
+            stats.add(&scanner.statistics());
+        }
+        // CSE follows NextGen RU accounting here: total versions traversed, not
+        // only visible entries returned to the executor.
+        nextgen_scanned_bytes(&stats)
     }
 
     fn get_read_ts(&self) -> u64 {

@@ -1,5 +1,5 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 //! Storage configuration.
 
 use std::{borrow::ToOwned, cmp::max, convert::TryFrom, error::Error};
@@ -50,6 +50,7 @@ pub const HARD_STORE_MEM_LIMIT_RATE: f64 = 0.2;
 // This consumes at most around 300MB memory theoretically, but usually it's
 // much less as it's hard to see the capacity being used up.
 const DEFAULT_TXN_STATUS_CACHE_CAPACITY: usize = 40_000 * 128;
+const DEFAULT_MAX_TXN_FILE_LOCKS_PER_REGION: usize = 32;
 
 const DEFAULT_ACTION_ON_INVALID_MAX_TS_UPDATE: &str = "panic";
 
@@ -86,6 +87,13 @@ pub struct Config {
     pub low_space_threshold: AbsoluteOrPercentSize,
     #[online_config(skip)]
     pub enable_async_apply_prewrite: bool,
+    /// Interval to batch async region-level resolve-lock requests.
+    ///
+    /// Setting this to 0 disables the async resolve-lock path. Requests marked
+    /// with `is_async` then fall back to the ordinary region-level resolve
+    /// path.
+    pub scheduler_async_resolve_lock_batch_interval: ReadableDuration,
+    pub max_txn_file_locks_per_region: usize,
     #[online_config(skip)]
     pub check_backup_ts: bool,
     #[online_config(skip)]
@@ -124,12 +132,14 @@ impl Default for Config {
             scheduler_low_priority_worker_pool_size: None,
             scheduler_background_worker_pool_size: 1,
             scheduler_pending_write_threshold: ReadableSize::mb(DEFAULT_SCHED_PENDING_WRITE_MB),
-            use_separated_scheduler_pool: false,
+            use_separated_scheduler_pool: true,
             scheduler_use_tokio: true,
             reserve_space: ReadableSize::gb(DEFAULT_RESERVED_SPACE_GB),
             reserve_raft_space: ReadableSize::gb(DEFAULT_RESERVED_RAFT_SPACE_GB),
             low_space_threshold: AbsoluteOrPercentSize::Percent(20.),
             enable_async_apply_prewrite: false,
+            scheduler_async_resolve_lock_batch_interval: ReadableDuration::millis(500),
+            max_txn_file_locks_per_region: DEFAULT_MAX_TXN_FILE_LOCKS_PER_REGION,
             check_backup_ts: false,
             api_version: 1,
             enable_ttl: false,
@@ -331,8 +341,6 @@ impl FlowControlConfig {
 pub struct BlockCacheConfig {
     #[online_config(skip)]
     pub shared: bool,
-    // the capacity for kvengine does not support OnlineConfig currently.
-    #[online_config(skip)]
     pub capacity: Option<ReadableSize>,
     #[online_config(skip)]
     pub num_shard_bits: i32,
@@ -346,10 +354,9 @@ pub struct BlockCacheConfig {
 
 impl Default for BlockCacheConfig {
     fn default() -> BlockCacheConfig {
-        let total_mem = SysQuota::memory_limit_in_bytes();
         BlockCacheConfig {
             shared: true,
-            capacity: Some(ReadableSize(((total_mem as f64) * BLOCK_CACHE_RATE) as u64)),
+            capacity: Some(Self::default_capacity()),
             num_shard_bits: 6,
             strict_capacity_limit: false,
             high_pri_pool_ratio: 0.8,
@@ -359,6 +366,11 @@ impl Default for BlockCacheConfig {
 }
 
 impl BlockCacheConfig {
+    pub fn default_capacity() -> ReadableSize {
+        let total_mem = SysQuota::memory_limit_in_bytes();
+        ReadableSize(((total_mem as f64) * BLOCK_CACHE_RATE) as u64)
+    }
+
     fn adjust_shard_bits(&self, capacity: usize) -> i32 {
         let max_shard_count = capacity / MIN_BLOCK_CACHE_SHARD_SIZE;
         if max_shard_count < (2 << self.num_shard_bits) {
@@ -373,10 +385,7 @@ impl BlockCacheConfig {
             return None;
         }
         let capacity = match self.capacity {
-            None => {
-                let total_mem = SysQuota::memory_limit_in_bytes();
-                ((total_mem as f64) * BLOCK_CACHE_RATE) as usize
-            }
+            None => Self::default_capacity().0 as usize,
             Some(c) => c.0 as usize,
         };
         let mut cache_opts = LRUCacheOptions::new();

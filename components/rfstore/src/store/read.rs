@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
-use std::sync::Arc;
+use std::{num::NonZeroU64, ops, sync::Arc};
 
 use crossbeam::atomic::AtomicCell;
 use fail::fail_point;
@@ -17,9 +18,9 @@ use raftstore::store::{
 };
 use tikv_util::{
     debug, error,
-    time::{ThreadReadId, monotonic_raw_now},
+    time::{ThreadReadId, Timespec, monotonic_raw_now},
 };
-use time::Timespec;
+use trace_event::types::TraceContext;
 use tracker::GLOBAL_TRACKERS;
 
 use crate::{
@@ -247,24 +248,42 @@ impl ReadDelegate {
     }
 }
 
+#[derive(Clone)]
 pub struct LocalReader {
-    store_readers: Arc<papaya::HashMap<u64, Arc<ReadDelegate>>>,
-    pub kv_engine: kvengine::Engine,
+    pub inner: Arc<LocalReaderInner>,
     // A channel to raftstore.
     pub router: RaftRouter,
+}
+
+pub struct LocalReaderInner {
+    store_readers: Arc<papaya::HashMap<u64, Arc<ReadDelegate>>>,
+    pub kv_engine: kvengine::Engine,
+}
+
+impl ops::Deref for LocalReader {
+    type Target = LocalReaderInner;
+
+    fn deref(&self) -> &LocalReaderInner {
+        &self.inner
+    }
 }
 
 impl ReadExecutor for LocalReader {
     fn get_snapshot(&self, region_id: u64, region_ver: u64) -> Result<RegionSnapshot> {
         if let Some(snap) = self.kv_engine.get_snap_access(region_id) {
             if snap.get_version() == region_ver {
-                let extra_op = self
+                // LocalReader bypasses raftstore and returns the snapshot directly.
+                // Populate `term` from the cached delegate so storage can do term-based checks
+                // (e.g. in-memory pessimistic lock table) deterministically.
+                let (extra_op, term) = self
                     .get_delegate(region_id)
-                    .map(|d| d.txn_extra_op.load())
-                    .unwrap_or(TxnExtraOp::Noop);
+                    .as_ref()
+                    .map(|d| (d.txn_extra_op.load(), NonZeroU64::new(d.term)))
+                    .unwrap_or((TxnExtraOp::Noop, None));
                 let mut snapshot =
                     RegionSnapshot::from_snapshot(snap, self.kv_engine.get_value_cache(), None);
                 snapshot.txn_extra_op = extra_op;
+                snapshot.term = term;
                 return Ok(snapshot);
             }
         }
@@ -279,8 +298,10 @@ impl LocalReader {
         router: RaftRouter,
     ) -> Self {
         LocalReader {
-            store_readers,
-            kv_engine,
+            inner: Arc::new(LocalReaderInner {
+                store_readers,
+                kv_engine,
+            }),
             router,
         }
     }
@@ -300,6 +321,11 @@ impl LocalReader {
     fn get_delegate(&self, region_id: u64) -> Option<Arc<ReadDelegate>> {
         let readers = self.store_readers.pin();
         readers.get(&region_id).cloned()
+    }
+
+    pub fn get_txn_ext(&self, region_id: u64) -> Option<Arc<TxnExt>> {
+        self.get_delegate(region_id)
+            .map(|delegate| delegate.txn_ext.clone())
     }
 
     fn pre_propose_raft_command(
@@ -365,6 +391,7 @@ impl LocalReader {
         &self,
         mut read_id: Option<ThreadReadId>,
         req: RaftCmdRequest,
+        trace_ctx: TraceContext,
         cb: Callback,
     ) {
         match self.pre_propose_raft_command(&req) {
@@ -385,7 +412,7 @@ impl LocalReader {
                         };
                         if !delegate.is_in_leader_lease(snapshot_ts) {
                             // Forward to raftstore.
-                            self.redirect(RaftCommand::new(req, cb));
+                            self.redirect(RaftCommand::new(req, trace_ctx, cb));
                             return;
                         }
                         self.execute(&req, &delegate.region, None, read_id)
@@ -402,13 +429,14 @@ impl LocalReader {
                 cmd_resp::bind_term(&mut response.response, delegate.term);
                 if let Some(snap) = response.snapshot.as_mut() {
                     snap.txn_ext = Some(delegate.txn_ext.clone());
+                    snap.term = NonZeroU64::new(delegate.term);
                     snap.txn_extra_op = response.txn_extra_op;
                     snap.bucket_meta = delegate.bucket_meta.clone();
                 }
                 cb.invoke_read(response);
             }
             // Forward to raftstore.
-            Ok(None) => self.redirect(RaftCommand::new(req, cb)),
+            Ok(None) => self.redirect(RaftCommand::new(req, trace_ctx, cb)),
             Err(e) => {
                 let mut response = cmd_resp::new_error(e);
                 if let Some(delegate) = self.get_delegate(req.get_header().get_region_id()) {
@@ -432,18 +460,46 @@ impl LocalReader {
     /// sequence.
     #[inline]
     pub fn read(&self, read_id: Option<ThreadReadId>, req: RaftCmdRequest, cb: Callback) {
-        self.propose_raft_command(read_id, req, cb);
+        self.propose_raft_command(read_id, req, TraceContext::default(), cb);
         maybe_tls_local_read_metrics_flush();
     }
 }
 
-impl Clone for LocalReader {
-    fn clone(&self) -> Self {
-        LocalReader {
-            store_readers: self.store_readers.clone(),
-            kv_engine: self.kv_engine.clone(),
-            router: self.router.clone(),
-        }
+#[cfg(all(test, feature = "testexport"))]
+mod tests {
+    use std::{num::NonZeroU64, sync::Arc};
+
+    use tikv_util::mpsc;
+
+    use super::{LocalReader, ReadDelegate, ReadExecutor};
+    use crate::RaftRouter;
+
+    #[test]
+    fn test_localreader_direct_snapshot_sets_term() {
+        let (test_engine, _applier_tx) = kvengine::test_engine::new_test_engine();
+
+        let region_id = 1;
+        let region_ver = test_engine
+            .engine
+            .get_snap_access(region_id)
+            .expect("test shard must exist")
+            .get_version();
+
+        let store_readers = Arc::new(papaya::HashMap::new());
+        let mut delegate = ReadDelegate::mock(region_id);
+        delegate.term = 7;
+        store_readers.pin().insert(region_id, Arc::new(delegate));
+
+        let (peer_sender, _peer_receiver) = crate::raft_router_peer_channel(0);
+        let (store_sender, _store_receiver) = mpsc::unbounded();
+        let router = RaftRouter::new(peer_sender, store_sender);
+
+        let reader = LocalReader::new(test_engine.engine.clone(), store_readers, router);
+
+        let snap = reader
+            .get_snapshot(region_id, region_ver)
+            .expect("snapshot should be available");
+        assert_eq!(snap.term, NonZeroU64::new(7));
     }
 }
 

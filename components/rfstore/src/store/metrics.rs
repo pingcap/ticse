@@ -1,4 +1,5 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2024 PingCAP, Inc.
 
 use lazy_static::lazy_static;
 use prometheus::*;
@@ -16,6 +17,15 @@ make_auto_flush_static_metric! {
     pub struct RaftEntryFetches : LocalIntCounter {
         "type" => RaftEntryFetchKind,
     }
+
+    pub label_enum RaftEntryCryptType {
+        encrypt,
+        decrypt,
+    }
+
+    pub struct RaftEntryCryptDurationHistogram : LocalHistogram {
+        "type" => RaftEntryCryptType,
+    }
 }
 
 make_static_metric! {
@@ -32,6 +42,24 @@ make_static_metric! {
             applystore_busy,
         },
     }
+
+    pub struct StoreCpuPoolGaugeVec: IntGauge {
+        "pool" => {
+            unified_read,
+            scheduler,
+        },
+        "source" => {
+            store_level,
+            region_sum,
+        },
+    }
+
+    pub struct RaftRouterDroppedCounterVec: IntCounter {
+        "type" => {
+            full,
+            disconnected,
+        },
+    }
 }
 
 lazy_static! {
@@ -46,6 +74,43 @@ lazy_static! {
         register_int_gauge!("rfstore_lock_cache_len", "The length of lock cache").unwrap();
     pub static ref LOCK_CACHE_CAPCITY: IntGauge =
         register_int_gauge!("rfstore_lock_cache_capacity", "The capacity of lock cache").unwrap();
+    pub static ref STARTUP_BATCH_LOADED_PEERS_GAUGE: IntGauge = register_int_gauge!(
+        "rfstore_startup_batch_loaded_peers",
+        "The number of local peers loaded during store startup."
+    )
+    .unwrap();
+    pub static ref STARTUP_BATCH_ENABLED_GAUGE: IntGauge = register_int_gauge!(
+        "rfstore_startup_batch_enabled",
+        "Whether deterministic peer startup batching is enabled for the current store."
+    )
+    .unwrap();
+    pub static ref STARTUP_BATCH_CURRENT_BATCH_GAUGE: IntGauge = register_int_gauge!(
+        "rfstore_startup_batch_current_batch",
+        "The currently active startup batch id. -1 means no batch is waiting."
+    )
+    .unwrap();
+    pub static ref STARTUP_BATCH_CURRENT_BATCH_PEERS_GAUGE: IntGauge = register_int_gauge!(
+        "rfstore_startup_batch_current_batch_peers",
+        "The number of peers in the currently active startup batch."
+    )
+    .unwrap();
+    pub static ref STARTUP_BATCH_CURRENT_BATCH_CONNECTED_PEERS_GAUGE: IntGauge =
+        register_int_gauge!(
+            "rfstore_startup_batch_current_batch_connected_peers",
+            "The number of peers in the current startup batch that have observed raft connectivity."
+        )
+        .unwrap();
+    pub static ref STARTUP_BATCH_TIMEOUT_COUNTER: IntCounter = register_int_counter!(
+        "rfstore_startup_batch_timeout_total",
+        "The number of startup batches advanced by timeout."
+    )
+    .unwrap();
+    pub static ref STARTUP_BATCH_WAIT_DURATION_HISTOGRAM: Histogram = register_histogram!(
+        "rfstore_startup_batch_wait_duration_seconds",
+        "Bucketed histogram of startup batch wait durations before advancing to the next batch.",
+        exponential_buckets(0.1, 2.0, 12).unwrap()
+    )
+    .unwrap();
     pub static ref STORE_INGEST_CONVERT_TASK_STATUS: GaugeVec = register_gauge_vec!(
         "rfstore_ingest_convert_sst_task_status_counter",
         "Counter of rfstore ingest convert sst task status",
@@ -119,6 +184,15 @@ lazy_static! {
             exponential_buckets(0.0005, 2.0, 21).unwrap()  // 500us ~ 8.7m
         ).unwrap();
 
+    pub static ref RAFT_ENTRY_CRYPT_DURATION_VEC: HistogramVec = register_histogram_vec!(
+        "rfstore_raft_entry_crypt_duration_seconds",
+        "Bucketed histogram of raft entry encryption/decryption duration.",
+        &["type"],
+        exponential_buckets(0.00001, 2.0, 26).unwrap()
+    ).unwrap();
+    pub static ref RAFT_ENTRY_CRYPT_DURATION: RaftEntryCryptDurationHistogram =
+        auto_flush_from!(RAFT_ENTRY_CRYPT_DURATION_VEC, RaftEntryCryptDurationHistogram);
+
     pub static ref STORE_BUSY_ON_APPLY_REGIONS_GAUGE_VEC: StoreBusyOnApplyRegionsGaugeVec =
         register_static_int_gauge_vec!(
             StoreBusyOnApplyRegionsGaugeVec,
@@ -134,6 +208,13 @@ lazy_static! {
             "Is raft process busy or not",
             &["type"]
         ).unwrap();
+
+    pub static ref STORE_CPU_POOL_GAUGE_VEC: StoreCpuPoolGaugeVec = register_static_int_gauge_vec!(
+        StoreCpuPoolGaugeVec,
+        "tikv_rfstore_cpu_pool_usage",
+        "CPU usage comparison between store-level thread stats and region-level resource metering per thread pool.",
+        &["pool", "source"]
+    ).unwrap();
 
     pub static ref STORE_RAFT_APPLY_AHEAD_PERSIST_HISTOGRAM: Histogram = register_histogram!(
         "tikv_raft_apply_ahead_of_persist",
@@ -166,15 +247,90 @@ lazy_static! {
     )
     .unwrap();
 
-    pub static ref INGEST_WAIT_COMPACTION_COUNTER: IntCounter = register_int_counter!(
-        "tikv_ingest_wait_compaction_total",
-        "Counter for how many times ingest had to wait for an ongoing compaction"
-    )
-    .unwrap();
-
     pub static ref INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER: IntCounter = register_int_counter!(
         "tikv_ingest_compaction_proposal_failed_total",
         "Counter for how many times manual major compaction proposal failed for ingest"
     )
     .unwrap();
+
+    pub static ref RAFT_TXN_FILE_COLLECT_PESSIMISTIC_LOCK_DUR: Histogram =
+        register_histogram!(
+            "tikv_rfstore_txn_file_collect_pessimistic_lock_dur",
+            "Bucketed histogram of inspect duration.",
+            exponential_buckets(0.001, 2.0, 15).unwrap() // 1ms ~ 32s.
+        )
+        .unwrap();
+
+    pub static ref TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_rfstore_txn_file_active_resolve_schedule_total",
+            "Total number of active txn-file lock resolve scheduling outcomes",
+            &["result"]
+        )
+        .unwrap();
+
+    pub static ref TXN_FILE_ACTIVE_RESOLVE_TASK_DURATION_HISTOGRAM: Histogram =
+        register_histogram!(
+            "tikv_rfstore_txn_file_active_resolve_task_duration_seconds",
+            "Bucketed histogram of active txn-file lock resolve task duration",
+            exponential_buckets(0.001, 2.0, 20).unwrap()
+        )
+        .unwrap();
+
+    pub static ref TXN_FILE_ACTIVE_RESOLVE_RUNNING_TASKS: IntGauge =
+        register_int_gauge!(
+            "tikv_rfstore_txn_file_active_resolve_running_tasks",
+            "Current number of active txn-file lock resolve tasks in progress"
+        )
+        .unwrap();
+
+    pub static ref TXN_FILE_ACTIVE_RESOLVE_CONCURRENCY_LIMIT: IntGauge =
+        register_int_gauge!(
+            "tikv_rfstore_txn_file_active_resolve_concurrency_limit",
+            "Current configured concurrency limit for active txn-file lock resolve"
+        )
+        .unwrap();
+
+    pub static ref TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_rfstore_txn_file_active_resolve_locks_total",
+            "Total number of active txn-file locks by resolve result",
+            &["result"]
+        )
+        .unwrap();
+
+    pub static ref TXN_FILE_SPLIT_DENIED_REGIONS_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_rfstore_txn_file_split_denied_regions_total",
+            "Total number of regions where split was denied by txn-file locks",
+            &["phase"]
+        )
+        .unwrap();
+
+    pub static ref TXN_FILE_SPLIT_DENIED_LOCKS_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_rfstore_txn_file_split_denied_locks_total",
+            "Total number of txn-file locks observed when split was denied",
+            &["phase"]
+        )
+        .unwrap();
+
+    pub static ref RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL: RaftRouterDroppedCounterVec =
+        register_static_int_counter_vec!(
+            RaftRouterDroppedCounterVec,
+            "tikv_rfstore_router_raft_message_dropped_total",
+            "Total raft messages dropped by the bounded raft router peer channel",
+            &["type"]
+        ).unwrap();
+
+}
+
+#[inline]
+pub(crate) fn record_txn_file_split_denied(phase: &'static str, lock_count: usize) {
+    TXN_FILE_SPLIT_DENIED_REGIONS_TOTAL
+        .with_label_values(&[phase])
+        .inc();
+    TXN_FILE_SPLIT_DENIED_LOCKS_TOTAL
+        .with_label_values(&[phase])
+        .inc_by(lock_count as u64);
 }

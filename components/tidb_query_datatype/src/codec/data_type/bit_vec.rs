@@ -1,5 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2026 PingCAP, Inc.
 /// A boolean vector, which consolidates 64 booleans into 1 u64 to save space.
 ///
 /// `BitVec` is mainly used to implement bitmap in ChunkedVec.
@@ -113,7 +113,7 @@ impl Iterator for BitAndIterator<'_> {
         if self.cnt == self.output_rows {
             return None;
         }
-        if self.cnt % BITS == 0 {
+        if self.cnt.is_multiple_of(BITS) {
             let mut result: u64 = 0xffffffffffffffff;
             let idx = self.cnt / BITS;
             for i in self.vecs {

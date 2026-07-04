@@ -1,14 +1,18 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use bytes::Buf;
-use cloud_encryption::MasterKey;
+use cloud_encryption::{EncryptionKeyManager, MasterKey};
 use kvengine::{
     Engine, ShardMeta, SnapAccess, UserMeta,
     context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
     dfs::Dfs,
+    ia::util::IaConfig,
     table::{
         columnar::ColumnarMetaCache,
         fts::{FtsCache, FtsDeltaCache},
@@ -45,6 +49,42 @@ pub fn new_default_snapshot_read_ctx(
     master_key: MasterKey,
     txn_chunk_manager: TxnChunkManager,
 ) -> SnapCtx {
+    new_snapshot_read_ctx(
+        dfs,
+        master_key,
+        txn_chunk_manager,
+        IaCtx::disabled(&IaConfig::default()),
+        Arc::new(EncryptionKeyManager::new()),
+    )
+}
+
+/// Build the default snapshot read context using runtime state from an open
+/// kvengine.
+///
+/// This preserves dynamic IA transition limiting and encryption metadata when
+/// offline readers are backed by a local engine.
+pub fn new_default_snapshot_read_ctx_with_engine(
+    dfs: Arc<dyn Dfs>,
+    master_key: MasterKey,
+    txn_chunk_manager: TxnChunkManager,
+    kv: &Engine,
+) -> SnapCtx {
+    new_snapshot_read_ctx(
+        dfs,
+        master_key,
+        txn_chunk_manager,
+        IaCtx::Disabled(kv.transition_limiter()),
+        kv.get_encryption_key_manager(),
+    )
+}
+
+fn new_snapshot_read_ctx(
+    dfs: Arc<dyn Dfs>,
+    master_key: MasterKey,
+    txn_chunk_manager: TxnChunkManager,
+    ia_ctx: IaCtx,
+    encryption_key_manager: Arc<EncryptionKeyManager>,
+) -> SnapCtx {
     SnapCtx {
         dfs,
         master_key,
@@ -55,11 +95,14 @@ pub fn new_default_snapshot_read_ctx(
         fts_delta_cache: FtsDeltaCache::disabled(),
         schema_files: None,
         txn_chunk_manager,
-        ia_ctx: IaCtx::Disabled,
+        ia_ctx,
         prepare_type: PrepareType::All,
         read_columnar: true,
         meta_file_cache: new_meta_file_cache(1024),
         columnar_meta_cache: ColumnarMetaCache::default(),
+        encryption_key_manager,
+        strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+        strict_file_memory_quota_wait_timeout: Duration::from_secs(2),
     }
 }
 
@@ -196,20 +239,20 @@ impl SnapshotKvScanner {
     }
 
     fn get_snap(&self, meta: &ShardMeta) -> Result<SnapAccess, String> {
-        if let Some(kv) = &self.kv
-            && let Some(shard) = kv.get_shard(meta.id)
-        {
-            let mut snap = shard.new_snap_access();
-            if snap.has_unloaded_tables() {
-                kv.load_unloaded_tables(snap.get_id(), snap.get_version(), false)
-                    .map_err(|e| {
-                        format!("failed to load deferred tables for shard {}: {e}", meta.id)
+        if let Some(kv) = &self.kv {
+            if let Some(shard) = kv.get_shard(meta.id) {
+                let mut snap = shard.new_snap_access();
+                if snap.has_unloaded_tables() {
+                    kv.load_unloaded_tables(snap.get_id(), snap.get_version(), false)
+                        .map_err(|e| {
+                            format!("failed to load deferred tables for shard {}: {e}", meta.id)
+                        })?;
+                    snap = kv.get_snap_access(meta.id).ok_or_else(|| {
+                        format!("shard {} disappeared after loading tables", meta.id)
                     })?;
-                snap = kv
-                    .get_snap_access(meta.id)
-                    .ok_or_else(|| format!("shard {} disappeared after loading tables", meta.id))?;
+                }
+                return Ok(snap);
             }
-            return Ok(snap);
         }
         let cached = self.snap_cache.lock().unwrap().clone();
         if let Some(snap) = cached {

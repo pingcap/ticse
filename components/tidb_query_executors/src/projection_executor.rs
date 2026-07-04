@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{collections::HashSet, mem, sync::Arc};
 
@@ -253,6 +254,11 @@ impl<Src: BatchExecutor> BatchExecutor for BatchProjectionExecutor<Src> {
     #[inline]
     fn collect_exec_stats(&mut self, dest: &mut ExecuteStats) {
         self.src.collect_exec_stats(dest);
+    }
+
+    #[inline]
+    fn peek_scanned_bytes_sum(&self) -> usize {
+        self.src.peek_scanned_bytes_sum()
     }
 
     #[inline]

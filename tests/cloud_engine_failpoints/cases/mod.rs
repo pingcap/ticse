@@ -1,4 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use api_version::ApiV2;
 use rand::Rng;
@@ -6,6 +7,7 @@ use security::SecurityConfig;
 
 mod gc;
 mod test_async_fetch;
+mod test_async_io;
 mod test_busy_apply_peers;
 mod test_cdc;
 mod test_compaction;
@@ -13,12 +15,17 @@ mod test_disk_usage;
 mod test_load_data;
 mod test_merge;
 mod test_native_br;
+mod test_raft_router_liveness;
 mod test_rfengine;
+mod test_rfstore_online_config;
+mod test_split_region;
 mod test_transaction;
 mod test_trim_over_bound;
 
 mod test_local_file_gc;
 mod test_sst_io_error;
+
+mod test_in_memory_pessimistic_lock;
 
 pub use test_cloud_server::{alloc_node_id, alloc_node_id_vec};
 use tidb_query_datatype::codec::table;
@@ -77,6 +84,16 @@ impl FailpointGuard {
     #[must_use]
     fn cfg(mut self, name: &'static str, actions: &str) -> Self {
         fail::cfg(name, actions).unwrap();
+        self.names.push(name);
+        self
+    }
+
+    #[must_use]
+    fn cfg_callback<F>(mut self, name: &'static str, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        fail::cfg_callback(name, f).unwrap();
         self.names.push(name);
         self
     }

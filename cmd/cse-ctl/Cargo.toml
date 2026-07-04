@@ -29,6 +29,7 @@ cloud_encryption = { workspace = true }
 cloud_worker = { workspace = true }
 collections = { workspace = true }
 colored = { workspace = true }
+encryption_conf_change = { workspace = true }
 engine_traits = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
@@ -68,4 +69,7 @@ url = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [build-dependencies]
-time = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

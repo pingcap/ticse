@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use bytes::Buf;
 use codec::{byte::MemComparableByteCodec, number::NumberDecoder};
@@ -172,6 +173,18 @@ impl ApiV2 {
 
     pub fn get_keyspace_prefix(key: &[u8]) -> Option<&[u8]> {
         matches!(ApiV2::parse_key_mode(key), KeyMode::Txn).then(|| &key[0..KEYSPACE_PREFIX_LEN])
+    }
+
+    /// Returns true when the same API v2 transaction keyspace prefix appears
+    /// twice at the beginning.
+    ///
+    /// For example, `x000001x000001t...` is treated as duplicated. Keys with
+    /// only one prefix or with a different second prefix return false.
+    pub fn has_duplicated_keyspace_prefix(key: &[u8]) -> bool {
+        let Some(prefix) = Self::get_keyspace_prefix(key) else {
+            return false;
+        };
+        key[KEYSPACE_PREFIX_LEN..].starts_with(prefix)
     }
 
     /// Check whether two keys are in the same keyspace.
@@ -355,6 +368,31 @@ mod tests {
             assert_eq!(&ApiV2::get_keyspace_end_by_id(keyspace_id), &end);
             assert_eq!(ApiV2::get_keyspace_range_by_id(keyspace_id), (prefix, end),);
         }
+    }
+
+    #[test]
+    fn test_has_duplicated_keyspace_prefix() {
+        let prefix = ApiV2::get_txn_keyspace_prefix(0xaa);
+        let next_prefix = ApiV2::get_txn_keyspace_prefix(0xab);
+
+        let mut duplicated = prefix.clone();
+        duplicated.extend_from_slice(&prefix);
+        duplicated.extend_from_slice(b"table-key");
+
+        assert!(ApiV2::has_duplicated_keyspace_prefix(&duplicated));
+
+        let mut single = prefix.clone();
+        single.extend_from_slice(b"table-key");
+        assert!(!ApiV2::has_duplicated_keyspace_prefix(&single));
+
+        let mut different_second_prefix = prefix.clone();
+        different_second_prefix.extend_from_slice(&next_prefix);
+        different_second_prefix.extend_from_slice(b"table-key");
+        assert!(!ApiV2::has_duplicated_keyspace_prefix(
+            &different_second_prefix
+        ));
+
+        assert!(!ApiV2::has_duplicated_keyspace_prefix(b"table-key"));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 use std::time::Duration;
 
@@ -13,7 +13,6 @@ use crate::{alloc_node_id_vec, i_to_key, i_to_val};
 
 #[test]
 fn test_verify_is_primary() {
-    test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
@@ -78,5 +77,73 @@ fn test_verify_is_primary() {
     assert!(result.unwrap().get_error().has_primary_mismatch());
 
     client.verify_data_with_ref_store();
+    cluster.stop();
+}
+
+#[test]
+fn test_check_txn_status_rejects_shared_secondary_lock() {
+    test_util::init_log_for_test();
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let shared_key = i_to_key(10);
+    let primary = i_to_key(11);
+    let start_ts = client.get_ts();
+    let for_update_ts = client.get_ts();
+
+    client
+        .kv_pessimistic_lock(
+            primary.clone().into(),
+            vec![primary.clone().into()],
+            start_ts,
+            3000,
+            for_update_ts,
+            None,
+        )
+        .unwrap();
+    client
+        .kv_shared_pessimistic_lock(
+            primary.clone().into(),
+            vec![shared_key.clone().into()],
+            start_ts,
+            3000,
+            for_update_ts,
+            None,
+        )
+        .unwrap();
+
+    let mut txn = client.begin_transaction(Some(start_ts));
+    client
+        .kv_prewrite_ext(
+            primary.clone().into(),
+            Some(&vec![shared_key.clone().into()]),
+            TxnMutations::from_normal(vec![
+                new_lock_mutation(primary.clone()),
+                new_shared_lock_mutation(shared_key.clone()),
+            ]),
+            &mut txn,
+            PrewriteExt {
+                for_update_ts,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let current_ts = client.get_ts();
+    let result = client.kv_check_txn_status(
+        &shared_key,
+        start_ts,
+        start_ts,
+        current_ts,
+        true,
+        false,
+        false,
+        false,
+    );
+    assert!(result.unwrap().get_error().has_primary_mismatch());
+
     cluster.stop();
 }

@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{convert::TryFrom, io::Write};
 
@@ -6,7 +6,7 @@ use anyhow::{Result, anyhow, bail};
 use bytes::{BufMut, Bytes};
 use clara_fts::TrackedDirectory;
 use collections::HashSet;
-use hexhex::hex;
+use hex::encode;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
 use tidb_query_datatype::codec::table::{append_common_handle_row_key, append_row_key};
@@ -235,8 +235,8 @@ impl<W: Write> PackedFileBuilder<W> {
         if !self.last_lp_key.is_empty() && lp_key <= self.last_lp_key.as_slice() {
             bail!(
                 "LP keys must be added in ascending order. Last: {}, new: {}",
-                hex(&self.last_lp_key),
-                hex(lp_key)
+                encode(&self.last_lp_key),
+                encode(lp_key)
             );
         }
 
@@ -468,7 +468,7 @@ impl<W: Write> PackedFileBuilder<W> {
             Ok(filter) => filter,
             Err(e) => bail!(
                 "Failed to build PK filter for LP {}: {}",
-                hex(&lp.lp_key),
+                encode(&lp.lp_key),
                 e
             ),
         };
@@ -539,13 +539,13 @@ impl<W: Write> PackedFileBuilder<W> {
         // At this moment we expect the file offset and entry length are already
         // aligned to 8 bytes.
         // The padding after entry should be added in serialize_lp_entry.
-        if self.offset % 8 != 0 {
+        if !self.offset.is_multiple_of(8) {
             bail!(
                 "Runtime error: Unexpected file offset alignment: offset={}",
                 self.offset
             );
         }
-        if entry_len % 8 != 0 {
+        if !entry_len.is_multiple_of(8) {
             bail!(
                 "Runtime error: Unexpected LP entry length alignment: len={}",
                 entry_len
@@ -586,7 +586,7 @@ impl<W: Write> PackedFileBuilder<W> {
     /// It will also record this data block in the index block.
     fn start_data_block(&mut self, lp_key: Vec<u8>) -> Result<()> {
         let block_offset = self.offset;
-        if block_offset % 8 != 0 {
+        if !block_offset.is_multiple_of(8) {
             bail!(
                 "Runtime error: Unexpected data block start alignment: offset={}",
                 block_offset
@@ -612,7 +612,7 @@ impl<W: Write> PackedFileBuilder<W> {
             // `try_start_data_block()` before adding any entries.
             bail!("Runtime error: Unexpected empty data block.");
         }
-        if self.offset % 8 != 0 {
+        if !self.offset.is_multiple_of(8) {
             // This should not happen, because each entry has been padded to 8 bytes
             // at the end.
             bail!(
@@ -666,7 +666,7 @@ impl<W: Write> PackedFileBuilder<W> {
         // --- Write the data block metadata to the writer ---
         self.writer.write_all(buf)?;
         self.offset += buf.len() as u64;
-        if self.offset % 8 != 0 {
+        if !self.offset.is_multiple_of(8) {
             bail!(
                 "Runtime error: Unexpected file offset alignment after finishing data block: offset={}",
                 self.offset

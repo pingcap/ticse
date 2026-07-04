@@ -1,4 +1,5 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::str::FromStr;
 
@@ -339,6 +340,11 @@ impl BatchExecutor for BatchFixtureExecutor {
     #[inline]
     fn collect_exec_stats(&mut self, _dest: &mut ExecuteStats) {
         // Do nothing
+    }
+
+    #[inline]
+    fn peek_scanned_bytes_sum(&self) -> usize {
+        0
     }
 
     #[inline]

@@ -1,5 +1,5 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 //! Resolved TS is a timestamp that represents the lower bound of incoming
 //! Commit TS
 //  and the upper bound of outgoing Commit TS.
@@ -13,8 +13,6 @@
 //!   its term.
 
 #![feature(box_patterns)]
-#![feature(result_flattening)]
-#![feature(let_chains)]
 
 #[macro_use]
 extern crate tikv_util;

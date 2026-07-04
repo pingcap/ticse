@@ -1,12 +1,22 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
-use txn_types::{Key, KvPair, Lock, OldValue, TimeStamp, Value, WriteRef};
+use txn_types::{Key, KvPair, OldValue, TimeStamp, Value, WriteRef};
 
 use super::{Error, ErrorInner, Result};
 use crate::storage::{
     kv::Statistics,
     mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, NewerTsCheckState},
 };
+
+/// Byte counter used by NextGen `paging_size_bytes`.
+///
+/// Classic TiKV counts only returned entries. CloudStore also reports
+/// `total_size` for all MVCC versions traversed, matching TiDB RU accounting
+/// based on `TotalVersionsSize`.
+pub(crate) fn nextgen_scanned_bytes(stats: &Statistics) -> usize {
+    stats.total_size.max(stats.processed_size)
+}
 
 #[maybe_async::async_trait]
 pub trait Store: Send {
@@ -24,6 +34,10 @@ pub trait Store: Send {
 
     /// Take the statistics. Currently only available for `incremental_get`.
     fn incremental_get_take_statistics(&mut self) -> Statistics;
+
+    /// Returns statistics accumulated by incremental point gets without
+    /// draining them.
+    fn incremental_get_statistics(&self) -> Statistics;
 
     /// Whether there was data > ts during previous incremental gets.
     fn incremental_get_met_newer_ts_data(&self) -> NewerTsCheckState;
@@ -117,6 +131,9 @@ pub trait Scanner: Send {
 
     /// Take statistics.
     fn take_statistics(&mut self) -> Statistics;
+
+    /// Returns statistics accumulated by this scanner without draining them.
+    fn statistics(&self) -> Statistics;
 
     // Reset the range for the scanner, the caller need create a new
     // scanner if false is returned.
@@ -230,7 +247,7 @@ impl TxnEntry {
             TxnEntry::Prewrite {
                 lock: (_, value), ..
             } => {
-                let l = Lock::parse(value).unwrap();
+                let l = txn_types::parse_non_shared_lock(value).unwrap();
                 *value = l.set_last_change(TimeStamp::zero(), 0).to_bytes();
             }
             TxnEntry::Commit {
@@ -399,6 +416,11 @@ impl Store for FixtureStore {
     }
 
     #[inline]
+    fn incremental_get_statistics(&self) -> Statistics {
+        Statistics::default()
+    }
+
+    #[inline]
     fn incremental_get_met_newer_ts_data(&self) -> NewerTsCheckState {
         NewerTsCheckState::Unknown
     }
@@ -502,6 +524,11 @@ impl Scanner for FixtureStoreScanner {
 
     #[inline]
     fn take_statistics(&mut self) -> Statistics {
+        Statistics::default()
+    }
+
+    #[inline]
+    fn statistics(&self) -> Statistics {
         Statistics::default()
     }
 }

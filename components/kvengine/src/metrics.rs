@@ -1,4 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::time::Instant;
 
@@ -36,9 +37,7 @@ pub fn flush_engine_properties(kv_engine: &Engine, _name: &str) {
         cf_level_files: cf_level_num_files,
         cf_level_sizes: cf_level_total_sizes,
         index_size,
-        in_mem_index_size: _, // Exported by PdRunner::handle_store_heartbeat
         filter_size,
-        in_mem_filter_size: _, // Exported by PdRunner::handle_store_heartbeat
         open_files,
         max_ts,
         entries,
@@ -123,6 +122,23 @@ make_static_metric! {
     pub struct WriteFlowVec: Histogram {
         "type" => WriteFlowType,
     }
+
+    pub label_enum IaIoType {
+        remote_read,
+        local_write,
+    }
+
+    pub struct IaIoThrottleDurationVec: Histogram {
+        "type" => IaIoType,
+    }
+
+    pub struct IaIoThroughputVec: IntCounter {
+        "type" => IaIoType,
+    }
+
+    pub struct IaIoThroughputCapVec: IntGauge {
+        "type" => IaIoType,
+    }
 }
 
 make_auto_flush_static_metric! {
@@ -154,6 +170,15 @@ make_auto_flush_static_metric! {
     }
     pub struct SeekDurationVec: LocalHistogram {
         "type" => SeekType,
+    }
+
+    pub label_enum SSTCryptType {
+        encrypt_data_blocks,
+        decrypt_data_block,
+    }
+
+    pub struct SSTCryptDurationVec: LocalHistogram {
+        "type" => SSTCryptType,
     }
 }
 
@@ -397,6 +422,17 @@ lazy_static! {
         "Total memory size of IA manager segments",
     )
     .unwrap();
+    pub static ref ENGINE_IA_MANAGER_SEGMENTS_MEMORY_CAPACITY: IntGauge = register_int_gauge!(
+        "kv_engine_ia_manager_segments_memory_capacity",
+        "Memory admission capacity of IA manager segments",
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_MANAGER_SEGMENTS_MEMORY_WAIT_DURATION: Histogram = register_histogram!(
+        "kv_engine_ia_manager_segments_memory_wait_duration_seconds",
+        "Histogram of wait duration when acquiring IA segment memory",
+        exponential_buckets(0.001, 2.0, 20).unwrap() // 1ms ~ 524s
+    )
+    .unwrap();
     pub static ref ENGINE_IA_MAIN_QUEUE_CAPACITY: IntGauge = register_int_gauge!(
         "kv_engine_ia_main_queue_capacity",
         "Capacity of IA main queue",
@@ -432,6 +468,57 @@ lazy_static! {
     pub static ref ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS: IntCounter = register_int_counter!(
         "kv_engine_ia_remote_read_segment_cache_miss",
         "Counter of IA remote segment cache miss",
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_IO_THROTTLE_DURATION: IaIoThrottleDurationVec =
+        register_static_histogram_vec!(
+            IaIoThrottleDurationVec,
+            "kv_engine_ia_io_throttle_duration_seconds",
+            "Bucketed histogram of IA IO rate limiter throttle duration",
+            &["type"],
+            exponential_buckets(0.001, 2.0, 20).unwrap()
+        )
+        .unwrap();
+    pub static ref ENGINE_IA_IO_THROUGHPUT_BYTES: IaIoThroughputVec =
+        register_static_int_counter_vec!(
+            IaIoThroughputVec,
+            "kv_engine_ia_io_throughput_bytes",
+            "Total IA IO bytes passing through the IA rate limiter",
+            &["type"]
+        )
+        .unwrap();
+    pub static ref ENGINE_IA_IO_THROUGHPUT_CAP: IaIoThroughputCapVec =
+        register_static_int_gauge_vec!(
+            IaIoThroughputCapVec,
+            "kv_engine_ia_io_throughput_cap",
+            "IA IO rate limiter throughput cap in bytes per second. Zero means unlimited.",
+            &["type"]
+        )
+        .unwrap();
+    pub static ref ENGINE_STORAGE_CLASS_TRANSITION_REGION_PENDING: IntGauge = register_int_gauge!(
+        "kv_engine_ia_transition_region_pending",
+        "Number of storage-class transition regions waiting for the per-store region permit",
+    )
+    .unwrap();
+    pub static ref ENGINE_STORAGE_CLASS_TRANSITION_REGION_INFLIGHT: IntGauge = register_int_gauge!(
+        "kv_engine_ia_transition_region_inflight",
+        "Number of storage-class transition regions currently inflight",
+    )
+    .unwrap();
+    pub static ref ENGINE_STORAGE_CLASS_TRANSITION_REGION_FINISHED: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_ia_transition_region_finished_total",
+        "Counter of storage-class transition regions finished by result",
+        &["result"],
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_TO_STANDARD_TRANSITION_REMOTE_READ_BYTES: IntCounter = register_int_counter!(
+        "kv_engine_ia_to_standard_transition_remote_read_bytes_total",
+        "Total remote read bytes admitted by the IA to Standard transition limiter. The value is based on DFS file size before the remote read starts.",
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_TO_STANDARD_TRANSITION_REMOTE_READ_THROTTLE_DURATION: Counter = register_counter!(
+        "kv_engine_ia_to_standard_transition_remote_read_throttle_duration_seconds",
+        "Total time spent throttling IA to Standard transition remote reads",
     )
     .unwrap();
     pub static ref ENGINE_IA_SYNC_READ_COUNTER: IntCounter = register_int_counter!(
@@ -544,6 +631,53 @@ lazy_static! {
     pub static ref ENGINE_PREPARE_USE_LOCAL_FILE: IntCounter = register_int_counter!(
         "kv_engine_prepare_use_local_file",
         "Total number local file hit during preparing changeset"
+    ).unwrap();
+
+    pub static ref ENGINE_SST_CRYPT_DURATION_VEC: HistogramVec = register_histogram_vec!(
+        "kv_engine_sst_crypt_duration_seconds",
+        "Bucketed histogram of KV Engine SST encryption/decryption duration",
+        &["type"],
+        exponential_buckets(0.00005, 1.8, 26).unwrap()
+    ).unwrap();
+
+    pub static ref ENGINE_SST_CRYPT_DURATION_STATIC: SSTCryptDurationVec =
+        auto_flush_from!(ENGINE_SST_CRYPT_DURATION_VEC, SSTCryptDurationVec);
+}
+
+// Keep file-GC metrics in their own `lazy_static!` block. The macro is a
+// TT-muncher whose recursion depth grows with the item count, so folding these
+// back into the big block above pushes `opts!` past the default recursion
+// limit. A separate block avoids a crate-wide `#![recursion_limit]` bump.
+lazy_static! {
+    pub static ref ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_file_gc_compaction_trigger_skip_counter",
+        "Total number of file-level GC trigger checks that did not fire, by skip reason",
+        &["reason"]
+    ).unwrap();
+    pub static ref ENGINE_FILE_GC_COMPACTION_RATIO_HISTOGRAM: Histogram = register_histogram!(
+        "kv_engine_file_gc_compaction_ratio",
+        "Distribution of the file-level reclaimable-entries ratio at the moment a file-level GC compaction is triggered",
+        // Anchor at 0.0 to keep resolution if the ratio threshold is
+        // lowered.
+        linear_buckets(0.0, 0.05, 21).unwrap()
+    ).unwrap();
+    // File-GC obsolete-file distribution gauges, set by
+    // collect_store_usage_stats. Each bucket value is the number of WRITE_CF
+    // obsolete files whose attribute falls in that bucket.
+    pub static ref ENGINE_FILE_GC_OBSOLETE_SIZE: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_file_gc_obsolete_size",
+        "Number of WRITE_CF obsolete files bucketed by old-data-size; non-zero counts in the high buckets are few-but-large files holding large disk",
+        &["size_bucket"]
+    ).unwrap();
+    pub static ref ENGINE_FILE_GC_OBSOLETE_RATIO: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_file_gc_obsolete_ratio",
+        "Number of WRITE_CF obsolete files bucketed by obsolete ratio; read file_gc_compaction_ratio as a line, files left of it are stuck on the ratio gate",
+        &["ratio_bucket"]
+    ).unwrap();
+    pub static ref ENGINE_FILE_GC_OBSOLETE_OVERLAP: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_file_gc_obsolete_overlap",
+        "Number of WRITE_CF ratio-passing obsolete files bucketed by overlap ratio; read file_gc_compaction_max_overlap_ratio as a line, files right of it are stuck on the overlap gate",
+        &["overlap_bucket"]
     ).unwrap();
 }
 

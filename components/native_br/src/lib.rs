@@ -1,5 +1,5 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
-#![feature(let_chains)]
+// Copyright 2023 PingCAP, Inc.
+
 #[macro_use]
 extern crate serde_derive;
 
@@ -12,6 +12,7 @@ pub mod limiter;
 pub mod lock;
 pub mod metrics;
 pub mod packing;
+pub mod pd_meta;
 pub mod restore;
 pub mod restore_keyspace;
 pub mod rfengine_cache;

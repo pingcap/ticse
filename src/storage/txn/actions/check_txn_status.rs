@@ -1,7 +1,9 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 // #[PerformanceCriticalPath]
-use txn_types::{Key, Lock, TimeStamp, Write, WriteType};
+use api_version::ApiV2;
+use tikv_util::box_err;
+use txn_types::{Key, Lock, SharedLocks, TimeStamp, Write, WriteType};
 
 use crate::storage::{
     Snapshot, TxnStatus,
@@ -9,8 +11,26 @@ use crate::storage::{
         ErrorInner, LockType, MvccTxn, ReleasedLock, Result, SnapshotReader, TxnCommitRecord,
         metrics::MVCC_CHECK_TXN_STATUS_COUNTER_VEC, reader::OverlappedWrite,
     },
-    txn::commands::{find_mvcc_infos_by_key, find_mvcc_infos_by_key_async},
+    txn::{
+        actions::reject_txn_file_lock,
+        commands::{find_mvcc_infos_by_key, find_mvcc_infos_by_key_async},
+    },
 };
+
+/// Rejects suspicious rollback keys only after the target lock is confirmed
+/// missing.
+#[inline]
+pub(crate) fn reject_duplicated_keyspace_prefix_for_missing_lock_rollback(key: &Key) -> Result<()> {
+    let raw_key = key.to_raw()?;
+    if ApiV2::has_duplicated_keyspace_prefix(&raw_key) {
+        return Err(ErrorInner::Other(box_err!(
+            "missing-lock rollback key contains duplicated API V2 keyspace prefix: {}",
+            log_wrappers::Value::key(&raw_key)
+        ))
+        .into());
+    }
+    Ok(())
+}
 
 // Check whether there's an overlapped write record, and then perform rollback.
 // The actual behavior to do the rollback differs according to whether there's
@@ -27,6 +47,7 @@ pub async fn check_txn_status_lock_exists(
     resolving_pessimistic_lock: bool,
     verify_is_primary: bool,
 ) -> Result<(TxnStatus, Option<ReleasedLock>)> {
+    reject_txn_file_lock(&lock, &primary_key)?;
     if verify_is_primary && !primary_key.is_encoded_from(&lock.primary) {
         // Return the current lock info to tell the client what the actual primary is.
         return Err(
@@ -120,6 +141,8 @@ pub async fn check_txn_status_missing_lock(
                 return Ok(TxnStatus::LockNotExistDoNothing);
             }
 
+            reject_duplicated_keyspace_prefix_for_missing_lock_rollback(&primary_key)?;
+
             let ts = reader.start_ts;
 
             // collapse previous rollback if exist.
@@ -189,6 +212,72 @@ pub async fn rollback_lock(
     }
 
     Ok(txn.unlock_key(key, is_pessimistic_txn, TimeStamp::zero()))
+}
+
+#[maybe_async::both]
+pub async fn rollback_shared_lock(
+    txn: &mut MvccTxn,
+    reader: &mut SnapshotReader<impl Snapshot>,
+    key: Key,
+    mut shared_locks: SharedLocks,
+    lock_ts: TimeStamp,
+    collapse_rollback: bool,
+) -> Result<Option<ReleasedLock>> {
+    txn.mark_shared_lock_lifecycle();
+    let lock = match shared_locks
+        .remove_lock(&lock_ts)
+        .map_err(crate::storage::mvcc::Error::from)?
+    {
+        Some(lock) => lock,
+        None => return Ok(None),
+    };
+
+    let overlapped_write = match reader.get_txn_commit_record(&key).await? {
+        TxnCommitRecord::None { overlapped_write } => overlapped_write,
+        TxnCommitRecord::SingleRecord { write, .. } if write.write_type != WriteType::Rollback => {
+            let (_, writes, _) = find_mvcc_infos_by_key(reader, &key, TimeStamp::max())
+                .await
+                .unwrap();
+            panic!(
+                "txn record found but not expected: {:?}, key: {:?}, record: {:?}, lock: {:?}, writes: {:?}",
+                txn, key, write, lock, writes
+            );
+        }
+        _ => {
+            return if shared_locks.is_empty() {
+                Ok(txn.unlock_key(key, true, TimeStamp::zero()))
+            } else {
+                txn.put_shared_locks(key.clone(), &shared_locks, false);
+                Ok(None)
+            };
+        }
+    };
+
+    // Shared locks are secondary-only, so rolling one back should never target
+    // the transaction primary key.
+    if key.is_encoded_from(&lock.primary) {
+        return Err(ErrorInner::Other(box_err!(
+            "shared lock must not be used as transaction primary"
+        ))
+        .into());
+    }
+    if lock.use_async_commit {
+        return Err(ErrorInner::Other(box_err!("shared lock must not use async-commit")).into());
+    }
+    if let Some(write) = make_rollback(reader.start_ts, false, overlapped_write) {
+        txn.put_write(key.clone(), reader.start_ts, write.as_ref().to_bytes());
+    }
+
+    if collapse_rollback {
+        collapse_prev_rollback(txn, reader, &key)?;
+    }
+
+    if shared_locks.is_empty() {
+        Ok(txn.unlock_key(key, true, TimeStamp::zero()))
+    } else {
+        txn.put_shared_locks(key.clone(), &shared_locks, false);
+        Ok(None)
+    }
 }
 
 pub fn collapse_prev_rollback(
@@ -266,5 +355,28 @@ impl MissingLockAction {
         overlapped_write: Option<OverlappedWrite>,
     ) -> Option<Write> {
         make_rollback(ts, !self.collapse_rollback(), overlapped_write)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_reject_duplicated_keyspace_prefix_for_missing_lock_rollback() {
+        let prefix = ApiV2::get_txn_keyspace_prefix(0xaa);
+
+        let mut duplicated = prefix.clone();
+        duplicated.extend_from_slice(&prefix);
+        duplicated.extend_from_slice(b"table-key");
+        reject_duplicated_keyspace_prefix_for_missing_lock_rollback(&Key::from_raw(&duplicated))
+            .unwrap_err();
+
+        let mut single = prefix;
+        single.extend_from_slice(b"table-key");
+        reject_duplicated_keyspace_prefix_for_missing_lock_rollback(&Key::from_raw(&single))
+            .unwrap();
+        reject_duplicated_keyspace_prefix_for_missing_lock_rollback(&Key::from_raw(b"table-key"))
+            .unwrap();
     }
 }

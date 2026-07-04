@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -25,7 +25,7 @@ use native_br::{
     lock::LockResolver,
     restore::{RestoreConfig, get_cluster_backup_meta},
     restore_keyspace::BackupCluster,
-    snapshot_reader::{SnapshotKvScanner, new_default_snapshot_read_ctx},
+    snapshot_reader::{SnapshotKvScanner, new_default_snapshot_read_ctx_with_engine},
 };
 use protobuf::Message;
 use schema::schema::{DbInfo, STATE_PUBLIC, TableInfo};
@@ -79,7 +79,6 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
     let dfs_cfg = config.dfs.clone();
     let dfs = new_dfs_from_config(dfs_cfg);
-    let master_key = dfs.get_runtime().block_on(config.security.new_master_key());
     let txn_chunk_manager = TxnChunkManager::new(
         vec![],
         dfs.clone(),
@@ -138,6 +137,7 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
         None,
     )
     .unwrap();
+    let master_key = cluster.get_master_key();
     let check_table_ts = if config.timestamp > 0 {
         config.timestamp
     } else {
@@ -511,7 +511,8 @@ impl BackupReader {
         master_key: cloud_encryption::MasterKey,
         txn_chunk_manager: TxnChunkManager,
     ) -> Self {
-        let snap_ctx = new_default_snapshot_read_ctx(dfs, master_key, txn_chunk_manager);
+        let snap_ctx =
+            new_default_snapshot_read_ctx_with_engine(dfs, master_key, txn_chunk_manager, &kv);
         Self {
             scanner: SnapshotKvScanner::new(TimeStamp::new(ts), kv, metas, snap_ctx),
         }

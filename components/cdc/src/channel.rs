@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     fmt,
@@ -486,7 +487,6 @@ where
 #[cfg(test)]
 mod tests {
     use std::{
-        assert_matches::assert_matches,
         sync::{Arc, mpsc},
         time::Duration,
     };
@@ -495,6 +495,7 @@ mod tests {
     use kvproto::cdcpb::{
         ChangeDataEvent, Event, Event_oneof_event, EventEntries, EventRow, ResolvedTs,
     };
+    use matches::assert_matches;
 
     use super::*;
 

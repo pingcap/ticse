@@ -1,4 +1,5 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::str::from_utf8;
 
@@ -1699,12 +1700,12 @@ fn get_micro_timestamp(time: &DateTime, tz: &Tz) -> Result<i64> {
             };
             let time_with_tz = dt.with_timezone(&chrono_tz);
             match find_zone_transition(time_with_tz) {
-                Ok(val) => return Ok(val.naive_utc().timestamp_micros()),
+                Ok(val) => return Ok(val.timestamp_micros()),
                 Err(err) => return Err(err),
             }
         }
     };
-    Ok(res.naive_utc().timestamp_micros())
+    Ok(res.timestamp_micros())
 }
 
 #[rpn_fn(capture = [ctx])]

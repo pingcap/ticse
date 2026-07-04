@@ -1,4 +1,4 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{
     fs,
@@ -67,8 +67,7 @@ pub fn monitor_system_psi<S: Into<String>>(namespace: S) -> Result<()> {
         return Ok(());
     }
     let collector = PsiCollector::new(namespace.into());
-    prometheus::register(Box::new(collector))
-        .map_err(|e| Error::new(ErrorKind::Other, format!("{:?}", e)))
+    prometheus::register(Box::new(collector)).map_err(|e| Error::other(format!("{:?}", e)))
 }
 
 struct PsiMetrics {

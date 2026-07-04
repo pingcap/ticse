@@ -1,4 +1,5 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 #![feature(proc_macro_hygiene)]
 
@@ -20,8 +21,8 @@ fn main() {
     let matches = App::new("TiKV")
         .about("A distributed transactional key-value database powered by Rust and Raft")
         .author(crate_authors!())
-        .version(version_info.as_ref())
-        .long_version(version_info.as_ref())
+        .version(version_info.as_str())
+        .long_version(version_info.as_str())
         .arg(
             Arg::with_name("config")
                 .short("C")

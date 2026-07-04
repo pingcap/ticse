@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::{
     cmp,
@@ -57,6 +57,8 @@ struct ServiceContext {
     fail_all: Arc<AtomicBool>,
     // Throttle injection: returns HTTP 429 (Too Many Requests).
     throttle_count: Arc<AtomicU32>,
+    // CopyObject error injection: returns HTTP 200 with <Error> XML body.
+    copy_error_count: Arc<AtomicU32>,
 }
 
 impl ServiceContext {
@@ -154,6 +156,8 @@ pub struct ObjectStorageService {
     fail_all: Arc<AtomicBool>,
     // Throttle injection: returns 429.
     throttle_count: Arc<AtomicU32>,
+    // CopyObject error injection: returns HTTP 200 with <Error> XML body.
+    copy_error_count: Arc<AtomicU32>,
 }
 
 impl ObjectStorageService {
@@ -178,6 +182,7 @@ impl ObjectStorageService {
             write_limiter: Arc::new(IoRateLimiter::new(IoRateLimitMode::AllIo, true, true)),
             fail_all: Arc::new(AtomicBool::new(false)),
             throttle_count: Default::default(),
+            copy_error_count: Default::default(),
         }
     }
 
@@ -200,6 +205,13 @@ impl ObjectStorageService {
         *guard = as_if_date;
     }
 
+    /// Configure mock S3 to return HTTP 200 with an `<Error>` XML body for the
+    /// next `count` CopyObject requests, simulating the S3 "200-with-Error"
+    /// behavior.
+    pub fn set_copy_error(&self, count: u32) {
+        self.copy_error_count.store(count, Ordering::Relaxed);
+    }
+
     /// Remove objects under `prefix` whose modified time is older than
     /// `expire_dur`.
     pub fn expire_path(&self, prefix: &str, expire_dur: Duration) -> Result<usize> {
@@ -213,8 +225,7 @@ impl ObjectStorageService {
         }
 
         let now = self.as_if_date.lock().unwrap().unwrap_or_else(Utc::now);
-        let expire = chrono::Duration::from_std(expire_dur)
-            .unwrap_or_else(|_| chrono::Duration::max_value());
+        let expire = chrono::Duration::from_std(expire_dur).unwrap_or(chrono::Duration::MAX);
 
         let mut removed = 0usize;
         let mut stack = vec![root];
@@ -562,6 +573,25 @@ impl ObjectStorageService {
         ctx: Arc<ServiceContext>,
         req: Request<Body>,
     ) -> Result<Response<Body>> {
+        // CopyObject error injection: return HTTP 200 with <Error> XML body.
+        let should_inject =
+            ctx.copy_error_count
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                    if c > 0 { Some(c - 1) } else { None }
+                });
+        if should_inject.is_ok() {
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .body(Body::from(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                     <Error>\
+                     <Code>InternalError</Code>\
+                     <Message>We encountered an internal error. Please try again.</Message>\
+                     </Error>",
+                ))
+                .unwrap());
+        }
+
         let (parts, _) = req.into_parts();
 
         let copy_source = parts
@@ -608,7 +638,17 @@ impl ObjectStorageService {
 
         // TODO: support storage class
 
-        Ok(Response::default())
+        // Return a valid CopyObjectResult XML so the client recognises success.
+        Ok(Response::builder()
+            .status(StatusCode::OK)
+            .body(Body::from(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                 <CopyObjectResult>\
+                 <ETag>\"mock-etag\"</ETag>\
+                 <LastModified>2025-01-01T00:00:00.000Z</LastModified>\
+                 </CopyObjectResult>",
+            ))
+            .unwrap())
     }
 
     fn is_tagging_object_request(req: &Request<Body>) -> bool {
@@ -838,6 +878,7 @@ impl ObjectStorageService {
             write_limiter: self.write_limiter.clone(),
             fail_all: self.fail_all.clone(),
             throttle_count: self.throttle_count.clone(),
+            copy_error_count: self.copy_error_count.clone(),
         });
         let make_svc = make_service_fn(move |_conn| {
             let ctx = ctx.clone();
@@ -950,7 +991,7 @@ pub fn prepare_builtin_dfs(prefix: &str) -> (TempDir, ObjectStorageService, DFSC
 
 #[cfg(test)]
 mod tests {
-    use std::{assert_matches::assert_matches, os::unix::fs::FileExt};
+    use std::os::unix::fs::FileExt;
 
     use bytes::Bytes;
     use chrono::TimeZone;
@@ -959,6 +1000,7 @@ mod tests {
         dfs,
         dfs::{DFSConnOptions, Dfs, FileType, Options, S3Fs, new_dfs_from_config},
     };
+    use matches::assert_matches;
     use rand::prelude::*;
     use tikv_util::time::Instant;
 
@@ -975,8 +1017,6 @@ mod tests {
 
     #[test]
     fn test_oss_basic() {
-        test_util::init_log_for_test();
-
         let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
         oss.set_max_write_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT / 2);
         oss.set_max_read_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT / 2);
@@ -1078,8 +1118,6 @@ mod tests {
 
     #[test]
     fn test_oss_as_if_date_and_expire() {
-        test_util::init_log_for_test();
-
         let base_dir = tempfile::Builder::new()
             .prefix("test_oss_as_if_date_")
             .tempdir()
@@ -1152,8 +1190,6 @@ mod tests {
 
     #[test]
     fn test_oss_shutdown() {
-        test_util::init_log_for_test();
-
         let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
         let s3fs = new_dfs_from_config(dfs_config);
         let runtime = s3fs.get_runtime();
@@ -1202,8 +1238,6 @@ mod tests {
 
     #[test]
     fn test_oss_retain_file() {
-        test_util::init_log_for_test();
-
         let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
         let s3fs = new_dfs_from_config(dfs_config);
 
@@ -1239,8 +1273,6 @@ mod tests {
 
     #[test]
     fn test_oss_list_objects() {
-        test_util::init_log_for_test();
-
         let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
         let s3fs = new_dfs_from_config(dfs_config);
 
@@ -1362,8 +1394,6 @@ mod tests {
     fn test_oss_get_object() {
         const OBJECT_SIZE: usize = 64 * 1024;
 
-        test_util::init_log_for_test();
-
         let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
         oss.set_max_read_bytes_per_sec(48 * 1024);
         oss.set_max_write_bytes_per_sec(16 * 1024);
@@ -1444,8 +1474,6 @@ mod tests {
     fn test_oss_read_only() {
         const OBJECT_SIZE: usize = 64 * 1024;
 
-        test_util::init_log_for_test();
-
         let (_temp_dir, mut oss, mut dfs_config) = prepare_dfs("test");
         let s3fs = new_dfs_from_config(dfs_config.clone());
 
@@ -1490,8 +1518,6 @@ mod tests {
     /// T3: Verify data integrity
     #[test]
     fn test_oss_retry_exponential_backoff() {
-        test_util::init_log_for_test();
-
         let base_dir = tempfile::Builder::new()
             .prefix("test_oss_exp_backoff_")
             .tempdir()
@@ -1540,6 +1566,68 @@ mod tests {
             .block_on(s3fs.read_file(file_id, Options::default()))
             .unwrap();
         assert_eq!(write_data, read_data);
+
+        drop(s3fs);
+        oss.graceful_shutdown();
+    }
+
+    /// Verify that CopyObject retries on HTTP 200-with-Error and succeeds on
+    /// the next attempt. Only 1 error is injected so the test sleeps ~1s.
+    #[test]
+    fn test_oss_copy_200_with_error_then_retry_ok() {
+        let base_dir = tempfile::Builder::new()
+            .prefix("test_oss_copy_err_")
+            .tempdir()
+            .unwrap();
+
+        let mut oss = ObjectStorageService::new(base_dir.path());
+        oss.start_server();
+
+        let s3fs = S3Fs::new(
+            "oss_test".to_string(),
+            format!("http://127.0.0.1:{}", oss.port()),
+            "admin".to_string(),
+            "admin".to_string(),
+            "local".to_string(),
+            "cse_test".to_string(),
+            DFSConnOptions::default(),
+            false,
+        );
+
+        let runtime = s3fs.get_runtime();
+        let mut rng = rand::thread_rng();
+        let file_id = rng.gen::<u32>() as u64;
+        let write_data = {
+            let mut buf = [0u8; TEST_DATA_SIZE];
+            rng.fill(&mut buf);
+            Bytes::from(buf.to_vec())
+        };
+
+        // Create a file, then remove it so retain_file triggers a copy.
+        runtime
+            .block_on(s3fs.create(file_id, write_data.clone(), Options::default()))
+            .unwrap();
+        runtime.block_on(s3fs.remove(file_id, None, Options::default()));
+        let file_key = s3fs.file_key(file_id, FileType::Sst);
+        assert!(runtime.block_on(s3fs.is_removed(&file_key)).unwrap());
+
+        // Inject 1 CopyObject error — first copy returns 200+<Error>, second
+        // succeeds. Retry sleep: 2^1 * 500ms = 1s.
+        oss.set_copy_error(1);
+
+        let start = Instant::now_coarse();
+        runtime.block_on(s3fs.retain_file(&file_key)).unwrap();
+        let elapsed = start.saturating_elapsed();
+
+        // File should be retained (no longer removed).
+        assert!(!runtime.block_on(s3fs.is_removed(&file_key)).unwrap());
+
+        // Verify retry happened: first backoff is 2^1 * 500ms = 1s.
+        assert!(
+            elapsed >= Duration::from_millis(900),
+            "expected >= 900ms from retry backoff, got {:?}",
+            elapsed
+        );
 
         drop(s3fs);
         oss.graceful_shutdown();

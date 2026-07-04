@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     fmt::{Debug, Display},
@@ -67,12 +68,26 @@ impl From<table::Error> for Error {
 
 impl From<dfs::Error> for Error {
     fn from(e: dfs::Error) -> Self {
-        Error::DfsError(e)
+        // Preserve memory-pressure semantics: the cop-worker DAG path surfaces
+        // `MemoryLimitExceeded` as HTTP 503 (TiKV retries), while a generic
+        // `DfsError` becomes a 500 that TiKV does not reliably retry.
+        match e {
+            dfs::Error::MemoryQuotaWaitTimeout { requested_size, .. } => {
+                Error::MemoryLimitExceeded(requested_size)
+            }
+            other => Error::DfsError(other),
+        }
     }
 }
 
 impl From<hyper::Error> for Error {
     fn from(e: hyper::Error) -> Self {
+        Error::RemoteCompaction(e.to_string())
+    }
+}
+
+impl From<security::HttpClientError> for Error {
+    fn from(e: security::HttpClientError) -> Self {
         Error::RemoteCompaction(e.to_string())
     }
 }

@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::{
     collections::HashMap,
@@ -12,10 +12,13 @@ use futures::{FutureExt, TryFutureExt};
 use grpcio::{ChannelBuilder, EnvBuilder, Environment, RpcStatus, RpcStatusCode, ServerBuilder};
 use kvproto::{
     coprocessor::{DelegateRequest, Request, Response},
+    resource_usage_agent::create_resource_metering_pub_sub,
     tikvpb::{Tikv, TikvClient, create_tikv},
 };
+use resource_metering::FutureExt as _;
 use tikv::coprocessor::{
-    REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, parse_request_and_handle_remote_cop,
+    REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG,
+    parse_request_and_handle_remote_cop,
 };
 use tikv_util::{defer, info, thd_name, time::Instant, warn};
 use tracker::{
@@ -62,7 +65,10 @@ impl RemoteCopServer {
         let security_mgr = cop_service.ctx.pd.get_security_mgr();
         let sb = ServerBuilder::new(env)
             .channel_args(channel_args)
-            .register_service(create_tikv(cop_service));
+            .register_service(create_tikv(cop_service.clone()))
+            .register_service(create_resource_metering_pub_sub(
+                cop_service.ctx.rsmeter_pubsub_service.clone(),
+            ));
         let sb = security_mgr.bind(sb, &addr.ip().to_string(), addr.port());
         let grpc_server = sb.build().unwrap();
         Self { grpc_server }
@@ -103,6 +109,7 @@ impl Tikv for CopService {
     ) {
         let handle_start = Instant::now_coarse();
         let tag = get_cop_req_tag(&req);
+        let resource_tag = self.ctx.resource_tag_factory.new_tag(req.get_context());
         if self.ctx.config.black_list.rejects_request(&req) {
             warn!("request rejected by blacklist"; "tag" => &tag);
             REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.black_list.inc();
@@ -229,6 +236,7 @@ impl Tikv for CopService {
                 "err" => ?e
             );
         })
+        .in_resource_metering_tag(resource_tag)
         .map(|_| ());
         ctx.spawn(task);
     }
@@ -272,7 +280,8 @@ pub struct BlackListConfig {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug, Default)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct BlackListConfigWithReqTypes {
-    /// Rejected keyspace IDs for DAG remote coprocessor requests.
+    /// Rejected keyspace IDs for DAG-style remote coprocessor requests,
+    /// including DB9 DAG.
     pub remote_cop: BlackListConfig,
     /// Rejected keyspace IDs for remote analyze requests.
     pub analyze: BlackListConfig,
@@ -292,7 +301,7 @@ impl BlackListConfigWithReqTypes {
     /// keyspace.
     pub fn contains_keyspace_id(&self, req_type: i64, keyspace_id: u32) -> bool {
         let keyspace_ids = match req_type {
-            REQ_TYPE_DAG => &self.remote_cop.keyspace_ids,
+            REQ_TYPE_DAG | REQ_TYPE_DB9_DAG => &self.remote_cop.keyspace_ids,
             REQ_TYPE_ANALYZE => &self.analyze.keyspace_ids,
             REQ_TYPE_CHECKSUM => &self.checksum.keyspace_ids,
             _ => return false,
@@ -325,10 +334,12 @@ mod tests {
         };
 
         assert!(black_list.contains_keyspace_id(REQ_TYPE_DAG, 1));
+        assert!(black_list.contains_keyspace_id(REQ_TYPE_DB9_DAG, 1));
         assert!(black_list.contains_keyspace_id(REQ_TYPE_ANALYZE, 2));
         assert!(black_list.contains_keyspace_id(REQ_TYPE_CHECKSUM, 3));
 
         assert!(!black_list.contains_keyspace_id(REQ_TYPE_DAG, 2));
+        assert!(!black_list.contains_keyspace_id(REQ_TYPE_DB9_DAG, 2));
         assert!(!black_list.contains_keyspace_id(REQ_TYPE_ANALYZE, 3));
         assert!(!black_list.contains_keyspace_id(REQ_TYPE_CHECKSUM, 1));
         assert!(!black_list.contains_keyspace_id(0, 1));
@@ -346,6 +357,9 @@ mod tests {
         req.set_tp(REQ_TYPE_DAG);
         req.mut_context().keyspace_id = 7;
 
+        assert!(black_list.rejects_request(&req));
+
+        req.set_tp(REQ_TYPE_DB9_DAG);
         assert!(black_list.rejects_request(&req));
 
         req.mut_context().keyspace_id = 8;

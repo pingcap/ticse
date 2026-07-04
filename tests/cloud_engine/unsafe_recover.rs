@@ -1,8 +1,7 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 use std::{str::FromStr, thread, time::Duration};
 
-use cloud_encryption::KeyspaceEncryptionConfig;
 use futures::executor::block_on;
 use http::{Request, Uri};
 use hyper::Body;
@@ -10,17 +9,16 @@ use kvengine::ShardStats;
 use pd_client::PdClient;
 use rstest::rstest;
 use test_cloud_server::{ServerCluster, alloc_node_id_vec, must_wait};
-use test_util::init_log_for_test;
 use tikv_util::{codec::bytes::encode_bytes, info};
 
-use crate::generate_keyspace_key;
+use crate::{TestEncryptionMode, generate_keyspace_key};
 
 #[rstest]
-#[case(false)]
-#[case::encryption(true)]
-fn test_unsafe_recover(#[case] encryption: bool) {
-    init_log_for_test();
-
+#[case(TestEncryptionMode::Disabled)]
+#[case(TestEncryptionMode::Legacy)]
+#[case(TestEncryptionMode::Metadata)]
+fn test_unsafe_recover(#[case] encryption_mode: TestEncryptionMode) {
+    test_util::init_log_for_test();
     let keyspace_id = 42;
 
     let nodes = alloc_node_id_vec(3);
@@ -31,10 +29,9 @@ fn test_unsafe_recover(#[case] encryption: bool) {
     let mut client = cluster.new_client();
     let i_to_key = generate_keyspace_key(keyspace_id);
 
-    let cfg = KeyspaceEncryptionConfig {
-        enabled: encryption,
-    };
-    pd_client.set_keyspace_encryption(keyspace_id, cfg).unwrap();
+    pd_client
+        .set_keyspace_encryption(keyspace_id, encryption_mode.keyspace_encryption_config())
+        .unwrap();
     client.split_keyspaces([keyspace_id]);
     cluster.wait_region_replicated(&i_to_key(0), 3);
 
@@ -63,7 +60,7 @@ fn test_unsafe_recover(#[case] encryption: bool) {
         10,
         || "wait for initial flushed timeout".to_string(),
     );
-    assert_eq!(right_stats.encryption, encryption);
+    assert_eq!(right_stats.encryption, encryption_mode.is_enabled());
 
     // Perform unsafe recover.
     {
@@ -123,7 +120,7 @@ fn test_unsafe_recover(#[case] encryption: bool) {
             .get_kvengine(target_node_id)
             .get_shard_stat_opt(right_region.id)
             .unwrap();
-        assert_eq!(right_stats.encryption, encryption);
+        assert_eq!(right_stats.encryption, encryption_mode.is_enabled());
         pd_client.must_merge(right_region.id, left_region.id);
     }
 

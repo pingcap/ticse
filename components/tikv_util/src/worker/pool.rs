@@ -1,5 +1,5 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 // #[PerformanceCriticalPath]
 use std::{
     error::Error,
@@ -430,9 +430,32 @@ impl Worker {
             .compat();
         let stop = self.stop.clone();
         let _ = self.pool.spawn(async move {
-            while !stop.load(Ordering::Relaxed)
-                && let Some(Ok(_)) = interval.next().await
-            {
+            while !stop.load(Ordering::Relaxed) {
+                if !matches!(interval.next().await, Some(Ok(_))) {
+                    break;
+                }
+                func();
+            }
+        });
+    }
+
+    pub fn spawn_interval_task_with_delay<F>(
+        &self,
+        delay: Duration,
+        interval: Duration,
+        mut func: F,
+    ) where
+        F: FnMut() + Send + 'static,
+    {
+        let mut interval = GLOBAL_TIMER_HANDLE
+            .interval(std::time::Instant::now() + delay, interval)
+            .compat();
+        let stop = self.stop.clone();
+        let _ = self.pool.spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                if !matches!(interval.next().await, Some(Ok(_))) {
+                    break;
+                }
                 func();
             }
         });
@@ -448,9 +471,10 @@ impl Worker {
             .compat();
         let stop = self.stop.clone();
         let _ = self.pool.spawn(async move {
-            while !stop.load(Ordering::Relaxed)
-                && let Some(Ok(_)) = interval.next().await
-            {
+            while !stop.load(Ordering::Relaxed) {
+                if !matches!(interval.next().await, Some(Ok(_))) {
+                    break;
+                }
                 let fut = func();
                 fut.await;
             }
@@ -574,6 +598,7 @@ mod tests {
 
     use super::*;
 
+    #[allow(dead_code)]
     struct StepRunner {
         count: Arc<AtomicU64>,
         timeout_duration: Duration,

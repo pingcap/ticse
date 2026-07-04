@@ -5,7 +5,7 @@ It focuses on design intent, invariants, and failure behavior.
 It intentionally skips routine API details that are easy to read in code.
 When you need exact struct fields, read the source under `components/cloud_server/src`.
 
-This guide assumes you already understand TiKV and Raft at a high level.
+This guide assumes you already understand distributed storage systems and Raft at a high level.
 It explains how cloud_server wires the cloud engine stack together.
 The goal is to make it safe to change, debug, and extend this component.
 
@@ -43,14 +43,14 @@ The goal is to make it safe to change, debug, and extend this component.
 - References
 
 ## Scope and mental model
-cloud_server is the server runtime for the cloud engine variant of TiKV.
+cloud_server is the server runtime for the Cloud Storage Engine stack.
 It is the glue that wires the storage engine, Raft store, and RPC services.
 It owns the startup sequence, gRPC server, status server, and transport.
 It does not own Raft state machines or storage engines themselves.
 
 Think of cloud_server as the process coordinator.
 It configures and starts rfstore (Raft layer) and kvengine (data layer).
-It exposes RPC endpoints used by TiDB, TiKV clients, and internal workers.
+It exposes RPC endpoints used by TiDB, client libraries, and internal workers.
 It also exposes administrative HTTP endpoints via the status server.
 
 What this guide covers.
@@ -167,6 +167,8 @@ These are configured to isolate workloads and avoid starvation.
 Thread pools used by cloud_server.
 - gRPC worker threads (grpcio env, sized by cpu_cores quota and grpc_concurrency_factor).
 - Read pools (unified read pool, tokio or yatp based).
+- Scheduler worker pool, which defaults to a dedicated pool and only reuses
+  the unified read pool when `storage.use-separated-scheduler-pool` is false.
 - Debug thread pool (used by diagnostics).
 - Status server runtime thread pool (HTTP server).
 - Import SST runtime (per importer).
@@ -246,6 +248,8 @@ Key steps.
 - Initialize concurrency manager using PD TSO.
 - Create quota limiter and resource controller.
 - Start overload protector worker in a background thread.
+- Lock in storage-size metric label schemas via `init_store_size_metric` and
+  `init_keyspace_size_metric` before any emit.
 
 Design rationale.
 - Config validation happens before engine open to prevent wrong path usage.
@@ -560,6 +564,17 @@ Key cases (conceptual).
 - Commit stores key + commit_ts and applies the value on apply.
 - OnePc handles put, del, and lock in a single log entry.
 - Rollback and CheckTxnStatus encode rollback semantics compactly.
+- ResolveLock may contain Commit and Rollback sub-entries in one log. This
+  mixed shape is triggered by kv_commit batches that also need stale
+  pessimistic-lock cleanup, and intentionally reuses the existing persisted
+  format to avoid introducing a new raft-log format during rolling upgrades.
+- Shared-lock holder updates carry one batch-level provenance bit in
+  `WriteData.extra.shared_lock_lifecycle`. Ordinary requests keep the old fast
+  path unchanged. For request types whose compact encoding cannot represent
+  shared-lock holder updates, a request containing shared-lock lifecycle work is
+  emitted as `SharedLockModifies` instead of trying to split the batch per key.
+  Pessimistic-lock acquire can use the same bit to avoid in-memory lock writes
+  while still using the normal pessimistic-lock custom log.
 
 Why this is complex.
 - The same set of Modify operations can represent different txn stages.
@@ -570,6 +585,17 @@ Common pitfalls.
 - Prewrite must merge default CF values into lock values correctly.
 - OnePc must detect deleted locks to preserve semantics.
 - Rollback logic must avoid conflicting rollback and commit records.
+- Shared-lock commits, rollbacks, and resolve-lock batches cannot assume the
+  final lock action is delete-only. If other holders remain, the custom log must
+  preserve the updated shared-lock bytes so rfstore apply can write them back.
+- `SharedLockModifies` encodes write puts before lock updates. Some write-put
+  replay paths consult the current lock bytes, so lock updates must not
+  overwrite or delete those bytes before the write record is applied.
+- Mixed batches are intentional in the current design. A single logical request
+  can contain an ordinary primary plus shared secondary keys. Once the batch is
+  marked as shared-lock lifecycle, the whole batch goes through
+  `SharedLockModifies`, and rfstore apply must preserve the existing normal
+  commit behavior for any ordinary `Put` or `Delete` entries replayed there.
 
 ### Txn file integration
 When `WriteData` contains `txn_file`, `modifies_to_requests` stores a ref.
@@ -579,6 +605,29 @@ This integrates with the txn file feature described in `doc/features/txn_file.md
 Design note.
 - The custom request carries a `TxnFileRef`, not the file content.
 - The actual file data is stored in DFS and loaded by kvengine.
+- cloud_server also starts a dedicated `txn-file-lock-resolve-worker` for
+  maintenance-tick-triggered active resolution of old txn-file locks.
+- That worker owns a small multi-thread tokio runtime plus a single shared
+  `tikv_client::TransactionClient` cache built lazily in `api_v2_no_prefix`
+  mode from PD endpoints plus `SecurityConfig`.
+- A shared `TxnFileLockResolveLimiter` gates how many started resolve tasks may
+  run concurrently.
+- A separate admission semaphore, sized to the resolver worker's pending
+  capacity, bounds how many spawned attempts may live in the runtime at once.
+  If admission is full, the task is dropped before start, the region returns to
+  `Ready`, and a distinct load-shedding metric is recorded.
+- rfstore now keeps only per-region `Inflight` scheduler state. cloud_server
+  receives tasks only after rfstore has already done the authoritative
+  per-region schedule decision.
+- The resolver creates an attempt guard before `runtime.spawn` and keeps that
+  guard alive for the entire async attempt.
+- If startup, admission overflow, client initialization, limiter acquisition,
+  or runtime shutdown prevents the future from completing normally, dropping the
+  guard returns the region to `Ready` immediately.
+- There is no post-attempt cooldown; retries are paced by later maintenance
+  ticks plus the existing worker/admission/concurrency bounds.
+- It resolves locks through the normal online `resolve_locks` path, so region
+  routing comes from each lock key instead of the original region id.
 
 ### Replica read lock check
 `ReplicaReadLockChecker` is registered as a read index observer.
@@ -700,7 +749,7 @@ Failure handling.
 
 Why fallback exists.
 - Mixed version clusters may not support batch_raft.
-- Fallback keeps compatibility with older TiKV nodes.
+- Fallback keeps compatibility with older nodes.
 
 Connection config notes.
 - ChannelBuilder applies keepalive, compression, and window sizes.
@@ -790,7 +839,7 @@ It reports Serving only after the server is fully started.
 This avoids early routing to an unready node.
 
 ## gRPC service patterns
-The `service` module implements the TiKV gRPC services.
+The `service` module implements the TiKV-compatible gRPC services.
 It relies on Storage, coprocessor endpoint, and raft router.
 
 ### Proxy forwarding
@@ -1090,7 +1139,8 @@ Where metrics come from.
 - server.rs records gRPC thread load and memory usage.
 - raftkv.rs records async write and snapshot metrics.
 - raft_client.rs records flush and error counters.
-- status_server/metrics.rs records HTTP endpoint latency.
+- status_server/metrics.rs records HTTP endpoint latency and snapshot-cache
+  validation, lock-check, build, and payload metrics for `/kvengine/snapshot`.
 
 Startup info metrics.
 - SERVER_INFO_GAUGE_VEC records build version and startup timestamp.
@@ -1189,7 +1239,7 @@ For restore.
 - Check for unsafe recovery restrictions.
 
 ## Glossary
-- cloud_server: this crate, process coordinator for cloud engine TiKV.
+- cloud_server: this crate, process coordinator for the Cloud Storage Engine server.
 - rfstore: Raft store implementation for cloud engine.
 - rfengine: Raft log and state persistence engine.
 - kvengine: data engine storing shards and tables.

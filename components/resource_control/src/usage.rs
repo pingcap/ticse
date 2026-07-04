@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -7,7 +7,10 @@ use std::{
 
 use tikv_util::info;
 
-use crate::{Config, Metric, ResourceType, ResourceValue, Scope, SeverityThreshold, Usage};
+use crate::{
+    Config, Metric, ResourceType, ResourceValue, Scope, SeverityThreshold, Usage,
+    metrics::{RESOURCE_CONTROL_GLOBAL_USAGE_SAMPLES, RESOURCE_CONTROL_KEYSPACE_USAGE_SAMPLES},
+};
 
 #[derive(Clone)]
 pub enum Usages {
@@ -47,19 +50,12 @@ impl InstantUsages {
         0
     }
 
+    /// Calculate CPU time by summing all per-request samples.
+    ///
+    /// This is appropriate for keyspace-level metrics where each sample
+    /// represents a single request's CPU time.
     pub(crate) fn cpu_time(&self) -> f64 {
-        let total = self.total();
-        if total > 1 {
-            let oldest_instant_usage = &self.usages[0];
-            let latest_instant_usage = &self.usages[total - 1];
-            {
-                return latest_instant_usage
-                    .usage
-                    .subtract(&oldest_instant_usage.usage)
-                    .cpu_time();
-            }
-        }
-        0.0
+        self.usages.iter().map(|v| v.usage.cpu_time()).sum()
     }
 
     pub(crate) fn bytes(&self) -> u64 {
@@ -88,8 +84,20 @@ impl GlobalInstantUsages {
         self.usages.total()
     }
 
+    /// Calculate CPU time from global metrics using delta semantics.
+    ///
+    /// Global metrics contain cumulative counters from the system, so we
+    /// compute the delta between the latest and oldest samples in the
+    /// window. This is different from keyspace metrics which are
+    /// per-request samples.
     pub(crate) fn cpu_time(&self) -> f64 {
-        self.usages.cpu_time()
+        let total = self.usages.total();
+        if total > 1 {
+            let oldest = &self.usages.usages[0];
+            let latest = &self.usages.usages[total - 1];
+            return latest.usage.subtract(&oldest.usage).cpu_time();
+        }
+        0.0
     }
 
     #[allow(dead_code)]
@@ -322,6 +330,7 @@ impl ResourceUsage {
             })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn total(&self) -> usize {
         self.keyspace_usages.total() + self.global_usages.total()
     }
@@ -337,6 +346,13 @@ impl ResourceUsage {
         let now = Instant::now();
         self.global_usages.evict_old(window_size, now);
         self.keyspace_usages.evict_old(window_size, now);
+    }
+
+    fn report_sample_metrics(&self) {
+        let global_total = self.global_usages.total();
+        let keyspace_total = self.keyspace_usages.total();
+        RESOURCE_CONTROL_GLOBAL_USAGE_SAMPLES.set(global_total as i64);
+        RESOURCE_CONTROL_KEYSPACE_USAGE_SAMPLES.set(keyspace_total as i64);
     }
 
     pub(crate) fn on_metric(&mut self, metric: &Metric) {
@@ -379,7 +395,7 @@ impl ResourceUsage {
     }
 
     pub(crate) fn on_tick(&mut self) {
-        info!("resource control on tick metrics {}", self.total());
         self.evict_old();
+        self.report_sample_metrics();
     }
 }

@@ -1,5 +1,5 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 //! Concept:
 //!
 //! ```ignore
@@ -360,6 +360,11 @@ impl<Src: BatchExecutor, I: AggregationExecutorImpl<Src>> BatchExecutor
     #[inline]
     fn collect_exec_stats(&mut self, dest: &mut ExecuteStats) {
         self.entities.src.collect_exec_stats(dest);
+    }
+
+    #[inline]
+    fn peek_scanned_bytes_sum(&self) -> usize {
+        self.entities.src.peek_scanned_bytes_sum()
     }
 
     #[inline]

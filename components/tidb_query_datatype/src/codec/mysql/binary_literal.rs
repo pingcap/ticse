@@ -1,4 +1,5 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd},
@@ -76,7 +77,7 @@ impl BinaryLiteral {
             // format is x'val' or X'val'
             let trimed = s[1..].trim_start_matches('\'');
             let trimed = trimed.trim_end_matches('\'');
-            if trimed.len() % 2 != 0 {
+            if !trimed.len().is_multiple_of(2) {
                 return Err(box_err!(
                     "invalid hexadecimal format, must even numbers, but {}",
                     s.len()

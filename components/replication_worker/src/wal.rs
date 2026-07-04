@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 use std::{
     cmp,
@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::NaiveDateTime;
+use chrono::{DateTime, Utc};
 use collections::{HashMap, HashMapExt, HashSet};
 use kvengine::dfs::Dfs;
 use kvproto::metapb;
@@ -198,10 +198,10 @@ pub(crate) struct WalTargetFetcherHandle {
 
 impl WalTargetFetcherHandle {
     pub(crate) async fn wait(self) {
-        if let Err(err) = self.join_handle.await
-            && err.is_panic()
-        {
-            panic!("WalTargetFetcher panic: {err:?}");
+        if let Err(err) = self.join_handle.await {
+            if err.is_panic() {
+                panic!("WalTargetFetcher panic: {err:?}");
+            }
         }
     }
 }
@@ -549,7 +549,9 @@ impl WalTargetFetcher {
     ) -> Result<(IncrementalBackupFile, rfenginepb::ClusterBackupMeta)> {
         let timestamp_ms =
             last_target_ts.physical() as i64 + self.config.min_target_time_span.as_millis() as i64;
-        let start_datetime = NaiveDateTime::from_timestamp_millis(timestamp_ms).unwrap();
+        let start_datetime = DateTime::<Utc>::from_timestamp_millis(timestamp_ms)
+            .unwrap()
+            .naive_utc();
 
         let max_backup_ts = TimeStamp::compose(
             last_target_ts.physical() + self.config.max_target_time_span.as_millis(),
@@ -693,7 +695,7 @@ fn store_addr_contains_keywords(store: &metapb::Store, keywords: &[String]) -> b
         .any(|keyword| store.get_address().contains(keyword))
 }
 
-struct SkippedStores {
+pub(crate) struct SkippedStores {
     pd: Arc<dyn PdClient>,
     skip_store_addr_keywords: Vec<String>,
     include_only_store_addr_keywords: Vec<String>,
@@ -704,7 +706,7 @@ struct SkippedStores {
 }
 
 impl SkippedStores {
-    fn new(
+    pub(crate) fn new(
         pd: Arc<dyn PdClient>,
         skip_store_addr_keywords: Vec<String>,
         include_only_store_addr_keywords: Vec<String>,
@@ -719,7 +721,7 @@ impl SkippedStores {
             update_time: None,
         }
     }
-    async fn refresh(&mut self) -> Result<()> {
+    pub(crate) async fn refresh(&mut self) -> Result<()> {
         if self.skip_store_addr_keywords.is_empty()
             && self.include_only_store_addr_keywords.is_empty()
         {
@@ -747,7 +749,7 @@ impl SkippedStores {
         Ok(())
     }
 
-    fn contains(&self, store_id: u64) -> bool {
+    pub(crate) fn contains(&self, store_id: u64) -> bool {
         self.inner.as_ref().is_some_and(|s| s.contains(&store_id))
     }
 }

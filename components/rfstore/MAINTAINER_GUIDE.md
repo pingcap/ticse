@@ -205,6 +205,11 @@ GC worker thread.
 Schema worker thread.
 - `SchemaRunner` checks schema files and storage class metadata.
 - It can request region splits or storage class updates.
+- Storage-class transition completion is normally event driven: after apply
+  finishes the storage-class change set, the apply side notifies
+  `SchemaRunner`; proposal callback errors also notify the runner so false
+  inflight entries are removed. The runner's timer is only a low-frequency
+  stuck-transition guard.
 
 Rationale for this layout.
 - Raft loops must stay fast and are isolated from IO and heavy background work.
@@ -232,6 +237,17 @@ Tick segmentation.
 - Peer ticks are segmented by region id hash.
 - This spreads tick work over multiple loops.
 - Idle peers use a slower tick interval to reduce overhead.
+- Large stores can enable deterministic startup batching based on a stable hash
+  of `region_id`, then `mod startup_batch_count` (derived as
+  `ceil(local_peer_count / startup_peer_per_batch)`).
+- Startup batching only delays periodic tick activation for loaded peers.
+- Loaded peers are still registered immediately, so incoming Raft messages can
+  step them before their startup batch is activated.
+- A startup batch only begins its connectivity wait timeout after every peer in
+  the batch has consumed `PeerMsg::Start` and initialized its ticker.
+- Once the wait begins, the batch can advance after all peers connect, once the
+  connected peer ratio reaches `startup_batch_connected_threshold_percent`, or
+  when the wait timeout expires.
 
 Apply batching.
 - Apply work is queued per region as `ApplyTask` items (each holds a batch of `ApplyMsg`).
@@ -245,6 +261,10 @@ IO batching.
 Backpressure points.
 - Peer and store channels are bounded by `channel_capacity` or worker specific limits.
 - `DiscardReason::Full` is returned when channels are saturated.
+- The main `RaftRouter` -> raft worker peer queue uses a loose message-count
+  bound for `PeerMsg::RaftMessage` only, configured from
+  `notify_capacity`. Non-raft peer messages bypass this limiter with
+  `force_send`, so they are not rejected by raft-message backlog pressure.
 - Raft worker logs slow loops to surface persistent overload.
 
 Fairness tradeoffs.
@@ -257,6 +277,9 @@ rfstore uses typed channels to keep responsibilities clear.
 `RaftRouter` contains two senders.
 - A store sender for `StoreMsg`.
 - A peer sender for `(region_id, PeerMsg)`.
+- The peer sender applies the loose count cap only to `PeerMsg::RaftMessage`.
+  When the loose cap is reached, additional raft messages may be dropped at
+  enqueue time while internal progress messages still flow through `force_send`.
 
 Store messages (`StoreMsg`).
 - Tick scheduling for store level periodic tasks.
@@ -561,6 +584,12 @@ Why meta lives in rfengine.
 ## Custom raft log format
 Custom raft logs encode user data operations efficiently.
 They avoid extra lookups and minimize apply overhead.
+The physical header is `type(1) | reserved(1) | entries`; the second byte is
+reserved and currently not validated or negotiated. Rolling-upgrade safety
+therefore relies on the feature gate preventing newly introduced type bytes
+from being emitted before every apply node understands them.
+Type ids are append only once assigned. In particular, type id `11` is
+reserved because older builds used it for `TYPE_TRIGGER_MAJOR_COMPACTION`.
 
 `CustomRaftLogType` highlights.
 - Prewrite and PessimisticLock write to `LOCK_CF`.
@@ -569,6 +598,10 @@ They avoid extra lookups and minimize apply overhead.
 - OnePc combines prewrite and commit semantics.
 - EngineMeta carries kvengine change sets.
 - ResolveLock applies commit or rollback for a batch.
+- SharedLockModifies / SharedLockWritePut / SharedLockLockPut /
+  SharedLockLockDelete encode direct write-CF and lock-CF updates for
+  shared-lock lifecycle requests whose holder-level lock changes cannot be
+  represented by the older compact commit/rollback shortcuts.
 - SwitchMemTable forces memtable switching by size.
 - TriggerTrimOverBound triggers range trimming based on shard bounds.
 - TxnFileRef applies transaction file references.
@@ -577,6 +610,23 @@ Why custom logs exist.
 - MVCC operations are hot and need minimal overhead in apply.
 - The log format is compact and avoids repeated parsing of RaftCmdRequest.
 - It allows per entry direct iteration over payload data.
+- Shared-lock support extends this scheme without abandoning the fast path:
+  normal exclusive commit/rollback still use the existing compact encodings,
+  while shared-lock holder updates fall back to explicit replay records that
+  let apply rewrite a lock blob in place instead of assuming delete-only lock
+  changes.
+- The cloud builder intentionally keeps this provenance batch-level only. For
+  request types whose compact encodings cannot represent shared-lock holder
+  updates, a request marked `shared_lock_lifecycle` is emitted as
+  `SharedLockModifies`; otherwise the older compact encodings remain untouched.
+  Pessimistic-lock acquire uses the same flag to bypass in-memory lock writes,
+  but still replays through the normal pessimistic-lock custom log.
+- Apply therefore has to preserve normal MVCC behavior even when a mixed batch
+  replays an ordinary commit entry through `SharedLockModifies`, especially for
+  long-value `WriteType::Put` records whose default-CF payload already exists.
+  For a given key, any `WritePut` replay item must appear before lock-CF
+  updates in the same custom log so this fallback can still read the original
+  lock state deterministically.
 
 ## Transaction file flow and locks
 Transaction files are handled through the `TxnFileRef` custom log type.
@@ -585,19 +635,65 @@ This flow is easy to break if ordering is not respected.
 Preprocess phase.
 - `preprocess_txn_file_ref` validates shard version against `ShardMeta`.
 - The txn file ref is merged into shard metadata at the log index.
-- If txn chunks already exist locally, no apply blocking is needed.
-- If chunks are missing, `ApplyMsg::PrepareTxnFile` is scheduled.
+- In the online raftstore scene, `ApplyMsg::PrepareTxnFile` is always scheduled.
+- Restore and merged-engine scenes still skip online preparation and rely on
+  kvengine fallback during replay.
 
 Apply phase.
 - The applier pauses the apply queue at the entry index for txn file refs.
-- `handle_prepare_txn_file` prepares txn chunks via `txn_chunk_manager`.
-- `PeerMsg::PrepareTxnFileResult` resumes apply with `ApplyMsg::ResumeTxnFile`.
+- The applier records GC protection for txn chunks before dispatching the
+  txn-chunk worker, so re-registration and destroy cleanup can always observe
+  and clear that state.
+- `handle_prepare_txn_file` prepares txn chunks and materializes a full
+  `TxnFile` on the txn-chunk worker pool.
+- `PeerMsg::PrepareTxnFileResult` and `ApplyMsg::ResumeTxnFile` carry an
+  in-memory `apply_generation` token in addition to peer/log identity.
+- Snapshot-ready re-registration bumps `Peer.apply_generation` before
+  enqueuing `ApplyMsg::Registration`, so async txn-file results from the old
+  applier lifetime can be identified later.
+- Generation validation happens only in the applier. Peer FSM still checks
+  `peer_id`, but it must not reject results by generation because the old
+  applier stays current until registration is actually applied.
+- The applier keeps prepared txn files ordered by raft log index and prunes
+  stale entries on snapshot jumps.
+- Re-registration and destroy may bulk-drop the old lifetime's txn-file
+  pending-file tracking, while a stale same-peer cross-generation result only
+  removes pending-file tracking for its exact log index.
+- After generation matches, missing pause entries are still treated as logic
+  bugs; `pick_unpause()` must continue to succeed for same-generation results.
 - `exec_txn_file_ref` writes metadata for primary keys into `EXTRA_CF`.
-- It also sets `TXN_FILE_REF` property in the write batch for kvengine.
+- It only attaches the prepared `TxnFile` when the entry reaches the real
+  write path, then sets `TXN_FILE_REF` for kvengine.
 
 Interaction with split and merge.
 - Splits are rejected when `ShardMeta` reports txn file locks.
 - Split validation can return key errors derived from txn file locks.
+- Leader maintenance ticks can schedule best-effort active resolve for old txn
+  file locks independently of split-size heuristics, import mode, and the live
+  shard's `initial_flushed` state.
+- Tick-triggered active resolve reconstructs `LockInfo` from `TxnFileLocks` by
+  using the preprocessed region start key only for region routing; it does not
+  need an original txn-file key.
+- Split request paths stay side-effect free for active resolve: they still deny
+  split immediately and `validate_split_region` still returns `KeyErrors`.
+- Active-resolve config now lives under the
+  `txn_file_lock_active_resolve` submodule with `threshold` and `concurrency`.
+- A threshold value of `0` disables active resolve entirely; non-zero means
+  active resolve is enabled online without restarting the worker.
+- Execution concurrency is controlled by
+  `txn_file_lock_active_resolve.concurrency`; region-level scheduling still
+  tracks state per region so only one attempt may be pending or running at a
+  time.
+- There is no post-attempt cooldown. Once an attempt exits, the region returns
+  to `Ready` immediately and may be retried on the next maintenance tick if the
+  lock is still present and still old enough.
+- Concurrency decreases do not cancel already running tasks. A shared semaphore
+  retires idle permits immediately and records shrink debt for permits that must
+  be retired when current tasks finish.
+- Lock age is always derived from `LockInfo.lock_version`, not from
+  `duration_to_last_update_ms`.
+- Scheduling is deduplicated per region so repeated maintenance ticks do not
+  flood the resolver worker.
 - Merge preparation is rejected when txn file locks exist.
 - This prevents range changes while txn file data is incomplete.
 
@@ -688,8 +784,26 @@ Split flow (high level).
 - `validate_split_region` verifies leader role and epoch match.
 - Initial flush is required to avoid deadlocks during snapshot creation.
 - Txn file locks are checked to prevent unsafe splitting.
+- `schedule_ask_split` is the last leader-local gate before PD split
+  scheduling. When it sees txn file locks, it skips the PD request and returns
+  without scheduling background work.
+- `validate_split_region` keeps returning `KeyErrors` for txn file locks and no
+  longer enqueues active resolve from the split request path.
+- `on_maintenance_tick` is the only periodic scheduling path for active
+  resolve. It keeps follower maintenance intact, does not wait for the live
+  shard to reach `initial_flushed`, deduplicates in-flight work before lock
+  reconstruction, and reconstructs only the eligible old locks with the
+  preprocessed region start key as routing metadata.
+- Split-denied metrics are phase labeled:
+  `schedule_ask_split` and `validate_split_region` are leader-local checks,
+  while `preprocess_pending_splits` is replay/apply-side and can run on
+  replicas.
 - A split proposal carries a change set to update shard metadata.
 - Preprocess updates `preprocessed_region` and `ShardMeta` for new shards.
+- In `PreprocessScene::MergedEngine`, if child peer metadata is intentionally
+  skipped because a newer local child already exists, rfstore records that
+  child shard ID in a small `ApplyMsg::PendingSplit.skip_new_shard_ids` list so
+  kvengine replay will not materialize a stale child shard.
 - Apply creates new regions and sends `ExecResult::SplitRegion`.
 - Store FSM updates `RegionMap` and registers new peers.
 
@@ -770,7 +884,10 @@ Peer maintenance tick (`PEER_TICK_MAINTENANCE`).
 - Sends `ApplyMsg::Maintenance` to the applier.
 - Shrinks the lock cache to control memory usage.
 - Triggers memtable switching when size thresholds are met.
-- Calls `check_gc_tombstones` to request compaction if safe.
+- Calls `check_gc_compaction` to request compaction if safe.
+- `check_gc_compaction` uses kvengine `is_critical_low_space()` to skip
+  automatic GC compaction when available disk space is below 5% of capacity,
+  avoiding temporary local-file growth while local file GC is still catching up.
 
 Memtable switching rationale.
 - Memtable size is only known on the apply side.
@@ -787,6 +904,24 @@ rfstore integrates with encryption for user data.
 
 Encryption flow.
 - A per shard encryption key can be stored in shard properties.
+- The runtime currently supports two on-disk property formats:
+  - legacy `ENCRYPTION_KEY`
+  - CMEK/keyspace-aware `ENCRYPTION_META_KEY`
+- Mixed-mode metadata is intentionally avoided for now:
+  - shard/snapshot state should carry only one encryption property format
+  - if both properties appear unexpectedly, the runtime prefers
+    `ENCRYPTION_META_KEY` and warns
+  - the process latch is only a best-effort signal for enabling encryption on
+    new keyspaces; read/recovery paths still follow shard properties
+  - that signal comes from loaded shard properties or, at startup, from a
+    real-vendor global master key that seeds legacy mode
+- Split-time admission for still-plain regions is conservative:
+  - explicit CMEK intent comes from keyspace config carrying both `vendor` and
+    `cmek_id`
+  - if the global master key is backed by a real KMS vendor, plain regions are
+    treated as legacy-preferred and split rejects new CMEK intent
+  - if split intent disagrees with the current process latch, the split stops
+    instead of silently switching formats
 - `ProposalContext::ENCRYPTED` marks entries to be encrypted on proposal.
 - Encrypted entries are decrypted in `util::parse_raft_cmd`.
 - Custom logs that are metadata only are not encrypted.
@@ -840,6 +975,18 @@ Storage class update flow.
 - A change set is built with `STORAGE_CLASS_KEY` property.
 - The proposal is sent to the leader via `StoreMsg::GenerateEngineChangeSet`.
 - On apply, kvengine reloads files for the target storage class.
+- Storage-class updates are admitted by the single-threaded schema worker before
+  proposing. Split requests do not consume this region cap. If the cap is full,
+  the schema task records the full pending region context. The worker does not
+  wait for proposal callbacks after submit; callback errors such as missing
+  regions schedule `SchemaTask::StorageClassTransitionProposeFailed` so fake
+  inflight entries are removed immediately. When apply finishes an admitted
+  storage-class change, the apply side schedules
+  `SchemaTask::StorageClassTransitionApplied`; the schema worker confirms the
+  target spec, removes the transiting entry, and immediately drains pending
+  regions. The worker keeps a local transiting-region map, so duplicate tasks
+  for the same region are skipped. A low-frequency timer remains only as a
+  stuck-slot guard and removes entries when the configured wait timeout expires.
 
 Why schema checks live in rfstore.
 - Schema overlap can require region splits at the Raft layer.
@@ -878,6 +1025,13 @@ PD tasks issued by rfstore.
 Flow stats reporting.
 - `FlowStatsReporter` forwards read and write stats to PD worker.
 - It is also used by kvengine integration points.
+- Resource metering CPU records are accumulated independently for region
+  heartbeat and store heartbeat. Region heartbeat is sent by the leader, but
+  it drains the same local-peer scoped counters as read bytes, read keys, and
+  query stats, so follower or stale reads served by this store can be included.
+  Real store heartbeat consumes the store-side copy for hot read peer
+  reporting. Fake store heartbeats must not drain these records because the
+  next real heartbeat still needs a full interval.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.
@@ -899,6 +1053,9 @@ Message drop reasons.
 - Tombstone peers or stale peer ids.
 - Blacklist filters.
 - Paused or full transport channels (backpressure).
+- Bounded raft-message queue pressure in the main router channel. This drop
+  path is intentionally limited to `PeerMsg::RaftMessage` and should be
+  diagnosed with `tikv_rfstore_router_raft_message_dropped_total`.
 
 Why drops are explicit.
 - Raft correctness requires some messages to be ignored rather than processed.
@@ -946,6 +1103,14 @@ Split and merge behavior.
 - `split_region_check_tick_interval` controls periodic split checks.
 - `split_region_max_keys` caps split key count per request.
 - `region_split_size` and `region_split_keys` influence PD splits.
+- `maintenance_tick_interval` is the retry cadence for best-effort active
+  resolve once `txn_file_lock_active_resolve.threshold` is enabled.
+- `txn_file_lock_active_resolve.threshold` gates when maintenance-tick
+  txn-file locks are old enough for best-effort active resolve; `0` disables it
+  and the default is `30s`.
+- `txn_file_lock_active_resolve.concurrency` caps how many active resolve tasks
+  may execute concurrently on one store; the default is `4` and it is online
+  configurable with validation `>= 1`.
 
 Peer idling.
 - `peer_idle_duration` determines when peers move to the idle worker.
@@ -971,6 +1136,15 @@ Key rfstore specific metrics.
 - `rfstore_lock_cache_len` and `rfstore_lock_cache_capacity` monitor lock cache.
 - `tikv_rfstore_apply_running_duration_secs` tracks apply future running time per poll round.
 - `tikv_rfstore_apply_handle_msgs_batch_number` tracks how many apply batches one poll round handles.
+- Region heartbeats update region-level `tikv_store_size_bytes` and maintain
+  the keyspace-level aggregate `tikv_keyspace_size_bytes` from the same
+  exported storage-size samples.
+- `skip_storage_size_metrics_threshold` suppresses low-value storage-size
+  samples for small whole-keyspace ranges, so those skipped regions are not
+  included in `tikv_keyspace_size_bytes`.
+- The keyspace label for both storage-size metric families is selected at
+  startup from PD config: legacy deployments emit `keyspace_id`; Premium emits
+  `keyspace_name`.
 
 Slow log signals.
 - `SLOW_LOG_DURATION` is used for raft ready and apply path warnings.

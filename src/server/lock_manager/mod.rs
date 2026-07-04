@@ -1,4 +1,5 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 mod client;
 mod config;
@@ -14,7 +15,7 @@ use std::{
     thread::JoinHandle,
 };
 
-use kvproto::metapb::RegionEpoch;
+use kvproto::{deadlock::WaitForEntry, metapb::RegionEpoch};
 use pd_client::PdClient;
 use raftstore::coprocessor::CoprocessorHost;
 use security::SecurityManager;
@@ -63,6 +64,8 @@ pub struct LockManager {
     in_memory: Arc<AtomicBool>,
 
     wake_up_delay_duration_ms: Arc<AtomicU64>,
+    in_memory_peer_size_limit: Arc<AtomicU64>,
+    in_memory_instance_size_limit: Arc<AtomicU64>,
 }
 
 impl Clone for LockManager {
@@ -77,6 +80,8 @@ impl Clone for LockManager {
             pipelined: self.pipelined.clone(),
             in_memory: self.in_memory.clone(),
             wake_up_delay_duration_ms: self.wake_up_delay_duration_ms.clone(),
+            in_memory_peer_size_limit: self.in_memory_peer_size_limit.clone(),
+            in_memory_instance_size_limit: self.in_memory_instance_size_limit.clone(),
         }
     }
 }
@@ -97,6 +102,10 @@ impl LockManager {
             in_memory: Arc::new(AtomicBool::new(cfg.in_memory)),
             wake_up_delay_duration_ms: Arc::new(AtomicU64::new(
                 cfg.wake_up_delay_duration.as_millis(),
+            )),
+            in_memory_peer_size_limit: Arc::new(AtomicU64::new(cfg.in_memory_peer_size_limit.0)),
+            in_memory_instance_size_limit: Arc::new(AtomicU64::new(
+                cfg.in_memory_instance_size_limit.0,
             )),
         }
     }
@@ -215,6 +224,8 @@ impl LockManager {
             self.pipelined.clone(),
             self.in_memory.clone(),
             self.wake_up_delay_duration_ms.clone(),
+            self.in_memory_peer_size_limit.clone(),
+            self.in_memory_instance_size_limit.clone(),
         )
     }
 
@@ -223,6 +234,8 @@ impl LockManager {
             pipelined_pessimistic_lock: self.pipelined.clone(),
             in_memory_pessimistic_lock: self.in_memory.clone(),
             wake_up_delay_duration_ms: self.wake_up_delay_duration_ms.clone(),
+            in_memory_peer_size_limit: self.in_memory_peer_size_limit.clone(),
+            in_memory_instance_size_limit: self.in_memory_instance_size_limit.clone(),
         }
     }
 }
@@ -291,8 +304,12 @@ impl LockManagerTrait for LockManager {
         self.waiter_count.load(Ordering::SeqCst) > 0
     }
 
-    fn dump_wait_for_entries(&self, cb: waiter_manager::Callback) {
-        self.waiter_mgr_scheduler.dump_wait_table(cb);
+    fn dump_wait_for_entries(
+        &self,
+        filter: Option<Box<dyn Fn(&WaitForEntry) -> bool + Send>>,
+        cb: waiter_manager::Callback,
+    ) {
+        self.waiter_mgr_scheduler.dump_wait_table(filter, cb);
     }
 }
 
@@ -321,6 +338,8 @@ mod tests {
             wake_up_delay_duration: ReadableDuration::millis(100),
             pipelined: false,
             in_memory: false,
+            in_memory_peer_size_limit: tikv_util::config::ReadableSize::kb(512),
+            in_memory_instance_size_limit: tikv_util::config::ReadableSize::mb(100),
         };
         let mut lock_mgr = LockManager::new(&cfg);
 

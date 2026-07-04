@@ -1,4 +1,5 @@
-// Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2022 PingCAP, Inc.
+
 use std::{
     borrow::Cow,
     cell::Cell,
@@ -113,7 +114,7 @@ pub async fn send_request_to_store(
                 "convert response failed, store {}, err {:?}, uri {:?}",
                 store.id, err, uri_str,
             );
-            Err(HttpRequestError::Http(uri_str, err).into())
+            Err(HttpRequestError::Http(uri_str, security::HttpClientError::Hyper(err)).into())
         }
     }
 }
@@ -1338,6 +1339,8 @@ pub struct TableFile {
     pub(crate) id: u64,
     pub(crate) ftype: kvengine::dfs::FileType,
     pub(crate) shard_id: u64,
+    /// Estimated file size in bytes. Used for rate limiting pre-consume.
+    pub(crate) size: u64,
 }
 
 pub fn with_retry<T, E, F, FnOnError, FnNextSleep>(
@@ -1396,10 +1399,7 @@ impl LocalObject {
                     file.metadata()?.len()
                 );
                 debug_assert!(false);
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "file length changed".to_string(),
-                ));
+                return Err(io::Error::other("file length changed".to_string()));
             }
             self.file = Some(Arc::new(file));
         }

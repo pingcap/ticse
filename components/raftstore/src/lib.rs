@@ -1,10 +1,9 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 #![cfg_attr(test, feature(test))]
-#![feature(cell_update)]
 #![feature(min_specialization)]
 #![feature(box_patterns)]
-#![feature(let_chains)]
 #![feature(impl_trait_in_assoc_type)]
 #![recursion_limit = "256"]
 

@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::cell::RefCell;
 
@@ -693,7 +694,7 @@ pub struct MySqlRng {
 
 impl MySqlRng {
     fn new() -> Self {
-        let current_time = time::get_time();
+        let current_time = tikv_util::time::get_time();
         let nsec = i64::from(current_time.nsec);
         Self::new_with_seed(nsec)
     }

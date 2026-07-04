@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 mod test_columnar;
 mod test_fts;
@@ -6,6 +7,7 @@ mod test_gc_lock_extra_cf;
 mod test_ia_auto_file;
 mod test_ia_file;
 mod test_storage_class;
+mod test_tombstone_triggered_compaction;
 mod test_txn_file;
 
 use std::{collections::HashMap, iter::Iterator, rc::Rc, sync::Arc, thread, time::Duration, vec};
@@ -259,6 +261,76 @@ fn test_get_gc_safe_point_handles_keyspace_level_and_unified_gc() {
 }
 
 #[test]
+fn test_new_shard_version_keeps_store_usage_stats() {
+    ::test_util::init_log_for_test();
+    let (engine, applier_tx) = new_test_engine();
+    load_data(
+        0,
+        1000,
+        1,
+        applier_tx,
+        engine.opts.blob_table_build_options.min_blob_size,
+    );
+    wait_for_compact_to_level_1_plus(&engine, 0, Duration::from_secs(10));
+
+    let old_stats = engine.collect_store_usage_stats();
+    assert!(
+        old_stats.total_data_size > 0,
+        "expected persisted data before cloning shard version: {:?}",
+        old_stats
+    );
+
+    let shard = engine.get_shard(1).unwrap();
+    let new_shard = engine.new_shard_version(&shard, shard.get_write_sequence() + 1);
+    engine.insert_shard(Arc::new(new_shard));
+
+    let new_stats = engine.collect_store_usage_stats();
+    assert_eq!(new_stats.mem_tables_size, old_stats.mem_tables_size);
+    assert_eq!(new_stats.total_data_size, old_stats.total_data_size);
+    assert_eq!(new_stats.ia, old_stats.ia);
+    assert_eq!(new_stats.cf_level_sizes, old_stats.cf_level_sizes);
+}
+
+#[test]
+fn test_collect_store_usage_stats_matches_full_stats() {
+    ::test_util::init_log_for_test();
+    let (engine, applier_tx) = new_test_engine();
+    load_data(
+        0,
+        1000,
+        1,
+        applier_tx.clone(),
+        engine.opts.blob_table_build_options.min_blob_size,
+    );
+    wait_for_compact_to_level_1_plus(&engine, 0, Duration::from_secs(10));
+
+    load_data(
+        1000,
+        1050,
+        2,
+        applier_tx,
+        engine.opts.blob_table_build_options.min_blob_size,
+    );
+
+    let ok = try_wait(
+        || {
+            let store_usage_stats = engine.collect_store_usage_stats();
+            let all_shard_stats = engine.get_all_shard_stats();
+            let engine_stats = engine.get_engine_stats(all_shard_stats);
+            store_usage_stats.mem_tables_size == engine_stats.mem_tables_size
+                && store_usage_stats.total_data_size == engine_stats.total_data_size
+                && store_usage_stats.ia == engine_stats.ia
+                && (0..NUM_CFS).all(|cf| {
+                    store_usage_stats.cf_level_sizes[cf][..CF_LEVELS[cf]]
+                        == engine_stats.cf_level_sizes[cf].as_slice()[..]
+                })
+        },
+        10,
+    );
+    assert!(ok, "store usage stats should match full engine stats");
+}
+
+#[test]
 fn test_get_gc_safe_point_uses_legacy_cache_only_after_fallback() {
     ::test_util::init_log_for_test();
     let ks_safe_point_v2_cache = Arc::new(DashMap::new());
@@ -360,6 +432,7 @@ fn test_lost_tombstone_issue() {
         cf: 0,
         score: 2.0,
         level: 1,
+        file_gc: false,
     };
     let mut guard = shard.compaction_priority.write().unwrap();
     *guard = Some(pri);
@@ -1071,6 +1144,7 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
         inner_key_off,
         engine.opts.clone(),
         &engine.master_key,
+        engine.encryption_key_manager.clone(),
     );
 
     let cases: Vec<(
@@ -1187,6 +1261,7 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
         inner_key_off,
         engine.opts.clone(),
         &engine.master_key,
+        engine.encryption_key_manager.clone(),
     );
 
     let cases: Vec<(
@@ -1729,8 +1804,10 @@ async fn check_get(
                     );
                 }
                 assert_eq!(item.get_value(), key.repeat(cf + 2).as_bytes());
-                if cf != 1 && check_version.is_some() {
-                    assert_eq!(item.version, check_version.unwrap());
+                if cf != 1 {
+                    if let Some(check_version) = check_version {
+                        assert_eq!(item.version, check_version);
+                    }
                 }
             } else if exist {
                 let shard_stats = shard.get_stats();

@@ -1,5 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 //! This crate implements a simple SQL query engine to work with TiDB pushed
 //! down executors.
 //!
@@ -43,6 +43,7 @@ pub mod impl_time;
 pub mod impl_vec;
 
 use tidb_query_common::Result;
+#[allow(unused_imports)]
 use tidb_query_datatype::{
     Charset, Collation, FieldTypeAccessor, FieldTypeFlag,
     codec::{

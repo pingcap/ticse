@@ -1,5 +1,4 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Copyright 2024 PingCAP, Inc.
 //! Common utilities for building workload run by SQLs.
 
 use std::time::Duration;
@@ -9,7 +8,7 @@ use rand::{
     Rng,
     prelude::{SliceRandom, ThreadRng},
 };
-use sqlx::{Executor, MySql, MySqlPool, Row, pool::PoolConnection};
+use sqlx::{Executor, MySql, MySqlConnection, MySqlPool, Row, pool::PoolConnection};
 use tikv_util::{error, info, time::Instant};
 
 use crate::test_txn_file::{TXN_CHUNK_MAX_SIZE, TXN_FILE_MIN_SIZE};
@@ -97,6 +96,24 @@ pub(crate) fn is_duplicate_entry_err(err: &anyhow::Error) -> bool {
 
 pub(crate) const MAX_PADDING_SIZE: usize = TXN_CHUNK_MAX_SIZE * 2;
 
+/// Marks generated random-test SQL as audited for sqlx 0.9's dynamic SQL guard.
+///
+/// Random tests build SQL from fixed templates, generated table names, and
+/// generated values. They intentionally exercise DDL and workload-specific
+/// statements that are not practical to express as static prepared statements.
+pub(crate) fn audited_sql(sql: impl AsRef<str>) -> sqlx::AssertSqlSafe<String> {
+    sqlx::AssertSqlSafe(sql.as_ref().to_owned())
+}
+
+pub(crate) fn query<DB>(
+    sql: impl AsRef<str>,
+) -> sqlx::query::Query<'static, DB, <DB as sqlx::Database>::Arguments>
+where
+    DB: sqlx::Database,
+{
+    sqlx::query(audited_sql(sql))
+}
+
 /// Generate padding to meet transaction size requirement of txn file.
 pub(crate) fn gen_padding(rows: usize, rng: &mut ThreadRng, buf: &mut [u8]) -> usize {
     static TRANSACTION_SIZE: [usize; 4] = [
@@ -122,7 +139,7 @@ where
     let sql = format!(
         "select available, progress from information_schema.tiflash_replica where TABLE_SCHEMA='{db}' and TABLE_NAME='{tb}'"
     );
-    let row = sqlx::query(&sql).fetch_one(executor).await.context(sql)?;
+    let row = query(&sql).fetch_one(executor).await.context(sql)?;
     let available: i32 = row.get("available");
     let progress: f64 = row.get("progress");
     Ok((available != 0, progress))
@@ -179,7 +196,7 @@ impl Transaction {
         } else {
             "pessimistic"
         };
-        conn.execute(format!("begin {txn_mode}").as_ref())
+        conn.execute(audited_sql(format!("begin {txn_mode}")))
             .await
             .context("begin")?;
 
@@ -219,8 +236,8 @@ impl Transaction {
         }
     }
 
-    pub fn conn(&mut self) -> &mut PoolConnection<MySql> {
-        self.conn.as_mut().unwrap()
+    pub fn conn(&mut self) -> &mut MySqlConnection {
+        &mut *self.conn.as_mut().unwrap()
     }
 
     pub fn start_ts(&self) -> u64 {
@@ -255,11 +272,7 @@ mod tests {
 
     #[test]
     fn test_is_error_retryable() {
-        let res: anyhow::Result<()> = Err(sqlx::Error::Io(io::Error::new(
-            io::ErrorKind::Other,
-            "test",
-        )))
-        .context("io");
+        let res: anyhow::Result<()> = Err(sqlx::Error::Io(io::Error::other("test"))).context("io");
         let Err(err) = res else { panic!("unexpected") };
         assert!(is_error_retryable(&err));
     }

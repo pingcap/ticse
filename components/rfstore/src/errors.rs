@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{error::Error as StdError, io, net};
 
@@ -46,6 +47,9 @@ pub type Result<T> = core::result::Result<T, Error>;
 pub enum Error {
     #[error("{0} peer in merging mode, can't do proposal")]
     ProposalInMergingMode(u64),
+
+    #[error("{0} peer is pending PrepareMerge, waiting for in-flight writes to complete")]
+    PendingPrepareMerge(u64),
 
     #[error("read index not ready, reason {}, region {}", .reason, .region_id)]
     ReadIndexNotReady {
@@ -318,6 +322,7 @@ impl ErrorCodeExt for Error {
             Error::RegionNotInitialized(_) => error_code::raftstore::REGION_NOT_INITIALIZED,
             Error::KeyNotInRegion(..) => error_code::raftstore::KEY_NOT_IN_REGION,
             Error::ProposalInMergingMode(..) => error_code::raftstore::PROPOSAL_IN_MERGING_MODE,
+            Error::PendingPrepareMerge(..) => error_code::raftstore::PROPOSAL_IN_MERGING_MODE,
             Error::Io(_) => error_code::raftstore::IO,
             Error::Engine(e) => e.error_code(),
             Error::Protobuf(_) => error_code::raftstore::PROTOBUF,

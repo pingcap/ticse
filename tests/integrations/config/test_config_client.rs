@@ -1,4 +1,5 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     collections::HashMap,
@@ -70,6 +71,38 @@ fn test_update_config() {
 }
 
 #[test]
+fn test_update_config_txn_file_lock_limit() {
+    let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+    cfg.validate().unwrap();
+    let cfg_controller = ConfigController::new(cfg);
+
+    cfg_controller
+        .update(change("storage.max-txn-file-locks-per-region", "0"))
+        .unwrap();
+    assert_eq!(
+        cfg_controller
+            .get_current()
+            .storage
+            .max_txn_file_locks_per_region,
+        0
+    );
+
+    cfg_controller
+        .update(change(
+            "storage.scheduler-async-resolve-lock-batch-interval",
+            "0s",
+        ))
+        .unwrap();
+    assert_eq!(
+        cfg_controller
+            .get_current()
+            .storage
+            .scheduler_async_resolve_lock_batch_interval,
+        ReadableDuration::ZERO
+    );
+}
+
+#[test]
 fn test_dispatch_change() {
     use std::{error::Error, result::Result};
 
@@ -102,6 +135,92 @@ fn test_dispatch_change() {
 
     // config change should also dispatch to raftstore config manager
     assert_eq!(mgr.0.lock().unwrap().raft_log_gc_threshold, 2000);
+}
+
+#[test]
+fn test_dispatch_change_kvengine() {
+    use std::time::Duration;
+
+    use kvengine::{
+        KvEngineConfig, Options, config_manager::KvEngineConfigManager, context::IaCtx,
+    };
+    use tikv_util::config::VersionTrack;
+
+    let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+    cfg.validate().unwrap();
+    let cfg_controller = ConfigController::new(cfg);
+
+    let kvengine_config = KvEngineConfig::default();
+    let ia_ctx = IaCtx::disabled(&kvengine_config.ia);
+    let track = Arc::new(VersionTrack::new(kvengine_config));
+    let opts = Arc::new(Options::default());
+    let mgr = KvEngineConfigManager::new(track.clone(), ia_ctx, opts.clone());
+    cfg_controller.register(Module::Kvengine, Box::new(mgr));
+
+    // Each top-level kvengine online field routes through `/config`
+    // end-to-end into the snapshot and any runtime side effects.
+    cfg_controller
+        .update(change("kvengine.remote-worker-addr", "http://worker:1"))
+        .unwrap();
+    assert_eq!(track.value().remote_worker_addr, "http://worker:1");
+
+    cfg_controller
+        .update(change("kvengine.remote-coprocessor-addr", "http://cop:2"))
+        .unwrap();
+    assert_eq!(track.value().remote_coprocessor_addr, "http://cop:2");
+
+    cfg_controller
+        .update(change(
+            "kvengine.remote-coprocessor-min-blocks-size",
+            "4096",
+        ))
+        .unwrap();
+    assert_eq!(track.value().remote_coprocessor_min_blocks_size, 4096);
+
+    cfg_controller
+        .update(change("kvengine.remote-coprocessor-num-ranges", "8"))
+        .unwrap();
+    assert_eq!(track.value().remote_coprocessor_num_ranges, 8);
+
+    cfg_controller
+        .update(change(
+            "kvengine.remote-coprocessor-min-process-duration",
+            "200ms",
+        ))
+        .unwrap();
+    assert_eq!(
+        track.value().remote_coprocessor_min_process_duration.0,
+        Duration::from_millis(200)
+    );
+
+    cfg_controller
+        .update(change("kvengine.compaction-old-data-ratio", "0.5"))
+        .unwrap();
+    assert_eq!(track.value().compaction_old_data_ratio, 0.5);
+    assert_eq!(opts.compaction_old_data_ratio(), 0.5);
+
+    cfg_controller
+        .update(change("kvengine.compaction-old-data-size", "128MB"))
+        .unwrap();
+    assert_eq!(track.value().compaction_old_data_size.0, 128 * 1024 * 1024);
+    assert_eq!(opts.compaction_old_data_size(), 128 * 1024 * 1024);
+
+    // Skip-attributed fields are rejected at the ConfigController layer.
+    let snapshot_before = track.value().clone();
+    let err = cfg_controller
+        .update(change("kvengine.flush-split-l0", "true"))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("can not be changed"),
+        "expected reject for skip field, got: {}",
+        err
+    );
+    assert_eq!(track.value().clone(), snapshot_before);
+
+    // Unknown sub-key under kvengine is also rejected.
+    cfg_controller
+        .update(change("kvengine.no-such-knob", "1"))
+        .unwrap_err();
 }
 
 #[test]

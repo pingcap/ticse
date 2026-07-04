@@ -1,5 +1,5 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 //! TiKV - A distributed key/value database
 //!
 //! TiKV ("Ti" stands for Titanium) is an open source distributed
@@ -19,12 +19,10 @@
 #![crate_type = "lib"]
 #![cfg_attr(test, feature(test))]
 #![recursion_limit = "400"]
-#![feature(cell_update)]
 #![feature(proc_macro_hygiene)]
 #![feature(min_specialization)]
 #![feature(box_patterns)]
 #![feature(deadline_api)]
-#![feature(let_chains)]
 #![feature(type_alias_impl_trait)]
 #![feature(impl_trait_in_assoc_type)]
 #![feature(assert_matches)]

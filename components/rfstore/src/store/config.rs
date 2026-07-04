@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{path::Path, time::Duration};
+use std::{convert::TryFrom, path::Path, time::Duration};
 
 use batch_system::Config as BatchSystemConfig;
 use fail::fail_point;
@@ -30,8 +31,34 @@ use time::Duration as TimeDuration;
 /// - Example (OSS defaults): `256 × 4096`.
 const MAX_BATCH_SIZE_PER_TICK: usize = 256 * 4096;
 
+/// For an average Raft message size of 1KB, 262,144 messages will use 256MB of
+/// memory.
+const NOTIFY_CAPACITY_DEF: usize = 262144;
+
 with_prefix!(prefix_apply "apply-");
 with_prefix!(prefix_store "store-");
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct TxnFileLockActiveResolveConfig {
+    /// Minimum lock age required to trigger active resolve.
+    /// `0` disables active resolve.
+    pub threshold: ReadableDuration,
+    /// Maximum concurrent active-resolve tasks on this store.
+    /// Must be `>= 1`.
+    pub concurrency: usize,
+}
+
+impl Default for TxnFileLockActiveResolveConfig {
+    fn default() -> Self {
+        Self {
+            threshold: ReadableDuration::secs(30),
+            concurrency: 4,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -218,7 +245,6 @@ pub struct Config {
     // Interval to report min resolved ts, if it is zero, it means disabled.
     pub report_min_resolved_ts_interval: ReadableDuration,
 
-    // TODO: in-memory pessimistic lock is not supported yet.
     /// Interval to check whether to reactivate in-memory pessimistic lock after
     /// being disabled before transferring leader.
     pub reactive_memory_lock_tick_interval: ReadableDuration,
@@ -384,6 +410,30 @@ pub struct Config {
     #[online_config(hidden)]
     pub store_busy_apply_check_window: ReadableDuration,
 
+    /// Number of peers per deterministic startup batch for stores with many
+    /// local peers.
+    ///
+    /// The number of startup batches is derived from:
+    /// `local_peer_count.div_ceil(startup_peer_per_batch)`.
+    ///
+    /// If the derived batch count is less than or equal to 1, batched startup
+    /// is disabled.
+    #[online_config(skip)]
+    pub startup_peer_per_batch: usize,
+
+    /// Minimum local peer count required to enable deterministic batched peer
+    /// startup.
+    #[online_config(skip)]
+    pub startup_batch_region_threshold: u64,
+
+    /// Minimum connected peer percentage required to advance a startup batch
+    /// before all peers in the batch are connected.
+    ///
+    /// Should be between 1 and 100. Set to 100 to keep the previous "all
+    /// connected or timeout" behavior.
+    #[online_config(skip)]
+    pub startup_batch_connected_threshold_percent: u64,
+
     #[online_config(hidden)]
     // Interval to inspect the latency of rfstore for slow store detection.
     pub inspect_interval: ReadableDuration,
@@ -458,6 +508,11 @@ pub struct Config {
     //  - compaction to gc tombstone
     pub maintenance_tick_interval: ReadableDuration,
 
+    /// Interval of the leader-side tick that scans for file-level GC candidate
+    /// SSTs (tombstone-heavy or old-version-heavy) and enqueues a file-level GC
+    /// compaction. `0s` disables the tick.
+    pub file_gc_compaction_check_tick_interval: ReadableDuration,
+
     /// Interval (ms) to update GC safe point (aka update_safe_ts_interval).
     /// Controls how frequently the system advances the global GC timestamp for
     /// MVCC.
@@ -488,6 +543,9 @@ pub struct Config {
     // When the storage size of a whole keyspace is smaller than this value, skip reporting.
     #[serde(alias = "skip-store-size-metrics-threshold")]
     pub skip_storage_size_metrics_threshold: ReadableSize,
+
+    #[online_config(submodule)]
+    pub txn_file_lock_active_resolve: TxnFileLockActiveResolveConfig,
 }
 
 impl Default for Config {
@@ -530,7 +588,7 @@ impl Default for Config {
             lock_cf_compact_bytes_threshold: ReadableSize::mb(256),
             peer_stale_state_check_interval: ReadableDuration::minutes(5),
             check_leader_lease_interval: ReadableDuration::secs(0),
-            notify_capacity: 40960,
+            notify_capacity: NOTIFY_CAPACITY_DEF,
             messages_per_tick: 4096,
             merge_max_log_gap: 10,
             merge_check_tick_interval: ReadableDuration::secs(2),
@@ -584,6 +642,7 @@ impl Default for Config {
             // usage can be higher than OP; pick a more conservative default.
             max_apply_unpersisted_log_limit: 16384,
             split_region_check_tick_interval: ReadableDuration::secs(3),
+            txn_file_lock_active_resolve: TxnFileLockActiveResolveConfig::default(),
             pd_heartbeat_tick_interval: ReadableDuration::minutes(1),
             pd_store_heartbeat_tick_interval: ReadableDuration::secs(10),
             max_peer_down_duration: ReadableDuration::minutes(10),
@@ -637,10 +696,14 @@ impl Default for Config {
             region_split_keys: SPLIT_SIZE_MB * SPLIT_KEYS_PER_MB,
             split_region_max_keys: SPLIT_REGION_MAX_KEYS_DEF,
             maintenance_tick_interval: ReadableDuration::minutes(1),
+            file_gc_compaction_check_tick_interval: ReadableDuration::secs(10),
             update_gc_safe_point_interval: ReadableDuration::secs(60),
             raft_log_gc_no_kv_count: 4,
             min_pending_apply_region_count: 10,
             store_busy_apply_check_window: ReadableDuration::hours(3),
+            startup_peer_per_batch: 10_000,
+            startup_batch_region_threshold: 30_000,
+            startup_batch_connected_threshold_percent: 90,
             peer_idle_duration: ReadableDuration::secs(180),
             ia_kv_size_discount: 0.5,
             idle_worker_tick_slow: true,
@@ -657,15 +720,23 @@ impl Config {
     }
 
     pub fn raft_store_max_leader_lease(&self) -> TimeDuration {
-        TimeDuration::from_std(self.raft_store_max_leader_lease.0).unwrap()
+        TimeDuration::try_from(self.raft_store_max_leader_lease.0).unwrap()
     }
 
     pub fn renew_leader_lease_advance_duration(&self) -> TimeDuration {
-        TimeDuration::from_std(self.renew_leader_lease_advance_duration.0).unwrap()
+        TimeDuration::try_from(self.renew_leader_lease_advance_duration.0).unwrap()
     }
 
     pub fn raft_heartbeat_interval(&self) -> Duration {
         self.raft_base_tick_interval.0 * self.raft_heartbeat_ticks as u32
+    }
+
+    pub fn raft_election_timeout(&self) -> Duration {
+        self.raft_base_tick_interval.0 * self.raft_election_timeout_ticks as u32
+    }
+
+    pub fn startup_batch_wait_timeout(&self) -> Duration {
+        self.raft_election_timeout() * 2
     }
 
     pub fn raft_log_gc_count_limit(&self) -> u64 {
@@ -755,6 +826,12 @@ impl Config {
         if self.raft_entry_max_size.0 == 0 || self.raft_entry_max_size.0 > ReadableSize::mb(16).0 {
             return Err(box_err!(
                 "raft entry max size should be greater than 0 and less than or equal to 16MiB"
+            ));
+        }
+
+        if self.txn_file_lock_active_resolve.concurrency == 0 {
+            return Err(box_err!(
+                "raftstore.txn-file-lock-active-resolve.concurrency should be >= 1"
             ));
         }
 
@@ -907,6 +984,19 @@ impl Config {
             ));
         }
 
+        // `0` is the ticker's "disabled" sentinel; otherwise enforce the
+        // `raft_base_tick_interval` floor so the tick can run.
+        let file_gc_compaction_check_tick_interval_ms =
+            self.file_gc_compaction_check_tick_interval.as_millis();
+        if file_gc_compaction_check_tick_interval_ms > 0
+            && file_gc_compaction_check_tick_interval_ms < self.raft_base_tick_interval.as_millis()
+        {
+            return Err(box_err!(
+                "file_gc_compaction_check_tick_interval should be 0 (disabled) or at least \
+                 raft_base_tick_interval"
+            ));
+        }
+
         if self.raft_log_gc_threshold < 1 {
             return Err(box_err!(
                 "raft log gc threshold must >= 1, not {}",
@@ -965,6 +1055,16 @@ impl Config {
         if self.min_pending_apply_region_count == 0 {
             return Err(box_err!(
                 "min_pending_apply_region_count must be greater than 0"
+            ));
+        }
+
+        if self.startup_peer_per_batch == 0 {
+            return Err(box_err!("startup-peer-per-batch must be greater than 0"));
+        }
+
+        if !(1..=100).contains(&self.startup_batch_connected_threshold_percent) {
+            return Err(box_err!(
+                "startup_batch_connected_threshold_percent must be between 1 and 100"
             ));
         }
 
@@ -1077,6 +1177,13 @@ mod tests {
 
         ### extra config
         raft-log-gc-no-kv-count = 55
+        startup-peer-per-batch = 16
+        startup-batch-region-threshold = 20480
+        startup-batch-connected-threshold-percent = 95
+
+        [txn-file-lock-active-resolve]
+        threshold = "45s"
+        concurrency = 6
 
         "#;
         let cfg: Config = toml::from_str(content).unwrap();
@@ -1088,6 +1195,14 @@ mod tests {
         assert_eq!(cfg.apply_batch_system.pool_size, 3);
         assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 64);
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
+        assert_eq!(cfg.startup_peer_per_batch, 16);
+        assert_eq!(cfg.startup_batch_region_threshold, 20_480);
+        assert_eq!(cfg.startup_batch_connected_threshold_percent, 95);
+        assert_eq!(
+            cfg.txn_file_lock_active_resolve.threshold,
+            ReadableDuration::secs(45)
+        );
+        assert_eq!(cfg.txn_file_lock_active_resolve.concurrency, 6);
     }
 
     #[test]
@@ -1186,6 +1301,70 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("raft base tick interval must greater than 0")
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_zero_txn_file_lock_active_resolve_concurrency() {
+        let mut cfg = Config::new();
+        cfg.txn_file_lock_active_resolve.concurrency = 0;
+
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("raftstore.txn-file-lock-active-resolve.concurrency should be >= 1")
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_startup_batch_connected_threshold_percent() {
+        let mut cfg = Config::new();
+        cfg.startup_batch_connected_threshold_percent = 101;
+
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("startup_batch_connected_threshold_percent must be between 1 and 100")
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_file_gc_compaction_check_tick_interval_below_raft_base() {
+        let mut cfg = Config::new();
+        cfg.raft_base_tick_interval = ReadableDuration::secs(5);
+        cfg.file_gc_compaction_check_tick_interval = ReadableDuration::secs(1);
+
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+
+        assert!(
+            err.to_string().contains(
+                "file_gc_compaction_check_tick_interval should be 0 (disabled) or at least raft_base_tick_interval"
+            ),
+            "unexpected error: {}",
+            err
         );
     }
 }

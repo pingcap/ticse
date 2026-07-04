@@ -1,4 +1,5 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{sync::Arc, thread, time::Duration};
 
@@ -335,8 +336,9 @@ impl<C: PdMocker + Send + Sync + 'static> Pd for PdMock<C> {
                 }
             });
             let mut sink = sink.sink_map_err(PdError::from);
-            let _ = sink.send_all(&mut stream).await;
-            let _ = sink.close().await;
+            if sink.send_all(&mut stream).await.is_ok() {
+                let _ = sink.close().await;
+            }
         });
     }
 

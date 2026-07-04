@@ -1,7 +1,10 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 #![feature(slice_pattern)]
 #![feature(assert_matches)]
+#![test_runner(test_util::run_tests)]
+#![feature(custom_test_frameworks)]
 
 pub mod client;
 pub mod cluster;
@@ -9,6 +12,7 @@ pub mod copr;
 pub mod keyspace;
 pub mod load_data;
 pub mod oss;
+pub mod peer_move;
 pub mod scheduler;
 pub mod table;
 pub mod tidb;
@@ -17,6 +21,7 @@ pub mod tpc;
 pub mod txn;
 pub mod util;
 pub use cluster::*;
+pub use peer_move::{move_region_to_voter_stores, wait_region_state};
 pub mod sync_diff_inspector;
 pub mod ticdc;
 pub mod tikv_bin;

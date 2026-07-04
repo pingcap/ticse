@@ -29,11 +29,6 @@ name = "cloud_engine_failpoints"
 path = "cloud_engine_failpoints/mod.rs"
 required-features = ["failpoints", "testexport"]
 
-[[test]]
-name = "rfstore"
-path = "rfstore/mod.rs"
-required-features = ["testexport"]
-
 [[bench]]
 name = "raftstore"
 harness = false
@@ -64,6 +59,11 @@ name = "storage_class"
 harness = false
 path = "cloud_engine_benches/storage_class/mod.rs"
 
+[[bench]]
+name = "memory"
+harness = false
+path = "benches/memory/mod.rs"
+
 [features]
 default = ["failpoints", "testexport", "cloud-aws", "cloud-gcp", "cloud-azure"]
 failpoints = [
@@ -71,6 +71,8 @@ failpoints = [
     "tikv/failpoints",
     "pd_client/failpoints",
     "tikv_util/failpoints",
+    "cloud_server/failpoints",
+    "rfstore/failpoints",
     "native_br/failpoints",
     "rfengine/failpoints",
     "merged_engine/failpoints",
@@ -129,7 +131,9 @@ crc64fast = { workspace = true }
 crossbeam = { workspace = true }
 dashmap = { workspace = true }
 encryption = { workspace = true }
+encryption_conf_change = { workspace = true }
 error_code = { workspace = true }
+etcd-client = { workspace = true }
 fail = { workspace = true }
 file_system = { workspace = true }
 futures = { workspace = true }
@@ -145,6 +149,7 @@ libc = { workspace = true }
 load_data = { workspace = true }
 log = { workspace = true }
 log_wrappers = { workspace = true }
+matches = { workspace = true }
 merged_engine = { workspace = true }
 more-asserts = { workspace = true }
 native_br = { workspace = true }
@@ -175,11 +180,11 @@ tidb_query_expr = { workspace = true }
 tikv = { workspace = true }
 tikv-client = { workspace = true }
 tikv_util = { workspace = true }
-time = { workspace = true }
 tipb = { workspace = true }
 toml = { workspace = true }
 tracker = { workspace = true }
 txn_types = { workspace = true }
+url = { workspace = true }
 uuid = { workspace = true }
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
 
@@ -207,6 +212,7 @@ panic_hook = { workspace = true }
 profiler = { workspace = true }
 proptest = { workspace = true }
 rand_xorshift = { workspace = true }
+resource_control = { workspace = true }
 resource_metering = { workspace = true }
 rstest = { workspace = true }
 security = { workspace = true }
@@ -220,6 +226,7 @@ test_coprocessor = { workspace = true }
 test_pd = { workspace = true }
 test_pd_client = { workspace = true }
 test_raftstore = { workspace = true }
+test_rfstore = { workspace = true }
 test_sst_importer = { workspace = true }
 test_storage = { workspace = true }
 test_util = { workspace = true }
@@ -230,5 +237,4 @@ tipb_helper = { workspace = true }
 tokio = { workspace = true }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
-criterion-perf-events = "0.1"
-perfcnt = "0.7"
+criterion-linux-perf = "0.1"

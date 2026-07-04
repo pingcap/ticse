@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -15,7 +15,7 @@ use tikv_util::{debug, defer, info, time::Instant};
 
 use crate::{
     AsyncFetchInfo, Error, PeerStats, TRUNCATE_ALL_INDEX, WriteBatch,
-    compact_worker::fetch_entries_from_rlog,
+    bg_service_worker::fetch_entries_from_rlog,
     engine::PeerData,
     log_batch::{RaftLogBlock, RaftLogs},
     manifest::{PeerFile, generate_rlog_read_plan, rlog_by_entry_index},
@@ -198,7 +198,7 @@ impl RaftPeers {
     }
 
     /// Iterates states of the region in order or in desc order if `desc` is
-    /// true until `f` returns error. The ietrator will stop if the function
+    /// true until `f` returns error. The iterator will stop if the function
     /// returns false.
     pub fn iterate_peer_states<F>(&self, peer_id: u64, desc: bool, mut f: F)
     where

@@ -1,4 +1,4 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2024 PingCAP, Inc.
 
 use std::{
     borrow::Cow,
@@ -37,7 +37,7 @@ use tidb_query_datatype::{
 };
 use tikv_util::{buffer_vec::BufferVec, info};
 use tipb::{AnnQueryInfo, FtsQueryInfo, TableScan};
-use txn_types::{Key, Lock, TsSet};
+use txn_types::{Key, TsSet};
 
 pub struct ColumnarScanner {
     // The current scan position.
@@ -102,14 +102,10 @@ impl ColumnarScanner {
             );
             [keyspace_prefix.as_slice(), end.as_slice()].concat()
         } else {
-            let end_handle = if self.working_end_handle.is_none() {
-                i64::MIN
+            let end_handle = if let Some(working_end_handle) = self.working_end_handle.as_ref() {
+                i64::from_le_bytes(working_end_handle[..8].try_into().unwrap())
             } else {
-                i64::from_le_bytes(
-                    self.working_end_handle.as_ref().unwrap()[..8]
-                        .try_into()
-                        .unwrap(),
-                )
+                i64::MIN
             };
             let end = encode_row_key(table_id, end_handle);
             [keyspace_prefix.as_slice(), end.as_slice()].concat()
@@ -418,7 +414,7 @@ fn build_columnar_scanner_internal(
         let scan_ctx = TableScanCtx::new(executor, vec![]);
 
         return Ok(snap
-            .new_columnar_mvcc_reader(
+            .new_columnar_mvcc_reader_without_pack_clean_read(
                 table_id,
                 table_scan.get_columns(),
                 Some(&scan_ctx),
@@ -427,7 +423,7 @@ fn build_columnar_scanner_internal(
             )?
             .map(|r| {
                 ColumnarScanner::new(
-                    Box::new(r),
+                    r,
                     get_output_offsets(table_scan),
                     keyspace_id,
                     key_range.start.clone(),
@@ -465,7 +461,7 @@ fn build_columnar_scanner_internal(
     }
 
     // If vector index reader is not available, use columnar MVCC reader.
-    match snap.new_columnar_mvcc_reader(
+    match snap.new_columnar_mvcc_reader_without_pack_clean_read(
         table_id,
         table_scan.get_columns(),
         None,
@@ -473,7 +469,7 @@ fn build_columnar_scanner_internal(
         Some(Arc::clone(&ann_query)),
     )? {
         Some(r) => Ok(Some(ColumnarScanner::new(
-            Box::new(r),
+            r,
             get_output_offsets(table_scan),
             keyspace_id,
             key_range.start.clone(),
@@ -532,10 +528,10 @@ fn check_locks(lock_iter: &mut Iterator, read_ts: u64) -> Result<()> {
         let raw_key = lock_iter.key();
         let key = Key::from_raw(raw_key);
         let val = lock_iter.val();
-        let lock = Lock::parse(val)
+        let lock = txn_types::parse_lock(val)
             .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
-        Lock::check_ts_conflict(
-            Cow::Borrowed(&lock),
+        txn_types::check_ts_conflict(
+            Cow::Owned(lock),
             &key,
             read_ts.into(),
             &TsSet::default(),

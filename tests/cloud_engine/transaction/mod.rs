@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 #[macro_use]
 mod util;
@@ -7,10 +7,13 @@ mod commit;
 mod extra_cf_compat;
 pub mod helper;
 mod ia;
+mod in_memory_pessimistic_lock;
 mod old_value;
 mod optimistic_2pc;
 mod pessimistic;
 mod resolve_lock;
+mod shared_lock_matrix;
+mod shared_lock_scan;
 mod txn;
 mod txn_file;
 mod write_conflict;
@@ -28,7 +31,6 @@ use crate::{alloc_node_id_vec, i_to_key, i_to_val};
 
 #[test]
 fn test_rollback_before_prewrite() {
-    test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();

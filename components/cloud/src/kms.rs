@@ -1,4 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2026 PingCAP, Inc.
+
+use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use derive_more::Deref;
@@ -17,17 +20,32 @@ pub struct Config {
     pub key_id: KeyId,
     pub location: Location,
     pub vendor: String,
+    pub encryption_context: BTreeMap<String, String>,
 }
 
 impl Config {
     pub fn from_proto(mk: MasterKeyKms) -> Result<Self> {
+        Self::from_parts(
+            mk.key_id,
+            mk.region,
+            mk.endpoint,
+            mk.vendor,
+            BTreeMap::new(),
+        )
+    }
+
+    pub fn from_parts(
+        key_id: String,
+        region: String,
+        endpoint: String,
+        vendor: String,
+        encryption_context: BTreeMap<String, String>,
+    ) -> Result<Self> {
         Ok(Config {
-            key_id: KeyId::new(mk.key_id)?,
-            location: Location {
-                region: mk.region,
-                endpoint: mk.endpoint,
-            },
-            vendor: mk.vendor,
+            key_id: KeyId::new(key_id)?,
+            location: Location { region, endpoint },
+            vendor,
+            encryption_context,
         })
     }
 }

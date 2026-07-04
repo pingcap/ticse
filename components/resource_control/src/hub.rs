@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 use std::{
     collections::HashMap,
@@ -14,7 +14,7 @@ use tikv_util::info;
 
 use crate::{
     AtomicDuration, Config, GlobalInstantUsages, Metric, ResourceEvent, ResourceSubscriber,
-    ResourceType, ResourceUsage, Scope, TimeUnit, Usages,
+    ResourceType, ResourceUsage, Scope, TimeUnit, Usages, metrics::RESOURCE_CONTROL_TICKS_TOTAL,
 };
 
 #[async_trait::async_trait]
@@ -153,7 +153,7 @@ impl EventHubData {
         };
     }
 
-    fn collect_metrics(&mut self, metrics: &Vec<Metric>) {
+    fn collect_metrics(&mut self, metrics: &[Metric]) {
         if metrics.is_empty() {
             return;
         }
@@ -317,7 +317,7 @@ impl EventHub {
                     data.collect_metrics(metrics);
                     metrics.clear();
                 }
-                info!("resource control event hub tick");
+                RESOURCE_CONTROL_TICKS_TOTAL.inc();
                 data.on_tick();
             }
             ResourceEvent::Stop => {

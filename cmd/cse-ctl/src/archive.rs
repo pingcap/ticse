@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::{path::PathBuf, str::FromStr, sync::Arc, time::Duration};
 
@@ -19,7 +19,10 @@ use native_br::{
     },
     common::INCREMENTAL_BACKUP_FOLDER_FORMAT,
 };
-use tikv_util::{config::ReadableDuration, info};
+use tikv_util::{
+    config::{ReadableDuration, ReadableSize},
+    info,
+};
 
 use crate::{
     backup::ShowBackupConfig,
@@ -77,10 +80,14 @@ pub struct ArchiveArgs {
     /// file types.
     #[clap(long, value_delimiter = ',', default_value = "col,vec")]
     pub file_types_blacklist: Vec<String>,
+    /// Max throughput for S3 operations (e.g. "500MB"). 0 means unlimited.
+    #[clap(long, default_value = "0")]
+    pub max_throughput: ReadableSize,
 }
 
 pub fn execute_archive(args: ArchiveArgs) {
-    let config: ArchiveConfig = get_archive_config_from_args(&args);
+    let mut config: ArchiveConfig = get_archive_config_from_args(&args);
+    let _temp_dir = config.check_data_dir();
     info!("Begin archive with config {:?}", config);
     if let Err(e) = archive_with_cfg(config) {
         panic!("failed to archive cluster backup, err {:?}", e)
@@ -119,7 +126,9 @@ fn get_archive_config_from_args(args: &ArchiveArgs) -> ArchiveConfig {
         });
     config.max_archive_file_size = args.max_archive_file_size;
     config.start_archive_duration = Duration::from(args.start_archive_duration);
-    config.expiration_date = args.expiration_date.clone();
+    if !args.expiration_date.is_empty() {
+        config.expiration_date = args.expiration_date.clone();
+    }
     config.concurrency = args.concurrency;
     config.store_concurrency = args.store_concurrency;
     config.skip_no_meta_days = args.skip_no_meta_days;
@@ -129,7 +138,7 @@ fn get_archive_config_from_args(args: &ArchiveArgs) -> ArchiveConfig {
     config.data_dir = args.data_dir.clone();
     config.fetch_wal_timeout = args.fetch_wal_timeout.0;
     config.file_types_blacklist = args.file_types_blacklist.clone();
-    config.check_data_dir();
+    config.max_throughput = args.max_throughput;
     config
 }
 
@@ -157,6 +166,7 @@ pub struct ShowArchiveArgs {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
+#[allow(dead_code)]
 pub struct ShowArchiveConfig {
     pub dfs: DFSConfig,
 }

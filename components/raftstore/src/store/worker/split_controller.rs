@@ -1,4 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -195,6 +196,7 @@ impl WriteStats {
     }
 }
 
+#[allow(dead_code)]
 #[derive(PartialEq, Debug)]
 pub enum SplitConfigChange {
     _Noop,

@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{
     convert::TryInto,
@@ -1965,7 +1965,9 @@ fn test_fts_split_merge() {
         .prepare_change_set(
             source_cs,
             PrepareOpts {
-                prepare_type: FilePrepareType::Local,
+                prepare_type: FilePrepareType::Local {
+                    transit_from_ia: false,
+                },
                 ..Default::default()
             },
         )
@@ -2231,7 +2233,9 @@ fn test_fts_merge_keeps_source_unindexed_columnar_l0_pending() {
         .prepare_change_set(
             source_cs,
             PrepareOpts {
-                prepare_type: FilePrepareType::Local,
+                prepare_type: FilePrepareType::Local {
+                    transit_from_ia: false,
+                },
                 ..Default::default()
             },
         )
@@ -2650,11 +2654,12 @@ fn test_cloud_columnar_reader_fts_scored_and_unscored_multi_range() {
         .build()
         .unwrap();
     let runtime_handle = runtime.handle().clone();
+    let ia_ctx = IaCtx::disabled(&crate::ia::util::IaConfig::default());
 
     let mut reader = CloudColumnarReader::new(
         runtime_handle.clone(),
         snap.clone(),
-        IaCtx::Disabled,
+        ia_ctx.clone(),
         table_id,
         ranges_for_cloud.clone(),
         &scored_schema.columns,
@@ -2709,7 +2714,7 @@ fn test_cloud_columnar_reader_fts_scored_and_unscored_multi_range() {
     let mut reader = CloudColumnarReader::new(
         runtime_handle.clone(),
         snap,
-        IaCtx::Disabled,
+        ia_ctx,
         table_id,
         ranges_for_cloud,
         &noscore_schema.columns,

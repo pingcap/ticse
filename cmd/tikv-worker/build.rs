@@ -1,8 +1,8 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 fn main() {
     println!(
         "cargo:rustc-env=TIKV_BUILD_TIME={}",
-        time::now_utc().strftime("%Y-%m-%d %H:%M:%S").unwrap()
+        chrono::Utc::now().format("%Y-%m-%d %H:%M:%S")
     );
 }

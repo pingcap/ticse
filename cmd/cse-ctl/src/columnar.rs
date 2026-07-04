@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{ops::Deref, path::PathBuf, sync::Arc};
 
@@ -190,7 +190,8 @@ fn print_columnar_summary(file: &ColumnarFile) {
 }
 
 async fn dump_table_handles(columnar: &ColumnarFile, schema: Schema, head: Option<usize>) {
-    let mut reader = ColumnarConcatReader::new(&[columnar.clone()], schema.clone(), None, None);
+    let mut reader =
+        ColumnarConcatReader::new(std::slice::from_ref(columnar), schema.clone(), None, None);
     if schema.is_common_handle() {
         reader.seek(&[]).await.expect("seek failed");
     } else {

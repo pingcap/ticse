@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     cmp::max,
@@ -91,6 +92,10 @@ pub struct ShardMeta {
     ///
     /// * On restore from backup: replay raft logs from applied index (instead
     ///   of preprocessed index). See `BackupCluster::preprocess_shard`.
+    ///
+    /// Invariant: for every live txn-file lock keyed by `start_ts`, this map
+    /// stores the latest applied `lock_val_prefix` so split checks and active
+    /// resolve reconstruct current lock state.
     pub(crate) txn_file_locks: TxnFileLocks,
 }
 
@@ -337,6 +342,10 @@ impl ShardMeta {
 
     pub fn get_property(&self, key: &str) -> Option<Bytes> {
         self.properties.get(key)
+    }
+
+    pub fn get_properties_pb(&self) -> kvenginepb::Properties {
+        self.properties.clone().to_pb(self.id)
     }
 
     pub fn set_property(&mut self, key: &str, value: &[u8]) {
@@ -1553,6 +1562,7 @@ impl ShardMeta {
                 FileType::VectorIndex => {} // already handled in vector_indexes.
                 FileType::FtsPackedFile => {} // handled separately.
                 FileType::FtsDedicatedFile => {} // handled separately.
+                FileType::EncryptionDict => {}
             }
         }
         // Put schema file to the changeset to trigger load schema file.
@@ -1661,6 +1671,7 @@ impl ShardMeta {
             ApiV2::is_belongs_to_same_keyspace(&source.range.outer_start, &self.range.outer_start);
         if !belongs_to_same_keyspace {
             self.del_property(ENCRYPTION_KEY);
+            self.del_property(ENCRYPTION_META_KEY);
         }
 
         let (clear_source, clear_target) =
@@ -2095,6 +2106,22 @@ impl FileMeta {
 
     pub fn is_l0_sst_with_size(&self) -> bool {
         self.file_type == FileType::Sst && self.level == 0 && self.l0_size > 0
+    }
+
+    /// Size usable as a `Dfs::read_file_with_size_hint` argument. Returns
+    /// `None` for file types whose size is not carried in meta (Schema /
+    /// TxnChunk / Fts); callers should fall back to `read_file` in that
+    /// case. L1+ SST / Columnar / Blob: `table_meta_off` is the body
+    /// length, which undercounts the meta section + footer by a few KB —
+    /// acceptable against a GB-scale memory limit budget.
+    pub fn size_hint_for_download(&self) -> Option<u64> {
+        if self.is_l0_sst_with_size() {
+            Some(self.l0_size as u64)
+        } else if self.table_meta_off > 0 {
+            Some(self.table_meta_off as u64)
+        } else {
+            None
+        }
     }
 
     pub fn from_l0_table(table: &kvenginepb::L0Create) -> Self {

@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 use std::time::Duration;
 
@@ -11,8 +11,6 @@ use crate::i_to_key;
 
 #[test]
 fn test_split_regions_exceed_limit() {
-    test_util::init_log_for_test();
-
     const SPLIT_REGION_MAX_KEYS: usize = 64;
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, conf| {

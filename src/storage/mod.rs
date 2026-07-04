@@ -1,5 +1,5 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 // #[PerformanceCriticalPath]
 
 //! This module contains TiKV's transaction layer. It lowers high-level,
@@ -54,6 +54,8 @@ pub mod kv;
 pub mod lock_manager;
 pub(crate) mod metrics;
 pub use metrics::SCHED_WRITE_FLOW_GAUGE;
+#[cfg(feature = "testexport")]
+pub use metrics::TXN_FILE_LOCK_REJECT_IN_NORMAL_PATH_COUNTER;
 pub mod mvcc;
 pub mod txn;
 
@@ -71,25 +73,31 @@ use std::{
     },
 };
 
-use api_version::{ApiV1, ApiV2, KeyMode, KvFormat};
+use api_version::{ApiV1, ApiV2, KeyMode, KvFormat, api_v2::DEFAULT_KEYSPACE_ID};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE, CfName, DATA_CFS};
 use futures::prelude::*;
 use hex;
 use kvproto::{
+    deadlock::WaitForEntry,
     kvrpcpb::{ApiVersion, CommandPri, Context, GetRequest, IsolationLevel, KeyRange, LockInfo},
     pdpb::QueryKind,
 };
 use pd_client::FeatureGate;
+use protobuf::Message;
 use raftstore::{
     RegionInfoAccessor,
     store::{ReadStats, TxnExt, WriteStats, util::build_key_range},
 };
 use rand::prelude::*;
-use resource_metering::{FutureExt, ResourceTagFactory};
+use resource_metering::{
+    FutureExt, ResourceTagFactory, record_logical_read_bytes, record_network_in_bytes,
+    record_network_out_bytes,
+};
 use tikv_kv::{OnAppliedCb, SnapshotExt};
 use tikv_util::{
+    Either,
     future::try_poll,
     quota_limiter::QuotaLimiter,
     time::{Instant, ThreadReadId, duration_to_sec},
@@ -113,10 +121,13 @@ pub use self::{
         StorageCallback, TxnStatus,
     },
 };
-use self::{kv::SnapContext, test_util::latest_feature_gate};
+use self::{
+    kv::SnapContext,
+    metrics::{tls_maybe_take_read_stats, tls_merge_read_stats},
+    test_util::latest_feature_gate,
+};
 use crate::{
     read_pool::{ReadPool, ReadPoolHandle},
-    server::lock_manager::waiter_manager,
     storage::{
         config::Config,
         kv::{Modify, WriteData, with_tls_engine},
@@ -309,8 +320,34 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         self.concurrency_manager.clone()
     }
 
-    pub fn dump_wait_for_entries(&self, cb: waiter_manager::Callback) {
-        self.sched.dump_wait_for_entries(cb);
+    pub fn dump_wait_for_entries(&self, ctx: &Context, cb: Callback<Vec<WaitForEntry>>) {
+        let res = Self::check_api_version(
+            self.api_version,
+            ctx.api_version,
+            CommandKind::get_lock_wait_info,
+            Vec::<&[u8]>::new(),
+        );
+        if let Err(e) = res {
+            cb(Err(e));
+            return;
+        }
+        let requested_keyspace = match self.api_version {
+            ApiVersion::V2
+                if ctx.api_version == ApiVersion::V2
+                    && ctx.keyspace_id != txn_types::NULL_KEYSPACE_ID =>
+            {
+                Some(ctx.keyspace_id)
+            }
+            _ => None,
+        };
+        let filter: Option<Box<dyn Fn(&WaitForEntry) -> bool + Send>> = match self.api_version {
+            ApiVersion::V2 => Some(Box::new(move |entry: &WaitForEntry| -> bool {
+                ApiV2::get_u32_keyspace_id_by_key(&entry.key) == requested_keyspace
+            })),
+            ApiVersion::V1 | ApiVersion::V1ttl => None,
+        };
+        self.sched
+            .dump_wait_for_entries(filter, Box::new(|res| cb(Ok(res))));
     }
 
     /// Get a snapshot of `engine`.
@@ -559,6 +596,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         const CMD: CommandKind = CommandKind::get;
         let priority = ctx.get_priority();
         let priority_tag = get_priority_tag(priority);
+        let resource_tag = self.resource_tag_factory.new_tag_with_key_ranges(
+            &ctx,
+            vec![(key.as_encoded().to_vec(), key.as_encoded().to_vec())],
+        );
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
 
@@ -582,7 +623,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let mut engine = self.engine.clone();
         let read_pool = self.read_pool.clone();
         let task_id = thread_rng().next_u64();
+        let keyspace_id = ctx.get_keyspace_id();
         async move {
+            with_tls_tracker(|tracker| {
+                record_network_in_bytes(tracker.metrics.grpc_req_size);
+            });
+
             Self::check_api_version(api_version, ctx.api_version, CMD, [key.as_encoded()])?;
 
             let command_duration = Instant::now();
@@ -601,9 +647,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             )?;
             let snapshot = Self::snapshot(&mut engine, snap_ctx).await?;
             let is_sync = snapshot.is_sync();
-            let task = async move {
+            let stage_snap_recv_ts = Instant::now();
+            let task = move |stage_scheduled_ts| async move {
                 let begin_instant = Instant::now();
-                let stage_snap_recv_ts = begin_instant;
                 let buckets = snapshot.ext().get_buckets();
                 let mut statistics = Statistics::default();
                 let result = {
@@ -646,12 +692,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     now.saturating_duration_since(command_duration),
                 ));
 
-                let read_bytes = key.len()
-                    + result
-                        .as_ref()
-                        .unwrap_or(&None)
-                        .as_ref()
-                        .map_or(0, |v| v.len());
+                let result_len = result
+                    .as_ref()
+                    .unwrap_or(&None)
+                    .as_ref()
+                    .map_or(0, |v| v.len());
+                record_network_out_bytes(result_len as u64);
+                let read_bytes = key.len() + result_len;
                 sample.add_read_bytes(read_bytes);
                 let quota_delay = quota_limiter.consume_sample(sample, true).await;
                 if !quota_delay.is_zero() {
@@ -663,17 +710,24 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 let stage_finished_ts = Instant::now();
                 let snapshot_wait_time =
                     stage_snap_recv_ts.saturating_duration_since(stage_begin_ts);
-                let wait_wall_time = stage_snap_recv_ts.saturating_duration_since(stage_begin_ts);
-                let process_wall_time =
-                    stage_finished_ts.saturating_duration_since(stage_snap_recv_ts);
+                let wait_wall_time = snapshot_wait_time;
+                let process_wall_time = stage_finished_ts.saturating_duration_since(begin_instant);
                 let latency_stats = StageLatencyStats {
                     schedule_wait_time_ns: 0,
                     snapshot_wait_time_ns: snapshot_wait_time.as_nanos() as u64,
                     wait_wall_time_ns: wait_wall_time.as_nanos() as u64,
                     process_wall_time_ns: process_wall_time.as_nanos() as u64,
                 };
-                txn_debug!(
-                    trace_event::types::Category::ReqResp,
+                if let Some(stage_scheduled_ts) = stage_scheduled_ts {
+                    with_tls_tracker(|tracker| {
+                        tracker.metrics.read_pool_schedule_wait_nanos = begin_instant
+                            .saturating_duration_since(stage_scheduled_ts)
+                            .as_nanos()
+                            as u64;
+                    });
+                }
+                record_logical_read_bytes(statistics.processed_size as u64);
+                txn_debug!(trace_event::types::Category::ReqResp,
                     "Storage::get result";
                     "key" => %key,
                     "start_ts" => ?start_ts,
@@ -693,10 +747,16 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 ))
             };
             if is_sync {
-                task.await
+                task(None).in_resource_metering_tag(resource_tag).await
             } else {
+                let stage_scheduled_ts = Instant::now();
                 read_pool
-                    .spawn_handle(task, priority, task_id)
+                    .spawn_handle(
+                        task(Some(stage_scheduled_ts)).in_resource_metering_tag(resource_tag),
+                        priority,
+                        keyspace_id,
+                        task_id,
+                    )
                     .map_err(|_| Error::from(ErrorInner::SchedTooBusy))
                     .await?
             }
@@ -710,6 +770,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     tls_merge_read_stats(read_stats);
                 },
                 CommandPri::Normal,
+                // This is a background TLS stats flush, not work for any
+                // specific request keyspace.
+                DEFAULT_KEYSPACE_ID,
                 thread_rng().next_u64(),
             );
         }
@@ -731,6 +794,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         const CMD: CommandKind = CommandKind::batch_get_command;
         // all requests in a batch have the same region, epoch, term, replica_read
         let priority = requests[0].get_context().get_priority();
+        let keyspace_id = requests[0].get_context().get_keyspace_id();
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
 
@@ -773,6 +837,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         false,
                         QueryKind::Get,
                     );
+                    record_network_in_bytes(req.get_key().len() as u64);
 
                     Self::check_api_version(api_version, ctx.api_version, CMD, [key.as_encoded()])?;
 
@@ -852,6 +917,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     cloud_store.get_async(&key, &mut stat).await
                                 };
                                 statistics.add(&stat);
+                                let value_size = v
+                                    .as_ref()
+                                    .map_or(0, |v| v.as_ref().map_or(0, |v1| v1.len()) as u64);
+                                record_network_out_bytes(value_size);
+                                record_logical_read_bytes(stat.processed_size as u64);
                                 consumer.consume(
                                     id,
                                     v.map_err(|e| Error::from(e)).map(|v| (v, stat)),
@@ -876,6 +946,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             }
             .in_resource_metering_tag(resource_tag),
             priority,
+            keyspace_id,
             thread_rng().next_u64(),
         );
         async move {
@@ -906,6 +977,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let stage_begin_ts = Instant::now();
         const CMD: CommandKind = CommandKind::batch_get;
         let priority = ctx.get_priority();
+        let keyspace_id = ctx.get_keyspace_id();
         let priority_tag = get_priority_tag(priority);
         let key_ranges = keys
             .iter()
@@ -931,6 +1003,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     key_ranges,
                     QueryKind::Get,
                 );
+                with_tls_tracker(|tracker| {
+                    record_network_in_bytes(tracker.metrics.grpc_req_size);
+                });
 
                 KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
                 SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
@@ -1009,6 +1084,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             KV_COMMAND_KEYREAD_HISTOGRAM_STATIC
                                 .get(CMD)
                                 .observe(kv_pairs.len() as f64);
+                            record_network_out_bytes(kv_pairs.iter().fold(0u64, |acc, r| {
+                                acc + r.as_ref().map_or(0, |(k, v)| k.len() + v.len()) as u64
+                            }));
                             kv_pairs
                         });
                         (result, stats)
@@ -1054,6 +1132,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         wait_wall_time_ns: wait_wall_time.as_nanos() as u64,
                         process_wall_time_ns: process_wall_time.as_nanos() as u64,
                     };
+                    record_logical_read_bytes(stats.processed_size as u64);
                     txn_debug!(trace_event::types::Category::ReqResp,
                         "Storage::batch_get result";
                         "keys_count" => keys_count,
@@ -1081,6 +1160,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             }
             .in_resource_metering_tag(resource_tag),
             priority,
+            keyspace_id,
             thread_rng().next_u64(),
         );
 
@@ -1124,6 +1204,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
         const CMD: CommandKind = CommandKind::scan;
         let priority = ctx.get_priority();
+        let keyspace_id = ctx.get_keyspace_id();
         let priority_tag = get_priority_tag(priority);
         let resource_tag = self.resource_tag_factory.new_tag_with_key_ranges(
             &ctx,
@@ -1153,6 +1234,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         reverse_scan,
                         QueryKind::Scan,
                     );
+                    with_tls_tracker(|tracker| {
+                        record_network_in_bytes(tracker.metrics.grpc_req_size);
+                    });
                 }
                 KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
                 SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
@@ -1275,6 +1359,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
                     let final_results = res.map_err(Error::from).map(|results| {
                         let result_count = results.len();
+                        record_network_out_bytes(results.iter().fold(0u64, |acc, r| {
+                            acc + r.as_ref().map_or(0, |(k, v)| k.len() + v.len()) as u64
+                        }));
+                        record_logical_read_bytes(statistics.processed_size as u64);
                         let final_results: Vec<Result<KvPair>> = results
                             .into_iter()
                             .map(|x| x.map_err(Error::from))
@@ -1311,6 +1399,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             }
             .in_resource_metering_tag(resource_tag),
             priority,
+            keyspace_id,
             thread_rng().next_u64(),
         );
 
@@ -1358,7 +1447,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let concurrency_manager = self.concurrency_manager.clone();
         // Do not allow replica read for scan_lock.
         ctx.set_replica_read(false);
-
+        let keyspace_id = ctx.get_keyspace_id();
         let res = self.read_pool.spawn_handle(
             async move {
                 if let Some(start_key) = &start_key {
@@ -1374,6 +1463,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         false,
                         QueryKind::Scan,
                     );
+                    with_tls_tracker(|tracker| {
+                        record_network_in_bytes(tracker.metrics.grpc_req_size);
+                    });
                 }
 
                 KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
@@ -1433,8 +1525,16 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         snapshot.get_kvengine_snap().unwrap().clone(),
                         !ctx.get_not_fill_cache(),
                     );
+                    let in_memory_lock_ctx = snapshot.ext().get_txn_ext().cloned().map(|txn_ext| {
+                        mvcc::InMemoryLockContext {
+                            txn_ext,
+                            term: snapshot.ext().get_term().map_or(0, |term| term.get()),
+                            version: ctx.get_region_epoch().get_version(),
+                        }
+                    });
                     let result = reader
                         .scan_locks(
+                            in_memory_lock_ctx,
                             start_key.as_ref(),
                             end_key.as_ref(),
                             |lock| lock.ts <= max_ts,
@@ -1444,9 +1544,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     statistics.add(&reader.take_statistics());
                     let (kv_pairs, _) = result?;
                     let mut locks = Vec::with_capacity(kv_pairs.len());
-                    for (key, lock) in kv_pairs {
-                        let lock_info =
-                            lock.into_lock_info(key.into_raw().map_err(txn::Error::from)?);
+                    for (key, lock_or_shared_locks) in kv_pairs {
+                        let raw_key = key.into_raw().map_err(txn::Error::from)?;
+                        let lock_info = match lock_or_shared_locks {
+                            Either::Left(lock) => lock.into_lock_info(raw_key),
+                            Either::Right(shared_locks) => shared_locks.into_lock_info(raw_key),
+                        };
                         locks.push(lock_info);
                     }
 
@@ -1467,7 +1570,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     SCHED_HISTOGRAM_VEC_STATIC.get(CMD).observe(duration_to_sec(
                         now.saturating_duration_since(command_duration),
                     ));
-
+                    record_network_out_bytes(
+                        locks.iter().map(|l| l.compute_size()).sum::<u32>() as u64
+                    );
+                    record_logical_read_bytes(statistics.processed_size as u64);
                     Ok(locks)
                 };
                 txn_debug!(trace_event::types::Category::ReqResp,
@@ -1492,6 +1598,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             }
             .in_resource_metering_tag(resource_tag),
             priority,
+            keyspace_id,
             thread_rng().next_u64(),
         );
         async move {
@@ -1511,13 +1618,22 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             AcquirePessimisticLock, AcquirePessimisticLockResumed, Prewrite, PrewritePessimistic,
         };
 
-        let cmd: Command = cmd.into();
+        let mut cmd: Command = cmd.into();
         if recovery::check_request_rejected(cmd.ctx().keyspace_id) {
             callback(Err(box_err!("rejected in recovery mode")));
             return Ok(());
         }
 
         match &cmd {
+            Command::ResolveLockAsync(_)
+                if self.sched.get_async_resolve_lock_batch_interval().is_zero() =>
+            {
+                // Apply the async resolve-lock switch before recording command
+                // metrics. When the batch interval is zero, async region-level
+                // resolve falls back to the normal resolve-lock path, and the
+                // command counter should report the fallback command kind.
+                cmd = self.sched.apply_async_resolve_lock_config(cmd);
+            }
             Command::Prewrite(Prewrite { mutations, .. }) => {
                 let keys = mutations.iter().map(|m| m.key().as_encoded());
                 Self::check_api_version(
@@ -1631,6 +1747,8 @@ pub struct DynamicConfigs {
     pub pipelined_pessimistic_lock: Arc<AtomicBool>,
     pub in_memory_pessimistic_lock: Arc<AtomicBool>,
     pub wake_up_delay_duration_ms: Arc<AtomicU64>,
+    pub in_memory_peer_size_limit: Arc<AtomicU64>,
+    pub in_memory_instance_size_limit: Arc<AtomicU64>,
 }
 
 fn get_priority_tag(priority: CommandPri) -> CommandPriority {
@@ -1731,6 +1849,8 @@ pub struct TestStorageBuilder<E: Engine, L: LockManager, F: KvFormat> {
     pipelined_pessimistic_lock: Arc<AtomicBool>,
     in_memory_pessimistic_lock: Arc<AtomicBool>,
     wake_up_delay_duration_ms: Arc<AtomicU64>,
+    in_memory_peer_size_limit: Arc<AtomicU64>,
+    in_memory_instance_size_limit: Arc<AtomicU64>,
     lock_mgr: L,
     resource_tag_factory: ResourceTagFactory,
     _phantom: PhantomData<F>,
@@ -1868,6 +1988,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
             in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
             // Make it very large to avoid tests being affected by the delayed-waking-up behavior.
             wake_up_delay_duration_ms: Arc::new(AtomicU64::new(100000)),
+            in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
+            in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
             lock_mgr,
             resource_tag_factory: ResourceTagFactory::new_for_test(),
             _phantom: PhantomData,
@@ -1934,6 +2056,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
                 pipelined_pessimistic_lock: self.pipelined_pessimistic_lock,
                 in_memory_pessimistic_lock: self.in_memory_pessimistic_lock,
                 wake_up_delay_duration_ms: self.wake_up_delay_duration_ms,
+                in_memory_peer_size_limit: self.in_memory_peer_size_limit,
+                in_memory_instance_size_limit: self.in_memory_instance_size_limit,
             },
             Arc::new(FlowController::NoLimit),
             DummyReporter,
@@ -1966,6 +2090,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
                 pipelined_pessimistic_lock: self.pipelined_pessimistic_lock,
                 in_memory_pessimistic_lock: self.in_memory_pessimistic_lock,
                 wake_up_delay_duration_ms: self.wake_up_delay_duration_ms,
+                in_memory_peer_size_limit: self.in_memory_peer_size_limit,
+                in_memory_instance_size_limit: self.in_memory_instance_size_limit,
             },
             Arc::new(FlowController::NoLimit),
             DummyReporter,
@@ -2209,7 +2335,9 @@ pub mod test_util {
             .unwrap_or_else(|| keys[0].0.clone().to_raw().unwrap());
         let for_update_ts: TimeStamp = for_update_ts.into();
         commands::AcquirePessimisticLock::new(
-            keys,
+            keys.into_iter()
+                .map(|(key, should_not_exist)| (key, should_not_exist, false))
+                .collect(),
             primary,
             start_ts.into(),
             3000,
@@ -2384,6 +2512,7 @@ mod tests {
     use errors::extract_key_error;
     use futures::executor::block_on;
     use kvproto::{
+        deadlock::WaitForEntry,
         kvrpcpb::{AssertionLevel, CommandPri, Op, PrewriteRequestPessimisticAction::*},
         metapb::RegionEpoch,
     };
@@ -2399,6 +2528,7 @@ mod tests {
     };
     use crate::{
         config::TitanDbConfig,
+        server::lock_manager::waiter_manager,
         storage::{
             config::BlockCacheConfig,
             kv::{
@@ -4300,7 +4430,12 @@ mod tests {
                 );
                 storage
                     .sched_txn_command(
-                        commands::ResolveLockReadPhase::new(txn_status, None, Context::default()),
+                        commands::ResolveLockReadPhase::new(
+                            txn_status,
+                            None,
+                            false,
+                            Context::default(),
+                        ),
                         expect_ok_callback(tx.clone(), 0),
                     )
                     .unwrap();
@@ -5019,6 +5154,7 @@ mod tests {
                     None,
                     false,
                     AssertionLevel::Off,
+                    vec![],
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),
@@ -5725,9 +5861,191 @@ mod tests {
             self.has_waiter.load(Ordering::Relaxed)
         }
 
-        fn dump_wait_for_entries(&self, _cb: waiter_manager::Callback) {
+        fn dump_wait_for_entries(
+            &self,
+            _filter: Option<Box<dyn Fn(&WaitForEntry) -> bool + Send>>,
+            _cb: waiter_manager::Callback,
+        ) {
             unimplemented!()
         }
+    }
+
+    #[derive(Clone)]
+    struct DumpWaitForEntriesLockMgr {
+        entries: Arc<Mutex<Vec<WaitForEntry>>>,
+    }
+
+    impl DumpWaitForEntriesLockMgr {
+        fn new(entries: Vec<WaitForEntry>) -> Self {
+            Self {
+                entries: Arc::new(Mutex::new(entries)),
+            }
+        }
+    }
+
+    impl LockManager for DumpWaitForEntriesLockMgr {
+        fn allocate_token(&self) -> LockWaitToken {
+            LockWaitToken(Some(1))
+        }
+
+        fn wait_for(
+            &self,
+            _token: LockWaitToken,
+            _region_id: u64,
+            _region_epoch: RegionEpoch,
+            _term: u64,
+            _start_ts: TimeStamp,
+            _wait_info: KeyLockWaitInfo,
+            _is_first_lock: bool,
+            _timeout: Option<WaitTimeout>,
+            _cancel_callback: CancellationCallback,
+            _diag_ctx: DiagnosticContext,
+        ) {
+            unimplemented!()
+        }
+
+        fn update_wait_for(&self, _updated_items: Vec<UpdateWaitForEvent>) {}
+
+        fn remove_lock_wait(&self, _token: LockWaitToken) {}
+
+        fn has_waiter(&self) -> bool {
+            !self.entries.lock().is_empty()
+        }
+
+        fn dump_wait_for_entries(
+            &self,
+            filter: Option<Box<dyn Fn(&WaitForEntry) -> bool + Send>>,
+            cb: waiter_manager::Callback,
+        ) {
+            let entries = self
+                .entries
+                .lock()
+                .clone()
+                .into_iter()
+                .filter(|entry| filter.as_ref().map(|f| f(entry)).unwrap_or(true))
+                .collect();
+            cb(entries)
+        }
+    }
+
+    fn make_wait_for_entry(txn: u64, wait_for_txn: u64, key: Vec<u8>) -> WaitForEntry {
+        let mut entry = WaitForEntry::default();
+        entry.set_txn(txn);
+        entry.set_wait_for_txn(wait_for_txn);
+        entry.set_key(key);
+        entry
+    }
+
+    fn dump_wait_for_entries<E: Engine, L: LockManager, F: KvFormat>(
+        storage: &Storage<E, L, F>,
+        ctx: &Context,
+    ) -> Result<Vec<WaitForEntry>> {
+        let (tx, rx) = channel();
+        storage.dump_wait_for_entries(
+            ctx,
+            Box::new(move |res| {
+                tx.send(res).unwrap();
+            }),
+        );
+        rx.recv().unwrap()
+    }
+
+    #[test]
+    fn test_dump_wait_for_entries_filters_by_keyspace() {
+        fn key_in_keyspace(keyspace_id: u32, suffix: &[u8]) -> Vec<u8> {
+            let mut key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+            key.extend_from_slice(suffix);
+            key
+        }
+
+        let keyspace_1 = 0x0002_0304;
+        let keyspace_2 = 0x0002_0305;
+        let key_1 = key_in_keyspace(keyspace_1, b"k1");
+        let key_2 = key_in_keyspace(keyspace_2, b"k2");
+        let tidb_key = b"t_a".to_vec();
+
+        let storage = TestStorageBuilder::<RocksEngine, _, ApiV2>::from_engine_and_lock_mgr(
+            TestEngineBuilder::new()
+                .api_version(ApiVersion::V2)
+                .build()
+                .unwrap(),
+            DumpWaitForEntriesLockMgr::new(vec![
+                make_wait_for_entry(10, 1, key_1.clone()),
+                make_wait_for_entry(20, 2, key_2.clone()),
+                make_wait_for_entry(30, 3, tidb_key.clone()),
+            ]),
+        )
+        .build()
+        .unwrap();
+
+        let mut ctx = Context::default();
+        ctx.set_api_version(ApiVersion::V2);
+        ctx.set_keyspace_id(keyspace_1);
+        let entries = dump_wait_for_entries(&storage, &ctx).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].key, key_1);
+        assert_eq!(entries[0].txn, 10);
+
+        ctx.set_keyspace_id(keyspace_2);
+        let entries = dump_wait_for_entries(&storage, &ctx).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].key, key_2);
+        assert_eq!(entries[0].txn, 20);
+
+        ctx.set_keyspace_id(txn_types::NULL_KEYSPACE_ID);
+        let entries = dump_wait_for_entries(&storage, &ctx).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].key, tidb_key);
+        assert_eq!(entries[0].txn, 30);
+
+        ctx.set_api_version(ApiVersion::V1);
+        ctx.set_keyspace_id(0);
+        let entries = dump_wait_for_entries(&storage, &ctx).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].key, tidb_key);
+        assert_eq!(entries[0].txn, 30);
+    }
+
+    #[test]
+    fn test_dump_wait_for_entries_api_v1() {
+        fn key_in_keyspace(keyspace_id: u32, suffix: &[u8]) -> Vec<u8> {
+            let mut key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+            key.extend_from_slice(suffix);
+            key
+        }
+
+        let keyspace_1 = 0x0002_0304;
+        let keyspace_2 = 0x0002_0305;
+        let key_1 = key_in_keyspace(keyspace_1, b"k1");
+        let key_2 = key_in_keyspace(keyspace_2, b"k2");
+        let tidb_key = b"t_a".to_vec();
+        let entries = vec![
+            make_wait_for_entry(10, 1, key_1.clone()),
+            make_wait_for_entry(20, 2, key_2.clone()),
+            make_wait_for_entry(30, 3, tidb_key.clone()),
+        ];
+
+        let storage_v1 = TestStorageBuilder::<RocksEngine, _, ApiV1>::from_engine_and_lock_mgr(
+            TestEngineBuilder::new()
+                .api_version(ApiVersion::V1)
+                .build()
+                .unwrap(),
+            DumpWaitForEntriesLockMgr::new(entries.clone()),
+        )
+        .build()
+        .unwrap();
+
+        let mut ctx = Context::default();
+        ctx.set_api_version(ApiVersion::V1);
+        let dump_entries = dump_wait_for_entries(&storage_v1, &ctx).unwrap();
+        assert_eq!(dump_entries, entries);
+
+        ctx.set_api_version(ApiVersion::V2);
+        let err = dump_wait_for_entries(&storage_v1, &ctx).unwrap_err();
+        assert_eq!(
+            err.error_code(),
+            error_code::storage::API_VERSION_NOT_MATCHED
+        );
     }
 
     // Test whether `Storage` sends right wait-for-lock msgs to `LockManager`.
@@ -5762,7 +6080,10 @@ mod tests {
         storage
             .sched_txn_command(
                 commands::AcquirePessimisticLock::new(
-                    vec![(Key::from_raw(b"foo"), false), (Key::from_raw(&k), false)],
+                    vec![
+                        (Key::from_raw(b"foo"), false, false),
+                        (Key::from_raw(&k), false, false),
+                    ],
                     k.clone(),
                     20.into(),
                     3000,
@@ -5870,7 +6191,7 @@ mod tests {
                 storage
                     .sched_txn_command(
                         commands::AcquirePessimisticLock::new(
-                            vec![(k.clone(), false)],
+                            vec![(k.clone(), false, false)],
                             k.to_raw().unwrap(),
                             lock_ts.into(),
                             3000,
@@ -6079,7 +6400,7 @@ mod tests {
         let h_committed = lock_blocked(&committed_keys, 76, 75, 76);
         storage
             .sched_txn_command(
-                commands::ResolveLockReadPhase::new(txn_status, None, Context::default()),
+                commands::ResolveLockReadPhase::new(txn_status, None, false, Context::default()),
                 expect_ok_callback(tx.clone(), 0),
             )
             .unwrap();
@@ -6103,7 +6424,7 @@ mod tests {
             .unwrap();
         rx.recv().unwrap();
 
-        let mut h = lock_blocked(&[key.clone()], 105, start_ts.into_inner(), 0);
+        let mut h = lock_blocked(std::slice::from_ref(&key), 105, start_ts.into_inner(), 0);
 
         // Not expire
         storage
@@ -6431,6 +6752,7 @@ mod tests {
                     Some(vec![b"e".to_vec()]),
                     false,
                     AssertionLevel::Off,
+                    vec![],
                     Context::default(),
                 ),
                 Box::new(move |res| {
@@ -6469,7 +6791,7 @@ mod tests {
         storage
             .sched_txn_command(
                 commands::AcquirePessimisticLock::new(
-                    vec![(key1.clone(), false)],
+                    vec![(key1.clone(), false, false)],
                     k1.to_vec(),
                     1.into(),
                     0,
@@ -6492,7 +6814,7 @@ mod tests {
         storage
             .sched_txn_command(
                 commands::AcquirePessimisticLock::new(
-                    vec![(key2.clone(), false)],
+                    vec![(key2.clone(), false, false)],
                     k2.to_vec(),
                     10.into(),
                     0,
@@ -6529,6 +6851,7 @@ mod tests {
                     None,
                     false,
                     AssertionLevel::Off,
+                    vec![],
                     Default::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),
@@ -6581,6 +6904,7 @@ mod tests {
                     Some(vec![k2.to_vec()]),
                     false,
                     AssertionLevel::Off,
+                    vec![],
                     Default::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),
@@ -6726,7 +7050,9 @@ mod tests {
             ],
 
             command: AcquirePessimisticLock::new(
-                keys.iter().map(|&it| (Key::from_raw(it), true)).collect(),
+                keys.iter()
+                    .map(|&it| (Key::from_raw(it), true, false))
+                    .collect(),
                 keys[0].to_vec(),
                 TimeStamp::new(10),
                 0,
@@ -6752,7 +7078,9 @@ mod tests {
             ],
 
             command: AcquirePessimisticLock::new(
-                keys.iter().map(|&it| (Key::from_raw(it), true)).collect(),
+                keys.iter()
+                    .map(|&it| (Key::from_raw(it), true, false))
+                    .collect(),
                 keys[0].to_vec(),
                 TimeStamp::new(10),
                 0,
@@ -6896,6 +7224,7 @@ mod tests {
                         ),
                     ],
                     Default::default(),
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),
@@ -6938,6 +7267,7 @@ mod tests {
                         ),
                     ],
                     Default::default(),
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),
@@ -6982,6 +7312,7 @@ mod tests {
                         ),
                     ],
                     Default::default(),
+                    false,
                     Context::default(),
                 ),
                 expect_fail_callback(tx, 6, |e| match e {
@@ -7424,6 +7755,7 @@ mod tests {
                     None,
                     false,
                     AssertionLevel::Off,
+                    vec![],
                     Context::default(),
                 ),
                 Box::new(move |res| {
@@ -7437,6 +7769,58 @@ mod tests {
             let pessimistic_locks = txn_ext.pessimistic_locks.read();
             assert!(pessimistic_locks.get(&k1).is_none());
         }
+    }
+
+    #[test]
+    fn test_in_memory_pessimistic_lock_persists_shared_lock() {
+        let txn_ext = Arc::new(TxnExt::default());
+        let mut storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .pipelined_pessimistic_lock(true)
+            .in_memory_pessimistic_lock(true)
+            .build_for_txn(txn_ext.clone())
+            .unwrap();
+        let (tx, rx) = channel();
+
+        let key = Key::from_raw(b"shared-k");
+        storage
+            .sched_txn_command(
+                commands::AcquirePessimisticLock::new(
+                    vec![(key.clone(), false, true)],
+                    b"pk".to_vec(),
+                    10.into(),
+                    3000,
+                    false,
+                    10.into(),
+                    Some(WaitTimeout::Default),
+                    false,
+                    11.into(),
+                    false,
+                    false,
+                    false,
+                    Context::default(),
+                ),
+                expect_ok_callback(tx, 0),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+
+        assert!(txn_ext.pessimistic_locks.read().get(&key).is_none());
+
+        let snapshot = storage.engine.snapshot(Default::default()).unwrap();
+        let mut reader = mvcc::MvccReader::new(snapshot, None, true);
+        let mut shared_locks = reader
+            .load_lock(&key)
+            .unwrap()
+            .unwrap()
+            .right()
+            .expect("expected persisted shared locks");
+        let lock = shared_locks
+            .get_lock(&10.into())
+            .unwrap()
+            .expect("expected shared pessimistic lock");
+        assert_eq!(lock.lock_type, LockType::Pessimistic);
+        assert_eq!(lock.primary, b"pk".to_vec());
+        assert_eq!(lock.for_update_ts, TimeStamp::from(10));
     }
 
     #[test]
@@ -7482,6 +7866,7 @@ mod tests {
                     None,
                     false,
                     AssertionLevel::Off,
+                    vec![],
                     Context::default(),
                 ),
                 Box::new(move |res| {
@@ -7529,6 +7914,7 @@ mod tests {
                     Some(vec![]),
                     false,
                     AssertionLevel::Off,
+                    vec![],
                     ctx,
                 ),
                 Box::new(move |res| {
@@ -7593,6 +7979,7 @@ mod tests {
                     Some(vec![]),
                     false,
                     AssertionLevel::Off,
+                    vec![],
                     Context::default(),
                 ),
                 Box::new(move |res| {
@@ -7638,6 +8025,7 @@ mod tests {
                     Some(vec![]),
                     false,
                     AssertionLevel::Off,
+                    vec![],
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),
@@ -7765,6 +8153,7 @@ mod tests {
                         .into_iter()
                         .collect(),
                     None,
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),

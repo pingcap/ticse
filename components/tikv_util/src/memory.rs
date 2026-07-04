@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     fmt, mem,
@@ -298,6 +299,18 @@ impl OwnedAllocated {
 
     pub fn source(&self) -> &MemoryQuota {
         &self.from
+    }
+
+    /// Releases a portion of the quota held by this guard immediately and
+    /// keeps the remaining bytes owned until a later explicit release or
+    /// `Drop`.
+    pub fn free(&mut self, bytes: usize) {
+        debug_assert!(
+            bytes <= self.allocated,
+            "cannot free more quota than currently held"
+        );
+        self.from.free(bytes);
+        self.allocated -= bytes;
     }
 }
 

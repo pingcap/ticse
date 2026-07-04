@@ -1,5 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 //! PD Client V2
 //!
 //! In V1, the connection to PD and related states are all shared under a
@@ -108,7 +108,7 @@ impl RawClient {
                     });
                 }
                 Err(e) => {
-                    if i as usize % ctx.cfg.retry_log_every == 0 {
+                    if (i as usize).is_multiple_of(ctx.cfg.retry_log_every) {
                         warn!("validate PD endpoints failed"; "err" => ?e);
                     }
                     let _ = GLOBAL_TIMER_HANDLE

@@ -1,4 +1,5 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use tidb_query_common::Result;
 pub use tidb_query_datatype::codec::data_type::{
@@ -83,7 +84,7 @@ impl RpnStackNodeVectorValue<'_> {
     }
 
     /// Gets a reference to the logical rows.
-    pub fn logical_rows_struct(&self) -> LogicalRows {
+    pub fn logical_rows_struct(&self) -> LogicalRows<'_> {
         match self {
             RpnStackNodeVectorValue::Generated { physical_value } => LogicalRows::Ref {
                 logical_rows: &IDENTICAL_LOGICAL_ROWS[0..physical_value.len()],

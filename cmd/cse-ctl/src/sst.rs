@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::{
     ffi::OsStr,
@@ -428,7 +428,7 @@ pub(crate) fn print_sstable(tbl: &SsTable, indent: usize) {
     println!("{}total_blob_size: {}", indent, tbl.total_blob_size());
     println!("{}encryption_ver: {}", indent, tbl.encryption_ver());
 
-    let idx = tbl.load_index();
+    let idx = tbl.load_index(true);
     println!("{}num_blocks: {}", indent, idx.num_blocks());
 }
 

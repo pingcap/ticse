@@ -1,4 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::sync::Arc;
 
@@ -52,6 +53,7 @@ impl GcConfig {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Default)]
 pub struct GcWorkerConfigManager(pub Arc<VersionTrack<GcConfig>>);
 

@@ -1,6 +1,8 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
+mod test_pd_worker;
 mod test_peer_fsm;
+mod test_startup_batch;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -30,8 +32,8 @@ use crate::{
 };
 
 // Creates new engines (`kvengine` and `rf_engine`) for use in tests.
-fn new_test_engines() -> (Engines, TempDir) {
-    let tmp_dir = test_util::temp_dir("test_node_", true);
+pub(crate) fn new_test_engines() -> (Engines, TempDir) {
+    let tmp_dir = ::test_util::temp_dir("test_node_", true);
     let data_dir = tmp_dir.path();
 
     let mut rfengine_cfg = RfEngineConfig::default();
@@ -83,7 +85,7 @@ fn new_test_engines() -> (Engines, TempDir) {
     let engines = Engines::new(kvengine, rf_engine, tikv_util::mpsc::unbounded(), None);
 
     let region = initial_region(1, 1, 1);
-    prepare_bootstrap_cluster(&engines, &region).unwrap();
+    prepare_bootstrap_cluster(&engines, &region, 1).unwrap();
 
     (engines, tmp_dir)
 }
@@ -123,7 +125,7 @@ fn new_test_peer_fsm(engines: Engines, region: &metapb::Region) -> Result<PeerFs
         crate::store::worker::ReadRunner::new(
             engines.raft.clone(),
             RaftRouter::new(
-                tikv_util::mpsc::unbounded().0,
+                crate::raft_router_peer_channel(0).0,
                 tikv_util::mpsc::unbounded().0,
             ),
         ),
@@ -155,7 +157,7 @@ fn new_test_raft_ctx(
         pd_scheduler.unwrap_or_else(|| LazyWorker::new("test-pd-worker").scheduler());
     let gc_worker = LazyWorker::new("test-gc-worker");
 
-    let (peer_sender, _) = tikv_util::mpsc::unbounded();
+    let (peer_sender, _) = crate::raft_router_peer_channel(0);
     let (store_sender, _) = tikv_util::mpsc::unbounded();
     let router = RaftRouter::new(peer_sender, store_sender);
 
@@ -198,6 +200,7 @@ fn new_test_raft_ctx(
         gc_scheduler: gc_worker.scheduler(),
         schema_scheduler: schema_worker.scheduler(),
         read_scheduler,
+        txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler::dummy(),
         coprocessor_host: CoprocessorHost::default(),
         importer,
         disk_check_schedulers: Arc::new(disk_check_schedulers),

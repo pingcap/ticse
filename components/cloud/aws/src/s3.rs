@@ -1,4 +1,6 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
+
 use std::{
     error::Error as StdError,
     io,
@@ -138,12 +140,9 @@ impl BlobConfig for Config {
     }
 
     fn url(&self) -> io::Result<url::Url> {
-        self.bucket.url("s3").map_err(|s| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                format!("error creating bucket url: {}", s),
-            )
-        })
+        self.bucket
+            .url("s3")
+            .map_err(|s| io::Error::other(format!("error creating bucket url: {}", s)))
     }
 }
 
@@ -744,8 +743,6 @@ impl BlobStorage for S3Storage {
 
 #[cfg(test)]
 mod tests {
-    use std::assert_matches::assert_matches;
-
     use aws_sdk_s3::{config::Credentials, primitives::SdkBody};
     use aws_smithy_runtime::client::http::test_util::{ReplayEvent, StaticReplayClient};
     use http::Uri;
@@ -1058,10 +1055,9 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(FALSE)]
-    // FIXME: enable this (or move this to an integration test) if we've got a
-    // reliable way to test s3 (aws test_util requires custom logic to verify the
-    // body stream which itself can have bug)
+    #[ignore = "enable this (or move this to an integration test) if we've got a
+    reliable way to test s3 (aws test_util requires custom logic to verify the
+    body stream which itself can have bug)"]
     async fn test_real_s3_storage() {
         use tikv_util::time::Limiter;
 
@@ -1144,10 +1140,10 @@ mod tests {
 
         let mut data = AllowStdIo::new(ThrottleRead(Cursor::new(b"muthologia.")));
         let mut buf = vec![0u8; 6];
-        assert_matches!(try_read_exact(&mut data, &mut buf).await, Ok(6));
+        assert!(matches!(try_read_exact(&mut data, &mut buf).await, Ok(6)));
         assert_eq!(buf, b"muthol");
-        assert_matches!(try_read_exact(&mut data, &mut buf).await, Ok(5));
+        assert!(matches!(try_read_exact(&mut data, &mut buf).await, Ok(5)));
         assert_eq!(&buf[..5], b"ogia.");
-        assert_matches!(try_read_exact(&mut data, &mut buf).await, Ok(0));
+        assert!(matches!(try_read_exact(&mut data, &mut buf).await, Ok(0)));
     }
 }

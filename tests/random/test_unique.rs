@@ -1,5 +1,4 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Copyright 2024 PingCAP, Inc.
 //! Test for the scene that data have unique constraint.
 
 use std::{fmt, sync::atomic::Ordering::Relaxed, time::Duration};
@@ -86,7 +85,7 @@ pub(crate) async fn prepare_unique_workload(
 
     for sql in sqls {
         info!("{} prepare_unique_workload", tag; "sql" => &sql);
-        sqlx::query(&sql).execute(&pool).await.unwrap();
+        crate::sql_util::query(&sql).execute(&pool).await.unwrap();
     }
 }
 
@@ -163,7 +162,7 @@ pub(crate) async fn run_unique_workload(
                     Ok(()) => {
                         if expect_conflict {
                             let mut conn = pool.acquire().await.unwrap();
-                            match list_rows(&mut conn).await {
+                            match list_rows(&mut *conn).await {
                                 Ok(rows) => {
                                     info!("{} unique workload list rows", tag; "rows" => ?rows);
                                 }
@@ -246,7 +245,7 @@ pub(crate) async fn run_unique_workload(
         let check = async {
             verify(&pool).await.context("verify")?;
             let mut conn = pool.acquire().await.unwrap();
-            let rows = list_rows(&mut conn).await.context("list")?;
+            let rows = list_rows(&mut *conn).await.context("list")?;
             info!("unique rows: {:?}", rows);
             Ok(())
         };
@@ -270,7 +269,7 @@ async fn run_modify_column(pool: &MySqlPool) -> Result<()> {
     );
     info!("run_modify_column"; "sql" => &sql);
     {
-        pool.execute(sql.as_str())
+        pool.execute(crate::sql_util::audited_sql(&sql))
             .await
             .context("run_modify_column")?;
     }
@@ -282,7 +281,7 @@ async fn run_modify_column(pool: &MySqlPool) -> Result<()> {
     );
     info!("run_modify_column (reorg)"; "sql" => &sql);
     {
-        pool.execute(sql.as_str())
+        pool.execute(crate::sql_util::audited_sql(&sql))
             .await
             .context("run_modify_column")?;
     }
@@ -295,7 +294,7 @@ async fn do_sql(tag: &str, pool: &MySqlPool, sql: &str, optimistic_txn: bool) ->
         .await
         .context("begin")?;
     debug!("{} unique_workload: do sql", tag; "sql" => sql, "start_ts" => txn.start_ts());
-    sqlx::query(sql)
+    crate::sql_util::query(sql)
         .execute(txn.conn())
         .await
         .context(format!("query: {sql}"))?;
@@ -313,7 +312,7 @@ async fn verify_unique(pool: &MySqlPool) -> Result<()> {
          group by val0 having cnt > 1 "
     );
     let rows = {
-        sqlx::query(&sql)
+        crate::sql_util::query(&sql)
             .fetch_all(txn.conn())
             .await
             .context("select duplicated")?
@@ -344,7 +343,7 @@ async fn verify_value(pool: &MySqlPool) -> Result<()> {
          where val1 != val0 * 10"
     );
     let rows = {
-        sqlx::query(&sql)
+        crate::sql_util::query(&sql)
             .fetch_all(txn.conn())
             .await
             .context("select value")?
@@ -368,7 +367,7 @@ async fn verify_value(pool: &MySqlPool) -> Result<()> {
 async fn check_table(pool: &MySqlPool) -> Result<()> {
     let check_table = format!("admin check table `{UNIQUE_DB_NAME}`.`{UNIQUE_TABLE_NAME}`");
     let rows = {
-        pool.fetch_all(check_table.as_str())
+        pool.fetch_all(crate::sql_util::audited_sql(&check_table))
             .await
             .context("check_table")?
     };
@@ -395,7 +394,7 @@ where
         "select id, val0, val1, padding from `{UNIQUE_DB_NAME}`.`{UNIQUE_TABLE_NAME}` order by id"
     );
     let rows = {
-        sqlx::query(&sql)
+        crate::sql_util::query(&sql)
             .fetch_all(executor)
             .await
             .context("select all")?

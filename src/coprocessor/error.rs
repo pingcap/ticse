@@ -1,7 +1,9 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use error_code::{self, ErrorCode, ErrorCodeExt};
 use thiserror::Error;
+use tikv_util::memory::MemoryQuotaExceeded;
 
 use crate::{
     storage,
@@ -35,8 +37,14 @@ pub enum Error {
     #[error("Remote service unavailable error {0:?}")]
     RemoteServiceUnavailable(String),
 
+    #[error("CPU throttled: {0}")]
+    CpuThrottled(String),
+
     #[error("{0}")]
     InvalidMaxTsUpdate(#[from] concurrency_manager::InvalidMaxTsUpdate),
+
+    #[error("Coprocessor task canceled due to exceeding memory quota")]
+    MemoryQuotaExceeded,
 
     #[error("{0}")]
     Other(String),
@@ -132,6 +140,12 @@ impl From<tidb_query_datatype::codec::Error> for Error {
     }
 }
 
+impl From<MemoryQuotaExceeded> for Error {
+    fn from(_: MemoryQuotaExceeded) -> Self {
+        Error::MemoryQuotaExceeded
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl ErrorCodeExt for Error {
@@ -147,6 +161,8 @@ impl ErrorCodeExt for Error {
                 error_code::coprocessor::REMOTE_SERVICE_UNAVAILABLE
             }
             Error::InvalidMaxTsUpdate(_) => error_code::coprocessor::INVALID_MAX_TS_UPDATE,
+            Error::CpuThrottled(_) => error_code::coprocessor::OVERLOAD_PROTECTION,
+            Error::MemoryQuotaExceeded => error_code::coprocessor::MEMORY_QUOTA_EXCEEDED,
             Error::Other(_) => error_code::UNKNOWN,
         }
     }

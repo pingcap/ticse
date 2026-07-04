@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{ops::Deref, sync::Arc};
 
@@ -287,6 +288,16 @@ impl L0TableCore {
 
     pub fn entries_write_cf(&self) -> u64 {
         self.cfs[WRITE_CF].as_ref().map_or(0, |t| t.entries as u64)
+    }
+
+    pub fn old_entries_write_cf(&self) -> u64 {
+        self.cfs[WRITE_CF]
+            .as_ref()
+            .map_or(0, |t| t.old_entries as u64)
+    }
+
+    pub fn old_data_size_write_cf(&self) -> u64 {
+        self.cfs[WRITE_CF].as_ref().map_or(0, |t| t.old_data_size())
     }
 
     pub fn kv_size(&self) -> u64 {

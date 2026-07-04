@@ -1,13 +1,17 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
-use std::marker::PhantomData;
+use std::{marker::PhantomData, sync::Arc};
 
 use ::tracker::with_tls_tracker;
 use kvproto::{kvrpcpb, kvrpcpb::ScanDetailV2};
 use pd_client::BucketMeta;
 use protobuf::Message;
 use tikv_kv::Engine;
-use tikv_util::time::{self, Duration, Instant};
+use tikv_util::{
+    memory::HeapSize,
+    time::{self, Duration, Instant},
+};
 use tipb::ResourceGroupTag;
 use txn_types::Key;
 
@@ -421,6 +425,16 @@ impl<E: Engine> Drop for Tracker<E> {
         if let TrackerState::ItemFinished(_) = self.current_stage {
             self.on_finish_all_items();
         }
+    }
+}
+
+impl<E: Engine> HeapSize for Tracker<E> {
+    fn approximate_heap_size(&self) -> usize {
+        self.req_ctx.approximate_heap_size()
+            + self
+                .buckets
+                .as_ref()
+                .map_or(0, |b| b.approximate_heap_size())
     }
 }
 

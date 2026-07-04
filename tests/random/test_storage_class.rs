@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -138,11 +138,11 @@ async fn alter_storage_class(
         engine_attr_str
     );
     info!("alter table: {}", &alter_table);
-    conn.execute(alter_table.as_str())
+    conn.execute(crate::sql_util::audited_sql(&alter_table))
         .await
         .context("alter_table")?;
 
-    let schema = query_tidb_table_schema(&mut conn, table.db_name(), table.table_name())
+    let schema = query_tidb_table_schema(&mut *conn, table.db_name(), table.table_name())
         .await
         .context("query_schema")?;
     assert_eq!(table.id(), schema.id);

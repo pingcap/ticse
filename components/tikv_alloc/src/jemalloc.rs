@@ -1,5 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 // The implementation of this crate when jemalloc is turned on
 
 use std::{
@@ -57,8 +57,11 @@ impl<T: Copy> PeekableRemoteStat<T> {
     /// The pointer should not be dangling. (i.e. the thread to be traced should
     /// be accessible.)
     unsafe fn peek(&self) -> Option<T> {
-        self.0
-            .map(|nlp| unsafe { core::intrinsics::atomic_load_seqcst(nlp.as_ptr()) })
+        self.0.map(|nlp| unsafe {
+            core::intrinsics::atomic_load::<T, { core::intrinsics::AtomicOrdering::SeqCst }>(
+                nlp.as_ptr(),
+            )
+        })
     }
 
     fn from_raw(ptr: *mut T) -> Self {
@@ -267,11 +270,7 @@ fn get_shared_arena_memory_distribution() -> HashMap<u32, (u64, u64, u64)> {
 
     for (_, (arena_index, ref_count)) in shared_map.iter() {
         let (resident, mapped, retained) = fetch_arena_stats(*arena_index);
-        let avg_per_thread = if *ref_count > 0 {
-            mapped / *ref_count
-        } else {
-            mapped // If no active threads, show total arena memory
-        };
+        let avg_per_thread = mapped.checked_div(*ref_count).unwrap_or(mapped);
         collected.insert(*arena_index, (resident, avg_per_thread, retained));
     }
     collected

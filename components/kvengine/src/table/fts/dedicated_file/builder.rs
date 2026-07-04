@@ -1,10 +1,10 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{collections::HashSet, convert::TryFrom, io::Write};
 
 use anyhow::{Result, anyhow, bail};
 use bytes::{BufMut, Bytes};
-use hexhex::hex;
+use hex::encode;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
 use tidb_query_datatype::codec::table::{append_common_handle_row_key, append_row_key};
@@ -252,8 +252,8 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
             if pk_encoded < last_pk_encoded {
                 bail!(
                     "PKs must be added in ascending order. Previous: {}, Current: {}",
-                    hex(&last_pk_encoded),
-                    hex(pk_encoded)
+                    encode(last_pk_encoded),
+                    encode(pk_encoded)
                 );
             }
             if pk_encoded == last_pk_encoded && version >= self.this_handle_block.last_version {

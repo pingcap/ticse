@@ -1,4 +1,4 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2024 PingCAP, Inc.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -51,7 +51,7 @@ use tikv_client::{
     BoundRange, Key, KvPair, TimestampExt, TransactionClient as TxnClient, TransactionOptions,
     Value,
 };
-use tikv_util::{box_err, config::ReadableDuration, debug, error, info, warn};
+use tikv_util::{AsyncSafeRuntime, box_err, config::ReadableDuration, debug, error, info, warn};
 use tokio::sync::Semaphore;
 
 use crate::{
@@ -474,11 +474,10 @@ impl SchemaManager {
         }
     }
 
-    pub(crate) fn run(&self, runtime: Arc<tokio::runtime::Runtime>) {
+    pub(crate) fn run(&self, runtime: Arc<AsyncSafeRuntime>) {
         if let Err(e) = self.repair_meta_file_if_needed() {
             error!("repair meta file error: {:?}", e);
         }
-
         let self_clone = self.clone();
         runtime.spawn(async move {
             let mut last_gc_time = tokio::time::Instant::now();

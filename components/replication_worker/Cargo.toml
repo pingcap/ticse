@@ -5,7 +5,7 @@ edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
-testexport = ["toml", "merged_engine/testexport"]
+testexport = ["toml", "merged_engine/testexport", "tikv_util/testexport"]
 
 [dependencies]
 api_version = { workspace = true }
@@ -13,6 +13,7 @@ async-trait = { workspace = true }
 bytes = { workspace = true }
 cdc = { workspace = true }
 chrono = { workspace = true }
+cloud_encryption = { workspace = true }
 cloud_server = { workspace = true }
 collections = { workspace = true }
 dashmap = "5"

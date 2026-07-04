@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 use std::{fs, path::Path, sync::Arc, time::Duration};
 
@@ -9,12 +9,10 @@ use raft_proto::eraftpb::{Entry, EntryType};
 use rand::RngCore;
 use rfengine::{MAX_EPOCH_BACKWARD, WriteBatch, region_state_key};
 use test_cloud_server::{must_wait, oss::prepare_dfs};
-use test_util::init_log_for_test;
 use tikv_util::config::{ReadableDuration, ReadableSize};
 
 #[test]
 fn test_rfengine_dfs_worker() {
-    init_log_for_test();
     let (temp_dir, mut oss, mut dfs_conf) = prepare_dfs("rfengine_dfs_worker");
     // By modifying the dispatch_timeout and write_timeout_per_mb, we can make
     // dfs_worker fail.

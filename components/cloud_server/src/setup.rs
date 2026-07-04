@@ -1,4 +1,5 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2023 PingCAP, Inc.
 
 use std::{
     borrow::ToOwned,
@@ -14,8 +15,15 @@ use std::{
 use chrono::Local;
 use clap::ArgMatches;
 use collections::HashMap;
-use tikv::config::{MetricConfig, TikvConfig, check_critical_config, persist_config};
-use tikv_util::{self, config, config::ReadableDuration, logger};
+use tikv::config::{
+    MEMORY_USAGE_THROTTLING_RATE, MetricConfig, TikvConfig, check_critical_config, persist_config,
+};
+use tikv_util::{
+    self, config,
+    config::{ReadableDuration, ReadableSize},
+    logger,
+    sys::{SysQuota, register_memory_usage_throttling_level},
+};
 
 // A workaround for checking if log is initialized.
 pub static LOG_INITIALIZED: AtomicBool = AtomicBool::new(false);
@@ -261,6 +269,23 @@ fn write_empty_metrics_for_metrics_checker() {
         .set(0);
 }
 
+/// Computes the process-wide memory throttling threshold from the live config.
+///
+/// This must use the pre-validation `memory_usage_limit` value from the current
+/// startup config. `TikvConfig::validate()` normalizes `None` to a derived
+/// value, and `check_critical_config()` later validates `last_tikv.toml` as
+/// part of compatibility checks. Registering from those normalized or persisted
+/// configs would let a secondary validation pass overwrite the live
+/// throttling threshold.
+fn configured_memory_usage_throttling_level(
+    configured_memory_usage_limit: Option<ReadableSize>,
+) -> u64 {
+    let total_mem_quota = configured_memory_usage_limit
+        .map(|limit| limit.0)
+        .unwrap_or_else(SysQuota::memory_limit_in_bytes);
+    (MEMORY_USAGE_THROTTLING_RATE * total_mem_quota as f64) as u64
+}
+
 pub fn overwrite_config_with_cmd_args(config: &mut TikvConfig, matches: &ArgMatches<'_>) {
     if let Some(level) = matches.value_of("log-level") {
         config.log.level = logger::get_level_by_string(level).unwrap().into();
@@ -338,10 +363,19 @@ pub fn overwrite_config_with_cmd_args(config: &mut TikvConfig, matches: &ArgMatc
 }
 
 pub fn validate_and_persist_config(config: &mut TikvConfig, persist: bool) {
+    // Preserve whether the operator explicitly configured `memory_usage_limit`
+    // before validation materializes derived defaults.
+    let configured_memory_usage_limit = config.memory_usage_limit;
     config.compatible_adjust();
     if let Err(e) = config.validate() {
         fatal!("invalid configuration: {}", e);
     }
+    // Initialize the global throttling level exactly once for the live server
+    // config. Compatibility validation of `last_tikv.toml` must not mutate this
+    // process-wide threshold.
+    register_memory_usage_throttling_level(configured_memory_usage_throttling_level(
+        configured_memory_usage_limit,
+    ));
 
     if let Err(e) = check_critical_config(config) {
         fatal!("critical config check failed: {}", e);
@@ -359,6 +393,60 @@ pub fn ensure_no_unrecognized_config(unrecognized_keys: &[String]) {
         fatal!(
             "unknown configuration options: {}",
             unrecognized_keys.join(", ")
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use lazy_static::lazy_static;
+    use tikv_util::sys::{
+        memory_usage_over_throttling_level, memory_usage_throttling_level,
+        register_memory_usage_throttling_level, set_memory_usage_for_test,
+    };
+
+    use super::*;
+
+    lazy_static! {
+        static ref MEMORY_USAGE_THROTTLING_LEVEL_GUARD: Mutex<()> = Mutex::new(());
+    }
+
+    struct MemoryUsageThrottlingLevelResetGuard {
+        throttling_level: u64,
+    }
+
+    impl Drop for MemoryUsageThrottlingLevelResetGuard {
+        fn drop(&mut self) {
+            register_memory_usage_throttling_level(self.throttling_level);
+            set_memory_usage_for_test(0);
+        }
+    }
+
+    #[test]
+    fn test_validate_and_persist_config_keeps_current_throttling_level() {
+        let _guard = MEMORY_USAGE_THROTTLING_LEVEL_GUARD.lock().unwrap();
+
+        set_memory_usage_for_test(u64::MAX);
+        let _reset_guard = MemoryUsageThrottlingLevelResetGuard {
+            throttling_level: memory_usage_throttling_level(),
+        };
+
+        let (mut last_cfg, _tmp_dir) = TikvConfig::with_tmp().unwrap();
+        last_cfg.validate().unwrap();
+        persist_config(&last_cfg).unwrap();
+
+        let mut current_cfg = TikvConfig::default();
+        current_cfg.storage.data_dir = last_cfg.storage.data_dir.clone();
+        let expected_throttling_level =
+            configured_memory_usage_throttling_level(current_cfg.memory_usage_limit);
+
+        validate_and_persist_config(&mut current_cfg, false);
+
+        assert_eq!(
+            memory_usage_over_throttling_level().unwrap().1,
+            expected_throttling_level
         );
     }
 }

@@ -1,4 +1,5 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2026 PingCAP, Inc.
 
 use collections::HashMap;
 use kvproto::raft_cmdpb::{CmdType, RaftCmdRequest, Request};

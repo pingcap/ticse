@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2023 PingCAP, Inc.
 
 #![feature(box_patterns)]
 #![recursion_limit = "400"]
@@ -33,6 +34,7 @@ mod resolve;
 pub mod status_server;
 mod tikv_server;
 mod transport;
+mod txn_file_lock_resolver;
 
 pub use status_server::{
     RestoreShardResponse, StatusServer, TrackWalProgressRequest, TruncateTsConfig,

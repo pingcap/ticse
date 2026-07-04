@@ -7,8 +7,8 @@ TESTNAME="all"
 show_help() {
 	echo "Usage: $0 [OPTIONS]"
 	echo "OPTIONS:"
-	echo "  --help                 Display this message"
-	echo "  --test <all/with_tidb> Set the name of test case to stop"
+	echo "  --help                                         Display this message"
+	echo "  --test <all/with_tidb/upgrade/replication/cdc> Set the name of test case to stop"
 }
 
 while [[ $# -gt 0 ]]; do

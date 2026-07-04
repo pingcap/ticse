@@ -1,4 +1,4 @@
-// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{
     str::FromStr,
@@ -12,7 +12,7 @@ use native_br::{backup, backup_worker};
 use pd_client::Config as PdConfig;
 use test_cloud_server::{
     ServerClusterBuilder, alloc_node_id_vec,
-    client::{CommitAction, MutateOptions, PrewriteExt},
+    client::{ClusterClient, CommitAction, MutateOptions, PrewriteExt, TxnMutations},
     keyspace::make_row_key,
     must_wait_result,
     oss::prepare_dfs,
@@ -20,11 +20,11 @@ use test_cloud_server::{
     try_wait_result,
     util::Mutation,
 };
-use test_util::{alloc_port, init_log_for_test};
+use test_util::alloc_port;
 use tikv::config::TikvConfig;
 use tikv_client::TimestampExt as _;
 use tikv_util::config::ReadableDuration;
-use txn_types::{LockType, WriteType};
+use txn_types::{LockType, TimeStamp, WriteType};
 
 const KEYSPACE_ID: u32 = 1;
 const TABLE_ID: i64 = 42;
@@ -40,6 +40,7 @@ fn put_mutation(key: Vec<u8>, value: Vec<u8>) -> Mutation {
 
 use crate::transaction::helper::{
     get_mvcc_info, must_locked_with_properties, must_unlocked, must_written_with_properties,
+    new_delete_mutation, new_lock_mutation, new_shared_lock_mutation,
 };
 
 fn has_write(info: &kvproto::kvrpcpb::MvccInfo, commit_ts: u64, op: kvproto::kvrpcpb::Op) -> bool {
@@ -48,10 +49,88 @@ fn has_write(info: &kvproto::kvrpcpb::MvccInfo, commit_ts: u64, op: kvproto::kvr
         .any(|w| w.commit_ts == commit_ts && w.get_type() == op)
 }
 
+fn has_write_with_start_ts(info: &kvproto::kvrpcpb::MvccInfo, start_ts: TimeStamp) -> bool {
+    let start_ts = start_ts.into_inner();
+    info.get_writes()
+        .iter()
+        .any(|write| write.get_start_ts() == start_ts)
+}
+
+fn shared_holder_start_tss(lock_info: &kvproto::kvrpcpb::LockInfo) -> Vec<u64> {
+    let mut start_tss = lock_info
+        .get_shared_lock_infos()
+        .iter()
+        .map(|lock_info| lock_info.get_lock_version())
+        .collect::<Vec<_>>();
+    start_tss.sort_unstable();
+    start_tss
+}
+
+fn shared_lock_holder_start_tss_from_conflict(
+    client: &mut ClusterClient,
+    key: &[u8],
+) -> Result<Vec<u64>, String> {
+    // MvccInfo can prove the shared key still has a lock, but the conflict
+    // response is the RPC surface that exposes the full shared_lock_infos list.
+    let start_ts = client.get_ts();
+    let for_update_ts = client.get_ts();
+    let (_results, key_errors) = client
+        .kv_pessimistic_lock(
+            key.to_vec().into(),
+            vec![key.to_vec().into()],
+            start_ts,
+            3000,
+            for_update_ts,
+            Some(1),
+        )
+        .map_err(|err| format!("pessimistic lock probe failed: {err:?}"))?;
+    if key_errors.len() != 1 || !key_errors[0].has_locked() {
+        let rollback_errors = if key_errors.is_empty() {
+            client
+                .kv_pessimistic_rollback(vec![key.to_vec()], start_ts, for_update_ts)
+                .map_err(|err| format!("rollback successful probe lock failed: {err:?}"))?
+        } else {
+            vec![]
+        };
+        return Err(format!(
+            "expected one shared-lock conflict on {:?}, got {:?}, probe rollback errors {:?}",
+            key, key_errors, rollback_errors
+        ));
+    }
+
+    let locked = key_errors[0].get_locked();
+    if locked.get_lock_type() != kvproto::kvrpcpb::Op::SharedLock {
+        return Err(format!(
+            "expected shared-lock conflict on {:?}, got {:?}",
+            key, locked
+        ));
+    }
+    if locked.get_key() != key {
+        return Err(format!(
+            "shared-lock conflict key mismatch, expected {:?}, got {:?}",
+            key,
+            locked.get_key()
+        ));
+    }
+    Ok(shared_holder_start_tss(locked))
+}
+
+fn must_shared_lock_holder_start_tss(
+    client: &mut ClusterClient,
+    key: &[u8],
+    expected_start_tss: &[TimeStamp],
+) {
+    let mut expected = expected_start_tss
+        .iter()
+        .map(|ts| ts.into_inner())
+        .collect::<Vec<_>>();
+    expected.sort_unstable();
+    let actual = shared_lock_holder_start_tss_from_conflict(client, key).unwrap();
+    assert_eq!(actual, expected);
+}
+
 #[test]
 fn test_resolve_lock() {
-    init_log_for_test();
-
     let (_tmp_dir, mut oss, dfs_config) = prepare_dfs("test_resolve_lock_");
 
     let nodes = alloc_node_id_vec(3);
@@ -171,12 +250,23 @@ fn test_resolve_lock() {
     );
     let rep_txn_client = rt.block_on(keyspace_svc.new_txn_client());
 
-    // Create 3 transaction states on upstream:
-    // 1) not committed
+    // Create transaction states on upstream:
+    // 1) not committed, with both Put and Delete locks
     // 2) partially committed (primary committed, secondary locks left)
-    // 3) fully committed
-    let no_commit_keys = [10u32, 60, 160].map(|i| key(i));
+    // 3) an uncommitted shared-lock transaction
+    // 4) a later stale Put lock in the same region as the shared lock
+    // 5) fully committed
+    let no_commit_put_keys = [10u32, 60, 160].map(|i| key(i));
+    let no_commit_delete_keys = [12u32, 62, 162].map(|i| key(i));
+    let no_commit_keys = no_commit_put_keys
+        .iter()
+        .chain(no_commit_delete_keys.iter())
+        .cloned()
+        .collect::<Vec<_>>();
     let partial_keys = [20u32, 70, 170].map(|i| key(i));
+    let shared_primary_key = key(190);
+    let shared_key = key(191);
+    let later_no_commit_key = key(192);
     let full_commit_keys = [30u32, 80, 180].map(|i| key(i));
 
     let lock_ttl = PrewriteExt {
@@ -185,10 +275,15 @@ fn test_resolve_lock() {
     };
 
     let start_ts_no_commit = client.get_ts();
-    let no_commit_muts = no_commit_keys
+    let no_commit_muts = no_commit_put_keys
         .iter()
         .enumerate()
         .map(|(idx, k)| put_mutation(k.clone(), format!("no_commit_v{idx}").into_bytes()))
+        .chain(
+            no_commit_delete_keys
+                .iter()
+                .map(|k| new_delete_mutation(k.clone())),
+        )
         .collect::<Vec<_>>();
     client
         .prewrite_and_commit(
@@ -220,6 +315,61 @@ fn test_resolve_lock() {
         )
         .unwrap();
 
+    let start_ts_shared = client.get_ts();
+    let for_update_ts_shared = client.get_ts();
+    client
+        .kv_pessimistic_lock(
+            shared_primary_key.clone().into(),
+            vec![shared_primary_key.clone().into()],
+            start_ts_shared,
+            3000,
+            for_update_ts_shared,
+            None,
+        )
+        .unwrap();
+    client
+        .kv_shared_pessimistic_lock(
+            shared_primary_key.clone().into(),
+            vec![shared_key.clone().into()],
+            start_ts_shared,
+            3000,
+            for_update_ts_shared,
+            None,
+        )
+        .unwrap();
+    let mut shared_txn = client.begin_transaction(Some(start_ts_shared));
+    client
+        .kv_prewrite_ext(
+            shared_primary_key.clone().into(),
+            Some(&vec![shared_key.clone().into()]),
+            TxnMutations::from_normal(vec![
+                new_lock_mutation(shared_primary_key.clone()),
+                new_shared_lock_mutation(shared_key.clone()),
+            ]),
+            &mut shared_txn,
+            PrewriteExt {
+                for_update_ts: for_update_ts_shared,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let start_ts_later_no_commit = client.get_ts();
+    client
+        .prewrite_and_commit(
+            vec![put_mutation(
+                later_no_commit_key.clone(),
+                b"later_no_commit_v".to_vec(),
+            )],
+            MutateOptions {
+                start_ts: Some(start_ts_later_no_commit),
+                commit_action: CommitAction::NoCommit,
+                ..Default::default()
+            },
+            lock_ttl,
+        )
+        .unwrap();
+
     let start_ts_full = client.get_ts();
     let full_muts = full_commit_keys
         .iter()
@@ -240,13 +390,22 @@ fn test_resolve_lock() {
     let scan_ts = tikv_client::Timestamp::from_version(commit_ts_full.into_inner());
 
     // Sanity check initial states.
-    for k in no_commit_keys.iter() {
+    for k in no_commit_put_keys.iter() {
         must_locked_with_properties(
             &mut client,
             k,
             &no_commit_keys[0],
             start_ts_no_commit,
             LockType::Put,
+        );
+    }
+    for k in no_commit_delete_keys.iter() {
+        must_locked_with_properties(
+            &mut client,
+            k,
+            &no_commit_keys[0],
+            start_ts_no_commit,
+            LockType::Delete,
         );
     }
     {
@@ -268,6 +427,30 @@ fn test_resolve_lock() {
             LockType::Put,
         );
     }
+    must_locked_with_properties(
+        &mut client,
+        &shared_primary_key,
+        &shared_primary_key,
+        start_ts_shared,
+        LockType::Lock,
+    );
+    must_shared_lock_holder_start_tss(&mut client, &shared_key, &[start_ts_shared]);
+    {
+        let shared_info =
+            get_mvcc_info(&mut client, &shared_key).expect("shared key mvcc info missing");
+        assert!(
+            !has_write_with_start_ts(&shared_info, start_ts_shared),
+            "shared key must not have a write before replication_worker scan: {:?}",
+            shared_info
+        );
+    }
+    must_locked_with_properties(
+        &mut client,
+        &later_no_commit_key,
+        &later_no_commit_key,
+        start_ts_later_no_commit,
+        LockType::Put,
+    );
     for k in full_commit_keys.iter() {
         must_unlocked(&mut client, k);
         must_written_with_properties(
@@ -321,6 +504,44 @@ fn test_resolve_lock() {
                 }
             }
 
+            let Some(later_info) = get_mvcc_info(&mut client, &later_no_commit_key) else {
+                return Err("later no-commit key mvcc info missing".into());
+            };
+            if later_info.has_lock() {
+                return Err("later no-commit lock still exists".into());
+            }
+            if !has_write(
+                &later_info,
+                start_ts_later_no_commit.into_inner(),
+                kvproto::kvrpcpb::Op::Rollback,
+            ) {
+                return Err("later no-commit rollback record missing".into());
+            }
+
+            let Some(shared_info) = get_mvcc_info(&mut client, &shared_key) else {
+                return Err("shared key mvcc info missing".into());
+            };
+            if !shared_info.has_lock() {
+                return Err("shared lock was unexpectedly removed".into());
+            }
+            let mut expected_shared_holders = vec![start_ts_shared.into_inner()];
+            expected_shared_holders.sort_unstable();
+            let actual_shared_holders =
+                shared_lock_holder_start_tss_from_conflict(&mut client, &shared_key)?;
+            if actual_shared_holders != expected_shared_holders {
+                return Err(format!(
+                    "shared key has unexpected holders, expected {:?}, got {:?}",
+                    expected_shared_holders, actual_shared_holders
+                ));
+            }
+            if has_write_with_start_ts(&shared_info, start_ts_shared) {
+                return Err(format!(
+                    "shared key got unexpected write for start_ts {}: {:?}",
+                    start_ts_shared.into_inner(),
+                    shared_info
+                ));
+            }
+
             Ok(())
         },
         30,
@@ -355,6 +576,37 @@ fn test_resolve_lock() {
             WriteType::Put,
         );
     }
+    must_unlocked(&mut client, &later_no_commit_key);
+    must_written_with_properties(
+        &mut client,
+        &later_no_commit_key,
+        start_ts_later_no_commit,
+        start_ts_later_no_commit,
+        WriteType::Rollback,
+    );
+    must_locked_with_properties(
+        &mut client,
+        &shared_primary_key,
+        &shared_primary_key,
+        start_ts_shared,
+        LockType::Lock,
+    );
+    must_shared_lock_holder_start_tss(&mut client, &shared_key, &[start_ts_shared]);
+    {
+        let shared_info =
+            get_mvcc_info(&mut client, &shared_key).expect("shared key mvcc info missing");
+        assert!(
+            !has_write_with_start_ts(&shared_info, start_ts_shared),
+            "replication_worker must not create rollback/commit writes for shared key: {:?}",
+            shared_info
+        );
+    }
+
+    client
+        .kv_resolve_lock_batch(&shared_primary_key, &[(start_ts_shared, TimeStamp::zero())])
+        .unwrap();
+    must_unlocked(&mut client, &shared_primary_key);
+    must_unlocked(&mut client, &shared_key);
 
     client.verify_data_with_ref_store();
 

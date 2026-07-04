@@ -1,8 +1,8 @@
-// Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2022 PingCAP, Inc.
 
 use std::{
     cmp::Ordering as CmpOrdering,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     fs::{File, OpenOptions},
     io,
@@ -76,13 +76,6 @@ impl PeerMetaFiles {
             meta: PeerMeta::new(region_id, keyspace_id),
             files: Default::default(),
         }
-    }
-
-    pub(crate) fn need_truncate(&self) -> bool {
-        self.files
-            .front()
-            .map(|f| f.last_index <= self.truncated_idx)
-            .unwrap_or_default()
     }
 }
 
@@ -160,12 +153,17 @@ impl Manifest {
             self.apply_change_set(&change_set)?;
             file_data = &file_data[length..];
         }
-        self.truncate_files();
+        self.truncate_all_files();
         info!("init manifest epoch {}", self.epoch_id);
         Ok(())
     }
 
     pub(crate) fn handle_compaction(&mut self, cs: rfenginepb::ChangeSet) -> crate::Result<()> {
+        let gc_peer_ids = cs
+            .get_peers()
+            .iter()
+            .map(|peer_meta| peer_meta.peer_id)
+            .collect::<Vec<_>>();
         self.apply_change_set(&cs)?;
         let engine_id = self.get_engine_id();
         if self.epoch_id - self.first_epoch > REWRITE_DIFF {
@@ -176,7 +174,7 @@ impl Manifest {
             info!("{}: append manifest epoch: {}", engine_id, self.epoch_id);
             self.persist_change_set(cs)?;
         }
-        self.truncate_files();
+        self.truncate_files(&gc_peer_ids);
         Ok(())
     }
 
@@ -266,41 +264,23 @@ impl Manifest {
         cs
     }
 
-    fn truncate_files(&mut self) {
+    fn truncate_all_files(&mut self) {
+        let peer_ids = self.peers.keys().copied().collect::<Vec<_>>();
+        self.truncate_files(&peer_ids);
+    }
+
+    fn truncate_files(&mut self, peer_ids: &[u64]) {
         let dir = self.file_path.parent().unwrap();
         let engine_id = self.engine_id.load(Ordering::SeqCst);
-        for (&peer_id, peer_meta) in &mut self.peers {
-            let mut removed_count = 0;
-            let mut last_index = 0;
-            while peer_meta.need_truncate() {
-                let file = peer_meta.files.pop_front().unwrap();
-                let filename = raft_log_file_name(dir, peer_id, file.first_index, file.last_index);
-                if filename.exists() {
-                    let region_id = peer_meta.region_id;
-                    let file_size = fs::metadata(filename.as_path()).unwrap().len();
-                    if let Err(err) = fs::remove_file(filename.as_path()) {
-                        error!(
-                            "{}:{} failed to remove rlog file {:?}, {:?}",
-                            engine_id, region_id, filename, err
-                        );
-                        RFENGINE_RLOG_GC_SIZE
-                            .with_label_values(&["error"])
-                            .observe(file_size as f64);
-                    } else {
-                        removed_count += 1;
-                        last_index = file.last_index;
-                        RFENGINE_RLOG_GC_SIZE
-                            .with_label_values(&["success"])
-                            .observe(file_size as f64);
-                    }
-                }
+        for &peer_id in peer_ids {
+            let Some(peer_meta) = self.peers.get_mut(&peer_id) else {
+                continue;
+            };
+            let obsolete_files = take_obsolete_rlog_files(peer_meta);
+            if obsolete_files.is_empty() {
+                continue;
             }
-            if removed_count > 0 {
-                info!(
-                    "{}:{} removed {} rlog files before index {}",
-                    engine_id, peer_meta.region_id, removed_count, last_index
-                );
-            }
+            delete_obsolete_rlog_files(dir, engine_id, peer_id, peer_meta, obsolete_files);
         }
     }
 
@@ -386,8 +366,15 @@ pub(crate) fn generate_rlog_read_plan(
 /// - If a log gap is detected, all previous entries are dropped.
 /// - If an overlap occurs, newer entries overwrite the older ones.
 pub(crate) fn range_to_rlog_mapping(files: &VecDeque<PeerFile>) -> Vec<(EntryRange, PeerFile)> {
-    let mut stack: Vec<(EntryRange, PeerFile)> = Vec::new();
-    for file in files.iter() {
+    range_to_rlog_mapping_indexes(files)
+        .into_iter()
+        .map(|(range, index)| (range, files[index]))
+        .collect()
+}
+
+fn range_to_rlog_mapping_indexes(files: &VecDeque<PeerFile>) -> Vec<(EntryRange, usize)> {
+    let mut stack: Vec<(EntryRange, usize)> = Vec::with_capacity(files.len());
+    for (index, file) in files.iter().enumerate() {
         if let Some((r, _)) = stack.last() {
             let next_index = r.end + 1;
             let incoming_index = file.first_index;
@@ -397,9 +384,9 @@ pub(crate) fn range_to_rlog_mapping(files: &VecDeque<PeerFile>) -> Vec<(EntryRan
                     stack.clear();
                 }
                 CmpOrdering::Less => {
-                    while let Some((EntryRange { start, .. }, file)) = stack.pop() {
+                    while let Some((EntryRange { start, .. }, file_index)) = stack.pop() {
                         if start < incoming_index {
-                            stack.push((EntryRange::new(start, incoming_index - 1), file));
+                            stack.push((EntryRange::new(start, incoming_index - 1), file_index));
                             break;
                         }
                     }
@@ -407,9 +394,157 @@ pub(crate) fn range_to_rlog_mapping(files: &VecDeque<PeerFile>) -> Vec<(EntryRan
                 CmpOrdering::Equal => {}
             }
         }
-        stack.push((EntryRange::new(file.first_index, file.last_index), *file));
+        stack.push((EntryRange::new(file.first_index, file.last_index), index));
     }
     stack
+}
+
+#[derive(Default)]
+struct ObsoleteRlogFiles {
+    metadata_count: usize,
+    local_files: Vec<PeerFile>,
+}
+
+impl ObsoleteRlogFiles {
+    fn is_empty(&self) -> bool {
+        self.metadata_count == 0
+    }
+}
+
+fn take_obsolete_rlog_files(peer_meta: &mut PeerMetaFiles) -> ObsoleteRlogFiles {
+    if let Some(obsolete_files) = take_obsolete_sequential_rlog_files(peer_meta) {
+        return obsolete_files;
+    }
+
+    let effective_last_indexes = effective_rlog_file_last_indexes(&peer_meta.files);
+    let truncated_idx = peer_meta.truncated_idx;
+    if !effective_last_indexes.iter().any(|last_index| {
+        last_index
+            .map(|last_index| last_index <= truncated_idx)
+            .unwrap_or(true)
+    }) {
+        return ObsoleteRlogFiles::default();
+    }
+
+    let mut retained_paths = HashSet::with_capacity(peer_meta.files.len());
+    let mut obsolete_files = Vec::with_capacity(peer_meta.files.len());
+    let mut index = 0;
+    peer_meta.files.retain(|file| {
+        let obsolete = effective_last_indexes[index]
+            .map(|last_index| last_index <= truncated_idx)
+            .unwrap_or(true);
+        index += 1;
+        if obsolete {
+            obsolete_files.push(*file);
+        } else {
+            retained_paths.insert((file.first_index, file.last_index));
+        }
+        !obsolete
+    });
+    let local_files = obsolete_files
+        .iter()
+        .copied()
+        .filter(|file| !retained_paths.contains(&(file.first_index, file.last_index)))
+        .collect();
+    ObsoleteRlogFiles {
+        metadata_count: obsolete_files.len(),
+        local_files,
+    }
+}
+
+fn take_obsolete_sequential_rlog_files(peer_meta: &mut PeerMetaFiles) -> Option<ObsoleteRlogFiles> {
+    if !is_sequential_rlog_files(&peer_meta.files) {
+        return None;
+    }
+
+    let mut local_files = Vec::new();
+    while peer_meta
+        .files
+        .front()
+        .is_some_and(|file| file.last_index <= peer_meta.truncated_idx)
+    {
+        local_files.push(peer_meta.files.pop_front().unwrap());
+    }
+    Some(ObsoleteRlogFiles {
+        metadata_count: local_files.len(),
+        local_files,
+    })
+}
+
+fn is_sequential_rlog_files(files: &VecDeque<PeerFile>) -> bool {
+    let mut files = files.iter();
+    let Some(mut previous_file) = files.next() else {
+        return true;
+    };
+    for file in files {
+        match previous_file.last_index.checked_add(1) {
+            Some(next_index) if next_index == file.first_index => {}
+            _ => return false,
+        }
+        previous_file = file;
+    }
+    true
+}
+
+fn delete_obsolete_rlog_files(
+    dir: &Path,
+    engine_id: u64,
+    peer_id: u64,
+    peer_meta: &PeerMetaFiles,
+    obsolete_files: ObsoleteRlogFiles,
+) {
+    let removed_meta_count = obsolete_files.metadata_count;
+    let mut removed_file_count = 0;
+    let mut last_index = 0;
+    for file in obsolete_files.local_files {
+        let filename = raft_log_file_name(dir, peer_id, file.first_index, file.last_index);
+        let file_size = match fs::metadata(filename.as_path()) {
+            Ok(metadata) => metadata.len(),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                error!(
+                    "{}:{} failed to get obsolete rlog file metadata {:?}, {:?}",
+                    engine_id, peer_meta.region_id, filename, err
+                );
+                RFENGINE_RLOG_GC_SIZE
+                    .with_label_values(&["error"])
+                    .observe(0.0);
+                continue;
+            }
+        };
+        if let Err(err) = fs::remove_file(filename.as_path()) {
+            error!(
+                "{}:{} failed to remove obsolete rlog file {:?}, {:?}",
+                engine_id, peer_meta.region_id, filename, err
+            );
+            RFENGINE_RLOG_GC_SIZE
+                .with_label_values(&["error"])
+                .observe(file_size as f64);
+        } else {
+            removed_file_count += 1;
+            last_index = file.last_index;
+            RFENGINE_RLOG_GC_SIZE
+                .with_label_values(&["success"])
+                .observe(file_size as f64);
+        }
+    }
+    info!(
+        "{}:{} removed {} obsolete rlog files, {} local files, last removed index {}, truncated index {}",
+        engine_id,
+        peer_meta.region_id,
+        removed_meta_count,
+        removed_file_count,
+        last_index,
+        peer_meta.truncated_idx
+    );
+}
+
+fn effective_rlog_file_last_indexes(files: &VecDeque<PeerFile>) -> Vec<Option<u64>> {
+    let mut last_indexes = vec![None; files.len()];
+    for (range, index) in range_to_rlog_mapping_indexes(files) {
+        last_indexes[index] = Some(range.end);
+    }
+    last_indexes
 }
 
 /// Returns the `PeerFile` that contains the Raft entry at index `idx`.
@@ -440,7 +575,44 @@ pub(crate) fn rlog_by_entry_index(files: &VecDeque<PeerFile>, idx: u64) -> Optio
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, atomic::AtomicU64};
+
     use super::*;
+
+    fn new_rlog_file(
+        epoch_id: u32,
+        first_index: u64,
+        last_index: u64,
+        last_term: u32,
+    ) -> rfenginepb::RaftLogFile {
+        let mut file = rfenginepb::RaftLogFile::default();
+        file.set_epoch_id(epoch_id);
+        file.set_first_index(first_index);
+        file.set_last_index(last_index);
+        file.set_last_term(last_term);
+        file
+    }
+
+    fn write_rlog_file(dir: &Path, peer_id: u64, first_index: u64, last_index: u64) {
+        fs::write(
+            raft_log_file_name(dir, peer_id, first_index, last_index),
+            b"rlog",
+        )
+        .unwrap();
+    }
+
+    fn take_obsolete_for_test(
+        files: &[PeerFile],
+        truncated_idx: u64,
+    ) -> (Vec<PeerFile>, Vec<PeerFile>) {
+        let mut peer = PeerMetaFiles::new(1, 0);
+        peer.truncated_idx = truncated_idx;
+        peer.files = files.iter().copied().collect();
+        let obsolete_files = take_obsolete_rlog_files(&mut peer);
+        let retained_files = peer.files.iter().copied().collect();
+        (obsolete_files.local_files, retained_files)
+    }
+
     #[test]
     fn test_next_snapshot_epoch() {
         assert_eq!(Manifest::next_snapshot_epoch(0), 0);
@@ -525,5 +697,218 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_take_obsolete_rlog_files_respects_truncation_and_overwrite() {
+        let old_file = PeerFile::new(1, 1, 100, 1);
+        let overwritten_file = PeerFile::new(2, 30, 40, 2);
+        let tail_file = PeerFile::new(3, 41, 60, 3);
+        let files = [old_file, overwritten_file, tail_file];
+
+        assert_eq!(
+            take_obsolete_for_test(&files, 0),
+            (vec![], vec![old_file, overwritten_file, tail_file])
+        );
+        assert_eq!(
+            take_obsolete_for_test(&files, 35),
+            (vec![old_file], vec![overwritten_file, tail_file])
+        );
+        assert_eq!(
+            take_obsolete_for_test(&files, 40),
+            (vec![old_file, overwritten_file], vec![tail_file])
+        );
+        assert_eq!(
+            take_obsolete_for_test(&files, 60),
+            (vec![old_file, overwritten_file, tail_file], vec![])
+        );
+    }
+
+    #[test]
+    fn test_take_obsolete_rlog_files_truncates_sequential_head() {
+        let compacted_file_1 = PeerFile::new(1, 1, 10, 1);
+        let compacted_file_2 = PeerFile::new(2, 11, 20, 2);
+        let live_file = PeerFile::new(3, 21, 30, 3);
+        let files = [compacted_file_1, compacted_file_2, live_file];
+        let sequential_files = VecDeque::from(vec![compacted_file_1, compacted_file_2, live_file]);
+
+        assert!(is_sequential_rlog_files(&sequential_files));
+        assert_eq!(
+            take_obsolete_for_test(&files, 20),
+            (vec![compacted_file_1, compacted_file_2], vec![live_file])
+        );
+        assert_eq!(
+            take_obsolete_for_test(&files, 0),
+            (vec![], vec![compacted_file_1, compacted_file_2, live_file])
+        );
+    }
+
+    #[test]
+    fn test_truncate_files_removes_obsolete_non_front_rlogs() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+        let peer_id = 2323539997;
+        let region_id = 2072768736;
+        let files = [
+            (1838, 489, 489, 4267),
+            (1839, 490, 490, 4270),
+            (1842, 491, 491, 4280),
+            (2076, 468, 469, 4625),
+            (2077, 470, 470, 4626),
+            (2107, 472, 473, 4629),
+            (2120, 474, 474, 4630),
+            (2123, 475, 475, 4631),
+            (2131, 477, 477, 4633),
+            (2133, 478, 478, 4634),
+            (2136, 479, 479, 4635),
+            (2137, 480, 480, 4636),
+            (2143, 482, 482, 4638),
+            (2146, 483, 483, 4639),
+            (2148, 484, 484, 4640),
+            (2150, 485, 485, 4641),
+            (2158, 487, 487, 4643),
+            (2161, 488, 488, 4644),
+            (2166, 489, 489, 4645),
+        ];
+
+        let mut peer = rfenginepb::PeerMeta::new();
+        peer.set_peer_id(peer_id);
+        peer.set_region_id(region_id);
+        peer.set_truncated_index(488);
+        for (epoch_id, first_index, last_index, last_term) in files {
+            let file = new_rlog_file(epoch_id, first_index, last_index, last_term);
+            if first_index != 470 {
+                fs::write(
+                    raft_log_file_name(tmp_path, peer_id, first_index, last_index),
+                    b"rlog",
+                )
+                .unwrap();
+            }
+            peer.mut_files().push(file);
+        }
+
+        let mut change_set = rfenginepb::ChangeSet::new();
+        change_set.set_epoch_id(1);
+        change_set.mut_peers().push(peer);
+        let mut manifest = Manifest::open(tmp_path, Arc::new(AtomicU64::new(999))).unwrap();
+        manifest.handle_compaction(change_set).unwrap();
+
+        let retained_files = manifest
+            .peers
+            .get(&peer_id)
+            .unwrap()
+            .files
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(retained_files, vec![PeerFile::new(2166, 489, 489, 4645)]);
+        assert!(raft_log_file_name(tmp_path, peer_id, 489, 489).exists());
+        assert!(!raft_log_file_name(tmp_path, peer_id, 488, 488).exists());
+        assert!(!raft_log_file_name(tmp_path, peer_id, 470, 470).exists());
+    }
+
+    #[test]
+    fn test_truncate_files_keeps_path_referenced_by_retained_metadata() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+        let peer_id = 1;
+        let shared_file = PeerFile::new(1, 10, 20, 1);
+        let rewritten_file = PeerFile::new(2, 10, 20, 2);
+
+        let mut peer = PeerMetaFiles::new(peer_id, 0);
+        peer.truncated_idx = 9;
+        peer.files = VecDeque::from([shared_file, rewritten_file]);
+
+        let mut manifest = Manifest::open(tmp_path, Arc::new(AtomicU64::new(999))).unwrap();
+        manifest.peers.insert(peer_id, peer);
+        write_rlog_file(
+            tmp_path,
+            peer_id,
+            shared_file.first_index,
+            shared_file.last_index,
+        );
+
+        manifest.truncate_files(&[peer_id]);
+
+        let retained_files = manifest
+            .peers
+            .get(&peer_id)
+            .unwrap()
+            .files
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(retained_files, vec![rewritten_file]);
+        assert!(raft_log_file_name(tmp_path, peer_id, 10, 20).exists());
+    }
+
+    #[test]
+    fn test_truncate_files_limits_work_to_selected_peers() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+        let touched_peer_id = 1;
+        let untouched_peer_id = 2;
+        let obsolete_file = PeerFile::new(1, 1, 10, 1);
+        let live_file = PeerFile::new(2, 11, 11, 2);
+
+        let mut manifest = Manifest::open(tmp_path, Arc::new(AtomicU64::new(999))).unwrap();
+        for peer_id in [touched_peer_id, untouched_peer_id] {
+            let mut peer = PeerMetaFiles::new(peer_id, 0);
+            peer.truncated_idx = 10;
+            peer.files = VecDeque::from([obsolete_file, live_file]);
+            manifest.peers.insert(peer_id, peer);
+            write_rlog_file(
+                tmp_path,
+                peer_id,
+                obsolete_file.first_index,
+                obsolete_file.last_index,
+            );
+            write_rlog_file(
+                tmp_path,
+                peer_id,
+                live_file.first_index,
+                live_file.last_index,
+            );
+        }
+
+        manifest.truncate_files(&[touched_peer_id]);
+
+        let touched_files = manifest
+            .peers
+            .get(&touched_peer_id)
+            .unwrap()
+            .files
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(touched_files, vec![live_file]);
+        assert!(!raft_log_file_name(tmp_path, touched_peer_id, 1, 10).exists());
+        assert!(raft_log_file_name(tmp_path, touched_peer_id, 11, 11).exists());
+
+        let untouched_files = manifest
+            .peers
+            .get(&untouched_peer_id)
+            .unwrap()
+            .files
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(untouched_files, vec![obsolete_file, live_file]);
+        assert!(raft_log_file_name(tmp_path, untouched_peer_id, 1, 10).exists());
+        assert!(raft_log_file_name(tmp_path, untouched_peer_id, 11, 11).exists());
+
+        manifest.truncate_all_files();
+
+        let untouched_files = manifest
+            .peers
+            .get(&untouched_peer_id)
+            .unwrap()
+            .files
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(untouched_files, vec![live_file]);
+        assert!(!raft_log_file_name(tmp_path, untouched_peer_id, 1, 10).exists());
+        assert!(raft_log_file_name(tmp_path, untouched_peer_id, 11, 11).exists());
     }
 }

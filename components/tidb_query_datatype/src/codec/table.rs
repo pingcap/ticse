@@ -1,4 +1,5 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{cmp, convert::TryInto, fmt::Debug, io::Write, mem, sync::Arc};
 
@@ -558,7 +559,8 @@ pub fn generate_index_data_for_test(
         .map(|(cid, value)| {
             expect_row.insert(
                 *cid,
-                datum::encode_key(&mut EvalContext::default(), &[value.clone()]).unwrap(),
+                datum::encode_key(&mut EvalContext::default(), std::slice::from_ref(value))
+                    .unwrap(),
             );
             value.clone()
         })

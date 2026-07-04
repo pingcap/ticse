@@ -1,7 +1,9 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
+
 use std::{
     fmt::{self, Display, Formatter},
-    io::{self, ErrorKind},
+    io,
 };
 
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE, CfName};
@@ -48,7 +50,7 @@ impl SnapKey {
     pub fn from_snap(snap: &RaftSnapshot) -> io::Result<SnapKey> {
         let mut snap_data = RaftSnapshotData::default();
         if let Err(e) = snap_data.merge_from_bytes(snap.get_data()) {
-            return Err(io::Error::new(ErrorKind::Other, e));
+            return Err(io::Error::other(e));
         }
 
         Ok(SnapKey::from_region_snap(

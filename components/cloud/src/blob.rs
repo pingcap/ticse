@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{io, marker::Unpin, pin::Pin, task::Poll};
 
@@ -179,9 +180,11 @@ impl BucketConf {
     }
 
     pub fn from_cloud_dynamic(cloud_dynamic: &CloudDynamic) -> io::Result<Self> {
-        let bucket = cloud_dynamic.bucket.clone().into_option().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::Other, "Required field bucket is missing")
-        })?;
+        let bucket = cloud_dynamic
+            .bucket
+            .clone()
+            .into_option()
+            .ok_or_else(|| io::Error::other("Required field bucket is missing"))?;
 
         Ok(Self {
             endpoint: StringNonEmpty::opt(bucket.endpoint),

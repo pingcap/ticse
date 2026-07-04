@@ -1,6 +1,5 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
-
-#![feature(let_chains)]
+// Modifications Copyright 2022 PingCAP, Inc.
 
 #[allow(unused_extern_crates)]
 extern crate tikv_alloc;
@@ -35,6 +34,7 @@ use kvproto::{
 };
 use pdpb::{LoadGlobalConfigRequest, QueryStats, WatchGlobalConfigResponse};
 use tikv_util::{
+    memory::HeapSize,
     time::{Instant, UnixSecs},
     timer::GLOBAL_TIMER_HANDLE,
 };
@@ -67,13 +67,16 @@ pub struct RegionStat {
     pub approximate_size: u64,
     pub approximate_keys: u64,
     pub approximate_kv_size: u64,
-    pub approximate_ia_kv_size: Option<u64>,
+    pub approximate_ia_kv_size: u64,
     pub approximate_columnar_size: u64,
     pub approximate_columnar_kv_size: u64,
     pub last_report_ts: UnixSecs,
-    // cpu_usage is the CPU time usage of the leader region since the last heartbeat,
-    // which is calculated by cpu_time_delta/heartbeat_reported_interval.
+    // Deprecated in kvproto (`pdpb.RegionHeartbeatRequest.cpu_usage`).
+    // Keep this for backward compatibility while rolling upgrades are in progress.
     pub cpu_usage: u64,
+    // cpu_stats contains detailed CPU usage for the leader and is the preferred
+    // field for PD-side read CPU accounting.
+    pub cpu_stats: pdpb::CpuStats,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -188,6 +191,12 @@ impl BucketMeta {
             }
         }
         overlap_count
+    }
+}
+
+impl HeapSize for BucketMeta {
+    fn approximate_heap_size(&self) -> usize {
+        self.keys.approximate_heap_size() + self.sizes.approximate_heap_size()
     }
 }
 
@@ -351,6 +360,11 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     /// Returns the cluster ID.
     fn get_cluster_id(&self) -> Result<u64> {
         unimplemented!();
+    }
+
+    /// Returns PD leader client URLs for HTTP APIs.
+    fn get_leader_client_urls(&self) -> Vec<String> {
+        Vec::new()
     }
 
     /// Creates the cluster with cluster ID, node, stores and first Region.
@@ -805,6 +819,25 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         _start_id: Option<u32>,
         _limit: Option<u32>,
     ) -> Result<Vec<kvproto::keyspacepb::KeyspaceMeta>> {
+        unimplemented!();
+    }
+
+    /// Patch keyspace config in PD.
+    ///
+    /// The config is a string map stored in PD keyspace meta.
+    ///
+    /// This uses PD's JSON Merge Patch semantics:
+    /// - `Some(value)` sets / overwrites the config entry.
+    /// - `None` deletes the config entry.
+    ///
+    /// Note: In real PD, updating config is done via PD HTTP API. The default
+    /// `RpcClient` implementation uses HTTP, while mock/test PD may implement
+    /// this method in-memory.
+    fn patch_keyspace_config(
+        &self,
+        _keyspace_id: u32,
+        _config: HashMap<String, Option<String>>,
+    ) -> PdFuture<()> {
         unimplemented!();
     }
 

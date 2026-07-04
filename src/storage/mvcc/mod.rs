@@ -1,5 +1,5 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 // #[PerformanceCriticalPath]
 //! Multi-version concurrency control functionality.
 
@@ -15,8 +15,8 @@ use kvproto::kvrpcpb::{self, Assertion, IsolationLevel};
 use thiserror::Error;
 use tikv_util::{metrics::CRITICAL_ERROR, panic_when_unexpected_key_or_data, set_panic_mark};
 pub use txn_types::{
-    Key, Lock, LockType, Mutation, SHORT_VALUE_MAX_LEN, TimeStamp, Value, Write, WriteRef,
-    WriteType,
+    Key, Lock, LockOrSharedLocks, LockType, Mutation, SHORT_VALUE_MAX_LEN, SharedLocks, TimeStamp,
+    Value, Write, WriteRef, WriteType,
 };
 
 pub use self::{
@@ -72,13 +72,14 @@ pub enum ErrorInner {
     TxnNotFound { start_ts: TimeStamp, key: Vec<u8> },
 
     #[error(
-        "lock type not match, start_ts:{}, key:{}, pessimistic:{}",
-        .start_ts, log_wrappers::Value::key(.key), .pessimistic
+        "lock type not match, start_ts:{}, key:{}, pessimistic:{}, is_txn_file:{}",
+        .start_ts, log_wrappers::Value::key(.key), .pessimistic, .is_txn_file
     )]
     LockTypeNotMatch {
         start_ts: TimeStamp,
         key: Vec<u8>,
         pessimistic: bool,
+        is_txn_file: bool,
     },
 
     #[error(
@@ -166,6 +167,8 @@ pub enum ErrorInner {
 
     #[error("{0}")]
     InvalidMaxTsUpdate(#[from] concurrency_manager::InvalidMaxTsUpdate),
+    #[error("key is locked by shared locks without shrink-only flag: {0:?}")]
+    NotInShrinkMode(SharedLocks),
     #[error("check_txn_status sent to secondary lock, current lock: {0:?}")]
     PrimaryMismatch(kvproto::kvrpcpb::LockInfo),
     #[error("{0:?}")]
@@ -196,10 +199,12 @@ impl ErrorInner {
                 start_ts,
                 key,
                 pessimistic,
+                is_txn_file,
             } => Some(ErrorInner::LockTypeNotMatch {
                 start_ts: *start_ts,
                 key: key.to_owned(),
                 pessimistic: *pessimistic,
+                is_txn_file: *is_txn_file,
             }),
             ErrorInner::WriteConflict {
                 start_ts,
@@ -295,6 +300,9 @@ impl ErrorInner {
                 })
             }
             ErrorInner::InvalidMaxTsUpdate(e) => Some(ErrorInner::InvalidMaxTsUpdate(e.clone())),
+            ErrorInner::NotInShrinkMode(shared_locks) => {
+                Some(ErrorInner::NotInShrinkMode(shared_locks.clone()))
+            }
             ErrorInner::PrimaryMismatch(l) => Some(ErrorInner::PrimaryMismatch(l.clone())),
             ErrorInner::Io(_) | ErrorInner::Other(_) => None,
         }
@@ -371,6 +379,9 @@ impl From<txn_types::Error> for ErrorInner {
                 primary,
                 reason,
             },
+            txn_types::Error(box txn_types::ErrorInner::InvalidOperation(msg)) => {
+                ErrorInner::Other(box_err!("{}", msg))
+            }
         }
     }
 }
@@ -405,6 +416,7 @@ impl ErrorCodeExt for Error {
             ErrorInner::AssertionFailed { .. } => error_code::storage::ASSERTION_FAILED,
             ErrorInner::LockIfExistsFailed { .. } => error_code::storage::LOCK_IF_EXISTS_FAILED,
             ErrorInner::InvalidMaxTsUpdate(_) => error_code::storage::INVALID_MAX_TS_UPDATE,
+            ErrorInner::NotInShrinkMode(_) => error_code::storage::UNKNOWN,
             ErrorInner::PrimaryMismatch(_) => error_code::storage::PRIMARY_MISMATCH,
             ErrorInner::Other(_) => error_code::storage::UNKNOWN,
         }
@@ -518,7 +530,7 @@ pub mod tests {
         ts: TimeStamp,
     ) -> Result<()> {
         if let Some(lock) = reader.load_lock(key)? {
-            if let Err(e) = Lock::check_ts_conflict(
+            if let Err(e) = txn_types::check_ts_conflict(
                 Cow::Owned(lock),
                 key,
                 ts,
@@ -585,7 +597,12 @@ pub mod tests {
     ) -> Lock {
         let snapshot = engine.snapshot(Default::default()).unwrap();
         let mut reader = MvccReader::new(snapshot, None, true);
-        let lock = reader.load_lock(&Key::from_raw(key)).unwrap().unwrap();
+        let lock = reader
+            .load_lock(&Key::from_raw(key))
+            .unwrap()
+            .unwrap()
+            .left()
+            .expect("expected non-shared lock");
         assert_eq!(lock.ts, start_ts.into());
         assert_ne!(lock.lock_type, LockType::Pessimistic);
         lock
@@ -599,7 +616,12 @@ pub mod tests {
     ) {
         let snapshot = engine.snapshot(Default::default()).unwrap();
         let mut reader = MvccReader::new(snapshot, None, true);
-        let lock = reader.load_lock(&Key::from_raw(key)).unwrap().unwrap();
+        let lock = reader
+            .load_lock(&Key::from_raw(key))
+            .unwrap()
+            .unwrap()
+            .left()
+            .expect("expected non-shared lock");
         assert_eq!(lock.ts, start_ts.into());
         assert_ne!(lock.lock_type, LockType::Pessimistic);
         assert_eq!(lock.ttl, ttl);
@@ -615,7 +637,12 @@ pub mod tests {
     ) {
         let snapshot = engine.snapshot(Default::default()).unwrap();
         let mut reader = MvccReader::new(snapshot, None, true);
-        let lock = reader.load_lock(&Key::from_raw(key)).unwrap().unwrap();
+        let lock = reader
+            .load_lock(&Key::from_raw(key))
+            .unwrap()
+            .unwrap()
+            .left()
+            .expect("expected non-shared lock");
         assert_eq!(lock.ts, start_ts.into());
         assert_eq!(lock.ttl, ttl);
         assert_eq!(lock.min_commit_ts, min_commit_ts.into());

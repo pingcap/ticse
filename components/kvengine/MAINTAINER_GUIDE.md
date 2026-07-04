@@ -135,6 +135,15 @@ Rules of thumb:
 - Some properties must be persisted before advancing data sequence.
 - Some properties are intentionally skipped during initial flush.
 - Property handling is a common source of divergence after restore/split/merge.
+- Encryption properties are single-mode today:
+  - legacy regions use `ENCRYPTION_KEY`
+  - CMEK/keyspace-aware regions use `ENCRYPTION_META_KEY`
+  - mixed shard properties are something we avoid; if they appear
+    unexpectedly, the runtime prefers `ENCRYPTION_META_KEY` and warns
+  - the process latch is only a best-effort signal for enabling encryption on
+    new keyspaces; existing shard reads still follow shard properties
+  - that signal comes from loaded shard properties or, if startup sees only
+    plain shards, from a real-vendor global master key that seeds legacy mode
 
 ## 4. Key Encoding, Ranges, And Versioning
 
@@ -280,12 +289,28 @@ Side effects of switching:
 ### 6.4 TxnFileRef Handling During Write
 
 - Txn file refs are stored in the `TXN_FILE_REF` property.
-- Write path loads txn files via TxnChunkManager.
+- Live rfstore apply can attach a prepared `TxnFile` directly to the
+  `WriteBatch`; `Engine::write()` rebases it to the final `SnapVersion` and
+  consumes it without another `TxnChunkManager` lookup.
+- Recovery, native BR, merged-engine replay, and direct callers can still fall
+  back to loading txn files via `TxnChunkManager`.
 - Locks are merged into shard state; commit entries go into memtables.
+- `TxnFileLocks` stores `start_ts -> lock_value_prefix` so shard metadata keeps
+  only the lock payload prefix and avoids duplicating full user keys.
+- For a live txn-file lock, `TxnFileLocks` must keep the latest applied
+  `lock_value_prefix` for that `start_ts`. Heartbeat and `check_txn_status`
+  updates are overwrite operations, not write-once metadata.
+- `TxnFileLocks::get_lock_infos` and
+  `TxnFileLocks::get_lock_infos_by_start_tss` reconstruct `LockInfo` on demand
+  from metadata plus a caller-provided raw key for routing.
+- `TxnFileLocks::get_key_errors` is derived from the same reconstructed
+  `LockInfo`, so rfstore split checks and background resolve use one source of
+  truth.
 
 Why:
 
 - Store large lock payloads outside the main LSM;
+- Keep metadata-backed resolve paths consistent with the latest live lock state;
 - Prevent lock-heavy workloads from bloating memtables/L0 files.
 
 ### 6.5 DeletePrefixes And Destroy Range
@@ -459,6 +484,9 @@ Each SSTable contains:
 - Index blocks for data and old data.
 - BinaryFuse8 filter for key existence checks.
 - Properties and footer with offsets and magic number.
+- `entries` and `tombs` properties describe only latest-version data-block
+  entries; old-version data is accounted separately through `old_entries` and
+  old data block bytes.
 
 Why:
 
@@ -691,7 +719,7 @@ Fallback behavior:
 
 Why:
 
-- Remote compaction reduces compute pressure on TiKV nodes;
+- Remote compaction reduces compute pressure on CSE nodes;
 - ChangeSet boundary keeps metadata deterministic even when work is remote.
 
 ## 16. Row-Store Compaction Details
@@ -723,15 +751,25 @@ Why:
 - Can be triggered manually via property.
 - Used for aggressive GC and reclaiming dead versions.
 
-### 16.4 Tombstone-Based GC
+### 16.4 GC Major Compaction Triggers
 
-- Compaction triggers when tombstone ratio or count exceeds thresholds.
-- Tombstone stats are derived from WRITE_CF level 2+.
-- Safe point determines the cutoff for removal.
+- Major compaction may trigger from tombstones or old-version data.
+- Both trigger families use WRITE_CF level 2+ stats and require L2+ `max_ts`
+  to be at or below the GC safe point.
+- rfstore skips automatic GC compaction when kvengine available disk space is
+  below 5% of capacity, because compaction can create replacement local files
+  before local file GC removes obsolete ones.
+- Tombstone GC uses tombstone count and tombstone ratio thresholds.
+- Old-version-data GC uses compressed old data block bytes from the SST footer.
+  It requires both `kvengine.compaction-old-data-size` and
+  `kvengine.compaction-old-data-ratio` to pass.
+- `kvengine.compaction-old-data-size = 0B` disables the old-data trigger.
 
 Why:
 
-- Tombstone ratio is a better signal for compaction than size alone.
+- Tombstone ratio captures delete-heavy garbage;
+- Old-version data bytes capture MVCC history that no longer has tombstones
+  but still needs a major compaction to reclaim space.
 
 ### 16.5 Trim And Truncate Operations
 
@@ -758,6 +796,22 @@ Why:
 - Each pack is a compressed batch of values.
 - Special columns exist for handle and MVCC version.
 - Metadata section maps tables and columns to pack offsets.
+- Table metadata can carry pack-level MVCC flags for delete markers and
+  repeated handles. Readers must ignore missing or malformed flags and fall
+  back to the normal handle/version path.
+- Pack clean read is only valid for L2 scans that do not need merge, do not
+  project handle/version, and fully cover clean packs with a visible table/file
+  max version.
+- Pack clean read must materialize segments lazily and release each drained
+  pack segment immediately. Prebuilding the whole scan range can retain one
+  pack buffer per segment and inflate request RSS for large scans.
+- Pack clean read reuses one clean reader and one bounded MVCC reader across
+  segments, rebinding them as the scan moves across packs/files instead of
+  constructing a fresh segment reader every time.
+- Dummy handle/version buffers used by clean read are internal row-count
+  placeholders. They must never be passed into MVCC filtering or returned for
+  projected handle/version columns. Callers that use internal block handles for
+  scan progress must disable pack clean read.
 
 Why:
 
@@ -930,11 +984,21 @@ Invariants:
 - Manages local or in-memory storage of txn chunks.
 - Loads txn chunks from DFS when not cached locally.
 - Maintains a GC worker when chunks are in-memory.
+- `Shard.unapplied_pending_files` tracks not-yet-applied txn-file chunk ids by
+  raft log sequence while rfstore is waiting for async preparation or apply.
 
 Why:
 
 - Lock data is transient and does not need full SST semantics;
 - Separate management allows specialized retention policies.
+
+Cleanup rules that matter to correctness:
+
+- Normal apply progress can clean txn-file pending records by watermark because
+  the applier has already proven older log indexes are obsolete.
+- When an entire applier lifetime is abandoned (for example re-registration
+  after snapshot reset), rfstore may bulk-remove all txn-file pending records
+  for that old lifetime.
 
 ### 21.4 Lock Reads
 
@@ -947,7 +1011,13 @@ Why:
 
 - rfstore issues a split ChangeSet after Raft commit.
 - kvengine creates new shards for each split range.
+- Merged-engine replay may pass a small skip list of child shard IDs whose
+  rfstore metadata write was intentionally skipped; kvengine must not
+  materialize those stale child shards during `Engine::split`.
 - New shards share parent files until initial flush completes.
+- Split metadata must stay in exactly one encryption format per request.
+  The code intentionally avoids mixing legacy-key and CMEK-metadata split
+  payloads instead of building a combined compatibility bundle.
 
 Key steps:
 
@@ -985,6 +1055,9 @@ Why:
 - `prepare_merge` switches memtables and creates a new shard version.
 - New shard inherits parent id to enable initial flush.
 - Background tasks are cleared to avoid using stale versions.
+- `new_shard_version` must carry forward cached store-usage summaries when it
+  reuses the same persisted files; prepare-merge does not recompute shard stats
+  before the new version becomes visible to store-level usage collection.
 
 ### 22.4 Commit Merge
 
@@ -1032,7 +1105,32 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
-- Enforces memory and disk caps with dynamic capacity.
+- Remote-read memory admission uses the configured small queue cap, plus a
+  fixed concurrent-read buffer with a small segment-size multiplier.
+- IA remote reads and local segment-cache writes have independent byte-rate
+  limiters. They protect object storage and local disk without throttling
+  non-IA DFS loads. In TiKV server, these two limiter fields are online
+  configurable through the `kvengine.ia` config manager:
+  `kvengine.ia.remote-read-max-throughput` and
+  `kvengine.ia.local-write-max-throughput`. Each cap is per TiKV process,
+  defaults to `500MiB/s`, and can be set to `0` for unlimited throughput.
+  The shared limiter refill period is configured at startup through
+  `kvengine.ia.io-rate-limiter-refill-period`; it defaults to `100ms` and
+  is not online configurable.
+  Set it to `10ms` to keep the old hard-coded burst window.
+- Storage-class transitions have a separate per-process limiter under
+  `kvengine.ia`: `ia-to-standard-transition-max-regions` bounds concurrent
+  regions, and `ia-to-standard-transition-wait-timeout` is a stuck-region guard
+  for each admitted region. Normal completion is reported back to the rfstore
+  schema worker by the apply side after the storage-class change set is applied.
+  IA to Standard materialization additionally uses
+  `ia-to-standard-transition-max-throughput` to cap remote full-file reads.
+  Region admission is owned by the single-threaded rfstore schema worker;
+  kvengine stores the dynamic cap and applies the file-level remote-read
+  limiter. The remote-read limiter is charged at file granularity using DFS file
+  size before the full-file read starts. If the size lookup fails, the
+  transition falls back to unbounded loading for that file instead of failing the
+  whole reload.
 - Stores a local "meta file" for quick access to table metadata.
 
 Why:
@@ -1071,7 +1169,8 @@ Why:
 
 ### 24.3 File Caches
 
-- BlockCache caches data blocks for SST and L0 tables.
+- BlockCache caches data blocks, index blocks, and BinaryFuse8 filters for SST
+  and L0 tables.
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.
@@ -1110,12 +1209,24 @@ Why:
   - The limiter is per-DFS-client-instance (shared by all callers using the same
     `Arc<dyn Dfs>`), not globally enforced across the entire process if multiple
     DFS clients are constructed.
+- IA has separate remote-read and local-write throughput limiters under `ia`.
+  Use those when the goal is to protect online traffic by slowing IA without
+  slowing non-IA DFS materialization.
+- IA to Standard transition reads use an extra file-level limiter before DFS
+  load memory is acquired, so throttling does not hold DFS load memory while
+  sleeping.
+- The transition limiter returns a remote-read charge. Commit the charge only
+  after the remote load succeeds; dropping an uncommitted charge refunds the
+  consumed limiter bytes.
 - Currently only S3 backend is supported.
 
 ### 25.3 Low Space Threshold
 
 - Engine tracks available space and can reject operations
   when below the threshold.
+- Engine also exposes `is_critical_low_space()` for the fixed 5% guard used by
+  automatic GC compaction; it reads capacity from `tikv_util::sys::disk` and
+  uses the engine's latest available-space snapshot.
 
 ## 26. Observability And Debug Aids
 
@@ -1125,6 +1236,12 @@ Why:
 - Value cache hit/fill metrics indicate caching efficiency.
 - IA metrics track sync reads and cache behavior.
 - Stats APIs provide per-shard and per-level size information.
+- `Engine::get_all_shard_stats()` is a full diagnostic walk: it clones shard
+  state and recomputes per-file/per-level stats on demand. Do not use it in
+  periodic heartbeat or metrics paths.
+- Periodic store-usage collection should use the lightweight cached stats path
+  (`collect_store_usage_stats`), which reuses summaries refreshed by
+  `Shard::refresh_states()` and only reads live memtable state on demand.
 
 ### 26.2 Debug Features
 

@@ -1,4 +1,5 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2025 PingCAP, Inc.
 
 #![feature(min_specialization)]
 
@@ -6,6 +7,7 @@ mod hash_aggr;
 mod selection;
 mod simple_aggr;
 mod stream_aggr;
+mod table_scan;
 mod top_n;
 mod util;
 
@@ -15,6 +17,7 @@ fn execute<M: criterion::measurement::Measurement + 'static>(c: &mut criterion::
     simple_aggr::bench(c);
     hash_aggr::bench(c);
     stream_aggr::bench(c);
+    table_scan::bench(c);
     top_n::bench(c);
 
     c.final_summary();
@@ -22,14 +25,12 @@ fn execute<M: criterion::measurement::Measurement + 'static>(c: &mut criterion::
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn run_bench(measurement: &str) {
-    use criterion_perf_events::Perf;
-    use perfcnt::linux::{HardwareEventType as Hardware, PerfCounterBuilderLinux as Builder};
+    use criterion_linux_perf::{PerfMeasurement, PerfMode};
 
     match measurement {
         "TOT_INS" => {
-            let perf_event_builder = Builder::from_hardware_event(Hardware::Instructions);
             let mut c = criterion::Criterion::default()
-                .with_measurement(Perf::new(perf_event_builder))
+                .with_measurement(PerfMeasurement::new(PerfMode::Instructions))
                 .configure_from_args();
             execute(&mut c);
         }

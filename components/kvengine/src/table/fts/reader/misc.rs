@@ -1,4 +1,4 @@
-// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::sync::Arc;
 
@@ -252,6 +252,11 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsDropScoreNullableReade
             .await
     }
 
+    #[inline]
+    fn get_remote_segment_stats(&self) -> crate::table::Result<(usize, usize)> {
+        self.inner.get_remote_segment_stats()
+    }
+
     async fn try_read_block(
         &mut self,
         block: &mut Block,
@@ -269,9 +274,9 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsDropScoreNullableReade
             let score_col = &mut block.columns[idx];
             // If no rows read, just restore nullable state.
             for i in 0..read_rows {
-                if score_col.nulls.get(i) == Some(&1u8) {
+                if score_col.is_null(i) {
                     // Ensure NULL scores become 0.0.
-                    score_col.nulls[i] = 0;
+                    score_col.set_null(i, false);
                     score_col
                         .mut_not_null_value(i)
                         .copy_from_slice(&0f64.to_le_bytes());
@@ -282,6 +287,11 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsDropScoreNullableReade
         }
 
         Ok((read_rows, drained))
+    }
+
+    #[inline]
+    fn runtime_stats(&self) -> crate::table::columnar::ColumnarRuntimeStats {
+        self.inner.runtime_stats()
     }
 }
 

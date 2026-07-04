@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 #[cfg(any(test, feature = "testexport"))]
 use std::sync::atomic::AtomicBool;
@@ -193,6 +194,22 @@ impl RfEngineCore {
                 "invalid config: wal_size must be non-zero".to_owned(),
             ));
         }
+        if cfg.compaction_concurrency == 0 {
+            return Err(Error::Other(
+                "invalid config: compaction_concurrency must be non-zero".to_owned(),
+            ));
+        }
+        if cfg.compaction_batch_size == 0 {
+            return Err(Error::Other(
+                "invalid config: compaction_batch_size must be non-zero".to_owned(),
+            ));
+        }
+        if cfg.lightweight_backup && cfg.rlog_cache_size_threshold.0 == 0 {
+            return Err(Error::Other(
+                "invalid config: rlog_cache_size_threshold must be non-zero when lightweight_backup is enabled"
+                    .to_owned(),
+            ));
+        }
         let in_mem_rlog_epoch_count = cfg.rlog_soft_memory_limit.0.div_ceil(wal_size);
         info!(
             "rfengine in_mem_rlog_epoch_count: {}",
@@ -285,9 +302,11 @@ impl RfEngineCore {
                 None
             };
 
-            let lightweight_backup_args: Option<(LightweightBackupConfig, Arc<dyn Dfs>)> = if cfg
-                .lightweight_backup
-                && dfs.is_some()
+            let lightweight_backup_args: Option<(LightweightBackupConfig, Arc<dyn Dfs>)> = if let (
+                true,
+                Some(dfs),
+            ) =
+                (cfg.lightweight_backup, dfs)
             {
                 if data_dir.is_some() && panic_mark_dfs_worker_file_exists(data_dir.unwrap()) {
                     // If panic_mark_dfs_worker_file exists, skip init dfs worker thread.
@@ -307,7 +326,7 @@ impl RfEngineCore {
                         cfg.dfs_worker_memory_limit.as_memory_size() as usize,
                         cfg.max_wal_chunk_gap_duration,
                     );
-                    Some((cfg, dfs.unwrap()))
+                    Some((cfg, dfs))
                 }
             } else {
                 None
@@ -651,6 +670,12 @@ impl RfEngineCore {
         Ok(RfEngine {
             core: Arc::new(new_engine),
         })
+    }
+}
+
+impl Drop for RfEngineCore {
+    fn drop(&mut self) {
+        self.stop_worker(false);
     }
 }
 
@@ -1300,18 +1325,16 @@ fn now_unix_millis() -> i64 {
             .parse::<i64>()
             .expect("rfengine::now_unix_millis return value must be an integer")
     });
-    Utc::now().naive_utc().timestamp_millis()
+    Utc::now().timestamp_millis()
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        assert_matches::assert_matches, collections::HashMap, fs::OpenOptions,
-        os::unix::prelude::FileExt, time::Duration,
-    };
+    use std::{collections::HashMap, fs::OpenOptions, os::unix::prelude::FileExt, time::Duration};
 
     use ::test_util::eventually;
     use eraftpb::{Entry, EntryType};
+    use matches::assert_matches;
     use protobuf::Message;
     use tikv_util::config::ReadableSize;
 
@@ -1433,6 +1456,56 @@ mod tests {
                 }
             }
             engine.stop_worker(true);
+        }
+    }
+
+    #[test]
+    fn test_open_rejects_zero_rlog_cache_size_threshold_for_lightweight_backup() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(128 * 1024_usize);
+        cfg.lightweight_backup = true;
+        cfg.rlog_cache_size_threshold = ReadableSize(0);
+
+        match RfEngine::open(tmp_dir.path(), &cfg, None, None) {
+            Err(Error::Other(msg)) => assert_eq!(
+                msg,
+                "invalid config: rlog_cache_size_threshold must be non-zero when lightweight_backup is enabled"
+            ),
+            Ok(_) => panic!("expected open to reject zero rlog_cache_size_threshold"),
+            Err(err) => panic!("unexpected error: {:?}", err),
+        }
+    }
+
+    #[test]
+    fn test_open_rejects_zero_compaction_knobs() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+
+        let mut cfg = Config::new(128 * 1024_usize);
+        cfg.compaction_concurrency = 0;
+        match RfEngine::open(tmp_dir.path(), &cfg, None, None) {
+            Err(Error::Other(msg)) => {
+                assert_eq!(
+                    msg,
+                    "invalid config: compaction_concurrency must be non-zero"
+                )
+            }
+            Ok(_) => panic!("expected open to reject zero compaction_concurrency"),
+            Err(err) => panic!("unexpected error: {:?}", err),
+        }
+
+        let mut cfg = Config::new(128 * 1024_usize);
+        cfg.compaction_batch_size = 0;
+        match RfEngine::open(tmp_dir.path(), &cfg, None, None) {
+            Err(Error::Other(msg)) => {
+                assert_eq!(
+                    msg,
+                    "invalid config: compaction_batch_size must be non-zero"
+                )
+            }
+            Ok(_) => panic!("expected open to reject zero compaction_batch_size"),
+            Err(err) => panic!("unexpected error: {:?}", err),
         }
     }
 
@@ -1601,7 +1674,7 @@ mod tests {
         }
         assert_matches!(
             engine.fetch_raft_entries_to(1, 11, 12, None, &mut buf, None),
-            Err(Error::EntriesUnavailable),
+            Err(Error::EntriesUnavailable)
         );
         // Test `fetch_entries_to` limits size.
         let mut max_size = 0;

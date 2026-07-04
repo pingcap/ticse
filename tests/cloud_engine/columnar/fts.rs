@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{convert::TryInto, sync::Mutex, time::Duration};
 
@@ -44,8 +44,6 @@ fn encode_fts_row_val(ctx: &Mutex<EvalContext>, col1: i64, text: &str) -> Vec<u8
 
 #[test]
 fn test_fts_indexed_and_unindexed_mvcc_end_to_end_scored_and_unscored() {
-    test_util::init_log_for_test();
-
     let node_id = alloc_node_id();
     let (_temp_dir, mut oss, dfs_config) =
         prepare_dfs("test_fts_indexed_and_unindexed_mvcc_end_to_end");

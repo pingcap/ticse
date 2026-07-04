@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
-use std::ops::Deref;
+use std::{collections::BTreeMap, ops::Deref};
 
 use async_trait::async_trait;
 use aws_config::BehaviorVersion;
@@ -21,7 +22,6 @@ use futures::executor::block_on;
 use crate::util::{self, SdkError, is_retryable};
 
 const AWS_KMS_DATA_KEY_SPEC: DataKeySpec = DataKeySpec::Aes256;
-
 pub const ENCRYPTION_VENDOR_NAME_AWS_KMS: &str = "AWS";
 
 pub struct AwsKms {
@@ -29,6 +29,7 @@ pub struct AwsKms {
     current_key_id: KeyId,
     region: String,
     endpoint: String,
+    encryption_context: BTreeMap<String, String>,
 }
 
 impl std::fmt::Debug for AwsKms {
@@ -70,6 +71,7 @@ impl AwsKms {
             current_key_id: config.key_id,
             region: config.location.region,
             endpoint: config.location.endpoint,
+            encryption_context: config.encryption_context,
         })
     }
 
@@ -89,10 +91,15 @@ impl KmsProvider for AwsKms {
     // On decrypt failure, the rule is to return WrongMasterKey error in case it is
     // possible that a wrong master key has been used, or other error otherwise.
     async fn decrypt_data_key(&self, data_key: &EncryptedKey) -> Result<Vec<u8>> {
-        self.client
+        let mut request = self
+            .client
             .decrypt()
             .ciphertext_blob(Blob::new(data_key.clone().into_inner()))
-            .key_id(self.current_key_id.deref().clone())
+            .key_id(self.current_key_id.deref().clone());
+        for (key, value) in &self.encryption_context {
+            request = request.encryption_context(key.as_str(), value.as_str());
+        }
+        request
             .send()
             .await
             .map_err(classify_decrypt_error)
@@ -100,10 +107,15 @@ impl KmsProvider for AwsKms {
     }
 
     async fn generate_data_key(&self) -> Result<DataKeyPair> {
-        self.client
+        let mut request = self
+            .client
             .generate_data_key()
             .key_id(self.current_key_id.deref().clone())
-            .key_spec(AWS_KMS_DATA_KEY_SPEC)
+            .key_spec(AWS_KMS_DATA_KEY_SPEC);
+        for (key, value) in &self.encryption_context {
+            request = request.encryption_context(key.as_str(), value.as_str());
+        }
+        request
             .send()
             .await
             .map_err(classify_generate_data_key_error)
@@ -121,13 +133,13 @@ impl KmsProvider for AwsKms {
 fn classify_generate_data_key_error(err: SdkError<GenerateDataKeyError>) -> Error {
     if let SdkError::ServiceError(service_err) = &err {
         match &service_err.err() {
-            GenerateDataKeyError::NotFoundException(_) => Error::ApiNotFound(err.into()),
+            GenerateDataKeyError::NotFoundException(_) => Error::ApiNotFound(verbose(err)),
             GenerateDataKeyError::InvalidKeyUsageException(_) => {
-                Error::KmsError(KmsError::Other(err.into()))
+                Error::KmsError(KmsError::Other(verbose(err)))
             }
-            GenerateDataKeyError::DependencyTimeoutException(_) => Error::ApiTimeout(err.into()),
-            GenerateDataKeyError::KmsInternalException(_) => Error::ApiInternal(err.into()),
-            _ => Error::KmsError(KmsError::Other(err.into())),
+            GenerateDataKeyError::DependencyTimeoutException(_) => Error::ApiTimeout(verbose(err)),
+            GenerateDataKeyError::KmsInternalException(_) => Error::ApiInternal(verbose(err)),
+            _ => Error::KmsError(KmsError::Other(verbose(err))),
         }
     } else {
         classify_error(err)
@@ -138,11 +150,11 @@ fn classify_decrypt_error(err: SdkError<DecryptError>) -> Error {
     if let SdkError::ServiceError(service_err) = &err {
         match &service_err.err() {
             DecryptError::IncorrectKeyException(_) | DecryptError::NotFoundException(_) => {
-                Error::KmsError(KmsError::WrongMasterKey(err.into()))
+                Error::KmsError(KmsError::WrongMasterKey(verbose(err)))
             }
-            DecryptError::DependencyTimeoutException(_) => Error::ApiTimeout(err.into()),
-            DecryptError::KmsInternalException(_) => Error::ApiInternal(err.into()),
-            _ => Error::KmsError(KmsError::Other(err.into())),
+            DecryptError::DependencyTimeoutException(_) => Error::ApiTimeout(verbose(err)),
+            DecryptError::KmsInternalException(_) => Error::ApiInternal(verbose(err)),
+            _ => Error::KmsError(KmsError::Other(verbose(err))),
         }
     } else {
         classify_error(err)
@@ -157,14 +169,42 @@ fn classify_error<E: std::error::Error + Send + Sync + 'static>(err: SdkError<E>
                 .and_then(|connector_err| std::error::Error::source(connector_err))
                 .filter(|src_err| src_err.is::<CredentialsError>());
             if maybe_credentials_err.is_some() {
-                Error::ApiAuthentication(err.into())
+                Error::ApiAuthentication(verbose(err))
             } else {
-                Error::ApiTimeout(err.into())
+                Error::ApiTimeout(verbose(err))
             }
         }
-        e if is_retryable(e) => Error::ApiInternal(err.into()),
-        _ => Error::KmsError(KmsError::Other(err.into())),
+        e if is_retryable(e) => Error::ApiInternal(verbose(err)),
+        _ => Error::KmsError(KmsError::Other(verbose(err))),
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{report}")]
+pub struct VerboseSdkError {
+    report: String,
+
+    #[source]
+    source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+impl VerboseSdkError {
+    pub fn new<E>(err: E) -> Self
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        Self {
+            report: aws_sdk_kms::error::DisplayErrorContext(&err).to_string(),
+            source: Box::new(err),
+        }
+    }
+}
+
+fn verbose<E>(err: SdkError<E>) -> aws_sdk_kms::error::BoxError
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    Box::new(VerboseSdkError::new(err))
 }
 
 struct KmsClientDebug {
@@ -202,6 +242,7 @@ mod tests {
                 region: "cn-north-1".to_string(),
                 endpoint: String::new(),
             },
+            encryption_context: BTreeMap::new(),
         };
 
         let resp = format!(
@@ -277,6 +318,7 @@ mod tests {
                 region: "cn-north-1".to_string(),
                 endpoint: String::new(),
             },
+            encryption_context: BTreeMap::new(),
         };
 
         let enc_key = EncryptedKey::new(b"invalid".to_vec()).unwrap();
@@ -321,8 +363,84 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(FALSE)]
-    // FIXME: enable this (or move this to an integration test)
+    async fn test_aws_kms_with_encryption_context() {
+        let magic_contents = b"5678" as &[u8];
+        let key_contents = vec![1u8; 32];
+        let mut encryption_context = BTreeMap::new();
+        encryption_context.insert("ExternalId".to_string(), "customer-42".to_string());
+        let config = Config {
+            key_id: KeyId::new("test_key_id".to_string()).unwrap(),
+            vendor: String::new(),
+            location: Location {
+                region: "cn-north-1".to_string(),
+                endpoint: String::new(),
+            },
+            encryption_context,
+        };
+
+        let resp = format!(
+            "{{\"KeyId\": \"test_key_id\", \"Plaintext\": \"{}\", \"CiphertextBlob\": \"{}\" }}",
+            base64::encode(key_contents.clone()),
+            base64::encode(magic_contents)
+        );
+
+        let client = StaticReplayClient::new(vec![ReplayEvent::new(
+            http::Request::builder()
+                .method("POST")
+                .uri(Uri::from_static("https://kms.cn-north-1.amazonaws.com.cn/"))
+                .body(SdkBody::from(
+                    "{\"KeyId\":\"test_key_id\",\"EncryptionContext\":{\"ExternalId\":\"customer-42\"},\"KeySpec\":\"AES_256\"}",
+                ))
+                .unwrap(),
+            http::Response::builder()
+                .status(200)
+                .body(SdkBody::from(resp))
+                .unwrap(),
+        )]);
+
+        let creds = Credentials::from_keys("abc", "xyz", None);
+        let aws_kms =
+            AwsKms::new_with_creds_client(config.clone(), client.clone(), creds.clone()).unwrap();
+
+        let data_key = aws_kms.generate_data_key().await.unwrap();
+        assert_eq!(
+            data_key.encrypted,
+            EncryptedKey::new(magic_contents.to_vec()).unwrap()
+        );
+        assert_eq!(*data_key.plaintext, key_contents);
+
+        client.assert_requests_match(&[]);
+
+        let req = format!(
+            "{{\"CiphertextBlob\":\"{}\",\"EncryptionContext\":{{\"ExternalId\":\"customer-42\"}},\"KeyId\":\"test_key_id\"}}",
+            base64::encode(data_key.encrypted.clone().into_inner())
+        );
+
+        let resp = format!(
+            "{{\"KeyId\": \"test_key_id\", \"Plaintext\": \"{}\", \"EncryptionAlgorithm\": \"SYMMETRIC_DEFAULT\" }}",
+            base64::encode(key_contents.clone()),
+        );
+
+        let client = StaticReplayClient::new(vec![ReplayEvent::new(
+            http::Request::builder()
+                .uri(Uri::from_static("https://kms.cn-north-1.amazonaws.com.cn/"))
+                .body(SdkBody::from(req))
+                .unwrap(),
+            http::Response::builder()
+                .status(200)
+                .body(SdkBody::from(resp))
+                .unwrap(),
+        )]);
+
+        let aws_kms = AwsKms::new_with_creds_client(config, client.clone(), creds).unwrap();
+        let plaintext = aws_kms.decrypt_data_key(&data_key.encrypted).await.unwrap();
+        assert_eq!(plaintext, key_contents);
+
+        client.assert_requests_match(&[]);
+    }
+
+    #[tokio::test]
+    #[ignore = "FIXME: enable this (or move this to an integration test)"]
     async fn test_aws_kms_localstack() {
         let config = Config {
             key_id: KeyId::new("cbf4ef24-982d-4fd3-a75b-b95aaec84860".to_string()).unwrap(),
@@ -331,8 +449,7 @@ mod tests {
                 region: "us-east-1".to_string(),
                 endpoint: "http://localhost:4566".to_string(),
             },
-            azure: None,
-            gcp: None,
+            encryption_context: BTreeMap::new(),
         };
 
         let creds =

@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{cmp::Ordering, convert::TryFrom, mem, ops::Deref};
 
@@ -6,7 +7,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
 use cloud_encryption::EncryptionKey;
 use farmhash;
-use txn_types::Lock;
+use txn_types::decode_lock_max_ts;
 use xorf::BinaryFuse8;
 
 use super::super::table::Value;
@@ -321,17 +322,28 @@ impl Builder {
                 if self.max_ts < val.version {
                     self.max_ts = val.version;
                 }
+                // Only count tombstones of the latest (main-region) version of a
+                // key. Old-version entries go into `old_builder` and are tracked
+                // separately by `old_entries`; counting their tombstones here
+                // would make `tombs` inconsistent with `entries` (which only
+                // covers the main region) and skew the tombstone-ratio used to
+                // trigger major compaction. See issue #5409.
+                if val.value_len() == 0 {
+                    self.tombs += 1;
+                }
             }
         }
-        if self.is_lock_cf {
-            if let Some(ts) = Lock::parse_ts(val.get_value()) {
+        if self.is_lock_cf && !val.get_value().is_empty() {
+            // Lock-CF files in generic engine tests may contain arbitrary bytes
+            // rather than MVCC lock encodings. Preserve the historical
+            // parse_ts-based behavior here: ignore malformed lock payloads when
+            // collecting the optional max_lock_ts SST property.
+            if let Ok(Some(ts)) = decode_lock_max_ts(val.get_value()) {
+                let ts = ts.into_inner();
                 if self.max_lock_ts < ts {
                     self.max_lock_ts = ts;
                 }
             }
-        }
-        if val.value_len() == 0 {
-            self.tombs += 1;
         }
         Ok(())
     }
@@ -351,6 +363,7 @@ impl Builder {
         block_builder: &BlockBuilder,
         data_buf: &mut Vec<u8>,
     ) {
+        let timer = tikv_util::time::Instant::now_coarse();
         for (i, addr) in block_builder.block_addrs.iter().enumerate() {
             let start = addr.curr_off as usize;
             let end = if i + 1 < block_builder.block_addrs.len() {
@@ -360,6 +373,11 @@ impl Builder {
             };
             let data = &block_builder.buf[start..end];
             encryption_key.encrypt(data, addr.origin_fid, addr.curr_off + base_off, data_buf);
+        }
+        if !encryption_key.is_noop() {
+            crate::metrics::ENGINE_SST_CRYPT_DURATION_STATIC
+                .encrypt_data_blocks
+                .observe(timer.saturating_elapsed().as_secs_f64());
         }
     }
 
@@ -953,8 +971,13 @@ pub(crate) fn key_diff_idx(k1: &[u8], k2: &[u8]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use txn_types::{Lock, LockType, SharedLocks, TimeStamp};
+
     use super::*;
-    use crate::table::BIT_BLOB_REF;
+    use crate::table::{
+        BIT_BLOB_REF,
+        sstable::{BlockCache, BlockCacheType, SsTable},
+    };
 
     #[test]
     fn test_entry_slice() {
@@ -1428,6 +1451,48 @@ mod tests {
     }
 
     #[test]
+    fn test_builder_tombs_count_main_region_only() {
+        // A tombstone in the latest (main-region) version of a key is counted,
+        // but a tombstone that is only an old version of a key is not. This
+        // keeps `tombs` consistent with `entries` (which only covers the main
+        // region). See issue #5409.
+
+        // Case 1: latest version is a tombstone -> counted.
+        let mut builder = create_test_builder();
+        let raw_key = b"key1".to_vec();
+        let key = InnerKey::from_inner_buf(&raw_key);
+        // Higher version is added first (descending order within a key).
+        let tomb = Value::new_tombstone(100);
+        builder.add(key, &tomb, None).unwrap();
+        assert_eq!(builder.tombs, 1);
+        assert_eq!(builder.old_entries, 0);
+
+        // Case 2: latest version has a value, old version is a tombstone ->
+        // only the old version is a tombstone, so it must NOT be counted.
+        let mut builder = create_test_builder();
+        let raw_key = b"key1".to_vec();
+        let key = InnerKey::from_inner_buf(&raw_key);
+        let latest = create_test_value(100, b"value");
+        builder.add(key, &latest, None).unwrap();
+        let old_tomb = Value::new_tombstone(50);
+        builder.add(key, &old_tomb, None).unwrap();
+        assert_eq!(builder.old_entries, 1);
+        assert_eq!(builder.tombs, 0);
+
+        let mut buf = Vec::with_capacity(builder.estimated_size());
+        builder.finish(0, &mut buf).unwrap();
+        let table = SsTable::new(
+            std::sync::Arc::new(crate::table::file::InMemFile::new(123, buf.into())),
+            BlockCache::new(BlockCacheType::None, 0, 4096),
+            None,
+        )
+        .unwrap();
+        assert_eq!(table.entries, 1);
+        assert_eq!(table.old_entries, 1);
+        assert_eq!(table.tombs, 0);
+    }
+
+    #[test]
     fn test_builder_is_empty() {
         let builder = Builder::new(
             123,                  // sst_fid
@@ -1488,6 +1553,47 @@ mod tests {
 
         assert_eq!(result.smallest, b"key1");
         assert_eq!(result.biggest, b"key3");
+    }
+
+    #[test]
+    fn test_lock_cf_max_lock_ts_ignores_invalid_lock_bytes() {
+        let mut builder = create_test_builder();
+        builder.set_is_lock_cf();
+        let value = Value::new_with_meta_version(0, 1, 0, b"not-a-lock");
+        builder
+            .add(InnerKey::from_inner_buf(b"key"), &value, None)
+            .unwrap();
+
+        assert_eq!(builder.max_lock_ts, 0);
+    }
+
+    #[test]
+    fn test_lock_cf_max_lock_ts_counts_shared_lock_holders() {
+        let mut shared_locks = SharedLocks::new();
+        for ts in [20_u64, 40, 30] {
+            shared_locks
+                .insert_lock(Lock::new(
+                    LockType::Lock,
+                    format!("pk-{ts}").into_bytes(),
+                    ts.into(),
+                    100,
+                    None,
+                    TimeStamp::zero(),
+                    0,
+                    TimeStamp::zero(),
+                ))
+                .unwrap();
+        }
+
+        let mut builder = create_test_builder();
+        builder.set_is_lock_cf();
+        let shared_lock_bytes = shared_locks.to_bytes();
+        let value = Value::new_with_meta_version(0, 1, 0, &shared_lock_bytes);
+        builder
+            .add(InnerKey::from_inner_buf(b"key"), &value, None)
+            .unwrap();
+
+        assert_eq!(builder.max_lock_ts, 40);
     }
 
     #[test]

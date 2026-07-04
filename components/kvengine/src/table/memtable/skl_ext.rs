@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2024 PingCAP, Inc.
 
 use std::{intrinsics::likely, iter::Iterator as StdIterator, ops::Deref};
 
@@ -59,6 +59,10 @@ impl SkipListExt {
     #[inline]
     pub fn txn_files_size(&self) -> usize {
         self.txn_files.iter().map(|t| t.size()).sum()
+    }
+
+    pub fn skip_list_entries(&self) -> usize {
+        self.skl.entries()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -215,7 +219,7 @@ mod tests {
     use crate::{
         GLOBAL_SHARD_END_KEY, UserMeta, WRITE_CF,
         table::{
-            InnerKey,
+            InnerKey, PessimisticAction, TXN_FILE_FORMAT_V2,
             file::InMemFile,
             memtable::{SkipList, WriteBatch, skl_ext::SkipListExt},
             sstable::BlockCache,
@@ -253,11 +257,16 @@ mod tests {
     }
 
     fn build_txn_file_chunk_data(chunk_id: u64, keys: Vec<usize>, kb: &KeyBuilder) -> Bytes {
-        let mut batch_builder = TxnChunkBuilder::new(chunk_id, 64, None);
+        let mut batch_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
         for i in keys {
             let key = kb.i_to_key(i);
             let val = new_val(i);
-            batch_builder.add_entry(InnerKey::from_outer_key(&key), OP_PUT, val.as_bytes());
+            batch_builder.add_entry(
+                InnerKey::from_outer_key(&key),
+                OP_PUT,
+                PessimisticAction::SkipCheck,
+                val.as_bytes(),
+            );
         }
         let mut data_buf = vec![];
         batch_builder.finish(&mut data_buf);

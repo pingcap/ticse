@@ -1,10 +1,10 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 //! Useful functions for custom test framework.
 //!
 //! See https://doc.rust-lang.org/unstable-book/language-features/custom-test-frameworks.html.
 
-use std::{cell::RefCell, env};
+use std::{cell::RefCell, env, io::Write};
 
 use crate::test::*;
 
@@ -47,6 +47,8 @@ impl<H: TestHook> Drop for CaseLifeWatcher<H> {
     fn drop(&mut self) {
         self.hook.teardown();
         debug!("case end"; "name" => &self.name);
+        // Best effort to ensure logs are flushed before the test case exits.
+        let _ = std::io::stderr().flush();
     }
 }
 

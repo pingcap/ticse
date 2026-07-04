@@ -1,5 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Copyright 2026 PingCAP, Inc.
 /// A mock Engine implementation for kvengine.
 ///
 /// NOTE: we put this implementation here instead of under "tikv_kv" module
@@ -20,7 +19,9 @@ use futures::{
     channel::{mpsc, oneshot},
     stream,
 };
-use kvengine::test_engine::{ApplyTask, new_test_engine_api_v2};
+use kvengine::test_engine::{
+    ApplyTask, TestEngine, new_test_engine_api_v2, new_test_engine_default_options,
+};
 use kvproto::kvrpcpb::Context;
 use rfstore::store::{Applier, ApplyContext, CustomRaftLog, RegionSnapshot};
 use tikv_kv::{
@@ -31,6 +32,7 @@ use tikv_util::{
     box_err, box_try,
     worker::{Runnable, Scheduler, Worker},
 };
+use trace_event::types::TraceContext;
 use txn_types::Key;
 
 use crate::modifies_to_requests;
@@ -65,7 +67,7 @@ struct TestApplier {
 impl TestApplier {
     fn new(engine: kvengine::Engine) -> Self {
         let applier = Applier::new_for_test();
-        let apply_ctx = ApplyContext::new(engine, None, None);
+        let apply_ctx = ApplyContext::new(engine, None, None, None);
         Self { applier, apply_ctx }
     }
 
@@ -74,7 +76,12 @@ impl TestApplier {
         self.apply_ctx.exec_log_index += 1;
         let custom_log = CustomRaftLog::new_from_data(req.get_data());
         self.applier
-            .exec_custom_log(&mut self.apply_ctx, &custom_log, None)
+            .exec_custom_log(
+                &mut self.apply_ctx,
+                TraceContext::default(),
+                &custom_log,
+                None,
+            )
             .unwrap();
     }
 }
@@ -113,11 +120,21 @@ pub struct TestKvEngine {
 struct EngineExtras {
     _sender: tikv_util::mpsc::Sender<ApplyTask>,
     worker: Worker,
+    test_engine: Option<TestEngine>,
 }
 
 impl TestKvEngine {
     pub fn new() -> EngineResult<Self> {
-        let (engine, sender) = new_test_engine_api_v2();
+        Self::from_test_engine(new_test_engine_api_v2())
+    }
+
+    pub fn new_default_api_v2() -> EngineResult<Self> {
+        Self::from_test_engine(new_test_engine_default_options(true))
+    }
+
+    fn from_test_engine(
+        (engine, sender): (TestEngine, tikv_util::mpsc::Sender<ApplyTask>),
+    ) -> EngineResult<Self> {
         let worker = Worker::new("engine-test-kvengine");
         let applier = Arc::new(Mutex::new(TestApplier::new(engine.clone())));
         let runner = Runner {
@@ -125,12 +142,14 @@ impl TestKvEngine {
             applier: applier.clone(),
         };
         let sched = worker.start("engine-test-kvengine", runner);
+        let kv_engine = engine.engine.clone();
         let extras = Arc::new(Mutex::new(EngineExtras {
             _sender: sender,
             worker,
+            test_engine: Some(engine),
         }));
         Ok(Self {
-            engine: engine.engine.clone(),
+            engine: kv_engine,
             applier,
             sched,
             extras,
@@ -138,8 +157,9 @@ impl TestKvEngine {
     }
 
     pub fn stop(&self) {
-        self.extras.lock().unwrap().worker.stop();
-        self.engine.close();
+        let mut extras = self.extras.lock().unwrap();
+        extras.worker.stop();
+        let _ = extras.test_engine.take();
     }
 }
 

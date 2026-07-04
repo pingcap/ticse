@@ -1,4 +1,4 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ use crate::{
     ia::types::FileSegmentIdent,
     table::{
         Error, Result,
-        columnar::{Block, ColumnBuffer, ColumnarReader},
+        columnar::{Block, ColumnBuffer, ColumnarReader, ColumnarRuntimeStats},
         schema_file::{Schema, SchemaBuf},
     },
 };
@@ -247,5 +247,9 @@ impl ColumnarReader for VectorDistanceProjector {
 
     fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
         self.inner.get_remote_segments()
+    }
+
+    fn runtime_stats(&self) -> ColumnarRuntimeStats {
+        self.inner.runtime_stats()
     }
 }

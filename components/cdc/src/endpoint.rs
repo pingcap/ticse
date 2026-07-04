@@ -1,4 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     cmp::{Ord, Ordering as CmpOrdering, PartialOrd, Reverse},
@@ -1282,8 +1283,8 @@ pub mod tests {
     use raftstore::store::fsm::ChangeObserver;
     use rfstore::{
         errors::{Error as RfStoreError, Result as RaftStoreResult},
-        router::{CdcRaftRouter, RaftRouter},
-        store::{PeerMsg, ReadDelegate, StoreMeta, StoreMsg},
+        router::{CdcRaftRouter, RaftRouter, RaftRouterReceiver},
+        store::{ReadDelegate, StoreMeta, StoreMsg},
     };
     use test_pd_client::TestPdClient;
     use tikv::server::DEFAULT_CLUSTER_ID;
@@ -1356,7 +1357,7 @@ pub mod tests {
         endpoint: Endpoint<MockCdcRaftRouter, StoreMeta>,
         cdc_handle: MockCdcRaftRouter,
         task_rx: ReceiverWrapper<Task>,
-        raft_rx: tikv_util::mpsc::Receiver<(u64, Box<PeerMsg>)>,
+        raft_rx: RaftRouterReceiver,
         #[allow(dead_code)]
         store_rx: tikv_util::mpsc::Receiver<StoreMsg>,
         leader_resolver: Option<LeadershipResolver>,
@@ -1405,7 +1406,7 @@ pub mod tests {
         causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
     ) -> TestEndpointSuite {
         let (task_sched, task_rx) = dummy_scheduler();
-        let (raft_tx, raft_rx) = tikv_util::mpsc::unbounded();
+        let (raft_tx, raft_rx) = rfstore::raft_router_peer_channel(0);
         let (store_tx, store_rx) = tikv_util::mpsc::unbounded();
         let raft_router = RaftRouter::new(raft_tx, store_tx);
         let cdc_handle = MockCdcRaftRouter::new(raft_router.clone());

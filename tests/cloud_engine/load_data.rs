@@ -1,10 +1,9 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::{collections::HashMap, fs, sync::Arc, time::Duration};
 
 use api_version::ApiV2;
 use bytes::Bytes;
-use cloud_encryption::KeyspaceEncryptionConfig;
 use futures::executor::block_on;
 use http::StatusCode;
 use hyper::{Body, Client, Request};
@@ -19,6 +18,7 @@ use load_data::task::{LoadDataConfig, LoadDataContext};
 use log_wrappers::hex;
 use pd_client::PdClient;
 use protobuf::Message;
+use rstest::rstest;
 use test_cloud_server::{
     ServerCluster,
     client::RequestOptions,
@@ -28,9 +28,9 @@ use test_cloud_server::{
 };
 use tidb_query_datatype::codec::table;
 use tikv::config::TikvConfig;
-use tikv_util::{codec::bytes::encode_bytes, info};
+use tikv_util::{AsyncSafeRuntime, codec::bytes::encode_bytes, info};
 
-use crate::alloc_node_id_vec;
+use crate::{TestEncryptionMode, alloc_node_id_vec};
 
 const KEYSPACE_ID: u32 = 123;
 const DATA_COUNT: usize = 2000;
@@ -39,8 +39,10 @@ const DATA_BATCH_SIZE: usize = 10;
 const COMPRESSION_TYPE: u8 = ZSTD_COMPRESSION;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[test]
-fn test_load_data() {
+#[rstest]
+#[case(TestEncryptionMode::Legacy)]
+#[case(TestEncryptionMode::Metadata)]
+fn test_load_data(#[case] encryption_mode: TestEncryptionMode) {
     test_util::init_log_for_test();
     let base_dir = tempfile::Builder::new()
         .prefix("test_load_data")
@@ -61,21 +63,23 @@ fn test_load_data() {
         ..Default::default()
     };
 
-    let runtime = Arc::new(
+    let runtime = Arc::new(AsyncSafeRuntime::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .thread_name("load_data_worker")
             .enable_all()
             .build()
             .unwrap(),
-    );
+    ));
     let node_ids = alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_conf.clone();
     });
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
-    match pd_client.set_keyspace_encryption(KEYSPACE_ID, KeyspaceEncryptionConfig { enabled: true })
+
+    match pd_client
+        .set_keyspace_encryption(KEYSPACE_ID, encryption_mode.keyspace_encryption_config())
     {
         Ok(_) => {}
         Err(err) if pd_client::grpc_error_is_unimplemented(&err) => {
@@ -102,6 +106,7 @@ fn test_load_data() {
         enable_checkpoint: false,
         rg_config: None,
         checksum_type: ChecksumType::Crc32,
+        ..Default::default()
     };
 
     let dfs = kvengine::dfs::new_dfs_from_config(dfs_conf);
@@ -114,8 +119,11 @@ fn test_load_data() {
         dir: load_data_dir,
         dfs,
         pd: pd_client,
-        runtime,
+        runtime: runtime.clone(),
         master_key,
+        encryption_key_manager: cluster
+            .get_kvengine(node_ids[0])
+            .get_encryption_key_manager(),
     };
 
     // write table 1 and table 11, then trigger major compaction to build L3 file.
@@ -208,7 +216,6 @@ fn test_load_data() {
 
 #[test]
 fn test_ingest_files_key_not_in_region() {
-    test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(1);
     let mut cluster = ServerCluster::new(node_ids, |_, _conf: &mut TikvConfig| {});
     cluster.wait_region_replicated(&[], 1);

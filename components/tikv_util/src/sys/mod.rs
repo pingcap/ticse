@@ -1,4 +1,5 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 #[cfg(target_os = "linux")]
 mod cgroup;
@@ -6,18 +7,21 @@ pub mod cpu_time;
 pub mod disk;
 pub mod inspector;
 pub mod ioload;
+#[cfg(any(test, feature = "testexport"))]
+pub mod process;
 pub mod thread;
 
 // re-export some traits for ease of use
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use fail::fail_point;
 #[cfg(target_os = "linux")]
 use lazy_static::lazy_static;
 #[cfg(target_os = "linux")]
-use mnt::get_mount;
+use mountinfo::MountInfo;
 use sysinfo::RefreshKind;
 pub use sysinfo::{CpuExt, DiskExt, NetworkExt, ProcessExt, SystemExt};
 
@@ -174,11 +178,16 @@ pub fn register_memory_usage_throttling_level(mark: u64) {
     MEMORY_USAGE_THROTTLING_LEVEL.store(mark, Ordering::Release);
 }
 
+/// Returns the currently registered throttling level.
+pub fn memory_usage_throttling_level() -> u64 {
+    MEMORY_USAGE_THROTTLING_LEVEL.load(Ordering::Acquire)
+}
+
 /// Returns the memory usage over the throttling level and the throttling level.
 pub fn memory_usage_over_throttling_level()
 -> Option<(u64 /* overshoot */, u64 /* throttling level */)> {
     let usage = get_global_memory_usage();
-    let throttling_level = MEMORY_USAGE_THROTTLING_LEVEL.load(Ordering::Acquire);
+    let throttling_level = memory_usage_throttling_level();
     if usage <= throttling_level {
         None
     } else {
@@ -221,36 +230,61 @@ pub fn cache_line_size(level: usize) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn path_in_diff_mount_point(path1: &str, path2: &str) -> bool {
-    if path1.is_empty() || path2.is_empty() {
+pub fn path_in_diff_mount_point(path1: impl AsRef<Path>, path2: impl AsRef<Path>) -> bool {
+    let (path1, path2) = (path1.as_ref(), path2.as_ref());
+    let empty_path = |path: &Path| path.to_str().is_some_and(|path| path.is_empty());
+    if empty_path(path1) || empty_path(path2) {
         return false;
     }
-    let path1 = PathBuf::from(path1);
-    let path2 = PathBuf::from(path2);
-    match (get_mount(&path1), get_mount(&path2)) {
-        (Err(e1), _) => {
-            warn!("Get mount point error for path {}, {}", path1.display(), e1);
-            false
+
+    let mounts = match MountInfo::new() {
+        Ok(mounts) => mounts,
+        Err(error) => {
+            warn!("Get mount info error, {}", error);
+            return false;
         }
-        (_, Err(e2)) => {
-            warn!("Get mount point error for path {}, {}", path2.display(), e2);
-            false
-        }
-        (Ok(None), _) => {
+    };
+
+    match (
+        get_path_mount_point(&mounts, path1),
+        get_path_mount_point(&mounts, path2),
+    ) {
+        (None, _) => {
             warn!("No mount point for {}", path1.display());
             false
         }
-        (_, Ok(None)) => {
+        (_, None) => {
             warn!("No mount point for {}", path2.display());
             false
         }
-        (Ok(Some(mount1)), Ok(Some(mount2))) => mount1 != mount2,
+        (Some(mount1), Some(mount2)) => mount1 != mount2,
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn path_in_diff_mount_point(_path1: &str, _path2: &str) -> bool {
+pub fn path_in_diff_mount_point(_path1: impl AsRef<Path>, _path2: impl AsRef<Path>) -> bool {
     false
+}
+
+#[cfg(target_os = "linux")]
+fn get_path_mount_point<'a>(mounts: &'a MountInfo, path: &Path) -> Option<&'a Path> {
+    find_mount_point(
+        mounts
+            .mounting_points
+            .iter()
+            .map(|mount| mount.path.as_path()),
+        path,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn find_mount_point<'a>(
+    mount_points: impl Iterator<Item = &'a Path>,
+    path: &Path,
+) -> Option<&'a Path> {
+    mount_points
+        .filter(|mount_point| path.starts_with(mount_point))
+        .max_by_key(|mount_point| mount_point.as_os_str().len())
 }
 
 pub fn set_memory_usage_for_test(usage: u64) {
@@ -259,6 +293,8 @@ pub fn set_memory_usage_for_test(usage: u64) {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     #[test]
@@ -278,5 +314,43 @@ mod tests {
         let (normal_path1, normal_path2) = ("/", "/");
         let result = path_in_diff_mount_point(normal_path1, normal_path2);
         assert_eq!(result, false);
+    }
+
+    #[test]
+    fn test_find_mount_point_prefers_longest_matching_mount() {
+        let mount_points = [
+            PathBuf::from("/"),
+            PathBuf::from("/var"),
+            PathBuf::from("/var/lib"),
+            PathBuf::from("/var/lib/tikv"),
+        ];
+
+        let mount_point = find_mount_point(
+            mount_points.iter().map(PathBuf::as_path),
+            Path::new("/var/lib/tikv/data"),
+        );
+        assert_eq!(mount_point, Some(Path::new("/var/lib/tikv")));
+    }
+
+    #[test]
+    fn test_find_mount_point_uses_component_boundaries() {
+        let mount_points = [PathBuf::from("/"), PathBuf::from("/data2")];
+
+        let mount_point = find_mount_point(
+            mount_points.iter().map(PathBuf::as_path),
+            Path::new("/data21/log"),
+        );
+        assert_eq!(mount_point, Some(Path::new("/")));
+    }
+
+    #[test]
+    fn test_find_mount_point_keeps_relative_paths_unmatched() {
+        let mount_points = [PathBuf::from("/"), PathBuf::from("/var")];
+
+        let mount_point = find_mount_point(
+            mount_points.iter().map(PathBuf::as_path),
+            Path::new("relative/path"),
+        );
+        assert_eq!(mount_point, None);
     }
 }

@@ -1,5 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Copyright 2025 PingCAP, Inc.
 //! Utilities for handling TiDB (not SST) table IDs.
 
 use std::{
@@ -136,28 +135,22 @@ pub fn get_table_id_from_ingest_files(ingest_files: &kvenginepb::IngestFiles) ->
     for tbl in ingest_files.get_l0_creates() {
         let smallest = tbl.get_smallest();
         if let Ok(table_id) = decode_table_id(smallest) {
-            if unique_table_id.is_none() {
-                unique_table_id = Some(table_id);
-            } else {
-                debug_assert_eq!(
-                    table_id,
-                    unique_table_id.unwrap(),
-                    "table id should be same"
-                );
+            match unique_table_id {
+                None => unique_table_id = Some(table_id),
+                Some(unique_table_id) => {
+                    debug_assert_eq!(table_id, unique_table_id, "table id should be same");
+                }
             }
         }
     }
     for tbl in ingest_files.get_table_creates() {
         let smallest = tbl.get_smallest();
         if let Ok(table_id) = decode_table_id(smallest) {
-            if unique_table_id.is_none() {
-                unique_table_id = Some(table_id);
-            } else {
-                debug_assert_eq!(
-                    table_id,
-                    unique_table_id.unwrap(),
-                    "table id should be same"
-                );
+            match unique_table_id {
+                None => unique_table_id = Some(table_id),
+                Some(unique_table_id) => {
+                    debug_assert_eq!(table_id, unique_table_id, "table id should be same");
+                }
             }
         }
     }

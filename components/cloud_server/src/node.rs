@@ -1,4 +1,5 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     sync::{Arc, Mutex},
@@ -16,11 +17,12 @@ use raftstore::{
     RegionInfoAccessor, coprocessor::dispatcher::CoprocessorHost, store::FlowStatsReporter,
 };
 use resource_control::ResourceController;
-use resource_metering::ResourceTagFactory;
+use resource_metering::{CollectorRegHandle, ResourceTagFactory};
 use rfstore::{
     RaftRouter,
     store::{
-        self, Engines, PdTask, RaftBatchSystem, Transport, initial_region, store_fsm::StoreMeta,
+        self, Engines, PdTask, RaftBatchSystem, Transport, TxnFileLockResolveScheduler,
+        initial_region, store_fsm::StoreMeta,
     },
 };
 use tikv::{
@@ -170,12 +172,14 @@ impl Node {
         trans: Box<dyn Transport>,
         trans_idle: Box<dyn Transport>,
         pd_worker: LazyWorker<PdTask>,
+        txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
         store_meta: Arc<Mutex<StoreMeta>>,
         coprocessor_host: CoprocessorHost,
         importer: Arc<SstImporter>,
         concurrency_manager: ConcurrencyManager,
         resource_controller: ResourceController,
         health_controller: HealthController,
+        collector_reg_handle: CollectorRegHandle,
     ) -> Result<()> {
         let store_id = self.id();
         if let Some(first_region) = self.check_or_prepare_bootstrap_cluster(&engines, store_id)? {
@@ -203,12 +207,14 @@ impl Node {
             trans,
             trans_idle,
             pd_worker,
+            txn_file_lock_resolve_scheduler,
             store_meta,
             coprocessor_host,
             importer,
             concurrency_manager,
             resource_controller,
             health_controller,
+            collector_reg_handle,
         )?;
 
         Ok(())
@@ -296,7 +302,7 @@ impl Node {
         );
 
         let region = initial_region(store_id, region_id, peer_id);
-        store::prepare_bootstrap_cluster(engines, &region)?;
+        store::prepare_bootstrap_cluster(engines, &region, peer_id)?;
         Ok(region)
     }
 
@@ -378,12 +384,14 @@ impl Node {
         trans: Box<dyn Transport>,
         trans_idle: Box<dyn Transport>,
         pd_worker: LazyWorker<PdTask>,
+        txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
         store_meta: Arc<Mutex<StoreMeta>>,
         coprocessor_host: CoprocessorHost,
         importer: Arc<SstImporter>,
         concurrency_manager: ConcurrencyManager,
         resource_controller: ResourceController,
         health_controller: HealthController,
+        collector_reg_handle: CollectorRegHandle,
     ) -> Result<()> {
         let store_id = store_meta.lock().unwrap().store_id.unwrap();
         info!("start raft store thread"; "store_id" => store_id);
@@ -402,6 +410,7 @@ impl Node {
             trans_idle,
             pd_client,
             pd_worker,
+            txn_file_lock_resolve_scheduler,
             self.bg_worker.clone(),
             store_meta,
             coprocessor_host,
@@ -409,6 +418,7 @@ impl Node {
             health_controller,
             concurrency_manager,
             resource_controller,
+            collector_reg_handle,
         )?;
         Ok(())
     }

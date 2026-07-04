@@ -1,4 +1,5 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use mur3::murmurhash3_x64_128;
 
@@ -144,11 +145,7 @@ mod tests {
                 datum::encode_value(&mut EvalContext::default(), from_ref(&Datum::U64(*val)))
                     .unwrap();
             let estimate = c.query(&bytes);
-            let err = if *num > estimate {
-                *num - estimate
-            } else {
-                estimate - *num
-            };
+            let err = (*num).abs_diff(estimate);
             total += u64::from(err)
         }
         total / map.len() as u64

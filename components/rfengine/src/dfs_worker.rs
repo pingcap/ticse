@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::{
     collections::VecDeque,
@@ -31,7 +31,7 @@ use tokio::task::JoinHandle;
 
 use crate::{
     Error, MAX_EPOCH_BACKWARD, NotifyOnDrop, Result, WalChunkMeta,
-    compact_worker::CompactTask,
+    bg_service_worker::CompactTask,
     compress_lz4, decompress_lz4, decompress_lz4_to_buffer,
     engine::get_delayed_to_epoch_id,
     find_latest_snapshot, get_integral_wal_chunks, get_lz4_decompressed_size,
@@ -806,7 +806,7 @@ impl ObjectStorageWorker {
             self.next_chunk(true);
         }
         self.reset(epoch_id + 1);
-        if epoch_id % EPOCH_SNAPSHOT_LEN == 0 {
+        if epoch_id.is_multiple_of(EPOCH_SNAPSHOT_LEN) {
             if !matches!(self.snapshot_state, SnapshotState::Idle) {
                 warn!(
                     "{}: snapshot state is not idle, skip snap epoch {}",
@@ -892,11 +892,10 @@ impl ObjectStorageWorker {
         {
             return true;
         }
-        if let Some(max_dur) = self.config.flush_chunk_interval
-            && !self.buf.is_empty()
-            && self.last_chunk_upload_time.elapsed() > max_dur.0
-        {
-            return true;
+        if let Some(max_dur) = self.config.flush_chunk_interval {
+            if !self.buf.is_empty() && self.last_chunk_upload_time.elapsed() > max_dur.0 {
+                return true;
+            }
         }
         false
     }

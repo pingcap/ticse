@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::collections::HashSet;
 
@@ -261,7 +261,7 @@ async fn test_edge_cases() -> Result<()> {
 
     // Edge Case 1: Empty index pairs list (no indexes to process)
     let opts_empty = ColumnarToFtsL0Opts {
-        columnar_files: &[columnar_file.clone()],
+        columnar_files: std::slice::from_ref(&columnar_file),
         schema_file: schema_file.clone(),
         index_pairs: &[], // Empty index pairs list
         encryption_key: None,

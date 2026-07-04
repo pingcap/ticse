@@ -1,9 +1,12 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2023 PingCAP, Inc.
 
 use std::{
     cmp,
     collections::{HashMap, VecDeque},
+    convert::TryFrom,
     mem,
+    time::Duration,
 };
 
 use kvproto::{
@@ -17,9 +20,8 @@ use tikv_util::{
     codec::number::{MAX_VAR_U64_LEN, NumberEncoder},
     debug, error,
     memory::HeapSize,
-    time::{duration_to_sec, monotonic_raw_now},
+    time::{Timespec, duration_to_sec, monotonic_raw_now},
 };
-use time::Timespec;
 use uuid::Uuid;
 
 use crate::{
@@ -88,7 +90,7 @@ impl ReadIndexRequest {
 
 impl Drop for ReadIndexRequest {
     fn drop(&mut self) {
-        let dur = (monotonic_raw_now() - self.propose_time).to_std().unwrap();
+        let dur = Duration::try_from(monotonic_raw_now() - self.propose_time).unwrap();
         RAFT_READ_INDEX_PENDING_DURATION.observe(duration_to_sec(dur));
     }
 }

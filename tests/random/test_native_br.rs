@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -68,6 +68,7 @@ pub(crate) fn do_restore_keyspace(
         pd_control,
         runtime,
         Some(truncate_ts),
+        None,
         reporter,
         object_cache,
         limiter,

@@ -1,4 +1,5 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2024 PingCAP, Inc.
 
 use std::{
     env, fmt,
@@ -49,13 +50,12 @@ impl CaseTraceLogger {
         }
 
         let tag = tikv_util::get_tag_from_thread_name().map_or_else(|| "".to_owned(), |s| s + " ");
-        let t = time::now();
-        let time_str = time::strftime("%Y/%m/%d %H:%M:%S.%f", &t).unwrap();
+        let time_str = chrono::Local::now().format("%Y/%m/%d %H:%M:%S%.3f");
         write!(
             w,
             "{}{} {}:{}: [{}] {}",
             tag,
-            &time_str[..time_str.len() - 6],
+            time_str,
             record.file().rsplit('/').next().unwrap(),
             record.line(),
             record.level(),

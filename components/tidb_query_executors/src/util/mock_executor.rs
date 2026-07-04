@@ -1,4 +1,5 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     mem,
@@ -37,6 +38,8 @@ pub struct MockExecutor {
     pub intermediate_results: std::vec::IntoIter<Vec<BatchExecuteResult>>,
     pub child: Option<Box<MockExecutor>>,
     pub scanned_range: Option<IntervalRange>,
+    scanned_bytes_per_batch: std::vec::IntoIter<usize>,
+    scanned_bytes: usize,
 }
 
 impl MockExecutor {
@@ -49,6 +52,8 @@ impl MockExecutor {
             intermediate_results: std::vec::IntoIter::default(),
             child: None,
             scanned_range: None,
+            scanned_bytes_per_batch: std::vec::IntoIter::default(),
+            scanned_bytes: 0,
         }
     }
 
@@ -60,11 +65,17 @@ impl MockExecutor {
             intermediate_results: std::vec::IntoIter::default(),
             child: Some(Box::new(child)),
             scanned_range: None,
+            scanned_bytes_per_batch: std::vec::IntoIter::default(),
+            scanned_bytes: 0,
         }
     }
 
     pub fn set_next_intermediate_results(&mut self, results: Vec<BatchExecuteResult>) {
         self.intermediate_results = vec![results].into_iter();
+    }
+
+    pub fn set_scanned_bytes_per_batch(&mut self, bytes_per_batch: Vec<usize>) {
+        self.scanned_bytes_per_batch = bytes_per_batch.into_iter();
     }
 
     pub fn set_extra_common_handle_keys(&mut self, mut keys: Vec<Vec<Vec<u8>>>) {
@@ -119,12 +130,25 @@ impl BatchExecutor for MockExecutor {
     async fn next_batch(&mut self, _scan_rows: usize) -> BatchExecuteResult {
         match &mut self.child {
             Some(child) => child.next_batch(_scan_rows).await,
-            None => self.results.next().unwrap(),
+            None => {
+                if let Some(bytes) = self.scanned_bytes_per_batch.next() {
+                    self.scanned_bytes += bytes;
+                }
+                self.results.next().unwrap()
+            }
         }
     }
 
     fn collect_exec_stats(&mut self, _dest: &mut ExecuteStats) {
         // Do nothing
+    }
+
+    fn peek_scanned_bytes_sum(&self) -> usize {
+        let child_sum = self
+            .child
+            .as_ref()
+            .map_or(0, |child| child.peek_scanned_bytes_sum());
+        self.scanned_bytes + child_sum
     }
 
     fn collect_storage_stats(&mut self, _dest: &mut Self::StorageStats) {
@@ -208,6 +232,10 @@ impl BatchExecutor for MockScanExecutor {
         // Do nothing
     }
 
+    fn peek_scanned_bytes_sum(&self) -> usize {
+        0
+    }
+
     fn collect_storage_stats(&mut self, _dest: &mut Self::StorageStats) {
         // Do nothing
     }
@@ -254,6 +282,10 @@ impl Storage for MockStorage {
     }
 
     fn collect_statistics(&mut self, _dest: &mut Self::Statistics) {
+        unimplemented!()
+    }
+
+    fn scanned_bytes(&self) -> usize {
         unimplemented!()
     }
 }

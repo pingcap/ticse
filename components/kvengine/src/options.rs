@@ -1,10 +1,11 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -18,8 +19,10 @@ use self::config::{
 };
 use crate::{
     config::{
-        DEFAULT_BASE_SIZE, DEFAULT_COMPACTION_REQUEST_VERSION, DEFAULT_COMPACTION_TOMBS_COUNT,
-        DEFAULT_COMPACTION_TOMBS_RATIO,
+        DEFAULT_BASE_SIZE, DEFAULT_COMPACTION_OLD_DATA_RATIO, DEFAULT_COMPACTION_OLD_DATA_SIZE,
+        DEFAULT_COMPACTION_REQUEST_VERSION, DEFAULT_COMPACTION_TOMBS_COUNT,
+        DEFAULT_COMPACTION_TOMBS_RATIO, DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO,
+        DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS, DEFAULT_FILE_GC_COMPACTION_RATIO,
     },
     ia::util::IaConfig,
     table::{
@@ -95,6 +98,26 @@ pub struct Options {
     pub compaction_tombs_ratio: f64,
     /// The number threshold of tombstone entries to trigger compaction.
     pub compaction_tombs_count: u64,
+    /// File-level reclaimable-entries ratio that triggers a file-level GC
+    /// compaction. f64 bits in an atomic so online config can update it.
+    file_gc_compaction_ratio: AtomicU64,
+    /// Skip a file-level GC candidate when its lower-level overlap exceeds this
+    /// multiple of its own size. f64 bits in an atomic so online config can
+    /// update it.
+    file_gc_compaction_max_overlap_ratio: AtomicU64,
+    /// Monotonic-ns time of the last online change to a file-GC knob the
+    /// candidate hint depends on (`0` = never). Leaders recompute their hint
+    /// within a window after this.
+    file_gc_compaction_config_changed_at: AtomicU64,
+    compaction_old_data_ratio_bits: AtomicU64,
+    compaction_old_data_size: AtomicU64,
+    /// Per-node minimum interval (ns) between file-level GC compaction
+    /// triggers. `0` disables the rate limit. Atomic so online config can
+    /// update it.
+    file_gc_compaction_min_interval_ns: AtomicU64,
+    /// Allow the last-level (L3) in-place file-level GC rewrite. Off by default
+    /// for rolling-upgrade safety. Atomic so online config can update it.
+    file_gc_compaction_allow_l3: AtomicBool,
 
     pub flow_control: FlowControlOptions,
 
@@ -151,6 +174,19 @@ impl Default for Options {
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
+            file_gc_compaction_ratio: AtomicU64::new(DEFAULT_FILE_GC_COMPACTION_RATIO.to_bits()),
+            file_gc_compaction_max_overlap_ratio: AtomicU64::new(
+                DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO.to_bits(),
+            ),
+            file_gc_compaction_config_changed_at: AtomicU64::new(0),
+            compaction_old_data_ratio_bits: AtomicU64::new(
+                DEFAULT_COMPACTION_OLD_DATA_RATIO.to_bits(),
+            ),
+            compaction_old_data_size: AtomicU64::new(DEFAULT_COMPACTION_OLD_DATA_SIZE.0),
+            file_gc_compaction_min_interval_ns: AtomicU64::new(
+                Duration::from_secs(DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS).as_nanos() as u64,
+            ),
+            file_gc_compaction_allow_l3: AtomicBool::new(false),
             flow_control: Default::default(),
             txn_file_worker_pool_size: 16,
             ia: Default::default(),
@@ -180,6 +216,73 @@ impl Options {
 
     pub fn set_build_fts_index(&self, switch: bool) -> bool /* previous */ {
         self.build_fts_index.swap(switch, Ordering::Relaxed)
+    }
+
+    pub fn compaction_old_data_ratio(&self) -> f64 {
+        f64::from_bits(self.compaction_old_data_ratio_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn set_compaction_old_data_ratio(&self, ratio: f64) {
+        self.compaction_old_data_ratio_bits
+            .store(ratio.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn compaction_old_data_size(&self) -> u64 {
+        self.compaction_old_data_size.load(Ordering::Relaxed)
+    }
+
+    pub fn set_compaction_old_data_size(&self, size: u64) {
+        self.compaction_old_data_size.store(size, Ordering::Relaxed);
+    }
+
+    pub fn file_gc_compaction_ratio(&self) -> f64 {
+        f64::from_bits(self.file_gc_compaction_ratio.load(Ordering::Relaxed))
+    }
+
+    pub fn set_file_gc_compaction_ratio(&self, ratio: f64) {
+        self.file_gc_compaction_ratio
+            .store(ratio.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn file_gc_compaction_config_changed_at(&self) -> u64 {
+        self.file_gc_compaction_config_changed_at
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn set_file_gc_compaction_config_changed_at(&self, ts: u64) {
+        self.file_gc_compaction_config_changed_at
+            .store(ts, Ordering::Relaxed);
+    }
+
+    pub fn file_gc_compaction_max_overlap_ratio(&self) -> f64 {
+        f64::from_bits(
+            self.file_gc_compaction_max_overlap_ratio
+                .load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn set_file_gc_compaction_max_overlap_ratio(&self, ratio: f64) {
+        self.file_gc_compaction_max_overlap_ratio
+            .store(ratio.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn file_gc_compaction_min_interval_ns(&self) -> u64 {
+        self.file_gc_compaction_min_interval_ns
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn set_file_gc_compaction_min_interval_ns(&self, ns: u64) {
+        self.file_gc_compaction_min_interval_ns
+            .store(ns, Ordering::Relaxed);
+    }
+
+    pub fn file_gc_compaction_allow_l3(&self) -> bool {
+        self.file_gc_compaction_allow_l3.load(Ordering::Relaxed)
+    }
+
+    pub fn set_file_gc_compaction_allow_l3(&self, allow: bool) {
+        self.file_gc_compaction_allow_l3
+            .store(allow, Ordering::Relaxed);
     }
 }
 

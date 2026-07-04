@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 fn link_cpp(tool: &cc::Tool) {
     let stdlib = if tool.is_like_gnu() {
@@ -44,7 +45,7 @@ fn link_sys_lib(lib: &str, tool: &cc::Tool) {
 fn main() {
     println!(
         "cargo:rustc-env=TIKV_BUILD_TIME={}",
-        time::now_utc().strftime("%Y-%m-%d %H:%M:%S").unwrap()
+        chrono::Utc::now().format("%Y-%m-%d %H:%M:%S")
     );
 
     let tool = cc::Build::default().get_compiler();

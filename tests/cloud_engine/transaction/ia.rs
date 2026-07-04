@@ -1,11 +1,12 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
-use std::{assert_matches::assert_matches, convert::TryInto, time::Duration};
+use std::{convert::TryInto, time::Duration};
 
 use bytes::Bytes;
 use futures::{executor::block_on, future::try_join_all};
 use kvengine::ia::util::IaConfig;
 use kvproto::kvrpcpb;
+use matches::assert_matches;
 use rstest::rstest;
 use schema::schema::{StorageClass, StorageClassSpec};
 use test_cloud_server::{
@@ -18,7 +19,6 @@ use test_cloud_server::{
     try_wait_result_async,
     util::Mutation,
 };
-use test_util::init_log_for_test;
 use tikv_client::{Transaction, TransactionOptions, transaction::HeartbeatOption};
 use tikv_util::{config::ReadableSize, info, time::Instant};
 
@@ -54,6 +54,7 @@ fn test_get_put(#[case] enable_ia: bool, #[case] write_method: TxnWriteMethod) {
     let mutation = make_put(key.clone(), val.clone());
     let txn_muts = block_on(TxnMutations::build(
         vec![mutation.clone()],
+        vec![],
         write_method,
         client.txn_file_helper(),
     ))
@@ -208,6 +209,7 @@ fn test_write_conflict(#[case] enable_ia: bool, #[case] write_method: TxnWriteMe
     let mutation = make_put(key.clone(), val.clone());
     let txn_muts = block_on(TxnMutations::build(
         vec![mutation.clone()],
+        vec![],
         write_method,
         client.txn_file_helper(),
     ))
@@ -326,6 +328,7 @@ fn test_insert(#[case] enable_ia: bool, #[case] write_method: TxnWriteMethod) {
         let mutation = make_insert(key.clone(), val.clone());
         let txn_muts = block_on(TxnMutations::build(
             vec![mutation.clone()],
+            vec![],
             write_method,
             client.txn_file_helper(),
         ))
@@ -343,6 +346,7 @@ fn test_insert(#[case] enable_ia: bool, #[case] write_method: TxnWriteMethod) {
         let mutation = make_insert(key.clone(), val.clone());
         let txn_muts = block_on(TxnMutations::build(
             vec![mutation.clone()],
+            vec![],
             write_method,
             client.txn_file_helper(),
         ))
@@ -517,7 +521,6 @@ fn prepare_cluster(
     u32, // keyspace_id
     i64, // table_id
 ) {
-    init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
     let cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
         conf.rocksdb.writecf.write_buffer_size = ReadableSize(1024);

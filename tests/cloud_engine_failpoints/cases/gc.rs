@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,6 @@ use txn_types::{Key, NULL_KEYSPACE_ID};
 
 #[test]
 fn test_gc_safe_point_passing_to_compaction() {
-    test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
     fail::cfg(
         "rfstore_config_from_old_force_short_update_gc_safe_point_interval",

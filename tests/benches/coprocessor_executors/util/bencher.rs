@@ -1,4 +1,5 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use criterion::{black_box, measurement::Measurement};
 use futures::executor::block_on;
@@ -76,11 +77,13 @@ impl<E: BatchExecutor, F: FnMut() -> E> Bencher for BatchNextAllBencher<E, F> {
 }
 
 /// Invoke handle request for a DAG handler.
+#[allow(dead_code)]
 pub struct DagHandleBencher<F: FnMut() -> Box<dyn RequestHandler>> {
     handler_builder: F,
 }
 
 impl<F: FnMut() -> Box<dyn RequestHandler>> DagHandleBencher<F> {
+    #[allow(dead_code)]
     pub fn new(handler_builder: F) -> Self {
         Self { handler_builder }
     }

@@ -1,4 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     collections::btree_map::{BTreeMap, Entry as BTreeMapEntry},
@@ -66,9 +67,10 @@ impl Default for DownstreamId {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum DownstreamState {
     /// It's just created and rejects change events and resolved timestamps.
+    #[default]
     Uninitialized,
     /// It has got a snapshot for incremental scan, and change events will be
     /// accepted. However, it still rejects resolved timestamps.
@@ -77,12 +79,6 @@ pub enum DownstreamState {
     /// now.
     Normal,
     Stopped,
-}
-
-impl Default for DownstreamState {
-    fn default() -> Self {
-        Self::Uninitialized
-    }
 }
 
 /// Should only be called when it's uninitialized or stopped. Return false if
@@ -744,7 +740,30 @@ impl Delegate {
                     if !observed_range.contains_encoded_key(&lock.0) {
                         continue;
                     }
-                    let l = Lock::parse(&lock.1).unwrap();
+                    let lock_type = txn_types::decode_lock_type(&lock.1).unwrap();
+                    if !matches!(lock_type, LockType::Put | LockType::Delete) {
+                        // CDC only emits prewrite rows for locks that may
+                        // carry a user-visible data change. Plain `Lock`,
+                        // pessimistic locks, and shared-lock wrappers are all
+                        // lock-mode metadata on the lock CF path.
+                        //
+                        // Intentionally do not distinguish shared pessimistic
+                        // holders from shared prewrite holders here: neither
+                        // stage contains row data, and shared-lock
+                        // transactions later publish at most a write-CF
+                        // `WriteType::Lock` marker rather than a downstream row
+                        // mutation.
+                        debug!(
+                            "cdc skip lock record";
+                            "lock" => ?lock_type,
+                            "key" => log_wrappers::Value::key(&lock.0),
+                        );
+                        continue;
+                    }
+                    let l = txn_types::parse_lock(&lock.1)
+                        .unwrap()
+                        .left()
+                        .expect("only put/delete lock should be here");
                     if decode_lock(lock.0, l, &mut row, &mut _has_value) {
                         continue;
                     }
@@ -887,21 +906,22 @@ impl Delegate {
                     *needs_old_value = None;
                 }
 
-                if *lock_count_modify != 0 && downstream.lock_heap.is_some() {
-                    let lock_heap = downstream.lock_heap.as_mut().unwrap();
-                    match lock_heap.entry(v.start_ts.into()) {
-                        BTreeMapEntry::Vacant(x) => {
-                            x.insert(*lock_count_modify);
-                        }
-                        BTreeMapEntry::Occupied(mut x) => {
-                            *x.get_mut() += *lock_count_modify;
-                            assert!(
-                                *x.get() >= 0,
-                                "lock_count_modify should never be negative, start_ts: {}",
-                                v.start_ts
-                            );
-                            if *x.get() == 0 {
-                                x.remove();
+                if *lock_count_modify != 0 {
+                    if let Some(lock_heap) = downstream.lock_heap.as_mut() {
+                        match lock_heap.entry(v.start_ts.into()) {
+                            BTreeMapEntry::Vacant(x) => {
+                                x.insert(*lock_count_modify);
+                            }
+                            BTreeMapEntry::Occupied(mut x) => {
+                                *x.get_mut() += *lock_count_modify;
+                                assert!(
+                                    *x.get() >= 0,
+                                    "lock_count_modify should never be negative, start_ts: {}",
+                                    v.start_ts
+                                );
+                                if *x.get() == 0 {
+                                    x.remove();
+                                }
                             }
                         }
                     }
@@ -961,7 +981,28 @@ impl Delegate {
                 row.lock_count_modify = self.pop_lock(key, start_ts)?;
             }
             "lock" => {
-                let lock = Lock::parse(put.get_value()).unwrap();
+                let lock_type = txn_types::decode_lock_type(put.get_value()).unwrap();
+                if !matches!(lock_type, LockType::Put | LockType::Delete) {
+                    // CDC's lock heap only tracks prewrite locks that can lead
+                    // to downstream row changes. Plain `Lock`, pessimistic
+                    // locks, and shared-lock wrappers are intentionally
+                    // ignored as a whole.
+                    //
+                    // The shared holder stage does not matter here: both
+                    // shared pessimistic and shared prewrite states are pure
+                    // lock-mode metadata and do not need old-value or lock-heap
+                    // tracking on the CDC apply path.
+                    debug!(
+                        "cdc skip lock record";
+                        "lock" => ?lock_type,
+                        "key" => log_wrappers::Value::key(put.get_key()),
+                    );
+                    return Ok(());
+                }
+                let lock = txn_types::parse_lock(put.get_value())
+                    .unwrap()
+                    .left()
+                    .expect("only put/delete lock should be here");
                 let txn_source = lock.txn_source;
                 // let for_update_ts = lock.for_update_ts;
                 let key = Key::from_encoded_slice(&put.key);
@@ -1318,6 +1359,57 @@ mod tests {
     use super::*;
     use crate::channel::{channel, recv_timeout};
 
+    fn shared_lock_value(start_ts: u64) -> Vec<u8> {
+        let mut shared_locks = txn_types::SharedLocks::new();
+        shared_locks
+            .insert_lock(Lock::new(
+                LockType::Lock,
+                b"primary".to_vec(),
+                start_ts.into(),
+                3000,
+                None,
+                TimeStamp::zero(),
+                1,
+                TimeStamp::zero(),
+            ))
+            .unwrap();
+        shared_locks.to_bytes()
+    }
+
+    #[test]
+    fn test_convert_to_grpc_events_skips_shared_lock_prewrite() {
+        let key = Key::from_raw(b"k1").into_encoded();
+        let events = Delegate::convert_to_grpc_events(
+            1,
+            RequestId(1),
+            vec![Some(TxnEntry::Prewrite {
+                default: (vec![], vec![]),
+                lock: (key, shared_lock_value(10)),
+                old_value: txn_types::OldValue::None,
+            })],
+            false,
+            &ObservedRange::default(),
+        )
+        .unwrap();
+
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn test_sink_txn_put_skips_shared_lock_prewrite() {
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let mut delegate = Delegate::new(1, quota, Default::default());
+        let mut rows = RowsBuilder::default();
+        let mut put = PutRequest::default();
+        put.set_cf("lock".to_owned());
+        put.set_key(Key::from_raw(b"k1").into_encoded());
+        put.set_value(shared_lock_value(10));
+
+        delegate.sink_txn_put(put, &mut rows).unwrap();
+
+        assert!(rows.txns_by_key.is_empty());
+    }
+
     #[test]
     fn test_error() {
         let region_id = 1;
@@ -1525,7 +1617,7 @@ mod tests {
 
     #[test]
     fn test_observed_range() {
-        for case in vec![
+        for case in [
             (b"".as_slice(), b"".as_slice(), false),
             (b"a", b"", false),
             (b"", b"b", false),

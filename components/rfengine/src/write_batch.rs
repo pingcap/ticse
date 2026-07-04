@@ -1,4 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry},
@@ -150,6 +151,14 @@ impl WriteBatch {
         if let Some(peer_batch) = self.peers.get(&peer_id) {
             for (k, v) in &peer_batch.states {
                 f(k.chunk(), v.chunk());
+            }
+        }
+    }
+
+    pub fn iterate_peer_states_bytes(&self, peer_id: u64, mut f: impl FnMut(&Bytes, &Bytes)) {
+        if let Some(peer_batch) = self.peers.get(&peer_id) {
+            for (k, v) in &peer_batch.states {
+                f(k, v);
             }
         }
     }

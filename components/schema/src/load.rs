@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::sync::Arc;
 
@@ -21,6 +21,23 @@ pub async fn load_schema(
     kv_scanner: Arc<dyn KvScanner>,
     keyspace: &[u8],
     start_ts: TimeStamp,
+) -> Result<Vec<DbInfo>, String> {
+    load_schema_internal(kv_scanner, keyspace, start_ts, false).await
+}
+
+pub(crate) async fn load_schema_with_required_changes(
+    kv_scanner: Arc<dyn KvScanner>,
+    keyspace: &[u8],
+    start_ts: TimeStamp,
+) -> Result<Vec<DbInfo>, String> {
+    load_schema_internal(kv_scanner, keyspace, start_ts, true).await
+}
+
+async fn load_schema_internal(
+    kv_scanner: Arc<dyn KvScanner>,
+    keyspace: &[u8],
+    start_ts: TimeStamp,
+    only_required_changes: bool,
 ) -> Result<Vec<DbInfo>, String> {
     let mut start = Vec::with_capacity(keyspace.len() + M_DBS.len());
     start.extend_from_slice(keyspace);
@@ -64,7 +81,9 @@ pub async fn load_schema(
             let res: serde_json::Result<TableInfo> = serde_json::from_slice(&value);
             match res {
                 Ok(tbl) => {
-                    if tbl.state == STATE_PUBLIC {
+                    if tbl.state == STATE_PUBLIC
+                        && (!only_required_changes || tbl.with_required_changes())
+                    {
                         db.tables.push(tbl);
                     }
                 }

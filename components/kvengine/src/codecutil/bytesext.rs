@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::ops::RangeBounds;
 
@@ -93,7 +93,7 @@ impl BytesExt for bytes::Bytes {
     fn check_aligned<T>(&self) -> Result<()> {
         let ptr = self.as_ref().as_ptr() as usize;
         let align = std::mem::align_of::<T>();
-        if ptr % align != 0 {
+        if !ptr.is_multiple_of(align) {
             bail!(
                 "Bytes are not aligned to {}, ptr={:p}, len={}",
                 align,

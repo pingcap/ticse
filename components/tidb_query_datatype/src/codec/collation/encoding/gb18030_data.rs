@@ -1,4 +1,5 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2025 PingCAP, Inc.
 
 pub const GB18030_TO_UNICODE: &[(u32, char)] = &[
     (0xA140, '\u{e4c6}'),

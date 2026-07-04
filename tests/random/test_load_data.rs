@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -18,8 +18,7 @@ use test_cloud_server::{
     keyspace::{ClusterKeyspaceClient, KeyspaceManager, make_row_key},
     load_data::{build, cleanup, init_task, put_chunks},
 };
-use tikv_util::{info, time::Instant};
-use tokio::runtime::Runtime;
+use tikv_util::{AsyncSafeRuntime, info, time::Instant};
 
 use crate::{
     LOAD_DATA_COUNTER, TABLE_COUNTER, generate_random_string, i_to_key, remaining_timeout,
@@ -40,17 +39,17 @@ pub(crate) fn spawn_load_data(
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let mut rng = rand::thread_rng();
-        let runtime = Arc::new(
+        let runtime = Arc::new(AsyncSafeRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(4)
                 .enable_all()
                 .thread_name("load-data")
                 .build()
                 .unwrap(),
-        );
+        ));
         let dfs = kvengine::dfs::new_dfs_from_config(dfs_conf);
-        let master_key = runtime.block_on(security_config.new_master_key());
-
+        let master_key = runtime.block_on(security_config.new_master_key()).unwrap();
+        let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
         let start_time = Instant::now();
         let mut last_time = start_time;
         while let Some(remaining) = remaining_timeout(start_time, timeout) {
@@ -71,6 +70,7 @@ pub(crate) fn spawn_load_data(
                 &keyspace_manager,
                 &mut rng,
                 master_key.clone(),
+                encryption_key_manager.clone(),
                 load_data_config.clone(),
                 task_timeout,
             );
@@ -93,11 +93,12 @@ fn do_load_data(
     table_id: i64,
     pd_client: Arc<dyn PdClient>,
     client: &mut ClusterKeyspaceClient,
-    runtime: Arc<Runtime>,
+    runtime: Arc<AsyncSafeRuntime>,
     dfs: Arc<dyn dfs::Dfs>,
     keyspace_manager: &KeyspaceManager,
     rng: &mut ThreadRng,
     master_key: MasterKey,
+    encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
     config: LoadDataConfig,
     task_timeout: Duration,
 ) -> bool /* success */ {
@@ -143,6 +144,7 @@ fn do_load_data(
         pd: pd_client.clone(),
         runtime: runtime.clone(),
         master_key,
+        encryption_key_manager,
     };
     let (scheduler, worker_handle) = init_task(config, load_data_ctx, start_ts, commit_ts);
     info!(

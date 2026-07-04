@@ -1,5 +1,4 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
-#![feature(let_chains)]
 #![cfg_attr(not(test), allow(dead_code))]
 
 pub(crate) mod context;

@@ -1,4 +1,5 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     cmp::{Ord, Ordering, Reverse},
@@ -9,7 +10,6 @@ use std::{
 };
 
 use lazy_static::lazy_static;
-use time::Timespec;
 use tokio_executor::park::ParkThread;
 use tokio_timer::{
     self, Delay,
@@ -19,7 +19,7 @@ use tokio_timer::{
 
 use crate::{
     sys::thread::StdThreadBuildWrapper,
-    time::{Instant, monotonic_raw_now},
+    time::{Instant, Timespec, monotonic_raw_now},
 };
 
 pub struct Timer<T> {
