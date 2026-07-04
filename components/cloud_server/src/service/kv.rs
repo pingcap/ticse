@@ -8,7 +8,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use api_version::KvFormat;
+use api_version::{KvFormat, api_v2::DEFAULT_KEYSPACE_ID};
 use futures::{
     compat::Future01CompatExt,
     future::{self, Future, FutureExt, TryFutureExt},
@@ -540,7 +540,14 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             GRPC_MSG_FAIL_COUNTER.unsafe_destroy_range.inc();
         })
         .map(|_| ());
-        self.storage.get_scheduler().force_spawn(task, 0);
+        self.storage.get_scheduler().force_spawn(
+            task,
+            // `unsafe_destroy_range` is an administrative internal task, not
+            // tenant request work that should be charged to a specific
+            // keyspace by read-pool fairness.
+            DEFAULT_KEYSPACE_ID,
+            0,
+        );
     }
 
     fn coprocessor_stream(

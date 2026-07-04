@@ -1684,6 +1684,7 @@ impl<E: Engine> Endpoint<E> {
             future,
             request_memory_quota_guard,
             priority,
+            keyspace_id,
             task_id,
             poll_cpu_recorder.map(|recorder| recorder as Arc<dyn ReadPoolTaskPollCpuRecorder>),
         );
@@ -2004,6 +2005,7 @@ impl<E: Engine> Endpoint<E> {
         let req_ctx = r.req_ctx;
         let (tx, rx) = mpsc::channel::<Result<coppb::Response>>(self.stream_channel_size);
         let priority = req_ctx.context.get_priority();
+        let keyspace_id = req_ctx.context.keyspace_id;
         let key_ranges: Vec<_> = req_ctx
             .ranges
             .iter()
@@ -2039,6 +2041,7 @@ impl<E: Engine> Endpoint<E> {
             future,
             request_memory_quota_guard,
             priority,
+            keyspace_id,
             task_id,
             None,
         )?;
@@ -2090,6 +2093,7 @@ impl<E: Engine> Endpoint<E> {
         );
         let check_mem_res = Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx);
         let priority = req_ctx.context.get_priority();
+        let keyspace_id = req_ctx.context.keyspace_id;
         let task_id = req_ctx.build_task_id();
         // Legacy path from
         // https://github.com/tidbcloud/cloud-storage-engine/pull/698,
@@ -2128,6 +2132,7 @@ impl<E: Engine> Endpoint<E> {
                     Ok(resp)
                 },
                 priority,
+                keyspace_id,
                 task_id,
             )
             .map_err(|_| Error::MaxPendingTasksExceeded);
@@ -2147,6 +2152,7 @@ impl<E: Engine> Endpoint<E> {
         future: F,
         request_memory_quota_guard: SharedOwnedAllocated,
         priority: kvrpcpb::CommandPri,
+        keyspace_id: u32,
         task_id: u64,
         poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
     ) -> Result<()>
@@ -2165,7 +2171,7 @@ impl<E: Engine> Endpoint<E> {
             drop(request_memory_quota_guard);
         });
         self.read_pool
-            .spawn_with_poll_cpu_recorder(fut, priority, task_id, poll_cpu_recorder)
+            .spawn_with_poll_cpu_recorder(fut, priority, keyspace_id, task_id, poll_cpu_recorder)
             .map_err(|_| Error::MaxPendingTasksExceeded)
     }
 
