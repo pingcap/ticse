@@ -17,7 +17,7 @@ use std::{
 
 use api_version::ApiV2;
 use bytes::{Buf, Bytes};
-use cloud_encryption::{EncryptionKey, EncryptionState, ToEncryptionState};
+use cloud_encryption::EncryptionState;
 use dashmap::mapref::entry::Entry;
 use fail::fail_point;
 use file_system::IoType;
@@ -60,8 +60,8 @@ pub struct PrepareOpts<'a> {
     // The snap contains the current files that need to be reloaded.
     pub reload_snap: Option<kvenginepb::Snapshot>,
     pub table_filter: Option<LoadTableFilterFn>,
-    // encryption_key will be ignored if cs is snapshot or restore_shard.
-    pub encryption_key: Option<EncryptionKey>,
+    // encryption_state will be ignored if cs is snapshot or restore_shard.
+    pub encryption_state: EncryptionState,
     pub meta_pack_reader: Option<&'a MetaPackReader>,
 }
 
@@ -205,7 +205,7 @@ impl EngineCore {
             prepare_type,
             reload_snap,
             table_filter,
-            encryption_key,
+            mut encryption_state,
             meta_pack_reader,
         } = opts;
 
@@ -330,7 +330,6 @@ impl EngineCore {
         for file in cs.get_fts_update().get_l2_add_files() {
             ids.insert(file.get_id(), FileMeta::from_fts_l2_file(file));
         }
-        let mut encryption_state = encryption_key.to_encryption_state();
         let mut prepare_type = prepare_type;
         if let Some(snap) = snap {
             self.collect_snap_ids(snap, &mut ids);

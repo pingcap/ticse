@@ -17,7 +17,7 @@ use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::Bytes;
 use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, EncryptionState, KeyspaceEncryptionConfig, MasterKey,
-    master_key_encryption_context,
+    ToEncryptionState, master_key_encryption_context,
 };
 use cloud_server::{RestoreShardResponse, TikvServer};
 use collections::{HashMap, HashMapExt, HashSet};
@@ -3152,7 +3152,7 @@ impl MetaApplier {
                         .prepare_change_set(
                             cs,
                             PrepareOpts {
-                                encryption_key: self.encryption_key.clone(),
+                                encryption_state: self.encryption_key.to_encryption_state(),
                                 ..Default::default()
                             },
                         )

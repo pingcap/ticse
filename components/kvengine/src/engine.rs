@@ -397,7 +397,6 @@ impl Engine {
                     cs,
                     PrepareOpts {
                         prepare_type,
-                        encryption_key: None, // Get from snapshot.
                         ..Default::default()
                     },
                 )?;
@@ -577,7 +576,6 @@ impl EngineCore {
             PrepareOpts {
                 prepare_type: FilePrepareType::from_shard_meta(meta),
                 table_filter,
-                encryption_key: None, // Get from snapshot.
                 meta_pack_reader,
                 ..Default::default()
             },
@@ -602,7 +600,6 @@ impl EngineCore {
             PrepareOpts {
                 prepare_type: FilePrepareType::from_shard_meta(meta),
                 table_filter,
-                encryption_key: None, // Get from snapshot.
                 meta_pack_reader,
                 ..Default::default()
             },

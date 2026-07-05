@@ -379,7 +379,7 @@ fn recover_change_set(
                 std::mem::take(&mut cs),
                 PrepareOpts {
                     prepare_type: FilePrepareType::from_shard_meta(meta),
-                    encryption_key: encryption_key.cloned(),
+                    encryption_state: encryption_key.to_encryption_state(),
                     meta_pack_reader,
                     ..Default::default()
                 },

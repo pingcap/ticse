@@ -2118,24 +2118,16 @@ impl Applier {
         spawn_anonymous_thread_with!(move || {
             let id = cs.shard_id;
             tikv_util::set_current_region(id);
-            let encryption_key = encryption_state.resolve_ready_key().map_err(|err| {
-                kvengine::Error::RemoteRead(format!(
-                    "[CMEK] KMS key is unavailable while preparing change set for region {}: {}",
-                    id, err
-                ))
-            });
-            let res = encryption_key.and_then(|encryption_key| {
-                engine.prepare_change_set(
-                    cs,
-                    PrepareOpts {
-                        use_direct_io: !is_leader,
-                        prepare_type,
-                        reload_snap,
-                        encryption_key,
-                        ..Default::default()
-                    },
-                )
-            });
+            let res = engine.prepare_change_set(
+                cs,
+                PrepareOpts {
+                    use_direct_io: !is_leader,
+                    prepare_type,
+                    reload_snap,
+                    encryption_state,
+                    ..Default::default()
+                },
+            );
             router.send(id, PeerMsg::PrepareChangeSetResult(res, peer_id));
         });
     }
@@ -2207,25 +2199,17 @@ impl Applier {
         let encryption_state = self.encryption_state.clone();
         spawn_anonymous_thread_with!(move || {
             tikv_util::set_current_region(source.shard_id);
-            let encryption_key = encryption_state.resolve_ready_key().map_err(|err| {
-                kvengine::Error::RemoteRead(format!(
-                    "[CMEK] KMS key is unavailable while preparing commit merge for region {}: {}",
-                    region_id, err
-                ))
-            });
-            let res = encryption_key.and_then(|encryption_key| {
-                engine.prepare_change_set(
-                    source,
-                    PrepareOpts {
-                        use_direct_io: !is_leader,
-                        prepare_type: FilePrepareType::Local {
-                            transit_from_ia: false,
-                        }, // reset by snapshot
-                        encryption_key,
-                        ..Default::default()
-                    },
-                )
-            });
+            let res = engine.prepare_change_set(
+                source,
+                PrepareOpts {
+                    use_direct_io: !is_leader,
+                    prepare_type: FilePrepareType::Local {
+                        transit_from_ia: false,
+                    }, // reset by snapshot
+                    encryption_state,
+                    ..Default::default()
+                },
+            );
             router.send(
                 region_id,
                 PeerMsg::PrepareCommitMergeResult(res, commit_index),
