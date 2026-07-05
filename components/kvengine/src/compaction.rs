@@ -16,7 +16,7 @@ use api_version::ApiV2;
 use bstr::ByteSlice;
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::{
-    EncryptionKey, EncryptionKeyManager, EncryptionState, MasterKey,
+    EncryptionKey, EncryptionKeyManager, MasterKey, ToEncryptionState,
     current_data_key_from_encryption_meta_bytes,
 };
 use fail::fail_point;
@@ -3749,9 +3749,7 @@ fn files_to_l0_tables(
     files
         .into_iter()
         .map(|f| {
-            let encryption_state = encryption_key
-                .clone()
-                .map_or(EncryptionState::Disabled, EncryptionState::Ready);
+            let encryption_state = encryption_key.to_encryption_state();
             sstable::L0Table::new(f, BlockCache::None, false, encryption_state)
                 .unwrap()
                 .unwrap()
@@ -3766,9 +3764,7 @@ fn files_to_tables(
     files
         .into_iter()
         .map(|f| {
-            let encryption_state = encryption_key
-                .clone()
-                .map_or(EncryptionState::Disabled, EncryptionState::Ready);
+            let encryption_state = encryption_key.to_encryption_state();
             sstable::SsTable::new(f, BlockCache::None, encryption_state).unwrap()
         })
         .collect()
@@ -4277,10 +4273,7 @@ async fn compact_destroy_range(
         deletes.push(delete);
         let file = table_files.remove(&id).unwrap();
         let (data, smallest, biggest, meta_offset) = if level == 0 {
-            let encryption_state = ctx
-                .encryption_key
-                .clone()
-                .map_or(EncryptionState::Disabled, EncryptionState::Ready);
+            let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
                 .unwrap()
                 .unwrap();
@@ -4313,10 +4306,7 @@ async fn compact_destroy_range(
             let (mut l0_create, data) = builder.finish()?;
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
-            let encryption_state = ctx
-                .encryption_key
-                .clone()
-                .map_or(EncryptionState::Disabled, EncryptionState::Ready);
+            let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
             let mut builder = sstable::Builder::new(
                 new_id,
@@ -4556,10 +4546,7 @@ async fn compact_truncate_ts(
         deletes.push(delete);
 
         let (data, smallest, biggest, meta_offset) = if level == 0 {
-            let encryption_state = ctx
-                .encryption_key
-                .clone()
-                .map_or(EncryptionState::Disabled, EncryptionState::Ready);
+            let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
                 .unwrap()
                 .unwrap();
@@ -4592,10 +4579,7 @@ async fn compact_truncate_ts(
             let (mut l0_create, data) = builder.finish()?;
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
-            let encryption_state = ctx
-                .encryption_key
-                .clone()
-                .map_or(EncryptionState::Disabled, EncryptionState::Ready);
+            let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
             let mut builder = sstable::Builder::new(
                 new_id,
@@ -4819,10 +4803,7 @@ async fn compact_trim_over_bound(
         deletes.push(delete);
 
         let (data, smallest, biggest, meta_offset) = if level == 0 {
-            let encryption_state = ctx
-                .encryption_key
-                .clone()
-                .map_or(EncryptionState::Disabled, EncryptionState::Ready);
+            let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
                 .unwrap()
                 .unwrap();
@@ -4853,10 +4834,7 @@ async fn compact_trim_over_bound(
             let (mut l0_create, data) = builder.finish()?;
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
-            let encryption_state = ctx
-                .encryption_key
-                .clone()
-                .map_or(EncryptionState::Disabled, EncryptionState::Ready);
+            let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
             let mut builder = sstable::Builder::new(
                 new_id,

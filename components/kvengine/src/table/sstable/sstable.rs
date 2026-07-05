@@ -1456,6 +1456,7 @@ impl NewSsTableCtx {
 pub(crate) mod test_util {
     use std::sync::Arc;
 
+    use cloud_encryption::EncryptionState;
     use rand::Rng;
 
     use crate::table::{

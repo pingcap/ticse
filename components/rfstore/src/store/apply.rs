@@ -15,7 +15,7 @@ use std::{
 
 use api_version::{ApiV2, api_v2::is_whole_keyspace_range};
 use bytes::{Buf, Bytes};
-use cloud_encryption::{EncryptionState, encryption_state_from_meta_bytes};
+use cloud_encryption::{EncryptionState, ToEncryptionState, encryption_state_from_meta_bytes};
 use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
@@ -508,8 +508,7 @@ impl Applier {
             .clone();
         let encryption_key = snap.get_encryption_key();
         let mut applier = Self::default(peer, region, apply_state);
-        applier.encryption_state =
-            encryption_key.map_or(EncryptionState::Disabled, EncryptionState::Ready);
+        applier.encryption_state = encryption_key.to_encryption_state();
         applier.snap = Some(snap);
         applier.term = RAFT_INIT_LOG_TERM;
         applier
@@ -1112,17 +1111,6 @@ impl Applier {
                                     cs.get_property_value(),
                                     ApiV2::get_u32_keyspace_id_by_key(self.region.get_start_key()),
                                 );
-                                if let EncryptionState::Invalid { keyspace_id, err } =
-                                    &self.encryption_state
-                                {
-                                    warn!(
-                                        "{} exec custom log: invalid encryption meta",
-                                        self.tag();
-                                        "log_index" => log_index,
-                                        "keyspace_id" => ?keyspace_id,
-                                        "err" => err,
-                                    );
-                                }
                                 info!(
                                     "{} exec custom log: encryption_key updated after sync",
                                     self.tag();

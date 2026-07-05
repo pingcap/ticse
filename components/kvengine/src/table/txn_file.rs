@@ -2050,7 +2050,7 @@ mod tests {
     use std::{collections::HashSet, iter::Iterator as StdIterator, sync::Arc};
 
     use bstr::ByteSlice;
-    use cloud_encryption::{EncryptionKey, EncryptionState};
+    use cloud_encryption::{EncryptionKey, EncryptionState, ToEncryptionState};
     use kvenginepb::TxnFileRef;
     use proptest::prelude::*;
     use rand::prelude::*;
@@ -2086,9 +2086,7 @@ mod tests {
     }
 
     fn encryption_state_from_test_key(enc_key: Option<&EncryptionKey>) -> EncryptionState {
-        enc_key
-            .cloned()
-            .map_or(EncryptionState::Disabled, EncryptionState::Ready)
+        enc_key.to_encryption_state()
     }
 
     #[rstest]

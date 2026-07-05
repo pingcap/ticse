@@ -4,7 +4,7 @@ use std::{collections::HashMap, fmt};
 
 use api_version::ApiV2;
 use bytes::Buf;
-use cloud_encryption::EncryptionState;
+use cloud_encryption::ToEncryptionState;
 use kvengine::{
     IdVer, Iterator as KvIterator, LOCK_CF, ShardTag, SnapAccess, TXN_FILE_REF, UserMeta, WRITE_CF,
     WriteBatch,
@@ -425,9 +425,7 @@ impl CdcApplyObserver {
             .then(|| UserMeta::from_slice(txn_file_ref.get_user_meta()).start_ts);
 
         let txn_chunk_manager = self.kv.get_txn_chunk_manager();
-        let encryption_state = snap_access
-            .get_encryption_key()
-            .map_or(EncryptionState::Disabled, EncryptionState::Ready);
+        let encryption_state = snap_access.get_encryption_key().to_encryption_state();
         let runtime = self.runtime.clone();
 
         let mut event_builder = EventBuilder::new(snap_access, log_index);

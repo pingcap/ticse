@@ -270,6 +270,25 @@ pub enum EncryptionState {
     Disabled,
 }
 
+/// Converts an optional ready encryption key into an encryption state.
+pub trait ToEncryptionState {
+    fn to_encryption_state(&self) -> EncryptionState;
+}
+
+impl ToEncryptionState for Option<EncryptionKey> {
+    fn to_encryption_state(&self) -> EncryptionState {
+        self.clone()
+            .map_or(EncryptionState::Disabled, EncryptionState::Ready)
+    }
+}
+
+impl ToEncryptionState for Option<&EncryptionKey> {
+    fn to_encryption_state(&self) -> EncryptionState {
+        self.cloned()
+            .map_or(EncryptionState::Disabled, EncryptionState::Ready)
+    }
+}
+
 impl std::fmt::Debug for EncryptionState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

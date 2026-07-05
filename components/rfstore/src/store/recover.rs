@@ -5,7 +5,7 @@ use std::{collections::HashMap, iter::FromIterator, sync::Arc};
 
 use api_version::ApiV2;
 use bytes::{Buf, Bytes};
-use cloud_encryption::{EncryptionKey, EncryptionState};
+use cloud_encryption::{EncryptionKey, EncryptionState, ToEncryptionState};
 use collections::HashSet;
 use kvengine::{
     Engine, FilePrepareType, PrepareOpts, Shard, ShardMeta, collect_snap_lock_txn_file_refs,
@@ -294,9 +294,7 @@ impl RecoverHandler {
             } else if let Some(custom) = rlog::get_custom_log(&req) {
                 if rlog::is_txn_file_ref(custom.data) {
                     let txn_file_ref = custom.get_txn_file_ref().unwrap();
-                    let encryption_state = encryption_key
-                        .clone()
-                        .map_or(EncryptionState::Disabled, EncryptionState::Ready);
+                    let encryption_state = encryption_key.to_encryption_state();
                     prepare_txn_file_ref(&ctx.engine, &txn_file_ref, encryption_state)?;
                 }
                 let cs = if rlog::is_engine_meta_log(custom.data) && !is_parent {

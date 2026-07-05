@@ -882,7 +882,7 @@ impl EngineCore {
         while let Some(mem_tbl) = mem_tbls.pop() {
             // writable mem-table's version is 0.
             if mem_tbl.get_snap_version().is_not_zero() {
-                tasks.push(FlushTask::new_normal(shard, mem_tbl));
+                tasks.push(FlushTask::new_normal(shard, mem_tbl)?);
             }
         }
         if !tasks.is_empty() {
@@ -943,7 +943,7 @@ impl EngineCore {
                 max_ts,
                 properties,
             },
-        )]));
+        )?]));
         Ok(())
     }
 
@@ -977,7 +977,7 @@ impl EngineCore {
             ZSTD_COMPRESSION,
             zstd_compression_lvl,
             checksum_type,
-            shard.get_encryption_key().clone(),
+            shard.try_get_encryption_key()?,
         );
         let mut fids = vec![];
 

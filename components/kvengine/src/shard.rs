@@ -18,7 +18,7 @@ use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, EncryptionMethod, EncryptionState, MasterKey,
-    current_data_key_from_encryption_meta_bytes, encryption_state_from_meta_bytes,
+    encryption_state_from_meta_bytes,
 };
 use kvenginepb::{self as pb, TxnFileRef};
 use quick_cache::sync::Cache;
@@ -2405,17 +2405,7 @@ impl Shard {
         data.vector_indexes.get(table_id, index_id, col_id).cloned()
     }
 
-    pub fn get_encryption_key(&self) -> Option<EncryptionKey> {
-        self.get_encryption_key_checked().unwrap_or_else(|err| {
-            panic!(
-                "[CMEK] {} failed to resolve encryption key: {}",
-                self.tag(),
-                err
-            )
-        })
-    }
-
-    pub fn get_encryption_key_checked(&self) -> Result<Option<EncryptionKey>> {
+    pub fn try_get_encryption_key(&self) -> Result<Option<EncryptionKey>> {
         let key_state = self.encryption_state.read().unwrap().clone();
         let encryption_key = key_state.resolve_ready_key().map_err(|err| {
             Error::RemoteRead(format!(
@@ -2445,18 +2435,13 @@ impl Shard {
         self.encryption_state.read().unwrap().clone()
     }
 
-    pub fn set_encryption_key(&self, encryption_key: Option<EncryptionKey>) {
-        *self.encryption_state.write().unwrap() =
-            encryption_key.map_or(EncryptionState::Disabled, EncryptionState::Ready);
-    }
-
     pub fn set_encryption_state(&self, key_state: EncryptionState) {
         *self.encryption_state.write().unwrap() = key_state;
     }
 
     /// Ensures the shard-held encryption key can decrypt data.
     pub(crate) fn ensure_encryption_key_ready(&self) -> Result<()> {
-        self.get_encryption_key_checked().map(|_| ())
+        self.try_get_encryption_key().map(|_| ())
     }
 
     pub fn is_encrypted(&self) -> bool {
@@ -2614,33 +2599,13 @@ pub fn encryption_key_from_shard_properties(
     legacy_master_key: &MasterKey,
     keyspace_id: Option<u32>,
 ) -> cloud_encryption::Result<Option<EncryptionKey>> {
-    let encryption_meta = get_shard_property(ENCRYPTION_META_KEY, props);
-    let legacy_key = get_shard_property(ENCRYPTION_KEY, props);
-
-    if encryption_meta.is_some() && legacy_key.is_some() {
-        warn!(
-            "shard carries both encryption property formats, prefer ENCRYPTION_META_KEY";
-            "shard_id" => props.shard_id,
-            "preferred" => ENCRYPTION_META_KEY,
-            "ignored" => ENCRYPTION_KEY,
-        );
-    }
-
-    let Some((mode, value)) = encryption_meta
-        .map(|value| (EncryptionMethod::Metadata, value))
-        .or_else(|| legacy_key.map(|value| (EncryptionMethod::Legacy, value)))
-    else {
-        return Ok(None);
-    };
-    encryption_key_manager.set_mode_if_unset(mode);
-
-    match mode {
-        EncryptionMethod::Metadata => {
-            current_data_key_from_encryption_meta_bytes(encryption_key_manager, &value, keyspace_id)
-                .map(Some)
-        }
-        EncryptionMethod::Legacy => legacy_master_key.decrypt_encryption_key(&value).map(Some),
-    }
+    encryption_state_from_shard_properties(
+        props,
+        encryption_key_manager,
+        legacy_master_key,
+        keyspace_id,
+    )
+    .resolve_ready_key()
 }
 
 /// Loads shard encryption properties without requiring KMS availability.

@@ -17,7 +17,7 @@ use std::{
 
 use api_version::ApiV2;
 use bytes::{Buf, Bytes};
-use cloud_encryption::{EncryptionKey, EncryptionState};
+use cloud_encryption::{EncryptionKey, EncryptionState, ToEncryptionState};
 use dashmap::mapref::entry::Entry;
 use fail::fail_point;
 use file_system::IoType;
@@ -330,8 +330,7 @@ impl EngineCore {
         for file in cs.get_fts_update().get_l2_add_files() {
             ids.insert(file.get_id(), FileMeta::from_fts_l2_file(file));
         }
-        let mut encryption_state =
-            encryption_key.map_or(EncryptionState::Disabled, EncryptionState::Ready);
+        let mut encryption_state = encryption_key.to_encryption_state();
         let mut prepare_type = prepare_type;
         if let Some(snap) = snap {
             self.collect_snap_ids(snap, &mut ids);

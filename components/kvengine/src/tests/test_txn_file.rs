@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::bail;
 use bytes::Bytes;
-use cloud_encryption::{EncryptionKey, EncryptionState};
+use cloud_encryption::{EncryptionKey, EncryptionState, ToEncryptionState};
 use collections::HashMap;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
@@ -28,9 +28,7 @@ use crate::{
 };
 
 fn encryption_state_from_test_key(enc_key: Option<&EncryptionKey>) -> EncryptionState {
-    enc_key
-        .cloned()
-        .map_or(EncryptionState::Disabled, EncryptionState::Ready)
+    enc_key.to_encryption_state()
 }
 
 #[test]
@@ -158,7 +156,7 @@ fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_ke
     wb.set_property(TXN_FILE_REF, &txn_file_refs);
     engine
         .txn_chunk_mgr
-        .prepare(chunk_id, enc_key.cloned())
+        .prepare(chunk_id, enc_key.to_encryption_state())
         .unwrap();
     // prewrite: [200,300), start_ts: 1000
     write_data(wb, &tx);
@@ -238,7 +236,7 @@ fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_ke
     build_chunk(250, 350, conflict_chunk_id);
     engine
         .txn_chunk_mgr
-        .prepare(conflict_chunk_id, enc_key.cloned())
+        .prepare(conflict_chunk_id, enc_key.to_encryption_state())
         .unwrap();
     let conflict_chunk = engine.txn_chunk_mgr.get(conflict_chunk_id).unwrap();
     let lower_bound = InnerKey::from_inner_buf(b"");
@@ -310,7 +308,7 @@ fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_ke
         build_chunk(250, 350, conflict_chunk_id);
         engine
             .txn_chunk_mgr
-            .prepare(conflict_chunk_id, enc_key.cloned())
+            .prepare(conflict_chunk_id, enc_key.to_encryption_state())
             .unwrap();
         let conflict_chunk = engine.txn_chunk_mgr.get(conflict_chunk_id).unwrap();
         let lower_bound = InnerKey::from_inner_buf(b"");
@@ -581,7 +579,7 @@ fn build_txn_file<OpF: Fn(usize) -> u8>(
     build_txn_chunk(engine, start, end, chunk_id, op_fn, enc_key);
     engine
         .txn_chunk_mgr
-        .prepare(chunk_id, enc_key.cloned())
+        .prepare(chunk_id, enc_key.to_encryption_state())
         .unwrap();
     let chunk = engine.txn_chunk_mgr.get(chunk_id).unwrap();
     let lower_bound = InnerKey::from_inner_buf(b"");
@@ -613,7 +611,7 @@ fn build_attached_prewrite_wb(
     build_txn_chunk(engine, start, end, chunk_id, |_| OP_PUT, enc_key);
     engine
         .txn_chunk_mgr
-        .prepare(chunk_id, enc_key.cloned())
+        .prepare(chunk_id, enc_key.to_encryption_state())
         .unwrap();
     let chunk = engine.txn_chunk_mgr.get(chunk_id).unwrap();
     let lock_prefix = make_lock_prefix(engine.key_builder().i_to_outer_key(0), start_ts);
