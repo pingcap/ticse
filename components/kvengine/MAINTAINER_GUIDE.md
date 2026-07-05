@@ -934,6 +934,9 @@ Why:
 - tracked_indexes: set of (table id, index id).
   - Used in read path - untracked indexes fall back to brute-force scan.
   - Used in compact path - know whether index need to build incrementally, and whether index need to build from full historical data, and what index need to clear.
+  - For `FtsFieldLayoutColIdString`, tracked metadata stores indexed `col_ids`
+    in strictly increasing order. Tantivy field names are `col_id.to_string()`,
+    and Tantivy field ids are the positions in that sorted `col_ids` list.
 - `l0_snap_version`: a monotonic watermark for "indexed columnar L0", only effective for tracked indexes.
   - Used in read path - know what data is indexed
   - Used in compact path - know what columnar L0 need to index incrementally.
