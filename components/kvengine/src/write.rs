@@ -5,7 +5,7 @@ use std::{cmp, collections::HashMap, iter::Iterator};
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, Bytes};
-use cloud_encryption::{EncryptionState, encryption_state_from_meta_bytes};
+use cloud_encryption::encryption_state_from_meta_bytes;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use slog_global::info;
@@ -322,14 +322,6 @@ impl Engine {
                             v.chunk(),
                             Some(shard.range.keyspace_id),
                         );
-                        if let EncryptionState::Invalid { keyspace_id, err } = &key_state {
-                            warn!(
-                                "{} kvengine::write: invalid encryption meta",
-                                shard.tag();
-                                "keyspace_id" => ?keyspace_id,
-                                "err" => err,
-                            );
-                        }
                         shard.set_encryption_state(key_state.clone());
                         let _ = self
                             .encryption_key_manager
