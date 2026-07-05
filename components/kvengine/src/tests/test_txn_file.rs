@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::bail;
 use bytes::Bytes;
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionState};
 use collections::HashMap;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
@@ -26,6 +26,12 @@ use crate::{
     },
     util::{TxnFileLocks, test_util::KeyBuilder},
 };
+
+fn encryption_state_from_test_key(enc_key: Option<&EncryptionKey>) -> EncryptionState {
+    enc_key
+        .cloned()
+        .map_or(EncryptionState::Disabled, EncryptionState::Ready)
+}
 
 #[test]
 fn test_txn_file_conflict_lock_returns_shared_lock_wrapper() {
@@ -73,7 +79,10 @@ fn test_txn_file_conflict_lock_returns_shared_lock_wrapper() {
 
     let chunk_id = 201;
     build_txn_chunk(&engine, 250, 350, chunk_id, |_| OP_PUT, None);
-    engine.txn_chunk_mgr.prepare(chunk_id, None).unwrap();
+    engine
+        .txn_chunk_mgr
+        .prepare(chunk_id, EncryptionState::Disabled)
+        .unwrap();
     let chunk = engine.txn_chunk_mgr.get(chunk_id).unwrap();
     let conflict_ctx = TxnCtx::new(
         vec![].into(),
@@ -180,7 +189,7 @@ fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_ke
     wb.set_property(TXN_FILE_REF, &txn1_lock);
     engine
         .txn_chunk_mgr
-        .prepare_txn_chunks(vec![txn1_chunk_id], enc_key.cloned())
+        .prepare_txn_chunks(vec![txn1_chunk_id], encryption_state_from_test_key(enc_key))
         .unwrap();
     // prewrite: [200, 300), start_ts: 1003
     write_data(wb, &tx);
@@ -197,7 +206,7 @@ fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_ke
     wb.set_property(TXN_FILE_REF, &txn2_lock);
     engine
         .txn_chunk_mgr
-        .prepare_txn_chunks(vec![txn2_chunk_id], enc_key.cloned())
+        .prepare_txn_chunks(vec![txn2_chunk_id], encryption_state_from_test_key(enc_key))
         .unwrap();
     // prewrite: [300, 400): start_ts: 1004
     write_data(wb, &tx);
@@ -374,7 +383,7 @@ fn test_txn_file_multiple(
     wb.set_property(TXN_FILE_REF, &txn_file_refs);
     engine
         .txn_chunk_mgr
-        .prepare_txn_chunks(chunks_id.clone(), enc_key.cloned())
+        .prepare_txn_chunks(chunks_id.clone(), encryption_state_from_test_key(enc_key))
         .unwrap();
     write_data(wb, &tx);
     verify_lock(&engine, 100, 500, kb);
@@ -470,7 +479,10 @@ fn test_pessimistic_lock_cleanup_happens_in_commit_phase() {
 
     let chunk_id = 300;
     build_txn_chunk(&engine, 1, 2, chunk_id, |_| OP_PUT, None);
-    engine.txn_chunk_mgr.prepare(chunk_id, None).unwrap();
+    engine
+        .txn_chunk_mgr
+        .prepare(chunk_id, EncryptionState::Disabled)
+        .unwrap();
 
     let mut wb = WriteBatch::new(1);
     wb.set_property(

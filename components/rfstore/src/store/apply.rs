@@ -2358,15 +2358,8 @@ impl Applier {
                 .with_label_values(&["txn"])
                 .observe(duration_to_sec(start.saturating_elapsed()));
             fail_point!("before_prepare_txn_file_worker", |_| {});
-            let encryption_key = encryption_state.resolve_ready_key().unwrap_or_else(|err| {
-                panic!(
-                    "{} KMS key is unavailable while preparing txn file, err {}, txn_file_ref {:?}, entry_index {}",
-                    tag, err, txn_file_ref, entry_index
-                )
-            });
-            let prepare_encryption_key = encryption_key.clone();
             if let Err(err) = txn_chunk_manager
-                .prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), prepare_encryption_key)
+                .prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), encryption_state.clone())
             {
                 // We can't handle the error here, just panic.
                 panic!(
@@ -2380,7 +2373,7 @@ impl Applier {
                     txn_file_ref.shard_ver,
                     &txn_file_ref,
                     true,
-                    encryption_key,
+                    encryption_state,
                 )
                 .unwrap_or_else(|err| {
                     panic!(
@@ -3844,7 +3837,7 @@ mod tests {
             .unwrap();
         engine
             .get_txn_chunk_manager()
-            .prepare(chunk_id, None)
+            .prepare(chunk_id, EncryptionState::Disabled)
             .unwrap();
     }
 

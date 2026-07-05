@@ -453,27 +453,21 @@ impl Shard {
         if mem_tbls.is_empty() {
             mem_tbls.push(CfTable::new());
         }
-        let encryption_key = if cs.has_snapshot() {
+        let encryption_state = if cs.has_snapshot() {
             let snap = cs.get_snapshot();
             ids = Self::collect_ids_from_snapshot(snap, ctx.prepare_type);
             if !write_cf_only {
                 lock_txn_file_refs = collect_snap_lock_txn_file_refs(snap);
             }
-            encryption_key_from_shard_properties(
+            encryption_state_from_shard_properties(
                 snap.get_properties(),
                 ctx.encryption_key_manager.clone(),
                 &ctx.master_key,
                 ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
             )
-            .map_err(|err| {
-                Error::RemoteRead(format!(
-                    "[CMEK] KMS key is unavailable while loading snapshot {}; reject before accessing encrypted data: {}",
-                    tag, err
-                ))
-            })
         } else {
-            Ok(None)
-        }?;
+            EncryptionState::Disabled
+        };
         if let IaCtx::Enabled(ia_mgr, _) = &ctx.ia_ctx {
             let mut added_files = HashSet::new();
             // For cached files, we prepare with the meta data directly to reduce latency.
@@ -501,7 +495,7 @@ impl Shard {
                         ctx.vector_index_cache.clone(),
                         ctx.columnar_file_cache.clone(),
                         ctx.fts_cache.clone(),
-                        encryption_key.clone(),
+                        encryption_state.clone(),
                         ctx.columnar_meta_cache.clone(),
                         TypedTinyMeta::None,
                         None,
@@ -569,7 +563,7 @@ impl Shard {
                         ctx.vector_index_cache.clone(),
                         ctx.columnar_file_cache.clone(),
                         ctx.fts_cache.clone(),
-                        encryption_key.clone(),
+                        encryption_state.clone(),
                         ctx.columnar_meta_cache.clone(),
                         TypedTinyMeta::None,
                         None,
@@ -614,6 +608,7 @@ impl Shard {
             let shard_id = cs.shard_id;
             let shard_ver = cs.shard_ver;
             let txn_chunk_manager = ctx.txn_chunk_manager.clone();
+            let encryption_state = encryption_state.clone();
             cs.lock_txn_files = box_try!(
                 worker_pool
                     .spawn_blocking(move || {
@@ -621,7 +616,7 @@ impl Shard {
                             shard_id,
                             shard_ver,
                             &lock_txn_file_refs,
-                            encryption_key,
+                            encryption_state,
                         )
                     })
                     .await
@@ -4524,7 +4519,8 @@ mod tests {
             &master_key,
             None,
         )
-        .unwrap();
+        .unwrap()
+        .expect("metadata encryption property should resolve to a ready key");
         assert_eq!(
             encryption_key.get_type(),
             cloud_encryption::KEY_TYPE_AES_256_CTR

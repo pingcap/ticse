@@ -218,15 +218,11 @@ impl KeyspaceEncryptionConfig {
 }
 
 impl EncryptionKeyError {
-    pub fn is_key_unavailable(&self) -> bool {
+    pub fn is_retryable(&self) -> bool {
         matches!(
             self,
             EncryptionKeyError::Cloud(_) | EncryptionKeyError::MasterKeyUnavailable(_)
         )
-    }
-
-    fn should_cache_master_key_failure(&self) -> bool {
-        matches!(self, EncryptionKeyError::Cloud(_))
     }
 
     fn reason_label(&self) -> &'static str {
@@ -1704,7 +1700,6 @@ enum CheckCmekHealthResult {
 #[derive(Default)]
 struct MasterKeyCacheState {
     master_key: Option<Arc<MasterKey>>,
-    retry_task_running: bool,
     last_err: Option<String>,
     last_attempt_at: Option<Instant>,
 }
@@ -1749,9 +1744,9 @@ struct KeyspaceEncryptionEntry {
     // data_key_id -> key (fast reads)
     data_key_cache: DashMap<u32, EncryptionKey>,
 
-    // ciphertext -> decrypted master key, or a recent retryable failure. KMS
-    // failures are retried on demand after a short backoff so metadata load
-    // paths do not repeatedly block on the same unavailable master key.
+    // ciphertext -> decrypted master key, or a recent decrypt failure. Failures
+    // are retried on demand after a short backoff so metadata load paths do not
+    // repeatedly block on the same unavailable master key.
     master_key_cache: DashMap<Vec<u8>, Arc<std::sync::Mutex<MasterKeyCacheState>>>,
 
     // Tracks the last periodic health-check result for this keyspace.
@@ -1923,14 +1918,6 @@ impl KeyspaceEncryptionEntry {
         if let Some(master_key) = &guard.master_key {
             return Ok(master_key.clone());
         }
-        if guard.retry_task_running {
-            return Err(EncryptionKeyError::MasterKeyUnavailable(
-                guard
-                    .last_err
-                    .clone()
-                    .unwrap_or_else(|| "master key decryption is in retry/backoff".to_owned()),
-            ));
-        }
         if let (Some(err), Some(last_attempt_at)) = (&guard.last_err, guard.last_attempt_at) {
             if last_attempt_at.saturating_elapsed() < MASTER_KEY_RETRY_INTERVAL {
                 return Err(EncryptionKeyError::MasterKeyUnavailable(format!(
@@ -1954,11 +1941,7 @@ impl KeyspaceEncryptionEntry {
         let master_key = match master_key {
             Ok(master_key) => master_key,
             Err(err) => {
-                if err.should_cache_master_key_failure() {
-                    guard.last_attempt_at = Some(Instant::now_coarse());
-                } else {
-                    guard.last_attempt_at = None;
-                }
+                guard.last_attempt_at = Some(Instant::now_coarse());
                 guard.last_err = Some(err.to_string());
                 log::warn!(
                     "[CMEK] master key decrypt failed for keyspace: keyspace_id={}, data_key_id={}, cmek_id={}, vendor={}, err={}",
@@ -1973,7 +1956,6 @@ impl KeyspaceEncryptionEntry {
         };
         let arc_key = Arc::new(master_key);
         guard.master_key = Some(arc_key.clone());
-        guard.retry_task_running = false;
         guard.last_err = None;
         guard.last_attempt_at = None;
         Ok(arc_key)
@@ -2853,10 +2835,6 @@ mod tests {
         let meta_bytes = meta.write_to_bytes().unwrap();
 
         let mgr = Arc::new(EncryptionKeyManager::new_for_test());
-        let err = current_data_key_from_encryption_meta_bytes(mgr.clone(), &meta_bytes, None)
-            .expect_err("ready key resolution should fail when KMS is unavailable");
-        assert!(err.is_key_unavailable());
-
         let key_state = encryption_state_from_meta_bytes(mgr.clone(), &meta_bytes, None);
         assert_eq!(key_state.data_key_id(), Some(data_key_id));
         assert_eq!(key_state.keyspace_id(), Some(keyspace_id));
@@ -2864,10 +2842,10 @@ mod tests {
             key_state.encryption_header(),
             Some(data_key.encryption_header())
         );
-        assert!(matches!(
-            key_state.resolve_ready_key(),
-            Err(EncryptionKeyError::MasterKeyUnavailable(_))
-        ));
+        let err = key_state
+            .resolve_ready_key()
+            .expect_err("ready key resolution should fail when KMS is unavailable");
+        assert!(err.is_retryable());
 
         let entry = mgr.keyspace_to_encryption_entry.get(&keyspace_id).unwrap();
         let master_key_cache = entry

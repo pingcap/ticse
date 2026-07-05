@@ -17,7 +17,7 @@ use std::{
 
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY};
+use cloud_encryption::{EncryptionKey, EncryptionState, KEY_TYPE_AES_256_CTR_LEGACY};
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
@@ -329,11 +329,13 @@ impl SnapAccess {
             let txn_chunk_manager = txn_chunk_manager.clone();
             let txn_files = worker_pool
                 .spawn_blocking(move || {
+                    let encryption_state =
+                        encryption_key.map_or(EncryptionState::Disabled, EncryptionState::Ready);
                     txn_chunk_manager.load_txn_files_from_refs(
                         shard_id,
                         shard_ver,
                         txn_file_refs.get_txn_file_refs(),
-                        encryption_key,
+                        encryption_state,
                     )
                 })
                 .await
@@ -3896,7 +3898,9 @@ mod tests {
 
     use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
     use bytes::{Buf, Bytes};
-    use cloud_encryption::{EncryptionKey, EncryptionKeyManager, MasterKey, MasterKeyConfig};
+    use cloud_encryption::{
+        EncryptionKey, EncryptionKeyManager, EncryptionState, MasterKey, MasterKeyConfig,
+    };
     use futures::executor::block_on;
     use kvenginepb::TableCreate;
     use proptest::prelude::*;
@@ -4434,8 +4438,11 @@ mod tests {
 
                         let chunk_file =
                             Arc::new(InMemFile::new(next_txn_chunk_id, chunk_data.into()));
+                        let encryption_state = enc_key
+                            .cloned()
+                            .map_or(EncryptionState::Disabled, EncryptionState::Ready);
                         let txn_chunk =
-                            TxnChunk::new(chunk_file, BlockCache::None, enc_key.cloned()).unwrap();
+                            TxnChunk::new(chunk_file, BlockCache::None, encryption_state).unwrap();
                         txn_chunks.push(txn_chunk);
                     }
 

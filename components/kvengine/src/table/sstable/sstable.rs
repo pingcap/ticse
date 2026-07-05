@@ -13,7 +13,7 @@ use std::{
 use api_version::ApiV2;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionState};
 use kvenginepb::TableCreate;
 use schema::schema::StorageClass;
 use tikv_util::sys::SysQuota;
@@ -94,20 +94,20 @@ impl SsTable {
     pub fn new(
         file: Arc<dyn File>,
         cache: BlockCache,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<Self> {
         let mut ctx = NewSsTableCtx::default();
-        Self::new_with_ctx(file, cache, encryption_key, &mut ctx)
+        Self::new_with_ctx(file, cache, encryption_state, &mut ctx)
     }
 
     pub fn new_with_ctx(
         file: Arc<dyn File>,
         cache: BlockCache,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
         ctx: &mut NewSsTableCtx,
     ) -> Result<Self> {
         let size = file.size();
-        let core = SsTableCore::new(file, 0, size, cache, encryption_key, ctx)?;
+        let core = SsTableCore::new(file, 0, size, cache, encryption_state, ctx)?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -119,10 +119,10 @@ impl SsTable {
         start: u64,
         end: u64,
         cache: BlockCache,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<Self> {
         let mut ctx = NewSsTableCtx::default();
-        let core = SsTableCore::new(file, start, end, cache, encryption_key, &mut ctx)?;
+        let core = SsTableCore::new(file, start, end, cache, encryption_state, &mut ctx)?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -327,7 +327,7 @@ pub struct SsTableCore {
     pub tombs: u32,
     pub kv_size: u64,
     pub in_use_total_blob_size: u64,
-    encryption_key: Option<EncryptionKey>,
+    encryption_state: EncryptionState,
     encryption_ver: u32,
     pub snap_version: SnapVersion,
     // Legacy table has key with keyspace_id prefix,
@@ -345,7 +345,7 @@ impl SsTableCore {
         start_off: u64,
         end_off: u64,
         cache: BlockCache,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
         ctx: &mut NewSsTableCtx,
     ) -> Result<Self> {
         let size = end_off - start_off;
@@ -357,7 +357,7 @@ impl SsTableCore {
                     file.as_ref(),
                     start_off,
                     end_off,
-                    encryption_key.as_ref(),
+                    &encryption_state,
                 )?;
                 if end_off == file.size() {
                     // Handle normal SST (not L0) only by now.
@@ -407,12 +407,6 @@ impl SsTableCore {
             }
         }
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(smallest_buf.chunk());
-        let encryption_key = encryption_key
-            .map(|k| {
-                k.switch_if_header_mismatch(encryption_ver)
-                    .map_err(|e| Error::Other(format!("failed to switch encryption key: {}", e)))
-            })
-            .transpose()?;
         let core = Self {
             file,
             cache,
@@ -429,7 +423,7 @@ impl SsTableCore {
             kv_size: kv_size.unwrap_or(size),
             in_use_total_blob_size,
             encryption_ver,
-            encryption_key,
+            encryption_state,
             snap_version,
             keyspace_id,
         };
@@ -440,7 +434,7 @@ impl SsTableCore {
         file: &dyn File,
         start_off: u64,
         end_off: u64,
-        encryption_key: Option<&EncryptionKey>,
+        encryption_state: &EncryptionState,
     ) -> Result<(Footer, Bytes)> {
         let size = end_off - start_off;
 
@@ -463,7 +457,7 @@ impl SsTableCore {
             footer.properties_len(size as usize),
         )?;
         let prop_slice = props_data.chunk();
-        validate_checksum_with_fix(prop_slice, &footer, file, encryption_key)?;
+        validate_checksum_with_fix(prop_slice, &footer, file, encryption_state)?;
 
         Ok((footer, props_data))
     }
@@ -490,7 +484,12 @@ impl SsTableCore {
             footer.properties_len(table_size as usize),
         )?;
         let mut prop_slice = props_data.chunk();
-        validate_checksum_with_fix(prop_slice, &footer, table_meta_file, None)?;
+        validate_checksum_with_fix(
+            prop_slice,
+            &footer,
+            table_meta_file,
+            &EncryptionState::Disabled,
+        )?;
         prop_slice = &prop_slice[4..];
         while !prop_slice.is_empty() {
             let (key, val, remain) = parse_prop_data(prop_slice);
@@ -651,8 +650,7 @@ impl SsTableCore {
         let compression_type = self.footer.compression_type;
         if compression_type == NO_COMPRESSION {
             let mut raw_block = self.file.read(addr.curr_off as u64, length).await?;
-            if let Some(encryption_key) = &self.encryption_key {
-                assert_eq!(self.encryption_ver, encryption_key.encryption_header());
+            if let Some(encryption_key) = self.ready_encryption_key()? {
                 let timer = tikv_util::time::Instant::now_coarse();
                 let mut block = Vec::with_capacity(length + encryption_key.encryption_block_size());
                 encryption_key.decrypt(
@@ -672,8 +670,7 @@ impl SsTableCore {
             return Ok(raw_block.slice(4..));
         }
         buf.resize(length, 0);
-        if let Some(encryption_key) = &self.encryption_key {
-            assert_eq!(self.encryption_ver, encryption_key.encryption_header());
+        if let Some(encryption_key) = self.ready_encryption_key()? {
             decryption_buf.resize(length, 0);
             self.file
                 .read_at(decryption_buf, addr.curr_off as u64)
@@ -719,6 +716,18 @@ impl SsTableCore {
             }
             _ => panic!("unknown compression type {}", compression_type),
         }
+    }
+
+    fn ready_encryption_key(&self) -> Result<Option<EncryptionKey>> {
+        if self.encryption_ver == 0 {
+            return Ok(None);
+        }
+        self.encryption_state
+            .switch_if_header_mismatch(self.encryption_ver)
+            .map(Some)
+            .map_err(|err| {
+                table::Error::Other(format!("failed to resolve encryption key: {}", err))
+            })
     }
 
     #[maybe_async::both]
@@ -882,7 +891,7 @@ impl SsTableCore {
             data,
             &self.footer,
             self.file.as_ref(),
-            self.encryption_key.as_ref(),
+            &self.encryption_state,
         )
     }
 
@@ -1366,17 +1375,17 @@ pub(crate) fn validate_checksum_with_fix(
     data: &[u8],
     footer: &Footer,
     file: &dyn File,
-    encryption_key: Option<&EncryptionKey>,
+    encryption_state: &EncryptionState,
 ) -> Result<()> {
     match validate_checksum(file.id(), data, footer) {
         Ok(()) => Ok(()),
         Err(err) => {
             if let Some(file_path) = file.path() {
                 warn!(
-                    "file {} path {:?} failed to validate checksum, encryption_key {:?}, try to remove it from local disk",
+                    "file {} path {:?} failed to validate checksum, encryption_state {:?}, try to remove it from local disk",
                     file.id(),
                     file.path(),
-                    encryption_key
+                    encryption_state
                 );
                 // TODO: add `remove` to `File` to remove `IaFile`.
                 // Just remove the sst file in local and download from dfs during next restart.
@@ -1490,7 +1499,12 @@ pub(crate) mod test_util {
         sst_builder.finish(0, &mut buf).unwrap();
         let sst_file = file::InMemFile::new(sst_fid, buf.into()).await;
 
-        SsTable::new(Arc::new(sst_file), new_test_cache(), None).unwrap()
+        SsTable::new(
+            Arc::new(sst_file),
+            new_test_cache(),
+            EncryptionState::Disabled,
+        )
+        .unwrap()
     }
 
     pub(crate) fn new_table_builder_for_test(sst_fid: u64) -> Builder {
@@ -1567,7 +1581,7 @@ pub(crate) mod test_util {
         sst_builder.finish(0, &mut sst_buf).unwrap();
         let sst_file = Arc::new(file::InMemFile::new(sst_fid, sst_buf.into()).await);
         (
-            SsTable::new(sst_file, new_test_cache(), None).unwrap(),
+            SsTable::new(sst_file, new_test_cache(), EncryptionState::Disabled).unwrap(),
             all_cnt,
         )
     }
@@ -1605,7 +1619,12 @@ mod tests {
         kvs: &Vec<(String, String)>,
         cache: BlockCache,
     ) -> SsTable {
-        SsTable::new(build_test_table_file(kvs).await, cache, None).unwrap()
+        SsTable::new(
+            build_test_table_file(kvs).await,
+            cache,
+            EncryptionState::Disabled,
+        )
+        .unwrap()
     }
 
     #[maybe_async::both]
@@ -1776,11 +1795,12 @@ mod tests {
     async fn test_sstable_filter_is_cached_in_block_cache() {
         let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 16);
         let sst_file = build_test_table_file(&generate_key_values("key", 200)).await;
-        let table = SsTable::new(sst_file.clone(), cache.clone(), None).unwrap();
+        let table =
+            SsTable::new(sst_file.clone(), cache.clone(), EncryptionState::Disabled).unwrap();
 
         let filter = table.get_filter();
 
-        let reopened = SsTable::new(sst_file, cache, None).unwrap();
+        let reopened = SsTable::new(sst_file, cache, EncryptionState::Disabled).unwrap();
         let reopened_filter = reopened.get_filter();
         assert!(Arc::ptr_eq(&filter, &reopened_filter));
     }
@@ -1804,13 +1824,14 @@ mod tests {
     async fn test_sstable_indexes_are_cached_in_block_cache() {
         let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 16);
         let sst_file = build_test_multi_version_table_file("key", 200).await;
-        let table = SsTable::new(sst_file.clone(), cache.clone(), None).unwrap();
+        let table =
+            SsTable::new(sst_file.clone(), cache.clone(), EncryptionState::Disabled).unwrap();
 
         let index = table.load_index(true);
         let old_index = table.load_old_index(true);
         assert!(old_index.num_blocks() > 0);
 
-        let reopened = SsTable::new(sst_file, cache, None).unwrap();
+        let reopened = SsTable::new(sst_file, cache, EncryptionState::Disabled).unwrap();
         let reopened_index = reopened.load_index(true);
         let reopened_old_index = reopened.load_old_index(true);
         assert!(Arc::ptr_eq(&index, &reopened_index));
@@ -1822,7 +1843,7 @@ mod tests {
         let table = SsTable::new(
             build_test_multi_version_table_file("key", 200).await,
             BlockCache::new(BlockCacheType::None, 1024 * 1024, 16),
-            None,
+            EncryptionState::Disabled,
         )
         .unwrap();
 
@@ -1840,7 +1861,7 @@ mod tests {
         let table = SsTable::new(
             build_test_multi_version_table_file("key", 200).await,
             BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 16),
-            None,
+            EncryptionState::Disabled,
         )
         .unwrap();
 
@@ -1873,7 +1894,7 @@ mod tests {
         sst_builder.finish(0, &mut sst_buf).unwrap();
         let sst_file = Arc::new(file::InMemFile::new(sst_fid, sst_buf.into()).await);
 
-        let table = SsTable::new(sst_file, new_test_cache(), None).unwrap();
+        let table = SsTable::new(sst_file, new_test_cache(), EncryptionState::Disabled).unwrap();
 
         assert_eq!(table.old_entries, 2);
         assert!(table.old_data_size() > 0);
@@ -2391,7 +2412,12 @@ mod tests {
         sst_builder.finish(0, &mut buf).unwrap();
         let buf = Bytes::from(buf);
         let sst_file = file::InMemFile::new(100, buf.clone());
-        let sst = SsTable::new(Arc::new(sst_file), new_test_cache(), None).unwrap();
+        let sst = SsTable::new(
+            Arc::new(sst_file),
+            new_test_cache(),
+            EncryptionState::Disabled,
+        )
+        .unwrap();
 
         let meta_data = SsTable::get_meta_data(&buf).unwrap();
         assert_eq!(meta_data.as_ref(), &buf[sst.meta_offset() as usize..]);
