@@ -1431,6 +1431,7 @@ impl EncryptionKeyManager {
             key_state,
             EncryptionState::Invalid { .. } | EncryptionState::Disabled
         ) {
+            self.deregister_current_key_for_shard(shard_id);
             return Ok(());
         }
         let Some(keyspace_id) = key_state.keyspace_id() else {
@@ -2415,6 +2416,30 @@ mod tests {
             mgr.current_key_by_shard(5).unwrap().core.plain_text,
             data_key1.core.plain_text
         );
+        mgr.register_current_encryption_state_for_shard(5, &EncryptionState::Disabled)
+            .unwrap();
+        assert!(matches!(
+            mgr.current_key_by_shard(5),
+            Err(EncryptionKeyError::InvalidEncryptionState(_))
+        ));
+
+        mgr.register_current_key_for_shard(5, data_key1.clone())
+            .unwrap();
+        mgr.register_current_encryption_state_for_shard(
+            5,
+            &EncryptionState::from_error(
+                Some(keyspace_id),
+                EncryptionKeyError::InvalidEncryptionState("bad encryption state".to_owned()),
+            ),
+        )
+        .unwrap();
+        assert!(matches!(
+            mgr.current_key_by_shard(5),
+            Err(EncryptionKeyError::InvalidEncryptionState(_))
+        ));
+
+        mgr.register_current_key_for_shard(5, data_key1.clone())
+            .unwrap();
         mgr.deregister_current_key_for_shard(5);
         assert!(matches!(
             mgr.current_key_by_shard(5),

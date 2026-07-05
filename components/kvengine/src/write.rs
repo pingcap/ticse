@@ -315,6 +315,8 @@ impl Engine {
                             "{} kvengine::write: empty encryption meta bytes, clear current encryption key",
                             shard.tag()
                         );
+                        self.encryption_key_manager
+                            .deregister_current_key_for_shard(shard.id);
                         continue;
                     } else {
                         let key_state = encryption_state_from_meta_bytes(
