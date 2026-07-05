@@ -2795,6 +2795,10 @@ impl Iterator {
     pub fn take_iter_stats(&mut self) -> IterStats {
         std::mem::take(&mut self.iter_stats)
     }
+
+    pub fn iter_stats(&self) -> IterStats {
+        self.iter_stats
+    }
 }
 
 #[derive(Debug, Clone)]
