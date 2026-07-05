@@ -397,7 +397,6 @@ impl Engine {
                     cs,
                     PrepareOpts {
                         prepare_type,
-                        encryption_key: None, // Get from snapshot.
                         ..Default::default()
                     },
                 )?;
@@ -577,7 +576,6 @@ impl EngineCore {
             PrepareOpts {
                 prepare_type: FilePrepareType::from_shard_meta(meta),
                 table_filter,
-                encryption_key: None, // Get from snapshot.
                 meta_pack_reader,
                 ..Default::default()
             },
@@ -602,7 +600,6 @@ impl EngineCore {
             PrepareOpts {
                 prepare_type: FilePrepareType::from_shard_meta(meta),
                 table_filter,
-                encryption_key: None, // Get from snapshot.
                 meta_pack_reader,
                 ..Default::default()
             },
@@ -695,7 +692,7 @@ impl EngineCore {
     /// Returns a snapshot after requiring its encryption key to be ready.
     ///
     /// This unchecked legacy API panics if the key cannot be made ready. New
-    /// callers should prefer [`Self::get_snap_access_checked`] so they can
+    /// callers should prefer [`Self::try_get_snap_access`] so they can
     /// return an error instead; existing callers will be migrated gradually.
     pub fn get_snap_access(&self, id: u64) -> Option<SnapAccess> {
         self.get_shard(id).map(|shard| shard.new_snap_access())
@@ -704,16 +701,16 @@ impl EngineCore {
     /// Returns a snapshot for the specified shard version after requiring its
     /// encryption key to be ready.
     ///
-    /// This checked API returns encryption-key readiness failures to the
-    /// caller instead of panicking.
-    pub fn get_snap_access_checked(&self, id: u64, ver: u64) -> Result<Option<SnapAccess>> {
+    /// This try API returns encryption-key readiness failures to the caller
+    /// instead of panicking.
+    pub fn try_get_snap_access(&self, id: u64, ver: u64) -> Result<Option<SnapAccess>> {
         let Some(shard) = self.get_shard(id) else {
             return Ok(None);
         };
         if shard.ver != ver {
             return Ok(None);
         }
-        Ok(Some(shard.new_snap_access_checked()?))
+        Ok(Some(shard.try_new_snap_access()?))
     }
 
     pub fn get_shard(&self, id: u64) -> Option<Arc<Shard>> {
@@ -882,7 +879,7 @@ impl EngineCore {
         while let Some(mem_tbl) = mem_tbls.pop() {
             // writable mem-table's version is 0.
             if mem_tbl.get_snap_version().is_not_zero() {
-                tasks.push(FlushTask::new_normal(shard, mem_tbl));
+                tasks.push(FlushTask::new_normal(shard, mem_tbl)?);
             }
         }
         if !tasks.is_empty() {
@@ -943,7 +940,7 @@ impl EngineCore {
                 max_ts,
                 properties,
             },
-        )]));
+        )?]));
         Ok(())
     }
 
@@ -977,7 +974,7 @@ impl EngineCore {
             ZSTD_COMPRESSION,
             zstd_compression_lvl,
             checksum_type,
-            shard.get_encryption_key().clone(),
+            shard.try_get_encryption_key()?,
         );
         let mut fids = vec![];
 

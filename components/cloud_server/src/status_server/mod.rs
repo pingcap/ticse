@@ -904,7 +904,7 @@ impl StatusServer {
                     }
                 }
                 let start = Instant::now_coarse();
-                let snap_access = match shard.new_snap_access_checked() {
+                let snap_access = match shard.try_new_snap_access() {
                     Ok(snap_access) => snap_access,
                     Err(err) => {
                         return Ok(make_response(
@@ -1019,7 +1019,7 @@ impl StatusServer {
         let meta_bin = match u64::from_str(last) {
             Ok(id) => match engine.get_shard(id) {
                 Some(shard) => {
-                    let snap_access = match shard.new_snap_access_checked() {
+                    let snap_access = match shard.try_new_snap_access() {
                         Ok(snap_access) => snap_access,
                         Err(err) => {
                             return Ok(make_response(

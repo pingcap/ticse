@@ -382,19 +382,17 @@ async fn execute_remote_compaction(
             ctx.encryption_key_manager.clone(),
             &comp_req.exported_encryption_meta,
             Some(comp_req.keyspace_id()),
-        )
-        .and_then(|key| key.ensure_ready())
-        {
+        ) {
             Ok(key) => Some(key),
             Err(e) => {
-                let is_key_unavailable = e.is_key_unavailable();
+                let is_retryable = e.is_retryable();
                 warn!(
                     "failed to parse exported encryption meta in remote compaction request";
                     "tag" => comp_req.get_tag(),
                     "keyspace_id" => comp_req.keyspace_id(),
                     "err" => %e,
                 );
-                if is_key_unavailable {
+                if is_retryable {
                     return Ok(hyper::Response::builder()
                         .status(StatusCode::SERVICE_UNAVAILABLE)
                         .body(format!("encryption key is not ready: {}", e).into())

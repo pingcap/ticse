@@ -11,7 +11,7 @@ use tidb_query_datatype::{
 use tipb::ColumnInfo;
 
 use crate::table::{
-    ChecksumType, Error, LZ4_COMPRESSION, Result, SnapVersion, add_property,
+    ChecksumType, LZ4_COMPRESSION, SnapVersion, add_property,
     columnar::columnar::{
         Block, COLUMNAR_MAGIC, ColumnBuffer, ColumnMeta, ColumnarFileFooter, HANDLE_COL_ID,
         PACK_HAS_DELETE, PACK_HAS_MULTI_VERSION, PROP_KEY_PACK_MVCC_STATS, PackMvccStats,
@@ -148,22 +148,6 @@ impl Default for ColumnarTableBuildOptions {
 
 #[allow(dead_code)]
 impl ColumnarFileBuilder {
-    fn ready_encryption_key(&mut self) -> Result<()> {
-        if self
-            .encryption_key
-            .as_ref()
-            .is_some_and(|key| !key.is_ready())
-        {
-            let encryption_key = self.encryption_key.as_ref().unwrap();
-            self.encryption_key = Some(
-                encryption_key
-                    .ensure_ready()
-                    .map_err(|e| Error::Other(format!("encryption key is not ready: {}", e)))?,
-            );
-        }
-        Ok(())
-    }
-
     pub fn new(
         file_id: u64,
         snap_version: Option<SnapVersion>,
@@ -189,11 +173,10 @@ impl ColumnarFileBuilder {
         self.tables.push(table);
     }
 
-    pub fn build(&mut self) -> Result<(Vec<u8>, usize)> {
+    pub fn build(&mut self) -> (Vec<u8>, usize) {
         if self.tables.is_empty() {
-            return Ok((vec![], 0));
+            return (vec![], 0);
         }
-        self.ready_encryption_key()?;
         self.tables
             .sort_by(|a, b| a.schema.table_id.cmp(&b.schema.table_id));
 
@@ -246,7 +229,7 @@ impl ColumnarFileBuilder {
             + ColumnarFileFooter::compute_size();
         let mut file_buffer = Vec::with_capacity(file_total_size);
         for tbl in &mut self.tables {
-            tbl.build_packs(&mut file_buffer)?;
+            tbl.build_packs(&mut file_buffer);
         }
         for tbl in &mut self.tables {
             tbl.build_index(&mut file_buffer);
@@ -263,7 +246,7 @@ impl ColumnarFileBuilder {
         };
         footer.write_to(&mut file_buffer);
         debug_assert_eq!(file_buffer.capacity(), file_buffer.len());
-        Ok((file_buffer, packs_total_size))
+        (file_buffer, packs_total_size)
     }
 
     fn build_smallest_biggest(&self) -> (Vec<u8>, Vec<u8>) {
@@ -516,27 +499,13 @@ impl ColumnarTableBuilder {
         total_size
     }
 
-    pub(crate) fn build_packs(&mut self, output_buf: &mut Vec<u8>) -> Result<()> {
-        if self
-            .encryption_key
-            .as_ref()
-            .is_some_and(|key| !key.is_ready())
-        {
-            let encryption_key = self
-                .encryption_key
-                .as_ref()
-                .unwrap()
-                .ensure_ready()
-                .map_err(|e| Error::Other(format!("encryption key is not ready: {}", e)))?;
-            self.encryption_key = Some(encryption_key);
-        };
-        let encryption_key = self.encryption_key.as_ref();
+    pub(crate) fn build_packs(&mut self, output_buf: &mut Vec<u8>) {
         self.handle_builder
             .col_meta
             .pack_offsets
             .update_base(output_buf.len() as u32);
         for pack in &self.handle_builder.compressed_packs {
-            if let Some(encryption_key) = encryption_key {
+            if let Some(encryption_key) = &self.encryption_key {
                 encryption_key.encrypt(pack, self.file_id, output_buf.len() as u32, output_buf);
             } else {
                 output_buf.extend_from_slice(pack);
@@ -548,7 +517,7 @@ impl ColumnarTableBuilder {
             .pack_offsets
             .update_base(output_buf.len() as u32);
         for pack in &self.version_builder.compressed_packs {
-            if let Some(encryption_key) = encryption_key {
+            if let Some(encryption_key) = &self.encryption_key {
                 encryption_key.encrypt(pack, self.file_id, output_buf.len() as u32, output_buf);
             } else {
                 output_buf.extend_from_slice(pack);
@@ -561,14 +530,13 @@ impl ColumnarTableBuilder {
                 .pack_offsets
                 .update_base(output_buf.len() as u32);
             for pack in &column.compressed_packs {
-                if let Some(encryption_key) = encryption_key {
+                if let Some(encryption_key) = &self.encryption_key {
                     encryption_key.encrypt(pack, self.file_id, output_buf.len() as u32, output_buf);
                 } else {
                     output_buf.extend_from_slice(pack);
                 }
             }
         }
-        Ok(())
     }
 
     pub(crate) fn build_index(&mut self, output_buf: &mut Vec<u8>) {

@@ -3,7 +3,7 @@
 use std::{cmp, convert::TryFrom, fmt, iter::Iterator as StdIterator, ops::Deref, sync::Arc};
 
 use bytes::{Buf, BufMut, Bytes};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionState};
 use itertools::Itertools;
 use log_wrappers::Value as LogValue;
 use tikv_util::codec::number::{NumberEncoder, U8_SIZE};
@@ -545,9 +545,9 @@ impl TxnChunk {
     pub fn new(
         file: Arc<dyn File>,
         cache: BlockCache,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<Self> {
-        let inner = TxnChunkInner::new(file, cache, encryption_key)?;
+        let inner = TxnChunkInner::new(file, cache, encryption_state)?;
         Ok(Self {
             inner: Arc::new(inner),
         })
@@ -658,7 +658,7 @@ pub struct TxnChunkInner {
     check_non_exists: u32,
     pessimistic_locks: u32,
     pessimistic_constraints: u32,
-    encryption_key: Option<EncryptionKey>,
+    encryption_state: EncryptionState,
     encryption_ver: u32,
 
     /// Bitmap of block_pos indicate that the block have entries of constraint
@@ -736,7 +736,7 @@ impl TxnChunkInner {
     pub fn new(
         file: Arc<dyn File>,
         cache: BlockCache,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<Self> {
         let footer = Self::load_footer(&file)?;
         let idx_length = footer.hash_index_offset - footer.index_offset;
@@ -767,7 +767,7 @@ impl TxnChunkInner {
                 pessimistic_constraints = val.get_u32_le();
             } else if key == TXN_FILE_PROP_ENCRYPTION_VER.as_bytes() {
                 encryption_ver = val.get_u32_le();
-                if encryption_key.is_none() {
+                if encryption_ver != 0 && matches!(&encryption_state, EncryptionState::Disabled) {
                     return Err(Error::NeedEncryptionKey {
                         chunk_id: file.id(),
                         encryption_ver,
@@ -789,7 +789,7 @@ impl TxnChunkInner {
             inserts,
             pessimistic_locks,
             pessimistic_constraints,
-            encryption_key,
+            encryption_state,
             encryption_ver,
             check_constraint_blocks,
         };
@@ -865,13 +865,14 @@ impl TxnChunkInner {
         length: usize,
         decryption_buf: &mut Vec<u8>,
     ) -> Result<Bytes> {
-        let raw_block = if let Some(encryption_key) = &self.encryption_key {
+        let raw_block = if self.encryption_ver != 0 {
             decryption_buf.resize(length, 0);
             self.file.read_at(decryption_buf, offset)?;
-            let mut block = Vec::with_capacity(length + encryption_key.encryption_block_size());
-            let encryption_key = encryption_key
+            let encryption_key = self
+                .encryption_state
                 .switch_if_header_mismatch(self.encryption_ver)
                 .map_err(|e| Error::Other(format!("encryption key is not ready: {}", e)))?;
+            let mut block = Vec::with_capacity(length + encryption_key.encryption_block_size());
             encryption_key.decrypt(decryption_buf, self.file.id(), offset as u32, &mut block);
             Bytes::from(block)
         } else {
@@ -1749,22 +1750,8 @@ impl TxnChunkBuilder {
         self.idx_buf.put_u32_le(checksum);
     }
 
-    fn build_blocks(&mut self, output: &mut Vec<u8>) -> Result<()> {
-        if self.encryption_key.is_some() {
-            if self
-                .encryption_key
-                .as_ref()
-                .is_some_and(|key| !key.is_ready())
-            {
-                let encryption_key = self
-                    .encryption_key
-                    .as_ref()
-                    .unwrap()
-                    .ensure_ready()
-                    .map_err(|e| Error::Other(format!("encryption key is not ready: {}", e)))?;
-                self.encryption_key = Some(encryption_key);
-            }
-            let encryption_key = self.encryption_key.as_ref().unwrap();
+    fn build_blocks(&self, output: &mut Vec<u8>) {
+        if let Some(encryption_key) = &self.encryption_key {
             for (i, &start) in self.block_offsets.iter().enumerate() {
                 let end = if i + 1 < self.block_offsets.len() {
                     self.block_offsets[i + 1]
@@ -1777,10 +1764,9 @@ impl TxnChunkBuilder {
         } else {
             output.extend_from_slice(&self.data_buf);
         }
-        Ok(())
     }
 
-    pub fn finish(&mut self, data_buf: &mut Vec<u8>) -> Result<()> {
+    pub fn finish(&mut self, data_buf: &mut Vec<u8>) {
         if self.block.length() > 0 {
             self.finish_block();
         }
@@ -1800,7 +1786,7 @@ impl TxnChunkBuilder {
             + props.len()
             + TXN_FILE_CHUNK_FOOTER_SIZE;
         data_buf.reserve(size);
-        self.build_blocks(data_buf)?;
+        self.build_blocks(data_buf);
         data_buf.extend_from_slice(&self.idx_buf);
         data_buf.extend_from_slice(&bucket_buf);
         data_buf.extend_from_slice(&entry_buf);
@@ -1819,7 +1805,6 @@ impl TxnChunkBuilder {
             magic: TXN_FILE_MAGIC,
         };
         footer.marshal(data_buf);
-        Ok(())
     }
 }
 
@@ -2065,7 +2050,7 @@ mod tests {
     use std::{collections::HashSet, iter::Iterator as StdIterator, sync::Arc};
 
     use bstr::ByteSlice;
-    use cloud_encryption::EncryptionKey;
+    use cloud_encryption::{EncryptionKey, EncryptionState, ToEncryptionState};
     use kvenginepb::TxnFileRef;
     use proptest::prelude::*;
     use rand::prelude::*;
@@ -2098,6 +2083,10 @@ mod tests {
 
     fn new_key_builder_prefix(prefix: &str) -> KeyBuilder {
         KeyBuilder::new(KEYSPACE_ID, &format!("t_{prefix}"))
+    }
+
+    fn encryption_state_from_test_key(enc_key: Option<&EncryptionKey>) -> EncryptionState {
+        enc_key.to_encryption_state()
     }
 
     #[rstest]
@@ -2359,9 +2348,14 @@ mod tests {
             );
         }
         let mut chunk_data = vec![];
-        chunk_builder.finish(&mut chunk_data).unwrap();
+        chunk_builder.finish(&mut chunk_data);
         let chunk_file = Arc::new(InMemFile::new(id, chunk_data.into()));
-        TxnChunk::new(chunk_file, BlockCache::None, enc_key.cloned()).unwrap()
+        TxnChunk::new(
+            chunk_file,
+            BlockCache::None,
+            encryption_state_from_test_key(enc_key),
+        )
+        .unwrap()
     }
 
     #[rstest]

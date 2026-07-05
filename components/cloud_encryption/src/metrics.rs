@@ -48,13 +48,6 @@ lazy_static! {
         &["reason"]
     )
     .unwrap();
-    pub static ref ENCRYPTION_KEY_PENDING_FALLBACK_COUNT: IntCounterVec =
-        register_int_counter_vec!(
-            "tikv_encryption_key_pending_fallback_count",
-            "Total number of times encryption metadata resolution returned a pending key",
-            &["reason"]
-        )
-        .unwrap();
     pub static ref ENCRYPTION_REGION_COUNT_GAUGE: IntGauge = register_int_gauge!(
         "tikv_encryption_region_count",
         "Total number of regions with encryption enabled",

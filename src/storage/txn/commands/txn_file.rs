@@ -1667,7 +1667,7 @@ mod tests {
 
     use bytes::Bytes;
     use kvengine::{
-        GLOBAL_SHARD_END_KEY, TXN_FILE_REF, WriteBatch,
+        EncryptionState, GLOBAL_SHARD_END_KEY, TXN_FILE_REF, WriteBatch,
         dfs::{self, FileType},
         table::{
             InnerKey, TXN_FILE_FORMAT_V2, TxnChunkBuilder,
@@ -1728,7 +1728,7 @@ mod tests {
         }
 
         let mut buf = vec![];
-        chunk_builder.finish(&mut buf).unwrap();
+        chunk_builder.finish(&mut buf);
         let runtime = engine.fs.get_runtime();
         let fs = engine.fs.clone();
         let opts = dfs::Options::default().with_type(FileType::TxnChunk);
@@ -1737,7 +1737,7 @@ mod tests {
             .unwrap();
         engine
             .get_txn_chunk_manager()
-            .prepare(chunk_id, None)
+            .prepare(chunk_id, EncryptionState::Disabled)
             .unwrap();
         chunk_id
     }

@@ -393,21 +393,13 @@ impl Builder {
                 .finish_block(self.sst_fid, self.checksum_type)?;
         }
         assert_eq!(self.block_builder.block_keys.length() > 0, true);
-        let encryption_key = self
-            .encryption_key
-            .as_ref()
-            .map(|key| {
-                key.ensure_ready()
-                    .map_err(|e| Error::Other(format!("encryption key is not ready: {}", e)))
-            })
-            .transpose()?;
-        if let Some(encryption_key) = &encryption_key {
+        if let Some(encryption_key) = &self.encryption_key {
             Self::encrypt_blocks(base_off, encryption_key, &self.block_builder, data_buf);
         } else {
             data_buf.extend_from_slice(self.block_builder.buf.as_slice());
         }
         let data_section_size = self.block_builder.buf.len() as u32;
-        if let Some(encryption_key) = &encryption_key {
+        if let Some(encryption_key) = &self.encryption_key {
             Self::encrypt_blocks(
                 base_off + data_section_size,
                 encryption_key,
@@ -979,6 +971,7 @@ pub(crate) fn key_diff_idx(k1: &[u8], k2: &[u8]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use cloud_encryption::EncryptionState;
     use txn_types::{Lock, LockType, SharedLocks, TimeStamp};
 
     use super::*;
@@ -1492,7 +1485,7 @@ mod tests {
         let table = SsTable::new(
             std::sync::Arc::new(crate::table::file::InMemFile::new(123, buf.into())),
             BlockCache::new(BlockCacheType::None, 0, 4096),
-            None,
+            EncryptionState::Disabled,
         )
         .unwrap();
         assert_eq!(table.entries, 1);

@@ -192,12 +192,7 @@ pub(crate) async fn create_txn_chunk(
     }
     drop(body);
     let mut txn_chunk_buf = vec![];
-    if let Err(err) = txn_chunk_builder.finish(&mut txn_chunk_buf) {
-        return Ok(make_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to build txn chunk file {:?}", err),
-        ));
-    }
+    txn_chunk_builder.finish(&mut txn_chunk_buf);
     let opts = dfs::Options::default().with_type(dfs::FileType::TxnChunk);
     if let Err(err) = dfs.create(chunk_id, txn_chunk_buf.into(), opts).await {
         return Ok(make_response(
@@ -250,6 +245,7 @@ mod tests {
     use std::{convert::TryInto, ops::Deref, sync::Arc};
 
     use bytes::{Buf, BufMut};
+    use cloud_encryption::EncryptionState;
     use futures::{StreamExt, executor::block_on};
     use http::Method;
     use kvengine::{
@@ -336,7 +332,7 @@ mod tests {
         let txn_chunk = TxnChunk::new(
             Arc::new(InMemFile::new(155, chunk_data)),
             BlockCache::None,
-            None,
+            EncryptionState::Disabled,
         )
         .unwrap();
         let user_meta = UserMeta::new(1, 2).to_array().to_vec();
@@ -418,7 +414,7 @@ mod tests {
         let txn_chunk = TxnChunk::new(
             Arc::new(InMemFile::new(155, chunk_data)),
             BlockCache::None,
-            None,
+            EncryptionState::Disabled,
         )
         .unwrap();
         let user_meta = UserMeta::new(1, 2).to_array().to_vec();
