@@ -470,7 +470,8 @@ impl CompactionClient {
 /// `CURRENT_COMPACTOR_VERSION` is used for version compatibility checking of
 /// remote compactor. NOTE: Increase `CURRENT_COMPACTOR_VERSION` by 1 when add
 /// new feature to remote compactor.
-pub const CURRENT_COMPACTOR_VERSION: u32 = 3;
+/// Version 4: Support multiple column index in fts index.
+pub const CURRENT_COMPACTOR_VERSION: u32 = 4;
 
 pub const INCOMPATIBLE_COMPACTOR_ERROR_CODE: StatusCode = StatusCode::NOT_IMPLEMENTED;
 
