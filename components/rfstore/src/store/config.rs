@@ -651,7 +651,6 @@ impl Default for Config {
             local_read_batch_size: 1024,
             apply_batch_system: BatchSystemConfig {
                 pool_size: (num_cpus / 2).max(2),
-                // We replace the separate low-priority threads with a single async runtime.
                 ..Default::default()
             },
             store_batch_system: BatchSystemConfig {
