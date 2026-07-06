@@ -9,7 +9,6 @@ use cloud_encryption::encryption_state_from_meta_bytes;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use slog_global::info;
-use tikv_util::defer;
 
 use crate::{
     metrics::*,
@@ -239,14 +238,6 @@ impl Engine {
 
         let shard = self.get_shard(wb.shard_id).ok_or(Error::ShardNotFound)?;
         let sequence = wb.sequence;
-        defer! {
-            // Untrack pending txn files.
-            // Both txn file and normal writes will execute this cleanup step. This is safe
-            // for performance because unapplied_pending_files is empty in most cases, making
-            // the cleanup operation very lightweight. The cleanup ensures no memory leaks
-            // even when previous operations were aborted abnormally.
-            self.cleanup_unapplied_pending_files(&shard, sequence, PendingFileType::TxnFile)
-        }
         let snap_version = SnapVersion::new(shard.get_base_version(), sequence);
         self.update_write_batch_snap_version(wb, snap_version);
         let mut data = shard.get_data();
@@ -368,7 +359,7 @@ impl Engine {
             debug::trace_write_mem_table(&shard, &mem_tbl, size, wb.sequence, _custom_log);
         }
 
-        if wb.switch_mem_table || size > self.opts.max_mem_table_size {
+        let write_result = if wb.switch_mem_table || size > self.opts.max_mem_table_size {
             self.switch_mem_table(&shard, snap_version, false, wb.sequence);
             if let Err(err) = self.trigger_flush(&shard) {
                 warn!("{} trigger_flush error: {:?}", shard.tag(), err);
@@ -376,7 +367,12 @@ impl Engine {
             Ok(None)
         } else {
             Ok(Some((size, unpersisted_props_size)))
-        }
+        };
+        // Untrack pending txn files only after the write has actually succeeded.
+        // If key resolution fails before apply consumes a TxnFileRef entry, the
+        // pending chunk IDs must stay protected from local-file GC for retry.
+        self.cleanup_unapplied_pending_files(&shard, sequence, PendingFileType::TxnFile);
+        write_result
     }
 
     fn write_txn_file_ref(&self, shard: &Shard, wb: &mut WriteBatch, v: &[u8]) {
