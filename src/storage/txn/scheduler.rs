@@ -40,6 +40,7 @@ use concurrency_manager::{ConcurrencyManager, KeyHandleGuard, TrackedBackupTs};
 use crossbeam::utils::CachePadded;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use futures::{StreamExt, compat::Future01CompatExt};
+use kvengine::ToEncryptionState;
 use kvproto::{
     deadlock::WaitForEntry,
     kvrpcpb::{self, CommandPri, Context, DiskFullOpt, ExtraOp},
@@ -2433,7 +2434,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         }
                         let chunks_id = txn_file::command_chunks_to_load(&cmd);
                         if !chunks_id.is_empty() && !manager.all_chunks_exists(chunks_id) {
-                            let encryption_key = snap.get_encryption_key();
+                            let encryption_state = snap.get_encryption_key().to_encryption_state();
                             let manager = manager.clone();
                             let chunks_id = chunks_id.to_vec();
                             let prepare_res = worker_pool
@@ -2443,7 +2444,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                                     let wait_dur = start.saturating_elapsed();
                                     start = Instant::now();
                                     manager
-                                        .prepare_txn_chunks(chunks_id.clone(), encryption_key)?;
+                                        .prepare_txn_chunks(chunks_id.clone(), encryption_state)?;
                                     let prepare_dur = start.saturating_elapsed();
                                     SCHED_TXN_FILE_HISTOGRAM_VEC_STATIC
                                         .get(tag)
