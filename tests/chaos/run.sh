@@ -26,6 +26,7 @@
 #   CHAOS_COUNT   CAS election count   (default: 10)
 #   CHAOS_TIME    Workload time limit  (default: 2m)
 #   CHAOS_OUTPUT  Report output path   (default: report.json)
+#   CHAOS_KILL_TARGET  Kill nemesis target: random, follower, leader (default: follower)
 # Managed mode (run.sh managed) requires:
 #   MINIO_BIN     Path to minio
 #   MC_BIN        Path to mc (MinIO Client)
@@ -240,13 +241,14 @@ cmd_managed() {
         return 1
     }
 
-                                local args=(
+                                                                local args=(
         --managed
         --tikv-bin "$TIKV_BIN"
         --minio-bin "$MINIO_BIN"
         --mc-bin "$MC_BIN"
         --workload "${CHAOS_WORKLOAD:-counter}"
         --nemesis "${CHAOS_NEMESIS:-none}"
+        --kill-target "${CHAOS_KILL_TARGET:-follower}"
         --time-limit "${CHAOS_TIME:-30s}"
         --concurrency "${CHAOS_CONCURRENCY:-4}"
                 --output "$output"
