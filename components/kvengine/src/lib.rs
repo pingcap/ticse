@@ -7,6 +7,7 @@
 #![feature(debug_closure_helpers)]
 #![feature(unboxed_closures)]
 #![feature(fn_traits)]
+#![recursion_limit = "256"]
 #![allow(clippy::diverging_sub_expression)]
 #![allow(internal_features)]
 #![cfg_attr(test, feature(test))]

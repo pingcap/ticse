@@ -1208,9 +1208,12 @@ impl S3FsCore {
             ));
         }
 
+        let checksum_enabled = self.is_on_aws();
+        let mut checksum_crc32 = crc32fast::Hasher::new();
         let (first_part, first_part_reaches_eof) =
-            Self::read_upload_part(&mut reader, part_size).await?;
+            Self::read_upload_part(&mut reader, part_size, &mut checksum_crc32).await?;
         if first_part_reaches_eof && first_part.len() < part_size {
+            let checksum = checksum_enabled.then(|| checksum_crc32.finalize());
             return self
                 .put_object_with_options(
                     key.clone(),
@@ -1218,7 +1221,7 @@ impl S3FsCore {
                     key,
                     None,
                     Some(self.storage_class_str(StorageClass::Default)),
-                    None,
+                    checksum,
                 )
                 .await;
         }
@@ -1234,39 +1237,66 @@ impl S3FsCore {
             .await?;
         let upload_res = async {
             let key_for_stream = key.clone();
-            let part_stream = futures::stream::try_unfold(
-                (reader, 1, Some((first_part, first_part_reaches_eof))),
-                move |(mut reader, part_number, pending_part)| {
-                    let key_for_stream = key_for_stream.clone();
-                    async move {
-                        let (data, reaches_eof) = match pending_part {
-                            Some(part) => part,
-                            None => Self::read_upload_part(&mut reader, part_size).await?,
+            let mut object_size = 0u64;
+            let part_stream = {
+                let checksum_crc32 = &mut checksum_crc32;
+                let object_size = &mut object_size;
+                async_stream::stream! {
+                    let mut reader = reader;
+                    let mut part_number = 1;
+                    *object_size += first_part.len() as u64;
+                    yield Ok((part_number, Bytes::from(first_part)));
+                    part_number += 1;
+                    if first_part_reaches_eof {
+                        return;
+                    }
+
+                    loop {
+                        let (data, reaches_eof) = match Self::read_upload_part(
+                            &mut reader,
+                            part_size,
+                            &mut *checksum_crc32,
+                        )
+                        .await
+                        {
+                            Ok(part) => part,
+                            Err(err) => {
+                                yield Err(err.into());
+                                break;
+                            }
                         };
                         if data.is_empty() {
-                            return Ok(None);
+                            break;
                         }
                         if part_number > 10_000 {
-                            return Err(Error::Other(format!(
+                            yield Err(Error::Other(format!(
                                 "multipart upload {} exceeds 10000 parts",
                                 key_for_stream
                             )));
+                            break;
                         }
 
-                        let next_part = reaches_eof.then_some((Vec::new(), true));
-                        Ok(Some((
-                            (part_number, Bytes::from(data)),
-                            (reader, part_number + 1, next_part),
-                        )))
+                        *object_size += data.len() as u64;
+                        yield Ok((part_number, Bytes::from(data)));
+                        part_number += 1;
+                        if reaches_eof {
+                            break;
+                        }
                     }
-                },
-            );
-            let parts = part_stream
-                .map_ok(|(part_number, data)| self.upload_part(&key, &upload_id, part_number, data))
+                }
+            };
+            let parts: Vec<_> = part_stream
+                .map_ok(|(part_number, data)| {
+                    let key = key.as_str();
+                    let upload_id = upload_id.as_str();
+                    async move { self.upload_part(key, upload_id, part_number, data).await }
+                })
                 .try_buffered(upload_concurrency)
                 .try_collect()
                 .await?;
-            self.complete_multipart_upload(&key, &upload_id, parts)
+            let object_checksum =
+                checksum_enabled.then(|| (object_size, checksum_crc32.finalize()));
+            self.complete_multipart_upload(&key, &upload_id, parts, object_checksum)
                 .await
         }
         .await;
@@ -1287,6 +1317,7 @@ impl S3FsCore {
     async fn read_upload_part<R>(
         reader: &mut R,
         part_size: usize,
+        checksum_crc32: &mut crc32fast::Hasher,
     ) -> std::io::Result<(Vec<u8>, bool)>
     where
         R: AsyncRead + Unpin + Send,
@@ -1301,6 +1332,7 @@ impl S3FsCore {
                 data.truncate(data_len);
                 return Ok((data, true));
             }
+            checksum_crc32.update(&data[data_len..data_len + read]);
             data.truncate(data_len + read);
         }
         Ok((data, false))
@@ -1374,6 +1406,10 @@ impl S3FsCore {
             req.set_params(params);
             if let Some(storage_class) = storage_class {
                 self.add_storage_class_header(&mut req, key, storage_class);
+            }
+            if self.is_on_aws() {
+                req.add_header("x-amz-checksum-algorithm", "CRC32");
+                req.add_header("x-amz-checksum-type", "FULL_OBJECT");
             }
 
             let err = match self
@@ -1555,6 +1591,7 @@ impl S3FsCore {
         key: &str,
         upload_id: &str,
         parts: Vec<CompletedPart>,
+        object_checksum: Option<(u64, u32)>,
     ) -> crate::dfs::Result<()> {
         let mut retry_cnt = 0;
         let metrics_file_type = MetricsFileType::from(get_file_type_from_key(key));
@@ -1576,6 +1613,13 @@ impl S3FsCore {
             params.put("uploadId", upload_id);
             req.set_params(params);
             req.add_header("Content-Length", &format!("{}", body.len()));
+            if let Some((object_size, checksum_crc32)) = object_checksum {
+                let object_size = object_size.to_string();
+                let checksum_crc32 = Self::encode_crc32_checksum(checksum_crc32);
+                req.add_header("x-amz-checksum-type", "FULL_OBJECT");
+                req.add_header("x-amz-checksum-crc32", &checksum_crc32);
+                req.add_header("x-amz-mp-object-size", &object_size);
+            }
             req.set_payload(Some(body.clone()));
 
             let body_err = match self

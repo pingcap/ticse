@@ -24,6 +24,7 @@ api_version = { workspace = true }
 arrow-buffer = { workspace = true }
 async-once-cell = { workspace = true }
 async-recursion = { workspace = true }
+async-stream = { workspace = true }
 async-trait = { workspace = true }
 aws = { workspace = true }
 azure_core = { workspace = true }
