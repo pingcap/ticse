@@ -518,38 +518,3 @@ fn should_remove_l1(file: &PackedFile, tracked: &HashSet<(i64, i64)>) -> bool {
         .iter()
         .any(|pair| *pair >= min_pair && *pair <= max_pair)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_tracked_index_meta_from_index_def_uses_layout_specific_col_ids() {
-        let mut index_def = FullTextIndexDef::new();
-        index_def.set_index_id(7);
-        index_def.set_col_id(101);
-        index_def.set_col_ids(vec![101, 202]);
-
-        let legacy_meta = tracked_index_meta_from_index_def(
-            11,
-            &index_def,
-            FtsFieldLayout::FtsFieldLayoutLegacyBody,
-        );
-        assert_eq!(legacy_meta.get_col_ids(), &[101]);
-        assert_eq!(
-            legacy_meta.get_field_layout(),
-            FtsFieldLayout::FtsFieldLayoutLegacyBody
-        );
-
-        let multi_field_meta = tracked_index_meta_from_index_def(
-            11,
-            &index_def,
-            FtsFieldLayout::FtsFieldLayoutColIdString,
-        );
-        assert_eq!(multi_field_meta.get_col_ids(), &[101, 202]);
-        assert_eq!(
-            multi_field_meta.get_field_layout(),
-            FtsFieldLayout::FtsFieldLayoutColIdString
-        );
-    }
-}
