@@ -1,0 +1,172 @@
+{
+  "total": 33,
+  "passed": 20,
+  "failed": 13,
+  "details": [
+    {
+      "name": "nemesis_kill",
+      "pass": true,
+      "detail": "Injection succeeded"
+    },
+    {
+      "name": "nemesis_kill",
+      "pass": true,
+      "detail": "Injection succeeded"
+    },
+    {
+      "name": "nemesis_kill",
+      "pass": true,
+      "detail": "Injection succeeded"
+    },
+    {
+      "name": "nemesis_kill",
+      "pass": true,
+      "detail": "Injection succeeded"
+    },
+    {
+      "name": "nemesis_kill",
+      "pass": true,
+      "detail": "Injection succeeded"
+    },
+    {
+      "name": "nemesis_kill",
+      "pass": true,
+      "detail": "Injection succeeded"
+    },
+    {
+      "name": "nemesis_kill",
+      "pass": true,
+      "detail": "Injection succeeded"
+    },
+    {
+      "name": "nemesis_kill",
+      "pass": true,
+      "detail": "Injection succeeded"
+    },
+    {
+      "name": "bank_invariant",
+      "pass": true,
+      "detail": "total=1000, expected=1000 (ops=500)"
+    },
+    {
+      "name": "nemesis_kill",
+      "pass": true,
+      "detail": "Injection succeeded"
+    },
+    {
+      "name": "bank_invariant",
+      "pass": true,
+      "detail": "total=1000, expected=1000 (ops=1000)"
+    },
+    {
+      "name": "nemesis_kill",
+      "pass": true,
+      "detail": "Injection succeeded"
+    },
+    {
+      "name": "nemesis_kill",
+      "pass": true,
+      "detail": "Injection succeeded"
+    },
+    {
+      "name": "bank_invariant",
+      "pass": true,
+      "detail": "total=1000, expected=1000 (ops=1500)"
+    },
+    {
+      "name": "counter_read",
+      "pass": false,
+      "detail": "worker 4: select error: context deadline exceeded"
+    },
+    {
+      "name": "counter_read",
+      "pass": false,
+      "detail": "worker 0: select error: context deadline exceeded"
+    },
+    {
+      "name": "counter_read",
+      "pass": false,
+      "detail": "worker 1: select error: context deadline exceeded"
+    },
+    {
+      "name": "bank_read",
+      "pass": false,
+      "detail": "worker 1: read 4: context deadline exceeded"
+    },
+    {
+      "name": "bank_read",
+      "pass": false,
+      "detail": "worker 6: read 5: context deadline exceeded"
+    },
+    {
+      "name": "bank_read",
+      "pass": false,
+      "detail": "worker 3: read 2: context deadline exceeded"
+    },
+    {
+      "name": "counter_read",
+      "pass": false,
+      "detail": "worker 2: select error: context deadline exceeded"
+    },
+    {
+      "name": "counter_read",
+      "pass": false,
+      "detail": "worker 6: select error: context deadline exceeded"
+    },
+    {
+      "name": "bank_read",
+      "pass": false,
+      "detail": "worker 0: read 0: context deadline exceeded"
+    },
+    {
+      "name": "bank_read",
+      "pass": false,
+      "detail": "worker 2: read 5: context deadline exceeded"
+    },
+    {
+      "name": "counter_read",
+      "pass": false,
+      "detail": "worker 7: select error: context deadline exceeded"
+    },
+    {
+      "name": "counter_read",
+      "pass": false,
+      "detail": "worker 3: select error: context deadline exceeded"
+    },
+    {
+      "name": "bank_read",
+      "pass": false,
+      "detail": "worker 5: read 2: context deadline exceeded"
+    },
+    {
+      "name": "counter_final",
+      "pass": true,
+      "detail": "total_ops=1017, final_value=3284"
+    },
+    {
+      "name": "workload_counter",
+      "pass": true,
+      "detail": "Completed successfully"
+    },
+    {
+      "name": "bank_final",
+      "pass": true,
+      "detail": "total_transfers=1645, verifications=3"
+    },
+    {
+      "name": "workload_bank",
+      "pass": true,
+      "detail": "Completed successfully"
+    },
+    {
+      "name": "nemesis_kill",
+      "pass": true,
+      "detail": "Injection succeeded"
+    },
+    {
+      "name": "final_health",
+      "pass": true,
+      "detail": "Cluster healthy (all stores Up, all regions have leader, no split-brain)"
+    }
+  ]
+}

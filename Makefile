@@ -189,7 +189,7 @@ endif
 .PHONY: ctl dist_artifacts dist_tarballs x-build-dist
 .PHONY: build_dist_release dist_release dist_unportable_release
 .PHONY: fail_release prof_release release unportable_release
-.PHONY: pre-test test-cloud-engine test-cloud-engine-integration
+.PHONY: pre-test test-cloud-engine test-cloud-engine-integration chaos-test chaos-test-managed chaos-check
 .PHONY: pre-coverage-report test-with-coverage post-coverage-report coverage-report
 
 
@@ -555,3 +555,17 @@ post-coverage-report:
 	cargo llvm-cov report --lcov --output-path $(COVERAGE_OUTPUT_DIR)/lcov.info
 test-cloud-engine-integration-with-nextest:
 	cargo nextest run -P ci -p tests --test cloud_engine --test cloud_engine_failpoints -j 2
+
+# ─── L3 Chaos Tests ──────────────────────────────────────────────
+# Requires a running 2F1A cluster (PD + TiKV + TiDB).
+# See: tests/chaos/run.sh setup for instructions.
+chaos-test:
+	./tests/chaos/run.sh all
+
+chaos-check:
+	./tests/chaos/run.sh check
+
+# Managed chaos test: starts its own cluster from scratch.
+# Requires: PD_BIN, TIDB_BIN, MINIO_BIN, MC_BIN environment variables.
+chaos-test-managed:
+	./tests/chaos/run.sh managed
