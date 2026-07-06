@@ -78,6 +78,10 @@ pub const REQ_FLAG_TIDB_SYSSESSION: u64 = 2048;
 ///
 /// Returns an empty string when the tag is absent or malformed.
 pub fn decode_query_digest(resource_group_tag: &[u8]) -> String {
+    if resource_group_tag.is_empty() {
+        return String::new();
+    }
+
     let mut tag = ResourceGroupTag::new();
     if tag.merge_from_bytes(resource_group_tag).is_err() {
         return String::new();

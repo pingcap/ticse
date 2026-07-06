@@ -636,7 +636,10 @@ async fn handle_remote_coprocessor_internal(
         return http_response!(status_code, format!("{:?}", err));
     }
     if handle_start.saturating_elapsed() > timeout {
-        info!("construct snapshot timeout"; "tag" => tag);
+        info!("construct snapshot timeout";
+            "tag" => tag,
+            "query_digest" => &query_digest,
+        );
         return http_response!(
             http::StatusCode::SERVICE_UNAVAILABLE,
             "construct snapshot timeout"
@@ -683,7 +686,10 @@ async fn handle_remote_coprocessor_internal(
                 }
             }
             if deadline.check().is_err() {
-                info!("prefetch timeout"; "tag" => tag);
+                info!("prefetch timeout";
+                    "tag" => tag,
+                    "query_digest" => &query_digest,
+                );
                 return http_response!(
                     http::StatusCode::SERVICE_UNAVAILABLE,
                     "prefetch segments timeout"
@@ -698,7 +704,10 @@ async fn handle_remote_coprocessor_internal(
         let remaining_duration = match timeout.checked_sub(before_duration) {
             Some(dur) => dur,
             None => {
-                info!("before process timeout"; "tag" => tag);
+                info!("before process timeout";
+                    "tag" => tag,
+                    "query_digest" => &query_digest,
+                );
                 let body = hyper::Body::from("before process timeout");
                 return Ok(hyper::Response::builder()
                     .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -797,7 +806,10 @@ async fn handle_remote_coprocessor_internal(
         match response.write_to_bytes() {
             Ok(response_data) => http_response!(http::StatusCode::OK, response_data),
             Err(err) => {
-                error!("{} serialize response failed, error {:?}", tag, err);
+                error!(
+                    "{} serialize response failed, error {:?}", tag, err;
+                    "query_digest" => &query_digest,
+                );
                 http_response!(
                     http::StatusCode::INTERNAL_SERVER_ERROR,
                     format!("{:?}", err)
