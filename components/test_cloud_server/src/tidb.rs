@@ -1067,7 +1067,7 @@ impl TidbControl {
             // TODO: If TiDB starts with lite-init-stats (default), the init_stats_percentage keeps
             // 0.0 unchanged. Just sleep for a few seconds for simplicity.
             // https://github.com/pingcap/tidb/blob/d6e91f7689a753ef0a82453418f76fe843ce0293/pkg/statistics/handle/initstats/load_stats_page.go#L29
-            Ok(_status) => {
+            Ok(status) => {
                 info!("tidb-ctl: status: {:?}", status);
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 Ok(())
