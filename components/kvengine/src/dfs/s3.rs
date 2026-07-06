@@ -84,6 +84,8 @@ const MIN_UPLOAD_PART_SIZE: usize = 5 * 1024 * 1024;
 const DEFAULT_UPLOAD_PART_SIZE: usize = 256 * 1024 * 1024;
 const DEFAULT_UPLOAD_CONCURRENCY: usize = 8;
 const UPLOAD_READ_CHUNK_SIZE: usize = 1024 * 1024;
+#[cfg(feature = "failpoints")]
+const S3FS_UPLOAD_PART_CORRUPT_PAYLOAD_FP: &str = "s3fs_upload_part_corrupt_payload";
 
 /// Options for streaming uploads to S3.
 #[derive(Clone, Copy, Debug)]
@@ -1448,6 +1450,7 @@ impl S3FsCore {
     ) -> crate::dfs::Result<CompletedPart> {
         let mut retry_cnt = 0;
         let data_len = data.len();
+        let checksum_crc32 = self.is_on_aws().then(|| Self::crc32_checksum(&data));
         let metrics_file_type = MetricsFileType::from(get_file_type_from_key(key));
         let start_time_with_retry = Instant::now();
         loop {
@@ -1458,7 +1461,10 @@ impl S3FsCore {
             params.put("uploadId", upload_id);
             req.set_params(params);
             req.add_header("Content-Length", &format!("{}", data_len));
-            let payload = data.clone();
+            if let Some(checksum) = checksum_crc32.as_ref() {
+                req.add_header("x-amz-checksum-crc32", checksum);
+            }
+            let payload = Self::maybe_corrupt_upload_part_payload(data.clone());
             let stream = futures::stream::once(async move { Ok(payload) });
             req.set_payload_stream(rusoto_core::ByteStream::new(stream));
             let data_mb = data_len as u32 / (1024 * 1024);
@@ -1475,6 +1481,11 @@ impl S3FsCore {
                             part_number, key
                         ))
                     })?;
+                    let checksum_crc32 = resp
+                        .headers
+                        .get("x-amz-checksum-crc32")
+                        .cloned()
+                        .or_else(|| checksum_crc32.clone());
                     let duration = start_time.saturating_elapsed();
                     KVENGINE_DFS_THROUGHPUT
                         .s3
@@ -1494,7 +1505,11 @@ impl S3FsCore {
                         .get(metrics_file_type)
                         .inc();
 
-                    return Ok(CompletedPart { part_number, e_tag });
+                    return Ok(CompletedPart {
+                        part_number,
+                        e_tag,
+                        checksum_crc32,
+                    });
                 }
                 Err(err)
                     if self.is_err_retryable(&err) && retry_cnt < self.opts.max_retry_count =>
@@ -1515,6 +1530,24 @@ impl S3FsCore {
                 Err(err) => return Err(err.into()),
             }
         }
+    }
+
+    fn crc32_checksum(data: &[u8]) -> String {
+        Self::encode_crc32_checksum(crc32fast::hash(data))
+    }
+
+    fn encode_crc32_checksum(checksum: u32) -> String {
+        base64::encode(checksum.to_be_bytes())
+    }
+
+    fn maybe_corrupt_upload_part_payload(data: Bytes) -> Bytes {
+        #[cfg(feature = "failpoints")]
+        if fail::eval(S3FS_UPLOAD_PART_CORRUPT_PAYLOAD_FP, |_| ()).is_some() && !data.is_empty() {
+            let mut corrupted = data.to_vec();
+            corrupted[0] ^= 0xff;
+            return Bytes::from(corrupted);
+        }
+        data
     }
 
     async fn complete_multipart_upload(
@@ -1651,12 +1684,12 @@ impl S3FsCore {
             }
             if let Some(checksum) = checksum {
                 if self.is_on_aws() {
-                    // `x-amz-checksum-crc32c` value is base64 encoded in big-endian order.
-                    let checksum = base64::encode(checksum.to_be_bytes());
+                    // `x-amz-checksum-crc32` value is base64 encoded in big-endian order.
+                    let checksum = Self::encode_crc32_checksum(checksum);
                     req.add_header("x-amz-checksum-crc32", &checksum);
                 } else {
                     debug!(
-                        "{} ignore x-amz-checksum-crc32c which is not supported by {}",
+                        "{} ignore x-amz-checksum-crc32 which is not supported by {}",
                         key, self.hostname
                     );
                 }
@@ -2427,6 +2460,11 @@ struct CompletedPart {
     part_number: u64,
     #[serde(rename = "$unflatten=ETag")]
     e_tag: String,
+    #[serde(
+        rename = "$unflatten=ChecksumCRC32",
+        skip_serializing_if = "Option::is_none"
+    )]
+    checksum_crc32: Option<String>,
 }
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
@@ -2704,7 +2742,14 @@ pub mod test_util {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, io::Write};
+    use std::{
+        fs,
+        io::Write,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
 
     use bytes::Buf;
 
@@ -3132,6 +3177,85 @@ mod tests {
         assert_eq!(values[0], STORAGE_CLASS_STANDARD.as_bytes());
     }
 
+    #[derive(Clone)]
+    struct UploadPartChecksumDispatcher {
+        expected_checksum: Arc<String>,
+        saw_header: Arc<AtomicBool>,
+    }
+
+    impl rusoto_core::request::DispatchSignedRequest for UploadPartChecksumDispatcher {
+        fn dispatch(
+            &self,
+            request: SignedRequest,
+            timeout: Option<std::time::Duration>,
+        ) -> rusoto_core::request::DispatchSignedRequestFuture {
+            let expected_checksum = self.expected_checksum.clone();
+            let saw_header = self.saw_header.clone();
+            Box::pin(async move {
+                let values = request.headers.get("x-amz-checksum-crc32").unwrap();
+                assert_eq!(values.len(), 1);
+                assert_eq!(values[0], expected_checksum.as_bytes());
+                saw_header.store(true, Ordering::SeqCst);
+                rusoto_mock::MockRequestDispatcher::with_status(200)
+                    .with_header("ETag", "\"part-etag\"")
+                    .with_header("x-amz-checksum-crc32", &expected_checksum)
+                    .dispatch(request, timeout)
+                    .await
+            })
+        }
+    }
+
+    #[test]
+    fn test_upload_part_adds_checksum_header_on_aws() {
+        let data = Bytes::from_static(b"Hello world");
+        let expected_checksum = Arc::new(S3FsCore::crc32_checksum(&data));
+        assert_eq!(expected_checksum.as_ref(), "i9aeUg==");
+        let saw_header = Arc::new(AtomicBool::new(false));
+        let dispatcher = UploadPartChecksumDispatcher {
+            expected_checksum: expected_checksum.clone(),
+            saw_header: saw_header.clone(),
+        };
+        let s3c = rusoto_core::Client::new_with(rusoto_mock::MockCredentialsProvider, dispatcher);
+        let core = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://s3.us-west-2.amazonaws.com".to_string(),
+            "us-west-2".to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            ConnOptions::default(),
+            false,
+        );
+
+        let part = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(core.upload_part("prefix/checksum.sst", "upload-id", 1, data))
+            .unwrap();
+
+        assert!(saw_header.load(Ordering::SeqCst));
+        assert_eq!(
+            part.checksum_crc32.as_ref(),
+            Some(expected_checksum.as_ref())
+        );
+    }
+
+    #[test]
+    fn test_complete_multipart_upload_body_includes_part_checksum() {
+        let upload = CompleteMultipartUpload {
+            part: vec![CompletedPart {
+                part_number: 1,
+                e_tag: "\"part-etag\"".to_string(),
+                checksum_crc32: Some("checksum".to_string()),
+            }],
+        };
+
+        let body = quick_xml::se::to_string(&upload).unwrap();
+
+        assert!(body.contains("<PartNumber>1</PartNumber>"));
+        assert!(body.contains("<ETag>"));
+        assert!(body.contains("part-etag"));
+        assert!(body.contains("<ChecksumCRC32>checksum</ChecksumCRC32>"));
+    }
+
     #[derive(Clone, Copy, Debug)]
     struct PlaygroundRpcSnapshot {
         create_multipart_upload: u64,
@@ -3245,5 +3369,87 @@ mod tests {
                 key,
             );
         }
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    #[ignore = "playground: uploads a corrupted multipart object to real S3"]
+    fn test_playground_real_s3_upload_corrupted_part_checksum_fails() {
+        use rand::RngCore;
+
+        const MIB: usize = 1024 * 1024;
+        const FILE_SIZE: usize = 12 * MIB;
+        const PART_SIZE: usize = 10 * MIB;
+
+        assert!(
+            std::env::var_os("AWS_ACCESS_KEY_ID").is_some(),
+            "AWS_ACCESS_KEY_ID is not set"
+        );
+        assert!(
+            std::env::var_os("AWS_SECRET_ACCESS_KEY").is_some(),
+            "AWS_SECRET_ACCESS_KEY is not set"
+        );
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("s3fs-upload-corrupted-random.bin");
+        let mut file = std::fs::File::create(&file_path).unwrap();
+        let mut data = vec![0; FILE_SIZE];
+        rand::thread_rng().fill_bytes(&mut data);
+        file.write_all(&data).unwrap();
+        drop(file);
+
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let key = format!(
+            "playground/upload-part-s3/{}-corrupted-part-checksum.bin",
+            suffix
+        );
+
+        let mut conn_opts = ConnOptions::default();
+        conn_opts.max_retry_count = 0;
+        let s3fs = S3Fs::new(
+            "playground".to_owned(),
+            "https://s3.us-west-2.amazonaws.com".to_owned(),
+            String::new(),
+            String::new(),
+            "us-west-2".to_owned(),
+            "juncen-test-bucket".to_owned(),
+            conn_opts,
+            false,
+        );
+
+        fail::cfg(S3FS_UPLOAD_PART_CORRUPT_PAYLOAD_FP, "return").unwrap();
+        tikv_util::defer!(fail::remove(S3FS_UPLOAD_PART_CORRUPT_PAYLOAD_FP));
+
+        let started = std::time::Instant::now();
+        let upload_result = s3fs.get_runtime().block_on(async {
+            let file = std::fs::File::open(&file_path).unwrap();
+            let reader = futures::io::AllowStdIo::new(file);
+            let opts = UploadOptions::default()
+                .with_part_size(PART_SIZE)
+                .with_upload_concurrency(1);
+            s3fs.upload(key.clone(), reader, opts).await
+        });
+        let elapsed = started.elapsed();
+
+        let err = upload_result.expect_err("corrupted upload unexpectedly succeeded");
+        let err_msg = format!("{:?}", err);
+        let lower_err_msg = err_msg.to_ascii_lowercase();
+        assert!(
+            lower_err_msg.contains("baddigest")
+                || lower_err_msg.contains("digest")
+                || lower_err_msg.contains("checksum"),
+            "unexpected corrupted upload error for key {}: {}",
+            key,
+            err_msg
+        );
+        println!(
+            "playground_corrupted_upload_result elapsed_secs={:.3} key={} err={}",
+            elapsed.as_secs_f64(),
+            key,
+            err_msg
+        );
     }
 }
