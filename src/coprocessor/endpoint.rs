@@ -79,7 +79,6 @@ use tikv_util::{
     time::{Instant, duration_to_us},
 };
 use tipb::{AnalyzeReq, AnalyzeType, ChecksumRequest, ChecksumScanOn, DagRequest, ExecType};
-use tokio::sync::Semaphore;
 use txn_types::Lock;
 
 use crate::{
@@ -113,11 +112,6 @@ use crate::{
     },
 };
 
-/// Requests that need time of less than `LIGHT_TASK_THRESHOLD` is considered as
-/// light ones, which means they don't need a permit from the semaphore before
-/// execution.
-const LIGHT_TASK_THRESHOLD: Duration = Duration::from_millis(5);
-
 // Minimum interval between warning logs about additional CPU token checks.
 const ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS: u64 = 5;
 // Last warning log timestamp used to rate-limit warning log emission.
@@ -138,7 +132,6 @@ pub struct CpuThrottleMetricsContext {
 
 pub(crate) async fn run_with_cpu_token_check<T, F>(
     future: F,
-    semaphore: Option<&Semaphore>,
     cpu_token_handle: Option<Arc<CpuTokenHandle>>,
     resource_debug: bool,
     keyspace_id: u32,
@@ -172,16 +165,7 @@ where
             per_allocation_us,
         );
 
-        let (cpu_time, check_result) = if let Some(semaphore) = &semaphore {
-            CpuObserveFuture::new(limit_concurrency(
-                check_future,
-                semaphore,
-                LIGHT_TASK_THRESHOLD,
-            ))
-            .await
-        } else {
-            CpuObserveFuture::new(check_future).await
-        };
+        let (cpu_time, check_result) = CpuObserveFuture::new(check_future).await;
 
         match check_result {
             Ok(inner_result) => (cpu_time, inner_result),
@@ -197,8 +181,6 @@ where
                 ));
             }
         }
-    } else if let Some(semaphore) = &semaphore {
-        CpuObserveFuture::new(limit_concurrency(future, semaphore, LIGHT_TASK_THRESHOLD)).await
     } else {
         CpuObserveFuture::new(future).await
     };
@@ -488,9 +470,6 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
 pub struct Endpoint<E: Engine> {
     /// The thread pool to run Coprocessor requests.
     read_pool: ReadPoolHandle,
-
-    /// The concurrency limiter of the coprocessor.
-    semaphore: Option<Arc<Semaphore>>,
 
     /// The memory quota for coprocessor requests.
     memory_quota: Arc<MemoryQuota>,
@@ -782,12 +761,6 @@ impl<E: Engine> Endpoint<E> {
         overload_protector: Option<OverloadProtector>,
         security_mgr: Arc<SecurityManager>,
     ) -> Self {
-        let semaphore = match &read_pool {
-            ReadPoolHandle::Yatp { .. } => {
-                Some(Arc::new(Semaphore::new(cfg.end_point_max_concurrency)))
-            }
-            _ => None,
-        };
         let memory_quota = Arc::new(MemoryQuota::new(cfg.end_point_memory_quota.0 as _));
         register_coprocessor_memory_quota_metrics(memory_quota.clone());
         let status_addr = if cfg.advertise_status_addr.is_empty() {
@@ -797,7 +770,6 @@ impl<E: Engine> Endpoint<E> {
         };
         Self {
             read_pool,
-            semaphore,
             memory_quota,
             concurrency_manager,
             region_info_accessor,
@@ -1409,7 +1381,6 @@ impl<E: Engine> Endpoint<E> {
     /// request interface of the `RequestHandler` to process the request and
     /// produce a result.
     async fn handle_unary_request_impl(
-        semaphore: Option<Arc<Semaphore>>,
         mut tracker: Box<Tracker<E>>,
         handler_builder: RequestHandlerBuilder<E::Snap>,
         remote_dispatch_precharge_bytes: usize,
@@ -1564,7 +1535,6 @@ impl<E: Engine> Endpoint<E> {
         };
         let (cpu_time, deadline_res) = run_with_cpu_token_check(
             handle_request_future,
-            semaphore.as_deref(),
             runtime_check_handle,
             resource_debug,
             keyspace_id,
@@ -1739,7 +1709,6 @@ impl<E: Engine> Endpoint<E> {
             })
         });
         let future = Self::handle_unary_request_impl(
-            self.semaphore.clone(),
             tracker,
             r.handler_builder,
             remote_dispatch_precharge_bytes,
@@ -1985,19 +1954,12 @@ impl<E: Engine> Endpoint<E> {
     /// request interface of the `RequestHandler` multiple times to process the
     /// request and produce multiple results.
     fn handle_stream_request_impl(
-        semaphore: Option<Arc<Semaphore>>,
         mut tracker: Box<Tracker<E>>,
         handler_builder: RequestHandlerBuilder<E::Snap>,
         remote_dispatch_precharge_bytes: usize,
         request_memory_quota_guard: Option<SharedOwnedAllocated>,
     ) -> impl futures::stream::Stream<Item = Result<coppb::Response>> {
         try_stream! {
-            let _permit = if let Some(semaphore) = semaphore.as_ref() {
-                Some(semaphore.acquire().await.expect("the semaphore never be closed"))
-            } else {
-                None
-            };
-
             // When this function is being executed, it may be queued for a long time, so that
             // deadline may exceed.
             tracker.on_scheduled();
@@ -2102,7 +2064,6 @@ impl<E: Engine> Endpoint<E> {
             Arc::new(Mutex::new(OwnedAllocated::new(self.memory_quota.clone())));
 
         let future = Self::handle_stream_request_impl(
-            self.semaphore.clone(),
             tracker,
             r.handler_builder,
             remote_dispatch_precharge_bytes,
@@ -3219,7 +3180,6 @@ mod tests {
         let tracker = Box::new(Tracker::new(req_ctx, ReqTag::test, copr.slow_log_threshold));
         set_tls_engine(engine);
         let result = block_on(Endpoint::<RocksEngine>::handle_unary_request_impl(
-            copr.semaphore.clone(),
             tracker,
             handler_builder,
             0,
