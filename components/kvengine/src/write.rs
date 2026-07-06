@@ -236,7 +236,10 @@ impl Engine {
         ENGINE_WRITE_FLOW.keys.observe(wb.num_entries() as f64);
         ENGINE_WRITE_FLOW.bytes.observe(wb.size() as f64);
 
-        let shard = self.get_shard(wb.shard_id).ok_or(Error::ShardNotFound)?;
+        let shard = self.get_shard(wb.shard_id).unwrap_or_else(|| {
+            let tag = ShardTag::new(self.get_engine_id(), IdVer::new(wb.shard_id, 0));
+            panic!("{} unable to get shard", tag);
+        });
         let sequence = wb.sequence;
         let snap_version = SnapVersion::new(shard.get_base_version(), sequence);
         self.update_write_batch_snap_version(wb, snap_version);

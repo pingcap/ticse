@@ -540,7 +540,7 @@ fn test_propose_raft_command() {
 }
 
 #[test]
-fn test_encryption_pause_records_index_without_step_down() {
+fn test_encryption_pause_drops_append_without_appending() {
     ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
@@ -554,24 +554,10 @@ fn test_encryption_pause_records_index_without_step_down() {
         bucket_stat: None,
         encryption_paused_index: Some(paused_index),
     };
-
     fsm.peer.post_apply(&mut raft_ctx, &apply_result);
 
     assert_eq!(fsm.peer.get_role(), Leader);
     assert_eq!(fsm.peer.encryption_paused_index, Some(paused_index));
-
-    set_properties(Some(GroupProperties::default()));
-    mark_shutdown();
-}
-
-#[test]
-fn test_encryption_pause_drops_append_without_appending() {
-    ::test_util::init_log_for_test();
-    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
-
-    let paused_index = fsm.peer.get_store().applied_index() + 1;
-    fsm.peer
-        .report_encryption_pause_from_apply_result(Some(paused_index));
 
     let last_index = fsm.peer.get_store().last_index();
     let last_term = fsm.peer.get_store().last_term();
