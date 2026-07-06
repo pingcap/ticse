@@ -5,7 +5,7 @@ use std::{collections::HashMap, iter::FromIterator, sync::Arc};
 
 use api_version::ApiV2;
 use bytes::{Buf, Bytes};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionState, ToEncryptionState};
 use collections::HashSet;
 use kvengine::{
     Engine, FilePrepareType, PrepareOpts, Shard, ShardMeta, collect_snap_lock_txn_file_refs,
@@ -294,7 +294,8 @@ impl RecoverHandler {
             } else if let Some(custom) = rlog::get_custom_log(&req) {
                 if rlog::is_txn_file_ref(custom.data) {
                     let txn_file_ref = custom.get_txn_file_ref().unwrap();
-                    prepare_txn_file_ref(&ctx.engine, &txn_file_ref, encryption_key.clone())?;
+                    let encryption_state = encryption_key.to_encryption_state();
+                    prepare_txn_file_ref(&ctx.engine, &txn_file_ref, encryption_state)?;
                 }
                 let cs = if rlog::is_engine_meta_log(custom.data) && !is_parent {
                     // parent table may failed to apply change set, because write cf sst is mising.
@@ -352,10 +353,10 @@ impl kvengine::RecoverHandler for RecoverHandler {
 fn prepare_txn_file_ref(
     kv: &Engine,
     txn_file_ref: &kvenginepb::TxnFileRef,
-    encryption_key: Option<EncryptionKey>,
+    encryption_state: EncryptionState,
 ) -> kvengine::Result<()> {
     let manager = kv.get_txn_chunk_manager();
-    manager.prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), encryption_key)
+    manager.prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), encryption_state)
 }
 
 fn recover_change_set(
@@ -378,7 +379,7 @@ fn recover_change_set(
                 std::mem::take(&mut cs),
                 PrepareOpts {
                     prepare_type: FilePrepareType::from_shard_meta(meta),
-                    encryption_key: encryption_key.cloned(),
+                    encryption_state: encryption_key.to_encryption_state(),
                     meta_pack_reader,
                     ..Default::default()
                 },

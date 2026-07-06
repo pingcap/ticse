@@ -69,22 +69,22 @@ impl FlushTask {
         self.range.inner_end()
     }
 
-    pub(crate) fn new_normal(shard: &Shard, mem_tbl: memtable::CfTable) -> Self {
-        Self::new(
+    pub(crate) fn new_normal(shard: &Shard, mem_tbl: memtable::CfTable) -> Result<Self> {
+        Ok(Self::new(
             shard,
             Some(mem_tbl),
             None,
-            shard.get_encryption_key().clone(),
-        )
+            shard.try_get_encryption_key()?,
+        ))
     }
 
-    pub(crate) fn new_initial(shard: &Shard, initial: InitialFlush) -> Self {
-        Self::new(
+    pub(crate) fn new_initial(shard: &Shard, initial: InitialFlush) -> Result<Self> {
+        Ok(Self::new(
             shard,
             None,
             Some(initial),
-            shard.get_encryption_key().clone(),
-        )
+            shard.try_get_encryption_key()?,
+        ))
     }
 
     pub(crate) fn table_double_overbound(
