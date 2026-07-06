@@ -212,19 +212,32 @@ impl Engine {
     pub fn write(
         &self,
         wb: &mut WriteBatch,
-        _custom_log: &[u8],
+        custom_log: &[u8],
     ) -> Option<(
         u64,   // mem_tbl_size
         usize, // unpersisted_props_size
     )> {
+        self.write_checked(wb, custom_log)
+            .unwrap_or_else(|err| panic!("kvengine write failed: {}", err))
+    }
+
+    // Return `None` when mem table is switched.
+    // `_custom_log` is for debug trace only.
+    pub fn write_checked(
+        &self,
+        wb: &mut WriteBatch,
+        _custom_log: &[u8],
+    ) -> Result<
+        Option<(
+            u64,   // mem_tbl_size
+            usize, // unpersisted_props_size
+        )>,
+    > {
         let _t = ENGINE_WRITE_DURATION.start_timer();
         ENGINE_WRITE_FLOW.keys.observe(wb.num_entries() as f64);
         ENGINE_WRITE_FLOW.bytes.observe(wb.size() as f64);
 
-        let shard = self.get_shard(wb.shard_id).unwrap_or_else(|| {
-            let tag = ShardTag::new(self.get_engine_id(), IdVer::new(wb.shard_id, 0));
-            panic!("{} unable to get shard", tag);
-        });
+        let shard = self.get_shard(wb.shard_id).ok_or(Error::ShardNotFound)?;
         let sequence = wb.sequence;
         defer! {
             // Untrack pending txn files.
@@ -237,7 +250,7 @@ impl Engine {
         let snap_version = SnapVersion::new(shard.get_base_version(), sequence);
         self.update_write_batch_snap_version(wb, snap_version);
         let mut data = shard.get_data();
-        let snap = shard.new_snap_access();
+        let snap = shard.try_new_snap_access()?;
         let mut mem_tbl = data.get_writable_mem_table();
         for cf in 0..NUM_CFS {
             mem_tbl
@@ -315,8 +328,6 @@ impl Engine {
                             "{} kvengine::write: empty encryption meta bytes, clear current encryption key",
                             shard.tag()
                         );
-                        self.encryption_key_manager
-                            .deregister_current_key_for_shard(shard.id);
                         continue;
                     } else {
                         let key_state = encryption_state_from_meta_bytes(
@@ -362,9 +373,9 @@ impl Engine {
             if let Err(err) = self.trigger_flush(&shard) {
                 warn!("{} trigger_flush error: {:?}", shard.tag(), err);
             }
-            None
+            Ok(None)
         } else {
-            Some((size, unpersisted_props_size))
+            Ok(Some((size, unpersisted_props_size)))
         }
     }
 

@@ -27,7 +27,7 @@ use kvproto::{
 };
 use protobuf::Message;
 use raft::StateRole::{Follower, Leader};
-use raft_proto::eraftpb::{Entry, EntryType};
+use raft_proto::eraftpb::{Entry, EntryType, MessageType};
 use raftstore::{coprocessor::ObserveHandle, store::fsm::ChangeObserver};
 use tikv_util::{
     codec::bytes::encode_bytes,
@@ -535,6 +535,84 @@ fn test_propose_raft_command() {
     }));
     handler.propose_raft_command(RaftCmdRequest::default(), TraceContext::default(), cb, None);
     // Mark shutdown to avoid panic on CmdEpochChecker drop.
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_encryption_pause_records_index_without_step_down() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+
+    fsm.peer.raft_group.raft.state = Leader;
+    let paused_index = fsm.peer.get_store().applied_index() + 1;
+    let apply_result = MsgApplyResult {
+        peer_id: fsm.peer.peer_id(),
+        results: VecDeque::default(),
+        apply_state: fsm.peer.get_store().apply_state(),
+        metrics: ApplyMetrics::default(),
+        bucket_stat: None,
+        encryption_paused_index: Some(paused_index),
+    };
+
+    fsm.peer.post_apply(&mut raft_ctx, &apply_result);
+
+    assert_eq!(fsm.peer.get_role(), Leader);
+    assert_eq!(fsm.peer.encryption_paused_index, Some(paused_index));
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_encryption_pause_drops_append_without_appending() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+
+    let paused_index = fsm.peer.get_store().applied_index() + 1;
+    fsm.peer
+        .report_encryption_pause_from_apply_result(Some(paused_index));
+
+    let last_index = fsm.peer.get_store().last_index();
+    let last_term = fsm.peer.get_store().last_term();
+    let commit_index = fsm.peer.get_store().commit_index();
+    fsm.peer.raft_group.raft.msgs.clear();
+
+    let mut entry = Entry::default();
+    entry.set_index(last_index + 1);
+    entry.set_term(fsm.peer.term());
+
+    let mut append = raft_proto::eraftpb::Message::default();
+    append.set_msg_type(MessageType::MsgAppend);
+    append.set_from(2);
+    append.set_to(fsm.peer.peer_id());
+    append.set_term(fsm.peer.term());
+    append.set_index(last_index);
+    append.set_log_term(last_term);
+    append.set_commit(commit_index);
+    append.mut_entries().push(entry);
+
+    let mut empty_append = append.clone();
+    empty_append.clear_entries();
+
+    fsm.peer.step(&mut raft_ctx, append).unwrap();
+
+    assert_eq!(fsm.peer.get_store().last_index(), last_index);
+    assert!(fsm.peer.raft_group.raft.msgs.is_empty());
+
+    fsm.peer.step(&mut raft_ctx, empty_append).unwrap();
+
+    assert_eq!(fsm.peer.get_store().last_index(), last_index);
+    assert!(fsm.peer.raft_group.raft.msgs.is_empty());
+    assert_eq!(
+        raft_ctx
+            .raft_metrics
+            .message_dropped
+            .encryption_apply_paused
+            .get(),
+        2
+    );
+
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
 }
@@ -1071,6 +1149,7 @@ fn test_serialize_encryption_meta_proposals() {
         apply_state,
         metrics: Default::default(),
         bucket_stat: None,
+        encryption_paused_index: None,
     };
     fsm.peer.post_apply(&mut raft_ctx, &apply_result);
     assert!(fsm.peer.pending_encryption_meta_change.is_none());
@@ -2137,6 +2216,7 @@ fn test_retry_pending_prepare_merge_routes_through_store_fsm() {
         apply_state: RaftApplyState::new(applied_index, fsm.peer.get_store().applied_index_term()),
         metrics: ApplyMetrics::default(),
         bucket_stat: None,
+        encryption_paused_index: None,
     };
     fsm.peer.post_apply(&mut raft_ctx, &apply_result);
 

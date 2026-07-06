@@ -205,6 +205,7 @@ make_static_metric! {
         region_nonexistent,
         applying_snap,
         disk_full,
+        encryption_apply_paused,
     }
 
     pub label_enum ProposalType {
