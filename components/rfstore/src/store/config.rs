@@ -574,7 +574,6 @@ impl Default for Config {
             local_read_batch_size: 1024,
             apply_batch_system: BatchSystemConfig {
                 pool_size: (num_cpus / 4).max(1),
-                low_priority_pool_size: (num_cpus / 4).max(1),
                 ..Default::default()
             },
             store_batch_system: BatchSystemConfig::default(),
@@ -802,10 +801,6 @@ impl Config {
                 limit
             ));
         }
-        if self.store_batch_system.low_priority_pool_size > 0 {
-            // The store thread pool doesn't need a low-priority thread currently.
-            self.store_batch_system.low_priority_pool_size = 0;
-        }
         if let Some(size) = self.store_batch_system.max_batch_size {
             if size == 0 || size > 10240 {
                 return Err(box_err!(
@@ -1023,6 +1018,26 @@ mod tests {
         assert_eq!(cfg.apply_batch_system.pool_size, 3);
         assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 64);
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
+    }
+
+    #[test]
+    fn test_validate_apply_pool_size() {
+        let content = r#"
+        apply-pool-size = 1
+        # Legacy config, kept for backward compatibility. It should be ignored.
+        apply-low-priority-pool-size = 1
+        apply-max-batch-size = 2048
+        "#;
+        let mut cfg: Config = toml::from_str(content).unwrap();
+        cfg.validate(
+            ReadableSize::mb(96),
+            Some(960_000),
+            false,
+            ReadableSize::mb(96),
+        )
+        .unwrap();
+        assert_eq!(cfg.apply_batch_system.pool_size, 1);
+        assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 2048);
     }
 
     #[test]

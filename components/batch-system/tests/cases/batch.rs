@@ -93,8 +93,8 @@ fn test_priority() {
         .send(
             2,
             Message::Callback(Box::new(move |h: &Handler, r: &mut Runner| {
-                assert_eq!(h.get_priority(), Priority::Low);
-                assert_eq!(h.get_priority(), r.get_priority());
+                assert_eq!(h.get_priority(), Priority::Normal);
+                assert_eq!(r.get_priority(), Priority::Low);
                 tx.send(3).unwrap();
             })),
         )

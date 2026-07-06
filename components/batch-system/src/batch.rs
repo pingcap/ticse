@@ -43,7 +43,6 @@ macro_rules! impl_sched {
     ($name:ident, $ty:path,Fsm = $fsm:tt) => {
         pub struct $name<N, C> {
             sender: channel::Sender<FsmTypes<N, C>>,
-            low_sender: channel::Sender<FsmTypes<N, C>>,
         }
 
         impl<N, C> Clone for $name<N, C> {
@@ -51,7 +50,6 @@ macro_rules! impl_sched {
             fn clone(&self) -> $name<N, C> {
                 $name {
                     sender: self.sender.clone(),
-                    low_sender: self.low_sender.clone(),
                 }
             }
         }
@@ -64,11 +62,7 @@ macro_rules! impl_sched {
 
             #[inline]
             fn schedule(&self, fsm: Box<Self::Fsm>) {
-                let sender = match fsm.get_priority() {
-                    Priority::Normal => &self.sender,
-                    Priority::Low => &self.low_sender,
-                };
-                match sender.send($ty(fsm)) {
+                match self.sender.send($ty(fsm)) {
                     Ok(()) => {}
                     // TODO: use debug instead.
                     Err(SendError($ty(fsm))) => warn!("failed to schedule fsm {:p}", fsm),
@@ -81,7 +75,6 @@ macro_rules! impl_sched {
                 // Magic number, actually any number greater than poll pool size works.
                 for _ in 0..256 {
                     let _ = self.sender.send(FsmTypes::Empty);
-                    let _ = self.low_sender.send(FsmTypes::Empty);
                 }
             }
         }
@@ -535,13 +528,11 @@ pub struct BatchSystem<N: Fsm, C: Fsm> {
     name_prefix: Option<String>,
     router: BatchRouter<N, C>,
     receiver: channel::Receiver<FsmTypes<N, C>>,
-    low_receiver: channel::Receiver<FsmTypes<N, C>>,
     pool_size: usize,
     max_batch_size: usize,
     workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
     joinable_workers: Arc<Mutex<Vec<ThreadId>>>,
     reschedule_duration: Duration,
-    low_priority_pool_size: usize,
     pool_state_builder: Option<PoolStateBuilder<N, C>>,
 }
 
@@ -561,7 +552,6 @@ where
         let pool_state_builder = self.pool_state_builder.take().unwrap();
         pool_state_builder.build(
             self.name_prefix.as_ref().unwrap().clone(),
-            self.low_priority_pool_size,
             self.workers.clone(),
             self.joinable_workers.clone(),
             handler_builder,
@@ -575,21 +565,13 @@ where
         B::Handler: Send + 'static,
     {
         let handler = builder.build(priority);
-        let receiver = match priority {
-            Priority::Normal => self.receiver.clone(),
-            Priority::Low => self.low_receiver.clone(),
-        };
         let mut poller = Poller {
             router: self.router.clone(),
-            fsm_receiver: receiver,
+            fsm_receiver: self.receiver.clone(),
             handler,
             max_batch_size: self.max_batch_size,
             reschedule_duration: self.reschedule_duration,
-            joinable_workers: if priority == Priority::Normal {
-                Some(Arc::clone(&self.joinable_workers))
-            } else {
-                None
-            },
+            joinable_workers: Some(Arc::clone(&self.joinable_workers)),
         };
         let props = tikv_util::thread_group::current_properties();
         let t = thread::Builder::new()
@@ -613,13 +595,6 @@ where
             self.start_poller(
                 thd_name!(format!("{}-{}", name_prefix, i)),
                 Priority::Normal,
-                &mut builder,
-            );
-        }
-        for i in 0..self.low_priority_pool_size {
-            self.start_poller(
-                thd_name!(format!("{}-low-{}", name_prefix, i)),
-                Priority::Low,
                 &mut builder,
             );
         }
@@ -661,7 +636,6 @@ impl<N, C> PoolStateBuilder<N, C> {
     fn build<H: HandlerBuilder<N, C>>(
         self,
         name_prefix: String,
-        low_priority_pool_size: usize,
         workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
         joinable_workers: Arc<Mutex<Vec<ThreadId>>>,
         handler_builder: H,
@@ -672,7 +646,6 @@ impl<N, C> PoolStateBuilder<N, C> {
             handler_builder,
             fsm_receiver: self.fsm_receiver,
             fsm_sender: self.fsm_sender,
-            low_priority_pool_size,
             workers,
             joinable_workers,
             expected_pool_size: self.pool_size,
@@ -688,7 +661,6 @@ pub struct PoolState<N, C, H: HandlerBuilder<N, C>> {
     pub handler_builder: H,
     pub fsm_receiver: channel::Receiver<FsmTypes<N, C>>,
     pub fsm_sender: channel::Sender<FsmTypes<N, C>>,
-    pub low_priority_pool_size: usize,
     pub expected_pool_size: usize,
     pub workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
     pub joinable_workers: Arc<Mutex<Vec<ThreadId>>>,
@@ -711,15 +683,8 @@ pub fn create_system<N: Fsm, C: Fsm>(
     let state_cnt = Arc::new(AtomicUsize::new(0));
     let control_box = BasicMailbox::new(sender, controller, state_cnt.clone());
     let (tx, rx) = channel::unbounded();
-    let (tx2, rx2) = channel::unbounded();
-    let normal_scheduler = NormalScheduler {
-        sender: tx.clone(),
-        low_sender: tx2.clone(),
-    };
-    let control_scheduler = ControlScheduler {
-        sender: tx.clone(),
-        low_sender: tx2,
-    };
+    let normal_scheduler = NormalScheduler { sender: tx.clone() };
+    let control_scheduler = ControlScheduler { sender: tx.clone() };
     let pool_state_builder = PoolStateBuilder {
         max_batch_size: cfg.max_batch_size(),
         reschedule_duration: cfg.reschedule_duration.0,
@@ -732,13 +697,11 @@ pub fn create_system<N: Fsm, C: Fsm>(
         name_prefix: None,
         router: router.clone(),
         receiver: rx,
-        low_receiver: rx2,
         pool_size: cfg.pool_size,
         max_batch_size: cfg.max_batch_size(),
         workers: Arc::new(Mutex::new(Vec::new())),
         joinable_workers: Arc::new(Mutex::new(Vec::new())),
         reschedule_duration: cfg.reschedule_duration.0,
-        low_priority_pool_size: cfg.low_priority_pool_size,
         pool_state_builder: Some(pool_state_builder),
     };
     (router, system)
