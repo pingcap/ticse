@@ -3,6 +3,8 @@
 use api_version::ApiV2;
 use rand::Rng;
 use security::SecurityConfig;
+use tikv_util::info;
+use tokio::sync::oneshot::{Receiver, Sender};
 
 mod gc;
 mod test_async_fetch;
@@ -70,7 +72,7 @@ fn new_security_config() -> SecurityConfig {
     conf
 }
 
-struct FailpointGuard {
+pub(crate) struct FailpointGuard {
     names: Vec<&'static str>,
 }
 
@@ -85,6 +87,16 @@ impl FailpointGuard {
         self.names.push(name);
         self
     }
+
+    #[must_use]
+    fn cfg_callback<F>(mut self, name: &'static str, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        fail::cfg_callback(name, f).unwrap();
+        self.names.push(name);
+        self
+    }
 }
 
 impl Drop for FailpointGuard {
@@ -93,4 +105,27 @@ impl Drop for FailpointGuard {
             fail::remove(name);
         }
     }
+}
+
+pub(crate) fn cfg_notify_once(name: &'static str) -> (Receiver<Sender<()>>, FailpointGuard) {
+    let name_clone = name.to_string();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let pack = std::sync::Mutex::new(Some(tx));
+    let guard = FailpointGuard::new().cfg_callback(name, move || {
+        info!("injecting failpoint: {}", name_clone);
+        let mut v = pack.lock().unwrap();
+        if v.is_none() {
+            return;
+        }
+        let tx = v.take().unwrap();
+        drop(v);
+        let (tx2, rx) = tokio::sync::oneshot::channel();
+
+        let _ = tx.send(tx2);
+        tokio::task::block_in_place(|| {
+            let _ = rx.blocking_recv();
+        })
+    });
+
+    (rx, guard)
 }
