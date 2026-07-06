@@ -3373,12 +3373,8 @@ impl TikvConfig {
         // BatchSystemConfig submodules
         cfg.apply_batch_system.pool_size = rfstore.apply_batch_system.pool_size;
         cfg.apply_batch_system.max_batch_size = rfstore.apply_batch_system.max_batch_size;
-        cfg.apply_batch_system.low_priority_pool_size =
-            rfstore.apply_batch_system.low_priority_pool_size;
         cfg.store_batch_system.pool_size = rfstore.store_batch_system.pool_size;
         cfg.store_batch_system.max_batch_size = rfstore.store_batch_system.max_batch_size;
-        cfg.store_batch_system.low_priority_pool_size =
-            rfstore.store_batch_system.low_priority_pool_size;
         cfg
     }
 }

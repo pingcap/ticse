@@ -651,8 +651,6 @@ impl Default for Config {
             local_read_batch_size: 1024,
             apply_batch_system: BatchSystemConfig {
                 pool_size: (num_cpus / 2).max(2),
-                // We replace the separate low-priority threads with a single async runtime.
-                low_priority_pool_size: 0,
                 ..Default::default()
             },
             store_batch_system: BatchSystemConfig {
@@ -896,25 +894,13 @@ impl Config {
         // As the nextgen apply thread does not involve IO anymore, we set the pool size
         // limit to MAX(2, CPU_CORES/2) to avoid creating useless threads.
         let limit = get_max_apply_pool_size();
-        if self.apply_batch_system.pool_size == 0
-            || (self.apply_batch_system.pool_size + self.apply_batch_system.low_priority_pool_size)
-                > limit
-        {
+        if self.apply_batch_system.pool_size == 0 || self.apply_batch_system.pool_size > limit {
             return Err(box_err!(
-                "total apply pool size (apply-pool-size + apply-low-priority-pool-size) \
-                should be greater than 0 and less than or equal to: {}, \
-                current values: apply-pool-size={}, apply-low-priority-pool-size={}",
+                "total apply pool size (apply-pool-size) should be greater than \
+                0 and less than or equal to: {}, current values: apply-pool-size={}",
                 limit,
-                self.apply_batch_system.pool_size,
-                self.apply_batch_system.low_priority_pool_size
+                self.apply_batch_system.pool_size
             ));
-        }
-        if self.apply_batch_system.low_priority_pool_size > 0 {
-            warn!(
-                "apply-low-priority-pool-size is larger than 0, enlarge apply pool size to also include its value"
-            );
-            self.apply_batch_system.pool_size += self.apply_batch_system.low_priority_pool_size;
-            self.apply_batch_system.low_priority_pool_size = 0;
         }
 
         if let Some(size) = self.apply_batch_system.max_batch_size {
@@ -932,10 +918,6 @@ impl Config {
                 "store-pool-size should be greater than 0 and less than or equal to: {}",
                 limit
             ));
-        }
-        if self.store_batch_system.low_priority_pool_size > 0 {
-            // The store thread pool doesn't need a low-priority thread currently.
-            self.store_batch_system.low_priority_pool_size = 0;
         }
         if let Some(size) = self.store_batch_system.max_batch_size {
             if size == 0 || size > MAX_BATCH_SIZE_PER_TICK {
@@ -1206,6 +1188,7 @@ mod tests {
     fn test_validate_apply_pool_size() {
         let content = r#"
         apply-pool-size = 1
+        # Legacy config, kept for backward compatibility. It should be ignored.
         apply-low-priority-pool-size = 1
         apply-max-batch-size = 2048
         "#;
@@ -1217,8 +1200,7 @@ mod tests {
             ReadableSize::mb(96),
         )
         .unwrap();
-        assert_eq!(cfg.apply_batch_system.pool_size, 2);
-        assert_eq!(cfg.apply_batch_system.low_priority_pool_size, 0);
+        assert_eq!(cfg.apply_batch_system.pool_size, 1);
         assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 2048);
     }
 
