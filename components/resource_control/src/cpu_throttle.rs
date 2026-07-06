@@ -2039,6 +2039,24 @@ impl CpuThrottleManager {
         Ok((handle, false))
     }
 
+    /// Try to allocate CPU tokens from the global bucket only.
+    ///
+    /// This path is used by keyspace-fair scheduling, where the fair queue
+    /// already decides tenant ordering and the CPU token bucket only enforces
+    /// the node-wide read CPU budget. It intentionally bypasses keyspace
+    /// buckets, tenant caps, PD service-limit quotas, and burst fair-share
+    /// logic.
+    pub fn try_allocate_global_cpu(
+        &self,
+        keyspace_id: u32,
+        estimated_cpu_us: u64,
+        request_deadline: Instant,
+    ) -> Result<CpuTokenHandle, ThrottleError> {
+        self.global_bucket.refill();
+        self.try_allocate_global_only(keyspace_id, estimated_cpu_us, request_deadline)
+            .map(|(handle, _is_burst)| handle)
+    }
+
     /// Try to allocate CPU tokens with burst support
     ///
     /// # Arguments
@@ -3220,6 +3238,15 @@ impl CpuThrottleManager {
         keyspace_cap.min(global_cap).min(low_priority_cap).max(1)
     }
 
+    fn get_global_capacity_cap(&self) -> u64 {
+        let divisor = if self.config.enable_runtime_token_management {
+            10
+        } else {
+            1
+        };
+        (self.global_bucket.capacity() / divisor).max(1)
+    }
+
     fn estimated_cpu_per_request_us(
         &self,
         keyspace_id: u32,
@@ -3239,6 +3266,19 @@ impl CpuThrottleManager {
         estimated.min(cap).max(1) // Ensure > 0
     }
 
+    fn estimated_global_cpu_per_request_us(&self, keyspace_id: u32) -> u64 {
+        let estimated = if let Some(ref estimator) = self.adaptive_estimator {
+            estimator.get(keyspace_id)
+        } else {
+            self.keyspace_estimated_cpu_per_request_us
+                .get(&keyspace_id)
+                .copied()
+                .unwrap_or(self.config.estimated_cpu_per_request_us)
+        };
+
+        estimated.min(self.get_global_capacity_cap()).max(1)
+    }
+
     /// Get the estimated CPU time per request for a keyspace
     /// Applies cap to prevent estimates from exceeding bucket capacity
     pub fn get_estimated_cpu_per_request_us(&self, keyspace_id: u32) -> u64 {
@@ -3250,6 +3290,15 @@ impl CpuThrottleManager {
     /// regular keyspace/global capacity caps.
     pub fn get_estimated_cpu_per_low_priority_dag_request_us(&self, keyspace_id: u32) -> u64 {
         self.estimated_cpu_per_request_us(keyspace_id, true)
+    }
+
+    /// Get the estimated CPU time for a global-only allocation.
+    ///
+    /// Unlike the regular estimate, this is capped only by the global bucket
+    /// because keyspace-fair scheduling must not depend on keyspace bucket
+    /// presence or size.
+    pub fn get_estimated_global_cpu_per_request_us(&self, keyspace_id: u32) -> u64 {
+        self.estimated_global_cpu_per_request_us(keyspace_id)
     }
 }
 
@@ -3496,6 +3545,53 @@ mod tests {
         assert_eq!(manager.global_available(), 80000);
         assert_eq!(manager.keyspace_available(1), Some(40000));
         assert_eq!(manager.keyspace_available(2), Some(20000));
+    }
+
+    #[test]
+    fn test_global_only_allocation_ignores_keyspace_bucket() {
+        let mut config = CpuThrottleConfig::default();
+        config.enforce_global_limit = true;
+        let mut keyspace_quotas = std::collections::HashMap::new();
+        keyspace_quotas.insert(1, 100);
+        let manager = CpuThrottleManager::new(config, 1_000, keyspace_quotas);
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let _keyspace_handle = manager.try_allocate(1, 100, deadline).unwrap();
+        assert_eq!(manager.keyspace_available(1), Some(0));
+
+        let _global_handle = manager.try_allocate_global_cpu(1, 500, deadline).unwrap();
+        assert_eq!(manager.global_available(), 400);
+        assert_eq!(manager.keyspace_available(1), Some(0));
+    }
+
+    #[test]
+    fn test_global_only_allocation_refunds_unused_tokens_on_drop() {
+        let config = CpuThrottleConfig::default();
+        let manager = CpuThrottleManager::new(config, 1_000, std::collections::HashMap::new());
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        {
+            let handle = manager.try_allocate_global_cpu(42, 400, deadline).unwrap();
+            assert_eq!(manager.global_available(), 600);
+            handle.record_actual_usage(150);
+        }
+
+        assert_eq!(manager.global_available(), 850);
+    }
+
+    #[test]
+    fn test_global_only_runtime_allocation_uses_global_bucket_only() {
+        let mut config = CpuThrottleConfig::default();
+        config.enforce_global_limit = true;
+        let mut keyspace_quotas = std::collections::HashMap::new();
+        keyspace_quotas.insert(1, 100);
+        let manager = CpuThrottleManager::new(config, 1_000, keyspace_quotas);
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let handle = manager.try_allocate_global_cpu(1, 100, deadline).unwrap();
+        assert!(handle.allocate_more(200));
+        assert_eq!(manager.global_available(), 700);
+        assert_eq!(manager.keyspace_available(1), Some(100));
     }
 
     #[test]

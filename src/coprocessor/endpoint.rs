@@ -195,6 +195,10 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
             .fetch_add(duration_to_us(cpu_time), Ordering::AcqRel);
     }
 
+    fn set_cpu_token_handle(&self, token_handle: Arc<CpuTokenHandle>) {
+        self.set_token_handle(token_handle);
+    }
+
     fn finish(&self) {
         if self.finished.swap(true, Ordering::AcqRel) {
             return;
@@ -804,6 +808,7 @@ impl<E: Engine> Endpoint<E> {
         tracker_token: TrackerToken,
         resource_publisher: Option<Arc<dyn ResourcePublisher>>,
         poll_cpu_recorder: Option<Arc<CoprReadPoolPollCpuRecorder>>,
+        fair_global_cpu_gate_active: bool,
         read_limiter: Option<ReadLimiter>,
         keyspace_read_limiter: Option<KeyspaceReadLimiter>,
         resource_dry_run: bool,
@@ -892,6 +897,7 @@ impl<E: Engine> Endpoint<E> {
             );
         }
         if let Some(keyspace_read_limiter) = &keyspace_read_limiter
+            && !fair_global_cpu_gate_active
             && is_low_priority_dag
         {
             let wait_time = if resource_dry_run {
@@ -932,6 +938,7 @@ impl<E: Engine> Endpoint<E> {
             );
         }
         if let Some(ref limiter) = read_limiter
+            && !fair_global_cpu_gate_active
             && !is_remote
             && matches!(request_type, RequestType::CoprocessorDag)
             && limiter.is_cpu_throttle_enabled()
@@ -1447,6 +1454,7 @@ impl<E: Engine> Endpoint<E> {
             tracker_token,
             resource_publisher,
             poll_cpu_recorder.clone(),
+            self.read_pool.uses_fair_global_cpu_gate(),
             read_limiter,
             keyspace_read_limiter,
             resource_dry_run,
@@ -2838,6 +2846,26 @@ mod tests {
         read_limiter_override: Option<ReadLimiter>,
         keyspace_read_limiter: Option<KeyspaceReadLimiter>,
     ) -> Result<MemoryTraceGuard<coppb::Response>> {
+        run_tracked_unary_request_with_fair_gate(
+            copr,
+            engine,
+            req_ctx,
+            handler_builder,
+            false,
+            read_limiter_override,
+            keyspace_read_limiter,
+        )
+    }
+
+    fn run_tracked_unary_request_with_fair_gate(
+        copr: Endpoint<RocksEngine>,
+        engine: RocksEngine,
+        req_ctx: ReqContext,
+        handler_builder: RequestHandlerBuilder<<RocksEngine as Engine>::Snap>,
+        fair_global_cpu_gate_active: bool,
+        read_limiter_override: Option<ReadLimiter>,
+        keyspace_read_limiter: Option<KeyspaceReadLimiter>,
+    ) -> Result<MemoryTraceGuard<coppb::Response>> {
         let tracker_token = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
             &req_ctx.context,
             RequestType::CoprocessorDag,
@@ -2856,6 +2884,7 @@ mod tests {
             tracker_token,
             copr.resource_publisher.clone(),
             None,
+            fair_global_cpu_gate_active,
             read_limiter_override.or_else(|| copr.read_limiter.clone()),
             keyspace_read_limiter,
             false,
@@ -4053,6 +4082,49 @@ mod tests {
             "message should contain original error, got: {}",
             region_err.get_message()
         );
+    }
+
+    #[test]
+    fn test_fair_global_cpu_gate_skips_dag_cpu_admission() {
+        let mut cpu_throttle_config = resource_control::CpuThrottleConfig::default();
+        cpu_throttle_config.enabled = true;
+        cpu_throttle_config.estimated_cpu_per_request_us = 1_000;
+        cpu_throttle_config.enable_runtime_token_management = false;
+        cpu_throttle_config.enable_burst = false;
+        cpu_throttle_config.refill_interval_ms = 10_000;
+
+        let (copr, engine) = build_endpoint_with_cpu_throttle(
+            cpu_throttle_config,
+            1_000,
+            std::collections::HashMap::new(),
+            CoprReadPoolConfig::default_for_test(),
+        );
+        let manager = copr
+            .read_limiter
+            .as_ref()
+            .and_then(|read_limiter| read_limiter.get_cpu_throttle_manager())
+            .expect("cpu throttle manager should exist");
+        let guard = manager
+            .try_allocate_global_cpu(
+                1,
+                manager.global_available(),
+                std::time::Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(manager.global_available(), 0);
+
+        let req_ctx =
+            make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Normal, Duration::from_secs(2));
+        let handler =
+            Box::new(|_, _: &_| Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed()));
+        let resp = run_tracked_unary_request_with_fair_gate(
+            copr, engine, req_ctx, handler, true, None, None,
+        )
+        .unwrap();
+
+        assert!(resp.get_other_error().is_empty());
+        assert_eq!(manager.global_available(), 0);
+        drop(guard);
     }
 
     #[test]
