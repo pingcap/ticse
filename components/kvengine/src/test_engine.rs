@@ -207,7 +207,12 @@ pub fn install_lock_cf_test_table(
     table_builder.finish(0, &mut data_buf).unwrap();
     let data = Bytes::from(data_buf);
     let file = InMemFile::new(table_id, data);
-    let table = SsTable::new(Arc::new(file), BlockCache::None, None).unwrap();
+    let table = SsTable::new(
+        Arc::new(file),
+        BlockCache::None,
+        cloud_encryption::EncryptionState::Disabled,
+    )
+    .unwrap();
 
     let mut cf_builder = ShardCfBuilder::new(LOCK_CF);
     cf_builder.add_table(table, 1);

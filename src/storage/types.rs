@@ -8,13 +8,13 @@ use std::{
 };
 
 use kvproto::kvrpcpb;
+use tikv_util::metrics::FAIL_CLOSE_COUNTER;
 use txn_types::{Key, Value};
 
 use crate::storage::{
     Callback, Error, Result,
     errors::{ErrorInner, SharedError, extract_key_error},
     lock_manager::WaitTimeout,
-    metrics::PESSIMISTIC_LOCK_LEGACY_RESULT_ERROR_COUNTER,
     mvcc::{Lock, LockType, TimeStamp, Write, WriteType},
     txn::ProcessResult,
 };
@@ -346,24 +346,38 @@ impl PessimisticLockResults {
         (res, error)
     }
 
-    pub fn try_into_legacy_values_and_not_founds(
-        self,
-    ) -> std::result::Result<(Vec<Value>, Vec<bool>), PessimisticLockLegacyResultError> {
+    pub fn try_into_legacy_values_and_not_founds(self) -> PessimisticLockLegacyResult {
         if self.0.is_empty() {
-            return Ok((vec![], vec![]));
+            return Ok(PessimisticLockLegacyValues::new(vec![], vec![]));
+        }
+
+        // The legacy response shape is chosen by the first result below, but a
+        // per-key `Failed` can appear after earlier successful or waiting
+        // results in resumable pessimistic-lock paths. Prefer the original
+        // structured error from any `Failed` entry over reporting a generic
+        // legacy-shape error such as `mixed_result` or `waiting`.
+        if let Some(e) = self.0.iter().find_map(|res| match res {
+            PessimisticLockKeyResult::Failed(e) => Some(e),
+            _ => None,
+        }) {
+            record_pessimistic_lock_legacy_fail_close("failed");
+            return Err(PessimisticLockLegacyResultError::Failed(e.clone()));
         }
 
         match &self.0[0] {
             PessimisticLockKeyResult::Empty => {
                 for (index, res) in self.0.into_iter().enumerate() {
                     if !matches!(res, PessimisticLockKeyResult::Empty) {
+                        if let Some(err) = unsupported_legacy_result_error(&res) {
+                            return Err(err);
+                        }
                         return Err(invalid_legacy_pessimistic_lock_result(
                             "mixed_result",
                             format!("mixed result at index {index}: expected Empty, got {res:?}"),
                         ));
                     }
                 }
-                Ok((vec![], vec![]))
+                Ok(PessimisticLockLegacyValues::new(vec![], vec![]))
             }
             PessimisticLockKeyResult::Existence(_) => {
                 let mut not_founds = Vec::with_capacity(self.0.len());
@@ -371,6 +385,9 @@ impl PessimisticLockResults {
                     match res {
                         PessimisticLockKeyResult::Existence(exists) => not_founds.push(!exists),
                         res => {
+                            if let Some(err) = unsupported_legacy_result_error(&res) {
+                                return Err(err);
+                            }
                             return Err(invalid_legacy_pessimistic_lock_result(
                                 "mixed_result",
                                 format!(
@@ -380,7 +397,7 @@ impl PessimisticLockResults {
                         }
                     }
                 }
-                Ok((vec![], not_founds))
+                Ok(PessimisticLockLegacyValues::new(vec![], not_founds))
             }
             PessimisticLockKeyResult::Value(_) => {
                 let mut not_founds = Vec::with_capacity(self.0.len());
@@ -396,6 +413,9 @@ impl PessimisticLockResults {
                             values.push(vec![]);
                         }
                         res => {
+                            if let Some(err) = unsupported_legacy_result_error(&res) {
+                                return Err(err);
+                            }
                             return Err(invalid_legacy_pessimistic_lock_result(
                                 "mixed_result",
                                 format!(
@@ -405,13 +425,7 @@ impl PessimisticLockResults {
                         }
                     }
                 }
-                Ok((values, not_founds))
-            }
-            PessimisticLockKeyResult::Failed(e) => {
-                PESSIMISTIC_LOCK_LEGACY_RESULT_ERROR_COUNTER
-                    .with_label_values(&["failed"])
-                    .inc();
-                Err(PessimisticLockLegacyResultError::Failed(e.clone()))
+                Ok(PessimisticLockLegacyValues::new(values, not_founds))
             }
             PessimisticLockKeyResult::Waiting => Err(invalid_legacy_pessimistic_lock_result(
                 "waiting",
@@ -423,6 +437,7 @@ impl PessimisticLockResults {
                     "unexpected LockedWithConflict pessimistic-lock result in legacy response",
                 ))
             }
+            PessimisticLockKeyResult::Failed(_) => unreachable!(),
         }
     }
 
@@ -453,6 +468,23 @@ impl PessimisticLockResults {
             .sum::<u64>()
     }
 }
+
+/// Successful payload for a pessimistic-lock response using legacy `values`
+/// and `not_founds` fields.
+#[derive(Debug)]
+pub struct PessimisticLockLegacyValues {
+    pub values: Vec<Value>,
+    pub not_founds: Vec<bool>,
+}
+
+impl PessimisticLockLegacyValues {
+    fn new(values: Vec<Value>, not_founds: Vec<bool>) -> Self {
+        Self { values, not_founds }
+    }
+}
+
+pub type PessimisticLockLegacyResult =
+    std::result::Result<PessimisticLockLegacyValues, PessimisticLockLegacyResultError>;
 
 /// Error returned when a pessimistic-lock result cannot be represented by the
 /// legacy `values` and `not_founds` response fields.
@@ -490,12 +522,43 @@ fn invalid_legacy_pessimistic_lock_result(
     reason: &'static str,
     message: impl Into<String>,
 ) -> PessimisticLockLegacyResultError {
-    PESSIMISTIC_LOCK_LEGACY_RESULT_ERROR_COUNTER
-        .with_label_values(&[reason])
-        .inc();
+    record_pessimistic_lock_legacy_fail_close(reason);
     PessimisticLockLegacyResultError::InvalidResult(
         ErrorInner::Other(box_err!("{}", message.into())).into(),
     )
+}
+
+fn unsupported_legacy_result_error(
+    res: &PessimisticLockKeyResult,
+) -> Option<PessimisticLockLegacyResultError> {
+    match res {
+        PessimisticLockKeyResult::Waiting => Some(invalid_legacy_pessimistic_lock_result(
+            "waiting",
+            "unexpected Waiting pessimistic-lock result in legacy response",
+        )),
+        PessimisticLockKeyResult::LockedWithConflict { .. } => {
+            Some(invalid_legacy_pessimistic_lock_result(
+                "locked_with_conflict",
+                "unexpected LockedWithConflict pessimistic-lock result in legacy response",
+            ))
+        }
+        PessimisticLockKeyResult::Empty
+        | PessimisticLockKeyResult::Existence(_)
+        | PessimisticLockKeyResult::Value(_)
+        | PessimisticLockKeyResult::Failed(_) => None,
+    }
+}
+
+fn record_pessimistic_lock_legacy_fail_close(reason: &'static str) {
+    FAIL_CLOSE_COUNTER
+        .with_label_values(&[
+            "storage",
+            "pessimistic_lock",
+            "legacy_response",
+            reason,
+            "return_key_error",
+        ])
+        .inc();
 }
 
 #[cfg(test)]
@@ -518,10 +581,10 @@ mod tests {
             PessimisticLockKeyResult::Value(None),
         ]);
 
-        let (values, not_founds) = res.try_into_legacy_values_and_not_founds().unwrap();
+        let legacy = res.try_into_legacy_values_and_not_founds().unwrap();
 
-        assert_eq!(values, vec![b"v1".to_vec(), vec![]]);
-        assert_eq!(not_founds, vec![false, true]);
+        assert_eq!(legacy.values, vec![b"v1".to_vec(), vec![]]);
+        assert_eq!(legacy.not_founds, vec![false, true]);
     }
 
     #[test]
@@ -531,10 +594,10 @@ mod tests {
             PessimisticLockKeyResult::Existence(false),
         ]);
 
-        let (values, not_founds) = res.try_into_legacy_values_and_not_founds().unwrap();
+        let legacy = res.try_into_legacy_values_and_not_founds().unwrap();
 
-        assert!(values.is_empty());
-        assert_eq!(not_founds, vec![false, true]);
+        assert!(legacy.values.is_empty());
+        assert_eq!(legacy.not_founds, vec![false, true]);
     }
 
     #[test]
@@ -565,12 +628,69 @@ mod tests {
     }
 
     #[test]
+    fn test_legacy_pessimistic_lock_later_failed_result_preserves_key_error() {
+        let mut lock_info = kvrpcpb::LockInfo::default();
+        lock_info.set_primary_lock(b"primary".to_vec());
+        lock_info.set_lock_version(42);
+        let err = Error::from(StorageErrorInner::Txn(TxnError::from(TxnErrorInner::Mvcc(
+            MvccError::from(MvccErrorInner::KeyIsLocked(lock_info.clone())),
+        ))));
+        let res = PessimisticLockResults(vec![
+            PessimisticLockKeyResult::Value(Some(b"v1".to_vec())),
+            PessimisticLockKeyResult::Failed(err.into()),
+        ]);
+
+        let err = res.try_into_legacy_values_and_not_founds().unwrap_err();
+        let key_error = err.extract_key_error();
+
+        assert_eq!(key_error.get_locked(), &lock_info);
+    }
+
+    #[test]
+    fn test_legacy_pessimistic_lock_failed_result_takes_precedence() {
+        let mut lock_info = kvrpcpb::LockInfo::default();
+        lock_info.set_primary_lock(b"primary".to_vec());
+        lock_info.set_lock_version(42);
+        let err = Error::from(StorageErrorInner::Txn(TxnError::from(TxnErrorInner::Mvcc(
+            MvccError::from(MvccErrorInner::KeyIsLocked(lock_info.clone())),
+        ))));
+        let res = PessimisticLockResults(vec![
+            PessimisticLockKeyResult::Waiting,
+            PessimisticLockKeyResult::Failed(err.into()),
+        ]);
+
+        let err = res.try_into_legacy_values_and_not_founds().unwrap_err();
+        let key_error = err.extract_key_error();
+
+        assert_eq!(key_error.get_locked(), &lock_info);
+    }
+
+    #[test]
     fn test_legacy_pessimistic_lock_waiting_result_returns_error() {
         let res = PessimisticLockResults(vec![PessimisticLockKeyResult::Waiting]);
 
+        let before = tikv_util::metrics::FAIL_CLOSE_COUNTER
+            .with_label_values(&[
+                "storage",
+                "pessimistic_lock",
+                "legacy_response",
+                "waiting",
+                "return_key_error",
+            ])
+            .get();
         let err = res.try_into_legacy_values_and_not_founds().unwrap_err();
+        let after = tikv_util::metrics::FAIL_CLOSE_COUNTER
+            .with_label_values(&[
+                "storage",
+                "pessimistic_lock",
+                "legacy_response",
+                "waiting",
+                "return_key_error",
+            ])
+            .get();
 
         assert!(err.to_string().contains("unexpected Waiting"));
+        assert_eq!(after, before + 1);
     }
 
     #[test]

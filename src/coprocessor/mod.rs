@@ -52,6 +52,7 @@ use kvproto::{coprocessor as coppb, kvrpcpb};
 use lazy_static::lazy_static;
 use rand::prelude::*;
 pub use remote_dispatcher::RemoteRequest;
+use resource_control::CpuTokenHandle;
 use tidb_query_common::execute_stats::ExecSummary;
 use tidb_query_executors::interface::CoprRuntimeBudgetRef;
 use tikv_alloc::{Id, MemoryTrace, MemoryTraceGuard, mem_trace};
@@ -101,6 +102,14 @@ pub trait RequestHandler: Send {
     /// Returns true if the handler can enforce the budget.
     fn set_copr_runtime_budget(&mut self, _budget: Option<CoprRuntimeBudgetRef>) -> bool {
         false
+    }
+
+    /// Installs a one-shot hook for the CPU token allocated when a remote DAG
+    /// request falls back to local execution.
+    fn set_fallback_cpu_token_observer(
+        &mut self,
+        _observer: Box<dyn FnOnce(Arc<CpuTokenHandle>) + Send>,
+    ) {
     }
 
     /// Collects executor inputs for RUV2 billing.

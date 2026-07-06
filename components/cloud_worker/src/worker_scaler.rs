@@ -57,7 +57,7 @@ const DEFAULT_WORKER_COUNT_LIMIT: usize = 1024;
 const DEFAULT_WAIT_POD_READY_TIMEOUT: u64 = 60 * 5;
 const DEFAULT_POD_WARM_UP_SECCONDS: i64 = 60 * 10;
 const DEFAULT_SHARED_POOL_NAME: &str = "ldw-shared";
-const DEFAULT_SHARED_MIN_REPLICAS: usize = 1;
+const DEFAULT_SHARED_MIN_REPLICAS: usize = 0;
 const DEFAULT_SHARED_MAX_REPLICAS: usize = 64;
 const DEFAULT_SHARED_SCALE_UP_TASKS_PER_POD: usize = 16;
 const DEFAULT_SHARED_MAX_TASKS_PER_POD: usize = 24;
@@ -178,16 +178,16 @@ impl WorkerScalerConfig {
         if self.shared_pool_name.is_empty() {
             self.shared_pool_name = DEFAULT_SHARED_POOL_NAME.to_string();
         }
-        if self.shared_min_replicas == 0 {
-            warn!("shared pool min replicas is 0, fallback to 1");
-            self.shared_min_replicas = 1;
-        }
         if self.shared_max_replicas < self.shared_min_replicas {
             warn!(
                 "shared pool max replicas {} is smaller than min replicas {}, fallback to min",
                 self.shared_max_replicas, self.shared_min_replicas
             );
             self.shared_max_replicas = self.shared_min_replicas;
+        }
+        if self.shared_max_replicas == 0 {
+            warn!("shared pool max replicas is 0, fallback to 1");
+            self.shared_max_replicas = 1;
         }
         if self.shared_scale_up_tasks_per_pod == 0 {
             warn!("shared pool scale-up tasks per pod is 0, fallback to default");
@@ -237,6 +237,21 @@ impl WorkerScalerConfig {
             self.sts_configs
         );
     }
+}
+
+fn shared_desired_replicas(config: &WorkerScalerConfig, total_running_tasks: usize) -> usize {
+    let scale_up_tasks = config
+        .shared_scale_up_tasks_per_pod
+        .max(1)
+        .min(config.shared_max_tasks_per_pod.max(1));
+    let desired = if total_running_tasks == 0 {
+        config.shared_min_replicas
+    } else {
+        total_running_tasks.div_ceil(scale_up_tasks)
+    };
+    desired
+        .max(config.shared_min_replicas)
+        .min(config.shared_max_replicas)
 }
 
 #[derive(Clone)]
@@ -1622,19 +1637,7 @@ impl WorkerScaler {
     }
 
     fn shared_desired_replicas(&self, total_running_tasks: usize) -> usize {
-        let scale_up_tasks = self
-            .config
-            .shared_scale_up_tasks_per_pod
-            .max(1)
-            .min(self.config.shared_max_tasks_per_pod.max(1));
-        let desired = if total_running_tasks == 0 {
-            self.config.shared_min_replicas
-        } else {
-            total_running_tasks.div_ceil(scale_up_tasks)
-        };
-        desired
-            .max(self.config.shared_min_replicas)
-            .min(self.config.shared_max_replicas)
+        shared_desired_replicas(&self.config, total_running_tasks)
     }
 
     fn is_shared_pod_out_of_replicas(
@@ -2092,7 +2095,7 @@ mod tests {
         SharedWorkerPod, StsConfig, WORKER_SCALER_QUERY_FAILURES_LIMIT, WorkerPod, WorkerScaler,
         WorkerScalerConfig, find_sts_config, gen_default_shared_sts_configs,
         gen_default_sts_configs, get_shared_sts_config, new_worker_pod_name, new_worker_svc_name,
-        parse_task_id_by_pod_name, parse_task_id_by_pvc_name,
+        parse_task_id_by_pod_name, parse_task_id_by_pvc_name, shared_desired_replicas,
     };
 
     fn new_worker_pvc_name(pvc_template_name: &str, task_id: &str) -> String {
@@ -2305,6 +2308,71 @@ mod tests {
             now_ts,
             idle_expire
         ));
+    }
+
+    #[test]
+    fn test_normalize_shared_pool_config_allows_zero_min_replicas() {
+        let mut config = WorkerScalerConfig {
+            shared_min_replicas: 0,
+            shared_max_replicas: 64,
+            ..Default::default()
+        };
+
+        config.normalize_shared_pool_config();
+
+        assert_eq!(config.shared_min_replicas, 0);
+        assert_eq!(config.shared_max_replicas, 64);
+    }
+
+    #[test]
+    fn test_normalize_shared_pool_config_keeps_scale_up_possible() {
+        let mut config = WorkerScalerConfig {
+            shared_min_replicas: 0,
+            shared_max_replicas: 0,
+            ..Default::default()
+        };
+
+        config.normalize_shared_pool_config();
+
+        assert_eq!(config.shared_min_replicas, 0);
+        assert_eq!(config.shared_max_replicas, 1);
+    }
+
+    #[test]
+    fn test_shared_desired_replicas_allows_scale_to_zero() {
+        let mut config = WorkerScalerConfig {
+            shared_min_replicas: 0,
+            shared_max_replicas: 64,
+            shared_scale_up_tasks_per_pod: 16,
+            ..Default::default()
+        };
+        config.normalize_shared_pool_config();
+
+        assert_eq!(shared_desired_replicas(&config, 0), 0);
+        assert_eq!(shared_desired_replicas(&config, 1), 1);
+        assert_eq!(shared_desired_replicas(&config, 16), 1);
+        assert_eq!(shared_desired_replicas(&config, 17), 2);
+    }
+
+    #[test]
+    fn test_shared_desired_replicas_defaults_to_scale_to_zero() {
+        let mut config = WorkerScalerConfig::default();
+        config.normalize_shared_pool_config();
+
+        assert_eq!(shared_desired_replicas(&config, 0), 0);
+        assert_eq!(shared_desired_replicas(&config, 1), 1);
+    }
+
+    #[test]
+    fn test_shared_desired_replicas_supports_configured_warm_pool() {
+        let mut config = WorkerScalerConfig {
+            shared_min_replicas: 1,
+            ..Default::default()
+        };
+        config.normalize_shared_pool_config();
+
+        assert_eq!(shared_desired_replicas(&config, 0), 1);
+        assert_eq!(shared_desired_replicas(&config, 1), 1);
     }
 
     #[test]

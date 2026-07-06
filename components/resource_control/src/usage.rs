@@ -7,7 +7,10 @@ use std::{
 
 use tikv_util::info;
 
-use crate::{Config, Metric, ResourceType, ResourceValue, Scope, SeverityThreshold, Usage};
+use crate::{
+    Config, Metric, ResourceType, ResourceValue, Scope, SeverityThreshold, Usage,
+    metrics::{RESOURCE_CONTROL_GLOBAL_USAGE_SAMPLES, RESOURCE_CONTROL_KEYSPACE_USAGE_SAMPLES},
+};
 
 #[derive(Clone)]
 pub enum Usages {
@@ -253,13 +256,10 @@ impl KeyspaceUsages {
     }
 }
 
-const METRICS_LOG_INTERVAL: Duration = Duration::from_secs(5);
-
 pub struct ResourceUsage {
     pub(crate) global_usages: GlobalUsages,
     pub(crate) keyspace_usages: KeyspaceUsages,
     pub(crate) window_size: Duration,
-    last_metrics_log: Option<Instant>,
     pub(crate) smoothing_factor: f64, /* The `smoothing_factor` is used to control the weight
                                        * ratio between the
                                        * old value and the new target value */
@@ -289,7 +289,6 @@ impl ResourceUsage {
             global_usages: GlobalUsages::default(),
             keyspace_usages: KeyspaceUsages::default(),
             window_size: config.window_size.0,
-            last_metrics_log: None,
             smoothing_factor: config.smoothing_factor,
             active_quota_ratio: config.active_quota_ratio,
             min_quota_ratio: config.min_quota_ratio,
@@ -331,6 +330,7 @@ impl ResourceUsage {
             })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn total(&self) -> usize {
         self.keyspace_usages.total() + self.global_usages.total()
     }
@@ -346,6 +346,13 @@ impl ResourceUsage {
         let now = Instant::now();
         self.global_usages.evict_old(window_size, now);
         self.keyspace_usages.evict_old(window_size, now);
+    }
+
+    fn report_sample_metrics(&self) {
+        let global_total = self.global_usages.total();
+        let keyspace_total = self.keyspace_usages.total();
+        RESOURCE_CONTROL_GLOBAL_USAGE_SAMPLES.set(global_total as i64);
+        RESOURCE_CONTROL_KEYSPACE_USAGE_SAMPLES.set(keyspace_total as i64);
     }
 
     pub(crate) fn on_metric(&mut self, metric: &Metric) {
@@ -388,15 +395,7 @@ impl ResourceUsage {
     }
 
     pub(crate) fn on_tick(&mut self) {
-        let now = Instant::now();
-        let should_log = self
-            .last_metrics_log
-            .map(|t| now.saturating_duration_since(t) >= METRICS_LOG_INTERVAL)
-            .unwrap_or(true);
-        if should_log {
-            info!("resource control on tick metrics {}", self.total());
-            self.last_metrics_log = Some(now);
-        }
         self.evict_old();
+        self.report_sample_metrics();
     }
 }

@@ -508,6 +508,11 @@ pub struct Config {
     //  - compaction to gc tombstone
     pub maintenance_tick_interval: ReadableDuration,
 
+    /// Interval of the leader-side tick that scans for file-level GC candidate
+    /// SSTs (tombstone-heavy or old-version-heavy) and enqueues a file-level GC
+    /// compaction. `0s` disables the tick.
+    pub file_gc_compaction_check_tick_interval: ReadableDuration,
+
     /// Interval (ms) to update GC safe point (aka update_safe_ts_interval).
     /// Controls how frequently the system advances the global GC timestamp for
     /// MVCC.
@@ -651,8 +656,6 @@ impl Default for Config {
             local_read_batch_size: 1024,
             apply_batch_system: BatchSystemConfig {
                 pool_size: (num_cpus / 2).max(2),
-                // We replace the separate low-priority threads with a single async runtime.
-                low_priority_pool_size: 0,
                 ..Default::default()
             },
             store_batch_system: BatchSystemConfig {
@@ -691,6 +694,7 @@ impl Default for Config {
             region_split_keys: SPLIT_SIZE_MB * SPLIT_KEYS_PER_MB,
             split_region_max_keys: SPLIT_REGION_MAX_KEYS_DEF,
             maintenance_tick_interval: ReadableDuration::minutes(1),
+            file_gc_compaction_check_tick_interval: ReadableDuration::secs(10),
             update_gc_safe_point_interval: ReadableDuration::secs(60),
             raft_log_gc_no_kv_count: 4,
             min_pending_apply_region_count: 10,
@@ -893,25 +897,13 @@ impl Config {
         // As the nextgen apply thread does not involve IO anymore, we set the pool size
         // limit to MAX(2, CPU_CORES/2) to avoid creating useless threads.
         let limit = get_max_apply_pool_size();
-        if self.apply_batch_system.pool_size == 0
-            || (self.apply_batch_system.pool_size + self.apply_batch_system.low_priority_pool_size)
-                > limit
-        {
+        if self.apply_batch_system.pool_size == 0 || self.apply_batch_system.pool_size > limit {
             return Err(box_err!(
-                "total apply pool size (apply-pool-size + apply-low-priority-pool-size) \
-                should be greater than 0 and less than or equal to: {}, \
-                current values: apply-pool-size={}, apply-low-priority-pool-size={}",
+                "total apply pool size (apply-pool-size) should be greater than \
+                0 and less than or equal to: {}, current values: apply-pool-size={}",
                 limit,
-                self.apply_batch_system.pool_size,
-                self.apply_batch_system.low_priority_pool_size
+                self.apply_batch_system.pool_size
             ));
-        }
-        if self.apply_batch_system.low_priority_pool_size > 0 {
-            warn!(
-                "apply-low-priority-pool-size is larger than 0, enlarge apply pool size to also include its value"
-            );
-            self.apply_batch_system.pool_size += self.apply_batch_system.low_priority_pool_size;
-            self.apply_batch_system.low_priority_pool_size = 0;
         }
 
         if let Some(size) = self.apply_batch_system.max_batch_size {
@@ -929,10 +921,6 @@ impl Config {
                 "store-pool-size should be greater than 0 and less than or equal to: {}",
                 limit
             ));
-        }
-        if self.store_batch_system.low_priority_pool_size > 0 {
-            // The store thread pool doesn't need a low-priority thread currently.
-            self.store_batch_system.low_priority_pool_size = 0;
         }
         if let Some(size) = self.store_batch_system.max_batch_size {
             if size == 0 || size > MAX_BATCH_SIZE_PER_TICK {
@@ -975,6 +963,19 @@ impl Config {
         if self.local_file_gc_tick_interval.as_millis() < self.raft_base_tick_interval.as_millis() {
             return Err(box_err!(
                 "local_file_gc_tick_interval should be at least than raft_base_tick_interval"
+            ));
+        }
+
+        // `0` is the ticker's "disabled" sentinel; otherwise enforce the
+        // `raft_base_tick_interval` floor so the tick can run.
+        let file_gc_compaction_check_tick_interval_ms =
+            self.file_gc_compaction_check_tick_interval.as_millis();
+        if file_gc_compaction_check_tick_interval_ms > 0
+            && file_gc_compaction_check_tick_interval_ms < self.raft_base_tick_interval.as_millis()
+        {
+            return Err(box_err!(
+                "file_gc_compaction_check_tick_interval should be 0 (disabled) or at least \
+                 raft_base_tick_interval"
             ));
         }
 
@@ -1190,6 +1191,7 @@ mod tests {
     fn test_validate_apply_pool_size() {
         let content = r#"
         apply-pool-size = 1
+        # Legacy config, kept for backward compatibility. It should be ignored.
         apply-low-priority-pool-size = 1
         apply-max-batch-size = 2048
         "#;
@@ -1201,8 +1203,7 @@ mod tests {
             ReadableSize::mb(96),
         )
         .unwrap();
-        assert_eq!(cfg.apply_batch_system.pool_size, 2);
-        assert_eq!(cfg.apply_batch_system.low_priority_pool_size, 0);
+        assert_eq!(cfg.apply_batch_system.pool_size, 1);
         assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 2048);
     }
 
@@ -1322,6 +1323,30 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("startup_batch_connected_threshold_percent must be between 1 and 100")
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_file_gc_compaction_check_tick_interval_below_raft_base() {
+        let mut cfg = Config::new();
+        cfg.raft_base_tick_interval = ReadableDuration::secs(5);
+        cfg.file_gc_compaction_check_tick_interval = ReadableDuration::secs(1);
+
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+
+        assert!(
+            err.to_string().contains(
+                "file_gc_compaction_check_tick_interval should be 0 (disabled) or at least raft_base_tick_interval"
+            ),
+            "unexpected error: {}",
+            err
         );
     }
 }

@@ -36,9 +36,14 @@ fn test_stats_and_gc() {
         200,
         [false, false, false],
     );
-    let t00 = L0Table::new(f01, BlockCache::None, false, None)
-        .unwrap()
-        .unwrap();
+    let t00 = L0Table::new(
+        f01,
+        BlockCache::None,
+        false,
+        cloud_encryption::EncryptionState::Disabled,
+    )
+    .unwrap()
+    .unwrap();
     info!("l0 sst kv size: {}", t00.kv_size());
 
     let t11 = new_table(&engine, 11, 0, 100, 101, false, &mut saved_vals);

@@ -19,6 +19,7 @@ use kvproto::{
 };
 use log_wrappers::Value as LogValue;
 use protobuf::Message;
+use raftstore::coprocessor::{RegionInfoAccessor, RegionInfoProvider};
 use tikv_kv::{Snapshot, TxnFileWriteData, WriteData};
 use tikv_util::Either;
 use txn_types::{Key, LockType, TimeStamp, Write, WriteType};
@@ -33,11 +34,11 @@ use crate::storage::{
     txn::{
         Command, Error, Lock, Result,
         commands::{
-            CheckTxnStatus, CommandExt, Commit, Prewrite, PrewritePessimistic, ReleasedLocks,
-            ResolveLock, ResolveLockLite, ResolveLockReadPhase, ResponsePolicy, Rollback,
-            TxnHeartBeat, WriteCommand, WriteContext, WriteResult,
+            CommandExt, Prewrite, PrewritePessimistic, ReleasedLocks, ResolveLock,
+            ResolveLockReadPhase, ResponsePolicy, WriteCommand, WriteContext, WriteResult,
             check_txn_status::update_max_ts_from_check_txn_status,
         },
+        latch::TxnFileLatchTarget,
     },
     types,
 };
@@ -78,51 +79,71 @@ enum TxnFileLockMergeResult {
     FoundUpdated,
 }
 
+#[derive(Clone, Debug)]
+struct TxnFileSnapshot {
+    txn_file_ref: TxnFileRef,
+    txn_file: TxnFile,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TxnFileSnapshotCompare {
+    Same,
+    ShardVersionMismatch,
+    Mismatch,
+}
+
+#[derive(Clone)]
+pub(crate) struct TxnFileCommandContext {
+    region_info_accessor: Option<RegionInfoAccessor>,
+    max_txn_file_locks_per_region: usize,
+}
+
+impl TxnFileCommandContext {
+    pub(crate) fn new(
+        region_info_accessor: Option<RegionInfoAccessor>,
+        max_txn_file_locks_per_region: usize,
+    ) -> Self {
+        Self {
+            region_info_accessor,
+            max_txn_file_locks_per_region,
+        }
+    }
+}
+
 pub struct TxnFileCommand {
-    pub txn_file_ref: TxnFileRef,
+    start_ts: u64,
+    txn_file_snapshot: Option<TxnFileSnapshot>,
     modified: bool,
     pub lock_prefix: Option<txn_types::Lock>,
-    // `txn_file` represents the request data from command. Get existed locks from
-    // `SnapAccess::get_lock_txn_file()`.
-    pub txn_file: TxnFile,
     pub inner_cmd: Option<Box<Command>>,
 
-    max_txn_file_locks_per_region: usize,
+    context: TxnFileCommandContext,
 }
 
 impl TxnFileCommand {
     ///   Return a  `TypedCommand`  that encapsulates the result of executing
     /// this command.
-    pub fn new(
+    fn new(
         inner_cmd: Command,
-        txn_file_ref: TxnFileRef,
-        txn_file: TxnFile,
-        max_txn_file_locks_per_region: usize,
-    ) -> Command {
-        let lock_prefix = if txn_file_ref.lock_val_prefix.is_empty() {
-            None
-        } else {
-            // Txn-file transactions themselves stay non-shared in the current
-            // rollout, so the persisted lock prefix must remain an ordinary
-            // `Lock` even though conflict reads can now observe shared-lock
-            // wrappers from other transactions in LOCK_CF.
-            Some(
-                txn_types::parse_non_shared_lock(&txn_file_ref.lock_val_prefix)
-                    .expect("invariant: txn-file lock prefix is non-shared"),
-            )
-        };
+        start_ts: u64,
+        txn_file_snapshot: Option<TxnFileSnapshot>,
+        context: TxnFileCommandContext,
+    ) -> Result<Command> {
+        let lock_prefix = txn_file_snapshot.as_ref().map_or(Ok(None), |snapshot| {
+            Self::build_lock_prefix(&snapshot.txn_file_ref)
+        })?;
         debug!(
-            "new txn file command {:?}, txn_file_ref {:?}, lock {:?}",
-            inner_cmd, txn_file_ref, lock_prefix
+            "new txn file command {:?}, start_ts {}, txn_file_snapshot {:?}, lock {:?}",
+            inner_cmd, start_ts, txn_file_snapshot, lock_prefix
         );
-        Command::TxnFile(TxnFileCommand {
+        Ok(Command::TxnFile(TxnFileCommand {
             inner_cmd: Some(Box::new(inner_cmd)),
             modified: false,
-            txn_file_ref,
+            start_ts,
             lock_prefix,
-            txn_file,
-            max_txn_file_locks_per_region,
-        })
+            txn_file_snapshot,
+            context,
+        }))
     }
 
     pub fn priority(&self) -> CommandPri {
@@ -193,71 +214,11 @@ impl TxnFileCommand {
         txn_file_ref
     }
 
-    // Note: modify native_br::lock::LockResolver accordingly if here is changed.
-    fn build_commit_txn_file_ref(req: &Commit, snap: &SnapAccess) -> TxnFileRef {
-        let mut txn_file_ref = TxnFileRef::new();
-        let user_meta = UserMeta::new(req.lock_ts.into_inner(), req.commit_ts.into_inner());
-        txn_file_ref.set_user_meta(user_meta.to_array().to_vec());
-        txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
-        txn_file_ref.set_start_ts(user_meta.start_ts);
-        Self::build_txn_file_ref_from_region(snap, txn_file_ref.start_ts, &mut txn_file_ref);
-        txn_file_ref
+    fn is_prewrite_cmd(cmd: &Command) -> bool {
+        matches!(cmd, Command::Prewrite(_) | Command::PrewritePessimistic(_))
     }
 
-    // Note: modify native_br::lock::LockResolver accordingly if here is changed.
-    fn build_rollback_txn_file_ref(req: &Rollback, snap: &SnapAccess) -> TxnFileRef {
-        let mut txn_file_ref = TxnFileRef::new();
-        let user_meta = UserMeta::new(req.start_ts.into_inner(), 0);
-        txn_file_ref.set_user_meta(user_meta.to_array().to_vec());
-        txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
-        txn_file_ref.set_start_ts(user_meta.start_ts);
-        Self::build_txn_file_ref_from_region(snap, txn_file_ref.start_ts, &mut txn_file_ref);
-        txn_file_ref
-    }
-
-    fn build_txn_heartbeat_txn_file_ref(req: &TxnHeartBeat, snap: &SnapAccess) -> TxnFileRef {
-        let mut txn_file_ref = TxnFileRef::new();
-        txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
-        txn_file_ref.set_start_ts(req.start_ts.into_inner());
-        Self::build_txn_file_ref_from_region(snap, txn_file_ref.start_ts, &mut txn_file_ref);
-        txn_file_ref
-    }
-
-    fn build_check_txn_status_txn_file_ref(req: &CheckTxnStatus, snap: &SnapAccess) -> TxnFileRef {
-        let mut txn_file_ref = TxnFileRef::new();
-        txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
-        txn_file_ref.set_start_ts(req.ts().into_inner());
-        Self::build_txn_file_ref_from_region(snap, txn_file_ref.start_ts, &mut txn_file_ref);
-        txn_file_ref
-    }
-
-    fn build_resolve_lock_lite_txn_file_ref(
-        req: &ResolveLockLite,
-        snap: &SnapAccess,
-    ) -> TxnFileRef {
-        let mut txn_file_ref = TxnFileRef::new();
-        txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
-        txn_file_ref.set_start_ts(req.ts().into_inner());
-        let user_meta = UserMeta::new(req.start_ts.into_inner(), req.commit_ts.into_inner());
-        txn_file_ref.set_user_meta(user_meta.to_array().to_vec());
-        Self::build_txn_file_ref_from_region(snap, txn_file_ref.start_ts, &mut txn_file_ref);
-        txn_file_ref
-    }
-
-    fn build_resolve_lock_txn_file_ref(req: &ResolveLock, snap: &SnapAccess) -> TxnFileRef {
-        // If there are multiple txn file transactions to resolve, we resolve them one
-        // by one until txn_file_status map is empty.
-        let (txn_id, commit_ts) = req.txn_file_status.iter().next().unwrap();
-        let mut txn_file_ref = TxnFileRef::new();
-        txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
-        txn_file_ref.set_start_ts(txn_id.into_inner());
-        let user_meta = UserMeta::new(txn_id.into_inner(), commit_ts.into_inner());
-        txn_file_ref.set_user_meta(user_meta.to_array().to_vec());
-        Self::build_txn_file_ref_from_region(snap, txn_file_ref.start_ts, &mut txn_file_ref);
-        txn_file_ref
-    }
-
-    fn try_build_txn_file_ref(cmd: &Command, snap: &SnapAccess) -> Result<TxnFileRef> {
+    fn try_build_prewrite_txn_file_ref(cmd: &Command, snap: &SnapAccess) -> Result<TxnFileRef> {
         debug_assert!(cmd.can_build_txn_file());
         Ok(match cmd {
             Command::Prewrite(req) => {
@@ -278,12 +239,6 @@ impl TxnFileCommand {
                 }
                 Self::build_prewrite_pessimistic_txn_file_ref(req, snap)
             }
-            Command::Commit(req) => Self::build_commit_txn_file_ref(req, snap),
-            Command::Rollback(req) => Self::build_rollback_txn_file_ref(req, snap),
-            Command::TxnHeartBeat(req) => Self::build_txn_heartbeat_txn_file_ref(req, snap),
-            Command::CheckTxnStatus(req) => Self::build_check_txn_status_txn_file_ref(req, snap),
-            Command::ResolveLockLite(req) => Self::build_resolve_lock_lite_txn_file_ref(req, snap),
-            Command::ResolveLock(req) => Self::build_resolve_lock_txn_file_ref(req, snap),
             _ => unreachable!("unexpected command {:?}", cmd),
         })
     }
@@ -292,45 +247,45 @@ impl TxnFileCommand {
         cmd: Command,
         snapshot: S,
         txn_chunk_manager: TxnChunkManager,
-        max_txn_file_locks_per_region: usize,
+        context: TxnFileCommandContext,
     ) -> Result<Command> {
         let snap = snapshot.get_kvengine_snap().unwrap();
-        let txn_file_ref = Self::try_build_txn_file_ref(&cmd, snap)?;
-        let mut txn_chunks = Vec::with_capacity(txn_file_ref.chunk_ids.len());
-        let start_ts = txn_file_ref.start_ts;
-        let txn_ctx = TxnCtx::from_txn_file_ref(&txn_file_ref);
-        for &chunk_id in &txn_file_ref.chunk_ids {
-            let txn_chunk = txn_chunk_manager
-                .get(chunk_id)
-                .ok_or_else(|| -> Error { box_err!("txn chunk not prepared: {}", chunk_id) })?;
-            txn_chunks.push(txn_chunk);
-        }
-        let txn_file_id = TxnFileId::new(cmd.ctx().region_id, txn_file_ref.shard_ver, start_ts);
-        let txn_file = TxnFile::new(txn_file_id, txn_chunks, txn_ctx).unwrap();
-        Ok(Self::new(
-            cmd,
-            txn_file_ref,
-            txn_file,
-            max_txn_file_locks_per_region,
-        ))
+        let start_ts = Self::command_start_ts(&cmd);
+        let txn_file_snapshot = if Self::is_prewrite_cmd(&cmd) {
+            let txn_file_ref = Self::try_build_prewrite_txn_file_ref(&cmd, snap)?;
+            let mut txn_chunks = Vec::with_capacity(txn_file_ref.chunk_ids.len());
+            let txn_ctx = TxnCtx::from_txn_file_ref(&txn_file_ref);
+            for &chunk_id in &txn_file_ref.chunk_ids {
+                let txn_chunk = txn_chunk_manager
+                    .get(chunk_id)
+                    .ok_or_else(|| -> Error { box_err!("txn chunk not prepared: {}", chunk_id) })?;
+                txn_chunks.push(txn_chunk);
+            }
+            let txn_file_id = TxnFileId::new(cmd.ctx().region_id, txn_file_ref.shard_ver, start_ts);
+            let txn_file = TxnFile::new(txn_file_id, txn_chunks, txn_ctx).unwrap();
+            Some(TxnFileSnapshot {
+                txn_file_ref,
+                txn_file,
+            })
+        } else {
+            Self::build_txn_file_snapshot(snap, start_ts)
+        };
+        Self::new(cmd, start_ts, txn_file_snapshot, context)
     }
 
-    fn build_txn_file_ref_from_region(
-        snap: &SnapAccess,
-        start_ts: u64,
-        txn_file_ref: &mut TxnFileRef,
-    ) {
-        if let Some(txn_file) = snap.get_lock_txn_file(start_ts) {
-            txn_file_ref.set_chunk_ids(txn_file.chunk_ids());
-            txn_file_ref
-                .set_inner_lower_bound(Self::prepend_keyspace(txn_file.lower_bound(), snap));
-            txn_file_ref
-                .set_inner_upper_bound(Self::prepend_keyspace(txn_file.upper_bound(), snap));
-        } else {
-            txn_file_ref
-                .set_inner_lower_bound(Self::prepend_keyspace(snap.get_inner_start(), snap));
-            txn_file_ref.set_inner_upper_bound(Self::prepend_keyspace(snap.get_inner_end(), snap));
-        }
+    fn build_txn_file_snapshot(snap: &SnapAccess, start_ts: u64) -> Option<TxnFileSnapshot> {
+        let txn_file = snap.get_lock_txn_file(start_ts)?;
+        let mut txn_file_ref = TxnFileRef::new();
+        txn_file_ref.set_start_ts(start_ts);
+        txn_file_ref.set_shard_ver(snap.get_version());
+        txn_file_ref.set_chunk_ids(txn_file.chunk_ids());
+        txn_file_ref.set_inner_lower_bound(Self::prepend_keyspace(txn_file.lower_bound(), snap));
+        txn_file_ref.set_inner_upper_bound(Self::prepend_keyspace(txn_file.upper_bound(), snap));
+        txn_file_ref.set_lock_val_prefix(txn_file.get_lock_val_prefix().to_vec());
+        Some(TxnFileSnapshot {
+            txn_file_ref,
+            txn_file,
+        })
     }
 
     fn prepend_keyspace(key: InnerKey<'_>, snap: &SnapAccess) -> Vec<u8> {
@@ -343,11 +298,44 @@ impl TxnFileCommand {
         }
     }
 
+    fn validate_and_refresh_non_prewrite_lock(
+        &mut self,
+        cmd: &Command,
+        snap: &SnapAccess,
+    ) -> Result<()> {
+        if Self::is_prewrite_cmd(cmd) {
+            return Ok(());
+        }
+        let current_snapshot = Self::build_txn_file_snapshot(snap, self.start_ts);
+        match Self::compare_optional_txn_file_snapshot(
+            self.txn_file_snapshot.as_ref(),
+            current_snapshot.as_ref(),
+        ) {
+            TxnFileSnapshotCompare::Same => {
+                self.txn_file_snapshot = current_snapshot;
+                self.lock_prefix = self
+                    .txn_file_snapshot
+                    .as_ref()
+                    .map_or(Ok(None), |snapshot| {
+                        Self::build_lock_prefix(&snapshot.txn_file_ref)
+                    })?;
+                Ok(())
+            }
+            TxnFileSnapshotCompare::ShardVersionMismatch => {
+                Err(self.epoch_not_match_region_error(cmd.ctx().get_region_id()))
+            }
+            TxnFileSnapshotCompare::Mismatch => {
+                Err(Self::stale_command_region_error(self.start_ts))
+            }
+        }
+    }
+
     fn get_conflict_lock(
         &self,
         snap_access: &SnapAccess,
     ) -> Option<(Vec<u8>, txn_types::LockOrSharedLocks)> {
-        if let Some((key, conflict_lock)) = snap_access.get_txn_file_conflict_lock(&self.txn_file) {
+        if let Some((key, conflict_lock)) = snap_access.get_txn_file_conflict_lock(self.txn_file())
+        {
             return Some((key, conflict_lock));
         }
         None
@@ -356,7 +344,7 @@ impl TxnFileCommand {
     #[maybe_async::both]
     async fn get_conflict_write(&self, snap_access: &SnapAccess) -> Option<(Vec<u8>, UserMeta)> {
         if let Some((key, um)) = snap_access
-            .get_txn_file_conflict_write(&self.txn_file)
+            .get_txn_file_conflict_write(self.txn_file())
             .await
         {
             return Some((key, um));
@@ -368,7 +356,7 @@ impl TxnFileCommand {
     #[maybe_async::both]
     async fn check_constraint(&self, snap_access: &SnapAccess) -> MvccResult<()> {
         if let Some(already_exist_key) = snap_access
-            .check_txn_file_constraint(&self.txn_file, self.ts().into_inner())
+            .check_txn_file_constraint(self.txn_file(), self.ts().into_inner())
             .await
         {
             return Err(ErrorInner::AlreadyExist {
@@ -382,7 +370,7 @@ impl TxnFileCommand {
     #[maybe_async::both]
     #[allow(dead_code)]
     async fn check_constraint_by_linear_match(&self, snap_access: &SnapAccess) -> MvccResult<()> {
-        let mut txn_file_iter = TxnFileIterator::new(self.txn_file.clone(), false);
+        let mut txn_file_iter = TxnFileIterator::new(self.txn_file().clone(), false);
         let prefix = if snap_access.get_keyspace_id() > 0 {
             ApiV2::get_keyspace_prefix(snap_access.get_start_key()).unwrap()
         } else {
@@ -390,9 +378,9 @@ impl TxnFileCommand {
         };
         let prefix_len = prefix.len();
         let mut start_key = prefix.to_vec();
-        start_key.extend_from_slice(self.txn_file.smallest().deref());
+        start_key.extend_from_slice(self.txn_file().smallest().deref());
         let mut end_key = prefix.to_vec();
-        end_key.extend_from_slice(self.txn_file.biggest().deref());
+        end_key.extend_from_slice(self.txn_file().biggest().deref());
         end_key.push(0);
         let mut snap_iter = snap_access
             .new_iterator(WRITE_CF, false, false, Some(self.ts().into_inner()), true)
@@ -431,42 +419,46 @@ impl TxnFileCommand {
         &mut self,
         snap_access: &SnapAccess,
     ) -> MvccResult<TxnFileLockMergeResult> {
-        if let Some(existed) = snap_access.get_lock_txn_file(self.txn_file.start_ts()) {
+        if let Some(existed) = snap_access.get_lock_txn_file(self.txn_file().start_ts()) {
             // The only scene to merge txn file locks is region merge after parts of txn
             // chunks have been prewrite.
-            if existed.lower_bound() < self.txn_file.lower_bound()
-                || self.txn_file.upper_bound() < existed.upper_bound()
-                || self.txn_file.id().shard_id != existed.id().shard_id
-                || self.txn_file.shard_ver() < existed.shard_ver()
+            if existed.lower_bound() < self.txn_file().lower_bound()
+                || self.txn_file().upper_bound() < existed.upper_bound()
+                || self.txn_file().id().shard_id != existed.id().shard_id
+                || self.txn_file().shard_ver() < existed.shard_ver()
             {
-                error!("unexpected txn file locks of same transaction"; "start_ts" => self.ts(), "txn_file" => ?self.txn_file, "existed" => ?existed);
+                error!("unexpected txn file locks of same transaction"; "start_ts" => self.ts(), "txn_file" => ?self.txn_file(), "existed" => ?existed);
                 return Err(box_err!(
                     "unexpected txn file locks of same transaction, start_ts: {}",
                     self.ts()
                 ));
             }
 
-            if self.txn_file.chunk_ids() == existed.chunk_ids()
-                && self.txn_file.lower_bound() == existed.lower_bound()
-                && self.txn_file.upper_bound() == existed.upper_bound()
+            if self.txn_file().chunk_ids() == existed.chunk_ids()
+                && self.txn_file().lower_bound() == existed.lower_bound()
+                && self.txn_file().upper_bound() == existed.upper_bound()
             {
-                info!("txn file locks are equal"; "start_ts" => self.ts(), "txn_file" => ?self.txn_file, "existed" => ?existed);
+                info!("txn file locks are equal"; "start_ts" => self.ts(), "txn_file" => ?self.txn_file(), "existed" => ?existed);
                 return Ok(TxnFileLockMergeResult::FoundEqual);
             }
 
-            let merged_chunks = TxnFile::merge_chunks(&self.txn_file, &existed);
-            let mut txn_ctx = self.txn_file.txn_ctx().clone();
+            let merged_chunks = TxnFile::merge_chunks(self.txn_file(), &existed);
+            let mut txn_ctx = self.txn_file().txn_ctx().clone();
             // Use existed `lock_val_prefix` as it would be updated, e.g, by
             // check_txn_status.
             txn_ctx.set_lock_val_prefix(existed.lock_val_prefix());
-            let new_txn_file = TxnFile::new(self.txn_file.id(), merged_chunks, txn_ctx)?;
+            let new_txn_file = TxnFile::new(self.txn_file().id(), merged_chunks, txn_ctx)?;
             new_txn_file.validate()?;
 
-            debug!("merge txn file locks"; "start_ts" => self.ts(), "req" => ?self.txn_file, "existed" => ?existed, "merged" => ?new_txn_file);
-            self.txn_file = new_txn_file;
-            self.txn_file_ref.set_chunk_ids(self.txn_file.chunk_ids());
-            self.txn_file_ref
-                .set_lock_val_prefix(self.txn_file.get_lock_val_prefix().to_vec());
+            debug!("merge txn file locks"; "start_ts" => self.ts(), "req" => ?self.txn_file(), "existed" => ?existed, "merged" => ?new_txn_file);
+            let new_chunk_ids = new_txn_file.chunk_ids();
+            let new_lock_val_prefix = new_txn_file.get_lock_val_prefix().to_vec();
+            let snapshot = self.txn_file_snapshot_mut()?;
+            snapshot.txn_file = new_txn_file;
+            snapshot.txn_file_ref.set_chunk_ids(new_chunk_ids);
+            snapshot
+                .txn_file_ref
+                .set_lock_val_prefix(new_lock_val_prefix);
             return Ok(TxnFileLockMergeResult::FoundUpdated);
         }
         Ok(TxnFileLockMergeResult::NotFound)
@@ -478,9 +470,9 @@ impl TxnFileCommand {
         snap_access: &SnapAccess,
         concurrency_manager: &ConcurrencyManager,
     ) -> MvccResult<ProcessResult> {
-        self.txn_file.validate()?;
+        self.txn_file().validate()?;
 
-        if !self.txn_file.has_data_in_bound(snap_access.data_bound()) {
+        if !self.txn_file().has_data_in_bound(snap_access.data_bound()) {
             error!("process_prewrite: txn file has no data in region"; "start_ts" => self.ts());
             return Err(box_err!("txn file has no data in region"));
         }
@@ -491,10 +483,10 @@ impl TxnFileCommand {
         } else {
             if matches!(merge_result, TxnFileLockMergeResult::NotFound) {
                 if let Some(err) = reject_new_txn_file_prewrite_by_lock_limit(
-                    self.txn_file.start_ts(),
-                    self.txn_file.id().shard_id,
+                    self.txn_file().start_ts(),
+                    self.txn_file().id().shard_id,
                     snap_access.get_lock_txn_files(),
-                    self.max_txn_file_locks_per_region,
+                    self.context.max_txn_file_locks_per_region,
                 ) {
                     return Err(err.into());
                 }
@@ -544,7 +536,7 @@ impl TxnFileCommand {
                 }
                 .into());
             }
-            if self.txn_file.get_inserts() + self.txn_file.get_check_not_exists() > 0 {
+            if self.txn_file().get_inserts() + self.txn_file().get_check_not_exists() > 0 {
                 self.check_constraint(snap_access).await?;
                 let start_ts = self.lock_prefix.as_ref().unwrap().ts;
                 concurrency_manager.update_max_ts(start_ts, || format!("prewrite-{}", start_ts))?;
@@ -566,19 +558,19 @@ impl TxnFileCommand {
         snap_access: &SnapAccess,
         concurrency_manager: &ConcurrencyManager,
     ) -> MvccResult<ProcessResult> {
-        self.txn_file.validate()?;
+        self.txn_file().validate()?;
 
         info!(
             "txn file process_pessimistic_prewrite, for update ts: {}",
             self.lock_prefix.as_ref().unwrap().for_update_ts
         );
 
-        if !self.txn_file.has_data_in_bound(snap_access.data_bound()) {
+        if !self.txn_file().has_data_in_bound(snap_access.data_bound()) {
             error!("process_pessimistic_prewrite: txn file has no data in region"; "start_ts" => self.ts());
             return Err(box_err!("txn file has no data in region"));
         }
 
-        if !self.txn_file.support_pessimistic_txn() {
+        if !self.txn_file().support_pessimistic_txn() {
             error!(
                 "process_pessimistic_prewrite: the txn file format version does not support pessimistic txn"
             );
@@ -593,10 +585,10 @@ impl TxnFileCommand {
         } else {
             if matches!(merge_result, TxnFileLockMergeResult::NotFound) {
                 if let Some(err) = reject_new_txn_file_prewrite_by_lock_limit(
-                    self.txn_file.start_ts(),
-                    self.txn_file.id().shard_id,
+                    self.txn_file().start_ts(),
+                    self.txn_file().id().shard_id,
                     snap_access.get_lock_txn_files(),
-                    self.max_txn_file_locks_per_region,
+                    self.context.max_txn_file_locks_per_region,
                 ) {
                     return Err(err.into());
                 }
@@ -626,7 +618,7 @@ impl TxnFileCommand {
                 primary_key: self.lock_prefix.as_ref().unwrap().primary.clone(),
                 current_raw_key,
             };
-            self.txn_file
+            self.txn_file()
                 .iter_check_entries(snap_access.data_bound(), &mut checker)
                 .await;
             if let Some(err) = checker.err.take() {
@@ -787,7 +779,7 @@ impl TxnFileCommand {
                 "Invalid transaction tso with start_ts:{start_ts}, commit_ts:{commit_ts}"
             ));
         }
-        if let Some(lock_txn_file) = snap_access.get_lock_txn_file(self.txn_file_ref.start_ts) {
+        if let Some(lock_txn_file) = snap_access.get_lock_txn_file(self.start_ts) {
             // Txn-file metadata stores only ordinary lock prefixes. Shared-lock
             // wrappers from other transactions are handled in the live lock-CF
             // conflict path instead of here.
@@ -835,7 +827,7 @@ impl TxnFileCommand {
                 }
                 .into());
             }
-            self.modified = true;
+            self.set_committed_or_rolled_back(commit_ts.into_inner())?;
             return Ok(ProcessResult::TxnStatus {
                 txn_status: TxnStatus::committed(commit_ts),
             });
@@ -875,12 +867,12 @@ impl TxnFileCommand {
         keys: Option<Vec<Key>>,
     ) -> MvccResult<ProcessResult> {
         let start_ts = self.ts();
-        if let Some(lock_txn_file) = snap_access.get_lock_txn_file(self.txn_file_ref.start_ts) {
+        if let Some(lock_txn_file) = snap_access.get_lock_txn_file(self.start_ts) {
             // TODO: remove this check when it's stable enough.
             let lock = txn_types::parse_non_shared_lock(lock_txn_file.get_lock_val_prefix())?;
             debug_assert_eq!(lock.ts, start_ts);
 
-            self.modified = true;
+            self.set_committed_or_rolled_back(0)?;
             Ok(ProcessResult::Res)
         } else if let Some(keys) = keys {
             let mut cloud_reader = CloudReader::new(snap_access.clone(), true);
@@ -934,7 +926,7 @@ impl TxnFileCommand {
         let mut reader = CloudReader::new(snap_access.clone(), true);
         if let Some(lock_or_shared) = reader.load_lock(&primary_key).unwrap() {
             match lock_or_shared {
-                Either::Left(lock) if lock.ts == self.txn_file_ref.start_ts.into() => {
+                Either::Left(lock) if lock.ts == self.start_ts.into() => {
                     return self.process_check_txn_status_lock_exists(
                         primary_key,
                         lock,
@@ -957,21 +949,21 @@ impl TxnFileCommand {
 
         // Resolve txn file locks merged from other regions.
         // See https://github.com/tidbcloud/cloud-storage-engine/issues/2182.
-        if let Some(lock_txn_file) = snap_access.get_lock_txn_file(self.txn_file_ref.start_ts) {
+        if let Some(lock_txn_file) = snap_access.get_lock_txn_file(self.start_ts) {
             match &txn_status {
                 TxnStatus::Committed { commit_ts } => {
                     info!("process_check_txn_status: commit txn file lock";
                         "start_ts" => self.ts(), "commit_ts" => commit_ts, "lock" => ?lock_txn_file);
-                    self.set_committed_or_rolled_back(commit_ts.into_inner());
+                    self.set_committed_or_rolled_back(commit_ts.into_inner())?;
                 }
                 TxnStatus::RolledBack => {
                     info!("process_check_txn_status: rollback txn file lock"; "start_ts" => self.ts(), "lock" => ?lock_txn_file);
-                    self.set_committed_or_rolled_back(0);
+                    self.set_committed_or_rolled_back(0)?;
                 }
                 TxnStatus::LockNotExist => {
                     warn!("process_check_txn_status: lock may be lost"; "start_ts" => self.ts(), "lock" => ?lock_txn_file);
                     debug_assert!(false, "lock may be lost");
-                    self.set_committed_or_rolled_back(0);
+                    self.set_committed_or_rolled_back(0)?;
                 }
                 _ => unreachable!("unexpected txn status {:?}", txn_status),
             }
@@ -995,7 +987,7 @@ impl TxnFileCommand {
 
         let txn_status = if lock.ts.physical() + lock.ttl < current_ts.physical() {
             // rollback.
-            self.set_committed_or_rolled_back(0);
+            self.set_committed_or_rolled_back(0)?;
             TxnStatus::TtlExpire
         } else {
             // If lock.min_commit_ts is 0, it's not a large transaction and we can't push
@@ -1013,7 +1005,7 @@ impl TxnFileCommand {
                 }
 
                 lock.short_value = None;
-                self.txn_file_ref.set_lock_val_prefix(lock.to_bytes());
+                self.set_lock_val_prefix(lock.to_bytes())?;
                 self.modified = true;
             }
 
@@ -1038,7 +1030,7 @@ impl TxnFileCommand {
         primary_key: Key,
     ) -> MvccResult<TxnStatus> {
         let txn_status = match reader
-            .get_txn_commit_record(&primary_key, self.txn_file_ref.start_ts.into())
+            .get_txn_commit_record(&primary_key, self.start_ts.into())
             .await?
         {
             TxnCommitRecord::SingleRecord { commit_ts, write } => {
@@ -1061,7 +1053,7 @@ impl TxnFileCommand {
         advise_ttl: u64,
     ) -> MvccResult<ProcessResult> {
         let item = snap_access.get(LOCK_CF, &primary_key, 0);
-        let start_ts = TimeStamp::new(self.txn_file_ref.start_ts);
+        let start_ts = TimeStamp::new(self.start_ts);
         if item.is_value_empty() {
             return Err(ErrorInner::TxnNotFound {
                 start_ts,
@@ -1081,7 +1073,7 @@ impl TxnFileCommand {
         if lock.ttl < advise_ttl {
             lock.ttl = advise_ttl;
             lock.short_value = None;
-            self.txn_file_ref.set_lock_val_prefix(lock.to_bytes());
+            self.set_lock_val_prefix(lock.to_bytes())?;
             self.modified = true;
         }
         Ok(ProcessResult::TxnStatus {
@@ -1122,11 +1114,12 @@ impl TxnFileCommand {
         mut resolve_lock: ResolveLock,
         txn: &mut MvccTxn,
     ) -> MvccResult<ProcessResult> {
-        let um = UserMeta::from_slice(self.txn_file_ref.get_user_meta());
-        self.process_resolve_txn_lock(snap_access, um.commit_ts.into(), None, txn)
+        let resolved_commit_ts = resolve_lock
+            .txn_file_status
+            .remove(&self.ts())
+            .expect("txn-file resolve lock must contain the current txn status");
+        self.process_resolve_txn_lock(snap_access, resolved_commit_ts, None, txn)
             .await?;
-        let resolved_txn = resolve_lock.txn_file_status.remove(&self.ts());
-        debug_assert!(resolved_txn.is_some());
         if resolve_lock.txn_file_status.is_empty() && resolve_lock.txn_status.is_empty() {
             // All locks are resolved.
             return Ok(ProcessResult::Res);
@@ -1151,12 +1144,11 @@ impl TxnFileCommand {
     }
 
     // `commit_ts > 0`: committed, `commit_ts == 0`: rollbacked.
-    fn set_committed_or_rolled_back(&mut self, commit_ts: u64) {
-        let user_meta = UserMeta::new(self.txn_file_ref.start_ts, commit_ts);
-        self.txn_file_ref
-            .set_user_meta(user_meta.to_array().to_vec());
-        self.txn_file_ref.set_lock_val_prefix(vec![]);
+    fn set_committed_or_rolled_back(&mut self, commit_ts: u64) -> MvccResult<()> {
+        let user_meta = UserMeta::new(self.start_ts, commit_ts);
+        self.set_user_meta_and_lock_val_prefix(user_meta, vec![])?;
         self.modified = true;
+        Ok(())
     }
 }
 
@@ -1173,14 +1165,17 @@ impl CommandExt for TxnFileCommand {
     tag!(txn_file);
 
     fn ts(&self) -> TimeStamp {
-        TimeStamp::new(self.txn_file_ref.start_ts)
+        TimeStamp::new(self.start_ts)
     }
 
     fn write_bytes(&self) -> usize {
-        let mut bytes = self.txn_file_ref.compute_size() as usize;
+        let mut bytes = self
+            .txn_file_snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.txn_file_ref.compute_size() as usize);
         match self.inner_cmd.as_ref().unwrap().as_ref() {
             Command::Prewrite(_) | Command::PrewritePessimistic(_) => {
-                bytes += self.txn_file.size();
+                bytes += self.txn_file().size();
             }
             _ => {}
         }
@@ -1193,9 +1188,14 @@ impl CommandExt for TxnFileCommand {
             keyspace_id: self.get_ctx().get_keyspace_id(),
             owned_count: 0,
             region_id: self.inner_cmd.as_ref().unwrap().ctx().region_id,
-            start_ts: self.txn_file_ref.start_ts,
+            start_ts: self.start_ts,
             checked_txn_cid: 0,
-            txn_file: Some(self.txn_file.clone()),
+            txn_file: Some(match self.txn_file_snapshot.as_ref() {
+                Some(snapshot) => TxnFileLatchTarget::Present(snapshot.txn_file.clone()),
+                None => TxnFileLatchTarget::Missing {
+                    start_ts: self.start_ts,
+                },
+            }),
             count_added: false,
             deadline: Some(self.deadline()),
         }
@@ -1214,9 +1214,11 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
         let write_bytes = self.write_bytes();
         let cmd = mem::take(&mut self.inner_cmd).unwrap();
         let ctx = cmd.ctx().clone();
-        debug!("txn file process write"; "cmd" => ?cmd, "txn_file_ref" => ?self.txn_file_ref, "ctx" => ?ctx, "snap" => ?snap);
+        debug!("txn file process write"; "cmd" => ?cmd, "start_ts" => self.start_ts, "txn_file_snapshot" => ?self.txn_file_snapshot, "ctx" => ?ctx, "snap" => ?snap);
 
-        let mut txn = if let box Command::Commit(_) = &cmd {
+        self.validate_and_refresh_non_prewrite_lock(&cmd, snap)?;
+
+        let mut txn = if matches!(cmd.as_ref(), Command::Commit(_)) {
             MvccTxn::new_with_backup_ts(self.ts(), context.concurrency_manager, false)
         } else {
             MvccTxn::new(self.ts(), context.concurrency_manager)
@@ -1271,8 +1273,15 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
         };
         let mut write_data = WriteData::default();
         if self.modified {
+            let Some(snapshot) = self.txn_file_snapshot.as_ref() else {
+                debug_assert!(
+                    false,
+                    "missing txn-file lock must not emit txn-file metadata"
+                );
+                return Err(Self::stale_command_region_error(self.start_ts));
+            };
             write_data.txn_file = Some(TxnFileWriteData {
-                txn_file_ref: self.txn_file_ref.clone(),
+                txn_file_ref: snapshot.txn_file_ref.clone(),
                 write_bytes,
             });
             write_data.backup_ts_checked = txn.take_checked_backup_ts();
@@ -1298,8 +1307,9 @@ impl std::fmt::Display for TxnFileCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "kv::command::txn_file {:?} {:?}",
-            self.txn_file_ref,
+            "kv::command::txn_file start_ts={} {:?} {:?}",
+            self.start_ts,
+            self.txn_file_snapshot,
             self.inner_cmd
                 .as_ref()
                 .map(|cmd| cmd.to_string())
@@ -1311,6 +1321,166 @@ impl std::fmt::Display for TxnFileCommand {
 impl std::fmt::Debug for TxnFileCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self)
+    }
+}
+
+// Helpers:
+impl TxnFileCommand {
+    fn command_start_ts(cmd: &Command) -> u64 {
+        match cmd {
+            Command::Prewrite(req) => req.start_ts.into_inner(),
+            Command::PrewritePessimistic(req) => req.start_ts.into_inner(),
+            Command::Commit(req) => req.lock_ts.into_inner(),
+            Command::Rollback(req) => req.start_ts.into_inner(),
+            Command::TxnHeartBeat(req) => req.start_ts.into_inner(),
+            Command::CheckTxnStatus(req) => req.ts().into_inner(),
+            Command::ResolveLockLite(req) => req.ts().into_inner(),
+            Command::ResolveLock(req) => req
+                .txn_file_status
+                .iter()
+                .next()
+                .map(|(txn_id, _)| txn_id.into_inner())
+                .expect("txn-file resolve lock must contain txn_file_status"),
+            _ => unreachable!("unexpected command {:?}", cmd),
+        }
+    }
+
+    fn build_lock_prefix(txn_file_ref: &TxnFileRef) -> Result<Option<txn_types::Lock>> {
+        if txn_file_ref.lock_val_prefix.is_empty() {
+            return Ok(None);
+        }
+
+        // Txn-file transactions themselves stay non-shared in the current
+        // rollout, so the persisted lock prefix must remain an ordinary
+        // `Lock` even though conflict reads can now observe shared-lock
+        // wrappers from other transactions in LOCK_CF.
+        txn_types::parse_non_shared_lock(&txn_file_ref.lock_val_prefix)
+            .map(Some)
+            .map_err(|err| -> Error {
+                debug_assert!(false, "invalid txn-file lock prefix: {:?}", err);
+                box_err!("invalid txn-file lock prefix: {}", err)
+            })
+    }
+
+    #[inline]
+    fn txn_file_snapshot(&self) -> &TxnFileSnapshot {
+        self.txn_file_snapshot
+            .as_ref()
+            .expect("txn-file snapshot is required for this command path")
+    }
+
+    fn txn_file_snapshot_mut(&mut self) -> MvccResult<&mut TxnFileSnapshot> {
+        let start_ts = self.start_ts;
+        self.txn_file_snapshot.as_mut().ok_or_else(|| {
+            ErrorInner::TxnLockNotFound {
+                start_ts: start_ts.into(),
+                commit_ts: TimeStamp::zero(),
+                key: vec![],
+            }
+            .into()
+        })
+    }
+
+    #[inline]
+    fn txn_file(&self) -> &TxnFile {
+        &self.txn_file_snapshot().txn_file
+    }
+
+    fn set_lock_val_prefix(&mut self, lock_val_prefix: Vec<u8>) -> MvccResult<()> {
+        let snapshot = self.txn_file_snapshot_mut()?;
+        snapshot.txn_file_ref.set_lock_val_prefix(lock_val_prefix);
+        snapshot.txn_file = snapshot.txn_file.clone_with_ref(&snapshot.txn_file_ref)?;
+        Ok(())
+    }
+
+    fn set_user_meta_and_lock_val_prefix(
+        &mut self,
+        user_meta: UserMeta,
+        lock_val_prefix: Vec<u8>,
+    ) -> MvccResult<()> {
+        let snapshot = self.txn_file_snapshot_mut()?;
+        snapshot
+            .txn_file_ref
+            .set_user_meta(user_meta.to_array().to_vec());
+        snapshot.txn_file_ref.set_lock_val_prefix(lock_val_prefix);
+        snapshot.txn_file = snapshot.txn_file.clone_with_ref(&snapshot.txn_file_ref)?;
+        Ok(())
+    }
+
+    fn compare_optional_txn_file_snapshot(
+        lhs: Option<&TxnFileSnapshot>,
+        rhs: Option<&TxnFileSnapshot>,
+    ) -> TxnFileSnapshotCompare {
+        match (lhs, rhs) {
+            (None, None) => TxnFileSnapshotCompare::Same,
+            (Some(lhs), Some(rhs)) => Self::compare_txn_file_snapshot(lhs, rhs),
+            _ => TxnFileSnapshotCompare::Mismatch,
+        }
+    }
+
+    fn compare_txn_file_snapshot(
+        lhs: &TxnFileSnapshot,
+        rhs: &TxnFileSnapshot,
+    ) -> TxnFileSnapshotCompare {
+        let lhs_file = &lhs.txn_file;
+        let rhs_file = &rhs.txn_file;
+        if lhs_file.start_ts() != rhs_file.start_ts()
+            || lhs_file.id().shard_id != rhs_file.id().shard_id
+        {
+            return TxnFileSnapshotCompare::Mismatch;
+        }
+        if lhs.txn_file_ref.shard_ver != rhs.txn_file_ref.shard_ver {
+            return TxnFileSnapshotCompare::ShardVersionMismatch;
+        }
+        if lhs_file.chunk_ids() == rhs_file.chunk_ids()
+            && lhs_file.lower_bound() == rhs_file.lower_bound()
+            && lhs_file.upper_bound() == rhs_file.upper_bound()
+            && lhs_file.get_lock_val_prefix() == rhs_file.get_lock_val_prefix()
+        {
+            TxnFileSnapshotCompare::Same
+        } else {
+            TxnFileSnapshotCompare::Mismatch
+        }
+    }
+
+    fn stale_command_region_error(start_ts: u64) -> Error {
+        let mut err = errorpb::Error::default();
+        err.set_message(format!(
+            "txn-file command observed stale txn-file metadata for start_ts {}",
+            start_ts
+        ));
+        err.set_stale_command(errorpb::StaleCommand::default());
+        kv::Error::from(kv::ErrorInner::Request(err)).into()
+    }
+
+    fn epoch_not_match_region_error(&self, region_id: u64) -> Error {
+        let mut err = errorpb::Error::default();
+        let mut epoch_not_match = errorpb::EpochNotMatch::default();
+        let current_region = self
+            .context
+            .region_info_accessor
+            .as_ref()
+            .and_then(|accessor| {
+                accessor
+                    .find_region_by_id(region_id)
+                    .map(|info| info.region)
+            });
+        if let Some(region) = current_region {
+            err.set_message(format!(
+                "txn-file metadata region version changed for start_ts {} in region {}; current is {}",
+                self.start_ts,
+                region.get_id(),
+                region.get_region_epoch().get_version(),
+            ));
+            epoch_not_match.mut_current_regions().push(region);
+        } else {
+            err.set_message(format!(
+                "txn-file metadata region version changed for start_ts {} in region {}",
+                self.start_ts, region_id
+            ));
+        }
+        err.set_epoch_not_match(epoch_not_match);
+        kv::Error::from(kv::ErrorInner::Request(err)).into()
     }
 }
 
@@ -1666,8 +1836,9 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use bytes::Bytes;
+    use collections::HashMap;
     use kvengine::{
-        GLOBAL_SHARD_END_KEY, TXN_FILE_REF, WriteBatch,
+        EncryptionState, GLOBAL_SHARD_END_KEY, TXN_FILE_REF, WriteBatch,
         dfs::{self, FileType},
         table::{
             InnerKey, TXN_FILE_FORMAT_V2, TxnChunkBuilder,
@@ -1676,9 +1847,13 @@ mod tests {
         test_engine::{ApplyTask, TestEngine, new_test_engine},
     };
     use kvenginepb::TxnFileRefs;
-    use tikv_util::mpsc;
+    use kvproto::metapb;
+    use raft::StateRole;
+    use raftstore::coprocessor::RegionInfo;
+    use tikv_util::{deadline::Deadline, mpsc};
 
     use super::*;
+    use crate::storage::txn::commands::Rollback;
 
     static NEXT_TEST_TXN_CHUNK_ID: AtomicU64 = AtomicU64::new(1_000_000);
 
@@ -1737,7 +1912,7 @@ mod tests {
             .unwrap();
         engine
             .get_txn_chunk_manager()
-            .prepare(chunk_id, None)
+            .prepare(chunk_id, EncryptionState::Disabled)
             .unwrap();
         chunk_id
     }
@@ -1745,6 +1920,24 @@ mod tests {
     fn build_test_txn_file(
         engine: &TestEngine,
         start_ts: u64,
+        chunk_ranges: &[(usize, usize)],
+        lock_val_prefix: Vec<u8>,
+        lower_bound: InnerKey<'_>,
+        upper_bound: InnerKey<'_>,
+    ) -> TxnFile {
+        build_test_txn_file_with_id(
+            engine,
+            TxnFileId::new(1, 1, start_ts),
+            chunk_ranges,
+            lock_val_prefix,
+            lower_bound,
+            upper_bound,
+        )
+    }
+
+    fn build_test_txn_file_with_id(
+        engine: &TestEngine,
+        txn_file_id: TxnFileId,
         chunk_ranges: &[(usize, usize)],
         lock_val_prefix: Vec<u8>,
         lower_bound: InnerKey<'_>,
@@ -1765,7 +1958,21 @@ mod tests {
             lower_bound,
             upper_bound,
         );
-        TxnFile::new(TxnFileId::new(1, 1, start_ts), chunks, txn_ctx).unwrap()
+        TxnFile::new(txn_file_id, chunks, txn_ctx).unwrap()
+    }
+
+    fn txn_file_snapshot(txn_file: TxnFile) -> TxnFileSnapshot {
+        let mut txn_file_ref = TxnFileRef::new();
+        txn_file_ref.set_start_ts(txn_file.start_ts());
+        txn_file_ref.set_shard_ver(txn_file.shard_ver());
+        txn_file_ref.set_chunk_ids(txn_file.chunk_ids());
+        txn_file_ref.set_inner_lower_bound(txn_file.lower_bound().to_vec());
+        txn_file_ref.set_inner_upper_bound(txn_file.upper_bound().to_vec());
+        txn_file_ref.set_lock_val_prefix(txn_file.get_lock_val_prefix().to_vec());
+        TxnFileSnapshot {
+            txn_file_ref,
+            txn_file,
+        }
     }
 
     fn apply_lock_txn_file(txn_file: &TxnFile, applier_tx: &mpsc::Sender<ApplyTask>) {
@@ -1780,14 +1987,182 @@ mod tests {
     }
 
     fn new_test_txn_file_command(txn_file: TxnFile) -> TxnFileCommand {
+        let txn_file_ref = txn_file.to_txn_file_ref(None).unwrap();
+        let start_ts = txn_file.start_ts();
         TxnFileCommand {
-            txn_file_ref: txn_file.to_txn_file_ref(None).unwrap(),
+            start_ts,
+            txn_file_snapshot: Some(TxnFileSnapshot {
+                txn_file_ref,
+                txn_file,
+            }),
+            context: TxnFileCommandContext::new(None, usize::MAX),
             modified: false,
             lock_prefix: None,
-            txn_file,
             inner_cmd: None,
-            max_txn_file_locks_per_region: usize::MAX,
         }
+    }
+
+    fn new_missing_test_txn_file_command(start_ts: u64) -> TxnFileCommand {
+        TxnFileCommand {
+            start_ts,
+            txn_file_snapshot: None,
+            context: TxnFileCommandContext::new(None, usize::MAX),
+            modified: false,
+            lock_prefix: None,
+            inner_cmd: None,
+        }
+    }
+
+    fn test_rollback_command(start_ts: u64) -> Command {
+        let mut ctx = kvproto::kvrpcpb::Context::default();
+        ctx.set_region_id(1);
+        Command::Rollback(Rollback {
+            ctx,
+            deadline: Deadline::from_now(
+                crate::storage::txn::scheduler::DEFAULT_EXECUTION_DURATION_LIMIT,
+            ),
+            keys: vec![],
+            start_ts: start_ts.into(),
+            is_txn_file: true,
+        })
+    }
+
+    #[derive(Debug)]
+    enum ExpectedRegionError {
+        StaleCommand,
+        EpochNotMatch { current_region_id: u64 },
+        EpochNotMatchWithoutCurrentRegion,
+    }
+
+    fn assert_region_error(err: Error, expected: ExpectedRegionError) {
+        let Error(inner) = err;
+        let crate::storage::txn::ErrorInner::Engine(kv_err) = *inner else {
+            panic!("expected engine region error, got {:?}", inner);
+        };
+        let crate::storage::kv::ErrorInner::Request(region_err) = *kv_err.0 else {
+            panic!("expected request region error, got {:?}", kv_err);
+        };
+        match expected {
+            ExpectedRegionError::StaleCommand => {
+                assert!(
+                    region_err.has_stale_command(),
+                    "region_err: {:?}",
+                    region_err
+                );
+                assert!(
+                    region_err
+                        .get_message()
+                        .contains("txn-file command observed stale txn-file metadata"),
+                    "region_err: {:?}",
+                    region_err
+                );
+            }
+            ExpectedRegionError::EpochNotMatch { current_region_id } => {
+                assert!(
+                    region_err.has_epoch_not_match(),
+                    "region_err: {:?}",
+                    region_err
+                );
+                let current_regions = region_err.get_epoch_not_match().get_current_regions();
+                assert_eq!(current_regions.len(), 1, "region_err: {:?}", region_err);
+                assert_eq!(current_regions[0].get_id(), current_region_id);
+            }
+            ExpectedRegionError::EpochNotMatchWithoutCurrentRegion => {
+                assert!(
+                    region_err.has_epoch_not_match(),
+                    "region_err: {:?}",
+                    region_err
+                );
+                assert!(
+                    region_err
+                        .get_epoch_not_match()
+                        .get_current_regions()
+                        .is_empty(),
+                    "region_err: {:?}",
+                    region_err
+                );
+                assert!(
+                    region_err
+                        .get_message()
+                        .contains("txn-file metadata region version changed"),
+                    "region_err: {:?}",
+                    region_err
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_txn_file_stale_metadata_detection_cases() {
+        fn make_snapshot(
+            start_ts: u64,
+            shard_id: u64,
+            shard_ver: u64,
+            lock_prefix: Vec<u8>,
+        ) -> TxnFileSnapshot {
+            let txn_ctx = TxnCtx::new(
+                Bytes::new(),
+                lock_prefix.into(),
+                0,
+                InnerKey::from_inner_buf(b""),
+                InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+            );
+            let txn_file = TxnFile::new(
+                TxnFileId::new(shard_id, shard_ver, start_ts),
+                vec![],
+                txn_ctx,
+            )
+            .unwrap();
+            let mut txn_file_ref = TxnFileRef::new();
+            txn_file_ref.set_start_ts(txn_file.start_ts());
+            txn_file_ref.set_shard_ver(txn_file.shard_ver());
+            txn_file_ref.set_inner_lower_bound(txn_file.lower_bound().to_vec());
+            txn_file_ref.set_inner_upper_bound(txn_file.upper_bound().to_vec());
+            txn_file_ref.set_lock_val_prefix(txn_file.get_lock_val_prefix().to_vec());
+            TxnFileSnapshot {
+                txn_file_ref,
+                txn_file,
+            }
+        }
+
+        let base = make_snapshot(42, 1, 1, vec![1]);
+        let different_prefix = make_snapshot(42, 1, 1, vec![2]);
+        let different_shard_id = make_snapshot(42, 2, 1, vec![1]);
+        let different_shard_ver = make_snapshot(42, 1, 2, vec![1]);
+
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_snapshot(None, None),
+            TxnFileSnapshotCompare::Same
+        );
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_snapshot(None, Some(&base)),
+            TxnFileSnapshotCompare::Mismatch
+        );
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_snapshot(Some(&base), None),
+            TxnFileSnapshotCompare::Mismatch
+        );
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_snapshot(
+                Some(&base),
+                Some(&different_prefix)
+            ),
+            TxnFileSnapshotCompare::Mismatch
+        );
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_snapshot(
+                Some(&base),
+                Some(&different_shard_id)
+            ),
+            TxnFileSnapshotCompare::Mismatch
+        );
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_snapshot(
+                Some(&base),
+                Some(&different_shard_ver)
+            ),
+            TxnFileSnapshotCompare::ShardVersionMismatch
+        );
     }
 
     #[test]
@@ -1798,6 +2173,429 @@ mod tests {
         assert!(reject_new_txn_file_prewrite_by_lock_limit(10, 1, &existing_locks, 1).is_none());
         assert!(reject_new_txn_file_prewrite_by_lock_limit(20, 1, &existing_locks, 2).is_none());
         assert!(reject_new_txn_file_prewrite_by_lock_limit(20, 1, &[], 0).is_some());
+    }
+
+    #[test]
+    fn test_optional_txn_file_snapshot_equality() {
+        let (engine, _tx) = new_test_engine();
+        let primary = engine.key_builder().i_to_outer_key(10);
+        let base_prefix = make_test_lock_prefix(primary.clone(), 42, 43);
+        let base = txn_file_snapshot(build_test_txn_file(
+            &engine,
+            42,
+            &[(10, 20)],
+            base_prefix.clone(),
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        ));
+
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_snapshot(None, None),
+            TxnFileSnapshotCompare::Same
+        );
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_snapshot(None, Some(&base)),
+            TxnFileSnapshotCompare::Mismatch
+        );
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_snapshot(Some(&base), None),
+            TxnFileSnapshotCompare::Mismatch
+        );
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_snapshot(Some(&base), Some(&base)),
+            TxnFileSnapshotCompare::Same
+        );
+
+        let different_chunks = txn_file_snapshot(build_test_txn_file(
+            &engine,
+            42,
+            &[(20, 30)],
+            base_prefix.clone(),
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        ));
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_snapshot(
+                Some(&base),
+                Some(&different_chunks)
+            ),
+            TxnFileSnapshotCompare::Mismatch
+        );
+
+        let lower_bound_key = engine.key_builder().i_to_key(11);
+        let different_lower = txn_file_snapshot(build_test_txn_file(
+            &engine,
+            42,
+            &[(10, 20)],
+            base_prefix.clone(),
+            InnerKey::from_outer_key(&lower_bound_key),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        ));
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_snapshot(Some(&base), Some(&different_lower)),
+            TxnFileSnapshotCompare::Mismatch
+        );
+
+        let upper_bound_key = engine.key_builder().i_to_key(19);
+        let different_upper = txn_file_snapshot(build_test_txn_file(
+            &engine,
+            42,
+            &[(10, 20)],
+            base_prefix.clone(),
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_outer_key(&upper_bound_key),
+        ));
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_snapshot(Some(&base), Some(&different_upper)),
+            TxnFileSnapshotCompare::Mismatch
+        );
+
+        let different_prefix = txn_file_snapshot(build_test_txn_file(
+            &engine,
+            42,
+            &[(10, 20)],
+            make_test_lock_prefix(primary.clone(), 42, 88),
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        ));
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_snapshot(
+                Some(&base),
+                Some(&different_prefix)
+            ),
+            TxnFileSnapshotCompare::Mismatch
+        );
+
+        let different_shard_id = txn_file_snapshot(build_test_txn_file_with_id(
+            &engine,
+            TxnFileId::new(2, 1, 42),
+            &[(10, 20)],
+            base_prefix.clone(),
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        ));
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_snapshot(
+                Some(&base),
+                Some(&different_shard_id)
+            ),
+            TxnFileSnapshotCompare::Mismatch
+        );
+
+        let different_shard_ver = txn_file_snapshot(build_test_txn_file_with_id(
+            &engine,
+            TxnFileId::new(1, 2, 42),
+            &[(10, 20)],
+            base_prefix,
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        ));
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_snapshot(
+                Some(&base),
+                Some(&different_shard_ver)
+            ),
+            TxnFileSnapshotCompare::ShardVersionMismatch
+        );
+
+        let mut different_ref_shard_ver = base.clone();
+        different_ref_shard_ver.txn_file_ref.set_shard_ver(2);
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_snapshot(
+                Some(&base),
+                Some(&different_ref_shard_ver)
+            ),
+            TxnFileSnapshotCompare::ShardVersionMismatch
+        );
+    }
+
+    #[test]
+    fn test_missing_txn_file_snapshot_build_state() {
+        let (engine, _tx) = new_test_engine();
+        let snap = engine.get_snap_access(1).unwrap();
+
+        let missing = TxnFileCommand::build_txn_file_snapshot(&snap, 42);
+
+        assert!(missing.is_none());
+    }
+
+    #[test]
+    fn test_build_txn_file_snapshot_keeps_lock_state() {
+        let (engine, applier_tx) = new_test_engine();
+        let start_ts = 42;
+        let primary = engine.key_builder().i_to_outer_key(10);
+        let lock_prefix = make_test_lock_prefix(primary, start_ts, 43);
+        let txn_file = build_test_txn_file(
+            &engine,
+            start_ts,
+            &[(10, 20)],
+            lock_prefix.clone(),
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        );
+        apply_lock_txn_file(&txn_file, &applier_tx);
+        let snap = engine.get_snap_access(1).unwrap();
+
+        let snapshot = TxnFileCommand::build_txn_file_snapshot(&snap, start_ts).unwrap();
+
+        assert!(snapshot.txn_file_ref.get_user_meta().is_empty());
+        assert_eq!(
+            snapshot.txn_file_ref.get_lock_val_prefix(),
+            lock_prefix.as_slice()
+        );
+        assert_eq!(
+            snapshot.txn_file.get_lock_val_prefix(),
+            lock_prefix.as_slice()
+        );
+    }
+
+    #[test]
+    fn test_lock_prefix_update_keeps_snapshot_locked() {
+        let (engine, applier_tx) = new_test_engine();
+        let start_ts = 42;
+        let primary = engine.key_builder().i_to_outer_key(10);
+        let original_lock_prefix = make_test_lock_prefix(primary.clone(), start_ts, 43);
+        let updated_lock_prefix = make_test_lock_prefix(primary, start_ts, 88);
+        let txn_file = build_test_txn_file(
+            &engine,
+            start_ts,
+            &[(10, 20)],
+            original_lock_prefix,
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        );
+        apply_lock_txn_file(&txn_file, &applier_tx);
+        let snap = engine.get_snap_access(1).unwrap();
+        let snapshot = TxnFileCommand::build_txn_file_snapshot(&snap, start_ts).unwrap();
+        let mut cmd = TxnFileCommand {
+            start_ts,
+            txn_file_snapshot: Some(snapshot),
+            context: TxnFileCommandContext::new(None, usize::MAX),
+            modified: false,
+            lock_prefix: None,
+            inner_cmd: None,
+        };
+
+        cmd.set_lock_val_prefix(updated_lock_prefix.clone())
+            .unwrap();
+
+        assert!(
+            cmd.txn_file_snapshot()
+                .txn_file_ref
+                .get_user_meta()
+                .is_empty()
+        );
+        assert_eq!(
+            cmd.txn_file_snapshot().txn_file_ref.get_lock_val_prefix(),
+            updated_lock_prefix.as_slice()
+        );
+        assert_eq!(
+            cmd.txn_file().get_lock_val_prefix(),
+            updated_lock_prefix.as_slice()
+        );
+    }
+
+    #[test]
+    fn test_final_txn_file_state_clears_lock_prefix() {
+        let (engine, _tx) = new_test_engine();
+        let lock_prefix = make_test_lock_prefix(engine.key_builder().i_to_outer_key(10), 42, 43);
+        let txn_file = build_test_txn_file(
+            &engine,
+            42,
+            &[(10, 20)],
+            lock_prefix,
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        );
+        let mut cmd = new_test_txn_file_command(txn_file);
+
+        cmd.set_committed_or_rolled_back(100).unwrap();
+        let user_meta = UserMeta::from_slice(cmd.txn_file_snapshot().txn_file_ref.get_user_meta());
+        assert_eq!(user_meta.start_ts, 42);
+        assert_eq!(user_meta.commit_ts, 100);
+        assert!(
+            cmd.txn_file_snapshot()
+                .txn_file_ref
+                .get_lock_val_prefix()
+                .is_empty()
+        );
+        assert!(cmd.txn_file().get_lock_val_prefix().is_empty());
+        assert_eq!(cmd.txn_file().version(), 100);
+    }
+
+    #[test]
+    fn test_missing_txn_file_snapshot_mutation_returns_error() {
+        let mut cmd = new_missing_test_txn_file_command(42);
+
+        assert!(cmd.set_lock_val_prefix(vec![1]).is_err());
+        assert!(cmd.set_committed_or_rolled_back(100).is_err());
+        assert!(!cmd.modified);
+    }
+
+    #[test]
+    fn test_missing_txn_file_resolve_lock_uses_request_status() {
+        let (engine, _tx) = new_test_engine();
+        let snap = engine.get_snap_access(1).unwrap();
+        let concurrency_manager = ConcurrencyManager::new(1.into());
+        let mut txn = MvccTxn::new(TimeStamp::new(42), concurrency_manager);
+        let mut txn_file_status = HashMap::default();
+        txn_file_status.insert(TimeStamp::new(42), TimeStamp::new(100));
+        let resolve_lock = ResolveLock {
+            ctx: Default::default(),
+            deadline: Deadline::from_now(
+                crate::storage::txn::scheduler::DEFAULT_EXECUTION_DURATION_LIMIT,
+            ),
+            txn_status: Default::default(),
+            scan_key: None,
+            key_locks: vec![],
+            txn_file_status,
+            is_background: false,
+        };
+        let mut cmd = new_missing_test_txn_file_command(42);
+
+        let result = cmd
+            .process_resolve_lock(&snap, resolve_lock, &mut txn)
+            .unwrap();
+
+        assert!(matches!(result, ProcessResult::Res));
+        assert!(!cmd.modified);
+    }
+
+    #[test]
+    fn test_non_prewrite_rejects_stale_txn_file_snapshot() {
+        let (engine, applier_tx) = new_test_engine();
+        let primary = engine.key_builder().i_to_outer_key(10);
+        let start_ts = 42;
+        let cmd = test_rollback_command(start_ts);
+
+        let current_snapshot = build_test_txn_file(
+            &engine,
+            start_ts,
+            &[(10, 20)],
+            make_test_lock_prefix(primary.clone(), start_ts, 43),
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        );
+        apply_lock_txn_file(&current_snapshot, &applier_tx);
+        let snap_with_lock = engine.get_snap_access(1).unwrap();
+
+        let mut missing_build = new_missing_test_txn_file_command(start_ts);
+        assert_region_error(
+            missing_build
+                .validate_and_refresh_non_prewrite_lock(&cmd, &snap_with_lock)
+                .unwrap_err(),
+            ExpectedRegionError::StaleCommand,
+        );
+
+        let stale_build_lock = build_test_txn_file(
+            &engine,
+            start_ts,
+            &[(10, 20)],
+            make_test_lock_prefix(primary.clone(), start_ts, 44),
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        );
+        let mut changed_prefix = new_test_txn_file_command(stale_build_lock);
+        assert_region_error(
+            changed_prefix
+                .validate_and_refresh_non_prewrite_lock(&cmd, &snap_with_lock)
+                .unwrap_err(),
+            ExpectedRegionError::StaleCommand,
+        );
+
+        let different_shard_ver = build_test_txn_file_with_id(
+            &engine,
+            TxnFileId::new(1, 2, start_ts),
+            &[(10, 20)],
+            make_test_lock_prefix(primary, start_ts, 43),
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        );
+        assert_eq!(
+            TxnFileCommand::compare_optional_txn_file_snapshot(
+                Some(&txn_file_snapshot(current_snapshot)),
+                Some(&txn_file_snapshot(different_shard_ver)),
+            ),
+            TxnFileSnapshotCompare::ShardVersionMismatch,
+        );
+
+        let mut current_region = metapb::Region::default();
+        current_region.set_id(1);
+        current_region.mut_region_epoch().set_version(1);
+        let region_info_accessor =
+            RegionInfoAccessor::new_with_regions_for_test(vec![RegionInfo::new(
+                current_region,
+                StateRole::Leader,
+                0,
+            )]);
+        let stale_shard_version_lock = build_test_txn_file_with_id(
+            &engine,
+            TxnFileId::new(1, 2, start_ts),
+            &[(10, 20)],
+            make_test_lock_prefix(engine.key_builder().i_to_outer_key(10), start_ts, 43),
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        );
+        let mut stale_shard_version = new_test_txn_file_command(stale_shard_version_lock);
+        stale_shard_version.context =
+            TxnFileCommandContext::new(Some(region_info_accessor), usize::MAX);
+        assert_region_error(
+            stale_shard_version
+                .validate_and_refresh_non_prewrite_lock(&cmd, &snap_with_lock)
+                .unwrap_err(),
+            ExpectedRegionError::EpochNotMatch {
+                current_region_id: 1,
+            },
+        );
+
+        let stale_shard_version_lock_without_region = build_test_txn_file_with_id(
+            &engine,
+            TxnFileId::new(1, 2, start_ts),
+            &[(10, 20)],
+            make_test_lock_prefix(engine.key_builder().i_to_outer_key(10), start_ts, 43),
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        );
+        let mut stale_shard_version_without_region =
+            new_test_txn_file_command(stale_shard_version_lock_without_region);
+        assert_region_error(
+            stale_shard_version_without_region
+                .validate_and_refresh_non_prewrite_lock(&cmd, &snap_with_lock)
+                .unwrap_err(),
+            ExpectedRegionError::EpochNotMatchWithoutCurrentRegion,
+        );
+    }
+
+    #[test]
+    fn test_non_prewrite_missing_txn_file_snapshot_validation_states() {
+        let (engine, _tx) = new_test_engine();
+        let snap_without_lock = engine.get_snap_access(1).unwrap();
+        let start_ts = 42;
+        let cmd = test_rollback_command(start_ts);
+
+        let mut both_missing = new_missing_test_txn_file_command(start_ts);
+        both_missing
+            .validate_and_refresh_non_prewrite_lock(&cmd, &snap_without_lock)
+            .unwrap();
+        assert!(both_missing.txn_file_snapshot.is_none());
+        assert!(both_missing.lock_prefix.is_none());
+
+        let primary = engine.key_builder().i_to_outer_key(10);
+        let build_lock = build_test_txn_file(
+            &engine,
+            start_ts,
+            &[(10, 20)],
+            make_test_lock_prefix(primary, start_ts, 43),
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        );
+        let mut missing_process = new_test_txn_file_command(build_lock);
+        assert_region_error(
+            missing_process
+                .validate_and_refresh_non_prewrite_lock(&cmd, &snap_without_lock)
+                .unwrap_err(),
+            ExpectedRegionError::StaleCommand,
+        );
     }
 
     #[test]
@@ -1842,7 +2640,7 @@ mod tests {
             cmd.try_merge_txn_file_locks(&snap).unwrap(),
             TxnFileLockMergeResult::FoundEqual
         ));
-        assert_eq!(cmd.txn_file.chunk_ids(), txn_file.chunk_ids());
+        assert_eq!(cmd.txn_file().chunk_ids(), txn_file.chunk_ids());
     }
 
     #[test]
@@ -1877,17 +2675,17 @@ mod tests {
             cmd.try_merge_txn_file_locks(&snap).unwrap(),
             TxnFileLockMergeResult::FoundUpdated
         ));
-        assert_eq!(cmd.txn_file.chunk_ids(), expected_chunk_ids);
+        assert_eq!(cmd.txn_file().chunk_ids(), expected_chunk_ids);
         assert_eq!(
-            cmd.txn_file_ref.get_chunk_ids(),
+            cmd.txn_file_snapshot().txn_file_ref.get_chunk_ids(),
             expected_chunk_ids.as_slice()
         );
         assert_eq!(
-            cmd.txn_file.get_lock_val_prefix(),
+            cmd.txn_file().get_lock_val_prefix(),
             existing_lock_prefix.as_slice()
         );
         assert_eq!(
-            cmd.txn_file_ref.get_lock_val_prefix(),
+            cmd.txn_file_snapshot().txn_file_ref.get_lock_val_prefix(),
             existing_lock_prefix.as_slice()
         );
     }

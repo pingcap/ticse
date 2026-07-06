@@ -9,7 +9,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use api_version::KvFormat;
+use api_version::{KvFormat, api_v2::DEFAULT_KEYSPACE_ID};
 use futures::{
     compat::Future01CompatExt,
     future::{self, Future, FutureExt, TryFutureExt},
@@ -37,7 +37,7 @@ use protobuf::Message;
 use rfstore::{
     Error as RaftStoreError,
     router::RaftStoreRouter,
-    store::{Callback, CasualMessage, CheckLeaderTask, PeerTag},
+    store::{Callback, CasualMessage, CheckLeaderTask, PeerTag, RegionIdVer},
 };
 use tikv::{
     coprocessor::Endpoint,
@@ -429,12 +429,36 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                 store_id, prefix, regions
             );
             let mut region_futures = vec![];
+            let set_snapshot_error =
+                |resp: &mut UnsafeDestroyRangeResponse, region: RegionIdVer, phase, err| {
+                    warn!(
+                        "{} unsafe_destroy_range: failed to check region snapshot {} delete prefix",
+                        store_id, phase;
+                        "region_id" => region.id(),
+                        "region_ver" => region.ver(),
+                        "err" => %err,
+                    );
+                    let mut errpb = kvproto::errorpb::Error::default();
+                    errpb.set_message(format!(
+                        "failed to check region {} snapshot {} delete range: {}",
+                        region.id(),
+                        phase,
+                        err
+                    ));
+                    resp.set_region_error(errpb);
+                };
             for region in &regions {
                 tikv_util::set_current_region(region.id());
-                if let Some(snap) = kv.get_snap_access(region.id()) {
-                    if !has_data_in_prefix!(snap, &prefix) {
-                        continue;
+                let snap = match kv.try_get_snap_access(region.id(), region.ver()) {
+                    Ok(Some(snap)) => snap,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        set_snapshot_error(&mut resp, *region, "before", err);
+                        break;
                     }
+                };
+                if !has_data_in_prefix!(snap, &prefix) {
+                    continue;
                 }
 
                 let region = *region;
@@ -479,27 +503,40 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             }
 
             tikv_util::set_current_region(0);
-            if let Err(e) = futures::future::join_all(region_futures)
-                .await
-                .into_iter()
-                .collect::<Result<Vec<_>, _>>()
-            {
-                resp.set_region_error(e);
-            } else {
+            if !resp.has_region_error() {
+                if let Err(e) = futures::future::join_all(region_futures)
+                    .await
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()
+                {
+                    resp.set_region_error(e);
+                }
+            }
+            if !resp.has_region_error() {
                 // Wait and check if all regions have applied delete prefix.
                 let mut regions_applied = false;
                 for i in 1..=5 {
                     let mut applied = true;
                     for region in &regions {
                         tikv_util::set_current_region(region.id());
-                        if let Some(snap) = kv.get_snap_access(region.id()) {
-                            if has_data_in_prefix!(snap, &prefix) {
+                        let snap = match kv.try_get_snap_access(region.id(), region.ver()) {
+                            Ok(Some(snap)) => snap,
+                            Ok(None) => continue,
+                            Err(err) => {
+                                set_snapshot_error(&mut resp, *region, "after", err);
                                 applied = false;
                                 break;
                             }
+                        };
+                        if has_data_in_prefix!(snap, &prefix) {
+                            applied = false;
+                            break;
                         }
                     }
                     tikv_util::set_current_region(0);
+                    if resp.has_region_error() {
+                        break;
+                    }
                     if !applied {
                         let deadline = std::time::Instant::now() + Duration::from_secs(i);
                         let _ = GLOBAL_TIMER_HANDLE.delay(deadline).compat().await.is_ok();
@@ -541,7 +578,14 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             GRPC_MSG_FAIL_COUNTER.unsafe_destroy_range.inc();
         })
         .map(|_| ());
-        self.storage.get_scheduler().force_spawn(task, 0);
+        self.storage.get_scheduler().force_spawn(
+            task,
+            // `unsafe_destroy_range` is an administrative internal task, not
+            // tenant request work that should be charged to a specific
+            // keyspace by read-pool fairness.
+            DEFAULT_KEYSPACE_ID,
+            0,
+        );
     }
 
     fn coprocessor_stream(
@@ -2241,9 +2285,9 @@ fn apply_acquire_pessimistic_lock_response(
             }
             PessimisticLockWakeUpMode::WakeUpModeNormal => {
                 match res.try_into_legacy_values_and_not_founds() {
-                    Ok((values, not_founds)) => {
-                        resp.set_values(values.into());
-                        resp.set_not_founds(not_founds);
+                    Ok(legacy) => {
+                        resp.set_values(legacy.values.into());
+                        resp.set_not_founds(legacy.not_founds);
                     }
                     Err(e) => resp.set_errors(vec![e.extract_key_error()].into()),
                 }
@@ -2487,10 +2531,7 @@ mod tests {
     use std::thread;
 
     use futures::{channel::oneshot, executor::block_on};
-    use tikv::storage::{
-        PessimisticLockKeyResult as StoragePessimisticLockKeyResult, PessimisticLockResults,
-        Result as StorageResult,
-    };
+    use tikv::storage::PessimisticLockKeyResult as StoragePessimisticLockKeyResult;
     use tikv_util::sys::thread::StdThreadBuildWrapper;
     use txn_types::TimeStamp;
 
