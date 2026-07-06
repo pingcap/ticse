@@ -45,8 +45,13 @@ use tikv::{
     tikv_build_version,
 };
 use tikv_util::{
-    Either, codec::Error as CodecError, config::VersionTrack, sys::thread::ThreadBuildWrapper,
-    timer::GLOBAL_TIMER_HANDLE, worker::Scheduler, yatp_pool::ScalableTokioRuntime,
+    Either,
+    codec::Error as CodecError,
+    config::VersionTrack,
+    sys::thread::{GRPC_SERVER_THREAD, ThreadBuildWrapper},
+    timer::GLOBAL_TIMER_HANDLE,
+    worker::Scheduler,
+    yatp_pool::ScalableTokioRuntime,
 };
 use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime};
 use tokio_timer::timer::Handle;
@@ -59,7 +64,6 @@ use crate::{RaftKv, service::KvService};
 
 const LOAD_STATISTICS_SLOTS: usize = 4;
 const LOAD_STATISTICS_INTERVAL: Duration = Duration::from_millis(100);
-pub const GRPC_THREAD_PREFIX: &str = "grpc-server";
 pub const READPOOL_NORMAL_THREAD_PREFIX: &str = "store-read-norm";
 pub const STATS_THREAD_PREFIX: &str = "transport-stats";
 
@@ -354,7 +358,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
 
         let mut grpc_load_stats = {
             let tl = Arc::clone(&self.grpc_thread_load);
-            ThreadLoadStatistics::new(LOAD_STATISTICS_SLOTS, GRPC_THREAD_PREFIX, tl)
+            ThreadLoadStatistics::new(LOAD_STATISTICS_SLOTS, GRPC_SERVER_THREAD, tl)
         };
         if let Some(ref p) = self.stats_pool {
             let mut delay = self
