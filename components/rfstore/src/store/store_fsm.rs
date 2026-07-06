@@ -1901,7 +1901,7 @@ impl<'a> StoreMsgHandler<'a> {
             "register region {}, peer {}, encryption_key {:?}",
             tag,
             peer.peer.peer_id(),
-            peer.peer.encryption_key,
+            peer.peer.encryption_state,
         );
         let applier = Applier::new_from_peer(&peer);
         let new_peer = PeerStates::new(applier, peer);
@@ -2703,8 +2703,8 @@ impl<'a> StoreMsgHandler<'a> {
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
 
-        // Reload encryption_key from peer's store
-        peer_fsm.peer.encryption_key = peer_fsm.peer.get_store().get_encryption_key();
+        // Reload encryption_key from peer's store.
+        peer_fsm.peer.encryption_state = peer_fsm.peer.get_store().get_encryption_state();
 
         info!(
             "{} store_fsm::on_sync_encryption_meta_result: encryption_key updated",

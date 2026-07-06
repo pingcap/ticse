@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use bytes::Buf;
-use cloud_encryption::{EncryptionKey, MasterKey};
-use kvengine::{encryption_key_from_shard_properties, ShardMeta, GLOBAL_SHARD_END_KEY};
+use cloud_encryption::{EncryptionState, MasterKey};
+use kvengine::{encryption_state_from_shard_properties, ShardMeta, GLOBAL_SHARD_END_KEY};
 use kvproto::{metapb, raft_serverpb::MergeState};
 use raft_proto::eraftpb::HardState;
 use rfstore::store::{state::RaftState, PreprocessRef, RAFT_INIT_LOG_TERM};
@@ -23,7 +23,7 @@ pub(crate) struct Preprocessor {
     pending_merge_state: Option<MergeState>,
     want_rollback_merge_peers: collections::HashSet<u64>,
     learner_skip_idx: u64,
-    encryption_key: Option<EncryptionKey>,
+    encryption_state: EncryptionState,
 }
 
 impl Preprocessor {
@@ -38,7 +38,7 @@ impl Preprocessor {
             .unwrap_or_else(|| {
                 panic!("failed to load engine meta for region {}", region_id);
             });
-        let encryption_key = encryption_key_from_shard_properties(
+        let encryption_state = encryption_state_from_shard_properties(
             &shard_meta.get_properties_pb(),
             encryption_key_manager,
             master_key,
@@ -77,7 +77,7 @@ impl Preprocessor {
             pending_merge_state: None,
             want_rollback_merge_peers: collections::HashSet::default(),
             learner_skip_idx: raft_index,
-            encryption_key,
+            encryption_state,
         }
     }
 
@@ -95,7 +95,7 @@ impl Preprocessor {
             pending_merge_state: &mut self.pending_merge_state,
             want_rollback_merge_peers: &mut self.want_rollback_merge_peers,
             learner_skip_idx: &mut self.learner_skip_idx,
-            encryption_key: &mut self.encryption_key,
+            encryption_state: &mut self.encryption_state,
         }
     }
 

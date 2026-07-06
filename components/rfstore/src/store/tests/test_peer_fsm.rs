@@ -1359,7 +1359,7 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
         None,
     )
     .unwrap();
-    fsm.peer.encryption_key = Some(key1.clone());
+    fsm.peer.encryption_state = cloud_encryption::EncryptionState::Ready(key1.clone());
 
     // Before preprocess, key manager only knows meta1, so switching to meta2's
     // header should fail.
@@ -1389,8 +1389,14 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
             .unwrap();
     }
 
+    let encryption_key = fsm
+        .peer
+        .encryption_state
+        .resolve_ready_key()
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        fsm.peer.encryption_key.as_ref().unwrap().get_key_id(),
+        encryption_key.get_key_id(),
         meta2.get_current().get_data_key_id()
     );
     key1.switch_if_header_mismatch(header2).unwrap();
@@ -1435,7 +1441,7 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
         None,
     )
     .unwrap();
-    fsm.peer.encryption_key = Some(key1.clone());
+    fsm.peer.encryption_state = cloud_encryption::EncryptionState::Ready(key1.clone());
 
     let region_id = fsm.peer.region().get_id();
     let ver = fsm.peer.get_store().shard_meta.as_ref().unwrap().ver;
@@ -1461,10 +1467,13 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
         );
     }
 
-    assert_eq!(
-        fsm.peer.encryption_key.as_ref().unwrap().get_key_id(),
-        key1.get_key_id()
-    );
+    let encryption_key = fsm
+        .peer
+        .encryption_state
+        .resolve_ready_key()
+        .unwrap()
+        .unwrap();
+    assert_eq!(encryption_key.get_key_id(), key1.get_key_id());
     assert!(
         fsm.peer
             .get_store()

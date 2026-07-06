@@ -4,7 +4,7 @@ use std::{cmp, collections::HashMap, iter::Iterator};
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BytesMut};
-use cloud_encryption::current_data_key_from_encryption_meta_bytes;
+use cloud_encryption::encryption_state_from_meta_bytes;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use slog_global::info;
@@ -300,26 +300,22 @@ impl Engine {
                             "{} kvengine::write: empty encryption meta bytes, clear current encryption key",
                             shard.tag()
                         );
+                        self.encryption_key_manager
+                            .deregister_current_key_for_shard(shard.id);
                         continue;
                     } else {
-                        match current_data_key_from_encryption_meta_bytes(
+                        let encryption_state = encryption_state_from_meta_bytes(
                             self.encryption_key_manager.clone(),
                             v.chunk(),
                             Some(shard.range.keyspace_id),
-                        ) {
-                            Ok(key) => {
-                                shard.set_encryption_key(Some(key.clone()));
-                                self.encryption_key_manager
-                                    .register_current_key_for_shard(shard.id, key);
-                            }
-                            Err(e) => {
-                                warn!(
-                                    "{} kvengine::write: failed to update encryption key from encryption meta",
-                                    shard.tag();
-                                    "err" => ?e,
-                                );
-                            }
-                        }
+                        );
+                        shard.set_encryption_state(encryption_state.clone());
+                        let _ = self
+                            .encryption_key_manager
+                            .register_current_encryption_state_for_shard(
+                                shard.id,
+                                &encryption_state,
+                            );
                     }
                     shard.properties.set(k.as_str(), v.chunk());
                 }

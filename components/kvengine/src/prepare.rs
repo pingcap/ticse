@@ -181,7 +181,7 @@ impl EngineCore {
                 self.encryption_key_manager.clone(),
                 &self.master_key,
                 ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
-            );
+            )?;
 
             let sc = StorageClass::unmarshal(
                 get_shard_property(STORAGE_CLASS_KEY, snap.get_properties()).as_deref(),
@@ -530,7 +530,7 @@ impl EngineCore {
             &mut cs,
             use_direct_io,
             false,
-            shard.get_encryption_key().clone(),
+            shard.try_get_encryption_key()?,
         )?;
 
         // level 0

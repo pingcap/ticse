@@ -79,6 +79,12 @@ impl From<dfs::Error> for Error {
     }
 }
 
+impl From<cloud_encryption::EncryptionKeyError> for Error {
+    fn from(e: cloud_encryption::EncryptionKeyError) -> Self {
+        Error::Other(Box::new(e))
+    }
+}
+
 impl From<hyper::Error> for Error {
     fn from(e: hyper::Error) -> Self {
         Error::RemoteCompaction(e.to_string())
