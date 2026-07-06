@@ -719,7 +719,7 @@ impl SsTableCore {
     }
 
     fn ready_encryption_key(&self) -> Result<Option<EncryptionKey>> {
-        if self.encryption_ver == 0 {
+        if matches!(&self.encryption_state, EncryptionState::Disabled) {
             return Ok(None);
         }
         self.encryption_state

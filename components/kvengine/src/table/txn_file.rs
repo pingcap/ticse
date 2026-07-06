@@ -767,7 +767,7 @@ impl TxnChunkInner {
                 pessimistic_constraints = val.get_u32_le();
             } else if key == TXN_FILE_PROP_ENCRYPTION_VER.as_bytes() {
                 encryption_ver = val.get_u32_le();
-                if encryption_ver != 0 && matches!(&encryption_state, EncryptionState::Disabled) {
+                if matches!(&encryption_state, EncryptionState::Disabled) {
                     return Err(Error::NeedEncryptionKey {
                         chunk_id: file.id(),
                         encryption_ver,
@@ -865,7 +865,9 @@ impl TxnChunkInner {
         length: usize,
         decryption_buf: &mut Vec<u8>,
     ) -> Result<Bytes> {
-        let raw_block = if self.encryption_ver != 0 {
+        let raw_block = if matches!(&self.encryption_state, EncryptionState::Disabled) {
+            self.file.read(offset, length)?
+        } else {
             decryption_buf.resize(length, 0);
             self.file.read_at(decryption_buf, offset)?;
             let encryption_key = self
@@ -875,8 +877,6 @@ impl TxnChunkInner {
             let mut block = Vec::with_capacity(length + encryption_key.encryption_block_size());
             encryption_key.decrypt(decryption_buf, self.file.id(), offset as u32, &mut block);
             Bytes::from(block)
-        } else {
-            self.file.read(offset, length)?
         };
         Self::validate_and_trim_checksum(self.file.as_ref(), raw_block, self.footer.checksum_type)
     }
