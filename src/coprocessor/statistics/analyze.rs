@@ -436,6 +436,7 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
             ranges,
             snap,
             None,
+            true,
         )?;
         Ok(Self {
             data: table_scanner,
@@ -942,6 +943,7 @@ impl<S: Snapshot, F: KvFormat> SampleBuilder<S, F> {
             ranges,
             snap,
             None,
+            true,
         )?;
         Ok(Self {
             data: table_scanner,

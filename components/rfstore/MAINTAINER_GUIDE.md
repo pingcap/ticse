@@ -1025,6 +1025,13 @@ PD tasks issued by rfstore.
 Flow stats reporting.
 - `FlowStatsReporter` forwards read and write stats to PD worker.
 - It is also used by kvengine integration points.
+- Resource metering CPU records are accumulated independently for region
+  heartbeat and store heartbeat. Region heartbeat is sent by the leader, but
+  it drains the same local-peer scoped counters as read bytes, read keys, and
+  query stats, so follower or stale reads served by this store can be included.
+  Real store heartbeat consumes the store-side copy for hot read peer
+  reporting. Fake store heartbeats must not drain these records because the
+  next real heartbeat still needs a full interval.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.
@@ -1083,7 +1090,6 @@ Raft timing and elections.
 
 Worker pools and batching.
 - `apply_batch_system.pool_size` controls apply pool parallelism.
-- `apply_batch_system.low_priority_pool_size` is currently not used by the apply pool model.
 - `aux_worker_count` enables extra raft workers under CPU load.
 - `raft_worker_max_batch_size` caps batch size for inbox processing.
 - `io_worker_min_write_duration` reduces write amplification in IO worker.

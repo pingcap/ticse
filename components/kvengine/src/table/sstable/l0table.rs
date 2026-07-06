@@ -5,7 +5,7 @@ use std::{ops::Deref, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionState};
 use kvenginepb::L0Create;
 
 use super::*;
@@ -100,9 +100,9 @@ impl L0Table {
         file: Arc<dyn File>,
         cache: BlockCache,
         write_cf_only: bool,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<Option<Self>> {
-        let core = L0TableCore::new(file, cache, write_cf_only, encryption_key)?;
+        let core = L0TableCore::new(file, cache, write_cf_only, encryption_state)?;
         Ok(core.map(|core| Self {
             core: Arc::new(core),
         }))
@@ -130,14 +130,14 @@ impl L0TableCore {
         file: Arc<dyn File>,
         cache: BlockCache,
         write_cf_only: bool,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<Option<Self>> {
         let footer_off = file.size() - L0_FOOTER_SIZE as u64;
         let mut footer = L0Footer::default();
         let footer_buf = file.read_footer(L0_FOOTER_SIZE)?;
         footer.unmarshal(footer_buf.chunk());
         if footer.magic == MAGIC_NUMBER_SPLIT_L0 {
-            return Self::new_write_cf_l0(file, cache, encryption_key);
+            return Self::new_write_cf_l0(file, cache, encryption_state);
         } else if footer.magic != MAGIC_NUMBER {
             return Err(Error::InvalidMagicNumber);
         }
@@ -164,7 +164,7 @@ impl L0TableCore {
                 start_off,
                 end_off,
                 cache.clone(),
-                encryption_key.clone(),
+                encryption_state.clone(),
             )?;
             entries += tbl.entries as u64;
             if i == WRITE_CF {
@@ -199,9 +199,9 @@ impl L0TableCore {
     fn new_write_cf_l0(
         file: Arc<dyn File>,
         cache: BlockCache,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<Option<Self>> {
-        let tbl = SsTable::new(file.clone(), cache, encryption_key)?;
+        let tbl = SsTable::new(file.clone(), cache, encryption_state)?;
         let entries = tbl.entries as u64;
         let kv_size = tbl.kv_size;
         let mut footer = L0Footer::default();
@@ -288,6 +288,16 @@ impl L0TableCore {
 
     pub fn entries_write_cf(&self) -> u64 {
         self.cfs[WRITE_CF].as_ref().map_or(0, |t| t.entries as u64)
+    }
+
+    pub fn old_entries_write_cf(&self) -> u64 {
+        self.cfs[WRITE_CF]
+            .as_ref()
+            .map_or(0, |t| t.old_entries as u64)
+    }
+
+    pub fn old_data_size_write_cf(&self) -> u64 {
+        self.cfs[WRITE_CF].as_ref().map_or(0, |t| t.old_data_size())
     }
 
     pub fn kv_size(&self) -> u64 {
