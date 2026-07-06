@@ -58,10 +58,9 @@ use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     error, info,
     store::find_peer,
-    sys::SysQuota,
+    sys::{SysQuota, thread::GRPC_SERVER_THREAD},
     thd_name,
     thread_group::GroupProperties,
-    thread_name_prefix::GRPC_SERVER_THREAD,
     time::Instant,
     warn,
 };

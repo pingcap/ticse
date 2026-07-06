@@ -20,9 +20,7 @@ use tikv::coprocessor::{
     REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG,
     parse_request_and_handle_remote_cop,
 };
-use tikv_util::{
-    defer, info, thd_name, thread_name_prefix::GRPC_SERVER_THREAD, time::Instant, warn,
-};
+use tikv_util::{defer, info, sys::thread::GRPC_SERVER_THREAD, thd_name, time::Instant, warn};
 use tracker::{
     GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, clear_tls_tracker_token,
     set_tls_tracker_token,

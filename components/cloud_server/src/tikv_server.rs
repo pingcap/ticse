@@ -109,10 +109,9 @@ use tikv_util::{
     quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
     sys::{
         SysQuota, register_memory_usage_high_water,
-        thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
+        thread::{GRPC_SERVER_THREAD, StdThreadBuildWrapper, ThreadBuildWrapper},
     },
     thread_group::GroupProperties,
-    thread_name_prefix::GRPC_SERVER_THREAD,
     time::{Duration, Instant, Monitor},
     worker::{Builder as WorkerBuilder, LazyWorker, Worker},
 };

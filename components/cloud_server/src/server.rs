@@ -45,8 +45,12 @@ use tikv::{
     tikv_build_version,
 };
 use tikv_util::{
-    Either, codec::Error as CodecError, config::VersionTrack, sys::thread::ThreadBuildWrapper,
-    thread_name_prefix::GRPC_SERVER_THREAD, timer::GLOBAL_TIMER_HANDLE, worker::Scheduler,
+    Either,
+    codec::Error as CodecError,
+    config::VersionTrack,
+    sys::thread::{GRPC_SERVER_THREAD, ThreadBuildWrapper},
+    timer::GLOBAL_TIMER_HANDLE,
+    worker::Scheduler,
     yatp_pool::ScalableTokioRuntime,
 };
 use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime};
