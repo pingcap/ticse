@@ -1242,45 +1242,37 @@ impl S3FsCore {
             let part_stream = {
                 let checksum_crc32 = &mut checksum_crc32;
                 let object_size = &mut object_size;
-                async_stream::stream! {
+                async_stream::try_stream! {
                     let mut reader = reader;
                     let mut part_number = 1;
                     *object_size += first_part.len() as u64;
-                    yield Ok((part_number, Bytes::from(first_part)));
+                    yield (part_number, Bytes::from(first_part));
                     part_number += 1;
                     if first_part_reaches_eof {
                         return;
                     }
 
                     loop {
-                        let (data, reaches_eof) = match Self::read_upload_part(
+                        let (data, reaches_eof) = Self::read_upload_part(
                             &mut reader,
                             part_size,
                         )
-                        .await
-                        {
-                            Ok(part) => part,
-                            Err(err) => {
-                                yield Err(err.into());
-                                break;
-                            }
-                        };
+                        .await?;
                         if data.is_empty() {
                             break;
                         }
                         if part_number > 10_000 {
-                            yield Err(Error::Other(format!(
+                            Err(Error::Other(format!(
                                 "multipart upload {} exceeds 10000 parts",
                                 key_for_stream
-                            )));
-                            break;
+                            )))?;
                         }
 
                         *object_size += data.len() as u64;
                         if checksum_enabled {
                             checksum_crc32.update(&data);
                         }
-                        yield Ok((part_number, Bytes::from(data)));
+                        yield (part_number, Bytes::from(data));
                         part_number += 1;
                         if reaches_eof {
                             break;
