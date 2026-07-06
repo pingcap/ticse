@@ -32,7 +32,7 @@ use tikv_util::{
     rolling_retriever::RollingRetriever,
     spawn_anonymous_thread_with,
     sys::{disk, thread::StdThreadBuildWrapper},
-    time::Instant,
+    time::{Instant, monotonic_raw_now, timespec_to_ns},
 };
 use txn_chunk_manager::with_pool_size;
 use txn_types::ClusterGcStates;
@@ -223,6 +223,7 @@ impl Engine {
             available_space_bytes: AtomicU64::new(u64::MAX),
             worker_handles: Default::default(),
             meta_pack_scheduler: recoverer.meta_pack_scheduler().cloned(),
+            file_gc_compaction_trigger_limiter: FileGcCompactionTriggerLimiter::new(),
         };
         let en = Engine {
             core: Arc::new(core),
@@ -503,6 +504,7 @@ pub struct EngineCore {
     pub(crate) meta_pack_scheduler: Option<MetaPackScheduler>,
     pub(crate) available_space_bytes: AtomicU64, // Set during store usage update.
     pub(crate) worker_handles: Mutex<Vec<thread::JoinHandle<()>>>,
+    pub(crate) file_gc_compaction_trigger_limiter: FileGcCompactionTriggerLimiter,
 }
 
 impl Drop for EngineCore {
@@ -518,6 +520,25 @@ impl EngineCore {
 
     pub fn get_engine_id(&self) -> u64 {
         self.engine_id.load(Ordering::Acquire)
+    }
+
+    /// Per-node rate limit for file-level GC compaction triggers. Returns true
+    /// and claims the window when a trigger is allowed; `0` disables the limit.
+    pub fn try_trigger_file_gc_compaction(&self) -> bool {
+        let interval_ns = self.opts.file_gc_compaction_min_interval_ns();
+        let now_ns = timespec_to_ns(monotonic_raw_now());
+        self.file_gc_compaction_trigger_limiter
+            .try_trigger(now_ns, interval_ns)
+    }
+
+    /// Peek whether a trigger is within the per-node rate-limit window without
+    /// claiming it, so the tick can skip the candidate scan when a trigger
+    /// could not run anyway.
+    pub fn is_file_gc_compaction_trigger_rate_limited(&self) -> bool {
+        let interval_ns = self.opts.file_gc_compaction_min_interval_ns();
+        let now_ns = timespec_to_ns(monotonic_raw_now());
+        self.file_gc_compaction_trigger_limiter
+            .is_rate_limited(now_ns, interval_ns)
     }
 
     pub fn block_cache_capacity(&self) -> Option<u64> {
@@ -927,6 +948,11 @@ impl EngineCore {
         Ok(())
     }
 
+    /// Build engine SSTs for the restore path that ingests legacy `RocksDB`
+    /// data (sole caller: `convert_sst`). The source writes one version per
+    /// user key, so finishing an SST purely by size never splits a key across
+    /// files — file-level GC compaction depends on this, since it drops a
+    /// single same-level file's reclaimable data without a boundary check.
     pub fn build_ingest_files(
         &self,
         shard_id: u64,
@@ -968,6 +994,10 @@ impl EngineCore {
             ingest_files.mut_blob_creates().push(blob_create);
         }
 
+        // Tracks the previous output SST's biggest user key, to assert the cut
+        // never splits a key's versions across two files (see fn doc).
+        #[cfg(debug_assertions)]
+        let mut prev_file_biggest: Option<Vec<u8>> = None;
         iter.rewind();
         while iter.valid() {
             if fids.is_empty() {
@@ -978,10 +1008,20 @@ impl EngineCore {
             while iter.valid() {
                 builder.add(iter.key(), &iter.value(), None)?;
                 iter.next();
+                // Cut by size only — safe because the source is single-version
+                // per key (see fn doc); a cut never splits a key's versions.
                 if builder.estimated_size() > max_table_size || !iter.valid() {
                     info!("builder estimated_size {}", builder.estimated_size());
                     let mut buf = Vec::with_capacity(builder.estimated_size());
                     let res = builder.finish(0, &mut buf)?;
+                    #[cfg(debug_assertions)]
+                    {
+                        debug_assert!(
+                            prev_file_biggest.as_deref() != Some(res.smallest.as_slice()),
+                            "a user key's versions must not span two output SSTs"
+                        );
+                        prev_file_biggest = Some(res.biggest.clone());
+                    }
                     let level = meta.get_ingest_level(DataBound::new(
                         InnerKey::from_inner_buf(&res.smallest),
                         InnerKey::from_inner_buf(&res.biggest),
