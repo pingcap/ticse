@@ -1213,7 +1213,7 @@ impl S3FsCore {
         if checksum_enabled {
             checksum_crc32.update(&first_part);
         }
-        if first_part_reaches_eof && first_part.len() < part_size {
+        if first_part_reaches_eof {
             let checksum = checksum_enabled.then(|| checksum_crc32.finalize());
             return self
                 .put_object_with_options(
@@ -1248,9 +1248,6 @@ impl S3FsCore {
                     *object_size += first_part.len() as u64;
                     yield (part_number, Bytes::from(first_part));
                     part_number += 1;
-                    if first_part_reaches_eof {
-                        return;
-                    }
 
                     loop {
                         let (data, reaches_eof) = Self::read_upload_part(
