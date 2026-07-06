@@ -360,6 +360,50 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
     dag_test.check_ia();
 }
 
+#[test]
+fn test_non_ia_region_prefetch_skips_ia_remote_read_charge_when_worker_ia_enabled() {
+    let product = ProductTable::new();
+    let mut dag_test = DagTest::new(&product);
+    dag_test.setup_ia(true);
+    dag_test.insert_rows(1000);
+    dag_test.perform_major_compaction();
+
+    let key_range = dag_test.get_key_range(10, 20);
+    let start_ts = dag_test.get_ts().into_inner();
+    let snap_access = dag_test.get_snap_access(start_ts, vec![key_range.clone()]);
+    assert!(
+        !snap_access.is_sync(),
+        "non-IA regions may still be prepared as async IA files when worker IA is enabled"
+    );
+    assert!(
+        !snap_access.from_ia_region(),
+        "snapshot should be from a non-IA region"
+    );
+
+    let charged_bytes_before = dag_test.ia_remote_read_total_bytes_consumed();
+    let cache_hit = dag_test
+        .ctx
+        .rt
+        .block_on(tikv::coprocessor::prefetch_ia_remote_segments(
+            "test_non_ia_region",
+            &dag_test.snap_ctx,
+            &snap_access,
+            &[key_range],
+            Deadline::from_now(Duration::from_secs(60)),
+        ))
+        .unwrap();
+    assert!(
+        cache_hit.is_some_and(|hit| hit < 1.0),
+        "prefetch should still fetch IA segments for non-IA regions: {:?}",
+        cache_hit
+    );
+    dag_test.check_ia_segments();
+    assert_eq!(
+        dag_test.ia_remote_read_total_bytes_consumed(),
+        charged_bytes_before
+    );
+}
+
 #[rstest]
 #[case(false)]
 #[case::ia(true)]
@@ -2818,6 +2862,25 @@ impl<'a> DagTest<'a> {
                 info!("segments: {:?}", segments);
                 assert!(!segments.is_empty());
             }
+        }
+    }
+
+    pub fn check_ia_segments(&self) {
+        if let IaCtx::Enabled(mgr, _) = &self.snap_ctx.ia_ctx {
+            let segments = block_on(mgr.get_local_segments());
+            assert!(
+                !segments.is_empty(),
+                "prefetch should populate IA segments: {:?}",
+                segments
+            );
+        }
+    }
+
+    pub fn ia_remote_read_total_bytes_consumed(&self) -> usize {
+        if let IaCtx::Enabled(mgr, _) = &self.snap_ctx.ia_ctx {
+            mgr.remote_read_total_bytes_consumed()
+        } else {
+            0
         }
     }
 
