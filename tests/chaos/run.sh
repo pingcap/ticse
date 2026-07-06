@@ -27,8 +27,6 @@
 #   CHAOS_TIME    Workload time limit  (default: 2m)
 #   CHAOS_OUTPUT  Report output path   (default: report.json)
 # Managed mode (run.sh managed) requires:
-#   PD_BIN        Path to pd-server
-#   TIDB_BIN      Path to tidb-server
 #   MINIO_BIN     Path to minio
 #   MC_BIN        Path to mc (MinIO Client)
 
@@ -179,14 +177,12 @@ cmd_cas() {
 cmd_workload() {
     local output="${CHAOS_OUTPUT:-report.json}"
 
-    # Build Go program if needed.
-    if [ ! -x "$SCRIPT_DIR/chaos-test" ]; then
-        echo "Building chaos-test Go binary ..."
-        (cd "$SCRIPT_DIR" && go build -o chaos-test .) || {
-            echo "[FAIL] Go build failed. Is Go installed?"
-            return 1
-        }
-    fi
+        # Always rebuild to pick up changes.
+    echo "Building chaos-test Go binary ..."
+    (cd "$SCRIPT_DIR" && go build -o chaos-test .) || {
+        echo "[FAIL] Go build failed. Is Go installed?"
+        return 1
+    }
 
     local args=()
     # Default flags (can be overridden via remaining args).
@@ -213,9 +209,14 @@ cmd_workload() {
 cmd_managed() {
     local output="${CHAOS_OUTPUT:-report-managed.json}"
 
-    # Check required binary paths.
+        # Check required binary paths.
     local missing=0
-    for var in PD_BIN TIDB_BIN MINIO_BIN MC_BIN; do
+    if ! command -v tiup &>/dev/null; then
+        echo "  [FAIL] tiup not found on PATH (required for managed mode)"
+        echo "         Install: curl --proto '=https' --tlsv1.2 -sSf https://tiup-mirrors.pingcap.com/install.sh | sh"
+        missing=1
+    fi
+        for var in MINIO_BIN MC_BIN; do
         local val
         eval "val=\${$var:-}"
         if [ -z "$val" ] || [ ! -x "$val" ]; then
@@ -226,36 +227,37 @@ cmd_managed() {
     if [ "$missing" -eq 1 ]; then
         echo ""
         echo "  Required environment variables for managed mode:"
-        echo "    PD_BIN     Path to pd-server"
-        echo "    TIDB_BIN   Path to tidb-server"
-        echo "    MINIO_BIN  Path to minio"
+                echo "    MINIO_BIN  Path to minio"
         echo "    MC_BIN     Path to mc (MinIO Client)"
         echo "    TIKV_BIN   Path to tikv-server (default: \$REPO_ROOT/target/debug/tikv-server)"
         exit 2
     fi
 
-    # Build Go program if needed.
-    if [ ! -x "$SCRIPT_DIR/chaos-test" ]; then
-        echo "Building chaos-test Go binary ..."
-        (cd "$SCRIPT_DIR" && go build -o chaos-test .) || {
-            echo "[FAIL] Go build failed."
-            return 1
-        }
-    fi
+        # Always rebuild to pick up changes.
+    echo "Building chaos-test Go binary ..."
+    (cd "$SCRIPT_DIR" && go build -o chaos-test .) || {
+        echo "[FAIL] Go build failed."
+        return 1
+    }
 
-    local args=(
+                                local args=(
         --managed
-        --pd-bin "$PD_BIN"
         --tikv-bin "$TIKV_BIN"
-        --tidb-bin "$TIDB_BIN"
         --minio-bin "$MINIO_BIN"
         --mc-bin "$MC_BIN"
         --workload "${CHAOS_WORKLOAD:-counter}"
         --nemesis "${CHAOS_NEMESIS:-none}"
         --time-limit "${CHAOS_TIME:-30s}"
         --concurrency "${CHAOS_CONCURRENCY:-4}"
-        --output "$output"
+                --output "$output"
     )
+    # Optional custom PD/TiDB binaries (for CSE support).
+    if [ -n "${PD_BINPATH:-}" ]; then
+        args+=(--pd-binpath "$PD_BINPATH")
+    fi
+    if [ -n "${TIDB_BINPATH:-}" ]; then
+        args+=(--tidb-binpath "$TIDB_BINPATH")
+    fi
 
     echo "═══ Managed Chaos Test ═══"
     "$SCRIPT_DIR/chaos-test" "${args[@]}"

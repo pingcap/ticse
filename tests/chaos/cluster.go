@@ -36,8 +36,18 @@ type PeerInfo struct {
 
 // Cluster manages operations on a TiKV cluster via PD HTTP API.
 type Cluster struct {
-	PDAddr  string
-	TikvBin string
+	PDAddr   string
+	TiDBAddr string
+	TikvBin  string
+}
+
+// DSN returns the TiDB connection string using the configured TiDB address.
+func (c *Cluster) DSN() string {
+	addr := c.TiDBAddr
+	if addr == "" {
+		addr = "127.0.0.1:4000" // default
+	}
+	return fmt.Sprintf("root@tcp(%s)/test", addr)
 }
 
 // NewCluster creates a new Cluster handle.

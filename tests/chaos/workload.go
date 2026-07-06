@@ -32,16 +32,11 @@ func NewCounterWorkload(cluster *Cluster, pdAddr string) *CounterWorkload {
 // Name returns "counter".
 func (w *CounterWorkload) Name() string { return "counter" }
 
-// dsn returns the TiDB connection string.
-func (w *CounterWorkload) dsn() string {
-	return "root@tcp(127.0.0.1:4000)/test"
-}
-
 // Run starts the counter workload. It uses a single SQL row shared by all
 // workers. Each worker acquires a transaction lock, reads the value, checks
 // monotonicity, increments it, and writes it back.
-func (w *CounterWorkload) Run(ctx context.Context, _ *Cluster, concurrency int, reporter CheckReporter) error {
-	db, err := sql.Open("mysql", w.dsn())
+func (w *CounterWorkload) Run(ctx context.Context, cluster *Cluster, concurrency int, reporter CheckReporter) error {
+	db, err := sql.Open("mysql", cluster.DSN())
 	if err != nil {
 		return fmt.Errorf("open db: %w", err)
 	}
@@ -98,6 +93,10 @@ func (w *CounterWorkload) Run(ctx context.Context, _ *Cluster, concurrency int, 
 				err = tx.QueryRowContext(ctx, "SELECT val FROM chaos_counter WHERE id = 1 FOR UPDATE").Scan(&cur)
 				if err != nil {
 					tx.Rollback()
+					// Context cancellation is expected at time limit — exit silently.
+					if ctx.Err() != nil {
+						return
+					}
 					reporter.RecordCheck("counter_read", false,
 						fmt.Sprintf("worker %d: select error: %v", workerID, err))
 					canceled.Store(true)
@@ -118,6 +117,9 @@ func (w *CounterWorkload) Run(ctx context.Context, _ *Cluster, concurrency int, 
 				_, err = tx.ExecContext(ctx, "UPDATE chaos_counter SET val = ? WHERE id = 1", newVal)
 				if err != nil {
 					tx.Rollback()
+					if ctx.Err() != nil {
+						return
+					}
 					reporter.RecordCheck("counter_write", false,
 						fmt.Sprintf("worker %d: update error: %v", workerID, err))
 					canceled.Store(true)
@@ -125,6 +127,9 @@ func (w *CounterWorkload) Run(ctx context.Context, _ *Cluster, concurrency int, 
 				}
 
 				if err := tx.Commit(); err != nil {
+					if ctx.Err() != nil {
+						return
+					}
 					reporter.RecordCheck("counter_commit", false,
 						fmt.Sprintf("worker %d: commit error: %v", workerID, err))
 					canceled.Store(true)

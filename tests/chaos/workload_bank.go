@@ -32,14 +32,9 @@ func NewBankWorkload(cluster *Cluster, pdAddr string) *BankWorkload {
 // Name returns "bank".
 func (w *BankWorkload) Name() string { return "bank" }
 
-// dsn returns the TiDB connection string.
-func (w *BankWorkload) dsn() string {
-	return "root@tcp(127.0.0.1:4000)/test"
-}
-
 // Run starts the bank workload.
-func (w *BankWorkload) Run(ctx context.Context, _ *Cluster, concurrency int, reporter CheckReporter) error {
-	db, err := sql.Open("mysql", w.dsn())
+func (w *BankWorkload) Run(ctx context.Context, cluster *Cluster, concurrency int, reporter CheckReporter) error {
+	db, err := sql.Open("mysql", cluster.DSN())
 	if err != nil {
 		return fmt.Errorf("open db: %w", err)
 	}

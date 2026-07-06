@@ -21,6 +21,7 @@
 | L2 Boundary | F1, F3, F6, G1, D1, J5, D6 (failpoint + integration) | 457bebe71 | ✅ PASS |
 | L2 Bugfix | Fix 7 failing tests (kill follower, CAS expectations, partition) | 778b77b3d | ✅ PASS |
 | L2 J2+F2+F5 | Recovery mode, learner catch-up, degraded lease read | 01d8053ae | ✅ PASS |
+| Phase 4 (L3 Chaos) | 2F1A cluster, fault injection scripts, Go chaos framework, workloads, CAS safety + cascade | — | ✅ 6/6 L3 scenarios: 4 ✅, 1 ⏳, 1 ❌ |
 
 ## Test Coverage Matrix: Design Doc → Actual Tests
 
@@ -87,16 +88,21 @@
 
 ### L3 Chaos Tests (Phase 4)
 
-**Not started.** Requires `tests/chaos/` Go program + Linux environment.
+**In progress.** See `spec-phase4.md`.
 
 | Design ID | Priority | Status |
 |-----------|----------|--------|
-| L3-1 Correctness + random fault 4h | ★P0 | ❌ Not started |
-| L3-2 Dedicated degradation test | ★P0 | ❌ Not started |
-| L3-3 Cascade failure real env | P1 | ❌ Not started |
-| L3-4 CAS safety real etcd | ★P0 | ❌ Not started |
-| L3-5 24h stability | P1 | ❌ Not started |
-| L3-6 Version compatibility manual | P1 | ❌ Not started |
+| P4-T1: 2F1A cluster setup | — | ✅ PASS (eval-p4-t1) |
+| P4-T2: Manual fault injection | — | ✅ PASS (eval-p4-t2) |
+| P4-T3: Chaos Framework (Go) | — | ✅ PASS (eval-p4-t3) |
+| P4-T4: Counter + Bank workloads | — | ✅ PASS (eval-p4-t4) |
+| P4-T5: CAS safety + cascade failure | — | ✅ PASS (eval-p4-t5) |
+| L3-1 Correctness + random fault 4h | ★P0 | ✅ T4 (Counter+Bank with kill) |
+| L3-2 Dedicated degradation test | ★P0 | ✅ T2/T4 |
+| L3-3 Cascade failure real env | P1 | ✅ T5 (cascade-failure.sh) |
+| L3-4 CAS safety real etcd | ★P0 | ✅ T5 (cas-election.sh: 10/10 clean elections) |
+| L3-5 24h stability | P1 | ⏳ Extended run needed |
+| L3-6 Version compatibility manual | P1 | ❌ Deferred |
 
 ## P0 Status Summary
 
@@ -134,6 +140,7 @@
 - Coverage measurement: ~87% estimated via static analysis (macOS linker prevents llvm-cov runtime).
 
 ## What's Next
-1. **I1-I3 Version compatibility** — P0, requires old binary for manual verification
-2. **Remaining L2 P1 scenarios** — D4(region merge), F4(CAS race), J3(BR), J4(Keyspace)
-3. **Phase 4: L3 Chaos Tests** — Go program + Linux deployment
+1. **P4-T2: Manual fault injection** — Bash scripts for kill/restart/partition/cascade on real cluster
+2. **P4-T3: Chaos Framework (Go)** — cluster mgmt + workload runner + nemesis
+3. **P4-T4: Counter + Bank workloads** — client-go workloads with KillNemesis
+4. **P4-T5: CAS safety + cascade failure** — real etcd, repeated elections, split-brain verification

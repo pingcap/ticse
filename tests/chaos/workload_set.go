@@ -20,16 +20,11 @@ type SetWorkload struct {
 // Name returns "set".
 func (w *SetWorkload) Name() string { return "set" }
 
-// dsn returns the TiDB connection string.
-func (w *SetWorkload) dsn() string {
-	return "root@tcp(127.0.0.1:4000)/test"
-}
-
 // Run starts the set workload. Each worker inserts rows with a unique key,
 // records successful writes, and at the end verifies all recorded keys exist
 // in the database.
-func (w *SetWorkload) Run(ctx context.Context, _ *Cluster, concurrency int, reporter CheckReporter) error {
-	db, err := sql.Open("mysql", w.dsn())
+func (w *SetWorkload) Run(ctx context.Context, cluster *Cluster, concurrency int, reporter CheckReporter) error {
+	db, err := sql.Open("mysql", cluster.DSN())
 	if err != nil {
 		return fmt.Errorf("open db: %w", err)
 	}

@@ -27,10 +27,10 @@ func main() {
 
 	// CLI flags — managed mode.
 	managed := flag.Bool("managed", false, "Manage cluster lifecycle (start/stop PD+TiKV+TiDB)")
-	pdBin := flag.String("pd-bin", "", "PD binary path (managed mode)")
-	tidbBin := flag.String("tidb-bin", "", "TiDB binary path (managed mode)")
 	minioBin := flag.String("minio-bin", "", "MinIO binary path (managed mode)")
 	mcBin := flag.String("mc-bin", "", "mc (MinIO Client) binary path (managed mode)")
+	pdBinpath := flag.String("pd-binpath", "", "PD binary path (managed mode, optional, default: tiup-managed)")
+	tidbBinpath := flag.String("tidb-binpath", "", "TiDB binary path (managed mode, optional, default: tiup-managed)")
 	tikvCountManaged := flag.Int("tikv-count-managed", 2, "Number of TiKV nodes (managed mode)")
 	flag.Parse()
 
@@ -38,7 +38,7 @@ func main() {
 
 	// --- Managed mode ---
 	if *managed {
-		runManaged(*pdBin, *tikvBin, *tidbBin, *minioBin, *mcBin,
+		runManaged(*tikvBin, *minioBin, *mcBin, *pdBinpath, *tidbBinpath,
 			*tikvCountManaged, *workloadFlag, *nemesisFlag, *killTargetFlag,
 			*concurrency, *timeLimit, *output)
 		return
@@ -65,20 +65,18 @@ func main() {
 		fmt.Printf("  Store %d: %s (state=%s)\n", s.ID, s.Address, s.StateName)
 	}
 
-	runWorkloads(cluster, *workloadFlag, *nemesisFlag, *killTargetFlag,
-		*concurrency, *timeLimit, *output)
+	os.Exit(runWorkloads(cluster, *workloadFlag, *nemesisFlag, *killTargetFlag,
+		*concurrency, *timeLimit, *output))
 }
 
 // runManaged starts a managed cluster, runs workloads/nemesis, then stops.
-func runManaged(pdBin, tikvBin, tidbBin, minioBin, mcBin string,
+func runManaged(tikvBin, minioBin, mcBin, pdBinpath, tidbBinpath string,
 	tikvCount int, workloadFlag, nemesisFlag, killTargetFlag string,
 	concurrency int, timeLimit time.Duration, output string) {
 
 	// Validate binary paths.
 	for _, entry := range []struct{ name, path string }{
-		{"pd-bin", pdBin},
 		{"tikv-bin", tikvBin},
-		{"tidb-bin", tidbBin},
 		{"minio-bin", minioBin},
 		{"mc-bin", mcBin},
 	} {
@@ -93,20 +91,31 @@ func runManaged(pdBin, tikvBin, tidbBin, minioBin, mcBin string,
 	}
 
 	// Start managed cluster.
-	mc := NewManagedCluster(pdBin, tikvBin, tidbBin, minioBin, mcBin, tikvCount)
+	mc := NewManagedCluster(tikvBin, minioBin, mcBin, pdBinpath, tidbBinpath, tikvCount)
 	if err := mc.Start(); err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to start cluster: %v\n", err)
 		os.Exit(2)
 	}
 	defer mc.Stop()
 
-	runWorkloads(mc.Cluster, workloadFlag, nemesisFlag, killTargetFlag,
+	// Preserve data dir on env var or failure.
+	if os.Getenv("CHAOS_KEEP_LOGS") != "" {
+		mc.KeepLogs()
+	}
+
+	exitCode := runWorkloads(mc.Cluster, workloadFlag, nemesisFlag, killTargetFlag,
 		concurrency, timeLimit, output)
+	if exitCode != 0 {
+		mc.KeepLogs()
+		mc.Stop()
+		os.Exit(exitCode)
+	}
 }
 
 // runWorkloads executes workloads and nemesis against an existing cluster.
+// Returns 0 on success, 1 if any check failed.
 func runWorkloads(cluster *Cluster, workloadFlag, nemesisFlag, killTargetFlag string,
-	concurrency int, timeLimit time.Duration, output string) {
+	concurrency int, timeLimit time.Duration, output string) int {
 
 	// Create checker reporter.
 	reporter := NewCheckReporter()
@@ -275,6 +284,7 @@ func runWorkloads(cluster *Cluster, workloadFlag, nemesisFlag, killTargetFlag st
 
 	// Exit with failure if any checks failed.
 	if summary.Failed > 0 {
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
