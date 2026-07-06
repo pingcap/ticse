@@ -490,6 +490,7 @@ pub struct MsgApplyResult {
     pub(crate) apply_state: RaftApplyState,
     pub(crate) metrics: ApplyMetrics,
     pub(crate) bucket_stat: Option<Box<BucketStat>>,
+    pub(crate) encryption_paused_index: Option<u64>,
 }
 
 #[derive(Derivative)]

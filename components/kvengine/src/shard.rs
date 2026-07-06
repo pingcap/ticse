@@ -1630,7 +1630,14 @@ impl Shard {
 
     pub fn try_get_encryption_key(&self) -> Result<Option<EncryptionKey>> {
         let mut guard = self.encryption_state.write().unwrap();
-        Ok(guard.resolve_ready_key_and_cache()?)
+        guard.resolve_ready_key_and_cache().map_err(|err| {
+            Error::EncryptionKeyUnavailable(format!(
+                "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject read before accessing encrypted data: {}",
+                self.range.keyspace_id,
+                self.tag(),
+                err
+            ))
+        })
     }
 
     pub(crate) fn ensure_encryption_key_ready(&self) -> Result<()> {

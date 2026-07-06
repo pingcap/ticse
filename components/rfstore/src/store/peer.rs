@@ -74,7 +74,10 @@ use uuid::Uuid;
 use super::*;
 use crate::{
     errors::*,
-    store::metrics::{RAFT_ENTRY_CRYPT_DURATION, STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE},
+    store::metrics::{
+        ENCRYPTION_APPLY_PAUSED_PEERS, RAFT_ENTRY_CRYPT_DURATION,
+        STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE,
+    },
     RaftRouter,
 };
 
@@ -576,6 +579,9 @@ pub(crate) struct Peer {
     pub check_stale_conf_ver: u64,
     pub check_stale_peers: Vec<metapb::Peer>,
     pub(crate) encryption_state: EncryptionState,
+    /// The raft index where live apply is paused because an encrypted raft
+    /// entry cannot be decrypted.
+    pub(crate) encryption_paused_index: Option<u64>,
     pub(crate) encryption_buf: Vec<u8>,
     // TODO: finished the implementation of read_progress
     pub read_progress: Arc<RegionReadProgress>,
@@ -704,6 +710,7 @@ impl Peer {
             check_stale_conf_ver: 0,
             check_stale_peers: vec![],
             encryption_state,
+            encryption_paused_index: None,
             encryption_buf: vec![],
             read_progress: Arc::new(RegionReadProgress::new(
                 region,
@@ -805,6 +812,7 @@ impl Peer {
             );
             return false;
         }
+        self.set_encryption_paused_index(None);
         self.pending_remove = true;
         true
     }
@@ -817,6 +825,7 @@ impl Peer {
         let t = StdInstant::now();
 
         let mut region = self.get_preprocessed_region().clone();
+        self.set_encryption_paused_index(None);
         info!(
             "begin to destroy";
             "tag" => self.tag(),
@@ -930,6 +939,38 @@ impl Peer {
     #[inline]
     pub fn is_leader(&self) -> bool {
         self.raft_group.raft.state == raft::StateRole::Leader
+    }
+
+    fn set_encryption_paused_index(&mut self, paused_index: Option<u64>) {
+        match (self.encryption_paused_index, paused_index) {
+            (None, Some(_)) => ENCRYPTION_APPLY_PAUSED_PEERS.inc(),
+            (Some(_), None) => ENCRYPTION_APPLY_PAUSED_PEERS.dec(),
+            _ => {}
+        }
+        self.encryption_paused_index = paused_index;
+    }
+
+    fn update_encryption_pause_from_apply_result(
+        &mut self,
+        encryption_paused_index: Option<u64>,
+        applied_index: u64,
+    ) {
+        if let Some(paused_index) = encryption_paused_index {
+            self.set_encryption_paused_index(Some(paused_index));
+            return;
+        }
+        if self
+            .encryption_paused_index
+            .is_some_and(|paused_index| applied_index >= paused_index)
+        {
+            self.set_encryption_paused_index(None);
+        }
+    }
+
+    pub fn record_encryption_pause_from_apply_result(&mut self, paused_index: Option<u64>) {
+        if let Some(paused_index) = paused_index {
+            self.set_encryption_paused_index(Some(paused_index));
+        }
     }
 
     #[inline]
@@ -1152,6 +1193,26 @@ impl Peer {
         raft_msgs
     }
 
+    fn drop_append_when_encryption_paused(&mut self, m: &eraftpb::Message, paused_index: u64) {
+        if m.get_term() > self.term() {
+            self.raft_group
+                .raft
+                .become_follower(m.get_term(), m.get_from());
+        }
+
+        debug!(
+            "[CMEK] drop raft append because encryption apply is paused";
+            "tag" => self.tag(),
+            "peer_id" => self.peer.get_id(),
+            "from" => m.get_from(),
+            "term" => m.get_term(),
+            "index" => m.get_index(),
+            "commit" => m.get_commit(),
+            "entries" => m.get_entries().len(),
+            "paused_index" => paused_index,
+        );
+    }
+
     /// Steps the raft message.
     pub fn step(&mut self, ctx: &mut RaftContext, mut m: eraftpb::Message) -> Result<()> {
         fail_point!(
@@ -1197,6 +1258,16 @@ impl Peer {
                     self.raft_group.raft.msgs.push(resp);
                     return Ok(());
                 }
+            }
+        }
+        if let Some(paused_index) = self.encryption_paused_index {
+            if msg_type == MessageType::MsgAppend {
+                ctx.raft_metrics
+                    .message_dropped
+                    .encryption_apply_paused
+                    .inc();
+                self.drop_append_when_encryption_paused(&m, paused_index);
+                return Ok(());
             }
         }
         let pre_commit_index = self.raft_group.raft.raft_log.committed;
@@ -2869,6 +2940,10 @@ impl Peer {
         let apply_state = apply_result.apply_state;
         let applied_index = apply_state.applied_index;
         let applied_index_term = apply_state.applied_index_term;
+        self.update_encryption_pause_from_apply_result(
+            apply_result.encryption_paused_index,
+            applied_index,
+        );
         self.raft_group.advance_apply_to(applied_index);
 
         if let Some(pending_idx) = self.pending_encryption_meta_change {
@@ -4694,5 +4769,11 @@ impl<'a> PreprocessContext<'a> {
                 .push(ApplyMsg::ResumeTxnFile(entry_index)),
             _ => {}
         }
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.set_encryption_paused_index(None);
     }
 }

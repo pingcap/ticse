@@ -4,7 +4,7 @@ use std::{collections::HashMap, iter::FromIterator, sync::Arc};
 
 use api_version::ApiV2;
 use bytes::Buf;
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionKeyError};
 use collections::HashSet;
 use kvengine::{collect_snap_lock_txn_file_refs, Engine, Shard, ShardMeta};
 use kvenginepb::ChangeSet;
@@ -26,8 +26,8 @@ use trace_event::types::TraceContext;
 
 use crate::store::{
     is_change_set_affect_mem_table, is_property_change_set, load_raft_truncated_state,
-    load_region_state, rlog, Applier, ApplyContext, CustomRaftLog, PeerTag, RaftApplyState,
-    RaftState, RegionIdVer, TERM_KEY,
+    load_region_state, rlog, Applier, ApplyContext, ApplyLogError, CustomRaftLog, PeerTag,
+    RaftApplyState, RaftState, RegionIdVer, TERM_KEY,
 };
 
 #[derive(Clone)]
@@ -104,6 +104,20 @@ impl BlackList {
     pub fn add_keyspaces(&mut self, keyspace_ids: Vec<u32>) {
         self.keyspace_ids.extend(keyspace_ids);
     }
+}
+
+fn defer_encryption_recover(
+    tag: impl std::fmt::Display,
+    index: u64,
+    err: EncryptionKeyError,
+) -> kvengine::Result<()> {
+    warn!(
+        "[CMEK] {} defer startup recover at encrypted raft cmd {}; live apply will retry until key resolution succeeds",
+        tag,
+        index;
+        "err" => %err,
+    );
+    Ok(())
 }
 
 impl RecoverHandler {
@@ -239,8 +253,23 @@ impl RecoverHandler {
                 );
                 kvengine::Error::ErrOpen(err_msg)
             })?;
+        if entries.is_empty() {
+            return Ok(());
+        }
 
-        let snap = shard.new_snap_access();
+        let snap = match shard.try_new_snap_access() {
+            Ok(snap) => snap,
+            Err(kvengine::Error::EncryptionKeyUnavailable(err)) => {
+                warn!(
+                    "[CMEK] {} defer startup recover before building snapshot at raft index {}; live apply will retry until key resolution succeeds",
+                    tag,
+                    low_idx;
+                    "err" => %err,
+                );
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
         let encryption_key = snap.get_encryption_key();
         let mut applier = Applier::new_for_recover(self.store_id, region_meta, snap, apply_state);
 
@@ -250,7 +279,12 @@ impl RecoverHandler {
             }
             ctx.exec_log_index = e.get_index();
             ctx.exec_log_term = e.get_term();
-            let req = applier.parse_cmd(e);
+            let req = match applier.parse_cmd(e) {
+                Ok(req) => req,
+                Err(err) => {
+                    return defer_encryption_recover(tag, ctx.exec_log_index, err);
+                }
+            };
             if req.get_header().get_region_epoch().version != shard.ver {
                 continue;
             }
@@ -290,11 +324,24 @@ impl RecoverHandler {
                     None
                 };
                 if cs.as_ref().map_or(true, is_change_set_affect_mem_table) {
-                    if let Err(err) =
-                        applier.exec_custom_log(ctx, TraceContext::default(), &custom, cs)
-                    {
-                        // Only duplicated pre-split may fail, we can ignore this error.
-                        warn!("{} failed to execute custom log {:?}", tag, err);
+                    match applier.exec_custom_log_may_pause(
+                        ctx,
+                        TraceContext::default(),
+                        &custom,
+                        cs,
+                    ) {
+                        Ok(_) => {}
+                        Err(ApplyLogError::EncryptionPause(_)) => {
+                            warn!(
+                                "[CMEK] {} defer startup recover at custom raft log {}; live apply will retry until key resolution succeeds",
+                                tag, ctx.exec_log_index,
+                            );
+                            return Ok(());
+                        }
+                        Err(ApplyLogError::Error(err)) => {
+                            // Only duplicated pre-split may fail, we can ignore this error.
+                            warn!("{} failed to execute custom log {:?}", tag, err);
+                        }
                     }
                 }
             }
@@ -553,7 +600,7 @@ pub fn apply_custom_log_in_recover(
     let applied_index_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
     let apply_state = RaftApplyState::new(applied_index, applied_index_term);
 
-    let snap = shard.new_snap_access();
+    let snap = shard.try_new_snap_access()?;
     let mut applier = Applier::new_for_recover(store_id, region_meta, snap, apply_state);
     ctx.exec_log_index = applied_index + 1;
     ctx.exec_log_term = applied_index_term;

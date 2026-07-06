@@ -172,6 +172,11 @@ lazy_static! {
         "The number of regions that enable apply unpersisted raft log."
     ).unwrap();
 
+    pub static ref ENCRYPTION_APPLY_PAUSED_PEERS: IntGauge = register_int_gauge!(
+        "tikv_rfstore_encryption_apply_paused_peers",
+        "Current number of peers paused because an encrypted raft entry cannot be decrypted."
+    ).unwrap();
+
     pub static ref INGEST_TRIGGER_COMPACTION_COUNTER: IntCounter = register_int_counter!(
         "tikv_ingest_trigger_compaction_total",
         "Counter for how many times ingest triggered a new major compaction due to L0 overlap"
