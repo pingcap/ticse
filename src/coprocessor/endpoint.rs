@@ -135,7 +135,8 @@ pub struct CpuThrottleMetricsContext {
 pub(crate) async fn run_with_cpu_token_check<T, F>(
     future: F,
     semaphore: Option<&Semaphore>,
-    cpu_token_handle: Option<Arc<CpuTokenHandle>>,
+    runtime_check_handle: Option<Arc<CpuTokenHandle>>,
+    observe_cpu: bool,
     resource_debug: bool,
     keyspace_id: u32,
     region_id: u64,
@@ -143,7 +144,7 @@ pub(crate) async fn run_with_cpu_token_check<T, F>(
 where
     F: Future<Output = T>,
 {
-    let runtime_token_config = cpu_token_handle
+    let runtime_token_config = runtime_check_handle
         .as_ref()
         .and_then(|h| h.get_runtime_config().map(|cfg| (h.clone(), cfg)));
 
@@ -193,10 +194,18 @@ where
                 ));
             }
         }
+    } else if observe_cpu {
+        if let Some(semaphore) = &semaphore {
+            CpuObserveFuture::new(limit_concurrency(future, semaphore, LIGHT_TASK_THRESHOLD)).await
+        } else {
+            CpuObserveFuture::new(future).await
+        }
     } else if let Some(semaphore) = &semaphore {
-        CpuObserveFuture::new(limit_concurrency(future, semaphore, LIGHT_TASK_THRESHOLD)).await
+        let result = limit_concurrency(future, semaphore, LIGHT_TASK_THRESHOLD).await;
+        (Duration::ZERO, result)
     } else {
-        CpuObserveFuture::new(future).await
+        let result = future.await;
+        (Duration::ZERO, result)
     };
 
     Ok((cpu_time, result))
@@ -1365,6 +1374,7 @@ impl<E: Engine> Endpoint<E> {
             handle_request_future,
             semaphore.as_deref(),
             runtime_check_handle,
+            cpu_token_handle.is_some(),
             resource_debug,
             keyspace_id,
             region_id,
