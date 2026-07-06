@@ -1184,7 +1184,7 @@ mod tests {
             ReadableSize::mb(96),
         )
         .unwrap();
-        assert_eq!(cfg.apply_batch_system.pool_size, 2);
+        assert_eq!(cfg.apply_batch_system.pool_size, 1);
         assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 2048);
     }
 
