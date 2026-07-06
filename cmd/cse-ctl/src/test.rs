@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashSet,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -10,8 +11,15 @@ use std::{
 };
 
 use clap::{Args, Subcommand};
-use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
-use tikv_util::{error, info, warn};
+use engine_traits::GetObjectOptions;
+use futures::io::Cursor;
+use kvengine::dfs::{
+    DFSConfig, Dfs, KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_REQUEST_COUNTER_VEC, S3Fs,
+    UploadOptions, new_dfs_from_config,
+};
+use rand::{RngCore, thread_rng};
+use sha2::{Digest, Sha256};
+use tikv_util::{config::ReadableSize, error, info, warn};
 
 #[derive(Args)]
 pub struct TestArgs {
@@ -23,6 +31,7 @@ pub struct TestArgs {
 enum TestCommands {
     BurnCpus(BurnCpusArgs),
     S3Permission(S3PermissionArgs),
+    UploadRandomFile(UploadRandomFileArgs),
 }
 
 #[derive(Args)]
@@ -49,11 +58,97 @@ pub struct S3PermissionArgs {
     pub read_only: bool,
 }
 
+#[derive(Args)]
+pub struct UploadRandomFileArgs {
+    /// The path of the config file.
+    #[clap(long)]
+    pub config: Option<PathBuf>,
+
+    /// The random file size.
+    #[clap(long)]
+    pub size: ReadableSize,
+
+    /// Multipart upload concurrency.
+    #[clap(long = "upload.concurrency", default_value_t = 8)]
+    pub upload_concurrency: usize,
+
+    /// Multipart upload part size.
+    #[clap(long = "upload.multipart-size", default_value = "256MiB")]
+    pub upload_part_size: ReadableSize,
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct S3Config {
     pub dfs: DFSConfig,
+}
+
+const DFS_REQUEST_TYPES: &[&str] = &[
+    "get",
+    "put",
+    "delete",
+    "list",
+    "head",
+    "copy",
+    "get_tagging",
+    "create_multipart_upload",
+    "upload_part",
+    "complete_multipart_upload",
+    "abort_multipart_upload",
+];
+
+const DFS_FILE_TYPES: &[&str] = &["sst", "txn", "schema", "col", "blob", "vec", "unknown"];
+
+struct DfsRequestCountSnapshot {
+    counts: Vec<(&'static str, u64)>,
+}
+
+impl DfsRequestCountSnapshot {
+    fn new() -> Self {
+        KVENGINE_DFS_REQUEST_COUNTER.flush();
+        let counts = DFS_REQUEST_TYPES
+            .iter()
+            .map(|request_type| (*request_type, dfs_request_count(request_type)))
+            .collect();
+        Self { counts }
+    }
+
+    fn diff(&self) -> Vec<(&'static str, u64)> {
+        let current = Self::new();
+        self.counts
+            .iter()
+            .zip(current.counts)
+            .map(|((request_type, old_count), (_, new_count))| {
+                (*request_type, new_count.saturating_sub(*old_count))
+            })
+            .collect()
+    }
+}
+
+struct AwsRequestCountLogger {
+    start: DfsRequestCountSnapshot,
+}
+
+impl AwsRequestCountLogger {
+    fn new() -> Self {
+        Self {
+            start: DfsRequestCountSnapshot::new(),
+        }
+    }
+}
+
+impl Drop for AwsRequestCountLogger {
+    fn drop(&mut self) {
+        let counts = self
+            .start
+            .diff()
+            .into_iter()
+            .map(|(request_type, count)| format!("{} {}", request_type, count))
+            .collect::<Vec<_>>()
+            .join(", ");
+        info!("AWS request counts: {}", counts);
+    }
 }
 
 pub fn execute_test(args: TestArgs) {
@@ -64,7 +159,134 @@ pub fn execute_test(args: TestArgs) {
         TestCommands::S3Permission(args) => {
             execute_s3_read_write(args);
         }
+        TestCommands::UploadRandomFile(args) => {
+            execute_upload_random_file(args);
+        }
     }
+}
+
+fn load_s3_config(path: Option<&Path>) -> Option<S3Config> {
+    let mut config = S3Config::default();
+    if let Some(path) = path {
+        if !path.exists() {
+            error!("config file not found: {}", path.display());
+            return None;
+        }
+        let data = match std::fs::read(path) {
+            Ok(data) => data,
+            Err(err) => {
+                error!("failed to read config file {}: {:?}", path.display(), err);
+                return None;
+            }
+        };
+        config = match toml::from_slice(&data) {
+            Ok(config) => config,
+            Err(err) => {
+                error!("failed to parse config file {}: {:?}", path.display(), err);
+                return None;
+            }
+        };
+    }
+    config.dfs.override_from_env();
+    Some(config)
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    hex::encode(Sha256::digest(data))
+}
+
+fn dfs_request_count(request_type: &str) -> u64 {
+    DFS_FILE_TYPES
+        .iter()
+        .map(|file_type| {
+            KVENGINE_DFS_REQUEST_COUNTER_VEC
+                .get_metric_with_label_values(&[request_type, file_type])
+                .map(|counter| counter.get())
+                .unwrap_or(0)
+        })
+        .sum()
+}
+
+fn execute_upload_random_file(args: UploadRandomFileArgs) {
+    let Some(config) = load_s3_config(args.config.as_deref()) else {
+        return;
+    };
+    let Ok(size) = usize::try_from(args.size.0) else {
+        error!("size {} does not fit in usize", args.size.0);
+        return;
+    };
+    if args.upload_concurrency == 0 {
+        error!("upload.concurrency must be positive");
+        return;
+    }
+    if args.upload_part_size.0 == 0 {
+        error!("upload.multipart-size must be positive");
+        return;
+    }
+    let Ok(part_size) = usize::try_from(args.upload_part_size.0) else {
+        error!(
+            "upload.multipart-size {} does not fit in usize",
+            args.upload_part_size.0
+        );
+        return;
+    };
+
+    let mut data = vec![0; size];
+    thread_rng().fill_bytes(&mut data);
+    let expected_hash = sha256_hex(&data);
+    let data = bytes::Bytes::from(data);
+    let dfs = new_dfs_from_config(config.dfs);
+    let _request_count_logger = AwsRequestCountLogger::new();
+    let key = format!(
+        "{}/cse-ctl/test/random-upload-{}.bin",
+        dfs.get_prefix(),
+        expected_hash
+    );
+    info!(
+        "generated random file: key {}, size {}, sha256 {}",
+        key, args.size.0, expected_hash
+    );
+
+    let runtime = dfs.get_runtime();
+    let upload_options = UploadOptions::default()
+        .with_upload_concurrency(args.upload_concurrency)
+        .with_part_size(part_size);
+    let upload_reader = Box::new(Cursor::new(data.clone()));
+    if let Err(err) = runtime.block_on(dfs.upload(key.clone(), upload_reader, upload_options)) {
+        error!("failed to upload random file {}: {:?}", key, err);
+        return;
+    }
+    info!("uploaded random file: {}", key);
+
+    let read_data = match runtime.block_on(dfs.get_object(
+        key.clone(),
+        key.clone(),
+        GetObjectOptions::default(),
+    )) {
+        Ok(data) => data,
+        Err(err) => {
+            error!("failed to read random file {}: {:?}", key, err);
+            return;
+        }
+    };
+    let actual_hash = sha256_hex(&read_data);
+    if read_data.len() != size || actual_hash != expected_hash {
+        error!(
+            "random file verification failed: key {}, expected size {}, actual size {}, expected sha256 {}, actual sha256 {}",
+            key,
+            size,
+            read_data.len(),
+            expected_hash,
+            actual_hash
+        );
+        return;
+    }
+    info!(
+        "verified random file: key {}, size {}, sha256 {}",
+        key,
+        read_data.len(),
+        actual_hash
+    );
 }
 
 fn execute_s3_read_write(args: S3PermissionArgs) {

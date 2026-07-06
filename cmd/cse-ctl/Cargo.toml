@@ -42,6 +42,7 @@ native_br = { workspace = true }
 pd_client = { workspace = true }
 protobuf = { workspace = true }
 raft-proto = { workspace = true }
+rand = { workspace = true }
 rfengine = { workspace = true }
 rfenginepb = { workspace = true }
 rfstore = { workspace = true }
@@ -50,6 +51,7 @@ security = { workspace = true }
 serde = { workspace = true }
 serde_derive = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.10"
 slog = { workspace = true }
 slog-global = { workspace = true }
 slog-term = { workspace = true }
