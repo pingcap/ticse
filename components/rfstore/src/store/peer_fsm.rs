@@ -3787,9 +3787,9 @@ fn lock_infos_to_key_errors(lock_infos: Vec<kvrpcpb::LockInfo>) -> Vec<kvrpcpb::
 #[cfg(test)]
 mod tests {
     use kvengine::table::fts::new_tracked_index_meta;
-    use kvenginepb::fts::{FtsFieldLayout, TableIndexId};
+    use kvenginepb::fts::FtsFieldLayout;
 
-    use super::{tracked_fts_indexes_from_shard_meta, tracked_fts_indexes_from_snapshot};
+    use super::{tracked_fts_indexes_from_shard_meta};
 
     #[test]
     fn test_tracked_fts_indexes_from_shard_meta_preserves_explicit_meta() {
