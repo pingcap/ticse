@@ -58,7 +58,7 @@ impl RescheduleChecker {
     #[inline(always)]
     async fn check_reschedule(&mut self, force_check: bool) {
         self.prev_key_count += 1;
-        if (force_check || self.prev_key_count % CHECK_KEYS == 0)
+        if (force_check || self.prev_key_count.is_multiple_of(CHECK_KEYS))
             && self.prev_start.saturating_elapsed() > MAX_TIME_SLICE
         {
             if tokio::runtime::Handle::try_current().is_ok() {
@@ -285,6 +285,10 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
     pub fn collect_scanned_rows_per_range(&mut self, dest: &mut Vec<usize>) {
         dest.append(&mut self.scanned_rows_per_range);
         self.scanned_rows_per_range.push(0);
+    }
+
+    pub fn peek_scanned_bytes_sum(&self) -> usize {
+        self.storage.scanned_bytes()
     }
 
     /// Returns scanned range since last call.
@@ -563,6 +567,39 @@ mod tests {
         scanner.collect_scanned_rows_per_range(&mut scanned_rows_per_range);
         assert_eq!(scanned_rows_per_range, vec![0]);
         scanned_rows_per_range.clear();
+    }
+
+    #[test]
+    fn test_scanned_bytes() {
+        let storage = create_storage();
+        let ranges: Vec<Range> = vec![
+            IntervalRange::from(("foo", "foo_3a")).into(),
+            PointRange::from("bar_2").into(),
+            PointRange::from("bar_3").into(),
+        ];
+        let mut scanner = RangesScanner::<_, ApiV1>::new(RangesScannerOptions {
+            storage,
+            ranges,
+            scan_backward_in_range: false,
+            is_key_only: false,
+        });
+
+        assert_eq!(scanner.peek_scanned_bytes_sum(), 0);
+
+        assert_eq!(&block_on(scanner.next()).unwrap().unwrap().key(), b"foo");
+        assert_eq!(scanner.peek_scanned_bytes_sum(), 4);
+
+        assert_eq!(&block_on(scanner.next()).unwrap().unwrap().key(), b"foo_2");
+        assert_eq!(scanner.peek_scanned_bytes_sum(), 10);
+
+        assert_eq!(&block_on(scanner.next()).unwrap().unwrap().key(), b"foo_3");
+        assert_eq!(scanner.peek_scanned_bytes_sum(), 16);
+
+        assert_eq!(&block_on(scanner.next()).unwrap().unwrap().key(), b"bar_2");
+        assert_eq!(scanner.peek_scanned_bytes_sum(), 22);
+
+        assert_eq!(block_on(scanner.next()).unwrap(), None);
+        assert_eq!(scanner.peek_scanned_bytes_sum(), 22);
     }
 
     #[test]

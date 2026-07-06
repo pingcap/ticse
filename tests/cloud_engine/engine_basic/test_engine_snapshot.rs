@@ -1,8 +1,7 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::assert_matches::assert_matches;
-
 use kvproto::{kvrpcpb, kvrpcpb::KeyRange, metapb, pdpb::CheckPolicy};
+use matches::assert_matches;
 use pd_client::{BucketMeta, PdClient};
 use rfstore::store::RegionSnapshot;
 use test_cloud_server::{ServerCluster, alloc_node_id_vec};

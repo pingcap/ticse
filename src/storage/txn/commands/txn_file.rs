@@ -1138,6 +1138,7 @@ impl TxnFileCommand {
                 deadline: resolve_lock.deadline,
                 txn_status: resolve_lock.txn_status,
                 scan_key: None,
+                is_background: resolve_lock.is_background,
             };
             return Ok(ProcessResult::NextCommand {
                 cmd: Command::ResolveLockReadPhase(next_cmd),
@@ -1414,32 +1415,32 @@ impl TxnFilePessimisticActionChecker {
             .reader
             .seek_write_with_raw_key(&self.current_raw_key, TimeStamp::max())
             .await?;
-        if let Some((commit_ts, _write)) = write.as_ref()
-            && *commit_ts >= self.start_ts
-        {
-            // The invariants of pessimistic locks are:
-            //   1. lock's for_update_ts >= key's latest commit_ts
-            //   2. lock's for_update_ts >= txn's start_ts
-            //   3. If the data is changed after acquiring the pessimistic lock, key's new
-            // commit_ts > lock's for_update_ts
-            //
-            // So, if the key's latest commit_ts is still less than or equal to lock's
-            // for_update_ts, the data is not changed. However, we can't get lock's
-            // for_update_ts in current implementation (txn's for_update_ts is updated for
-            // each DML), we can only use txn's start_ts to check -- If the key's
-            // commit_ts is less than txn's start_ts, it's less than
-            // lock's for_update_ts too.
-            warn!(
-                "prewrite failed (pessimistic lock not found)";
-                "start_ts" => self.start_ts,
-                "commit_ts" => *commit_ts,
-                "key" => ?self.current_raw_key
-            );
-            return Err(ErrorInner::PessimisticLockNotFound {
-                start_ts: self.start_ts,
-                key: self.current_raw_key.clone(),
+        if let Some((commit_ts, _write)) = write.as_ref() {
+            if *commit_ts >= self.start_ts {
+                // The invariants of pessimistic locks are:
+                //   1. lock's for_update_ts >= key's latest commit_ts
+                //   2. lock's for_update_ts >= txn's start_ts
+                //   3. If the data is changed after acquiring the pessimistic lock, key's new
+                // commit_ts > lock's for_update_ts
+                //
+                // So, if the key's latest commit_ts is still less than or equal to lock's
+                // for_update_ts, the data is not changed. However, we can't get lock's
+                // for_update_ts in current implementation (txn's for_update_ts is updated for
+                // each DML), we can only use txn's start_ts to check -- If the key's
+                // commit_ts is less than txn's start_ts, it's less than
+                // lock's for_update_ts too.
+                warn!(
+                    "prewrite failed (pessimistic lock not found)";
+                    "start_ts" => self.start_ts,
+                    "commit_ts" => *commit_ts,
+                    "key" => ?self.current_raw_key
+                );
+                return Err(ErrorInner::PessimisticLockNotFound {
+                    start_ts: self.start_ts,
+                    key: self.current_raw_key.clone(),
+                }
+                .into());
             }
-            .into());
         }
         Ok(())
     }
@@ -1666,7 +1667,7 @@ mod tests {
 
     use bytes::Bytes;
     use kvengine::{
-        GLOBAL_SHARD_END_KEY, TXN_FILE_REF, WriteBatch,
+        EncryptionState, GLOBAL_SHARD_END_KEY, TXN_FILE_REF, WriteBatch,
         dfs::{self, FileType},
         table::{
             InnerKey, TXN_FILE_FORMAT_V2, TxnChunkBuilder,
@@ -1736,7 +1737,7 @@ mod tests {
             .unwrap();
         engine
             .get_txn_chunk_manager()
-            .prepare(chunk_id, None)
+            .prepare(chunk_id, EncryptionState::Disabled)
             .unwrap();
         chunk_id
     }

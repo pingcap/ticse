@@ -57,7 +57,6 @@ fs2 = { workspace = true }
 fslock = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
-hexhex = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }
 hyper-rustls = { workspace = true }
@@ -107,7 +106,6 @@ tidb_query_common = { workspace = true }
 tidb_query_datatype = { workspace = true }
 tikv_alloc = { workspace = true }
 tikv_util = { workspace = true }
-time = { workspace = true }
 tipb = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -115,6 +113,7 @@ tracker = { workspace = true }
 txn_types = { workspace = true }
 url = { workspace = true }
 usearch = { workspace = true }
+volcengine = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 # xorf = { version = "0.8", features = ["serde"] }
 xorf = { workspace = true }

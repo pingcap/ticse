@@ -54,6 +54,8 @@ pub mod kv;
 pub mod lock_manager;
 pub(crate) mod metrics;
 pub use metrics::SCHED_WRITE_FLOW_GAUGE;
+#[cfg(feature = "testexport")]
+pub use metrics::TXN_FILE_LOCK_REJECT_IN_NORMAL_PATH_COUNTER;
 pub mod mvcc;
 pub mod txn;
 
@@ -71,7 +73,7 @@ use std::{
     },
 };
 
-use api_version::{ApiV1, ApiV2, KeyMode, KvFormat};
+use api_version::{ApiV1, ApiV2, KeyMode, KvFormat, api_v2::DEFAULT_KEYSPACE_ID};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE, CfName, DATA_CFS};
@@ -621,6 +623,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let mut engine = self.engine.clone();
         let read_pool = self.read_pool.clone();
         let task_id = thread_rng().next_u64();
+        let keyspace_id = ctx.get_keyspace_id();
         async move {
             with_tls_tracker(|tracker| {
                 record_network_in_bytes(tracker.metrics.grpc_req_size);
@@ -751,6 +754,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     .spawn_handle(
                         task(Some(stage_scheduled_ts)).in_resource_metering_tag(resource_tag),
                         priority,
+                        keyspace_id,
                         task_id,
                     )
                     .map_err(|_| Error::from(ErrorInner::SchedTooBusy))
@@ -766,6 +770,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     tls_merge_read_stats(read_stats);
                 },
                 CommandPri::Normal,
+                // This is a background TLS stats flush, not work for any
+                // specific request keyspace.
+                DEFAULT_KEYSPACE_ID,
                 thread_rng().next_u64(),
             );
         }
@@ -787,6 +794,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         const CMD: CommandKind = CommandKind::batch_get_command;
         // all requests in a batch have the same region, epoch, term, replica_read
         let priority = requests[0].get_context().get_priority();
+        let keyspace_id = requests[0].get_context().get_keyspace_id();
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
 
@@ -938,6 +946,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             }
             .in_resource_metering_tag(resource_tag),
             priority,
+            keyspace_id,
             thread_rng().next_u64(),
         );
         async move {
@@ -968,6 +977,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let stage_begin_ts = Instant::now();
         const CMD: CommandKind = CommandKind::batch_get;
         let priority = ctx.get_priority();
+        let keyspace_id = ctx.get_keyspace_id();
         let priority_tag = get_priority_tag(priority);
         let key_ranges = keys
             .iter()
@@ -1150,6 +1160,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             }
             .in_resource_metering_tag(resource_tag),
             priority,
+            keyspace_id,
             thread_rng().next_u64(),
         );
 
@@ -1193,6 +1204,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
         const CMD: CommandKind = CommandKind::scan;
         let priority = ctx.get_priority();
+        let keyspace_id = ctx.get_keyspace_id();
         let priority_tag = get_priority_tag(priority);
         let resource_tag = self.resource_tag_factory.new_tag_with_key_ranges(
             &ctx,
@@ -1387,6 +1399,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             }
             .in_resource_metering_tag(resource_tag),
             priority,
+            keyspace_id,
             thread_rng().next_u64(),
         );
 
@@ -1434,7 +1447,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let concurrency_manager = self.concurrency_manager.clone();
         // Do not allow replica read for scan_lock.
         ctx.set_replica_read(false);
-
+        let keyspace_id = ctx.get_keyspace_id();
         let res = self.read_pool.spawn_handle(
             async move {
                 if let Some(start_key) = &start_key {
@@ -1512,8 +1525,16 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         snapshot.get_kvengine_snap().unwrap().clone(),
                         !ctx.get_not_fill_cache(),
                     );
+                    let in_memory_lock_ctx = snapshot.ext().get_txn_ext().cloned().map(|txn_ext| {
+                        mvcc::InMemoryLockContext {
+                            txn_ext,
+                            term: snapshot.ext().get_term().map_or(0, |term| term.get()),
+                            version: ctx.get_region_epoch().get_version(),
+                        }
+                    });
                     let result = reader
                         .scan_locks(
+                            in_memory_lock_ctx,
                             start_key.as_ref(),
                             end_key.as_ref(),
                             |lock| lock.ts <= max_ts,
@@ -1577,6 +1598,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             }
             .in_resource_metering_tag(resource_tag),
             priority,
+            keyspace_id,
             thread_rng().next_u64(),
         );
         async move {
@@ -1596,13 +1618,22 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             AcquirePessimisticLock, AcquirePessimisticLockResumed, Prewrite, PrewritePessimistic,
         };
 
-        let cmd: Command = cmd.into();
+        let mut cmd: Command = cmd.into();
         if recovery::check_request_rejected(cmd.ctx().keyspace_id) {
             callback(Err(box_err!("rejected in recovery mode")));
             return Ok(());
         }
 
         match &cmd {
+            Command::ResolveLockAsync(_)
+                if self.sched.get_async_resolve_lock_batch_interval().is_zero() =>
+            {
+                // Apply the async resolve-lock switch before recording command
+                // metrics. When the batch interval is zero, async region-level
+                // resolve falls back to the normal resolve-lock path, and the
+                // command counter should report the fallback command kind.
+                cmd = self.sched.apply_async_resolve_lock_config(cmd);
+            }
             Command::Prewrite(Prewrite { mutations, .. }) => {
                 let keys = mutations.iter().map(|m| m.key().as_encoded());
                 Self::check_api_version(
@@ -1716,6 +1747,8 @@ pub struct DynamicConfigs {
     pub pipelined_pessimistic_lock: Arc<AtomicBool>,
     pub in_memory_pessimistic_lock: Arc<AtomicBool>,
     pub wake_up_delay_duration_ms: Arc<AtomicU64>,
+    pub in_memory_peer_size_limit: Arc<AtomicU64>,
+    pub in_memory_instance_size_limit: Arc<AtomicU64>,
 }
 
 fn get_priority_tag(priority: CommandPri) -> CommandPriority {
@@ -1816,6 +1849,8 @@ pub struct TestStorageBuilder<E: Engine, L: LockManager, F: KvFormat> {
     pipelined_pessimistic_lock: Arc<AtomicBool>,
     in_memory_pessimistic_lock: Arc<AtomicBool>,
     wake_up_delay_duration_ms: Arc<AtomicU64>,
+    in_memory_peer_size_limit: Arc<AtomicU64>,
+    in_memory_instance_size_limit: Arc<AtomicU64>,
     lock_mgr: L,
     resource_tag_factory: ResourceTagFactory,
     _phantom: PhantomData<F>,
@@ -1953,6 +1988,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
             in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
             // Make it very large to avoid tests being affected by the delayed-waking-up behavior.
             wake_up_delay_duration_ms: Arc::new(AtomicU64::new(100000)),
+            in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
+            in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
             lock_mgr,
             resource_tag_factory: ResourceTagFactory::new_for_test(),
             _phantom: PhantomData,
@@ -2019,6 +2056,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
                 pipelined_pessimistic_lock: self.pipelined_pessimistic_lock,
                 in_memory_pessimistic_lock: self.in_memory_pessimistic_lock,
                 wake_up_delay_duration_ms: self.wake_up_delay_duration_ms,
+                in_memory_peer_size_limit: self.in_memory_peer_size_limit,
+                in_memory_instance_size_limit: self.in_memory_instance_size_limit,
             },
             Arc::new(FlowController::NoLimit),
             DummyReporter,
@@ -2051,6 +2090,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
                 pipelined_pessimistic_lock: self.pipelined_pessimistic_lock,
                 in_memory_pessimistic_lock: self.in_memory_pessimistic_lock,
                 wake_up_delay_duration_ms: self.wake_up_delay_duration_ms,
+                in_memory_peer_size_limit: self.in_memory_peer_size_limit,
+                in_memory_instance_size_limit: self.in_memory_instance_size_limit,
             },
             Arc::new(FlowController::NoLimit),
             DummyReporter,
@@ -4389,7 +4430,12 @@ mod tests {
                 );
                 storage
                     .sched_txn_command(
-                        commands::ResolveLockReadPhase::new(txn_status, None, Context::default()),
+                        commands::ResolveLockReadPhase::new(
+                            txn_status,
+                            None,
+                            false,
+                            Context::default(),
+                        ),
                         expect_ok_callback(tx.clone(), 0),
                     )
                     .unwrap();
@@ -6354,7 +6400,7 @@ mod tests {
         let h_committed = lock_blocked(&committed_keys, 76, 75, 76);
         storage
             .sched_txn_command(
-                commands::ResolveLockReadPhase::new(txn_status, None, Context::default()),
+                commands::ResolveLockReadPhase::new(txn_status, None, false, Context::default()),
                 expect_ok_callback(tx.clone(), 0),
             )
             .unwrap();
@@ -6378,7 +6424,7 @@ mod tests {
             .unwrap();
         rx.recv().unwrap();
 
-        let mut h = lock_blocked(&[key.clone()], 105, start_ts.into_inner(), 0);
+        let mut h = lock_blocked(std::slice::from_ref(&key), 105, start_ts.into_inner(), 0);
 
         // Not expire
         storage
@@ -7178,6 +7224,7 @@ mod tests {
                         ),
                     ],
                     Default::default(),
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),
@@ -7220,6 +7267,7 @@ mod tests {
                         ),
                     ],
                     Default::default(),
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),
@@ -7264,6 +7312,7 @@ mod tests {
                         ),
                     ],
                     Default::default(),
+                    false,
                     Context::default(),
                 ),
                 expect_fail_callback(tx, 6, |e| match e {
@@ -8104,6 +8153,7 @@ mod tests {
                         .into_iter()
                         .collect(),
                     None,
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),

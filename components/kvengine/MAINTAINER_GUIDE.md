@@ -484,6 +484,9 @@ Each SSTable contains:
 - Index blocks for data and old data.
 - BinaryFuse8 filter for key existence checks.
 - Properties and footer with offsets and magic number.
+- `entries` and `tombs` properties describe only latest-version data-block
+  entries; old-version data is accounted separately through `old_entries` and
+  old data block bytes.
 
 Why:
 
@@ -716,7 +719,7 @@ Fallback behavior:
 
 Why:
 
-- Remote compaction reduces compute pressure on TiKV nodes;
+- Remote compaction reduces compute pressure on CSE nodes;
 - ChangeSet boundary keeps metadata deterministic even when work is remote.
 
 ## 16. Row-Store Compaction Details
@@ -748,15 +751,25 @@ Why:
 - Can be triggered manually via property.
 - Used for aggressive GC and reclaiming dead versions.
 
-### 16.4 Tombstone-Based GC
+### 16.4 GC Major Compaction Triggers
 
-- Compaction triggers when tombstone ratio or count exceeds thresholds.
-- Tombstone stats are derived from WRITE_CF level 2+.
-- Safe point determines the cutoff for removal.
+- Major compaction may trigger from tombstones or old-version data.
+- Both trigger families use WRITE_CF level 2+ stats and require L2+ `max_ts`
+  to be at or below the GC safe point.
+- rfstore skips automatic GC compaction when kvengine available disk space is
+  below 5% of capacity, because compaction can create replacement local files
+  before local file GC removes obsolete ones.
+- Tombstone GC uses tombstone count and tombstone ratio thresholds.
+- Old-version-data GC uses compressed old data block bytes from the SST footer.
+  It requires both `kvengine.compaction-old-data-size` and
+  `kvengine.compaction-old-data-ratio` to pass.
+- `kvengine.compaction-old-data-size = 0B` disables the old-data trigger.
 
 Why:
 
-- Tombstone ratio is a better signal for compaction than size alone.
+- Tombstone ratio captures delete-heavy garbage;
+- Old-version data bytes capture MVCC history that no longer has tombstones
+  but still needs a major compaction to reclaim space.
 
 ### 16.5 Trim And Truncate Operations
 
@@ -783,6 +796,22 @@ Why:
 - Each pack is a compressed batch of values.
 - Special columns exist for handle and MVCC version.
 - Metadata section maps tables and columns to pack offsets.
+- Table metadata can carry pack-level MVCC flags for delete markers and
+  repeated handles. Readers must ignore missing or malformed flags and fall
+  back to the normal handle/version path.
+- Pack clean read is only valid for L2 scans that do not need merge, do not
+  project handle/version, and fully cover clean packs with a visible table/file
+  max version.
+- Pack clean read must materialize segments lazily and release each drained
+  pack segment immediately. Prebuilding the whole scan range can retain one
+  pack buffer per segment and inflate request RSS for large scans.
+- Pack clean read reuses one clean reader and one bounded MVCC reader across
+  segments, rebinding them as the scan moves across packs/files instead of
+  constructing a fresh segment reader every time.
+- Dummy handle/version buffers used by clean read are internal row-count
+  placeholders. They must never be passed into MVCC filtering or returned for
+  projected handle/version columns. Callers that use internal block handles for
+  scan progress must disable pack clean read.
 
 Why:
 
@@ -1085,6 +1114,23 @@ Why:
   `kvengine.ia.remote-read-max-throughput` and
   `kvengine.ia.local-write-max-throughput`. Each cap is per TiKV process,
   defaults to `500MiB/s`, and can be set to `0` for unlimited throughput.
+  The shared limiter refill period is configured at startup through
+  `kvengine.ia.io-rate-limiter-refill-period`; it defaults to `100ms` and
+  is not online configurable.
+  Set it to `10ms` to keep the old hard-coded burst window.
+- Storage-class transitions have a separate per-process limiter under
+  `kvengine.ia`: `ia-to-standard-transition-max-regions` bounds concurrent
+  regions, and `ia-to-standard-transition-wait-timeout` is a stuck-region guard
+  for each admitted region. Normal completion is reported back to the rfstore
+  schema worker by the apply side after the storage-class change set is applied.
+  IA to Standard materialization additionally uses
+  `ia-to-standard-transition-max-throughput` to cap remote full-file reads.
+  Region admission is owned by the single-threaded rfstore schema worker;
+  kvengine stores the dynamic cap and applies the file-level remote-read
+  limiter. The remote-read limiter is charged at file granularity using DFS file
+  size before the full-file read starts. If the size lookup fails, the
+  transition falls back to unbounded loading for that file instead of failing the
+  whole reload.
 - Stores a local "meta file" for quick access to table metadata.
 
 Why:
@@ -1123,7 +1169,8 @@ Why:
 
 ### 24.3 File Caches
 
-- BlockCache caches data blocks for SST and L0 tables.
+- BlockCache caches data blocks, index blocks, and BinaryFuse8 filters for SST
+  and L0 tables.
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.
@@ -1165,12 +1212,21 @@ Why:
 - IA has separate remote-read and local-write throughput limiters under `ia`.
   Use those when the goal is to protect online traffic by slowing IA without
   slowing non-IA DFS materialization.
+- IA to Standard transition reads use an extra file-level limiter before DFS
+  load memory is acquired, so throttling does not hold DFS load memory while
+  sleeping.
+- The transition limiter returns a remote-read charge. Commit the charge only
+  after the remote load succeeds; dropping an uncommitted charge refunds the
+  consumed limiter bytes.
 - Currently only S3 backend is supported.
 
 ### 25.3 Low Space Threshold
 
 - Engine tracks available space and can reject operations
   when below the threshold.
+- Engine also exposes `is_critical_low_space()` for the fixed 5% guard used by
+  automatic GC compaction; it reads capacity from `tikv_util::sys::disk` and
+  uses the engine's latest available-space snapshot.
 
 ## 26. Observability And Debug Aids
 

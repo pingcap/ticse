@@ -13,6 +13,7 @@ use health_controller::HealthController;
 use kvproto::{raft_cmdpb::*, raft_serverpb::RaftMessage};
 use raftstore::coprocessor::CoprocessorHost;
 use resource_control::{ResourceController, TransferLeaderLimiter};
+use resource_metering::CollectorRegHandle;
 use rfstore::{
     Error as RaftError, RaftRouter, Result,
     router::RaftStoreRouter,
@@ -183,6 +184,7 @@ impl Simulator for NodeCluster {
             cm,
             resource_controller,
             HealthController::default(),
+            CollectorRegHandle::new_for_test(),
         )?;
         assert!(node_id == 0 || node_id == node.id());
 

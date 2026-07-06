@@ -4,9 +4,7 @@
 #![cfg_attr(test, feature(test))]
 #![feature(thread_id_value)]
 #![feature(box_patterns)]
-#![feature(vec_into_raw_parts)]
 #![feature(alloc_error_hook)]
-#![feature(let_chains)]
 #[cfg(test)]
 extern crate test;
 
@@ -54,6 +52,7 @@ pub mod backoff;
 pub mod callback;
 pub mod deadline;
 pub mod errors;
+pub mod fairness;
 pub mod http;
 pub mod keybuilder;
 pub mod logger;

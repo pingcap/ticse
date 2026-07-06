@@ -5,6 +5,7 @@ use std::{cmp, collections::HashMap, iter::Iterator};
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, Bytes};
+use cloud_encryption::encryption_state_from_meta_bytes;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use slog_global::info;
@@ -306,6 +307,30 @@ impl Engine {
                     data = shard.get_data();
                     mem_tbl = data.get_writable_mem_table();
                 }
+                ENCRYPTION_META_KEY => {
+                    if v.is_empty() {
+                        // NOTE: In the normal raft ChangeSet flow, empty encryption meta should
+                        // be rejected at preprocess stage
+                        warn!(
+                            "{} kvengine::write: empty encryption meta bytes, clear current encryption key",
+                            shard.tag()
+                        );
+                        self.encryption_key_manager
+                            .deregister_current_key_for_shard(shard.id);
+                        continue;
+                    } else {
+                        let key_state = encryption_state_from_meta_bytes(
+                            self.encryption_key_manager.clone(),
+                            v.chunk(),
+                            Some(shard.range.keyspace_id),
+                        );
+                        shard.set_encryption_state(key_state.clone());
+                        let _ = self
+                            .encryption_key_manager
+                            .register_current_encryption_state_for_shard(shard.id, &key_state);
+                    }
+                    shard.properties.set(k.as_str(), v.chunk());
+                }
                 _ => {
                     shard.properties.set(k.as_str(), v.chunk());
                 }
@@ -350,11 +375,11 @@ impl Engine {
         let txn_file_ref = txn_file_refs.take_txn_file_refs().pop().unwrap();
         let old_data = shard.get_data();
         let mut lock_txn_files = old_data.lock_txn_files.clone();
-        let encryption_key = shard.get_encryption_key();
+        let encryption_state = shard.get_encryption_state();
 
         let txn_file = wb.take_prepared_txn_file().unwrap_or_else(|| {
             self.txn_chunk_mgr
-                .load_txn_file_from_ref(shard.id, shard.ver, &txn_file_ref, true, encryption_key)
+                .load_txn_file_from_ref(shard.id, shard.ver, &txn_file_ref, true, encryption_state)
                 .unwrap()
         });
 

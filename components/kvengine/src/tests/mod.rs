@@ -7,12 +7,13 @@ mod test_gc_lock_extra_cf;
 mod test_ia_auto_file;
 mod test_ia_file;
 mod test_storage_class;
+mod test_tombstone_triggered_compaction;
 mod test_txn_file;
 
 use std::{collections::HashMap, iter::Iterator, rc::Rc, sync::Arc, thread, time::Duration, vec};
 
 use bytes::{Buf, Bytes};
-use cloud_encryption::{EncryptionKey, MasterKey};
+use cloud_encryption::{EncryptionKey, EncryptionState, MasterKey};
 use dashmap::DashMap;
 use rand::prelude::*;
 use rstest::rstest;
@@ -286,8 +287,6 @@ fn test_new_shard_version_keeps_store_usage_stats() {
     let new_stats = engine.collect_store_usage_stats();
     assert_eq!(new_stats.mem_tables_size, old_stats.mem_tables_size);
     assert_eq!(new_stats.total_data_size, old_stats.total_data_size);
-    assert_eq!(new_stats.in_mem_index_size, old_stats.in_mem_index_size);
-    assert_eq!(new_stats.in_mem_filter_size, old_stats.in_mem_filter_size);
     assert_eq!(new_stats.ia, old_stats.ia);
     assert_eq!(new_stats.cf_level_sizes, old_stats.cf_level_sizes);
 }
@@ -320,8 +319,6 @@ fn test_collect_store_usage_stats_matches_full_stats() {
             let engine_stats = engine.get_engine_stats(all_shard_stats);
             store_usage_stats.mem_tables_size == engine_stats.mem_tables_size
                 && store_usage_stats.total_data_size == engine_stats.total_data_size
-                && store_usage_stats.in_mem_index_size == engine_stats.in_mem_index_size
-                && store_usage_stats.in_mem_filter_size == engine_stats.in_mem_filter_size
                 && store_usage_stats.ia == engine_stats.ia
                 && (0..NUM_CFS).all(|cf| {
                     store_usage_stats.cf_level_sizes[cf][..CF_LEVELS[cf]]
@@ -435,6 +432,7 @@ fn test_lost_tombstone_issue() {
         cf: 0,
         score: 2.0,
         level: 1,
+        file_gc: false,
     };
     let mut guard = shard.compaction_priority.write().unwrap();
     *guard = Some(pri);
@@ -946,7 +944,7 @@ fn test_lock_cf_repeatable_read() {
             3000,
             [false, false, false],
         );
-        let l0_tbl3 = L0Table::new(l0_file3, BlockCache::None, false, None)
+        let l0_tbl3 = L0Table::new(l0_file3, BlockCache::None, false, EncryptionState::Disabled)
             .unwrap()
             .unwrap();
         let l0_file4 = new_l0table_file(
@@ -957,7 +955,7 @@ fn test_lock_cf_repeatable_read() {
             4000,
             [false, true, false],
         );
-        let l0_tbl4 = L0Table::new(l0_file4, BlockCache::None, false, None)
+        let l0_tbl4 = L0Table::new(l0_file4, BlockCache::None, false, EncryptionState::Disabled)
             .unwrap()
             .unwrap();
 
@@ -995,7 +993,10 @@ fn test_lock_cf_repeatable_read() {
             vec![],
         );
         wb.set_property(TXN_FILE_REF, &txn_file_refs);
-        engine.txn_chunk_mgr.prepare(chunk_id, None).unwrap();
+        engine
+            .txn_chunk_mgr
+            .prepare(chunk_id, EncryptionState::Disabled)
+            .unwrap();
         write_data(wb, &applier_tx)
     } + base_ver;
 
@@ -1204,7 +1205,7 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
                 ([0, start, 0], [0, end, 0])
             };
             let l0_file = new_l0table_file(&engine, id, begins, ends, id, [false, false, false]);
-            let l0_tbl = L0Table::new(l0_file, BlockCache::None, false, None)
+            let l0_tbl = L0Table::new(l0_file, BlockCache::None, false, EncryptionState::Disabled)
                 .unwrap()
                 .unwrap();
             l0_tables.push(l0_tbl);
@@ -1384,7 +1385,7 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
                 ([0, start, 0], [0, end, 0])
             };
             let l0_file = new_l0table_file(&engine, id, begins, ends, id, [false, false, false]);
-            let l0_tbl = L0Table::new(l0_file, BlockCache::None, false, None)
+            let l0_tbl = L0Table::new(l0_file, BlockCache::None, false, EncryptionState::Disabled)
                 .unwrap()
                 .unwrap();
             l0_tables.push(l0_tbl);
@@ -1494,12 +1495,19 @@ fn test_l0table_write_cf_only() {
         [false, false, false],
     );
 
-    let l0table = L0Table::new(file.clone(), BlockCache::None, false, None).unwrap();
+    let l0table = L0Table::new(
+        file.clone(),
+        BlockCache::None,
+        false,
+        EncryptionState::Disabled,
+    )
+    .unwrap();
     assert!(l0table.is_some());
 
     // l0table would be none when `write_cf_only` is true and WRITE_CF is empty.
     // See https://github.com/tidbcloud/cloud-storage-engine/issues/1026.
-    let l0table_write_cf_only = L0Table::new(file, BlockCache::None, true, None).unwrap();
+    let l0table_write_cf_only =
+        L0Table::new(file, BlockCache::None, true, EncryptionState::Disabled).unwrap();
     assert!(l0table_write_cf_only.is_none());
 }
 
@@ -1622,7 +1630,7 @@ where
         .await
         .unwrap();
     let file = InMemFile::new(id, data).await;
-    SsTable::new(Arc::new(file), BlockCache::None, None).unwrap()
+    SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap()
 }
 
 #[maybe_async::both]
@@ -1806,8 +1814,10 @@ async fn check_get(
                     );
                 }
                 assert_eq!(item.get_value(), key.repeat(cf + 2).as_bytes());
-                if cf != 1 && check_version.is_some() {
-                    assert_eq!(item.version, check_version.unwrap());
+                if cf != 1 {
+                    if let Some(check_version) = check_version {
+                        assert_eq!(item.version, check_version);
+                    }
                 }
             } else if exist {
                 let shard_stats = shard.get_stats();

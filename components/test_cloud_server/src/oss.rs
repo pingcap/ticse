@@ -225,8 +225,7 @@ impl ObjectStorageService {
         }
 
         let now = self.as_if_date.lock().unwrap().unwrap_or_else(Utc::now);
-        let expire = chrono::Duration::from_std(expire_dur)
-            .unwrap_or_else(|_| chrono::Duration::max_value());
+        let expire = chrono::Duration::from_std(expire_dur).unwrap_or(chrono::Duration::MAX);
 
         let mut removed = 0usize;
         let mut stack = vec![root];
@@ -992,7 +991,7 @@ pub fn prepare_builtin_dfs(prefix: &str) -> (TempDir, ObjectStorageService, DFSC
 
 #[cfg(test)]
 mod tests {
-    use std::{assert_matches::assert_matches, os::unix::fs::FileExt};
+    use std::os::unix::fs::FileExt;
 
     use bytes::Bytes;
     use chrono::TimeZone;
@@ -1001,6 +1000,7 @@ mod tests {
         dfs,
         dfs::{DFSConnOptions, Dfs, FileType, Options, S3Fs, new_dfs_from_config},
     };
+    use matches::assert_matches;
     use rand::prelude::*;
     use tikv_util::time::Instant;
 

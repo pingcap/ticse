@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::NaiveDateTime;
+use chrono::{DateTime, Utc};
 use collections::{HashMap, HashMapExt, HashSet};
 use kvengine::dfs::Dfs;
 use kvproto::metapb;
@@ -198,10 +198,10 @@ pub(crate) struct WalTargetFetcherHandle {
 
 impl WalTargetFetcherHandle {
     pub(crate) async fn wait(self) {
-        if let Err(err) = self.join_handle.await
-            && err.is_panic()
-        {
-            panic!("WalTargetFetcher panic: {err:?}");
+        if let Err(err) = self.join_handle.await {
+            if err.is_panic() {
+                panic!("WalTargetFetcher panic: {err:?}");
+            }
         }
     }
 }
@@ -549,7 +549,9 @@ impl WalTargetFetcher {
     ) -> Result<(IncrementalBackupFile, rfenginepb::ClusterBackupMeta)> {
         let timestamp_ms =
             last_target_ts.physical() as i64 + self.config.min_target_time_span.as_millis() as i64;
-        let start_datetime = NaiveDateTime::from_timestamp_millis(timestamp_ms).unwrap();
+        let start_datetime = DateTime::<Utc>::from_timestamp_millis(timestamp_ms)
+            .unwrap()
+            .naive_utc();
 
         let max_backup_ts = TimeStamp::compose(
             last_target_ts.physical() + self.config.max_target_time_span.as_millis(),

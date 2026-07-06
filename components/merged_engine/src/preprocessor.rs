@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use bytes::Buf;
-use cloud_encryption::{EncryptionKey, MasterKey};
-use kvengine::{GLOBAL_SHARD_END_KEY, ShardMeta, ShardTag, encryption_key_from_shard_properties};
+use cloud_encryption::{EncryptionState, MasterKey};
+use kvengine::{GLOBAL_SHARD_END_KEY, ShardMeta, ShardTag, encryption_state_from_shard_properties};
 use kvproto::{metapb, raft_cmdpb::RaftCmdRequest, raft_serverpb::MergeState};
 use raft_proto::eraftpb::{Entry, HardState};
 use rfengine::{RfEngine, WriteBatch};
@@ -32,7 +32,7 @@ pub(crate) struct Preprocessor {
     pending_merge_state: Option<MergeState>,
     want_rollback_merge_peers: collections::HashSet<u64>,
     learner_skip_idx: u64,
-    encryption_key: Option<EncryptionKey>,
+    encryption_state: EncryptionState,
 }
 
 impl Preprocessor {
@@ -43,10 +43,11 @@ impl Preprocessor {
         master_key: &MasterKey,
         encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
     ) -> Self {
-        let encryption_key = encryption_key_from_shard_properties(
+        let encryption_state = encryption_state_from_shard_properties(
             &shard_meta.get_properties_pb(),
             encryption_key_manager,
             master_key,
+            Some(shard_meta.range.keyspace_id),
         );
         let mut region = metapb::Region::default();
         region.set_id(shard_meta.id);
@@ -96,7 +97,7 @@ impl Preprocessor {
             pending_merge_state: merge_state,
             want_rollback_merge_peers: collections::HashSet::default(),
             learner_skip_idx: raft_index,
-            encryption_key,
+            encryption_state,
         }
     }
 
@@ -147,7 +148,7 @@ impl Preprocessor {
             pending_merge_state: &mut self.pending_merge_state,
             want_rollback_merge_peers: &mut self.want_rollback_merge_peers,
             learner_skip_idx: &mut self.learner_skip_idx,
-            encryption_key: &mut self.encryption_key,
+            encryption_state: &mut self.encryption_state,
         }
     }
 
@@ -232,26 +233,26 @@ impl Preprocessor {
                     get_affect_memtable_for_recover_entry(entry, peer_tag, base_version, shard_ver);
                 progress.persist_progress.update(log_index, affect_memtable);
 
-                if let Some(cmd) = cmd
-                    && cmd.has_custom_request()
-                {
-                    let custom_req = cmd.get_custom_request();
-                    if !rlog::is_txn_file_ref(custom_req.get_data()) {
-                        continue;
-                    }
-                    if let Err(err) =
-                        preprocessor_ref.preprocess_txn_file_ref(ctx, entry, custom_req)
-                    {
-                        warn!(
-                            "{} Preprocessor.recover: preprocess txn file ref failed", tag;
-                            "log_idx" => entry.index,
-                            "err" => ?err,
-                        );
-                        if !matches!(err, RfStoreError::EpochNotMatch(..)) {
-                            return Err(box_err!(err));
+                if let Some(cmd) = cmd {
+                    if cmd.has_custom_request() {
+                        let custom_req = cmd.get_custom_request();
+                        if !rlog::is_txn_file_ref(custom_req.get_data()) {
+                            continue;
                         }
-                    } else {
-                        txn_file_log_idxes.push(entry.index);
+                        if let Err(err) =
+                            preprocessor_ref.preprocess_txn_file_ref(ctx, entry, custom_req)
+                        {
+                            warn!(
+                                "{} Preprocessor.recover: preprocess txn file ref failed", tag;
+                                "log_idx" => entry.index,
+                                "err" => ?err,
+                            );
+                            if !matches!(err, RfStoreError::EpochNotMatch(..)) {
+                                return Err(box_err!(err));
+                            }
+                        } else {
+                            txn_file_log_idxes.push(entry.index);
+                        }
                     }
                 }
             }

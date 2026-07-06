@@ -126,6 +126,16 @@
 ## Max running tasks of each worker, reject if exceeded.
 # max-tasks-per-worker = 2000
 
+[readpool.unified.keyspace-fairness]
+## Whether to enable keyspace fairness scheduling in the unified read pool.
+# enabled = false
+
+## Virtual time charged before polling a task.
+# slice-precharge-us = 0
+
+## Whether to use wall time instead of CPU time to calculate virtual time.
+# use-wall-time = false
+
 [readpool.storage]
 ## Whether to use the unified read pool to handle storage requests.
 # use-unified-pool = true
@@ -278,6 +288,12 @@
 ## latency jittering when apply duration is not stable.
 # enable-async-apply-prewrite = false
 
+## Interval to batch async region-level resolve-lock requests.
+##
+## Set it to 0 to disable the async resolve-lock path. Requests marked with `is_async` will use the
+## ordinary region-level resolve path instead.
+# scheduler-async-resolve-lock-batch-interval = "500ms"
+
 ## Maximum number of live txn-file locks allowed in a region.
 ## New txn-file prewrites that would create a new region lock above this limit return `ServerIsBusy`.
 ## Set to 0 to reject all new txn-file prewrites while still allowing cleanup commands for
@@ -390,6 +406,10 @@
 ## Set to 0 to disable retry.
 ## Default is -1, meaning isize::MAX times.
 # retry-max-count = -1
+
+## Emit storage-size metrics with `keyspace_name` instead of `keyspace_id`.
+## Startup-only; set to true only for Premium deployments.
+# report-store-size-with-keyspace-name = false
 
 [raftstore]
 ## Whether to enable Raft prevote.
@@ -1316,6 +1336,19 @@
 ## Hot update supported.
 # keyspace-cpu-quotas = ""
 
+## Uniform per-tenant CPU cap ratio for Essential mode.
+## 0 disables the mode. When > 0, unknown keyspaces auto-create per-tenant
+## buckets with the same cap, calculated from node logical CPU cores.
+## Requires enforce-global-limit = true and disables per-keyspace quotas,
+## PD service_limit, burst, fair allocation, dynamic adjustment, and the
+## low-priority DAG global bucket.
+## Hot update supported.
+# tenant-max-cpu-ratio = 0.0
+
+## Idle TTL for auto-created tenant-cap buckets.
+## Hot update supported.
+# tenant-cap-idle-ttl = "10m"
+
 ## Enable periodic fetching of keyspace service_limit from PD.
 # enable-pd-service-limit = true
 
@@ -1499,7 +1532,7 @@
 ## Enable in-memory pessimistic lock, only effect when processing perssimistic transactions.
 ## Enabling this will improve performance, but slightly increase the transaction failure rate.
 ## It only takes effect when `pessimistic-txn.pipelined` is also set to true.
-# in-memory = true
+# in-memory = false
 
 [gc]
 ## The number of keys to GC in one batch.

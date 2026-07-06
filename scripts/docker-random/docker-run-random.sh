@@ -15,28 +15,37 @@ LOG_PATH=""
 PATH_SUFFIX=""
 TESTNAME="all"
 TIDB_VERSION="v8.5.3"
+PD_VERSION="v8.5.0"
 TIKV_VERSION=""
+TICDC_VERSION="v8.5"
 REBUILD_IMAGE=1
 declare -a RUN_ARGS
 RUN_ARGS=()
 KEEP_TMP_ON_ERROR=0
 MEMORY_PROFILE=0
 
+print_help_option() {
+	printf '  %-*s %s\n' 50 "$1" "$2"
+}
+
 show_help() {
 	echo "Usage: $0 [OPTIONS]"
 	echo "OPTIONS:"
-	echo "  --help                                 Display this message"
-	echo "  --tmp-path     <temporary path>        Set the path for temporary data generated during testing"
-	echo "  --log-path     <log path>              Set the path for logs"
-	echo "  --path-with-suffix                     Add git commit and timestamp to the path as suffix"
-	echo "  --test         <all/with_tidb/upgrade> Set the name of test case to run"
-	echo "  --tidb-version <v6.6.0/v7.1.0/...>     Set the version of TiDB for \"with_tidb\" test"
-	echo "  --tikv-version <git_hash>              Set the version of old TiKV for \"upgrade\" test"
-	echo "  --no-rebuild-image                     Do NOT rebuild the testing Docker image"
-	echo "  --keep-tmp-on-error                    Keep temporary data on error for debugging"
-	echo "  --memory-profile                       Enable memory profiling"
-	echo "  --serverless   <0/1>                   Set FOR_SERVERLESS for random tests (default: 1)"
-	echo "  --test-duration 600                    Set the duration of test in seconds"
+	print_help_option "--help" "Display this message"
+	print_help_option "--tmp-path <temporary path>" "Set the path for temporary data generated during testing"
+	print_help_option "--log-path <log path>" "Set the path for logs"
+	print_help_option "--path-with-suffix" "Add git commit and timestamp to the path as suffix"
+	print_help_option "--test <all/with_tidb/upgrade/replication/cdc>" "Set the name of test case to run"
+	print_help_option "--tidb-version <v8.5.3/...>" "Set the TiDB version for with_tidb/replication/upgrade image build"
+	print_help_option "--pd-version <v8.5.0/...>" "Set the PD version for with_tidb/replication/upgrade image build"
+	print_help_option "--tikv-version <git_hash>" "Set the version of old TiKV for \"upgrade\" test"
+	print_help_option "--ticdc-version <v8.5/...>" "Set the TiCDC version for cdc image build"
+	print_help_option "--no-rebuild-image" "Do NOT rebuild the testing Docker image"
+	print_help_option "--keep-tmp-on-error" "Keep temporary data on error for debugging"
+	print_help_option "--memory-profile" "Enable memory profiling"
+	print_help_option "--serverless <0/1>" "Set FOR_SERVERLESS for random tests (default: 1)"
+	print_help_option "--test-duration 600" "Set the duration of test in seconds"
+	print_help_option "--cdc-keyspace-count <N>" "Set CDC keyspace count (default: 2)"
 }
 
 PWD=$(pwd)
@@ -70,8 +79,16 @@ while [[ $# -gt 0 ]]; do
 		TIDB_VERSION="$2"
 		shift
 		;;
+	--pd-version)
+		PD_VERSION="$2"
+		shift
+		;;
 	--tikv-version)
 		TIKV_VERSION="$2"
+		shift
+		;;
+	--ticdc-version)
+		TICDC_VERSION="$2"
 		shift
 		;;
 	--no-rebuild-image)
@@ -178,6 +195,13 @@ while [[ $# -gt 0 ]]; do
 		RUN_ARGS+=("--rep-lazy-load-shards-ratio" "$2")
 		shift
 		;;
+	--rep-cdc-newarch)
+		RUN_ARGS+=("--rep-cdc-newarch")
+		;;
+	--cdc-keyspace-count)
+		RUN_ARGS+=("--cdc-keyspace-count" "$2")
+		shift
+		;;
 	--help)
 		show_help
 		exit 0
@@ -194,53 +218,65 @@ if [ "$MEMORY_PROFILE" -eq 1 ] && [ "$KEEP_TMP_ON_ERROR" -ne 1 ]; then
 	echo "WARNING: --keep-tmp-on-error is not enabled. The profile dumps will be removed after each test."
 fi
 
-BUILD_IMAGE_ARGS=""
+declare -a BUILD_IMAGE_ARGS
+BUILD_IMAGE_ARGS=()
 if [ "$REBUILD_IMAGE" -eq 1 ]; then
-	BUILD_IMAGE_ARGS+=" --pull --no-cache"
+	BUILD_IMAGE_ARGS+=(--pull --no-cache)
 fi
 
 IMAGE="amazonlinux:2023.5.20241001.1"
-if [[ "$TESTNAME" =~ ^with_tidb|replication$ ]]; then
-	docker build $BUILD_IMAGE_ARGS -t random-tidb --build-arg TIDB_VERSION="$TIDB_VERSION" - <Dockerfile.tidb
+if [[ "$TESTNAME" =~ ^(with_tidb|replication|cdc)$ ]]; then
+	declare -a TIDB_BUILD_ARGS
+	TIDB_BUILD_ARGS=(
+		--build-arg TIDB_VERSION="$TIDB_VERSION"
+		--build-arg PD_VERSION="$PD_VERSION"
+		--build-arg TICDC_VERSION="$TICDC_VERSION"
+	)
+	docker build "${BUILD_IMAGE_ARGS[@]}" -t random-tidb \
+		"${TIDB_BUILD_ARGS[@]}" \
+		- <Dockerfile.tidb
 	IMAGE="random-tidb"
 elif [ "$TESTNAME" = "upgrade" ]; then
 	if [ -z "$TIKV_VERSION" ]; then
 		echo "ERROR: --tikv-version is required for upgrade test"
 		exit 1
 	fi
-	docker build $BUILD_IMAGE_ARGS -t random-upgrade \
+	docker build "${BUILD_IMAGE_ARGS[@]}" -t random-upgrade \
 		--build-arg TIDB_VERSION="$TIDB_VERSION" \
+		--build-arg PD_VERSION="$PD_VERSION" \
 		--build-arg TIKV_VERSION="$TIKV_VERSION" \
 		- <Dockerfile.upgrade
 	IMAGE="random-upgrade"
 elif [ "$MEMORY_PROFILE" -eq 1 ]; then
 	# Parse profile dumps in an environment different with container for random test would fail to translate the addresses to symbols.
 	# So provide an image with tools.
-	docker build -t random-profile - <Dockerfile.profile
+	docker build "${BUILD_IMAGE_ARGS[@]}" -t random-profile - <Dockerfile.profile
 	IMAGE="random-profile"
 fi
 
-LOG_VOLUME=""
+declare -a LOG_VOLUME_ARGS
+LOG_VOLUME_ARGS=()
 if [ -n "$LOG_PATH" ]; then
 	ABSOLUTE_LOG_PATH=$(readlink -f "${LOG_PATH}${PATH_SUFFIX}")
-	LOG_VOLUME="-v ${ABSOLUTE_LOG_PATH}:/random-logs"
+	LOG_VOLUME_ARGS=(-v "${ABSOLUTE_LOG_PATH}:/random-logs")
 	RUN_ARGS+=("--log-path" "/random-logs")
 fi
 
 for ((i = 0; i < "$CONCURRENCY"; i++)); do
-	TMP_VOLUME=""
+	declare -a TMP_VOLUME_ARGS
+	TMP_VOLUME_ARGS=()
 	if [ -n "$TMP_PATH" ]; then
 		# Containers should use different $TMPDIR, otherwise they will conflict on TIKV_LOCK_FILES.
 		mkdir -p "${TMP_PATH}${PATH_SUFFIX}/${i}"
 		ABSOLUTE_TMP_PATH=$(readlink -f "${TMP_PATH}${PATH_SUFFIX}/$i")
-		TMP_VOLUME="-v $ABSOLUTE_TMP_PATH:/random-tmp"
+		TMP_VOLUME_ARGS=(-v "$ABSOLUTE_TMP_PATH:/random-tmp")
 	fi
 
 	docker run --name random-"$TESTNAME"-"$i" --cpus="$CPU" --memory="$MEMORY" \
 		-itd \
 		-v "$PWD":/random \
-		$TMP_VOLUME \
-		$LOG_VOLUME \
+		"${TMP_VOLUME_ARGS[@]}" \
+		"${LOG_VOLUME_ARGS[@]}" \
 		"$IMAGE" \
 		/bin/bash /random/run-random.sh "$i" "$TESTNAME" "${RUN_ARGS[@]}"
 done

@@ -36,6 +36,7 @@ pub use keyspace_cpu::register_keyspace_cpu_metric;
 pub(crate) mod metrics;
 pub mod readpool_impl;
 pub mod remote_dispatcher;
+mod runtime_budget;
 mod scan_limiter;
 mod statistics;
 mod tracker;
@@ -51,9 +52,11 @@ use kvproto::{coprocessor as coppb, kvrpcpb};
 use lazy_static::lazy_static;
 use rand::prelude::*;
 pub use remote_dispatcher::RemoteRequest;
+use resource_control::CpuTokenHandle;
 use tidb_query_common::execute_stats::ExecSummary;
+use tidb_query_executors::interface::CoprRuntimeBudgetRef;
 use tikv_alloc::{Id, MemoryTrace, MemoryTraceGuard, mem_trace};
-use tikv_util::{deadline::Deadline, time::Duration};
+use tikv_util::{deadline::Deadline, memory::HeapSize, time::Duration};
 use txn_types::TsSet;
 
 pub use self::{
@@ -92,6 +95,21 @@ pub trait RequestHandler: Send {
     /// Collects scan executor time in this request handler so far.
     fn collect_scan_summary(&mut self, _dest: &mut ExecSummary) {
         // Do nothing by default
+    }
+
+    /// Installs a runtime CPU budget for DAG batch-level enforcement.
+    ///
+    /// Returns true if the handler can enforce the budget.
+    fn set_copr_runtime_budget(&mut self, _budget: Option<CoprRuntimeBudgetRef>) -> bool {
+        false
+    }
+
+    /// Installs a one-shot hook for the CPU token allocated when a remote DAG
+    /// request falls back to local execution.
+    fn set_fallback_cpu_token_observer(
+        &mut self,
+        _observer: Box<dyn FnOnce(Arc<CpuTokenHandle>) + Send>,
+    ) {
     }
 
     /// Collects executor inputs for RUV2 billing.
@@ -172,6 +190,16 @@ pub struct ReqContextInner {
 
     /// pattern for lazy remote execution based on actual execution cost.
     pub lazy_remote_pattern: Option<String>,
+}
+
+impl HeapSize for ReqContext {
+    fn approximate_heap_size(&self) -> usize {
+        self.context.approximate_heap_size()
+            + self.ranges.approximate_heap_size()
+            + self.peer.as_ref().map_or(0, |p| p.len())
+            + self.lower_bound.approximate_heap_size()
+            + self.upper_bound.approximate_heap_size()
+    }
 }
 
 impl ReqContextInner {

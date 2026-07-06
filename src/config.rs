@@ -11,7 +11,7 @@ use std::{
     convert::TryFrom,
     error::Error,
     fs,
-    io::{Error as IoError, ErrorKind, Write},
+    io::{Error as IoError, Write},
     path::Path,
     str,
     sync::{Arc, RwLock},
@@ -1417,6 +1417,19 @@ impl Default for MetricConfig {
         }
     }
 }
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct FairnessConfig {
+    #[online_config(skip)]
+    pub enabled: bool,
+    pub slice_precharge_us: u64,
+    pub use_wall_time: bool,
+}
+
+const MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US: u64 = 1_000_000;
+
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -1431,6 +1444,8 @@ pub struct UnifiedReadPoolConfig {
     pub auto_adjust_pool_size: bool,
     // FIXME: Add more configs when they are effective in yatp
     pub use_tokio: bool,
+    #[online_config(submodule)]
+    pub keyspace_fairness: FairnessConfig,
 }
 
 impl UnifiedReadPoolConfig {
@@ -1463,7 +1478,17 @@ impl UnifiedReadPoolConfig {
         }
         // disable auto_adjust_pool_size when tokio is used.
         if self.use_tokio && self.auto_adjust_pool_size {
-            return Err("aauto_adjust_pool_size is not supported when tokio is used".into());
+            return Err("auto_adjust_pool_size is not supported when tokio is used".into());
+        }
+        if self.use_tokio && self.keyspace_fairness.enabled {
+            return Err("enable_keyspace_fairness is not supported when tokio is used".into());
+        }
+        if self.keyspace_fairness.slice_precharge_us > MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US {
+            return Err(format!(
+                "readpool.unified.keyspace-fairness.slice-precharge-us should be <= {}",
+                MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US
+            )
+            .into());
         }
         Ok(())
     }
@@ -1484,6 +1509,7 @@ impl Default for UnifiedReadPoolConfig {
             max_tasks_per_worker: DEFAULT_READPOOL_MAX_TASKS_PER_WORKER,
             auto_adjust_pool_size: false,
             use_tokio: true,
+            keyspace_fairness: FairnessConfig::default(),
         }
     }
 }
@@ -1501,6 +1527,7 @@ mod unified_read_pool_tests {
             max_tasks_per_worker: 2000,
             auto_adjust_pool_size: false,
             use_tokio: true,
+            keyspace_fairness: FairnessConfig::default(),
         };
         cfg.validate().unwrap();
         let cfg = UnifiedReadPoolConfig {
@@ -1543,6 +1570,44 @@ mod unified_read_pool_tests {
                 UNIFIED_READPOOL_MIN_CONCURRENCY,
                 SysQuota::cpu_cores_quota() as usize,
             ) + 1,
+            ..cfg
+        };
+        invalid_cfg.validate().unwrap_err();
+
+        let invalid_cfg = UnifiedReadPoolConfig {
+            use_tokio: true,
+            keyspace_fairness: FairnessConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            ..cfg
+        };
+        invalid_cfg.validate().unwrap_err();
+
+        let cfg = UnifiedReadPoolConfig {
+            use_tokio: false,
+            keyspace_fairness: FairnessConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            ..cfg
+        };
+        cfg.validate().unwrap();
+
+        let cfg = UnifiedReadPoolConfig {
+            keyspace_fairness: FairnessConfig {
+                slice_precharge_us: MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US,
+                ..cfg.keyspace_fairness
+            },
+            ..cfg
+        };
+        cfg.validate().unwrap();
+
+        let invalid_cfg = UnifiedReadPoolConfig {
+            keyspace_fairness: FairnessConfig {
+                slice_precharge_us: MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US + 1,
+                ..cfg.keyspace_fairness
+            },
             ..cfg
         };
         invalid_cfg.validate().unwrap_err();
@@ -1709,7 +1774,7 @@ macro_rules! readpool_config {
                 invalid_cfg.max_tasks_per_worker_high = 1;
                 assert!(invalid_cfg.validate().is_err());
                 invalid_cfg.max_tasks_per_worker_high = 100;
-                cfg.validate().unwrap();
+                invalid_cfg.validate().unwrap();
 
                 let mut invalid_cfg = cfg.clone();
                 invalid_cfg.max_tasks_per_worker_normal = 0;
@@ -1717,7 +1782,7 @@ macro_rules! readpool_config {
                 invalid_cfg.max_tasks_per_worker_normal = 1;
                 assert!(invalid_cfg.validate().is_err());
                 invalid_cfg.max_tasks_per_worker_normal = 100;
-                cfg.validate().unwrap();
+                invalid_cfg.validate().unwrap();
 
                 let mut invalid_cfg = cfg.clone();
                 invalid_cfg.max_tasks_per_worker_low = 0;
@@ -1725,7 +1790,7 @@ macro_rules! readpool_config {
                 invalid_cfg.max_tasks_per_worker_low = 1;
                 assert!(invalid_cfg.validate().is_err());
                 invalid_cfg.max_tasks_per_worker_low = 100;
-                cfg.validate().unwrap();
+                invalid_cfg.validate().unwrap();
 
                 let mut invalid_but_unified = cfg.clone();
                 invalid_but_unified.use_unified_pool = Some(true);
@@ -1823,9 +1888,7 @@ impl ReadPoolConfig {
     }
 
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
-        if self.is_unified_pool_enabled() {
-            self.unified.validate()?;
-        }
+        self.unified.validate()?;
         self.storage.validate()?;
         self.coprocessor.validate()?;
         Ok(())
@@ -1838,7 +1901,8 @@ mod readpool_tests {
 
     #[test]
     fn test_unified_disabled() {
-        // Allow invalid yatp config when yatp is not used.
+        // The cloud_server binary always builds the unified read pool, so the
+        // unified config must be valid even when legacy gates are disabled.
         let unified = UnifiedReadPoolConfig {
             min_thread_count: 0,
             max_thread_count: 0,
@@ -1846,6 +1910,7 @@ mod readpool_tests {
             max_tasks_per_worker: 0,
             auto_adjust_pool_size: false,
             use_tokio: true,
+            keyspace_fairness: FairnessConfig::default(),
         };
         unified.validate().unwrap_err();
         let storage = StorageReadPoolConfig {
@@ -1864,7 +1929,7 @@ mod readpool_tests {
             coprocessor,
         };
         assert!(!cfg.is_unified_pool_enabled());
-        cfg.validate().unwrap();
+        cfg.validate().unwrap_err();
 
         // Storage and coprocessor config must be valid when yatp is not used.
         let unified = UnifiedReadPoolConfig::default();
@@ -1886,6 +1951,33 @@ mod readpool_tests {
         };
         assert!(!invalid_cfg.is_unified_pool_enabled());
         invalid_cfg.validate().unwrap_err();
+    }
+
+    #[test]
+    fn test_keyspace_fairness_validated_when_unified_gate_is_disabled() {
+        let cfg = ReadPoolConfig {
+            unified: UnifiedReadPoolConfig {
+                use_tokio: false,
+                keyspace_fairness: FairnessConfig {
+                    enabled: true,
+                    slice_precharge_us: MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US + 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            storage: StorageReadPoolConfig {
+                use_unified_pool: Some(false),
+                ..Default::default()
+            },
+            coprocessor: CoprReadPoolConfig {
+                use_unified_pool: Some(false),
+                ..Default::default()
+            },
+        };
+
+        assert!(!cfg.is_unified_pool_enabled());
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("slice-precharge-us"));
     }
 
     #[test]
@@ -2750,6 +2842,14 @@ impl TikvConfig {
         self.log.validate()?;
         self.readpool.validate()?;
         self.storage.validate()?;
+        if self.readpool.unified.keyspace_fairness.enabled
+            && !self.storage.use_separated_scheduler_pool
+        {
+            return Err(
+                "keyspace fairness is not supported when scheduler pool is merged with read pool"
+                    .into(),
+            );
+        }
 
         if self.cfg_path.is_empty() {
             self.cfg_path = Path::new(&self.storage.data_dir)
@@ -3373,12 +3473,8 @@ impl TikvConfig {
         // BatchSystemConfig submodules
         cfg.apply_batch_system.pool_size = rfstore.apply_batch_system.pool_size;
         cfg.apply_batch_system.max_batch_size = rfstore.apply_batch_system.max_batch_size;
-        cfg.apply_batch_system.low_priority_pool_size =
-            rfstore.apply_batch_system.low_priority_pool_size;
         cfg.store_batch_system.pool_size = rfstore.store_batch_system.pool_size;
         cfg.store_batch_system.max_batch_size = rfstore.store_batch_system.max_batch_size;
-        cfg.store_batch_system.low_priority_pool_size =
-            rfstore.store_batch_system.low_priority_pool_size;
         cfg
     }
 }
@@ -3465,13 +3561,10 @@ pub fn write_config<P: AsRef<Path>>(path: P, content: &[u8]) -> CfgResult<()> {
     let tmp_cfg_path = match path.as_ref().parent() {
         Some(p) => p.join(TMP_CONFIG_FILE),
         None => {
-            return Err(Box::new(IoError::new(
-                ErrorKind::Other,
-                format!(
-                    "failed to get parent path of config file: {}",
-                    path.as_ref().display()
-                ),
-            )));
+            return Err(Box::new(IoError::other(format!(
+                "failed to get parent path of config file: {}",
+                path.as_ref().display()
+            ))));
         }
     };
     {
@@ -3640,35 +3733,32 @@ fn to_toml_encode(change: HashMap<String, String>) -> CfgResult<HashMap<String, 
     fn helper(mut fields: Vec<String>, typed: &ConfigChange) -> CfgResult<bool> {
         if let Some(field) = fields.pop() {
             match typed.get(&field) {
-                None | Some(ConfigValue::Skip) => Err(Box::new(IoError::new(
-                    ErrorKind::Other,
-                    format!("failed to get field: {}", field),
-                ))),
+                None | Some(ConfigValue::Skip) => Err(Box::new(IoError::other(format!(
+                    "failed to get field: {}",
+                    field
+                )))),
                 Some(ConfigValue::Module(m)) => helper(fields, m),
                 Some(c) => {
                     if !fields.is_empty() {
-                        return Err(Box::new(IoError::new(
-                            ErrorKind::Other,
-                            format!("unexpect fields: {:?}", fields),
-                        )));
+                        return Err(Box::new(IoError::other(format!(
+                            "unexpect fields: {:?}",
+                            fields
+                        ))));
                     }
                     match c {
                         ConfigValue::Duration(_)
                         | ConfigValue::Size(_)
                         | ConfigValue::String(_) => Ok(true),
-                        ConfigValue::None => Err(Box::new(IoError::new(
-                            ErrorKind::Other,
-                            format!("unexpect none field: {:?}", c),
-                        ))),
+                        ConfigValue::None => Err(Box::new(IoError::other(format!(
+                            "unexpect none field: {:?}",
+                            c
+                        )))),
                         _ => Ok(false),
                     }
                 }
             }
         } else {
-            Err(Box::new(IoError::new(
-                ErrorKind::Other,
-                "failed to get field",
-            )))
+            Err(Box::new(IoError::other("failed to get field")))
         }
     }
     let mut dst = HashMap::new();
@@ -4403,6 +4493,14 @@ mod tests {
         assert_eq!(local_write_max_throughput, ReadableSize::mb(64));
 
         cfg_controller
+            .update_config("kvengine.ia.io-rate-limiter-refill-period", "0ms")
+            .unwrap_err();
+
+        cfg_controller
+            .update_config("kvengine.ia.io-rate-limiter-refill-period", "200ms")
+            .unwrap_err();
+
+        cfg_controller
             .update_config("kvengine.ia.mem-cap", "1GB")
             .unwrap_err();
     }
@@ -4629,6 +4727,45 @@ mod tests {
     }
 
     #[test]
+    fn test_change_coprocessor_endpoint_config() {
+        use crossbeam::channel;
+
+        pub struct TestConfigManager(channel::Sender<ConfigChange>);
+        impl ConfigManager for TestConfigManager {
+            fn dispatch(&mut self, change: ConfigChange) -> online_config::Result<()> {
+                self.0.send(change).unwrap();
+                Ok(())
+            }
+        }
+
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.validate().unwrap();
+        let cfg_controller = ConfigController::new(cfg.clone());
+        let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
+
+        let (cop_tx, cop_rx) = channel::unbounded();
+        let cop_manager = TestConfigManager(cop_tx);
+        cfg_controller.register(
+            Module::Server,
+            Box::new(ServerConfigManager::new(
+                version_tracker.clone(),
+                ResourceQuota::new(None),
+                Box::new(cop_manager),
+            )),
+        );
+
+        cfg_controller
+            .update_config("server.end-point-memory-quota", "32MB")
+            .unwrap();
+        let mut change = cop_rx.try_recv().unwrap();
+        let quota = change.remove("end_point_memory_quota").unwrap();
+        let cap: ReadableSize = quota.into();
+        assert_eq!(cap, ReadableSize::mb(32));
+        cfg.server.end_point_memory_quota = ReadableSize::mb(32);
+        assert_eq!(cfg_controller.get_current(), cfg);
+    }
+
+    #[test]
     fn test_compatible_adjust_validate_equal() {
         // After calling many time of `compatible_adjust` and `validate` should has
         // the same effect as calling `compatible_adjust` and `validate` one time
@@ -4735,6 +4872,33 @@ mod tests {
         cfg.storage.block_cache.capacity = Some(ReadableSize(system * 3 / 4));
         cfg.validate().unwrap();
         assert_eq!(cfg.memory_usage_limit.unwrap(), ReadableSize(system));
+    }
+
+    #[test]
+    fn test_keyspace_fairness_rejects_merged_scheduler_pool() {
+        let mut cfg = TikvConfig::default();
+        cfg.readpool.storage.use_unified_pool = Some(true);
+        cfg.readpool.coprocessor.use_unified_pool = Some(true);
+        cfg.readpool.unified.use_tokio = false;
+        cfg.readpool.unified.keyspace_fairness.enabled = true;
+        cfg.resource_control.enabled = false;
+
+        cfg.storage.use_separated_scheduler_pool = false;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("scheduler pool is merged with read pool"));
+
+        cfg.storage.use_separated_scheduler_pool = true;
+        cfg.validate().unwrap();
+
+        let mut legacy_gate_cfg = TikvConfig::default();
+        legacy_gate_cfg.readpool.storage.use_unified_pool = Some(false);
+        legacy_gate_cfg.readpool.coprocessor.use_unified_pool = Some(false);
+        legacy_gate_cfg.readpool.unified.use_tokio = false;
+        legacy_gate_cfg.readpool.unified.keyspace_fairness.enabled = true;
+        legacy_gate_cfg.resource_control.enabled = false;
+        legacy_gate_cfg.storage.use_separated_scheduler_pool = false;
+        let err = legacy_gate_cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("scheduler pool is merged with read pool"));
     }
 
     #[test]

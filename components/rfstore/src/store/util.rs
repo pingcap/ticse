@@ -14,7 +14,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionState};
 use futures::executor::block_on;
 use futures_util::compat::Future01CompatExt;
 use kvenginepb::EncryptionMeta;
@@ -235,16 +235,32 @@ pub fn parse_raft_cmd(
     encryption_key: Option<&EncryptionKey>,
     decryption_buf: &mut Vec<u8>,
 ) -> RaftCmdRequest {
+    let mut encryption_state = encryption_key.map_or(EncryptionState::Disabled, |key| {
+        EncryptionState::Ready(key.clone())
+    });
+    parse_raft_cmd_with_encryption_state(tag, entry, &mut encryption_state, decryption_buf)
+}
+
+pub fn parse_raft_cmd_with_encryption_state(
+    tag: PeerTag,
+    entry: &eraftpb::Entry,
+    encryption_state: &mut EncryptionState,
+    decryption_buf: &mut Vec<u8>,
+) -> RaftCmdRequest {
     let mut data = entry.get_data();
     let proposal_ctx = ProposalContext::from_bytes(entry.get_context());
     let index = entry.index;
     if proposal_ctx.contains(ProposalContext::ENCRYPTED) {
         let timer = tikv_util::time::Instant::now_coarse();
         let encryption_header = data.get_u32();
-        let encryption_key = encryption_key
-            .unwrap()
-            .switch_if_header_mismatch(encryption_header)
-            .unwrap();
+        let encryption_key = encryption_state
+            .switch_if_header_mismatch_and_cache(encryption_header)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "{} encryption key is not ready while decrypting raft entry {}: {}",
+                    tag, entry.index, err
+                )
+            });
         decryption_buf.truncate(0);
         encryption_key.decrypt(data, tag.id_ver.id(), entry.index as u32, decryption_buf);
         if !encryption_key.is_noop() {
@@ -630,7 +646,7 @@ mod tests {
                     loop {
                         // Busy work: incrementing a counter
                         counter = counter.wrapping_add(1);
-                        if counter % (1 << 20) == 0 {
+                        if counter.is_multiple_of(1 << 20) {
                             let us = sleep_micros.load(Relaxed);
                             std::thread::sleep(Duration::from_micros(us as u64));
                         }

@@ -39,7 +39,7 @@ use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
 use health_controller::HealthController;
 use kvengine::{
-    IoContext,
+    IoContext, KvEngineConfig,
     config_manager::KvEngineConfigManager,
     dfs::Dfs,
     ia::util::IaConfig,
@@ -54,15 +54,19 @@ use kvproto::{
 use memory_profile::{AUTO_DUMP_METRIC_COMPONENT_CLOUD_SERVER, spawn_auto_dump_observer};
 use overload_protector::{OverloadProtector, OverloadProtectorWorker};
 use pd_client::{
-    INVALID_ID, PdClient, RpcClient, keyspace::init_keyspace_manager,
-    metrics::STORE_SIZE_GAUGE_VEC, pd_control::PdControl,
+    INVALID_ID, PdClient, RpcClient,
+    keyspace::init_keyspace_manager,
+    metrics::{init_keyspace_size_metric, init_store_size_metric, store_size_gauge_vec},
+    pd_control::PdControl,
 };
 use prometheus::labels;
 use protobuf::Message;
+#[cfg(feature = "testexport")]
+use raftstore::store::TxnExt;
 use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost};
 use resource_control::{
     CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
-    TransferLeaderLimiter, TransferLeaderSubscriber,
+    TotalCpuSubscriber, TransferLeaderLimiter, TransferLeaderSubscriber,
 };
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 #[cfg(feature = "testexport")]
@@ -89,7 +93,7 @@ use tikv::{
     },
     storage::{
         SCHED_WRITE_FLOW_GAUGE,
-        config_manager::StorageConfigManger,
+        config_manager::StorageConfigManager,
         txn::flow_controller::{CLOUD_MIN_THROTTLE_SPEED, FlowController},
     },
     tikv_build_version,
@@ -211,6 +215,12 @@ struct Servers {
 impl TikvServer {
     pub fn mut_system(&mut self) -> &mut RaftBatchSystem {
         self.system.as_mut().unwrap()
+    }
+
+    /// Returns the TxnExt for the given region.
+    /// Used for testing in-memory pessimistic locks.
+    pub fn get_txn_ext(&self, region_id: u64) -> Option<std::sync::Arc<TxnExt>> {
+        self.raft_kv.as_ref()?.get_txn_ext(region_id)
     }
 }
 
@@ -436,10 +446,20 @@ impl TikvServer {
             })
             .unwrap();
 
-        init_keyspace_manager(pd_client.clone(), &config.pd);
+        // Lock in storage-size metric schemas before anything can emit them;
+        // pre-warm the keyspace cache only when emitting names.
+        let use_keyspace_name = config.pd.report_store_size_with_keyspace_name;
+        init_store_size_metric(use_keyspace_name);
+        init_keyspace_size_metric(use_keyspace_name);
+        let mut pd_config = config.pd.clone();
+        if use_keyspace_name {
+            pd_config.load_all_keyspaces_on_start = true;
+        }
+        init_keyspace_manager(pd_client.clone(), &pd_config);
         let mut to_stop: Vec<Box<dyn Stop>> = Vec::new();
         if config.resource_control.get_cpu_throttle_enabled()
-            && config.resource_control.cpu_throttle.enable_pd_service_limit
+            && (config.resource_control.cpu_throttle.enable_pd_service_limit
+                || config.resource_control.cpu_throttle.tenant_max_cpu_ratio > 0.0)
         {
             if let Some(read_limiter) = resource_controller.get_read_limiter() {
                 if let Some(manager) = read_limiter.get_cpu_throttle_manager() {
@@ -559,7 +579,7 @@ impl TikvServer {
                     "tikv-server",
                     labels! {"pod".to_owned() => pod_name.clone(), "container".to_owned() => "tikv".to_owned()},
                     &push_addr,
-                    vec![Box::new(STORE_SIZE_GAUGE_VEC.clone())
+                    vec![Box::new(store_size_gauge_vec().clone())
                         as Box<dyn prometheus::core::Collector>],
                     None,
                 );
@@ -751,12 +771,6 @@ impl TikvServer {
         );
         cfg_controller.register(tikv::config::Module::Log, Box::new(LogConfigManager));
         cfg_controller.register(tikv::config::Module::Memory, Box::new(MemoryConfigManager));
-        cfg_controller.register(
-            tikv::config::Module::Kvengine,
-            Box::new(KvEngineConfigManager::new(
-                self.raw_engines.kv.ia_ctx().clone(),
-            )),
-        );
 
         let lock_mgr = LockManager::new(&self.config.pessimistic_txn);
         cfg_controller.register(
@@ -883,7 +897,7 @@ impl TikvServer {
         let (reporter_notifier, data_sink_reg_handle, reporter_worker) =
             resource_metering::init_reporter(
                 self.config.resource_metering.clone(),
-                collector_reg_handle,
+                collector_reg_handle.clone(),
             );
         self.to_stop.push(reporter_worker);
         let (address_change_notifier, single_target_worker) = resource_metering::init_single_target(
@@ -934,6 +948,7 @@ impl TikvServer {
                 let (pool, runtime) = tikv::storage::txn::sched_pool::SchedPool::new_tokio(
                     raft_kv.clone(),
                     self.config.storage.scheduler_worker_pool_size,
+                    flow_reporter_for_scheduler,
                     self.pd_client.feature_gate().clone(),
                     "sched-tokio-pool",
                 );
@@ -977,7 +992,8 @@ impl TikvServer {
 
         cfg_controller.register(
             tikv::config::Module::Storage,
-            Box::new(StorageConfigManger::new(
+            Box::new(StorageConfigManager::new(
+                storage.get_engine(),
                 storage.get_concurrency_manager(),
                 self.io_rate_limiter.clone(),
                 storage.get_scheduler(),
@@ -1042,18 +1058,16 @@ impl TikvServer {
             self.security_mgr.clone(),
         );
         coprocessor::register_keyspace_cpu_metric();
-        copr.set_remote_url(
-            self.config.kvengine.remote_worker_addr.clone(),
-            self.config.kvengine.remote_coprocessor_addr.clone(),
-            self.config.kvengine.remote_coprocessor_min_blocks_size,
-            self.config.kvengine.remote_coprocessor_num_ranges,
-            self.config
-                .kvengine
-                .remote_coprocessor_min_process_duration
-                .0,
-        );
+        let kvengine_config: Arc<VersionTrack<KvEngineConfig>> =
+            Arc::new(VersionTrack::new(self.config.kvengine.clone()));
+        copr.set_remote_url(kvengine_config.clone());
         copr.set_resource_controller(self.resource_controller.clone());
         let copr_config_manager = copr.config_manager();
+        let kvengine_config_manager = Box::new(KvEngineConfigManager::new(
+            kvengine_config,
+            self.raw_engines.kv.ia_ctx().clone(),
+            self.raw_engines.kv.opts.clone(),
+        ));
 
         // Create server
         let server = Server::new(
@@ -1080,6 +1094,7 @@ impl TikvServer {
                 copr_config_manager,
             )),
         );
+        cfg_controller.register(tikv::config::Module::Kvengine, kvengine_config_manager);
 
         let import_path = self.store_path.join("import");
         let mut importer = SstImporter::new(
@@ -1124,6 +1139,7 @@ impl TikvServer {
             self.concurrency_manager.clone(),
             self.resource_controller.clone(),
             health_controller,
+            collector_reg_handle,
         )
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
 
@@ -1540,6 +1556,16 @@ impl TikvServer {
         kv_opts.compaction_request_version = conf.kvengine.compaction_request_version;
         kv_opts.compaction_tombs_ratio = conf.kvengine.compaction_tombs_ratio;
         kv_opts.compaction_tombs_count = conf.kvengine.compaction_tombs_count;
+        kv_opts.set_file_gc_compaction_ratio(conf.kvengine.file_gc_compaction_ratio);
+        kv_opts.set_file_gc_compaction_max_overlap_ratio(
+            conf.kvengine.file_gc_compaction_max_overlap_ratio,
+        );
+        kv_opts.set_compaction_old_data_ratio(conf.kvengine.compaction_old_data_ratio);
+        kv_opts.set_compaction_old_data_size(conf.kvengine.compaction_old_data_size.0);
+        kv_opts.set_file_gc_compaction_min_interval_ns(
+            conf.kvengine.file_gc_compaction_min_interval.0.as_nanos() as u64,
+        );
+        kv_opts.set_file_gc_compaction_allow_l3(conf.kvengine.file_gc_compaction_allow_l3);
         kv_opts.for_restore = for_restore;
 
         kv_opts.dfs_load_concurrency_per_request = conf.kvengine.dfs_load_concurrency_per_request;
@@ -1883,6 +1909,18 @@ impl TikvServer {
         );
         resource_controller
             .register_subscriber(ResourceType::Read, Box::new(read_subscriber.clone()));
+
+        // Total CPU subscriber
+        let total_cpu_subscriber = TotalCpuSubscriber::new(
+            resource_controller.total_cpu_monitor(),
+            config.resource_control.clone(),
+        );
+        resource_controller.register_subscriber(
+            ResourceType::Cpu {
+                cpu_type: CpuType::Total,
+            },
+            Box::new(total_cpu_subscriber),
+        );
 
         // Transfer Leader
         let transfer_leader_limiter = TransferLeaderLimiter::new(config.resource_control.clone());

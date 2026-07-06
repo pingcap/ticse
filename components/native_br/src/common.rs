@@ -114,7 +114,7 @@ pub async fn send_request_to_store(
                 "convert response failed, store {}, err {:?}, uri {:?}",
                 store.id, err, uri_str,
             );
-            Err(HttpRequestError::Http(uri_str, err).into())
+            Err(HttpRequestError::Http(uri_str, security::HttpClientError::Hyper(err)).into())
         }
     }
 }
@@ -1399,10 +1399,7 @@ impl LocalObject {
                     file.metadata()?.len()
                 );
                 debug_assert!(false);
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "file length changed".to_string(),
-                ));
+                return Err(io::Error::other("file length changed".to_string()));
             }
             self.file = Some(Arc::new(file));
         }

@@ -240,16 +240,16 @@ impl PackedExportScanDecoder {
             }
             match is_drained {
                 Ok(status) if status.stop() => {
-                    if let Some(expected_rows) = expected_rows
-                        && appended_rows != expected_rows
-                    {
-                        return Err(ErrorKind::RawMessage(
-                            format_args!(
-                                "decoded {appended_rows} row(s) from {expected_rows} KV pair(s)"
+                    if let Some(expected_rows) = expected_rows {
+                        if appended_rows != expected_rows {
+                            return Err(ErrorKind::RawMessage(
+                                format_args!(
+                                    "decoded {appended_rows} row(s) from {expected_rows} KV pair(s)"
+                                )
+                                .to_string(),
                             )
-                            .to_string(),
-                        )
-                        .into());
+                            .into());
+                        }
                     }
                     return Ok(DecodedScanResult {
                         executor_stats: pending_executor_stats,

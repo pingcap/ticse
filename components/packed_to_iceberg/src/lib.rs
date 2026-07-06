@@ -15,7 +15,6 @@
 //! owns the final Parquet physical encoding. The authoritative mapping table
 //! lives with the codec implementation in `type_codec`.
 
-#![feature(let_chains)]
 #![cfg_attr(not(test), allow(dead_code))]
 
 pub(crate) mod context;

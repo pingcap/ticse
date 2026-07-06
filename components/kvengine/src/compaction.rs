@@ -8,7 +8,10 @@ use std::{
     iter::Iterator as StdIterator,
     ops::{Deref, Sub},
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -16,18 +19,18 @@ use api_version::ApiV2;
 use bstr::ByteSlice;
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::{
-    EncryptionKey, EncryptionKeyManager, MasterKey, current_data_key_from_encryption_meta_bytes,
+    EncryptionKey, EncryptionKeyManager, MasterKey, ToEncryptionState,
+    current_data_key_from_encryption_meta_bytes,
 };
 use fail::fail_point;
 use file_system::IoType;
 use futures::future::try_join_all;
 use http::StatusCode;
-use hyper::Client;
 use itertools::{Either, Itertools};
 use kvenginepb::{self as pb, ColumnarCreate, fts::TableIndexId};
 use pb::{BlobCreate, TableCreate, VectorIndexFile};
 use protobuf::Message;
-use security::SecurityManager;
+use security::{HttpClientOptions, SecurityManager};
 use slog_global::{error, warn};
 use table::{
     columnar::{ColumnarFile, ColumnarTableReader},
@@ -68,7 +71,8 @@ use crate::{
             Block, ColumnarCompactReader, ColumnarConcatReader, ColumnarFileBuilder,
             ColumnarFilterReader, ColumnarMergeReader, ColumnarMetaCache, ColumnarReader,
             ColumnarTableBuildOptions, ColumnarTableBuilder, ColumnarTruncateTsReader,
-            GLOBAL_COMMON_HANDLE_END, RowToColumnarReader, is_virtual_generated_column,
+            GLOBAL_COMMON_HANDLE_END, RowToColumnarReader, decode_exclusive_end_int_handle,
+            is_virtual_generated_column,
         },
         file::{File, InMemFile, LocalFile},
         fts::{
@@ -169,7 +173,7 @@ impl CompactionClient {
     ) -> Self {
         let remote_compactors = RemoteCompactors::new(remote_url);
         let client = security_mgr
-            .http_client(Client::builder().pool_max_idle_per_host(0).clone())
+            .http_client_with_options(HttpClientOptions::default().pool_max_idle_per_host(0))
             .unwrap();
         Self {
             dfs,
@@ -264,8 +268,9 @@ impl CompactionClient {
                 current_data_key_from_encryption_meta_bytes(
                     self.encryption_key_manager.clone(),
                     &req.exported_encryption_meta,
+                    Some(req.keyspace_id()),
                 )
-                .unwrap(),
+                .map_err(|e| -> Error { box_err!("invalid exported encryption meta: {}", e) })?,
             )
         } else if !req.exported_encryption_key.is_empty() {
             Some(
@@ -308,18 +313,27 @@ impl CompactionClient {
                         }
                     }
                     Err(e) => {
-                        error!(
-                            "{} remote compaction failed: {:?}", tag, e;
-                            "req" => ?req,
-                            "retry" => bo.current_attempts(),
-                            "remote_compactor" => &remote_compactor.remote_url,
-                        );
+                        if matches!(e, RemoteCompactorIsBusy(_)) {
+                            warn!(
+                                "{} remote compactor is busy: {:?}", tag, e;
+                                "retry" => bo.current_attempts(),
+                                "remote_compactor" => &remote_compactor.remote_url,
+                            );
+                        } else {
+                            error!(
+                                "{} remote compaction failed: {:?}", tag, e;
+                                "req" => ?req,
+                                "retry" => bo.current_attempts(),
+                                "remote_compactor" => &remote_compactor.remote_url,
+                            );
+                        }
 
                         let delay = bo.next_delay();
                         if delay.is_ok() {
                             if matches!(e, RemoteCompactorIsBusy(_)) {
                                 remote_compactor = self.get_remote_compactor();
-                            } else if !remote_compactor.permanent && bo.current_attempts() % 3 == 0
+                            } else if !remote_compactor.permanent
+                                && bo.current_attempts().is_multiple_of(3)
                             {
                                 self.delete_remote_compactor(&remote_compactor);
                                 remote_compactor = self.get_remote_compactor();
@@ -1030,17 +1044,40 @@ impl Engine {
             FallbackLocalCompactorDisabled
         )));
         match shard.get_compaction_priority() {
-            Some(CompactionPriority::L0 { .. }) => {
+            Some(CompactionPriority::L0 { file_candidate, .. }) => {
+                let label = match file_candidate {
+                    Some(_) => "l0_file_gc",
+                    None => "l0",
+                };
                 ENGINE_COMPACTION_TRIGGER_COUNTER
-                    .with_label_values(&["l0"])
+                    .with_label_values(&[label])
                     .inc();
-                self.trigger_l0_compaction(&shard).await
+                self.trigger_l0_compaction(&shard, file_candidate).await
             }
-            Some(CompactionPriority::L1Plus { cf, level, .. }) => {
+            Some(CompactionPriority::L1Plus {
+                cf, level, file_gc, ..
+            }) => {
+                let label = if file_gc {
+                    let bottommost_level = shard
+                        .get_data()
+                        .get_cf(cf as usize)
+                        .levels
+                        .last()
+                        .unwrap()
+                        .level;
+                    if level == bottommost_level {
+                        "l1_plus_file_gc_l3"
+                    } else {
+                        "l1_plus_file_gc"
+                    }
+                } else {
+                    "l1_plus"
+                };
                 ENGINE_COMPACTION_TRIGGER_COUNTER
-                    .with_label_values(&["l1_plus"])
+                    .with_label_values(&[label])
                     .inc();
-                self.trigger_l1_plus_compaction(&shard, cf, level).await
+                self.trigger_l1_plus_compaction(&shard, cf, level, file_gc)
+                    .await
             }
             Some(CompactionPriority::Major { is_manual, .. }) => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
@@ -1815,33 +1852,102 @@ impl Engine {
         Ok(Some(cs))
     }
 
-    pub(crate) async fn trigger_l0_compaction(
-        &self,
-        shard: &Shard,
-    ) -> Option<Result<pb::ChangeSet>> {
-        let tag = shard.tag();
-        let data = shard.get_data();
-        if data.l0_tbls.is_empty() {
-            info!("{} zero L0 tables", tag);
+    /// Pick the L0 input set for a file-level GC-driven L0 compaction: the
+    /// candidate's transitive overlap set.
+    /// Returns older-first indices, or `None` if the candidate
+    /// disappeared, is unconverted, or an unconverted L0 overlaps the
+    /// set (race-safe; a later tick retries after conversion).
+    pub(crate) fn pick_candidate_l0_input_indices(
+        data: &ShardData,
+        candidate_id: u64,
+        unconverted_l0s: &HashSet<u64>,
+        tag: ShardTag,
+    ) -> Option<Vec<usize>> {
+        let candidate_idx = data.l0_tbls.iter().position(|l| l.id() == candidate_id)?;
+        if unconverted_l0s.contains(&candidate_id) {
+            info!(
+                "{} file-level gc L0 candidate {} is unconverted, skip",
+                tag, candidate_id
+            );
             return None;
         }
-        if let Some(res) = self.try_move_down_l0(shard, &data) {
-            info!("{} move down l0", tag);
-            return Some(Ok(res));
+        let in_set = Self::l0_transitive_overlap_set(data, candidate_idx, unconverted_l0s, tag)?;
+        // Older tables must be compacted to L1 first.
+        let mut indices: Vec<usize> = in_set.into_iter().collect();
+        indices.sort_unstable();
+        Some(indices)
+    }
+
+    /// Iteratively add any L0 overlapping the set's union bounds:
+    /// over-includes, never under-includes. An unconverted L0 overlapping
+    /// the bounds defers the pick (`None`) — leaving it out would strand
+    /// its versions of shared keys in L0, where point reads hit them
+    /// before the compacted output.
+    fn l0_transitive_overlap_set(
+        data: &ShardData,
+        candidate_idx: usize,
+        unconverted_l0s: &HashSet<u64>,
+        tag: ShardTag,
+    ) -> Option<HashSet<usize>> {
+        let mut in_set: HashSet<usize> = HashSet::new();
+        in_set.insert(candidate_idx);
+        let mut lo: Vec<u8> = (*data.l0_tbls[candidate_idx].smallest()).to_vec();
+        let mut hi: Vec<u8> = (*data.l0_tbls[candidate_idx].biggest()).to_vec();
+        // Fixed-point over the L0 set: each pass adds >=1 file or stops, so it
+        // runs at most l0_tbls.len() times (bounded by the L0 stall threshold),
+        // each pass scanning all L0s -- O(n^2) on a small n.
+        loop {
+            let mut added = false;
+            for (i, l0) in data.l0_tbls.iter().enumerate() {
+                if in_set.contains(&i) {
+                    continue;
+                }
+                let l0_lo: &[u8] = &l0.smallest();
+                let l0_hi: &[u8] = &l0.biggest();
+                if l0_hi < lo.as_slice() || l0_lo > hi.as_slice() {
+                    continue;
+                }
+                if unconverted_l0s.contains(&l0.id()) {
+                    info!(
+                        "{} unconverted L0 {} overlaps candidate overlap set, defer until converted",
+                        tag,
+                        l0.id(),
+                    );
+                    return None;
+                }
+                in_set.insert(i);
+                if l0_lo < lo.as_slice() {
+                    lo = l0_lo.to_vec();
+                }
+                if l0_hi > hi.as_slice() {
+                    hi = l0_hi.to_vec();
+                }
+                added = true;
+            }
+            if !added {
+                break;
+            }
         }
-        let mut req = self.new_compact_request_with_shard(shard);
-        let mut l0_tbls = vec![];
-        let mut multi_cfs_l1_tbls = vec![];
-        let mut total_size = 0;
-        let mut smallest = data.l0_tbls[0].smallest();
-        let mut biggest = data.l0_tbls[0].biggest();
-        let mut estimated_blob_size = 0;
-        let unconverted_l0s: HashSet<u64> = data.get_unconverted_l0s().iter().cloned().collect();
+        Some(in_set)
+    }
+
+    /// Decide which L0 tables to compact: candidate-scoped for file-level GC
+    /// triggers, otherwise the existing all-L0 path.
+    fn select_l0_input_indices(
+        data: &ShardData,
+        candidate: Option<u64>,
+        unconverted_l0s: &HashSet<u64>,
+        tag: ShardTag,
+    ) -> Option<Vec<usize>> {
+        if let Some(candidate_id) = candidate {
+            return Self::pick_candidate_l0_input_indices(data, candidate_id, unconverted_l0s, tag);
+        }
         // Reversely iterate to ensure that older tables are compacted to L1 first.
         // When any L0 table will not be compacted, we should stop the iteration.
         // TODO: continue to choose newer L0 tables which have not overlapping with
         // older ones.
-        for l0 in data.l0_tbls.iter().rev() {
+        let mut indices: Vec<usize> = Vec::with_capacity(data.l0_tbls.len());
+        for (i, l0) in data.l0_tbls.iter().enumerate().rev() {
             // Skip unconverted l0s.
             // After region merge there may have l0s with l0.version() <
             // columnar_snap_version already converted exists and will not be added
@@ -1850,7 +1956,58 @@ impl Engine {
                 info!("{} skip unconverted l0 {}", tag, l0.id());
                 break;
             }
+            indices.push(i);
+        }
+        if indices.is_empty() {
+            info!(
+                "{} trigger_l0_compaction, none l0 table after filtering",
+                tag
+            );
+            return None;
+        }
+        indices.reverse();
+        Some(indices)
+    }
 
+    pub(crate) async fn trigger_l0_compaction(
+        &self,
+        shard: &Shard,
+        candidate: Option<u64>,
+    ) -> Option<Result<pb::ChangeSet>> {
+        let tag = shard.tag();
+        let data = shard.get_data();
+        if data.l0_tbls.is_empty() {
+            info!("{} zero L0 tables", tag);
+            return None;
+        }
+        // Adopt the metadata-only move-down for a size-driven trigger, or a
+        // file-GC trigger whose candidate is in the moved set. Rewriting a
+        // movable file is wasted: l0_compact keeps every tombstone either
+        // way, and a deeper L1Plus compaction drops them, so take the move.
+        if let Some(res) = self.try_move_down_l0(shard, &data) {
+            let candidate_moved =
+                candidate.is_none_or(|id| res.get_compaction().get_top_deletes().contains(&id));
+            if candidate_moved {
+                info!("{} move down l0", tag);
+                return Some(Ok(res));
+            }
+            // Candidate not movable (multi-CF, older overlap below, or L1
+            // overlap): discard the move-down and rewrite it instead.
+        }
+        let unconverted_l0s: HashSet<u64> = data.get_unconverted_l0s().iter().cloned().collect();
+        let l0_input_indices =
+            Self::select_l0_input_indices(&data, candidate, &unconverted_l0s, tag)?;
+
+        let mut req = self.new_compact_request_with_shard(shard);
+        let mut l0_tbls: Vec<u64> = Vec::with_capacity(l0_input_indices.len());
+        let mut multi_cfs_l1_tbls = vec![];
+        let mut total_size = 0u64;
+        let mut estimated_blob_size = 0u64;
+        let first_input = &data.l0_tbls[l0_input_indices[0]];
+        let mut smallest = first_input.smallest();
+        let mut biggest = first_input.biggest();
+        for &i in &l0_input_indices {
+            let l0 = &data.l0_tbls[i];
             if smallest > l0.smallest() {
                 smallest = l0.smallest();
             }
@@ -1864,16 +2021,6 @@ impl Engine {
             }
             total_size += l0.size();
         }
-        if l0_tbls.is_empty() {
-            info!(
-                "{} trigger_l0_compaction, none l0 table after filtering",
-                tag
-            );
-            return None;
-        }
-        // Keep the L0 tables in order. It's not necessary (will be sorted again after
-        // `load_table_files`) but for safety.
-        l0_tbls.reverse();
 
         for cf in 0..NUM_CFS {
             let lh = data.get_cf(cf).get_level(1);
@@ -2002,19 +2149,46 @@ impl Engine {
         shard: &Shard,
         cf: isize,
         level: usize,
+        file_gc: bool,
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
         let scf = data.get_cf(cf as usize);
+        let bottommost_level = scf.levels.last().unwrap().level;
+        // A bottommost-level pick rewrites in place: there is no lower level, so
+        // the pick runs against an empty lower set and the request routes
+        // the picked files through the bottom slot (see the encoding below).
+        let is_bottommost_level = level == bottommost_level;
+        if is_bottommost_level && !file_gc {
+            // Size-driven priorities never target the bottommost level; bail
+            // instead of indexing past the level vector.
+            error!(
+                "{} skip size-driven L{} CF{} at bottommost level",
+                tag, level, cf
+            );
+            return None;
+        }
         let upper_level = &scf.levels[level - 1];
-        let lower_level = &scf.levels[level];
         if upper_level.tables.is_empty() {
             info!("{} no upper level {} table", tag, level - 1);
             return None;
         }
+        let no_lower_tables: [sstable::SsTable; 0] = [];
+        let lower_tables: &[sstable::SsTable] = if is_bottommost_level {
+            &no_lower_tables
+        } else {
+            &scf.levels[level].tables
+        };
         let shard_bound = shard.data_bound();
         let upper_level_bound = upper_level.get_data_bound().unwrap();
-        let upper_level_candidates = if !shard_bound.contains_bound(upper_level_bound) {
+        let upper_level_candidates = if file_gc {
+            // `find_file_gc_candidate_level` scans every table with no
+            // shard-bound filter, so it can flag this level on an in-bound
+            // interior file. Collapsing to the boundary file would hide that
+            // candidate and leave it unreclaimed, so pass the full set on;
+            // `pick_file_gc_l1_plus_input` then drops any file that does not qualify.
+            upper_level.tables.clone()
+        } else if !shard_bound.contains_bound(upper_level_bound) {
             if upper_level.tables.first().unwrap().smallest() < shard_bound.lower_bound {
                 Arc::new(vec![upper_level.tables.first().unwrap().clone()])
             } else {
@@ -2024,97 +2198,61 @@ impl Engine {
             upper_level.tables.clone()
         };
 
-        let sum_tbl_size = |tbls: &[sstable::SsTable]| tbls.iter().map(|tbl| tbl.size()).sum();
-
-        let calc_ratio = |upper_size: u64, lower_size: u64| {
-            if lower_size == 0 {
-                return upper_size as f64;
-            }
-            upper_size as f64 / lower_size as f64
+        // Fork on trigger source so the size-driven pick keeps its
+        // max-ratio semantics; the shared expansion runs for both.
+        let mut pick = if file_gc {
+            self.pick_file_gc_l1_plus_input(
+                shard,
+                &upper_level_candidates,
+                lower_tables,
+                tag,
+                cf,
+                level,
+            )?
+        } else {
+            Self::pick_max_ratio_l1_plus_input(&upper_level_candidates, lower_tables, tag)?
         };
-        // First pick one table has max topSize/bottomSize ratio.
-        let mut candidate_ratio = 0f64;
-        let mut upper_left_idx = 0;
-        let mut upper_right_idx = 0;
-        let mut upper_size = 0;
-        let mut lower_left_idx = 0;
-        let mut lower_right_idx = 0;
-        let mut lower_size = 0;
-        for (i, tbl) in upper_level_candidates.iter().enumerate() {
-            let (left, right) = tbl.data_bound().get_overlap_data_sets(&lower_level.tables);
-            let new_lower_size: u64 = sum_tbl_size(&lower_level.tables[left..right]);
-            let ratio = calc_ratio(tbl.size(), new_lower_size);
-            if candidate_ratio < ratio {
-                candidate_ratio = ratio;
-                upper_left_idx = i;
-                upper_right_idx = i + 1;
-                upper_size = tbl.size();
-                lower_left_idx = left;
-                lower_right_idx = right;
-                lower_size = new_lower_size;
-            }
+        let trigger_kind = if file_gc { "file_gc" } else { "size" };
+        // Skip the expansion for the in-place pick: with no lower tables its
+        // ratio test degenerates and would swallow the whole level. One
+        // reclaimable candidate per trigger is enough — the tick re-triggers.
+        if !is_bottommost_level {
+            Self::expand_l1_plus_input(
+                &mut pick,
+                &upper_level_candidates,
+                lower_tables,
+                file_gc,
+                MAX_COMPACTION_EXPAND_SIZE,
+            );
         }
-        if upper_left_idx == upper_right_idx {
-            info!("{} no candidate for l1_plus_compaction", tag);
-            return None;
-        }
-        // Expand to left to include more tops as long as the ratio doesn't decrease and
-        // the total size do not exceed maxCompactionExpandSize.
-        let cur_upper_left_idx = upper_left_idx;
-        for i in (0..cur_upper_left_idx).rev() {
-            let t = &upper_level_candidates[i];
-            let (left, right) = t.data_bound().get_overlap_data_sets(&lower_level.tables);
-            if right < lower_left_idx {
-                // A bottom table is skipped, we can compact in another run.
-                break;
-            }
-            let new_upper_size = t.size() + upper_size;
-            let new_lower_size =
-                sum_tbl_size(&lower_level.tables[left..lower_left_idx]) + lower_size;
-            let new_ratio = calc_ratio(new_upper_size, new_lower_size);
-            if new_ratio > candidate_ratio {
-                upper_left_idx -= 1;
-                lower_left_idx = left;
-                upper_size = new_upper_size;
-                lower_size = new_lower_size;
-            } else {
-                break;
-            }
-        }
-        // Expand to right to include more tops as long as the ratio doesn't decrease
-        // and the total size do not exceeds maxCompactionExpandSize.
-        let cur_upper_right_idx = upper_right_idx;
-        for i in cur_upper_right_idx..upper_level_candidates.len() {
-            let t = &upper_level_candidates[i];
-            let (left, right) = t.data_bound().get_overlap_data_sets(&lower_level.tables);
-            if left > lower_right_idx {
-                // A bottom table is skipped, we can compact in another run.
-                break;
-            }
-            let new_upper_size = t.size() + upper_size;
-            let new_lower_size =
-                sum_tbl_size(&lower_level.tables[lower_right_idx..right]) + lower_size;
-            let new_ratio = calc_ratio(new_upper_size, new_lower_size);
-            if new_ratio > candidate_ratio
-                && (new_upper_size + new_lower_size) < MAX_COMPACTION_EXPAND_SIZE
-            {
-                upper_right_idx += 1;
-                lower_right_idx = right;
-                upper_size = new_upper_size;
-                lower_size = new_lower_size;
-            } else {
-                break;
-            }
-        }
+        let L1PlusInputPick {
+            upper_left_idx,
+            upper_right_idx,
+            upper_size,
+            lower_left_idx,
+            lower_right_idx,
+            lower_size,
+            ..
+        } = pick;
         let upper_level_table_ids: Vec<_> = upper_level_candidates[upper_left_idx..upper_right_idx]
             .iter()
             .map(|t| t.id())
             .collect();
-        let lower_level_table_ids: Vec<_> = lower_level.tables[lower_left_idx..lower_right_idx]
+        let lower_level_table_ids: Vec<_> = lower_tables[lower_left_idx..lower_right_idx]
             .iter()
             .map(|t| t.id())
             .collect();
-        if lower_level_table_ids.is_empty() && cf as usize == WRITE_CF {
+        // A file-level GC pick above `bottommost_level - 1` takes the
+        // metadata-only move-down: the moved file stays inside the tick's
+        // scan range and is re-picked one level lower on the next trigger.
+        // From `bottommost_level - 1` down, move-down would only defer the drop
+        // to a later bottommost-level in-place rewrite, so rewrite right away to
+        // drop the reclaimable data in one pass.
+        let move_down_allowed = level + 1 < bottommost_level;
+        if lower_level_table_ids.is_empty()
+            && cf as usize == WRITE_CF
+            && (!file_gc || move_down_allowed)
+        {
             info!("move down L{} CF{} for {}", level, cf, tag);
             // Move down. only write CF benefits from this optimization.
             let mut comp = pb::Compaction::new();
@@ -2135,7 +2273,7 @@ impl Engine {
         // The range for overlapping check should include both upper level and lower
         // level.
         kr.update(&upper_level_candidates[upper_left_idx..upper_right_idx]);
-        kr.update(&lower_level.tables[lower_left_idx..lower_right_idx]);
+        kr.update(&lower_tables[lower_left_idx..lower_right_idx]);
         for lvl_idx in (level + 1)..scf.levels.len() {
             let lh = &scf.levels[lvl_idx];
             let (left, right) = kr.data_bound().get_overlap_data_sets(&lh.tables);
@@ -2152,27 +2290,219 @@ impl Engine {
             upper_level_table_ids.len() + lower_level_table_ids.len(),
             estimated_num_files
         );
+        // The in-place rewrite reuses the plain L1Plus wire format: an empty
+        // upper set merged with the picked files in the bottom slot makes
+        // the compactor write the output back to the bottommost level
+        // (`level - 1 + 1`) and the apply path delete the inputs from it —
+        // no compactor, apply, or meta changes, and older remote compactors
+        // handle the request as-is.
+        let (req_level, req_upper_ids, req_lower_ids) = if is_bottommost_level {
+            (level - 1, vec![], upper_level_table_ids)
+        } else {
+            (level, upper_level_table_ids, lower_level_table_ids)
+        };
         let l1_plus: L1PlusCompaction = L1PlusCompaction {
             cf,
-            level,
+            level: req_level,
             gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
             keep_latest_obsolete_tombstone: has_overlap,
-            upper_level: upper_level_table_ids,
-            lower_level: lower_level_table_ids,
+            upper_level: req_upper_ids,
+            lower_level: req_lower_ids,
             sst_config,
         };
         shard.record_max_used_gc_safe_point(l1_plus.gc_safe_point.into());
         req.input_size = upper_size + lower_size;
         req.compaction_tp = CompactionType::L1Plus(l1_plus);
         info!(
-            "{} start compact L{} CF{}, num_ids: {}, input_size: {}",
-            tag,
-            level,
-            cf,
-            req.file_ids.len(),
-            upper_size + lower_size,
+            "{} start compact L{} CF{}",
+            tag, level, cf;
+            "num_ids" => req.file_ids.len(),
+            "input_size" => upper_size + lower_size,
+            "trigger" => trigger_kind,
+            "in_place" => is_bottommost_level,
         );
         Some(self.comp_client.compact(req).await)
+    }
+
+    fn sum_tbl_size(tbls: &[sstable::SsTable]) -> u64 {
+        tbls.iter().map(|tbl| tbl.size()).sum()
+    }
+
+    fn calc_ratio(upper_size: u64, lower_size: u64) -> f64 {
+        // No lower data to write against (a free move-down): report the upper
+        // size so an empty-lower pick outranks any real overlap.
+        if lower_size == 0 {
+            return upper_size as f64;
+        }
+        upper_size as f64 / lower_size as f64
+    }
+
+    /// File-level GC candidate pick for L1Plus. Re-checks the
+    /// `find_file_gc_candidate_level` gates because the candidate may have
+    /// been compacted away between tick and pick; on miss returns `None`
+    /// instead of falling through to a low-value size pick.
+    fn pick_file_gc_l1_plus_input(
+        &self,
+        shard: &Shard,
+        candidates: &[sstable::SsTable],
+        lower_tables: &[sstable::SsTable],
+        tag: ShardTag,
+        cf: isize,
+        level: usize,
+    ) -> Option<L1PlusInputPick> {
+        let gc_safe_point = self.get_gc_safe_point(shard.keyspace_id).into_inner();
+        let ratio_threshold = self.opts.file_gc_compaction_ratio();
+        let max_overlap_ratio = self.opts.file_gc_compaction_max_overlap_ratio();
+        let mut best_idx: Option<usize> = None;
+        let mut best_ratio = 0.0_f64;
+        for (i, tbl) in candidates.iter().enumerate() {
+            if tbl.max_ts > gc_safe_point {
+                continue;
+            }
+            let Some(ratio) = file_gc_ratio(tbl) else {
+                continue;
+            };
+            if ratio < ratio_threshold {
+                continue;
+            }
+            if file_gc_overlap_ratio(tbl.data_bound(), tbl.size(), lower_tables) > max_overlap_ratio
+            {
+                continue;
+            }
+            if ratio > best_ratio {
+                best_ratio = ratio;
+                best_idx = Some(i);
+            }
+        }
+        let Some(candidate_idx) = best_idx else {
+            debug!(
+                "{} file-gc candidate disappeared between tick and pick L{} CF{}",
+                tag, level, cf;
+                "candidate_count" => candidates.len(),
+            );
+            return None;
+        };
+        let tbl = &candidates[candidate_idx];
+        let (left, right) = tbl.data_bound().get_overlap_data_sets(lower_tables);
+        let upper_size = tbl.size();
+        let lower_size = Self::sum_tbl_size(&lower_tables[left..right]);
+        debug!(
+            "{} pick file-gc candidate L{} CF{}",
+            tag, level, cf;
+            "candidate_id" => tbl.id(),
+            "ratio" => best_ratio,
+        );
+        Some(L1PlusInputPick {
+            upper_left_idx: candidate_idx,
+            upper_right_idx: candidate_idx + 1,
+            upper_size,
+            lower_left_idx: left,
+            lower_right_idx: right,
+            lower_size,
+            ratio: Self::calc_ratio(upper_size, lower_size),
+        })
+    }
+
+    /// Size-driven seed pick for L1Plus: the upper-level table with max
+    /// topSize/bottomSize ratio.
+    fn pick_max_ratio_l1_plus_input(
+        candidates: &[sstable::SsTable],
+        lower_tables: &[sstable::SsTable],
+        tag: ShardTag,
+    ) -> Option<L1PlusInputPick> {
+        let mut best_ratio = 0f64;
+        let mut pick: Option<L1PlusInputPick> = None;
+        for (i, tbl) in candidates.iter().enumerate() {
+            let (left, right) = tbl.data_bound().get_overlap_data_sets(lower_tables);
+            let new_lower_size: u64 = Self::sum_tbl_size(&lower_tables[left..right]);
+            let ratio = Self::calc_ratio(tbl.size(), new_lower_size);
+            if best_ratio < ratio {
+                best_ratio = ratio;
+                pick = Some(L1PlusInputPick {
+                    upper_left_idx: i,
+                    upper_right_idx: i + 1,
+                    upper_size: tbl.size(),
+                    lower_left_idx: left,
+                    lower_right_idx: right,
+                    lower_size: new_lower_size,
+                    ratio,
+                });
+            }
+        }
+        if pick.is_none() {
+            info!("{} no candidate for l1_plus_compaction", tag);
+        }
+        pick
+    }
+
+    /// Expand the pick left/right while the upper/lower ratio does not drop
+    /// below the seed's. Only the rightward loop is capped by
+    /// `MAX_COMPACTION_EXPAND_SIZE` (pre-existing asymmetry).
+    fn expand_l1_plus_input(
+        pick: &mut L1PlusInputPick,
+        candidates: &[sstable::SsTable],
+        lower_tables: &[sstable::SsTable],
+        // File-GC only: refuse a neighbor that overlaps no lower file. With an
+        // empty/disjoint lower the ratio degenerates to the upper size and would
+        // rewrite unrelated clean files; size-driven keeps that behavior to batch
+        // a free whole-level move-down.
+        require_lower_overlap: bool,
+        max_expand_size: u64,
+    ) {
+        // Expand to left to include more tops as long as the ratio doesn't decrease
+        // and the total size stays under `max_expand_size`.
+        let cur_upper_left_idx = pick.upper_left_idx;
+        for i in (0..cur_upper_left_idx).rev() {
+            let t = &candidates[i];
+            let (left, right) = t.data_bound().get_overlap_data_sets(lower_tables);
+            if require_lower_overlap && left >= right {
+                // Shares no lower file with the merge: folding it in is pure
+                // write amplification.
+                break;
+            }
+            if right < pick.lower_left_idx {
+                // A bottom table is skipped, we can compact in another run.
+                break;
+            }
+            let new_upper_size = t.size() + pick.upper_size;
+            let new_lower_size =
+                Self::sum_tbl_size(&lower_tables[left..pick.lower_left_idx]) + pick.lower_size;
+            let new_ratio = Self::calc_ratio(new_upper_size, new_lower_size);
+            if new_ratio > pick.ratio && (new_upper_size + new_lower_size) < max_expand_size {
+                pick.upper_left_idx -= 1;
+                pick.lower_left_idx = left;
+                pick.upper_size = new_upper_size;
+                pick.lower_size = new_lower_size;
+            } else {
+                break;
+            }
+        }
+        // Expand to right to include more tops as long as the ratio doesn't decrease
+        // and the total size stays under `max_expand_size`.
+        let cur_upper_right_idx = pick.upper_right_idx;
+        for i in cur_upper_right_idx..candidates.len() {
+            let t = &candidates[i];
+            let (left, right) = t.data_bound().get_overlap_data_sets(lower_tables);
+            if require_lower_overlap && left >= right {
+                break;
+            }
+            if left > pick.lower_right_idx {
+                // A bottom table is skipped, we can compact in another run.
+                break;
+            }
+            let new_upper_size = t.size() + pick.upper_size;
+            let new_lower_size =
+                Self::sum_tbl_size(&lower_tables[pick.lower_right_idx..right]) + pick.lower_size;
+            let new_ratio = Self::calc_ratio(new_upper_size, new_lower_size);
+            if new_ratio > pick.ratio && (new_upper_size + new_lower_size) < max_expand_size {
+                pick.upper_right_idx += 1;
+                pick.lower_right_idx = right;
+                pick.upper_size = new_upper_size;
+                pick.lower_size = new_lower_size;
+            } else {
+                break;
+            }
+        }
     }
 
     pub(crate) async fn trigger_major_compaction(
@@ -2673,8 +3003,8 @@ impl Engine {
 
         info!(
             "{} trigger FTS L0 compact", tag;
-            "lp_min" => ?hexhex::hex(min_lp),
-            "lp_max" => ?hexhex::hex(max_lp),
+            "lp_min" => ?hex::encode(min_lp),
+            "lp_max" => ?hex::encode(max_lp),
             "l0_inputs" => ?plan.l0_file_ids,
             "l1_inputs" => ?plan.l1_file_ids,
             "tracked_indexes" => plan.tracked_indexes.len(),
@@ -2725,7 +3055,7 @@ impl Engine {
 
         info!(
             "{} trigger FTS L2 compact", shard.tag();
-            "lp_key" => ?hexhex::hex(&plan.lp_key),
+            "lp_key" => ?hex::encode(&plan.lp_key),
             "file_ids" => ?file_ids,
             "total_size" => total_size,
         );
@@ -2778,7 +3108,7 @@ impl Engine {
 
         info!(
             "{} trigger FTS L2 full compact", tag;
-            "lp_key" => ?hexhex::hex(&lp_key),
+            "lp_key" => ?hex::encode(&lp_key),
             "file_ids" => ?file_ids,
             "total_size" => total_size,
         );
@@ -2790,7 +3120,7 @@ impl Engine {
                     self.cleanup_discarded_fts_l2_full_compact(shard, &cs).await;
                     warn!(
                         "{} discard stale FTS L2 full compact result", tag;
-                        "lp_key" => ?hexhex::hex(&lp_key),
+                        "lp_key" => ?hex::encode(&lp_key),
                         "file_ids" => ?file_ids,
                     );
                     return None;
@@ -3432,15 +3762,118 @@ impl Engine {
     }
 }
 
+/// L1Plus input window: upper-level candidate range + lower-level overlap
+/// range, with sizes and the seed's upper/lower ratio.
+struct L1PlusInputPick {
+    upper_left_idx: usize,
+    upper_right_idx: usize,
+    upper_size: u64,
+    lower_left_idx: usize,
+    lower_right_idx: usize,
+    lower_size: u64,
+    ratio: f64,
+}
+
+/// Overlap ratio of a file-GC candidate against `lower_tables`:
+/// `overlap-size / candidate-size`. Shared by the overlap gate, the picker
+/// re-check, and the obsolete-file diagnostic so all read the identical value.
+pub(crate) fn file_gc_overlap_ratio(
+    bound: DataBound<'_>,
+    candidate_size: u64,
+    lower_tables: &[SsTable],
+) -> f64 {
+    let (left, right) = bound.get_overlap_data_sets(lower_tables);
+    let overlap_size: u64 = lower_tables[left..right].iter().map(|t| t.size()).sum();
+    overlap_size as f64 / candidate_size.max(1) as f64
+}
+
+/// File-level reclaimable ratio of an L1+ SSTable: the share of physical
+/// entries a GC compaction can reclaim — tombstones (delete entry + tombstone)
+/// plus old versions. `None` only for an empty file (folds in the
+/// divide-by-zero guard).
+pub(crate) fn file_gc_ratio(tbl: &SsTable) -> Option<f64> {
+    let denom = tbl.entries as u64 + tbl.old_entries as u64;
+    (denom != 0).then(|| (tbl.tombs as u64 + tbl.old_entries as u64) as f64 / denom as f64)
+}
+
+/// File-level reclaimable ratio of an L0 file, WRITE_CF only — the L0
+/// counterpart of `file_gc_ratio`. `None` only for an empty WRITE_CF (folds in
+/// the divide-by-zero guard).
+pub(crate) fn l0_file_gc_ratio(tbl: &sstable::L0Table) -> Option<f64> {
+    let denom = tbl.entries_write_cf() + tbl.old_entries_write_cf();
+    (denom != 0).then(|| (tbl.tombs() + tbl.old_entries_write_cf()) as f64 / denom as f64)
+}
+
+/// Scheduling score for a file-level GC compaction, strictly below foreground
+/// L0/L1 (score > 1.0): with ratio in [0.3, 1.0] this lands in [0.69, 0.90].
+pub(crate) fn file_gc_priority_score(ratio: f64) -> f64 {
+    0.6 + 0.3 * ratio
+}
+
+/// Per-node rate limiter for file-level GC compaction triggers. One bucket for
+/// the whole node: it allows at most one trigger per `interval_ns`, bounding
+/// how many reclaim compactions pile into the shared compactor budget.
+pub(crate) struct FileGcCompactionTriggerLimiter {
+    last_trigger_ns: AtomicU64,
+}
+
+impl FileGcCompactionTriggerLimiter {
+    pub(crate) fn new() -> Self {
+        Self {
+            last_trigger_ns: AtomicU64::new(0),
+        }
+    }
+
+    /// Claim the window and return true when at least `interval_ns` has elapsed
+    /// since the last claimed trigger. `interval_ns == 0` disables limiting.
+    /// `now_ns` / `interval_ns` are passed in so the logic is clock-free and
+    /// unit-testable; concurrent callers race via CAS so only one wins per
+    /// window.
+    pub(crate) fn try_trigger(&self, now_ns: u64, interval_ns: u64) -> bool {
+        if interval_ns == 0 {
+            return true;
+        }
+        let last = self.last_trigger_ns.load(Ordering::Acquire);
+        // last == 0 means never triggered: always allow the first trigger, even
+        // when node uptime (now_ns) is still below interval_ns.
+        if last != 0 && now_ns < last.saturating_add(interval_ns) {
+            return false;
+        }
+        self.last_trigger_ns
+            .compare_exchange(last, now_ns, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Peek whether a trigger is within the rate-limit window without claiming
+    /// it, so callers can skip the candidate scan when a trigger could not run
+    /// anyway. `interval_ns == 0` disables limiting (never limited).
+    pub(crate) fn is_rate_limited(&self, now_ns: u64, interval_ns: u64) -> bool {
+        if interval_ns == 0 {
+            return false;
+        }
+        let last = self.last_trigger_ns.load(Ordering::Acquire);
+        // Never triggered (last == 0) is never rate-limited; mirror try_trigger.
+        last != 0 && now_ns < last.saturating_add(interval_ns)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum CompactionPriority {
     L0 {
         score: f64,
+        /// Candidate L0 file `pick_candidate_l0_input_indices` scopes input
+        /// from. `None` runs the existing all-L0 path.
+        #[serde(default)]
+        file_candidate: Option<u64>,
     },
     L1Plus {
         cf: isize,
         score: f64,
         level: usize,
+        /// Set by the file-level GC tick: `true` runs the file-GC candidate
+        /// search, `false` is the size-driven path.
+        #[serde(default)]
+        file_gc: bool,
     },
     Major {
         score: f64,
@@ -3504,7 +3937,7 @@ pub(crate) enum CompactionPriority {
 impl CompactionPriority {
     pub(crate) fn score(&self) -> f64 {
         match self {
-            CompactionPriority::L0 { score } => *score,
+            CompactionPriority::L0 { score, .. } => *score,
             CompactionPriority::L1Plus { score, .. } => *score,
             CompactionPriority::Major { score, .. } => *score,
             CompactionPriority::DestroyRange => f64::MAX,
@@ -3738,7 +4171,8 @@ fn files_to_l0_tables(
     files
         .into_iter()
         .map(|f| {
-            sstable::L0Table::new(f, BlockCache::None, false, encryption_key.clone())
+            let encryption_state = encryption_key.to_encryption_state();
+            sstable::L0Table::new(f, BlockCache::None, false, encryption_state)
                 .unwrap()
                 .unwrap()
         })
@@ -3751,7 +4185,10 @@ fn files_to_tables(
 ) -> Vec<sstable::SsTable> {
     files
         .into_iter()
-        .map(|f| sstable::SsTable::new(f, BlockCache::None, encryption_key.clone()).unwrap())
+        .map(|f| {
+            let encryption_state = encryption_key.to_encryption_state();
+            sstable::SsTable::new(f, BlockCache::None, encryption_state).unwrap()
+        })
         .collect()
 }
 
@@ -3837,27 +4274,24 @@ impl LocalIdAllocator {
         }
     }
 
-    async fn alloc_id(&mut self) -> u64 {
+    async fn alloc_id(&mut self) -> Result<u64> {
         if self.file_ids.is_empty() && self.num_files_quota > 0 {
             let allocated = self
                 .id_allocator
                 .alloc_id_async(std::cmp::min(64, self.num_files_quota))
-                .await
-                .unwrap_or_else(|e| {
-                    panic!("failed to allocate id: {:?}", e);
-                });
+                .await?;
             self.file_ids.extend_from_slice(&allocated);
             self.num_files_quota -= allocated.len();
         }
-        self.file_ids.pop().unwrap_or_else(|| {
-            panic!("compaction runs out of file ids");
-        })
+        self.file_ids
+            .pop()
+            .ok_or_else(|| Error::ErrAllocId("compaction runs out of file ids".to_string()))
     }
 }
 
 impl crate::table::fts::FtsDedSnapVersionAllocator for LocalIdAllocator {
     async fn alloc_snap_version(&mut self) -> anyhow::Result<u64> {
-        Ok(self.alloc_id().await)
+        Ok(self.alloc_id().await?)
     }
 }
 
@@ -4152,7 +4586,7 @@ async fn compact_fts_inplace(
                         update.mut_l0_remove_files().push(task.id);
                     }
                     InplaceResult::Rewritten { data, summary } => {
-                        let new_id = id_allocator.alloc_id().await;
+                        let new_id = id_allocator.alloc_id().await?;
                         ctx.dfs
                             .create(new_id, data, packed_dfs_opts)
                             .await
@@ -4177,7 +4611,7 @@ async fn compact_fts_inplace(
                         update.mut_l1_remove_files().push(task.id);
                     }
                     InplaceResult::Rewritten { data, summary } => {
-                        let new_id = id_allocator.alloc_id().await;
+                        let new_id = id_allocator.alloc_id().await?;
                         ctx.dfs
                             .create(new_id, data, packed_dfs_opts)
                             .await
@@ -4202,7 +4636,7 @@ async fn compact_fts_inplace(
                         update.mut_l2_remove_files().push(task.id);
                     }
                     InplaceResult::Rewritten { data, summary } => {
-                        let new_id = id_allocator.alloc_id().await;
+                        let new_id = id_allocator.alloc_id().await?;
                         ctx.dfs
                             .create(new_id, data, dedicated_dfs_opts)
                             .await
@@ -4253,7 +4687,7 @@ async fn compact_destroy_range(
     let del_prefixes = DeletePrefixes::unmarshal(del_prefix, req.keyspace_id());
     let mut tasks = Vec::with_capacity(req.file_ids.len());
     for &(id, level, cf) in files.iter() {
-        let new_id = id_allocator.alloc_id().await;
+        let new_id = id_allocator.alloc_id().await?;
         let mut delete = pb::TableDelete::new();
         delete.set_id(id);
         delete.set_level(level);
@@ -4261,10 +4695,10 @@ async fn compact_destroy_range(
         deletes.push(delete);
         let file = table_files.remove(&id).unwrap();
         let (data, smallest, biggest, meta_offset) = if level == 0 {
-            let t =
-                sstable::L0Table::new(file, BlockCache::None, false, ctx.encryption_key.clone())
-                    .unwrap()
-                    .unwrap();
+            let encryption_state = ctx.encryption_key.to_encryption_state();
+            let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
+                .unwrap()
+                .unwrap();
             let mut builder = L0Builder::new(
                 new_id,
                 block_size,
@@ -4294,8 +4728,8 @@ async fn compact_destroy_range(
             let (mut l0_create, data) = builder.finish()?;
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
-            let t =
-                sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone()).unwrap();
+            let encryption_state = ctx.encryption_key.to_encryption_state();
+            let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -4429,7 +4863,7 @@ async fn compact_destroy_range_for_columnar(
             continue;
         }
         let mut file_builder = ColumnarFileBuilder::new(
-            id_allocator.alloc_id().await,
+            id_allocator.alloc_id().await?,
             columnar_file.get_snap_version(),
             ctx.encryption_key.clone(),
         );
@@ -4525,7 +4959,7 @@ async fn compact_truncate_ts(
     let mut creates = vec![];
     let mut tasks = Vec::with_capacity(req.file_ids.len());
     for &(id, level, cf) in files.iter() {
-        let new_id = id_allocator.alloc_id().await;
+        let new_id = id_allocator.alloc_id().await?;
         let file = table_files.remove(&id).unwrap();
         let mut delete = pb::TableDelete::new();
         delete.set_id(id);
@@ -4534,10 +4968,10 @@ async fn compact_truncate_ts(
         deletes.push(delete);
 
         let (data, smallest, biggest, meta_offset) = if level == 0 {
-            let t =
-                sstable::L0Table::new(file, BlockCache::None, false, ctx.encryption_key.clone())
-                    .unwrap()
-                    .unwrap();
+            let encryption_state = ctx.encryption_key.to_encryption_state();
+            let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
+                .unwrap()
+                .unwrap();
             let mut builder = L0Builder::new(
                 new_id,
                 block_size,
@@ -4567,8 +5001,8 @@ async fn compact_truncate_ts(
             let (mut l0_create, data) = builder.finish()?;
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
-            let t =
-                sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone()).unwrap();
+            let encryption_state = ctx.encryption_key.to_encryption_state();
+            let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -4691,7 +5125,7 @@ async fn compact_truncate_ts_for_columnar(
             continue;
         }
         let mut file_builder = ColumnarFileBuilder::new(
-            id_allocator.alloc_id().await,
+            id_allocator.alloc_id().await?,
             columnar_file.get_snap_version(),
             ctx.encryption_key.clone(),
         );
@@ -4781,7 +5215,7 @@ async fn compact_trim_over_bound(
     let mut creates = vec![];
     let mut tasks = Vec::with_capacity(req.file_ids.len());
     for &(id, level, cf) in files.iter() {
-        let new_id = id_allocator.alloc_id().await;
+        let new_id = id_allocator.alloc_id().await?;
         let file = table_files.remove(&id).unwrap();
 
         let mut delete = pb::TableDelete::new();
@@ -4791,10 +5225,10 @@ async fn compact_trim_over_bound(
         deletes.push(delete);
 
         let (data, smallest, biggest, meta_offset) = if level == 0 {
-            let t =
-                sstable::L0Table::new(file, BlockCache::None, false, ctx.encryption_key.clone())
-                    .unwrap()
-                    .unwrap();
+            let encryption_state = ctx.encryption_key.to_encryption_state();
+            let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
+                .unwrap()
+                .unwrap();
             let mut builder = L0Builder::new(
                 new_id,
                 block_size,
@@ -4822,8 +5256,8 @@ async fn compact_trim_over_bound(
             let (mut l0_create, data) = builder.finish()?;
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
-            let t =
-                sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone()).unwrap();
+            let encryption_state = ctx.encryption_key.to_encryption_state();
+            let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -4957,7 +5391,7 @@ async fn compact_trim_over_bound_for_columnar(
             &req.outer_end
         };
         let mut file_builder = ColumnarFileBuilder::new(
-            id_allocator.alloc_id().await,
+            id_allocator.alloc_id().await?,
             columnar_file.get_snap_version(),
             ctx.encryption_key.clone(),
         );
@@ -5004,7 +5438,7 @@ async fn compact_trim_over_bound_for_columnar(
                     i64::MIN
                 };
                 let end_handle = if bound_end < row_key_prefix_next.as_slice() {
-                    Some(decode_int_handle(bound_end).unwrap())
+                    decode_exclusive_end_int_handle(bound_end)
                 } else {
                     None
                 };
@@ -5185,7 +5619,7 @@ async fn compact_for_cf(
     let compression_lvl = ctx.compression_lvl;
     let checksum_tp = ctx.checksum_type;
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
-    let mut cur_sst_id = id_allocator.alloc_id().await;
+    let mut cur_sst_id = id_allocator.alloc_id().await?;
 
     let mut sst_builder = sstable::Builder::new(
         cur_sst_id,
@@ -5205,7 +5639,7 @@ async fn compact_for_cf(
     let mut decryption_buf = vec![];
     let effective_bt_config = if cf == WRITE_CF { bt_config } else { None };
     let mut blob_table_builder = if let Some(config) = effective_bt_config {
-        cur_blob_table_id = id_allocator.alloc_id().await;
+        cur_blob_table_id = id_allocator.alloc_id().await?;
         Some((
             config,
             BlobTableBuilder::new(
@@ -5243,6 +5677,14 @@ async fn compact_for_cf(
             if !last_key.is_empty() {
                 // Check if we need to rotate to a new SST or blob table.
                 if sst_builder.estimated_size() > sst_config.max_table_size {
+                    // Rotation happens only here, in the new-key branch, so the
+                    // persisted SST's biggest key (`last_key`) never equals the
+                    // next SST's smallest (`key`): a key's versions stay in one
+                    // file.
+                    debug_assert!(
+                        key.deref() != last_key,
+                        "compaction split a user key's versions across two output SSTs"
+                    );
                     cnt += 1;
                     persist_sst(
                         cur_sst_id,
@@ -5253,7 +5695,7 @@ async fn compact_for_cf(
                         fs.clone(),
                         opts,
                     );
-                    cur_sst_id = id_allocator.alloc_id().await;
+                    cur_sst_id = id_allocator.alloc_id().await?;
                     sst_builder.reset(cur_sst_id);
                 }
                 if let Some((bt_config, bt_builder)) = &mut blob_table_builder {
@@ -5266,7 +5708,7 @@ async fn compact_for_cf(
                             fs.clone(),
                             opts.with_type(FileType::Blob),
                         );
-                        cur_blob_table_id = id_allocator.alloc_id().await;
+                        cur_blob_table_id = id_allocator.alloc_id().await?;
                         bt_builder.reset(cur_blob_table_id);
                     }
                 }
@@ -5709,7 +6151,7 @@ async fn compact_table_for_columnar(
             file_builder.add_table(tbl_builder);
             *cnt += 1;
             persist_columnar_file(target_lvl, file_builder, tx.clone(), fs.clone(), opts);
-            file_builder.reset(id_allocator.alloc_id().await);
+            file_builder.reset(id_allocator.alloc_id().await?);
             tbl_builder = ColumnarTableBuilder::new(
                 schema.clone(),
                 *columnar_config,
@@ -5751,7 +6193,7 @@ async fn transform_for_columnar(
         .with_type(FileType::Columnar);
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
     let mut file_builder = ColumnarFileBuilder::new(
-        id_allocator.alloc_id().await,
+        id_allocator.alloc_id().await?,
         snap_version,
         ctx.encryption_key.clone(),
     );
@@ -5936,7 +6378,7 @@ async fn columnar_major_compact_for_clear_tables(
         }
         overlap_tables.sort();
         let mut file_builder = ColumnarFileBuilder::new(
-            id_allocator.alloc_id().await,
+            id_allocator.alloc_id().await?,
             columnar_table.get_snap_version(),
             ctx.encryption_key.clone(),
         );
@@ -6139,7 +6581,7 @@ async fn convert_row_file_to_columnar_file(
         return Ok(ret);
     }
     let mut file_builder = ColumnarFileBuilder::new(
-        id_allocator.alloc_id().await,
+        id_allocator.alloc_id().await?,
         Some(columnar_compaction.snap_version),
         ctx.encryption_key.clone(),
     );
@@ -6282,7 +6724,7 @@ async fn compact_columnar_l0_files(
         return Ok(ret);
     }
     let mut file_builder = ColumnarFileBuilder::new(
-        id_allocator.alloc_id().await,
+        id_allocator.alloc_id().await?,
         Some(snap_version),
         ctx.encryption_key.clone(),
     );
@@ -6441,7 +6883,7 @@ async fn compact_columnar_l1_files(
     }
 
     let mut file_builder = ColumnarFileBuilder::new(
-        id_allocator.alloc_id().await,
+        id_allocator.alloc_id().await?,
         None,
         ctx.encryption_key.clone(),
     );
@@ -6545,7 +6987,7 @@ async fn compact_all_columnar_files(
     }
 
     let mut file_builder = ColumnarFileBuilder::new(
-        id_allocator.alloc_id().await,
+        id_allocator.alloc_id().await?,
         None,
         ctx.encryption_key.clone(),
     );
@@ -6835,7 +7277,7 @@ async fn fts_create_l0_update(
 
     for f in convert_outputs {
         // Allocate file ID for the new FTS L0 file
-        let file_id = id_allocator.alloc_id().await;
+        let file_id = id_allocator.alloc_id().await?;
 
         // Create FTS L0 file in DFS
         fs.create(file_id, f.data, dfs_opts).await?;
@@ -6942,7 +7384,7 @@ async fn fts_add_index_update(
 
     for f in convert_outputs {
         // Allocate file ID for the new FTS L0 file
-        let file_id = id_allocator.alloc_id().await;
+        let file_id = id_allocator.alloc_id().await?;
 
         // Create FTS L0 file in DFS
         fs.create(file_id, f.data, dfs_opts).await?;
@@ -7035,7 +7477,7 @@ async fn fts_l0_compact(
         .with_type(FileType::FtsDedicatedFile);
 
     for f in merge_outputs.l1_files.into_iter() {
-        let file_id = id_allocator.alloc_id().await;
+        let file_id = id_allocator.alloc_id().await?;
 
         ctx.dfs.create(file_id, f.data.clone(), dfs_opts).await?;
 
@@ -7044,7 +7486,7 @@ async fn fts_l0_compact(
     }
 
     for f in merge_outputs.l2_files.into_iter() {
-        let file_id = id_allocator.alloc_id().await;
+        let file_id = id_allocator.alloc_id().await?;
         ctx.dfs
             .create(file_id, f.data.clone(), dfs_opts_ded)
             .await?;
@@ -7110,7 +7552,7 @@ async fn fts_l2_compact(
     let dfs_opts = dfs::Options::default()
         .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
         .with_type(FileType::FtsDedicatedFile);
-    let file_id = id_allocator.alloc_id().await;
+    let file_id = id_allocator.alloc_id().await?;
     ctx.dfs
         .create(file_id, output.data.clone(), dfs_opts)
         .await?;
@@ -7119,8 +7561,8 @@ async fn fts_l2_compact(
     if !req.lp_key.is_empty() && summary.props.get_lp_key() != req.lp_key.as_slice() {
         return Err(box_err!(
             "Merged L2 file lp_key mismatch, expect {}, got {}",
-            hexhex::hex(&req.lp_key),
-            hexhex::hex(summary.props.get_lp_key())
+            hex::encode(&req.lp_key),
+            hex::encode(summary.props.get_lp_key())
         ));
     }
 
@@ -7169,11 +7611,14 @@ async fn build_vector_index_file(
     opts: &dfs::Options,
 ) -> Result<VectorIndexFile> {
     let buf = vec_builder.build()?;
-    let file_id = id_allocator.alloc_id().await;
-    let fs = &ctx.dfs;
-    let _enter = fs.get_runtime().enter();
-    fs.create(file_id, buf.into(), opts.with_type(FileType::VectorIndex))
-        .await?;
+    let file_id = id_allocator.alloc_id().await?;
+    let fs = ctx.dfs.clone();
+    let opts = opts.with_type(FileType::VectorIndex);
+    let runtime = fs.get_runtime().handle().clone();
+    runtime
+        .spawn(async move { fs.create(file_id, buf.into(), opts).await })
+        .await
+        .map_err(|err| Error::Other(Box::new(err)))??;
     let vec_idx_file = new_vector_index_file_pb(
         file_id,
         update_vec_idx.snap_version,
@@ -7553,6 +7998,66 @@ mod tests {
 
     use super::*;
 
+    // The leftward expansion must stop once folding in the next same-level
+    // neighbor would push the merge past `max_expand_size`, mirroring the
+    // rightward cap. With no lower tables the ratio equals the growing upper
+    // size, so the size cap is the only thing that can halt the leftward walk.
+    #[test]
+    fn test_expand_l1_plus_input_left_respects_max_expand_size() {
+        use crate::table::sstable::test_util::build_test_table_with_kvs;
+
+        // Three candidates with ascending, disjoint key ranges, each a few KB.
+        let payload = "v".repeat(1024);
+        let kvs = |prefix: char| -> Vec<(String, String)> {
+            (0..8)
+                .map(|i| (format!("{prefix}{i:04}"), payload.clone()))
+                .collect()
+        };
+        let c0 = build_test_table_with_kvs(&kvs('a'));
+        let c1 = build_test_table_with_kvs(&kvs('b'));
+        let c2 = build_test_table_with_kvs(&kvs('c'));
+        let (s0, s1, s2) = (c0.size(), c1.size(), c2.size());
+        let candidates = vec![c0, c1, c2];
+
+        // Seed on the rightmost candidate; the leftward walk visits c1 then c0.
+        let mut pick = L1PlusInputPick {
+            upper_left_idx: 2,
+            upper_right_idx: 3,
+            upper_size: s2,
+            lower_left_idx: 0,
+            lower_right_idx: 0,
+            lower_size: 0,
+            ratio: Engine::calc_ratio(s2, 0),
+        };
+        // Cap admits c1 (s2 + s1) but not c0 (s2 + s1 + s0): stop after one step.
+        let cap = s2 + s1 + s0 / 2;
+        Engine::expand_l1_plus_input(&mut pick, &candidates, &candidates[0..0], false, cap);
+
+        assert_eq!(
+            pick.upper_left_idx, 1,
+            "left expansion must stop at the size cap; got {}",
+            pick.upper_left_idx
+        );
+    }
+
+    #[test]
+    fn test_file_gc_compaction_trigger_limiter() {
+        let limiter = FileGcCompactionTriggerLimiter::new();
+        let interval = 5_000_000_000; // 5s in ns.
+
+        // First trigger is allowed; an immediate retry within the window is not.
+        assert!(limiter.try_trigger(1_000, interval));
+        assert!(!limiter.try_trigger(1_000 + interval - 1, interval));
+        // A trigger at exactly one interval later is allowed again.
+        assert!(limiter.try_trigger(1_000 + interval, interval));
+        // One shared bucket: a second trigger within the new window is rejected.
+        assert!(!limiter.try_trigger(1_000 + interval + 1, interval));
+
+        // interval_ns == 0 disables limiting.
+        assert!(limiter.try_trigger(1_000 + interval, 0));
+        assert!(limiter.try_trigger(1_000 + interval, 0));
+    }
+
     struct FailingIdAllocator;
 
     #[async_trait]
@@ -7566,26 +8071,19 @@ mod tests {
         }
     }
 
+    // Verify LocalIdAllocator::alloc_id returns an error (not panic) when
+    // alloc_id_async fails. This is the same class of bug as issue #3370 /
+    // PR #3433, but in the compaction execution path.
     #[tokio::test]
     async fn test_local_id_allocator_returns_error_on_alloc_failure() {
         let allocator = Arc::new(FailingIdAllocator);
-        let local = LocalIdAllocator::new(allocator, vec![]);
-        let err = tokio::spawn(async move {
-            let mut local = local;
-            local.alloc_id().await
-        })
-        .await
-        .unwrap_err();
-        assert!(err.is_panic());
-
-        let panic = err.into_panic();
-        let err_msg = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or_default();
+        // Empty initial file_ids forces alloc_id to call alloc_id_async.
+        let mut local = LocalIdAllocator::new(allocator, vec![]);
+        let result = local.alloc_id().await;
+        assert!(result.is_err());
+        let err_msg = format!("{}", result.unwrap_err());
         assert!(
-            err_msg.contains("failed to allocate id"),
+            err_msg.contains("alloc id"),
             "unexpected error: {}",
             err_msg
         );

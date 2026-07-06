@@ -35,7 +35,6 @@ lazy_static = { workspace = true }
 libc = { workspace = true }
 log = { workspace = true }
 log_wrappers = { workspace = true }
-mnt = { workspace = true }
 nix = { workspace = true }
 num-traits = { workspace = true }
 num_cpus = { workspace = true }
@@ -70,6 +69,7 @@ workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 yatp = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+mountinfo = "0.2"
 procinfo = { git = "https://github.com/tikv/procinfo-rs", rev = "6599eb9dca74229b2c1fcc44118bef7eff127128" }
 page_size = "0.4"
 procfs = { version = "0.12", default-features = false }

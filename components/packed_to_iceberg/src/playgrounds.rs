@@ -106,16 +106,11 @@ struct PlaygroundTpccCpuProfileReport {
     parquet: PlaygroundParquetEncodeProfile,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum PlaygroundScanDecodeProfileMode {
     Detailed,
+    #[default]
     OuterOnly,
-}
-
-impl Default for PlaygroundScanDecodeProfileMode {
-    fn default() -> Self {
-        Self::OuterOnly
-    }
 }
 
 impl PlaygroundScanDecodeProfileMode {
@@ -351,10 +346,10 @@ fn write_playground_pipeline_perf_log(
     for event in events {
         writeln!(&mut output, "{event}").unwrap();
     }
-    if let Some(parent) = std::path::Path::new(path).parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).unwrap();
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).unwrap();
+        }
     }
     fs::write(path, output).unwrap();
     eprintln!(
@@ -513,12 +508,12 @@ fn publish_playground_tpcc_table(
         let data_file_stats = data_file_stats.clone();
         let pipeline_perf_events = pipeline_perf_events.clone();
         move |event| {
-            if let Some(events) = &pipeline_perf_events
-                && let DataFilePipelineEvent::Perf(perf_event) = event
-            {
-                events.lock().unwrap().push(playground_pipeline_perf_event_line(
-                    started, perf_event,
-                ));
+            if let Some(events) = &pipeline_perf_events {
+                if let DataFilePipelineEvent::Perf(perf_event) = event {
+                    events.lock().unwrap().push(playground_pipeline_perf_event_line(
+                        started, perf_event,
+                    ));
+                }
             }
             let Some(stat) = event.data_file_stat() else {
                 return;

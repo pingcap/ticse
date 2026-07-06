@@ -67,7 +67,7 @@ struct TestApplier {
 impl TestApplier {
     fn new(engine: kvengine::Engine) -> Self {
         let applier = Applier::new_for_test();
-        let apply_ctx = ApplyContext::new(engine, None, None);
+        let apply_ctx = ApplyContext::new(engine, None, None, None);
         Self { applier, apply_ctx }
     }
 

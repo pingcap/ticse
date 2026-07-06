@@ -5,7 +5,7 @@ use std::{collections::HashMap, iter::FromIterator, sync::Arc};
 
 use api_version::ApiV2;
 use bytes::{Buf, Bytes};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionState, ToEncryptionState};
 use collections::HashSet;
 use kvengine::{
     Engine, FilePrepareType, PrepareOpts, Shard, ShardMeta, collect_snap_lock_txn_file_refs,
@@ -18,7 +18,7 @@ use kvenginepb::ChangeSet;
 use kvproto::{
     metapb,
     raft_cmdpb::{CustomRequest, RaftCmdRequest},
-    raft_serverpb::{self, RegionLocalState},
+    raft_serverpb::{self, PeerState, RegionLocalState},
 };
 use protobuf::Message;
 use raft_proto::eraftpb;
@@ -294,7 +294,8 @@ impl RecoverHandler {
             } else if let Some(custom) = rlog::get_custom_log(&req) {
                 if rlog::is_txn_file_ref(custom.data) {
                     let txn_file_ref = custom.get_txn_file_ref().unwrap();
-                    prepare_txn_file_ref(&ctx.engine, &txn_file_ref, encryption_key.clone())?;
+                    let encryption_state = encryption_key.to_encryption_state();
+                    prepare_txn_file_ref(&ctx.engine, &txn_file_ref, encryption_state)?;
                 }
                 let cs = if rlog::is_engine_meta_log(custom.data) && !is_parent {
                     // parent table may failed to apply change set, because write cf sst is mising.
@@ -336,7 +337,7 @@ impl kvengine::RecoverHandler for RecoverHandler {
         meta: &ShardMeta,
         is_parent: bool,
     ) -> kvengine::Result<()> {
-        let mut ctx = ApplyContext::new(engine.clone(), None, None);
+        let mut ctx = ApplyContext::new(engine.clone(), None, None, None);
         self.recover_with_apply_ctx(&mut ctx, shard, meta, is_parent)
     }
 
@@ -352,10 +353,10 @@ impl kvengine::RecoverHandler for RecoverHandler {
 fn prepare_txn_file_ref(
     kv: &Engine,
     txn_file_ref: &kvenginepb::TxnFileRef,
-    encryption_key: Option<EncryptionKey>,
+    encryption_state: EncryptionState,
 ) -> kvengine::Result<()> {
     let manager = kv.get_txn_chunk_manager();
-    manager.prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), encryption_key)
+    manager.prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), encryption_state)
 }
 
 fn recover_change_set(
@@ -378,7 +379,7 @@ fn recover_change_set(
                 std::mem::take(&mut cs),
                 PrepareOpts {
                     prepare_type: FilePrepareType::from_shard_meta(meta),
-                    encryption_key: encryption_key.cloned(),
+                    encryption_state: encryption_key.to_encryption_state(),
                     meta_pack_reader,
                     ..Default::default()
                 },
@@ -424,14 +425,13 @@ impl kvengine::MetaIterator for RecoverHandler {
             tikv_util::set_current_region(region_id);
             if let Some(cs) = load_raft_engine_meta(&self.rf_engine, peer_id) {
                 assert_eq!(region_id, cs.shard_id);
+                let tag = PeerTag::new(store_id, RegionIdVer::new(region_id, cs.shard_ver));
                 let region_local_state = load_region_state(&self.rf_engine, peer_id, cs.shard_ver)
                     .unwrap_or_else(|| {
                         panic!(
-                            "{}:{}:{} failed to get region state, state key {:?}",
-                            store_id,
-                            region_id,
-                            cs.shard_ver,
-                            region_state_key(cs.shard_ver),
+                            "{} recover: failed to get region state, state key {:?}",
+                            tag,
+                            region_state_key(cs.shard_ver)
                         );
                     });
 
@@ -440,6 +440,22 @@ impl kvengine::MetaIterator for RecoverHandler {
                     self.rf_engine.add_dependent(parent.shard_id, region_id);
                     parent.shard_id
                 });
+
+                if region_local_state.get_state() == PeerState::Tombstone {
+                    info!(
+                        "{} recover: cleanup tombstone peer, region {:?}",
+                        tag,
+                        region_local_state.get_region()
+                    );
+                    destroy_peer(
+                        region_local_state,
+                        region_id,
+                        peer_id,
+                        cs.shard_ver,
+                        parent_id,
+                    );
+                    continue;
+                }
 
                 // Check if the store exists in the region peers. The peer may be already
                 // removed in region local state, but not destroyed yet. It's safe to destroy
@@ -451,7 +467,8 @@ impl kvengine::MetaIterator for RecoverHandler {
                     .any(|p| p.get_store_id() == store_id)
                 {
                     warn!(
-                        "store {} not found in region peers {:?}, set it to tombstone",
+                        "{} recover: store {} not found in region peers {:?}, set it to tombstone",
+                        tag,
                         store_id,
                         region_local_state.get_region()
                     );
@@ -466,7 +483,7 @@ impl kvengine::MetaIterator for RecoverHandler {
                 }
                 if let Some(contained_region_ids) = self.contained_region_ids.as_mut() {
                     if !contained_region_ids.contains(&region_id) {
-                        warn!("region {} removed by pd", region_id);
+                        warn!("{} recover: region removed by pd", tag);
                         destroy_peer(
                             region_local_state,
                             region_id,
@@ -601,7 +618,7 @@ pub fn apply_custom_log_in_recover(
 ) -> crate::errors::Result<()> {
     let custom = CustomRaftLog::new_from_data(custom_req.get_data());
     let applied_index = shard.get_write_sequence();
-    let mut ctx = ApplyContext::new(engine.clone(), None, None);
+    let mut ctx = ApplyContext::new(engine.clone(), None, None, None);
     let applied_index_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
     let apply_state = RaftApplyState::new(applied_index, applied_index_term);
 

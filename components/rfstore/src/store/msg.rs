@@ -3,7 +3,7 @@
 
 use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Debug, sync::Arc, time::Duration};
 
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::EncryptionState;
 use health_controller::{InspectFactor, LatencyInspector};
 use kvengine::{
     FilePrepareType,
@@ -36,6 +36,8 @@ use crate::store::{
 
 #[derive(Debug)]
 pub enum PeerMsg {
+    /// Do not construct this variant directly to send raft messages; use
+    /// `send_raft_msg` or `force_send_raft_msg` instead.
     RaftMessage(rspb::RaftMessage),
     RaftCommand(RaftCommand),
     Tick,
@@ -166,7 +168,7 @@ pub(crate) enum ApplyMsg {
     ApplyChangeSet(kvengine::ChangeSet),
     PrepareChangeSet {
         cs: kvenginepb::ChangeSet,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
         prepare_type: FilePrepareType,
@@ -190,7 +192,7 @@ pub(crate) enum ApplyMsg {
     PrepareTxnFile {
         txn_file_ref: TxnFileRef,
         commit_index: u64,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     },
     ResumeTxnFile {
         commit_index: u64,
@@ -239,6 +241,12 @@ pub enum StoreMsg {
         store_id: u64,
     },
     GenerateEngineChangeSet(kvenginepb::ChangeSet, Callback),
+    ProposeEngineChangeSet {
+        region_id: u64,
+        cs: kvenginepb::ChangeSet,
+        expected_region_epoch: Option<metapb::RegionEpoch>,
+        callback: Callback,
+    },
     RaftMessage(kvproto::raft_serverpb::RaftMessage),
     SnapshotReady(u64),
     GetRegionsInRange {
@@ -416,7 +424,7 @@ pub struct MsgRegistration {
     pub(crate) apply_state: RaftApplyState,
     pub(crate) region: metapb::Region,
     #[derivative(Debug = "ignore")]
-    pub(crate) encryption_key: Option<EncryptionKey>,
+    pub(crate) encryption_state: EncryptionState,
 }
 
 impl MsgRegistration {
@@ -427,7 +435,7 @@ impl MsgRegistration {
             apply_generation: peer.apply_generation,
             apply_state: peer.get_store().apply_state(),
             region: peer.get_store().region().clone(),
-            encryption_key: peer.encryption_key.clone(),
+            encryption_state: peer.encryption_state.clone(),
         }
     }
 }
