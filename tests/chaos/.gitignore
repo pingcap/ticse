@@ -1,0 +1,6 @@
+# Go built binaries
+chaos
+chaos-test
+
+# Test reports
+report*.json
