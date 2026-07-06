@@ -416,7 +416,6 @@ impl Default for Config {
             local_read_batch_size: 1024,
             apply_batch_system: BatchSystemConfig {
                 pool_size: (num_cpus / 4).max(1),
-                low_priority_pool_size: (num_cpus / 4).max(1),
                 ..Default::default()
             },
             store_batch_system: BatchSystemConfig::default(),
@@ -712,10 +711,6 @@ impl Config {
                 limit
             ));
         }
-        if self.store_batch_system.low_priority_pool_size > 0 {
-            // The store thread pool doesn't need a low-priority thread currently.
-            self.store_batch_system.low_priority_pool_size = 0;
-        }
 
         if self.store_io_notify_capacity == 0 {
             return Err(box_err!(
@@ -975,9 +970,6 @@ impl Config {
         CONFIG_RAFTSTORE_GAUGE
             .with_label_values(&["apply_pool_size"])
             .set(self.apply_batch_system.pool_size as f64);
-        CONFIG_RAFTSTORE_GAUGE
-            .with_label_values(&["apply_low_priority_pool_size"])
-            .set(self.apply_batch_system.low_priority_pool_size as f64);
         CONFIG_RAFTSTORE_GAUGE
             .with_label_values(&["store_pool_size"])
             .set(self.store_batch_system.pool_size as f64);
