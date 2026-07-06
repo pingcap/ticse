@@ -415,6 +415,10 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
         Some(self.request_deadline)
     }
 
+    fn uses_fair_global_cpu_gate(&self) -> bool {
+        true
+    }
+
     fn finish(&self) {
         if self.finished.swap(true, Ordering::AcqRel) {
             return;
@@ -984,7 +988,7 @@ impl<E: Engine> Endpoint<E> {
                 let fallback_read_limiter = self.read_limiter.clone();
                 let fallback_resource_publisher = self.resource_publisher.clone();
                 let fallback_fair_global_cpu_gate_active =
-                    self.read_pool.uses_fair_global_cpu_gate();
+                    self.can_use_fair_global_cpu_gate_for_dag();
                 let (fallback_resource_enabled, fallback_resource_dry_run, fallback_resource_debug) =
                     self.resource_controller
                         .as_ref()
@@ -1364,6 +1368,19 @@ impl<E: Engine> Endpoint<E> {
         }))
     }
 
+    fn can_use_fair_global_cpu_gate_for_dag(&self) -> bool {
+        self.read_pool.uses_fair_global_cpu_gate()
+            && self
+                .resource_controller
+                .as_ref()
+                .is_some_and(|controller| controller.get_enabled())
+            && self
+                .read_limiter
+                .as_ref()
+                .is_some_and(|limiter| limiter.is_cpu_throttle_enabled())
+            && self.resource_publisher.is_some()
+    }
+
     #[inline]
     pub fn async_snapshot_for_extra(
         engine: &mut E,
@@ -1718,6 +1735,10 @@ impl<E: Engine> Endpoint<E> {
                 ))
             })
         });
+        let fair_global_cpu_gate_active = self.read_pool.uses_fair_global_cpu_gate()
+            && poll_cpu_recorder
+                .as_ref()
+                .is_some_and(|recorder| recorder.uses_fair_global_cpu_gate());
         let future = Self::handle_unary_request_impl(
             tracker,
             r.handler_builder,
@@ -1727,7 +1748,7 @@ impl<E: Engine> Endpoint<E> {
             tracker_token,
             resource_publisher,
             poll_cpu_recorder.clone(),
-            self.read_pool.uses_fair_global_cpu_gate(),
+            fair_global_cpu_gate_active,
             read_limiter,
             keyspace_read_limiter,
             resource_dry_run,
