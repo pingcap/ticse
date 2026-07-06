@@ -45,7 +45,7 @@ use txn_types::{TimeStamp, TsSet};
 use crate::{
     coprocessor::{
         Error, MEMTRACE_ROOT, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG, ReqContext, RequestHandler, Result,
-        metrics::*,
+        decode_query_digest, metrics::*,
     },
     storage::txn::check_locks,
 };
@@ -537,12 +537,15 @@ pub(crate) fn try_remote_dag_handler(
     }
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
     let tag = remote_cop_request_tag(&snap, req_ctx);
+    let query_digest = decode_query_digest(req_ctx.context.get_resource_group_tag());
     info!(
         "{} {} send remote coprocessor blocks_size:{} ranges:{}",
         tag,
         lazy_remote_pattern,
         blocks_size,
         ranges.len(),
+        ;
+        "query_digest" => &query_digest,
     );
     let cop_req = build_remote_dag_request(dag, req_ctx);
     Some(
@@ -554,6 +557,7 @@ pub(crate) fn try_remote_dag_handler(
             remote_ctx,
             worker_addr,
             tag,
+            query_digest,
             req_ctx.deadline,
         )
         .into_boxed(),
@@ -602,11 +606,14 @@ pub(crate) fn try_remote_db9_handler(
     }
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
     let tag = remote_cop_request_tag(&snap, req_ctx);
+    let query_digest = decode_query_digest(req_ctx.context.get_resource_group_tag());
     info!(
         "{} send remote db9 coprocessor blocks_size:{} ranges:{}",
         tag,
         blocks_size,
         ranges.len(),
+        ;
+        "query_digest" => &query_digest,
     );
     let cop_req = build_remote_db9_request(db9, req_ctx);
     Some(
@@ -618,6 +625,7 @@ pub(crate) fn try_remote_db9_handler(
             remote_ctx,
             worker_addr,
             tag,
+            query_digest,
             req_ctx.deadline,
         )
         .into_boxed(),
@@ -970,6 +978,7 @@ pub struct RemoteDagDispatcher {
     remote_ctx: RemoteContext,
     worker_addr: String,
     tag: String,
+    query_digest: String,
     exec_details: Option<ExecDetailsV2>,
     deadline: Deadline,
 }
@@ -983,6 +992,7 @@ impl RemoteDagDispatcher {
         remote_ctx: RemoteContext,
         worker_addr: String,
         tag: String,
+        query_digest: String,
         deadline: Deadline,
     ) -> Self {
         Self {
@@ -993,6 +1003,7 @@ impl RemoteDagDispatcher {
             remote_ctx,
             worker_addr,
             tag,
+            query_digest,
             exec_details: None,
             deadline,
         }
@@ -1058,6 +1069,8 @@ impl RemoteDagDispatcher {
                         retry_state.consecutive_remote_network_errors,
                         COP_WORKER_FAILSAFE_MAX_ATTEMPTS,
                         dur_left,
+                        ;
+                        "query_digest" => &self.query_digest,
                     );
                     if retry_state.should_fallback_to_local() {
                         return Err(err);
@@ -1101,13 +1114,19 @@ impl RequestHandler for RemoteDagDispatcher {
                 Ok(MEMTRACE_ROOT.trace_guard(resp, memory_size))
             }
             Err(Error::Other(e)) => {
-                error!("{} remote coprocessor failed, error {}", self.tag, e);
+                error!(
+                    "{} remote coprocessor failed, error {}", self.tag, e;
+                    "query_digest" => &self.query_digest,
+                );
                 let mut resp = kvproto::coprocessor::Response::default();
                 resp.set_other_error(e);
                 Ok(resp.into())
             }
             Err(e) => {
-                error!("{} remote coprocessor failed, error {:?}", self.tag, e);
+                error!(
+                    "{} remote coprocessor failed, error {:?}", self.tag, e;
+                    "query_digest" => &self.query_digest,
+                );
                 Err(e)
             }
         }
@@ -1382,7 +1401,7 @@ mod tests {
     };
     use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
     use tikv_util::config::ReadableDuration;
-    use tipb::{Expr, ScalarFuncSig};
+    use tipb::{Expr, ResourceGroupTag, ScalarFuncSig};
 
     use super::*;
 
@@ -1687,6 +1706,19 @@ mod tests {
         assert_eq!(cop_req, "cop_req".as_bytes());
         assert_eq!(mem_data, "".as_bytes());
         assert_eq!(snap_data, "snap_data".as_bytes());
+    }
+
+    #[test]
+    fn test_decode_query_digest() {
+        let mut resource_group_tag = ResourceGroupTag::new();
+        resource_group_tag.set_sql_digest(vec![0x12, 0xab, 0x00]);
+
+        assert_eq!(
+            decode_query_digest(&resource_group_tag.write_to_bytes().unwrap()),
+            "12ab00"
+        );
+        assert_eq!(decode_query_digest(&[]), "");
+        assert_eq!(decode_query_digest(&[0x0a, 0x02, 0x01]), "");
     }
 
     #[test]
