@@ -628,7 +628,7 @@ impl<'a> PeerMsgHandler<'a> {
         }
         self.fsm
             .peer
-            .report_encryption_pause_from_apply_result(res.encryption_paused_index);
+            .record_encryption_pause_from_apply_result(res.encryption_paused_index);
         fail_point!("on_apply_res", |_| {});
         if !self.fsm.peer.pending_apply_results.is_empty() {
             // Apply results should be handled in order but there is a pending one, so

@@ -478,6 +478,16 @@ fn test_write_checked_keeps_pending_txn_files_on_encryption_error() {
 }
 
 #[test]
+#[should_panic(expected = "unable to get shard")]
+fn test_write_checked_panics_on_missing_shard() {
+    ::test_util::init_log_for_test();
+    let (engine, _tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+    let mut wb = WriteBatch::new(999);
+
+    let _ = engine.write_checked(&mut wb, b"");
+}
+
+#[test]
 fn test_pessimistic_lock_cleanup_happens_in_commit_phase() {
     ::test_util::init_log_for_test();
     let (engine, tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);

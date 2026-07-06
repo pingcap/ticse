@@ -1022,7 +1022,7 @@ impl Peer {
         }
     }
 
-    pub fn report_encryption_pause_from_apply_result(&mut self, paused_index: Option<u64>) {
+    pub fn record_encryption_pause_from_apply_result(&mut self, paused_index: Option<u64>) {
         if let Some(paused_index) = paused_index {
             self.set_encryption_paused_index(Some(paused_index));
         }

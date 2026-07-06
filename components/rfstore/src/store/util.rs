@@ -14,7 +14,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut};
-use cloud_encryption::{EncryptionKey, EncryptionKeyError, EncryptionState};
+use cloud_encryption::{EncryptionKey, EncryptionKeyError, EncryptionState, ToEncryptionState};
 use futures::executor::block_on;
 use futures_util::compat::Future01CompatExt;
 use kvenginepb::EncryptionMeta;
@@ -229,18 +229,6 @@ pub fn parse_data_at<T: Message + Default>(data: &[u8], index: u64, tag: PeerTag
     result
 }
 
-pub fn try_parse_raft_cmd(
-    tag: PeerTag,
-    entry: &eraftpb::Entry,
-    encryption_key: Option<&EncryptionKey>,
-    decryption_buf: &mut Vec<u8>,
-) -> std::result::Result<RaftCmdRequest, EncryptionKeyError> {
-    let mut encryption_state = encryption_key.map_or(EncryptionState::Disabled, |key| {
-        EncryptionState::Ready(key.clone())
-    });
-    try_parse_raft_cmd_with_encryption_state(tag, entry, &mut encryption_state, decryption_buf)
-}
-
 pub fn try_parse_raft_cmd_with_encryption_state(
     tag: PeerTag,
     entry: &eraftpb::Entry,
@@ -268,29 +256,20 @@ pub fn try_parse_raft_cmd_with_encryption_state(
     }
 }
 
-pub fn parse_raft_cmd_with_encryption_state(
-    tag: PeerTag,
-    entry: &eraftpb::Entry,
-    encryption_state: &mut EncryptionState,
-    decryption_buf: &mut Vec<u8>,
-) -> RaftCmdRequest {
-    try_parse_raft_cmd_with_encryption_state(tag, entry, encryption_state, decryption_buf)
-        .unwrap_or_else(|err| {
-            panic!(
-                "{} encryption key is not ready while decrypting raft entry {}: {}",
-                tag, entry.index, err
-            )
-        })
-}
-
 pub fn parse_raft_cmd(
     tag: PeerTag,
     entry: &eraftpb::Entry,
     encryption_key: Option<&EncryptionKey>,
     decryption_buf: &mut Vec<u8>,
 ) -> RaftCmdRequest {
-    try_parse_raft_cmd(tag, entry, encryption_key, decryption_buf)
-        .unwrap_or_else(|err| panic!("failed to parse raft cmd: {}", err))
+    let mut encryption_state = encryption_key.to_encryption_state();
+    try_parse_raft_cmd_with_encryption_state(tag, entry, &mut encryption_state, decryption_buf)
+        .unwrap_or_else(|err| {
+            panic!(
+                "{} encryption key is not ready while decrypting raft entry {}: {}",
+                tag, entry.index, err
+            )
+        })
 }
 
 #[derive(Clone, Copy, Debug, Default)]

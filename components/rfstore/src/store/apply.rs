@@ -1326,7 +1326,12 @@ impl Applier {
             Err(err) => {
                 drop(wb_ref);
                 ctx.observer = observer;
-                return Err(ApplyLogError::Error(Error::KvEngineError(err)));
+                panic!(
+                    "{} failed to write custom raft log at index {}, err {:?}",
+                    self.tag(),
+                    log_index,
+                    err
+                );
             }
         };
         if should_update_term_property {
