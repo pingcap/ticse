@@ -305,7 +305,6 @@ pub(crate) fn prepare_cpu_token_runtime_check(
     cpu_token_handle: Option<Arc<CpuTokenHandle>>,
     resource_debug: bool,
     keyspace_id: u32,
-    region_id: u64,
 ) -> Option<Arc<CpuTokenHandle>> {
     let handle = cpu_token_handle?;
     if handle.get_runtime_config().is_some()
@@ -314,9 +313,8 @@ pub(crate) fn prepare_cpu_token_runtime_check(
     {
         if resource_debug {
             info!(
-                "[CPU throttle] DAG batch-level runtime management enabled";
-                "keyspace_id" => keyspace_id,
-                "region_id" => region_id,
+                "[CPU throttle] DAG batch-level runtime management enabled for keyspace {}",
+                keyspace_id
             );
         }
         None
@@ -1315,6 +1313,12 @@ impl<E: Engine> Endpoint<E> {
                 "is_low_priority_dag" => is_low_priority_dag,
                 "deadline_remaining" => ?deadline_remaining,
             );
+            info!(
+                "[CPU throttle] Token allocation check: read_limiter={}, is_remote={}, request_type={:?}",
+                read_limiter.is_some(),
+                is_remote,
+                request_type
+            );
         }
         // Pre-admission: if low-priority DAG throttle is enabled, do the keyspace
         // limiter wait and then allocate tokens with the same wait-retry logic.
@@ -1352,7 +1356,6 @@ impl<E: Engine> Endpoint<E> {
             cpu_token_handle.as_ref().cloned(),
             resource_debug,
             keyspace_id,
-            region_id,
         );
 
         let handle_request_future = check_deadline(handler.handle_request(), deadline);
