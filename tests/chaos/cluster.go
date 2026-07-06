@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os/exec"
 	"sort"
-	"strings"
 	"time"
 )
 
@@ -124,7 +123,9 @@ func (c *Cluster) GetStoreInfo() ([]StoreInfo, error) {
 	return infos, nil
 }
 
-// KillStore kills a TiKV store by sending SIGKILL (kill -9) to its process.
+// KillStore stops a TiKV store by sending SIGSTOP to its process. The
+// process remains alive (frozen) so PD will eventually mark it as Down
+// after the heartbeat timeout. Use RestartStore to resume it with SIGCONT.
 func (c *Cluster) KillStore(storeID uint64) error {
 	infos, err := c.GetStoreInfo()
 	if err != nil {
@@ -147,10 +148,10 @@ func (c *Cluster) KillStore(storeID uint64) error {
 		return fmt.Errorf("store %d has no PID (process not running)", storeID)
 	}
 
-	cmd := exec.Command("kill", "-9", fmt.Sprintf("%d", pid))
+	cmd := exec.Command("kill", "-STOP", fmt.Sprintf("%d", pid))
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("kill store %d (PID %d): %w, output: %s", storeID, pid, err, string(out))
+		return fmt.Errorf("kill -STOP store %d (PID %d): %w, output: %s", storeID, pid, err, string(out))
 	}
 	return nil
 }
@@ -293,38 +294,34 @@ func (c *Cluster) GetRegionInfo(regionID uint64) *RegionInfo {
 	return &info
 }
 
-// RestartStore restarts a TiKV store by reconstructing its arguments from
-// config files and data directories.
+// RestartStore resumes a stopped TiKV store by sending SIGCONT to its
+// process. The store must have been previously stopped with KillStore.
 func (c *Cluster) RestartStore(storeID uint64) error {
 	infos, err := c.GetStoreInfo()
 	if err != nil {
 		return fmt.Errorf("get store info: %w", err)
 	}
 
-	args, err := GetStoreArgs(storeID, c.PDAddr, c.TikvBin, infos)
-	if err != nil {
-		return fmt.Errorf("get store args: %w", err)
+	var pid int
+	var found bool
+	for _, s := range infos {
+		if s.ID == storeID {
+			pid = s.PID
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("store %d not found in cluster", storeID)
+	}
+	if pid == 0 {
+		return fmt.Errorf("store %d has no PID (process not running)", storeID)
 	}
 
-	cmdline := strings.Join(append([]string{c.TikvBin}, args...), " ")
-	cmd := exec.Command("nohup", c.TikvBin)
-	cmd.Args = append(cmd.Args, args...)
-	// Start the process in the background.
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("restart store %d: %w", storeID, err)
-	}
-	// Wait briefly for the process to start.
-	done := make(chan error, 1)
-	go func() {
-		done <- cmd.Wait()
-	}()
-	select {
-	case err := <-done:
-		if err != nil {
-			return fmt.Errorf("restart store %d exited early: %w (cmd: %s)", storeID, err, cmdline)
-		}
-	case <-time.After(500 * time.Millisecond):
-		// Process is running in background.
+	cmd := exec.Command("kill", "-CONT", fmt.Sprintf("%d", pid))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("kill -CONT store %d (PID %d): %w, output: %s", storeID, pid, err, string(out))
 	}
 	return nil
 }
