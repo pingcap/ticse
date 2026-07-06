@@ -230,8 +230,8 @@ impl ReadLimiter {
         estimated_cpu_us: u64,
         request_deadline: Instant,
     ) -> Result<crate::CpuTokenHandle, ThrottleError> {
-        let guard = self.cpu_throttle_manager.read().unwrap();
-        if let Some(ref manager) = *guard {
+        let manager = self.cpu_throttle_manager.read().unwrap().clone();
+        if let Some(ref manager) = manager {
             manager.try_allocate_global_cpu(keyspace_id, estimated_cpu_us, request_deadline)
         } else {
             self.try_allocate_cpu(keyspace_id, estimated_cpu_us, request_deadline)
