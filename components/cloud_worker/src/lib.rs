@@ -82,7 +82,7 @@ pub use txn_chunk::CreateTxnChunkResp;
 
 use crate::{
     common::{Running, RunningController},
-    load_data::LoadDataManager,
+    load_data::{LoadDataManager, LoadDataWorkerConfig},
     local_gc::{LocalGcConfig, LocalGcRunner},
     native_br::{NativeBrConfig, NativeBrManager},
     remote_cop::{BlackListConfigWithReqTypes, RemoteCopServer},
@@ -357,9 +357,20 @@ fn start_server_impl(
     // could sum past pod RSS limit and OOM under cop full-scan / checksum.
     let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
     let cop_block_cache_size = config.cop_block_cache_size.0;
-    let memory_limiter_cap = memory_upper_threshold.saturating_sub(cop_block_cache_size);
+    let ia_enabled = config.is_ia_enabled();
+    // Subtract the cop block cache only when IA is enabled: the coprocessor-
+    // worker's remote DAG reads actually fill it, so the limiter must leave
+    // room or cache + in-flight bytes OOM the pod. With IA disabled (tikv-
+    // worker analyze/checksum/compaction read fill_cache=false) it stays empty;
+    // subtracting its 20% would just waste budget and cut memory utilization.
+    let memory_limiter_cap = if ia_enabled {
+        memory_upper_threshold.saturating_sub(cop_block_cache_size)
+    } else {
+        memory_upper_threshold
+    };
     info!(
         "memory limiter cap derived";
+        "ia_enabled" => ia_enabled,
         "memory_upper_threshold" => memory_upper_threshold,
         "cop_block_cache_size" => cop_block_cache_size,
         "memory_limiter_cap" => memory_limiter_cap,
@@ -367,6 +378,17 @@ fn start_server_impl(
     let memory_limiter = MemoryLimiter::new(
         memory_limiter_cap,
         Some(WORKER_MEMORY_LIMITER_CURRENT_USED.clone()),
+    );
+
+    let strict_file_memory_quota_cap = config.strict_file_memory_quota.as_memory_size() as usize;
+    let strict_file_memory_quota_wait_timeout = config.strict_file_memory_quota_wait_timeout.0;
+    let strict_file_memory_quota = Arc::new(tikv_util::memory::MemoryQuota::new(
+        strict_file_memory_quota_cap,
+    ));
+    info!(
+        "cop-worker strict file memory quota";
+        "cap" => strict_file_memory_quota_cap,
+        "wait_timeout" => ?strict_file_memory_quota_wait_timeout,
     );
 
     let ia_ctx = create_ia_ctx(&config, dfs.clone(), thread_pool.handle())
@@ -459,6 +481,8 @@ fn start_server_impl(
         write_sst_manager: WriteSstManager::new(pd.clone(), write_sst_limiter),
         resource_tag_factory,
         rsmeter_pubsub_service,
+        strict_file_memory_quota,
+        strict_file_memory_quota_wait_timeout,
     });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
@@ -811,14 +835,27 @@ fn get_rg_config_from_pd(
     }
 }
 
+fn ttl_secs_to_i64(ttl: ReadableDuration) -> i64 {
+    let secs = ttl.as_secs();
+    if secs > i64::MAX as u64 {
+        i64::MAX
+    } else {
+        secs as i64
+    }
+}
+
 fn init_load_data_config(
     config: &Config,
     pd_client: &Arc<dyn PdClient>,
     runtime: &tokio::runtime::Runtime,
 ) -> LoadDataConfig {
+    let load_data = &config.load_data;
     let mut load_data_config = LoadDataConfig::default();
-    load_data_config.enable_checkpoint = config.enable_load_data_check_point;
+    load_data_config.enable_checkpoint = true;
     load_data_config.checksum_type = config.checksum_type;
+    load_data_config.cancelled_task_expire_secs = ttl_secs_to_i64(load_data.cancelled_task_ttl);
+    load_data_config.finished_task_expire_secs = ttl_secs_to_i64(load_data.finished_task_ttl);
+    load_data_config.idle_task_expire_secs = ttl_secs_to_i64(load_data.idle_task_ttl);
 
     let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
     if is_load_data_worker {
@@ -830,7 +867,10 @@ fn init_load_data_config(
         load_data_config.building_worker_num = worker_num;
     }
 
-    let rg_config = if config.report_wru {
+    // Prefer the deprecated top-level `report-wru` when present for backward
+    // compatibility, otherwise use the canonical `[load-data] report-wru`.
+    let report_wru = config.report_wru.unwrap_or(load_data.report_wru);
+    let rg_config = if report_wru {
         let rg_config = get_rg_config_from_pd(pd_client, runtime)
             .unwrap_or_else(|e| panic!("failed to ru config: {:?}", e));
         info!("get rg config from pd: {:?}", rg_config);
@@ -953,9 +993,14 @@ pub struct Config {
     pub cop_max_resp_size: ReadableSize,
     // The thread pool size is cpu_cores * thread_pool_size_factor,
     pub thread_pool_size_factor: f64,
-    pub report_wru: bool,
-    pub enable_load_data_check_point: bool,
     pub checksum_type: ChecksumType,
+
+    /// Deprecated: moved to `[load-data] report-wru`. Kept for backward
+    /// compatibility with existing configs; when set, it overrides
+    /// `load_data.report_wru`. Not re-serialized, so dumped configs use the
+    /// new location.
+    #[serde(skip_serializing)]
+    pub report_wru: Option<bool>,
 
     pub txn_chunk_target_block_size: usize,
 
@@ -967,6 +1012,39 @@ pub struct Config {
 
     pub memory_upper_threshold: AbsoluteOrPercentSize,
 
+    /// Hard upper bound on heap-resident SST `Bytes` flowing through the
+    /// cop-worker IA-disabled read path. When this budget is reached, new
+    /// downloads wait with backoff; if the wait budget is exhausted, the
+    /// request fails with HTTP 503 so TiKV retries elsewhere. Accepts
+    /// "10GiB" or "60%".
+    ///
+    /// Coverage: the quota only tracks reads whose caller provides a size
+    /// hint (SST downloads on the cop-worker path). Reads without a size
+    /// hint (Schema / TxnChunk / Fts) bypass the quota and are counted by
+    /// `kv_engine_strict_file_memory_quota_nohint_fallback_total`.
+    /// These file types are expected to stay low-volume; sustained growth
+    /// on that counter means they now contribute meaningful bytes and the
+    /// quota no longer fully bounds total SST `Bytes` memory.
+    pub strict_file_memory_quota: AbsoluteOrPercentSize,
+    /// Max time a cop-worker SST download waits for the strict file memory
+    /// quota to free before failing the request with HTTP 503 so TiKV
+    /// retries elsewhere. Default 2 s is chosen as ~1–2 memory-quota
+    /// turnover windows (typical cop task holds a `Bytes` for 100 ms–
+    /// several seconds): short enough to shed load fast under sustained
+    /// pressure, long enough to ride through momentary spikes.
+    ///
+    /// The wait is per file, but `shard.rs::prepare_file` runs all files of
+    /// one cop task concurrently via `runtime.spawn`. So the per-task added
+    /// latency is `max` across files (~2 s), not `sum` (~N × 2 s). Tokio
+    /// scheduling overhead is sub-millisecond and well below 2 s, so total
+    /// added latency is on the order of a few seconds — far below the 60 s
+    /// cop deadline.
+    ///
+    /// If production metrics show
+    /// `kv_engine_strict_file_memory_quota_wait_timeout` fires too often,
+    /// raise this.
+    pub strict_file_memory_quota_wait_timeout: ReadableDuration,
+
     // Embedded configurations must be placed at the end of the struct.
     // Otherwise, it will fail to serialize to toml.
     pub pd: pd_client::Config,
@@ -977,6 +1055,7 @@ pub struct Config {
     pub coprocessor_limiter: CoprocessorLimiterConfig,
     pub compaction_limiter: CompactionLimiterConfig,
     pub write_sst_limiter: WriteSstLimiterConfig,
+    pub load_data: LoadDataWorkerConfig,
     pub schema_manager: SchemaManagerConfig,
     pub txn_chunk_manager: TxnChunkManagerConfig,
 
@@ -1018,12 +1097,12 @@ impl Default for Config {
             cop_max_resp_size: ReadableSize::mb(32),
             thread_pool_size_factor: 1.0,
             worker_scaler: WorkerScalerConfig::default(),
-            report_wru: false,
-            enable_load_data_check_point: false,
             checksum_type: ChecksumType::Crc32,
+            report_wru: None,
             coprocessor_limiter: CoprocessorLimiterConfig::default(),
             compaction_limiter: CompactionLimiterConfig::default(),
             write_sst_limiter: WriteSstLimiterConfig::default(),
+            load_data: LoadDataWorkerConfig::default(),
             schema_manager: SchemaManagerConfig::default(),
             txn_chunk_manager: TxnChunkManagerConfig::default(),
             txn_chunk_target_block_size: txn_chunk::TARGET_BLOCK_SIZE_DEF,
@@ -1032,6 +1111,11 @@ impl Default for Config {
             push_metrics_interval: ReadableDuration::secs(30),
             read_columnar: false,
             memory_upper_threshold: AbsoluteOrPercentSize::Percent(80.0),
+            // Only the IA-disabled tikv-worker honors this quota; it never fills
+            // the cop block cache, so 80% is a safe bound that keeps memory
+            // utilization high.
+            strict_file_memory_quota: AbsoluteOrPercentSize::Percent(80.0),
+            strict_file_memory_quota_wait_timeout: ReadableDuration::secs(2),
             local_gc: LocalGcConfig::default(),
             replication_worker: ReplicationWorkerConfig::default(),
             memory: Default::default(),
@@ -1159,5 +1243,34 @@ mod tests {
         let toml = r#"cop-block-cache-size = "1GiB""#;
         let cfg: Config = toml::from_str(toml).unwrap();
         assert_eq!(cfg.cop_block_cache_size, ReadableSize::gb(1));
+    }
+
+    #[test]
+    fn test_load_data_ttl_secs_saturates_to_i64_max() {
+        assert_eq!(
+            ttl_secs_to_i64(ReadableDuration(Duration::from_secs(i64::MAX as u64))),
+            i64::MAX
+        );
+        assert_eq!(
+            ttl_secs_to_i64(ReadableDuration(Duration::from_secs(i64::MAX as u64 + 1))),
+            i64::MAX
+        );
+    }
+
+    #[test]
+    fn test_deprecated_report_wru_is_not_serialized() {
+        let toml = r#"
+report-wru = true
+
+[load-data]
+report-wru = false
+"#;
+        let cfg: Config = toml::from_str(toml).unwrap();
+        assert_eq!(cfg.report_wru, Some(true));
+        assert!(!cfg.load_data.report_wru);
+
+        let dumped = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!dumped.contains("\nreport-wru = true"));
+        assert!(dumped.contains("[load-data]\nreport-wru = false"));
     }
 }

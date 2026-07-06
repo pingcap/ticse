@@ -198,10 +198,10 @@ pub(crate) struct WalTargetFetcherHandle {
 
 impl WalTargetFetcherHandle {
     pub(crate) async fn wait(self) {
-        if let Err(err) = self.join_handle.await
-            && err.is_panic()
-        {
-            panic!("WalTargetFetcher panic: {err:?}");
+        if let Err(err) = self.join_handle.await {
+            if err.is_panic() {
+                panic!("WalTargetFetcher panic: {err:?}");
+            }
         }
     }
 }

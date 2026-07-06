@@ -6628,6 +6628,162 @@ def RaftEngine() -> RowPanel:
 def CloudWorkerService() -> RowPanel:
     layout = Layout(title="Cloud Worker Service")
     layout.row(
+        [
+            graph_panel(
+                title="Copr Worker CPU",
+                description="The CPU usage of each copr worker instance",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "process_cpu_seconds_total",
+                            label_selectors=['job=~"coprocessor-worker"'],
+                        ),
+                    ),
+                    target(
+                        expr=expr_simple(
+                            "tikv_server_cpu_cores_quota",
+                            label_selectors=['job=~"coprocessor-worker"'],
+                        ),
+                        legend_format=r"quota-{{instance}}",
+                        hide=True,
+                    ),
+                    target(
+                        expr=expr_max(
+                            "tikv_server_cpu_cores_quota",
+                            label_selectors=['job=~"coprocessor-worker"'],
+                            by_labels=[],
+                        ),
+                        legend_format=r"max-quota",
+                    ),
+                    target(
+                        expr=expr_min(
+                            "tikv_server_cpu_cores_quota",
+                            label_selectors=['job=~"coprocessor-worker"'],
+                            by_labels=[],
+                        ),
+                        legend_format=r"min-quota",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Copr Worker Memory",
+                description="The memory usage per copr worker instance",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "process_resident_memory_bytes",
+                            label_selectors=['job=~"coprocessor-worker"'],
+                        ),
+                    ),
+                    target(
+                        expr=expr_simple(
+                            "tikv_server_memory_quota_bytes",
+                            label_selectors=['job=~"coprocessor-worker"'],
+                        ),
+                        legend_format=r"quota-{{instance}}",
+                        hide=True,
+                    ),
+                    target(
+                        expr=expr_max(
+                            "tikv_server_memory_quota_bytes",
+                            label_selectors=['job=~"coprocessor-worker"'],
+                            by_labels=[],
+                        ),
+                        legend_format=r"max-quota",
+                    ),
+                    target(
+                        expr=expr_min(
+                            "tikv_server_memory_quota_bytes",
+                            label_selectors=['job=~"coprocessor-worker"'],
+                            by_labels=[],
+                        ),
+                        legend_format=r"min-quota",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="TiKV Worker CPU",
+                description="The CPU usage of each TiKV worker instance",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "process_cpu_seconds_total",
+                            label_selectors=['job=~"tikv-worker"'],
+                        ),
+                    ),
+                    target(
+                        expr=expr_simple(
+                            "tikv_server_cpu_cores_quota",
+                            label_selectors=['job=~"tikv-worker"'],
+                        ),
+                        legend_format=r"quota-{{instance}}",
+                        hide=True,
+                    ),
+                    target(
+                        expr=expr_max(
+                            "tikv_server_cpu_cores_quota",
+                            label_selectors=['job=~"tikv-worker"'],
+                            by_labels=[],
+                        ),
+                        legend_format=r"max-quota",
+                    ),
+                    target(
+                        expr=expr_min(
+                            "tikv_server_cpu_cores_quota",
+                            label_selectors=['job=~"tikv-worker"'],
+                            by_labels=[],
+                        ),
+                        legend_format=r"min-quota",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="TiKV Worker Memory",
+                description="The memory usage per TiKV worker instance",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "process_resident_memory_bytes",
+                            label_selectors=['job=~"tikv-worker"'],
+                        ),
+                    ),
+                    target(
+                        expr=expr_simple(
+                            "tikv_server_memory_quota_bytes",
+                            label_selectors=['job=~"tikv-worker"'],
+                        ),
+                        legend_format=r"quota-{{instance}}",
+                        hide=True,
+                    ),
+                    target(
+                        expr=expr_max(
+                            "tikv_server_memory_quota_bytes",
+                            label_selectors=['job=~"tikv-worker"'],
+                            by_labels=[],
+                        ),
+                        legend_format=r"max-quota",
+                    ),
+                    target(
+                        expr=expr_min(
+                            "tikv_server_memory_quota_bytes",
+                            label_selectors=['job=~"tikv-worker"'],
+                            by_labels=[],
+                        ),
+                        legend_format=r"min-quota",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
         heatmap_panel_graph_panel_histogram_quantile_pairs(
             heatmap_title="Compaction Request duration",
             heatmap_description="The time consumed to handle remote compaction requests",
@@ -9177,6 +9333,60 @@ def ResourceControl() -> RowPanel:
                             by_labels=["instance", "keyspace_id"],
                         ),
                         legend_format="{{ instance }}-KS{{ keyspace_id }}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    # Tenant Max CPU Cap (uniform per-tenant cap mode)
+    layout.row(
+        [
+            graph_panel(
+                title="Tenant CPU Cap Ratio",
+                description="Current uniform per-tenant CPU cap ratio (0 = disabled)",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "tikv_cpu_throttle_tenant_cap_ratio",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{ instance }}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Tenant CPU Cap Quota",
+                description=(
+                    "Computed uniform per-tenant CPU cap quota "
+                    "(microseconds per refill interval; 0 = disabled)"
+                ),
+                yaxes=yaxes(left_format=UNITS.MICRO_SECONDS),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "tikv_cpu_throttle_tenant_cap_quota_us",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{ instance }}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Tenant CPU Cap Exhausted",
+                description=(
+                    "Rate of allocations rejected because the per-tenant CPU "
+                    "cap was exhausted with no burst available"
+                ),
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_cpu_throttle_allocations_total",
+                            label_selectors=['result="tenant_cap_exhausted"'],
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{ instance }}",
                     ),
                 ],
             ),

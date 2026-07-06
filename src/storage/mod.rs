@@ -54,6 +54,8 @@ pub mod kv;
 pub mod lock_manager;
 pub(crate) mod metrics;
 pub use metrics::SCHED_WRITE_FLOW_GAUGE;
+#[cfg(feature = "testexport")]
+pub use metrics::TXN_FILE_LOCK_REJECT_IN_NORMAL_PATH_COUNTER;
 pub mod mvcc;
 pub mod txn;
 
@@ -71,7 +73,7 @@ use std::{
     },
 };
 
-use api_version::{ApiV1, ApiV2, KeyMode, KvFormat};
+use api_version::{ApiV1, ApiV2, KeyMode, KvFormat, api_v2::DEFAULT_KEYSPACE_ID};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE, CfName, DATA_CFS};
@@ -621,6 +623,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let mut engine = self.engine.clone();
         let read_pool = self.read_pool.clone();
         let task_id = thread_rng().next_u64();
+        let keyspace_id = ctx.get_keyspace_id();
         async move {
             with_tls_tracker(|tracker| {
                 record_network_in_bytes(tracker.metrics.grpc_req_size);
@@ -751,6 +754,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     .spawn_handle(
                         task(Some(stage_scheduled_ts)).in_resource_metering_tag(resource_tag),
                         priority,
+                        keyspace_id,
                         task_id,
                     )
                     .map_err(|_| Error::from(ErrorInner::SchedTooBusy))
@@ -766,6 +770,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     tls_merge_read_stats(read_stats);
                 },
                 CommandPri::Normal,
+                // This is a background TLS stats flush, not work for any
+                // specific request keyspace.
+                DEFAULT_KEYSPACE_ID,
                 thread_rng().next_u64(),
             );
         }
@@ -787,6 +794,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         const CMD: CommandKind = CommandKind::batch_get_command;
         // all requests in a batch have the same region, epoch, term, replica_read
         let priority = requests[0].get_context().get_priority();
+        let keyspace_id = requests[0].get_context().get_keyspace_id();
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
 
@@ -938,6 +946,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             }
             .in_resource_metering_tag(resource_tag),
             priority,
+            keyspace_id,
             thread_rng().next_u64(),
         );
         async move {
@@ -968,6 +977,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let stage_begin_ts = Instant::now();
         const CMD: CommandKind = CommandKind::batch_get;
         let priority = ctx.get_priority();
+        let keyspace_id = ctx.get_keyspace_id();
         let priority_tag = get_priority_tag(priority);
         let key_ranges = keys
             .iter()
@@ -1150,6 +1160,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             }
             .in_resource_metering_tag(resource_tag),
             priority,
+            keyspace_id,
             thread_rng().next_u64(),
         );
 
@@ -1193,6 +1204,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
         const CMD: CommandKind = CommandKind::scan;
         let priority = ctx.get_priority();
+        let keyspace_id = ctx.get_keyspace_id();
         let priority_tag = get_priority_tag(priority);
         let resource_tag = self.resource_tag_factory.new_tag_with_key_ranges(
             &ctx,
@@ -1387,6 +1399,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             }
             .in_resource_metering_tag(resource_tag),
             priority,
+            keyspace_id,
             thread_rng().next_u64(),
         );
 
@@ -1434,7 +1447,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let concurrency_manager = self.concurrency_manager.clone();
         // Do not allow replica read for scan_lock.
         ctx.set_replica_read(false);
-
+        let keyspace_id = ctx.get_keyspace_id();
         let res = self.read_pool.spawn_handle(
             async move {
                 if let Some(start_key) = &start_key {
@@ -1585,6 +1598,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             }
             .in_resource_metering_tag(resource_tag),
             priority,
+            keyspace_id,
             thread_rng().next_u64(),
         );
         async move {
@@ -6410,7 +6424,7 @@ mod tests {
             .unwrap();
         rx.recv().unwrap();
 
-        let mut h = lock_blocked(&[key.clone()], 105, start_ts.into_inner(), 0);
+        let mut h = lock_blocked(std::slice::from_ref(&key), 105, start_ts.into_inner(), 0);
 
         // Not expire
         storage

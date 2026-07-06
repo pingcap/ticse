@@ -9,7 +9,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use api_version::KvFormat;
+use api_version::{KvFormat, api_v2::DEFAULT_KEYSPACE_ID};
 use futures::{
     compat::Future01CompatExt,
     future::{self, Future, FutureExt, TryFutureExt},
@@ -541,7 +541,14 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             GRPC_MSG_FAIL_COUNTER.unsafe_destroy_range.inc();
         })
         .map(|_| ());
-        self.storage.get_scheduler().force_spawn(task, 0);
+        self.storage.get_scheduler().force_spawn(
+            task,
+            // `unsafe_destroy_range` is an administrative internal task, not
+            // tenant request work that should be charged to a specific
+            // keyspace by read-pool fairness.
+            DEFAULT_KEYSPACE_ID,
+            0,
+        );
     }
 
     fn coprocessor_stream(
@@ -2230,10 +2237,12 @@ txn_command_future!(future_prewrite, PrewriteRequest, PrewriteResponse, (v, resp
 }});
 txn_command_future!(future_acquire_pessimistic_lock, PessimisticLockRequest, PessimisticLockResponse, (v, resp, tracker) {
     match v {
-        Ok(Ok(res)) => {
-            let (values, not_founds) = res.into_legacy_values_and_not_founds();
-            resp.set_values(values.into());
-            resp.set_not_founds(not_founds);
+        Ok(Ok(res)) => match res.try_into_legacy_values_and_not_founds() {
+            Ok(legacy) => {
+                resp.set_values(legacy.values.into());
+                resp.set_not_founds(legacy.not_founds);
+            }
+            Err(e) => resp.set_errors(vec![e.extract_key_error()].into()),
         },
         Err(e) | Ok(Err(e)) => resp.set_errors(vec![extract_key_error(&e)].into()),
     }

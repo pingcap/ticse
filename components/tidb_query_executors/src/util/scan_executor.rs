@@ -265,14 +265,19 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
     }
 
     #[inline]
+    fn peek_scanned_bytes_sum(&self) -> usize {
+        self.scanner.peek_scanned_bytes_sum()
+    }
+
+    #[inline]
     fn collect_storage_stats(&mut self, dest: &mut Self::StorageStats) {
         self.scanner.collect_storage_stats(dest);
     }
 
     #[inline]
     fn take_scanned_range(&mut self) -> IntervalRange {
-        if self.columnar_scanner.is_some() {
-            return self.columnar_scanner.as_mut().unwrap().take_scanned_range();
+        if let Some(columnar_scanner) = self.columnar_scanner.as_mut() {
+            return columnar_scanner.take_scanned_range();
         }
         // TODO: check if there is a better way to reuse this method impl.
         self.scanner.take_scanned_range()

@@ -29,9 +29,9 @@ use raft_proto::ConfChangeI;
 use tikv_util::{
     Either, box_err, debug, info,
     store::{find_peer_by_id, region},
-    time::{Instant, monotonic_raw_now},
+    time::{Instant, Timespec, monotonic_raw_now},
 };
-use time::{Duration, Timespec};
+use time::Duration;
 use tokio::sync::Notify;
 use txn_types::WriteBatchFlags;
 
@@ -1083,8 +1083,8 @@ impl RegionReadProgressRegistry {
         self.registry
             .lock()
             .unwrap()
-            .iter()
-            .map(|(_, rrp)| rrp.resolved_ts())
+            .values()
+            .map(|rrp| rrp.resolved_ts())
             //TODO: the uninitialized peer should be taken into consideration instead of skipping it(https://github.com/tikv/tikv/issues/15506).
             .filter(|ts| *ts != 0) // ts == 0 means the peer is uninitialized,
             .min()
@@ -1189,10 +1189,10 @@ impl RegionReadProgress {
     }
 
     pub fn notify_advance_resolved_ts(&self) {
-        if let Ok(core) = self.core.try_lock()
-            && let Some(advance_notify) = &core.advance_notify
-        {
-            advance_notify.notify_waiters();
+        if let Ok(core) = self.core.try_lock() {
+            if let Some(advance_notify) = &core.advance_notify {
+                advance_notify.notify_waiters();
+            }
         }
     }
 
@@ -1712,7 +1712,7 @@ impl LatencyInspector {
 
 #[cfg(test)]
 mod tests {
-    use std::thread;
+    use std::{convert::TryFrom, thread};
 
     use kvproto::{
         metapb::{self, RegionEpoch},
@@ -1720,7 +1720,6 @@ mod tests {
     };
     use raft::eraftpb::{ConfChangeType, Entry, Message, MessageType};
     use tikv_util::store::new_peer;
-    use time::Duration as TimeDuration;
 
     use super::*;
     use crate::store::peer_storage;
@@ -1728,10 +1727,10 @@ mod tests {
     #[test]
     fn test_lease() {
         #[inline]
-        fn sleep_test(duration: TimeDuration, lease: &Lease, state: LeaseState) {
+        fn sleep_test(duration: Duration, lease: &Lease, state: LeaseState) {
             // In linux, lease uses CLOCK_MONOTONIC_RAW, while sleep uses CLOCK_MONOTONIC
             let monotonic_raw_start = monotonic_raw_now();
-            thread::sleep(duration.to_std().unwrap());
+            thread::sleep(std::time::Duration::try_from(duration).unwrap());
             let mut monotonic_raw_end = monotonic_raw_now();
             // spin wait to make sure pace is aligned with MONOTONIC_RAW clock
             while monotonic_raw_end - monotonic_raw_start < duration {
@@ -1742,7 +1741,7 @@ mod tests {
             assert_eq!(lease.inspect(None), state);
         }
 
-        let duration = TimeDuration::milliseconds(1500);
+        let duration = Duration::milliseconds(1500);
 
         // Empty lease.
         let mut lease = Lease::new(duration, duration / 4);
@@ -1785,7 +1784,7 @@ mod tests {
         inspect_test(&lease, None, LeaseState::Expired);
 
         // An expired remote lease can never renew.
-        lease.renew(monotonic_raw_now() + TimeDuration::minutes(1));
+        lease.renew(monotonic_raw_now() + Duration::minutes(1));
         assert_eq!(
             remote.inspect(Some(monotonic_raw_now())),
             LeaseState::Expired
