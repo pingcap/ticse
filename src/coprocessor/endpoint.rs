@@ -15,7 +15,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant as StdInstant},
 };
 
 use ::tracker::{
@@ -376,6 +376,7 @@ fn should_log_additional_cpu_token_warn(now_secs: u64) -> bool {
 struct CoprReadPoolPollCpuRecorder {
     keyspace_id: u32,
     region_id: u64,
+    request_deadline: StdInstant,
     resource_debug: bool,
     token_handle: Mutex<Option<Arc<CpuTokenHandle>>>,
     poll_cpu_us: AtomicU64,
@@ -397,12 +398,14 @@ impl CoprReadPoolPollCpuRecorder {
     fn new(
         keyspace_id: u32,
         region_id: u64,
+        request_deadline: StdInstant,
         resource_debug: bool,
         resource_publisher: Arc<dyn ResourcePublisher>,
     ) -> Self {
         Self {
             keyspace_id,
             region_id,
+            request_deadline,
             resource_debug,
             token_handle: Mutex::new(None),
             poll_cpu_us: AtomicU64::new(0),
@@ -424,6 +427,10 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
 
     fn set_cpu_token_handle(&self, token_handle: Arc<CpuTokenHandle>) {
         self.set_token_handle(token_handle);
+    }
+
+    fn request_deadline(&self) -> Option<StdInstant> {
+        Some(self.request_deadline)
     }
 
     fn finish(&self) {
@@ -1693,6 +1700,7 @@ impl<E: Engine> Endpoint<E> {
         let keyspace_id = req_ctx.context.keyspace_id;
         let region_id = req_ctx.context.region_id;
         let task_id = req_ctx.build_task_id();
+        let request_deadline = req_ctx.deadline.to_std_instant();
         let key_ranges: Vec<_> = req_ctx
             .ranges
             .iter()
@@ -1745,6 +1753,7 @@ impl<E: Engine> Endpoint<E> {
                 Arc::new(CoprReadPoolPollCpuRecorder::new(
                     keyspace_id,
                     region_id,
+                    request_deadline,
                     resource_debug,
                     publisher.clone(),
                 ))
