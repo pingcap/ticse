@@ -60,7 +60,10 @@ const RUNNING_TASKS_PER_THREAD_THRESHOLD: i64 = 3;
 const TOKIO_REPORTER_TICK_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 const FAIR_GLOBAL_CPU_TOKEN_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 const FAIR_GLOBAL_CPU_TOKEN_MAX_RETRY_INTERVAL: Duration = Duration::from_millis(100);
-const FAIR_GLOBAL_CPU_TOKEN_REQUEST_DEADLINE: Duration = Duration::from_secs(24 * 60 * 60);
+// Request-backed tasks should provide their real deadline through
+// `ReadPoolTaskPollCpuRecorder`. This fallback only covers generic fair-pool
+// tasks that do not carry request metadata.
+const FAIR_GLOBAL_CPU_TOKEN_FALLBACK_DEADLINE: Duration = Duration::from_secs(24 * 60 * 60);
 const FAIR_GLOBAL_CPU_TOKEN_WARN_INTERVAL_SECS: u64 = 5;
 static LAST_FAIR_GLOBAL_CPU_TOKEN_WAIT_WARN_TIME_SECS: AtomicU64 = AtomicU64::new(0);
 
@@ -100,22 +103,31 @@ pub trait ReadPoolTaskPollCpuRecorder: fmt::Debug + Send + Sync {
     /// Attaches the CPU token handle used by the read-pool task wrapper.
     fn set_cpu_token_handle(&self, _token_handle: Arc<CpuTokenHandle>) {}
 
+    /// Returns the request deadline used by fair read-pool CPU token waits.
+    fn request_deadline(&self) -> Option<StdInstant> {
+        None
+    }
+
     /// Called when read-pool task observation finishes.
     fn finish(&self) {}
 }
 
 struct FairGlobalCpuGate {
-    allocation_future: BoxFuture<'static, Arc<CpuTokenHandle>>,
+    allocation_future: BoxFuture<'static, Result<Arc<CpuTokenHandle>, ThrottleError>>,
 }
 
 impl FairGlobalCpuGate {
-    fn new(read_limiter: ReadLimiter, keyspace_id: u32) -> Self {
+    fn new(read_limiter: ReadLimiter, keyspace_id: u32, request_deadline: StdInstant) -> Self {
         Self {
-            allocation_future: Box::pin(wait_for_fair_global_cpu_token(read_limiter, keyspace_id)),
+            allocation_future: Box::pin(wait_for_fair_global_cpu_token(
+                read_limiter,
+                keyspace_id,
+                request_deadline,
+            )),
         }
     }
 
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Arc<CpuTokenHandle>> {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Arc<CpuTokenHandle>, ThrottleError>> {
         self.allocation_future.as_mut().poll(cx)
     }
 }
@@ -123,21 +135,31 @@ impl FairGlobalCpuGate {
 async fn wait_for_fair_global_cpu_token(
     read_limiter: ReadLimiter,
     keyspace_id: u32,
-) -> Arc<CpuTokenHandle> {
+    request_deadline: StdInstant,
+) -> Result<Arc<CpuTokenHandle>, ThrottleError> {
     let max_retry_interval = read_limiter
         .cpu_throttle_refill_interval()
         .unwrap_or(FAIR_GLOBAL_CPU_TOKEN_MAX_RETRY_INTERVAL)
         .min(FAIR_GLOBAL_CPU_TOKEN_MAX_RETRY_INTERVAL);
     let mut retry_interval = FAIR_GLOBAL_CPU_TOKEN_RETRY_INTERVAL.min(max_retry_interval);
     loop {
+        let now = StdInstant::now();
+        if now >= request_deadline {
+            return Err(ThrottleError::RequestTimeout);
+        }
         let estimated_cpu_us = read_limiter.get_estimated_global_cpu_per_request_us(keyspace_id);
-        let request_deadline = StdInstant::now() + FAIR_GLOBAL_CPU_TOKEN_REQUEST_DEADLINE;
         match read_limiter.try_allocate_global_cpu(keyspace_id, estimated_cpu_us, request_deadline)
         {
-            Ok(handle) => return Arc::new(handle),
+            Ok(handle) => return Ok(Arc::new(handle)),
             Err(err) => {
                 maybe_log_fair_global_cpu_wait(keyspace_id, estimated_cpu_us, &err);
-                sleep_async(retry_interval).await;
+                let now = StdInstant::now();
+                if now >= request_deadline {
+                    return Err(ThrottleError::RequestTimeout);
+                }
+                let wait_duration =
+                    retry_interval.min(request_deadline.saturating_duration_since(now));
+                sleep_async(wait_duration).await;
                 retry_interval = (retry_interval + retry_interval).min(max_retry_interval);
             }
         }
@@ -210,8 +232,16 @@ impl<F> ObserveReadPoolTaskFuture<F> {
 
     fn set_fair_global_cpu_limiter(&mut self, read_limiter: Option<ReadLimiter>) {
         if let Some(read_limiter) = read_limiter {
-            self.fair_global_cpu_gate =
-                Some(FairGlobalCpuGate::new(read_limiter, self.keyspace_id));
+            let request_deadline = self
+                .poll_cpu_recorder
+                .as_ref()
+                .and_then(|recorder| recorder.request_deadline())
+                .unwrap_or_else(|| StdInstant::now() + FAIR_GLOBAL_CPU_TOKEN_FALLBACK_DEADLINE);
+            self.fair_global_cpu_gate = Some(FairGlobalCpuGate::new(
+                read_limiter,
+                self.keyspace_id,
+                request_deadline,
+            ));
         }
     }
 
@@ -234,11 +264,19 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
         let this = self.project();
         if let Some(gate) = this.fair_global_cpu_gate.as_mut() {
             match gate.poll(cx) {
-                Poll::Ready(token) => {
+                Poll::Ready(Ok(token)) => {
                     if let Some(recorder) = this.poll_cpu_recorder.as_ref() {
                         recorder.set_cpu_token_handle(token.clone());
                     }
                     *this.fair_global_cpu_token = Some(token);
+                    *this.fair_global_cpu_gate = None;
+                }
+                Poll::Ready(Err(err)) => {
+                    warn!(
+                        "[CPU throttle] Fair read-pool global CPU token gate failed, continuing task";
+                        "keyspace_id" => *this.keyspace_id,
+                        "error" => ?err,
+                    );
                     *this.fair_global_cpu_gate = None;
                 }
                 Poll::Pending => return Poll::Pending,
@@ -1478,12 +1516,17 @@ mod tests {
     struct TestPollCpuRecorder {
         observed_nanos: AtomicU64,
         finishes: AtomicUsize,
+        request_deadline: Option<StdInstant>,
     }
 
     impl ReadPoolTaskPollCpuRecorder for TestPollCpuRecorder {
         fn observe_poll_cpu_time(&self, cpu_time: Duration) {
             self.observed_nanos
                 .fetch_add(cpu_time.as_nanos() as u64, Ordering::SeqCst);
+        }
+
+        fn request_deadline(&self) -> Option<StdInstant> {
+            self.request_deadline
         }
 
         fn finish(&self) {
@@ -1582,6 +1625,7 @@ mod tests {
         let recorder = Arc::new(TestPollCpuRecorder {
             observed_nanos: AtomicU64::new(0),
             finishes: AtomicUsize::new(0),
+            request_deadline: None,
         });
         let recorder_trait = recorder.clone() as Arc<dyn ReadPoolTaskPollCpuRecorder>;
         let mut f = ObserveReadPoolTaskFuture::new(
@@ -1608,6 +1652,7 @@ mod tests {
         let poll_cpu_recorder = Arc::new(TestPollCpuRecorder {
             observed_nanos: AtomicU64::new(0),
             finishes: AtomicUsize::new(0),
+            request_deadline: None,
         });
         let mut f = ObserveReadPoolTaskFuture::new(
             async {
@@ -1821,6 +1866,51 @@ mod tests {
 
         drop(guard);
         started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn test_yatp_read_pool_fair_global_cpu_gate_respects_request_deadline() {
+        const KEYSPACE_ID: u32 = 13;
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let (read_limiter, manager) = fair_global_cpu_read_limiter(1_000);
+        let pool = build_yatp_read_pool_with_read_limiter(
+            &keyspace_fairness_yatp_config(),
+            DummyReporter,
+            engine,
+            Some(read_limiter),
+        );
+        let handle = pool.handle();
+        assert!(handle.uses_fair_global_cpu_gate());
+
+        let _guard = manager
+            .try_allocate_global_cpu(
+                KEYSPACE_ID,
+                manager.global_available(),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(manager.global_available(), 0);
+
+        let recorder = Arc::new(TestPollCpuRecorder {
+            observed_nanos: AtomicU64::new(0),
+            finishes: AtomicUsize::new(0),
+            request_deadline: Some(StdInstant::now() + Duration::from_millis(30)),
+        });
+        let (started_tx, started_rx) = mpsc::channel();
+        handle
+            .spawn_with_poll_cpu_recorder(
+                async move {
+                    started_tx.send(()).unwrap();
+                },
+                CommandPri::Normal,
+                KEYSPACE_ID,
+                1,
+                Some(recorder),
+            )
+            .unwrap();
+
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(manager.global_available(), 0);
     }
 
     #[test]
