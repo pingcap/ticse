@@ -50,7 +50,7 @@ use super::{
     metrics::*,
     util::{
         Client, PdConnector, call_option_inner, check_resp_header, grpc_error_is_unimplemented,
-        sync_request,
+        sync_request, sync_request_with_error_mapper,
     },
 };
 use crate::{BucketMeta, LEADER_CHANGE_RETRY};
@@ -60,6 +60,17 @@ pub const CLIENT_PREFIX: &str = "pd";
 const RETRY_INTERVAL: Duration = Duration::from_secs(1); // to consistent with pd_client
 
 fn map_get_all_keyspaces_gc_states_error(err: grpcio::Error) -> Error {
+    match err {
+        grpcio::Error::RpcFailure(status)
+            if status.code() == grpcio::RpcStatusCode::UNIMPLEMENTED =>
+        {
+            Error::Incompatible
+        }
+        err => Error::Grpc(err),
+    }
+}
+
+fn map_load_keyspace_by_id_error(err: grpcio::Error) -> Error {
     match err {
         grpcio::Error::RpcFailure(status)
             if status.code() == grpcio::RpcStatusCode::UNIMPLEMENTED =>
@@ -310,10 +321,15 @@ impl RpcClient {
         let mut req = keyspacepb::LoadKeyspaceByIdRequest::default();
         req.set_header(self.header());
         req.set_id(keyspace_id);
-        let mut resp = sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, option| {
-            let keyspace_client = KeyspaceClient::new(client.client.channel().clone());
-            keyspace_client.load_keyspace_by_id_opt(&req, option)
-        })?;
+        let mut resp = sync_request_with_error_mapper(
+            &self.pd_client,
+            LEADER_CHANGE_RETRY,
+            |client, option| {
+                let keyspace_client = KeyspaceClient::new(client.client.channel().clone());
+                keyspace_client.load_keyspace_by_id_opt(&req, option)
+            },
+            map_load_keyspace_by_id_error,
+        )?;
         if resp.get_header().has_error()
             && resp.get_header().get_error().get_type() == ErrorType::EntryNotFound
         {
@@ -1864,6 +1880,34 @@ mod tests {
         ));
 
         match map_get_all_keyspaces_gc_states_error(err) {
+            Error::Grpc(GrpcError::RpcFailure(status)) => {
+                assert_eq!(status.code(), RpcStatusCode::UNAVAILABLE);
+            }
+            err => panic!("unexpected error: {:?}", err),
+        }
+    }
+
+    #[test]
+    fn test_load_keyspace_by_id_unimplemented_is_incompatible() {
+        let err = GrpcError::RpcFailure(RpcStatus::with_message(
+            RpcStatusCode::UNIMPLEMENTED,
+            "unknown method LoadKeyspaceByID".to_owned(),
+        ));
+
+        assert!(matches!(
+            map_load_keyspace_by_id_error(err),
+            Error::Incompatible
+        ));
+    }
+
+    #[test]
+    fn test_load_keyspace_by_id_keeps_other_grpc_errors() {
+        let err = GrpcError::RpcFailure(RpcStatus::with_message(
+            RpcStatusCode::UNAVAILABLE,
+            "temporary unavailable".to_owned(),
+        ));
+
+        match map_load_keyspace_by_id_error(err) {
             Error::Grpc(GrpcError::RpcFailure(status)) => {
                 assert_eq!(status.code(), RpcStatusCode::UNAVAILABLE);
             }
