@@ -47,7 +47,7 @@ use tokio::runtime::Runtime;
 use crate::dfs::{
     self, Dfs, Error, FileType, KVENGINE_DFS_LATENCY, KVENGINE_DFS_LATENCY_WITH_RETRY,
     KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_THROTTLED,
-    KVENGINE_DFS_THROUGHPUT, MetricsFileType, Options, ReservableWriter,
+    KVENGINE_DFS_THROUGHPUT, MetricsFileType, Options, ReservableWriter, UploadReader,
     config::{Config, ConnOptions},
     fingerprint64, get_file_type_from_key,
 };
@@ -2271,6 +2271,15 @@ impl Dfs for S3Fs {
         file_name: String,
     ) -> crate::dfs::Result<()> {
         self.core.put_object(key, data, file_name).await
+    }
+
+    async fn upload(
+        &self,
+        key: String,
+        reader: UploadReader,
+        opts: UploadOptions,
+    ) -> crate::dfs::Result<()> {
+        self.core.upload(key, reader, opts).await
     }
 
     async fn put_object_with_storage_class(

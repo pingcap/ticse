@@ -30,6 +30,7 @@ pub use config::{
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage};
 use farmhash::fingerprint64;
 use file_system;
+use futures::io::AsyncRead;
 pub use metrics::*;
 use rand::Rng;
 use regex::Regex;
@@ -55,6 +56,9 @@ use crate::{
         sstable::{L0Table, SsTable},
     },
 };
+
+/// Boxed reader used by `Dfs::upload` to keep `Dfs` object-safe.
+pub type UploadReader = Box<dyn AsyncRead + Unpin + Send>;
 
 // DFS represents a distributed file system.
 #[async_trait]
@@ -176,6 +180,16 @@ pub trait Dfs: Any + Sync + Send {
 
     async fn put_object(&self, _key: String, _data: Bytes, _file_name: String) -> Result<()> {
         Err(Error::Other("put_object is unsupported".to_string()))
+    }
+
+    /// Uploads an object by streaming data from `reader`.
+    async fn upload(
+        &self,
+        _key: String,
+        _reader: UploadReader,
+        _opts: UploadOptions,
+    ) -> Result<()> {
+        Err(Error::Other("upload is unsupported".to_string()))
     }
 
     async fn put_object_with_storage_class(

@@ -23,7 +23,7 @@ use azure_storage::{CloudLocation, ConnectionString, EndpointProtocol, StorageCr
 use azure_storage_blobs::prelude::{AccessTier, BlobClient, ClientBuilder, ContainerClient, Tags};
 use bytes::{BufMut, Bytes, BytesMut};
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage};
-use futures::StreamExt;
+use futures::{StreamExt, io::AsyncReadExt};
 use http::StatusCode;
 use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
@@ -32,7 +32,7 @@ use crate::dfs::{
     Dfs, Error, KVENGINE_DFS_LATENCY, KVENGINE_DFS_THROUGHPUT, MetricsFileType, Options,
     ReservableWriter, STORAGE_CLASS_DEFAULT, STORAGE_CLASS_GLACIER_IR,
     STORAGE_CLASS_INTELLIGENT_TIERING, STORAGE_CLASS_STANDARD, STORAGE_CLASS_STANDARD_IA,
-    StorageClass,
+    StorageClass, UploadOptions, UploadReader,
     config::{AzureConfig, Config, ConnOptions},
     get_file_type_from_key,
 };
@@ -630,6 +630,23 @@ impl AzureFsCore {
         }
     }
 
+    async fn upload_with_tier(
+        &self,
+        key: String,
+        mut reader: UploadReader,
+        access_tier: Option<AccessTier>,
+    ) -> crate::dfs::Result<()> {
+        // This crate uses the legacy `azure_storage_blobs` 0.18 API. Its
+        // `BlobClient` exposes `put_block_blob`, not the newer
+        // `azure_storage_blob::BlobClient::upload` helper documented by the
+        // current Azure SDK. Keep this as the Put Blob full-overwrite path,
+        // matching `put_object_with_tier`, until the Azure SDK is upgraded.
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data).await?;
+        self.put_object_with_tier(key, Bytes::from(data), access_tier)
+            .await
+    }
+
     async fn set_deleted_tag(&self, key: &str, deleted: bool) -> crate::dfs::Result<()> {
         if self.read_only {
             return Err(Error::ReadOnly);
@@ -991,6 +1008,15 @@ impl Dfs for AzureFs {
         self.put_object_with_tier(key, data, None).await
     }
 
+    async fn upload(
+        &self,
+        key: String,
+        reader: UploadReader,
+        _opts: UploadOptions,
+    ) -> crate::dfs::Result<()> {
+        self.upload_with_tier(key, reader, None).await
+    }
+
     async fn put_object_with_storage_class(
         &self,
         key: String,
@@ -1220,7 +1246,7 @@ mod tests {
         build_next_start_after, build_source_url, finalize_list_result,
     };
     use crate::dfs::{
-        AzureFsCore, FileType, Options, StorageClass,
+        AzureFsCore, FileType, Options, StorageClass, UploadOptions,
         config::{AzureConfig, Config},
         new_dfs_from_config,
     };
@@ -1507,7 +1533,11 @@ mod tests {
         let plain_key = format!("{}/objects/plain", dfs.get_prefix());
         let plain_data = Bytes::from_static(b"azurite-plain");
         runtime
-            .block_on(dfs.put_object(plain_key.clone(), plain_data.clone(), "plain".to_string()))
+            .block_on(dfs.upload(
+                plain_key.clone(),
+                Box::new(futures::io::Cursor::new(plain_data.clone())),
+                UploadOptions::default(),
+            ))
             .unwrap();
         let plain_fetched = runtime
             .block_on(dfs.get_object(

@@ -1796,7 +1796,7 @@ mod tests {
         oss.set_delay(Duration::from_millis(100));
         let bucket = dfs_config.s3_bucket.clone();
         let prefix = dfs_config.prefix.clone();
-        let s3fs = S3Fs::new_from_config(dfs_config);
+        let s3fs: Box<dyn Dfs> = Box::new(S3Fs::new_from_config(dfs_config));
         let key = format!("{}/multipart/object.bin", prefix);
         let data = (0..OBJECT_SIZE)
             .map(|idx| (idx % 251) as u8)
@@ -1807,7 +1807,9 @@ mod tests {
             let opts = UploadOptions::default()
                 .with_part_size(PART_SIZE)
                 .with_upload_concurrency(2);
-            s3fs.upload(key.clone(), bytes, opts).await.unwrap();
+            s3fs.upload(key.clone(), Box::new(bytes), opts)
+                .await
+                .unwrap();
         });
 
         let uploaded = fs::read(oss.store_path.join(bucket).join(key)).unwrap();
