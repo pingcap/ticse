@@ -879,7 +879,7 @@ impl ColumnarFilterReader for ColumnarMvccReader {
         for ident in idents {
             let mgr = ia_mgr.clone();
             let task = async move {
-                mgr.prefetch_segment(ident, FileType::Columnar, keyspace_id, deadline, None)
+                mgr.prefetch_segment(ident, FileType::Columnar, keyspace_id, deadline, None, true)
                     .await
             };
             tasks.push(tokio::spawn(task));

@@ -402,6 +402,7 @@ pub struct SnapAccessCore {
     encryption_meta_bytes: Option<Bytes>,
     fts_delta_cache: FtsDeltaCache,
     is_sync: bool,
+    from_ia_region: bool,
     read_columnar: bool,
 }
 
@@ -412,6 +413,7 @@ impl SnapAccessCore {
         let write_sequence = shard.get_write_sequence();
         let data = shard.get_data();
         let is_sync = data.is_sync();
+        let from_ia_region = shard.get_storage_class_spec().can_be_ia();
         Self {
             tag: shard.tag(),
             write_sequence,
@@ -434,6 +436,7 @@ impl SnapAccessCore {
             encryption_meta_bytes: shard.get_property(ENCRYPTION_META_KEY),
             fts_delta_cache: FtsDeltaCache::disabled(),
             is_sync,
+            from_ia_region,
             read_columnar: shard.opt.read_columnar,
         }
     }
@@ -2167,6 +2170,12 @@ impl SnapAccessCore {
     #[inline]
     pub fn is_sync(&self) -> bool {
         self.is_sync
+    }
+
+    /// Returns whether this snapshot is from an IA/Auto-IA region.
+    #[inline]
+    pub fn from_ia_region(&self) -> bool {
+        self.from_ia_region
     }
 
     #[inline]
