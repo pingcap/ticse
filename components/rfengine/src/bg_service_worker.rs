@@ -67,8 +67,8 @@ use crate::{
 };
 
 // Maximum size of snapshot. This size is determined by maximum object size of
-// S3, which is 5 GiB.
-const MAX_SNAPSHOT_SIZE: u64 = 4500 * 1024 * 1024; // 4.5 GiB
+// S3, which is 50 TB. See https://docs.aws.amazon.com/AmazonS3/latest/userguide/upload-objects.html.
+const MAX_SNAPSHOT_SIZE: u64 = 45 * 1024 * 1024 * 1024 * 1024; // 45 TiB
 
 const COMPACT_RETRY_TIMES: usize = 30;
 #[cfg(test)]
@@ -742,7 +742,7 @@ impl CompactWorker {
                 raft_log_size += rlog_size;
 
                 if raft_log_size as u64 > MAX_SNAPSHOT_SIZE {
-                    // The size is limited by maximum size of S3 objects (5 GiB).
+                    // The size is limited by maximum size of S3 objects (50 TB).
                     // The alternative solution is to split the snapshot to multiple chunks. But as
                     // we (will) have flow control on WAL size, exceeds the limitation should be
                     // rare.

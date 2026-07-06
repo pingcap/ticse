@@ -18,6 +18,7 @@ use std::{
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use fail::fail_point;
+use futures::io::Cursor;
 use kvengine::dfs::Dfs;
 use protobuf::Message;
 use rfenginepb::StoreBackupMeta;
@@ -866,16 +867,19 @@ impl ObjectStorageWorker {
         // See https://github.com/tidbcloud/cloud-storage-engine/issues/1840.
         let dfs = self.dfs.clone();
         let stat = Arc::clone(&self.statistic);
-        let join_handle: JoinHandle<Result<()>> = self.dfs.get_runtime().spawn_blocking(move || {
-            for obj in [meta_obj, prepared_snap.rlog_obj] {
-                let length = obj.1.len();
+        let join_handle: JoinHandle<Result<()>> = self.dfs.get_runtime().spawn(async move {
+            for (key, data) in [meta_obj, prepared_snap.rlog_obj] {
+                let length = data.len();
                 metrics::RFENGINE_DFS_RUNNING_UPLOADS.inc();
-                if let Err(err) = dfs.put_objects(vec![obj]) {
+                let res = dfs
+                    .upload(key, Box::new(Cursor::new(data)), Default::default())
+                    .await;
+                metrics::RFENGINE_DFS_RUNNING_UPLOADS.dec();
+                if let Err(err) = res {
                     error!("{} put snapshot object failed", engine_id; "err" => ?err, "epoch" => epoch_id);
-                    return Err(Error::Dfs(err));
+                    return Err(Error::Dfs(format!("{:?}", err)));
                 }
                 stat.observe_request(length as u64);
-                metrics::RFENGINE_DFS_RUNNING_UPLOADS.dec();
             }
             Ok(())
         });

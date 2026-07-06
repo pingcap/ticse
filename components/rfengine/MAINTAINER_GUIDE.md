@@ -696,7 +696,7 @@ The snapshot is prepared by the compaction worker:
 - It uses the MANIFEST (excluding tombstones) to enumerate peers.
 - It aggregates rlog files by keyspace into one rlog object.
 - It appends a `StoreRaftLogBackupMeta` footer describing the object layout.
-- The rlog object is capped at ~4.5 GiB to stay below S3 object limits.
+- The rlog object is capped at 45 TiB to stay below S3 object limits.
 
 The DFS worker then:
 
