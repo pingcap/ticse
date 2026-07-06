@@ -737,12 +737,12 @@ impl RemoteThenLocalFallbackDagHandler {
             Some(admission.cpu_token_handle.clone()),
             cpu_metrics_ctx.resource_debug,
             cpu_metrics_ctx.keyspace_id,
-            cpu_metrics_ctx.region_id,
         );
         let (cpu_time, result) = crate::coprocessor::endpoint::run_with_cpu_token_check(
             local.handle_request(),
             None,
             runtime_check_handle,
+            true,
             cpu_metrics_ctx.resource_debug,
             cpu_metrics_ctx.keyspace_id,
             cpu_metrics_ctx.region_id,
