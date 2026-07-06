@@ -10,7 +10,7 @@ use std::{
 
 use futures_util::future::BoxFuture;
 use pin_project::pin_project;
-use tikv_util::{info, quota_limiter::CpuObserveFuture, warn};
+use tikv_util::{cpu_time::CpuObserveFuture, info, warn};
 
 use crate::{CpuTokenHandle, ThrottleError};
 

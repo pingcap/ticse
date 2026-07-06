@@ -71,9 +71,9 @@ use tikv_kv::{ExtraRegionOverride, SnapshotExt};
 use tikv_util::{
     codec::bytes::encode_bytes,
     config::VersionTrack,
+    cpu_time::CpuObserveFuture,
     deadline::set_deadline_exceeded_busy_error,
     memory::{MemoryQuota, OwnedAllocated},
-    quota_limiter::{CpuObserveFuture, QuotaLimiter},
     store::find_peer,
     sys::SysQuota,
     time::{Instant, duration_to_us},
@@ -496,8 +496,6 @@ pub struct Endpoint<E: Engine> {
 
     max_resp_size: Arc<AtomicU64>,
 
-    quota_limiter: Arc<QuotaLimiter>,
-
     remote_ctx: Option<RemoteContext>,
 
     remote_pool: Option<Arc<tokio::runtime::Runtime>>,
@@ -757,7 +755,6 @@ impl<E: Engine> Endpoint<E> {
         concurrency_manager: ConcurrencyManager,
         region_info_accessor: Option<RegionInfoAccessor>,
         resource_tag_factory: ResourceTagFactory,
-        quota_limiter: Arc<QuotaLimiter>,
         overload_protector: Option<OverloadProtector>,
         security_mgr: Arc<SecurityManager>,
     ) -> Self {
@@ -781,7 +778,6 @@ impl<E: Engine> Endpoint<E> {
             max_handle_duration: cfg.end_point_request_max_handle_duration.0,
             slow_log_threshold: cfg.end_point_slow_log_threshold.0,
             _phantom: Default::default(),
-            quota_limiter,
             remote_ctx: None,
             remote_pool: None,
             overload_protector,
@@ -957,7 +953,6 @@ impl<E: Engine> Endpoint<E> {
                 Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
                 let batch_row_limit = self.get_batch_row_limit(is_streaming);
-                let quota_limiter = self.quota_limiter.clone();
                 let remote_ctx = self.remote_ctx.clone();
                 let paging_size = match req.get_paging_size() {
                     0 => None,
@@ -1005,7 +1000,6 @@ impl<E: Engine> Endpoint<E> {
                     let local_region_info_accessor = region_info_accessor.clone();
                     let local_concurrency_manager = concurrency_manager.clone();
                     let local_scan_limiter = scan_limiter.clone();
-                    let local_quota_limiter = quota_limiter.clone();
                     let local_max_resp_size = max_resp_size;
                     let local_paging_size = paging_size;
                     let local_paging_size_bytes = paging_size_bytes;
@@ -1035,7 +1029,6 @@ impl<E: Engine> Endpoint<E> {
                             local_paging_size,
                             local_paging_size_bytes,
                             local_max_resp_size,
-                            local_quota_limiter,
                         )
                         .scan_limiter(local_scan_limiter)
                         .data_version(data_version)
@@ -1098,7 +1091,6 @@ impl<E: Engine> Endpoint<E> {
                 Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
                 let scan_limiter = self.build_scan_limiter(&req_ctx);
-                let quota_limiter = self.quota_limiter.clone();
                 let remote_ctx = self.remote_ctx.clone();
                 remote_dispatch_precharge_bytes =
                     estimate_remote_db9_dispatch_extra_bytes(&db9, &req_ctx, remote_ctx.as_ref());
@@ -1127,7 +1119,6 @@ impl<E: Engine> Endpoint<E> {
                         max_resp_size,
                         extra_storage_accessor,
                         scan_limiter.clone(),
-                        quota_limiter.clone(),
                     )
                     .map(|h| h.into_boxed())
                 });
@@ -1162,7 +1153,6 @@ impl<E: Engine> Endpoint<E> {
 
                 Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
-                let quota_limiter = self.quota_limiter.clone();
                 let remote_req = RemoteRequest {
                     cop_req,
                     ..Default::default()
@@ -1175,7 +1165,6 @@ impl<E: Engine> Endpoint<E> {
                         start_ts,
                         snap,
                         req_ctx,
-                        quota_limiter,
                         remote_ctx,
                         remote_req,
                     )
@@ -2281,7 +2270,6 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
     peer: Option<String>,
     max_handle_duration: Duration,
     max_resp_size: u64,
-    quota_limiter: Arc<QuotaLimiter>,
     snap: S,
 ) -> Result<MemoryTraceGuard<coppb::Response>> {
     debug_assert_ne!(get_tls_tracker_token(), INVALID_TRACKER_TOKEN);
@@ -2292,7 +2280,6 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
             peer,
             max_handle_duration,
             max_resp_size,
-            quota_limiter,
             snap,
         )
         .await
@@ -2304,7 +2291,6 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     peer: Option<String>,
     max_handle_duration: Duration,
     max_resp_size: u64,
-    quota_limiter: Arc<QuotaLimiter>,
     snap: S,
 ) -> Result<MemoryTraceGuard<coppb::Response>> {
     let (context, data, ranges, mut start_ts) = (
@@ -2382,7 +2368,6 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 paging_size,
                 paging_size_bytes,
                 max_resp_size,
-                quota_limiter,
             )
             .data_version(data_version)
             .build::<F>()?
@@ -2436,7 +2421,6 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 max_resp_size,
                 tidb_query_common::storage::StubAccessor::none(),
                 None,
-                quota_limiter.clone(),
             )?)
         }
         REQ_TYPE_ANALYZE => {
@@ -2474,7 +2458,6 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                     start_ts,
                     snap,
                     &req_ctx,
-                    quota_limiter,
                     None,
                     RemoteRequest::default(),
                 )
@@ -3068,7 +3051,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
         );
@@ -3381,7 +3363,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
         );
@@ -3435,7 +3416,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
         );
@@ -3476,7 +3456,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
         );
@@ -3502,7 +3481,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
         );
@@ -3562,7 +3540,6 @@ mod tests {
             concurrency_manager,
             region_info_accessor,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
         )
@@ -3665,7 +3642,6 @@ mod tests {
             None,
             Duration::from_secs(60),
             1024,
-            Arc::new(QuotaLimiter::default()),
             snap,
         ));
         clear_tls_tracker_token();
@@ -5034,7 +5010,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
         );
@@ -5061,7 +5036,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
         );
@@ -5106,7 +5080,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
         );
@@ -5873,7 +5846,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
         );
@@ -5925,7 +5897,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
         );
@@ -5954,7 +5925,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
         );
@@ -6010,7 +5980,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
         );
@@ -6041,7 +6010,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
         );
@@ -6143,7 +6111,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
         );
@@ -6215,7 +6182,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
         );
@@ -6568,7 +6534,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
         );
@@ -6656,7 +6621,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
         );
@@ -7483,7 +7447,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
         );
@@ -7544,7 +7507,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
         );
@@ -7626,7 +7588,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
         );
@@ -7690,7 +7651,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
         );

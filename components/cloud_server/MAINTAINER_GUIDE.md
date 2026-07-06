@@ -300,7 +300,6 @@ cloud_server uses ConfigController to manage runtime configuration changes.
 It is created during init_config and passed to status server and modules.
 
 Registration highlights.
-- Quota limiter config manager is registered for dynamic quota updates.
 - Resource metering config manager updates recorder and reporter behavior.
 - Overload protector config manager updates overload thresholds.
 - Resource control config manager updates resource controller policy.
@@ -474,14 +473,6 @@ Key design points.
 - The max speed is derived from hard limit and PD heartbeat interval.
 - The min speed is clamped to `CLOUD_MIN_THROTTLE_SPEED`.
 - Flow control is enabled via storage config.
-
-### Quota limiter
-`QuotaLimiter` enforces separate budgets for foreground and background.
-Budgets cover CPU time and read and write bandwidth.
-
-Why it exists.
-- Cloud deployments separate OLTP traffic from background tasks.
-- Ensures background tasks do not starve user traffic.
 
 ### Resource controller
 `ResourceController` coordinates resource control subscriptions.
