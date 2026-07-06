@@ -1818,6 +1818,7 @@ pub struct FtsTrackedIndexMeta {
     // message fields
     pub table_id: i64,
     pub index_id: i64,
+    // index column ids. The ids is sort by numeric order.
     pub col_ids: ::std::vec::Vec<i64>,
     pub field_layout: FtsFieldLayout,
     // special fields

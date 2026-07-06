@@ -395,12 +395,14 @@ async fn build_fts_dirs_for_table(
             buf_versions.append(&block.versions, 0, rows_read);
         }
 
+        let mut doc_fields = vec![];
         for row_idx in 0..rows_read {
             // IMPORTANT: We utilized the feature that returned rows are ordered
             // by (handle, !version).
             // This becomes the doc_id of the Tantivy index.
             for (index_i, index) in ordered_indexes.iter().enumerate() {
-                let mut doc_fields = Vec::with_capacity(index.resolved_col_positions.len());
+                doc_fields.truncate(0);
+                doc_fields.reserve(index.resolved_col_positions.len());
                 for (field_i, &col_pos) in index.resolved_col_positions.iter().enumerate() {
                     let Some(value_ref) = block.columns[col_pos].get_value(row_idx) else {
                         continue;

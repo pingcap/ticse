@@ -4,13 +4,13 @@ version = "0.0.1"
 edition = "2018"
 publish = false
 
-[lib]
-name = "external_storage_export"
-
 [[bin]]
 name = "tikv-cloud-storage"
 path = "src/bin/tikv-cloud-storage.rs"
 required-features = ["cloud-storage-grpc"]
+
+[lib]
+name = "external_storage_export"
 # Experimental feature to load the cloud storage code dynamically
 # crate-type = ["lib", "cdylib"]
 
@@ -20,32 +20,32 @@ cloud-aws = ["aws"]
 cloud-gcp = ["gcp"]
 cloud-azure = ["azure"]
 cloud-storage-dylib = [
-    "external_storage/cloud-storage-dylib",
-    "ffi-support",
-    "file_system",
-    "futures",
-    "libloading",
-    "lazy_static",
-    "once_cell",
-    "protobuf",
-    "slog",
-    "slog-global",
-    "tokio",
-    "tokio-util",
+  "external_storage/cloud-storage-dylib",
+  "ffi-support",
+  "file_system",
+  "futures",
+  "libloading",
+  "lazy_static",
+  "once_cell",
+  "protobuf",
+  "slog",
+  "slog-global",
+  "tokio",
+  "tokio-util",
 ]
 cloud-storage-grpc = [
-    "external_storage/cloud-storage-grpc",
-    "grpcio",
-    "file_system",
-    "futures",
-    "futures-executor",
-    "libc",
-    "signal-hook",
-    "slog",
-    "slog-global",
-    "slog-term",
-    "tokio",
-    "tokio-util",
+  "external_storage/cloud-storage-grpc",
+  "grpcio",
+  "file_system",
+  "futures",
+  "futures-executor",
+  "libc",
+  "signal-hook",
+  "slog",
+  "slog-global",
+  "slog-term",
+  "tokio",
+  "tokio-util",
 ]
 
 [dependencies]
@@ -77,13 +77,6 @@ tokio-util = { workspace = true, optional = true }
 url = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../../workspace-hack" }
 
-[target.'cfg(unix)'.dependencies]
-libc = { workspace = true, optional = true }
-nix = { workspace = true, optional = true }
-signal-hook = { optional = true, version = "0.3" }
-slog = { workspace = true, optional = true }
-slog-term = { workspace = true, optional = true }
-
 [dev-dependencies]
 futures-util = { workspace = true }
 matches = { workspace = true }
@@ -95,3 +88,10 @@ tokio = { workspace = true }
 [[example]]
 name = "scli"
 path = "examples/scli.rs"
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, optional = true }
+signal-hook = { optional = true, version = "0.3" }
+libc = { workspace = true, optional = true }
+slog = { workspace = true, optional = true }
+slog-term = { workspace = true, optional = true }
