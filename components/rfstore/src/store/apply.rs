@@ -395,6 +395,22 @@ impl From<Error> for ApplyLogError {
     }
 }
 
+fn take_new_role_for_paused_suffix(
+    apply: &mut MsgApply,
+    applied_count: usize,
+) -> Option<StateRole> {
+    // `process_apply_msg` applies `new_role` after this function returns. If
+    // encryption pauses before any entry is applied, keep the role change with
+    // the queued suffix so it is applied only after retry. If a prefix was
+    // applied, keep the existing behavior and let the role change apply with
+    // that prefix.
+    if applied_count == 0 {
+        apply.new_role.take()
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ScheduledChangeSet {
     sequence: u64,
@@ -1998,7 +2014,7 @@ impl Applier {
             let paused_apply = MsgApply {
                 term: apply.term,
                 entries: remaining_entries,
-                new_role: None,
+                new_role: take_new_role_for_paused_suffix(apply, applied_count),
                 // Callbacks for this entry suffix are already in `pending_cmds`.
                 // They stay pending until their raft indexes are actually applied.
                 cbs: vec![],
@@ -4457,6 +4473,42 @@ mod tests {
         assert_eq!(queue.paused_sequence(), Some(5));
         assert!(queue.try_unpause(5, "change set"));
         assert_eq!(queue.paused_sequence(), Some(10));
+    }
+
+    #[test]
+    fn test_encryption_pause_new_role_follows_unapplied_suffix() {
+        fn new_apply() -> MsgApply {
+            MsgApply {
+                term: 1,
+                entries: vec![
+                    Entry {
+                        index: 10,
+                        ..Default::default()
+                    },
+                    Entry {
+                        index: 11,
+                        ..Default::default()
+                    },
+                ],
+                new_role: Some(StateRole::Leader),
+                cbs: vec![],
+                bucket_meta: None,
+            }
+        }
+
+        let mut all_paused = new_apply();
+        assert_eq!(
+            take_new_role_for_paused_suffix(&mut all_paused, 0),
+            Some(StateRole::Leader)
+        );
+        assert_eq!(all_paused.new_role, None);
+
+        let mut prefix_applied = new_apply();
+        assert_eq!(
+            take_new_role_for_paused_suffix(&mut prefix_applied, 1),
+            None
+        );
+        assert_eq!(prefix_applied.new_role, Some(StateRole::Leader));
     }
 
     #[test]
