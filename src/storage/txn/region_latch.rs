@@ -262,7 +262,7 @@ impl RegionTxnLatch {
 mod tests {
     use api_version::ApiV2;
     use kvengine::{
-        GLOBAL_SHARD_END_KEY, UserMeta,
+        EncryptionState, GLOBAL_SHARD_END_KEY, UserMeta,
         table::{
             InnerKey, OP_PUT, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId,
             file::InMemFile, sstable::BlockCache,
@@ -435,7 +435,7 @@ mod tests {
         let mut buf = vec![];
         txn_chunk_builder.finish(&mut buf);
         let in_mem_file = Arc::new(InMemFile::new(chunk_id, buf.into()));
-        TxnChunk::new(in_mem_file, BlockCache::None, None).unwrap()
+        TxnChunk::new(in_mem_file, BlockCache::None, EncryptionState::Disabled).unwrap()
     }
 
     fn make_normal_lock(raw_key: &[u8], start_ts: u64) -> Lock {

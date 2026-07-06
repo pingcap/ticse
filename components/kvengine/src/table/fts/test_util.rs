@@ -273,9 +273,14 @@ impl TestWriteBatchBuilder {
         }
         let (_, data) = builder.finish().unwrap();
         let file = Arc::new(InMemFile::new(file_id, data));
-        L0Table::new(file, BlockCache::None, false, None)
-            .unwrap()
-            .unwrap()
+        L0Table::new(
+            file,
+            BlockCache::None,
+            false,
+            cloud_encryption::EncryptionState::Disabled,
+        )
+        .unwrap()
+        .unwrap()
     }
 
     pub fn finish(self) -> Box<dyn Iterator> {

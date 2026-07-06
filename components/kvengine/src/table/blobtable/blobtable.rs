@@ -138,7 +138,7 @@ impl BlobTable {
             decryption_buf.clear();
             let encryption_key = encryption_key
                 .switch_if_header_mismatch(self.encryption_ver)
-                .unwrap();
+                .map_err(|e| Error::Other(format!("encryption key is not ready: {}", e)))?;
             encryption_key.decrypt(data_slice, self.id(), blob_ref.offset, decryption_buf);
             data_slice = decryption_buf;
         }
@@ -221,7 +221,7 @@ impl BlobTable {
             decryption_buf.clear();
             let encryption_key = encryption_key
                 .switch_if_header_mismatch(self.encryption_ver)
-                .unwrap();
+                .map_err(|e| Error::Other(format!("encryption key is not ready: {}", e)))?;
             encryption_key.decrypt(
                 data_slice,
                 // Must use blob_ref.fid instead of self.id(), since self.file is not
@@ -468,7 +468,7 @@ impl BlobPrefetcher {
         if let Some(encryption_key) = &self.encryption_key {
             let encryption_key = encryption_key
                 .switch_if_header_mismatch(blob_table.encryption_ver)
-                .unwrap();
+                .map_err(|e| Error::Other(format!("encryption key is not ready: {}", e)))?;
             self.decryption_buffer.clear();
             encryption_key.decrypt(
                 data_slice,

@@ -4,7 +4,7 @@ use std::{cmp, collections::HashMap, iter::Iterator};
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, Bytes};
-use cloud_encryption::current_data_key_from_encryption_meta_bytes;
+use cloud_encryption::encryption_state_from_meta_bytes;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use slog_global::info;
@@ -309,27 +309,19 @@ impl Engine {
                             "{} kvengine::write: empty encryption meta bytes, clear current encryption key",
                             shard.tag()
                         );
+                        self.encryption_key_manager
+                            .deregister_current_key_for_shard(shard.id);
                         continue;
                     } else {
-                        match current_data_key_from_encryption_meta_bytes(
+                        let key_state = encryption_state_from_meta_bytes(
                             self.encryption_key_manager.clone(),
                             v.chunk(),
                             Some(shard.range.keyspace_id),
-                        ) {
-                            Ok(key) => {
-                                shard.set_encryption_key(Some(key.clone()));
-                                let _ = self
-                                    .encryption_key_manager
-                                    .register_current_key_for_shard(shard.id, key);
-                            }
-                            Err(e) => {
-                                warn!(
-                                    "{} kvengine::write: failed to update encryption key from encryption meta",
-                                    shard.tag();
-                                    "err" => ?e,
-                                );
-                            }
-                        }
+                        );
+                        shard.set_encryption_state(key_state.clone());
+                        let _ = self
+                            .encryption_key_manager
+                            .register_current_encryption_state_for_shard(shard.id, &key_state);
                     }
                     shard.properties.set(k.as_str(), v.chunk());
                 }
@@ -377,11 +369,11 @@ impl Engine {
         let txn_file_ref = txn_file_refs.take_txn_file_refs().pop().unwrap();
         let old_data = shard.get_data();
         let mut lock_txn_files = old_data.lock_txn_files.clone();
-        let encryption_key = shard.get_encryption_key();
+        let encryption_state = shard.get_encryption_state();
 
         let txn_file = wb.take_prepared_txn_file().unwrap_or_else(|| {
             self.txn_chunk_mgr
-                .load_txn_file_from_ref(shard.id, shard.ver, &txn_file_ref, true, encryption_key)
+                .load_txn_file_from_ref(shard.id, shard.ver, &txn_file_ref, true, encryption_state)
                 .unwrap()
         });
 
