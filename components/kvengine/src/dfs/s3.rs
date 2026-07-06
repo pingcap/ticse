@@ -84,8 +84,6 @@ const MIN_UPLOAD_PART_SIZE: usize = 5 * 1024 * 1024;
 const DEFAULT_UPLOAD_PART_SIZE: usize = 256 * 1024 * 1024;
 const DEFAULT_UPLOAD_CONCURRENCY: usize = 8;
 const UPLOAD_READ_CHUNK_SIZE: usize = 1024 * 1024;
-#[cfg(feature = "failpoints")]
-const S3FS_UPLOAD_PART_CORRUPT_PAYLOAD_FP: &str = "s3fs_upload_part_corrupt_payload";
 
 /// Options for streaming uploads to S3.
 #[derive(Clone, Copy, Debug)]
@@ -1211,7 +1209,10 @@ impl S3FsCore {
         let checksum_enabled = self.is_on_aws();
         let mut checksum_crc32 = crc32fast::Hasher::new();
         let (first_part, first_part_reaches_eof) =
-            Self::read_upload_part(&mut reader, part_size, &mut checksum_crc32).await?;
+            Self::read_upload_part(&mut reader, part_size).await?;
+        if checksum_enabled {
+            checksum_crc32.update(&first_part);
+        }
         if first_part_reaches_eof && first_part.len() < part_size {
             let checksum = checksum_enabled.then(|| checksum_crc32.finalize());
             return self
@@ -1255,7 +1256,6 @@ impl S3FsCore {
                         let (data, reaches_eof) = match Self::read_upload_part(
                             &mut reader,
                             part_size,
-                            &mut *checksum_crc32,
                         )
                         .await
                         {
@@ -1277,6 +1277,9 @@ impl S3FsCore {
                         }
 
                         *object_size += data.len() as u64;
+                        if checksum_enabled {
+                            checksum_crc32.update(&data);
+                        }
                         yield Ok((part_number, Bytes::from(data)));
                         part_number += 1;
                         if reaches_eof {
@@ -1317,25 +1320,13 @@ impl S3FsCore {
     async fn read_upload_part<R>(
         reader: &mut R,
         part_size: usize,
-        checksum_crc32: &mut crc32fast::Hasher,
     ) -> std::io::Result<(Vec<u8>, bool)>
     where
         R: AsyncRead + Unpin + Send,
     {
         let mut data = Vec::with_capacity(part_size.min(UPLOAD_READ_CHUNK_SIZE));
-        while data.len() < part_size {
-            let data_len = data.len();
-            let read_len = (part_size - data_len).min(UPLOAD_READ_CHUNK_SIZE);
-            data.resize(data_len + read_len, 0);
-            let read = reader.read(&mut data[data_len..]).await?;
-            if read == 0 {
-                data.truncate(data_len);
-                return Ok((data, true));
-            }
-            checksum_crc32.update(&data[data_len..data_len + read]);
-            data.truncate(data_len + read);
-        }
-        Ok((data, false))
+        let read = reader.take(part_size as u64).read_to_end(&mut data).await?;
+        Ok((data, read < part_size))
     }
 
     async fn abort_multipart_upload(&self, key: &str, upload_id: &str) -> crate::dfs::Result<()> {
@@ -1500,7 +1491,7 @@ impl S3FsCore {
             if let Some(checksum) = checksum_crc32.as_ref() {
                 req.add_header("x-amz-checksum-crc32", checksum);
             }
-            let payload = Self::maybe_corrupt_upload_part_payload(data.clone());
+            let payload = data.clone();
             let stream = futures::stream::once(async move { Ok(payload) });
             req.set_payload_stream(rusoto_core::ByteStream::new(stream));
             let data_mb = data_len as u32 / (1024 * 1024);
@@ -1574,16 +1565,6 @@ impl S3FsCore {
 
     fn encode_crc32_checksum(checksum: u32) -> String {
         base64::encode(checksum.to_be_bytes())
-    }
-
-    fn maybe_corrupt_upload_part_payload(data: Bytes) -> Bytes {
-        #[cfg(feature = "failpoints")]
-        if fail::eval(S3FS_UPLOAD_PART_CORRUPT_PAYLOAD_FP, |_| ()).is_some() && !data.is_empty() {
-            let mut corrupted = data.to_vec();
-            corrupted[0] ^= 0xff;
-            return Bytes::from(corrupted);
-        }
-        data
     }
 
     async fn complete_multipart_upload(
