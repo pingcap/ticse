@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use cloud_encryption::EncryptionState;
 use kvengine::table::{
     ChecksumType, InnerKey, Iterator as TableIteratorTrait, NO_COMPRESSION, Value,
     file::LocalFile,
@@ -31,7 +32,7 @@ fn test_set_block_panics_on_io_failure() {
     std::fs::write(&sst_path, &buf).unwrap();
     let local_file = LocalFile::open(1, sst_path).unwrap();
     let cache = BlockCache::new(BlockCacheType::None, 0, 0);
-    let sst = SsTable::new(Arc::new(local_file), cache, None).unwrap();
+    let sst = SsTable::new(Arc::new(local_file), cache, EncryptionState::Disabled).unwrap();
     let mut iter = sst.new_iterator(false, false);
 
     fail::cfg("local_file_read_io_error", "return").unwrap();
@@ -61,7 +62,7 @@ fn build_multi_block_sst(tmp_dir: &std::path::Path) -> SsTable {
     std::fs::write(&sst_path, &buf).unwrap();
     let local_file = LocalFile::open(1, sst_path).unwrap();
     let cache = BlockCache::new(BlockCacheType::None, 0, 0);
-    SsTable::new(Arc::new(local_file), cache, None).unwrap()
+    SsTable::new(Arc::new(local_file), cache, EncryptionState::Disabled).unwrap()
 }
 
 // A block-load failure in the middle of a scan must fail-stop (panic), not
