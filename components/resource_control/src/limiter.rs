@@ -219,6 +219,25 @@ impl ReadLimiter {
         }
     }
 
+    /// Try to allocate CPU tokens from the global bucket only.
+    ///
+    /// This is used by keyspace-fair read-pool scheduling where fairness is
+    /// handled by queue ordering and CPU throttle should only enforce the
+    /// node-wide budget.
+    pub fn try_allocate_global_cpu(
+        &self,
+        keyspace_id: u32,
+        estimated_cpu_us: u64,
+        request_deadline: Instant,
+    ) -> Result<crate::CpuTokenHandle, ThrottleError> {
+        let guard = self.cpu_throttle_manager.read().unwrap();
+        if let Some(ref manager) = *guard {
+            manager.try_allocate_global_cpu(keyspace_id, estimated_cpu_us, request_deadline)
+        } else {
+            self.try_allocate_cpu(keyspace_id, estimated_cpu_us, request_deadline)
+        }
+    }
+
     pub fn try_allocate_low_priority_dag_cpu(
         &self,
         keyspace_id: u32,
@@ -251,6 +270,16 @@ impl ReadLimiter {
         let guard = self.cpu_throttle_manager.read().unwrap();
         if let Some(ref manager) = *guard {
             manager.get_estimated_cpu_per_low_priority_dag_request_us(keyspace_id)
+        } else {
+            1000
+        }
+    }
+
+    /// Get the estimated CPU time for a global-only CPU token allocation.
+    pub fn get_estimated_global_cpu_per_request_us(&self, keyspace_id: u32) -> u64 {
+        let guard = self.cpu_throttle_manager.read().unwrap();
+        if let Some(ref manager) = *guard {
+            manager.get_estimated_global_cpu_per_request_us(keyspace_id)
         } else {
             1000
         }
