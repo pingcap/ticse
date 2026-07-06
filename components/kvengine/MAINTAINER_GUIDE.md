@@ -934,6 +934,15 @@ Why:
 - tracked_indexes: set of (table id, index id).
   - Used in read path - untracked indexes fall back to brute-force scan.
   - Used in compact path - know whether index need to build incrementally, and whether index need to build from full historical data, and what index need to clear.
+  - New tracked indexes choose their field layout when tracked metadata is first
+    built. `kvengine.fts-new-index-use-legacy-field-layout = true` (default)
+    keeps the legacy single-field `"body"` layout for rolling-upgrade
+    compatibility. `false` records `FtsFieldLayoutColIdString` with sorted
+    `col_ids`. This switch is online configurable because it only affects
+    future tracked-index metadata.
+  - After tracked metadata is written, that recorded layout becomes the source
+    of truth for both read and write paths. Changing the config later only
+    affects future tracked indexes.
   - For `FtsFieldLayoutColIdString`, tracked metadata stores indexed `col_ids`
     in strictly increasing order. Tantivy field names are `col_id.to_string()`,
     and Tantivy field ids are the positions in that sorted `col_ids` list.

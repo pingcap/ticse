@@ -82,9 +82,9 @@ use crate::{
             ColumnarToFtsL0Opts, DedicatedFile, DedicatedFileBuilderOptions, EDedicatedFile,
             FtsBuildOptions, FtsCache, FtsLevels, InplaceResult, InplaceSpec,
             KeyRange as FtsKeyRange, PackedFile, PackedFileBuilderOptions, PackedFileMergeOpt,
-            columnar_to_fts_l0, fulltext_index_col_ids, merge_fts_l0_l1, merge_fts_l2_files,
-            new_legacy_tracked_index_meta, rewrite_dedicated_file, rewrite_packed_file,
-            tracked_index_layout_from_tracked_meta, tracked_index_meta_from_index_def,
+            columnar_to_fts_l0, merge_fts_l0_l1, merge_fts_l2_files, new_legacy_tracked_index_meta,
+            rewrite_dedicated_file, rewrite_packed_file, tracked_index_layout_from_tracked_meta,
+            tracked_index_meta_from_index_def,
         },
         get_local_dir,
         schema_file::SchemaFile,
@@ -110,6 +110,7 @@ fn tracked_meta_from_schema_for_new_index(
     schema_file: &SchemaFile,
     table_id: i64,
     index_id: i64,
+    use_legacy_field_layout: bool,
 ) -> pb::fts::FtsTrackedIndexMeta {
     schema_file
         .get_table(table_id)
@@ -120,7 +121,8 @@ fn tracked_meta_from_schema_for_new_index(
                 .find(|index_def| index_def.get_index_id() == index_id)
         })
         .map(|index_def| {
-            let field_layout = if fulltext_index_col_ids(index_def).is_empty() {
+            let has_index_cols = !index_def.col_ids.is_empty() || index_def.col_id != 0;
+            let field_layout = if use_legacy_field_layout || !has_index_cols {
                 FtsFieldLayout::FtsFieldLayoutLegacyBody
             } else {
                 FtsFieldLayout::FtsFieldLayoutColIdString
@@ -2915,7 +2917,12 @@ impl Engine {
                 index_id_msg.set_index_id(index_id);
                 fts_update.mut_add_tracked_indexes().push(index_id_msg);
                 fts_update.mut_add_tracked_index_metas().push(
-                    tracked_meta_from_schema_for_new_index(&schema_file, table_id, index_id),
+                    tracked_meta_from_schema_for_new_index(
+                        &schema_file,
+                        table_id,
+                        index_id,
+                        self.opts.fts_new_index_use_legacy_field_layout(),
+                    ),
                 );
             }
 
@@ -2946,6 +2953,7 @@ impl Engine {
                     &schema_file,
                     table_id,
                     index_id,
+                    self.opts.fts_new_index_use_legacy_field_layout(),
                 ))
             })
             .collect();
@@ -8414,7 +8422,7 @@ mod tests {
     }
 
     #[test]
-    fn test_tracked_meta_from_schema_for_new_index_normalizes_layout_at_root() {
+    fn test_tracked_meta_from_schema_for_new_index_respects_configured_layout() {
         let mut single_col_index = FullTextIndexDef::new();
         single_col_index.set_index_id(7);
         single_col_index.set_col_id(101);
@@ -8425,8 +8433,16 @@ mod tests {
             .schema();
         let single_col_schema_file = new_schema_file(&[&single_col_schema]);
 
+        let single_col_legacy_meta =
+            tracked_meta_from_schema_for_new_index(&single_col_schema_file, 11, 7, true);
+        assert_eq!(single_col_legacy_meta.get_col_ids(), &[101]);
+        assert_eq!(
+            single_col_legacy_meta.get_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutLegacyBody
+        );
+
         let single_col_meta =
-            tracked_meta_from_schema_for_new_index(&single_col_schema_file, 11, 7);
+            tracked_meta_from_schema_for_new_index(&single_col_schema_file, 11, 7, false);
         assert_eq!(single_col_meta.get_col_ids(), &[101]);
         assert_eq!(
             single_col_meta.get_field_layout(),
@@ -8445,7 +8461,16 @@ mod tests {
             .schema();
         let multi_col_schema_file = new_schema_file(&[&multi_col_schema]);
 
-        let multi_col_meta = tracked_meta_from_schema_for_new_index(&multi_col_schema_file, 11, 8);
+        let multi_col_legacy_meta =
+            tracked_meta_from_schema_for_new_index(&multi_col_schema_file, 11, 8, true);
+        assert_eq!(multi_col_legacy_meta.get_col_ids(), &[202]);
+        assert_eq!(
+            multi_col_legacy_meta.get_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutLegacyBody
+        );
+
+        let multi_col_meta =
+            tracked_meta_from_schema_for_new_index(&multi_col_schema_file, 11, 8, false);
         assert_eq!(multi_col_meta.get_col_ids(), &[101, 202]);
         assert_eq!(
             multi_col_meta.get_field_layout(),
