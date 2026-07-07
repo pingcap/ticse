@@ -1840,7 +1840,7 @@ mod tests {
     use bytes::Bytes;
     use collections::HashMap;
     use kvengine::{
-        GLOBAL_SHARD_END_KEY, TXN_FILE_REF, WriteBatch,
+        EncryptionState, GLOBAL_SHARD_END_KEY, TXN_FILE_REF, WriteBatch,
         dfs::{self, FileType},
         table::{
             InnerKey, TXN_FILE_FORMAT_V2, TxnChunkBuilder,
@@ -1914,7 +1914,7 @@ mod tests {
             .unwrap();
         engine
             .get_txn_chunk_manager()
-            .prepare(chunk_id, None)
+            .prepare(chunk_id, EncryptionState::Disabled)
             .unwrap();
         chunk_id
     }

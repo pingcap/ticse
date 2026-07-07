@@ -452,6 +452,29 @@ Why this matters:
 - Read amplification and scan workloads can stall if not isolated.
 - The read pool improves tail latency under load.
 
+Keyspace fairness and admission:
+- Keyspace fairness is a Yatp read-pool feature. Do not enable it with the Tokio
+  read pool unless that runtime grows an equivalent custom queue and accounting
+  path.
+- The implementation entry point is `components/tikv_util/src/yatp_pool/mod.rs`.
+  `YatpPoolBuilder::build_keyspace_fair_pool` installs a custom Yatp queue,
+  `YatpKeyspaceFairQueue` routes tasks by keyspace, and
+  `MultiLevelInnerQueue` preserves Yatp-style multilevel priority inside one
+  selected keyspace.
+- `YatpKeyspaceFairQueue` wraps `tikv_util::fairness::MultiGroupFairQueue`.
+  Virtual time is measured in microseconds and is charged by the read-pool
+  execution path, not by queue pop itself.
+- The shared fairness utilities in `tikv_util::fairness` provide bounded
+  scheduler consistency, not strict linearizability. `len()` is a progress hint:
+  after a `push` returns, or after the producer notifies using that return as the
+  boundary, later pops should not report empty while that task remains
+  unpopped. A `pop` racing with an in-progress `push` is allowed to see no ready
+  task.
+- `FairRegistry` and `MultiGroupFairQueue` are designed for a small or moderate
+  number of mostly stable groups, such as active keyspaces. Group creation and
+  cleanup take the registry write lock and should remain rare; per-task or
+  high-churn group keys are a poor fit.
+
 ### 8.3 Remote coprocessor execution
 
 cloud_worker can execute coprocessor requests remotely.

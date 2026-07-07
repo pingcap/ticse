@@ -18,7 +18,7 @@ use api_version::ApiV2;
 use collections::HashMap;
 use crossbeam::atomic::AtomicCell;
 use kvengine::{
-    Iterator as KvIterator, UserMeta,
+    Iterator as KvIterator, ToEncryptionState, UserMeta,
     table::{
         InnerKey,
         txn_file::{SkipOpTxnFileIterator, TxnFileIterator},
@@ -805,6 +805,7 @@ impl Delegate {
         }
         let txn_file_ref = txn_file_refs.take_txn_file_refs().pop().unwrap();
 
+        let encryption_state = loader.encryption_key.to_encryption_state();
         let txn_file = loader
             .txn_chunk_manager
             .load_txn_file_from_ref(
@@ -812,7 +813,7 @@ impl Delegate {
                 record.region_version,
                 &txn_file_ref,
                 false,
-                loader.encryption_key.clone(),
+                encryption_state,
             )
             .map_err(|err| {
                 Error::Other(box_err!(
