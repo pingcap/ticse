@@ -740,7 +740,6 @@ impl RemoteThenLocalFallbackDagHandler {
         );
         let (cpu_time, result) = crate::coprocessor::endpoint::run_with_cpu_token_check(
             local.handle_request(),
-            None,
             runtime_check_handle,
             true,
             cpu_metrics_ctx.resource_debug,
