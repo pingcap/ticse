@@ -103,7 +103,7 @@ pub struct MultiGroupFairQueue<K, T, Q> {
     /// Total counted tasks across groups.
     len: atomic::AtomicUsize,
     /// Factory used when a group is created on first push.
-    create_group_queue: Box<dyn Fn() -> Q + Send + Sync>,
+    create_group_queue: Box<dyn Fn(K) -> Q + Send + Sync>,
 }
 
 impl<K, T, Q> MultiGroupFairQueue<K, T, Q>
@@ -115,10 +115,10 @@ where
     ///
     /// `max_vt_lag` is passed to the underlying [`FairRegistry`] and uses the
     /// same virtual-time unit as the caller's accounting. `create_group_queue`
-    /// is called when a group is first created.
+    /// is called with the group key when a group is first created.
     pub fn new(
         max_vt_lag: u64,
-        create_group_queue: impl Fn() -> Q + Send + Sync + 'static,
+        create_group_queue: impl Fn(K) -> Q + Send + Sync + 'static,
     ) -> Self {
         Self {
             registry: FairRegistry::new(max_vt_lag),
@@ -136,7 +136,7 @@ where
     pub fn push(&self, key: K, task: T) {
         self.registry.ensure_entry_with_op(
             key,
-            || FairGroup::new(self.create_group_queue.as_ref()()),
+            || FairGroup::new(self.create_group_queue.as_ref()(key)),
             |g| {
                 // Count before publishing into the group queue. If the task were
                 // published first, a racing pop could take it and decrement the
@@ -785,7 +785,7 @@ mod tests {
     }
 
     fn new_test_fair_queue<T: Send + 'static>() -> MultiGroupFairQueue<u32, T, TestInnerQueue<T>> {
-        MultiGroupFairQueue::new(100, TestInnerQueue::default)
+        MultiGroupFairQueue::new(100, |_| TestInnerQueue::default())
     }
 
     fn insert_empty_group<T: Send + 'static>(
@@ -1475,7 +1475,7 @@ mod tests {
         let create_count = Arc::new(AtomicUsize::new(0));
         let queue = {
             let create_count = create_count.clone();
-            MultiGroupFairQueue::new(100, move || {
+            MultiGroupFairQueue::new(100, move |_| {
                 let index = create_count.fetch_add(1, Ordering::SeqCst);
                 MaybeFalseReadyInnerQueue::new(index == 0)
             })
@@ -1497,7 +1497,7 @@ mod tests {
 
     #[test]
     fn test_multi_group_fair_queue_pop_does_not_retry_skipped_false_ready_group() {
-        let queue = MultiGroupFairQueue::new(100, RetryPanicFalseReadyInnerQueue::default);
+        let queue = MultiGroupFairQueue::new(100, |_| RetryPanicFalseReadyInnerQueue::default());
 
         // The inner queue keeps reporting non-empty but returns None. The outer
         // pop must skip that group after one failed attempt; retrying it in the
@@ -1515,7 +1515,7 @@ mod tests {
 
     #[test]
     fn test_multi_group_fair_queue_returns_none_when_all_candidates_are_false_ready() {
-        let queue = MultiGroupFairQueue::new(100, || MaybeFalseReadyInnerQueue::new(true));
+        let queue = MultiGroupFairQueue::new(100, |_| MaybeFalseReadyInnerQueue::new(true));
 
         // This inner queue intentionally reports non-empty but returns None once.
         // With no other ready group, pop should skip it and then report no

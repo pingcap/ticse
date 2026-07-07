@@ -126,6 +126,9 @@
 ## Max running tasks of each worker, reject if exceeded.
 # max-tasks-per-worker = 2000
 
+## Whether to enable keyspace-level metrics for the YATP read pool.
+# enable-yatp-keyspace-metrics = false
+
 [readpool.unified.keyspace-fairness]
 ## Whether to enable keyspace fairness scheduling in the unified read pool.
 # enabled = false
@@ -134,7 +137,7 @@
 # slice-precharge-us = 0
 
 ## Whether to use wall time instead of CPU time to calculate virtual time.
-# use-wall-time = false
+# use-wall-time = true
 
 [readpool.storage]
 ## Whether to use the unified read pool to handle storage requests.

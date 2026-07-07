@@ -474,6 +474,11 @@ Keyspace fairness and admission:
   number of mostly stable groups, such as active keyspaces. Group creation and
   cleanup take the registry write lock and should remain rare; per-task or
   high-churn group keys are a poor fit.
+- Per-keyspace read-pool metrics are disabled by default. When
+  `readpool.unified.enable-yatp-keyspace-metrics` is enabled and the keyspace-fair
+  YATP queue is in use, the fair queue reports a histogram of each keyspace
+  queue length observed when tasks enter the queue, plus a periodically
+  refreshed gauge for the current number of keyspace groups.
 
 ### 8.3 Remote coprocessor execution
 
