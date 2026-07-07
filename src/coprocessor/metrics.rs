@@ -199,6 +199,12 @@ lazy_static! {
         &["result", "reason"],
     )
     .unwrap();
+    pub static ref COPR_REMOTE_FALLBACK_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_remote_fallback_total",
+        "Total number of remote coprocessor requests that fall back to local execution",
+        &["reason"],
+    )
+    .unwrap();
     pub static ref COPR_DB9_STRING_OUTPUT_LIMIT_EXCEEDED: IntCounterVec = register_int_counter_vec!(
         "tikv_coprocessor_db9_string_output_limit_exceeded_total",
         "Total number of DB9 string output limit errors by evaluation context",

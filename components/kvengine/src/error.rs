@@ -54,6 +54,8 @@ pub enum Error {
     CompactionNotRetryable(String),
     #[error("remote read error {0}")]
     RemoteRead(String),
+    #[error("encryption key unavailable {0}")]
+    EncryptionKeyUnavailable(String),
     #[error("memory limit exceeded for {0} bytes")]
     MemoryLimitExceeded(u64 /* exceeded size */),
     #[error("Other error {0}")]

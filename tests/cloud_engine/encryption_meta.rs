@@ -442,7 +442,8 @@ fn test_sync_latest_encryption_meta_api() {
         "Shard ENCRYPTION_META_KEY should match the meta in S3"
     );
     let encryption_key = shard
-        .get_encryption_key()
+        .try_get_encryption_key()
+        .unwrap()
         .expect("Shard should have encryption key after sync");
     assert_eq!(
         encryption_key.get_key_id().unwrap() as u64,
@@ -666,7 +667,8 @@ fn test_sync_latest_encryption_meta_initial_enable_cmek() {
         "Shard ENCRYPTION_META_KEY should match the meta in S3"
     );
     let encryption_key = shard
-        .get_encryption_key()
+        .try_get_encryption_key()
+        .unwrap()
         .expect("Shard should have encryption key after sync");
     assert_eq!(
         encryption_key.get_key_id().unwrap() as u64,
