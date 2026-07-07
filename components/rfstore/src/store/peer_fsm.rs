@@ -1508,7 +1508,17 @@ impl<'a> PeerMsgHandler<'a> {
     fn split_by_iterate(&mut self, shard: Arc<Shard>) {
         let split_keys = self.ctx.cfg.region_split_keys;
         let split_max_keys = split_keys * 3 / 2;
-        let snap = shard.new_snap_access();
+        let snap = match shard.try_new_snap_access() {
+            Ok(snap) => snap,
+            Err(err) => {
+                warn!(
+                    "{} skip split by iterate because snapshot access is unavailable",
+                    self.peer.tag();
+                    "err" => ?err,
+                );
+                return;
+            }
+        };
         let mut iter = snap.new_iterator(0, false, false, None, true);
         iter.rewind();
         let mut i = 0;
