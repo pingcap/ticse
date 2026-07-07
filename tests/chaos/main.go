@@ -244,8 +244,9 @@ func runWorkloads(cluster *Cluster, workloadFlag, nemesisFlag, killTargetFlag st
 		}(wl)
 	}
 
-	// Wait for workloads to finish.
+	// Wait for workloads to finish (or context expiry if none).
 	wg.Wait()
+	<-ctx.Done()
 
 	// Stop nemesis.
 	nemCancel()
