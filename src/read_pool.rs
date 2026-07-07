@@ -62,6 +62,7 @@ const FAIR_GLOBAL_CPU_TOKEN_RETRY_INTERVAL: Duration = Duration::from_millis(10)
 const FAIR_GLOBAL_CPU_TOKEN_MAX_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 const READ_POOL_REJECT_REASON_GLOBAL_FULL: &str = "global_full";
 const READ_POOL_REJECT_REASON_KEYSPACE_FULL: &str = "keyspace_full";
+const KEYSPACE_TASK_COUNTER_CLEANUP_THRESHOLD: usize = 8192;
 
 fn record_unified_read_pool_reject(keyspace_id: u32, reason: &str) {
     let _ = record_unified_read_pool_reject_and_get_counter(keyspace_id, reason);
@@ -87,6 +88,7 @@ fn unified_read_pool_reject_counter(keyspace_id: u32, reason: &str) -> IntCounte
 pub struct KeyspaceTaskLimiter {
     max_tasks_per_keyspace: Arc<AtomicUsize>,
     task_counts: Arc<DashMap<u32, Arc<AtomicUsize>>>,
+    zero_transitions_since_cleanup: Arc<AtomicUsize>,
 }
 
 impl KeyspaceTaskLimiter {
@@ -94,6 +96,7 @@ impl KeyspaceTaskLimiter {
         Self {
             max_tasks_per_keyspace: Arc::new(AtomicUsize::new(max_tasks_per_keyspace)),
             task_counts: Arc::new(DashMap::new()),
+            zero_transitions_since_cleanup: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -107,13 +110,38 @@ impl KeyspaceTaskLimiter {
         keyspace_id: u32,
         bypass_limit: bool,
     ) -> Result<KeyspaceTaskPermit, KeyspaceTaskLimitError> {
+        self.cleanup_zero_counters_if_needed();
+
         // The DashMap entry guard serializes check+increment with removal on the
         // same shard. Once incremented, a live permit keeps this entry's count
         // above zero, so Drop will decrement the same Arc it acquired.
+        if let Some(task_count) = self.task_counts.get(&keyspace_id) {
+            self.try_increment(task_count.value(), bypass_limit)?;
+            return Ok(KeyspaceTaskPermit {
+                keyspace_id,
+                task_count: Arc::clone(task_count.value()),
+                limiter: self.clone(),
+            });
+        }
+
         let task_count = self
             .task_counts
             .entry(keyspace_id)
             .or_insert_with(|| Arc::new(AtomicUsize::new(0)));
+        self.try_increment(task_count.value(), bypass_limit)?;
+
+        Ok(KeyspaceTaskPermit {
+            keyspace_id,
+            task_count: Arc::clone(task_count.value()),
+            limiter: self.clone(),
+        })
+    }
+
+    fn try_increment(
+        &self,
+        task_count: &AtomicUsize,
+        bypass_limit: bool,
+    ) -> Result<(), KeyspaceTaskLimitError> {
         loop {
             let current = task_count.load(Ordering::Relaxed);
             if !bypass_limit && current >= self.max_tasks_per_keyspace.load(Ordering::Relaxed) {
@@ -123,11 +151,36 @@ impl KeyspaceTaskLimiter {
                 .compare_exchange_weak(current, current + 1, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
             {
-                return Ok(KeyspaceTaskPermit {
-                    keyspace_id,
-                    limiter: self.clone(),
-                });
+                return Ok(());
             }
+        }
+    }
+
+    fn cleanup_zero_counters_if_needed(&self) {
+        if self.zero_transitions_since_cleanup.load(Ordering::Relaxed)
+            < KEYSPACE_TASK_COUNTER_CLEANUP_THRESHOLD
+        {
+            return;
+        }
+
+        let transitions = self
+            .zero_transitions_since_cleanup
+            .swap(0, Ordering::Relaxed);
+        if transitions >= KEYSPACE_TASK_COUNTER_CLEANUP_THRESHOLD {
+            self.cleanup_zero_counters();
+        } else if transitions > 0 {
+            self.zero_transitions_since_cleanup
+                .fetch_add(transitions, Ordering::Relaxed);
+        }
+    }
+
+    fn cleanup_zero_counters(&self) {
+        let keyspace_ids: Vec<u32> = self.task_counts.iter().map(|entry| *entry.key()).collect();
+
+        for keyspace_id in keyspace_ids {
+            self.task_counts.remove_if(&keyspace_id, |_, task_count| {
+                task_count.load(Ordering::Relaxed) == 0
+            });
         }
     }
 
@@ -140,58 +193,47 @@ impl KeyspaceTaskLimiter {
     }
 
     #[cfg(test)]
+    fn has_task_counter(&self, keyspace_id: u32) -> bool {
+        self.task_counts.contains_key(&keyspace_id)
+    }
+
+    #[cfg(test)]
     fn max_tasks_per_keyspace(&self) -> usize {
         self.max_tasks_per_keyspace.load(Ordering::Relaxed)
     }
 }
 
+#[derive(Debug)]
 enum KeyspaceTaskLimitError {
     Full,
 }
 
 struct KeyspaceTaskPermit {
     keyspace_id: u32,
+    task_count: Arc<AtomicUsize>,
     limiter: KeyspaceTaskLimiter,
 }
 
 impl Drop for KeyspaceTaskPermit {
     fn drop(&mut self) {
-        // Keep the DashMap read guard scoped to this statement. Holding it while
-        // calling remove_if would try to take the same shard lock again.
-        let should_remove = self
-            .limiter
-            .task_counts
-            .get(&self.keyspace_id)
-            .map(|task_count| {
-                match task_count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                    current.checked_sub(1)
-                }) {
-                    Ok(previous) => previous == 1,
-                    Err(current) => {
-                        warn!(
-                            "read pool keyspace task counter underflow";
-                            "keyspace_id" => self.keyspace_id,
-                            "current" => current,
-                        );
-                        false
-                    }
-                }
-            })
-            .unwrap_or_else(|| {
+        match self
+            .task_count
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_sub(1)
+            }) {
+            Ok(1) => {
+                self.limiter
+                    .zero_transitions_since_cleanup
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(_) => {}
+            Err(current) => {
                 warn!(
-                    "read pool keyspace task counter missing";
+                    "read pool keyspace task counter underflow";
                     "keyspace_id" => self.keyspace_id,
+                    "current" => current,
                 );
-                false
-            });
-        if should_remove {
-            // remove_if is intentional: a concurrent acquire may have moved the
-            // count from 0 back to 1 before this write lock is taken.
-            self.limiter
-                .task_counts
-                .remove_if(&self.keyspace_id, |_, task_count| {
-                    task_count.load(Ordering::Relaxed) == 0
-                });
+            }
         }
     }
 }
@@ -1595,7 +1637,7 @@ fn try_tick_reporter_ticker_if_due() {
 mod tests {
     use std::{
         sync::{
-            Arc, Mutex,
+            Arc, Barrier, Mutex,
             atomic::{AtomicU64, AtomicUsize, Ordering},
             mpsc,
         },
@@ -1758,6 +1800,74 @@ mod tests {
             } => limiter.clone(),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn test_keyspace_task_limiter_lazy_cleanup_races_with_acquire_and_drop() {
+        const WORKERS: usize = 8;
+        const ITERS: usize = 512;
+
+        let limiter = Arc::new(KeyspaceTaskLimiter::new(64));
+
+        // Keep keyspace 1 live across the stress window. Cleanup must not
+        // remove this counter while a permit still contributes to it.
+        let live_permit = limiter.try_acquire(1, false).unwrap();
+
+        // Create zero-count counters so forced cleanup has entries to remove.
+        for keyspace_id in 2..32 {
+            drop(limiter.try_acquire(keyspace_id, false).unwrap());
+        }
+
+        let start = Arc::new(Barrier::new(WORKERS + 1));
+        let mut workers = Vec::with_capacity(WORKERS);
+
+        for worker_id in 0..WORKERS {
+            let limiter = limiter.clone();
+            let start = start.clone();
+
+            workers.push(thread::spawn(move || {
+                start.wait();
+
+                for i in 0..ITERS {
+                    if i % 17 == 0 {
+                        limiter
+                            .zero_transitions_since_cleanup
+                            .store(KEYSPACE_TASK_COUNTER_CLEANUP_THRESHOLD, Ordering::Relaxed);
+                    }
+
+                    let keyspace_id = 1 + ((worker_id + i) % 3) as u32;
+                    let permit = limiter.try_acquire(keyspace_id, false).unwrap();
+
+                    if i % 5 == 0 {
+                        let extra_keyspace_id = 1000 + worker_id as u32;
+                        drop(limiter.try_acquire(extra_keyspace_id, false).unwrap());
+                    }
+
+                    drop(permit);
+                }
+            }));
+        }
+
+        start.wait();
+
+        for worker in workers {
+            worker.join().unwrap();
+        }
+
+        // If cleanup removed a live counter or split accounting across Arcs,
+        // this would not converge to the long-lived permit's single count.
+        assert_eq!(limiter.task_count(1), 1);
+        assert!(limiter.has_task_counter(1));
+
+        drop(live_permit);
+
+        limiter
+            .zero_transitions_since_cleanup
+            .store(KEYSPACE_TASK_COUNTER_CLEANUP_THRESHOLD, Ordering::Relaxed);
+        drop(limiter.try_acquire(9999, false).unwrap());
+
+        assert_eq!(limiter.task_count(1), 0);
+        assert!(!limiter.has_task_counter(1));
     }
 
     fn wait_until(timeout: Duration, cond: impl Fn() -> bool) {
