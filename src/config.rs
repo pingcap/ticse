@@ -1418,7 +1418,7 @@ impl Default for MetricConfig {
     }
 }
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct FairnessConfig {
@@ -1426,6 +1426,16 @@ pub struct FairnessConfig {
     pub enabled: bool,
     pub slice_precharge_us: u64,
     pub use_wall_time: bool,
+}
+
+impl Default for FairnessConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            slice_precharge_us: 0,
+            use_wall_time: true,
+        }
+    }
 }
 
 const MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US: u64 = 1_000_000;
@@ -1444,6 +1454,8 @@ pub struct UnifiedReadPoolConfig {
     pub auto_adjust_pool_size: bool,
     // FIXME: Add more configs when they are effective in yatp
     pub use_tokio: bool,
+    #[online_config(skip)]
+    pub enable_yatp_keyspace_metrics: bool,
     #[online_config(submodule)]
     pub keyspace_fairness: FairnessConfig,
 }
@@ -1509,6 +1521,7 @@ impl Default for UnifiedReadPoolConfig {
             max_tasks_per_worker: DEFAULT_READPOOL_MAX_TASKS_PER_WORKER,
             auto_adjust_pool_size: false,
             use_tokio: true,
+            enable_yatp_keyspace_metrics: false,
             keyspace_fairness: FairnessConfig::default(),
         }
     }
@@ -1527,6 +1540,7 @@ mod unified_read_pool_tests {
             max_tasks_per_worker: 2000,
             auto_adjust_pool_size: false,
             use_tokio: true,
+            enable_yatp_keyspace_metrics: false,
             keyspace_fairness: FairnessConfig::default(),
         };
         cfg.validate().unwrap();
@@ -1910,6 +1924,7 @@ mod readpool_tests {
             max_tasks_per_worker: 0,
             auto_adjust_pool_size: false,
             use_tokio: true,
+            enable_yatp_keyspace_metrics: false,
             keyspace_fairness: FairnessConfig::default(),
         };
         unified.validate().unwrap_err();
