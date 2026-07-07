@@ -54,6 +54,7 @@ use raftstore::{
     },
 };
 use resource_control::ResourceController;
+use resource_metering::CollectorRegHandle;
 use rfengine::{REGION_META_KEY_BYTE, TRUNCATE_ALL_INDEX};
 use sst_importer::SstImporter;
 use tikv_util::{
@@ -151,6 +152,7 @@ impl RaftBatchSystem {
         health_controller: HealthController,
         concurrency_manager: ConcurrencyManager,
         mut resource_controller: ResourceController,
+        collector_reg_handle: CollectorRegHandle,
     ) -> Result<()> {
         assert!(self.workers.is_none());
         let cfg = self.conf.clone();
@@ -329,6 +331,7 @@ impl RaftBatchSystem {
             ctx.cfg.value().skip_storage_size_metrics_threshold.0,
             ctx.engines.kv.opts.enable_safe_point_v2,
             health_controller,
+            collector_reg_handle,
         );
         assert!(workers.pd_worker.start(pd_runner));
         self.workers = Some(workers);
@@ -2620,7 +2623,7 @@ impl<'a> StoreMsgHandler<'a> {
             "register region {}, peer {}, encryption_key {:?}",
             tag,
             peer.peer.peer_id(),
-            peer.peer.encryption_key,
+            peer.peer.encryption_state,
         );
         let applier = Applier::new_from_peer(&peer);
         let new_peer = PeerStates::new(applier, peer);
@@ -3498,8 +3501,8 @@ impl<'a> StoreMsgHandler<'a> {
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
 
-        // Reload encryption_key from peer's store
-        peer_fsm.peer.encryption_key = peer_fsm.peer.get_store().get_encryption_key();
+        // Reload encryption_key from peer's store.
+        peer_fsm.peer.encryption_state = peer_fsm.peer.get_store().get_encryption_state();
 
         info!(
             "{} store_fsm::on_sync_encryption_meta_result: encryption_key updated",

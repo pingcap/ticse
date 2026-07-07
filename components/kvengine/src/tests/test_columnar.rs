@@ -1391,7 +1391,12 @@ fn new_sst_table_for_columnar(
     let runtime = fs.get_runtime();
     runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
     let file = InMemFile::new(id, data);
-    SsTable::new(Arc::new(file), BlockCache::None, None).unwrap()
+    SsTable::new(
+        Arc::new(file),
+        BlockCache::None,
+        cloud_encryption::EncryptionState::Disabled,
+    )
+    .unwrap()
 }
 
 #[test]

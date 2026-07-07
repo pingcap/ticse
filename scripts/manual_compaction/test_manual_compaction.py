@@ -71,6 +71,21 @@ class TestNormalizeStatusAddress(unittest.TestCase):
         self.assertEqual(mc.normalize_status_address("https://127.0.0.1:20292", True), "https://127.0.0.1:20292")
 
 
+class TestGetRegionEngineStats(unittest.TestCase):
+    @patch("manual_compaction.http_get")
+    def test_returns_tombs_and_old_entries(self, mock_get):
+        mock_get.return_value = {
+            "active": True,
+            "entries": 100,
+            "old-entries": 20,
+            "tombs": 5,
+        }
+
+        stats = mc.get_region_engine_stats("http://127.0.0.1:20292", 42, None, 10)
+
+        self.assertEqual(stats, {"active": True, "entries": 100, "old_entries": 20, "tombs": 5})
+
+
 class TestIsEligible(unittest.TestCase):
     def test_inactive(self):
         ok, reason = mc.is_eligible({"active": False, "entries": 100, "old_entries": 50}, 0.3)
@@ -89,6 +104,11 @@ class TestIsEligible(unittest.TestCase):
 
     def test_above_threshold(self):
         ok, reason = mc.is_eligible({"active": True, "entries": 50, "old_entries": 60}, 0.3)
+        self.assertTrue(ok)
+        self.assertIsNone(reason)
+
+    def test_tombs_contribute_to_threshold(self):
+        ok, reason = mc.is_eligible({"active": True, "entries": 100, "old_entries": 10, "tombs": 30}, 0.3)
         self.assertTrue(ok)
         self.assertIsNone(reason)
 
@@ -254,7 +274,7 @@ class TestRunCompaction(unittest.TestCase):
             {"count": 1, "regions": [region]},
             make_store_response(1, "127.0.0.1:20292"),
         ]
-        mock_get.return_value = {"active": True, "entries": 50, "old_entries": 60}
+        mock_get.return_value = {"active": True, "entries": 50, "old-entries": 60}
         mock_post.return_value = (200, "ok")
 
         args = self._args()
@@ -272,7 +292,7 @@ class TestRunCompaction(unittest.TestCase):
             {"count": 1, "regions": [region]},
             make_store_response(1, "127.0.0.1:20292"),
         ]
-        mock_get.return_value = {"active": True, "entries": 10, "old_entries": 90}
+        mock_get.return_value = {"active": True, "entries": 10, "old-entries": 90}
 
         args = self._args(dry_run=True)
         with patch("manual_compaction.http_post") as mock_post:
@@ -296,7 +316,7 @@ class TestRunCompaction(unittest.TestCase):
             make_store_response(1, "127.0.0.1:20292"),
             {"count": 0, "regions": []},
         ]
-        mock_get.return_value = {"active": False, "entries": 0, "old_entries": 0}
+        mock_get.return_value = {"active": False, "entries": 0, "old-entries": 0}
 
         args = self._args(start_key="41", end_key="42")  # 'A' to 'B'
         rc = mc.run_compaction(args, ["http://pd:2379"], None)
@@ -332,7 +352,7 @@ class TestRunCompaction(unittest.TestCase):
             {"count": 1, "regions": [region]},
             make_store_response(1, "127.0.0.1:20292"),
         ]
-        mock_get.return_value = {"active": True, "entries": 10, "old_entries": 90}
+        mock_get.return_value = {"active": True, "entries": 10, "old-entries": 90}
         mock_post.return_value = (500, "internal error")
         args = self._args()
         rc = mc.run_compaction(args, ["http://pd:2379"], None)
@@ -361,7 +381,7 @@ class TestRunCompaction(unittest.TestCase):
             {"count": 1, "regions": [region2]},
             {"count": 0, "regions": []},
         ]
-        mock_get.return_value = {"active": False, "entries": 0, "old_entries": 0}
+        mock_get.return_value = {"active": False, "entries": 0, "old-entries": 0}
         mock_post.return_value = (200, "ok")
 
         args = self._args(region_limit=1)
@@ -381,7 +401,7 @@ class TestRunCompaction(unittest.TestCase):
             make_store_response(1, "127.0.0.1:20292"),
             {"count": 0, "regions": []},
         ]
-        mock_get.return_value = {"active": False, "entries": 0, "old_entries": 0}
+        mock_get.return_value = {"active": False, "entries": 0, "old-entries": 0}
         mock_post.return_value = (200, "ok")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -403,7 +423,7 @@ class TestRunCompaction(unittest.TestCase):
             make_store_response(1, "127.0.0.1:20292"),
             {"count": 0, "regions": []},
         ]
-        mock_get.return_value = {"active": True, "entries": 10, "old_entries": 90}
+        mock_get.return_value = {"active": True, "entries": 10, "old-entries": 90}
         mock_post.return_value = (200, "ok")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -447,7 +467,7 @@ class TestRunCompaction(unittest.TestCase):
             make_store_response(1, "127.0.0.1:20292"),
             {"count": 0, "regions": []},
         ]
-        mock_get.return_value = {"active": True, "entries": 10, "old_entries": 90}
+        mock_get.return_value = {"active": True, "entries": 10, "old-entries": 90}
         mock_post.return_value = (200, "ok")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -465,7 +485,7 @@ class TestRunCompaction(unittest.TestCase):
             {"count": 1, "regions": [region]},
             make_store_response(1, "127.0.0.1:20292"),
         ]
-        mock_get.return_value = {"active": False, "entries": 0, "old_entries": 0}
+        mock_get.return_value = {"active": False, "entries": 0, "old-entries": 0}
 
         args = self._args()
         rc = mc.run_compaction(args, ["http://pd:2379"], None)
@@ -522,7 +542,7 @@ class TestRunCompaction(unittest.TestCase):
             {"count": 1, "regions": [region2]},
             {"count": 0, "regions": []},
         ]
-        mock_get.return_value = {"active": False, "entries": 0, "old_entries": 0}
+        mock_get.return_value = {"active": False, "entries": 0, "old-entries": 0}
         mock_post.return_value = (200, "ok")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -548,7 +568,7 @@ class TestRunCompaction(unittest.TestCase):
             {"count": 1, "regions": [region2]},
             {"count": 0, "regions": []},
         ]
-        mock_get.return_value = {"active": False, "entries": 0, "old_entries": 0}
+        mock_get.return_value = {"active": False, "entries": 0, "old-entries": 0}
         mock_post.return_value = (200, "ok")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -568,7 +588,7 @@ class TestRunCompaction(unittest.TestCase):
             {"count": 3, "regions": regions},
             make_store_response(1, "127.0.0.1:20292"),
         ]
-        mock_get.return_value = {"active": False, "entries": 0, "old_entries": 0}
+        mock_get.return_value = {"active": False, "entries": 0, "old-entries": 0}
 
         args = self._args(region_limit=128)
         rc = mc.run_compaction(args, ["http://pd:2379"], None)
@@ -609,7 +629,7 @@ class TestScanInterval(unittest.TestCase):
             {"count": 1, "regions": [region2]},
             {"count": 0, "regions": []},
         ]
-        mock_get.return_value = {"active": False, "entries": 0, "old_entries": 0}
+        mock_get.return_value = {"active": False, "entries": 0, "old-entries": 0}
         mock_post.return_value = (200, "ok")
 
         with patch("manual_compaction.time") as mock_time:

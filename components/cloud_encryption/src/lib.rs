@@ -48,6 +48,12 @@ const KEY_EXPORTED_SIZE: usize = 1 + 32;
 const ENCRYPTION_DATA_FORMAT: u8 = 1;
 const MAX_DATA_KEY_ID: u32 = 0x00FF_FFFF;
 const CMEK_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(3 * 60 * 60);
+const MASTER_KEY_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+
+// Use zero IV for exported key wrapping compatibility because newer openssl
+// versions do not allow None IV for AES-CTR.
+// Ref: https://github.com/rust-openssl/rust-openssl/blob/db9c9e2f5db2ad7b45fd894e8d297ee15bfd0c7c/openssl/CHANGELOG.md?plain=1#L68
+const KEY_WRAP_ZERO_IV: [u8; 16] = [0; 16];
 
 // Next-gen key type that suggests no encryption is used.
 pub const KEY_TYPE_UNENCRYPTED: u8 = 3;
@@ -73,6 +79,9 @@ pub enum EncryptionKeyError {
 
     #[error("Encryption info unknown for keyspace {0}")]
     EncryptionInfoUnknownForKeyspace(u32),
+
+    #[error("Master key unavailable: {0}")]
+    MasterKeyUnavailable(String),
 
     #[error("Unsupported KMS vendor: {0}")]
     UnsupportedVendor(String),
@@ -207,9 +216,248 @@ impl KeyspaceEncryptionConfig {
         }
     }
 }
+
+impl EncryptionKeyError {
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            EncryptionKeyError::Cloud(_) | EncryptionKeyError::MasterKeyUnavailable(_)
+        )
+    }
+
+    fn reason_label(&self) -> &'static str {
+        match self {
+            EncryptionKeyError::InvalidMasterKey => "invalid_master_key",
+            EncryptionKeyError::InvalidExportedKey(_) => "invalid_exported_key",
+            EncryptionKeyError::InvalidEncryptionMeta(_) => "invalid_encryption_meta",
+            EncryptionKeyError::DataKeyMissing(..) => "data_key_missing",
+            EncryptionKeyError::InvalidEncryptionState(_) => "invalid_encryption_state",
+            EncryptionKeyError::EncryptionInfoUnknownForKeyspace(_) => {
+                "encryption_info_unknown_for_keyspace"
+            }
+            EncryptionKeyError::MasterKeyUnavailable(_) => "master_key_unavailable",
+            EncryptionKeyError::UnsupportedVendor(_) => "unsupported_vendor",
+            EncryptionKeyError::Cloud(_) => "cloud",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct EncryptionKey {
     pub core: Arc<EncryptionKeyCore>,
+}
+
+/// Runtime state for a shard/peer encryption key.
+///
+/// `Ready` carries a key that can be used immediately. `Pending` only means the
+/// encryption metadata is registered; it must be resolved before encryption or
+/// decryption. `Invalid` records a metadata load error so callers can delay the
+/// failure until the key is actually used. `Disabled` means encryption is
+/// disabled.
+#[derive(Clone, Default)]
+pub enum EncryptionState {
+    Ready(EncryptionKey),
+    Pending {
+        keyspace_id: u32,
+        data_key_id: u32,
+        key_manager: Arc<EncryptionKeyManager>,
+    },
+    Invalid {
+        keyspace_id: Option<u32>,
+        err: String,
+    },
+    #[default]
+    Disabled,
+}
+
+/// Converts an optional ready encryption key into an encryption state.
+pub trait ToEncryptionState {
+    fn to_encryption_state(&self) -> EncryptionState;
+}
+
+impl ToEncryptionState for Option<EncryptionKey> {
+    fn to_encryption_state(&self) -> EncryptionState {
+        self.clone()
+            .map_or(EncryptionState::Disabled, EncryptionState::Ready)
+    }
+}
+
+impl ToEncryptionState for Option<&EncryptionKey> {
+    fn to_encryption_state(&self) -> EncryptionState {
+        self.cloned()
+            .map_or(EncryptionState::Disabled, EncryptionState::Ready)
+    }
+}
+
+impl std::fmt::Debug for EncryptionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ready(key) => f.debug_tuple("ready_encryption_key").field(key).finish(),
+            Self::Pending {
+                keyspace_id,
+                data_key_id,
+                ..
+            } => f
+                .debug_struct("pending_encryption_key")
+                .field("keyspace_id", keyspace_id)
+                .field("data_key_id", data_key_id)
+                .finish(),
+            Self::Invalid { keyspace_id, err } => f
+                .debug_struct("invalid_encryption_state")
+                .field("keyspace_id", keyspace_id)
+                .field("err", err)
+                .finish(),
+            Self::Disabled => f.write_str("encryption_disabled"),
+        }
+    }
+}
+
+impl EncryptionState {
+    fn pending_from_metadata(
+        key_manager: Arc<EncryptionKeyManager>,
+        keyspace_id: u32,
+        data_key_id: u32,
+    ) -> Self {
+        Self::Pending {
+            keyspace_id,
+            data_key_id,
+            key_manager,
+        }
+    }
+
+    /// Records an encryption metadata error as a runtime state.
+    pub fn from_error(keyspace_id: Option<u32>, err: EncryptionKeyError) -> Self {
+        Self::Invalid {
+            keyspace_id,
+            err: err.to_string(),
+        }
+    }
+
+    /// Returns the keyspace ID carried by this state, if any.
+    pub fn keyspace_id(&self) -> Option<u32> {
+        match self {
+            Self::Ready(key) => key.keyspace_id,
+            Self::Pending { keyspace_id, .. } => Some(*keyspace_id),
+            Self::Invalid { keyspace_id, .. } => *keyspace_id,
+            Self::Disabled => None,
+        }
+    }
+
+    /// Returns the data key ID carried by this state, if any.
+    pub fn data_key_id(&self) -> Option<u32> {
+        match self {
+            Self::Ready(key) => key.get_key_id().ok(),
+            Self::Pending { data_key_id, .. } => Some(*data_key_id),
+            Self::Invalid { .. } => None,
+            Self::Disabled => None,
+        }
+    }
+
+    /// Returns whether this state represents an encrypted key.
+    pub fn is_encrypted(&self) -> bool {
+        match self {
+            Self::Ready(key) => !key.is_noop(),
+            Self::Pending { .. } => true,
+            Self::Invalid { .. } => true,
+            Self::Disabled => false,
+        }
+    }
+
+    /// Returns the raft-log encryption header carried by this state, if any.
+    pub fn encryption_header(&self) -> Option<u32> {
+        match self {
+            Self::Ready(key) => Some(key.encryption_header()),
+            Self::Pending { data_key_id, .. } => {
+                Some(((ENCRYPTION_DATA_FORMAT as u32) << 24) | data_key_id)
+            }
+            Self::Invalid { .. } => None,
+            Self::Disabled => None,
+        }
+    }
+
+    /// Resolves this state into an immediately usable encryption key.
+    pub fn resolve_ready_key(&self) -> Result<Option<EncryptionKey>> {
+        let result = match self {
+            Self::Ready(key) => return Ok(Some(key.clone())),
+            Self::Pending {
+                keyspace_id,
+                key_manager,
+                ..
+            } => key_manager
+                .get_data_key_by_header(*keyspace_id, self.encryption_header().unwrap())
+                .map(|key| key.with_key_manager(key_manager.clone())),
+            Self::Invalid { err, .. } => {
+                Err(EncryptionKeyError::InvalidEncryptionState(err.clone()))
+            }
+            Self::Disabled => return Ok(None),
+        };
+        EncryptionKey::observe_key_result(&result);
+        result.map(Some)
+    }
+
+    /// Resolves this state and caches the ready key in-place when possible.
+    pub fn resolve_ready_key_and_cache(&mut self) -> Result<Option<EncryptionKey>> {
+        match self {
+            Self::Ready(key) => Ok(Some(key.clone())),
+            Self::Pending { .. } => {
+                let key = self.resolve_ready_key()?.unwrap();
+                *self = Self::Ready(key.clone());
+                Ok(Some(key))
+            }
+            Self::Invalid { err, .. } => {
+                Err(EncryptionKeyError::InvalidEncryptionState(err.clone()))
+            }
+            Self::Disabled => Ok(None),
+        }
+    }
+
+    /// Returns a ready key matching `encryption_header`.
+    pub fn switch_if_header_mismatch(&self, encryption_header: u32) -> Result<EncryptionKey> {
+        match self {
+            Self::Ready(key) => key.switch_if_header_mismatch(encryption_header),
+            Self::Pending {
+                keyspace_id,
+                key_manager,
+                ..
+            } => {
+                let result = key_manager
+                    .get_data_key_by_header(*keyspace_id, encryption_header)
+                    .map(|key| key.with_key_manager(key_manager.clone()));
+                EncryptionKey::observe_key_result(&result);
+                result
+            }
+            Self::Invalid { err, .. } => {
+                Err(EncryptionKeyError::InvalidEncryptionState(err.clone()))
+            }
+            Self::Disabled => Err(EncryptionKeyError::InvalidEncryptionState(
+                "encryption key is missing".into(),
+            )),
+        }
+    }
+
+    /// Returns a ready key matching `encryption_header` and caches it when it
+    /// resolves this state's current pending data key.
+    pub fn switch_if_header_mismatch_and_cache(
+        &mut self,
+        encryption_header: u32,
+    ) -> Result<EncryptionKey> {
+        let should_cache_current = match self {
+            Self::Pending { data_key_id, .. } => {
+                (((ENCRYPTION_DATA_FORMAT as u32) << 24) | *data_key_id) == encryption_header
+            }
+            _ => false,
+        };
+        let key = self.switch_if_header_mismatch(encryption_header)?;
+        if should_cache_current {
+            *self = Self::Ready(key.clone());
+        }
+        Ok(key)
+    }
+
+    /// Returns true if two states refer to the same keyspace/data-key identity.
+    pub fn matches_key_identity(&self, other: &Self) -> bool {
+        self.keyspace_id() == other.keyspace_id() && self.data_key_id() == other.data_key_id()
+    }
 }
 
 impl std::fmt::Debug for EncryptionKey {
@@ -286,14 +534,14 @@ impl EncryptionKey {
         })
     }
 
-    // Returns the encryption key that matches the given encryption header.
-    // Fetch from the key manager if necessary.
+    /// Returns a ready encryption key that matches the given encryption header.
     pub fn switch_if_header_mismatch(&self, encryption_header: u32) -> Result<Self> {
         if self.encryption_header() == encryption_header {
-            Ok(self.clone())
-        } else {
-            ENCRYPTION_KEY_SWITCH_COUNTER.inc();
-            let m = self.key_manager.clone().ok_or_else(|| {
+            return Ok(self.clone());
+        }
+        ENCRYPTION_KEY_SWITCH_COUNTER.inc();
+        let result = (|| {
+            let key_manager = self.key_manager.clone().ok_or_else(|| {
                 EncryptionKeyError::InvalidEncryptionState(
                     "encryption key manager is not attached to the encryption key".into(),
                 )
@@ -303,15 +551,19 @@ impl EncryptionKey {
                     "keyspace id is not attached to the encryption key".into(),
                 )
             })?;
-            let key = m.get_data_key_by_header(keyspace_id, encryption_header)?;
-            if key.encryption_header() != encryption_header {
-                return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
-                    "resolved data key header {:#010x} does not match requested header {:#010x}",
-                    key.encryption_header(),
-                    encryption_header
-                )));
-            }
-            Ok(key.with_key_manager(m))
+            key_manager
+                .get_data_key_by_header(keyspace_id, encryption_header)
+                .map(|key| key.with_key_manager(key_manager))
+        })();
+        Self::observe_key_result(&result);
+        result
+    }
+
+    fn observe_key_result(result: &Result<Self>) {
+        if let Err(err) = &result {
+            ENCRYPTION_KEY_UNAVAILABLE_COUNT
+                .with_label_values(&[err.reason_label()])
+                .inc();
         }
     }
 }
@@ -348,6 +600,10 @@ impl EncryptionKeyCore {
             buf.extend_from_slice(data);
             return;
         }
+        assert!(
+            !self.plain_text.is_empty(),
+            "encryption key is missing plaintext while encrypting"
+        );
         let mut iv = [0u8; 16];
         iv[0..8].copy_from_slice(&iv_high.to_be_bytes());
         iv[8..12].copy_from_slice(&iv_low.to_be_bytes());
@@ -367,6 +623,10 @@ impl EncryptionKeyCore {
             buf.extend_from_slice(ciphertext);
             return;
         }
+        assert!(
+            !self.plain_text.is_empty(),
+            "encryption key is missing plaintext while decrypting"
+        );
         let mut iv = [0u8; 16];
         iv[0..8].copy_from_slice(&iv_high.to_be_bytes());
         iv[8..12].copy_from_slice(&iv_low.to_be_bytes());
@@ -519,6 +779,7 @@ pub enum KmsVendor {
     Aws,
     Aliyun,
     Tencentcloud,
+    Volcengine,
     Test,
 }
 
@@ -604,7 +865,7 @@ impl MasterKeyConfig {
                     cloud::EncryptedKey::new(key_pair.encrypted.into_inner())?;
                 Ok((master_key, master_key_ciphertext))
             }
-            Some(KmsVendor::Tencentcloud) => {
+            Some(KmsVendor::Tencentcloud) | Some(KmsVendor::Volcengine) => {
                 Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
             }
             Some(KmsVendor::Test) => {
@@ -619,7 +880,13 @@ impl MasterKeyConfig {
             None => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
         };
         if let Err(err) = &result {
-            observe_master_key_failure("generate", &self.key_id, &self.vendor, err);
+            observe_master_key_failure("generate");
+            log::warn!(
+                "[CMEK] master key generation failed: cmek_id={}, vendor={}, err={}",
+                self.key_id,
+                self.vendor,
+                err,
+            );
         }
         result
     }
@@ -682,6 +949,20 @@ impl MasterKeyConfig {
                     KmsVendor::Tencentcloud,
                 ))
             }
+            Some(KmsVendor::Volcengine) => {
+                let master_key_plain_text = volcengine::decrypt_master_key(
+                    &self.cipher_text,
+                    &self.region,
+                    &self.endpoint,
+                    &self.encryption_context,
+                )
+                .await
+                .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
+                Ok(MasterKey::new_with_kms_vendor(
+                    &master_key_plain_text,
+                    KmsVendor::Volcengine,
+                ))
+            }
             Some(KmsVendor::Test) => {
                 let mut master_key = self.key_id.as_bytes().to_vec();
                 master_key.resize(32, 11);
@@ -692,8 +973,8 @@ impl MasterKeyConfig {
                 Ok(MasterKey::new(&[]))
             }
         };
-        if let Err(err) = &result {
-            observe_master_key_failure("decrypt", &self.key_id, &self.vendor, err);
+        if result.is_err() {
+            observe_master_key_failure("decrypt");
         }
         result
     }
@@ -721,22 +1002,10 @@ pub fn set_master_key_encryption_context(
     );
 }
 
-fn observe_master_key_failure(
-    operation: &'static str,
-    cmek_id: &str,
-    vendor: &str,
-    err: &EncryptionKeyError,
-) {
+fn observe_master_key_failure(operation: &'static str) {
     MASTER_KEY_FAILURE_COUNT
         .with_label_values(&[operation])
         .inc();
-    log::warn!(
-        "[CMEK] master key operation failed: type={}, cmek_id={}, vendor={}, err={}",
-        operation,
-        cmek_id,
-        vendor,
-        err
-    );
 }
 
 #[derive(Clone)]
@@ -821,8 +1090,13 @@ impl MasterKeyCore {
         let mut rng = rand::thread_rng();
         let mut plain_text = vec![0u8; plain_text_len];
         rng.fill_bytes(&mut plain_text[..]);
-        let cipher_text =
-            symm::encrypt(Cipher::aes_256_ctr(), &self.master_key, None, &plain_text).unwrap();
+        let cipher_text = symm::encrypt(
+            Cipher::aes_256_ctr(),
+            &self.master_key,
+            Some(&KEY_WRAP_ZERO_IV),
+            &plain_text,
+        )
+        .unwrap();
         EncryptionKey::new(cipher_text, plain_text, key_type)
     }
 
@@ -867,8 +1141,13 @@ impl MasterKeyCore {
             }
         }
         let cipher_text = exported.to_vec();
-        let plain_text =
-            symm::decrypt(Cipher::aes_256_ctr(), &self.master_key, None, &cipher_text).unwrap();
+        let plain_text = symm::decrypt(
+            Cipher::aes_256_ctr(),
+            &self.master_key,
+            Some(&KEY_WRAP_ZERO_IV),
+            &cipher_text,
+        )
+        .map_err(|e| EncryptionKeyError::InvalidExportedKey(format!("decryption failed: {}", e)))?;
         Ok(EncryptionKey::new(cipher_text, plain_text, key_type))
     }
 
@@ -892,18 +1171,58 @@ struct EncryptionKeyRef {
     unencrypted: bool,
 }
 
-/// Extracts the current data key from serialized `EncryptionMeta` bytes.
+/// Extracts a ready current data key from serialized `EncryptionMeta` bytes.
 ///
-/// This is typically used on the write path to ensure the correct data key is
-/// used for encryption. Internally registers the `EncryptionMeta` if needed and
-/// returns the active data key associated with it.
+/// Internally registers the `EncryptionMeta` if needed. KMS must be available
+/// because the returned key is immediately usable for encryption/decryption.
 pub fn current_data_key_from_encryption_meta_bytes(
     m: Arc<EncryptionKeyManager>,
     encryption_meta_bytes: &[u8],
     keyspace_id: Option<u32>,
 ) -> Result<EncryptionKey> {
-    let key = m.register_encryption_meta_if_needed(encryption_meta_bytes, keyspace_id);
-    key.map(|k| k.with_key_manager(m))
+    let (entry, incoming, data_key_id) =
+        m.register_encryption_meta_if_needed(encryption_meta_bytes, keyspace_id)?;
+    let result = entry.resolve_data_key_from_meta(&incoming, data_key_id);
+    EncryptionKey::observe_key_result(&result);
+    result.map(|key| key.with_key_manager(m))
+}
+
+/// Registers serialized `EncryptionMeta` and returns state for its current data
+/// key without contacting KMS.
+///
+/// Invalid metadata is recorded as `EncryptionState::Invalid` so metadata-load
+/// paths can finish and report the failure when the key is actually used.
+pub fn encryption_state_from_meta_bytes(
+    m: Arc<EncryptionKeyManager>,
+    encryption_meta_bytes: &[u8],
+    keyspace_id: Option<u32>,
+) -> EncryptionState {
+    let result = m.register_encryption_meta_if_needed(encryption_meta_bytes, keyspace_id);
+    let (_, incoming, data_key_id) = match result {
+        Ok(result) => result,
+        Err(err) => {
+            let keyspace_id = encryption_meta_keyspace_id(encryption_meta_bytes, keyspace_id);
+            return EncryptionState::from_error(keyspace_id, err);
+        }
+    };
+    let target_keyspace_id = keyspace_id
+        .filter(|keyspace_id| *keyspace_id > 0)
+        .unwrap_or_else(|| incoming.get_keyspace_id());
+    EncryptionState::pending_from_metadata(m, target_keyspace_id, data_key_id)
+}
+
+fn encryption_meta_keyspace_id(
+    encryption_meta_bytes: &[u8],
+    keyspace_id: Option<u32>,
+) -> Option<u32> {
+    if keyspace_id.is_some_and(|keyspace_id| keyspace_id > 0) {
+        return keyspace_id;
+    }
+
+    let mut incoming = kvenginepb::EncryptionMeta::default();
+    incoming.merge_from_bytes(encryption_meta_bytes).ok()?;
+    let incoming_keyspace_id = incoming.get_keyspace_id();
+    (incoming_keyspace_id > 0).then_some(incoming_keyspace_id)
 }
 
 /// A singleton that manages encryption keys across all keyspaces.
@@ -1026,13 +1345,13 @@ impl EncryptionKeyManager {
         }
     }
 
-    /// Registers the given `EncryptionMeta` if needed and returns the current
-    /// data key from that exact incoming metadata.
+    /// Registers the given `EncryptionMeta` if needed and returns the parsed
+    /// metadata and its current data key ID.
     fn register_encryption_meta_if_needed(
         &self,
         encryption_meta_bytes: &[u8],
         keyspace_id: Option<u32>,
-    ) -> Result<EncryptionKey> {
+    ) -> Result<(Arc<KeyspaceEncryptionEntry>, EncryptionMeta, u32)> {
         let mut incoming = kvenginepb::EncryptionMeta::default();
         incoming
             .merge_from_bytes(encryption_meta_bytes)
@@ -1071,32 +1390,75 @@ impl EncryptionKeyManager {
             .clone();
         entry.update_cached_meta_if_preferred(&incoming);
 
-        // Always resolve the returned key from the incoming meta itself. The
-        // cached keyspace-level meta is only a best-effort view and may stay on
-        // a different meta than the exact incoming one.
-        let data_key =
-            entry.resolve_data_key_from_meta(&incoming, incoming.get_current().data_key_id)?;
-        Ok(data_key)
+        let data_key_id = incoming.get_current().data_key_id;
+        if !incoming.data_keys.contains_key(&data_key_id) {
+            return Err(EncryptionKeyError::DataKeyMissing(
+                data_key_id,
+                target_keyspace_id,
+            ));
+        }
+        Ok((entry, incoming, data_key_id))
     }
 
     /// Registers the current encryption key used by a shard (region).
     pub fn register_current_key_for_shard(&self, shard_id: u64, k: EncryptionKey) -> Result<()> {
+        let Some(keyspace_id) = k.keyspace_id else {
+            return Err(EncryptionKeyError::InvalidEncryptionState(
+                "keyspace id is not attached to the encryption key".into(),
+            ));
+        };
         if k.get_type() == KEY_TYPE_AES_256_CTR_LEGACY {
-            // We don't expect the EncryptionKeyManager to deal with
-            // legacy keys.
+            // We don't expect the EncryptionKeyManager to deal with legacy keys.
             return Ok(());
         }
-        let keyspace_id = k.keyspace_id.ok_or_else(|| {
-            EncryptionKeyError::InvalidEncryptionState(
-                "keyspace id is not attached to the encryption key".into(),
-            )
-        })?;
-        let key_ref = EncryptionKeyRef {
-            keyspace_id,
-            data_key_id: k.get_key_id()?,
-            unencrypted: k.get_type() == KEY_TYPE_UNENCRYPTED,
+        self.register_current_key_ref_for_shard_inner(
+            shard_id,
+            EncryptionKeyRef {
+                keyspace_id,
+                data_key_id: k.get_key_id()?,
+                unencrypted: k.get_type() == KEY_TYPE_UNENCRYPTED,
+            },
+        )
+    }
+
+    /// Registers the current encryption key state used by a shard (region).
+    pub fn register_current_encryption_state_for_shard(
+        &self,
+        shard_id: u64,
+        key_state: &EncryptionState,
+    ) -> Result<()> {
+        if matches!(
+            key_state,
+            EncryptionState::Invalid { .. } | EncryptionState::Disabled
+        ) {
+            self.deregister_current_key_for_shard(shard_id);
+            return Ok(());
+        }
+        let Some(keyspace_id) = key_state.keyspace_id() else {
+            return Ok(());
         };
-        match self.shard_to_current_key.insert(shard_id, key_ref.clone()) {
+        let registered_ref = EncryptionKeyRef {
+            keyspace_id,
+            data_key_id: key_state.data_key_id().ok_or_else(|| {
+                EncryptionKeyError::InvalidEncryptionState(
+                    "data key id is not attached to the encryption key".into(),
+                )
+            })?,
+            unencrypted: false,
+        };
+        self.register_current_key_ref_for_shard_inner(shard_id, registered_ref)
+    }
+
+    fn register_current_key_ref_for_shard_inner(
+        &self,
+        shard_id: u64,
+        key_state: EncryptionKeyRef,
+    ) -> Result<()> {
+        let keyspace_id = key_state.keyspace_id;
+        match self
+            .shard_to_current_key
+            .insert(shard_id, key_state.clone())
+        {
             Some(previous) if previous.keyspace_id == keyspace_id => {}
             Some(previous) => {
                 self.decrement_keyspace_active_shard_count(previous.keyspace_id);
@@ -1355,6 +1717,13 @@ enum CheckCmekHealthResult {
     },
 }
 
+#[derive(Default)]
+struct MasterKeyCacheState {
+    master_key: Option<Arc<MasterKey>>,
+    last_err: Option<String>,
+    last_attempt_at: Option<Instant>,
+}
+
 fn validate_encryption_meta(meta: &EncryptionMeta) -> Result<()> {
     if !meta.has_current() {
         return Err(EncryptionKeyError::InvalidEncryptionMeta(
@@ -1395,8 +1764,10 @@ struct KeyspaceEncryptionEntry {
     // data_key_id -> key (fast reads)
     data_key_cache: DashMap<u32, EncryptionKey>,
 
-    // ciphertext -> decrypted master key
-    master_key_cache: DashMap<Vec<u8>, Arc<std::sync::Mutex<Option<Arc<MasterKey>>>>>,
+    // ciphertext -> decrypted master key, or a recent decrypt failure. Failures
+    // are retried on demand after a short backoff so metadata load paths do not
+    // repeatedly block on the same unavailable master key.
+    master_key_cache: DashMap<Vec<u8>, Arc<std::sync::Mutex<MasterKeyCacheState>>>,
 
     // Tracks the last periodic health-check result for this keyspace.
     health_check_status: Mutex<KeyspaceCmekHealthStatus>,
@@ -1560,12 +1931,20 @@ impl KeyspaceEncryptionEntry {
         let entry = self
             .master_key_cache
             .entry(ciphertext)
-            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .or_insert_with(|| Arc::new(Mutex::new(MasterKeyCacheState::default())))
             .clone();
 
         let mut guard = entry.lock().unwrap();
-        if let Some(master_key) = &*guard {
+        if let Some(master_key) = &guard.master_key {
             return Ok(master_key.clone());
+        }
+        if let (Some(err), Some(last_attempt_at)) = (&guard.last_err, guard.last_attempt_at) {
+            if last_attempt_at.saturating_elapsed() < MASTER_KEY_RETRY_INTERVAL {
+                return Err(EncryptionKeyError::MasterKeyUnavailable(format!(
+                    "master key decrypt recently failed: {}",
+                    err
+                )));
+            }
         }
 
         let master_key_config = Self::build_master_key_config(m);
@@ -1578,9 +1957,27 @@ impl KeyspaceEncryptionEntry {
             tokio::task::block_in_place(|| self.runtime.block_on(fut))
         } else {
             self.runtime.block_on(fut)
-        }?;
+        };
+        let master_key = match master_key {
+            Ok(master_key) => master_key,
+            Err(err) => {
+                guard.last_attempt_at = Some(Instant::now_coarse());
+                guard.last_err = Some(err.to_string());
+                log::warn!(
+                    "[CMEK] master key decrypt failed for keyspace: keyspace_id={}, data_key_id={}, cmek_id={}, vendor={}, err={}",
+                    m.keyspace_id,
+                    m.get_current().data_key_id,
+                    master_key_config.key_id,
+                    master_key_config.vendor,
+                    err,
+                );
+                return Err(err);
+            }
+        };
         let arc_key = Arc::new(master_key);
-        *guard = Some(arc_key.clone());
+        guard.master_key = Some(arc_key.clone());
+        guard.last_err = None;
+        guard.last_attempt_at = None;
         Ok(arc_key)
     }
 
@@ -1603,7 +2000,7 @@ impl KeyspaceEncryptionEntry {
             .await
             .and_then(|master_key| {
                 if master_key.is_valid() {
-                    Ok(())
+                    Ok(Arc::new(master_key))
                 } else {
                     Err(EncryptionKeyError::InvalidMasterKey)
                 }
@@ -1612,7 +2009,7 @@ impl KeyspaceEncryptionEntry {
         let mut status = self.health_check_status.lock().unwrap();
         let previous = *status;
         match result {
-            Ok(()) => {
+            Ok(_) => {
                 *status = KeyspaceCmekHealthStatus::Healthy;
                 CheckCmekHealthResult::Healthy {
                     recovered: previous == KeyspaceCmekHealthStatus::Failed,
@@ -1659,6 +2056,7 @@ mod tests {
             ("aliyun", KmsVendor::Aliyun),
             ("Aliyun", KmsVendor::Aliyun),
             ("tencentcloud", KmsVendor::Tencentcloud),
+            ("volcengine", KmsVendor::Volcengine),
             ("test", KmsVendor::Test),
         ];
 
@@ -1810,6 +2208,46 @@ mod tests {
         let v2_key = master_key.generate_encryption_key_v2();
         assert_eq!(v2_key.get_type(), KEY_TYPE_AES_256_CTR);
         assert_eq!(v2_key.export().len(), KEY_EXPORTED_SIZE);
+    }
+
+    #[test]
+    fn test_aes_256_ctr_none_iv_is_compatible_with_zero_iv() {
+        let key = rand::thread_rng().gen::<[u8; 32]>();
+        let data = b"compatibility-check-for-none-vs-zero-iv";
+        let zero_iv = [0u8; 16];
+
+        let cipher_text_zero = symm::encrypt(Cipher::aes_256_ctr(), &key, Some(&zero_iv), data)
+            .expect("encrypt with zero iv");
+
+        // If the current openssl version supports None IV, verify it is compatible with
+        // zero IV.
+        if let Ok(cipher_text_none) = symm::encrypt(Cipher::aes_256_ctr(), &key, None, data) {
+            assert_eq!(cipher_text_none, cipher_text_zero);
+
+            if let Ok(plain_text_none) =
+                symm::decrypt(Cipher::aes_256_ctr(), &key, None, &cipher_text_none)
+            {
+                assert_eq!(plain_text_none, data);
+            }
+            let plain_text_zero_from_none = symm::decrypt(
+                Cipher::aes_256_ctr(),
+                &key,
+                Some(&zero_iv),
+                &cipher_text_none,
+            )
+            .expect("decrypt none iv data with zero iv");
+            assert_eq!(plain_text_zero_from_none, data);
+        }
+
+        let plain_text_zero = symm::decrypt(
+            Cipher::aes_256_ctr(),
+            &key,
+            Some(&zero_iv),
+            &cipher_text_zero,
+        )
+        .expect("decrypt with zero iv");
+
+        assert_eq!(plain_text_zero, data);
     }
 
     #[test]
@@ -1978,6 +2416,30 @@ mod tests {
             mgr.current_key_by_shard(5).unwrap().core.plain_text,
             data_key1.core.plain_text
         );
+        mgr.register_current_encryption_state_for_shard(5, &EncryptionState::Disabled)
+            .unwrap();
+        assert!(matches!(
+            mgr.current_key_by_shard(5),
+            Err(EncryptionKeyError::InvalidEncryptionState(_))
+        ));
+
+        mgr.register_current_key_for_shard(5, data_key1.clone())
+            .unwrap();
+        mgr.register_current_encryption_state_for_shard(
+            5,
+            &EncryptionState::from_error(
+                Some(keyspace_id),
+                EncryptionKeyError::InvalidEncryptionState("bad encryption state".to_owned()),
+            ),
+        )
+        .unwrap();
+        assert!(matches!(
+            mgr.current_key_by_shard(5),
+            Err(EncryptionKeyError::InvalidEncryptionState(_))
+        ));
+
+        mgr.register_current_key_for_shard(5, data_key1.clone())
+            .unwrap();
         mgr.deregister_current_key_for_shard(5);
         assert!(matches!(
             mgr.current_key_by_shard(5),
@@ -2128,12 +2590,11 @@ mod tests {
         broken_restore_meta
             .mut_master_key()
             .set_vendor("aws".to_owned());
-        current_data_key_from_encryption_meta_bytes(
+        encryption_state_from_meta_bytes(
             mgr.clone(),
             &broken_restore_meta.write_to_bytes().unwrap(),
             Some(keyspace_id),
-        )
-        .expect("cached foreground path should still succeed with cached keys");
+        );
 
         new_test_runtime().block_on(EncryptionKeyManager::run_cmek_health_check_once(
             mgr.keyspace_active_shard_counts.as_ref(),
@@ -2171,12 +2632,11 @@ mod tests {
         broken_restore_meta
             .mut_master_key()
             .set_vendor("unknown-vendor".to_owned());
-        current_data_key_from_encryption_meta_bytes(
+        encryption_state_from_meta_bytes(
             mgr.clone(),
             &broken_restore_meta.write_to_bytes().unwrap(),
             Some(keyspace_id),
-        )
-        .expect("cached foreground path should still succeed with cached keys");
+        );
 
         new_test_runtime().block_on(EncryptionKeyManager::run_cmek_health_check_once(
             mgr.keyspace_active_shard_counts.as_ref(),
@@ -2214,12 +2674,11 @@ mod tests {
         broken_restore_meta
             .mut_master_key()
             .set_vendor("aws".to_owned());
-        current_data_key_from_encryption_meta_bytes(
+        encryption_state_from_meta_bytes(
             mgr.clone(),
             &broken_restore_meta.write_to_bytes().unwrap(),
             Some(keyspace_id),
-        )
-        .expect("cached foreground path should still succeed with cached keys");
+        );
 
         new_test_runtime().block_on(EncryptionKeyManager::run_cmek_health_check_once(
             mgr.keyspace_active_shard_counts.as_ref(),
@@ -2271,12 +2730,11 @@ mod tests {
         broken_restore_meta
             .mut_master_key()
             .set_vendor("aws".to_owned());
-        current_data_key_from_encryption_meta_bytes(
+        encryption_state_from_meta_bytes(
             mgr.clone(),
             &broken_restore_meta.write_to_bytes().unwrap(),
             Some(keyspace_id),
-        )
-        .expect("cached foreground path should still succeed with cached keys");
+        );
 
         new_test_runtime().block_on(EncryptionKeyManager::run_cmek_health_check_once(
             mgr.keyspace_active_shard_counts.as_ref(),
@@ -2288,9 +2746,17 @@ mod tests {
     #[test]
     fn test_invalid_encryption_meta_bytes_return_error() {
         let mgr = Arc::new(EncryptionKeyManager::new_for_test());
-        let err = current_data_key_from_encryption_meta_bytes(mgr, b"not-a-valid-meta", None)
-            .expect_err("invalid bytes should return error");
+        let err =
+            current_data_key_from_encryption_meta_bytes(mgr.clone(), b"not-a-valid-meta", None)
+                .expect_err("invalid bytes should return error");
         assert!(matches!(err, EncryptionKeyError::InvalidEncryptionMeta(_)));
+
+        let key_state = encryption_state_from_meta_bytes(mgr, b"not-a-valid-meta", Some(42));
+        assert_eq!(key_state.keyspace_id(), Some(42));
+        assert!(matches!(
+            key_state.resolve_ready_key(),
+            Err(EncryptionKeyError::InvalidEncryptionState(_))
+        ));
     }
 
     #[test]
@@ -2371,11 +2837,90 @@ mod tests {
         meta.mut_current().data_key_id = 1;
         meta.mut_data_keys()
             .insert(1, kvenginepb::DataKey::default());
+        let meta_bytes = meta.write_to_bytes().unwrap();
 
-        let err =
-            current_data_key_from_encryption_meta_bytes(mgr, &meta.write_to_bytes().unwrap(), None)
-                .expect_err("missing master key should return error");
+        let err = current_data_key_from_encryption_meta_bytes(mgr.clone(), &meta_bytes, None)
+            .expect_err("missing master key should return error");
         assert!(matches!(err, EncryptionKeyError::InvalidEncryptionMeta(_)));
+
+        let key_state = encryption_state_from_meta_bytes(mgr, &meta_bytes, None);
+        assert_eq!(key_state.keyspace_id(), Some(42));
+        assert!(matches!(
+            key_state.resolve_ready_key(),
+            Err(EncryptionKeyError::InvalidEncryptionState(_))
+        ));
+    }
+
+    #[test]
+    fn test_encryption_key_manager_returns_pending_state_on_kms_failure() {
+        let mut source_config = MasterKeyConfig::default();
+        source_config.vendor = "test".to_owned();
+        let (source_master_key, source_master_key_ciphertext) = new_test_runtime()
+            .block_on(source_config.generate_new_master_key())
+            .unwrap();
+        let source_master_key_ciphertext = source_master_key_ciphertext.to_vec();
+        let data_key_id = 7;
+        let data_key = source_master_key
+            .generate_encryption_key_v2()
+            .with_key_id(data_key_id)
+            .unwrap();
+
+        let keyspace_id = 42;
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.set_keyspace_id(keyspace_id);
+        let mut mk = kvenginepb::MasterKey::default();
+        mk.vendor = "aws".to_owned();
+        mk.ciphertext = source_master_key_ciphertext.clone();
+        meta.set_master_key(mk);
+        meta.mut_current().data_key_id = data_key_id;
+        let mut dk = kvenginepb::DataKey::default();
+        dk.set_ciphertext(data_key.export());
+        meta.mut_data_keys().insert(data_key_id, dk);
+        let meta_bytes = meta.write_to_bytes().unwrap();
+
+        let mgr = Arc::new(EncryptionKeyManager::new_for_test());
+        let key_state = encryption_state_from_meta_bytes(mgr.clone(), &meta_bytes, None);
+        assert_eq!(key_state.data_key_id(), Some(data_key_id));
+        assert_eq!(key_state.keyspace_id(), Some(keyspace_id));
+        assert_eq!(
+            key_state.encryption_header(),
+            Some(data_key.encryption_header())
+        );
+        let err = key_state
+            .resolve_ready_key()
+            .expect_err("ready key resolution should fail when KMS is unavailable");
+        assert!(err.is_retryable());
+
+        let entry = mgr.keyspace_to_encryption_entry.get(&keyspace_id).unwrap();
+        let master_key_cache = entry
+            .master_key_cache
+            .get(&source_master_key_ciphertext)
+            .unwrap()
+            .clone();
+        {
+            let mut cached = master_key_cache.lock().unwrap();
+            assert!(cached.master_key.is_none());
+            assert!(cached.last_err.is_some());
+            match cached.last_attempt_at.as_mut() {
+                Some(last_attempt_at) => {
+                    *last_attempt_at =
+                        Instant::now_coarse() - MASTER_KEY_RETRY_INTERVAL - Duration::from_secs(1);
+                }
+                None => panic!("master key failure should have a retry timestamp"),
+            }
+        }
+
+        let mut recovered_meta = meta;
+        recovered_meta.mut_master_key().vendor = "test".to_owned();
+        recovered_meta.mut_current().set_file_id(1);
+        add_test_data_key(&mut recovered_meta);
+        entry.update_cached_meta_if_preferred(&recovered_meta);
+
+        let ready_key = key_state
+            .resolve_ready_key()
+            .expect("expired failure cache should retry KMS on demand")
+            .expect("pending key should resolve to ready key");
+        assert_eq!(ready_key.core.plain_text, data_key.core.plain_text);
     }
 
     #[test]

@@ -89,6 +89,7 @@ pub(crate) async fn prepare_columnar(
     keyspace_manager: KeyspaceManager,
     keyspace_id: u32,
     vector_common_handle: bool,
+    enable_vector_workload: bool,
     enable_fulltext_workload: bool,
 ) {
     let keyspace_name = keyspace_manager
@@ -158,18 +159,21 @@ pub(crate) async fn prepare_columnar(
         ),
         // We should set tiflash replica to enable tidb plan tiflash replica.
         format!("alter table `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}` set tiflash replica 1"),
-        format!(
+    ];
+
+    if enable_vector_workload {
+        sqls.push(format!(
             "create table `{COLUMNAR_DB_NAME}`.`{EMBEDDED_DOC_TABLE_NAME}` (
             {vector_primary_key},
             document TEXT,
             embedding VECTOR({dimension}),
             VECTOR INDEX idx_embedding((VEC_COSINE_DISTANCE(embedding)))
             )"
-        ),
-        format!(
+        ));
+        sqls.push(format!(
             "alter table `{COLUMNAR_DB_NAME}`.`{EMBEDDED_DOC_TABLE_NAME}` set tiflash replica 1"
-        ),
-    ];
+        ));
+    }
 
     if enable_fulltext_workload {
         sqls.push(format!(
@@ -202,14 +206,16 @@ pub(crate) async fn prepare_columnar(
     )
     .await;
 
-    wait_tiflash_or_columnar_replicas_available(
-        &tag,
-        &pool,
-        COLUMNAR_DB_NAME,
-        EMBEDDED_DOC_TABLE_NAME,
-        COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT,
-    )
-    .await;
+    if enable_vector_workload {
+        wait_tiflash_or_columnar_replicas_available(
+            &tag,
+            &pool,
+            COLUMNAR_DB_NAME,
+            EMBEDDED_DOC_TABLE_NAME,
+            COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT,
+        )
+        .await;
+    }
 
     if enable_fulltext_workload {
         wait_tiflash_or_columnar_replicas_available(
@@ -293,7 +299,6 @@ pub(crate) async fn run_columnar_workload(
             pd_client.clone(),
             running.clone(),
             keyspace_id,
-            switches.vector_common_handle,
         );
         handles.push(tokio::spawn(async move {
             normal_workload.run_workload().await;
@@ -333,6 +338,21 @@ pub(crate) async fn run_columnar_workload(
         }));
     }
 
+    if switches.enable_columnar_vector_workload {
+        info!("run_columnar_workload, run vector search workload");
+        let pool_copy = pool.clone();
+        let running_copy = running.clone();
+        handles.push(tokio::spawn(async move {
+            let vector_workload = VectorColumnarWorkload::new(
+                pool_copy,
+                running_copy,
+                keyspace_id,
+                switches.vector_common_handle,
+            );
+            vector_workload.run_workload().await;
+        }));
+    }
+
     join_all(handles).await;
 }
 
@@ -347,7 +367,7 @@ fn escape_sql_string(input: &str) -> String {
     input.replace('\'', "''")
 }
 
-fn generate_insert_sqls(max_count: usize) -> Vec<String> {
+fn generate_normal_insert_sqls(max_count: usize) -> Vec<String> {
     let mut rng = rand::thread_rng();
     let count = rng.gen_range(1..=max_count);
     // Use a small range for easy match in where condition.
@@ -421,7 +441,13 @@ fn generate_insert_sqls(max_count: usize) -> Vec<String> {
 
         sqls.push(sql);
     }
+    sqls
+}
 
+fn generate_vector_insert_sqls(max_count: usize) -> Vec<String> {
+    let mut rng = rand::thread_rng();
+    let count = rng.gen_range(1..=max_count);
+    let mut sqls = vec![format!("begin pessimistic")];
     for _ in 0..count {
         let document = random_str(&mut rng, 30, true);
         let embedding: Vec<f32> = (0..*VECTOR_DIMENSION)
@@ -447,15 +473,28 @@ fn generate_insert_sqls(max_count: usize) -> Vec<String> {
     sqls
 }
 
-fn generate_delete_sqls(count: usize, max_id: u64, vector_common_handle: bool) -> Vec<String> {
+fn generate_normal_delete_sqls(count: usize, max_id: u64) -> Vec<String> {
     // Generate random count ids with max value max_id.
     let mut rng = rand::thread_rng();
     let ids: Vec<u64> = (1..=max_id).choose_multiple(&mut rng, count);
     let mut sqls = vec![];
     for id in ids {
-        let sql =
-            format!("delete from `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}` where id = {id};");
-        sqls.push(sql);
+        sqls.push(format!(
+            "delete from `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}` where id = {id};"
+        ));
+    }
+    sqls
+}
+
+fn generate_vector_delete_sqls(
+    count: usize,
+    max_id: u64,
+    vector_common_handle: bool,
+) -> Vec<String> {
+    let mut rng = rand::thread_rng();
+    let ids: Vec<u64> = (1..=max_id).choose_multiple(&mut rng, count);
+    let mut sqls = vec![];
+    for id in ids {
         let sql = if vector_common_handle {
             let random_str = random_str(&mut rng, 3, false).to_lowercase();
             format!(
@@ -661,11 +700,7 @@ async fn verify_vector_data(
     Ok(())
 }
 
-async fn verify_data(
-    pool: &Pool<MySql>,
-    full_scan: bool,
-    vector_common_handle: bool,
-) -> Result<()> {
+async fn verify_data(pool: &Pool<MySql>, full_scan: bool) -> Result<()> {
     let mut tx = pool.begin().await.context("begin")?;
     let query_engine = |use_tiflash: bool| {
         format!(
@@ -877,8 +912,6 @@ async fn verify_data(
     for (row1, row2) in row_result.iter().zip(col_result.iter()) {
         compare_rows(row1, row2).unwrap();
     }
-
-    verify_vector_data(pool, false, vector_common_handle).await?;
 
     Ok(())
 }
@@ -1168,7 +1201,6 @@ struct NormalColumnarWorkload {
     pd_client: Arc<dyn PdClient>,
     running: Running,
     keyspace_id: u32,
-    vector_common_handle: bool,
     max_id: Arc<AtomicU64>,
     running_mutex: Arc<Mutex<()>>,
 }
@@ -1179,14 +1211,12 @@ impl NormalColumnarWorkload {
         pd_client: Arc<dyn PdClient>,
         running: Running,
         keyspace_id: u32,
-        vector_common_handle: bool,
     ) -> Self {
         Self {
             pool,
             pd_client,
             running,
             keyspace_id,
-            vector_common_handle,
             max_id: Arc::new(AtomicU64::new(0)),
             running_mutex: Arc::new(Mutex::new(())),
         }
@@ -1198,9 +1228,8 @@ impl NormalColumnarWorkload {
         let start_time = Instant::now();
 
         while self.running.get() {
-            let mut sqls = generate_insert_sqls(10);
-            let del_sqls =
-                generate_delete_sqls(10, self.max_id.load(Relaxed), self.vector_common_handle);
+            let mut sqls = generate_normal_insert_sqls(10);
+            let del_sqls = generate_normal_delete_sqls(10, self.max_id.load(Relaxed));
             sqls.extend(del_sqls);
             self.max_id.fetch_add(10, Relaxed);
 
@@ -1230,7 +1259,7 @@ impl NormalColumnarWorkload {
         while self.running.get() {
             let guard = self.running_mutex.lock().await;
             info!("{} verify_data randomly", tag);
-            match verify_data(&self.pool, false, self.vector_common_handle).await {
+            match verify_data(&self.pool, false).await {
                 Ok(_) => {
                     info!("{} verify_data randomly success", tag);
                 }
@@ -1312,10 +1341,117 @@ impl NormalColumnarWorkload {
             pd_client: self.pd_client.clone(),
             running: self.running.clone(),
             keyspace_id: self.keyspace_id,
-            vector_common_handle: self.vector_common_handle,
             max_id: self.max_id.clone(),
             running_mutex: self.running_mutex.clone(),
         }
+    }
+}
+
+struct VectorColumnarWorkload {
+    pool: Pool<MySql>,
+    running: Running,
+    keyspace_id: u32,
+    vector_common_handle: bool,
+    max_id: Arc<AtomicU64>,
+}
+
+impl VectorColumnarWorkload {
+    fn new(
+        pool: Pool<MySql>,
+        running: Running,
+        keyspace_id: u32,
+        vector_common_handle: bool,
+    ) -> Self {
+        Self {
+            pool,
+            running,
+            keyspace_id,
+            vector_common_handle,
+            max_id: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn clone_for_workload(&self) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            running: self.running.clone(),
+            keyspace_id: self.keyspace_id,
+            vector_common_handle: self.vector_common_handle,
+            max_id: self.max_id.clone(),
+        }
+    }
+
+    async fn run_workload(&self) {
+        let tag = format!("vector-columnar-{}", self.keyspace_id);
+        info!("{} starting vector columnar workload", tag);
+
+        let mut handles = Vec::with_capacity(2);
+
+        let self_clone = self.clone_for_workload();
+        handles.push(tokio::spawn(async move {
+            self_clone.run_insert_delete_loop().await;
+        }));
+
+        let self_clone = self.clone_for_workload();
+        handles.push(tokio::spawn(async move {
+            self_clone.run_verification_loop().await;
+        }));
+
+        join_all(handles).await;
+
+        info!("{} vector columnar workload completed", tag);
+    }
+
+    async fn run_insert_delete_loop(&self) {
+        let tag = format!("vector-columnar-insert-delete-{}", self.keyspace_id);
+        let start_time = Instant::now();
+
+        while self.running.get() {
+            let mut sqls = generate_vector_insert_sqls(10);
+            let del_sqls = generate_vector_delete_sqls(
+                10,
+                self.max_id.load(Relaxed),
+                self.vector_common_handle,
+            );
+            sqls.extend(del_sqls);
+            self.max_id.fetch_add(10, Relaxed);
+
+            let ok = insert_delete_random_records(&tag, &self.pool, &sqls)
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("{} vector columnar insert/delete error: {:?}", tag, err);
+                });
+
+            if ok {
+                COLUMNAR_WRITE_COUNTER.fetch_add(1, Relaxed);
+            } else {
+                COLUMNAR_RETRY_COUNTER.fetch_add(1, Relaxed);
+            }
+
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        info!("{} vector columnar workload exit", tag; "dur" => ?start_time.saturating_elapsed());
+    }
+
+    async fn run_verification_loop(&self) {
+        let tag = format!("vector-columnar-verify-{}", self.keyspace_id);
+        let start_time = Instant::now();
+
+        while self.running.get() {
+            info!("{} verify_vector_data randomly", tag);
+            match verify_vector_data(&self.pool, false, self.vector_common_handle).await {
+                Ok(_) => {
+                    info!("{} verify_vector_data randomly success", tag);
+                }
+                Err(err) => {
+                    panic!("{} verify_vector_data randomly error: {}", tag, err);
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+
+        info!("{} vector columnar verify thread exit", tag; "dur" => ?start_time.saturating_elapsed());
     }
 }
 
