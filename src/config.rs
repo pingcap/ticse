@@ -2219,9 +2219,8 @@ pub struct CdcConfig {
     pub incremental_scan_threads: usize,
     // The number of scan tasks that is allowed to run concurrently.
     pub incremental_scan_concurrency: usize,
-    // The number of scan tasks that is allowed to be created. In other words,
-    // there will be at most `incremental_scan_concurrency_limit - incremental_scan_concurrency`
-    // number of scan tasks that is waitting to run.
+    // The base number of scan tasks that is allowed to be created. High-priority
+    // scans may use the extra admission budget from `emergency_high_slots`.
     pub incremental_scan_concurrency_limit: usize,
     // Extra slots reserved for high-priority CDC scans when normal scan slots are full.
     pub emergency_high_slots: usize,

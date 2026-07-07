@@ -993,16 +993,29 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             return;
         }
 
+        let scan_priority = scan_priority_from_request(&request);
+        // High-priority scans can occupy emergency slots even when the normal
+        // admission budget is already used by running or queued scans.
+        let scan_task_limit = self
+            .config
+            .incremental_scan_concurrency_limit
+            .saturating_add(match scan_priority {
+                ScanPriority::High => self.config.emergency_high_slots,
+                ScanPriority::Low => 0,
+            });
         let scan_task_counter = self.scan_task_counter.clone();
         let scan_task_count = scan_task_counter.fetch_add(1, Ordering::Relaxed);
         let mut scan_task_counter_guard = ScanTaskCounterGuard::new(scan_task_counter);
-        if scan_task_count >= self.config.incremental_scan_concurrency_limit as isize {
+        if scan_task_count >= scan_task_limit as isize {
             debug!("cdc rejects registration, too many scan tasks";
                 "region_id" => region_id,
                 "conn_id" => ?conn_id,
                 "req_id" => ?request_id,
+                "priority" => scan_priority.as_str(),
                 "scan_task_count" => scan_task_count,
+                "scan_task_limit" => scan_task_limit,
                 "incremental_scan_concurrency_limit" => self.config.incremental_scan_concurrency_limit,
+                "emergency_high_slots" => self.config.emergency_high_slots,
             );
             // To avoid OOM (e.g., https://github.com/tikv/tikv/issues/16035),
             // TiKV needs to reject and return error immediately.
@@ -1082,7 +1095,6 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             );
         };
 
-        let scan_priority = scan_priority_from_request(&request);
         let init = Initializer {
             region_id,
             conn_id,
@@ -2168,6 +2180,87 @@ pub mod tests {
         } else {
             panic!("unknown cdc event {:?}", cdc_event);
         }
+
+        drop(pause_tx);
+    }
+
+    #[test]
+    fn test_high_scan_uses_emergency_admission_when_normal_limit_is_full() {
+        let cfg = CdcConfig {
+            min_ts_interval: ReadableDuration(Duration::from_secs(60)),
+            incremental_scan_concurrency: 1,
+            incremental_scan_concurrency_limit: 1,
+            emergency_high_slots: 1,
+            ..Default::default()
+        };
+        let mut suite = mock_endpoint(&cfg, None, ApiVersion::V1);
+
+        // Pause scan workers so admitted jobs stay running from the scheduler's view.
+        suite.endpoint.workers = Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let (pause_tx, pause_rx) = std::sync::mpsc::channel::<()>();
+        suite.endpoint.workers.spawn(async move {
+            let _ = pause_rx.recv();
+        });
+
+        suite.add_region(1, 100);
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let (tx, mut rx) = channel::channel(ConnId::default(), 1, quota);
+        let mut rx = rx.drain();
+
+        let conn = Conn::new(ConnId::default(), tx, String::new());
+        let conn_id = conn.get_id();
+        suite.run(Task::OpenConn { conn });
+
+        let region_epoch = kvproto::metapb::RegionEpoch::default();
+        let mut low_req = ChangeDataRequest::default();
+        low_req.set_region_id(1);
+        low_req.set_request_id(1);
+        let downstream = Downstream::new(
+            "".to_string(),
+            region_epoch.clone(),
+            RequestId(1),
+            conn_id,
+            false,
+            ObservedRange::default(),
+        );
+        suite.run(Task::Register {
+            request: low_req,
+            downstream,
+        });
+        assert_eq!(
+            suite.endpoint.scan_scheduler.running(ScanSlotKind::Normal),
+            1
+        );
+
+        let mut high_req = ChangeDataRequest::default();
+        high_req.set_region_id(1);
+        high_req.set_request_id(2);
+        high_req.set_scan_priority(CdcpbScanPriority::ScanPriorityHigh);
+        let downstream = Downstream::new(
+            "".to_string(),
+            region_epoch,
+            RequestId(2),
+            conn_id,
+            false,
+            ObservedRange::default(),
+        );
+        suite.run(Task::Register {
+            request: high_req,
+            downstream,
+        });
+
+        assert_eq!(suite.endpoint.scan_task_counter.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            suite
+                .endpoint
+                .scan_scheduler
+                .running(ScanSlotKind::EmergencyHigh),
+            1
+        );
+        channel::recv_timeout(&mut rx, Duration::from_millis(100)).unwrap_err();
 
         drop(pause_tx);
     }
