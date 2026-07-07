@@ -34,11 +34,13 @@ use std::{
     time::Duration,
 };
 
+use api_version::api_v2::DEFAULT_KEYSPACE_ID;
 use collections::HashMap;
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard, TrackedBackupTs};
 use crossbeam::utils::CachePadded;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use futures::{StreamExt, compat::Future01CompatExt};
+use kvengine::ToEncryptionState;
 use kvproto::{
     deadlock::WaitForEntry,
     kvrpcpb::{self, CommandPri, Context, DiskFullOpt, ExtraOp},
@@ -102,7 +104,8 @@ use crate::{
             },
             commands::{
                 self, Command, ReleasedLocks, ResolveLockReadPhase, ResponsePolicy, WriteContext,
-                WriteResult, WriteResultLockInfo, txn_file, txn_file::TxnFileCommand,
+                WriteResult, WriteResultLockInfo, txn_file,
+                txn_file::{TxnFileCommand, TxnFileCommandContext},
             },
             flow_controller::{FlowControlHelper, FlowController},
             latch::Lock,
@@ -143,12 +146,18 @@ pub enum SchedulerPool {
 }
 
 impl SchedulerPool {
-    pub fn spawn<F>(&self, future: F, priority: CommandPri, cid: u64) -> Result<(), ReadPoolError>
+    pub fn spawn<F>(
+        &self,
+        future: F,
+        priority: CommandPri,
+        keyspace_id: u32,
+        cid: u64,
+    ) -> Result<(), ReadPoolError>
     where
         F: Future<Output = ()> + Send + 'static,
     {
         match self {
-            SchedulerPool::Merged(handle) => handle.spawn(future, priority, cid),
+            SchedulerPool::Merged(handle) => handle.spawn(future, priority, keyspace_id, cid),
             SchedulerPool::Separated(pool) => pool.spawn(future).map_err(ReadPoolError::from),
         }
     }
@@ -1000,6 +1009,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         tikv_util::set_current_region(region_id);
                         this.finish_with_err(cid, err);
                     },
+                    // This is an internal error completion task. It is not
+                    // associated with a request context that should affect
+                    // keyspace fairness.
+                    DEFAULT_KEYSPACE_ID,
                     cid,
                 );
             }
@@ -1061,24 +1074,24 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         &self.inner.worker_pool
     }
 
-    fn try_spawn<F>(&self, f: F, priority: CommandPri, cid: u64, tag: CommandKind)
+    fn try_spawn<F>(&self, f: F, priority: CommandPri, keyspace_id: u32, cid: u64, tag: CommandKind)
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        if let Err(err) = self.get_sched_pool().spawn(f, priority, cid) {
+        if let Err(err) = self.get_sched_pool().spawn(f, priority, keyspace_id, cid) {
             txn_debug!(trace_event::types::Category::WriteDetails, "try spawn task failed"; "cid" => cid, "err" => ?err);
             SCHED_TOO_BUSY_COUNTER_VEC.get(tag).inc();
             self.finish_with_err(cid, StorageError::from(StorageErrorInner::SchedTooBusy));
         }
     }
 
-    pub fn force_spawn<F>(&self, f: F, cid: u64)
+    pub fn force_spawn<F>(&self, f: F, keyspace_id: u32, cid: u64)
     where
         F: Future<Output = ()> + Send + 'static,
     {
         // Spawn high priority task must succeed.
         self.get_sched_pool()
-            .spawn(f, CommandPri::High, cid)
+            .spawn(f, CommandPri::High, keyspace_id, cid)
             .unwrap()
     }
 
@@ -1093,6 +1106,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         );
         let sched = self.clone();
         let pri = task.cmd.priority();
+        let keyspace_id = task.cmd.ctx().get_keyspace_id();
         let cid = task.cid;
         let tag = task.cmd.tag();
         self.try_spawn(TrackedFuture::new(
@@ -1158,6 +1172,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 }
             }),
             pri,
+            keyspace_id,
             cid,
             tag,
         );
@@ -1559,10 +1574,17 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                                 );
                             }
                         },
+                        // This is an internal delayed wakeup task. The resumed
+                        // lock, if any, will be rescheduled later with its own
+                        // command context.
+                        DEFAULT_KEYSPACE_ID,
                         0,
                     );
                 }
             },
+            // This legacy wakeup task only synthesizes callbacks and schedules
+            // follow-up work; it is not itself tenant request work.
+            DEFAULT_KEYSPACE_ID,
             0,
         );
     }
@@ -2372,6 +2394,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let manager = self.inner.engine.as_ref().unwrap().get_txn_chunk_manager();
         let worker_pool = manager.worker_pool().clone();
         let mut start = Instant::now();
+        let keyspace_id = cmd.ctx().get_keyspace_id();
         // Force spawn as we just re-enqueue the tasks. Besides, as the task has not
         // been inserted to task slot, `finish_with_err` will fail.
         sched.clone().force_spawn(
@@ -2412,7 +2435,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         }
                         let chunks_id = txn_file::command_chunks_to_load(&cmd);
                         if !chunks_id.is_empty() && !manager.all_chunks_exists(chunks_id) {
-                            let encryption_key = snap.get_encryption_key();
+                            let encryption_state = snap.get_encryption_key().to_encryption_state();
                             let manager = manager.clone();
                             let chunks_id = chunks_id.to_vec();
                             let prepare_res = worker_pool
@@ -2422,7 +2445,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                                     let wait_dur = start.saturating_elapsed();
                                     start = Instant::now();
                                     manager
-                                        .prepare_txn_chunks(chunks_id.clone(), encryption_key)?;
+                                        .prepare_txn_chunks(chunks_id.clone(), encryption_state)?;
                                     let prepare_dur = start.saturating_elapsed();
                                     SCHED_TXN_FILE_HISTOGRAM_VEC_STATIC
                                         .get(tag)
@@ -2450,11 +2473,15 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                             }
                         }
 
+                        let txn_file_cmd_context = TxnFileCommandContext::new(
+                            sched.inner.region_info_accessor.clone(),
+                            max_txn_file_locks_per_region,
+                        );
                         let txn_file_cmd = match TxnFileCommand::try_from(
                             cmd,
                             snapshot,
                             manager,
-                            max_txn_file_locks_per_region,
+                            txn_file_cmd_context,
                         ) {
                             Ok(txn_file_cmd) => txn_file_cmd,
                             Err(err) => {
@@ -2466,6 +2493,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                                 return;
                             }
                         };
+                        fail::fail_point!("txn::before_schedule_txn_file_cmd");
                         txn_file_cmd.incr_cmd_metric();
                         sched.schedule_command(Some(cid), txn_file_cmd, callback, prepared_latches);
                     }
@@ -2480,6 +2508,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     }
                 }
             },
+            keyspace_id,
             cid,
         );
     }
@@ -3105,6 +3134,7 @@ mod tests {
             .spawn(
                 async { thread::sleep(Duration::from_millis(500)) },
                 CommandPri::Normal,
+                DEFAULT_KEYSPACE_ID,
                 1,
             )
             .unwrap();
