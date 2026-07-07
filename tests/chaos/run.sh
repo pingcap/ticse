@@ -15,7 +15,9 @@
 #   cascade           Run cascade failure test
 #   cas [N]           Run CAS safety test (default: 10 elections)
 #   workload [flags]  Run Go chaos framework (Counter/Bank + nemesis)
-#   managed           Run managed chaos test (starts its own cluster)
+#   managed           Run managed chaos test (starts its own cluster, runs workloads)
+#   attach            Attach to existing cluster and inject chaos (split mode)
+#   start-cluster     Start cluster only (MinIO + tiup playground), block until Ctrl+C
 #   all               Run all tests in sequence
 #   help              Show this message
 #
@@ -261,8 +263,65 @@ cmd_managed() {
         args+=(--tidb-binpath "$TIDB_BINPATH")
     fi
 
+    
     echo "═══ Managed Chaos Test ═══"
     "$SCRIPT_DIR/chaos-test" "${args[@]}"
+}
+
+# ─── Command: attach ───────────────────────────────────────────────
+# Attach to an existing cluster and inject chaos.
+#   PD_ADDR must point to a running PD endpoint.
+cmd_attach() {
+    local output="${CHAOS_OUTPUT:-report.json}"
+
+    # Build chaos-test if missing.
+    if [ ! -x "$SCRIPT_DIR/chaos-test" ]; then
+        echo "Building chaos-test Go binary ..."
+        (cd "$SCRIPT_DIR" && go build -o chaos-test .) || {
+            echo "[FAIL] Go build failed."
+            return 1
+        }
+    fi
+
+    # Validate PD endpoint.
+    local pd="${PD_ADDR#http://}"  # strip protocol prefix
+    pd="${pd%/pd*}"               # strip /pd/... suffix
+    if ! curl -sf "http://$pd/pd/api/v1/health" &>/dev/null; then
+        echo "  [FAIL] PD not reachable at $pd"
+        echo "         Start cluster first: $0 start-cluster"
+        echo "         Or set PD_ADDR to your running PD endpoint."
+        return 1
+    fi
+
+    local args=(
+        --pd-endpoints "$pd"
+        --tikv-bin "$TIKV_BIN"
+        --workload "${CHAOS_WORKLOAD:-counter}"
+        --nemesis "${CHAOS_NEMESIS:-none}"
+        --kill-target "${CHAOS_KILL_TARGET:-follower}"
+        --time-limit "${CHAOS_TIME:-30s}"
+        --concurrency "${CHAOS_CONCURRENCY:-4}"
+        --output "$output"
+    )
+
+    echo "═══ Attach Chaos Test ═══"
+    echo "  PD:      $pd"
+    echo "  Workload: ${CHAOS_WORKLOAD:-counter}"
+    echo "  Nemesis:  ${CHAOS_NEMESIS:-none}"
+    echo "  Time:     ${CHAOS_TIME:-30s}"
+    echo ""
+    "$SCRIPT_DIR/chaos-test" "${args[@]}"
+}
+
+# ─── Command: start-cluster ────────────────────────────────────────
+# Start MinIO + tiup playground, block until Ctrl+C.
+# Prints PD_ADDR for attaching in another terminal.
+cmd_startcluster() {
+    if [ ! -f "$SCRIPT_DIR/start-cluster.sh" ]; then
+        echo "  [FAIL] start-cluster.sh not found at $SCRIPT_DIR/start-cluster.sh"
+        return 1
+    fi
+    bash "$SCRIPT_DIR/start-cluster.sh"
 }
 
 # ─── Command: all ──────────────────────────────────────────────────
@@ -338,9 +397,12 @@ main() {
     local cmd="${1:-help}"
     shift 2>/dev/null || true
 
-        case "$cmd" in
-        check|degrade|cascade|cas|workload|all|setup|managed)
+                case "$cmd" in
+        check|degrade|cascade|cas|workload|all|setup|managed|attach)
             "$(printf "cmd_%s" "$cmd")" "$@"
+            ;;
+        start-cluster|startcluster)
+            cmd_startcluster
             ;;
         help|--help|-h)
             usage

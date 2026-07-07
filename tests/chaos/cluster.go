@@ -15,6 +15,7 @@ type StoreInfo struct {
 	StateName  string `json:"state_name"`
 	StatusAddr string `json:"status_address"`
 	PID        int    `json:"-"`
+	Leaders    int    `json:"-"`
 }
 
 // RegionInfo holds the peer/leader info for a region.
@@ -89,7 +90,7 @@ type storeMeta struct {
 }
 
 type storeStatus struct {
-	// Not needed for our purposes, but we parse enough to not break.
+	LeaderCount int `json:"leader_count"`
 }
 
 // GetStoreInfo returns a list of all stores with their details.
@@ -98,13 +99,14 @@ func (c *Cluster) GetStoreInfo() ([]StoreInfo, error) {
 	if err := c.pdGet("/pd/api/v1/stores", &resp); err != nil {
 		return nil, err
 	}
-	infos := make([]StoreInfo, 0, len(resp.Stores))
+		infos := make([]StoreInfo, 0, len(resp.Stores))
 	for _, e := range resp.Stores {
 		infos = append(infos, StoreInfo{
 			ID:         e.Store.ID,
 			Address:    e.Store.Address,
 			StateName:  e.Store.StateName,
 			StatusAddr: e.Store.StatusAddr,
+			Leaders:    e.Status.LeaderCount,
 		})
 	}
 

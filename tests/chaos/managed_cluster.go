@@ -220,10 +220,21 @@ wal-sync-dir = "%s/raft-wal"
 	}
 	fmt.Fprintf(os.Stderr, "[cluster] TiDB is online at %s\n", mc.tidbAddr)
 
-	// 8. Configure 2F1A.
-	// NOTE: Temporarily disabled because PD version does not support witness role.
-	// The recovery fix under test is independent of 2F1A.
-	fmt.Fprintf(os.Stderr, "[cluster] Skipping 2F1A (PD version does not support witness role)\n")
+	// 8. Disable fair locking to avoid allow_lock_with_conflict (not supported on CSE engine).
+	fmt.Fprintf(os.Stderr, "[cluster] Disabling pessimistic_txn_fair_locking ...\n")
+	if err := mc.disableFairLocking(); err != nil {
+		fmt.Fprintf(os.Stderr, "[cluster] Warning: failed to disable fair locking: %v\n", err)
+	}
+
+	// 9. Configure 2F1A.
+	if mc.pdBinpath != "" {
+		fmt.Fprintf(os.Stderr, "[cluster] Configuring 2F1A witness ...\n")
+		if err := mc.configure2F1A(); err != nil {
+			fmt.Fprintf(os.Stderr, "[cluster] Warning: 2F1A setup failed: %v\n", err)
+		}
+	} else {
+		fmt.Fprintf(os.Stderr, "[cluster] Skipping 2F1A (no custom PD binary, witness not supported by default tiup PD)\n")
+	}
 
 	// Print monitoring URLs.
 	fmt.Fprintf(os.Stderr, "[cluster] Prometheus: http://127.0.0.1:9090\n")
@@ -518,5 +529,22 @@ func (mc *ManagedCluster) waitWitnessRegions(timeout time.Duration) error {
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
-	return fmt.Errorf("not all regions have witness peers within %v", timeout)
+		return fmt.Errorf("not all regions have witness peers within %v", timeout)
+}
+
+// disableFairLocking disables fair locking to avoid allow_lock_with_conflict
+// (not supported by CSE engine). It connects to TiDB via SQL and sets the
+// global variable.
+func (mc *ManagedCluster) disableFairLocking() error {
+	dsn := fmt.Sprintf("root@tcp(%s)/test?timeout=5s", mc.tidbAddr)
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return fmt.Errorf("open tidb: %w", err)
+	}
+	defer db.Close()
+
+	if _, err := db.Exec("SET GLOBAL tidb_pessimistic_txn_fair_locking = OFF"); err != nil {
+		return fmt.Errorf("set global fair_locking: %w", err)
+	}
+	return nil
 }

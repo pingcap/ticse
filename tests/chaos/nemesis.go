@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -109,10 +110,10 @@ func (n *KillNemesis) Inject(cluster *Cluster) error {
 		return fmt.Errorf("store %d (PID %d) still alive after SIGKILL", storeID, pid)
 	}
 
-	// Random sleep: exponential distribution clipped to [1s, 60s].
+		// Random sleep: exponential distribution clipped to [15s, 60s].
 	sleepSec := rand.ExpFloat64() * 10 // mean 10s
-	if sleepSec < 1 {
-		sleepSec = 1
+	if sleepSec < 15 {
+		sleepSec = 15
 	}
 	if sleepSec > 60 {
 		sleepSec = 60
@@ -316,6 +317,74 @@ func (n *PauseNemesis) Inject(cluster *Cluster) error {
 	return nil
 }
 
+// getIPTablesCount returns the packet count for a DROP rule matching the given
+// port on the specified chain (INPUT or OUTPUT). Returns -1 on error.
+func getIPTablesCount(chain, port string) int {
+	// Try direct iptables first, fall back to Docker.
+	run := func(args ...string) ([]byte, error) {
+		cmd := exec.Command("iptables", args...)
+		out, err := cmd.Output()
+		if err == nil {
+			return out, nil
+		}
+		// Fallback: Docker with NET_ADMIN.
+		dockerArgs := append([]string{
+			"run", "--rm", "--cap-add=NET_ADMIN", "--network=host",
+			"iptables-helper", "iptables",
+		}, args...)
+		cmd = exec.Command("docker", dockerArgs...)
+		return cmd.Output()
+	}
+
+	out, err := run("-L", chain, "-v", "-n")
+	if err != nil {
+		return -1
+	}
+
+	// Parse output: skip header lines (Chain ... and "pkts bytes target ...").
+	// Data lines look like: "   48  7419 DROP       tcp  --  *      *       0.0.0.0/0  ...  tcp dpt:20161"
+	lines := strings.Split(string(out), "\n")
+	for _, line := range lines {
+		fields := strings.Fields(line)
+		if len(fields) < 8 {
+			continue
+		}
+		// Check if this is a data line with port match.
+		if fields[2] != "DROP" {
+			continue
+		}
+		// Look for the port in the remaining fields.
+		for _, f := range fields {
+			if strings.Contains(f, ":"+port) || strings.Contains(f, "spt:"+port) {
+				if n, err := strconv.Atoi(fields[0]); err == nil {
+					return n
+				}
+			}
+		}
+	}
+		return 0
+}
+
+// runIPTables runs an iptables command, falling back to Docker if direct
+// execution fails (e.g. missing CAP_NET_ADMIN or xtables.lock permission).
+func runIPTables(args ...string) error {
+	cmd := exec.Command("iptables", args...)
+	if err := cmd.Run(); err == nil {
+		return nil
+	}
+
+	// Fallback: run through Docker with NET_ADMIN capability.
+	dockerArgs := append([]string{
+		"run", "--rm", "--cap-add=NET_ADMIN", "--network=host",
+		"iptables-helper", "iptables",
+	}, args...)
+	cmd = exec.Command("docker", dockerArgs...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("iptables %s: %w (output: %s)", strings.Join(args, " "), err, string(out))
+	}
+	return nil
+}
+
 // PartitionNemesis isolates a TiKV store using iptables, then removes the
 // rules after a random interval and waits for cluster recovery.
 type PartitionNemesis struct {
@@ -353,40 +422,97 @@ func (n *PartitionNemesis) Inject(cluster *Cluster) error {
 	_, port, err := net.SplitHostPort(address)
 	if err != nil {
 		return fmt.Errorf("parse address %s: %w", address, err)
-	}
+		}
 
 	fmt.Printf("  [nemesis] Partitioning store %d (address=%s, port=%s) ...\n", storeID, address, port)
 
 	// Add iptables rules to drop traffic to/from the store's port.
-	dropInput := exec.Command("iptables", "-A", "INPUT", "-p", "tcp", "--dport", port, "-j", "DROP")
-	if out, err := dropInput.CombinedOutput(); err != nil {
-		return fmt.Errorf("iptables INPUT DROP: %w (output: %s)", err, string(out))
+	if err := runIPTables("-A", "INPUT", "-p", "tcp", "--dport", port, "-j", "DROP"); err != nil {
+		return fmt.Errorf("iptables INPUT DROP: %w", err)
+	}
+	if err := runIPTables("-A", "OUTPUT", "-p", "tcp", "--sport", port, "-j", "DROP"); err != nil {
+		runIPTables("-D", "INPUT", "-p", "tcp", "--dport", port, "-j", "DROP")
+		return fmt.Errorf("iptables OUTPUT DROP: %w", err)
 	}
 
-	dropOutput := exec.Command("iptables", "-A", "OUTPUT", "-p", "tcp", "--sport", port, "-j", "DROP")
-	if out, err := dropOutput.CombinedOutput(); err != nil {
-		exec.Command("iptables", "-D", "INPUT", "-p", "tcp", "--dport", port, "-j", "DROP").Run()
-		return fmt.Errorf("iptables OUTPUT DROP: %w (output: %s)", err, string(out))
+	// Verify rules were installed.
+	if err := runIPTables("-C", "INPUT", "-p", "tcp", "--dport", port, "-j", "DROP"); err != nil {
+		return fmt.Errorf("iptables INPUT rule not found after install: %w", err)
 	}
+	if err := runIPTables("-C", "OUTPUT", "-p", "tcp", "--sport", port, "-j", "DROP"); err != nil {
+		return fmt.Errorf("iptables OUTPUT rule not found after install: %w", err)
+	}
+	fmt.Printf("  [nemesis] ✓ iptables rules verified for port %s\n", port)
 
 	// Defer cleanup of iptables rules.
 	defer func() {
-		exec.Command("iptables", "-D", "INPUT", "-p", "tcp", "--dport", port, "-j", "DROP").Run()
-		exec.Command("iptables", "-D", "OUTPUT", "-p", "tcp", "--sport", port, "-j", "DROP").Run()
+		runIPTables("-D", "INPUT", "-p", "tcp", "--dport", port, "-j", "DROP")
+		runIPTables("-D", "OUTPUT", "-p", "tcp", "--sport", port, "-j", "DROP")
 		fmt.Printf("  [nemesis] Partition removed for store %d (port %s)\n", storeID, port)
 	}()
 
-	// Random sleep: exponential distribution clipped to [1s, 60s].
+		// Random sleep: exponential distribution clipped to [15s, 60s].
 	sleepSec := rand.ExpFloat64() * 10 // mean 10s
-	if sleepSec < 1 {
-		sleepSec = 1
+	if sleepSec < 15 {
+		sleepSec = 15
 	}
 	if sleepSec > 60 {
 		sleepSec = 60
 	}
 	sleepDuration := time.Duration(sleepSec) * time.Second
-	fmt.Printf("  [nemesis] Store %d partitioned, sleeping %v ...\n", storeID, sleepDuration)
-	time.Sleep(sleepDuration)
+
+	// Poll during partition: track iptables counters and leader count to
+	// confirm the isolation is actually working.
+	type snapshot struct {
+		inputPkts  int
+		outputPkts int
+		leaders    int
+		storeState string
+	}
+	var first, last snapshot
+
+	pollInterval := 3 * time.Second
+	deadline := time.Now().Add(sleepDuration)
+		fmt.Printf("  [nemesis] Store %d partitioned, polling every %v for %v ...\n", storeID, pollInterval, sleepDuration)
+
+	for time.Now().Before(deadline) {
+		time.Sleep(pollInterval)
+
+		inputPkts := getIPTablesCount("INPUT", port)
+		outputPkts := getIPTablesCount("OUTPUT", port)
+
+		// Get store leader count and state from PD.
+		storeLeaders := 0
+		storeState := "unknown"
+		if infos, err := cluster.GetStoreInfo(); err == nil {
+			for _, s := range infos {
+				if s.ID == storeID {
+					storeState = s.StateName
+					storeLeaders = s.Leaders
+					break
+				}
+			}
+		}
+
+		s := snapshot{inputPkts, outputPkts, storeLeaders, storeState}
+		if first.inputPkts == 0 && first.outputPkts == 0 {
+			first = s
+		}
+		last = s
+
+		fmt.Printf("  [nemesis]   partition status: INPUT=%d pkts dropped, OUTPUT=%d pkts dropped, store=%s, leaders=%d\n",
+			s.inputPkts, s.outputPkts, s.storeState, s.leaders)
+	}
+
+	// Validate partition effectiveness.
+	inputDelta := last.inputPkts - first.inputPkts
+	outputDelta := last.outputPkts - first.outputPkts
+	if inputDelta == 0 && outputDelta == 0 {
+		fmt.Printf("  [nemesis] ⚠ WARNING: no packets were dropped on port %s during partition — isolation may not have worked!\n", port)
+	} else {
+		fmt.Printf("  [nemesis] ✓ partition effective: %d INPUT + %d OUTPUT packets dropped on port %s\n",
+			inputDelta, outputDelta, port)
+	}
 
 	fmt.Printf("  [nemesis] Waiting for store %d to become Up ...\n", storeID)
 	if err := cluster.WaitForStoreUp(storeID, 60*time.Second); err != nil {

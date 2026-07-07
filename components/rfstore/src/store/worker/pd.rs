@@ -1287,6 +1287,11 @@ impl PdRunner {
 
         for p in region.get_peers() {
             let store_id = p.get_store_id();
+            // Witness peers have no physical store (store_id=0); skip them
+            // to avoid an infinite retry loop on PD get_store(0) failures.
+            if store_id == 0 {
+                continue;
+            }
             if let std::collections::hash_map::Entry::Vacant(entry) = self.store_map.entry(store_id)
             {
                 let resp = self.pd_client.get_store(store_id);
