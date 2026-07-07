@@ -2106,8 +2106,7 @@ pub mod tests {
 
         suite.add_region(1, 100);
         let quota = Arc::new(MemoryQuota::new(usize::MAX));
-        let (tx, mut rx) = channel::channel(ConnId::default(), 1, quota);
-        let mut rx = rx.drain();
+        let (tx, _rx) = channel::channel(ConnId::default(), 1, quota);
 
         let conn = Conn::new(ConnId::default(), tx, String::new());
         let conn_id = conn.get_id();
@@ -2160,7 +2159,10 @@ pub mod tests {
             downstream,
         });
         assert_eq!(suite.endpoint.scan_task_counter.load(Ordering::Relaxed), 2);
-        rx.recv_timeout(Duration::from_millis(100)).unwrap_err();
+        assert_eq!(
+            suite.endpoint.scan_scheduler.running(ScanSlotKind::Normal),
+            1
+        );
 
         drop(pause_tx);
     }
