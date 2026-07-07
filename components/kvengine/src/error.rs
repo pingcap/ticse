@@ -63,7 +63,10 @@ pub enum Error {
 
 impl From<table::Error> for Error {
     fn from(e: table::Error) -> Self {
-        Error::TableError(e)
+        match e {
+            table::Error::EncryptionKeyUnavailable(err) => Error::EncryptionKeyUnavailable(err),
+            other => Error::TableError(other),
+        }
     }
 }
 

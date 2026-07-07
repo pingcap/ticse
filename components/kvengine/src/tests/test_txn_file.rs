@@ -359,6 +359,13 @@ fn test_write_checked_keeps_pending_txn_files_on_encryption_error() {
 }
 
 #[test]
+fn test_table_encryption_key_unavailable_promotes_to_kvengine_error() {
+    let err: Error =
+        crate::table::Error::EncryptionKeyUnavailable("test kms outage".to_owned()).into();
+    assert!(matches!(err, Error::EncryptionKeyUnavailable(_)));
+}
+
+#[test]
 #[should_panic(expected = "unable to get shard")]
 fn test_write_checked_panics_on_missing_shard() {
     ::test_util::init_log_for_test();

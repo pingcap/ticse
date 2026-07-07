@@ -523,7 +523,10 @@ impl PackLoader {
             let encryption_key = encryption_key
                 .switch_if_header_mismatch(self.encryption_ver)
                 .map_err(|e| {
-                    crate::table::Error::Other(format!("encryption key is not ready: {}", e))
+                    crate::table::Error::EncryptionKeyUnavailable(format!(
+                        "encryption key is not ready: {}",
+                        e
+                    ))
                 })?;
             encryption_key.decrypt(
                 decryption_buf,

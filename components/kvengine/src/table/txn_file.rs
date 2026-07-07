@@ -769,7 +769,9 @@ impl TxnChunkInner {
             let encryption_key = self
                 .encryption_state
                 .switch_if_header_mismatch(self.encryption_ver)
-                .map_err(|e| Error::Other(format!("encryption key is not ready: {}", e)))?;
+                .map_err(|e| {
+                    Error::EncryptionKeyUnavailable(format!("encryption key is not ready: {}", e))
+                })?;
             let mut block = Vec::with_capacity(length + encryption_key.encryption_block_size());
             encryption_key.decrypt(decryption_buf, self.file.id(), offset as u32, &mut block);
             Bytes::from(block)
