@@ -13,7 +13,7 @@ use tikv_util::{error, memory::MemoryQuota, warn, worker::Scheduler};
 
 use crate::{
     Error as CdcError,
-    endpoint::{Deregister, Task},
+    endpoint::{Deregister, Task, TxnFileLoaderContext},
     old_value::{self, OldValueCache},
 };
 
@@ -123,7 +123,15 @@ impl CmdObserver for CdcObserver {
         // TODO: support comd batch for multiple regions.
         assert!(cmd_batches.iter().all(|b| b.region_id == region_id));
         // Create a snapshot here for preventing the old value was GC-ed.
-        let snapshot = self.engine.get_shard(region_id).unwrap().new_snap_access();
+        let shard = self.engine.get_shard(region_id).unwrap();
+        let snapshot = shard.new_snap_access();
+        let txn_file_loader = Some(TxnFileLoaderContext {
+            region_id,
+            region_version: snapshot.get_version(),
+            keyspace_id: snapshot.get_keyspace_id(),
+            txn_chunk_manager: self.engine.get_txn_chunk_manager(),
+            encryption_key: snapshot.get_encryption_key().clone(),
+        });
         let get_old_value = move |key,
                                   query_ts,
                                   old_value_cache: &mut OldValueCache,
@@ -136,6 +144,7 @@ impl CmdObserver for CdcObserver {
         if let Err(e) = self.sched.schedule(Task::MultiBatch {
             multi: cmd_batches,
             old_value_cb: Box::new(get_old_value),
+            txn_file_loader,
         }) {
             warn!("cdc schedule task failed"; "error" => ?e);
         }

@@ -46,7 +46,9 @@ use raft::{
 };
 use raft_proto::eraftpb;
 use raftstore::{
-    coprocessor::{Cmd, CmdBatch, CmdObserveInfo, CoprocessorHost, ObserveHandle},
+    coprocessor::{
+        CdcExtra, Cmd, CmdBatch, CmdObserveInfo, CoprocessorHost, ObserveHandle, TxnFileCdcRecord,
+    },
     store::{
         fsm::{ChangeObserver, ObserverType, apply::confchange_cmd_metric, metrics::*},
         metrics::*,
@@ -55,6 +57,7 @@ use raftstore::{
     },
 };
 use rand::Rng;
+use tidb_query_datatype::codec::table::is_index_key;
 use tikv_alloc::TraceEvent;
 use tikv_util::{
     Either, box_err, debug, error, info,
@@ -998,7 +1001,7 @@ impl Applier {
         ctx: &mut ApplyContext,
         cl: &CustomRaftLog<'_>,
         cs: Option<kvenginepb::ChangeSet>,
-    ) -> Result<(RaftCmdResponse, ApplyResult, Vec<Request>)> {
+    ) -> Result<(RaftCmdResponse, ApplyResult, Vec<Request>, CdcExtra)> {
         let mut observer = ctx.observer.take();
         let mut wb_ref = ctx.get_engine_wb(self.region.get_id());
         let wb = &mut wb_ref;
@@ -1124,6 +1127,7 @@ impl Applier {
             observer.on_apply(self.region_id(), self.region_version(), log_index, wb);
         }
         let mut kv_requests = vec![];
+        let mut cdc_extra = CdcExtra::default();
         if self.observe_info.cdc_id.is_observing() {
             let shard = ctx.engine.get_shard(self.region_id()).unwrap_or_else(|| {
                 panic!(
@@ -1133,6 +1137,7 @@ impl Applier {
             });
             let reqs = wb_to_requests(wb, shard.keyspace_id);
             kv_requests = reqs;
+            cdc_extra.txn_file = wb_to_txn_file_cdc_record(wb, self.region_version());
         }
         drop(wb_ref);
         ctx.observer = observer;
@@ -1157,7 +1162,7 @@ impl Applier {
         } else {
             ApplyResult::None
         };
-        Ok((resp, apply_result, kv_requests))
+        Ok((resp, apply_result, kv_requests, cdc_extra))
     }
 
     /// Applies raft command.
@@ -1191,13 +1196,15 @@ impl Applier {
                 );
             }
         }
+        let mut cdc_extra = CdcExtra::default();
         let res = if req.has_admin_request() {
             self.exec_admin_cmd(ctx, &req)
         } else {
             let custom = rlog::get_custom_log(&req).unwrap();
             self.exec_custom_log(ctx, &custom, None)
-                .map(|(resp, res, requests)| {
+                .map(|(resp, res, requests, cdc_extra_out)| {
                     req.set_requests(requests.into());
+                    cdc_extra = cdc_extra_out;
                     (resp, res)
                 })
         };
@@ -1205,7 +1212,10 @@ impl Applier {
             Ok((resp, result)) => (resp, result),
             Err(e) => (err_resp(e, ctx.exec_log_term), ApplyResult::None),
         };
-        (Cmd::new(index, term, req, resp), result)
+        (
+            Cmd::new_with_extra(index, term, req, resp, cdc_extra),
+            result,
+        )
     }
 
     fn handle_apply_result(
@@ -3512,14 +3522,9 @@ fn wb_to_requests(wb: &WriteBatch, keyspace_id: u32) -> Vec<Request> {
     requests
 }
 
-pub(crate) fn is_index_key(key: &[u8]) -> bool {
-    use tidb_query_datatype::codec::table::{INDEX_PREFIX_SEP, PREFIX_LEN, TABLE_PREFIX};
-
-    if key.len() < PREFIX_LEN {
-        return false;
-    }
-    let trimmed_key = &key[..PREFIX_LEN];
-    trimmed_key.starts_with(TABLE_PREFIX) && trimmed_key.ends_with(INDEX_PREFIX_SEP)
+fn wb_to_txn_file_cdc_record(wb: &WriteBatch, region_version: u64) -> Option<TxnFileCdcRecord> {
+    wb.get_property(TXN_FILE_REF)
+        .map(|txn_file_refs| TxnFileCdcRecord::new(region_version, txn_file_refs.clone()))
 }
 
 #[derive(Default)]
