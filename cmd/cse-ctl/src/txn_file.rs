@@ -4,7 +4,7 @@ use std::{ops::Deref, path::PathBuf, sync::Arc};
 
 use clap::Args;
 use kvengine::{
-    dfs,
+    EncryptionState, dfs,
     dfs::{DFSConfig, new_dfs_from_config},
     table::{TxnChunk, TxnChunkIterator, file::InMemFile, sstable::BlockCache},
 };
@@ -48,8 +48,8 @@ pub fn execute_show_txn_chunk(args: ShowTxnChunkArgs) {
         None => get_txn_chunk_data_from_dfs(args.id, config),
     };
     let file = Arc::new(InMemFile::new(args.id, data));
-    let txn_chunk =
-        TxnChunk::new(file, BlockCache::None, None).expect("failed to create txn chunk");
+    let txn_chunk = TxnChunk::new(file, BlockCache::None, EncryptionState::Disabled)
+        .expect("failed to create txn chunk");
     print_txn_chunk(&txn_chunk, 0);
 
     if let Some(mut head) = args.head {

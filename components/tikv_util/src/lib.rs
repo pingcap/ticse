@@ -52,6 +52,7 @@ pub mod backoff;
 pub mod callback;
 pub mod deadline;
 pub mod errors;
+pub mod fairness;
 pub mod http;
 pub mod keybuilder;
 pub mod logger;

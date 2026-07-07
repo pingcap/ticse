@@ -109,7 +109,7 @@ use tikv_util::{
     quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
     sys::{
         SysQuota, register_memory_usage_high_water,
-        thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
+        thread::{GRPC_SERVER_THREAD, StdThreadBuildWrapper, ThreadBuildWrapper},
     },
     thread_group::GroupProperties,
     time::{Duration, Instant, Monitor},
@@ -122,7 +122,7 @@ use crate::{
     node::*,
     raftkv::*,
     resolve,
-    server::{GRPC_THREAD_PREFIX, Server},
+    server::Server,
     service::{DiagnosticsService, ImportSstService},
     setup::{initial_logger, initial_metric, validate_and_persist_config},
     status_server::StatusServer,
@@ -268,7 +268,7 @@ impl TikvServer {
         let env = Arc::new(
             EnvBuilder::new()
                 .cq_count(config.server.grpc_concurrency)
-                .name_prefix(thd_name!(GRPC_THREAD_PREFIX))
+                .name_prefix(thd_name!(GRPC_SERVER_THREAD))
                 .after_start(move || {
                     tikv_util::thread_group::set_properties(props.clone());
                     // SAFETY: we will call `remove_thread_memory_accessor` at before_stop.
@@ -897,7 +897,7 @@ impl TikvServer {
         let (reporter_notifier, data_sink_reg_handle, reporter_worker) =
             resource_metering::init_reporter(
                 self.config.resource_metering.clone(),
-                collector_reg_handle,
+                collector_reg_handle.clone(),
             );
         self.to_stop.push(reporter_worker);
         let (address_change_notifier, single_target_worker) = resource_metering::init_single_target(
@@ -1139,6 +1139,7 @@ impl TikvServer {
             self.concurrency_manager.clone(),
             self.resource_controller.clone(),
             health_controller,
+            collector_reg_handle,
         )
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
 
@@ -1555,8 +1556,16 @@ impl TikvServer {
         kv_opts.compaction_request_version = conf.kvengine.compaction_request_version;
         kv_opts.compaction_tombs_ratio = conf.kvengine.compaction_tombs_ratio;
         kv_opts.compaction_tombs_count = conf.kvengine.compaction_tombs_count;
+        kv_opts.set_file_gc_compaction_ratio(conf.kvengine.file_gc_compaction_ratio);
+        kv_opts.set_file_gc_compaction_max_overlap_ratio(
+            conf.kvengine.file_gc_compaction_max_overlap_ratio,
+        );
         kv_opts.set_compaction_old_data_ratio(conf.kvengine.compaction_old_data_ratio);
         kv_opts.set_compaction_old_data_size(conf.kvengine.compaction_old_data_size.0);
+        kv_opts.set_file_gc_compaction_min_interval_ns(
+            conf.kvengine.file_gc_compaction_min_interval.0.as_nanos() as u64,
+        );
+        kv_opts.set_file_gc_compaction_allow_l3(conf.kvengine.file_gc_compaction_allow_l3);
         kv_opts.for_restore = for_restore;
 
         kv_opts.dfs_load_concurrency_per_request = conf.kvengine.dfs_load_concurrency_per_request;

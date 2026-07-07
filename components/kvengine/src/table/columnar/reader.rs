@@ -719,7 +719,9 @@ impl PackLoader {
             self.compressed_buf.clear();
             let encryption_key = encryption_key
                 .switch_if_header_mismatch(self.encryption_ver)
-                .unwrap();
+                .map_err(|e| {
+                    crate::table::Error::Other(format!("encryption key is not ready: {}", e))
+                })?;
             encryption_key.decrypt(
                 decryption_buf,
                 self.file.id(),
