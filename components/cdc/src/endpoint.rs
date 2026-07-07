@@ -167,10 +167,6 @@ impl fmt::Debug for Deregister {
 
 type InitCallback = Box<dyn FnOnce() + Send>;
 
-struct ScanJobPayload {
-    init: Initializer,
-}
-
 struct ScanTaskCounterGuard {
     counter: Option<Arc<AtomicIsize>>,
 }
@@ -530,7 +526,7 @@ pub struct Endpoint<T, S> {
     // Incremental scan stuffs.
     workers: Runtime,
     scan_task_counter: Arc<AtomicIsize>,
-    scan_scheduler: ScanScheduler<ScanJobPayload>,
+    scan_scheduler: ScanScheduler<Initializer>,
     scan_speed_limiter: Limiter,
     fetch_speed_limiter: Limiter,
     max_scan_batch_bytes: usize,
@@ -754,8 +750,8 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         self.flush_scan_scheduler_metrics();
     }
 
-    fn dispatch_scan_job(&mut self, dispatched: DispatchedScanJob<ScanJobPayload>) -> bool {
-        if dispatched.job.payload.init.downstream_state.load() == DownstreamState::Stopped {
+    fn dispatch_scan_job(&mut self, dispatched: DispatchedScanJob<Initializer>) -> bool {
+        if dispatched.job.payload.downstream_state.load() == DownstreamState::Stopped {
             let slot_kind = dispatched.slot_kind;
             let job = dispatched.job;
             // This job never reaches the worker path, so release the admission
@@ -773,7 +769,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         false
     }
 
-    fn spawn_scan_job(&self, dispatched: DispatchedScanJob<ScanJobPayload>) {
+    fn spawn_scan_job(&self, dispatched: DispatchedScanJob<Initializer>) {
         let DispatchedScanJob { job, slot_kind } = dispatched;
         let (priority, region_id, request_id, payload, dispatch_latency) = job.into_parts();
         CDC_SCAN_SCHEDULER_DISPATCH_LATENCY_HISTOGRAM
@@ -784,7 +780,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         let cdc_handle = self.cdc_handle.clone();
         let scan_task_counter = self.scan_task_counter.clone();
         self.workers.spawn(async move {
-            let ScanJobPayload { mut init } = payload;
+            let mut init = payload;
             let _completion_guard = ScanTaskCompletionGuard::new(
                 scheduler,
                 scan_task_counter,
@@ -819,9 +815,9 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
     fn release_stopped_queued_scan_jobs(&mut self) {
         // Deregistration marks downstreams stopped before their queued scans
         // run, so release those admitted jobs without waiting for a scan slot.
-        let stopped_jobs = self.scan_scheduler.remove_queued(|job| {
-            job.payload.init.downstream_state.load() == DownstreamState::Stopped
-        });
+        let stopped_jobs = self
+            .scan_scheduler
+            .remove_queued(|job| job.payload.downstream_state.load() == DownstreamState::Stopped);
         if stopped_jobs.is_empty() {
             return;
         }
@@ -1121,7 +1117,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             scan_priority,
             region_id,
             request.request_id,
-            ScanJobPayload { init },
+            init,
         ));
         self.dispatch_scan_jobs();
         info!("cdc register region"; "changefeed_id" => request.get_changefeed_id(),
