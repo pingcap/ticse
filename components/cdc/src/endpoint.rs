@@ -6,8 +6,8 @@ use std::{
     collections::{BTreeMap, BinaryHeap},
     fmt,
     sync::{
-        atomic::{AtomicBool, AtomicIsize, Ordering},
         Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, AtomicIsize, Ordering},
     },
     time::Duration,
 };
@@ -31,7 +31,7 @@ use kvproto::{
 use online_config::{ConfigChange, OnlineConfig};
 use pd_client::PdClient;
 use raftstore::coprocessor::{CmdBatch, ObserveId};
-use resolved_ts::{resolve_by_raft, LeadershipResolver};
+use resolved_ts::{LeadershipResolver, resolve_by_raft};
 use rfstore::{router::CdcHandle, store::StoreRegionMeta};
 use security::SecurityManager;
 use tikv::{
@@ -53,14 +53,14 @@ use tokio::runtime::{Builder, Runtime};
 use txn_types::{Key, TimeStamp, TxnExtra, TxnExtraScheduler};
 
 use crate::{
+    CdcObserver, Error,
     channel::{CdcEvent, SendError},
-    delegate::{on_init_downstream, Delegate, Downstream, DownstreamId, DownstreamState, MiniLock},
+    delegate::{Delegate, Downstream, DownstreamId, DownstreamState, MiniLock, on_init_downstream},
     initializer::Initializer,
     metrics::*,
     old_value::{OldValueCache, OldValueCallback},
     scan_scheduler::{DispatchedScanJob, ScanJob, ScanPriority, ScanScheduler, ScanSlotKind},
     service::{Conn, ConnId, RequestId},
-    CdcObserver, Error,
 };
 
 const METRICS_FLUSH_INTERVAL: u64 = 1_000; // 1s
@@ -694,6 +694,11 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         if dispatched.job.payload.init.downstream_state.load() == DownstreamState::Stopped {
             let slot_kind = dispatched.slot_kind;
             let job = dispatched.job;
+            // This job never reaches the worker path, so release the admission
+            // counter here before dropping the payload.
+            job.payload
+                .scan_task_counter
+                .fetch_sub(1, Ordering::Relaxed);
             self.scan_scheduler.finish(slot_kind);
             info!("cdc skip stopped queued scan job";
                 "region_id" => job.region_id,
@@ -1444,7 +1449,7 @@ pub mod tests {
 
     use engine_rocks::RocksEngine;
     use futures::executor::block_on;
-    use kvengine::test_engine::{new_test_engine_api_v2, TestEngine};
+    use kvengine::test_engine::{TestEngine, new_test_engine_api_v2};
     use kvproto::{
         cdcpb::{Event_oneof_event, Header},
         errorpb::Error as ErrorHeader,
@@ -1459,13 +1464,13 @@ pub mod tests {
     use tikv::server::DEFAULT_CLUSTER_ID;
     use tikv_util::{
         config::{ReadableDuration, ReadableSize},
-        worker::{dummy_scheduler, ReceiverWrapper},
+        worker::{ReceiverWrapper, dummy_scheduler},
     };
 
     use super::*;
     use crate::{
         channel,
-        delegate::{post_init_downstream, ObservedRange},
+        delegate::{ObservedRange, post_init_downstream},
         recv_timeout,
     };
 
@@ -2074,6 +2079,88 @@ pub mod tests {
         } else {
             panic!("unknown cdc event {:?}", cdc_event);
         }
+
+        drop(pause_tx);
+    }
+
+    #[test]
+    fn test_stopped_queued_scan_releases_scan_task_counter() {
+        let cfg = CdcConfig {
+            min_ts_interval: ReadableDuration(Duration::from_secs(60)),
+            incremental_scan_concurrency: 1,
+            incremental_scan_concurrency_limit: 2,
+            emergency_high_slots: 0,
+            ..Default::default()
+        };
+        let mut suite = mock_endpoint(&cfg, None, ApiVersion::V1);
+
+        // Pause scan workers so the second registration remains queued.
+        suite.endpoint.workers = Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let (pause_tx, pause_rx) = std::sync::mpsc::channel::<()>();
+        suite.endpoint.workers.spawn(async move {
+            let _ = pause_rx.recv();
+        });
+
+        suite.add_region(1, 100);
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let (tx, mut rx) = channel::channel(ConnId::default(), 1, quota);
+        let mut rx = rx.drain();
+
+        let conn = Conn::new(ConnId::default(), tx, String::new());
+        let conn_id = conn.get_id();
+        suite.run(Task::OpenConn { conn });
+
+        let region_epoch = kvproto::metapb::RegionEpoch::default();
+        for request_id in [1, 2] {
+            let mut req = ChangeDataRequest::default();
+            req.set_region_id(1);
+            req.set_request_id(request_id);
+            let downstream = Downstream::new(
+                "".to_string(),
+                region_epoch.clone(),
+                RequestId(request_id),
+                conn_id,
+                false,
+                ObservedRange::default(),
+            );
+            suite.run(Task::Register {
+                request: req,
+                downstream,
+            });
+        }
+        assert_eq!(suite.endpoint.scan_task_counter.load(Ordering::Relaxed), 2);
+
+        suite.run(Task::Deregister(Deregister::Region {
+            conn_id,
+            request_id: RequestId(2),
+            region_id: 1,
+        }));
+        assert_eq!(suite.endpoint.scan_task_counter.load(Ordering::Relaxed), 2);
+
+        // Finishing the first slot dispatches and skips the stopped queued scan.
+        suite.endpoint.on_scan_finished(false, false, 1, 1);
+        assert_eq!(suite.endpoint.scan_task_counter.load(Ordering::Relaxed), 1);
+
+        let mut req = ChangeDataRequest::default();
+        req.set_region_id(1);
+        req.set_request_id(3);
+        let downstream = Downstream::new(
+            "".to_string(),
+            region_epoch,
+            RequestId(3),
+            conn_id,
+            false,
+            ObservedRange::default(),
+        );
+        suite.run(Task::Register {
+            request: req,
+            downstream,
+        });
+        assert_eq!(suite.endpoint.scan_task_counter.load(Ordering::Relaxed), 2);
+        rx.recv_timeout(Duration::from_millis(100)).unwrap_err();
 
         drop(pause_tx);
     }
