@@ -906,7 +906,7 @@ impl Delegate {
                 set_event_row_type(&mut row.v, EventLogType::Prewrite);
                 row.lock_count_modify =
                     self.push_lock(tracking_key, MiniLock::new(lock.ts, lock.txn_source))?;
-                info!("sink_locked_txn_file_rows";
+                debug!("sink_locked_txn_file_rows";
                     "region_id" => self.region_id,
                     "key" => LogValue::key(&row.v.key),
                     "start_ts" => lock.ts,
@@ -971,7 +971,7 @@ impl Delegate {
                 row.needs_old_value = Some(TimeStamp::from(value.version).prev());
                 row.lock_count_modify =
                     self.pop_lock(tracking_key, TimeStamp::from(user_meta.start_ts))?;
-                info!("sink_committed_txn_file_rows";
+                debug!("sink_committed_txn_file_rows";
                     "region_id" => self.region_id,
                     "key" => LogValue::key(&row.v.key),
                     "start_ts" => user_meta.start_ts,
@@ -1019,7 +1019,7 @@ impl Delegate {
                 // downstream event stream.
                 row.lock_count_modify =
                     self.pop_lock(tracking_key, TimeStamp::from(user_meta.start_ts))?;
-                info!("sink_rollback_txn_file_rows";
+                debug!("sink_rollback_txn_file_rows";
                     "region_id" => self.region_id,
                     "key" => LogValue::key(&row.v.key),
                     "start_ts" => user_meta.start_ts,
@@ -1253,7 +1253,7 @@ impl Delegate {
                     if let Some(lock_heap) = downstream.lock_heap.as_mut() {
                         match lock_heap.entry(v.start_ts.into()) {
                             BTreeMapEntry::Vacant(x) => {
-                                info!("lock_heap";
+                                debug!("lock_heap";
                                     "region_id" => self.region_id,
                                     "start_ts" => v.start_ts,
                                     "count" => *lock_count_modify);
@@ -1261,7 +1261,7 @@ impl Delegate {
                             }
                             BTreeMapEntry::Occupied(mut x) => {
                                 *x.get_mut() += *lock_count_modify;
-                                info!("lock_heap";
+                                debug!("lock_heap";
                                     "region_id" => self.region_id,
                                     "start_ts" => v.start_ts,
                                     "count" => *x.get(),
@@ -1354,7 +1354,7 @@ impl Delegate {
                     set_event_row_type(&mut row.v, EventLogType::Committed);
                 }
                 row.lock_count_modify = self.pop_lock(key, start_ts)?;
-                info!("sink_txn_put.write";
+                debug!("sink_txn_put.write";
                     "region_id" => self.region_id,
                     "key" => LogValue::key(&row.v.key),
                     "start_ts" => start_ts,
@@ -1396,7 +1396,7 @@ impl Delegate {
                 assert_eq!(row.lock_count_modify, 0);
                 let mini_lock = MiniLock::new(row.v.start_ts, txn_source);
                 row.lock_count_modify = self.push_lock(key, mini_lock)?;
-                info!("sink_txn_put.lock";
+                debug!("sink_txn_put.lock";
                     "region_id" => self.region_id,
                     "key" => LogValue::key(&row.v.key),
                     "start_ts" => row.v.start_ts,
