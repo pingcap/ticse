@@ -21,7 +21,7 @@ impl ScanPriority {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ScanSlotKind {
+pub enum ScanSlotKind {
     Normal,
     EmergencyHigh,
 }

@@ -228,7 +228,7 @@ impl Drop for ScanTaskCompletionGuard {
         // even when normal endpoint tasks already fill the pending queue or the
         // scan worker unwinds before returning.
         if let Err(e) = self.scheduler.schedule_force(Task::ScanFinished {
-            emergency_high_slot: self.slot_kind == ScanSlotKind::EmergencyHigh,
+            slot_kind: self.slot_kind,
             region_id: self.region_id,
             request_id: self.request_id,
         }) {
@@ -292,7 +292,7 @@ pub enum Task {
     Validate(Validate),
     ChangeConfig(ConfigChange),
     ScanFinished {
-        emergency_high_slot: bool,
+        slot_kind: ScanSlotKind,
         region_id: u64,
         request_id: u64,
     },
@@ -370,12 +370,12 @@ impl fmt::Debug for Task {
                 .field("change", change)
                 .finish(),
             Task::ScanFinished {
-                ref emergency_high_slot,
+                ref slot_kind,
                 ref region_id,
                 ref request_id,
             } => de
                 .field("type", &"scan_finished")
-                .field("emergency_high_slot", emergency_high_slot)
+                .field("slot_kind", &slot_kind.as_str())
                 .field("region_id", region_id)
                 .field("request_id", request_id)
                 .finish(),
@@ -807,12 +807,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         });
     }
 
-    fn on_scan_finished(&mut self, emergency_high_slot: bool, region_id: u64, request_id: u64) {
-        let slot_kind = if emergency_high_slot {
-            ScanSlotKind::EmergencyHigh
-        } else {
-            ScanSlotKind::Normal
-        };
+    fn on_scan_finished(&mut self, slot_kind: ScanSlotKind, region_id: u64, request_id: u64) {
         self.scan_scheduler.finish(slot_kind);
         self.dispatch_scan_jobs();
         debug!("cdc scan finished";
@@ -1421,10 +1416,10 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> Runnable for Endpoint<T,
             },
             Task::ChangeConfig(change) => self.on_change_cfg(change),
             Task::ScanFinished {
-                emergency_high_slot,
+                slot_kind,
                 region_id,
                 request_id,
-            } => self.on_scan_finished(emergency_high_slot, region_id, request_id),
+            } => self.on_scan_finished(slot_kind, region_id, request_id),
         }
     }
 }
@@ -1735,11 +1730,11 @@ pub mod tests {
             .unwrap()
         {
             Task::ScanFinished {
-                emergency_high_slot,
+                slot_kind,
                 region_id,
                 request_id,
             } => {
-                assert!(emergency_high_slot);
+                assert_eq!(slot_kind, ScanSlotKind::EmergencyHigh);
                 assert_eq!(region_id, 11);
                 assert_eq!(request_id, 22);
             }
