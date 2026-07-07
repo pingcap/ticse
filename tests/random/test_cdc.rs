@@ -16,12 +16,12 @@ use test_cloud_server::{
     },
     keyspace::KeyspaceManager,
     oss::prepare_dfs,
-    sync_diff_inspector::{SyncDiffer, compare_once},
-    ticdc::{CDC_BIN_ENV_KEY, CdcServerConfig, validate_cdc_binary},
+    sync_diff_inspector::{CompareSummary, SyncDiffer, compare_once},
+    ticdc::{CDC_BIN_ENV_KEY, CdcCli, CdcServerConfig, validate_cdc_binary},
     tidb::{ConnParams, TidbCluster},
     tpc::Tpc,
 };
-use tikv_util::{info, time::Instant};
+use tikv_util::{error, info, time::Instant};
 
 use crate::{Running, TPCC_COUNTER, test_tidb::*, test_tpc::check_tpc_binary, *};
 
@@ -254,41 +254,52 @@ fn test_random_cdc() {
             );
         }
     } else {
-        for case in &cases {
-            info!(
-                "run final-only CDC sync-diff";
-                "keyspace_id" => case.keyspace_id,
-                "changefeed_id" => &case.changefeed_id,
-                "filter_rules" => ?case.filter_rules,
-                "sync_diff_dir" => %case.sync_diff_dir.display(),
-                "verify_ts" => verify_ts,
-            );
-            runtime.block_on(wait_final_verify_marker_replicated(
-                case,
-                &downstream_conn,
-                verify_ts,
-                WAIT_SYNC_TIMEOUT,
-            ));
-            let summary = compare_once(
-                case.sync_diff_dir.clone(),
-                case.upstream_conn.clone(),
-                downstream_conn.clone(),
-                case.filter_rules.clone(),
-                switches.rep_log_level.clone(),
-            )
-            .unwrap_or_else(|e| {
-                panic!(
-                    "final-only sync-diff failed for keyspace {}: {e:#}",
-                    case.keyspace_id
-                )
-            });
-            info!("final-only CDC sync-diff result"; "keyspace_id" => case.keyspace_id, "summary" => ?summary);
-            assert!(
-                summary.success,
-                "final-only sync-diff found differences for keyspace {}: {:?}",
-                case.keyspace_id, summary,
-            );
+        let verify_results = runtime.block_on(async {
+            let handles = cases
+                .iter()
+                .map(|case| {
+                    let cdc_cli = cdc_chaos.cdc_cli(case.keyspace_name.clone());
+                    let case = case.clone();
+                    let downstream_conn = downstream_conn.clone();
+                    let log_level = switches.rep_log_level.clone();
+                    tokio::spawn(async move {
+                        run_final_only_verify_case(
+                            case,
+                            downstream_conn,
+                            cdc_cli,
+                            verify_ts,
+                            WAIT_SYNC_TIMEOUT,
+                            NO_PROGRESS_TIMEOUT,
+                            log_level,
+                        )
+                        .await
+                    })
+                })
+                .collect::<Vec<_>>();
+            futures::future::join_all(handles).await
+        });
+
+        let mut failed_cases = Vec::new();
+        for result in verify_results {
+            match result {
+                Ok(result) => {
+                    result.log();
+                    if !result.success {
+                        failed_cases.push(result.failure_message());
+                    }
+                }
+                Err(e) => {
+                    error!("final-only CDC verify task panicked"; "err" => %e);
+                    failed_cases.push(format!("verify task panicked: {e}"));
+                }
+            }
         }
+        assert!(
+            failed_cases.is_empty(),
+            "final-only CDC verification failed for {} case(s): {}",
+            failed_cases.len(),
+            failed_cases.join("; "),
+        );
     }
 
     // Stop sync-diff workers and remove all CDC changefeeds.
@@ -468,9 +479,11 @@ async fn write_final_verify_marker(case: &CdcKeyspaceCase, verify_ts: u64) {
 async fn wait_final_verify_marker_replicated(
     case: &CdcKeyspaceCase,
     downstream: &ConnParams,
+    cdc_cli: &CdcCli,
     verify_ts: u64,
     wait_timeout: Duration,
-) {
+    no_progress_timeout: Duration,
+) -> std::result::Result<(), String> {
     let mut opts = sqlx::mysql::MySqlConnectOptions::new()
         .host(&downstream.host)
         .port(downstream.port)
@@ -484,28 +497,36 @@ async fn wait_final_verify_marker_replicated(
         .max_connections(1)
         .connect_with(opts)
         .await
-        .unwrap();
+        .map_err(|e| {
+            format!(
+                "connect downstream for final CDC marker failed for keyspace {}: {e}",
+                case.keyspace_id,
+            )
+        })?;
     let table = format!("`{}`.`cdc_final_verify_marker`", case.tpcc_database);
     let query = format!("SELECT verify_ts FROM {table} WHERE id = 1");
     let start = Instant::now_coarse();
+    let mut last_checkpoint_ts = None;
+    let mut last_progress_time = Instant::now_coarse();
 
     loop {
         if start.saturating_elapsed() > wait_timeout {
-            panic!(
+            return Err(format!(
                 "wait final CDC marker timeout for keyspace {} table {}: expected {}",
                 case.keyspace_id, table, verify_ts,
-            );
+            ));
         }
         match sqlx::query_scalar::<_, u64>(crate::sql_util::audited_sql(&query))
             .fetch_optional(&pool)
             .await
         {
             Ok(Some(observed)) => {
-                assert_eq!(
-                    observed, verify_ts,
-                    "final CDC marker mismatch for keyspace {} table {}",
-                    case.keyspace_id, table,
-                );
+                if observed != verify_ts {
+                    return Err(format!(
+                        "final CDC marker mismatch for keyspace {} table {}: observed {}, expected {}",
+                        case.keyspace_id, table, observed, verify_ts,
+                    ));
+                }
                 info!(
                     "final CDC marker replicated";
                     "keyspace_id" => case.keyspace_id,
@@ -513,15 +534,19 @@ async fn wait_final_verify_marker_replicated(
                     "verify_ts" => verify_ts,
                     "elapsed" => ?start.saturating_elapsed(),
                 );
-                return;
+                return Ok(());
             }
             Ok(None) => {
-                info!(
-                    "wait final CDC marker replicated";
-                    "keyspace_id" => case.keyspace_id,
-                    "table" => &table,
-                    "expected_verify_ts" => verify_ts,
-                );
+                record_final_marker_wait_progress(
+                    case,
+                    cdc_cli,
+                    &table,
+                    verify_ts,
+                    &mut last_checkpoint_ts,
+                    &mut last_progress_time,
+                    no_progress_timeout,
+                )
+                .await?;
             }
             Err(e) => {
                 info!(
@@ -531,6 +556,16 @@ async fn wait_final_verify_marker_replicated(
                     "expected_verify_ts" => verify_ts,
                     "err" => ?e,
                 );
+                record_final_marker_wait_progress(
+                    case,
+                    cdc_cli,
+                    &table,
+                    verify_ts,
+                    &mut last_checkpoint_ts,
+                    &mut last_progress_time,
+                    no_progress_timeout,
+                )
+                .await?;
             }
         }
         tokio::time::sleep(case.sync_point_interval).await;
@@ -594,4 +629,180 @@ fn new_tpcc(case: &CdcKeyspaceCase, tpc_bin: &str) -> Tpc {
         .warehouses(TPCC_WAREHOUSES)
         .max_procs(TPCC_MAX_PROCS);
     tpc
+}
+
+struct FinalVerifyResult {
+    keyspace_id: u32,
+    changefeed_id: String,
+    success: bool,
+    summary: Option<CompareSummary>,
+    error: Option<String>,
+}
+
+impl FinalVerifyResult {
+    fn passed(case: &CdcKeyspaceCase, summary: CompareSummary) -> Self {
+        Self {
+            keyspace_id: case.keyspace_id,
+            changefeed_id: case.changefeed_id.clone(),
+            success: true,
+            summary: Some(summary),
+            error: None,
+        }
+    }
+
+    fn failed(case: &CdcKeyspaceCase, error: String, summary: Option<CompareSummary>) -> Self {
+        Self {
+            keyspace_id: case.keyspace_id,
+            changefeed_id: case.changefeed_id.clone(),
+            success: false,
+            summary,
+            error: Some(error),
+        }
+    }
+
+    fn log(&self) {
+        if self.success {
+            info!(
+                "final-only CDC verify case succeeded";
+                "keyspace_id" => self.keyspace_id,
+                "changefeed_id" => &self.changefeed_id,
+                "summary" => ?self.summary,
+            );
+        } else {
+            error!(
+                "final-only CDC verify case failed";
+                "keyspace_id" => self.keyspace_id,
+                "changefeed_id" => &self.changefeed_id,
+                "summary" => ?self.summary,
+                "err" => ?self.error,
+            );
+        }
+    }
+
+    fn failure_message(&self) -> String {
+        format!(
+            "keyspace {} changefeed {}: {}",
+            self.keyspace_id,
+            self.changefeed_id,
+            self.error.as_deref().unwrap_or("unknown error"),
+        )
+    }
+}
+
+async fn run_final_only_verify_case(
+    case: CdcKeyspaceCase,
+    downstream: ConnParams,
+    cdc_cli: CdcCli,
+    verify_ts: u64,
+    wait_timeout: Duration,
+    no_progress_timeout: Duration,
+    log_level: String,
+) -> FinalVerifyResult {
+    info!(
+        "run final-only CDC sync-diff";
+        "keyspace_id" => case.keyspace_id,
+        "changefeed_id" => &case.changefeed_id,
+        "filter_rules" => ?case.filter_rules,
+        "sync_diff_dir" => %case.sync_diff_dir.display(),
+        "verify_ts" => verify_ts,
+    );
+
+    if let Err(e) = wait_final_verify_marker_replicated(
+        &case,
+        &downstream,
+        &cdc_cli,
+        verify_ts,
+        wait_timeout,
+        no_progress_timeout,
+    )
+    .await
+    {
+        return FinalVerifyResult::failed(&case, e, None);
+    }
+
+    match tokio::task::spawn_blocking({
+        let sync_diff_dir = case.sync_diff_dir.clone();
+        let upstream_conn = case.upstream_conn.clone();
+        let filter_rules = case.filter_rules.clone();
+        move || {
+            compare_once(
+                sync_diff_dir,
+                upstream_conn,
+                downstream,
+                filter_rules,
+                log_level,
+            )
+        }
+    })
+    .await
+    {
+        Err(e) => FinalVerifyResult::failed(
+            &case,
+            format!("final-only sync-diff task panicked: {e}"),
+            None,
+        ),
+        Ok(Err(e)) => {
+            FinalVerifyResult::failed(&case, format!("final-only sync-diff failed: {e:#}"), None)
+        }
+        Ok(Ok(summary)) if summary.success => FinalVerifyResult::passed(&case, summary),
+        Ok(Ok(summary)) => FinalVerifyResult::failed(
+            &case,
+            format!("final-only sync-diff found differences: {summary:?}"),
+            Some(summary),
+        ),
+    }
+}
+
+async fn record_final_marker_wait_progress(
+    case: &CdcKeyspaceCase,
+    cdc_cli: &CdcCli,
+    table: &str,
+    verify_ts: u64,
+    last_checkpoint_ts: &mut Option<u64>,
+    last_progress_time: &mut Instant,
+    no_progress_timeout: Duration,
+) -> std::result::Result<(), String> {
+    match cdc_cli
+        .query_changefeed_checkpoint(&case.changefeed_id)
+        .await
+    {
+        Ok(checkpoint_ts) => {
+            info!(
+                "wait final CDC marker replicated";
+                "keyspace_id" => case.keyspace_id,
+                "changefeed_id" => &case.changefeed_id,
+                "table" => table,
+                "expected_verify_ts" => verify_ts,
+                "checkpoint_ts" => checkpoint_ts,
+            );
+            if *last_checkpoint_ts != Some(checkpoint_ts) {
+                *last_checkpoint_ts = Some(checkpoint_ts);
+                *last_progress_time = Instant::now_coarse();
+            } else {
+                let elapsed = last_progress_time.saturating_elapsed();
+                if elapsed > no_progress_timeout {
+                    return Err(format!(
+                        "final CDC marker wait no progress for {:?}, keyspace {}, table {}, changefeed {}, checkpoint_ts {}, expected_verify_ts {}",
+                        elapsed,
+                        case.keyspace_id,
+                        table,
+                        case.changefeed_id,
+                        checkpoint_ts,
+                        verify_ts,
+                    ));
+                }
+            }
+        }
+        Err(e) => {
+            info!(
+                "query CDC changefeed checkpoint failed while waiting final marker, retrying";
+                "keyspace_id" => case.keyspace_id,
+                "changefeed_id" => &case.changefeed_id,
+                "table" => table,
+                "expected_verify_ts" => verify_ts,
+                "err" => ?e,
+            );
+        }
+    }
+    Ok(())
 }

@@ -604,6 +604,18 @@ impl CdcCli {
         });
     }
 
+    /// Queries the current checkpoint timestamp of a keyspace-scoped
+    /// changefeed.
+    pub async fn query_changefeed_checkpoint(
+        &self,
+        changefeed_id: &str,
+    ) -> std::result::Result<u64, String> {
+        let url = self.changefeed_query_url(changefeed_id);
+        query_changefeed(&self.client, &url)
+            .await
+            .map(|info| info.checkpoint_ts)
+    }
+
     /// Deletes a keyspace-scoped changefeed.
     pub async fn delete_changefeed(&self, changefeed_id: &str) {
         let client = self.client.clone();
