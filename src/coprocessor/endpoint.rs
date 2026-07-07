@@ -399,6 +399,10 @@ impl CoprReadPoolPollCpuRecorder {
     fn set_token_handle(&self, token_handle: Arc<CpuTokenHandle>) {
         *self.token_handle.lock().unwrap() = Some(token_handle);
     }
+
+    fn token_handle(&self) -> Option<Arc<CpuTokenHandle>> {
+        self.token_handle.lock().unwrap().clone()
+    }
 }
 
 impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
@@ -1536,9 +1540,18 @@ impl<E: Engine> Endpoint<E> {
         let region_id = tracker.req_ctx.context.region_id;
         let peer = tracker.req_ctx.context.peer.clone().into_option();
 
+        let runtime_cpu_token_handle = if fair_global_cpu_gate_active {
+            cpu_token_handle.as_ref().cloned().or_else(|| {
+                poll_cpu_recorder
+                    .as_ref()
+                    .and_then(|recorder| recorder.token_handle())
+            })
+        } else {
+            cpu_token_handle.as_ref().cloned()
+        };
         let runtime_check_handle = prepare_cpu_token_runtime_check(
             handler.as_mut(),
-            cpu_token_handle.as_ref().cloned(),
+            runtime_cpu_token_handle,
             resource_debug,
             keyspace_id,
             region_id,
@@ -3039,7 +3052,11 @@ impl ThreadLocalKeyspaceCpuStats {
 #[cfg(test)]
 mod tests {
     use std::{
-        sync::{Mutex, atomic, mpsc},
+        sync::{
+            Mutex,
+            atomic::{self, AtomicBool},
+            mpsc,
+        },
         thread, vec,
     };
 
@@ -3216,6 +3233,28 @@ mod tests {
         read_limiter_override: Option<ReadLimiter>,
         keyspace_read_limiter: Option<KeyspaceReadLimiter>,
     ) -> Result<MemoryTraceGuard<coppb::Response>> {
+        run_tracked_unary_request_with_fair_gate_and_recorder(
+            copr,
+            engine,
+            req_ctx,
+            handler_builder,
+            fair_global_cpu_gate_active,
+            read_limiter_override,
+            keyspace_read_limiter,
+            None,
+        )
+    }
+
+    fn run_tracked_unary_request_with_fair_gate_and_recorder(
+        copr: Endpoint<RocksEngine>,
+        engine: RocksEngine,
+        req_ctx: ReqContext,
+        handler_builder: RequestHandlerBuilder<<RocksEngine as Engine>::Snap>,
+        fair_global_cpu_gate_active: bool,
+        read_limiter_override: Option<ReadLimiter>,
+        keyspace_read_limiter: Option<KeyspaceReadLimiter>,
+        poll_cpu_recorder: Option<Arc<CoprReadPoolPollCpuRecorder>>,
+    ) -> Result<MemoryTraceGuard<coppb::Response>> {
         let tracker_token = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
             &req_ctx.context,
             RequestType::CoprocessorDag,
@@ -3232,7 +3271,7 @@ mod tests {
             copr.remote_ctx.clone(),
             tracker_token,
             copr.resource_publisher.clone(),
-            None,
+            poll_cpu_recorder,
             fair_global_cpu_gate_active,
             read_limiter_override.or_else(|| copr.read_limiter.clone()),
             keyspace_read_limiter,
@@ -3272,6 +3311,7 @@ mod tests {
     struct UnaryFixture {
         handle_duration_millis: u64,
         yieldable: bool,
+        runtime_budget_installed: Option<Arc<AtomicBool>>,
         result: Option<Result<coppb::Response>>,
     }
 
@@ -3280,6 +3320,7 @@ mod tests {
             UnaryFixture {
                 handle_duration_millis: 0,
                 yieldable: false,
+                runtime_budget_installed: None,
                 result: Some(result),
             }
         }
@@ -3291,6 +3332,7 @@ mod tests {
             UnaryFixture {
                 handle_duration_millis,
                 yieldable: false,
+                runtime_budget_installed: None,
                 result: Some(result),
             }
         }
@@ -3302,6 +3344,19 @@ mod tests {
             UnaryFixture {
                 handle_duration_millis,
                 yieldable: true,
+                runtime_budget_installed: None,
+                result: Some(result),
+            }
+        }
+
+        pub fn new_with_runtime_budget_observer(
+            result: Result<coppb::Response>,
+            runtime_budget_installed: Arc<AtomicBool>,
+        ) -> UnaryFixture {
+            UnaryFixture {
+                handle_duration_millis: 0,
+                yieldable: false,
+                runtime_budget_installed: Some(runtime_budget_installed),
                 result: Some(result),
             }
         }
@@ -3322,6 +3377,17 @@ mod tests {
             }
 
             self.result.take().unwrap().map(|x| x.into())
+        }
+
+        fn set_copr_runtime_budget(
+            &mut self,
+            budget: Option<tidb_query_executors::interface::CoprRuntimeBudgetRef>,
+        ) -> bool {
+            let Some(runtime_budget_installed) = &self.runtime_budget_installed else {
+                return false;
+            };
+            runtime_budget_installed.store(budget.is_some(), Ordering::SeqCst);
+            true
         }
     }
 
@@ -6841,6 +6907,65 @@ mod tests {
         assert!(resp.get_other_error().is_empty());
         assert_eq!(manager.global_available(), 0);
         drop(guard);
+    }
+
+    #[test]
+    fn test_fair_global_cpu_gate_installs_dag_runtime_budget() {
+        let mut cpu_throttle_config = resource_control::CpuThrottleConfig::default();
+        cpu_throttle_config.enabled = true;
+        cpu_throttle_config.estimated_cpu_per_request_us = 1_000;
+        cpu_throttle_config.enable_runtime_token_management = true;
+        cpu_throttle_config.enable_burst = false;
+        cpu_throttle_config.refill_interval_ms = 10_000;
+
+        let (copr, engine) = build_endpoint_with_cpu_throttle(
+            cpu_throttle_config,
+            10_000,
+            std::collections::HashMap::new(),
+            CoprReadPoolConfig::default_for_test(),
+        );
+        let read_limiter = copr.read_limiter.clone().unwrap();
+        let manager = read_limiter
+            .get_cpu_throttle_manager()
+            .expect("cpu throttle manager should exist");
+        let request_deadline = StdInstant::now() + Duration::from_secs(2);
+        let token_handle = manager
+            .try_allocate_global_cpu(1, 1_000, request_deadline)
+            .unwrap();
+        let poll_cpu_recorder = Arc::new(CoprReadPoolPollCpuRecorder::new(
+            1,
+            0,
+            request_deadline,
+            false,
+            copr.resource_publisher.clone().unwrap(),
+        ));
+        poll_cpu_recorder.set_token_handle(Arc::new(token_handle));
+
+        let runtime_budget_installed = Arc::new(AtomicBool::new(false));
+        let runtime_budget_installed_clone = runtime_budget_installed.clone();
+        let req_ctx =
+            make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Normal, Duration::from_secs(2));
+        let handler = Box::new(move |_, _: &_| {
+            Ok(UnaryFixture::new_with_runtime_budget_observer(
+                Ok(coppb::Response::default()),
+                runtime_budget_installed_clone.clone(),
+            )
+            .into_boxed())
+        });
+        let resp = run_tracked_unary_request_with_fair_gate_and_recorder(
+            copr,
+            engine,
+            req_ctx,
+            handler,
+            true,
+            Some(read_limiter),
+            None,
+            Some(poll_cpu_recorder),
+        )
+        .unwrap();
+
+        assert!(resp.get_other_error().is_empty());
+        assert!(runtime_budget_installed.load(Ordering::SeqCst));
     }
 
     #[test]
