@@ -126,6 +126,16 @@
 ## Max running tasks of each worker, reject if exceeded.
 # max-tasks-per-worker = 2000
 
+[readpool.unified.keyspace-fairness]
+## Whether to enable keyspace fairness scheduling in the unified read pool.
+# enabled = false
+
+## Virtual time charged before polling a task.
+# slice-precharge-us = 0
+
+## Whether to use wall time instead of CPU time to calculate virtual time.
+# use-wall-time = false
+
 [readpool.storage]
 ## Whether to use the unified read pool to handle storage requests.
 # use-unified-pool = true
