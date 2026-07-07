@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize};
 
 use crate::{
+    compaction::CURRENT_COMPACTOR_VERSION,
     ia::util::IaConfig,
     table::{
         ChecksumType, blobtable::builder::BlobTableBuildOptions,
@@ -18,7 +19,7 @@ use crate::{
     },
 };
 
-pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = 3;
+pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = CURRENT_COMPACTOR_VERSION;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
 /// File-level reclaimable-entries ratio `(tombs + old_entries) / (entries +
