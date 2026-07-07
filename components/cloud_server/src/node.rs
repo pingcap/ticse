@@ -39,7 +39,10 @@ use tikv_util::{
     worker::{LazyWorker, Worker},
 };
 
-use super::{RaftKv, server::Result};
+use super::{
+    RaftKv,
+    server::{Error as ServerError, Result},
+};
 
 const MAX_CHECK_CLUSTER_BOOTSTRAPPED_RETRY_COUNT: u64 = 60;
 const CHECK_CLUSTER_BOOTSTRAPPED_RETRY_SECONDS: u64 = 3;
@@ -150,7 +153,6 @@ impl Node {
         let mut store_id = self.check_store(&engines)?;
         if store_id == INVALID_ID {
             store_id = self.alloc_id()?;
-            debug!("alloc store id"; "store_id" => store_id);
             store::bootstrap_store(&engines, self.cluster_id, store_id)?;
             fail_point!("node_after_bootstrap_store", |_| Err(box_err!(
                 "injected error: node_after_bootstrap_store"
@@ -197,8 +199,43 @@ impl Node {
         }
 
         // Put store only if the cluster is bootstrapped.
+        // Put store to PD. If PD reports "duplicated store address" (which
+        // happens when StoreIdent is lost after SIGKILL and a new store_id
+        // was allocated), recover the existing store_id from PD and retry.
         info!("put store to PD"; "store" => ?&self.store);
-        let status = self.pd_client.put_store(self.store.clone())?;
+        let status = match self.pd_client.put_store(self.store.clone()) {
+            Ok(s) => s,
+            Err(PdError::Other(ref msg))
+                if msg.to_string().contains("duplicated store address") =>
+            {
+                let addr = self.store.get_address().to_owned();
+                let recovered = self.pd_client.get_all_stores(true).ok().and_then(|stores| {
+                    stores
+                        .into_iter()
+                        .find(|s| s.get_address() == addr)
+                        .map(|s| s.get_id())
+                });
+                match recovered {
+                    Some(existing_id) => {
+                        warn!(
+                            "duplicated store address, recovering store_id from PD";
+                            "addr" => &addr, "old_id" => store_id, "recovered_id" => existing_id,
+                        );
+                        self.store.set_id(existing_id);
+                        engines.kv.set_engine_id(existing_id);
+                        engines.raft.set_engine_id(existing_id);
+                        self.pd_client.put_store(self.store.clone())?
+                    }
+                    None => {
+                        return Err(ServerError::Pd(PdError::Other(box_err!(
+                            "duplicated store address but could not find existing store in PD by address: {}",
+                            addr
+                        ))));
+                    }
+                }
+            }
+            Err(e) => return Err(ServerError::Pd(e)),
+        };
         self.load_all_stores(status);
 
         self.start_store(

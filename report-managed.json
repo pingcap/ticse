@@ -1,0 +1,32 @@
+{
+  "total": 5,
+  "passed": 5,
+  "failed": 0,
+  "details": [
+    {
+      "name": "counter_progress",
+      "pass": true,
+      "detail": "ops=100, value=100"
+    },
+    {
+      "name": "counter_progress",
+      "pass": true,
+      "detail": "ops=300, value=300"
+    },
+    {
+      "name": "counter_final",
+      "pass": true,
+      "detail": "total_ops=1991, final_value=1991"
+    },
+    {
+      "name": "workload_counter",
+      "pass": true,
+      "detail": "Completed successfully"
+    },
+    {
+      "name": "final_health",
+      "pass": true,
+      "detail": "Cluster healthy (all stores Up, all regions have leader, no split-brain)"
+    }
+  ]
+}

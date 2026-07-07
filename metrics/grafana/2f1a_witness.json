@@ -1,0 +1,292 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_TEST-CLUSTER",
+      "label": "test-cluster",
+      "description": "",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ],
+  "__requires": [
+    {
+      "type": "grafana",
+      "id": "grafana",
+      "name": "Grafana",
+      "version": "6.1.6"
+    },
+    {
+      "type": "panel",
+      "id": "graph",
+      "name": "Graph",
+      "version": ""
+    },
+    {
+      "type": "panel",
+      "id": "singlestat",
+      "name": "Singlestat",
+      "version": ""
+    },
+    {
+      "type": "datasource",
+      "id": "prometheus",
+      "name": "Prometheus",
+      "version": "1.0.0"
+    }
+  ],
+  "title": "2F1A / Witness",
+  "editable": true,
+  "tags": ["2f1a", "witness", "tikv", "cse"],
+  "schemaVersion": 22,
+  "version": 1,
+  "timezone": "browser",
+  "refresh": "10s",
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "title": "Witness Message Rate",
+      "type": "graph",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "expr": "rate(tikv_rfstore_witness_message_total[1m])",
+          "legendFormat": "{{instance}}",
+          "refId": "A"
+        }
+      ],
+      "description": "Rate of witness messages processed per second. Each ConfChange, vote, or heartbeat from witness peers shows here.",
+      "legend": { "show": true },
+      "yaxes": [
+        { "format": "ops", "label": "messages/s" },
+        { "format": "short" }
+      ]
+    },
+    {
+      "title": "Witness Storage Ops Failed",
+      "type": "graph",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "expr": "rate(tikv_rfstore_witness_storage_op_failed_total[1m])",
+          "legendFormat": "{{instance}}",
+          "refId": "A"
+        }
+      ],
+      "description": "Rate of witness storage operation failures. Spikes indicate witness peer facing IO/network issues.",
+      "legend": { "show": true },
+      "yaxes": [
+        { "format": "ops", "label": "failures/s" },
+        { "format": "short" }
+      ]
+    },
+    {
+      "title": "Witness Storage Op Latency (P99)",
+      "type": "graph",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(tikv_rfstore_witness_storage_op_latency_seconds_bucket[1m])) by (le, op))",
+          "legendFormat": "{{op}}",
+          "refId": "A"
+        }
+      ],
+      "description": "P99 latency of witness storage operations, broken down by operation type.",
+      "legend": { "show": true },
+      "yaxes": [
+        { "format": "s", "label": "latency" },
+        { "format": "short" }
+      ]
+    },
+    {
+      "title": "Witness Vote Latency (P99)",
+      "type": "graph",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, rate(tikv_rfstore_witness_vote_latency_seconds_bucket[1m]))",
+          "legendFormat": "P99 by {{instance}}",
+          "refId": "A"
+        }
+      ],
+      "description": "P99 latency of witness vote processing (includes etcd read/write).",
+      "legend": { "show": true },
+      "yaxes": [
+        { "format": "s", "label": "latency" },
+        { "format": "short" }
+      ]
+    },
+    {
+      "title": "Region Leader Count",
+      "type": "graph",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "targets": [
+        {
+          "expr": "sum(tikv_raftstore_region_count{type='leader'}) by (instance)",
+          "legendFormat": "{{instance}}",
+          "refId": "A"
+        }
+      ],
+      "description": "Number of region leaders per TiKV instance. Should be balanced across voter stores; witness stores have 0 leaders.",
+      "legend": { "show": true },
+      "yaxes": [
+        { "format": "short", "label": "leaders" },
+        { "format": "short" }
+      ]
+    },
+    {
+      "title": "Region Peer Count",
+      "type": "graph",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "targets": [
+        {
+          "expr": "sum(tikv_raftstore_region_count{type='region'}) by (instance)",
+          "legendFormat": "{{instance}}",
+          "refId": "A"
+        }
+      ],
+      "description": "Number of regions each store participates in. Witness stores should have same region count as voter stores.",
+      "legend": { "show": true },
+      "yaxes": [
+        { "format": "short", "label": "regions" },
+        { "format": "short" }
+      ]
+    },
+    {
+      "title": "Propose Wait Duration (P99)",
+      "type": "graph",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, rate(tikv_raftstore_request_wait_time_duration_seconds_bucket[1m]))",
+          "legendFormat": "P99 {{instance}}",
+          "refId": "A"
+        }
+      ],
+      "description": "P99 raft propose wait duration. Witness stores should see minimal propose wait (they don't propose entries).",
+      "legend": { "show": true },
+      "yaxes": [
+        { "format": "s", "label": "latency" },
+        { "format": "short" }
+      ]
+    },
+    {
+      "title": "Apply Duration (P99)",
+      "type": "graph",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, rate(tikv_raftstore_apply_log_duration_seconds_bucket{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "P99 {{instance}}",
+          "refId": "A"
+        }
+      ],
+      "description": "P99 raft apply log duration. Witness stores should have near-zero apply duration (they don't apply committed entries).",
+      "legend": { "show": true },
+      "yaxes": [
+        { "format": "s", "label": "latency" },
+        { "format": "short" }
+      ]
+    },
+    {
+      "title": "Store Up Count",
+      "type": "singlestat",
+      "gridPos": { "h": 3, "w": 4, "x": 0, "y": 32 },
+      "targets": [
+        {
+          "expr": "count(tikv_raftstore_store_info{type='up'} == 1)",
+          "legendFormat": "Up",
+          "refId": "A"
+        }
+      ],
+      "description": "Number of stores in Up state.",
+      "valueName": "current",
+      "format": "none",
+      "colors": ["#299c46", "#299c46", "#d44a3a"],
+      "colorBackground": true,
+      "sparkline": { "show": true }
+    },
+    {
+      "title": "KV Ops (QPS)",
+      "type": "graph",
+      "gridPos": { "h": 8, "w": 12, "x": 4, "y": 32 },
+      "targets": [
+        {
+          "expr": "sum(rate(tikv_grpc_msg_duration_seconds_count{k8s_cluster=\"$k8s_cluster\", tidb_cluster=\"$tidb_cluster\", instance=~\"$instance\"}[1m])) by (type)",
+          "legendFormat": "{{type}}",
+          "refId": "A"
+        }
+      ],
+      "description": "KV operation rate broken down by type (kv_get, kv_prewrite, kv_commit, etc.)",
+      "legend": { "show": true },
+      "yaxes": [
+        { "format": "ops", "label": "QPS" },
+        { "format": "short" }
+      ]
+    },
+    {
+      "title": "PD Heartbeat Regions",
+      "type": "graph",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 40 },
+      "targets": [
+        {
+          "expr": "rate(pd_cluster_region_heartbeat{type=\"report\"}[1m])",
+          "legendFormat": "heartbeat",
+          "refId": "A"
+        }
+      ],
+      "description": "Rate of region heartbeats received by PD. Each region heartbeats every ~10s.",
+      "legend": { "show": true },
+      "yaxes": [
+        { "format": "ops", "label": "hb/s" },
+        { "format": "short" }
+      ]
+    },
+    {
+      "title": "Placement Rule Status",
+      "type": "table",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 40 },
+      "targets": [
+        {
+          "expr": "pd_schedule_placement_status{rule_group=\"cse-rf-2f1a\"}",
+          "legendFormat": "{{status}}",
+          "refId": "A",
+          "format": "table"
+        }
+      ],
+      "description": "2F1A placement rule status from PD. Shows rule group, status, and count of stores matching the rule.",
+      "transform": "table",
+      "columns": []
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "instance",
+        "type": "query",
+        "datasource": "${DS_TEST-CLUSTER}",
+        "query": "label_values(tikv_raftstore_region_count, instance)",
+        "refresh": 1,
+        "includeAll": true,
+        "multi": true,
+        "allFormat": "glob",
+        "multiFormat": "glob"
+      }
+    ]
+  },
+  "annotations": {
+    "list": [
+      {
+        "name": "Nemesis Event",
+        "datasource": "${DS_TEST-CLUSTER}",
+        "iconColor": "rgba(255, 96, 96, 1)",
+        "enable": true,
+        "expr": "time()",
+        "showIn": 0
+      }
+    ]
+  }
+}
