@@ -404,7 +404,10 @@ impl RaftBatchSystem {
             last_raft_append_success_at_millis.clone(),
         )];
         if path_in_diff_mount_point(rfdb_dir_str, rf_wal_dir_str) {
-            fail_fast_targets.push(FailFastTarget::raft_data(rfdb_dir.unwrap().to_path_buf()));
+            fail_fast_targets.push(FailFastTarget::raft_data(
+                rfdb_dir.unwrap().to_path_buf(),
+                ctx.engines.raft.async_wal_sync_success_at_millis(),
+            ));
         }
         fail_fast_targets.extend(
             engines

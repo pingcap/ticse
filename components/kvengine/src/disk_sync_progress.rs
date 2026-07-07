@@ -68,11 +68,31 @@ impl Drop for LocalDiskSyncProgressRegistration {
 pub fn record_local_dir_sync_success(dir: &Path) {
     let now = monotonic_raw_now_millis();
     let registrations = registry().read().unwrap();
-    // Only same-dir local publish progress may veto kv fail-fast for this dir.
-    for entry in registrations.iter().filter(|entry| entry.dir == dir) {
+    // Map subdirectory publishes back to the most specific registered local
+    // dir, so progress under `<local_dir>/ia/...` only vetoes that local dir.
+    let mut best_match_len = None;
+    let mut best_matches = Vec::new();
+    for entry in registrations
+        .iter()
+        .filter(|entry| dir.starts_with(&entry.dir))
+    {
         if let Some(last_sync_success_at_millis) = entry.last_sync_success_at_millis.upgrade() {
-            last_sync_success_at_millis.fetch_max(now, Ordering::Relaxed);
+            let component_count = entry.dir.components().count();
+            match best_match_len {
+                Some(best_len) if component_count < best_len => {}
+                Some(best_len) if component_count == best_len => {
+                    best_matches.push(last_sync_success_at_millis);
+                }
+                _ => {
+                    best_match_len = Some(component_count);
+                    best_matches.clear();
+                    best_matches.push(last_sync_success_at_millis);
+                }
+            }
         }
+    }
+    for last_sync_success_at_millis in best_matches {
+        last_sync_success_at_millis.fetch_max(now, Ordering::Relaxed);
     }
 }
 
@@ -99,6 +119,30 @@ mod tests {
         );
         assert_eq!(
             reg2.last_sync_success_at_millis().load(Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[test]
+    fn test_record_local_dir_sync_success_uses_longest_registered_ancestor() {
+        let root = tempdir().unwrap();
+        let nested_dir = root.path().join("ia");
+        std::fs::create_dir(&nested_dir).unwrap();
+        let reg_root = LocalDiskSyncProgressRegistration::new(root.path().to_path_buf());
+        let reg_nested = LocalDiskSyncProgressRegistration::new(nested_dir.clone());
+
+        record_local_dir_sync_success(&nested_dir.join("meta"));
+
+        assert_eq!(
+            reg_root
+                .last_sync_success_at_millis()
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_ne!(
+            reg_nested
+                .last_sync_success_at_millis()
+                .load(Ordering::Relaxed),
             0
         );
     }

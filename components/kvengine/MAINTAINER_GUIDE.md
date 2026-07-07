@@ -1206,6 +1206,9 @@ Why:
 - Only local temp-file publish completions are allowed to feed that signal
   today, including `LocalFs::create` and temp-file publish flows used by
   prepare and IA helpers after `rename`.
+- Publish progress from subdirectories is attributed to the longest registered
+  local-dir ancestor, so IA paths under `<local_dir>/ia/...` still refresh the
+  correct local-dir signal without masking sibling local dirs.
 - The signal intentionally represents "same-dir kvengine local temp-file
   publish is still making forward progress", not "foreground WriteBatch apply
   succeeded".

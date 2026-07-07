@@ -1,7 +1,6 @@
 // Copyright 2026 PingCAP, Inc.
 
 use std::{
-    fs,
     fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
@@ -22,34 +21,6 @@ pub(crate) fn write_sync_once(path: &Path, payload: &[u8]) -> std::io::Result<Du
     file.write_all(payload)?;
     file.sync_all()?;
     Ok(start.saturating_elapsed())
-}
-
-/// Performs one blocking temp-file publish probe:
-/// `write + sync_data + rename`.
-pub(crate) fn publish_once(
-    path: &Path,
-    tmp_path: &Path,
-    payload: &[u8],
-) -> std::io::Result<Duration> {
-    let start = Instant::now();
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(tmp_path)?;
-    file.write_all(payload)?;
-    file.sync_data()?;
-    fs::rename(tmp_path, path)?;
-    Ok(start.saturating_elapsed())
-}
-
-fn publish_tmp_path(path: &Path) -> PathBuf {
-    let ext = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| format!("{ext}.publish_tmp"))
-        .unwrap_or_else(|| "publish_tmp".to_owned());
-    path.with_extension(ext)
 }
 
 #[derive(Debug)]
@@ -107,34 +78,12 @@ impl ProbeState {
 pub(crate) struct ProbeRunner {
     path: PathBuf,
     payload: &'static [u8],
-    mode: ProbeMode,
     state: Arc<Mutex<ProbeState>>,
-}
-
-#[derive(Clone, Debug)]
-enum ProbeMode {
-    // Used for raft targets whose forward-progress signal is `rfengine.persist`.
-    WriteSync,
-    // Used for kv targets so the synthetic probe matches the same temp-file
-    // publish boundary accepted by kv progress vetoes.
-    Publish { tmp_path: PathBuf },
 }
 
 impl ProbeRunner {
     pub(crate) fn new(path: PathBuf, payload: &'static [u8]) -> Self {
         Self {
-            path,
-            payload,
-            mode: ProbeMode::WriteSync,
-            state: Arc::new(Mutex::new(ProbeState::new())),
-        }
-    }
-
-    pub(crate) fn new_publish(path: PathBuf, payload: &'static [u8]) -> Self {
-        Self {
-            mode: ProbeMode::Publish {
-                tmp_path: publish_tmp_path(&path),
-            },
             path,
             payload,
             state: Arc::new(Mutex::new(ProbeState::new())),
@@ -146,17 +95,7 @@ impl ProbeRunner {
     }
 
     pub(crate) fn probe_once(&self) -> std::io::Result<Duration> {
-        match &self.mode {
-            ProbeMode::WriteSync => write_sync_once(self.path(), self.payload),
-            ProbeMode::Publish { tmp_path } => publish_once(self.path(), tmp_path, self.payload),
-        }
-    }
-
-    pub(crate) fn temp_path(&self) -> Option<&Path> {
-        match &self.mode {
-            ProbeMode::WriteSync => None,
-            ProbeMode::Publish { tmp_path } => Some(tmp_path),
-        }
+        write_sync_once(self.path(), self.payload)
     }
 
     pub(crate) fn try_start_probe(&self) -> bool {
@@ -201,17 +140,6 @@ mod tests {
         let duration = runner.probe_once().unwrap();
         assert!(duration > Duration::ZERO);
         assert!(runner.path().exists());
-    }
-
-    #[test]
-    fn test_probe_runner_publish_once() {
-        let dir = tempdir().unwrap();
-        let runner = ProbeRunner::new_publish(dir.path().join("probe.tmp"), b"payload");
-
-        let duration = runner.probe_once().unwrap();
-        assert!(duration > Duration::ZERO);
-        assert!(runner.path().exists());
-        assert!(!runner.temp_path().unwrap().exists());
     }
 
     #[test]

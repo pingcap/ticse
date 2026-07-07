@@ -1076,14 +1076,13 @@ Why drops are explicit.
 - rfstore also treats a stuck rfengine sync-WAL probe as a fatal zombie-store
   condition.
 - When kvengine local dirs live on mounts independent from rfengine, rfstore
-  also probes those kv dirs separately with a temp-file publish pattern, and
-  only accepts recent same-dir local publish progress as a veto.
+  also probes those kv dirs separately with a write+sync pattern, and only
+  accepts recent same-dir local publish progress as a veto.
 - Fail-fast target wiring is intentionally symmetric at the monitor boundary:
   each target carries a probe kind, probe dir, and an optional recent-progress
   veto timestamp. The timestamp source itself is still target-specific:
   raft WAL uses successful `rfengine.persist`, kv uses same-dir local
-  temp-file publish progress, and raft data has no independent veto signal
-  today.
+  temp-file publish progress, and raft data uses successful async WAL sync.
 - The repeated-failure timeout is measured from the last successful probe. If a
   target has never completed one, the timeout starts at monitor initialization
   so a disk that is already broken at startup still reaches fail-fast.

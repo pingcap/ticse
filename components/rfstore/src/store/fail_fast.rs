@@ -72,7 +72,7 @@ pub(crate) struct FailFastTarget {
     dir: PathBuf,
     // The monitor consumes one symmetric target shape, but the veto source remains
     // target-specific: raft WAL uses successful `rfengine.persist`, kv uses same-dir
-    // local temp-file publish progress, and raft data has no independent veto signal today.
+    // local temp-file publish progress, and raft data uses successful async WAL sync.
     last_progress_at_millis: Option<Arc<AtomicU64>>,
 }
 
@@ -88,12 +88,12 @@ impl FailFastTarget {
     }
 
     /// The secondary raft target used only when raft data lives on a different
-    /// mount. It has no separate veto signal today.
-    pub(crate) fn raft_data(dir: PathBuf) -> Self {
+    /// mount. Recent successful async WAL sync may veto fail-fast here.
+    pub(crate) fn raft_data(dir: PathBuf, last_progress_at_millis: Arc<AtomicU64>) -> Self {
         Self {
             kind: ProbeKind::RaftData,
             dir,
-            last_progress_at_millis: None,
+            last_progress_at_millis: Some(last_progress_at_millis),
         }
     }
 
@@ -124,17 +124,9 @@ impl ProbeTarget {
         } = target;
         Self {
             kind,
-            // Kv targets probe the same publish boundary accepted by their veto signal
-            // (`write + sync_data + rename`). Raft targets stay on the simpler
-            // write+sync probe because their veto signal is successful `rfengine.persist`.
-            probe: match kind {
-                ProbeKind::Kv => {
-                    ProbeRunner::new_publish(dir.join(kind.probe_filename()), PROBE_PAYLOAD)
-                }
-                ProbeKind::RaftWal | ProbeKind::RaftData => {
-                    ProbeRunner::new(dir.join(kind.probe_filename()), PROBE_PAYLOAD)
-                }
-            },
+            // All targets use a simple write+sync probe. Target-specific forward
+            // progress signals can still veto probe-only failures.
+            probe: ProbeRunner::new(dir.join(kind.probe_filename()), PROBE_PAYLOAD),
             last_progress_at_millis,
         }
     }
@@ -221,9 +213,7 @@ fn spawn_probe_thread(
 fn should_fail_fast(target: &ProbeTarget, timeout: Duration) -> bool {
     let current_probe_elapsed = target.probe.current_probe_elapsed();
     let stuck_log_threshold = timeout / 2;
-    if let Some(elapsed) = current_probe_elapsed
-        && elapsed >= stuck_log_threshold
-    {
+    if let Some(elapsed) = current_probe_elapsed.filter(|elapsed| *elapsed >= stuck_log_threshold) {
         CRITICAL_ERROR
             .with_label_values(&[target.kind.stuck_critical_error_kind()])
             .inc();
@@ -340,26 +330,23 @@ impl FailFastMonitor {
         let Some(probe_thread_handle) = self.probe_thread_handle.lock().unwrap().take() else {
             return;
         };
-        if exit_rx.recv_timeout(PROBE_THREAD_STOP_TIMEOUT).is_ok()
-            && let Err(e) = probe_thread_handle.join()
-        {
-            warn!("fail-fast probe thread panicked during shutdown"; "err" => ?e);
+        if exit_rx.recv_timeout(PROBE_THREAD_STOP_TIMEOUT).is_ok() {
+            if let Err(e) = probe_thread_handle.join() {
+                warn!("fail-fast probe thread panicked during shutdown"; "err" => ?e);
+            }
         }
     }
 
     fn cleanup_probe_files(&self) {
         for target in &self.targets {
-            for path in [Some(target.probe.path()), target.probe.temp_path()] {
-                let Some(path) = path else {
-                    continue;
-                };
-                if let Err(e) = fs::remove_file(path)
-                    && e.kind() != std::io::ErrorKind::NotFound
-                {
+            match fs::remove_file(target.probe.path()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
                     warn!(
                         "failed to remove fail-fast probe file";
                         "err" => ?e,
-                        "path" => %path.display(),
+                        "path" => %target.probe.path().display(),
                     );
                 }
             }
@@ -411,7 +398,7 @@ mod tests {
             ProbeKind::RaftData => FailFastTarget {
                 kind,
                 dir,
-                last_progress_at_millis: None,
+                last_progress_at_millis,
             },
             ProbeKind::Kv => FailFastTarget {
                 kind,
@@ -484,5 +471,23 @@ mod tests {
             Ordering::Relaxed,
         );
         assert!(should_fail_fast(&target, timeout));
+    }
+
+    #[test]
+    fn test_raft_data_respects_async_wal_progress_veto() {
+        let dir = tempdir().unwrap();
+        let progress = Arc::new(AtomicU64::new(0));
+        let target = new_target(
+            ProbeKind::RaftData,
+            dir.path().to_path_buf(),
+            Some(progress.clone()),
+        );
+        let timeout = Duration::from_millis(10);
+
+        assert!(target.probe.try_start_probe());
+        std::thread::sleep(timeout + Duration::from_millis(5));
+        progress.store(monotonic_raw_now_millis(), Ordering::Relaxed);
+
+        assert!(!should_fail_fast(&target, timeout));
     }
 }

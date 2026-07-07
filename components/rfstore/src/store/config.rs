@@ -727,14 +727,13 @@ impl Default for Config {
 
 impl Config {
     pub(crate) fn validate_disk_hang_timeout(timeout: Option<ReadableDuration>) -> Result<()> {
-        if let Some(timeout) = timeout
-            && !timeout.is_zero()
-            && timeout < DISK_HANG_TIMEOUT_MIN
-        {
-            return Err(box_err!(
-                "raftstore.disk-hang-timeout must be at least {} ms",
-                DISK_HANG_TIMEOUT_MIN.as_millis()
-            ));
+        if let Some(timeout) = timeout {
+            if !timeout.is_zero() && timeout < DISK_HANG_TIMEOUT_MIN {
+                return Err(box_err!(
+                    "raftstore.disk-hang-timeout must be at least {} ms",
+                    DISK_HANG_TIMEOUT_MIN.as_millis()
+                ));
+            }
         }
         Ok(())
     }
