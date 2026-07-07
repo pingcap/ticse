@@ -61,6 +61,7 @@ REP_LOG_LEVEL="info"
 REP_LAZY_LOAD_SHARDS_RATIO=0.5
 REP_CDC_NEWARCH=0
 CDC_KEYSPACE_COUNT=2
+CDC_BACKGROUND_SYNC_DIFF_INSPECT=1
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -182,6 +183,9 @@ while [ $# -gt 0 ]; do
         CDC_KEYSPACE_COUNT="$2"
         shift
         ;;
+    --cdc-no-background-sync-diff-inspect)
+        CDC_BACKGROUND_SYNC_DIFF_INSPECT=0
+        ;;
     --serverless)
         FOR_SERVERLESS="$2"
         shift
@@ -240,6 +244,7 @@ export REP_LOG_LEVEL
 export REP_LAZY_LOAD_SHARDS_RATIO
 export REP_CDC_NEWARCH
 export CDC_KEYSPACE_COUNT
+export CDC_BACKGROUND_SYNC_DIFF_INSPECT
 
 mkdir -p "$LOG_PATH"/logs "$LOG_PATH"/error-logs
 for i in $(seq -w 1 100000); do

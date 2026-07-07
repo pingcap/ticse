@@ -485,6 +485,7 @@ impl CdcCli {
         start_ts: u64,
         filter_rules: &[String],
         sync_point_interval: Duration,
+        enable_sync_point: bool,
     ) {
         let url = self.changefeed_list_url();
         let params = ChangefeedParams {
@@ -492,7 +493,7 @@ impl CdcCli {
             sink_uri: mysql_sink_uri(downstream),
             start_ts: Some(start_ts),
             replica_config: ChangefeedReplicaConfig {
-                enable_sync_point: true,
+                enable_sync_point,
                 sync_point_interval: format!("{}s", sync_point_interval.as_secs()),
                 ignore_ineligible_table: Some(true),
                 filter: Some(ChangefeedFilter {

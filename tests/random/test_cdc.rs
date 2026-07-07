@@ -16,7 +16,7 @@ use test_cloud_server::{
     },
     keyspace::KeyspaceManager,
     oss::prepare_dfs,
-    sync_diff_inspector::SyncDiffer,
+    sync_diff_inspector::{SyncDiffer, compare_once},
     ticdc::{CDC_BIN_ENV_KEY, CdcServerConfig, validate_cdc_binary},
     tidb::{ConnParams, TidbCluster},
     tpc::Tpc,
@@ -123,7 +123,8 @@ fn test_random_cdc() {
 
     let client = cluster.new_client();
     let downstream_conn = cdc_chaos.downstream_conn_params();
-    let mut sync_differs = Vec::with_capacity(cases.len());
+    let background_sync_diff = switches.cdc_background_sync_diff_inspect;
+    let mut sync_differs = Vec::with_capacity(if background_sync_diff { cases.len() } else { 0 });
     for case in &cases {
         // Create each keyspace changefeed and prepare its TPCC and sync-diff inputs.
         let start_ts = client.get_ts().into_inner();
@@ -136,20 +137,23 @@ fn test_random_cdc() {
                     start_ts,
                     &case.filter_rules,
                     case.sync_point_interval,
+                    background_sync_diff,
                 )
                 .await;
             cdc_cli.wait_changefeed_normal(&case.changefeed_id).await;
         });
         runtime.block_on(prepare_tpcc_for_keyspace(&keyspace_manager, &tpc_bin, case));
-        sync_differs.push(SyncDiffer::new(
-            case.sync_diff_dir.clone(),
-            case.upstream_conn.clone(),
-            downstream_conn.clone(),
-            case.filter_rules.clone(),
-            Some(case.syncpoint_changefeed()),
-            case.sync_point_interval,
-            switches.rep_log_level.clone(),
-        ));
+        if background_sync_diff {
+            sync_differs.push(SyncDiffer::new(
+                case.sync_diff_dir.clone(),
+                case.upstream_conn.clone(),
+                downstream_conn.clone(),
+                case.filter_rules.clone(),
+                Some(case.syncpoint_changefeed()),
+                case.sync_point_interval,
+                switches.rep_log_level.clone(),
+            ));
+        }
     }
     let changefeeds = cases
         .iter()
@@ -176,12 +180,15 @@ fn test_random_cdc() {
         })
         .collect::<Vec<_>>();
 
-    // Wait until sync-diff can read syncpoint metadata before injecting chaos.
-    runtime.block_on(async {
-        for sync_differ in &sync_differs {
-            sync_differ.wait_ready().await;
-        }
-    });
+    // Wait until background sync-diff can read syncpoint metadata before injecting
+    // chaos.
+    if background_sync_diff {
+        runtime.block_on(async {
+            for sync_differ in &sync_differs {
+                sync_differ.wait_ready().await;
+            }
+        });
+    }
 
     {
         let cluster_cell = RefCell::new(&mut cluster);
@@ -227,32 +234,71 @@ fn test_random_cdc() {
         runtime.block_on(check_tpcc_for_keyspace(&keyspace_manager, &tpc_bin, case));
     }
 
-    // Verify final downstream consistency with syncpoint-based sync-diff. A raw
-    // TSO is not enough here: TiCDC can only emit syncpoints for checkpoints it
-    // actually advances to, so create a small replicated marker after taking the
-    // verification boundary.
+    // Verify final downstream consistency. Background mode uses syncpoint-based
+    // sync-diff; final-only mode first waits until the replicated marker is
+    // visible downstream and then runs one snapshotless sync-diff per keyspace.
     let verify_ts = client.get_ts().into_inner();
     runtime.block_on(async {
         for case in &cases {
             write_final_verify_marker(case, verify_ts).await;
         }
     });
-    for (case, sync_differ) in cases.iter().zip(sync_differs.iter()) {
-        info!("wait sync-diff final consistency"; "keyspace_id" => case.keyspace_id, "verify_ts" => verify_ts);
-        sync_differ.must_wait_sync_to(
-            verify_ts,
-            WAIT_SYNC_TIMEOUT,
-            NO_PROGRESS_TIMEOUT,
-            case.sync_point_interval,
-        );
+    if background_sync_diff {
+        for (case, sync_differ) in cases.iter().zip(sync_differs.iter()) {
+            info!("wait sync-diff final consistency"; "keyspace_id" => case.keyspace_id, "verify_ts" => verify_ts);
+            sync_differ.must_wait_sync_to(
+                verify_ts,
+                WAIT_SYNC_TIMEOUT,
+                NO_PROGRESS_TIMEOUT,
+                case.sync_point_interval,
+            );
+        }
+    } else {
+        for case in &cases {
+            info!(
+                "run final-only CDC sync-diff";
+                "keyspace_id" => case.keyspace_id,
+                "changefeed_id" => &case.changefeed_id,
+                "filter_rules" => ?case.filter_rules,
+                "sync_diff_dir" => %case.sync_diff_dir.display(),
+                "verify_ts" => verify_ts,
+            );
+            runtime.block_on(wait_final_verify_marker_replicated(
+                case,
+                &downstream_conn,
+                verify_ts,
+                WAIT_SYNC_TIMEOUT,
+            ));
+            let summary = compare_once(
+                case.sync_diff_dir.clone(),
+                case.upstream_conn.clone(),
+                downstream_conn.clone(),
+                case.filter_rules.clone(),
+                switches.rep_log_level.clone(),
+            )
+            .unwrap_or_else(|e| {
+                panic!(
+                    "final-only sync-diff failed for keyspace {}: {e:#}",
+                    case.keyspace_id
+                )
+            });
+            info!("final-only CDC sync-diff result"; "keyspace_id" => case.keyspace_id, "summary" => ?summary);
+            assert!(
+                summary.success,
+                "final-only sync-diff found differences for keyspace {}: {:?}",
+                case.keyspace_id, summary,
+            );
+        }
     }
 
     // Stop sync-diff workers and remove all CDC changefeeds.
-    runtime.block_on(async {
-        for sync_differ in &sync_differs {
-            sync_differ.stop().await;
-        }
-    });
+    if background_sync_diff {
+        runtime.block_on(async {
+            for sync_differ in &sync_differs {
+                sync_differ.stop().await;
+            }
+        });
+    }
     for case in &cases {
         let cdc_cli = cdc_chaos.cdc_cli(case.keyspace_name.clone());
         runtime.block_on(async {
@@ -417,6 +463,78 @@ async fn write_final_verify_marker(case: &CdcKeyspaceCase, verify_ts: u64) {
         .execute(&pool)
         .await
         .unwrap();
+}
+
+async fn wait_final_verify_marker_replicated(
+    case: &CdcKeyspaceCase,
+    downstream: &ConnParams,
+    verify_ts: u64,
+    wait_timeout: Duration,
+) {
+    let mut opts = sqlx::mysql::MySqlConnectOptions::new()
+        .host(&downstream.host)
+        .port(downstream.port)
+        .username(&downstream.user)
+        .database("information_schema");
+    if !downstream.password.is_empty() {
+        opts = opts.password(&downstream.password);
+    }
+    let opts = opts.log_statements(log::LevelFilter::Info);
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let table = format!("`{}`.`cdc_final_verify_marker`", case.tpcc_database);
+    let query = format!("SELECT verify_ts FROM {table} WHERE id = 1");
+    let start = Instant::now_coarse();
+
+    loop {
+        if start.saturating_elapsed() > wait_timeout {
+            panic!(
+                "wait final CDC marker timeout for keyspace {} table {}: expected {}",
+                case.keyspace_id, table, verify_ts,
+            );
+        }
+        match sqlx::query_scalar::<_, u64>(crate::sql_util::audited_sql(&query))
+            .fetch_optional(&pool)
+            .await
+        {
+            Ok(Some(observed)) => {
+                assert_eq!(
+                    observed, verify_ts,
+                    "final CDC marker mismatch for keyspace {} table {}",
+                    case.keyspace_id, table,
+                );
+                info!(
+                    "final CDC marker replicated";
+                    "keyspace_id" => case.keyspace_id,
+                    "table" => &table,
+                    "verify_ts" => verify_ts,
+                    "elapsed" => ?start.saturating_elapsed(),
+                );
+                return;
+            }
+            Ok(None) => {
+                info!(
+                    "wait final CDC marker replicated";
+                    "keyspace_id" => case.keyspace_id,
+                    "table" => &table,
+                    "expected_verify_ts" => verify_ts,
+                );
+            }
+            Err(e) => {
+                info!(
+                    "query final CDC marker failed, retrying";
+                    "keyspace_id" => case.keyspace_id,
+                    "table" => &table,
+                    "expected_verify_ts" => verify_ts,
+                    "err" => ?e,
+                );
+            }
+        }
+        tokio::time::sleep(case.sync_point_interval).await;
+    }
 }
 
 fn spawn_tpcc_for_keyspace(

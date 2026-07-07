@@ -46,6 +46,7 @@ show_help() {
 	print_help_option "--serverless <0/1>" "Set FOR_SERVERLESS for random tests (default: 1)"
 	print_help_option "--test-duration 600" "Set the duration of test in seconds"
 	print_help_option "--cdc-keyspace-count <N>" "Set CDC keyspace count (default: 2)"
+	print_help_option "--cdc-no-background-sync-diff-inspect" "Disable background CDC sync-diff and run final-only inspection"
 }
 
 PWD=$(pwd)
@@ -204,6 +205,9 @@ while [[ $# -gt 0 ]]; do
 	--cdc-keyspace-count)
 		RUN_ARGS+=("--cdc-keyspace-count" "$2")
 		shift
+		;;
+	--cdc-no-background-sync-diff-inspect)
+		RUN_ARGS+=("--cdc-no-background-sync-diff-inspect")
 		;;
 	--help)
 		show_help

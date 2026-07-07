@@ -1152,6 +1152,7 @@ pub(crate) struct Switches {
     pub rep_lazy_load_shards: bool,
     pub rep_cdc_newarch: bool,
     pub cdc_keyspace_count: usize,
+    pub cdc_background_sync_diff_inspect: bool,
 }
 
 impl Switches {
@@ -1199,6 +1200,7 @@ impl Switches {
             rng.gen_bool(env_param("REP_LAZY_LOAD_SHARDS_RATIO", 0.5f64).clamp(0.0, 1.0));
         let rep_cdc_newarch = env_switch_opt("REP_CDC_NEWARCH", 0);
         let cdc_keyspace_count = env_param("CDC_KEYSPACE_COUNT", 2);
+        let cdc_background_sync_diff_inspect = env_switch("CDC_BACKGROUND_SYNC_DIFF_INSPECT");
 
         Self {
             for_serverless,
@@ -1234,6 +1236,7 @@ impl Switches {
             rep_lazy_load_shards,
             rep_cdc_newarch,
             cdc_keyspace_count,
+            cdc_background_sync_diff_inspect,
         }
     }
 }

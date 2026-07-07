@@ -63,22 +63,15 @@ impl SyncDiffInspector {
             syncpoint_changefeed,
             log_level,
         } = opts;
-        let config = Config {
-            check_thread_count: 4,
-            export_fix_sql: true,
-            check_struct_only: false,
+        let config = new_config(
+            &work_dir,
+            upstream,
+            downstream,
+            tables,
+            use_snapshot,
             skip_non_existing_table,
-            task: Task {
-                output_dir: work_dir.join(OUTPUT_DIR).to_string_lossy().to_string(),
-                target_check_tables: tables,
-                syncpoint_changefeed: syncpoint_changefeed.clone(),
-                ..Default::default()
-            },
-            data_sources: DataSources {
-                upstream: DbConfig::new(upstream, use_snapshot),
-                downstream: DbConfig::new(downstream, use_snapshot),
-            },
-        };
+            syncpoint_changefeed.clone(),
+        );
         let toml = toml::to_string(&config).unwrap();
         let config_file = work_dir.join(DIFF_CONFIG_FILE);
         fs::write(config_file, toml).unwrap();
@@ -129,6 +122,51 @@ impl SyncDiffInspector {
             .with_context(|| format!("parse {}", summary_file.display()))?;
 
         Ok(summary)
+    }
+}
+
+/// Runs sync_diff_inspector once without background workers or syncpoint
+/// snapshots.
+pub fn compare_once(
+    dir: PathBuf,
+    upstream: ConnParams,
+    downstream: ConnParams,
+    filter_rules: Vec<String>,
+    log_level: String,
+) -> Result<CompareSummary> {
+    let opts = SyncDiffInspectorOptions {
+        use_snapshot: false,
+        skip_non_existing_table: false,
+        syncpoint_changefeed: None,
+        log_level,
+    };
+    SyncDiffInspector::new(dir, upstream, downstream, filter_rules, opts).compare()
+}
+
+fn new_config(
+    work_dir: &std::path::Path,
+    upstream: ConnParams,
+    downstream: ConnParams,
+    tables: Vec<String>,
+    use_snapshot: bool,
+    skip_non_existing_table: bool,
+    syncpoint_changefeed: Option<String>,
+) -> Config {
+    Config {
+        check_thread_count: 4,
+        export_fix_sql: true,
+        check_struct_only: false,
+        skip_non_existing_table,
+        task: Task {
+            output_dir: work_dir.join(OUTPUT_DIR).to_string_lossy().to_string(),
+            target_check_tables: tables,
+            syncpoint_changefeed,
+            ..Default::default()
+        },
+        data_sources: DataSources {
+            upstream: DbConfig::new(upstream, use_snapshot),
+            downstream: DbConfig::new(downstream, use_snapshot),
+        },
     }
 }
 
@@ -209,7 +247,8 @@ struct DbConfig {
     port: u16,
     user: String,
     password: String,
-    snapshot: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot: Option<String>,
 }
 
 impl DbConfig {
@@ -219,11 +258,7 @@ impl DbConfig {
             port: params.port,
             user: params.user,
             password: params.password,
-            snapshot: if use_snapshot {
-                "auto".to_string()
-            } else {
-                "".to_string()
-            },
+            snapshot: use_snapshot.then(|| "auto".to_string()),
         }
     }
 }
@@ -686,6 +721,38 @@ fn syncpoint_ready_query(syncpoint_changefeed: Option<&str>) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_snapshotless_config_omits_snapshot_and_syncpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = ConnParams {
+            host: "127.0.0.1".to_string(),
+            port: 4000,
+            user: "root".to_string(),
+            password: "".to_string(),
+        };
+        let downstream = ConnParams {
+            host: "127.0.0.1".to_string(),
+            port: 5000,
+            user: "root".to_string(),
+            password: "".to_string(),
+        };
+        let config = new_config(
+            dir.path(),
+            upstream,
+            downstream,
+            vec!["`tpcc_ks1`.*".to_string()],
+            false,
+            false,
+            None,
+        );
+        let toml = toml::to_string(&config).unwrap();
+
+        assert!(toml.contains("skip-non-existing-table = false"));
+        assert!(toml.contains(r#"target-check-tables = ["`tpcc_ks1`.*"]"#));
+        assert!(!toml.contains("snapshot"));
+        assert!(!toml.contains("syncpoint-changefeed"));
+    }
 
     #[test]
     fn test_parse_compare_summary() {
