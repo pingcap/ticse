@@ -186,6 +186,10 @@ pub struct VectorIndexInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FullTextIndexInfo {
     pub parser_type: String,
+    pub min_gram: Option<u64>,
+    pub max_gram: Option<u64>,
+    pub granularity: Option<String>,
+    pub case_insensitive: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

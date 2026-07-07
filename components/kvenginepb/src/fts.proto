@@ -19,8 +19,21 @@ message FullTextIndexDef {
   int64 index_id = 1;
   int64 col_id = 2;
   repeated int64 col_ids = 3;
+  string index_name = 4;
 
   string parser_type = 10;
+  oneof min_gram_present {
+    uint64 min_gram = 11;
+  }
+  oneof max_gram_present {
+    uint64 max_gram = 12;
+  }
+  oneof granularity_present {
+    string granularity = 13;
+  }
+  oneof case_insensitive_present {
+    bool case_insensitive = 14;
+  }
 }
 
 // ----------------- PackedFile -----------------

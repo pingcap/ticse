@@ -40,7 +40,7 @@ use rfstore::store::PdIdAllocator;
 use schema::{
     DEFAULT_SCAN_BATCH_SIZE, SchemaSyncResult,
     schema::{
-        ColumnInfo, IndexInfo, StorageClassSpec, TableInfo, VectorIndexInfo,
+        ColumnInfo, FullTextIndexInfo, IndexInfo, StorageClassSpec, TableInfo, VectorIndexInfo,
         convert_column_infos_to_tipb,
     },
 };
@@ -77,6 +77,11 @@ const TIKV_STORE_LABEL_TIER_KEY: &str = "serverless.tidbcloud.com/tier";
 const DEFAULT_SCHEMA_FILE_HISTORY_VERSIONS: usize = 3;
 // GC interval for schema files (once per day)
 const SCHEMA_FILE_GC_INTERVAL: ReadableDuration = ReadableDuration::hours(24);
+const FULLTEXT_NGRAM_PARSER_TYPE: &str = "NGRAM_V1";
+const FULLTEXT_NGRAM_MIN_GRAM_LIMIT: u64 = 2;
+const FULLTEXT_NGRAM_MAX_GRAM_LIMIT: u64 = 128;
+const FULLTEXT_NGRAM_GRANULARITY_WORD: &str = "WORD";
+const FULLTEXT_NGRAM_GRANULARITY_CHAR: &str = "CHAR";
 
 struct SyncedSchemaChanges {
     schema_version: i64,
@@ -1552,7 +1557,7 @@ fn table_info_to_schema(ti: &TableInfo) -> Result<Schema> {
             new_int_handle_column_info()
         };
         let vector_indexes = parse_vector_indexes(ti_cols, ti.index_info.as_ref());
-        let fulltext_indexes = parse_fulltext_indexes(ti_cols, ti.index_info.as_ref());
+        let fulltext_indexes = parse_fulltext_indexes(ti_cols, ti.index_info.as_ref())?;
 
         builder.columns(
             handle_column,
@@ -1780,31 +1785,155 @@ fn parse_vector_indexes(
 fn parse_fulltext_indexes(
     ti_cols: &[ColumnInfo],
     idx_infos: Option<&Vec<IndexInfo>>,
-) -> Vec<kvenginepb::fts::FullTextIndexDef> {
+) -> Result<Vec<kvenginepb::fts::FullTextIndexDef>> {
     let mut idxes = vec![];
     if let Some(idx_infos) = idx_infos {
         for idx_info in idx_infos {
             if let Some(fts_info) = &idx_info.full_text_index {
                 if idx_info.idx_cols.is_empty() {
-                    continue;
+                    return Err(SchemaError(format!(
+                        "fulltext index id={}, name={} must specify a column",
+                        idx_info.id, idx_info.idx_name.o
+                    )));
                 }
-                let mut col_ids: Vec<i64> = idx_info
-                    .idx_cols
-                    .iter()
-                    .map(|idx_col| ti_cols[idx_col.offset as usize].id)
-                    .collect();
+                let ngram_metadata = normalize_fulltext_metadata(idx_info, fts_info)?;
+                let mut col_ids = Vec::with_capacity(idx_info.idx_cols.len());
+                for idx_col in &idx_info.idx_cols {
+                    if idx_col.offset < 0 {
+                        return Err(SchemaError(format!(
+                            "fulltext index id={}, name={} has invalid column offset {}",
+                            idx_info.id, idx_info.idx_name.o, idx_col.offset
+                        )));
+                    }
+                    let column_offset = idx_col.offset as usize;
+                    let col_id = ti_cols
+                        .get(column_offset)
+                        .ok_or_else(|| {
+                            SchemaError(format!(
+                                "fulltext index id={}, name={} column offset {} is out of range, columns={}",
+                                idx_info.id,
+                                idx_info.idx_name.o,
+                                idx_col.offset,
+                                ti_cols.len()
+                            ))
+                        })?
+                        .id;
+                    col_ids.push(col_id);
+                }
                 col_ids.sort_unstable();
-                idxes.push(kvenginepb::fts::FullTextIndexDef {
+                let col_id = col_ids[0];
+                let mut index_def = kvenginepb::fts::FullTextIndexDef {
                     index_id: idx_info.id,
-                    col_id: col_ids[0],
+                    col_id,
                     col_ids,
+                    index_name: idx_info.idx_name.o.clone(),
                     parser_type: fts_info.parser_type.clone(),
                     ..Default::default()
-                });
+                };
+                if let Some(metadata) = ngram_metadata {
+                    index_def.set_min_gram(metadata.min_gram);
+                    index_def.set_max_gram(metadata.max_gram);
+                    index_def.set_granularity(metadata.granularity.clone());
+                    index_def.set_case_insensitive(metadata.case_insensitive);
+                    info!(
+                        "parsed fulltext ngram index metadata";
+                        "index_id" => idx_info.id,
+                        "index_name" => %idx_info.idx_name.o,
+                        "col_id" => col_id,
+                        "parser_type" => %fts_info.parser_type,
+                        "min_gram" => metadata.min_gram,
+                        "max_gram" => metadata.max_gram,
+                        "granularity" => %metadata.granularity,
+                        "case_insensitive" => metadata.case_insensitive,
+                    );
+                }
+                idxes.push(index_def);
             }
         }
     }
-    idxes
+    Ok(idxes)
+}
+
+struct FullTextNgramMetadata {
+    min_gram: u64,
+    max_gram: u64,
+    granularity: String,
+    case_insensitive: bool,
+}
+
+fn normalize_fulltext_metadata(
+    idx_info: &IndexInfo,
+    fts_info: &FullTextIndexInfo,
+) -> Result<Option<FullTextNgramMetadata>> {
+    let min_gram = fts_info.min_gram;
+    let max_gram = fts_info.max_gram;
+    let granularity = fts_info.granularity.as_deref();
+    let case_insensitive = fts_info.case_insensitive;
+    let index_desc = format!(
+        "fulltext index id={}, name={}, parser_type={}",
+        idx_info.id, idx_info.idx_name.o, fts_info.parser_type
+    );
+
+    if fts_info.parser_type != FULLTEXT_NGRAM_PARSER_TYPE {
+        if min_gram.is_some()
+            || max_gram.is_some()
+            || granularity.is_some()
+            || case_insensitive.is_some()
+        {
+            return Err(SchemaError(format!(
+                "{index_desc} must not set ngram parameters: min_gram={min_gram:?}, max_gram={max_gram:?}, granularity={granularity:?}, case_insensitive={case_insensitive:?}"
+            )));
+        }
+        return Ok(None);
+    }
+
+    let (min_gram, max_gram) = match (min_gram, max_gram) {
+        (Some(min_gram), Some(max_gram)) => (min_gram, max_gram),
+        _ => {
+            return Err(SchemaError(format!(
+                "{index_desc} must set both min_gram and max_gram: min_gram={min_gram:?}, max_gram={max_gram:?}"
+            )));
+        }
+    };
+
+    if min_gram < FULLTEXT_NGRAM_MIN_GRAM_LIMIT {
+        return Err(SchemaError(format!(
+            "{index_desc} has invalid min_gram={min_gram}; min_gram must be at least {FULLTEXT_NGRAM_MIN_GRAM_LIMIT}"
+        )));
+    }
+    if min_gram > max_gram {
+        return Err(SchemaError(format!(
+            "{index_desc} has invalid gram range: min_gram={min_gram}, max_gram={max_gram}; min_gram must be <= max_gram"
+        )));
+    }
+    if max_gram > FULLTEXT_NGRAM_MAX_GRAM_LIMIT {
+        return Err(SchemaError(format!(
+            "{index_desc} has invalid max_gram={max_gram}; max_gram must be <= {FULLTEXT_NGRAM_MAX_GRAM_LIMIT}"
+        )));
+    }
+
+    let granularity = match granularity {
+        None => FULLTEXT_NGRAM_GRANULARITY_WORD.to_string(),
+        Some(value) if value.eq_ignore_ascii_case(FULLTEXT_NGRAM_GRANULARITY_WORD) => {
+            FULLTEXT_NGRAM_GRANULARITY_WORD.to_string()
+        }
+        Some(value) if value.eq_ignore_ascii_case(FULLTEXT_NGRAM_GRANULARITY_CHAR) => {
+            FULLTEXT_NGRAM_GRANULARITY_CHAR.to_string()
+        }
+        Some(value) => {
+            return Err(SchemaError(format!(
+                "{index_desc} has invalid granularity={value}; granularity must be WORD or CHAR"
+            )));
+        }
+    };
+    let case_insensitive = case_insensitive.unwrap_or(true);
+
+    Ok(Some(FullTextNgramMetadata {
+        min_gram,
+        max_gram,
+        granularity,
+        case_insensitive,
+    }))
 }
 
 fn new_vec_idx_def(info: &VectorIndexInfo, index_id: i64, col_id: i64) -> VectorIndexDef {
@@ -2096,7 +2225,8 @@ mod tests {
         },
     };
     use schema::schema::{
-        ColumnInfo, FieldType, STATE_PUBLIC, StorageClassSpec, TableInfo, TiFlashReplica,
+        CiStr, ColumnInfo, FieldType, FullTextIndexInfo, IndexInfo, STATE_PUBLIC, StorageClassSpec,
+        TableInfo, TiFlashReplica,
     };
     use tikv_util::info;
 
@@ -2153,6 +2283,47 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    fn fulltext_index_info() -> IndexInfo {
+        IndexInfo {
+            id: 1,
+            idx_name: CiStr {
+                o: "idx_title".to_string(),
+                l: "idx_title".to_string(),
+            },
+            tbl_name: CiStr::default(),
+            idx_cols: vec![],
+            state: STATE_PUBLIC,
+            is_unique: false,
+            is_primary: false,
+            is_invisible: false,
+            is_global: false,
+            mv_index: Some(false),
+            vector_index: None,
+            full_text_index: None,
+        }
+    }
+
+    #[test]
+    fn test_normalize_fulltext_ngram_metadata_preserves_case_sensitive() {
+        let idx_info = fulltext_index_info();
+        let fts_info = FullTextIndexInfo {
+            parser_type: FULLTEXT_NGRAM_PARSER_TYPE.to_string(),
+            min_gram: Some(2),
+            max_gram: Some(2),
+            granularity: Some(FULLTEXT_NGRAM_GRANULARITY_WORD.to_string()),
+            case_insensitive: Some(false),
+        };
+
+        let metadata = normalize_fulltext_metadata(&idx_info, &fts_info)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(metadata.min_gram, 2);
+        assert_eq!(metadata.max_gram, 2);
+        assert_eq!(metadata.granularity, FULLTEXT_NGRAM_GRANULARITY_WORD);
+        assert!(!metadata.case_insensitive);
     }
 
     #[test]
