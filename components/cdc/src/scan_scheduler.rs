@@ -163,7 +163,10 @@ impl<T> ScanScheduler<T> {
         }
 
         while self.emergency_high_running < self.emergency_high_slots {
-            if self.normal_running < self.normal_slots {
+            // After a config shrink, normal running jobs can temporarily exceed
+            // the new limit. Do not add emergency work until the normal count
+            // drains back to the configured saturation point.
+            if self.normal_running != self.normal_slots {
                 break;
             }
             if let Some(job) = self.high_queue.pop_front() {
@@ -370,6 +373,24 @@ mod tests {
         assert_eq!(
             dispatch_payloads(&mut scheduler),
             vec![(4, ScanSlotKind::Normal)]
+        );
+    }
+
+    #[test]
+    fn test_emergency_slot_waits_when_normal_running_exceeds_shrunk_limit() {
+        let mut scheduler = ScanScheduler::new(2, 0);
+        scheduler.submit(job(ScanPriority::Low, 1));
+        scheduler.submit(job(ScanPriority::Low, 2));
+        assert_eq!(dispatch_payloads(&mut scheduler).len(), 2);
+
+        scheduler.update_limits(1, 1);
+        scheduler.submit(job(ScanPriority::High, 3));
+
+        assert!(dispatch_payloads(&mut scheduler).is_empty());
+        scheduler.finish(ScanSlotKind::Normal);
+        assert_eq!(
+            dispatch_payloads(&mut scheduler),
+            vec![(3, ScanSlotKind::EmergencyHigh)]
         );
     }
 }
