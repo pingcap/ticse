@@ -2309,20 +2309,21 @@ impl Applier {
         }
 
         assert_eq!(self.region_id(), region_id);
-        let resp = match compare_region_epoch(
-            &region_epoch,
-            &self.region,
-            false, // check_conf_ver
-            true,  // check_ver
-            true,  // include_region
-        )
-        .and_then(|_| {
+        let snapshot = (|| {
+            compare_region_epoch(
+                &region_epoch,
+                &self.region,
+                false, // check_conf_ver
+                true,  // check_ver
+                true,  // include_region
+            )?;
             let shard = ctx
                 .engine
                 .get_shard(region_id)
                 .ok_or(Error::KvEngineError(kvengine::Error::ShardNotFound))?;
             shard.try_new_snap_access().map_err(Error::from)
-        }) {
+        })();
+        let resp = match snapshot {
             Ok(s) => ReadResponse {
                 response: Default::default(),
                 snapshot: Some(RegionSnapshot::from_snapshot(

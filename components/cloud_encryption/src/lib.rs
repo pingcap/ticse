@@ -1203,12 +1203,6 @@ impl EncryptionKeyManager {
         entry.update_cached_meta_if_preferred(&incoming);
 
         let data_key_id = incoming.get_current().data_key_id;
-        if !incoming.data_keys.contains_key(&data_key_id) {
-            return Err(EncryptionKeyError::DataKeyMissing(
-                data_key_id,
-                target_keyspace_id,
-            ));
-        }
         Ok((entry, incoming, data_key_id))
     }
 
@@ -1247,6 +1241,10 @@ impl EncryptionKeyManager {
         let Some(keyspace_id) = key_state.keyspace_id() else {
             return Ok(());
         };
+        let unencrypted = match key_state {
+            EncryptionState::Ready(key) => key.get_type() == KEY_TYPE_UNENCRYPTED,
+            _ => false,
+        };
         let registered_ref = EncryptionKeyRef {
             keyspace_id,
             data_key_id: key_state.data_key_id().ok_or_else(|| {
@@ -1254,7 +1252,7 @@ impl EncryptionKeyManager {
                     "data key id is not attached to the encryption key".into(),
                 )
             })?,
-            unencrypted: false,
+            unencrypted,
         };
         self.register_current_key_ref_for_shard_inner(shard_id, registered_ref);
         Ok(())
@@ -2690,6 +2688,21 @@ mod tests {
         let mut decrypted = vec![];
         encryption_key.decrypt(&encrypted, 123, 12, &mut decrypted);
         assert_eq!(decrypted, b"hello");
+    }
+
+    #[test]
+    fn test_register_ready_unencrypted_state_for_shard() {
+        let mgr = Arc::new(EncryptionKeyManager::new_for_test());
+        let shard_id = 42;
+        let keyspace_id = 7;
+        let key_state = EncryptionState::Ready(
+            EncryptionKey::new_unencrypted_key().with_keyspace_id(keyspace_id),
+        );
+
+        mgr.register_current_encryption_state_for_shard(shard_id, &key_state)
+            .unwrap();
+
+        assert!(mgr.current_key_by_shard(shard_id).unwrap().is_noop());
     }
 
     #[test]
