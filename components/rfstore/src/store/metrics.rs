@@ -227,6 +227,11 @@ lazy_static! {
         "The number of regions that enable apply unpersisted raft log."
     ).unwrap();
 
+    pub static ref ENCRYPTION_APPLY_PAUSED_PEERS: IntGauge = register_int_gauge!(
+        "tikv_rfstore_encryption_apply_paused_peers",
+        "Current number of peers paused because an encrypted raft entry cannot be decrypted."
+    ).unwrap();
+
     pub static ref APPLY_HANDLE_BATCH_COUNT_HISTOGRAM: Histogram =
         register_histogram!(
             "tikv_rfstore_apply_handle_msgs_batch_number",

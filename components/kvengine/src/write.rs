@@ -9,7 +9,6 @@ use cloud_encryption::encryption_state_from_meta_bytes;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use slog_global::info;
-use tikv_util::defer;
 
 use crate::{
     metrics::*,
@@ -212,11 +211,27 @@ impl Engine {
     pub fn write(
         &self,
         wb: &mut WriteBatch,
-        _custom_log: &[u8],
+        custom_log: &[u8],
     ) -> Option<(
         u64,   // mem_tbl_size
         usize, // unpersisted_props_size
     )> {
+        self.write_checked(wb, custom_log)
+            .unwrap_or_else(|err| panic!("kvengine write failed: {}", err))
+    }
+
+    // Return `None` when mem table is switched.
+    // `_custom_log` is for debug trace only.
+    pub fn write_checked(
+        &self,
+        wb: &mut WriteBatch,
+        _custom_log: &[u8],
+    ) -> Result<
+        Option<(
+            u64,   // mem_tbl_size
+            usize, // unpersisted_props_size
+        )>,
+    > {
         let _t = ENGINE_WRITE_DURATION.start_timer();
         ENGINE_WRITE_FLOW.keys.observe(wb.num_entries() as f64);
         ENGINE_WRITE_FLOW.bytes.observe(wb.size() as f64);
@@ -226,18 +241,10 @@ impl Engine {
             panic!("{} unable to get shard", tag);
         });
         let sequence = wb.sequence;
-        defer! {
-            // Untrack pending txn files.
-            // Both txn file and normal writes will execute this cleanup step. This is safe
-            // for performance because unapplied_pending_files is empty in most cases, making
-            // the cleanup operation very lightweight. The cleanup ensures no memory leaks
-            // even when previous operations were aborted abnormally.
-            self.cleanup_unapplied_pending_files(&shard, sequence, PendingFileType::TxnFile)
-        }
         let snap_version = SnapVersion::new(shard.get_base_version(), sequence);
         self.update_write_batch_snap_version(wb, snap_version);
         let mut data = shard.get_data();
-        let snap = shard.new_snap_access();
+        let snap = shard.try_new_snap_access()?;
         let mut mem_tbl = data.get_writable_mem_table();
         for cf in 0..NUM_CFS {
             mem_tbl
@@ -357,15 +364,20 @@ impl Engine {
             debug::trace_write_mem_table(&shard, &mem_tbl, size, wb.sequence, _custom_log);
         }
 
-        if wb.switch_mem_table || size > self.opts.max_mem_table_size {
+        let write_result = if wb.switch_mem_table || size > self.opts.max_mem_table_size {
             self.switch_mem_table(&shard, snap_version, false, wb.sequence);
             if let Err(err) = self.trigger_flush(&shard) {
                 warn!("{} trigger_flush error: {:?}", shard.tag(), err);
             }
-            None
+            Ok(None)
         } else {
-            Some((size, unpersisted_props_size))
-        }
+            Ok(Some((size, unpersisted_props_size)))
+        };
+        // Untrack pending txn files only after the write has actually succeeded.
+        // If key resolution fails before apply consumes a TxnFileRef entry, the
+        // pending chunk IDs must stay protected from local-file GC for retry.
+        self.cleanup_unapplied_pending_files(&shard, sequence, PendingFileType::TxnFile);
+        write_result
     }
 
     fn write_txn_file_ref(&self, shard: &Shard, wb: &mut WriteBatch, v: &[u8]) {
