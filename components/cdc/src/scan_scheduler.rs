@@ -113,6 +113,33 @@ impl<T> ScanScheduler<T> {
         }
     }
 
+    pub(crate) fn remove_queued<F>(&mut self, mut should_remove: F) -> Vec<ScanJob<T>>
+    where
+        F: FnMut(&ScanJob<T>) -> bool,
+    {
+        let mut removed = Vec::new();
+        Self::remove_queued_from(&mut self.high_queue, &mut should_remove, &mut removed);
+        Self::remove_queued_from(&mut self.low_queue, &mut should_remove, &mut removed);
+        removed
+    }
+
+    fn remove_queued_from<F>(
+        queue: &mut VecDeque<ScanJob<T>>,
+        should_remove: &mut F,
+        removed: &mut Vec<ScanJob<T>>,
+    ) where
+        F: FnMut(&ScanJob<T>) -> bool,
+    {
+        for _ in 0..queue.len() {
+            let job = queue.pop_front().unwrap();
+            if should_remove(&job) {
+                removed.push(job);
+            } else {
+                queue.push_back(job);
+            }
+        }
+    }
+
     pub(crate) fn dispatch_ready(&mut self) -> Vec<DispatchedScanJob<T>> {
         let mut jobs = Vec::new();
         while self.normal_running < self.normal_slots {
@@ -280,6 +307,28 @@ mod tests {
 
         assert!(dispatch_payloads(&mut scheduler).is_empty());
         assert_eq!(scheduler.queued_len(ScanPriority::Low), 1);
+    }
+
+    #[test]
+    fn test_remove_queued_jobs_preserves_priority_order() {
+        let mut scheduler = ScanScheduler::new(0, 0);
+        scheduler.submit(job(ScanPriority::Low, 1));
+        scheduler.submit(job(ScanPriority::Low, 2));
+        scheduler.submit(job(ScanPriority::High, 3));
+        scheduler.submit(job(ScanPriority::High, 4));
+
+        let removed = scheduler
+            .remove_queued(|job| job.request_id % 2 == 0)
+            .into_iter()
+            .map(|job| job.request_id)
+            .collect::<Vec<_>>();
+        assert_eq!(removed, vec![4, 2]);
+
+        scheduler.update_limits(2, 0);
+        assert_eq!(
+            dispatch_payloads(&mut scheduler),
+            vec![(3, ScanSlotKind::Normal), (1, ScanSlotKind::Normal)]
+        );
     }
 
     #[test]

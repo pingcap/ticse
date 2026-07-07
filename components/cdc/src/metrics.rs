@@ -135,11 +135,6 @@ lazy_static! {
         exponential_buckets(0.001, 2.0, 20).unwrap()
     )
     .unwrap();
-    pub static ref CDC_SCAN_SCHEDULER_EMERGENCY_IN_USE: IntGauge = register_int_gauge!(
-        "tikv_cdc_scan_scheduler_emergency_in_use",
-        "Running CDC incremental scan jobs in emergency high-priority slots"
-    )
-    .unwrap();
     pub static ref CDC_MIN_RESOLVED_TS_REGION: IntGauge = register_int_gauge!(
         "tikv_cdc_min_resolved_ts_region",
         "The region which has minimal resolved ts"
