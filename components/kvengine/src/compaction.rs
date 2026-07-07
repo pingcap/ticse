@@ -844,6 +844,7 @@ pub struct FtsCreateL0Update {
     /// The effective indexes we should care about
     fts_indexes: Vec<(i64 /* table_id */, i64 /* index_id */)>,
     /// Physical layout metadata for each tracked index in `fts_indexes`.
+    #[serde(default)]
     tracked_index_metas: Vec<TrackedFtsIndexMetaUpdate>,
     /// The schema file
     schema_file_id: u64,
@@ -862,6 +863,7 @@ pub struct FtsAddIndexUpdate {
     /// New FTS indexes to build from historical data
     fts_indexes_to_add: Vec<(i64 /* table_id */, i64 /* index_id */)>,
     /// Physical layout metadata to install for the new tracked indexes.
+    #[serde(default)]
     tracked_index_metas_to_add: Vec<TrackedFtsIndexMetaUpdate>,
     /// The schema file
     schema_file_id: u64,
@@ -8417,6 +8419,53 @@ mod tests {
                     ctx.fts_dedicated_build_opts,
                     DedicatedFileBuilderOptions::default()
                 );
+            }
+            other => panic!("unexpected compaction type: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_fts_request_layout_fields_serde_backward_compatibility() {
+        let mut req = CompactionRequest::default();
+        req.compaction_tp = CompactionType::FtsCreateL0(FtsCreateL0Update::default());
+
+        let mut json_value = serde_json::to_value(&req).unwrap();
+        let create_l0_obj = json_value
+            .get_mut("compaction-tp")
+            .and_then(|v| v.get_mut("FtsCreateL0"))
+            .and_then(|v| v.as_object_mut())
+            .expect("FtsCreateL0 JSON object");
+
+        assert!(create_l0_obj.contains_key("tracked_index_metas"));
+        create_l0_obj.remove("tracked_index_metas");
+
+        let json = serde_json::to_string(&json_value).unwrap();
+        let parsed_req: CompactionRequest = serde_json::from_str(&json).unwrap();
+        match parsed_req.compaction_tp {
+            CompactionType::FtsCreateL0(ctx) => {
+                assert!(ctx.tracked_index_metas.is_empty());
+            }
+            other => panic!("unexpected compaction type: {:?}", other),
+        }
+
+        let mut req = CompactionRequest::default();
+        req.compaction_tp = CompactionType::FtsAddIndex(FtsAddIndexUpdate::default());
+
+        let mut json_value = serde_json::to_value(&req).unwrap();
+        let add_index_obj = json_value
+            .get_mut("compaction-tp")
+            .and_then(|v| v.get_mut("FtsAddIndex"))
+            .and_then(|v| v.as_object_mut())
+            .expect("FtsAddIndex JSON object");
+
+        assert!(add_index_obj.contains_key("tracked_index_metas_to_add"));
+        add_index_obj.remove("tracked_index_metas_to_add");
+
+        let json = serde_json::to_string(&json_value).unwrap();
+        let parsed_req: CompactionRequest = serde_json::from_str(&json).unwrap();
+        match parsed_req.compaction_tp {
+            CompactionType::FtsAddIndex(ctx) => {
+                assert!(ctx.tracked_index_metas_to_add.is_empty());
             }
             other => panic!("unexpected compaction type: {:?}", other),
         }
