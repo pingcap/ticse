@@ -15,6 +15,7 @@ use std::{
 };
 
 use cpu_time::ThreadTime;
+use dashmap::DashMap;
 use file_system::{IoType, set_io_type};
 use futures::{channel::oneshot, future::TryFutureExt};
 use kvproto::kvrpcpb::CommandPri;
@@ -59,6 +60,141 @@ const RUNNING_TASKS_PER_THREAD_THRESHOLD: i64 = 3;
 const TOKIO_REPORTER_TICK_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 const FAIR_GLOBAL_CPU_TOKEN_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 const FAIR_GLOBAL_CPU_TOKEN_MAX_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+const READ_POOL_REJECT_REASON_GLOBAL_FULL: &str = "global_full";
+const READ_POOL_REJECT_REASON_KEYSPACE_FULL: &str = "keyspace_full";
+
+fn record_unified_read_pool_reject(keyspace_id: u32, reason: &str) {
+    let _ = record_unified_read_pool_reject_and_get_counter(keyspace_id, reason);
+}
+
+fn record_unified_read_pool_reject_and_get_counter(keyspace_id: u32, reason: &str) -> IntCounter {
+    let counter = unified_read_pool_reject_counter(keyspace_id, reason);
+    counter.inc();
+    counter
+}
+
+fn unified_read_pool_reject_counter(keyspace_id: u32, reason: &str) -> IntCounter {
+    let pool_name = get_unified_read_pool_name();
+    let keyspace_label = keyspace_id.to_string();
+    UNIFIED_READ_POOL_REJECT_TASKS.with_label_values(&[
+        pool_name.as_str(),
+        reason,
+        keyspace_label.as_str(),
+    ])
+}
+
+#[derive(Clone)]
+pub struct KeyspaceTaskLimiter {
+    max_tasks_per_keyspace: Arc<AtomicUsize>,
+    task_counts: Arc<DashMap<u32, Arc<AtomicUsize>>>,
+}
+
+impl KeyspaceTaskLimiter {
+    fn new(max_tasks_per_keyspace: usize) -> Self {
+        Self {
+            max_tasks_per_keyspace: Arc::new(AtomicUsize::new(max_tasks_per_keyspace)),
+            task_counts: Arc::new(DashMap::new()),
+        }
+    }
+
+    fn set_max_tasks_per_keyspace(&self, max_tasks_per_keyspace: usize) {
+        self.max_tasks_per_keyspace
+            .store(max_tasks_per_keyspace, Ordering::Relaxed);
+    }
+
+    fn try_acquire(
+        &self,
+        keyspace_id: u32,
+        bypass_limit: bool,
+    ) -> Result<KeyspaceTaskPermit, KeyspaceTaskLimitError> {
+        // The DashMap entry guard serializes check+increment with removal on the
+        // same shard. Once incremented, a live permit keeps this entry's count
+        // above zero, so Drop will decrement the same Arc it acquired.
+        let task_count = self
+            .task_counts
+            .entry(keyspace_id)
+            .or_insert_with(|| Arc::new(AtomicUsize::new(0)));
+        loop {
+            let current = task_count.load(Ordering::Relaxed);
+            if !bypass_limit && current >= self.max_tasks_per_keyspace.load(Ordering::Relaxed) {
+                return Err(KeyspaceTaskLimitError::Full);
+            }
+            if task_count
+                .compare_exchange_weak(current, current + 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Ok(KeyspaceTaskPermit {
+                    keyspace_id,
+                    limiter: self.clone(),
+                });
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn task_count(&self, keyspace_id: u32) -> usize {
+        self.task_counts
+            .get(&keyspace_id)
+            .map(|task_count| task_count.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn max_tasks_per_keyspace(&self) -> usize {
+        self.max_tasks_per_keyspace.load(Ordering::Relaxed)
+    }
+}
+
+enum KeyspaceTaskLimitError {
+    Full,
+}
+
+struct KeyspaceTaskPermit {
+    keyspace_id: u32,
+    limiter: KeyspaceTaskLimiter,
+}
+
+impl Drop for KeyspaceTaskPermit {
+    fn drop(&mut self) {
+        // Keep the DashMap read guard scoped to this statement. Holding it while
+        // calling remove_if would try to take the same shard lock again.
+        let should_remove = self
+            .limiter
+            .task_counts
+            .get(&self.keyspace_id)
+            .map(|task_count| {
+                match task_count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                    current.checked_sub(1)
+                }) {
+                    Ok(previous) => previous == 1,
+                    Err(current) => {
+                        warn!(
+                            "read pool keyspace task counter underflow";
+                            "keyspace_id" => self.keyspace_id,
+                            "current" => current,
+                        );
+                        false
+                    }
+                }
+            })
+            .unwrap_or_else(|| {
+                warn!(
+                    "read pool keyspace task counter missing";
+                    "keyspace_id" => self.keyspace_id,
+                );
+                false
+            });
+        if should_remove {
+            // remove_if is intentional: a concurrent acquire may have moved the
+            // count from 0 back to 1 before this write lock is taken.
+            self.limiter
+                .task_counts
+                .remove_if(&self.keyspace_id, |_, task_count| {
+                    task_count.load(Ordering::Relaxed) == 0
+                });
+        }
+    }
+}
 
 pub enum ReadPool {
     FuturePools {
@@ -76,6 +212,7 @@ pub enum ReadPool {
         running_tasks: IntGauge,
         running_threads: IntGauge,
         max_tasks: Arc<AtomicUsize>,
+        keyspace_task_limiter: Option<KeyspaceTaskLimiter>,
         pool_size: Arc<AtomicUsize>,
     },
     Tokio {
@@ -323,6 +460,7 @@ impl ReadPool {
                 running_tasks,
                 running_threads,
                 max_tasks,
+                keyspace_task_limiter,
                 pool_size,
             } => ReadPoolHandle::Yatp {
                 remote: pool.remote().clone(),
@@ -334,6 +472,7 @@ impl ReadPool {
                 running_tasks: running_tasks.clone(),
                 running_threads: running_threads.clone(),
                 max_tasks: max_tasks.clone(),
+                keyspace_task_limiter: keyspace_task_limiter.clone(),
                 pool_size: pool_size.clone(),
             },
             ReadPool::Tokio {
@@ -380,6 +519,7 @@ pub enum ReadPoolHandle {
         running_tasks: IntGauge,
         running_threads: IntGauge,
         max_tasks: Arc<AtomicUsize>,
+        keyspace_task_limiter: Option<KeyspaceTaskLimiter>,
         pool_size: Arc<AtomicUsize>,
     },
     Tokio {
@@ -458,6 +598,7 @@ impl ReadPoolHandle {
                 keyspace_metrics,
                 running_tasks,
                 max_tasks,
+                keyspace_task_limiter,
                 ..
             } => {
                 let running_tasks = running_tasks.clone();
@@ -468,8 +609,29 @@ impl ReadPoolHandle {
                 if priority != CommandPri::High
                     && running_tasks.get() as usize >= max_tasks.load(Ordering::Relaxed)
                 {
+                    record_unified_read_pool_reject(
+                        keyspace_id,
+                        READ_POOL_REJECT_REASON_GLOBAL_FULL,
+                    );
                     return Err(ReadPoolError::UnifiedReadPoolFull);
                 }
+                let keyspace_task_permit = match keyspace_task_limiter {
+                    Some(limiter) => Some(
+                        // High-priority tasks bypass the per-keyspace cap check,
+                        // but still hold a permit so their occupancy backpressures
+                        // later normal-priority tasks from the same keyspace.
+                        limiter
+                            .try_acquire(keyspace_id, priority == CommandPri::High)
+                            .map_err(|KeyspaceTaskLimitError::Full| {
+                                record_unified_read_pool_reject(
+                                    keyspace_id,
+                                    READ_POOL_REJECT_REASON_KEYSPACE_FULL,
+                                );
+                                ReadPoolError::UnifiedReadPoolFull
+                            })?,
+                    ),
+                    None => None,
+                };
 
                 if let Some(keyspace_metrics) = keyspace_metrics.as_ref() {
                     f.set_keyspace_inner_metrics(Some(
@@ -510,6 +672,7 @@ impl ReadPoolHandle {
                 yatp_pool::set_task_meta(&mut extras, &task_meta);
                 let task_cell = TaskCell::new(
                     TrackedFuture::new(async move {
+                        let _keyspace_task_permit = keyspace_task_permit;
                         f.await;
                         running_tasks.dec();
                     }),
@@ -532,6 +695,10 @@ impl ReadPoolHandle {
                 if priority != CommandPri::High
                     && running_tasks.get() as usize >= max_tasks.load(Ordering::Relaxed)
                 {
+                    record_unified_read_pool_reject(
+                        keyspace_id,
+                        READ_POOL_REJECT_REASON_GLOBAL_FULL,
+                    );
                     return Err(ReadPoolError::UnifiedReadPoolFull);
                 }
                 running_tasks.inc();
@@ -705,6 +872,16 @@ impl ReadPoolHandle {
             }
         }
     }
+
+    fn set_max_tasks_per_keyspace(&self, max_tasks_per_keyspace: usize) {
+        if let ReadPoolHandle::Yatp {
+            keyspace_task_limiter: Some(limiter),
+            ..
+        } = self
+        {
+            limiter.set_max_tasks_per_keyspace(max_tasks_per_keyspace);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -849,6 +1026,13 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
         running_threads: UNIFIED_READ_POOL_RUNNING_THREADS
             .with_label_values(&[&unified_read_pool_name]),
         max_tasks: Arc::new(AtomicUsize::new(max_tasks)),
+        keyspace_task_limiter: if config.keyspace_fairness.enabled {
+            Some(KeyspaceTaskLimiter::new(
+                config.keyspace_fairness.max_tasks_per_keyspace,
+            ))
+        } else {
+            None
+        },
         pool_size: Arc::new(AtomicUsize::new(config.max_thread_count)),
     }
 }
@@ -1035,6 +1219,9 @@ impl Runnable for ReadPoolConfigRunner {
             Task::KeyspaceFairnessSlicePrechargeUs(s) => {
                 self.handle.set_fairness_slice_precharge_us(s);
             }
+            Task::KeyspaceFairnessMaxTasksPerKeyspace(s) => {
+                self.handle.set_max_tasks_per_keyspace(s);
+            }
         }
     }
 }
@@ -1119,6 +1306,7 @@ enum Task {
     AutoAdjust(bool),
     KeyspaceFairnessUseWallTime(bool),
     KeyspaceFairnessSlicePrechargeUs(u64),
+    KeyspaceFairnessMaxTasksPerKeyspace(usize),
 }
 
 impl std::fmt::Display for Task {
@@ -1131,6 +1319,9 @@ impl std::fmt::Display for Task {
             }
             Task::KeyspaceFairnessSlicePrechargeUs(s) => {
                 write!(f, "KeyspaceFairnessSlicePrechargeUs({})", *s)
+            }
+            Task::KeyspaceFairnessMaxTasksPerKeyspace(s) => {
+                write!(f, "KeyspaceFairnessMaxTasksPerKeyspace({})", *s)
             }
         }
     }
@@ -1195,6 +1386,14 @@ impl ConfigManager for ReadPoolConfigManager {
                     self.scheduler
                         .schedule(Task::KeyspaceFairnessSlicePrechargeUs(*slice_precharge_us))?;
                 }
+                if let Some(ConfigValue::Usize(max_tasks_per_keyspace)) =
+                    keyspace_fairness.get("max_tasks_per_keyspace")
+                {
+                    self.scheduler
+                        .schedule(Task::KeyspaceFairnessMaxTasksPerKeyspace(
+                            *max_tasks_per_keyspace,
+                        ))?;
+                }
             }
         }
         info!(
@@ -1232,6 +1431,12 @@ mod metrics {
             "tikv_unified_read_pool_thread_count",
             "The number of running threads in the unified read pool",
             &["name"]
+        )
+        .unwrap();
+        pub static ref UNIFIED_READ_POOL_REJECT_TASKS: IntCounterVec = register_int_counter_vec!(
+            "tikv_unified_read_pool_rejected_tasks_total",
+            "The number of tasks rejected by the unified read pool",
+            &["name", "reason", "keyspace"]
         )
         .unwrap();
         pub static ref TOKIO_POOL_MEAN_FIRST_POLL_DELAY: GaugeVec = register_gauge_vec!(
@@ -1497,6 +1702,7 @@ mod tests {
                 enabled: true,
                 use_wall_time: false,
                 slice_precharge_us: 0,
+                max_tasks_per_keyspace: 10,
             },
             ..Default::default()
         }
@@ -1536,6 +1742,16 @@ mod tests {
                 keyspace_fair_queue: Some(keyspace_fair_queue),
                 ..
             } => keyspace_fair_queue.get_fairness_recorder(),
+            _ => unreachable!(),
+        }
+    }
+
+    fn yatp_keyspace_task_limiter(handle: &ReadPoolHandle) -> KeyspaceTaskLimiter {
+        match handle {
+            ReadPoolHandle::Yatp {
+                keyspace_task_limiter: Some(limiter),
+                ..
+            } => limiter.clone(),
             _ => unreachable!(),
         }
     }
@@ -1720,6 +1936,7 @@ mod tests {
                 enabled: false,
                 use_wall_time: false,
                 slice_precharge_us: 0,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -1728,11 +1945,13 @@ mod tests {
                 keyspace_fair_queue,
                 fairness_use_wall_time,
                 fairness_slice_precharge_us,
+                keyspace_task_limiter,
                 ..
             } => {
                 assert!(keyspace_fair_queue.is_none());
                 assert!(!fairness_use_wall_time.load(Ordering::Relaxed));
                 assert_eq!(fairness_slice_precharge_us.load(Ordering::Relaxed), 0);
+                assert!(keyspace_task_limiter.is_none());
             }
             _ => unreachable!(),
         }
@@ -1743,6 +1962,7 @@ mod tests {
                 enabled: true,
                 use_wall_time: true,
                 slice_precharge_us: 123,
+                ..Default::default()
             },
             ..config
         };
@@ -1751,11 +1971,13 @@ mod tests {
                 keyspace_fair_queue,
                 fairness_use_wall_time,
                 fairness_slice_precharge_us,
+                keyspace_task_limiter,
                 ..
             } => {
                 assert!(keyspace_fair_queue.is_some());
                 assert!(fairness_use_wall_time.load(Ordering::Relaxed));
                 assert_eq!(fairness_slice_precharge_us.load(Ordering::Relaxed), 123);
+                assert!(keyspace_task_limiter.is_some());
             }
             _ => unreachable!(),
         }
@@ -2096,15 +2318,18 @@ mod tests {
         let config = UnifiedReadPoolConfig {
             keyspace_fairness: crate::config::FairnessConfig {
                 slice_precharge_us: 1,
+                max_tasks_per_keyspace: 2,
                 ..keyspace_fairness_yatp_config().keyspace_fairness
             },
             ..keyspace_fairness_yatp_config()
         };
         let pool = build_yatp_read_pool(&config, DummyReporter, engine, None);
         let handle = pool.handle();
+        let limiter = yatp_keyspace_task_limiter(&handle);
 
         handle.set_fairness_use_wall_time(true);
         handle.set_fairness_slice_precharge_us(456);
+        handle.set_max_tasks_per_keyspace(3);
 
         match handle {
             ReadPoolHandle::Yatp {
@@ -2114,6 +2339,7 @@ mod tests {
             } => {
                 assert!(fairness_use_wall_time.load(Ordering::Relaxed));
                 assert_eq!(fairness_slice_precharge_us.load(Ordering::Relaxed), 456);
+                assert_eq!(limiter.max_tasks_per_keyspace(), 3);
             }
             _ => unreachable!(),
         }
@@ -2136,6 +2362,7 @@ mod tests {
         let mut keyspace_fairness = ConfigChange::default();
         keyspace_fairness.insert("use_wall_time".to_owned(), ConfigValue::Bool(true));
         keyspace_fairness.insert("slice_precharge_us".to_owned(), ConfigValue::U64(789));
+        keyspace_fairness.insert("max_tasks_per_keyspace".to_owned(), ConfigValue::Usize(3));
         let mut unified = ConfigChange::default();
         unified.insert(
             "keyspace_fairness".to_owned(),
@@ -2150,13 +2377,122 @@ mod tests {
             ReadPoolHandle::Yatp {
                 fairness_use_wall_time,
                 fairness_slice_precharge_us,
+                keyspace_task_limiter: Some(limiter),
                 ..
             } => wait_until(Duration::from_secs(5), || {
                 fairness_use_wall_time.load(Ordering::Relaxed)
                     && fairness_slice_precharge_us.load(Ordering::Relaxed) == 789
+                    && limiter.max_tasks_per_keyspace() == 3
             }),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn test_yatp_read_pool_limits_admitted_tasks_per_keyspace() {
+        const KEYSPACE_ID: u32 = 70_001;
+        const OTHER_KEYSPACE_ID: u32 = 70_002;
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let config = UnifiedReadPoolConfig {
+            max_tasks_per_worker: 100_000,
+            keyspace_fairness: crate::config::FairnessConfig {
+                max_tasks_per_keyspace: 2,
+                ..keyspace_fairness_yatp_config().keyspace_fairness
+            },
+            ..keyspace_fairness_yatp_config()
+        };
+        let pool = build_yatp_read_pool(&config, DummyReporter, engine, None);
+        let handle = pool.handle();
+        let limiter = yatp_keyspace_task_limiter(&handle);
+
+        let gen_task = || {
+            let (tx, rx) = oneshot::channel::<()>();
+            let task = async move {
+                let _ = rx.await;
+            };
+            (task, tx)
+        };
+
+        let (task1, tx1) = gen_task();
+        let (task2, _tx2) = gen_task();
+        let (task3, _tx3) = gen_task();
+        let (task4, _tx4) = gen_task();
+
+        handle
+            .spawn(task1, CommandPri::Normal, KEYSPACE_ID, 1)
+            .unwrap();
+        handle
+            .spawn(task2, CommandPri::Normal, KEYSPACE_ID, 2)
+            .unwrap();
+        assert_eq!(limiter.task_count(KEYSPACE_ID), 2);
+
+        match handle.spawn(task3, CommandPri::Normal, KEYSPACE_ID, 3) {
+            Err(ReadPoolError::UnifiedReadPoolFull) => {}
+            _ => panic!("should return full error for the saturated keyspace"),
+        }
+
+        handle
+            .spawn(task4, CommandPri::Normal, OTHER_KEYSPACE_ID, 4)
+            .unwrap();
+        assert_eq!(limiter.task_count(OTHER_KEYSPACE_ID), 1);
+
+        tx1.send(()).unwrap();
+        wait_until(Duration::from_secs(5), || {
+            limiter.task_count(KEYSPACE_ID) == 1
+        });
+
+        handle
+            .spawn(async {}, CommandPri::Normal, KEYSPACE_ID, 5)
+            .unwrap();
+    }
+
+    #[test]
+    fn test_read_pool_reject_metric_records_reason_and_keyspace() {
+        const KEYSPACE_ID: u32 = 70_004;
+        let counter = record_unified_read_pool_reject_and_get_counter(
+            KEYSPACE_ID,
+            READ_POOL_REJECT_REASON_GLOBAL_FULL,
+        );
+        let count = counter.get();
+
+        assert!(count > 0);
+    }
+
+    #[test]
+    fn test_yatp_read_pool_max_tasks_per_keyspace_online_increase() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let config = UnifiedReadPoolConfig {
+            max_tasks_per_worker: 100_000,
+            keyspace_fairness: crate::config::FairnessConfig {
+                max_tasks_per_keyspace: 2,
+                ..keyspace_fairness_yatp_config().keyspace_fairness
+            },
+            ..keyspace_fairness_yatp_config()
+        };
+        let pool = build_yatp_read_pool(&config, DummyReporter, engine, None);
+        let handle = pool.handle();
+
+        let gen_task = || {
+            let (tx, rx) = oneshot::channel::<()>();
+            let task = async move {
+                let _ = rx.await;
+            };
+            (task, tx)
+        };
+
+        let (task1, _tx1) = gen_task();
+        let (task2, _tx2) = gen_task();
+        let (task3, _tx3) = gen_task();
+        handle.spawn(task1, CommandPri::Normal, 1, 1).unwrap();
+        handle.spawn(task2, CommandPri::Normal, 1, 2).unwrap();
+
+        match handle.spawn(async {}, CommandPri::Normal, 1, 3) {
+            Err(ReadPoolError::UnifiedReadPoolFull) => {}
+            _ => panic!("should return full error before online increase"),
+        }
+
+        handle.set_max_tasks_per_keyspace(3);
+        handle.spawn(task3, CommandPri::Normal, 1, 4).unwrap();
     }
 
     #[test]

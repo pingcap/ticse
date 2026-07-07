@@ -122,6 +122,9 @@
 ## Whether to use wall time instead of CPU time to calculate virtual time.
 # use-wall-time = true
 
+## Max admitted read-pool tasks per keyspace when keyspace fairness is enabled.
+# max-tasks-per-keyspace = 2048
+
 [readpool.storage]
 ## Whether to use the unified read pool to handle storage requests.
 # use-unified-pool = true
