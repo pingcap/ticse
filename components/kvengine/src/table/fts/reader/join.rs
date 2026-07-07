@@ -159,8 +159,8 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
             } else {
                 out_to_inner.push(None);
                 // Missing PK columns can be filled from the common handle without reading row
-                // value.
-                if !col.flag().contains(FieldTypeFlag::PRIMARY_KEY) || is_int_handle {
+                // value, except when the PK needs restored data (e.g. new collations).
+                if !Self::pk_can_be_filled_from_common_handle(col, is_int_handle) {
                     has_missing_cols = true;
                 }
             }
@@ -187,6 +187,15 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
             row_key_buf: Vec::new(),
             row_value_buf: Vec::new(),
         })
+    }
+
+    fn pk_can_be_filled_from_common_handle(
+        col_info: &tipb::ColumnInfo,
+        is_int_handle: bool,
+    ) -> bool {
+        col_info.flag().contains(FieldTypeFlag::PRIMARY_KEY)
+            && !is_int_handle
+            && !col_info.need_restored_data()
     }
 
     #[inline]
@@ -284,7 +293,7 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
         col_info: &tipb::ColumnInfo,
         common_handle: Option<&[u8]>,
     ) -> table::Result<bool> {
-        if self.is_int_handle || !col_info.flag().contains(FieldTypeFlag::PRIMARY_KEY) {
+        if !Self::pk_can_be_filled_from_common_handle(col_info, self.is_int_handle) {
             return Ok(false);
         }
         let mut common_handle = match common_handle {
@@ -655,7 +664,7 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsJoinReader<R> {
                     }
                     let col_info = &self.output_schema.columns[out_idx];
                     let pk_from_handle =
-                        col_info.flag().contains(FieldTypeFlag::PRIMARY_KEY) && !self.is_int_handle;
+                        Self::pk_can_be_filled_from_common_handle(col_info, self.is_int_handle);
                     if let Some(inner_idx) = inner_idx_opt {
                         let inner_col = &self.inner_block.columns[*inner_idx];
                         if inner_col.is_nullable() && inner_col.is_null(row) && !pk_from_handle {
@@ -801,8 +810,8 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsJoinReader<R> {
                 }
 
                 if !need_row || !has_row || self.row_value_buf.is_empty() {
-                    // Common-handle PK columns are always derivable from the handle, even when we
-                    // don't have (or don't need) row value.
+                    // Common-handle PK columns that do not need restored data can still be filled
+                    // from the handle when row value is unavailable.
                     if self.push_pk_from_common_handle(col_buf, col_info, common_handle)? {
                         continue;
                     }
@@ -1267,8 +1276,7 @@ mod tests {
 
         // Build a composite common handle.
         let mut ctx = EvalContext::default();
-        let handle_bytes =
-            datum::encode_key(&mut ctx, &[Datum::I64(7), Datum::Bytes(b"pk2".to_vec())]).unwrap();
+        let handle_bytes = datum::encode_key(&mut ctx, &[Datum::I64(7), Datum::I64(42)]).unwrap();
 
         let mut inner_block = Block::new(&inner_schema);
         inner_block.handles.push_value(&handle_bytes);
@@ -1280,7 +1288,7 @@ mod tests {
             vec![], // no row iterator => row missing
             SchemaBuilder::<CommonPk>::new(TABLE_ID)
                 .pk_column(PK1_COL_ID, FieldTypeTp::LongLong)
-                .pk_column(PK2_COL_ID, FieldTypeTp::VarString)
+                .pk_column(PK2_COL_ID, FieldTypeTp::LongLong)
                 .column(VAL_COL_ID, FieldTypeTp::LongLong)
                 .schema(),
             Arc::new(HashMap::new()),
@@ -1296,7 +1304,7 @@ mod tests {
         let expected = new_block::<CommonPk>(reader.get_schema(), |row| {
             row(&handle_bytes, 10, false, |datum| {
                 datum(7);
-                datum("pk2");
+                datum(42);
                 datum.null();
             });
         });
@@ -1304,6 +1312,148 @@ mod tests {
         // assert_eq!(read_i64(out.columns[0].get_not_null_value(0)), 7);
         // assert_eq!(out.columns[1].get_not_null_value(0), b"pk2");
         // assert!(out.columns[2].is_null(0));
+    }
+
+    #[tokio::test]
+    async fn common_handle_restored_pk_reads_row_when_text_prefilled() {
+        use tidb_query_datatype::Collation;
+
+        const PK_COL_ID: i64 = 10;
+        const BODY_COL_ID: i64 = 17;
+        const ORIGINAL_PK: &str = "id000000000001";
+        // Collation sort-key bytes for ORIGINAL_PK under utf8mb4_0900_ai_ci.
+        // Captured from tidbcloud/tidb-cse#2631 repro (buggy pk_hex=1D321C8F1C3D...).
+        const COLLATION_KEY: &[u8] = b"\x1D321C8F\x1C\x3D\x1C\x3D\x1C\x3D\x1C\x3D\x1C\x3D\x1C\x3D\x1C\x3D\x1C\x3D\x1C\x3D\x1C\x3D\x1C\x3E";
+
+        let mut ctx = EvalContext::default();
+        let handle_bytes =
+            datum::encode_key(&mut ctx, &[Datum::Bytes(COLLATION_KEY.to_vec())]).unwrap();
+
+        let inner_schema = SchemaBuilder::<CommonPk>::new(TABLE_ID)
+            .column(BODY_COL_ID, FieldTypeTp::VarString)
+            .fts_score_column(false)
+            .schema();
+        let inner_block = new_block::<CommonPk>(&inner_schema, |row| {
+            row(&handle_bytes, 10, false, |datum| {
+                datum("Note");
+                datum(0.8);
+            });
+        });
+
+        let row_schema = SchemaBuilder::<CommonPk>::new(TABLE_ID)
+            .pk_column_with_collation(
+                PK_COL_ID,
+                FieldTypeTp::VarString,
+                Collation::Utf8Mb40900AiCi,
+            )
+            .column(BODY_COL_ID, FieldTypeTp::VarString)
+            .schema();
+
+        let iter = new_write_batch()
+            .table::<CommonPk>(&row_schema, |row| {
+                row.v2(&handle_bytes, 10, |datum| {
+                    datum(ORIGINAL_PK);
+                    datum("Note");
+                });
+            })
+            .finish();
+
+        let out_schema = SchemaBuilder::<CommonPk>::new(TABLE_ID)
+            .pk_column_with_collation(
+                PK_COL_ID,
+                FieldTypeTp::VarString,
+                Collation::Utf8Mb40900AiCi,
+            )
+            .column(BODY_COL_ID, FieldTypeTp::VarString)
+            .fts_score_column(false)
+            .schema();
+
+        let inner = MockColumnarFilterReader::new(inner_schema.clone(), inner_block);
+        let mut reader = FtsJoinReader::new(
+            inner,
+            vec![iter],
+            out_schema,
+            Arc::new(HashMap::new()),
+            None,
+        )
+        .unwrap();
+
+        let mut out = Block::new(reader.get_schema());
+        let (read, drained) = reader.try_read_block(&mut out, 4).await.unwrap();
+        assert!(drained);
+        assert_eq!(read, 1);
+
+        let expected = new_block::<CommonPk>(reader.get_schema(), |row| {
+            row(&handle_bytes, 10, false, |datum| {
+                datum(ORIGINAL_PK);
+                datum("Note");
+                datum(0.8);
+            });
+        });
+        assert!(out.eq(&expected));
+    }
+
+    #[tokio::test]
+    async fn common_handle_restored_pk_falls_back_when_row_missing() {
+        use tidb_query_datatype::Collation;
+
+        const PK_COL_ID: i64 = 10;
+        const BODY_COL_ID: i64 = 17;
+        // Same handle bytes as common_handle_restored_pk_reads_row_when_text_prefilled.
+        const COLLATION_KEY: &[u8] = b"\x1D321C8F\x1C\x3D\x1C\x3D\x1C\x3D\x1C\x3D\x1C\x3D\x1C\x3D\x1C\x3D\x1C\x3D\x1C\x3D\x1C\x3D\x1C\x3E";
+
+        let mut ctx = EvalContext::default();
+        let handle_bytes =
+            datum::encode_key(&mut ctx, &[Datum::Bytes(COLLATION_KEY.to_vec())]).unwrap();
+
+        let inner_schema = SchemaBuilder::<CommonPk>::new(TABLE_ID)
+            .column(BODY_COL_ID, FieldTypeTp::VarString)
+            .fts_score_column(false)
+            .schema();
+        let inner_block = new_block::<CommonPk>(&inner_schema, |row| {
+            row(&handle_bytes, 10, false, |datum| {
+                datum("Note");
+                datum(0.8);
+            });
+        });
+
+        let out_schema = SchemaBuilder::<CommonPk>::new(TABLE_ID)
+            .pk_column_with_collation(
+                PK_COL_ID,
+                FieldTypeTp::VarString,
+                Collation::Utf8Mb40900AiCi,
+            )
+            .column(BODY_COL_ID, FieldTypeTp::VarString)
+            .fts_score_column(false)
+            .schema();
+
+        let inner = MockColumnarFilterReader::new(inner_schema.clone(), inner_block);
+        let mut reader = FtsJoinReader::new(
+            inner,
+            vec![], // row missing: restored PK must not be filled from handle bytes
+            out_schema,
+            Arc::new(HashMap::new()),
+            None,
+        )
+        .unwrap();
+
+        let mut out = Block::new(reader.get_schema());
+        let (read, drained) = reader.try_read_block(&mut out, 4).await.unwrap();
+        assert!(drained);
+        assert_eq!(read, 1);
+
+        let expected = new_block::<CommonPk>(reader.get_schema(), |row| {
+            row(&handle_bytes, 10, false, |datum| {
+                datum.null();
+                datum("Note");
+                datum(0.8);
+            });
+        });
+        assert!(out.eq(&expected));
+        assert!(
+            out.columns[0].is_null(0),
+            "restored PK must not be materialized from common handle when row is missing"
+        );
     }
 
     #[tokio::test]
