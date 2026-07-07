@@ -943,6 +943,10 @@ Why:
   - After tracked metadata is written, that recorded layout becomes the source
     of truth for both read and write paths. Changing the config later only
     affects future tracked indexes.
+  - Remote compaction requests from older binaries may omit tracked-layout
+    metadata entirely. In that compatibility path, the worker must reconstruct
+    legacy single-field `"body"` layout from schema definitions so old
+    requests continue to build the same physical index format.
   - For `FtsFieldLayoutColIdString`, tracked metadata stores indexed `col_ids`
     in strictly increasing order. Tantivy field names are `col_id.to_string()`,
     and Tantivy field ids are the positions in that sorted `col_ids` list.
