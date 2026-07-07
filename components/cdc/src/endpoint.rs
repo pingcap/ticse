@@ -1550,6 +1550,19 @@ pub mod tests {
             let readers = store_meta.readers.pin();
             readers.insert(region_id, Arc::new(ReadDelegate::mock(region_id)));
         }
+
+        fn recv_task_draining_scan_finished(&mut self, timeout: Duration) -> Task {
+            loop {
+                let task = self.task_rx.recv_timeout(timeout).unwrap().unwrap();
+                if matches!(task, Task::ScanFinished { .. }) {
+                    // Tests drive the endpoint manually while scan workers still
+                    // enqueue cleanup tasks through the scheduler.
+                    self.run(task);
+                    continue;
+                }
+                return task;
+            }
+        }
     }
 
     impl Deref for TestEndpointSuite {
@@ -1952,11 +1965,8 @@ pub mod tests {
         });
         // Region 100 is inserted into capture_regions.
         assert_eq!(suite.endpoint.capture_regions.len(), 2);
-        let task = suite
-            .task_rx
-            .recv_timeout(Duration::from_millis(100))
-            .unwrap();
-        match task.unwrap() {
+        let task = suite.recv_task_draining_scan_finished(Duration::from_millis(100));
+        match task {
             Task::Deregister(Deregister::Delegate { region_id, err, .. }) => {
                 assert_eq!(region_id, 100);
                 assert!(matches!(err, Error::Request(_)), "{:?}", err);
@@ -1989,8 +1999,8 @@ pub mod tests {
             let (rid, _) = suite.raft_rx.recv_timeout(timeout).unwrap();
             assert_eq!(rid, id);
             assert_eq!(suite.endpoint.capture_regions.len(), 3);
-            let task = suite.task_rx.recv_timeout(timeout).unwrap();
-            match task.unwrap() {
+            let task = suite.recv_task_draining_scan_finished(timeout);
+            match task {
                 Task::Deregister(Deregister::Downstream { region_id, err, .. }) => {
                     assert_eq!(region_id, id);
                     assert!(matches!(err, Some(Error::Other(_))), "{:?}", err);
