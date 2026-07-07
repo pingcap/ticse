@@ -602,21 +602,10 @@ impl ReadPoolHandle {
                 ..
             } => {
                 let running_tasks = running_tasks.clone();
-                // Note that the running task number limit is not strict.
-                // If several tasks are spawned at the same time while the running task number
-                // is close to the limit, they may all pass this check and the number of running
-                // tasks may exceed the limit.
-                if priority != CommandPri::High
-                    && running_tasks.get() as usize >= max_tasks.load(Ordering::Relaxed)
-                {
-                    record_unified_read_pool_reject(
-                        keyspace_id,
-                        READ_POOL_REJECT_REASON_GLOBAL_FULL,
-                    );
-                    return Err(ReadPoolError::UnifiedReadPoolFull);
-                }
                 let keyspace_task_permit = match keyspace_task_limiter {
                     Some(limiter) => Some(
+                        // Keyspace fairness replaces the old pool-global max
+                        // tasks admission check with this per-keyspace cap.
                         // High-priority tasks bypass the per-keyspace cap check,
                         // but still hold a permit so their occupancy backpressures
                         // later normal-priority tasks from the same keyspace.
@@ -630,7 +619,22 @@ impl ReadPoolHandle {
                                 ReadPoolError::UnifiedReadPoolFull
                             })?,
                     ),
-                    None => None,
+                    None => {
+                        // Note that the running task number limit is not strict.
+                        // If several tasks are spawned at the same time while the running task
+                        // number is close to the limit, they may all pass this check and the
+                        // number of running tasks may exceed the limit.
+                        if priority != CommandPri::High
+                            && running_tasks.get() as usize >= max_tasks.load(Ordering::Relaxed)
+                        {
+                            record_unified_read_pool_reject(
+                                keyspace_id,
+                                READ_POOL_REJECT_REASON_GLOBAL_FULL,
+                            );
+                            return Err(ReadPoolError::UnifiedReadPoolFull);
+                        }
+                        None
+                    }
                 };
 
                 if let Some(keyspace_metrics) = keyspace_metrics.as_ref() {
@@ -2444,6 +2448,56 @@ mod tests {
         handle
             .spawn(async {}, CommandPri::Normal, KEYSPACE_ID, 5)
             .unwrap();
+    }
+
+    #[test]
+    fn test_yatp_read_pool_keyspace_fairness_skips_global_max_tasks() {
+        const KEYSPACE_ID: u32 = 70_005;
+        const OTHER_KEYSPACE_ID: u32 = 70_006;
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let config = UnifiedReadPoolConfig {
+            max_tasks_per_worker: 2,
+            keyspace_fairness: crate::config::FairnessConfig {
+                max_tasks_per_keyspace: 10,
+                ..keyspace_fairness_yatp_config().keyspace_fairness
+            },
+            ..keyspace_fairness_yatp_config()
+        };
+        let pool = build_yatp_read_pool(&config, DummyReporter, engine, None);
+        let handle = pool.handle();
+        let limiter = yatp_keyspace_task_limiter(&handle);
+
+        let gen_task = || {
+            let (tx, rx) = oneshot::channel::<()>();
+            let task = async move {
+                let _ = rx.await;
+            };
+            (task, tx)
+        };
+
+        let (task1, tx1) = gen_task();
+        let (task2, tx2) = gen_task();
+        let (task3, tx3) = gen_task();
+
+        handle
+            .spawn(task1, CommandPri::Normal, KEYSPACE_ID, 1)
+            .unwrap();
+        handle
+            .spawn(task2, CommandPri::Normal, KEYSPACE_ID, 2)
+            .unwrap();
+        assert_eq!(limiter.task_count(KEYSPACE_ID), 2);
+
+        handle
+            .spawn(task3, CommandPri::Normal, OTHER_KEYSPACE_ID, 3)
+            .unwrap();
+        assert_eq!(limiter.task_count(OTHER_KEYSPACE_ID), 1);
+
+        let _ = tx1.send(());
+        let _ = tx2.send(());
+        let _ = tx3.send(());
+        wait_until(Duration::from_secs(5), || {
+            limiter.task_count(KEYSPACE_ID) == 0 && limiter.task_count(OTHER_KEYSPACE_ID) == 0
+        });
     }
 
     #[test]
