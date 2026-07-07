@@ -245,6 +245,7 @@ mod tests {
     use std::{convert::TryInto, ops::Deref, sync::Arc};
 
     use bytes::{Buf, BufMut};
+    use cloud_encryption::EncryptionState;
     use futures::{StreamExt, executor::block_on};
     use http::Method;
     use kvengine::{
@@ -331,7 +332,7 @@ mod tests {
         let txn_chunk = TxnChunk::new(
             Arc::new(InMemFile::new(155, chunk_data)),
             BlockCache::None,
-            None,
+            EncryptionState::Disabled,
         )
         .unwrap();
         let user_meta = UserMeta::new(1, 2).to_array().to_vec();
@@ -413,7 +414,7 @@ mod tests {
         let txn_chunk = TxnChunk::new(
             Arc::new(InMemFile::new(155, chunk_data)),
             BlockCache::None,
-            None,
+            EncryptionState::Disabled,
         )
         .unwrap();
         let user_meta = UserMeta::new(1, 2).to_array().to_vec();
