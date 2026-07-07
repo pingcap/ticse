@@ -15,7 +15,6 @@ use pin_project::pin_project;
 pub struct CpuObserveFuture<F> {
     enabled: bool,
     total_duration: Duration,
-    timer: Option<ThreadTime>,
     #[pin]
     delegate: F,
 }
@@ -26,7 +25,6 @@ impl<F> CpuObserveFuture<F> {
         CpuObserveFuture {
             enabled: true,
             total_duration: Duration::ZERO,
-            timer: None,
             delegate,
         }
     }
@@ -38,7 +36,6 @@ impl<F> CpuObserveFuture<F> {
         CpuObserveFuture {
             enabled,
             total_duration: Duration::ZERO,
-            timer: None,
             delegate,
         }
     }
@@ -49,20 +46,14 @@ impl<F> CpuObserveFuture<F> {
     }
 }
 
-// `ThreadTime` is not Send, but it is safe here because it is created and
-// consumed inside one poll.
-unsafe impl<F: Future + Send> Send for CpuObserveFuture<F> {}
-
 impl<F: Future> Future for CpuObserveFuture<F> {
     type Output = (Duration, F::Output);
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        if *this.enabled {
-            *this.timer = Some(ThreadTime::now());
-        }
+        let timer = (*this.enabled).then(ThreadTime::now);
         let res = this.delegate.poll(cx);
-        if let Some(timer) = this.timer {
+        if let Some(timer) = timer {
             *this.total_duration += timer.elapsed();
         }
         let dur = *this.total_duration;

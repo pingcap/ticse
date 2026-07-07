@@ -276,11 +276,6 @@ impl<F: Future> Future for CpuTokenCheckFuture<F> {
     }
 }
 
-// Safe because CpuObserveFuture uses ThreadTime only during each poll on the
-// same thread. The token_handle uses Arc and atomic operations which are
-// Send-safe. The state machine transitions happen within a single poll on a
-// single thread.
-
 #[cfg(test)]
 mod tests {
     use std::sync::{RwLock, atomic::AtomicU64};
