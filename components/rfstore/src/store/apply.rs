@@ -2057,6 +2057,10 @@ impl Applier {
     fn handle_check_switch_mem_table(&mut self, ctx: &mut ApplyContext, region_id: u64) {
         assert_eq!(self.region_id(), region_id);
         self.maybe_propose_switch_mem_table(ctx, Instant::now());
+    }
+
+    fn handle_maintenance(&mut self, ctx: &mut ApplyContext, region_id: u64) {
+        assert_eq!(self.region_id(), region_id);
         self.maybe_resume_encryption_apply(ctx);
     }
 
@@ -2403,6 +2407,9 @@ impl Applier {
             }
             ApplyMsg::CheckSwitchMemTable { region_id } => {
                 self.handle_check_switch_mem_table(ctx, region_id);
+            }
+            ApplyMsg::Maintenance { region_id } => {
+                self.handle_maintenance(ctx, region_id);
             }
             ApplyMsg::PrepareMerge => {
                 self.maybe_pause_for_merge();

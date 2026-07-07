@@ -1533,10 +1533,16 @@ impl<'a> PeerMsgHandler<'a> {
     // send a message.
     fn on_switch_mem_table_check_tick(&mut self) {
         self.ticker.schedule(PEER_TICK_SWITCH_MEM_TABLE_CHECK);
+        let region_id = self.region_id();
+        if self.peer.encryption_paused_index.is_some() {
+            self.ctx
+                .apply_msgs
+                .msgs
+                .push(ApplyMsg::Maintenance { region_id });
+        }
         if !self.peer.is_leader() {
             return;
         }
-        let region_id = self.region_id();
         self.ctx
             .apply_msgs
             .msgs

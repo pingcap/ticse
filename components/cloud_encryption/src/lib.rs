@@ -6,7 +6,7 @@ use std::{
     collections::BTreeMap,
     hash::Hasher,
     ops::Deref,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, RwLock, Weak},
     time::Duration,
 };
 
@@ -737,7 +737,7 @@ pub enum KmsVendor {
     Test,
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash, Debug, Default)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct MasterKeyConfig {
@@ -1265,7 +1265,9 @@ impl EncryptionKeyManager {
         match self.shard_to_current_key.insert(shard_id, key_ref.clone()) {
             Some(previous) if previous.keyspace_id == keyspace_id => {}
             Some(previous) => {
-                self.decrement_keyspace_active_shard_count(previous.keyspace_id);
+                if self.decrement_keyspace_active_shard_count(previous.keyspace_id) {
+                    self.clear_master_key_cache_for_inactive_keyspace(previous.keyspace_id);
+                }
                 self.increment_keyspace_active_shard_count(keyspace_id);
             }
             None => self.increment_keyspace_active_shard_count(keyspace_id),
@@ -1305,7 +1307,9 @@ impl EncryptionKeyManager {
     /// Deregisters the encryption key associated with a shard.
     pub fn deregister_current_key_for_shard(&self, shard_id: u64) {
         if let Some((_, key_ref)) = self.shard_to_current_key.remove(&shard_id) {
-            self.decrement_keyspace_active_shard_count(key_ref.keyspace_id);
+            if self.decrement_keyspace_active_shard_count(key_ref.keyspace_id) {
+                self.clear_master_key_cache_for_inactive_keyspace(key_ref.keyspace_id);
+            }
             self.update_encryption_stats();
         }
     }
@@ -1319,16 +1323,24 @@ impl EncryptionKeyManager {
         }
     }
 
-    fn decrement_keyspace_active_shard_count(&self, keyspace_id: u32) {
+    fn decrement_keyspace_active_shard_count(&self, keyspace_id: u32) -> bool {
         match self.keyspace_active_shard_counts.entry(keyspace_id) {
             dashmap::mapref::entry::Entry::Occupied(mut entry) => {
                 if *entry.get() == 1 {
                     entry.remove();
+                    true
                 } else {
                     *entry.get_mut() -= 1;
+                    false
                 }
             }
-            dashmap::mapref::entry::Entry::Vacant(_) => {}
+            dashmap::mapref::entry::Entry::Vacant(_) => false,
+        }
+    }
+
+    fn clear_master_key_cache_for_inactive_keyspace(&self, keyspace_id: u32) {
+        if let Some(entry) = self.keyspace_to_encryption_entry.get(&keyspace_id) {
+            entry.clear_master_key_cache();
         }
     }
 
@@ -1573,10 +1585,10 @@ struct KeyspaceEncryptionEntry {
     // data_key_id -> key (fast reads)
     data_key_cache: DashMap<u32, EncryptionKey>,
 
-    // ciphertext -> decrypted master key, or a decrypt failure. Retryable
-    // failures are retried in the background so foreground read/apply paths do
-    // not block on KMS after the first failure.
-    master_key_cache: DashMap<Vec<u8>, Arc<std::sync::Mutex<MasterKeyCacheState>>>,
+    // master key config -> decrypted master key, or a decrypt failure.
+    // Retryable failures are retried in the background so foreground
+    // read/apply paths do not block on KMS after the first failure.
+    master_key_cache: DashMap<MasterKeyConfig, Arc<Mutex<MasterKeyCacheState>>>,
 
     // Tracks the last periodic health-check result for this keyspace.
     health_check_status: Mutex<KeyspaceCmekHealthStatus>,
@@ -1606,6 +1618,8 @@ impl KeyspaceEncryptionEntry {
         let cached = g.as_ref();
         let cached_file_id = cached.get_current().get_file_id();
         let incoming_file_id = incoming.get_current().get_file_id();
+        let master_key_changed =
+            Self::build_master_key_config(cached) != Self::build_master_key_config(incoming);
         let prefer_due_to_rotation =
             self.is_rotated_config(incoming) && incoming_file_id > cached_file_id;
         let prefer_due_to_restore =
@@ -1632,10 +1646,18 @@ impl KeyspaceEncryptionEntry {
                 "incoming_data_key_count" => incoming.get_data_keys().len(),
                 "prefer_due_to_rotation" => prefer_due_to_rotation,
                 "prefer_due_to_restore" => prefer_due_to_restore,
+                "master_key_changed" => master_key_changed,
             );
             *g = Arc::new(incoming.clone());
+            if master_key_changed {
+                self.clear_master_key_cache();
+            }
             *self.health_check_status.lock().unwrap() = KeyspaceCmekHealthStatus::Unknown;
         }
+    }
+
+    fn clear_master_key_cache(&self) {
+        self.master_key_cache.clear();
     }
 
     /// Returns true when the meta still looks like the first config created
@@ -1727,19 +1749,17 @@ impl KeyspaceEncryptionEntry {
     /// If the decrypted master key is already cached, it is returned directly.
     /// Otherwise, it is decrypted via KMS and stored for future reuse.
     pub fn decrypt_master_key(&self, m: &EncryptionMeta) -> Result<Arc<MasterKey>> {
-        let master_key = m.master_key.clone().unwrap();
-        let ciphertext = master_key.ciphertext.clone();
+        let master_key_config = Self::build_master_key_config(m);
 
         // Insert a shared mutex-protected slot for this master key if it
         // doesn't exist. The state protects foreground paths from repeatedly
         // calling KMS for the same unavailable master key.
         let entry = self
             .master_key_cache
-            .entry(ciphertext)
+            .entry(master_key_config.clone())
             .or_insert_with(|| Arc::new(Mutex::new(MasterKeyCacheState::default())))
             .clone();
 
-        let master_key_config = Self::build_master_key_config(m);
         {
             let mut guard = entry.lock().unwrap();
             if let Some(master_key) = &guard.master_key {
@@ -1791,7 +1811,7 @@ impl KeyspaceEncryptionEntry {
 
                 if retryable {
                     self.spawn_master_key_retry_loop(
-                        entry.clone(),
+                        Arc::downgrade(&entry),
                         master_key_config.clone(),
                         m.keyspace_id,
                         m.get_current().data_key_id,
@@ -1819,7 +1839,7 @@ impl KeyspaceEncryptionEntry {
 
     fn spawn_master_key_retry_loop(
         &self,
-        entry: Arc<std::sync::Mutex<MasterKeyCacheState>>,
+        entry: Weak<Mutex<MasterKeyCacheState>>,
         master_key_config: MasterKeyConfig,
         keyspace_id: u32,
         data_key_id: u32,
@@ -1846,6 +1866,16 @@ impl KeyspaceEncryptionEntry {
                     }
                 };
                 tokio::time::sleep(retry_interval).await;
+                let Some(entry) = entry.upgrade() else {
+                    info!(
+                        "[CMEK] master key decrypt retry stopped because cache entry is no longer referenced";
+                        "keyspace_id" => keyspace_id,
+                        "data_key_id" => data_key_id,
+                        "cmek_id" => &master_key_config.key_id,
+                        "vendor" => &master_key_config.vendor,
+                    );
+                    return;
+                };
                 // `decrypt` observes master key failure metrics on every
                 // failed attempt.
                 let result = master_key_config.decrypt(false /* is_legacy */).await;
@@ -2111,6 +2141,38 @@ mod tests {
         data_key
     }
 
+    fn seed_retrying_master_key_cache(
+        keyspace_id: u32,
+    ) -> (
+        Arc<EncryptionKeyManager>,
+        MasterKeyConfig,
+        EncryptionKey,
+        kvenginepb::EncryptionMeta,
+    ) {
+        let (meta, data_key) = build_test_encryption_meta(keyspace_id);
+        let cache_key = KeyspaceEncryptionEntry::build_master_key_config(&meta);
+        let meta_bytes = meta.write_to_bytes().unwrap();
+
+        let mgr = Arc::new(EncryptionKeyManager::new_for_test());
+        encryption_state_from_meta_bytes(mgr.clone(), &meta_bytes, None)
+            .resolve_ready_key()
+            .expect("ready key resolution should succeed")
+            .expect("pending key should resolve to ready key");
+        {
+            let entry = mgr.keyspace_to_encryption_entry.get(&keyspace_id).unwrap();
+            entry.master_key_cache.insert(
+                cache_key.clone(),
+                Arc::new(Mutex::new(MasterKeyCacheState {
+                    master_key: None,
+                    last_err: Some("test retrying master key".to_owned()),
+                    retry_state: MasterKeyRetryState::Retrying,
+                })),
+            );
+        }
+
+        (mgr, cache_key, data_key, meta)
+    }
+
     #[test]
     fn test_master_key_gen() {
         let mut config = MasterKeyConfig::default();
@@ -2367,7 +2429,7 @@ mod tests {
             &broken_restore_meta.write_to_bytes().unwrap(),
             Some(keyspace_id),
         )
-        .expect("cached foreground path should still succeed with cached keys");
+        .expect_err("broken master key config should fail foreground key resolution");
 
         new_test_runtime().block_on(EncryptionKeyManager::run_cmek_health_check_once(
             mgr.keyspace_active_shard_counts.as_ref(),
@@ -2409,7 +2471,7 @@ mod tests {
             &broken_restore_meta.write_to_bytes().unwrap(),
             Some(keyspace_id),
         )
-        .expect("cached foreground path should still succeed with cached keys");
+        .expect_err("invalid master key config should fail foreground key resolution");
 
         new_test_runtime().block_on(EncryptionKeyManager::run_cmek_health_check_once(
             mgr.keyspace_active_shard_counts.as_ref(),
@@ -2451,7 +2513,7 @@ mod tests {
             &broken_restore_meta.write_to_bytes().unwrap(),
             Some(keyspace_id),
         )
-        .expect("cached foreground path should still succeed with cached keys");
+        .expect_err("broken master key config should fail foreground key resolution");
 
         new_test_runtime().block_on(EncryptionKeyManager::run_cmek_health_check_once(
             mgr.keyspace_active_shard_counts.as_ref(),
@@ -2508,7 +2570,7 @@ mod tests {
             &broken_restore_meta.write_to_bytes().unwrap(),
             Some(keyspace_id),
         )
-        .expect("cached foreground path should still succeed with cached keys");
+        .expect_err("broken master key config should fail foreground key resolution");
 
         new_test_runtime().block_on(EncryptionKeyManager::run_cmek_health_check_once(
             mgr.keyspace_active_shard_counts.as_ref(),
@@ -2546,6 +2608,51 @@ mod tests {
             drop(key);
             drop(mgr);
         });
+    }
+
+    #[test]
+    fn test_master_key_retry_cache_is_removed_on_new_master_key_config() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let keyspace_id = 43;
+        let shard_id = 11;
+        let (mgr, retry_cache_key, data_key, mut new_meta) =
+            seed_retrying_master_key_cache(keyspace_id);
+        mgr.register_current_key_for_shard(
+            shard_id,
+            data_key.clone().with_keyspace_id(keyspace_id),
+        );
+
+        let entry = mgr.keyspace_to_encryption_entry.get(&keyspace_id).unwrap();
+        new_meta.mut_current().set_file_id(1);
+        set_master_key_encryption_context(
+            new_meta.mut_master_key(),
+            &BTreeMap::from([("ExternalId".to_owned(), "new-context".to_owned())]),
+        );
+        new_meta
+            .mut_data_keys()
+            .insert(data_key.get_key_id() ^ 1, kvenginepb::DataKey::default());
+        entry.update_cached_meta_if_preferred(&new_meta);
+
+        assert!(mgr.keyspace_active_shard_counts.contains_key(&keyspace_id));
+        assert!(entry.master_key_cache.get(&retry_cache_key).is_none());
+    }
+
+    #[test]
+    fn test_master_key_retry_cache_is_removed_when_keyspace_becomes_inactive() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let keyspace_id = 44;
+        let shard_id = 12;
+        let (mgr, retry_cache_key, data_key, _) = seed_retrying_master_key_cache(keyspace_id);
+
+        mgr.register_current_key_for_shard(shard_id, data_key.with_keyspace_id(keyspace_id));
+        mgr.deregister_current_key_for_shard(shard_id);
+
+        let entry = mgr.keyspace_to_encryption_entry.get(&keyspace_id).unwrap();
+        assert!(entry.master_key_cache.get(&retry_cache_key).is_none());
     }
 
     #[test]

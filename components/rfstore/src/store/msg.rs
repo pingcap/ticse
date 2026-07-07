@@ -142,6 +142,9 @@ pub(crate) enum ApplyMsg {
     UnsafeDestroy {
         region_id: u64,
     },
+    Maintenance {
+        region_id: u64,
+    },
     CheckSwitchMemTable {
         region_id: u64,
     },

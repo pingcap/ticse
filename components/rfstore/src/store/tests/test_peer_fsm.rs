@@ -427,6 +427,40 @@ fn test_encryption_pause_drops_append_without_appending() {
     mark_shutdown();
 }
 
+#[rstest]
+#[case::leader(Leader, true)]
+#[case::follower(Follower, false)]
+fn test_encryption_paused_peer_tick_enqueues_maintenance(
+    #[case] role: raft::StateRole,
+    #[case] expect_switch_mem_table_check: bool,
+) {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+
+    raft_ctx.cfg.switch_mem_table_check_tick_interval =
+        tikv_util::config::ReadableDuration::secs(1);
+    fsm.peer.raft_group.raft.state = role;
+    let paused_index = fsm.peer.get_store().applied_index() + 1;
+    fsm.peer
+        .record_encryption_pause_from_apply_result(Some(paused_index));
+    handle_peer_msgs(&mut fsm, &mut raft_ctx, vec![PeerMsg::Start, PeerMsg::Tick]);
+
+    let region_id = fsm.peer.region_id;
+    assert!(
+        raft_ctx
+            .apply_msgs
+            .msgs
+            .iter()
+            .any(|msg| matches!(msg, ApplyMsg::Maintenance { region_id: id } if *id == region_id))
+    );
+    assert_eq!(
+        raft_ctx.apply_msgs.msgs.iter().any(
+            |msg| matches!(msg, ApplyMsg::CheckSwitchMemTable { region_id: id } if *id == region_id)
+        ),
+        expect_switch_mem_table_check
+    );
+}
+
 // Waits for the PD task to be processed.
 fn wait_for_task_completion(pd_scheduler: &tikv_util::worker::Scheduler<PdTask>) {
     test_util::eventually(
