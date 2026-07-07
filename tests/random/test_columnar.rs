@@ -1112,32 +1112,36 @@ fn generate_column_condition(column: &str, column_type: &str) -> String {
         },
         "datetime" => match op {
             ComparisonOp::In => {
-                let date = NaiveDateTime::from_timestamp_opt(
+                let date = DateTime::<Utc>::from_timestamp(
                     rng.gen_range(946684800..1893456000), // 2000-01-01 to 2030-01-01
                     0,
                 )
-                .unwrap();
+                .unwrap()
+                .naive_utc();
                 format!("{} IN ('{}')", column, date.format("%Y-%m-%d %H:%M:%S"),)
             }
             ComparisonOp::Between => {
-                let v1 = NaiveDateTime::from_timestamp_opt(
+                let v1 = DateTime::<Utc>::from_timestamp(
                     rng.gen_range(946684800..1893456000), // 2000-01-01 to 2030-01-01
                     0,
                 )
-                .unwrap();
-                let v2 = NaiveDateTime::from_timestamp_opt(
+                .unwrap()
+                .naive_utc();
+                let v2 = DateTime::<Utc>::from_timestamp(
                     rng.gen_range(946684800..1893456000), // 2000-01-01 to 2030-01-01
                     0,
                 )
-                .unwrap();
+                .unwrap()
+                .naive_utc();
                 format!("{} BETWEEN '{}' AND '{}'", column, v1, v2)
             }
             _ => {
-                let date = NaiveDateTime::from_timestamp_opt(
+                let date = DateTime::<Utc>::from_timestamp(
                     rng.gen_range(946684800..1893456000), // 2000-01-01 to 2030-01-01
                     0,
                 )
-                .unwrap();
+                .unwrap()
+                .naive_utc();
                 format!(
                     "{} {} '{}'",
                     column,
@@ -2041,8 +2045,8 @@ impl FulltextDocument {
         );
         let lang = FULLTEXT_LANG_CODES.choose(rng).unwrap().to_string();
         let created_at =
-            NaiveDateTime::from_timestamp_opt(rng.gen_range(1_577_836_800..1_893_456_000), 0)
-                .unwrap_or(NaiveDateTime::MIN);
+            DateTime::<Utc>::from_timestamp(rng.gen_range(1_577_836_800..1_893_456_000), 0)
+                .map_or(NaiveDateTime::MIN, |dt| dt.naive_utc());
         Self {
             title,
             description,
@@ -2394,11 +2398,11 @@ impl PartitionTableWorkload {
 
         for _ in 0..count {
             let data = random_str(&mut rng, 50, true);
-            let created_at = NaiveDateTime::from_timestamp_opt(
+            let created_at = DateTime::<Utc>::from_timestamp(
                 rng.gen_range(946684800..1893456000), // 2000-01-01 to 2030-01-01
                 0,
             )
-            .unwrap_or(NaiveDateTime::MIN);
+            .map_or(NaiveDateTime::MIN, |dt| dt.naive_utc());
 
             let sql = format!(
                 "INSERT INTO `{COLUMNAR_DB_NAME}`.`{PARTITION_TABLE_NAME}` 

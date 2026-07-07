@@ -68,6 +68,7 @@ pub mod rolling_retriever;
 pub mod store;
 pub mod stream;
 pub mod sys;
+pub mod table_filter;
 pub mod thread_group;
 pub mod time;
 pub mod timer;

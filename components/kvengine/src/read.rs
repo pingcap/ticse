@@ -59,6 +59,7 @@ use crate::{
             ColumnarMvccReader, ColumnarPackCleanReader, ColumnarReader, ColumnarRowTableReader,
             ColumnarRuntimeStats, ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
             RowMvccReader, VERSION_COL_ID, decode_exclusive_end_int_handle, filter::TableScanCtx,
+            new_common_handle_column_info, new_int_handle_column_info, new_version_column_info,
         },
         fts::{
             FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache,
@@ -1749,6 +1750,113 @@ impl SnapAccessCore {
             &schema,
             read_ts,
         )))
+    }
+
+    /// Build a columnar MVCC reader over row files using table-scan metadata.
+    ///
+    /// This is for callers that intentionally need the columnar reader contract
+    /// even when the snapshot does not carry native columnar metadata.
+    pub fn new_row_backed_columnar_mvcc_reader(
+        &self,
+        table_id: i64,
+        columns: &[ColumnInfo],
+        primary_column_ids: &[i64],
+        read_ts: u64,
+    ) -> Result<ColumnarMvccReader> {
+        let schema = Self::new_schema_from_table_scan(table_id, columns, primary_column_ids);
+        let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
+        let blob_tbls =
+            (!self.data.blob_tbl_map.is_empty()).then(|| self.data.blob_tbl_map.clone());
+        for mem in &self.data.mem_tbls {
+            let skl = mem.get_cf(WRITE_CF);
+            if !skl.is_empty() {
+                readers.push(Box::new(ColumnarRowTableReader::new(
+                    schema.clone(),
+                    skl.new_iterator(false),
+                    blob_tbls.clone(),
+                    false,
+                    self.encryption_key.clone(),
+                )?));
+            }
+        }
+        for l0 in &self.data.l0_tbls {
+            if let Some(l0_write) = l0.get_cf(WRITE_CF) {
+                readers.push(Box::new(ColumnarRowTableReader::new(
+                    schema.clone(),
+                    l0_write.new_iterator(false, false),
+                    blob_tbls.clone(),
+                    false,
+                    self.encryption_key.clone(),
+                )?));
+            }
+        }
+        let mut row_reader_err: Option<table::Error> = None;
+        self.data.for_each_level(|cf, lh| {
+            if cf != WRITE_CF {
+                return false;
+            }
+            for tbl in lh.tables.iter() {
+                match ColumnarRowTableReader::new(
+                    schema.clone(),
+                    tbl.new_iterator(false, false),
+                    blob_tbls.clone(),
+                    false,
+                    self.encryption_key.clone(),
+                ) {
+                    Ok(row_reader) => readers.push(Box::new(row_reader)),
+                    Err(e) => {
+                        row_reader_err = Some(e);
+                        return true;
+                    }
+                }
+            }
+            false
+        });
+        if let Some(e) = row_reader_err {
+            return Err(e.into());
+        }
+
+        let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
+        Ok(ColumnarMvccReader::new(
+            Box::new(merge_reader),
+            &schema,
+            read_ts,
+        ))
+    }
+
+    fn new_schema_from_table_scan(
+        table_id: i64,
+        columns: &[ColumnInfo],
+        primary_column_ids: &[i64],
+    ) -> Schema {
+        let handle_column = if primary_column_ids.is_empty() {
+            new_int_handle_column_info()
+        } else {
+            new_common_handle_column_info()
+        };
+        let columns = columns
+            .iter()
+            .filter(|c| !c.get_pk_handle() && c.get_column_id() != HANDLE_COL_ID as i64)
+            .cloned()
+            .collect::<Vec<_>>();
+        let max_col_id = columns
+            .iter()
+            .map(ColumnInfo::get_column_id)
+            .filter(|id| *id > 0)
+            .max()
+            .unwrap_or(0);
+        Schema::new(SchemaBuf::new(
+            table_id,
+            handle_column,
+            new_version_column_info(),
+            columns,
+            primary_column_ids.to_vec(),
+            max_col_id,
+            vec![],
+            vec![],
+            Default::default(),
+            None,
+        ))
     }
 
     /// `new_columnar_mvcc_reader` will try to construct a reader in columnar

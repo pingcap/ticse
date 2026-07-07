@@ -5316,6 +5316,33 @@ pub mod tests {
         }
     }
 
+    proptest! {
+        #[test]
+        fn test_decode_decimal_as_int_round_trips_tiflash_decimal(
+            negative in any::<bool>(),
+            frac in 0u8..=6,
+            precision_idx in 0usize..4,
+            mut digits in proptest::collection::vec(0u8..=9, 65),
+        ) {
+            let precision = [9usize, 18, 38, 65][precision_idx];
+            digits[0] = digits[0] % 9 + 1;
+            let mut text = digits[..precision]
+                .iter()
+                .map(|d| char::from(b'0' + *d))
+                .collect::<String>();
+            if frac > 0 { text.insert(precision - frac as usize, '.'); }
+            let decimal = format!("{}{}", if negative { "-" } else { "" }, text)
+                .parse::<Decimal>().unwrap();
+            let mut col_info = ColumnInfo::new();
+            col_info.set_column_len(precision as i32);
+            col_info.set_decimal(frac as i32);
+            assert_eq!(
+                Decimal::from_tiflash_unscaled(&decode_decimal_as_int(&col_info, &decimal), frac),
+                decimal,
+            );
+        }
+    }
+
     #[test]
     fn test_read_decimal_column_default_value() {
         init_log_for_test();

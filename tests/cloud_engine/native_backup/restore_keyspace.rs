@@ -873,7 +873,9 @@ fn test_restore_archived_keyspace_impl(
 
     // Import, backup and archive every day.
     let begin_archive_date =
-        chrono::NaiveDateTime::from_timestamp_millis(client.get_ts().physical() as i64).unwrap();
+        chrono::DateTime::from_timestamp_millis(client.get_ts().physical() as i64)
+            .unwrap()
+            .naive_utc();
     let mut date_time = begin_archive_date;
     let mut backup_ts_list = Vec::with_capacity(BACKUP_DAYS);
     let mut ref_store_list = Vec::with_capacity(BACKUP_DAYS);
@@ -959,12 +961,15 @@ fn test_restore_archived_keyspace_impl(
         }
 
         date_time = date_time.checked_add_days(chrono::Days::new(1)).unwrap();
-        pd_client.set_tso(TimeStamp::compose(date_time.timestamp_millis() as u64, 0));
+        pd_client.set_tso(TimeStamp::compose(
+            date_time.and_utc().timestamp_millis() as u64,
+            0,
+        ));
         oss.set_as_if_date(Some(date_time.and_utc()));
         if with_failpoints {
             fail::cfg(
                 "rfengine::now_unix_millis",
-                &format!("return({})", date_time.timestamp_millis()),
+                &format!("return({})", date_time.and_utc().timestamp_millis()),
             )
             .unwrap();
         }
@@ -973,19 +978,19 @@ fn test_restore_archived_keyspace_impl(
     // Delete old backup.
     {
         let snapshot_backup_ts = backup_ts_list[0];
-        let snapshot_backup_date = chrono::NaiveDateTime::from_timestamp_millis(
+        let snapshot_backup_date = chrono::DateTime::from_timestamp_millis(
             TimeStamp::from(snapshot_backup_ts).physical() as i64,
         )
         .unwrap()
-        .date();
+        .date_naive();
         let archive_reader =
             archive::ArchiveReader::new(s3fs.clone(), &snapshot_backup_date).unwrap();
 
-        let last_archived_snapshot_backup_date = chrono::NaiveDateTime::from_timestamp_millis(
+        let last_archived_snapshot_backup_date = chrono::DateTime::from_timestamp_millis(
             TimeStamp::from(backup_ts_list[BACKUP_DAYS - 2]).physical() as i64,
         )
         .unwrap()
-        .date();
+        .date_naive();
         let last_archive_reader =
             archive::ArchiveReader::new(s3fs.clone(), &last_archived_snapshot_backup_date).unwrap();
 

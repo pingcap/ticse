@@ -241,6 +241,35 @@ pub fn decode_common_handle(mut key: &[u8]) -> Result<&[u8]> {
     Ok(key)
 }
 
+/// Decodes record-key range bounds into handle bounds.
+pub fn decode_record_key_handle_range(
+    start_key: &[u8],
+    end_key: &[u8],
+    is_common_handle: bool,
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let handle_range = if is_common_handle {
+        let start_handle = start_key.get(PREFIX_LEN..).unwrap_or_default();
+        let end_handle = if end_key.get(PREFIX_LEN..).unwrap_or_default().is_empty() {
+            vec![255]
+        } else {
+            decode_common_handle(end_key)?.to_vec()
+        };
+        (start_handle.to_vec(), Some(end_handle))
+    } else {
+        let start_handle = decode_int_handle(start_key).unwrap_or(i64::MIN);
+        let end_handle = {
+            let h = decode_int_handle(end_key).unwrap_or(i64::MAX);
+            if h == i64::MAX && end_key.len() > PREFIX_LEN + ID_LEN {
+                None
+            } else {
+                Some(h.to_le_bytes().to_vec())
+            }
+        };
+        (start_handle.to_le_bytes().to_vec(), end_handle)
+    };
+    Ok(handle_range)
+}
+
 /// `encode_index_seek_key` encodes an index value to byte array.
 pub fn encode_index_seek_key(table_id: i64, idx_id: i64, encoded: &[u8]) -> Vec<u8> {
     let mut key = Vec::with_capacity(PREFIX_LEN + ID_LEN + encoded.len());

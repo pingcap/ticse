@@ -24,6 +24,8 @@ pub enum Error {
     IoError(#[from] tikv_util::errors::IoError),
     #[error("native backup/restore error {0}")]
     NativeBackupRestoreError(#[from] native_br::error::Error),
+    #[error("packed-to-iceberg error {0}")]
+    PackedToIcebergError(#[from] packed_to_iceberg::Error),
     #[error("restore keyspace task conflict with id {0}")]
     RestoreKeyspaceTaskConflict(u64),
     #[error("resource {resource} not found")]

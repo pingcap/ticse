@@ -1325,7 +1325,7 @@ fn now_unix_millis() -> i64 {
             .parse::<i64>()
             .expect("rfengine::now_unix_millis return value must be an integer")
     });
-    Utc::now().naive_utc().timestamp_millis()
+    Utc::now().timestamp_millis()
 }
 
 #[cfg(test)]

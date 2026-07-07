@@ -6,7 +6,7 @@ use std::{
 };
 
 use api_version::ApiV2;
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand, ValueEnum};
 use cloud_encryption::KeyspaceEncryptionConfig;
 use encryption_conf_change::{
@@ -708,8 +708,8 @@ fn unix_secs_to_rfc3339(unix_secs: u64) -> Option<String> {
         return None;
     }
     let unix_secs: i64 = unix_secs.try_into().ok()?;
-    let dt = NaiveDateTime::from_timestamp_opt(unix_secs, 0)?;
-    Some(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc).to_rfc3339())
+    let dt = DateTime::<Utc>::from_timestamp(unix_secs, 0)?;
+    Some(dt.to_rfc3339())
 }
 
 fn build_status_output(status: PdKeyspaceEncryptionStatus) -> serde_json::Value {

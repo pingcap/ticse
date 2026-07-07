@@ -623,7 +623,7 @@ impl BackupReader {
 
     fn iterate<F>(&self, start: &[u8], end: &[u8], mut f: F) -> Result<(), String>
     where
-        F: FnMut(&[u8], UserMeta, &[u8]) -> bool, // key, meta, user_meta, value
+        F: FnMut(&[u8], UserMeta, &[u8]) -> bool,
     {
         let mut key_buf = vec![];
         let mut seek_key = start;
@@ -647,9 +647,9 @@ impl BackupReader {
                 }
                 key_buf.truncate(0);
                 key_buf.extend_from_slice(it.key());
-                let um = UserMeta::from_slice(it.user_meta());
+                let user_meta = UserMeta::from_slice(it.user_meta());
                 let val = it.val();
-                if !val.is_empty() && !f(&key_buf, um, val) {
+                if !val.is_empty() && !f(&key_buf, user_meta, val) {
                     return Ok(());
                 }
                 it.next();

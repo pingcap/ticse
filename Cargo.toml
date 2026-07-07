@@ -280,6 +280,7 @@ members = [
     "components/native_br",
     "components/online_config",
     "components/overload_protector",
+    "components/packed_to_iceberg",
     "components/panic_hook",
     "components/pd_client",
     "components/profiler",
@@ -374,6 +375,7 @@ memory_profile = { path = "components/memory_profile" }
 merged_engine = { path = "components/merged_engine" }
 native_br = { path = "components/native_br" }
 online_config = { path = "components/online_config" }
+packed_to_iceberg = { path = "components/packed_to_iceberg" }
 overload_protector = { path = "components/overload_protector" }
 panic_hook = { path = "components/panic_hook" }
 pd_client = { path = "components/pd_client", default-features = false }
@@ -444,7 +446,9 @@ aligned-vec = { version = "0.6.1", default-features = true }
 anyhow = { version = "1.0.26", default-features = true }
 arc-swap = { version = "1.7", default-features = true }
 arrow = { version = "53.1.0", default-features = true }
+arrow-array = { version = "53.4.0", default-features = true }
 arrow-buffer = { version = "53.1.0", default-features = true }
+arrow-schema = { version = "53.4.1", default-features = true }
 async-channel = { version = "1.4", default-features = true }
 async-compression = { version = "0.3.14", features = [
     "futures-io",
@@ -512,7 +516,7 @@ charabia = { version = "0.9.6", features = [
     "turkish",
     "vietnamese",
 ], default-features = false }
-chrono = { version = "=0.4.34", default-features = true }
+chrono = { version = "=0.4.39", default-features = true }
 chrono-tz = { version = "0.5.1", default-features = true }
 clara_fts = { path = "components/clara_fts", default-features = true }
 colored = { version = "2.0", default-features = true }
@@ -783,6 +787,9 @@ xorf = { git = "https://github.com/youjiali1995/xorf", branch = "0.8.0-custom-se
 ], default-features = true }
 zipf = { version = "7.0", default-features = true }
 zstd-sys = { version = "2.0.9", default-features = true }
+
+parquet = { version = "53.4.0", features = ["async"] }
+iceberg = { version = "0.4.0", default-features = false, features = ["tokio"] }
 
 [profile.dev.package.grpcio-sys]
 debug = false

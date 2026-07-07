@@ -1,0 +1,50 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+//! Export packed TiDB backup rows as Iceberg tables.
+//!
+//! `schema::PackedExportTableSchema` normalizes TiDB table metadata once
+//! and owns both the full TiPB scan columns used by coprocessor TableScan and
+//! the projected export columns used by Iceberg schema, Arrow schema, and Arrow
+//! value codecs. Decoded scan batches remain data-only.
+//! `data` owns table-scan decoding, Arrow builders, and
+//! appending decoded vectors into Arrow record batches.
+//! TiDB-type-to-Iceberg-primitive mapping is centralized in
+//! `type_codec::tidb_to_iceberg`; Arrow codec/conversion helpers are
+//! centralized in `type_codec::arrow`. Parquet files are written through
+//! arrow-rs `ArrowWriter`, so Iceberg-to-Arrow schema conversion plus arrow-rs
+//! owns the final Parquet physical encoding. The authoritative mapping table
+//! lives with the codec implementation in `type_codec`.
+
+#![cfg_attr(not(test), allow(dead_code))]
+
+pub(crate) mod context;
+pub(crate) mod data;
+pub(crate) mod error;
+pub(crate) mod parquet_files;
+pub(crate) mod schema;
+pub(crate) mod type_codec;
+pub(crate) mod utils;
+
+pub(crate) mod snapshot_reader;
+#[cfg(any(test, feature = "testexport"))]
+pub mod test_util;
+
+pub use context::{
+    PackedExportContext, PackedExportContextConfig, PackedExportProgressObserver,
+    PackedExportTablePublishedEvent,
+};
+pub(crate) use data::PackedArrowBatch;
+pub use data::{
+    DataFilePipelineEvent, DataFileScannedBatchEvent, FileStat, IcebergMetadataFileFacts,
+    IcebergSnapshotManifestFacts, IcebergTableMetadataExt, PackedExportTableStatistics,
+    PipelinePerfEvent, PipelinePerfEventKind, PipelineScanPerfEventKind,
+    PipelineSchedulerPerfEventKind, PipelineWritePerfEventKind, PublishedIcebergTableFacts,
+    WrittenIcebergObject,
+};
+pub use error::{Error, ErrorKind, ParquetTypeConversionError, Result, ResultContext};
+pub use parquet_files::{IcebergDataFileFacts, IcebergParquetBytes};
+pub(crate) use schema::Schemas;
+pub use utils::{ExportColumnFilter, ResolvedExportTable};
+
+#[cfg(test)]
+mod playgrounds;

@@ -225,8 +225,7 @@ impl ObjectStorageService {
         }
 
         let now = self.as_if_date.lock().unwrap().unwrap_or_else(Utc::now);
-        let expire = chrono::Duration::from_std(expire_dur)
-            .unwrap_or_else(|_| chrono::Duration::max_value());
+        let expire = chrono::Duration::from_std(expire_dur).unwrap_or(chrono::Duration::MAX);
 
         let mut removed = 0usize;
         let mut stack = vec![root];

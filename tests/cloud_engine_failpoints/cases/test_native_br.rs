@@ -15,7 +15,10 @@ use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::native_br::{
     BackupItem, RestoreState,
     test_utils::NativeBrSvcClient,
-    v1x::{Backup, BackupStatusResponse, PackedBackupView, S3Override, TaskState},
+    v1x::{
+        Backup, BackupStatusResponse, ExportParquetResponse, PackedBackupView, S3Override,
+        TaskState,
+    },
 };
 use collections::HashMap;
 use futures::executor::block_on;
@@ -795,6 +798,158 @@ fn test_native_br_service_x(
 
     fail::remove(mock_get_keyspace_fp);
     fail::remove(mock_get_keyspace_fp2);
+}
+
+#[test]
+fn test_native_br_export_parquet_all_types() {
+    native_br::common::step_to_stdout();
+    test_util::init_log_for_test();
+    const KEYSPACE_ID: u32 = 1;
+
+    let mock_get_keyspace_fp = "offline_pd::mock_get_keyspace_by_name";
+    fail::cfg(mock_get_keyspace_fp, "return").unwrap();
+
+    let runtime = Runtime::new().unwrap();
+    let _enter = runtime.enter();
+
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("t_");
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(3), |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.rfengine.lightweight_backup = true;
+    })
+    .pd(pd_wrapper)
+    .build();
+    let tikv_worker_id = alloc_node_id();
+    cluster.start_tikv_workers(
+        vec![tikv_worker_id],
+        TikvWorkerOptions {
+            backup_interval: Duration::from_millis(1010),
+            backup_skip_keyspace_meta: true,
+            restore_timeout_pd_control: Duration::from_secs(3),
+            ..Default::default()
+        },
+    );
+    cluster.wait_region_replicated(&[], 3);
+
+    let pd_client = cluster.get_pd_client();
+    let cluster_id = pd_client.get_cluster_id().unwrap();
+    let mut client = cluster.new_client();
+    client.split_keyspace(KEYSPACE_ID);
+
+    let fixture = packed_to_iceberg::test_util::export_all_types_fixture(KEYSPACE_ID);
+    let pairs = fixture.kv_pairs();
+    let commit_ts = client.put_kv(
+        0..pairs.len(),
+        |i| pairs[i].0.clone(),
+        |i| pairs[i].1.clone(),
+    );
+
+    let security_mgr = Arc::new(SecurityManager::default());
+    let br_cli =
+        NativeBrSvcClient::new(cluster_id, cluster.tikv_worker_endpoints(), security_mgr).unwrap();
+    let point_in_time = Utc
+        .timestamp_millis_opt((commit_ts.physical() + 1) as i64)
+        .single()
+        .unwrap();
+    let backup = TryWaiter::timeout(10)
+        .interval(1)
+        .try_wait_result(|| runtime.block_on(br_cli.get_backup_for_pitr(point_in_time)))
+        .unwrap();
+    br_cli.flush_wals().unwrap();
+
+    let pack_task = runtime
+        .block_on(br_cli.pack_backup(101, &backup.name, &format!("ks{KEYSPACE_ID}")))
+        .unwrap();
+    info!("create all-types packed backup task: {:?}", pack_task);
+    assert!(TryWaiter::timeout(10).interval(1).try_wait(|| {
+        runtime
+            .block_on(br_cli.get_task_status(101))
+            .unwrap()
+            .state()
+            .is_done()
+    }));
+    let pack_task = runtime.block_on(br_cli.get_task_status(101)).unwrap();
+    let TaskState::Done { info } = pack_task.state() else {
+        unreachable!()
+    };
+    let packed_backup = serde_json::from_value::<PackedBackupView>(info.clone()).unwrap();
+
+    let table_filter_rule = fixture.table_filter_rule();
+    let schemas = runtime
+        .block_on(br_cli.list_packed_backup_schemas(&packed_backup.path))
+        .unwrap();
+    let table_schema = schemas
+        .tables
+        .iter()
+        .find(|table| {
+            table.database_name == fixture.db.name.o
+                && table.table_info.name.o == fixture.table.name.o
+        })
+        .expect("all-types table should be listed from packed backup schema");
+    assert_eq!(table_schema.table_info.id, fixture.table.id);
+    assert_eq!(
+        table_schema.table_info.cols.as_ref().unwrap().len(),
+        fixture.table.cols.as_ref().unwrap().len()
+    );
+    let filtered_schemas =
+        runtime
+            .block_on(br_cli.list_packed_backup_schemas_with_table_filter(
+                &packed_backup.path,
+                &table_filter_rule,
+            ))
+            .unwrap();
+    assert_eq!(filtered_schemas.tables.len(), 1);
+    assert_eq!(filtered_schemas.tables[0].table_info.id, fixture.table.id);
+    let filtered_out_schemas = runtime
+        .block_on(
+            br_cli.list_packed_backup_schemas_with_table_filter(&packed_backup.path, "NoSuch.*"),
+        )
+        .unwrap();
+    assert!(filtered_out_schemas.tables.is_empty());
+
+    let export_task = runtime
+        .block_on(br_cli.export_parquet(
+            102,
+            packed_backup.backup_ts,
+            &packed_backup.path,
+            std::slice::from_ref(&table_filter_rule),
+            Some("tmp/native-br-export-parquet-all-types"),
+        ))
+        .unwrap();
+    info!("create all-types export parquet task: {:?}", export_task);
+    assert!(TryWaiter::timeout(30).interval(1).try_wait(|| {
+        runtime
+            .block_on(br_cli.get_task_status(102))
+            .unwrap()
+            .state()
+            .is_done()
+    }));
+    let export_task = runtime.block_on(br_cli.get_task_status(102)).unwrap();
+    let TaskState::Done { info } = export_task.state() else {
+        unreachable!()
+    };
+    let export = serde_json::from_value::<ExportParquetResponse>(info.clone()).unwrap();
+    assert_eq!(export.statistics.table_count, 1);
+    assert_eq!(export.statistics.tables.len(), 1);
+    assert_eq!(export.statistics.row_count, fixture.row_values.len() as u64);
+    assert!(export.statistics.parquet_files > 0);
+    let exported_table = &export.statistics.tables[0];
+    assert_eq!(exported_table.database_name, fixture.db.name.o);
+    assert_eq!(exported_table.table_name, fixture.table.name.o);
+    assert_eq!(exported_table.row_count, fixture.row_values.len() as u64);
+    assert!(exported_table.parquet_files > 0);
+    let s3fs = new_dfs_from_config(dfs_config.clone());
+    packed_to_iceberg::test_util::assert_exported_parquet_matches_rows(
+        s3fs.as_ref(),
+        &exported_table.metadata_file.object_key,
+        &fixture.table,
+        &fixture.row_values,
+    );
+
+    fail::remove(mock_get_keyspace_fp);
+    cluster.stop();
+    oss.shutdown();
 }
 
 #[test]

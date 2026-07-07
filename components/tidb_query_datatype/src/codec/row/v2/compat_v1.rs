@@ -81,6 +81,7 @@ pub trait V1CompatibleEncoder: DatumFlagAndPayloadEncoder {
                 self.write_datum_compact_bytes(src)?;
             }
             FieldTypeTp::Date
+            | FieldTypeTp::NewDate
             | FieldTypeTp::DateTime
             | FieldTypeTp::Timestamp
             | FieldTypeTp::Enum

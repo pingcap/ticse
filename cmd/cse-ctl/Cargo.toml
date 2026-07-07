@@ -27,6 +27,7 @@ chrono = { workspace = true }
 clap = { version = "3.2", features = ["derive"] }
 cloud_encryption = { workspace = true }
 cloud_worker = { workspace = true }
+collections = { workspace = true }
 colored = { workspace = true }
 encryption_conf_change = { workspace = true }
 engine_traits = { workspace = true }
@@ -60,6 +61,7 @@ tidb_query_datatype = { workspace = true }
 tikv = { workspace = true, default-features = false }
 tikv-client = { workspace = true }
 tikv_util = { workspace = true }
+tipb = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }
 txn_types = { workspace = true }

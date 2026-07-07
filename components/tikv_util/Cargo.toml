@@ -46,6 +46,7 @@ prometheus = { workspace = true }
 prometheus-static-metric = { workspace = true }
 protobuf = { workspace = true }
 rand = { workspace = true }
+regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 slog = { workspace = true }
@@ -77,7 +78,6 @@ procfs = { version = "0.12", default-features = false }
 gag = { workspace = true }
 panic_hook = { workspace = true }
 protobuf = { workspace = true }
-regex = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }

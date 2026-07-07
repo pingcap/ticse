@@ -25,7 +25,10 @@ use tikv_util::error;
 use tipb::{FieldType, TableScan};
 
 use super::util::scan_executor::*;
-use crate::{interface::*, util::columnar_scanner::build_columnar_scanner};
+use crate::{
+    interface::*,
+    util::columnar_scanner::{ColumnarScanner, build_columnar_scanner},
+};
 
 pub struct BatchTableScanExecutor<S: Storage, F>(ScanExecutor<S, TableScanExecutorImpl, F>);
 
@@ -127,6 +130,62 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
                 scan_limiter,
             },
             columnar_scanner,
+        )?;
+        Ok(Self(wrapper))
+    }
+
+    /// Builds a table-scan executor that always reads from the provided
+    /// columnar scanner.
+    ///
+    /// The row storage path is still initialized to reuse [`ScanExecutor`]'s
+    /// batch-executor behavior, but it is never read while the columnar scanner
+    /// is present.
+    pub fn new_force_columnar(
+        storage: S,
+        config: Arc<EvalConfig>,
+        mut table_scan: TableScan,
+        columnar_scanner: ColumnarScanner,
+    ) -> Result<Self> {
+        let columns_info = table_scan.take_columns();
+        let primary_column_ids = table_scan.get_primary_column_ids().to_vec();
+        let is_column_filled = vec![false; columns_info.len()];
+        let mut handle_indices = HandleIndicesVec::new();
+        let mut schema = Vec::with_capacity(columns_info.len());
+        let mut columns_default_value = Vec::with_capacity(columns_info.len());
+        let mut column_id_index = HashMap::default();
+
+        for (index, mut ci) in columns_info.into_iter().enumerate() {
+            schema.push(field_type_from_column_info(&ci));
+            columns_default_value.push(ci.take_default_val());
+
+            if ci.get_pk_handle() {
+                handle_indices.push(index);
+            } else {
+                column_id_index.insert(ci.get_column_id(), index);
+            }
+        }
+
+        let no_common_handle = primary_column_ids.is_empty();
+        let imp = TableScanExecutorImpl {
+            context: EvalContext::new(config),
+            schema,
+            columns_default_value,
+            column_id_index,
+            handle_indices,
+            primary_column_ids,
+            is_column_filled,
+        };
+        let wrapper = ScanExecutor::new(
+            ScanExecutorOptions {
+                imp,
+                storage,
+                key_ranges: vec![],
+                is_backward: false,
+                is_key_only: false,
+                accept_prefix_next_point: no_common_handle,
+                scan_limiter: None,
+            },
+            Some(columnar_scanner),
         )?;
         Ok(Self(wrapper))
     }

@@ -611,8 +611,7 @@ impl IncrementalBackupFile {
 
     pub fn from_backup_ts(backup_ts: u64) -> Self {
         let physical_seconds = TimeStamp::from(backup_ts).physical() / 1000; // Unit of physical is millisecond.
-        let datetime = NaiveDateTime::from_timestamp_opt(physical_seconds as i64, 0).unwrap();
-        let utc = DateTime::<Utc>::from_naive_utc_and_offset(datetime, Utc);
+        let utc = DateTime::<Utc>::from_timestamp(physical_seconds as i64, 0).unwrap();
         Self::from_datetime(utc)
     }
 
@@ -629,8 +628,7 @@ impl IncrementalBackupFile {
     }
 
     pub fn from_id(backup_id: u64) -> Self {
-        let datetime = NaiveDateTime::from_timestamp_opt(backup_id as i64, 0).unwrap();
-        let utc = DateTime::<Utc>::from_naive_utc_and_offset(datetime, Utc);
+        let utc = DateTime::<Utc>::from_timestamp(backup_id as i64, 0).unwrap();
         Self::from_datetime(utc)
     }
 
@@ -737,7 +735,7 @@ mod tests {
         let backup2 = IncrementalBackupFile::from_id(backup.id());
         assert_eq!(backup, backup2);
 
-        let backup_ts = TimeStamp::compose(datetime.timestamp_millis() as u64, 0);
+        let backup_ts = TimeStamp::compose(datetime.and_utc().timestamp_millis() as u64, 0);
         let backup3 = IncrementalBackupFile::from_backup_ts(backup_ts.into_inner());
         assert_eq!(backup, backup3);
     }

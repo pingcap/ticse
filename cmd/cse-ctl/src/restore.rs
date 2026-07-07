@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand};
 use kvengine::dfs::new_dfs_from_config;
 use native_br::{
@@ -523,9 +523,8 @@ fn show_keyspace(ks: &KeyspaceMeta, indent: usize) {
     println!("{}name: {}", indent, ks.name);
     println!("{}state: {}", indent, ks.state);
 
-    let created_at = NaiveDateTime::from_timestamp_opt(ks.created_at as i64, 0)
+    let created_at = DateTime::<Utc>::from_timestamp(ks.created_at as i64, 0)
         .expect("parse keyspace.created_at failed");
-    let created_at = DateTime::<Utc>::from_naive_utc_and_offset(created_at, Utc);
     println!("{}created_at: {}", indent, created_at.to_rfc3339());
 
     println!("{}config:", indent);

@@ -16,13 +16,16 @@ publish = false
 [dependencies]
 ahash = { version = "0.8" }
 aho-corasick = { version = "1" }
+arrayvec = { version = "0.7", default-features = false, features = ["std"] }
 base64 = { version = "0.22" }
+bigdecimal = { version = "0.4", features = ["serde"] }
 bitflags = { version = "2", default-features = false, features = ["serde"] }
 bytes = { version = "1", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap-7b89eefb6aaa9bf3 = { package = "clap", version = "3", features = ["derive"] }
 clap-f595c2ba2a3f28df = { package = "clap", version = "2" }
 concurrent-queue = { version = "2" }
+crossbeam-epoch = { version = "0.9" }
 crossbeam-queue = { version = "0.3" }
 crossbeam-utils = { version = "0.8" }
 data-encoding = { version = "2" }
@@ -43,7 +46,6 @@ getrandom = { version = "0.2", default-features = false, features = ["std"] }
 grpcio = { version = "0.10", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
 grpcio-sys = { version = "0.10", default-features = false, features = ["openssl-vendored"] }
 half = { version = "2", default-features = false, features = ["num-traits"] }
-hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
 hashbrown-582f2526e08bb6a0 = { package = "hashbrown", version = "0.14", features = ["raw"] }
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16" }
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
@@ -55,12 +57,13 @@ itertools = { version = "0.10" }
 libc = { version = "0.2", features = ["extra_traits", "use_std"] }
 lindera-dictionary = { git = "https://github.com/breezewish/lindera", branch = "v0.43.1-tokio-1.24", default-features = false, features = ["build_rs", "compress"] }
 log = { version = "0.4", default-features = false, features = ["max_level_trace", "release_max_level_debug", "std"] }
+lz4_flex = { version = "0.11", default-features = false, features = ["frame"] }
 memchr = { version = "2", features = ["use_std"] }
 multimap = { version = "0.8" }
 nom = { version = "7" }
 num = { version = "0.4" }
+num-bigint = { version = "0.4", features = ["serde"] }
 num-integer = { version = "0.1", features = ["i128"] }
-num-iter = { version = "0.1", default-features = false, features = ["i128", "std"] }
 num-rational = { version = "0.4", default-features = false, features = ["num-bigint-std", "std"] }
 num-traits = { version = "0.2", features = ["i128", "libm"] }
 once_cell = { version = "1" }
@@ -71,7 +74,6 @@ prost = { version = "0.11" }
 protobuf = { git = "https://github.com/pingcap/rust-protobuf", branch = "v2.8", default-features = false, features = ["with-bytes"] }
 rand = { version = "0.8", features = ["small_rng"] }
 rand_core = { version = "0.6", default-features = false, features = ["std"] }
-regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
 reqwest = { version = "0.11", features = ["blocking", "json", "native-tls", "stream"] }
@@ -88,6 +90,7 @@ sqlx-mysql = { version = "0.9", default-features = false, features = ["any", "bi
 stable_deref_trait = { version = "1" }
 standback = { version = "0.2", default-features = false, features = ["std"] }
 strum = { version = "0.27", features = ["derive"] }
+sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats", "use_std"] }
 tikv-jemalloc-sys = { version = "0.6", features = ["profiling", "stats", "unprefixed_malloc_on_supported_platforms"] }
 tikv-jemallocator = { version = "0.6", features = ["profiling", "stats", "unprefixed_malloc_on_supported_platforms"] }
@@ -100,13 +103,15 @@ tracing = { version = "0.1", features = ["log"] }
 tracing-core = { version = "0.1" }
 typenum = { version = "1", default-features = false, features = ["const-generics"] }
 url = { version = "2", features = ["serde"] }
-uuid = { version = "1", features = ["serde", "v4"] }
+uuid = { version = "1", features = ["serde", "v4", "v7"] }
 zstd-sys = { version = "2", features = ["experimental", "std"] }
 
 [build-dependencies]
 ahash = { version = "0.8" }
 aho-corasick = { version = "1" }
+arrayvec = { version = "0.7", default-features = false, features = ["std"] }
 base64 = { version = "0.22" }
+bigdecimal = { version = "0.4", features = ["serde"] }
 bitflags = { version = "2", default-features = false, features = ["serde"] }
 bytes = { version = "1", features = ["serde"] }
 cc = { version = "1", default-features = false, features = ["parallel"] }
@@ -114,6 +119,7 @@ chrono = { version = "0.4", features = ["serde"] }
 clap-7b89eefb6aaa9bf3 = { package = "clap", version = "3", features = ["derive"] }
 clap-f595c2ba2a3f28df = { package = "clap", version = "2" }
 concurrent-queue = { version = "2" }
+crossbeam-epoch = { version = "0.9" }
 crossbeam-queue = { version = "0.3" }
 crossbeam-utils = { version = "0.8" }
 data-encoding = { version = "2" }
@@ -134,7 +140,6 @@ getrandom = { version = "0.2", default-features = false, features = ["std"] }
 grpcio = { version = "0.10", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
 grpcio-sys = { version = "0.10", default-features = false, features = ["openssl-vendored"] }
 half = { version = "2", default-features = false, features = ["num-traits"] }
-hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
 hashbrown-582f2526e08bb6a0 = { package = "hashbrown", version = "0.14", features = ["raw"] }
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16" }
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
@@ -146,12 +151,13 @@ itertools = { version = "0.10" }
 libc = { version = "0.2", features = ["extra_traits", "use_std"] }
 lindera-dictionary = { git = "https://github.com/breezewish/lindera", branch = "v0.43.1-tokio-1.24", default-features = false, features = ["build_rs", "compress"] }
 log = { version = "0.4", default-features = false, features = ["max_level_trace", "release_max_level_debug", "std"] }
+lz4_flex = { version = "0.11", default-features = false, features = ["frame"] }
 memchr = { version = "2", features = ["use_std"] }
 multimap = { version = "0.8" }
 nom = { version = "7" }
 num = { version = "0.4" }
+num-bigint = { version = "0.4", features = ["serde"] }
 num-integer = { version = "0.1", features = ["i128"] }
-num-iter = { version = "0.1", default-features = false, features = ["i128", "std"] }
 num-rational = { version = "0.4", default-features = false, features = ["num-bigint-std", "std"] }
 num-traits = { version = "0.2", features = ["i128", "libm"] }
 once_cell = { version = "1" }
@@ -164,7 +170,6 @@ protobuf = { git = "https://github.com/pingcap/rust-protobuf", branch = "v2.8", 
 protobuf-build = { version = "0.15", default-features = false, features = ["grpcio-protobuf-codec"] }
 rand = { version = "0.8", features = ["small_rng"] }
 rand_core = { version = "0.6", default-features = false, features = ["std"] }
-regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
 reqwest = { version = "0.11", features = ["blocking", "json", "native-tls", "stream"] }
@@ -183,6 +188,7 @@ standback = { version = "0.2", default-features = false, features = ["std"] }
 strum = { version = "0.27", features = ["derive"] }
 syn-dff4ba8e3ae991db = { package = "syn", version = "1", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
+sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats", "use_std"] }
 tikv-jemalloc-sys = { version = "0.6", features = ["profiling", "stats", "unprefixed_malloc_on_supported_platforms"] }
 tikv-jemallocator = { version = "0.6", features = ["profiling", "stats", "unprefixed_malloc_on_supported_platforms"] }
@@ -195,7 +201,7 @@ tracing = { version = "0.1", features = ["log"] }
 tracing-core = { version = "0.1" }
 typenum = { version = "1", default-features = false, features = ["const-generics"] }
 url = { version = "2", features = ["serde"] }
-uuid = { version = "1", features = ["serde", "v4"] }
+uuid = { version = "1", features = ["serde", "v4", "v7"] }
 zstd-sys = { version = "2", features = ["experimental", "std"] }
 
 ### END HAKARI SECTION

@@ -29,9 +29,11 @@ use tidb_query_datatype::{
     codec::{
         batch::{LazyBatchColumn, LazyBatchColumnVec},
         data_type::{ChunkedVec, Enum, Real, VectorValue},
-        mysql::{DecimalDecoder, Duration, JsonDecoder, Set, Time, VectorFloat32Decoder},
-        table,
-        table::{PREFIX_LEN, encode_common_handle_row_key, encode_row_key},
+        mysql::{Decimal, Duration, JsonDecoder, Set, Time, VectorFloat32Decoder},
+        table::{
+            PREFIX_LEN, decode_record_key_handle_range, encode_common_handle_row_key,
+            encode_row_key,
+        },
     },
     expr::EvalContext,
 };
@@ -175,12 +177,14 @@ impl ColumnarScanner {
                         }
                     }
                     VectorValue::Decimal(cv) => {
+                        // ColumnarScanner consumes ColumnBuffer, whose NewDecimal payload is
+                        // TiFlash-compatible: fixed-width little-endian signed unscaled integer.
+                        // The current user is packed_to_iceberg's row-backed columnar reader,
+                        // which intentionally emits the same physical payload.
                         for row_idx in 0..read_size {
-                            cv.push(
-                                column_buf
-                                    .get_value(row_idx)
-                                    .map(|mut v| v.read_decimal().unwrap()),
-                            );
+                            cv.push(column_buf.get_value(row_idx).map(|v| {
+                                Decimal::from_tiflash_unscaled(v, column_info.get_decimal() as u8)
+                            }));
                         }
                     }
                     VectorValue::Bytes(cv) => {
@@ -221,7 +225,7 @@ impl ColumnarScanner {
                         }
                     }
                     VectorValue::Enum(cv) => {
-                        let elems = self.reader.get_schema().columns[i].get_elems();
+                        let elems = column_info.get_elems();
                         for row_idx in 0..read_size {
                             cv.push(column_buf.get_value(row_idx).map(|mut v| {
                                 let value = v.get_u64_le();
@@ -324,8 +328,10 @@ fn build_columnar_scanner_internal(
         None => return Ok(None),
     };
 
-    // Decimal encoding in columnar is for TiFlash only. It is not supported TiKV
-    // yet.
+    // The native ColumnarScanner path is still disabled for NewDecimal. The
+    // scanner can read TiFlash-compatible decimal rows now; packed_to_iceberg
+    // uses that through the row-backed columnar reader. Remove this guard when
+    // there is demand to enable native columnar reads for NewDecimal.
     if table_scan
         .get_columns()
         .iter()
@@ -338,24 +344,8 @@ fn build_columnar_scanner_internal(
     let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&key_range.start).unwrap();
     let start_table_key = &key_range.start[KEYSPACE_PREFIX_LEN..];
     let end_table_key = &key_range.end[KEYSPACE_PREFIX_LEN..];
-    let (start_handle, end_handle) = if schema.is_common_handle() {
-        let start_handle = table::decode_common_handle(start_table_key)?;
-        let end_handle = table::decode_common_handle(end_table_key)?;
-        (start_handle.to_vec(), Some(end_handle.to_vec()))
-    } else {
-        let start_handle = table::decode_int_handle(start_table_key).unwrap_or(i64::MIN);
-        let end_handle = {
-            let h = table::decode_int_handle(end_table_key).unwrap_or(i64::MAX);
-            if h == i64::MAX && end_table_key.len() > PREFIX_LEN + 8 {
-                // If the end handle is i64::MAX appended a 0, then we need to include the
-                // i64::MAX value, use None to represent there is no upper bound.
-                None
-            } else {
-                Some(h.to_le_bytes().to_vec())
-            }
-        };
-        (start_handle.to_le_bytes().to_vec(), end_handle)
-    };
+    let (start_handle, end_handle) =
+        decode_record_key_handle_range(start_table_key, end_table_key, schema.is_common_handle())?;
     // Check locks before create columnar reader. Or the locks may be committed
     // after the reader created. It will result to data loss.
     let mut lock_iter = snap.new_iterator(LOCK_CF, false, false, None, true);

@@ -23,6 +23,7 @@ pub use tidb_query_aggr::*;
 pub use tidb_query_expr::function::*;
 #[cfg(test)]
 pub use tidb_query_expr::*;
+mod ensure_decoded_executor;
 mod fast_hash_aggr_executor;
 mod index_lookup_executor;
 mod index_scan_executor;
@@ -40,12 +41,18 @@ mod top_n_executor;
 mod util;
 
 pub use self::{
+    ensure_decoded_executor::BatchEnsureDecodedExecutor,
     fast_hash_aggr_executor::BatchFastHashAggregationExecutor,
-    index_lookup_executor::BatchIndexLookUpExecutor, index_scan_executor::BatchIndexScanExecutor,
-    limit_executor::BatchLimitExecutor, partition_top_n_executor::BatchPartitionTopNExecutor,
-    projection_executor::BatchProjectionExecutor, selection_executor::BatchSelectionExecutor,
+    index_lookup_executor::BatchIndexLookUpExecutor,
+    index_scan_executor::BatchIndexScanExecutor,
+    limit_executor::BatchLimitExecutor,
+    partition_top_n_executor::BatchPartitionTopNExecutor,
+    projection_executor::BatchProjectionExecutor,
+    selection_executor::BatchSelectionExecutor,
     simple_aggr_executor::BatchSimpleAggregationExecutor,
     slow_hash_aggr_executor::BatchSlowHashAggregationExecutor,
     stream_aggr_executor::BatchStreamAggregationExecutor,
-    table_scan_executor::BatchTableScanExecutor, top_n_executor::BatchTopNExecutor,
+    table_scan_executor::BatchTableScanExecutor,
+    top_n_executor::BatchTopNExecutor,
+    util::columnar_scanner::{ColumnarScanner, build_columnar_scanner},
 };
