@@ -270,6 +270,9 @@ impl FtsLevels {
 
     /// Add a legacy single-field FTS index for tracking.
     pub fn track_legacy_index(&mut self, table_id: i64, index_id: i64) {
+        if self.has_tracked_index(table_id, index_id) {
+            return;
+        }
         self.track_index_meta(
             table_id,
             index_id,

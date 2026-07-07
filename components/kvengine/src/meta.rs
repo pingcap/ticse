@@ -1434,14 +1434,19 @@ impl ShardMeta {
         for tbl_idx_id in update.get_remove_tracked_indexes() {
             self.remove_fts_index(tbl_idx_id.table_id, tbl_idx_id.index_id);
         }
-        for tbl_idx_id in update.get_add_tracked_indexes() {
-            self.insert_fts_index_meta(new_legacy_tracked_index_meta(
-                tbl_idx_id.table_id,
-                tbl_idx_id.index_id,
-            ));
-        }
         for meta in update.get_add_tracked_index_metas() {
             self.insert_fts_index_meta(meta.clone());
+        }
+        for tbl_idx_id in update.get_add_tracked_indexes() {
+            if !self
+                .fts_indexes
+                .contains(&(tbl_idx_id.table_id, tbl_idx_id.index_id))
+            {
+                self.insert_fts_index_meta(new_legacy_tracked_index_meta(
+                    tbl_idx_id.table_id,
+                    tbl_idx_id.index_id,
+                ));
+            }
         }
         if self.fts_indexes.is_empty() {
             self.fts_pending_l0_ids.clear();
@@ -2567,6 +2572,54 @@ mod tests {
         assert_eq!(tracked_meta.get_col_ids(), &[1001]);
         assert_eq!(
             tracked_meta.get_field_layout(),
+            pb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody
+        );
+    }
+
+    #[test]
+    fn test_fts_update_applies_meta_before_legacy_ids() {
+        let mut meta = ShardMeta::default();
+
+        let mut update = pb::FtsUpdate::new();
+        let mut duplicated_legacy_idx = TableIndexId::new();
+        duplicated_legacy_idx.set_table_id(10);
+        duplicated_legacy_idx.set_index_id(3);
+        update.mut_add_tracked_indexes().push(duplicated_legacy_idx);
+        let mut legacy_idx = TableIndexId::new();
+        legacy_idx.set_table_id(10);
+        legacy_idx.set_index_id(4);
+        update.mut_add_tracked_indexes().push(legacy_idx);
+        update
+            .mut_add_tracked_index_metas()
+            .push(new_tracked_index_meta(
+                10,
+                3,
+                vec![1001, 1002],
+                pb::fts::FtsFieldLayout::FtsFieldLayoutColIdString,
+            ));
+
+        meta.apply_fts_update(&update);
+
+        assert!(meta.fts_indexes.contains(&(10, 3)));
+        assert!(meta.fts_indexes.contains(&(10, 4)));
+        let tracked_meta = meta
+            .fts_index_metas
+            .get(&10)
+            .and_then(|indexes| indexes.get(&3))
+            .unwrap();
+        assert_eq!(tracked_meta.get_col_ids(), &[1001, 1002]);
+        assert_eq!(
+            tracked_meta.get_field_layout(),
+            pb::fts::FtsFieldLayout::FtsFieldLayoutColIdString
+        );
+        let legacy_meta = meta
+            .fts_index_metas
+            .get(&10)
+            .and_then(|indexes| indexes.get(&4))
+            .unwrap();
+        assert!(legacy_meta.get_col_ids().is_empty());
+        assert_eq!(
+            legacy_meta.get_field_layout(),
             pb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody
         );
     }
