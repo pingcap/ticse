@@ -984,6 +984,9 @@ Specific cautions:
 Testing guidance:
 - Prefer targeted tests in tests/cloud_engine or tests/cloud_engine_failpoints.
 - Reproduce CDC workflows when changing merged_engine or replication_worker.
+- CDC random chaos is driven from `components/test_cloud_server/src/cdc_chaos.rs`;
+  keep process-control chaos in the test harness and preserve `SyncDiffer::skip_until`
+  boundaries when adding new CDC failure actions.
 - Validate backup and restore flows when changing rfengine or native_br.
 
 ## 19. Reading map and companion docs

@@ -1,29 +1,33 @@
 // Copyright 2026 PingCAP, Inc.
 
 use std::{
+    cell::RefCell,
     io::Write,
     path::{Path, PathBuf},
     sync::atomic::Ordering,
     time::Duration,
 };
 
+use rand::prelude::SliceRandom;
 use sqlx::ConnectOptions;
 use test_cloud_server::{
+    cdc_chaos::{
+        ActivatedTikvChaos, CdcChangefeedRef, CdcChaosConfig, CdcChaosContext, CdcChaosController,
+    },
     keyspace::KeyspaceManager,
     oss::prepare_dfs,
     sync_diff_inspector::SyncDiffer,
-    ticdc::{CDC_BIN_ENV_KEY, CdcServer, CdcServerConfig, validate_cdc_binary},
-    tidb::{ConnParams, LocalTidb, TidbCluster},
+    ticdc::{CDC_BIN_ENV_KEY, CdcServerConfig, validate_cdc_binary},
+    tidb::{ConnParams, TidbCluster},
     tpc::Tpc,
 };
 use tikv_util::{info, time::Instant};
 
 use crate::{Running, TPCC_COUNTER, test_tidb::*, test_tpc::check_tpc_binary, *};
 
-const LOCAL_TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(60);
 const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(300);
 const NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(180);
-const SYNC_POINT_INTERVAL: Duration = Duration::from_secs(30);
+const SYNC_POINT_INTERVAL: Duration = Duration::from_secs(5);
 const TPCC_WAREHOUSES: usize = 2;
 const TPCC_MAX_PROCS: usize = 1;
 const TPCC_THREADS: usize = 4;
@@ -89,20 +93,13 @@ fn test_random_cdc() {
     );
     runtime.block_on(prepare_tidb_variables(&tc, &keyspace_manager, &switches));
 
-    // Start a local downstream TiDB used as the CDC sink.
-    let downstream = LocalTidb::start(
-        tidb_bin,
+    // Start CDC-side processes: downstream TiDB plus the initial TiCDC server.
+    let mut cdc_chaos = CdcChaosController::start(
+        &runtime,
+        CdcChaosConfig::default(),
+        tidb_bin.clone(),
         cdc_dir.join("downstream"),
         cdc_dir.clone(),
-        switches.rep_log_level.clone(),
-    );
-    runtime.block_on(downstream.wait_healthy(LOCAL_TIDB_HEALTHY_TIMEOUT));
-    runtime.block_on(downstream.init_gc_safe_point());
-
-    // Start a standalone new-architecture TiCDC server for the test cluster.
-    let cdc = CdcServer::start(
-        cdc_dir.join("cdc"),
-        cdc_dir.join("cdc.log"),
         cdc_bin,
         tc.pd.endpoints(),
         switches.rep_log_level.clone(),
@@ -110,7 +107,6 @@ fn test_random_cdc() {
             enable_legacy_safepoint: switches.for_serverless,
         },
     );
-    runtime.block_on(cdc.wait_healthy());
 
     // Build per-keyspace test cases and validate keyspace-scoped API behavior.
     let cases = build_keyspace_cases(&tc, &keyspace_manager, &cdc_dir, SYNC_POINT_INTERVAL);
@@ -121,17 +117,17 @@ fn test_random_cdc() {
         cases.iter().map(|c| c.keyspace_id).collect::<Vec<_>>()
     );
     for case in &cases {
-        let cdc_cli = cdc.cdc_cli(case.keyspace_name.clone());
+        let cdc_cli = cdc_chaos.cdc_cli(case.keyspace_name.clone());
         runtime.block_on(cdc_cli.validate_keyspace_query_contract());
     }
 
     let client = cluster.new_client();
-    let downstream_conn = downstream.conn_params();
+    let downstream_conn = cdc_chaos.downstream_conn_params();
     let mut sync_differs = Vec::with_capacity(cases.len());
     for case in &cases {
         // Create each keyspace changefeed and prepare its TPCC and sync-diff inputs.
         let start_ts = client.get_ts().into_inner();
-        let cdc_cli = cdc.cdc_cli(case.keyspace_name.clone());
+        let cdc_cli = cdc_chaos.cdc_cli(case.keyspace_name.clone());
         runtime.block_on(async {
             cdc_cli
                 .create_changefeed(
@@ -155,6 +151,13 @@ fn test_random_cdc() {
             switches.rep_log_level.clone(),
         ));
     }
+    let changefeeds = cases
+        .iter()
+        .map(|case| CdcChangefeedRef {
+            keyspace_name: case.keyspace_name.clone(),
+            changefeed_id: case.changefeed_id.clone(),
+        })
+        .collect::<Vec<_>>();
 
     // Run TPCC workloads concurrently across all CDC keyspaces.
     info!("start CDC TPCC workloads"; "keyspace_count" => cases.len());
@@ -173,8 +176,43 @@ fn test_random_cdc() {
         })
         .collect::<Vec<_>>();
 
-    while start_time.saturating_elapsed() < test_duration {
-        std::thread::sleep(Duration::from_secs(1));
+    // Wait until sync-diff can read syncpoint metadata before injecting chaos.
+    runtime.block_on(async {
+        for sync_differ in &sync_differs {
+            sync_differ.wait_ready().await;
+        }
+    });
+
+    {
+        let cluster_cell = RefCell::new(&mut cluster);
+        let mut start_tikv_chaos = |remaining: Duration| -> Option<ActivatedTikvChaos> {
+            if remaining < Duration::from_secs(1) {
+                return None;
+            }
+            let mut cluster = cluster_cell.borrow_mut();
+            let nodes = cluster.get_nodes();
+            let node_id = nodes.choose(&mut rand::thread_rng()).copied()?;
+            let force_stop = rand::random::<bool>();
+            cluster.stop_node_force(node_id, force_stop);
+            Some(ActivatedTikvChaos { node_id })
+        };
+        let mut restore_tikv_chaos = |activated: ActivatedTikvChaos| {
+            cluster_cell
+                .borrow_mut()
+                .start_node(activated.node_id, |_, _| {});
+        };
+        while start_time.saturating_elapsed() < test_duration {
+            let remaining = test_duration.saturating_sub(start_time.saturating_elapsed());
+            cdc_chaos.run_one_wave(CdcChaosContext {
+                runtime: &runtime,
+                client: &client,
+                changefeeds: &changefeeds,
+                sync_differs: &sync_differs,
+                start_tikv_chaos: &mut start_tikv_chaos,
+                restore_tikv_chaos: &mut restore_tikv_chaos,
+                remaining_workload_time: remaining,
+            });
+        }
     }
 
     // Stop workloads and verify TPCC data through the upstream TiDBs.
@@ -189,17 +227,16 @@ fn test_random_cdc() {
         runtime.block_on(check_tpcc_for_keyspace(&keyspace_manager, &tpc_bin, case));
     }
 
-    // Wait until every changefeed reaches the verification timestamp.
+    // Verify final downstream consistency with syncpoint-based sync-diff. A raw
+    // TSO is not enough here: TiCDC can only emit syncpoints for checkpoints it
+    // actually advances to, so create a small replicated marker after taking the
+    // verification boundary.
     let verify_ts = client.get_ts().into_inner();
-    for case in &cases {
-        let cdc_cli = cdc.cdc_cli(case.keyspace_name.clone());
-        runtime.block_on(cdc_cli.wait_changefeed_checkpoint(
-            &case.changefeed_id,
-            verify_ts,
-            WAIT_SYNC_TIMEOUT,
-        ));
-    }
-    // Verify final downstream consistency with syncpoint-based sync-diff.
+    runtime.block_on(async {
+        for case in &cases {
+            write_final_verify_marker(case, verify_ts).await;
+        }
+    });
     for (case, sync_differ) in cases.iter().zip(sync_differs.iter()) {
         info!("wait sync-diff final consistency"; "keyspace_id" => case.keyspace_id, "verify_ts" => verify_ts);
         sync_differ.must_wait_sync_to(
@@ -217,7 +254,7 @@ fn test_random_cdc() {
         }
     });
     for case in &cases {
-        let cdc_cli = cdc.cdc_cli(case.keyspace_name.clone());
+        let cdc_cli = cdc_chaos.cdc_cli(case.keyspace_name.clone());
         runtime.block_on(async {
             cdc_cli.delete_changefeed(&case.changefeed_id).await;
             cdc_cli.wait_changefeed_removed(&case.changefeed_id).await;
@@ -226,8 +263,8 @@ fn test_random_cdc() {
 
     // Tear down CDC, TiDB, CSE, schedulers, and PD after final cluster
     // verification.
-    cdc.stop();
-    downstream.stop();
+    let cdc_chaos_stats = cdc_chaos.stats();
+    cdc_chaos.stop();
     runtime.block_on(async {
         check_and_stop_components(&tc).await;
         stop_schedulers(pd_ctl).await;
@@ -242,13 +279,14 @@ fn test_random_cdc() {
     let stdout = std::io::stdout();
     writeln!(
         stdout.lock(),
-        "{} TEST SUCCEED: elapsed {:?},{:?}, keyspace_count {}, region_number {}, {:?}",
+        "{} TEST SUCCEED: elapsed {:?},{:?}, keyspace_count {}, region_number {}, {:?}, cdc_chaos {:?}",
         test_id(),
         prepare_time.saturating_elapsed(),
         start_time.saturating_elapsed(),
         keyspace_count,
         region_number,
         stats,
+        cdc_chaos_stats,
     )
     .unwrap();
     stdout.lock().flush().unwrap();
@@ -357,6 +395,28 @@ async fn check_tpcc_for_keyspace(
     let lock = keyspace_manager.get_keyspace_lock(case.keyspace_id);
     let _guard = lock.shared_lock().await;
     new_tpcc(case, tpc_bin).check().await.unwrap();
+}
+
+async fn write_final_verify_marker(case: &CdcKeyspaceCase, verify_ts: u64) {
+    let pool = connect_upstream_pool(case).await;
+    let table = format!("`{}`.`cdc_final_verify_marker`", case.tpcc_database);
+    let create_marker_table = format!(
+        "CREATE TABLE IF NOT EXISTS {table} (\
+            id BIGINT PRIMARY KEY, \
+            verify_ts BIGINT UNSIGNED NOT NULL, \
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP\
+        )"
+    );
+    crate::sql_util::query(&create_marker_table)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let upsert_marker = format!("REPLACE INTO {table} (id, verify_ts) VALUES (1, {verify_ts})");
+    crate::sql_util::query(&upsert_marker)
+        .execute(&pool)
+        .await
+        .unwrap();
 }
 
 fn spawn_tpcc_for_keyspace(

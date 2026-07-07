@@ -1,6 +1,6 @@
 // Copyright 2025 PingCAP, Inc.
 
-use std::{cell::Cell, fs, path::PathBuf, process::Command, thread, time::Duration};
+use std::{cell::Cell, fmt, fs, path::PathBuf, process::Command, thread, time::Duration};
 
 use anyhow::{Context, Result};
 use futures::executor::block_on;
@@ -14,6 +14,11 @@ use crate::{TryWaiter, tidb::ConnParams};
 const OUTPUT_DIR: &str = "output";
 const DIFF_CONFIG_FILE: &str = "diff_config.toml";
 const SYNC_DIFF_INSPECTOR_BIN: &str = "/usr/bin/sync_diff_inspector";
+const SYNCPOINT_SCHEMA: &str = "tidb_cdc";
+const SYNCPOINT_TABLE: &str = "syncpoint_v1";
+const ANY_SYNCPOINT_READY_QUERY: &str = "SELECT COUNT(*) FROM tidb_cdc.syncpoint_v1";
+const CHANGEFEED_SYNCPOINT_READY_QUERY: &str =
+    "SELECT COUNT(*) FROM tidb_cdc.syncpoint_v1 WHERE changefeed = ?";
 
 pub struct SyncDiffInspectorOptions {
     pub use_snapshot: bool,
@@ -39,6 +44,7 @@ impl Default for SyncDiffInspectorOptions {
 pub struct SyncDiffInspector {
     work_dir: PathBuf,
     log_level: String,
+    syncpoint_changefeed: Option<String>,
 }
 
 impl SyncDiffInspector {
@@ -51,20 +57,26 @@ impl SyncDiffInspector {
         opts: SyncDiffInspectorOptions,
     ) -> Self {
         fs::create_dir_all(&work_dir).unwrap();
+        let SyncDiffInspectorOptions {
+            use_snapshot,
+            skip_non_existing_table,
+            syncpoint_changefeed,
+            log_level,
+        } = opts;
         let config = Config {
             check_thread_count: 4,
             export_fix_sql: true,
             check_struct_only: false,
-            skip_non_existing_table: opts.skip_non_existing_table,
+            skip_non_existing_table,
             task: Task {
                 output_dir: work_dir.join(OUTPUT_DIR).to_string_lossy().to_string(),
                 target_check_tables: tables,
-                syncpoint_changefeed: opts.syncpoint_changefeed,
+                syncpoint_changefeed: syncpoint_changefeed.clone(),
                 ..Default::default()
             },
             data_sources: DataSources {
-                upstream: DbConfig::new(upstream, opts.use_snapshot),
-                downstream: DbConfig::new(downstream, opts.use_snapshot),
+                upstream: DbConfig::new(upstream, use_snapshot),
+                downstream: DbConfig::new(downstream, use_snapshot),
             },
         };
         let toml = toml::to_string(&config).unwrap();
@@ -73,7 +85,8 @@ impl SyncDiffInspector {
 
         Self {
             work_dir,
-            log_level: opts.log_level,
+            log_level,
+            syncpoint_changefeed,
         }
     }
 
@@ -89,18 +102,31 @@ impl SyncDiffInspector {
         let stderr = String::from_utf8_lossy(&output.stderr);
 
         if success {
-            info!("sync_diff_inspector success"; "stdout" => stdout.as_ref(), "stderr" => &stderr.as_ref());
+            info!(
+                "sync_diff_inspector success";
+                "stdout" => stdout.as_ref(),
+                "stderr" => stderr.as_ref(),
+                "changefeed" => ?self.syncpoint_changefeed,
+            );
         } else {
-            error!("sync_diff_inspector failed"; "stdout" => stdout.as_ref(), "stderr" => &stderr.as_ref());
+            error!(
+                "sync_diff_inspector failed";
+                "stdout" => stdout.as_ref(),
+                "stderr" => stderr.as_ref(),
+                "changefeed" => ?self.syncpoint_changefeed,
+            );
         }
 
         let summary_file = self.work_dir.join(OUTPUT_DIR).join("summary.txt");
         let mut summary = CompareSummary {
             success,
+            syncpoint_changefeed: self.syncpoint_changefeed.clone(),
             ..Default::default()
         };
-        let content = fs::read_to_string(summary_file).unwrap();
-        parse_compare_summary(&content, &mut summary).unwrap();
+        let content = fs::read_to_string(&summary_file)
+            .with_context(|| format!("read {}", summary_file.display()))?;
+        parse_compare_summary(&content, &mut summary)
+            .with_context(|| format!("parse {}", summary_file.display()))?;
 
         Ok(summary)
     }
@@ -245,11 +271,23 @@ The table structure and data in following tables are equivalent
 Time Cost: 35.593733ms
 Average Speed: 10.556569MB/s
  */
-#[derive(Default, Debug, PartialEq)]
+#[derive(Default, PartialEq)]
 pub struct CompareSummary {
     pub success: bool,
+    pub syncpoint_changefeed: Option<String>,
     pub upstream_snapshot: Option<u64>,
     pub downstream_snapshot: Option<u64>,
+}
+
+impl fmt::Debug for CompareSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompareSummary")
+            .field("success", &self.success)
+            .field("changefeed", &self.syncpoint_changefeed)
+            .field("upstream_snapshot", &self.upstream_snapshot)
+            .field("downstream_snapshot", &self.downstream_snapshot)
+            .finish()
+    }
 }
 
 const SOURCE_DATABASE_SECTION: &str = "Source Database";
@@ -285,6 +323,7 @@ fn parse_compare_summary(content: &str, summary: &mut CompareSummary) -> Result<
 
 pub enum SyncDiffTask {
     Compare(Box<dyn FnOnce(Option<CompareSummary>) + Send>),
+    WaitReady(Box<dyn FnOnce(()) + Send>),
     Stop(Box<dyn FnOnce(()) + Send>),
 
     /// To skip the assertion of compare result UNTIL the
@@ -302,9 +341,11 @@ pub enum SyncDiffTask {
 
 pub struct SyncDiffer {
     task_tx: tikv_util::mpsc::Sender<SyncDiffTask>,
+    syncpoint_changefeed: Option<String>,
 }
 
 impl SyncDiffer {
+    /// Creates a background sync-diff runner.
     pub fn new(
         work_dir: PathBuf,
         upstream: ConnParams,
@@ -317,8 +358,15 @@ impl SyncDiffer {
         fs::create_dir_all(&work_dir).unwrap();
 
         let downstream_cp = downstream.clone();
-        let wait_syncpoint_task =
-            thread::spawn(move || wait_syncpoint_table(&downstream_cp, Duration::from_secs(180)));
+        let wait_syncpoint_changefeed = syncpoint_changefeed.clone();
+        let runner_syncpoint_changefeed = syncpoint_changefeed.clone();
+        let wait_syncpoint_task = thread::spawn(move || {
+            wait_syncpoint_table(
+                &downstream_cp,
+                wait_syncpoint_changefeed,
+                Duration::from_secs(180),
+            )
+        });
 
         let (task_tx, task_rx) = tikv_util::mpsc::unbounded();
         thread::spawn(move || {
@@ -326,7 +374,7 @@ impl SyncDiffer {
             let skip_non_existing_table = true;
             let opts = SyncDiffInspectorOptions {
                 skip_non_existing_table,
-                syncpoint_changefeed,
+                syncpoint_changefeed: runner_syncpoint_changefeed.clone(),
                 log_level,
                 ..Default::default()
             };
@@ -338,12 +386,16 @@ impl SyncDiffer {
                 task_rx,
                 compare_interval,
                 skip_until_snapshot: None,
+                syncpoint_changefeed: runner_syncpoint_changefeed,
                 wait_syncpoint_task: Some(wait_syncpoint_task),
             };
             runner.run();
         });
 
-        Self { task_tx }
+        Self {
+            task_tx,
+            syncpoint_changefeed,
+        }
     }
 
     pub async fn compare(&self) -> Option<CompareSummary> {
@@ -352,6 +404,16 @@ impl SyncDiffer {
             .send(SyncDiffTask::Compare(Box::new(cb)))
             .unwrap();
         fut.await.unwrap()
+    }
+
+    /// Waits until the downstream syncpoint table contains a row matching the
+    /// configured changefeed, or any syncpoint row when no changefeed is set.
+    pub async fn wait_ready(&self) {
+        let (cb, fut) = paired_future_callback();
+        self.task_tx
+            .send(SyncDiffTask::WaitReady(Box::new(cb)))
+            .unwrap();
+        fut.await.unwrap();
     }
 
     pub async fn stop(&self) {
@@ -401,7 +463,12 @@ impl SyncDiffer {
                         } else {
                             let elapsed = last_upstream_time.saturating_elapsed();
                             if elapsed > no_progress_timeout {
-                                panic!("sync_diff: no progress for {:?}, snapshot {}", elapsed, upstream_snapshot);
+                                panic!(
+                                    "sync_diff: no progress for {:?}, snapshot {}, changefeed {:?}",
+                                    elapsed,
+                                    upstream_snapshot,
+                                    self.syncpoint_changefeed.as_ref(),
+                                );
                             }
                         }
                     }
@@ -410,10 +477,13 @@ impl SyncDiffer {
                 || {
                     let last_snapshot = last_upstream_snapshot.get();
                     let lag = Duration::from_millis(
-                        TimeStamp::from(sync_ts.saturating_sub(last_snapshot))
-                            .physical(),
+                        TimeStamp::from(sync_ts.saturating_sub(last_snapshot)).physical(),
                     );
-                    format!("sync_diff: wait sync to {sync_ts} timeout, lag: {lag:?}, last_snapshot: {last_snapshot}")
+                    format!(
+                        "sync_diff: wait sync to {sync_ts} timeout, lag: {lag:?}, \
+                        last_snapshot: {last_snapshot}, changefeed {:?}",
+                        self.syncpoint_changefeed.as_ref(),
+                    )
                 },
             );
     }
@@ -424,6 +494,7 @@ struct SyncDiffRunner {
     task_rx: tikv_util::mpsc::Receiver<SyncDiffTask>,
     compare_interval: Duration,
     skip_until_snapshot: Option<u64>,
+    syncpoint_changefeed: Option<String>,
     wait_syncpoint_task: Option<thread::JoinHandle<Result<()>>>,
 }
 
@@ -437,20 +508,30 @@ impl SyncDiffRunner {
                         let summary = self.compare();
                         cb(summary);
                     }
+                    SyncDiffTask::WaitReady(cb) => {
+                        self.wait_syncpoint_task_finished_blocking();
+                        cb(());
+                    }
                     SyncDiffTask::Stop(cb) => {
                         self.wait_syncpoint_task_finished_blocking();
                         cb(());
                         return;
                     }
                     SyncDiffTask::SkipUntil { snapshot, cb } => {
-                        info!("sync_diff_inspector: pause until {}", snapshot);
+                        info!(
+                            "sync_diff_inspector: pause until {}", snapshot;
+                            "changefeed" => ?self.syncpoint_changefeed,
+                        );
                         self.skip_until_snapshot = Some(snapshot);
                         cb(());
                     }
                 }
             } else {
                 if !self.try_wait_syncpoint_task_finished() {
-                    warn!("sync_diff_inspector: syncpoint table not ready, skip periodic compare");
+                    warn!(
+                        "sync_diff_inspector: syncpoint table not ready, skip periodic compare";
+                        "changefeed" => ?self.syncpoint_changefeed,
+                    );
                     continue;
                 }
                 let Some(summary) = self.compare() else {
@@ -500,10 +581,11 @@ impl SyncDiffRunner {
     }
 }
 
-fn wait_syncpoint_table(downstream: &ConnParams, timeout: Duration) -> Result<()> {
-    const SYNCPOINT_SCHEMA: &str = "tidb_cdc";
-    const SYNCPOINT_TABLE: &str = "syncpoint_v1";
-
+fn wait_syncpoint_table(
+    downstream: &ConnParams,
+    syncpoint_changefeed: Option<String>,
+    timeout: Duration,
+) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -517,10 +599,11 @@ fn wait_syncpoint_table(downstream: &ConnParams, timeout: Duration) -> Result<()
             if start.saturating_elapsed() > timeout {
                 return Err(anyhow::anyhow!(
                     "wait syncpoint table timeout: {SYNCPOINT_SCHEMA}.{SYNCPOINT_TABLE} \
-                        is not ready after {:?} (downstream {}:{})",
+                        is not ready after {:?} (downstream {}:{}, changefeed {:?})",
                     timeout,
                     downstream.host,
                     downstream.port,
+                    syncpoint_changefeed.as_ref(),
                 ));
             }
 
@@ -545,6 +628,7 @@ fn wait_syncpoint_table(downstream: &ConnParams, timeout: Duration) -> Result<()
                             "err" => ?e,
                             "host" => &downstream.host,
                             "port" => downstream.port,
+                            "changefeed" => ?syncpoint_changefeed,
                         );
                         tokio::time::sleep(Duration::from_millis(200)).await;
                         continue;
@@ -552,15 +636,12 @@ fn wait_syncpoint_table(downstream: &ConnParams, timeout: Duration) -> Result<()
                 }
             }
 
-            let table_rows = match sqlx::query_scalar::<_, i64>(
-                "SELECT TABLE_ROWS FROM INFORMATION_SCHEMA.TABLES \
-                    WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? LIMIT 1",
-            )
-            .bind(SYNCPOINT_SCHEMA)
-            .bind(SYNCPOINT_TABLE)
-            .fetch_optional(pool.as_ref().unwrap())
-            .await
-            {
+            let query = syncpoint_ready_query(syncpoint_changefeed.as_deref());
+            let mut query = sqlx::query_scalar::<_, i64>(query);
+            if let Some(changefeed) = syncpoint_changefeed.as_deref() {
+                query = query.bind(changefeed);
+            }
+            let syncpoint_rows = match query.fetch_one(pool.as_ref().unwrap()).await {
                 Ok(v) => v,
                 Err(e) => {
                     info!(
@@ -568,6 +649,7 @@ fn wait_syncpoint_table(downstream: &ConnParams, timeout: Duration) -> Result<()
                         "err" => ?e,
                         "host" => &downstream.host,
                         "port" => downstream.port,
+                        "changefeed" => ?syncpoint_changefeed,
                     );
                     pool = None;
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -575,12 +657,14 @@ fn wait_syncpoint_table(downstream: &ConnParams, timeout: Duration) -> Result<()
                 }
             };
 
-            if table_rows.unwrap_or_default() > 0 {
+            if syncpoint_rows > 0 {
                 info!(
                     "wait syncpoint table: table is ready";
                     "table" => format!("{SYNCPOINT_SCHEMA}.{SYNCPOINT_TABLE}"),
                     "host" => &downstream.host,
                     "port" => downstream.port,
+                    "changefeed" => ?syncpoint_changefeed,
+                    "rows" => syncpoint_rows,
                     "elapsed" => ?start.saturating_elapsed(),
                 );
                 return Ok(());
@@ -589,6 +673,14 @@ fn wait_syncpoint_table(downstream: &ConnParams, timeout: Duration) -> Result<()
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     })
+}
+
+fn syncpoint_ready_query(syncpoint_changefeed: Option<&str>) -> &'static str {
+    if syncpoint_changefeed.is_some() {
+        CHANGEFEED_SYNCPOINT_READY_QUERY
+    } else {
+        ANY_SYNCPOINT_READY_QUERY
+    }
 }
 
 #[cfg(test)]
@@ -647,9 +739,19 @@ Average Speed: 10.556569MB/s
         parse_compare_summary(content, &mut summary).unwrap();
         let expect = CompareSummary {
             success: true,
+            syncpoint_changefeed: None,
             upstream_snapshot: Some(460427039207849984),
             downstream_snapshot: Some(460427040118800384),
         };
         assert_eq!(summary, expect);
+    }
+
+    #[test]
+    fn test_syncpoint_ready() {
+        assert_eq!(syncpoint_ready_query(None), ANY_SYNCPOINT_READY_QUERY);
+        assert_eq!(
+            syncpoint_ready_query(Some("ks1/random-cdc-000003-ks1")),
+            CHANGEFEED_SYNCPOINT_READY_QUERY,
+        );
     }
 }

@@ -351,6 +351,9 @@ fn test_random_replication() {
         &tables,
         running.clone(),
     );
+
+    // Wait until sync-diff can read syncpoint metadata before injecting chaos.
+    runtime.block_on(sync_differ.wait_ready());
     if switches.enable_oss_chaos {
         sync_handles.push(spawn_oss_chaos(&oss, OSS_CHAOS_INTERVAL, running.clone()))
     }
