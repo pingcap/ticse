@@ -9,6 +9,16 @@ make_static_metric! {
         queue_full,
         wait_timeout,
         black_list,
+        memory_limiter,
+        snapshot_error,
+        snapshot_timeout,
+        prefetch_error,
+        prefetch_timeout,
+        process_timeout,
+        process_error,
+        delegate_error,
+        response_encode_error,
+        response_send_error,
     }
 
     pub struct RemoteCompactFailedRequestsCounterVec: IntCounter {
@@ -47,6 +57,34 @@ lazy_static! {
         "tikv_worker_remote_cop_failed_requests_counter",
         "Number of remote coprocessor requests that failed, by failure reason",
         &["type"]
+    )
+    .unwrap();
+
+    pub static ref REMOTE_COPR_REQUESTS_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_worker_remote_cop_requests_total",
+        "Number of remote coprocessor requests by request type and outcome",
+        &["request_type", "outcome"]
+    )
+    .unwrap();
+
+    pub static ref REMOTE_COPR_SCAN_KEYS_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_worker_remote_cop_scan_keys_total",
+        "Number of keys scanned by completed remote coprocessor requests",
+        &["kind"]
+    )
+    .unwrap();
+
+    pub static ref REMOTE_COPR_SCAN_BYTES_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_worker_remote_cop_scan_bytes_total",
+        "Number of undiscounted bytes scanned by completed remote coprocessor requests",
+        &["kind"]
+    )
+    .unwrap();
+
+    pub static ref REMOTE_COPR_RANGE_COUNT_HISTOGRAM: Histogram = register_histogram!(
+        "tikv_worker_remote_cop_request_ranges",
+        "Number of key ranges in a remote coprocessor request",
+        exponential_buckets(1.0, 2.0, 20).unwrap()
     )
     .unwrap();
     pub static ref REMOTE_COPR_DAG_REQ_COUNTER: IntCounter = register_int_counter!(

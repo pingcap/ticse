@@ -365,7 +365,16 @@ Key metrics:
 - `tikv_worker_remote_cop_snapshot_duration_seconds`
 - `tikv_worker_remote_cop_prefetch_duration_seconds`
 - `tikv_worker_remote_cop_request_duration_seconds`
-- Request counters and response size counters by request type.
+- `tikv_worker_remote_cop_requests_total` records received and terminal
+  outcomes by fixed request type.
+- `tikv_worker_remote_cop_scan_keys_total` and
+  `tikv_worker_remote_cop_scan_bytes_total` record completed scan work before
+  the response's RU size discount.
+- `tikv_worker_remote_cop_request_ranges` records the number of key ranges
+  carried by each decoded remote coprocessor request.
+- Failure counters use fixed stage-oriented reasons. HTTP request and stage
+  duration histograms include failed attempts after the corresponding stage
+  is entered.
 
 Key log context:
 - request tag (keyspace, region, epoch, start_ts)

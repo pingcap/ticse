@@ -27,9 +27,19 @@ use tracker::{
 };
 
 use crate::{
-    metrics::REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC,
+    metrics::*,
     server::{Context, get_cop_req_tag},
 };
+
+pub(crate) fn remote_cop_request_type(req: &Request) -> &'static str {
+    tikv::coprocessor::remote_cop_request_type(req)
+}
+
+pub(crate) fn record_remote_cop_outcome(request_type: &str, outcome: &str) {
+    REMOTE_COPR_REQUESTS_COUNTER_VEC
+        .with_label_values(&[request_type, outcome])
+        .inc();
+}
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -109,10 +119,14 @@ impl Tikv for CopService {
     ) {
         let handle_start = Instant::now_coarse();
         let tag = get_cop_req_tag(&req);
+        let request_type = remote_cop_request_type(&req);
+        record_remote_cop_outcome(request_type, "received");
+        REMOTE_COPR_RANGE_COUNT_HISTOGRAM.observe(req.get_ranges().len() as f64);
         let resource_tag = self.ctx.resource_tag_factory.new_tag(req.get_context());
         if self.ctx.config.black_list.rejects_request(&req) {
             warn!("request rejected by blacklist"; "tag" => &tag);
             REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.black_list.inc();
+            record_remote_cop_outcome(request_type, "failure");
             ctx.spawn(
                 sink.fail(RpcStatus::with_message(
                     RpcStatusCode::PERMISSION_DENIED,
@@ -128,6 +142,8 @@ impl Tikv for CopService {
         let client_res = self.get_client(store_id);
         if let Err(err) = client_res {
             warn!("get client failed"; "err" => ?err);
+            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.delegate_error.inc();
+            record_remote_cop_outcome(request_type, "failure");
             ctx.spawn(
                 sink.fail(RpcStatus::with_message(
                     RpcStatusCode::INTERNAL,
@@ -152,22 +168,42 @@ impl Tikv for CopService {
         let max_resp_size = self.ctx.config.cop_max_resp_size.0;
         let future = async move {
             let delegate_start = Instant::now_coarse();
-            let mut resp = client
-                .delegate_coprocessor_async(&delegate_req)
-                .unwrap()
-                .await
-                .map_err(|e| tikv::coprocessor::Error::Other(format!("{:?}", e)))?;
+            let delegate_receiver =
+                client
+                    .delegate_coprocessor_async(&delegate_req)
+                    .map_err(|e| {
+                        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.delegate_error.inc();
+                        record_remote_cop_outcome(request_type, "failure");
+                        tikv::coprocessor::Error::Other(format!("{:?}", e))
+                    })?;
+            let mut resp = delegate_receiver.await.map_err(|e| {
+                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.delegate_error.inc();
+                record_remote_cop_outcome(request_type, "failure");
+                tikv::coprocessor::Error::Other(format!("{:?}", e))
+            })?;
+
+            let mem_table_data = resp.take_mem_table_data();
+            let snapshot_data = resp.take_snapshot();
 
             let snap_start = Instant::now_coarse();
-            let (snap_access, mem_limiter_guard) = kvengine::SnapAccess::construct_snapshot(
+            let snap_access_res = kvengine::SnapAccess::construct_snapshot(
                 &tag,
                 &snap_ctx,
-                &resp.take_mem_table_data(),
-                &resp.take_snapshot(),
+                &mem_table_data,
+                &snapshot_data,
                 mem_limiter,
             )
-            .await
-            .map_err(|e| tikv::coprocessor::Error::Other(format!("{:?}", e)))?;
+            .await;
+            if let Err(err) = snap_access_res.as_ref() {
+                if matches!(err, kvengine::Error::MemoryLimitExceeded(_)) {
+                    REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
+                } else {
+                    REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.snapshot_error.inc();
+                }
+                record_remote_cop_outcome(request_type, "failure");
+                return Err(tikv::coprocessor::Error::Other(format!("{:?}", err)));
+            }
+            let (snap_access, mem_limiter_guard) = snap_access_res.unwrap();
             let snapshot = rfstore::store::RegionSnapshot::from_snapshot(snap_access, None, None);
 
             let tracker = GLOBAL_TRACKERS.insert(tracker::Tracker::new(RequestInfo::new(
@@ -194,30 +230,64 @@ impl Tikv for CopService {
             .await;
             drop(mem_limiter_guard);
 
-            if let Ok(response) = &result {
-                let finish_time = Instant::now_coarse();
-                let wait_dur = delegate_start.saturating_duration_since(handle_start);
-                let delegate_req_dur = snap_start.saturating_duration_since(delegate_start);
-                let snap_dur = process_start.saturating_duration_since(snap_start);
-                let process_dur = finish_time.saturating_duration_since(process_start);
-                let handle_dur = finish_time.saturating_duration_since(handle_start);
-                info!(
-                    "finished remote cop service";
-                    "tag" => tag,
-                    "resp_size" => response.data.len(),
-                    "max_handle_duration" => ?max_handle_duration,
-                    "wait_dur" => ?wait_dur,
-                    "delegate_req_dur" => ?delegate_req_dur,
-                    "snap_dur" => ?snap_dur,
-                    "process_dur" => ?process_dur,
-                    "handle_dur" => ?handle_dur,
-                );
+            match &result {
+                Ok(result) => {
+                    let finish_time = Instant::now_coarse();
+                    let wait_dur = delegate_start.saturating_duration_since(handle_start);
+                    let delegate_req_dur = snap_start.saturating_duration_since(delegate_start);
+                    let snap_dur = process_start.saturating_duration_since(snap_start);
+                    let process_dur = finish_time.saturating_duration_since(process_start);
+                    let handle_dur = finish_time.saturating_duration_since(handle_start);
+                    info!(
+                        "finished remote cop service";
+                        "tag" => tag,
+                        "resp_size" => result.response.data.len(),
+                        "max_handle_duration" => ?max_handle_duration,
+                        "wait_dur" => ?wait_dur,
+                        "delegate_req_dur" => ?delegate_req_dur,
+                        "snap_dur" => ?snap_dur,
+                        "process_dur" => ?process_dur,
+                        "handle_dur" => ?handle_dur,
+                    );
+                }
+                Err(err) => {
+                    if matches!(err, tikv::coprocessor::Error::DeadlineExceeded) {
+                        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
+                            .process_timeout
+                            .inc();
+                    } else {
+                        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.process_error.inc();
+                    }
+                    record_remote_cop_outcome(request_type, "failure");
+                }
             }
             result
         };
         let task = async move {
             match future.await {
-                Ok(mut resp) => sink.success(resp.consume()).await?,
+                Ok(mut result) => {
+                    let scan_stats = result.scan_stats;
+                    if let Err(err) = sink.success(result.response.consume()).await {
+                        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
+                            .response_send_error
+                            .inc();
+                        record_remote_cop_outcome(request_type, "failure");
+                        return Err(err);
+                    }
+                    REMOTE_COPR_SCAN_KEYS_COUNTER_VEC
+                        .with_label_values(&["processed"])
+                        .inc_by(scan_stats.processed_keys);
+                    REMOTE_COPR_SCAN_KEYS_COUNTER_VEC
+                        .with_label_values(&["total"])
+                        .inc_by(scan_stats.total_keys);
+                    REMOTE_COPR_SCAN_BYTES_COUNTER_VEC
+                        .with_label_values(&["processed"])
+                        .inc_by(scan_stats.processed_bytes);
+                    REMOTE_COPR_SCAN_BYTES_COUNTER_VEC
+                        .with_label_values(&["total"])
+                        .inc_by(scan_stats.total_bytes);
+                    record_remote_cop_outcome(request_type, "success");
+                }
                 Err(err) => {
                     sink.fail(RpcStatus::with_message(
                         RpcStatusCode::INTERNAL,

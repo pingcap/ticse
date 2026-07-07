@@ -7170,7 +7170,7 @@ def CloudWorkerService() -> RowPanel:
             ),
             graph_panel(
                 title="Remote Requests Failures",
-                description="The number of remote requests that failed to acquire permit, by failure reason",
+                description="The number of remote requests that failed, by low-cardinality failure reason",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
                     target(
@@ -7274,8 +7274,48 @@ def CloudWorkerService() -> RowPanel:
     layout.row(
         [
             graph_panel(
+                title="Remote Copr Request Outcomes",
+                description="Terminal outcome QPS of remote coprocessor requests",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_worker_remote_cop_requests_total",
+                            label_selectors=[
+                                'instance=~"$worker_instance"',
+                                'outcome=~"success|failure"',
+                            ],
+                            by_labels=["outcome"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{outcome}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Remote Copr Request Operations",
+                description="The QPS of received remote coprocessor requests by workload type",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_worker_remote_cop_requests_total",
+                            label_selectors=[
+                                'instance=~"$worker_instance"',
+                                'outcome="received"',
+                            ],
+                            by_labels=["request_type"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{request_type}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
                 title="Remote Copr Response Size",
-                description="The size of remote coprocessor response",
+                description="The size of successful remote coprocessor responses",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 targets=[
                     target(
@@ -7310,70 +7350,23 @@ def CloudWorkerService() -> RowPanel:
                     ),
                 ],
             ),
-            graph_panel(
-                title="Remote Copr Request Operations",
-                description="The qps of remote coprocessor requests",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_worker_remote_cop_dag_request_counter",
-                            label_selectors=['instance=~"$worker_instance"'],
-                            by_labels=[],
-                            skip_default_instance=True,
-                        ),
-                        legend_format="dag",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_worker_remote_analyze_request_counter",
-                            label_selectors=['instance=~"$worker_instance"'],
-                            by_labels=[],
-                            skip_default_instance=True,
-                        ),
-                        legend_format="analyze",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_worker_remote_checksum_request_counter",
-                            label_selectors=['instance=~"$worker_instance"'],
-                            by_labels=[],
-                            skip_default_instance=True,
-                        ),
-                        legend_format="checksum",
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
         ]
     )
     layout.row(
         [
             graph_panel(
                 title="Remote Copr Processed Size",
-                description="The speed of remote coprocessor requests processed size",
+                description="Undiscounted processed and total scan bytes reported by cop workers",
                 yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
                 targets=[
                     target(
                         expr=expr_sum_rate(
-                            "tikv_coprocessor_remote_processed_size",
+                            "tikv_worker_remote_cop_scan_bytes_total",
                             label_selectors=['instance=~"$worker_instance"'],
-                            by_labels=[],
+                            by_labels=["kind"],
                             skip_default_instance=True,
                         ),
-                        legend_format="processed",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_coprocessor_remote_total_size",
-                            label_selectors=['instance=~"$worker_instance"'],
-                            by_labels=[],
-                            skip_default_instance=True,
-                        ),
-                        legend_format="total",
+                        legend_format="{{kind}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -7391,6 +7384,36 @@ def CloudWorkerService() -> RowPanel:
                         additional_groupby=True,
                     ),
                 ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Remote Copr Scan Keys",
+                description="Processed and total keys scanned by completed remote coprocessor requests",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_worker_remote_cop_scan_keys_total",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            by_labels=["kind"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{kind}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel_histogram_quantiles(
+                title="Remote Copr Range Count",
+                description="Number of key ranges carried by each remote coprocessor request",
+                metric="tikv_worker_remote_cop_request_ranges",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                label_selectors=['instance=~"$worker_instance"'],
+                hide_count=True,
+                skip_default_instance=True,
             ),
         ]
     )
