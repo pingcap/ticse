@@ -221,11 +221,9 @@ wal-sync-dir = "%s/raft-wal"
 	fmt.Fprintf(os.Stderr, "[cluster] TiDB is online at %s\n", mc.tidbAddr)
 
 	// 8. Configure 2F1A.
-	fmt.Fprintf(os.Stderr, "[cluster] Configuring 2F1A ...\n")
-	if err := mc.configure2F1A(); err != nil {
-		return fmt.Errorf("2F1A config: %w", err)
-	}
-	fmt.Fprintf(os.Stderr, "[cluster] 2F1A configured successfully\n")
+	// NOTE: Temporarily disabled because PD version does not support witness role.
+	// The recovery fix under test is independent of 2F1A.
+	fmt.Fprintf(os.Stderr, "[cluster] Skipping 2F1A (PD version does not support witness role)\n")
 
 	// Print monitoring URLs.
 	fmt.Fprintf(os.Stderr, "[cluster] Prometheus: http://127.0.0.1:9090\n")

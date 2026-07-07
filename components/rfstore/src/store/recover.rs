@@ -31,9 +31,9 @@ use tikv_util::{debug, warn};
 use trace_event::types::TraceContext;
 
 use crate::store::{
-    Applier, ApplyContext, CustomRaftLog, PeerTag, RaftApplyState, RaftState, RegionIdVer,
-    TERM_KEY, is_change_set_affect_mem_table, is_property_change_set, load_raft_engine_meta,
-    load_raft_truncated_state, load_region_state, rlog,
+    Applier, ApplyContext, CustomRaftLog, PeerTag, RAFT_INIT_LOG_INDEX, RaftApplyState, RaftState,
+    RegionIdVer, TERM_KEY, is_change_set_affect_mem_table, is_property_change_set,
+    load_raft_engine_meta, load_raft_truncated_state, load_region_state, rlog,
 };
 
 #[derive(Clone)]
@@ -241,22 +241,69 @@ impl RecoverHandler {
         info!("{} recover: [{}, {})", tag, low_idx, high_idx,);
         let mut entries = Vec::with_capacity((high_idx.saturating_sub(low_idx)) as usize);
         let peer_id = self.get_peer_id(shard.id);
-        self.rf_engine
-            .fetch_raft_entries_to(peer_id, low_idx, high_idx, None, &mut entries, None)
-            .map_err(|e| {
-                let stats = self.rf_engine.get_peer_stats(peer_id);
-                let truncated_state = load_raft_truncated_state(&self.rf_engine, peer_id);
-                let err_msg = format!(
-                    "{} entries unavailable err: {:?}, stats {:?}, truncated_state: {:?}, low: {}, high {}",
-                    tag,
-                    e,
-                    stats,
-                    truncated_state,
-                    low_idx,
-                    high_idx
+        if let Err(e) = self.rf_engine.fetch_raft_entries_to(
+            peer_id,
+            low_idx,
+            high_idx,
+            None,
+            &mut entries,
+            None,
+        ) {
+            let stats = self.rf_engine.get_peer_stats(peer_id);
+            let truncated_state = load_raft_truncated_state(&self.rf_engine, peer_id);
+            if matches!(
+                e,
+                rfengine::Error::EntriesUnavailable | rfengine::Error::EntriesCompacted
+            ) {
+                // Entries referenced by the MANIFEST are missing from local
+                // storage (EntriesUnavailable: offloaded but gap/missing;
+                // EntriesCompacted: intentionally removed by compaction).
+                //
+                // Skip local recovery — the entries that were committed but not
+                // yet applied cannot be recovered from local storage. Let the
+                // raft node request a snapshot from the leader to catch up.
+                //
+                // Also reset the persisted raft_state so that raft does not
+                // try to access unavailable entries on subsequent ready(), which
+                // would otherwise cause a fatal "log unavailable" crash.
+                warn!(
+                    "{} skip recovery: entries [{}, {}) unavailable locally, \
+                     error {:?}, stats {:?}, truncated_state: {:?}; \
+                     will catch up via raft snapshot from peers",
+                    tag, low_idx, high_idx, e, stats, truncated_state,
                 );
-                kvengine::Error::ErrOpen(err_msg)
-            })?;
+                let truncated_index = truncated_state
+                    .as_ref()
+                    .map(|ts| ts.truncated_index)
+                    .unwrap_or(RAFT_INIT_LOG_INDEX);
+                let region_meta = self.load_region_meta(shard.id, shard.ver);
+                let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(region_meta.0.get_start_key())
+                    .unwrap_or_default();
+                let rs_key = raft_state_key(shard.ver);
+                let mut new_raft_state = RaftState::default();
+                new_raft_state.last_index = truncated_index;
+                new_raft_state.commit = truncated_index;
+                new_raft_state.last_preprocessed_index = truncated_index;
+                // Keep term=0, vote=0 — raft will re-elect.
+                let mut wb = WriteBatch::default();
+                wb.set_state(
+                    peer_id,
+                    shard.id,
+                    keyspace_id,
+                    rs_key.chunk(),
+                    &new_raft_state.marshal(),
+                );
+                self.rf_engine.write(wb).map_err(|e| {
+                    kvengine::Error::ErrOpen(format!("failed to reset raft state: {}", e))
+                })?;
+                return Ok(());
+            }
+            let err_msg = format!(
+                "{} entries unavailable err: {:?}, stats {:?}, truncated_state: {:?}, low: {}, high {}",
+                tag, e, stats, truncated_state, low_idx, high_idx
+            );
+            return Err(kvengine::Error::ErrOpen(err_msg));
+        }
 
         let snap = shard.new_snap_access();
         let encryption_key = snap.get_encryption_key();

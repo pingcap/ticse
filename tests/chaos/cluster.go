@@ -1,11 +1,9 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os/exec"
 	"sort"
 	"time"
 )
@@ -123,40 +121,6 @@ func (c *Cluster) GetStoreInfo() ([]StoreInfo, error) {
 	return infos, nil
 }
 
-// KillStore stops a TiKV store by sending SIGSTOP to its process. The
-// process remains alive (frozen) so PD will eventually mark it as Down
-// after the heartbeat timeout. Use RestartStore to resume it with SIGCONT.
-func (c *Cluster) KillStore(storeID uint64) error {
-	infos, err := c.GetStoreInfo()
-	if err != nil {
-		return fmt.Errorf("get store info: %w", err)
-	}
-
-	var pid int
-	var found bool
-	for _, s := range infos {
-		if s.ID == storeID {
-			pid = s.PID
-			found = true
-			break
-		}
-	}
-	if !found {
-		return fmt.Errorf("store %d not found in cluster", storeID)
-	}
-	if pid == 0 {
-		return fmt.Errorf("store %d has no PID (process not running)", storeID)
-	}
-
-	cmd := exec.Command("kill", "-STOP", fmt.Sprintf("%d", pid))
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("kill -STOP store %d (PID %d): %w, output: %s", storeID, pid, err, string(out))
-	}
-	return nil
-}
-
-// WaitForStoreUp polls PD until the given store reports state_name == "Up".
 func (c *Cluster) WaitForStoreUp(storeID uint64, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	ticker := time.NewTicker(500 * time.Millisecond)
@@ -294,38 +258,6 @@ func (c *Cluster) GetRegionInfo(regionID uint64) *RegionInfo {
 	return &info
 }
 
-// RestartStore resumes a stopped TiKV store by sending SIGCONT to its
-// process. The store must have been previously stopped with KillStore.
-func (c *Cluster) RestartStore(storeID uint64) error {
-	infos, err := c.GetStoreInfo()
-	if err != nil {
-		return fmt.Errorf("get store info: %w", err)
-	}
-
-	var pid int
-	var found bool
-	for _, s := range infos {
-		if s.ID == storeID {
-			pid = s.PID
-			found = true
-			break
-		}
-	}
-	if !found {
-		return fmt.Errorf("store %d not found in cluster", storeID)
-	}
-	if pid == 0 {
-		return fmt.Errorf("store %d has no PID (process not running)", storeID)
-	}
-
-	cmd := exec.Command("kill", "-CONT", fmt.Sprintf("%d", pid))
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("kill -CONT store %d (PID %d): %w, output: %s", storeID, pid, err, string(out))
-	}
-	return nil
-}
-
 // regionsListResponse is used to unmarshal the paginated PD regions response.
 type regionsListResponse struct {
 	Count   int          `json:"count"`
@@ -371,6 +303,3 @@ func (c *Cluster) CheckPDHealthy() error {
 	}
 	return nil
 }
-
-// Ensure stores don't import unused context.
-var _ = context.Background

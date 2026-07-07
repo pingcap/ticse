@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -42,8 +43,9 @@ func (t KillTarget) String() string {
 	}
 }
 
-// KillNemesis picks a TiKV store that is currently Up (according to Target),
-// kills it, waits, and then restarts it.
+// KillNemesis kills a TiKV store with SIGKILL, waits a random interval
+// (exponential up to 1min), then restarts it by re-executing the original
+// command line (saved from /proc/<pid>/cmdline before killing).
 type KillNemesis struct {
 	Target KillTarget
 }
@@ -51,88 +53,106 @@ type KillNemesis struct {
 // Name returns "kill".
 func (n *KillNemesis) Name() string { return "kill" }
 
-// Inject kills a TiKV store and then restarts it, waiting for the cluster to
-// fully recover.
+// Inject kills a TiKV store with SIGKILL, waits, and restarts it.
 func (n *KillNemesis) Inject(cluster *Cluster) error {
-	// Get store info to find Up stores.
+	storeID, err := selectTargetStore(cluster, n.Target)
+	if err != nil {
+		return fmt.Errorf("select target: %w", err)
+	}
+
+	// Get PID for the selected store.
 	infos, err := cluster.GetStoreInfo()
 	if err != nil {
 		return fmt.Errorf("get store info: %w", err)
 	}
-
-	// Collect stores that are Up and have a PID.
-	var upStores []uint64
+	var pid int
 	for _, s := range infos {
-		if s.StateName == "Up" && s.PID > 0 {
-			upStores = append(upStores, s.ID)
+		if s.ID == storeID {
+			pid = s.PID
+			break
 		}
 	}
-	if len(upStores) == 0 {
-		return fmt.Errorf("no Up stores to kill")
+	if pid == 0 {
+		return fmt.Errorf("store %d has no PID", storeID)
 	}
 
-	// Find the leader store (most common leader across all regions).
-	leaderStore, hasLeader := findLeaderStore(cluster)
+	fmt.Printf("  [nemesis] Killing store %d (PID %d) ...\n", storeID, pid)
 
-	// Filter candidates based on target.
-	var candidates []uint64
-	switch n.Target {
-	case KillTargetLeader:
-		if hasLeader {
-			for _, s := range upStores {
-				if s == leaderStore {
-					candidates = append(candidates, s)
-				}
-			}
+	// Read the process cmdline and cwd before killing so we can restart it later.
+	cmdline, err := readProcCmdline(pid)
+	if err != nil {
+		return fmt.Errorf("read cmdline for store %d (PID %d): %w", storeID, pid, err)
+	}
+	if len(cmdline) == 0 {
+		return fmt.Errorf("store %d (PID %d) has empty cmdline", storeID, pid)
+	}
+	cwd, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", pid))
+	if err != nil {
+		return fmt.Errorf("read cwd for store %d (PID %d): %w", storeID, pid, err)
+	}
+
+	// SIGKILL the process.
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		return fmt.Errorf("SIGKILL store %d (PID %d): %w", storeID, pid, err)
+	}
+
+	// Wait for the process to die (poll with kill(pid, 0)).
+	gone := false
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		time.Sleep(100 * time.Millisecond)
+		if err := syscall.Kill(pid, 0); err != nil {
+			gone = true
+			break
 		}
-	case KillTargetFollower:
-		for _, s := range upStores {
-			if !hasLeader || s != leaderStore {
-				candidates = append(candidates, s)
-			}
-		}
-	default: // KillTargetRandom
-		candidates = append(candidates, upStores...)
+	}
+	if !gone {
+		return fmt.Errorf("store %d (PID %d) still alive after SIGKILL", storeID, pid)
 	}
 
-	// Fallback: if no candidates matched the target filter, use all Up stores.
-	if len(candidates) == 0 {
-		candidates = upStores
+	// Random sleep: exponential distribution clipped to [1s, 60s].
+	sleepSec := rand.ExpFloat64() * 10 // mean 10s
+	if sleepSec < 1 {
+		sleepSec = 1
+	}
+	if sleepSec > 60 {
+		sleepSec = 60
+	}
+	sleepDuration := time.Duration(sleepSec) * time.Second
+	fmt.Printf("  [nemesis] Store %d killed, sleeping %v ...\n", storeID, sleepDuration)
+	time.Sleep(sleepDuration)
+
+	// Restart the store using the saved command line.
+	fmt.Printf("  [nemesis] Restarting store %d: %s\n", storeID, strings.Join(cmdline, " "))
+	restartCmd := exec.Command(cmdline[0], cmdline[1:]...)
+	restartCmd.Dir = cwd
+	if err := restartCmd.Start(); err != nil {
+		return fmt.Errorf("restart store %d: %w", storeID, err)
+	}
+	go restartCmd.Wait() // detach: release resources when process exits
+
+	fmt.Printf("  [nemesis] Waiting for store %d to become Up ...\n", storeID)
+	if err := cluster.WaitForStoreUp(storeID, 90*time.Second); err != nil {
+		return fmt.Errorf("wait for store %d up: %w", storeID, err)
 	}
 
-	// Pick a random store from candidates.
-	target := candidates[rand.Intn(len(candidates))]
-	fmt.Printf("  [nemesis] Killing store %d (target=%s, leader=%d) ...\n",
-		target, n.Target, leaderStore)
-
-	// Kill the store.
-	if err := cluster.KillStore(target); err != nil {
-		return fmt.Errorf("kill store %d: %w", target, err)
-	}
-	fmt.Printf("  [nemesis] Store %d killed, waiting 5s ...\n", target)
-	time.Sleep(5 * time.Second)
-
-	// Restart the killed store.
-	fmt.Printf("  [nemesis] Restarting store %d ...\n", target)
-	if err := cluster.RestartStore(target); err != nil {
-		return fmt.Errorf("restart store %d: %w", target, err)
-	}
-
-	// Wait for the store to come back Up (60s timeout, cluster can be slow
-	// to recover after a kill).
-	fmt.Printf("  [nemesis] Waiting for store %d to become Up ...\n", target)
-	if err := cluster.WaitForStoreUp(target, 60*time.Second); err != nil {
-		return fmt.Errorf("wait for store %d up: %w", target, err)
-	}
-
-	// Wait for all regions to have a leader.
 	fmt.Println("  [nemesis] Waiting for all regions to have a leader ...")
 	if err := cluster.WaitForRegionConsistency(30 * time.Second); err != nil {
 		return fmt.Errorf("wait for region consistency: %w", err)
 	}
 
-	fmt.Printf("  [nemesis] Cluster recovered (store %d)\n", target)
+	fmt.Printf("  [nemesis] Store %d recovered\n", storeID)
 	return nil
+}
+
+// readProcCmdline reads /proc/<pid>/cmdline and returns the args as a slice.
+func readProcCmdline(pid int) ([]string, error) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return nil, err
+	}
+	// cmdline is null-separated. Trim trailing null, then split.
+	args := strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00")
+	return args, nil
 }
 
 // findLeaderStore returns the store ID that is the leader for the most
@@ -284,8 +304,8 @@ type PartitionNemesis struct {
 func (n *PartitionNemesis) Name() string { return "partition" }
 
 // Inject adds iptables rules to drop traffic to/from the selected store's
-// port, sleeps 10-30s, removes the rules, and waits for recovery. If iptables
-// fails (e.g. permission denied), it logs a warning and returns nil.
+// port, sleeps a random interval (exponential up to 1min), removes the
+// rules, and waits for recovery.
 func (n *PartitionNemesis) Inject(cluster *Cluster) error {
 	storeID, err := selectTargetStore(cluster, n.Target)
 	if err != nil {
@@ -318,16 +338,13 @@ func (n *PartitionNemesis) Inject(cluster *Cluster) error {
 	// Add iptables rules to drop traffic to/from the store's port.
 	dropInput := exec.Command("iptables", "-A", "INPUT", "-p", "tcp", "--dport", port, "-j", "DROP")
 	if out, err := dropInput.CombinedOutput(); err != nil {
-		fmt.Fprintf(os.Stderr, "  [nemesis] Warning: iptables INPUT DROP failed: %v (output: %s)\n", err, string(out))
-		return nil
+		return fmt.Errorf("iptables INPUT DROP: %w (output: %s)", err, string(out))
 	}
 
 	dropOutput := exec.Command("iptables", "-A", "OUTPUT", "-p", "tcp", "--sport", port, "-j", "DROP")
 	if out, err := dropOutput.CombinedOutput(); err != nil {
-		fmt.Fprintf(os.Stderr, "  [nemesis] Warning: iptables OUTPUT DROP failed: %v (output: %s)\n", err, string(out))
-		// Cleanup the first rule.
 		exec.Command("iptables", "-D", "INPUT", "-p", "tcp", "--dport", port, "-j", "DROP").Run()
-		return nil
+		return fmt.Errorf("iptables OUTPUT DROP: %w (output: %s)", err, string(out))
 	}
 
 	// Defer cleanup of iptables rules.
@@ -337,7 +354,15 @@ func (n *PartitionNemesis) Inject(cluster *Cluster) error {
 		fmt.Printf("  [nemesis] Partition removed for store %d (port %s)\n", storeID, port)
 	}()
 
-	sleepDuration := time.Duration(10+rand.Intn(21)) * time.Second
+	// Random sleep: exponential distribution clipped to [1s, 60s].
+	sleepSec := rand.ExpFloat64() * 10 // mean 10s
+	if sleepSec < 1 {
+		sleepSec = 1
+	}
+	if sleepSec > 60 {
+		sleepSec = 60
+	}
+	sleepDuration := time.Duration(sleepSec) * time.Second
 	fmt.Printf("  [nemesis] Store %d partitioned, sleeping %v ...\n", storeID, sleepDuration)
 	time.Sleep(sleepDuration)
 

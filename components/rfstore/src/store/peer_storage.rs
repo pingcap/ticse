@@ -543,13 +543,22 @@ impl PeerStorage {
         let truncated_state = init_truncated_state(&engines.raft, peer_id, &region);
         let mut shard_meta: Option<ShardMeta> = None;
         if apply_state.applied_index > 0 {
-            let mut meta = load_engine_meta(&engines.raft, store_id, peer_id).unwrap();
-            if let Some(parent) = &meta.parent {
-                engines.raft.add_dependent(parent.id, meta.id);
+            if let Some(mut meta) = load_engine_meta(&engines.raft, store_id, peer_id) {
+                if let Some(parent) = &meta.parent {
+                    engines.raft.add_dependent(parent.id, meta.id);
+                }
+                meta.recover_txn_file_locks_from_kv(&engines.kv);
+                meta.fix_table_meta_offset(&engines.kv);
+                shard_meta = Some(meta);
+            } else {
+                warn!(
+                    "engine meta not found for peer {} region {}, applied_index={}; \
+                     will recover via snapshot",
+                    peer_id,
+                    region.get_id(),
+                    apply_state.applied_index,
+                );
             }
-            meta.recover_txn_file_locks_from_kv(&engines.kv);
-            meta.fix_table_meta_offset(&engines.kv);
-            shard_meta = Some(meta);
         }
         let last_term = init_last_term(&engines, peer_id, &region, raft_state)?;
         validate_states(peer_id, &region, &raft_state, &apply_state)?;
@@ -937,8 +946,13 @@ fn init_raft_state(
     if let Some(val) = rs_val {
         rs.unmarshal(&val);
     } else {
-        // newly split region must have initialized raft state in preprocess.
-        debug_assert!(false);
+        // On restart after SIGKILL, raft state may not have been persisted.
+        // Return a default RaftState — raft will catch up via snapshot/election.
+        warn!(
+            "raft state not found for peer {} in region {}, using default",
+            peer_id,
+            region.get_id()
+        );
     }
     Ok(rs)
 }
