@@ -2187,7 +2187,13 @@ impl<'a> PeerMsgHandler<'a> {
 
     fn check_schema(&mut self, shard: &Arc<Shard>, is_leader: bool) {
         let tag = self.peer.tag();
-        let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
+        // shard_meta may be absent after a crash-recovery when the raft WAL
+        // did not retain the engine meta. The peer will recover it via
+        // snapshot; skip schema checks until then.
+        let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() else {
+            debug!("{} check schema: skip, shard_meta not yet recovered", tag);
+            return;
+        };
         let schema_meta = &shard_meta.schema;
         let schema_file = shard.get_schema_file();
         let schema_file_id = schema_file.as_ref().map(|x| x.get_file_id());
