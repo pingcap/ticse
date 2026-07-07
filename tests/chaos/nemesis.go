@@ -121,14 +121,36 @@ func (n *KillNemesis) Inject(cluster *Cluster) error {
 	fmt.Printf("  [nemesis] Store %d killed, sleeping %v ...\n", storeID, sleepDuration)
 	time.Sleep(sleepDuration)
 
-	// Restart the store using the saved command line.
-	fmt.Printf("  [nemesis] Restarting store %d: %s\n", storeID, strings.Join(cmdline, " "))
-	restartCmd := exec.Command(cmdline[0], cmdline[1:]...)
-	restartCmd.Dir = cwd
-	if err := restartCmd.Start(); err != nil {
-		return fmt.Errorf("restart store %d: %w", storeID, err)
+	// Check if the store is already back Up — tiup-playground monitors its
+	// child processes and auto-restarts crashed stores. If we also restart,
+	// two processes bind the same address and TiKV panics with
+	// "duplicated store address". Use PID liveness (not PD StateName) as
+	// the signal: FindTiKVPids scans /proc directly, so a non-zero PID
+	// means a live tikv-server process exists at this store's address.
+	// PD's StateName lags behind (heartbeat grace period) and is unreliable
+	// for this decision.
+	alreadyUp := false
+	if infos, err := cluster.GetStoreInfo(); err == nil {
+		for _, s := range infos {
+			if s.ID == storeID && s.PID != 0 {
+				alreadyUp = true
+				break
+			}
+		}
 	}
-	go restartCmd.Wait() // detach: release resources when process exits
+
+	if alreadyUp {
+		fmt.Printf("  [nemesis] Store %d already Up (auto-restarted), skipping manual restart\n", storeID)
+	} else {
+		// Restart the store using the saved command line.
+		fmt.Printf("  [nemesis] Restarting store %d: %s\n", storeID, strings.Join(cmdline, " "))
+		restartCmd := exec.Command(cmdline[0], cmdline[1:]...)
+		restartCmd.Dir = cwd
+		if err := restartCmd.Start(); err != nil {
+			return fmt.Errorf("restart store %d: %w", storeID, err)
+		}
+		go restartCmd.Wait() // detach: release resources when process exits
+	}
 
 	fmt.Printf("  [nemesis] Waiting for store %d to become Up ...\n", storeID)
 	if err := cluster.WaitForStoreUp(storeID, 90*time.Second); err != nil {
