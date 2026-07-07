@@ -19,7 +19,7 @@ use tidb_query_datatype::{
     codec::table::{CommonHandle, IntHandle},
     expr::{EvalConfig, EvalContext, EvalWarnings},
 };
-use tikv_util::{cpu_time::CpuObserveFuture, deadline::Deadline};
+use tikv_util::{cpu_observe::CpuObserveFuture, deadline::Deadline};
 use tipb::{
     self, Chunk, DagRequest, EncodeType, ExecType, ExecutorExecutionSummary, FieldType,
     SelectResponse, StreamResponse,

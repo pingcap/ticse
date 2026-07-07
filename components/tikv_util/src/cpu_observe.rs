@@ -10,7 +10,8 @@ use std::{
 use cpu_time::ThreadTime;
 use pin_project::pin_project;
 
-/// CpuObserveFuture tracks thread CPU time spent while polling a future.
+/// CpuObserveFuture tracks thread CPU time spent while polling its delegate
+/// future.
 #[pin_project]
 pub struct CpuObserveFuture<F> {
     enabled: bool,

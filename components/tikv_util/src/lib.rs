@@ -45,7 +45,7 @@ pub mod branch_hint;
 pub mod buffer_vec;
 pub mod codec;
 pub mod config;
-pub mod cpu_time;
+pub mod cpu_observe;
 pub mod future;
 #[macro_use]
 pub mod macros;

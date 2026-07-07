@@ -246,7 +246,7 @@ Key steps.
 - Create the rfstore `RaftBatchSystem` and router.
 - Create background workers (worker pool, resolver worker).
 - Initialize concurrency manager using PD TSO.
-- Create quota limiter and resource controller.
+- Initialize resource controller.
 - Start overload protector worker in a background thread.
 - Lock in storage-size metric label schemas via `init_store_size_metric` and
   `init_keyspace_size_metric` before any emit.

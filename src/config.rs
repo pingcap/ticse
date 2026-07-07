@@ -2593,6 +2593,18 @@ pub struct DeprecatedQuotaConfig {
     pub enable_auto_tune: Option<bool>,
 }
 
+impl DeprecatedQuotaConfig {
+    fn has_effective_setting(&self) -> bool {
+        self.foreground_cpu_time.is_some_and(|v| v > 0)
+            || self.foreground_write_bandwidth.is_some_and(|v| v.0 > 0)
+            || self.foreground_read_bandwidth.is_some_and(|v| v.0 > 0)
+            || self.background_cpu_time.is_some_and(|v| v > 0)
+            || self.background_write_bandwidth.is_some_and(|v| v.0 > 0)
+            || self.background_read_bandwidth.is_some_and(|v| v.0 > 0)
+            || self.enable_auto_tune.unwrap_or(false)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -3203,6 +3215,14 @@ impl TikvConfig {
                 "server.end-point-max-concurrency",
             );
             self.server.end_point_max_concurrency = None;
+        }
+        if let Some(quota) = self.quota.take() {
+            if quota.has_effective_setting() {
+                warn!(
+                    "deprecated configuration, {} is no longer used and ignored.",
+                    "quota",
+                );
+            }
         }
         if self.raft_store.clean_stale_peer_delay.as_secs() > 0 {
             warn!(
@@ -4757,6 +4777,35 @@ mod tests {
         let serialized = toml::to_string_pretty(&cfg).unwrap();
         assert!(!serialized.contains("[quota]"));
         assert!(!serialized.contains("foreground-cpu-time"));
+
+        cfg.compatible_adjust();
+        assert!(cfg.quota.is_none());
+    }
+
+    #[test]
+    fn test_deprecated_quota_effective_setting_ignores_delay_cap() {
+        let mut quota = DeprecatedQuotaConfig {
+            foreground_cpu_time: Some(0),
+            foreground_write_bandwidth: Some(ReadableSize(0)),
+            foreground_read_bandwidth: Some(ReadableSize(0)),
+            max_delay_duration: Some(ReadableDuration::millis(500)),
+            background_cpu_time: Some(0),
+            background_write_bandwidth: Some(ReadableSize(0)),
+            background_read_bandwidth: Some(ReadableSize(0)),
+            enable_auto_tune: Some(false),
+        };
+        assert!(!quota.has_effective_setting());
+
+        quota.foreground_cpu_time = Some(1);
+        assert!(quota.has_effective_setting());
+
+        quota.foreground_cpu_time = Some(0);
+        quota.foreground_write_bandwidth = Some(ReadableSize::kb(1));
+        assert!(quota.has_effective_setting());
+
+        quota.foreground_write_bandwidth = Some(ReadableSize(0));
+        quota.enable_auto_tune = Some(true);
+        assert!(quota.has_effective_setting());
     }
 
     #[test]
