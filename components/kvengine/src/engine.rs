@@ -17,7 +17,7 @@ use std::{
 };
 
 use bytes::BufMut;
-use cloud_encryption::{EncryptionKeyManager, MasterKey};
+use cloud_encryption::{EncryptionKeyManager, EncryptionState, MasterKey};
 use collections::HashSet;
 use crossbeam::channel::RecvTimeoutError;
 use dashmap::{mapref::entry::Entry, DashMap};
@@ -548,7 +548,7 @@ impl EngineCore {
             meta.use_ia(),
             None,
             table_filter,
-            None,
+            EncryptionState::Disabled,
         )?;
         self.ingest(change_set, false)?;
         let shard = self.get_shard(meta.id);
@@ -570,7 +570,7 @@ impl EngineCore {
             meta.use_ia(),
             None,
             table_filter,
-            None,
+            EncryptionState::Disabled,
         )?;
         let shard = self.new_shard_from_change_set(change_set);
         shard.refresh_states();

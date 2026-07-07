@@ -25,7 +25,10 @@ use rand::RngCore;
 use serde_derive::{Deserialize, Serialize};
 use strum::{Display, EnumString};
 use thiserror::Error;
-use tikv_util::{defer, info, time::Instant, warn, AsyncSafeRuntime};
+use tikv_util::{
+    backoff::ExponentialBackoff, defer, info, stream::RetryError, time::Instant, warn,
+    AsyncSafeRuntime,
+};
 use tokio::sync::watch;
 use zeroize::Zeroize;
 
@@ -50,7 +53,8 @@ const KEY_EXPORTED_SIZE: usize = 1 + 32;
 const ENCRYPTION_DATA_FORMAT: u8 = 1;
 const MAX_DATA_KEY_ID: u32 = 0x00FF_FFFF;
 const CMEK_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(3 * 60 * 60);
-const MASTER_KEY_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+const MASTER_KEY_RETRY_INITIAL_INTERVAL: Duration = Duration::from_secs(5);
+const MASTER_KEY_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 // Next-gen key type that suggests no encryption is used.
 pub const KEY_TYPE_UNENCRYPTED: u8 = 3;
@@ -95,10 +99,11 @@ pub enum EncryptionKeyError {
 
 impl EncryptionKeyError {
     pub fn is_retryable(&self) -> bool {
-        matches!(
-            self,
-            EncryptionKeyError::Cloud(_) | EncryptionKeyError::MasterKeyUnavailable(_)
-        )
+        match self {
+            EncryptionKeyError::Cloud(err) => err.is_retryable(),
+            EncryptionKeyError::MasterKeyUnavailable(_) => true,
+            _ => false,
+        }
     }
 
     fn reason_label(&self) -> &'static str {
@@ -1513,11 +1518,19 @@ enum CheckCmekHealthResult {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MasterKeyRetryState {
+    #[default]
+    Idle,
+    Retrying,
+    PermanentlyFailed,
+}
+
 #[derive(Default)]
 struct MasterKeyCacheState {
     master_key: Option<Arc<MasterKey>>,
     last_err: Option<String>,
-    last_attempt_at: Option<Instant>,
+    retry_state: MasterKeyRetryState,
 }
 
 fn validate_encryption_meta(meta: &EncryptionMeta) -> Result<()> {
@@ -1560,9 +1573,9 @@ struct KeyspaceEncryptionEntry {
     // data_key_id -> key (fast reads)
     data_key_cache: DashMap<u32, EncryptionKey>,
 
-    // ciphertext -> decrypted master key, or a recent decrypt failure. Failures
-    // are retried on demand after a short backoff so metadata load paths do not
-    // repeatedly block on the same unavailable master key.
+    // ciphertext -> decrypted master key, or a decrypt failure. Retryable
+    // failures are retried in the background so foreground read/apply paths do
+    // not block on KMS after the first failure.
     master_key_cache: DashMap<Vec<u8>, Arc<std::sync::Mutex<MasterKeyCacheState>>>,
 
     // Tracks the last periodic health-check result for this keyspace.
@@ -1718,27 +1731,42 @@ impl KeyspaceEncryptionEntry {
         let ciphertext = master_key.ciphertext.clone();
 
         // Insert a shared mutex-protected slot for this master key if it
-        // doesn't exist. The mutex is for avoiding duplicate calls to KMS.
+        // doesn't exist. The state protects foreground paths from repeatedly
+        // calling KMS for the same unavailable master key.
         let entry = self
             .master_key_cache
             .entry(ciphertext)
             .or_insert_with(|| Arc::new(Mutex::new(MasterKeyCacheState::default())))
             .clone();
 
-        let mut guard = entry.lock().unwrap();
-        if let Some(master_key) = &guard.master_key {
-            return Ok(master_key.clone());
-        }
-        if let (Some(err), Some(last_attempt_at)) = (&guard.last_err, guard.last_attempt_at) {
-            if last_attempt_at.saturating_elapsed() < MASTER_KEY_RETRY_INTERVAL {
-                return Err(EncryptionKeyError::MasterKeyUnavailable(format!(
-                    "master key decrypt recently failed: {}",
-                    err
-                )));
+        let master_key_config = Self::build_master_key_config(m);
+        {
+            let mut guard = entry.lock().unwrap();
+            if let Some(master_key) = &guard.master_key {
+                return Ok(master_key.clone());
+            }
+            match guard.retry_state {
+                MasterKeyRetryState::Idle => {
+                    guard.retry_state = MasterKeyRetryState::Retrying;
+                }
+                MasterKeyRetryState::Retrying => {
+                    return Err(EncryptionKeyError::MasterKeyUnavailable(format!(
+                        "master key decrypt is retrying: {}",
+                        guard
+                            .last_err
+                            .as_deref()
+                            .unwrap_or("first attempt is running")
+                    )));
+                }
+                MasterKeyRetryState::PermanentlyFailed => {
+                    return Err(EncryptionKeyError::MasterKeyUnavailable(format!(
+                        "master key decrypt permanently failed: {}",
+                        guard.last_err.as_deref().unwrap_or("unknown error")
+                    )));
+                }
             }
         }
 
-        let master_key_config = Self::build_master_key_config(m);
         let fut = master_key_config.decrypt(false /* is_legacy */);
         let master_key = if tokio::runtime::Handle::try_current().is_ok() {
             // Inside a Tokio runtime (e.g. in
@@ -1752,24 +1780,118 @@ impl KeyspaceEncryptionEntry {
         let master_key = match master_key {
             Ok(master_key) => master_key,
             Err(err) => {
-                guard.last_attempt_at = Some(Instant::now_coarse());
-                guard.last_err = Some(err.to_string());
+                let retryable = err.is_retryable();
+                {
+                    let mut guard = entry.lock().unwrap();
+                    guard.last_err = Some(err.to_string());
+                    if !retryable {
+                        guard.retry_state = MasterKeyRetryState::PermanentlyFailed;
+                    }
+                }
+
+                if retryable {
+                    self.spawn_master_key_retry_loop(
+                        entry.clone(),
+                        master_key_config.clone(),
+                        m.keyspace_id,
+                        m.get_current().data_key_id,
+                    );
+                }
                 warn!(
                     "[CMEK] master key decrypt failed for keyspace";
                     "keyspace_id" => m.keyspace_id,
                     "data_key_id" => m.get_current().data_key_id,
                     "cmek_id" => &master_key_config.key_id,
                     "vendor" => &master_key_config.vendor,
+                    "retryable" => retryable,
                     "err" => %err,
                 );
                 return Err(err);
             }
         };
         let arc_key = Arc::new(master_key);
+        let mut guard = entry.lock().unwrap();
         guard.master_key = Some(arc_key.clone());
         guard.last_err = None;
-        guard.last_attempt_at = None;
+        guard.retry_state = MasterKeyRetryState::Idle;
         Ok(arc_key)
+    }
+
+    fn spawn_master_key_retry_loop(
+        &self,
+        entry: Arc<std::sync::Mutex<MasterKeyCacheState>>,
+        master_key_config: MasterKeyConfig,
+        keyspace_id: u32,
+        data_key_id: u32,
+    ) {
+        self.runtime.spawn(async move {
+            let mut backoff = ExponentialBackoff::new(
+                MASTER_KEY_RETRY_INITIAL_INTERVAL,
+                MASTER_KEY_RETRY_MAX_INTERVAL,
+                usize::MAX,
+            );
+            loop {
+                let retry_interval = match backoff.next_delay() {
+                    Ok(delay) => delay,
+                    Err(err) => {
+                        warn!(
+                            "[CMEK] master key decrypt retry stopped";
+                            "keyspace_id" => keyspace_id,
+                            "data_key_id" => data_key_id,
+                            "cmek_id" => &master_key_config.key_id,
+                            "vendor" => &master_key_config.vendor,
+                            "err" => %err,
+                        );
+                        return;
+                    }
+                };
+                tokio::time::sleep(retry_interval).await;
+                // `decrypt` observes master key failure metrics on every
+                // failed attempt.
+                let result = master_key_config.decrypt(false /* is_legacy */).await;
+                match result {
+                    Ok(master_key) => {
+                        let mut guard = entry.lock().unwrap();
+                        guard.master_key = Some(Arc::new(master_key));
+                        guard.last_err = None;
+                        guard.retry_state = MasterKeyRetryState::Idle;
+                        info!(
+                            "[CMEK] master key decrypt recovered in background";
+                            "keyspace_id" => keyspace_id,
+                            "data_key_id" => data_key_id,
+                            "cmek_id" => &master_key_config.key_id,
+                            "vendor" => &master_key_config.vendor,
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        let retryable = err.is_retryable();
+                        {
+                            let mut guard = entry.lock().unwrap();
+                            guard.last_err = Some(err.to_string());
+                            if !retryable {
+                                guard.retry_state = MasterKeyRetryState::PermanentlyFailed;
+                            }
+                        }
+
+                        warn!(
+                            "[CMEK] background master key decrypt failed";
+                            "keyspace_id" => keyspace_id,
+                            "data_key_id" => data_key_id,
+                            "cmek_id" => &master_key_config.key_id,
+                            "vendor" => &master_key_config.vendor,
+                            "retryable" => retryable,
+                            "attempts" => backoff.current_attempts(),
+                            "retry_interval_secs" => retry_interval.as_secs(),
+                            "err" => %err,
+                        );
+                        if !retryable {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
     }
 
     fn build_master_key_config(m: &EncryptionMeta) -> MasterKeyConfig {

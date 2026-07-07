@@ -16,7 +16,7 @@ use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{
     current_data_key_from_encryption_meta_bytes, encryption_state_from_meta_bytes, EncryptionKey,
-    EncryptionState, MasterKey,
+    EncryptionState, MasterKey, ToEncryptionState,
 };
 use dashmap::DashMap;
 use kvenginepb::{self as pb, TxnFileRef};
@@ -434,7 +434,15 @@ impl Shard {
         } else {
             EncryptionState::Disabled
         };
-        let ready_encryption_key = encryption_state.resolve_ready_key()?;
+        let ready_encryption_state = encryption_state
+            .resolve_ready_key()
+            .map_err(|err| {
+                Error::EncryptionKeyUnavailable(format!(
+                    "[CMEK] KMS key is unavailable while constructing snapshot shard {}; reject read before accessing encrypted data: {}",
+                    tag, err
+                ))
+            })?
+            .to_encryption_state();
         let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
         let runtime = ctx.dfs.get_runtime();
         let opts = dfs::Options::default().with_shard(cs.shard_id, cs.shard_ver);
@@ -473,7 +481,7 @@ impl Shard {
                         file,
                         &fm,
                         ctx.block_cache.clone(),
-                        ready_encryption_key.clone(),
+                        ready_encryption_state.clone(),
                     )?;
                     if fm.is_schema_file() {
                         if let Some(schema_files) = ctx.schema_files.as_ref() {
@@ -527,7 +535,7 @@ impl Shard {
                             shard_id,
                             shard_ver,
                             &lock_txn_file_refs,
-                            ready_encryption_key,
+                            ready_encryption_state,
                         )
                     })
                     .await
@@ -1604,20 +1612,8 @@ impl Shard {
         !self.get_data().vector_indexes.is_empty()
     }
 
-    pub fn get_encryption_key(&self) -> Option<EncryptionKey> {
-        self.try_get_encryption_key().unwrap_or_else(|err| {
-            panic!(
-                "{} encryption key is not ready while constructing a snapshot: {}",
-                self.tag(),
-                err
-            )
-        })
-    }
-
     pub fn set_encryption_key(&self, encryption_key: Option<EncryptionKey>) {
-        *self.encryption_state.write().unwrap() = encryption_key
-            .map(EncryptionState::Ready)
-            .unwrap_or(EncryptionState::Disabled);
+        *self.encryption_state.write().unwrap() = encryption_key.to_encryption_state();
     }
 
     pub fn get_encryption_state(&self) -> EncryptionState {
@@ -2740,7 +2736,7 @@ pub fn encryption_key_from_shard_properties(
             keyspace_id,
         )
         .map(Some)
-        .map_err(Into::into);
+        .map_err(|err| Error::Other(Box::new(err)));
     }
 
     let Some(legacy_bytes) = get_shard_property(ENCRYPTION_KEY, props) else {
@@ -2749,7 +2745,7 @@ pub fn encryption_key_from_shard_properties(
     legacy_master_key
         .decrypt_encryption_key(&legacy_bytes)
         .map(Some)
-        .map_err(Into::into)
+        .map_err(|err| Error::Other(Box::new(err)))
 }
 
 /// Returns a ready, pending, invalid, or disabled encryption state from shard

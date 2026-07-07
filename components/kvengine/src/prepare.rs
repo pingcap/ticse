@@ -16,7 +16,7 @@ use std::{
 
 use api_version::ApiV2;
 use bytes::{Buf, Bytes};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::EncryptionState;
 use dashmap::mapref::entry::Entry;
 use fail::fail_point;
 use file_system::IoType;
@@ -56,8 +56,8 @@ impl EngineCore {
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                              * need to be reloaded. */
         table_filter: Option<LoadTableFilterFn>,
-        encryption_key: Option<EncryptionKey>, /* encryption_key will be ignored if cs is
-                                                * snapshot or restore_shard */
+        encryption_state: EncryptionState, /* encryption_state will be ignored if cs is
+                                            * snapshot or restore_shard */
     ) -> Result<ChangeSet> {
         let mut ids: HashMap<u64, FileMeta> = HashMap::new();
         let mut lock_txn_file_refs: Vec<TxnFileRef> = vec![];
@@ -171,17 +171,17 @@ impl EngineCore {
                 );
             }
         }
-        let mut encryption_key = encryption_key;
+        let mut encryption_state = encryption_state;
         let mut shard_use_ia = shard_use_ia;
         if let Some(snap) = snap {
             self.collect_snap_ids(snap, &mut ids);
             lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(snap));
-            encryption_key = encryption_key_from_shard_properties(
+            encryption_state = encryption_state_from_shard_properties(
                 snap.get_properties(),
                 self.encryption_key_manager.clone(),
                 &self.master_key,
                 ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
-            )?;
+            );
 
             let sc = StorageClass::unmarshal(
                 get_shard_property(STORAGE_CLASS_KEY, snap.get_properties()).as_deref(),
@@ -236,7 +236,7 @@ impl EngineCore {
         info!(
             "{} is preparing change set, loading file by ids", tag;
             "ids" => ?ids.keys(),
-            "encryption_key" => ?encryption_key,
+            "encryption_state" => ?encryption_state,
             "shard_use_ia" => shard_use_ia,
         );
         self.load_tables_by_ids(
@@ -247,7 +247,7 @@ impl EngineCore {
             &mut cs,
             use_direct_io,
             shard_use_ia,
-            encryption_key.clone(),
+            encryption_state.clone(),
         )?;
 
         if !lock_txn_file_refs.is_empty() {
@@ -255,12 +255,12 @@ impl EngineCore {
                 cs.shard_id,
                 cs.shard_ver,
                 &lock_txn_file_refs,
-                encryption_key.clone(),
+                encryption_state.clone(),
             )?;
             info!(
                 "{} is preparing change set, load lock txn files", tag;
                 "lock_txn_files" => ?cs.lock_txn_files,
-                "encryption_key" => ?encryption_key,
+                "encryption_state" => ?encryption_state,
             );
         }
         cs.schema_file = schema_file;
@@ -304,7 +304,7 @@ impl EngineCore {
         cs: &mut ChangeSet,
         use_direct_io: bool,
         shard_use_ia: bool,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<()> {
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(ids.len());
         let runtime = self.fs.get_runtime();
@@ -356,7 +356,7 @@ impl EngineCore {
                                     Arc::new(ia_file),
                                     fm,
                                     self.cache.clone(),
-                                    encryption_key.clone(),
+                                    encryption_state.clone(),
                                 ) {
                                     Ok(()) => {
                                         metrics::ENGINE_PREPARE_USE_LOCAL_FILE.inc();
@@ -383,7 +383,7 @@ impl EngineCore {
                         Arc::new(local_file),
                         fm,
                         self.cache.clone(),
-                        encryption_key.clone(),
+                        encryption_state.clone(),
                     ) {
                         Ok(()) => {
                             metrics::ENGINE_PREPARE_USE_LOCAL_FILE.inc();
@@ -452,11 +452,11 @@ impl EngineCore {
             if msg_count < LOAD_FILE_CONCURRENCY {
                 msg_count += 1;
             } else {
-                self.recv_file_data(cs, use_direct_io, &result_rx, encryption_key.clone())?;
+                self.recv_file_data(cs, use_direct_io, &result_rx, encryption_state.clone())?;
             }
         }
         for _ in 0..msg_count {
-            self.recv_file_data(cs, use_direct_io, &result_rx, encryption_key.clone())?;
+            self.recv_file_data(cs, use_direct_io, &result_rx, encryption_state.clone())?;
         }
         Ok(())
     }
@@ -475,7 +475,7 @@ impl EngineCore {
                 Option<MemoryLimiterGuard>,
             )>,
         >,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<()> {
         let (id, meta, data, ia_ctx, _permit, _memory_guard) = result_tx.recv().unwrap()?;
         fail_point!("doing_recv_file_data");
@@ -492,7 +492,7 @@ impl EngineCore {
             let file = self.open_local_file(id, meta.file_type)?;
             Arc::new(file) as _
         };
-        cs.add_file(id, file, &meta, self.cache.clone(), encryption_key)?;
+        cs.add_file(id, file, &meta, self.cache.clone(), encryption_state)?;
         ENGINE_LEVEL_WRITE_VEC
             .with_label_values(&[&meta.get_level().to_string()])
             .inc_by(data_len as u64);
@@ -530,7 +530,7 @@ impl EngineCore {
             &mut cs,
             use_direct_io,
             false,
-            shard.try_get_encryption_key()?,
+            shard.get_encryption_state(),
         )?;
 
         // level 0
@@ -975,10 +975,14 @@ mod tests {
                         let tag =
                             ShardTag::new(engine_core.get_engine_id(), IdVer::new(shard_id, 1));
                         engine_core.load_tables_by_ids(
-                            tag, shard_id, 1, // shard_ver
-                            &file_ids, &mut cs, false, // use_direct_io
+                            tag,
+                            shard_id,
+                            1, // shard_ver
+                            &file_ids,
+                            &mut cs,
+                            false, // use_direct_io
                             false, // shard_use_ia
-                            None,  // encryption_key
+                            EncryptionState::Disabled,
                         )
                     })
                 })

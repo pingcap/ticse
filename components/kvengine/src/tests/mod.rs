@@ -575,7 +575,10 @@ fn test_lock_cf_repeatable_read() {
             vec![],
         );
         wb.set_property(TXN_FILE_REF, &txn_file_refs);
-        engine.txn_chunk_mgr.prepare(chunk_id, None).unwrap();
+        engine
+            .txn_chunk_mgr
+            .prepare(chunk_id, cloud_encryption::EncryptionState::Disabled)
+            .unwrap();
         write_data(wb, &applier_tx)
     } + base_ver;
 

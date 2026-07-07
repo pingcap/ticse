@@ -374,11 +374,11 @@ impl Engine {
         let txn_file_ref = txn_file_refs.take_txn_file_refs().pop().unwrap();
         let old_data = shard.get_data();
         let mut lock_txn_files = old_data.lock_txn_files.clone();
-        let encryption_key = shard.try_get_encryption_key()?;
+        let encryption_state = shard.get_encryption_state();
 
         let txn_file = self
             .txn_chunk_mgr
-            .load_txn_file_from_ref(shard.id, shard.ver, &txn_file_ref, true, encryption_key)
+            .load_txn_file_from_ref(shard.id, shard.ver, &txn_file_ref, true, encryption_state)
             .unwrap();
 
         let (is_commit, is_rollback) = Self::merge_txn_file_ref(shard, txn_file_ref);

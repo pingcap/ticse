@@ -2006,20 +2006,14 @@ impl Applier {
         spawn_anonymous_thread_with!(move || {
             let id = cs.shard_id;
             tikv_util::set_current_region(id);
-            let mut encryption_state = encryption_state;
-            let res = encryption_state
-                .resolve_ready_key_and_cache()
-                .map_err(kvengine::Error::from)
-                .and_then(|encryption_key| {
-                    engine.prepare_change_set(
-                        cs,
-                        !is_leader,
-                        shard_use_ia,
-                        reload_snap,
-                        None,
-                        encryption_key,
-                    )
-                });
+            let res = engine.prepare_change_set(
+                cs,
+                !is_leader,
+                shard_use_ia,
+                reload_snap,
+                None,
+                encryption_state,
+            );
             router.send(id, PeerMsg::PrepareChangeSetResult(res, peer_id));
         });
     }
@@ -2121,13 +2115,8 @@ impl Applier {
         let encryption_state = self.encryption_state.clone();
         spawn_anonymous_thread_with!(move || {
             tikv_util::set_current_region(source.shard_id);
-            let mut encryption_state = encryption_state;
-            let res = encryption_state
-                .resolve_ready_key_and_cache()
-                .map_err(kvengine::Error::from)
-                .and_then(|encryption_key| {
-                    engine.prepare_change_set(source, !is_leader, false, None, None, encryption_key)
-                });
+            let res =
+                engine.prepare_change_set(source, !is_leader, false, None, None, encryption_state);
             router.send(
                 region_id,
                 PeerMsg::PrepareCommitMergeResult(res, commit_index),
@@ -2223,37 +2212,27 @@ impl Applier {
         let tag = self.tag();
         self.paused_apply_queue
             .pause(entry_index, &format!("{} txn file", tag));
+        // Track pending txn files before dispatching async preparation so local
+        // file GC keeps them protected if preparation is retried.
+        ctx.engine.track_unapplied_pending_files_txn_file(
+            self.region_id(),
+            entry_index,
+            PendingFileType::TxnFile,
+            txn_file_ref.get_chunk_ids().to_vec(),
+        );
         let txn_chunk_manager = ctx.engine.get_txn_chunk_manager();
         let router = ctx.router.clone().unwrap();
         let region_id = self.region_id();
         let peer_id = self.id();
         let worker_pool = txn_chunk_manager.worker_pool().clone();
-        let engine = ctx.engine.clone();
         let start = Instant::now();
         worker_pool.spawn_blocking(move || {
             tikv_util::set_current_region(region_id);
             PREPARE_TASK_WAIT_TIME_HISTOGRAM
                 .with_label_values(&["txn"])
                 .observe(duration_to_sec(start.saturating_elapsed()));
-            // Track pending txn files to avoid GC mistakenly deleting them before they are
-            // applied to KvEngine. Will be untracked in KvEngine::Write().
-            engine.track_unapplied_pending_files_txn_file(
-                region_id,
-                entry_index,
-                PendingFileType::TxnFile,
-                txn_file_ref.get_chunk_ids().to_vec(),
-            );
-            let mut encryption_state = encryption_state;
-            let encryption_key = encryption_state
-                .resolve_ready_key_and_cache()
-                .unwrap_or_else(|err| {
-                    panic!(
-                        "{} encryption key is not ready while preparing txn chunks, err {:?}, txn_file_ref {:?}, entry_index {}",
-                        tag, err, txn_file_ref, entry_index
-                    )
-                });
-            if let Err(err) =
-                txn_chunk_manager.prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), encryption_key)
+            if let Err(err) = txn_chunk_manager
+                .prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), encryption_state)
             {
                 // We can't handle the error here, just panic.
                 panic!(

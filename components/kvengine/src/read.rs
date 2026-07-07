@@ -12,7 +12,9 @@ use std::{
 
 use api_version::ApiV2;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY};
+use cloud_encryption::{
+    EncryptionKey, EncryptionState, ToEncryptionState, KEY_TYPE_AES_256_CTR_LEGACY,
+};
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
@@ -226,7 +228,7 @@ impl SnapAccess {
             shard_ver,
             mem_table_data,
             &ctx.txn_chunk_manager,
-            encryption_key,
+            encryption_key.to_encryption_state(),
         )
         .await?;
         let snap = Self::from_change_set_and_memtable_data(tag, ctx, change_set, mem_tbls).await?;
@@ -238,7 +240,7 @@ impl SnapAccess {
         shard_ver: u64,
         mut mem_table_data: &[u8],
         txn_chunk_manager: &TxnChunkManager,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<Vec<CfTable>> {
         if mem_table_data.is_empty() {
             return Ok(vec![]);
@@ -255,7 +257,7 @@ impl SnapAccess {
                 shard_ver,
                 mem_table_data,
                 txn_chunk_manager,
-                encryption_key,
+                encryption_state,
             )
             .await
         } else {
@@ -290,7 +292,7 @@ impl SnapAccess {
         shard_ver: u64,
         mut mem_data: &[u8],
         txn_chunk_manager: &TxnChunkManager,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<Vec<CfTable>> {
         let mut mem_tbl = CfTable::new();
 
@@ -316,7 +318,7 @@ impl SnapAccess {
                     shard_id,
                     shard_ver,
                     txn_file_refs.get_txn_file_refs(),
-                    encryption_key,
+                    encryption_state,
                 )
             })
             .await
@@ -2201,7 +2203,7 @@ mod tests {
 
     use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
     use bytes::{Buf, Bytes};
-    use cloud_encryption::{EncryptionKey, EncryptionKeyManager, MasterKey};
+    use cloud_encryption::{EncryptionKey, EncryptionKeyManager, MasterKey, ToEncryptionState};
     use futures::executor::block_on;
     use kvenginepb::TableCreate;
     use proptest::prelude::*;
@@ -2618,8 +2620,12 @@ mod tests {
 
                         let chunk_file =
                             Arc::new(InMemFile::new(next_txn_chunk_id, chunk_data.into()));
-                        let txn_chunk =
-                            TxnChunk::new(chunk_file, BlockCache::None, enc_key.cloned()).unwrap();
+                        let txn_chunk = TxnChunk::new(
+                            chunk_file,
+                            BlockCache::None,
+                            enc_key.to_encryption_state(),
+                        )
+                        .unwrap();
                         txn_chunks.push(txn_chunk);
                     }
 

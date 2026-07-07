@@ -12,7 +12,7 @@ use std::{
 
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use async_trait::async_trait;
-use cloud_encryption::MasterKey;
+use cloud_encryption::{EncryptionState, MasterKey};
 use file_system::IoRateLimiter;
 use kvenginepb as pb;
 use security::SecurityManager;
@@ -330,7 +330,14 @@ impl Applier {
                         self.engine.apply_change_set(
                             &self
                                 .engine
-                                .prepare_change_set(cs, false, false, None, None, None)
+                                .prepare_change_set(
+                                    cs,
+                                    false,
+                                    false,
+                                    None,
+                                    None,
+                                    EncryptionState::Disabled,
+                                )
                                 .unwrap()
                         ),
                         "applier apply changeset"

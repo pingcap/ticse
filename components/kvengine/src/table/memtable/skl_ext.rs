@@ -216,6 +216,7 @@ mod tests {
     use std::{ops::Deref, sync::Arc};
 
     use bytes::Bytes;
+    use cloud_encryption::EncryptionState;
 
     use crate::{
         table::{
@@ -278,7 +279,12 @@ mod tests {
         let chunk_id = 1;
         let txn_file_chunk_data = build_txn_file_chunk_data(chunk_id, vec![10, 12, 18, 20], &kb);
         let txn_file_chunk_file = Arc::new(InMemFile::new(chunk_id, txn_file_chunk_data));
-        let txn_file_chunk = TxnChunk::new(txn_file_chunk_file, BlockCache::None, None).unwrap();
+        let txn_file_chunk = TxnChunk::new(
+            txn_file_chunk_file,
+            BlockCache::None,
+            EncryptionState::Disabled,
+        )
+        .unwrap();
         let user_meta = UserMeta::new(102, 103).to_array().to_vec();
         let lower_bound = InnerKey::from_inner_buf(b"");
         let upper_bound = InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY);

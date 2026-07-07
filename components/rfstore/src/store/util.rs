@@ -13,7 +13,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut};
-use cloud_encryption::{EncryptionKey, EncryptionKeyError, EncryptionState};
+use cloud_encryption::{EncryptionKey, EncryptionKeyError, EncryptionState, ToEncryptionState};
 use futures::executor::block_on;
 use futures_util::compat::Future01CompatExt;
 use kvenginepb::EncryptionMeta;
@@ -261,9 +261,7 @@ pub fn parse_raft_cmd(
     encryption_key: Option<&EncryptionKey>,
     decryption_buf: &mut Vec<u8>,
 ) -> RaftCmdRequest {
-    let mut encryption_state = encryption_key.map_or(EncryptionState::Disabled, |key| {
-        EncryptionState::Ready(key.clone())
-    });
+    let mut encryption_state = encryption_key.to_encryption_state();
     try_parse_raft_cmd_with_encryption_state(tag, entry, &mut encryption_state, decryption_buf)
         .unwrap_or_else(|err| {
             panic!(
