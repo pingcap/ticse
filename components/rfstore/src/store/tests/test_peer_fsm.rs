@@ -18,7 +18,7 @@ use kvengine::{
 use kvenginepb::TxnFileRef;
 use kvproto::{
     metapb,
-    pdpb::CheckPolicy,
+    pdpb::{CheckPolicy, SplitReason},
     raft_cmdpb::{
         AdminCmdType, AdminRequest, BatchSplitRequest, CmdType, CommitMergeRequest,
         PrepareMergeRequest, RaftCmdRequest, Request, SplitRequest,
@@ -627,6 +627,19 @@ impl tikv_util::worker::Runnable for TestPdRunner {
     }
 }
 
+// A test PD runner that captures the scheduled task for assertions.
+struct CapturePdTaskRunner {
+    sender: tikv_util::mpsc::Sender<PdTask>,
+}
+
+impl tikv_util::worker::Runnable for CapturePdTaskRunner {
+    type Task = PdTask;
+
+    fn run(&mut self, task: Self::Task) {
+        self.sender.send(task).unwrap()
+    }
+}
+
 fn build_engine_meta_change_request(fsm: &PeerFsm, property_key: &str) -> RaftCmdRequest {
     let region_id = fsm.peer.region().get_id();
     let ver = fsm.peer.get_store().shard_meta.as_ref().unwrap().ver;
@@ -650,6 +663,45 @@ fn build_engine_meta_change_request(fsm: &PeerFsm, property_key: &str) -> RaftCm
 
 fn build_encryption_meta_change_request(fsm: &PeerFsm) -> RaftCmdRequest {
     build_engine_meta_change_request(fsm, kvengine::ENCRYPTION_META_KEY)
+}
+
+#[test]
+fn test_load_split_source_schedules_load_reason() {
+    ::test_util::init_log_for_test();
+
+    let mut pd_worker = LazyWorker::new("test-pd-worker");
+    let pd_scheduler = pd_worker.scheduler();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig {
+        pd_scheduler: Some(pd_scheduler.clone()),
+    });
+    let (tx, rx) = tikv_util::mpsc::unbounded();
+    assert!(pd_worker.start(CapturePdTaskRunner { sender: tx }));
+
+    fsm.peer.raft_group.raft.state = Leader;
+    let region = fsm.peer.region().clone();
+    let msg = PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+        region_epoch: region.get_region_epoch().clone(),
+        split_keys: vec![encode_bytes(b"k1")],
+        callback: Callback::None,
+        source: SplitSource::Load,
+    });
+
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    let mut msgs = vec![Box::new(msg)];
+    handler.handle_msgs(&mut msgs);
+
+    wait_for_task_completion(&pd_scheduler);
+    let task = rx
+        .recv_timeout(TASK_RECV_TIMEOUT)
+        .expect("expected load split task scheduled");
+    match task {
+        PdTask::AskBatchSplit { reason, .. } => assert_eq!(reason, SplitReason::Load),
+        other => panic!("expected AskBatchSplit task, got {}", other),
+    }
+
+    // Mark shutdown to avoid panic on CmdEpochChecker drop.
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
 }
 
 #[test]
@@ -719,7 +771,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            SplitSource::Pd("test".to_owned()),
+            SplitSource::Pd("test"),
         );
         wait_for_task_completion(&pd_scheduler);
         assert_eq!(rx.len(), 0, "expected no task scheduled since not leader");
@@ -740,7 +792,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            SplitSource::Pd("test".to_owned()),
+            SplitSource::Pd("test"),
         );
         wait_for_task_completion(&pd_scheduler);
         assert_eq!(rx.len(), 0, "expected no task scheduled due to stale epoch");
@@ -757,7 +809,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            SplitSource::Pd("test".to_owned()),
+            SplitSource::Pd("test"),
         );
         wait_for_task_completion(&pd_scheduler);
         assert_eq!(
@@ -788,7 +840,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            SplitSource::Pd("test".to_owned()),
+            SplitSource::Pd("test"),
         );
 
         // A split key is found,
@@ -825,7 +877,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            SplitSource::Pd("test".to_owned()),
+            SplitSource::Pd("test"),
         );
 
         wait_for_task_completion(&pd_scheduler);
@@ -840,7 +892,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            SplitSource::Pd("test".to_owned()),
+            SplitSource::Pd("test"),
         );
 
         wait_for_task_completion(&pd_scheduler);
@@ -863,7 +915,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            SplitSource::Pd("test".to_owned()),
+            SplitSource::Pd("test"),
         );
 
         wait_for_task_completion(&pd_scheduler);

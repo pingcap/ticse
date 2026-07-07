@@ -10,7 +10,7 @@ use kvproto::{
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse},
     raft_serverpb::RaftMessage,
 };
-use raftstore::store::{fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT};
+use raftstore::store::fsm::ChangeObserver;
 use tikv_util::{
     deadline::Deadline,
     error,
@@ -165,10 +165,27 @@ impl RaftRouter {
         }
     }
 
-    pub(crate) fn send(&self, id: u64, msg: PeerMsg) {
+    pub(crate) fn try_send(&self, id: u64, msg: PeerMsg) -> bool {
         if let Err(err) = self.peer_sender.force_send((id, Box::new(msg))) {
-            warn!("send failed {:?}", err)
+            warn!("send failed {:?}", err);
+            return false;
         }
+        true
+    }
+
+    pub(crate) fn send(&self, id: u64, msg: PeerMsg) {
+        self.try_send(id, msg);
+    }
+
+    pub(crate) fn send_command_checked(
+        &self,
+        req: RaftCmdRequest,
+        trace_ctx: TraceContext,
+        cb: Callback,
+    ) -> bool {
+        let region_id = req.get_header().get_region_id();
+        let cmd = RaftCommand::new(req, trace_ctx, cb);
+        self.try_send(region_id, PeerMsg::RaftCommand(cmd))
     }
 
     pub(crate) fn send_engine_change_set(&self, id: u64, cs: kvenginepb::ChangeSet, cb: Callback) {
@@ -219,13 +236,7 @@ impl RaftRouter {
             PeerMsg::CasualMessage(CasualMessage::SplitRegion {
                 region_epoch,
                 split_keys: vec![split_key.into_encoded()],
-                callback: Callback::write(Box::new(move |resp| {
-                    if resp.response.get_header().has_error() {
-                        LOAD_BASE_SPLIT_EVENT.split_failed.inc();
-                    } else {
-                        LOAD_BASE_SPLIT_EVENT.split_success.inc();
-                    }
-                })),
+                callback: Callback::None,
                 source: SplitSource::Load,
             }),
         )

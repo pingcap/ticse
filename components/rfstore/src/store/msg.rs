@@ -638,7 +638,7 @@ pub enum SplitSource {
     Schema,
     /// PD-initiated split; carries a label identifying the specific code path
     /// (e.g. `"heartbeat.use_key"`, `"heartbeat.half_split"`) for logging.
-    Pd(String),
+    Pd(&'static str),
     /// Direct split request from a gRPC client; carries the peer address for
     /// logging.
     Peer(String),
