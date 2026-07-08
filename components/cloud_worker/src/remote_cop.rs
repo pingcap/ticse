@@ -17,7 +17,7 @@ use kvproto::{
 };
 use resource_metering::FutureExt as _;
 use tikv::coprocessor::{
-    REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG,
+    REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG, RemoteCopScanStats,
     parse_request_and_handle_remote_cop,
 };
 use tikv_util::{defer, info, sys::thread::GRPC_SERVER_THREAD, thd_name, time::Instant, warn};
@@ -39,6 +39,21 @@ pub(crate) fn record_remote_cop_outcome(request_type: &str, outcome: &str) {
     REMOTE_COPR_REQUESTS_COUNTER_VEC
         .with_label_values(&[request_type, outcome])
         .inc();
+}
+
+pub(crate) fn record_remote_cop_scan_stats(scan_stats: RemoteCopScanStats) {
+    REMOTE_COPR_SCAN_KEYS_COUNTER_VEC
+        .with_label_values(&["processed"])
+        .inc_by(scan_stats.processed_keys);
+    REMOTE_COPR_SCAN_KEYS_COUNTER_VEC
+        .with_label_values(&["total"])
+        .inc_by(scan_stats.total_keys);
+    REMOTE_COPR_SCAN_BYTES_COUNTER_VEC
+        .with_label_values(&["processed"])
+        .inc_by(scan_stats.processed_bytes);
+    REMOTE_COPR_SCAN_BYTES_COUNTER_VEC
+        .with_label_values(&["total"])
+        .inc_by(scan_stats.total_bytes);
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug)]
@@ -274,18 +289,7 @@ impl Tikv for CopService {
                         record_remote_cop_outcome(request_type, "failure");
                         return Err(err);
                     }
-                    REMOTE_COPR_SCAN_KEYS_COUNTER_VEC
-                        .with_label_values(&["processed"])
-                        .inc_by(scan_stats.processed_keys);
-                    REMOTE_COPR_SCAN_KEYS_COUNTER_VEC
-                        .with_label_values(&["total"])
-                        .inc_by(scan_stats.total_keys);
-                    REMOTE_COPR_SCAN_BYTES_COUNTER_VEC
-                        .with_label_values(&["processed"])
-                        .inc_by(scan_stats.processed_bytes);
-                    REMOTE_COPR_SCAN_BYTES_COUNTER_VEC
-                        .with_label_values(&["total"])
-                        .inc_by(scan_stats.total_bytes);
+                    record_remote_cop_scan_stats(scan_stats);
                     record_remote_cop_outcome(request_type, "success");
                 }
                 Err(err) => {

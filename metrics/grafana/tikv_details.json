@@ -42759,7 +42759,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Terminal outcome QPS of remote coprocessor requests",
+          "description": "Terminal success/failure QPS of remote coprocessor requests by workload type",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -42829,15 +42829,15 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    tikv_worker_remote_cop_requests_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$worker_instance\",outcome=~\"success|failure\"}\n    [$__rate_interval]\n)) by (outcome, $additional_groupby) ",
+              "expr": "sum(rate(\n    tikv_worker_remote_cop_requests_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$worker_instance\",outcome=~\"success|failure\"}\n    [$__rate_interval]\n)) by (outcome, request_type, $additional_groupby) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
               "interval": "",
               "intervalFactor": 1,
-              "legendFormat": "{{outcome}} {{$additional_groupby}}",
+              "legendFormat": "{{outcome}}-{{request_type}} {{$additional_groupby}}",
               "metric": "",
-              "query": "sum(rate(\n    tikv_worker_remote_cop_requests_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$worker_instance\",outcome=~\"success|failure\"}\n    [$__rate_interval]\n)) by (outcome, $additional_groupby) ",
+              "query": "sum(rate(\n    tikv_worker_remote_cop_requests_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$worker_instance\",outcome=~\"success|failure\"}\n    [$__rate_interval]\n)) by (outcome, request_type, $additional_groupby) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -42846,7 +42846,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "Remote Copr Request Outcomes",
+          "title": "Remote Copr Request Results",
           "tooltip": {
             "msResolution": true,
             "shared": true,
@@ -43188,7 +43188,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Undiscounted processed and total scan bytes reported by cop workers",
+          "description": "Processed and total bytes scanned by completed remote coprocessor requests",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -43275,7 +43275,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "Remote Copr Processed Size",
+          "title": "Remote Copr Scan Bytes",
           "tooltip": {
             "msResolution": true,
             "shared": true,

@@ -7274,8 +7274,8 @@ def CloudWorkerService() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Remote Copr Request Outcomes",
-                description="Terminal outcome QPS of remote coprocessor requests",
+                title="Remote Copr Request Results",
+                description="Terminal success/failure QPS of remote coprocessor requests by workload type",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
                     target(
@@ -7285,10 +7285,10 @@ def CloudWorkerService() -> RowPanel:
                                 'instance=~"$worker_instance"',
                                 'outcome=~"success|failure"',
                             ],
-                            by_labels=["outcome"],
+                            by_labels=["outcome", "request_type"],
                             skip_default_instance=True,
                         ),
-                        legend_format="{{outcome}}",
+                        legend_format="{{outcome}}-{{request_type}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -7355,8 +7355,8 @@ def CloudWorkerService() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Remote Copr Processed Size",
-                description="Undiscounted processed and total scan bytes reported by cop workers",
+                title="Remote Copr Scan Bytes",
+                description="Processed and total bytes scanned by completed remote coprocessor requests",
                 yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
                 targets=[
                     target(

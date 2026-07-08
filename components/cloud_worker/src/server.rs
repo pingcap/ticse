@@ -70,7 +70,9 @@ use crate::{
     load_data::{self, LoadDataManager},
     metrics::*,
     native_br::{self, NativeBrManager},
-    remote_cop::{record_remote_cop_outcome, remote_cop_request_type},
+    remote_cop::{
+        record_remote_cop_outcome, record_remote_cop_scan_stats, remote_cop_request_type,
+    },
     txn_chunk,
     txn_chunk::TxnChunkHandler,
     worker_limiter::WorkerLimiter,
@@ -592,9 +594,6 @@ async fn handle_remote_coprocessor(
     let request_type = remote_cop_request_type(&cop_req);
     record_remote_cop_outcome(request_type, "received");
     REMOTE_COPR_RANGE_COUNT_HISTOGRAM.observe(cop_req.get_ranges().len() as f64);
-    defer! {
-        REMOTE_COPR_REQ_HANDLE_HISTOGRAM.observe(handle_start.saturating_elapsed_secs())
-    }
     let tag = get_cop_req_tag(&cop_req);
     if ctx.config.black_list.rejects_request(&cop_req) {
         warn!("request rejected by blacklist"; "tag" => &tag);
@@ -673,7 +672,6 @@ async fn handle_remote_coprocessor_internal(
     let mem_limiter = ctx.memory_limiter.clone();
     let snap_access_res =
         SnapAccess::construct_snapshot(&tag, &snap_ctx, mem_data, snap_data, mem_limiter).await;
-    REMOTE_COPR_SNAPSHOT_HISTOGRAM.observe(snap_start.saturating_elapsed_secs());
     if let Err(err) = snap_access_res.as_ref() {
         let status_code = if matches!(err, kvengine::Error::MemoryLimitExceeded(_)) {
             REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
@@ -719,8 +717,6 @@ async fn handle_remote_coprocessor_internal(
                 deadline,
             )
             .await;
-            REMOTE_COPR_PREFETCH_HISTOGRAM
-                .observe(prefetch_start.saturating_elapsed_secs());
             match prefetch_result {
                 Ok(cache_hit) => {
                     if let Some(cache_hit) = cache_hit {
@@ -766,11 +762,6 @@ async fn handle_remote_coprocessor_internal(
                 );
             }
         }
-        if !matches!(req_type, REQ_TYPE_DAG if ctx.ia_ctx.is_enabled()) {
-            REMOTE_COPR_PREFETCH_HISTOGRAM
-                .observe(prefetch_start.saturating_elapsed_secs());
-        }
-
         let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
         let process_start = Instant::now_coarse();
         let before_duration = process_start.saturating_duration_since(handle_start);
@@ -796,7 +787,6 @@ async fn handle_remote_coprocessor_internal(
             snap,
         )
         .await;
-        REMOTE_COPR_PROCESS_HISTOGRAM.observe(process_start.saturating_elapsed_secs());
         drop(mem_limiter_guard);
         if let Err(err) = result {
             // Strict-file-memory-quota wait timeouts surface as
@@ -846,18 +836,11 @@ async fn handle_remote_coprocessor_internal(
         let process_duration = finish_time.saturating_duration_since(process_start);
         let handle_duration = finish_time.saturating_duration_since(handle_start);
         let result = result.unwrap();
-        REMOTE_COPR_SCAN_KEYS_COUNTER_VEC
-            .with_label_values(&["processed"])
-            .inc_by(result.scan_stats.processed_keys);
-        REMOTE_COPR_SCAN_KEYS_COUNTER_VEC
-            .with_label_values(&["total"])
-            .inc_by(result.scan_stats.total_keys);
-        REMOTE_COPR_SCAN_BYTES_COUNTER_VEC
-            .with_label_values(&["processed"])
-            .inc_by(result.scan_stats.processed_bytes);
-        REMOTE_COPR_SCAN_BYTES_COUNTER_VEC
-            .with_label_values(&["total"])
-            .inc_by(result.scan_stats.total_bytes);
+        REMOTE_COPR_SNAPSHOT_HISTOGRAM.observe(snap_duration.as_secs_f64());
+        REMOTE_COPR_PREFETCH_HISTOGRAM.observe(prefetch_duration.as_secs_f64());
+        REMOTE_COPR_PROCESS_HISTOGRAM.observe(process_duration.as_secs_f64());
+        REMOTE_COPR_REQ_HANDLE_HISTOGRAM.observe(handle_duration.as_secs_f64());
+        record_remote_cop_scan_stats(result.scan_stats);
         let response = result.response;
         info!(
             "finished remote coprocessor";
