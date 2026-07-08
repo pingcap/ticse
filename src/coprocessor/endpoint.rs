@@ -1309,9 +1309,10 @@ impl<E: Engine> Endpoint<E> {
             return None;
         }
 
+        let keyspace_id = effective_keyspace_id_from_context(&req_ctx.context);
         let keyspace_read_limiter = read_limiter
             .as_ref()
-            .and_then(|limiter| limiter.get_limiter(req_ctx.context.keyspace_id));
+            .and_then(|limiter| limiter.get_limiter(keyspace_id));
         let req_ctx = req_ctx.clone();
         Some(Box::new(move || {
             Box::pin(async move {
@@ -1332,7 +1333,7 @@ impl<E: Engine> Endpoint<E> {
 
                 Ok(handle.map(|cpu_token_handle| FallbackLocalAdmission {
                     cpu_token_handle,
-                    keyspace_id: req_ctx.context.keyspace_id,
+                    keyspace_id,
                     region_id: req_ctx.context.region_id,
                     peer: req_ctx.context.peer.clone().into_option(),
                     estimated_cpu_us: estimated_cpu_us_opt,
@@ -2041,7 +2042,7 @@ impl<E: Engine> Endpoint<E> {
         let req_ctx = r.req_ctx;
         let (tx, rx) = mpsc::channel::<Result<coppb::Response>>(self.stream_channel_size);
         let priority = req_ctx.context.get_priority();
-        let keyspace_id = req_ctx.context.keyspace_id;
+        let keyspace_id = effective_keyspace_id_from_context(&req_ctx.context);
         let key_ranges: Vec<_> = req_ctx
             .ranges
             .iter()
@@ -2128,7 +2129,7 @@ impl<E: Engine> Endpoint<E> {
         );
         let check_mem_res = Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx);
         let priority = req_ctx.context.get_priority();
-        let keyspace_id = req_ctx.context.keyspace_id;
+        let keyspace_id = effective_keyspace_id_from_context(&req_ctx.context);
         let task_id = req_ctx.build_task_id();
         // Legacy path from
         // https://github.com/tidbcloud/cloud-storage-engine/pull/698,
