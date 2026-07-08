@@ -365,6 +365,7 @@ struct CoprReadPoolPollCpuRecorder {
     resource_debug: bool,
     token_handle: Mutex<Option<Arc<CpuTokenHandle>>>,
     poll_cpu_us: AtomicU64,
+    estimated_poll_cpu_us: AtomicU64,
     finished: AtomicBool,
     resource_publisher: Arc<dyn ResourcePublisher>,
 }
@@ -375,6 +376,10 @@ impl fmt::Debug for CoprReadPoolPollCpuRecorder {
             .field("keyspace_id", &self.keyspace_id)
             .field("region_id", &self.region_id)
             .field("poll_cpu_us", &self.poll_cpu_us.load(Ordering::Acquire))
+            .field(
+                "estimated_poll_cpu_us",
+                &self.estimated_poll_cpu_us.load(Ordering::Acquire),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -396,6 +401,7 @@ impl CoprReadPoolPollCpuRecorder {
             resource_debug,
             token_handle: Mutex::new(None),
             poll_cpu_us: AtomicU64::new(0),
+            estimated_poll_cpu_us: AtomicU64::new(0),
             finished: AtomicBool::new(false),
             resource_publisher,
         }
@@ -410,6 +416,11 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
     fn observe_poll_cpu_time(&self, cpu_time: Duration) {
         self.poll_cpu_us
             .fetch_add(duration_to_us(cpu_time), Ordering::AcqRel);
+    }
+
+    fn observe_fair_poll_estimated_cpu_us(&self, estimated_cpu_us: u64) {
+        self.estimated_poll_cpu_us
+            .fetch_add(estimated_cpu_us, Ordering::AcqRel);
     }
 
     fn set_cpu_token_handle(&self, token_handle: Arc<CpuTokenHandle>) {
@@ -442,6 +453,12 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
         CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM
             .with_label_values(&[&keyspace_id])
             .observe(poll_cpu_us as f64 / 1_000_000.0);
+        let estimated_poll_cpu_us = self.estimated_poll_cpu_us.load(Ordering::Acquire);
+        if estimated_poll_cpu_us > 0 {
+            CPU_THROTTLE_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM
+                .with_label_values(&[&keyspace_id])
+                .observe(poll_cpu_us as f64 / estimated_poll_cpu_us as f64);
+        }
 
         if let Some(token_handle) = self.token_handle.lock().unwrap().clone() {
             token_handle.record_actual_usage(poll_cpu_us);
