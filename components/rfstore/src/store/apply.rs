@@ -860,7 +860,7 @@ impl Applier {
         };
         if old_commit_ts != commit_ts {
             if should_skip_missing_nested_txn_lock_for_replay(self.tag(), key, old_commit_ts) {
-                return vec![];
+                return Ok(vec![]);
             }
             panic!(
                 "{} failed to get lock for key {:?}, snap_write_sequence: {}, snap_files: {:?}, log_index:{}",
