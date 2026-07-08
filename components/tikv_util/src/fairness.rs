@@ -8,6 +8,7 @@ use std::{
         RwLock, atomic,
         atomic::{AtomicU64, Ordering},
     },
+    time::Instant as StdInstant,
 };
 
 use crate::time::Instant;
@@ -106,6 +107,23 @@ pub struct MultiGroupFairQueue<K, T, Q> {
     create_group_queue: Box<dyn Fn(K) -> Q + Send + Sync>,
 }
 
+pub enum FairPopPrecheckResult<R> {
+    Ready(R),
+    Pending { retry_at: StdInstant },
+}
+
+pub enum FairPopResult<T, R> {
+    Ready { task: T, reservation: R },
+    Pending { retry_at: StdInstant },
+    Empty,
+}
+
+enum PrecheckedPopResult<K, T, R> {
+    Ready { task: T, reservation: R },
+    Pending { retry_at: StdInstant },
+    Empty(K),
+}
+
 impl<K, T, Q> MultiGroupFairQueue<K, T, Q>
 where
     K: FairRegistryKey,
@@ -188,6 +206,55 @@ where
                     // may have already been taken by another worker.
                     skip_list.push(key);
                 }
+            }
+        }
+    }
+
+    /// Pops one task after a caller-defined precheck passes for the selected
+    /// group.
+    ///
+    /// The precheck runs after the fairest non-empty group is selected and
+    /// before that group's inner queue is popped. If it returns `Pending`, no
+    /// task is popped. If the precheck returns a reservation but the inner
+    /// queue races empty, the reservation is dropped before another group is
+    /// tried.
+    pub fn pop_with_precheck<R>(
+        &self,
+        mut precheck: impl FnMut(K) -> FairPopPrecheckResult<R>,
+    ) -> FairPopResult<T, R> {
+        if self.is_empty() {
+            return FairPopResult::Empty;
+        }
+
+        let mut skip_list = vec![];
+        loop {
+            let popped = self.registry.operate_min_vt_entry(
+                |key, g| !g.is_empty() && !skip_list.contains(&key),
+                |key, g| match precheck(key) {
+                    FairPopPrecheckResult::Ready(reservation) => match g.pop() {
+                        Some(task) => PrecheckedPopResult::Ready { task, reservation },
+                        None => {
+                            drop(reservation);
+                            PrecheckedPopResult::Empty(key)
+                        }
+                    },
+                    FairPopPrecheckResult::Pending { retry_at } => {
+                        PrecheckedPopResult::Pending { retry_at }
+                    }
+                },
+            );
+            match popped {
+                Some(PrecheckedPopResult::Ready { task, reservation }) => {
+                    self.len.fetch_sub(1, Ordering::AcqRel);
+                    return FairPopResult::Ready { task, reservation };
+                }
+                Some(PrecheckedPopResult::Pending { retry_at }) => {
+                    return FairPopResult::Pending { retry_at };
+                }
+                Some(PrecheckedPopResult::Empty(key)) => {
+                    skip_list.push(key);
+                }
+                None => return FairPopResult::Empty,
             }
         }
     }

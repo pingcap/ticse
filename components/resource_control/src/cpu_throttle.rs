@@ -896,6 +896,69 @@ pub struct CpuTokenHandle {
     pub(crate) last_periodic_allocation_log: Arc<RwLock<Instant>>,
 }
 
+/// A global-only CPU token reservation that has not been attached to a request
+/// deadline yet.
+///
+/// Fair read-pool admission may need to reserve global tokens before it can pop
+/// the concrete task and read that task's request deadline. The reservation
+/// releases tokens on drop unless it is converted into a [`CpuTokenHandle`].
+pub struct GlobalCpuTokenReservation {
+    keyspace_id: u32,
+    allocated_us: u64,
+    global_bucket: Arc<CpuTokenBucket>,
+    keyspace_burst_allowed: bool,
+    cpu_usage_monitor: Arc<RwLock<CpuUsageMonitor>>,
+    config: Arc<CpuThrottleConfig>,
+    adaptive_estimator: Option<Arc<AdaptiveEstimator>>,
+    burst_usage_tracker: Arc<BurstUsageTracker>,
+    last_dynamic_burst_log: Arc<RwLock<Instant>>,
+    last_periodic_allocation_log: Arc<RwLock<Instant>>,
+}
+
+impl GlobalCpuTokenReservation {
+    pub fn allocated(&self) -> u64 {
+        self.allocated_us
+    }
+
+    pub fn into_handle(mut self, request_deadline: Instant) -> CpuTokenHandle {
+        let allocated_us = std::mem::take(&mut self.allocated_us);
+        CpuTokenHandle {
+            keyspace_id: self.keyspace_id,
+            allocated_us: AtomicU64::new(allocated_us),
+            keyspace_allocated_us: AtomicU64::new(0),
+            global_allocated_us: AtomicU64::new(allocated_us),
+            actual_used_us: AtomicU64::new(0),
+            global_bucket: self.global_bucket.clone(),
+            keyspace_bucket: None,
+            low_priority_bucket: None,
+            keyspace_inflight_allocated_us: None,
+            low_priority_allocated_us: AtomicU64::new(0),
+            low_priority_inflight_allocated_us: None,
+            is_burst: AtomicBool::new(false),
+            request_deadline,
+            skip_throttle: false,
+            keyspace_burst_allowed: self.keyspace_burst_allowed,
+            cpu_usage_monitor: Some(self.cpu_usage_monitor.clone()),
+            config: Some(self.config.clone()),
+            adaptive_estimator: self.adaptive_estimator.clone(),
+            burst_usage_token: None,
+            burst_usage_tracker: Some(self.burst_usage_tracker.clone()),
+            last_dynamic_burst_log: self.last_dynamic_burst_log.clone(),
+            last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
+        }
+    }
+}
+
+impl Drop for GlobalCpuTokenReservation {
+    fn drop(&mut self) {
+        if self.allocated_us == 0 {
+            return;
+        }
+        self.global_bucket.release(self.allocated_us);
+        CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE.set(clamp_gauge_value(self.global_bucket.available()));
+    }
+}
+
 impl CpuTokenHandle {
     /// Sleep helper function compatible with yatp runtime
     /// Uses global timer handle for truly async sleep without thread blocking
@@ -1972,12 +2035,11 @@ impl CpuThrottleManager {
         Ok(())
     }
 
-    fn try_allocate_global_only(
+    fn try_reserve_global_only(
         &self,
         keyspace_id: u32,
         estimated_cpu_us: u64,
-        request_deadline: Instant,
-    ) -> Result<(CpuTokenHandle, bool), ThrottleError> {
+    ) -> Result<GlobalCpuTokenReservation, ThrottleError> {
         if !self.global_bucket.try_allocate(estimated_cpu_us) {
             CPU_THROTTLE_ALLOCATIONS
                 .with_label_values(&["global_exhausted"])
@@ -2011,30 +2073,31 @@ impl CpuThrottleManager {
         CPU_THROTTLE_ALLOCATIONS
             .with_label_values(&["success"])
             .inc();
-        let handle = CpuTokenHandle {
+        let reservation = GlobalCpuTokenReservation {
             keyspace_id,
-            allocated_us: AtomicU64::new(estimated_cpu_us),
-            keyspace_allocated_us: AtomicU64::new(0),
-            global_allocated_us: AtomicU64::new(estimated_cpu_us),
-            actual_used_us: AtomicU64::new(0),
+            allocated_us: estimated_cpu_us,
             global_bucket: self.global_bucket.clone(),
-            keyspace_bucket: None,
-            low_priority_bucket: None,
-            keyspace_inflight_allocated_us: None,
-            low_priority_allocated_us: AtomicU64::new(0),
-            low_priority_inflight_allocated_us: None,
-            is_burst: AtomicBool::new(false),
-            request_deadline,
-            skip_throttle: false,
             keyspace_burst_allowed: self.is_keyspace_burst_allowed(keyspace_id),
-            cpu_usage_monitor: Some(self.cpu_usage_monitor.clone()),
-            config: Some(self.build_handle_config()),
+            cpu_usage_monitor: self.cpu_usage_monitor.clone(),
+            config: self.build_handle_config(),
             adaptive_estimator: self.adaptive_estimator.clone(),
-            burst_usage_token: None,
-            burst_usage_tracker: Some(self.burst_usage_tracker.clone()),
+            burst_usage_tracker: self.burst_usage_tracker.clone(),
             last_dynamic_burst_log: self.last_dynamic_burst_log.clone(),
             last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
         };
+        CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE.set(clamp_gauge_value(self.global_bucket.available()));
+        Ok(reservation)
+    }
+
+    fn try_allocate_global_only(
+        &self,
+        keyspace_id: u32,
+        estimated_cpu_us: u64,
+        request_deadline: Instant,
+    ) -> Result<(CpuTokenHandle, bool), ThrottleError> {
+        let handle = self
+            .try_reserve_global_only(keyspace_id, estimated_cpu_us)?
+            .into_handle(request_deadline);
         handle.update_available_metrics();
         Ok((handle, false))
     }
@@ -2055,6 +2118,19 @@ impl CpuThrottleManager {
         self.global_bucket.refill();
         self.try_allocate_global_only(keyspace_id, estimated_cpu_us, request_deadline)
             .map(|(handle, _is_burst)| handle)
+    }
+
+    /// Try to reserve CPU tokens from the global bucket only.
+    ///
+    /// The returned reservation releases tokens on drop unless it is converted
+    /// into a [`CpuTokenHandle`] with the concrete request deadline.
+    pub fn try_reserve_global_cpu(
+        &self,
+        keyspace_id: u32,
+        estimated_cpu_us: u64,
+    ) -> Result<GlobalCpuTokenReservation, ThrottleError> {
+        self.global_bucket.refill();
+        self.try_reserve_global_only(keyspace_id, estimated_cpu_us)
     }
 
     /// Try to allocate CPU tokens with burst support
@@ -3580,6 +3656,38 @@ mod tests {
     }
 
     #[test]
+    fn test_global_only_reservation_refunds_on_drop() {
+        let config = CpuThrottleConfig::default();
+        let manager = CpuThrottleManager::new(config, 1_000, std::collections::HashMap::new());
+
+        {
+            let reservation = manager.try_reserve_global_cpu(42, 400).unwrap();
+            assert_eq!(reservation.allocated(), 400);
+            assert_eq!(manager.global_available(), 600);
+        }
+
+        assert_eq!(manager.global_available(), 1_000);
+    }
+
+    #[test]
+    fn test_global_only_reservation_handle_refunds_unused_tokens_on_drop() {
+        let config = CpuThrottleConfig::default();
+        let manager = CpuThrottleManager::new(config, 1_000, std::collections::HashMap::new());
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        {
+            let handle = manager
+                .try_reserve_global_cpu(42, 400)
+                .unwrap()
+                .into_handle(deadline);
+            assert_eq!(manager.global_available(), 600);
+            handle.record_actual_usage(150);
+        }
+
+        assert_eq!(manager.global_available(), 850);
+    }
+
+    #[test]
     fn test_global_only_runtime_allocation_uses_global_bucket_only() {
         let mut config = CpuThrottleConfig::default();
         config.enforce_global_limit = true;
@@ -3589,6 +3697,24 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
 
         let handle = manager.try_allocate_global_cpu(1, 100, deadline).unwrap();
+        assert!(handle.allocate_more(200));
+        assert_eq!(manager.global_available(), 700);
+        assert_eq!(manager.keyspace_available(1), Some(100));
+    }
+
+    #[test]
+    fn test_global_only_reservation_runtime_allocation_uses_global_bucket_only() {
+        let mut config = CpuThrottleConfig::default();
+        config.enforce_global_limit = true;
+        let mut keyspace_quotas = std::collections::HashMap::new();
+        keyspace_quotas.insert(1, 100);
+        let manager = CpuThrottleManager::new(config, 1_000, keyspace_quotas);
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let handle = manager
+            .try_reserve_global_cpu(1, 100)
+            .unwrap()
+            .into_handle(deadline);
         assert!(handle.allocate_more(200));
         assert_eq!(manager.global_available(), 700);
         assert_eq!(manager.keyspace_available(1), Some(100));

@@ -32,28 +32,78 @@ use yatp::{
 };
 
 use crate::{
-    fairness::{FairnessRecorder, GroupInnerQueue, MultiGroupFairQueue},
+    fairness::{
+        FairPopPrecheckResult, FairPopResult, FairnessRecorder, GroupInnerQueue,
+        MultiGroupFairQueue,
+    },
     thread_group::GroupProperties,
     time::{Duration, Instant},
 };
 
 pub(crate) const TICK_INTERVAL: Duration = Duration::from_secs(1);
 const TASK_METADATA_KEYSPACE_ID_LEN: usize = size_of::<u32>();
+const TASK_METADATA_WITH_ADMISSION_LEN: usize = size_of::<u32>() + size_of::<u64>();
 const DEFAULT_TASK_KEYSPACE_ID: u32 = 0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TaskMetadata {
+    keyspace_id: u32,
+    admission_id: Option<u64>,
+}
 
 pub fn set_task_keyspace_id(extras: &mut Extras, keyspace_id: u32) {
     extras.set_metadata(keyspace_id.to_be_bytes().to_vec());
 }
 
-fn task_keyspace_id_from_metadata(metadata: &[u8]) -> u32 {
-    if metadata.len() != TASK_METADATA_KEYSPACE_ID_LEN {
-        return DEFAULT_TASK_KEYSPACE_ID;
+pub fn set_task_keyspace_id_with_admission_id(
+    extras: &mut Extras,
+    keyspace_id: u32,
+    admission_id: u64,
+) {
+    let mut metadata = Vec::with_capacity(TASK_METADATA_WITH_ADMISSION_LEN);
+    metadata.extend_from_slice(&keyspace_id.to_be_bytes());
+    metadata.extend_from_slice(&admission_id.to_be_bytes());
+    extras.set_metadata(metadata);
+}
+
+fn task_metadata_from_metadata(metadata: &[u8]) -> TaskMetadata {
+    let keyspace_id = if metadata.len() == TASK_METADATA_KEYSPACE_ID_LEN
+        || metadata.len() == TASK_METADATA_WITH_ADMISSION_LEN
+    {
+        u32::from_be_bytes([metadata[0], metadata[1], metadata[2], metadata[3]])
+    } else {
+        DEFAULT_TASK_KEYSPACE_ID
+    };
+    let admission_id = if metadata.len() == TASK_METADATA_WITH_ADMISSION_LEN {
+        Some(u64::from_be_bytes([
+            metadata[4],
+            metadata[5],
+            metadata[6],
+            metadata[7],
+            metadata[8],
+            metadata[9],
+            metadata[10],
+            metadata[11],
+        ]))
+    } else {
+        None
+    };
+    TaskMetadata {
+        keyspace_id,
+        admission_id,
     }
-    u32::from_be_bytes([metadata[0], metadata[1], metadata[2], metadata[3]])
+}
+
+fn task_keyspace_id_from_metadata(metadata: &[u8]) -> u32 {
+    task_metadata_from_metadata(metadata).keyspace_id
 }
 
 fn task_keyspace_id(task_cell: &mut TaskCell) -> u32 {
     task_keyspace_id_from_metadata(task_cell.mut_extras().metadata())
+}
+
+fn task_metadata(task_cell: &mut TaskCell) -> TaskMetadata {
+    task_metadata_from_metadata(task_cell.mut_extras().metadata())
 }
 
 fn tick_interval() -> Duration {
@@ -73,6 +123,49 @@ fn set_now_coarse_secs_for_test(now_secs: Option<u64>) {
 
 pub trait PoolTicker: Send + Clone + 'static {
     fn on_tick(&mut self);
+}
+
+pub enum FairQueueAdmissionResult {
+    Reserved { reservation_id: u64 },
+    Bypassed,
+    Pending { retry_at: std::time::Instant },
+}
+
+pub trait FairQueueAdmissionController: Send + Sync + 'static {
+    fn reserve(&self, keyspace_id: u32) -> FairQueueAdmissionResult;
+
+    fn commit(&self, admission_id: u64, reservation_id: u64);
+
+    fn release(&self, reservation_id: u64);
+}
+
+struct FairQueueAdmissionReservation {
+    controller: Arc<dyn FairQueueAdmissionController>,
+    reservation_id: u64,
+    committed: bool,
+}
+
+impl FairQueueAdmissionReservation {
+    fn new(controller: Arc<dyn FairQueueAdmissionController>, reservation_id: u64) -> Self {
+        Self {
+            controller,
+            reservation_id,
+            committed: false,
+        }
+    }
+
+    fn commit(mut self, admission_id: u64) {
+        self.controller.commit(admission_id, self.reservation_id);
+        self.committed = true;
+    }
+}
+
+impl Drop for FairQueueAdmissionReservation {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.controller.release(self.reservation_id);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -338,10 +431,14 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
 
     pub fn build_keyspace_fair_pool(
         &mut self,
+        admission_controller: Option<Arc<dyn FairQueueAdmissionController>>,
     ) -> (ThreadPool<TaskCell>, Arc<YatpKeyspaceFairQueue>) {
         let (builder, read_pool_runner) = self.create_builder();
         let name = self.name_prefix.as_deref().unwrap_or("yatp_pool");
-        let queue = Arc::new(YatpKeyspaceFairQueue::new(self.keyspace_metrics.clone()));
+        let queue = Arc::new(YatpKeyspaceFairQueue::new(
+            self.keyspace_metrics.clone(),
+            admission_controller,
+        ));
         let keyspace_fair_queue = queue.clone();
         let custom_builder = CustomBuilder::new(CustomConfig::default().name(Some(name)), queue);
         let runner_builder = custom_builder.runner_builder(CloneRunnerBuilder(read_pool_runner));
@@ -821,6 +918,7 @@ pub struct YatpKeyspaceFairQueue {
     fair_queue_popped_task_count: Arc<AtomicU64>,
     /// Last second when periodic queue maintenance was attempted.
     last_maintenance_secs: AtomicU64,
+    admission_controller: Option<Arc<dyn FairQueueAdmissionController>>,
     /// Last second when inactive-keyspace cleanup was attempted.
     last_inactive_cleanup_secs: AtomicU64,
 }
@@ -832,7 +930,10 @@ impl YatpKeyspaceFairQueue {
     const KEYSPACE_FAIR_MAX_VT_LAG: u64 = 1_000_000;
     const KEYSPACE_GROUP_COUNT_WARN_THRESHOLD: usize = 1000;
 
-    fn new(keyspace_metrics: Option<Arc<KeyspaceMetrics>>) -> Self {
+    fn new(
+        keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
+        admission_controller: Option<Arc<dyn FairQueueAdmissionController>>,
+    ) -> Self {
         let inner_keyspace_metrics = keyspace_metrics.clone();
         let fair_queue_popped_task_count = Arc::new(AtomicU64::new(0));
         let inner_fair_queue_popped_task_count = fair_queue_popped_task_count.clone();
@@ -857,6 +958,7 @@ impl YatpKeyspaceFairQueue {
             fair_queue_popped_task_count,
             last_maintenance_secs: AtomicU64::new(now_secs),
             last_inactive_cleanup_secs: AtomicU64::new(now_secs),
+            admission_controller,
         }
     }
 
@@ -928,6 +1030,40 @@ impl YatpKeyspaceFairQueue {
             );
         }
     }
+
+    fn reserve_for_keyspace(
+        &self,
+        keyspace_id: u32,
+    ) -> FairPopPrecheckResult<Option<FairQueueAdmissionReservation>> {
+        let Some(controller) = self.admission_controller.as_ref() else {
+            return FairPopPrecheckResult::Ready(None);
+        };
+        match controller.reserve(keyspace_id) {
+            FairQueueAdmissionResult::Reserved { reservation_id } => {
+                FairPopPrecheckResult::Ready(Some(FairQueueAdmissionReservation::new(
+                    controller.clone(),
+                    reservation_id,
+                )))
+            }
+            FairQueueAdmissionResult::Bypassed => FairPopPrecheckResult::Ready(None),
+            FairQueueAdmissionResult::Pending { retry_at } => {
+                FairPopPrecheckResult::Pending { retry_at }
+            }
+        }
+    }
+
+    fn commit_or_release_reservation(
+        &self,
+        task_cell: &mut TaskCell,
+        reservation: Option<FairQueueAdmissionReservation>,
+    ) {
+        let Some(reservation) = reservation else {
+            return;
+        };
+        if let Some(admission_id) = task_metadata(task_cell).admission_id {
+            reservation.commit(admission_id);
+        }
+    }
 }
 
 impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
@@ -941,19 +1077,28 @@ impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
     }
 
     fn pop(&self) -> PopResult<TaskCell> {
-        match self.inner.pop() {
-            Some(mut task_cell) => {
+        match self
+            .inner
+            .pop_with_precheck(|keyspace_id| self.reserve_for_keyspace(keyspace_id))
+        {
+            FairPopResult::Ready {
+                task,
+                reservation,
+            } => {
+                let mut task_cell = task.into_task_cell();
+                self.commit_or_release_reservation(&mut task_cell, reservation);
                 let schedule_time = task_cell
                     .mut_extras()
                     .schedule_time()
                     .unwrap_or_else(std::time::Instant::now);
                 PopResult::Ready(queue::Pop {
-                    task_cell: task_cell.into_task_cell(),
+                    task_cell,
                     schedule_time,
                     from_local: false,
                 })
             }
-            None => PopResult::Empty,
+            FairPopResult::Pending { retry_at } => PopResult::Pending { retry_at },
+            FairPopResult::Empty => PopResult::Empty,
         }
     }
 
@@ -969,8 +1114,8 @@ impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
 #[cfg(test)]
 mod tests {
     use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     };
 
@@ -1028,6 +1173,12 @@ mod tests {
             new_test_task_with_fixed_level(task_id, keyspace_id, fixed_level),
             0,
         )
+    }
+
+    fn new_test_task_with_admission(task_id: u64, keyspace_id: u32, admission_id: u64) -> TaskCell {
+        let mut extras = Extras::new_multilevel(task_id, None);
+        set_task_keyspace_id_with_admission_id(&mut extras, keyspace_id, admission_id);
+        TaskCell::new(std::future::pending(), extras)
     }
 
     fn pop_task_id(queue: &YatpKeyspaceFairQueue) -> u64 {
@@ -1135,6 +1286,66 @@ mod tests {
         inner: Arc<MultiLevelInnerQueue>,
     }
 
+    #[derive(Default)]
+    struct TestAdmissionController {
+        next_reservation_id: AtomicU64,
+        pending: AtomicBool,
+        reserves: Mutex<Vec<u32>>,
+        commits: Mutex<Vec<(u64, u64)>>,
+        releases: Mutex<Vec<u64>>,
+    }
+
+    impl TestAdmissionController {
+        fn new() -> Self {
+            Self {
+                next_reservation_id: AtomicU64::new(1),
+                ..Default::default()
+            }
+        }
+
+        fn set_pending(&self, pending: bool) {
+            self.pending.store(pending, Ordering::SeqCst);
+        }
+
+        fn reserves(&self) -> Vec<u32> {
+            self.reserves.lock().unwrap().clone()
+        }
+
+        fn commits(&self) -> Vec<(u64, u64)> {
+            self.commits.lock().unwrap().clone()
+        }
+
+        fn releases(&self) -> Vec<u64> {
+            self.releases.lock().unwrap().clone()
+        }
+    }
+
+    impl FairQueueAdmissionController for TestAdmissionController {
+        fn reserve(&self, keyspace_id: u32) -> FairQueueAdmissionResult {
+            self.reserves.lock().unwrap().push(keyspace_id);
+            if self.pending.load(Ordering::SeqCst) {
+                return FairQueueAdmissionResult::Pending {
+                    retry_at: std::time::Instant::now() + Duration::from_secs(1),
+                };
+            }
+
+            FairQueueAdmissionResult::Reserved {
+                reservation_id: self.next_reservation_id.fetch_add(1, Ordering::SeqCst),
+            }
+        }
+
+        fn commit(&self, admission_id: u64, reservation_id: u64) {
+            self.commits
+                .lock()
+                .unwrap()
+                .push((admission_id, reservation_id));
+        }
+
+        fn release(&self, reservation_id: u64) {
+            self.releases.lock().unwrap().push(reservation_id);
+        }
+    }
+
     impl YatpTaskQueue<TaskCell> for TestMultiLevelTaskQueue {
         fn push(&self, task_cell: TaskCell) {
             self.inner.push(KeyspaceFairTaskCell::new(task_cell, 0));
@@ -1231,6 +1442,17 @@ mod tests {
 
         assert_eq!(extras.metadata(), 42u32.to_be_bytes());
         assert_eq!(task_keyspace_id_from_metadata(extras.metadata()), 42);
+
+        set_task_keyspace_id_with_admission_id(&mut extras, 43, 99);
+
+        assert_eq!(task_keyspace_id_from_metadata(extras.metadata()), 43);
+        assert_eq!(
+            task_metadata_from_metadata(extras.metadata()),
+            TaskMetadata {
+                keyspace_id: 43,
+                admission_id: Some(99),
+            }
+        );
     }
 
     #[test]
@@ -1251,7 +1473,7 @@ mod tests {
 
     #[test]
     fn test_keyspace_fair_queue_routes_missing_metadata_to_default_keyspace() {
-        let queue = YatpKeyspaceFairQueue::new(None);
+        let queue = YatpKeyspaceFairQueue::new(None, None);
         let recorder = queue.get_fairness_recorder();
 
         queue.push(new_test_task(1, None));
@@ -1265,7 +1487,7 @@ mod tests {
 
     #[test]
     fn test_keyspace_fair_queue_recorder_changes_next_popped_keyspace() {
-        let queue = YatpKeyspaceFairQueue::new(None);
+        let queue = YatpKeyspaceFairQueue::new(None, None);
         let recorder = queue.get_fairness_recorder();
 
         queue.push(new_test_task(1, Some(1)));
@@ -1284,7 +1506,7 @@ mod tests {
         const WORKER_COUNT: u64 = 8;
         const NOISY_TASK_CHARGE_US: u64 = 10;
 
-        let queue = YatpKeyspaceFairQueue::new(None);
+        let queue = YatpKeyspaceFairQueue::new(None, None);
         let recorder = queue.get_fairness_recorder();
 
         for task_id in 0..=WORKER_COUNT {
@@ -1376,7 +1598,7 @@ mod tests {
             task_wall_time.clone(),
             Some(histogram_resolve_count.clone()),
             None,
-        )));
+        )), None);
         let keyspace_1 = KEYSPACE_1.to_string();
         let keyspace_2 = KEYSPACE_2.to_string();
         let histogram_1 = queue_length.with_label_values(&[POOL_NAME, &keyspace_1]);
@@ -1618,7 +1840,7 @@ mod tests {
                 None,
                 None,
             )))
-            .build_keyspace_fair_pool();
+            .build_keyspace_fair_pool(None);
         let (tx, rx) = mpsc::channel();
 
         for task_id in 0..TASK_COUNT {
@@ -1648,6 +1870,51 @@ mod tests {
             task_slice_wait_duration_histogram.get_sample_count(),
             TASK_COUNT
         );
+    #[test]
+    fn test_keyspace_fair_queue_admission_pending_does_not_pop() {
+        let controller = Arc::new(TestAdmissionController::new());
+        controller.set_pending(true);
+        let queue = YatpKeyspaceFairQueue::new(None, Some(controller.clone()));
+
+        queue.push(new_test_task(1, Some(42)));
+
+        match queue.pop() {
+            PopResult::Pending { .. } => {}
+            PopResult::Ready(_) => panic!("pending admission should not pop a task"),
+            PopResult::Empty => panic!("queue should still have a pending task"),
+        }
+        assert_eq!(controller.reserves(), vec![42]);
+        assert!(controller.commits().is_empty());
+        assert!(controller.releases().is_empty());
+
+        controller.set_pending(false);
+        assert_eq!(pop_task_id(&queue), 1);
+    }
+
+    #[test]
+    fn test_keyspace_fair_queue_commits_admission_for_marked_task() {
+        let controller = Arc::new(TestAdmissionController::new());
+        let queue = YatpKeyspaceFairQueue::new(None, Some(controller.clone()));
+
+        queue.push(new_test_task_with_admission(1, 42, 99));
+
+        assert_eq!(pop_task_id(&queue), 1);
+        assert_eq!(controller.reserves(), vec![42]);
+        assert_eq!(controller.commits(), vec![(99, 1)]);
+        assert!(controller.releases().is_empty());
+    }
+
+    #[test]
+    fn test_keyspace_fair_queue_releases_admission_for_unmarked_task() {
+        let controller = Arc::new(TestAdmissionController::new());
+        let queue = YatpKeyspaceFairQueue::new(None, Some(controller.clone()));
+
+        queue.push(new_test_task(1, Some(42)));
+
+        assert_eq!(pop_task_id(&queue), 1);
+        assert_eq!(controller.reserves(), vec![42]);
+        assert!(controller.commits().is_empty());
+        assert_eq!(controller.releases(), vec![1]);
     }
 
     #[test]
@@ -1699,7 +1966,7 @@ mod tests {
     #[test]
     fn test_keyspace_fair_queue_removes_inactive_keyspaces_by_cleanup_interval() {
         let _mock_now = mock_now_coarse_secs(0);
-        let queue = YatpKeyspaceFairQueue::new(None);
+        let queue = YatpKeyspaceFairQueue::new(None, None);
 
         queue.push(new_test_task(1, Some(1)));
         assert_eq!(pop_task_id(&queue), 1);
@@ -1724,7 +1991,7 @@ mod tests {
     #[test]
     fn test_keyspace_fair_queue_removes_only_after_idle_timeout_exceeded() {
         let _mock_now = mock_now_coarse_secs(0);
-        let queue = YatpKeyspaceFairQueue::new(None);
+        let queue = YatpKeyspaceFairQueue::new(None, None);
 
         queue.push(new_test_task(1, Some(1)));
         assert_eq!(pop_task_id(&queue), 1);
