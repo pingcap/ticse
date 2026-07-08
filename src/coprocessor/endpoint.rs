@@ -550,30 +550,30 @@ impl<E: Engine> Endpoint<E> {
             is_low_priority_dag_request(read_limiter, RequestType::CoprocessorDag, priority);
 
         let mut low_priority_keyspace_wait_duration = Duration::ZERO;
-        if let Some(keyspace_read_limiter) = keyspace_read_limiter
-            && is_low_priority_dag
-        {
-            let wait_time = if resource_dry_run {
-                keyspace_read_limiter.take_wait_time()
-            } else {
-                keyspace_read_limiter
-                    .wait_with_deadline(req_ctx.deadline.to_std_instant())
-                    .await?
-            };
-            REQUEST_WAIT_HISTOGRAM_VEC
-                .with_label_values(&["read"])
-                .observe(wait_time.as_secs_f64());
-            low_priority_keyspace_wait_duration = wait_time;
-            CPU_THROTTLE_LOW_PRIORITY_DAG_KEYSPACE_WAIT_DURATION_HISTOGRAM
-                .observe(wait_time.as_secs_f64());
-            if resource_debug && !wait_time.is_zero() {
-                let keyspace_id = effective_keyspace_id_from_context(&req_ctx.context);
-                let region_id = req_ctx.context.region_id;
-                let task_id = req_ctx.context.task_id;
-                info!(
-                    "resource control keyspace {}, region {}, task {}, mock {} sleep {:?} for DAG request",
-                    keyspace_id, region_id, task_id, resource_dry_run, wait_time
-                );
+        if let Some(keyspace_read_limiter) = keyspace_read_limiter {
+            if is_low_priority_dag {
+                let wait_time = if resource_dry_run {
+                    keyspace_read_limiter.take_wait_time()
+                } else {
+                    keyspace_read_limiter
+                        .wait_with_deadline(req_ctx.deadline.to_std_instant())
+                        .await?
+                };
+                REQUEST_WAIT_HISTOGRAM_VEC
+                    .with_label_values(&["read"])
+                    .observe(wait_time.as_secs_f64());
+                low_priority_keyspace_wait_duration = wait_time;
+                CPU_THROTTLE_LOW_PRIORITY_DAG_KEYSPACE_WAIT_DURATION_HISTOGRAM
+                    .observe(wait_time.as_secs_f64());
+                if resource_debug && !wait_time.is_zero() {
+                    let keyspace_id = effective_keyspace_id_from_context(&req_ctx.context);
+                    let region_id = req_ctx.context.region_id;
+                    let task_id = req_ctx.context.task_id;
+                    info!(
+                        "resource control keyspace {}, region {}, task {}, mock {} sleep {:?} for DAG request",
+                        keyspace_id, region_id, task_id, resource_dry_run, wait_time
+                    );
+                }
             }
         }
 
