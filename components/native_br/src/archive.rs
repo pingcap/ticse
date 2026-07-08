@@ -2392,7 +2392,8 @@ mod tests {
         let dfs = new_dfs_from_config(dfs_config);
         let backup_date = chrono::Utc::now().date_naive() - chrono::Duration::days(2);
         let backup_time = NaiveTime::from_hms_opt(0, 0, 0).unwrap();
-        let backup_datetime = DateTime::<Utc>::from_utc(backup_date.and_time(backup_time), Utc);
+        let backup_datetime =
+            DateTime::<Utc>::from_naive_utc_and_offset(backup_date.and_time(backup_time), Utc);
         let backup_file = IncrementalBackupFile::from_datetime(backup_datetime);
 
         let mut cluster_meta = ClusterBackupMeta::new();
@@ -2466,7 +2467,8 @@ mod tests {
         );
 
         let backup_time = NaiveTime::from_hms_opt(0, 0, 0).unwrap();
-        let backup_datetime = DateTime::<Utc>::from_utc(backup_date.and_time(backup_time), Utc);
+        let backup_datetime =
+            DateTime::<Utc>::from_naive_utc_and_offset(backup_date.and_time(backup_time), Utc);
         let backup_file = IncrementalBackupFile::from_datetime(backup_datetime);
         let mut empty_cluster_meta = ClusterBackupMeta::new();
         empty_cluster_meta.set_cluster_id(1);
