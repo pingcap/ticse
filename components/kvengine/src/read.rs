@@ -12,7 +12,9 @@ use std::{
 
 use api_version::ApiV2;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY};
+use cloud_encryption::{
+    EncryptionKey, EncryptionState, ToEncryptionState, KEY_TYPE_AES_256_CTR_LEGACY,
+};
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
@@ -211,7 +213,13 @@ impl SnapAccess {
             ctx.encryption_key_manager.clone(),
             &ctx.master_key,
             ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
-        );
+        )
+        .map_err(|_| {
+            Error::EncryptionKeyUnavailable(format!(
+                "[CMEK] KMS key is unavailable for remote snapshot {}; reject read before accessing encrypted data",
+                tag
+            ))
+        })?;
 
         let shard_id = change_set.shard_id;
         let shard_ver = change_set.shard_ver;
@@ -220,7 +228,7 @@ impl SnapAccess {
             shard_ver,
             mem_table_data,
             &ctx.txn_chunk_manager,
-            encryption_key,
+            encryption_key.to_encryption_state(),
         )
         .await?;
         let snap = Self::from_change_set_and_memtable_data(tag, ctx, change_set, mem_tbls).await?;
@@ -232,7 +240,7 @@ impl SnapAccess {
         shard_ver: u64,
         mut mem_table_data: &[u8],
         txn_chunk_manager: &TxnChunkManager,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<Vec<CfTable>> {
         if mem_table_data.is_empty() {
             return Ok(vec![]);
@@ -249,7 +257,7 @@ impl SnapAccess {
                 shard_ver,
                 mem_table_data,
                 txn_chunk_manager,
-                encryption_key,
+                encryption_state,
             )
             .await
         } else {
@@ -284,7 +292,7 @@ impl SnapAccess {
         shard_ver: u64,
         mut mem_data: &[u8],
         txn_chunk_manager: &TxnChunkManager,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<Vec<CfTable>> {
         let mut mem_tbl = CfTable::new();
 
@@ -310,7 +318,7 @@ impl SnapAccess {
                     shard_id,
                     shard_ver,
                     txn_file_refs.get_txn_file_refs(),
-                    encryption_key,
+                    encryption_state,
                 )
             })
             .await
@@ -398,7 +406,13 @@ impl SnapAccessCore {
             get_hint: Mutex::new(Hint::new()),
             blob_table_prefetch_size: shard.opt.blob_prefetch_size,
             deleting_prefixes: shard.get_del_prefixes(),
-            encryption_key: shard.get_encryption_key().clone(),
+            encryption_key: shard.try_get_encryption_key().unwrap_or_else(|err| {
+                panic!(
+                    "{} encryption key is not ready while constructing a snapshot: {}",
+                    shard.tag(),
+                    err
+                )
+            }),
             encryption_meta_bytes: shard.get_property(ENCRYPTION_META_KEY),
             is_sync,
             read_columnar: shard.opt.read_columnar,
@@ -2189,7 +2203,7 @@ mod tests {
 
     use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
     use bytes::{Buf, Bytes};
-    use cloud_encryption::{EncryptionKey, EncryptionKeyManager, MasterKey};
+    use cloud_encryption::{EncryptionKey, EncryptionKeyManager, MasterKey, ToEncryptionState};
     use futures::executor::block_on;
     use kvenginepb::TableCreate;
     use proptest::prelude::*;
@@ -2606,8 +2620,12 @@ mod tests {
 
                         let chunk_file =
                             Arc::new(InMemFile::new(next_txn_chunk_id, chunk_data.into()));
-                        let txn_chunk =
-                            TxnChunk::new(chunk_file, BlockCache::None, enc_key.cloned()).unwrap();
+                        let txn_chunk = TxnChunk::new(
+                            chunk_file,
+                            BlockCache::None,
+                            enc_key.to_encryption_state(),
+                        )
+                        .unwrap();
                         txn_chunks.push(txn_chunk);
                     }
 

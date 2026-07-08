@@ -191,7 +191,7 @@ mod tests {
             TxnFileId, OP_PUT,
         },
         util::test_util::KeyBuilder,
-        UserMeta, GLOBAL_SHARD_END_KEY,
+        EncryptionState, UserMeta, GLOBAL_SHARD_END_KEY,
     };
     use txn_types::Key;
 
@@ -318,7 +318,7 @@ mod tests {
         let mut buf = vec![];
         txn_chunk_builder.finish(&mut buf);
         let in_mem_file = Arc::new(InMemFile::new(chunk_id, buf.into()));
-        TxnChunk::new(in_mem_file, BlockCache::None, None).unwrap()
+        TxnChunk::new(in_mem_file, BlockCache::None, EncryptionState::Disabled).unwrap()
     }
 
     fn make_normal_lock(raw_key: &[u8], start_ts: u64) -> Lock {

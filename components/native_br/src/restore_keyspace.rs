@@ -17,8 +17,8 @@ use ahash::HashMapExt;
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::Bytes;
 use cloud_encryption::{
-    master_key_encryption_context, EncryptionKey, EncryptionKeyManager, KeyspaceEncryptionConfig,
-    MasterKey,
+    master_key_encryption_context, EncryptionKey, EncryptionKeyManager, EncryptionState,
+    KeyspaceEncryptionConfig, MasterKey, ToEncryptionState,
 };
 use cloud_server::{RestoreShardResponse, TikvServer};
 use collections::{HashMap, HashSet};
@@ -1397,7 +1397,8 @@ impl BackupCluster {
                 kv_engine.get_encryption_key_manager(),
                 &kv_engine.get_master_key(),
                 Some(shard_meta.range.keyspace_id),
-            );
+            )
+            .map_err(|err| Error::Other(box_err!("failed to resolve encryption key: {}", err)))?;
             // Move shards to meta_applier to apply meta change in `flush_mem_table`.
             // Move back after flush finished.
             let shards = mem::take(&mut self.shards);
@@ -2770,7 +2771,13 @@ impl BackupCluster {
                     encryption_manager.clone(),
                     &master_key,
                     Some(shard.meta.range.keyspace_id),
-                );
+                )
+                .map_err(|err| {
+                    Error::Other(box_err!(
+                        "failed to resolve encryption key for restore: {}",
+                        err
+                    ))
+                })?;
                 let tag = ShardTag::new(store_id, IdVer::from_change_set(meta));
                 let peer_tag =
                     PeerTag::new(store_id, RegionIdVer::new(meta.shard_id, meta.shard_ver));
@@ -2946,7 +2953,7 @@ impl MetaApplier {
                             false,
                             None,
                             None,
-                            self.encryption_key.clone(),
+                            self.encryption_key.to_encryption_state(),
                         )
                         .and_then(|cs| self.engine.apply_change_set(&cs))
                     {
@@ -3387,7 +3394,7 @@ struct PeerPreprocessor {
     pending_merge_state: Option<MergeState>,
     want_rollback_merge_peers: HashSet<u64>,
     learner_skip_idx: u64,
-    encryption_key: Option<EncryptionKey>,
+    encryption_state: EncryptionState,
 }
 
 impl PeerPreprocessor {
@@ -3433,7 +3440,7 @@ impl PeerPreprocessor {
             pending_merge_state: merge_state,
             want_rollback_merge_peers: HashSet::default(),
             learner_skip_idx: 0,
-            encryption_key: None,
+            encryption_state: EncryptionState::Disabled,
         }
     }
 
@@ -3451,7 +3458,7 @@ impl PeerPreprocessor {
             pending_merge_state: &mut self.pending_merge_state,
             want_rollback_merge_peers: &mut self.want_rollback_merge_peers,
             learner_skip_idx: &mut self.learner_skip_idx,
-            encryption_key: &mut self.encryption_key,
+            encryption_state: &mut self.encryption_state,
         }
     }
 }

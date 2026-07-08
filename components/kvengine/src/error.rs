@@ -53,6 +53,8 @@ pub enum Error {
     CompactionNotRetryable(String),
     #[error("remote read error {0}")]
     RemoteRead(String),
+    #[error("encryption key unavailable {0}")]
+    EncryptionKeyUnavailable(String),
     #[error("memory limit exceeded for {0} bytes")]
     MemoryLimitExceeded(u64 /* exceeded size */),
     #[error("Other error {0}")]
@@ -61,7 +63,10 @@ pub enum Error {
 
 impl From<table::Error> for Error {
     fn from(e: table::Error) -> Self {
-        Error::TableError(e)
+        match e {
+            table::Error::EncryptionKeyUnavailable(err) => Error::EncryptionKeyUnavailable(err),
+            other => Error::TableError(other),
+        }
     }
 }
 

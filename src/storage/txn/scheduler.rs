@@ -41,6 +41,7 @@ use concurrency_manager::{ConcurrencyManager, KeyHandleGuard, TrackedBackupTs};
 use crossbeam::utils::CachePadded;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use futures::{compat::Future01CompatExt, StreamExt};
+use kvengine::ToEncryptionState;
 use kvproto::{
     kvrpcpb::{self, CommandPri, Context, DiskFullOpt, ExtraOp},
     pdpb::QueryKind,
@@ -2013,8 +2014,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
                                     let wait_dur = start.saturating_elapsed();
                                     start = Instant::now();
-                                    manager
-                                        .prepare_txn_chunks(chunks_id.clone(), encryption_key)?;
+                                    manager.prepare_txn_chunks(
+                                        chunks_id.clone(),
+                                        encryption_key.to_encryption_state(),
+                                    )?;
                                     let prepare_dur = start.saturating_elapsed();
                                     SCHED_TXN_FILE_HISTOGRAM_VEC_STATIC
                                         .get(tag)

@@ -13,7 +13,7 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::EncryptionState;
 use dashmap::{mapref::entry::Entry, DashMap};
 use fail::fail_point;
 use futures::executor::block_on;
@@ -187,7 +187,11 @@ impl TxnChunkManagerCore {
                         // encrypted files.
                         // As the number of encrypted files is expected to be small, this should be
                         // fine.
-                        let txn_chunk = match self.load_txn_chunk(txn_file_id, entry.path(), None) {
+                        let txn_chunk = match self.load_txn_chunk(
+                            txn_file_id,
+                            entry.path(),
+                            EncryptionState::Disabled,
+                        ) {
                             Ok(txn_chunk) => txn_chunk,
                             Err(Error::TableError(table::Error::NeedEncryptionKey { .. })) => {
                                 continue;
@@ -211,7 +215,7 @@ impl TxnChunkManagerCore {
     pub fn prepare(
         &self,
         txn_chunk_id: u64,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<TxnChunk> {
         let entry = self.txn_chunks.entry(txn_chunk_id).or_default().clone();
         let mut guard = block_on(entry.chunk_data.write());
@@ -223,7 +227,7 @@ impl TxnChunkManagerCore {
         if let Some(local_file_path) = self.local_file_path(txn_chunk_id) {
             if local_file_path.exists() {
                 let txn_chunk =
-                    self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_key)?;
+                    self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_state)?;
                 *guard = Some(TxnChunkEntryData::new(txn_chunk.clone()));
                 return Ok(txn_chunk);
             }
@@ -241,10 +245,10 @@ impl TxnChunkManagerCore {
                 "txn_chunk_mgr.prepare.write_tmp",
                 "txn_chunk.prepare.rename",
             )?;
-            self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_key)?
+            self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_state)?
         } else {
             let file = InMemFile::new(txn_chunk_id, file_data);
-            TxnChunk::new(Arc::new(file), self.cache.clone(), encryption_key)?
+            TxnChunk::new(Arc::new(file), self.cache.clone(), encryption_state)?
         };
         *guard = Some(TxnChunkEntryData::new(txn_chunk.clone()));
         Ok(txn_chunk)
@@ -253,7 +257,7 @@ impl TxnChunkManagerCore {
     pub fn prepare_txn_chunks(
         &self,
         mut txn_chunks_id: Vec<u64>,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<()> {
         // Sort to avoid deadlocks.
         txn_chunks_id.sort();
@@ -274,7 +278,7 @@ impl TxnChunkManagerCore {
             if let Some(local_file_path) = self.local_file_path(chunk_id) {
                 if local_file_path.exists() {
                     let txn_chunk =
-                        self.load_txn_chunk(chunk_id, local_file_path, encryption_key.clone())?;
+                        self.load_txn_chunk(chunk_id, local_file_path, encryption_state.clone())?;
                     *guard = Some(TxnChunkEntryData::new(txn_chunk));
                     continue;
                 }
@@ -293,12 +297,12 @@ impl TxnChunkManagerCore {
             msg_count += 1;
 
             if msg_count >= READ_DFS_CONCURRENCY {
-                self.recv_txn_chunk_file_data(&rx, encryption_key.clone())?;
+                self.recv_txn_chunk_file_data(&rx, encryption_state.clone())?;
                 msg_count -= 1;
             }
         }
         for _ in 0..msg_count {
-            self.recv_txn_chunk_file_data(&rx, encryption_key.clone())?;
+            self.recv_txn_chunk_file_data(&rx, encryption_state.clone())?;
         }
         Ok(())
     }
@@ -310,7 +314,7 @@ impl TxnChunkManagerCore {
             crate::dfs::Result<Bytes>,
             OwnedRwLockWriteGuard<Option<TxnChunkEntryData>>,
         )>,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<()> {
         let (chunk_id, file_data, mut guard) = rx.recv().unwrap();
         let file_data = file_data.map_err(|err| -> Error {
@@ -326,10 +330,10 @@ impl TxnChunkManagerCore {
                     "txn_chunk_mgr.recv_chunk.rename",
                 )?;
             }
-            self.load_txn_chunk(chunk_id, local_file_path, encryption_key)?
+            self.load_txn_chunk(chunk_id, local_file_path, encryption_state)?
         } else {
             let file = InMemFile::new(chunk_id, file_data);
-            TxnChunk::new(Arc::new(file), self.cache.clone(), encryption_key)?
+            TxnChunk::new(Arc::new(file), self.cache.clone(), encryption_state)?
         };
         *guard = Some(TxnChunkEntryData::new(txn_chunk));
         Ok(())
@@ -339,10 +343,10 @@ impl TxnChunkManagerCore {
         &self,
         txn_chunk_id: u64,
         path: PathBuf,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<TxnChunk> {
         let file = LocalFile::open(txn_chunk_id, path.as_path(), false)?;
-        let txn_chunk = TxnChunk::new(Arc::new(file), self.cache.clone(), encryption_key)?;
+        let txn_chunk = TxnChunk::new(Arc::new(file), self.cache.clone(), encryption_state)?;
         Ok(txn_chunk)
     }
 
@@ -487,24 +491,24 @@ impl TxnChunkManagerCore {
         Ok(())
     }
 
-    // `encryption_key` is required only when `is_prepared` is false.
+    // `encryption_state` is required only when `is_prepared` is false.
     pub fn load_txn_file_from_ref(
         &self,
         shard_id: u64,
         shard_ver: u64,
         txn_file_ref: &kvenginepb::TxnFileRef,
         is_prepared: bool,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<TxnFile> {
         let mut chunks = Vec::with_capacity(txn_file_ref.chunk_ids.len());
         for &chunk_id in &txn_file_ref.chunk_ids {
             let txn_chunk = if !is_prepared {
-                self.prepare(chunk_id, encryption_key.clone())?
+                self.prepare(chunk_id, encryption_state.clone())?
             } else {
                 // The chunk may be removed by `unsafe_remove` in some use cases even if it is
                 // prepared. If the chunk is not prepared, give a chance to prepare it.
                 self.get(chunk_id)
-                    .or_else(|| self.prepare(chunk_id, encryption_key.clone()).ok())
+                    .or_else(|| self.prepare(chunk_id, encryption_state.clone()).ok())
                     .ok_or_else(|| -> Error {
                         box_err!("txn chunk is not prepared, chunk_id {}", chunk_id)
                     })?
@@ -521,14 +525,14 @@ impl TxnChunkManagerCore {
         shard_id: u64,
         shard_ver: u64,
         txn_file_refs: &[kvenginepb::TxnFileRef],
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<Vec<TxnFile>> {
         let txn_chunks_id = txn_file_refs
             .iter()
             .flat_map(|txn_file_ref| txn_file_ref.chunk_ids.iter())
             .copied()
             .collect::<Vec<_>>();
-        self.prepare_txn_chunks(txn_chunks_id, encryption_key.clone())?;
+        self.prepare_txn_chunks(txn_chunks_id, encryption_state.clone())?;
         txn_file_refs
             .iter()
             .map(|txn_file_ref| {
@@ -537,7 +541,7 @@ impl TxnChunkManagerCore {
                     shard_ver,
                     txn_file_ref,
                     true,
-                    encryption_key.clone(),
+                    encryption_state.clone(),
                 )
             })
             .collect()
@@ -653,11 +657,13 @@ mod tests {
         }
 
         for chunk_id in 1u64..=3 {
-            txn_chunk_manager.prepare(chunk_id, None).unwrap();
+            txn_chunk_manager
+                .prepare(chunk_id, EncryptionState::Disabled)
+                .unwrap();
             assert!(txn_chunk_manager.get(chunk_id).is_some());
         }
         txn_chunk_manager
-            .prepare_txn_chunks(vec![4, 5, 6], None)
+            .prepare_txn_chunks(vec![4, 5, 6], EncryptionState::Disabled)
             .unwrap();
         assert!(txn_chunk_manager.all_chunks_exists(&[4, 5, 6]));
 

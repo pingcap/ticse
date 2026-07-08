@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::bail;
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionKeyError, EncryptionState, ToEncryptionState};
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use rstest::rstest;
@@ -20,7 +20,8 @@ use crate::{
         TABLE_KEY_PREFIX,
     },
     util::test_util::KeyBuilder,
-    UserMeta, WriteBatch, GLOBAL_SHARD_END_KEY, LOCK_CF, TXN_FILE_REF, WRITE_CF,
+    Error, PendingFileType, UserMeta, WriteBatch, GLOBAL_SHARD_END_KEY, LOCK_CF, TXN_FILE_REF,
+    WRITE_CF,
 };
 
 #[rstest]
@@ -71,7 +72,7 @@ fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_ke
     wb.set_property(TXN_FILE_REF, &txn_file_refs);
     engine
         .txn_chunk_mgr
-        .prepare(chunk_id, enc_key.cloned())
+        .prepare(chunk_id, enc_key.to_encryption_state())
         .unwrap();
     // prewrite: [200,300), start_ts: 1000
     write_data(wb, &tx);
@@ -102,7 +103,7 @@ fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_ke
     wb.set_property(TXN_FILE_REF, &txn1_lock);
     engine
         .txn_chunk_mgr
-        .prepare_txn_chunks(vec![txn1_chunk_id], enc_key.cloned())
+        .prepare_txn_chunks(vec![txn1_chunk_id], enc_key.to_encryption_state())
         .unwrap();
     // prewrite: [200, 300), start_ts: 1003
     write_data(wb, &tx);
@@ -119,7 +120,7 @@ fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_ke
     wb.set_property(TXN_FILE_REF, &txn2_lock);
     engine
         .txn_chunk_mgr
-        .prepare_txn_chunks(vec![txn2_chunk_id], enc_key.cloned())
+        .prepare_txn_chunks(vec![txn2_chunk_id], enc_key.to_encryption_state())
         .unwrap();
     // prewrite: [300, 400): start_ts: 1004
     write_data(wb, &tx);
@@ -151,7 +152,7 @@ fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_ke
     build_chunk(250, 350, conflict_chunk_id);
     engine
         .txn_chunk_mgr
-        .prepare(conflict_chunk_id, enc_key.cloned())
+        .prepare(conflict_chunk_id, enc_key.to_encryption_state())
         .unwrap();
     let conflict_chunk = engine.txn_chunk_mgr.get(conflict_chunk_id).unwrap();
     let lower_bound = InnerKey::from_inner_buf(b"");
@@ -220,7 +221,7 @@ fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_ke
         build_chunk(250, 350, conflict_chunk_id);
         engine
             .txn_chunk_mgr
-            .prepare(conflict_chunk_id, enc_key.cloned())
+            .prepare(conflict_chunk_id, enc_key.to_encryption_state())
             .unwrap();
         let conflict_chunk = engine.txn_chunk_mgr.get(conflict_chunk_id).unwrap();
         let lower_bound = InnerKey::from_inner_buf(b"");
@@ -293,7 +294,7 @@ fn test_txn_file_multiple(
     wb.set_property(TXN_FILE_REF, &txn_file_refs);
     engine
         .txn_chunk_mgr
-        .prepare_txn_chunks(chunks_id.clone(), enc_key.cloned())
+        .prepare_txn_chunks(chunks_id.clone(), enc_key.to_encryption_state())
         .unwrap();
     write_data(wb, &tx);
     verify_lock(&engine, 100, 500, kb);
@@ -310,6 +311,69 @@ fn test_txn_file_multiple(
     verify_write(&engine, 100, 500, kb);
 }
 
+#[test]
+fn test_write_checked_keeps_pending_txn_files_on_encryption_error() {
+    ::test_util::init_log_for_test();
+    let (engine, _tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+    let primary = engine.key_builder().i_to_outer_key(200);
+    let sequence = 9;
+    let start_ts = 4_201;
+    let chunk_id = 40_201;
+    build_txn_chunk(&engine, 200, 300, chunk_id, |_| OP_PUT, None);
+    engine
+        .txn_chunk_mgr
+        .prepare(chunk_id, EncryptionState::Disabled)
+        .unwrap();
+
+    let mut wb = WriteBatch::new(1);
+    wb.set_property(
+        TXN_FILE_REF,
+        &make_txn_file_refs(
+            start_ts,
+            vec![chunk_id],
+            make_lock_prefix(primary, start_ts),
+            vec![],
+        ),
+    );
+    wb.set_sequence(sequence);
+    engine.track_unapplied_pending_files_txn_file(
+        1,
+        sequence,
+        PendingFileType::TxnFile,
+        vec![chunk_id],
+    );
+
+    let shard = engine.get_shard(1).unwrap();
+    shard.set_encryption_state(EncryptionState::from_error(
+        None,
+        EncryptionKeyError::MasterKeyUnavailable("test kms outage".to_owned()),
+    ));
+
+    let err = engine.write_checked(&mut wb, b"").unwrap_err();
+    assert!(matches!(err, Error::EncryptionKeyUnavailable(_)));
+    assert!(shard.get_unapplied_pending_files().contains(&chunk_id));
+
+    shard.set_encryption_state(EncryptionState::Disabled);
+    engine.write_checked(&mut wb, b"").unwrap();
+    assert!(!shard.get_unapplied_pending_files().contains(&chunk_id));
+}
+
+#[test]
+fn test_table_encryption_key_unavailable_promotes_to_kvengine_error() {
+    let err: Error =
+        crate::table::Error::EncryptionKeyUnavailable("test kms outage".to_owned()).into();
+    assert!(matches!(err, Error::EncryptionKeyUnavailable(_)));
+}
+
+#[test]
+#[should_panic(expected = "unable to get shard")]
+fn test_write_checked_panics_on_missing_shard() {
+    ::test_util::init_log_for_test();
+    let (engine, _tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+    let mut wb = WriteBatch::new(999);
+
+    let _ = engine.write_checked(&mut wb, b"");
+}
 pub(crate) fn build_txn_chunk<OpF: Fn(usize) -> u8>(
     engine: &TestEngine,
     start: usize,
@@ -347,7 +411,7 @@ fn build_txn_file<OpF: Fn(usize) -> u8>(
     build_txn_chunk(engine, start, end, chunk_id, op_fn, enc_key);
     engine
         .txn_chunk_mgr
-        .prepare(chunk_id, enc_key.cloned())
+        .prepare(chunk_id, enc_key.to_encryption_state())
         .unwrap();
     let chunk = engine.txn_chunk_mgr.get(chunk_id).unwrap();
     let lower_bound = InnerKey::from_inner_buf(b"");

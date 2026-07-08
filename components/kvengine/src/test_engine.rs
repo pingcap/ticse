@@ -12,7 +12,7 @@ use std::{
 
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use async_trait::async_trait;
-use cloud_encryption::MasterKey;
+use cloud_encryption::{EncryptionState, MasterKey};
 use file_system::IoRateLimiter;
 use kvenginepb as pb;
 use security::SecurityManager;
@@ -100,6 +100,19 @@ pub fn new_test_engine_opt(
         enable_inner_key_off,
         key_prefix,
     )
+}
+
+pub fn new_test_engine_opt_with_custom_options(
+    enable_inner_key_off: bool,
+    block_size: usize,
+    key_prefix: &str,
+    customize: impl FnOnce(&mut Options),
+) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    let tmp_dir = TempDir::new().unwrap();
+    let mut opts = new_test_options(tmp_dir.path(), enable_inner_key_off, block_size);
+    customize(&mut opts);
+    let tester = EngineTester::new_with_options(enable_inner_key_off, tmp_dir, opts);
+    new_test_engine_with_tester(tester, enable_inner_key_off, key_prefix)
 }
 
 fn new_test_engine_with_tester(
@@ -330,7 +343,14 @@ impl Applier {
                         self.engine.apply_change_set(
                             &self
                                 .engine
-                                .prepare_change_set(cs, false, false, None, None, None)
+                                .prepare_change_set(
+                                    cs,
+                                    false,
+                                    false,
+                                    None,
+                                    None,
+                                    EncryptionState::Disabled,
+                                )
                                 .unwrap()
                         ),
                         "applier apply changeset"
