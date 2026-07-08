@@ -376,7 +376,8 @@ impl Dispatcher {
                 self.ctx.encryption_key_manager.clone(),
                 &self.ctx.master_key,
                 self.task_ctx.keyspace_id,
-            );
+            )
+            .map_err(|err| -> Error { box_err!("failed to resolve encryption key: {}", err) })?;
         }
         Ok(())
     }

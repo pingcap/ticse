@@ -10,7 +10,7 @@ use std::{
 
 use futures_util::future::BoxFuture;
 use pin_project::pin_project;
-use tikv_util::{info, quota_limiter::CpuObserveFuture, warn};
+use tikv_util::{cpu_observe::CpuObserveFuture, info, warn};
 
 use crate::{CpuTokenHandle, ThrottleError};
 
@@ -275,11 +275,6 @@ impl<F: Future> Future for CpuTokenCheckFuture<F> {
         }
     }
 }
-
-// Safe because CpuObserveFuture uses ThreadTime only during each poll on the
-// same thread. The token_handle uses Arc and atomic operations which are
-// Send-safe. The state machine transitions happen within a single poll on a
-// single thread.
 
 #[cfg(test)]
 mod tests {

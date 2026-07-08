@@ -24,7 +24,7 @@ worker-count-limit = 1024
 max-tasks-per-keyspace-per-scaler = 0
 shared-pool-enabled = false
 shared-pool-name = "ldw-shared"
-shared-min-replicas = 1
+shared-min-replicas = 0
 shared-max-replicas = 64
 shared-scale-up-tasks-per-pod = 16
 shared-max-tasks-per-pod = 24
@@ -56,7 +56,8 @@ shared-idle-pod-expire-sec = 600
 - The `max-tasks-per-keyspace-per-scaler` limits the number of scaler-assigned load data tasks per keyspace in one worker scaler process. The default `0` disables this limit. The legacy key `max-tasks-per-keyspace` is accepted as a compatibility alias. The keyspace id is parsed as a `u32` from the task id prefix (`{keyspace-id}-{lightning-task-id}-{table-id}-{engine-id}`); invalid task ids are rejected when the limit is enabled.
 - The `shared-pool-enabled` toggles the shared load-data worker pool for small tasks.
 - The `shared-pool-name` sets the StatefulSet and Service name for the shared pool.
-- The `shared-min-replicas` and `shared-max-replicas` bound the shared pool size.
+- The `shared-min-replicas` and `shared-max-replicas` bound the shared pool size. The
+  default `shared-min-replicas = 0` allows the shared pool to scale to zero when it is idle.
 - The `shared-scale-up-tasks-per-pod` controls when a pod triggers shared pool scale-up.
 - The `shared-max-tasks-per-pod` is the soft cap for concurrently running tasks per shared pod.
 - The `shared-idle-pod-expire-sec` controls how long an idle shared pod must stay idle before it can be scaled down.
@@ -73,7 +74,8 @@ new stateful-set name based on the unique task id, so each task creates a unique
 The pod's cpu, memory and storage is set based on the `data_size` of the task.
 
 For small tasks, the worker scaler schedules the task onto a shared pool of StatefulSet pods (`shared-pool-name`).
-The pool is kept warm with `shared-min-replicas` and scales based on total running tasks and `shared-max-tasks-per-pod`.
+The pool keeps `shared-min-replicas` ready and scales based on total running tasks and `shared-max-tasks-per-pod`.
+With the default `shared-min-replicas = 0`, the pool can stay at zero replicas until a small task arrives.
 When `max-tasks-per-keyspace-per-scaler` is non-zero, the scaler counts dedicated worker tasks, shared-pool assignments, and in-flight scaler reservations known by the current worker scaler process before assigning a new task. Existing task retries are not counted as new creations. After assignment succeeds, formal tracking moves to the dedicated-worker or shared-pool task map; if assignment fails, the in-flight reservation is released.
 
 When the load-data-worker pod is running, we return the pod's address to the client and the client will send the load_data
@@ -94,6 +96,8 @@ Scale-up:
   `[shared-min-replicas, shared-max-replicas]`.
 - When a new small task arrives and all running pods are at capacity, the scaler updates the StatefulSet
   replicas to the desired value and waits for a running pod before assigning the task.
+- If the pool is at zero replicas, a new small task scales the StatefulSet to at least one replica
+  before assignment.
 
 Scale-down:
 - If the desired replicas is smaller than the current replica count, the scaler evaluates pods from the
@@ -101,5 +105,5 @@ Scale-down:
 - A pod is eligible for scale-down only when it is running and healthy, and it has zero running tasks,
   zero idle tasks, and has stayed idle for at least `shared-idle-pod-expire-sec`.
 - Shared StatefulSet sets `persistentVolumeClaimRetentionPolicy.whenScaled=Delete`, so PVCs for scaled-down replicas are cleaned up by Kubernetes.
-- The pool is never scaled below `shared-min-replicas`. This is enforced at startup and on every scale
-  decision to guarantee at least one shared pod is available.
+- The pool is never scaled below `shared-min-replicas`. When `shared-min-replicas = 0`, this allows
+  scale-to-zero after all shared pods are idle for `shared-idle-pod-expire-sec`.

@@ -63,6 +63,10 @@ impl Ticker {
                 config.reactive_memory_lock_tick_interval.as_millis(),
                 base_interval,
             )),
+            TickSchedule::new(interval_to_tick_count(
+                config.file_gc_compaction_check_tick_interval.as_millis(),
+                base_interval,
+            )),
         ];
         Self {
             tick: 1,
@@ -100,6 +104,13 @@ impl Ticker {
             PEER_TICK_REACTIVATE_MEMORY_LOCK,
             interval_to_tick_count(
                 config.reactive_memory_lock_tick_interval.as_millis(),
+                base_interval,
+            ),
+        );
+        self.update_peer_ticker_interval(
+            PEER_TICK_FILE_GC_COMPACTION_CHECK,
+            interval_to_tick_count(
+                config.file_gc_compaction_check_tick_interval.as_millis(),
                 base_interval,
             ),
         );
@@ -233,6 +244,7 @@ pub(crate) const PEER_TICK_MAINTENANCE: PeerTick = PeerTick { idx: 3 };
 pub(crate) const PEER_TICK_RAFT_LOG_GC: PeerTick = PeerTick { idx: 4 };
 pub(crate) const PEER_TICK_CHECK_LONG: PeerTick = PeerTick { idx: 5 }; // Default is 5 minutes.
 pub(crate) const PEER_TICK_REACTIVATE_MEMORY_LOCK: PeerTick = PeerTick { idx: 6 };
+pub(crate) const PEER_TICK_FILE_GC_COMPACTION_CHECK: PeerTick = PeerTick { idx: 7 };
 
 #[derive(Eq, PartialEq)]
 pub struct StoreTick {

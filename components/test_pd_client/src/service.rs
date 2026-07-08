@@ -200,6 +200,7 @@ impl PdMocker for Service {
             approximate_kv_size: req.get_approximate_kv_size(),
             last_report_ts: UnixSecs::from(req.get_interval().get_start_timestamp()),
             cpu_usage: req.get_cpu_usage(),
+            cpu_stats: req.get_cpu_stats().clone(),
             ..Default::default()
         };
         let replication_status = req

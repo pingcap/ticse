@@ -1822,7 +1822,9 @@ version = "0.0.1"
 dependencies = [
  "api_version",
  "bitflags 1.3.2",
+ "bytes",
  "causal_ts",
+ "cloud_encryption",
  "cloud_server",
  "collections",
  "concurrency_manager",
@@ -1836,6 +1838,7 @@ dependencies = [
  "grpcio",
  "keys",
  "kvengine",
+ "kvenginepb",
  "kvproto",
  "lazy_static",
  "log_wrappers",
@@ -1859,6 +1862,7 @@ dependencies = [
  "test_rfstore",
  "test_util",
  "thiserror 1.0.69",
+ "tidb_query_datatype",
  "tikv",
  "tikv_kv",
  "tikv_util",
@@ -2199,6 +2203,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tikv_util",
  "tokio",
+ "volcengine",
  "workspace-hack",
  "zeroize",
 ]
@@ -2440,7 +2445,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "117725a109d387c937a1533ce01b450cbde6b88abceea8473c4d7a85853cda3c"
 dependencies = [
  "lazy_static",
- "windows-sys 0.48.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5591,6 +5596,7 @@ dependencies = [
  "txn_types",
  "url",
  "usearch",
+ "volcengine",
  "workspace-hack",
  "xorf",
  "zipf",
@@ -5609,7 +5615,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git#1e6ff1c80df24a9ead2b4408133af23c09273718"
+source = "git+https://github.com/pingcap/kvproto.git#a15c348f8713e5c492b6dfb41224c464b5824979"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -7951,6 +7957,7 @@ dependencies = [
  "into_other",
  "itertools 0.10.5",
  "keys",
+ "kvenginepb",
  "kvproto",
  "lazy_static",
  "log",
@@ -10701,6 +10708,7 @@ dependencies = [
  "regex",
  "reqwest",
  "resource_control",
+ "resource_metering",
  "rfengine",
  "rfstore",
  "rstest",
@@ -12389,6 +12397,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2266fcb904c50fb17fda4c9a751a1715629ecf8b21f4c9d78b4890fb71525d71"
 
 [[package]]
+name = "volcengine"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "aws",
+ "base64 0.13.0",
+ "chrono",
+ "hex 0.4.3",
+ "hmac 0.12.1",
+ "hyper 0.14.26",
+ "hyper-tls",
+ "rusoto_credential",
+ "serde",
+ "serde_json",
+ "sha2 0.10.8",
+ "thiserror 1.0.69",
+ "url",
+ "workspace-hack",
+]
+
+[[package]]
 name = "vsimd"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12981,9 +13010,11 @@ checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 [[package]]
 name = "yatp"
 version = "0.0.1"
-source = "git+https://github.com/tikv/yatp.git?branch=master#39cb495953d40a7e846363c06090755c2eac65fa"
+source = "git+https://github.com/tikv/yatp.git?branch=master#64ccad68f86f06c2cbb5a95fb3258c2c092ecea0"
 dependencies = [
  "crossbeam-deque",
+ "crossbeam-skiplist",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
  "dashmap 5.5.3",
  "fail 0.5.0",
  "lazy_static",
