@@ -1078,6 +1078,12 @@ impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
     }
 
     fn has_ready_task(&self) -> bool {
+        // This is intentionally only a queue-length hint. Under fair global CPU
+        // gating, the head task may still be blocked by the global bucket and
+        // `pop` may return Pending. Making this admission-aware would require
+        // running the precheck here, which would make this hot readiness hint
+        // heavier and couple it to token state. The extra preemption/reschedule
+        // churn is accepted for now.
         !self.inner.is_empty()
     }
 }
