@@ -9278,6 +9278,11 @@ pub(crate) enum CompactMsg {
     Stop,
 }
 
+struct RunningCompaction {
+    task_id: u64,
+    obsolete: bool,
+}
+
 pub(crate) struct CompactRunner {
     engine: Engine,
     rx: tikv_util::mpsc::Receiver<CompactMsg>,
@@ -9288,8 +9293,10 @@ pub(crate) struct CompactRunner {
     /// may arrive and conflict with the new tasks. So we use task_id to
     /// detect and discard obsolete tasks.
     task_id: u64,
-    /// `running` contains shards' running compaction `task_id`s.
-    running: HashMap<IdVer, u64 /* task_id */>,
+    /// `running` contains spawned compaction tasks that still occupy compaction
+    /// concurrency. A task can become obsolete after `Clear`, but it must keep
+    /// its slot until `Finish` because the spawned future is still executing.
+    running: HashMap<IdVer, RunningCompaction>,
     /// `notified` contains shards that have finished a compaction job and been
     /// notified to apply it.
     notified: HashSet<IdVer>,
@@ -9406,7 +9413,13 @@ impl CompactRunner {
 
         self.task_id += 1;
         let task_id = self.task_id;
-        self.running.insert(id_ver, task_id);
+        self.running.insert(
+            id_ver,
+            RunningCompaction {
+                task_id,
+                obsolete: false,
+            },
+        );
         self.pending.remove(&id_ver); // Remove from pending if it's there.
         let engine = self.engine.clone();
         self.thread_pool
@@ -9428,19 +9441,25 @@ impl CompactRunner {
         result: Option<Result<pb::ChangeSet>>,
     ) {
         let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
-        if self
-            .running
-            .get(&id_ver)
-            .map(|id| *id != task_id)
-            .unwrap_or(true)
-        {
+        let obsolete = match self.running.get(&id_ver) {
+            Some(running) if running.task_id == task_id => running.obsolete,
+            _ => {
+                info!(
+                    "shard {} discard old term compaction result {:?}",
+                    tag, result
+                );
+                return;
+            }
+        };
+        self.running.remove(&id_ver);
+        if obsolete {
             info!(
-                "shard {} discard old term compaction result {:?}",
+                "shard {} discard obsolete compaction result {:?}",
                 tag, result
             );
+            self.schedule_pending_compaction();
             return;
         }
-        self.running.remove(&id_ver);
 
         let need_reset_compacting = match result {
             Some(Ok(resp)) => {
@@ -9523,7 +9542,9 @@ impl CompactRunner {
     }
 
     fn clear(&mut self, id_ver: IdVer) {
-        self.running.remove(&id_ver);
+        if let Some(running) = self.running.get_mut(&id_ver) {
+            running.obsolete = true;
+        }
         self.notified.remove(&id_ver);
         self.pending.remove(&id_ver);
         self.schedule_pending_compaction()
@@ -11559,6 +11580,35 @@ mod tests {
         let decoded: CompactionRequest = serde_json::from_value(json).unwrap();
         assert_eq!(decoded.input_files.len(), 1);
         assert_eq!(decoded.input_files.get(&7).unwrap().table_meta_off, 64);
+    }
+
+    #[test]
+    fn test_clear_keeps_running_slot_until_finish() {
+        let (engine, _) =
+            crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
+                opts.num_compactors = 1;
+            });
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
+        let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+        let id_ver = IdVer::new(42, 7);
+
+        runner.running.insert(
+            id_ver,
+            RunningCompaction {
+                task_id: 1,
+                obsolete: false,
+            },
+        );
+        assert!(runner.is_full());
+
+        runner.clear(id_ver);
+        assert!(runner.is_full());
+        assert!(runner.running.get(&id_ver).unwrap().obsolete);
+
+        runner.compaction_finished(id_ver, 1, Some(Ok(pb::ChangeSet::new())));
+        assert!(!runner.is_full());
+        assert!(!runner.running.contains_key(&id_ver));
+        assert!(!runner.notified.contains(&id_ver));
     }
 
     #[test]
