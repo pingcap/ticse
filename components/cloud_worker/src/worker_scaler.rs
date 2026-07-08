@@ -21,7 +21,10 @@ use k8s_openapi::{
             EnvVar, PersistentVolumeClaim, Pod, Service, ServicePort, ServiceSpec, VolumeMount,
         },
     },
-    apimachinery::pkg::{apis::meta::v1::ObjectMeta, util::intstr::IntOrString},
+    apimachinery::pkg::{
+        apis::meta::v1::{ObjectMeta, Time},
+        util::intstr::IntOrString,
+    },
     serde_json,
 };
 use kube::{
@@ -55,6 +58,7 @@ const DEFAULT_NAMESPACE: &str = "tidb-serverless";
 const DEFAULT_TEMPLATE_STS_NAME: &str = "tikv-api";
 const DEFAULT_WORKER_COUNT_LIMIT: usize = 1024;
 const DEFAULT_WAIT_POD_READY_TIMEOUT: u64 = 60 * 5;
+const DEFAULT_STALE_WORKER_RESOURCE_AGE_SEC: u64 = DEFAULT_WAIT_POD_READY_TIMEOUT * 2;
 const DEFAULT_POD_WARM_UP_SECCONDS: i64 = 60 * 10;
 const DEFAULT_SHARED_POOL_NAME: &str = "ldw-shared";
 const DEFAULT_SHARED_MIN_REPLICAS: usize = 0;
@@ -465,6 +469,68 @@ impl SharedWorkerPod {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WorkerCreationResources {
+    inserted_placeholder: bool,
+    created_sts: bool,
+    created_svc: bool,
+}
+
+impl WorkerCreationResources {
+    fn new(inserted_placeholder: bool) -> Self {
+        Self {
+            inserted_placeholder,
+            ..Default::default()
+        }
+    }
+
+    fn mark_sts_created(&mut self) {
+        self.created_sts = true;
+    }
+
+    fn mark_svc_created(&mut self) {
+        self.created_svc = true;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerCreationCleanupMode {
+    LocalOnly,
+    CheckStaleResources,
+}
+
+impl WorkerCreationCleanupMode {
+    fn should_check_stale_resources(self) -> bool {
+        matches!(self, Self::CheckStaleResources)
+    }
+}
+
+#[derive(Debug)]
+enum WaitWorkerPodReadyError {
+    Timeout { pod_name: String, timeout: Duration },
+    K8s(kube::Error),
+}
+
+impl WaitWorkerPodReadyError {
+    fn cleanup_mode(&self) -> WorkerCreationCleanupMode {
+        match self {
+            Self::Timeout { .. } => WorkerCreationCleanupMode::CheckStaleResources,
+            Self::K8s(_) => WorkerCreationCleanupMode::LocalOnly,
+        }
+    }
+
+    fn message(&self) -> String {
+        match self {
+            Self::Timeout { pod_name, timeout } => format!(
+                "wait worker {} ready timeout after {}s",
+                pod_name,
+                timeout.as_secs()
+            ),
+            Self::K8s(err) => err.to_string(),
+        }
+    }
+}
+
 impl WorkerScaler {
     pub(crate) async fn new(
         cfg: &WorkerScalerConfig,
@@ -811,22 +877,26 @@ impl WorkerScaler {
             )));
         }
 
-        match self.pods_map.entry(task_id.to_string()) {
+        let inserted_placeholder = match self.pods_map.entry(task_id.to_string()) {
             Entry::Occupied(_) => {
                 // don't return directly because the pod may be not ready.
+                false
             }
             Entry::Vacant(e) => {
                 let mut worker_pod = WorkerPod::default();
                 worker_pod.name = new_worker_pod_name(task_id);
                 e.insert(Arc::new(RwLock::new(worker_pod)));
+                true
             }
-        }
+        };
+        let mut tracked_resources = WorkerCreationResources::new(inserted_placeholder);
 
         let sts_config = get_sts_config(data_size_gb, &self.config);
         let sts_name = new_worker_sts_name(task_id);
         let svc_name = new_worker_svc_name(task_id);
         match self.create_sts(task_id, sts_name.clone(), sts_config).await {
             Ok(()) => {
+                tracked_resources.mark_sts_created();
                 info!("created sts {}", sts_name);
             }
             Err(kube::Error::Api(e)) if e.code == 409 => {
@@ -834,6 +904,12 @@ impl WorkerScaler {
             }
             Err(e) => {
                 error!("failed to create sts {}, error {}", sts_name, e.to_string());
+                self.clean_up_failed_worker_creation(
+                    task_id,
+                    tracked_resources,
+                    WorkerCreationCleanupMode::LocalOnly,
+                )
+                .await;
                 return Err(Error::K8sError(e.to_string()));
             }
         }
@@ -847,6 +923,7 @@ impl WorkerScaler {
             .await
         {
             Ok(()) => {
+                tracked_resources.mark_svc_created();
                 info!("created svc {}", svc_name);
             }
             Err(kube::Error::Api(e)) if e.code == 409 => {
@@ -854,6 +931,12 @@ impl WorkerScaler {
             }
             Err(e) => {
                 error!("failed to create svc {}, error {}", svc_name, e.to_string());
+                self.clean_up_failed_worker_creation(
+                    task_id,
+                    tracked_resources,
+                    WorkerCreationCleanupMode::LocalOnly,
+                )
+                .await;
                 return Err(Error::K8sError(e.to_string()));
             }
         }
@@ -872,12 +955,102 @@ impl WorkerScaler {
                 Ok(())
             }
             Err(err) => {
-                error!(
-                    "{} wait worker pod ready error {}",
-                    task_id,
-                    err.to_string()
-                );
-                Err(Error::CheckError(err.to_string()))
+                let cleanup_mode = err.cleanup_mode();
+                let err_msg = err.message();
+                error!("{} wait worker pod ready error {}", task_id, err_msg);
+                self.clean_up_failed_worker_creation(task_id, tracked_resources, cleanup_mode)
+                    .await;
+                Err(Error::CheckError(err_msg))
+            }
+        }
+    }
+
+    async fn clean_up_failed_worker_creation(
+        &self,
+        task_id: &str,
+        tracked_resources: WorkerCreationResources,
+        cleanup_mode: WorkerCreationCleanupMode,
+    ) {
+        if tracked_resources.created_svc {
+            self.delete_svc(task_id).await;
+        }
+        if tracked_resources.created_sts {
+            self.delete_sts(task_id).await;
+            self.delete_pvc(task_id).await;
+        }
+        if cleanup_mode.should_check_stale_resources()
+            && tracked_resources.inserted_placeholder
+            && (!tracked_resources.created_sts || !tracked_resources.created_svc)
+        {
+            self.maybe_clean_up_stale_worker_resources(
+                task_id,
+                Duration::from_secs(DEFAULT_STALE_WORKER_RESOURCE_AGE_SEC),
+            )
+            .await;
+        }
+        if tracked_resources.inserted_placeholder {
+            self.pods_map.remove(task_id);
+        }
+    }
+
+    async fn maybe_clean_up_stale_worker_resources(&self, task_id: &str, min_age: Duration) {
+        let now = chrono::Utc::now();
+        let stale_svc = self.is_worker_svc_stale(task_id, now, min_age).await;
+        let stale_sts = self.is_worker_sts_stale(task_id, now, min_age).await;
+        if !stale_svc && !stale_sts {
+            return;
+        }
+
+        warn!(
+            "{} clean up stale load data worker resources",
+            task_id;
+            "stale_svc" => stale_svc,
+            "stale_sts" => stale_sts,
+            "min_age_secs" => min_age.as_secs(),
+        );
+        if stale_svc {
+            self.delete_svc(task_id).await;
+        }
+        if stale_sts {
+            self.delete_sts(task_id).await;
+            self.delete_pvc(task_id).await;
+        }
+    }
+
+    async fn is_worker_sts_stale(
+        &self,
+        task_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+        min_age: Duration,
+    ) -> bool {
+        let sts_name = new_worker_sts_name(task_id);
+        match self.sts_api.get(&sts_name).await {
+            Ok(sts) => {
+                is_resource_older_than(sts.metadata.creation_timestamp.as_ref(), now, min_age)
+            }
+            Err(kube::Error::Api(err)) if err.code == 404 => false,
+            Err(err) => {
+                warn!("check stale sts {} err {:?}", sts_name, err);
+                false
+            }
+        }
+    }
+
+    async fn is_worker_svc_stale(
+        &self,
+        task_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+        min_age: Duration,
+    ) -> bool {
+        let svc_name = new_worker_svc_name(task_id);
+        match self.svc_api.get(&svc_name).await {
+            Ok(svc) => {
+                is_resource_older_than(svc.metadata.creation_timestamp.as_ref(), now, min_age)
+            }
+            Err(kube::Error::Api(err)) if err.code == 404 => false,
+            Err(err) => {
+                warn!("check stale svc {} err {:?}", svc_name, err);
+                false
             }
         }
     }
@@ -1175,19 +1348,29 @@ impl WorkerScaler {
         Ok(())
     }
 
-    async fn wait_worker_pod_ready(&self, task_id: &str, timeout: Duration) -> kube::Result<Pod> {
+    async fn wait_worker_pod_ready(
+        &self,
+        task_id: &str,
+        timeout: Duration,
+    ) -> std::result::Result<Pod, WaitWorkerPodReadyError> {
         let start = Instant::now();
         let pod_name = new_worker_pod_name(task_id);
         loop {
             if start.saturating_elapsed() > timeout {
-                return Err(kube::Error::Service(box_err!(format!(
-                    "wait worker {} ready timeout",
-                    pod_name
-                ))));
+                return Err(WaitWorkerPodReadyError::Timeout {
+                    pod_name: pod_name.clone(),
+                    timeout,
+                });
             }
             tokio::time::sleep(Duration::from_secs(3)).await;
 
-            let pod = self.pod_api.get(&pod_name).await?;
+            let pod = match self.pod_api.get(&pod_name).await {
+                Ok(pod) => pod,
+                Err(kube::Error::Api(err)) if err.code == 404 => {
+                    continue;
+                }
+                Err(err) => return Err(WaitWorkerPodReadyError::K8s(err)),
+            };
             if pod.status.is_none() {
                 continue;
             }
@@ -1952,6 +2135,20 @@ fn parse_task_id_by_pvc_name(pvc_name: &str) -> String {
     "".to_string()
 }
 
+fn is_resource_older_than(
+    creation_timestamp: Option<&Time>,
+    now: chrono::DateTime<chrono::Utc>,
+    min_age: Duration,
+) -> bool {
+    let Some(creation_timestamp) = creation_timestamp else {
+        return false;
+    };
+    match now.signed_duration_since(creation_timestamp.0).to_std() {
+        Ok(age) => age >= min_age,
+        Err(_) => false,
+    }
+}
+
 fn new_worker_sts_name(task_id: &str) -> String {
     format!("ldw-{}", task_id)
 }
@@ -2090,12 +2287,15 @@ mod tests {
     };
     use load_data::task::LoadTaskStates;
     use rand::prelude::*;
+    use tikv_util::box_err;
 
     use crate::worker_scaler::{
-        SharedWorkerPod, StsConfig, WORKER_SCALER_QUERY_FAILURES_LIMIT, WorkerPod, WorkerScaler,
+        SharedWorkerPod, StsConfig, WORKER_SCALER_QUERY_FAILURES_LIMIT, WaitWorkerPodReadyError,
+        WorkerCreationCleanupMode, WorkerCreationResources, WorkerPod, WorkerScaler,
         WorkerScalerConfig, find_sts_config, gen_default_shared_sts_configs,
-        gen_default_sts_configs, get_shared_sts_config, new_worker_pod_name, new_worker_svc_name,
-        parse_task_id_by_pod_name, parse_task_id_by_pvc_name, shared_desired_replicas,
+        gen_default_sts_configs, get_shared_sts_config, is_resource_older_than,
+        new_worker_pod_name, new_worker_svc_name, parse_task_id_by_pod_name,
+        parse_task_id_by_pvc_name, shared_desired_replicas,
     };
 
     fn new_worker_pvc_name(pvc_template_name: &str, task_id: &str) -> String {
@@ -2385,6 +2585,86 @@ mod tests {
             assert_eq!(task_id, parse_task_id_by_pod_name(pod_name.as_str()));
             assert_eq!(task_id, parse_task_id_by_pvc_name(pvc_name.as_str()));
         }
+    }
+
+    #[test]
+    fn test_is_resource_older_than() {
+        let now = chrono::Utc::now();
+        let old = Time(now - chrono::Duration::seconds(601));
+        let fresh = Time(now - chrono::Duration::seconds(10));
+
+        assert!(is_resource_older_than(
+            Some(&old),
+            now,
+            std::time::Duration::from_secs(600)
+        ));
+        assert!(!is_resource_older_than(
+            Some(&fresh),
+            now,
+            std::time::Duration::from_secs(600)
+        ));
+        assert!(!is_resource_older_than(
+            None,
+            now,
+            std::time::Duration::from_secs(600)
+        ));
+    }
+
+    #[test]
+    fn test_created_resources_are_tracked_for_failure_cleanup() {
+        let mut tracked_resources = WorkerCreationResources::new(true);
+
+        tracked_resources.mark_sts_created();
+        tracked_resources.mark_svc_created();
+
+        assert!(tracked_resources.inserted_placeholder);
+        assert!(tracked_resources.created_sts);
+        assert!(tracked_resources.created_svc);
+    }
+
+    #[test]
+    fn test_already_exists_resources_are_not_tracked_for_failure_cleanup() {
+        let tracked_resources = WorkerCreationResources::new(true);
+
+        // A 409 AlreadyExists may belong to another scaler instance. Without an
+        // owner proof, this failure path must only remove the local placeholder
+        // and must not delete the existing Kubernetes resources.
+        assert!(tracked_resources.inserted_placeholder);
+        assert!(!tracked_resources.created_sts);
+        assert!(!tracked_resources.created_svc);
+    }
+
+    #[test]
+    fn test_existing_worker_retry_does_not_track_resources_for_failure_cleanup() {
+        let tracked_resources = WorkerCreationResources::new(false);
+
+        // Entry::Occupied is a retry for an already tracked task. Even if the
+        // idempotent create calls return 409, a later timeout must not delete
+        // the existing worker's underlying Kubernetes resources.
+        assert!(!tracked_resources.inserted_placeholder);
+        assert!(!tracked_resources.created_sts);
+        assert!(!tracked_resources.created_svc);
+    }
+
+    #[test]
+    fn test_wait_worker_pod_ready_error_cleanup_mode() {
+        let timeout = WaitWorkerPodReadyError::Timeout {
+            pod_name: "ldw-1-task-1-0-0".to_string(),
+            timeout: std::time::Duration::from_secs(300),
+        };
+        assert_eq!(
+            timeout.cleanup_mode(),
+            WorkerCreationCleanupMode::CheckStaleResources
+        );
+        assert!(timeout.cleanup_mode().should_check_stale_resources());
+
+        let api_error =
+            WaitWorkerPodReadyError::K8s(kube::Error::Service(box_err!("temporary pod get error")));
+        assert_eq!(
+            api_error.cleanup_mode(),
+            WorkerCreationCleanupMode::LocalOnly
+        );
+        assert!(!api_error.cleanup_mode().should_check_stale_resources());
     }
 
     #[test]

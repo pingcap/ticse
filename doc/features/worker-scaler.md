@@ -81,6 +81,9 @@ request to the new pod.
 The worker-scaler periodically checks the per-task `load-data-worker` pods, if the pod is not used for `expire-seconds`, we will
 delete the stateful-set and the pvc. The shared pool is scaled up and down independently based on its aggregated load.
 
+If task-specific worker creation observes existing Kubernetes resources, stale cleanup is only attempted after the worker pod waits
+until the ready timeout; a transient pod query error only clears local assignment state.
+
 ### Shared pool scaling behavior
 
 The shared pool is a StatefulSet (`shared-pool-name`) with a headless Service. Each task is pinned to a

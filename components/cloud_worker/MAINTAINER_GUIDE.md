@@ -653,6 +653,10 @@ Reasoning:
 - Kubernetes API errors are logged and retried on the next loop.
 - Worker scaler has a hard limit of tasks to avoid runaway creation.
 - If a pod never becomes Ready, the task is rejected.
+- Stale StatefulSet/Service cleanup after a `409 AlreadyExists` path is only
+  attempted after a pod-ready wait timeout. A single transient Kubernetes
+  `get pod` error only clears local placeholders and resources created by this
+  scaler attempt.
 
 --------------------------------------------------------------------------
 ## Transaction Chunk Builder
