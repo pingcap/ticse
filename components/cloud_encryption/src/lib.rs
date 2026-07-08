@@ -23,7 +23,9 @@ use rand::RngCore;
 use serde_derive::{Deserialize, Serialize};
 use strum::{Display, EnumString};
 use thiserror::Error;
-use tikv_util::{AsyncSafeRuntime, backoff::ExponentialBackoff, defer, time::Instant};
+use tikv_util::{
+    AsyncSafeRuntime, backoff::ExponentialBackoff, defer, metrics::CRITICAL_ERROR, time::Instant,
+};
 use tokio::sync::watch;
 use zeroize::Zeroize;
 
@@ -837,51 +839,56 @@ impl MasterKeyConfig {
                 .generate
                 .observe(start.saturating_elapsed().as_secs_f64())
         };
-        let vendor = self.parsed_vendor();
-        let result = match vendor {
-            Some(KmsVendor::Aws) => {
-                let kms = aws::AwsKms::new(self.cloud_kms_config()?)?;
-                let key_pair = kms.generate_data_key().await?;
+        let result = async {
+            let vendor = self.parsed_vendor();
+            match vendor {
+                Some(KmsVendor::Aws) => {
+                    let kms = aws::AwsKms::new(self.cloud_kms_config()?)?;
+                    let key_pair = kms.generate_data_key().await?;
 
-                let master_key =
-                    MasterKey::new_with_kms_vendor(key_pair.plaintext.as_slice(), KmsVendor::Aws);
-                let master_key_ciphertext =
-                    cloud::EncryptedKey::new(key_pair.encrypted.into_inner())?;
-                Ok((master_key, master_key_ciphertext))
+                    let master_key = MasterKey::new_with_kms_vendor(
+                        key_pair.plaintext.as_slice(),
+                        KmsVendor::Aws,
+                    );
+                    let master_key_ciphertext =
+                        cloud::EncryptedKey::new(key_pair.encrypted.into_inner())?;
+                    Ok((master_key, master_key_ciphertext))
+                }
+                Some(KmsVendor::Aliyun) => {
+                    let key_pair = aliyun::generate_data_key(
+                        &self.key_id,
+                        &self.region,
+                        &self.endpoint,
+                        &self.encryption_context,
+                    )
+                    .await
+                    .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
+                    let master_key = MasterKey::new_with_kms_vendor(
+                        key_pair.plaintext.as_slice(),
+                        KmsVendor::Aliyun,
+                    );
+                    let master_key_ciphertext =
+                        cloud::EncryptedKey::new(key_pair.encrypted.into_inner())?;
+                    Ok((master_key, master_key_ciphertext))
+                }
+                Some(KmsVendor::Tencentcloud) | Some(KmsVendor::Volcengine) => {
+                    Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
+                }
+                Some(KmsVendor::Test) => {
+                    let mut master_key = self.key_id.as_bytes().to_vec();
+                    master_key.resize(32, 11);
+                    let master_key_ciphertext = cloud::EncryptedKey::new(master_key.clone())?; // no encryption
+                    Ok((
+                        MasterKey::new_with_kms_vendor(&master_key, KmsVendor::Test),
+                        master_key_ciphertext,
+                    ))
+                }
+                None => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
             }
-            Some(KmsVendor::Aliyun) => {
-                let key_pair = aliyun::generate_data_key(
-                    &self.key_id,
-                    &self.region,
-                    &self.endpoint,
-                    &self.encryption_context,
-                )
-                .await
-                .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
-                let master_key = MasterKey::new_with_kms_vendor(
-                    key_pair.plaintext.as_slice(),
-                    KmsVendor::Aliyun,
-                );
-                let master_key_ciphertext =
-                    cloud::EncryptedKey::new(key_pair.encrypted.into_inner())?;
-                Ok((master_key, master_key_ciphertext))
-            }
-            Some(KmsVendor::Tencentcloud) | Some(KmsVendor::Volcengine) => {
-                Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
-            }
-            Some(KmsVendor::Test) => {
-                let mut master_key = self.key_id.as_bytes().to_vec();
-                master_key.resize(32, 11);
-                let master_key_ciphertext = cloud::EncryptedKey::new(master_key.clone())?; // no encryption
-                Ok((
-                    MasterKey::new_with_kms_vendor(&master_key, KmsVendor::Test),
-                    master_key_ciphertext,
-                ))
-            }
-            None => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
-        };
+        }
+        .await;
         if let Err(err) = &result {
-            observe_master_key_failure("generate");
+            observe_master_key_failure("generate", &self.key_id, &self.vendor, err);
             log::warn!(
                 "[CMEK] master key generation failed: cmek_id={}, vendor={}, err={}",
                 self.key_id,
@@ -895,87 +902,97 @@ impl MasterKeyConfig {
     /// Decrypts the encrypted master key using the configured KMS vendor.
     pub async fn decrypt(&self) -> Result<MasterKey> {
         let start = Instant::now_coarse();
-        defer! {
-            MASTER_KEY_OPS_DURATION
-                .decrypt
-                .observe(start.saturating_elapsed().as_secs_f64())
-        };
-        let vendor = self.parsed_vendor();
-        let result = match vendor {
-            Some(KmsVendor::Aws) => {
-                let encrypted_key_bytes = base64::decode(&self.cipher_text).map_err(|e| {
-                    EncryptionKeyError::InvalidEncryptionMeta(format!(
-                        "invalid master key ciphertext: {}",
-                        e
-                    ))
-                })?;
-                let encrypted_key = cloud::EncryptedKey::new(encrypted_key_bytes).map_err(|e| {
-                    EncryptionKeyError::InvalidEncryptionMeta(format!(
-                        "invalid master key ciphertext: {}",
-                        e
-                    ))
-                })?;
 
-                let aws_kms = aws::AwsKms::new(self.cloud_kms_config()?)?;
-                let master_key_plain_text = aws_kms.decrypt_data_key(&encrypted_key).await?;
-                Ok(MasterKey::new_with_kms_vendor(
-                    &master_key_plain_text,
-                    KmsVendor::Aws,
-                ))
+        let result = async {
+            let vendor = self.parsed_vendor();
+            match vendor {
+                Some(KmsVendor::Aws) => {
+                    let encrypted_key_bytes = base64::decode(&self.cipher_text).map_err(|e| {
+                        EncryptionKeyError::InvalidEncryptionMeta(format!(
+                            "invalid master key ciphertext: {}",
+                            e
+                        ))
+                    })?;
+                    let encrypted_key =
+                        cloud::EncryptedKey::new(encrypted_key_bytes).map_err(|e| {
+                            EncryptionKeyError::InvalidEncryptionMeta(format!(
+                                "invalid master key ciphertext: {}",
+                                e
+                            ))
+                        })?;
+
+                    let aws_kms = aws::AwsKms::new(self.cloud_kms_config()?)?;
+                    let master_key_plain_text = aws_kms.decrypt_data_key(&encrypted_key).await?;
+                    Ok(MasterKey::new_with_kms_vendor(
+                        &master_key_plain_text,
+                        KmsVendor::Aws,
+                    ))
+                }
+                Some(KmsVendor::Aliyun) => {
+                    let master_key_plain_text = aliyun::decrypt_master_key(
+                        &self.cipher_text,
+                        &self.region,
+                        &self.endpoint,
+                        &self.encryption_context,
+                    )
+                    .await
+                    .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
+                    Ok(MasterKey::new_with_kms_vendor(
+                        &master_key_plain_text,
+                        KmsVendor::Aliyun,
+                    ))
+                }
+                Some(KmsVendor::Tencentcloud) => {
+                    let master_key_plain_text = tencentcloud::decrypt_master_key(
+                        &self.cipher_text,
+                        &self.region,
+                        &self.endpoint,
+                    )
+                    .await
+                    .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
+                    Ok(MasterKey::new_with_kms_vendor(
+                        &master_key_plain_text,
+                        KmsVendor::Tencentcloud,
+                    ))
+                }
+                Some(KmsVendor::Volcengine) => {
+                    let master_key_plain_text = volcengine::decrypt_master_key(
+                        &self.cipher_text,
+                        &self.region,
+                        &self.endpoint,
+                        &self.encryption_context,
+                    )
+                    .await
+                    .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
+                    Ok(MasterKey::new_with_kms_vendor(
+                        &master_key_plain_text,
+                        KmsVendor::Volcengine,
+                    ))
+                }
+                Some(KmsVendor::Test) => {
+                    let mut master_key = self.key_id.as_bytes().to_vec();
+                    master_key.resize(32, 11);
+                    Ok(MasterKey::new_with_kms_vendor(&master_key, KmsVendor::Test))
+                }
+                None => {
+                    // Use an empty key so downstream encryption-key operations fail closed.
+                    Ok(MasterKey::new(&[]))
+                }
             }
-            Some(KmsVendor::Aliyun) => {
-                let master_key_plain_text = aliyun::decrypt_master_key(
-                    &self.cipher_text,
-                    &self.region,
-                    &self.endpoint,
-                    &self.encryption_context,
-                )
-                .await
-                .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
-                Ok(MasterKey::new_with_kms_vendor(
-                    &master_key_plain_text,
-                    KmsVendor::Aliyun,
-                ))
+        }
+        .await;
+        match &result {
+            Ok(_) => {
+                let elapsed = start.saturating_elapsed().as_secs_f64();
+                log::info!(
+                    "[CMEK] decrypt master key took {}s, cmek_id={}, vendor={}",
+                    elapsed,
+                    self.key_id,
+                    self.vendor
+                );
+                MASTER_KEY_OPS_DURATION.decrypt.observe(elapsed);
             }
-            Some(KmsVendor::Tencentcloud) => {
-                let master_key_plain_text = tencentcloud::decrypt_master_key(
-                    &self.cipher_text,
-                    &self.region,
-                    &self.endpoint,
-                )
-                .await
-                .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
-                Ok(MasterKey::new_with_kms_vendor(
-                    &master_key_plain_text,
-                    KmsVendor::Tencentcloud,
-                ))
-            }
-            Some(KmsVendor::Volcengine) => {
-                let master_key_plain_text = volcengine::decrypt_master_key(
-                    &self.cipher_text,
-                    &self.region,
-                    &self.endpoint,
-                    &self.encryption_context,
-                )
-                .await
-                .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
-                Ok(MasterKey::new_with_kms_vendor(
-                    &master_key_plain_text,
-                    KmsVendor::Volcengine,
-                ))
-            }
-            Some(KmsVendor::Test) => {
-                let mut master_key = self.key_id.as_bytes().to_vec();
-                master_key.resize(32, 11);
-                Ok(MasterKey::new_with_kms_vendor(&master_key, KmsVendor::Test))
-            }
-            None => {
-                // Use an empty key so downstream encryption-key operations fail closed.
-                Ok(MasterKey::new(&[]))
-            }
-        };
-        if result.is_err() {
-            observe_master_key_failure("decrypt");
+            Err(err) => observe_master_key_failure("decrypt", &self.key_id, &self.vendor, err),
         }
         result
     }
@@ -1003,10 +1020,25 @@ pub fn set_master_key_encryption_context(
     );
 }
 
-fn observe_master_key_failure(operation: &'static str) {
-    MASTER_KEY_FAILURE_COUNT
-        .with_label_values(&[operation])
-        .inc();
+fn observe_master_key_failure(
+    operation: &'static str,
+    cmek_id: &str,
+    vendor: &str,
+    err: &EncryptionKeyError,
+) {
+    let critical_type = match operation {
+        "generate" => "cmek_master_key_generate",
+        "decrypt" => "cmek_master_key_decrypt",
+        _ => "cmek_master_key",
+    };
+    CRITICAL_ERROR.with_label_values(&[critical_type]).inc();
+    log::warn!(
+        "[CMEK] master key operation failed: type={}, cmek_id={}, vendor={}, retryable={}",
+        operation,
+        cmek_id,
+        vendor,
+        err.is_retryable(),
+    );
 }
 
 #[derive(Clone)]
@@ -2342,6 +2374,30 @@ mod tests {
             Err(err) => err,
         };
         assert!(matches!(err, EncryptionKeyError::InvalidEncryptionMeta(_)));
+    }
+
+    #[test]
+    fn test_failed_master_key_decrypt_observes_critical_error_on_early_return() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+
+        let critical_error = CRITICAL_ERROR.with_label_values(&["cmek_master_key_decrypt"]);
+        let before = critical_error.get();
+
+        let config = MasterKeyConfig {
+            vendor: "aws".to_owned(),
+            key_id: "test-key".to_owned(),
+            cipher_text: "%%%not-base64%%%".to_owned(),
+            ..Default::default()
+        };
+        let result = new_test_runtime().block_on(config.decrypt());
+        assert!(
+            result.is_err(),
+            "invalid AWS master key ciphertext should fail before calling KMS"
+        );
+
+        assert_eq!(critical_error.get(), before + 1);
     }
 
     #[test]

@@ -623,6 +623,8 @@ pub enum Error {
     SchemaOutOfDate(String),
     #[error("Need encryption key for txn chunk {chunk_id}, encryption version {encryption_ver}")]
     NeedEncryptionKey { chunk_id: u64, encryption_ver: u32 },
+    #[error("Encryption key unavailable: {0}")]
+    EncryptionKeyUnavailable(String),
     #[error("IA manager error: {0}")]
     IaMgr(String),
     #[error("Deadline is exceeded: {0}")]
