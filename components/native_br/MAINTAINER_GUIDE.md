@@ -640,6 +640,9 @@ Empty archive input is a no-op, not an archive failure:
   cluster data to archive for that backup date. The archiver keeps scanning
   later dates instead of ending the whole archive window.
   Other keyspace-empty errors remain restore errors.
+- An archive candidate is considered to have cluster data only when its
+  collected file map is non-empty. Empty candidates are kept as scan state
+  but never write archive packages or indexes.
 
 Why archive deleted files only?
 - Unchanged files remain referenced by newer backups.

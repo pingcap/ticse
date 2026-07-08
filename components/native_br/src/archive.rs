@@ -281,8 +281,6 @@ pub struct ArchiveBackup {
     pub meta_data: Bytes,
     /// Maps file_id -> (file_type, estimated_size).
     pub files: HashMap<u64, (FileType, u64)>,
-    /// Whether this backup has cluster data that may need archive metadata.
-    pub has_backup_data: bool,
 }
 
 impl ArchiveBackup {
@@ -291,7 +289,6 @@ impl ArchiveBackup {
             date,
             meta_data,
             files,
-            has_backup_data: true,
         }
     }
 
@@ -300,8 +297,11 @@ impl ArchiveBackup {
             date,
             meta_data,
             files: HashMap::default(),
-            has_backup_data: false,
         }
+    }
+
+    fn has_backup_data(&self) -> bool {
+        !self.files.is_empty()
     }
 }
 
@@ -449,7 +449,7 @@ fn archive_backup_files(
     let (backups, _) =
         runtime.block_on(get_daily_incremental_backups(dfs.as_ref(), &backup_date, 1))?;
     if backups.is_empty() {
-        if old.as_ref().is_none_or(|old| !old.has_backup_data) {
+        if old.as_ref().is_none_or(|old| !old.has_backup_data()) {
             info!(
                 "no backup meta on {} after empty cluster archive candidate; keep scanning",
                 backup_date
@@ -466,7 +466,6 @@ fn archive_backup_files(
     let (meta_file_data, cluster_backup) =
         get_cluster_backup_file_and_meta(dfs.as_ref(), file_name.clone())
             .map_err(|e| Error::DfsError(e))?;
-    let mut has_backup_data = true;
     let files = match get_cluster_backup_files(
         pd_client.clone(),
         dfs.clone(),
@@ -484,7 +483,6 @@ fn archive_backup_files(
                 "backup {} on {} has no shards for cluster archive",
                 file_name, backup_date
             );
-            has_backup_data = false;
             HashMap::default()
         }
         Err(e) => return Err(e),
@@ -509,11 +507,7 @@ fn archive_backup_files(
             )));
         }
     }
-    if has_backup_data {
-        Ok(ArchiveBackup::new(backup_date, meta_file_data, files))
-    } else {
-        Ok(ArchiveBackup::empty(backup_date, meta_file_data))
-    }
+    Ok(ArchiveBackup::new(backup_date, meta_file_data, files))
 }
 
 fn write_archive_packages_and_index(
@@ -523,7 +517,7 @@ fn write_archive_packages_and_index(
     archive_backup: ArchiveBackup,
     next_day_files: &HashMap<u64, (FileType, u64)>,
 ) -> Result<()> {
-    if !archive_backup.has_backup_data {
+    if !archive_backup.has_backup_data() {
         info!(
             "skip archive packages on {} because the backup has no cluster data",
             archive_backup.date
@@ -2366,7 +2360,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(!new.has_backup_data);
+        assert!(!new.has_backup_data());
         assert!(new.files.is_empty());
 
         let (archive_index, _) =
