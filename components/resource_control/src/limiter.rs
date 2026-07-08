@@ -219,35 +219,39 @@ impl ReadLimiter {
         }
     }
 
-    /// Try to allocate CPU tokens from the global bucket only.
-    ///
-    /// This is used by keyspace-fair read-pool scheduling where fairness is
-    /// handled by queue ordering and CPU throttle should only enforce the
-    /// node-wide budget.
-    pub fn try_allocate_global_cpu(
-        &self,
-        keyspace_id: u32,
-        estimated_cpu_us: u64,
-        request_deadline: Instant,
-    ) -> Result<crate::CpuTokenHandle, ThrottleError> {
-        let manager = self.cpu_throttle_manager.read().unwrap().clone();
-        if let Some(ref manager) = manager {
-            manager.try_allocate_global_cpu(keyspace_id, estimated_cpu_us, request_deadline)
-        } else {
-            self.try_allocate_cpu(keyspace_id, estimated_cpu_us, request_deadline)
-        }
+    pub fn has_positive_fair_global_cpu_poll_tokens(&self) -> bool {
+        self.cpu_throttle_manager
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|manager| manager.has_positive_fair_global_cpu_poll_tokens())
+            .unwrap_or(true)
     }
 
-    pub fn try_reserve_global_cpu(
+    pub fn allocate_fair_global_cpu_poll(
         &self,
         keyspace_id: u32,
-        estimated_cpu_us: u64,
-    ) -> Result<crate::GlobalCpuTokenReservation, ThrottleError> {
-        let manager = self.cpu_throttle_manager.read().unwrap().clone();
-        let Some(ref manager) = manager else {
-            return Err(ThrottleError::GlobalCpuExhausted);
-        };
-        manager.try_reserve_global_cpu(keyspace_id, estimated_cpu_us)
+        task_type: u8,
+        request_deadline: Instant,
+    ) -> Option<crate::CpuTokenHandle> {
+        self.cpu_throttle_manager
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|manager| {
+                manager.allocate_fair_global_cpu_poll(keyspace_id, task_type, request_deadline)
+            })
+    }
+
+    pub fn reconcile_fair_global_cpu_poll(
+        &self,
+        token: &crate::CpuTokenHandle,
+        task_type: u8,
+        actual_cpu_us: u64,
+    ) {
+        if let Some(ref manager) = *self.cpu_throttle_manager.read().unwrap() {
+            manager.reconcile_fair_global_cpu_poll(token, task_type, actual_cpu_us);
+        }
     }
 
     pub fn try_allocate_low_priority_dag_cpu(
@@ -287,11 +291,14 @@ impl ReadLimiter {
         }
     }
 
-    /// Get the estimated CPU time for a global-only CPU token allocation.
-    pub fn get_estimated_global_cpu_per_request_us(&self, keyspace_id: u32) -> u64 {
+    pub fn get_estimated_fair_global_cpu_per_poll_us(
+        &self,
+        keyspace_id: u32,
+        task_type: u8,
+    ) -> u64 {
         let guard = self.cpu_throttle_manager.read().unwrap();
         if let Some(ref manager) = *guard {
-            manager.get_estimated_global_cpu_per_request_us(keyspace_id)
+            manager.get_estimated_fair_global_cpu_per_poll_us(keyspace_id, task_type)
         } else {
             1000
         }

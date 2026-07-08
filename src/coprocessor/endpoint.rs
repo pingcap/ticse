@@ -116,6 +116,8 @@ use crate::{
 const ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS: u64 = 5;
 // Last warning log timestamp used to rate-limit warning log emission.
 static LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS: AtomicU64 = AtomicU64::new(0);
+const FAIR_GLOBAL_CPU_TASK_TYPE_DAG_SELECT: u8 = 1;
+const FAIR_GLOBAL_CPU_TASK_TYPE_DAG_INDEX: u8 = 2;
 
 #[derive(Clone)]
 pub struct CpuThrottleMetricsContext {
@@ -359,6 +361,7 @@ struct CoprReadPoolPollCpuRecorder {
     keyspace_id: u32,
     region_id: u64,
     request_deadline: StdInstant,
+    fair_global_cpu_task_type: u8,
     resource_debug: bool,
     token_handle: Mutex<Option<Arc<CpuTokenHandle>>>,
     poll_cpu_us: AtomicU64,
@@ -381,6 +384,7 @@ impl CoprReadPoolPollCpuRecorder {
         keyspace_id: u32,
         region_id: u64,
         request_deadline: StdInstant,
+        fair_global_cpu_task_type: u8,
         resource_debug: bool,
         resource_publisher: Arc<dyn ResourcePublisher>,
     ) -> Self {
@@ -388,6 +392,7 @@ impl CoprReadPoolPollCpuRecorder {
             keyspace_id,
             region_id,
             request_deadline,
+            fair_global_cpu_task_type,
             resource_debug,
             token_handle: Mutex::new(None),
             poll_cpu_us: AtomicU64::new(0),
@@ -398,10 +403,6 @@ impl CoprReadPoolPollCpuRecorder {
 
     fn set_token_handle(&self, token_handle: Arc<CpuTokenHandle>) {
         *self.token_handle.lock().unwrap() = Some(token_handle);
-    }
-
-    fn token_handle(&self) -> Option<Arc<CpuTokenHandle>> {
-        self.token_handle.lock().unwrap().clone()
     }
 }
 
@@ -423,6 +424,10 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
         true
     }
 
+    fn fair_global_cpu_task_type(&self) -> Option<u8> {
+        Some(self.fair_global_cpu_task_type)
+    }
+
     fn finish(&self) {
         if self.finished.swap(true, Ordering::AcqRel) {
             return;
@@ -433,30 +438,28 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
             return;
         }
 
-        let Some(token_handle) = self.token_handle.lock().unwrap().clone() else {
-            return;
-        };
-
         let keyspace_id = self.keyspace_id.to_string();
         CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM
             .with_label_values(&[&keyspace_id])
             .observe(poll_cpu_us as f64 / 1_000_000.0);
 
-        token_handle.record_actual_usage(poll_cpu_us);
-        let actual_cpu_us = token_handle.actual_used();
-        if actual_cpu_us > token_handle.allocated() {
-            let additional_us = actual_cpu_us - token_handle.allocated();
-            if !token_handle.allocate_more(additional_us) {
-                let now_secs = Instant::now_coarse().second().max(0) as u64;
-                if should_log_additional_cpu_token_warn(now_secs) {
-                    tikv_util::warn!(
-                        "[CPU throttle] Failed to allocate additional CPU tokens after read-pool task execution";
-                        "keyspace_id" => self.keyspace_id,
-                        "allocated_us" => token_handle.allocated(),
-                        "actual_us" => actual_cpu_us,
-                        "poll_cpu_us" => poll_cpu_us,
-                        "additional_needed_us" => additional_us,
-                    );
+        if let Some(token_handle) = self.token_handle.lock().unwrap().clone() {
+            token_handle.record_actual_usage(poll_cpu_us);
+            let actual_cpu_us = token_handle.actual_used();
+            if actual_cpu_us > token_handle.allocated() {
+                let additional_us = actual_cpu_us - token_handle.allocated();
+                if !token_handle.allocate_more(additional_us) {
+                    let now_secs = Instant::now_coarse().second().max(0) as u64;
+                    if should_log_additional_cpu_token_warn(now_secs) {
+                        tikv_util::warn!(
+                            "[CPU throttle] Failed to allocate additional CPU tokens after read-pool task execution";
+                            "keyspace_id" => self.keyspace_id,
+                            "allocated_us" => token_handle.allocated(),
+                            "actual_us" => actual_cpu_us,
+                            "poll_cpu_us" => poll_cpu_us,
+                            "additional_needed_us" => additional_us,
+                        );
+                    }
                 }
             }
         }
@@ -1541,11 +1544,7 @@ impl<E: Engine> Endpoint<E> {
         let peer = tracker.req_ctx.context.peer.clone().into_option();
 
         let runtime_cpu_token_handle = if fair_global_cpu_gate_active {
-            cpu_token_handle.as_ref().cloned().or_else(|| {
-                poll_cpu_recorder
-                    .as_ref()
-                    .and_then(|recorder| recorder.token_handle())
-            })
+            None
         } else {
             cpu_token_handle.as_ref().cloned()
         };
@@ -1733,16 +1732,20 @@ impl<E: Engine> Endpoint<E> {
         let request_memory_quota_guard =
             Arc::new(Mutex::new(OwnedAllocated::new(self.memory_quota.clone())));
         let poll_cpu_recorder = read_limiter.as_ref().and_then(|read_limiter| {
-            if !read_limiter.is_cpu_throttle_enabled()
-                || !matches!(req_tag, ReqTag::select | ReqTag::index)
-            {
+            if !read_limiter.is_cpu_throttle_enabled() {
                 return None;
             }
+            let fair_global_cpu_task_type = match req_tag {
+                ReqTag::select => FAIR_GLOBAL_CPU_TASK_TYPE_DAG_SELECT,
+                ReqTag::index => FAIR_GLOBAL_CPU_TASK_TYPE_DAG_INDEX,
+                _ => return None,
+            };
             resource_publisher.as_ref().map(|publisher| {
                 Arc::new(CoprReadPoolPollCpuRecorder::new(
                     keyspace_id,
                     region_id,
                     request_deadline,
+                    fair_global_cpu_task_type,
                     resource_debug,
                     publisher.clone(),
                 ))
@@ -6886,13 +6889,11 @@ mod tests {
             .as_ref()
             .and_then(|read_limiter| read_limiter.get_cpu_throttle_manager())
             .expect("cpu throttle manager should exist");
-        let guard = manager
-            .try_allocate_global_cpu(
-                1,
-                manager.global_available(),
-                std::time::Instant::now() + Duration::from_secs(5),
-            )
-            .unwrap();
+        let guard = manager.allocate_fair_global_cpu_poll(
+            1,
+            FAIR_GLOBAL_CPU_TASK_TYPE_DAG_SELECT,
+            std::time::Instant::now() + Duration::from_secs(5),
+        );
         assert_eq!(manager.global_available(), 0);
 
         let req_ctx =
@@ -6910,7 +6911,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fair_global_cpu_gate_installs_dag_runtime_budget() {
+    fn test_fair_global_cpu_gate_skips_dag_runtime_budget() {
         let mut cpu_throttle_config = resource_control::CpuThrottleConfig::default();
         cpu_throttle_config.enabled = true;
         cpu_throttle_config.estimated_cpu_per_request_us = 1_000;
@@ -6929,13 +6930,16 @@ mod tests {
             .get_cpu_throttle_manager()
             .expect("cpu throttle manager should exist");
         let request_deadline = StdInstant::now() + Duration::from_secs(2);
-        let token_handle = manager
-            .try_allocate_global_cpu(1, 1_000, request_deadline)
-            .unwrap();
+        let token_handle = manager.allocate_fair_global_cpu_poll(
+            1,
+            FAIR_GLOBAL_CPU_TASK_TYPE_DAG_SELECT,
+            request_deadline,
+        );
         let poll_cpu_recorder = Arc::new(CoprReadPoolPollCpuRecorder::new(
             1,
             0,
             request_deadline,
+            FAIR_GLOBAL_CPU_TASK_TYPE_DAG_SELECT,
             false,
             copr.resource_publisher.clone().unwrap(),
         ));
@@ -6965,7 +6969,7 @@ mod tests {
         .unwrap();
 
         assert!(resp.get_other_error().is_empty());
-        assert!(runtime_budget_installed.load(Ordering::SeqCst));
+        assert!(!runtime_budget_installed.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -6987,13 +6991,11 @@ mod tests {
         let manager = read_limiter
             .get_cpu_throttle_manager()
             .expect("cpu throttle manager should exist");
-        let guard = manager
-            .try_allocate_global_cpu(
-                1,
-                manager.global_available(),
-                std::time::Instant::now() + Duration::from_secs(5),
-            )
-            .unwrap();
+        let guard = manager.allocate_fair_global_cpu_poll(
+            1,
+            FAIR_GLOBAL_CPU_TASK_TYPE_DAG_SELECT,
+            std::time::Instant::now() + Duration::from_secs(5),
+        );
         assert_eq!(manager.global_available(), 0);
 
         let req_ctx =
