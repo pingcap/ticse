@@ -666,7 +666,7 @@ fn build_encryption_meta_change_request(fsm: &PeerFsm) -> RaftCmdRequest {
 }
 
 #[test]
-fn test_load_split_source_schedules_load_reason() {
+fn test_split_source_schedules_expected_reason() {
     ::test_util::init_log_for_test();
 
     let mut pd_worker = LazyWorker::new("test-pd-worker");
@@ -679,24 +679,36 @@ fn test_load_split_source_schedules_load_reason() {
 
     fsm.peer.raft_group.raft.state = Leader;
     let region = fsm.peer.region().clone();
-    let msg = PeerMsg::CasualMessage(CasualMessage::SplitRegion {
-        region_epoch: region.get_region_epoch().clone(),
-        split_keys: vec![encode_bytes(b"k1")],
-        callback: Callback::None,
-        source: SplitSource::Load,
-    });
+    let cases = [
+        (SplitSource::Load, SplitReason::Load),
+        (SplitSource::Schema, SplitReason::Admin),
+        (SplitSource::Pd("test"), SplitReason::Admin),
+        (
+            SplitSource::Peer("127.0.0.1:20160".to_owned()),
+            SplitReason::Admin,
+        ),
+    ];
 
-    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-    let mut msgs = vec![Box::new(msg)];
-    handler.handle_msgs(&mut msgs);
+    for (source, expected_reason) in cases {
+        let msg = PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+            region_epoch: region.get_region_epoch().clone(),
+            split_keys: vec![encode_bytes(b"k1")],
+            callback: Callback::None,
+            source,
+        });
 
-    wait_for_task_completion(&pd_scheduler);
-    let task = rx
-        .recv_timeout(TASK_RECV_TIMEOUT)
-        .expect("expected load split task scheduled");
-    match task {
-        PdTask::AskBatchSplit { reason, .. } => assert_eq!(reason, SplitReason::Load),
-        other => panic!("expected AskBatchSplit task, got {}", other),
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        let mut msgs = vec![Box::new(msg)];
+        handler.handle_msgs(&mut msgs);
+
+        wait_for_task_completion(&pd_scheduler);
+        let task = rx
+            .recv_timeout(TASK_RECV_TIMEOUT)
+            .expect("expected split task scheduled");
+        match task {
+            PdTask::AskBatchSplit { reason, .. } => assert_eq!(reason, expected_reason),
+            other => panic!("expected AskBatchSplit task, got {}", other),
+        }
     }
 
     // Mark shutdown to avoid panic on CmdEpochChecker drop.

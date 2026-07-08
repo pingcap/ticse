@@ -1922,9 +1922,12 @@ impl<'a> PeerMsgHandler<'a> {
             "split_keys" => %KeysInfoFormatter(split_keys.iter()),
             "source" => %source,
         );
+        // Only load-based split should be tagged as Load. Other explicit split
+        // requests are admin splits and must not be blocked by PD's auto-split
+        // disable signal, which applies to Size/Load automatic split only.
         let reason = match &source {
             SplitSource::Load => SplitReason::Load,
-            _ => SplitReason::Size,
+            SplitSource::Schema | SplitSource::Pd(_) | SplitSource::Peer(_) => SplitReason::Admin,
         };
         let task = PdTask::AskBatchSplit {
             region: self.region().clone(),
