@@ -4085,7 +4085,8 @@ def GC() -> RowPanel:
                             by_labels=["instance", "keyspace_name"],
                         )
                         .extra("/ (2^18) != 0")
-                        .skip_default_instance_selector(),
+                        .skip_default_instance_selector()
+                        .use_shared_pool_selector(),
                         legend_format="{{instance}}-null_keyspace",
                         additional_groupby=True,
                     ),
