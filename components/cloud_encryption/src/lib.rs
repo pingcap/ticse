@@ -1749,39 +1749,31 @@ impl KeyspaceEncryptionEntry {
     pub fn decrypt_master_key(&self, m: &EncryptionMeta) -> Result<Arc<MasterKey>> {
         let master_key_config = Self::build_master_key_config(m);
 
-        // Insert a shared mutex-protected slot for this master key if it
-        // doesn't exist. The state protects foreground paths from repeatedly
-        // calling KMS for the same unavailable master key.
+        // The mutex single-flights the first foreground KMS attempt. Retry
+        // state is set only after that attempt fails.
         let entry = self
             .master_key_cache
             .entry(master_key_config.clone())
             .or_insert_with(|| Arc::new(Mutex::new(MasterKeyCacheState::default())))
             .clone();
 
-        {
-            let mut guard = entry.lock().unwrap();
-            if let Some(master_key) = &guard.master_key {
-                return Ok(master_key.clone());
+        let mut guard = entry.lock().unwrap();
+        if let Some(master_key) = &guard.master_key {
+            return Ok(master_key.clone());
+        }
+        match guard.retry_state {
+            MasterKeyRetryState::Idle => {}
+            MasterKeyRetryState::Retrying => {
+                return Err(EncryptionKeyError::MasterKeyUnavailable(format!(
+                    "master key decrypt is retrying: {}",
+                    guard.last_err.as_deref().unwrap_or("unknown error")
+                )));
             }
-            match guard.retry_state {
-                MasterKeyRetryState::Idle => {
-                    guard.retry_state = MasterKeyRetryState::Retrying;
-                }
-                MasterKeyRetryState::Retrying => {
-                    return Err(EncryptionKeyError::MasterKeyUnavailable(format!(
-                        "master key decrypt is retrying: {}",
-                        guard
-                            .last_err
-                            .as_deref()
-                            .unwrap_or("first attempt is running")
-                    )));
-                }
-                MasterKeyRetryState::PermanentlyFailed => {
-                    return Err(EncryptionKeyError::MasterKeyUnavailable(format!(
-                        "master key decrypt permanently failed: {}",
-                        guard.last_err.as_deref().unwrap_or("unknown error")
-                    )));
-                }
+            MasterKeyRetryState::PermanentlyFailed => {
+                return Err(EncryptionKeyError::MasterKeyUnavailable(format!(
+                    "master key decrypt permanently failed: {}",
+                    guard.last_err.as_deref().unwrap_or("unknown error")
+                )));
             }
         }
 
@@ -1799,12 +1791,11 @@ impl KeyspaceEncryptionEntry {
             Ok(master_key) => master_key,
             Err(err) => {
                 let retryable = err.is_retryable();
-                {
-                    let mut guard = entry.lock().unwrap();
-                    guard.last_err = Some(err.to_string());
-                    if !retryable {
-                        guard.retry_state = MasterKeyRetryState::PermanentlyFailed;
-                    }
+                guard.last_err = Some(err.to_string());
+                if retryable {
+                    guard.retry_state = MasterKeyRetryState::Retrying;
+                } else {
+                    guard.retry_state = MasterKeyRetryState::PermanentlyFailed;
                 }
 
                 if retryable {
@@ -1828,7 +1819,6 @@ impl KeyspaceEncryptionEntry {
             }
         };
         let arc_key = Arc::new(master_key);
-        let mut guard = entry.lock().unwrap();
         guard.master_key = Some(arc_key.clone());
         guard.last_err = None;
         guard.retry_state = MasterKeyRetryState::Idle;
@@ -1973,7 +1963,7 @@ impl KeyspaceEncryptionEntry {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex as StdMutex;
+    use std::sync::{Barrier, Mutex as StdMutex};
 
     use lazy_static::lazy_static;
     use rand::Rng;
@@ -2752,6 +2742,42 @@ mod tests {
             decrypted_master_key.export(),
             decrypted_master_key2.export()
         );
+    }
+
+    #[test]
+    fn test_first_master_key_decrypt_is_single_flight() {
+        let key_id = "single-flight-master-key";
+        let keyspace_id = 201;
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.set_keyspace_id(keyspace_id);
+        meta.mut_master_key().vendor = "test".to_owned();
+        meta.mut_master_key().cmek_id = key_id.to_owned();
+
+        let mgr = EncryptionKeyManager::new_for_test();
+        let barrier = Barrier::new(17);
+        let keys = std::thread::scope(|scope| {
+            let handles = (0..16)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        mgr.get_or_decrypt_master_key(&meta)
+                            .map(|master_key| master_key.export())
+                            .unwrap()
+                    })
+                })
+                .collect::<Vec<_>>();
+            barrier.wait();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+
+        let mut expected = key_id.as_bytes().to_vec();
+        expected.resize(32, 11);
+        for key in keys {
+            assert_eq!(&key[..], expected.as_slice());
+        }
     }
 
     #[test]
