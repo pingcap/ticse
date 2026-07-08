@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod test_columnar;
+mod test_tombstone_triggered_compaction;
 mod test_txn_file;
 
 use std::{
@@ -275,6 +276,7 @@ fn test_lost_tombstone_issue() {
         cf: 0,
         score: 2.0,
         level: 1,
+        file_gc: false,
     };
     let mut guard = shard.compaction_priority.write().unwrap();
     *guard = Some(pri);
