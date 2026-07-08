@@ -26,8 +26,8 @@ use serde_derive::{Deserialize, Serialize};
 use strum::{Display, EnumString};
 use thiserror::Error;
 use tikv_util::{
-    backoff::ExponentialBackoff, defer, info, stream::RetryError, time::Instant, warn,
-    AsyncSafeRuntime,
+    backoff::ExponentialBackoff, defer, info, metrics::CRITICAL_ERROR, stream::RetryError,
+    time::Instant, warn, AsyncSafeRuntime,
 };
 use tokio::sync::watch;
 use zeroize::Zeroize;
@@ -783,35 +783,41 @@ impl MasterKeyConfig {
         defer! {
             MASTER_KEY_OPS_DURATION.generate.observe(start.saturating_elapsed().as_secs_f64())
         };
-        let vendor = self.vendor.parse::<KmsVendor>();
-        let result = match vendor {
-            Ok(KmsVendor::Aws) => {
-                let kms = aws::AwsKms::new(self.cloud_kms_config()?)?;
-                let key_pair = kms.generate_data_key().await?;
+        let result = async {
+            let vendor = self.vendor.parse::<KmsVendor>();
+            match vendor {
+                Ok(KmsVendor::Aws) => {
+                    let kms = aws::AwsKms::new(self.cloud_kms_config()?)?;
+                    let key_pair = kms.generate_data_key().await?;
 
-                let master_key = MasterKey::new(key_pair.plaintext.as_slice());
-                let master_key_ciphertext =
-                    cloud::EncryptedKey::new(key_pair.encrypted.into_inner())?;
-                Ok((master_key, master_key_ciphertext))
+                    let master_key = MasterKey::new(key_pair.plaintext.as_slice());
+                    let master_key_ciphertext =
+                        cloud::EncryptedKey::new(key_pair.encrypted.into_inner())?;
+                    Ok((master_key, master_key_ciphertext))
+                }
+                Ok(KmsVendor::Aliyun) => {
+                    let key_pair = aliyun::generate_data_key(
+                        &self.key_id,
+                        &self.region,
+                        &self.encryption_context,
+                    )
+                    .await
+                    .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
+                    let master_key = MasterKey::new(key_pair.plaintext.as_slice());
+                    let master_key_ciphertext =
+                        cloud::EncryptedKey::new(key_pair.encrypted.into_inner())?;
+                    Ok((master_key, master_key_ciphertext))
+                }
+                Ok(KmsVendor::Test) => {
+                    let mut master_key = self.key_id.as_bytes().to_vec();
+                    master_key.resize(32, 11);
+                    let master_key_ciphertext = cloud::EncryptedKey::new(master_key.clone())?; // no encryption
+                    Ok((MasterKey::new(&master_key), master_key_ciphertext))
+                }
+                _ => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
             }
-            Ok(KmsVendor::Aliyun) => {
-                let key_pair =
-                    aliyun::generate_data_key(&self.key_id, &self.region, &self.encryption_context)
-                        .await
-                        .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
-                let master_key = MasterKey::new(key_pair.plaintext.as_slice());
-                let master_key_ciphertext =
-                    cloud::EncryptedKey::new(key_pair.encrypted.into_inner())?;
-                Ok((master_key, master_key_ciphertext))
-            }
-            Ok(KmsVendor::Test) => {
-                let mut master_key = self.key_id.as_bytes().to_vec();
-                master_key.resize(32, 11);
-                let master_key_ciphertext = cloud::EncryptedKey::new(master_key.clone())?; // no encryption
-                Ok((MasterKey::new(&master_key), master_key_ciphertext))
-            }
-            _ => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
-        };
+        }
+        .await;
         if let Err(err) = &result {
             observe_master_key_failure("generate", &self.key_id, &self.vendor, err);
         }
@@ -821,8 +827,48 @@ impl MasterKeyConfig {
     /// Decrypts the encrypted master key using the configured KMS vendor.
     pub async fn decrypt(&self, is_legacy: bool) -> Result<MasterKey> {
         let start = Instant::now_coarse();
-        defer!({
-            if !is_legacy {
+
+        let result = async {
+            let vendor = self.vendor.parse::<KmsVendor>();
+            match vendor {
+                Ok(KmsVendor::Aws) => {
+                    let aws_kms = aws::AwsKms::new(self.cloud_kms_config()?)?;
+                    let encrypted_key =
+                        cloud::EncryptedKey::new(base64::decode(&self.cipher_text).unwrap())
+                            .unwrap();
+                    let master_key_plain_text = aws_kms.decrypt_data_key(&encrypted_key).await?;
+                    Ok(MasterKey::new(&master_key_plain_text))
+                }
+                Ok(KmsVendor::Aliyun) => {
+                    let master_key_plain_text = aliyun::decrypt_master_key(
+                        &self.cipher_text,
+                        &self.region,
+                        &self.encryption_context,
+                    )
+                    .await
+                    .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
+                    Ok(MasterKey::new(&master_key_plain_text))
+                }
+                Ok(KmsVendor::Test) => {
+                    let mut master_key = self.key_id.as_bytes().to_vec();
+                    master_key.resize(32, 11);
+                    Ok(MasterKey::new(&master_key))
+                }
+                _ => {
+                    if is_legacy {
+                        // use a fixed master key for test.
+                        let master_key = vec![1u8; 32];
+                        Ok(MasterKey::new(&master_key))
+                    } else {
+                        // For next-gen, reject unknown vendors.
+                        Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
+                    }
+                }
+            }
+        }
+        .await;
+        match &result {
+            Ok(_) if !is_legacy => {
                 let elapsed = start.saturating_elapsed().as_secs_f64();
                 info!(
                     "[CMEK] decrypt master key took {}s, cmek_id={}, vendor={}",
@@ -830,45 +876,8 @@ impl MasterKeyConfig {
                 );
                 MASTER_KEY_OPS_DURATION.decrypt.observe(elapsed);
             }
-        });
-
-        let vendor = self.vendor.parse::<KmsVendor>();
-        let result = match vendor {
-            Ok(KmsVendor::Aws) => {
-                let aws_kms = aws::AwsKms::new(self.cloud_kms_config()?)?;
-                let encrypted_key =
-                    cloud::EncryptedKey::new(base64::decode(&self.cipher_text).unwrap()).unwrap();
-                let master_key_plain_text = aws_kms.decrypt_data_key(&encrypted_key).await?;
-                Ok(MasterKey::new(&master_key_plain_text))
-            }
-            Ok(KmsVendor::Aliyun) => {
-                let master_key_plain_text = aliyun::decrypt_master_key(
-                    &self.cipher_text,
-                    &self.region,
-                    &self.encryption_context,
-                )
-                .await
-                .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
-                Ok(MasterKey::new(&master_key_plain_text))
-            }
-            Ok(KmsVendor::Test) => {
-                let mut master_key = self.key_id.as_bytes().to_vec();
-                master_key.resize(32, 11);
-                Ok(MasterKey::new(&master_key))
-            }
-            _ => {
-                if is_legacy {
-                    // use a fixed master key for test.
-                    let master_key = vec![1u8; 32];
-                    Ok(MasterKey::new(&master_key))
-                } else {
-                    // For next-gen, reject unknown vendors.
-                    Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
-                }
-            }
-        };
-        if let Err(err) = &result {
-            observe_master_key_failure("decrypt", &self.key_id, &self.vendor, err);
+            Err(err) => observe_master_key_failure("decrypt", &self.key_id, &self.vendor, err),
+            _ => {}
         }
         result
     }
@@ -902,15 +911,18 @@ fn observe_master_key_failure(
     vendor: &str,
     err: &EncryptionKeyError,
 ) {
-    MASTER_KEY_FAILURE_COUNT
-        .with_label_values(&[operation])
-        .inc();
+    let critical_type = match operation {
+        "generate" => "cmek_master_key_generate",
+        "decrypt" => "cmek_master_key_decrypt",
+        _ => "cmek_master_key",
+    };
+    CRITICAL_ERROR.with_label_values(&[critical_type]).inc();
     warn!(
         "[CMEK] master key operation failed";
         "type" => operation,
         "cmek_id" => cmek_id,
         "vendor" => vendor,
-        "err" => %err,
+        "retryable" => err.is_retryable(),
     );
 }
 
@@ -2173,6 +2185,26 @@ mod tests {
             .block_on(config.decrypt(false /* is_legacy */))
             .unwrap();
         assert_eq!(master_key.export(), decoded_master_key.export());
+    }
+
+    #[test]
+    fn test_failed_master_key_decrypt_observes_critical_error_on_early_return() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+
+        let critical_error = CRITICAL_ERROR.with_label_values(&["cmek_master_key_decrypt"]);
+        let before = critical_error.get();
+
+        let mut config = MasterKeyConfig::default();
+        config.vendor = "aws".to_owned();
+        let result = new_test_runtime().block_on(config.decrypt(false /* is_legacy */));
+        assert!(
+            result.is_err(),
+            "empty AWS KMS key id should fail before calling KMS"
+        );
+
+        assert_eq!(critical_error.get(), before + 1);
     }
 
     #[test]

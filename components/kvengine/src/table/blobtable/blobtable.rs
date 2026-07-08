@@ -130,8 +130,8 @@ impl BlobTable {
             decryption_buf.clear();
             let encryption_key = encryption_key
                 .switch_if_header_mismatch(self.encryption_ver)
-                .map_err(|e| {
-                    Error::EncryptionKeyUnavailable(format!("encryption key is not ready: {}", e))
+                .map_err(|_| {
+                    Error::EncryptionKeyUnavailable("encryption key is not ready".to_owned())
                 })?;
             encryption_key.decrypt(data_slice, self.id(), blob_ref.offset, decryption_buf);
             data_slice = decryption_buf;
@@ -175,11 +175,8 @@ impl BlobTable {
                 decryption_buf.clear();
                 let encryption_key = encryption_key
                     .switch_if_header_mismatch(self.encryption_ver)
-                    .map_err(|e| {
-                        Error::EncryptionKeyUnavailable(format!(
-                            "encryption key is not ready: {}",
-                            e
-                        ))
+                    .map_err(|_| {
+                        Error::EncryptionKeyUnavailable("encryption key is not ready".to_owned())
                     })?;
                 encryption_key.decrypt(
                     data_slice,
@@ -384,8 +381,8 @@ impl BlobPrefetcher {
         if let Some(encryption_key) = &self.encryption_key {
             let encryption_key = encryption_key
                 .switch_if_header_mismatch(blob_table.encryption_ver)
-                .map_err(|e| {
-                    Error::EncryptionKeyUnavailable(format!("encryption key is not ready: {}", e))
+                .map_err(|_| {
+                    Error::EncryptionKeyUnavailable("encryption key is not ready".to_owned())
                 })?;
             self.decryption_buffer.clear();
             encryption_key.decrypt(

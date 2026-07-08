@@ -452,10 +452,10 @@ impl Shard {
         };
         let ready_encryption_state = encryption_state
             .resolve_ready_key()
-            .map_err(|err| {
+            .map_err(|_| {
                 Error::EncryptionKeyUnavailable(format!(
-                    "[CMEK] KMS key is unavailable while constructing snapshot shard {}; reject read before accessing encrypted data: {}",
-                    tag, err
+                    "[CMEK] KMS key is unavailable while constructing snapshot shard {}; reject read before accessing encrypted data",
+                    tag
                 ))
             })?
             .to_encryption_state();
@@ -2033,12 +2033,11 @@ impl Shard {
 
     pub fn try_get_encryption_key(&self) -> Result<Option<EncryptionKey>> {
         let mut guard = self.encryption_state.write().unwrap();
-        guard.resolve_ready_key_and_cache().map_err(|err| {
+        guard.resolve_ready_key_and_cache().map_err(|_| {
             Error::EncryptionKeyUnavailable(format!(
-                "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject read before accessing encrypted data: {}",
+                "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject read before accessing encrypted data",
                 self.range.keyspace_id,
-                self.tag(),
-                err
+                self.tag()
             ))
         })
     }
