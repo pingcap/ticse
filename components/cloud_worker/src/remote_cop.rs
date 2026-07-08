@@ -20,7 +20,7 @@ use tikv::coprocessor::{
     REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG,
     parse_request_and_handle_remote_cop,
 };
-use tikv_util::{defer, info, thd_name, time::Instant, warn};
+use tikv_util::{defer, info, sys::thread::GRPC_SERVER_THREAD, thd_name, time::Instant, warn};
 use tracker::{
     GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, clear_tls_tracker_token,
     set_tls_tracker_token,
@@ -48,7 +48,7 @@ impl RemoteCopServer {
         let env = Arc::new(
             EnvBuilder::new()
                 .cq_count(16)
-                .name_prefix(thd_name!("grpc-server"))
+                .name_prefix(thd_name!(GRPC_SERVER_THREAD))
                 .build(),
         );
         let channel_args = ChannelBuilder::new(env.clone())
@@ -147,7 +147,6 @@ impl Tikv for CopService {
         delegate_req.set_start_ts(req.get_start_ts());
         let max_handle_duration = self.cfg.max_handle_duration;
         let snap_ctx = self.ctx.get_snap_ctx(None);
-        let quota_limiter = self.ctx.quota_limiter.clone();
         let mem_limiter = self.ctx.memory_limiter.clone();
         let peer = Some(ctx.peer());
         let max_resp_size = self.ctx.config.cop_max_resp_size.0;
@@ -188,7 +187,6 @@ impl Tikv for CopService {
                     peer,
                     max_handle_duration,
                     max_resp_size,
-                    quota_limiter.clone(),
                     snapshot,
                 )
                 .await

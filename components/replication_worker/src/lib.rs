@@ -1,7 +1,5 @@
 // Copyright 2025 PingCAP, Inc.
 
-#![feature(let_chains)]
-
 mod apply_observer;
 mod delegate;
 mod error;
@@ -1142,7 +1140,77 @@ fn convert_lock_info(mut lock: kvproto::kvrpcpb::LockInfo) -> TxnLockInfo {
 
 #[cfg(test)]
 mod tests {
-    use super::KeyspaceStates;
+    use api_version::ApiV2;
+    use kvengine::{Engine, WriteBatch, test_engine};
+    use kvproto::kvrpcpb::Op;
+    use txn_types::{Lock, SharedLocks};
+
+    use super::*;
+
+    const SHARD_ID: u64 = 1;
+    const KEYSPACE_ID: u32 = test_engine::KEYSPACE_ID;
+    const TABLE_ID: i64 = 42;
+
+    fn lock_value(lock_type: LockType, start_ts: u64) -> Vec<u8> {
+        Lock::new(
+            lock_type,
+            b"primary".to_vec(),
+            start_ts.into(),
+            100,
+            None,
+            TimeStamp::zero(),
+            1,
+            TimeStamp::zero(),
+        )
+        .to_bytes()
+    }
+
+    fn shared_locks_value(start_tss: &[u64]) -> Vec<u8> {
+        let mut shared_locks = SharedLocks::new();
+        for start_ts in start_tss {
+            shared_locks
+                .insert_lock(Lock::new(
+                    LockType::Lock,
+                    b"primary".to_vec(),
+                    (*start_ts).into(),
+                    100,
+                    None,
+                    TimeStamp::zero(),
+                    1,
+                    TimeStamp::zero(),
+                ))
+                .unwrap();
+        }
+        shared_locks.to_bytes()
+    }
+
+    fn write_locks(engine: &Engine, entries: &[(Vec<u8>, Vec<u8>)]) {
+        let shard = engine.get_shard(SHARD_ID).unwrap();
+        let mut wb = WriteBatch::default();
+        wb.reset(SHARD_ID);
+        wb.set_sequence(shard.get_write_sequence() + 1);
+        for (key, value) in entries {
+            wb.put(LOCK_CF, key, value, 0, &[], 0);
+        }
+        engine.write(&mut wb, &[]);
+    }
+
+    fn scan_locks(
+        engine: &Engine,
+        max_version: u64,
+        limit: usize,
+    ) -> Vec<kvproto::kvrpcpb::LockInfo> {
+        let shard = engine.get_shard(SHARD_ID).unwrap();
+        ReplicationService::scan_locks(
+            shard.new_snap_access(),
+            ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID).len(),
+            shard.outer_start.clone(),
+            shard.outer_end.clone(),
+            max_version.into(),
+            limit,
+        )
+        .unwrap()
+    }
 
     #[test]
     fn test_keyspace_states_deserialize_legacy_feeds_for_compat() {
@@ -1211,5 +1279,76 @@ mod tests {
         );
         assert_eq!(value.get("pd_sts_name"), Some(&serde_json::json!("pd-0")));
         assert_eq!(value.get("cdc_sts_name"), Some(&serde_json::json!("cdc-0")));
+    }
+
+    #[test]
+    fn test_scan_locks_returns_only_stale_row_put_and_delete_locks() {
+        let (engine, _apply_tx) = test_engine::new_test_engine_api_v2();
+        let key = |i| engine.key_builder.gen_row_outer_key(TABLE_ID, i);
+        let put_key = key(10);
+        let delete_key = key(11);
+
+        write_locks(
+            &engine,
+            &[
+                (put_key.clone(), lock_value(LockType::Put, 10)),
+                (delete_key.clone(), lock_value(LockType::Delete, 20)),
+                (key(12), lock_value(LockType::Lock, 30)),
+                (key(13), lock_value(LockType::Pessimistic, 40)),
+                (key(14), shared_locks_value(&[10, 20])),
+                (key(15), lock_value(LockType::Put, 60)),
+                (key(16), lock_value(LockType::Delete, 70)),
+            ],
+        );
+
+        let locks = scan_locks(&engine, 50, 100);
+        let returned = locks
+            .iter()
+            .map(|lock| (lock.get_key().to_vec(), lock.get_lock_type()))
+            .collect::<Vec<_>>();
+
+        assert_eq!(returned, vec![(put_key, Op::Put), (delete_key, Op::Del)]);
+        assert!(
+            locks
+                .iter()
+                .all(|lock| lock.get_lock_type() != Op::SharedLock),
+            "replication_worker scan_locks must not return shared lock wrappers: {:?}",
+            locks
+        );
+    }
+
+    #[test]
+    fn test_scan_locks_limit_counts_only_returned_locks() {
+        let (engine, _apply_tx) = test_engine::new_test_engine_api_v2();
+        let key = |i| engine.key_builder.gen_row_outer_key(TABLE_ID, i);
+        let first_put_key = key(13);
+        let second_put_key = key(15);
+
+        write_locks(
+            &engine,
+            &[
+                (key(10), shared_locks_value(&[10, 11])),
+                (key(11), lock_value(LockType::Pessimistic, 20)),
+                (key(12), lock_value(LockType::Put, 200)),
+                (first_put_key.clone(), lock_value(LockType::Put, 30)),
+                (key(14), lock_value(LockType::Lock, 40)),
+                (second_put_key.clone(), lock_value(LockType::Put, 50)),
+            ],
+        );
+
+        let locks = scan_locks(&engine, 100, 1);
+        assert_eq!(locks.len(), 1);
+        assert_eq!(locks[0].get_key(), first_put_key.as_slice());
+        assert_eq!(locks[0].get_lock_type(), Op::Put);
+
+        let locks = scan_locks(&engine, 100, 2);
+        let returned = locks
+            .iter()
+            .map(|lock| (lock.get_key().to_vec(), lock.get_lock_type()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            returned,
+            vec![(first_put_key, Op::Put), (second_put_key, Op::Put)]
+        );
     }
 }

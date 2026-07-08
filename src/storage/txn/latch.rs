@@ -122,8 +122,8 @@ pub struct Lock {
 
     pub checked_txn_cid: u64,
 
-    /// If txn_file_hashes is some, then required_hashes would be empty.
-    pub txn_file: Option<TxnFile>,
+    /// If txn_file is some, then required_hashes would be empty.
+    pub txn_file: Option<TxnFileLatchTarget>,
 
     pub count_added: bool,
 
@@ -207,6 +207,26 @@ impl Lock {
 
     pub fn is_write_lock(&self) -> bool {
         !self.required_hashes.is_empty() || self.txn_file.is_some()
+    }
+}
+
+/// Scheduler-only target for txn-file command latching.
+///
+/// `Missing` preserves write-latch semantics for txn-file commands whose build
+/// snapshot did not contain a live txn-file lock. It must never be persisted as
+/// txn-file metadata.
+#[derive(Clone, Debug)]
+pub enum TxnFileLatchTarget {
+    Present(TxnFile),
+    Missing { start_ts: u64 },
+}
+
+impl TxnFileLatchTarget {
+    pub fn key_hash_exists(&self, key_hashes: &[u64]) -> bool {
+        match self {
+            TxnFileLatchTarget::Present(txn_file) => txn_file.key_hash_exists(key_hashes),
+            TxnFileLatchTarget::Missing { .. } => false,
+        }
     }
 }
 

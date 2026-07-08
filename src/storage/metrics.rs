@@ -346,10 +346,6 @@ make_auto_flush_static_metric! {
         "result" => CheckMemLockResult,
     }
 
-    pub struct TxnCommandThrottleTimeCounterVec: LocalIntCounter {
-        "type" => CommandKind,
-    }
-
     pub struct InMemoryPessimisticLockingCounter: LocalIntCounter {
         "result" => InMemoryPessimisticLockingResult,
     }
@@ -714,16 +710,6 @@ lazy_static! {
     pub static ref CHECK_MEM_LOCK_DURATION_HISTOGRAM_VEC: CheckMemLockHistogramVec =
         auto_flush_from!(CHECK_MEM_LOCK_DURATION_HISTOGRAM, CheckMemLockHistogramVec);
 
-    pub static ref TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
-        "tikv_txn_command_throttle_time_total",
-        "Total throttle time (microsecond) of txn commands.",
-        &["type"]
-    )
-    .unwrap();
-
-    pub static ref TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC: TxnCommandThrottleTimeCounterVec =
-        auto_flush_from!(TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC, TxnCommandThrottleTimeCounterVec);
-
     pub static ref IN_MEMORY_PESSIMISTIC_LOCKING_COUNTER: IntCounterVec = register_int_counter_vec!(
         "tikv_in_memory_pessimistic_locking",
         "Count of different types of in-memory pessimistic locking",
@@ -751,6 +737,11 @@ lazy_static! {
     pub static ref TXN_FILE_PREWRITE_REJECT_BY_LOCK_LIMIT_COUNTER: IntCounter = register_int_counter!(
         "tikv_scheduler_txn_file_prewrite_reject_by_lock_limit_total",
         "Total count of txn-file prewrites rejected because a region already has too many txn-file locks",
+    ).unwrap();
+
+    pub static ref TXN_FILE_LOCK_REJECT_IN_NORMAL_PATH_COUNTER: IntCounter = register_int_counter!(
+        "tikv_scheduler_txn_file_lock_reject_in_normal_path_total",
+        "Total count of txn-file locks rejected in normal txn command paths",
     ).unwrap();
 
     pub static ref SCHED_TXN_FILE_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(

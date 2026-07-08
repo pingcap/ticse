@@ -154,6 +154,15 @@ Rules of thumb:
   internal ordering.
 - Range end keys are exclusive; keyspace-boundary end keys need special
   handling.
+- `txn_types::Key::from_raw` is for raw keys at TiKV public interfaces. In API
+  v2 that means the outer key, including the keyspace prefix when one exists.
+  Do not feed `InnerKey`, `OwnedInnerKey`, kvengine iterator keys, or buffers
+  known to come from `InnerKey::from_inner_buf` into `Key::from_raw` unless the
+  caller has first reconstructed the correct outer key.
+- Crossing the kvengine boundary must be explicit: either stay in the
+  `InnerKey` domain for LSM/table operations, or convert back to the outer-key
+  domain before using APIs that compare with region/downstream ranges,
+  `ObservedRange`, CDC event keys, or other TiKV-facing `Key` values.
 
 Why:
 
@@ -484,6 +493,9 @@ Each SSTable contains:
 - Index blocks for data and old data.
 - BinaryFuse8 filter for key existence checks.
 - Properties and footer with offsets and magic number.
+- `entries` and `tombs` properties describe only latest-version data-block
+  entries; old-version data is accounted separately through `old_entries` and
+  old data block bytes.
 
 Why:
 
@@ -748,15 +760,25 @@ Why:
 - Can be triggered manually via property.
 - Used for aggressive GC and reclaiming dead versions.
 
-### 16.4 Tombstone-Based GC
+### 16.4 GC Major Compaction Triggers
 
-- Compaction triggers when tombstone ratio or count exceeds thresholds.
-- Tombstone stats are derived from WRITE_CF level 2+.
-- Safe point determines the cutoff for removal.
+- Major compaction may trigger from tombstones or old-version data.
+- Both trigger families use WRITE_CF level 2+ stats and require L2+ `max_ts`
+  to be at or below the GC safe point.
+- rfstore skips automatic GC compaction when kvengine available disk space is
+  below 5% of capacity, because compaction can create replacement local files
+  before local file GC removes obsolete ones.
+- Tombstone GC uses tombstone count and tombstone ratio thresholds.
+- Old-version-data GC uses compressed old data block bytes from the SST footer.
+  It requires both `kvengine.compaction-old-data-size` and
+  `kvengine.compaction-old-data-ratio` to pass.
+- `kvengine.compaction-old-data-size = 0B` disables the old-data trigger.
 
 Why:
 
-- Tombstone ratio is a better signal for compaction than size alone.
+- Tombstone ratio captures delete-heavy garbage;
+- Old-version data bytes capture MVCC history that no longer has tombstones
+  but still needs a major compaction to reclaim space.
 
 ### 16.5 Trim And Truncate Operations
 
@@ -783,6 +805,22 @@ Why:
 - Each pack is a compressed batch of values.
 - Special columns exist for handle and MVCC version.
 - Metadata section maps tables and columns to pack offsets.
+- Table metadata can carry pack-level MVCC flags for delete markers and
+  repeated handles. Readers must ignore missing or malformed flags and fall
+  back to the normal handle/version path.
+- Pack clean read is only valid for L2 scans that do not need merge, do not
+  project handle/version, and fully cover clean packs with a visible table/file
+  max version.
+- Pack clean read must materialize segments lazily and release each drained
+  pack segment immediately. Prebuilding the whole scan range can retain one
+  pack buffer per segment and inflate request RSS for large scans.
+- Pack clean read reuses one clean reader and one bounded MVCC reader across
+  segments, rebinding them as the scan moves across packs/files instead of
+  constructing a fresh segment reader every time.
+- Dummy handle/version buffers used by clean read are internal row-count
+  placeholders. They must never be passed into MVCC filtering or returned for
+  projected handle/version columns. Callers that use internal block handles for
+  scan progress must disable pack clean read.
 
 Why:
 
@@ -1140,7 +1178,8 @@ Why:
 
 ### 24.3 File Caches
 
-- BlockCache caches data blocks for SST and L0 tables.
+- BlockCache caches data blocks, index blocks, and BinaryFuse8 filters for SST
+  and L0 tables.
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.
@@ -1194,6 +1233,9 @@ Why:
 
 - Engine tracks available space and can reject operations
   when below the threshold.
+- Engine also exposes `is_critical_low_space()` for the fixed 5% guard used by
+  automatic GC compaction; it reads capacity from `tikv_util::sys::disk` and
+  uses the engine's latest available-space snapshot.
 
 ## 26. Observability And Debug Aids
 
@@ -1232,6 +1274,11 @@ Why:
 - Clearing data on merge is required when keyspace boundaries differ.
 - Loading files without respecting DfsLoadLimiter can trigger OOM.
 - Skipping TXN_FILE_REF persistence can break lock visibility.
+- Mixing inner and outer key domains can make range filters and lock accounting
+  disagree. A common red flag is `Key::from_raw(&key)` where `key` is an
+  `InnerKey` from a kvengine iterator or txn-file path. It compiles because
+  `InnerKey` derefs to `[u8]`, but the result is an outer/raw `Key` built from
+  stripped inner bytes.
 
 ## 28. Maintainer Playbook For Changes
 
@@ -1269,6 +1316,33 @@ Why:
 - Keep StorageClassSpec and pending ops consistent.
 - Ensure transitions are idempotent and safe for concurrent reads.
 - Update stats and metrics to reflect new tiers.
+
+### 28.6 Changing Key Encoding, TxnFile, Or CDC Boundary Logic
+
+- Review every conversion between `InnerKey` and `txn_types::Key`. Treat
+  `Key::from_raw` near `InnerKey`, `OwnedInnerKey`, `Iterator::key()`, txn-file
+  iterators, or keyspace-prefix code as suspicious until proven safe.
+- For CDC and downstream-facing paths, event rows and lock accounting must use
+  TiKV raw outer keys; in API v2, those keys include the keyspace prefix. If an
+  input path starts from `InnerKey`, reconstruct the correct outer key before
+  updating `Delegate.lock_tracker`, building event rows, or comparing with
+  observed ranges.
+- Prefer explicit helper names that state the domain, for example
+  `*_outer_key`, `*_inner_key`, or `build_*_event_key`, over generic local names
+  like `key` when both domains are present in one function.
+- When changing key APIs, prefer semantic newtypes or explicit conversion
+  helpers over generic byte-slice constructors. Avoid adding implicit
+  conversions, such as `Deref<Target = [u8]>`, to invariant-bearing key wrappers
+  unless the wrapper is truly byte-transparent in every caller context.
+- Mechanical review recipe:
+  - `rg -n "Key::from_raw\\(" components src tests`
+  - `rg -n "Key::from_raw\\(&?key\\)|Key::from_raw\\(.*iter\\.key\\(\\)" components src tests`
+  - `rg -n "use .*InnerKey|InnerKey::from_inner_buf|OwnedInnerKey|Iterator::key" <files with Key::from_raw>`
+  - If `ast-grep` is available: `sg -l rust -p 'Key::from_raw(&$KEY)' components src tests`
+- When a suspicious site is intentional, leave a short comment explaining which
+  domain the bytes are in and why `Key::from_raw` is correct there. Otherwise,
+  reconstruct the outer key before calling `Key::from_raw`, or keep the code in
+  the `InnerKey` domain.
 
 ## 29. Glossary
 

@@ -261,6 +261,10 @@ IO batching.
 Backpressure points.
 - Peer and store channels are bounded by `channel_capacity` or worker specific limits.
 - `DiscardReason::Full` is returned when channels are saturated.
+- The main `RaftRouter` -> raft worker peer queue uses a loose message-count
+  bound for `PeerMsg::RaftMessage` only, configured from
+  `notify_capacity`. Non-raft peer messages bypass this limiter with
+  `force_send`, so they are not rejected by raft-message backlog pressure.
 - Raft worker logs slow loops to surface persistent overload.
 
 Fairness tradeoffs.
@@ -273,6 +277,9 @@ rfstore uses typed channels to keep responsibilities clear.
 `RaftRouter` contains two senders.
 - A store sender for `StoreMsg`.
 - A peer sender for `(region_id, PeerMsg)`.
+- The peer sender applies the loose count cap only to `PeerMsg::RaftMessage`.
+  When the loose cap is reached, additional raft messages may be dropped at
+  enqueue time while internal progress messages still flow through `force_send`.
 
 Store messages (`StoreMsg`).
 - Tick scheduling for store level periodic tasks.
@@ -877,7 +884,10 @@ Peer maintenance tick (`PEER_TICK_MAINTENANCE`).
 - Sends `ApplyMsg::Maintenance` to the applier.
 - Shrinks the lock cache to control memory usage.
 - Triggers memtable switching when size thresholds are met.
-- Calls `check_gc_tombstones` to request compaction if safe.
+- Calls `check_gc_compaction` to request compaction if safe.
+- `check_gc_compaction` uses kvengine `is_critical_low_space()` to skip
+  automatic GC compaction when available disk space is below 5% of capacity,
+  avoiding temporary local-file growth while local file GC is still catching up.
 
 Memtable switching rationale.
 - Memtable size is only known on the apply side.
@@ -914,6 +924,15 @@ Encryption flow.
     instead of silently switching formats
 - `ProposalContext::ENCRYPTED` marks entries to be encrypted on proposal.
 - Encrypted entries are decrypted in `util::parse_raft_cmd`.
+- When an encrypted raft entry cannot be parsed or decrypted because of an
+  encryption error, live apply pauses at that raft index instead of panicking.
+  The applier keeps the failed entry and later entries in the paused apply
+  queue. Periodic apply maintenance retries key resolution; once key resolution
+  succeeds, apply resumes from the paused raft index.
+- Raft tick, raft message handling, destroy checks, and leader transfer do not
+  get special KMS-pause bypasses. Operational recovery for a permanently lost
+  key should be handled by an explicit unsafe recovery flow rather than hidden
+  peer lifecycle shortcuts.
 - Custom logs that are metadata only are not encrypted.
 
 Snapshot and encryption.
@@ -932,6 +951,10 @@ Recover handler overview.
 - `RecoverHandler` loads region meta and raft state from rfengine.
 - It replays entries from applied index to last preprocessed index.
 - It uses `PreprocessRef` to keep metadata consistent during replay.
+- If replay reaches an encrypted raft command that cannot be parsed or
+  decrypted because of an encryption error, startup recovery defers the
+  remaining work to live apply so the process can start and the affected region
+  can enter encryption apply pause.
 
 Blacklist handling.
 - `BlackList` can filter keyspaces, tables, or region ids.
@@ -1015,6 +1038,13 @@ PD tasks issued by rfstore.
 Flow stats reporting.
 - `FlowStatsReporter` forwards read and write stats to PD worker.
 - It is also used by kvengine integration points.
+- Resource metering CPU records are accumulated independently for region
+  heartbeat and store heartbeat. Region heartbeat is sent by the leader, but
+  it drains the same local-peer scoped counters as read bytes, read keys, and
+  query stats, so follower or stale reads served by this store can be included.
+  Real store heartbeat consumes the store-side copy for hot read peer
+  reporting. Fake store heartbeats must not drain these records because the
+  next real heartbeat still needs a full interval.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.
@@ -1036,6 +1066,9 @@ Message drop reasons.
 - Tombstone peers or stale peer ids.
 - Blacklist filters.
 - Paused or full transport channels (backpressure).
+- Bounded raft-message queue pressure in the main router channel. This drop
+  path is intentionally limited to `PeerMsg::RaftMessage` and should be
+  diagnosed with `tikv_rfstore_router_raft_message_dropped_total`.
 
 Why drops are explicit.
 - Raft correctness requires some messages to be ignored rather than processed.
@@ -1070,7 +1103,6 @@ Raft timing and elections.
 
 Worker pools and batching.
 - `apply_batch_system.pool_size` controls apply pool parallelism.
-- `apply_batch_system.low_priority_pool_size` is currently not used by the apply pool model.
 - `aux_worker_count` enables extra raft workers under CPU load.
 - `raft_worker_max_batch_size` caps batch size for inbox processing.
 - `io_worker_min_write_duration` reduces write amplification in IO worker.
@@ -1116,6 +1148,15 @@ Key rfstore specific metrics.
 - `rfstore_lock_cache_len` and `rfstore_lock_cache_capacity` monitor lock cache.
 - `tikv_rfstore_apply_running_duration_secs` tracks apply future running time per poll round.
 - `tikv_rfstore_apply_handle_msgs_batch_number` tracks how many apply batches one poll round handles.
+- Region heartbeats update region-level `tikv_store_size_bytes` and maintain
+  the keyspace-level aggregate `tikv_keyspace_size_bytes` from the same
+  exported storage-size samples.
+- `skip_storage_size_metrics_threshold` suppresses low-value storage-size
+  samples for small whole-keyspace ranges, so those skipped regions are not
+  included in `tikv_keyspace_size_bytes`.
+- The keyspace label for both storage-size metric families is selected at
+  startup from PD config: legacy deployments emit `keyspace_id`; Premium emits
+  `keyspace_name`.
 
 Slow log signals.
 - `SLOW_LOG_DURATION` is used for raft ready and apply path warnings.

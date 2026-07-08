@@ -36,8 +36,12 @@ impl RegionInfo {
         }
     }
 
-    fn get_read_qps(&self) -> usize {
+    pub fn get_read_qps(&self) -> usize {
         self.query_stats.get_read_query_num() as usize
+    }
+
+    pub fn get_key_ranges_mut(&mut self) -> &mut Vec<KeyRange> {
+        &mut self.key_ranges
     }
 
     fn add_key_ranges(&mut self, key_ranges: Vec<KeyRange>) {
@@ -196,6 +200,7 @@ impl WriteStats {
     }
 }
 
+#[allow(dead_code)]
 #[derive(PartialEq, Debug)]
 pub enum SplitConfigChange {
     _Noop,

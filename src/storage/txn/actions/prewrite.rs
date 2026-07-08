@@ -443,6 +443,7 @@ impl<'a> PrewriteMutation<'a> {
                     start_ts: self.txn_props.start_ts,
                     key: self.key.to_raw()?,
                     pessimistic: true,
+                    is_txn_file: false,
                 }
                 .into());
             }
@@ -487,6 +488,7 @@ impl<'a> PrewriteMutation<'a> {
             max_allowed_write,
             &self.txn_props.kind,
             self.pessimistic_action,
+            self.txn_props.primary,
         )?;
 
         // Check WRITE CF for conflicts
@@ -1108,10 +1110,7 @@ async fn amend_pessimistic_lock<S: Snapshot>(
     Ok(())
 }
 
-/// Helper function to check EXTRA CF conflicts for prewrite operations
-// TODO: `primary: vec![]` loses primary key info in WriteConflict errors,
-// reducing diagnosability. Inline this into PrewriteMutation to access
-// txn_props.primary.
+/// Helper function to check EXTRA CF conflicts for prewrite operations.
 fn find_extra_cf_conflict(
     cloud_reader: &mut crate::storage::mvcc::CloudReader,
     key: &Key,
@@ -1119,6 +1118,7 @@ fn find_extra_cf_conflict(
     max_allowed_write: Option<TimeStamp>,
     txn_kind: &TransactionKind,
     pessimistic_action: PrewriteRequestPessimisticAction,
+    primary: &[u8],
 ) -> Result<()> {
     if let Some(user_meta) =
         cloud_reader.find_extra_cf_conflict_record(key, Some(start_ts), max_allowed_write)?
@@ -1132,7 +1132,7 @@ fn find_extra_cf_conflict(
                 conflict_start_ts,
                 conflict_commit_ts: conflict_start_ts, // For rollback, commit_ts == start_ts
                 key: key.clone().into_raw()?,
-                primary: vec![],
+                primary: primary.to_vec(),
                 reason: WriteConflictReason::SelfRolledBack,
             }
             .into());
@@ -1166,7 +1166,7 @@ fn find_extra_cf_conflict(
                 conflict_start_ts,
                 conflict_commit_ts,
                 key: key.clone().into_raw()?,
-                primary: vec![],
+                primary: primary.to_vec(),
                 reason: conflict_reason,
             }
             .into());

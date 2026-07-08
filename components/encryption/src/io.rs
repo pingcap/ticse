@@ -2,7 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
-    io::{Error as IoError, ErrorKind, Read, Result as IoResult, Seek, SeekFrom, Write},
+    io::{Error as IoError, Read, Result as IoResult, Seek, SeekFrom, Write},
     pin::Pin,
 };
 
@@ -425,13 +425,10 @@ impl CrypterCore {
         self.reset_buffer(partial_offset);
         let crypter_count = crypter.update(&partial_block, &mut self.buffer)?;
         if crypter_count != partial_offset {
-            return Err(IoError::new(
-                ErrorKind::Other,
-                format!(
-                    "crypter output size mismatch, expect {} vs actual {}",
-                    partial_offset, crypter_count,
-                ),
-            ));
+            return Err(IoError::other(format!(
+                "crypter output size mismatch, expect {} vs actual {}",
+                partial_offset, crypter_count,
+            )));
         }
         self.crypter = Some(crypter);
         self.block_size = cipher.block_size();
@@ -455,14 +452,11 @@ impl CrypterCore {
             debug_assert!(self.buffer.len() >= target - encrypted);
             let crypter_count = crypter.update(&buf[encrypted..target], &mut self.buffer)?;
             if crypter_count != target - encrypted {
-                return Err(IoError::new(
-                    ErrorKind::Other,
-                    format!(
-                        "crypter output size mismatch, expect {} vs actual {}",
-                        target - encrypted,
-                        crypter_count,
-                    ),
-                ));
+                return Err(IoError::other(format!(
+                    "crypter output size mismatch, expect {} vs actual {}",
+                    target - encrypted,
+                    crypter_count,
+                )));
             }
             buf[encrypted..target].copy_from_slice(&self.buffer[..crypter_count]);
             encrypted += crypter_count;
@@ -479,13 +473,10 @@ impl CrypterCore {
         let crypter = self.crypter.as_mut().unwrap();
         let crypter_count = crypter.update(buf, &mut self.buffer)?;
         if crypter_count != count {
-            return Err(IoError::new(
-                ErrorKind::Other,
-                format!(
-                    "crypter output size mismatch, expect {} vs actual {}",
-                    count, crypter_count,
-                ),
-            ));
+            return Err(IoError::other(format!(
+                "crypter output size mismatch, expect {} vs actual {}",
+                count, crypter_count,
+            )));
         }
         Ok(&self.buffer[..count])
     }

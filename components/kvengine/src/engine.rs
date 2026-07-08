@@ -28,8 +28,11 @@ use fslock;
 use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{
-    HandyRwLock, box_err, mpsc, rolling_retriever::RollingRetriever, spawn_anonymous_thread_with,
-    sys::thread::StdThreadBuildWrapper, time::Instant,
+    HandyRwLock, box_err, mpsc,
+    rolling_retriever::RollingRetriever,
+    spawn_anonymous_thread_with,
+    sys::{disk, thread::StdThreadBuildWrapper},
+    time::{Instant, monotonic_raw_now, timespec_to_ns},
 };
 use txn_chunk_manager::with_pool_size;
 use txn_types::ClusterGcStates;
@@ -56,6 +59,9 @@ use crate::{
     value_cache::ValueCache,
     *,
 };
+
+const CRITICAL_LOW_SPACE_AVAILABLE_PERCENT: u64 = 5;
+const PERCENT_DENOMINATOR: u64 = 100;
 
 #[derive(Clone)]
 pub struct Engine {
@@ -217,6 +223,7 @@ impl Engine {
             available_space_bytes: AtomicU64::new(u64::MAX),
             worker_handles: Default::default(),
             meta_pack_scheduler: recoverer.meta_pack_scheduler().cloned(),
+            file_gc_compaction_trigger_limiter: FileGcCompactionTriggerLimiter::new(),
         };
         let en = Engine {
             core: Arc::new(core),
@@ -391,7 +398,6 @@ impl Engine {
                     cs,
                     PrepareOpts {
                         prepare_type,
-                        encryption_key: None, // Get from snapshot.
                         ..Default::default()
                     },
                 )?;
@@ -495,8 +501,9 @@ pub struct EngineCore {
     pub(crate) schema_files: Arc<DashMap<u64, SchemaFile>>,
     pub(crate) dfs_load_limiter: DfsLoadLimiter,
     pub(crate) meta_pack_scheduler: Option<MetaPackScheduler>,
-    pub(crate) available_space_bytes: AtomicU64, // Set during store heartbeat.
+    pub(crate) available_space_bytes: AtomicU64, // Set during store usage update.
     pub(crate) worker_handles: Mutex<Vec<thread::JoinHandle<()>>>,
+    pub(crate) file_gc_compaction_trigger_limiter: FileGcCompactionTriggerLimiter,
 }
 
 impl Drop for EngineCore {
@@ -512,6 +519,39 @@ impl EngineCore {
 
     pub fn get_engine_id(&self) -> u64 {
         self.engine_id.load(Ordering::Acquire)
+    }
+
+    /// Per-node rate limit for file-level GC compaction triggers. Returns true
+    /// and claims the window when a trigger is allowed; `0` disables the limit.
+    pub fn try_trigger_file_gc_compaction(&self) -> bool {
+        let interval_ns = self.opts.file_gc_compaction_min_interval_ns();
+        let now_ns = timespec_to_ns(monotonic_raw_now());
+        self.file_gc_compaction_trigger_limiter
+            .try_trigger(now_ns, interval_ns)
+    }
+
+    /// Peek whether a trigger is within the per-node rate-limit window without
+    /// claiming it, so the tick can skip the candidate scan when a trigger
+    /// could not run anyway.
+    pub fn is_file_gc_compaction_trigger_rate_limited(&self) -> bool {
+        let interval_ns = self.opts.file_gc_compaction_min_interval_ns();
+        let now_ns = timespec_to_ns(monotonic_raw_now());
+        self.file_gc_compaction_trigger_limiter
+            .is_rate_limited(now_ns, interval_ns)
+    }
+
+    pub fn block_cache_capacity(&self) -> Option<u64> {
+        self.cache.capacity()
+    }
+
+    pub fn set_block_cache_capacity(&self, mut capacity: u64) -> Result<()> {
+        let min_capacity = 512 * self.opts.table_builder_options.block_size as u64;
+        if capacity < min_capacity {
+            capacity = min_capacity;
+        }
+        self.cache
+            .set_capacity(capacity)
+            .map_err(|err| box_err!("{}", err))
     }
 
     // This method is also used by native-br for cluster restore.
@@ -557,7 +597,6 @@ impl EngineCore {
             PrepareOpts {
                 prepare_type: FilePrepareType::from_shard_meta(meta),
                 table_filter,
-                encryption_key: None, // Get from snapshot.
                 meta_pack_reader,
                 ..Default::default()
             },
@@ -582,7 +621,6 @@ impl EngineCore {
             PrepareOpts {
                 prepare_type: FilePrepareType::from_shard_meta(meta),
                 table_filter,
-                encryption_key: None, // Get from snapshot.
                 meta_pack_reader,
                 ..Default::default()
             },
@@ -672,8 +710,28 @@ impl EngineCore {
         Ok(())
     }
 
+    /// Returns a snapshot after requiring its encryption key to be ready.
+    ///
+    /// This unchecked legacy API panics if the key cannot be made ready. New
+    /// callers should prefer [`Self::try_get_snap_access`] so they can
+    /// return an error instead; existing callers will be migrated gradually.
     pub fn get_snap_access(&self, id: u64) -> Option<SnapAccess> {
         self.get_shard(id).map(|shard| shard.new_snap_access())
+    }
+
+    /// Returns a snapshot for the specified shard version after requiring its
+    /// encryption key to be ready.
+    ///
+    /// This try API returns encryption-key readiness failures to the caller
+    /// instead of panicking.
+    pub fn try_get_snap_access(&self, id: u64, ver: u64) -> Result<Option<SnapAccess>> {
+        let Some(shard) = self.get_shard(id) else {
+            return Ok(None);
+        };
+        if shard.ver != ver {
+            return Ok(None);
+        }
+        Ok(Some(shard.try_new_snap_access()?))
     }
 
     pub fn get_shard(&self, id: u64) -> Option<Arc<Shard>> {
@@ -842,7 +900,7 @@ impl EngineCore {
         while let Some(mem_tbl) = mem_tbls.pop() {
             // writable mem-table's version is 0.
             if mem_tbl.get_snap_version().is_not_zero() {
-                tasks.push(FlushTask::new_normal(shard, mem_tbl));
+                tasks.push(FlushTask::new_normal(shard, mem_tbl)?);
             }
         }
         if !tasks.is_empty() {
@@ -903,10 +961,15 @@ impl EngineCore {
                 max_ts,
                 properties,
             },
-        )]));
+        )?]));
         Ok(())
     }
 
+    /// Build engine SSTs for the restore path that ingests legacy `RocksDB`
+    /// data (sole caller: `convert_sst`). The source writes one version per
+    /// user key, so finishing an SST purely by size never splits a key across
+    /// files — file-level GC compaction depends on this, since it drops a
+    /// single same-level file's reclaimable data without a boundary check.
     pub fn build_ingest_files(
         &self,
         shard_id: u64,
@@ -937,7 +1000,7 @@ impl EngineCore {
             ZSTD_COMPRESSION,
             zstd_compression_lvl,
             checksum_type,
-            shard.get_encryption_key().clone(),
+            shard.try_get_encryption_key()?,
         );
         let mut fids = vec![];
 
@@ -948,6 +1011,10 @@ impl EngineCore {
             ingest_files.mut_blob_creates().push(blob_create);
         }
 
+        // Tracks the previous output SST's biggest user key, to assert the cut
+        // never splits a key's versions across two files (see fn doc).
+        #[cfg(debug_assertions)]
+        let mut prev_file_biggest: Option<Vec<u8>> = None;
         iter.rewind();
         while iter.valid() {
             if fids.is_empty() {
@@ -958,10 +1025,20 @@ impl EngineCore {
             while iter.valid() {
                 builder.add(iter.key(), &iter.value(), None)?;
                 iter.next();
+                // Cut by size only — safe because the source is single-version
+                // per key (see fn doc); a cut never splits a key's versions.
                 if builder.estimated_size() > max_table_size || !iter.valid() {
                     info!("builder estimated_size {}", builder.estimated_size());
                     let mut buf = Vec::with_capacity(builder.estimated_size());
                     let res = builder.finish(0, &mut buf)?;
+                    #[cfg(debug_assertions)]
+                    {
+                        debug_assert!(
+                            prev_file_biggest.as_deref() != Some(res.smallest.as_slice()),
+                            "a user key's versions must not span two output SSTs"
+                        );
+                        prev_file_biggest = Some(res.biggest.clone());
+                    }
                     let level = meta.get_ingest_level(DataBound::new(
                         InnerKey::from_inner_buf(&res.smallest),
                         InnerKey::from_inner_buf(&res.biggest),
@@ -1361,6 +1438,8 @@ impl EngineCore {
         self.per_keyspace_configs.get(&keyspace_id)
     }
 
+    /// Returns the kvengine available disk space recorded by the latest store
+    /// usage update.
     pub fn available_space(&self) -> u64 {
         self.available_space_bytes.load(Ordering::Relaxed)
     }
@@ -1369,6 +1448,16 @@ impl EngineCore {
         fail::fail_point!("engine_is_low_space", |_| true);
 
         self.available_space() < self.opts.low_space_threshold
+    }
+
+    /// Returns whether kvengine local disk space is critically low.
+    ///
+    /// This is a stronger guard than `is_low_space()`: it only turns true when
+    /// the latest recorded available space is below 5% of capacity.
+    pub fn is_critical_low_space(&self) -> bool {
+        fail::fail_point!("engine_is_critical_low_space", |_| true);
+
+        is_critical_low_space(disk::get_disk_capacity(), self.available_space())
     }
 
     pub fn set_available_space(&self, bytes: u64) {
@@ -1721,6 +1810,14 @@ fn check_safe_collect_all_shards_retry(
     Ok(())
 }
 
+fn is_critical_low_space(capacity: u64, available: u64) -> bool {
+    if capacity == 0 {
+        return false;
+    }
+
+    available * PERCENT_DENOMINATOR < capacity * CRITICAL_LOW_SPACE_AVAILABLE_PERCENT
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1731,6 +1828,14 @@ mod tests {
             parse_file_id_from_path(std::path::Path::new("deadbeefdeadbeef.blob")),
             Some(0xdeadbeefdeadbeef)
         );
+    }
+
+    #[test]
+    fn test_critical_low_space() {
+        assert!(!is_critical_low_space(0, 0));
+        assert!(is_critical_low_space(1000, 49));
+        assert!(!is_critical_low_space(1000, 50));
+        assert!(!is_critical_low_space(1000, 51));
     }
 
     #[test]

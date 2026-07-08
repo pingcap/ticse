@@ -56,7 +56,6 @@ use tikv_util::{
     http_response, info,
     memory::MemoryLimiter,
     metrics::{dump, dump_to},
-    quota_limiter::QuotaLimiter,
     time::Instant,
     warn,
 };
@@ -93,7 +92,6 @@ pub(crate) struct Context {
     pub pd: Arc<dyn PdClient>,
     pub master_key: MasterKey,
     pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
-    pub quota_limiter: Arc<QuotaLimiter>,
     pub block_cache: BlockCache,
     pub columnar_meta_cache: ColumnarMetaCache,
     pub schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
@@ -109,6 +107,8 @@ pub(crate) struct Context {
     pub write_sst_manager: WriteSstManager,
     pub resource_tag_factory: ResourceTagFactory,
     pub rsmeter_pubsub_service: resource_metering::PubSubService,
+    pub strict_file_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
+    pub strict_file_memory_quota_wait_timeout: Duration,
 }
 
 impl Context {
@@ -144,6 +144,8 @@ impl Context {
             read_columnar: self.read_columnar,
             encryption_key_manager: self.encryption_key_manager.clone(),
             meta_file_cache: self.meta_file_cache.clone(),
+            strict_file_memory_quota: self.strict_file_memory_quota.clone(),
+            strict_file_memory_quota_wait_timeout: self.strict_file_memory_quota_wait_timeout,
         }
     }
 }
@@ -381,16 +383,24 @@ async fn execute_remote_compaction(
         ) {
             Ok(key) => Some(key),
             Err(e) => {
+                let is_retryable = e.is_retryable();
                 warn!(
                     "failed to parse exported encryption meta in remote compaction request";
                     "tag" => comp_req.get_tag(),
                     "keyspace_id" => comp_req.keyspace_id(),
                     "err" => %e,
                 );
-                return Ok(hyper::Response::builder()
-                    .status(StatusCode::BAD_REQUEST)
-                    .body(format!("invalid exported encryption meta: {}", e).into())
-                    .unwrap());
+                if is_retryable {
+                    return Ok(hyper::Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .body(format!("encryption key is not ready: {}", e).into())
+                        .unwrap());
+                } else {
+                    return Ok(hyper::Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .body(format!("invalid exported encryption meta: {}", e).into())
+                        .unwrap());
+                }
             }
         }
     } else if !comp_req.exported_encryption_key.is_empty() {
@@ -703,12 +713,24 @@ async fn handle_remote_coprocessor_internal(
             None,
             remaining_duration,
             ctx.config.cop_max_resp_size.0,
-            ctx.quota_limiter.clone(),
             snap,
         )
         .await;
         drop(mem_limiter_guard);
         if let Err(err) = result {
+            // Strict-file-memory-quota wait timeouts surface as
+            // `Error::Other(String)` after passing through the coprocessor /
+            // iterator layers. Return HTTP 503 so TiKV's remote_dispatcher
+            // maps it to RemoteServiceUnavailable and retries with backoff.
+            // This is an expected fast-fail path, so log at warn level.
+            if is_strict_file_memory_quota_err(&err) {
+                warn!("remote coprocessor hit strict file memory quota limit"; "tag" => &tag, "err" => ?err);
+                let body = hyper::Body::from(format!("{}", err));
+                return Ok(hyper::Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .body(body)
+                    .unwrap());
+            }
             error!("{} remote coprocessor failed, error {:?}", tag, err);
             if accept_pb {
                 let cop_resp = tikv::coprocessor::make_error_response(err);
@@ -841,4 +863,17 @@ fn client_accept_gzip(req: &Request<Body>) -> bool {
         .split(',')
         .map(|s| s.trim())
         .any(|s| s == "gzip" || s.starts_with("gzip;"))
+}
+
+// Detect strict-file-memory-quota wait timeouts. These surface as
+// `Error::Other(String)` after passing through coprocessor / iterator layers,
+// so we match on the Display string. The string is deliberately unique
+// (component-prefixed) to avoid colliding with unrelated "memory" errors
+// elsewhere in the stack. If you change `dfs::Error::MemoryQuotaWaitTimeout`'s
+// Display, update the substring here.
+//
+// TODO: Replace string matching with a typed `MemoryQuotaExceeded` variant on
+// `coprocessor::Error`.
+fn is_strict_file_memory_quota_err<E: std::fmt::Display>(err: &E) -> bool {
+    format!("{}", err).contains("strict file memory quota wait timeout")
 }

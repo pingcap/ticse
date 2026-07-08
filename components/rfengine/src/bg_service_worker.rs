@@ -380,11 +380,14 @@ impl CompactWorker {
     fn compact(&mut self, epoch_id: u32, delayed_epoches: u32) -> Result<()> {
         try_force_stop_err!(self);
         let timer = Instant::now_coarse();
-        let mut batch = if let Some(wb) = self.cached_write_batches.front()
-            && wb.epoch_id <= epoch_id
-        {
-            assert_eq!(wb.epoch_id, epoch_id);
-            let wb = self.cached_write_batches.pop_front().unwrap();
+        let cached_wb = match self.cached_write_batches.front().map(|wb| wb.epoch_id) {
+            Some(cached_epoch_id) if cached_epoch_id <= epoch_id => {
+                assert_eq!(cached_epoch_id, epoch_id);
+                Some(self.cached_write_batches.pop_front().unwrap())
+            }
+            _ => None,
+        };
+        let mut batch = if let Some(wb) = cached_wb {
             // only verify in memory WriteBatch with disk file in test environment.
             #[cfg(test)]
             self.check_async_compact_wb(epoch_id, &wb.wb);
@@ -541,14 +544,14 @@ impl CompactWorker {
             while i + count < raft_logs.len() {
                 let op = &raft_logs[i + count];
                 let size = (op.encoded_len() as u32) + 4 /* checksum */;
-                if let Some(new_off) = log_end_off.checked_add(size)
-                    && new_off <= self.rlog_file_size
-                {
-                    log_end_off = new_off;
-                    count += 1;
-                } else {
-                    break;
+                if let Some(new_off) = log_end_off.checked_add(size) {
+                    if new_off <= self.rlog_file_size {
+                        log_end_off = new_off;
+                        count += 1;
+                        continue;
+                    }
                 }
+                break;
             }
             if count == 0 {
                 // If even one entry would exceeds `rlog_file_size`,
@@ -642,8 +645,7 @@ impl CompactWorker {
 
         let manifest = self.manifest.to_change_set(true); // Exclude tombstone peers.
         let rlog_obj_res = self.backup_raft_log_files(&manifest, &mut backup_meta);
-        if rlog_obj_res.is_err() {
-            let rlog_obj_err = rlog_obj_res.unwrap_err();
+        if let Err(rlog_obj_err) = rlog_obj_res {
             warn!(
                 "{}: create snapshot rlog file failed {:?}",
                 engine_id, rlog_obj_err

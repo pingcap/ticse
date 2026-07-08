@@ -241,14 +241,13 @@ impl CloudReader {
 
             // Priority 1: Check for self-rollback (exact match)
             // Note: Self-rollback does not necessarily precede newer writes
-            if let Some(target_start_ts) = start_ts
-                && um.is_rollback()
-                && record_start_ts == target_start_ts
-            {
-                EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
-                // Cache iterator for potential reuse
-                self.cached_extra_cf_iter = Some(extra_iter);
-                return Ok(Some(um));
+            if let Some(target_start_ts) = start_ts {
+                if um.is_rollback() && record_start_ts == target_start_ts {
+                    EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
+                    // Cache iterator for potential reuse
+                    self.cached_extra_cf_iter = Some(extra_iter);
+                    return Ok(Some(um));
+                }
             }
 
             // Priority 2: Check for newer conflicts (only `Op_Lock` records, not Rollbacks)

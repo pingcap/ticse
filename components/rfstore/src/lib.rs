@@ -2,8 +2,6 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 #![cfg_attr(test, feature(test))]
-#![feature(cell_update)]
-#![feature(let_chains)]
 #![feature(debug_closure_helpers)]
 
 #[allow(unused_extern_crates)]

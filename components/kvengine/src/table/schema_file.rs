@@ -1637,7 +1637,7 @@ mod tests {
             HashSet::from_iter([20])
         );
 
-        for case in vec![
+        for case in [
             ScOverlapCase {
                 start_key: encode_table_key(keyspace_id, 20, false, b"012"),
                 end_key: encode_table_key(keyspace_id, 20, false, b"123"),

@@ -4,11 +4,13 @@ use std::sync::Arc;
 
 use crossbeam::utils::CachePadded;
 use dashmap::DashMap;
-use kvengine::table::TxnFile;
 use parking_lot::{Mutex, MutexGuard};
 use tikv_util::deadline::Deadline;
 
-use crate::storage::txn::{Lock, latch::Latch};
+use crate::storage::txn::{
+    Lock,
+    latch::{Latch, TxnFileLatchTarget},
+};
 
 #[derive(Debug)]
 pub struct WakeupTask {
@@ -170,7 +172,7 @@ struct RegionTxnLatch {
 #[derive(Debug)]
 struct TxnFileLatch {
     start_ts: u64,
-    txn_file: Option<TxnFile>, // `None` for normal task.
+    txn_file: Option<TxnFileLatchTarget>, // `None` for normal task.
     cid: u64,
     deadline: Option<Deadline>,
 }
@@ -260,16 +262,17 @@ impl RegionTxnLatch {
 mod tests {
     use api_version::ActiveLayout;
     use kvengine::{
-        GLOBAL_SHARD_END_KEY, UserMeta,
+        EncryptionState, GLOBAL_SHARD_END_KEY, UserMeta,
         table::{
             InnerKey, OP_PUT, PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunk, TxnChunkBuilder,
-            TxnCtx, TxnFileId, file::InMemFile, sstable::BlockCache,
+            TxnCtx, TxnFile, TxnFileId, file::InMemFile, sstable::BlockCache,
         },
         util::test_util::KeyBuilder,
     };
     use txn_types::Key;
 
     use super::*;
+    use crate::storage::txn::latch::TxnFileLatchTarget;
 
     const KEYSPACE_ID: u32 = 42;
 
@@ -376,6 +379,34 @@ mod tests {
         assert!(global_latches.acquire(&mut txn_lock_2, txn_lock_2_cid));
     }
 
+    #[test]
+    fn test_missing_txn_file_latch_target_behavior() {
+        let kb = KeyBuilder::new(KEYSPACE_ID, "t_");
+        let global_latches = GlobalLatches::new(1024);
+
+        let mut missing_txn_lock = Lock::new(KEYSPACE_ID, &[], None);
+        missing_txn_lock.set_region_id_start_ts(1, 42);
+        missing_txn_lock.txn_file = Some(TxnFileLatchTarget::Missing { start_ts: 42 });
+        assert!(missing_txn_lock.is_write_lock());
+        assert!(global_latches.acquire(&mut missing_txn_lock, 1));
+
+        let mut normal_lock = make_normal_lock(&kb.i_to_key(20), 100);
+        assert!(global_latches.acquire(&mut normal_lock, 2));
+
+        let lower_bound = InnerKey::from_inner_buf(b"");
+        let upper_bound = InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY);
+        let txn_file = make_txn_file(100, 200, 43, lower_bound, upper_bound, &kb);
+        let mut present_txn_lock = make_txn_lock(txn_file);
+        assert!(!global_latches.acquire(&mut present_txn_lock, 3));
+
+        let wakes = global_latches.release(&missing_txn_lock, 1, None);
+        assert!(wakes.is_empty());
+
+        let wakes = global_latches.release(&normal_lock, 2, None);
+        assert_eq!(wakes, vec![WakeupTask::new(3, None)]);
+        assert!(global_latches.acquire(&mut present_txn_lock, 3));
+    }
+
     fn make_txn_file(
         start: usize,
         end: usize,
@@ -411,7 +442,7 @@ mod tests {
         let mut buf = vec![];
         txn_chunk_builder.finish(&mut buf);
         let in_mem_file = Arc::new(InMemFile::new(chunk_id, buf.into()));
-        TxnChunk::new(in_mem_file, BlockCache::None, None).unwrap()
+        TxnChunk::new(in_mem_file, BlockCache::None, EncryptionState::Disabled).unwrap()
     }
 
     fn make_normal_lock(raw_key: &[u8], start_ts: u64) -> Lock {
@@ -424,7 +455,7 @@ mod tests {
     fn make_txn_lock(txn_file: TxnFile) -> Lock {
         let mut lock = Lock::new(KEYSPACE_ID, &[], None);
         lock.set_region_id_start_ts(1, txn_file.start_ts());
-        lock.txn_file = Some(txn_file);
+        lock.txn_file = Some(TxnFileLatchTarget::Present(txn_file));
         lock
     }
 }

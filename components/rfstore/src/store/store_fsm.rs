@@ -54,6 +54,7 @@ use raftstore::{
     },
 };
 use resource_control::ResourceController;
+use resource_metering::CollectorRegHandle;
 use rfengine::{REGION_META_KEY_BYTE, TRUNCATE_ALL_INDEX};
 use sst_importer::SstImporter;
 use tikv_util::{
@@ -64,16 +65,15 @@ use tikv_util::{
     mpsc::{Receiver, Sender},
     store::{find_peer, is_learner},
     sys::{disk, path_in_diff_mount_point, thread::StdThreadBuildWrapper},
-    time::{Instant, duration_to_sec},
+    time::{Instant, Timespec, duration_to_sec, get_time},
     warn,
     worker::{Builder, LazyWorker, Scheduler, Worker},
 };
-use time::Timespec;
 use trace_event::types::TraceContext;
 
 use super::{Config, *};
 use crate::{
-    RaftRouter, RaftStoreRouter, Result,
+    RaftRouter, RaftRouterReceiver, RaftStoreRouter, Result, raft_router_peer_channel,
     store::{
         config_manager::RfstoreConfigManager,
         metrics::*,
@@ -105,7 +105,7 @@ pub struct RaftBatchSystem {
     workers: Option<Workers>,
 
     // Change to none after spawn.
-    peer_receiver: Option<Receiver<(u64, Box<PeerMsg>)>>,
+    peer_receiver: Option<RaftRouterReceiver>,
     store_fsm: Option<StoreFsm>,
     join_handles: Vec<JoinHandle<()>>,
     io_sender: Option<Sender<Option<IoWorkerTask>>>,
@@ -116,7 +116,7 @@ impl RaftBatchSystem {
     pub fn new(engines: &Engines, conf: Arc<VersionTrack<Config>>) -> Self {
         let (store_sender, store_receiver) =
             engines.meta_change_channel.lock().unwrap().take().unwrap();
-        let (peer_sender, peer_receiver) = tikv_util::mpsc::unbounded();
+        let (peer_sender, peer_receiver) = raft_router_peer_channel(conf.value().notify_capacity);
         let router = RaftRouter::new(peer_sender, store_sender);
         let store_fsm = StoreFsm::new(store_receiver, &conf.value());
         Self {
@@ -152,6 +152,7 @@ impl RaftBatchSystem {
         health_controller: HealthController,
         concurrency_manager: ConcurrencyManager,
         mut resource_controller: ResourceController,
+        collector_reg_handle: CollectorRegHandle,
     ) -> Result<()> {
         assert!(self.workers.is_none());
         let cfg = self.conf.clone();
@@ -330,6 +331,7 @@ impl RaftBatchSystem {
             ctx.cfg.value().skip_storage_size_metrics_threshold.0,
             ctx.engines.kv.opts.enable_safe_point_v2,
             health_controller,
+            collector_reg_handle,
         );
         assert!(workers.pd_worker.start(pd_runner));
         self.workers = Some(workers);
@@ -741,12 +743,6 @@ impl RaftBatchSystem {
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "block_cache"])
             .set(engines.kv.get_cache_size() as i64);
-        STORE_ENGINE_MEM_SIZE_GAUGE_VEC
-            .with_label_values(&["kv", "block_index"])
-            .set(kv_store_usage_stats.in_mem_index_size as i64);
-        STORE_ENGINE_MEM_SIZE_GAUGE_VEC
-            .with_label_values(&["kv", "table_filter"])
-            .set(kv_store_usage_stats.in_mem_filter_size as i64);
 
         STORE_ENGINE_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "ia"])
@@ -769,7 +765,7 @@ impl RaftBatchSystem {
 impl RaftBatchSystem {
     pub fn replace_peer_receiver(
         &mut self,
-        f: impl FnOnce(Receiver<(u64, Box<PeerMsg>)>) -> Receiver<(u64, Box<PeerMsg>)>,
+        f: impl FnOnce(RaftRouterReceiver) -> RaftRouterReceiver,
     ) {
         let peer_receiver = self.peer_receiver.take().unwrap();
         self.peer_receiver = Some(f(peer_receiver));
@@ -2013,7 +2009,7 @@ impl<'a> StoreMsgHandler<'a> {
         }
         let completed_apply_peers_count = completed_apply_peers_count.unwrap();
         let during_check_window = {
-            (time::get_time().sec as u32).saturating_sub(start_ts_sec)
+            (get_time().sec as u32).saturating_sub(start_ts_sec)
                 <= self.ctx.cfg.store_busy_apply_check_window.as_secs() as u32
         };
         // If the store is busy in handling applying logs when starting, it should not
@@ -2165,7 +2161,7 @@ impl<'a> StoreMsgHandler<'a> {
             panic!("store unable to start again");
         }
         assert_eq!(self.ctx.store_id(), store.id);
-        self.store.start_time = Some(time::get_time());
+        self.store.start_time = Some(get_time());
         self.store_heartbeat_pd();
         self.store.ticker.schedule_store(STORE_TICK_PD_HEARTBEAT);
         self.store
@@ -2449,8 +2445,9 @@ impl<'a> StoreMsgHandler<'a> {
                     check_msg_status == CheckMsgStatus::NewPeerFirst,
                 ) {
                     // Peer created, send the message again.
-                    let peer_msg = PeerMsg::RaftMessage(msg);
-                    self.ctx.global.router.send(region_id, peer_msg);
+                    // It is safe to forcedly send this triggering message, as it does not represent
+                    // new un-admitted memory pressure.
+                    self.ctx.global.router.force_send_raft_msg(msg);
                     return;
                 }
                 // Can't create peer, see if we should keep this message
@@ -2469,8 +2466,9 @@ impl<'a> StoreMsgHandler<'a> {
 
                 store_meta.pending_msgs.push(msg);
             } else {
-                let peer_msg = PeerMsg::RaftMessage(msg);
-                self.ctx.global.router.send(region_id, peer_msg);
+                // It is safe to forcedly send this triggering message, as it does not represent
+                // new un-admitted memory pressure.
+                self.ctx.global.router.force_send_raft_msg(msg);
             }
         }
     }
@@ -2631,7 +2629,7 @@ impl<'a> StoreMsgHandler<'a> {
             "register region {}, peer {}, encryption_key {:?}",
             tag,
             peer.peer.peer_id(),
-            peer.peer.encryption_key,
+            peer.peer.encryption_state,
         );
         let applier = Applier::new_from_peer(&peer);
         let new_peer = PeerStates::new(applier, peer);
@@ -2828,10 +2826,10 @@ impl<'a> StoreMsgHandler<'a> {
                     .pending_msgs
                     .swap_remove_front(|m| m.get_to_peer() == &meta_peer)
                 {
-                    self.ctx
-                        .global
-                        .router
-                        .send(new_region_id, PeerMsg::RaftMessage(msg));
+                    // It's safe to forcely send since these messages were already admitted and
+                    // stored in pending_msgs.
+                    debug_assert_eq!(new_region_id, msg.get_region_id());
+                    self.ctx.global.router.force_send_raft_msg(msg);
                 }
             }
         }
@@ -3513,8 +3511,8 @@ impl<'a> StoreMsgHandler<'a> {
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
 
-        // Reload encryption_key from peer's store
-        peer_fsm.peer.encryption_key = peer_fsm.peer.get_store().get_encryption_key();
+        // Reload encryption_key from peer's store.
+        peer_fsm.peer.encryption_state = peer_fsm.peer.get_store().get_encryption_state();
 
         info!(
             "{} store_fsm::on_sync_encryption_meta_result: encryption_key updated",

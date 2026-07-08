@@ -16,8 +16,8 @@ use std::{
 use api_version::{ActiveLayout, ApiV2, KeyspaceId, KeyspaceIdentity, NamespaceId};
 use bytes::Bytes;
 use cloud_encryption::{
-    EncryptionKey, EncryptionKeyManager, KeyspaceEncryptionConfig, MasterKey,
-    master_key_encryption_context,
+    EncryptionKey, EncryptionKeyManager, EncryptionState, KeyspaceEncryptionConfig, MasterKey,
+    ToEncryptionState, master_key_encryption_context,
 };
 use cloud_server::{RestoreShardResponse, TikvServer};
 use collections::{HashMap, HashMapExt, HashSet};
@@ -54,7 +54,7 @@ use rfstore::store::{
 };
 use security::SecurityConfig;
 use slog_global::{debug, error, info, warn};
-use tempdir::TempDir;
+use tempfile::Builder as TempDirBuilder;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
 use tikv_util::{
     HandyRwLock, backoff::ExponentialBackoff, box_err, box_try, config::AbsoluteOrPercentSize,
@@ -519,7 +519,7 @@ pub fn restore_keyspace_with_identity(
     let (working_path, _guard) = match working_path {
         Some(path) => (path, None),
         None => {
-            let temp_dir = box_try!(TempDir::new(WORKING_PATH_PREFIX));
+            let temp_dir = box_try!(TempDirBuilder::new().prefix(WORKING_PATH_PREFIX).tempdir());
             let path = temp_dir.path().to_path_buf();
             (path, Some(temp_dir))
         }
@@ -574,8 +574,8 @@ pub fn restore_keyspace_with_identity(
     );
 
     reporter.report_step(RestoreStep::ExtractBackupShards);
-    if truncate_ts.is_some() {
-        check_backup_meta_ts(&cluster_backup, truncate_ts.unwrap())?;
+    if let Some(truncate_ts) = truncate_ts {
+        check_backup_meta_ts(&cluster_backup, truncate_ts)?;
     }
     let truncate_ts = truncate_ts.unwrap_or(cluster_backup.backup_ts);
     let opt = BackupClusterOptions {
@@ -1664,7 +1664,10 @@ impl BackupCluster {
                 kv_engine.get_encryption_key_manager(),
                 &kv_engine.get_master_key(),
                 Some(shard_meta.range.keyspace_id),
-            );
+            )
+            .map_err(|err| -> Error {
+                box_err!("failed to resolve encryption key for restore: {}", err)
+            })?;
             // Move shards to meta_applier to apply meta change in `flush_mem_table`.
             // Move back after flush finished.
             let mut shards = mem::take(&mut self.shards);
@@ -3447,7 +3450,10 @@ impl BackupCluster {
                     encryption_manager.clone(),
                     &master_key,
                     Some(shard.meta.range.keyspace_id),
-                );
+                )
+                .map_err(|err| -> Error {
+                    box_err!("failed to resolve encryption key for restore: {}", err)
+                })?;
                 let tag = ShardTag::new(store_id, IdVer::from_change_set(meta));
                 let peer_tag =
                     PeerTag::new(store_id, RegionIdVer::new(meta.shard_id, meta.shard_ver));
@@ -3620,7 +3626,7 @@ impl MetaApplier {
                         .prepare_change_set(
                             cs,
                             PrepareOpts {
-                                encryption_key: self.encryption_key.clone(),
+                                encryption_state: self.encryption_key.to_encryption_state(),
                                 ..Default::default()
                             },
                         )
@@ -4020,10 +4026,10 @@ async fn request_restore_snapshot(
                     warn!("restore snapshot encounters generic error."; "err" => ?err);
                     Duration::from_millis(500)
                 };
-                if let Some(limiter) = limiter.as_ref()
-                    && estimated_restore_size > 0
-                {
-                    limiter.unconsume(estimated_restore_size);
+                if let Some(limiter) = limiter.as_ref() {
+                    if estimated_restore_size > 0 {
+                        limiter.unconsume(estimated_restore_size);
+                    }
                 }
                 tokio::time::sleep(sleep_dur).await;
                 last_err = Some(Err(Error::HttpPbError(status, err)));
@@ -4038,10 +4044,10 @@ async fn request_restore_snapshot(
                 metrics::NATIVE_BR_RESTORE_ERROR
                     .with_label_values(&["restore_snapshot::unknown_internal"]);
                 last_err = Some(Err(box_err!(err_msg)));
-                if let Some(limiter) = limiter.as_ref()
-                    && estimated_restore_size > 0
-                {
-                    limiter.unconsume(estimated_restore_size);
+                if let Some(limiter) = limiter.as_ref() {
+                    if estimated_restore_size > 0 {
+                        limiter.unconsume(estimated_restore_size);
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 continue 'retry;
@@ -4092,7 +4098,7 @@ struct PeerPreprocessor {
     pending_merge_state: Option<MergeState>,
     want_rollback_merge_peers: HashSet<u64>,
     learner_skip_idx: u64,
-    encryption_key: Option<EncryptionKey>,
+    encryption_state: EncryptionState,
 }
 
 impl PeerPreprocessor {
@@ -4138,7 +4144,7 @@ impl PeerPreprocessor {
             pending_merge_state: merge_state,
             want_rollback_merge_peers: HashSet::default(),
             learner_skip_idx: 0,
-            encryption_key: None,
+            encryption_state: EncryptionState::Disabled,
         }
     }
 
@@ -4157,7 +4163,7 @@ impl PeerPreprocessor {
             pending_merge_state: &mut self.pending_merge_state,
             want_rollback_merge_peers: &mut self.want_rollback_merge_peers,
             learner_skip_idx: &mut self.learner_skip_idx,
-            encryption_key: &mut self.encryption_key,
+            encryption_state: &mut self.encryption_state,
         }
     }
 }
@@ -4203,7 +4209,7 @@ mod tests {
     use api_version::{ActiveLayout, api_v2::KEYSPACE_PREFIX_LEN};
     use kvengine::dfs::test_util::new_test_s3fs;
     use security::{GetSecurityManager, SecurityConfig};
-    use tempdir::TempDir;
+    use tempfile::Builder as TempDirBuilder;
 
     use super::*;
 
@@ -4590,7 +4596,10 @@ mod tests {
             ..Default::default()
         };
         let packed = new_test_packed_backup(KEYSPACE_ID);
-        let dir = TempDir::new("packed-master-key").unwrap();
+        let dir = TempDirBuilder::new()
+            .prefix("packed-master-key")
+            .tempdir()
+            .unwrap();
 
         let cluster = BackupCluster::of_packed(
             &packed,

@@ -80,7 +80,6 @@ pin-project = { workspace = true }
 pnet_datalink = { workspace = true }
 prometheus = { workspace = true }
 prometheus-static-metric = { workspace = true }
-promptly = { workspace = true }
 protobuf = { workspace = true }
 raft = { workspace = true }
 raftstore = { workspace = true }

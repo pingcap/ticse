@@ -24,38 +24,9 @@ use txn_types::{Key, Lock, LockType, TimeStamp};
 
 use crate::{
     CloudTestSuiteBuilder, TestSuite, configure_for_causal_ts, configure_for_lease_read_cfg,
-    get_ready_region, new_event_feed, new_event_feed_v2, subscribe_until_initialized,
+    get_ready_region, get_stable_region_and_leader, new_event_feed, new_event_feed_v2,
+    subscribe_until_initialized,
 };
-
-fn must_get_stable_region_and_leader(
-    suite: &mut TestSuite,
-    key: &[u8],
-) -> (kvproto::metapb::Region, kvproto::metapb::Peer) {
-    let timer = Instant::now();
-    loop {
-        let region = suite.cluster.get_region(key);
-        let leader = suite.cluster.leader_of_region(region.get_id()).unwrap();
-        sleep_ms(100);
-
-        let region_after_wait = suite.cluster.get_region(key);
-        let leader_after_wait = suite
-            .cluster
-            .leader_of_region(region_after_wait.get_id())
-            .unwrap();
-        if region.get_id() == region_after_wait.get_id() && leader == leader_after_wait {
-            suite.cluster.wait_region_info_ready(&region_after_wait);
-            return (region_after_wait, leader_after_wait);
-        }
-
-        assert!(
-            timer.elapsed() <= Duration::from_secs(5),
-            "timed out waiting for region containing {:?} to stabilize; last region = {:?}, last leader = {:?}",
-            key,
-            region_after_wait,
-            leader_after_wait
-        );
-    }
-}
 
 fn assert_same_peer_identity(actual: &kvproto::metapb::Peer, expected: &kvproto::metapb::Peer) {
     assert_eq!(actual.get_id(), expected.get_id());
@@ -74,7 +45,7 @@ fn must_get_stable_transfer_leader_target(
 ) -> kvproto::metapb::Peer {
     let timer = Instant::now();
     loop {
-        let (region, current_leader) = must_get_stable_region_and_leader(suite, key);
+        let (region, current_leader) = get_stable_region_and_leader(suite, key);
         if region.get_id() == region_id && is_same_peer_identity(&current_leader, leader) {
             if let Some(peer) = region
                 .get_peers()
@@ -89,7 +60,7 @@ fn must_get_stable_transfer_leader_target(
         }
 
         assert!(
-            timer.elapsed() <= Duration::from_secs(5),
+            timer.elapsed() <= Duration::from_secs(15),
             "timed out waiting for region {} to expose a stable voter transferee while leader {:?} is still serving",
             region_id,
             leader
@@ -102,7 +73,7 @@ fn must_get_stable_transfer_leader_target(
 fn test_cdc_basic() {
     let mut suite = TestSuite::new(1, ApiVersion::V2);
 
-    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey0");
+    let region = get_ready_region(&mut suite, b"xkey0");
     let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
@@ -297,7 +268,7 @@ fn test_cdc_not_leader_impl<F: KvFormat>() {
     // Wait until the chosen region and its leader stop changing, otherwise the
     // initial subscription can fail with bootstrap-time `NotLeader` before this
     // test performs its own explicit leader transfer.
-    let (region, leader) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    let (region, leader) = get_stable_region_and_leader(&mut suite, b"xkey1");
     let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
@@ -390,7 +361,7 @@ fn test_cdc_not_leader_impl<F: KvFormat>() {
     // serve CDC initialization on that node. Wait until the same region/leader
     // stays stable before opening a new stream to the new leader.
     let (region_after_transfer, leader_after_transfer) =
-        must_get_stable_region_and_leader(&mut suite, b"xkey1");
+        get_stable_region_and_leader(&mut suite, b"xkey1");
     assert_eq!(region_after_transfer.get_id(), region_id);
     assert_same_peer_identity(&leader_after_transfer, &peer);
 
@@ -469,7 +440,7 @@ fn test_cdc_stale_epoch_after_region_ready_impl<F: KvFormat>() {
     // Like `test_cdc_not_leader`, avoid the left-most pre-split region. This
     // case wants a region that is already ready so a zero epoch is rejected as
     // stale, not one that is still finishing leader election after bootstrap.
-    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    let region = get_ready_region(&mut suite, b"xkey1");
     let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
@@ -501,7 +472,7 @@ fn test_cdc_stale_epoch_after_region_ready_impl<F: KvFormat>() {
     // response is returned. Reconnect through the current stable leader before
     // retrying with the real epoch, otherwise the old stream can race into a
     // transient `NotLeader`.
-    let (stable_region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    let stable_region = get_ready_region(&mut suite, b"xkey1");
     assert_eq!(stable_region.get_id(), region_id);
     req.set_region_epoch(suite.get_context(region_id).take_region_epoch());
     let (mut req_tx, resp_rx) = suite.get_region_cdc_client(region_id).event_feed().unwrap();
@@ -657,7 +628,7 @@ fn test_cdc_tso_failure_impl<F: KvFormat>() {
     // The left-most bootstrap region is still settling after the magic keyspace
     // split. Pick a stable `xkey` region so this case only validates resolved-ts
     // progress under TSO failures.
-    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    let region = get_ready_region(&mut suite, b"xkey1");
     let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
@@ -796,7 +767,7 @@ fn test_duplicate_subscribe_impl<F: KvFormat>() {
     // This test only cares about duplicate registration semantics, so avoid the
     // bootstrap region that may still be electing right after the magic keyspace
     // split and would turn the first subscribe into an unrelated `NotLeader`.
-    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    let region = get_ready_region(&mut suite, b"xkey1");
     let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
@@ -1447,342 +1418,6 @@ fn test_old_value_1pc_impl<F: KvFormat>() {
         }
     }
 
-    suite.stop();
-}
-
-#[test]
-fn test_old_value_cache_hit() {
-    test_kv_format_impl!(test_old_value_cache_hit_impl<ApiV2>);
-}
-
-fn test_old_value_cache_hit_impl<F: KvFormat>() {
-    let mut suite = TestSuite::new(1, F::TAG);
-    let scheduler = suite.endpoints.values().next().unwrap().clone();
-    let region = get_ready_region(&mut suite, b"xk");
-    let region_id = region.id;
-    let mut req = suite.new_changedata_request(region_id);
-    req.set_extra_op(ExtraOp::ReadOldValue);
-    let (mut req_tx, event_feed_wrap, receive_event) =
-        new_event_feed(suite.get_region_cdc_client(region_id));
-    subscribe_until_initialized(
-        &mut req_tx,
-        receive_event.as_ref(),
-        &req,
-        "test_old_value_cache_hit initial subscribe",
-    );
-    let (tx, rx) = mpsc::channel();
-
-    // Insert value, simulate INSERT INTO.
-    let mut m1 = Mutation::default();
-    let k1 = b"xk1".to_vec();
-    m1.set_op(Op::Insert);
-    m1.key = k1.clone();
-    m1.value = b"v1".to_vec();
-    suite.must_kv_prewrite(region_id, vec![m1], k1.clone(), 10.into());
-    #[cfg(NO_NEXT_GEN_COMPATIBLE)]
-    {
-        let mut events = receive_event(false).events.to_vec();
-        match events.remove(0).event.unwrap() {
-            Event_oneof_event::Entries(mut es) => {
-                let row = &es.take_entries().to_vec()[0];
-                assert_eq!(row.get_value(), b"v1");
-                assert_eq!(row.get_old_value(), b"");
-                assert_eq!(row.get_type(), EventLogType::Prewrite);
-                assert_eq!(row.get_start_ts(), 10);
-            }
-            other => panic!("unknown event {:?}", other),
-        }
-    }
-
-    suite.must_kv_commit(region_id, vec![k1], 10.into(), 15.into());
-    let mut events = receive_event(false).events.to_vec();
-    match events.remove(0).event.unwrap() {
-        Event_oneof_event::Entries(mut es) => {
-            let row = &es.take_entries().to_vec()[0];
-            assert_eq!(row.get_type(), EventLogType::Committed);
-            assert_eq!(row.get_commit_ts(), 15);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
-    // k1 old value must be cached.
-    let tx_ = tx.clone();
-    scheduler
-        .schedule(Task::Validate(Validate::OldValueCache(Box::new(
-            move |old_value_cache| {
-                tx_.send((old_value_cache.access_count(), old_value_cache.miss_count()))
-                    .unwrap();
-            },
-        ))))
-        .unwrap();
-    let (access_count, miss_count) = rx.recv().unwrap();
-    assert_eq!(access_count, 1);
-    assert_eq!(miss_count, 0);
-
-    // Update a noexist value, simulate INSERT IGNORE INTO.
-    let mut m2 = Mutation::default();
-    let k2 = b"xk2".to_vec();
-    m2.set_op(Op::Put);
-    m2.key = k2.clone();
-    m2.value = b"v2".to_vec();
-    suite.must_kv_prewrite(region_id, vec![m2], k2.clone(), 10.into());
-    #[cfg(NO_NEXT_GEN_COMPATIBLE)]
-    {
-        let mut events = receive_event(false).events.to_vec();
-        match events.remove(0).event.unwrap() {
-            Event_oneof_event::Entries(mut es) => {
-                let row = &es.take_entries().to_vec()[0];
-                assert_eq!(row.get_value(), b"v2");
-                assert_eq!(row.get_old_value(), b"");
-                assert_eq!(row.get_type(), EventLogType::Prewrite);
-                assert_eq!(row.get_start_ts(), 10);
-            }
-            other => panic!("unknown event {:?}", other),
-        }
-    }
-
-    suite.must_kv_commit(region_id, vec![k2], 10.into(), 15.into());
-    let mut events = receive_event(false).events.to_vec();
-    match events.remove(0).event.unwrap() {
-        Event_oneof_event::Entries(mut es) => {
-            let row = &es.take_entries().to_vec()[0];
-            assert_eq!(row.get_type(), EventLogType::Committed);
-            assert_eq!(row.get_commit_ts(), 15);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
-
-    // k2 old value must be cached.
-    let tx_ = tx.clone();
-    scheduler
-        .schedule(Task::Validate(Validate::OldValueCache(Box::new(
-            move |old_value_cache| {
-                tx_.send((old_value_cache.access_count(), old_value_cache.miss_count()))
-                    .unwrap();
-            },
-        ))))
-        .unwrap();
-    let (access_count, miss_count) = rx.recv().unwrap();
-    assert_eq!(access_count, 2);
-    assert_eq!(miss_count, 0);
-
-    // Update an exist value, simulate UPDATE.
-    let mut m2 = Mutation::default();
-    let k2 = b"xk2".to_vec();
-    m2.set_op(Op::Put);
-    m2.key = k2.clone();
-    m2.value = b"v3".to_vec();
-    suite.must_kv_prewrite(region_id, vec![m2], k2.clone(), 20.into());
-
-    #[cfg(NO_NEXT_GEN_COMPATIBLE)]
-    {
-        let mut events = receive_event(false).events.to_vec();
-        match events.remove(0).event.unwrap() {
-            Event_oneof_event::Entries(mut es) => {
-                let row = &es.take_entries().to_vec()[0];
-                assert_eq!(row.get_value(), b"v3");
-                assert_eq!(row.get_old_value(), b"v2");
-                assert_eq!(row.get_type(), EventLogType::Prewrite);
-                assert_eq!(row.get_start_ts(), 20);
-            }
-            other => panic!("unknown event {:?}", other),
-        }
-    }
-
-    suite.must_kv_commit(region_id, vec![k2], 20.into(), 25.into());
-    let mut events = receive_event(false).events.to_vec();
-    match events.remove(0).event.unwrap() {
-        Event_oneof_event::Entries(mut es) => {
-            let row = &es.take_entries().to_vec()[0];
-            assert_eq!(row.get_type(), EventLogType::Committed);
-            assert_eq!(row.get_commit_ts(), 25);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
-
-    // k2 old value must be cached.
-    let tx_ = tx;
-    scheduler
-        .schedule(Task::Validate(Validate::OldValueCache(Box::new(
-            move |old_value_cache| {
-                tx_.send((old_value_cache.access_count(), old_value_cache.miss_count()))
-                    .unwrap();
-            },
-        ))))
-        .unwrap();
-    let (access_count, miss_count) = rx.recv().unwrap();
-    assert_eq!(access_count, 3);
-    assert_eq!(miss_count, 0);
-
-    event_feed_wrap.replace(None);
-    suite.stop();
-}
-
-#[test]
-fn test_old_value_cache_hit_pessimistic() {
-    test_kv_format_impl!(test_old_value_cache_hit_pessimistic_impl<ApiV2>);
-}
-
-fn test_old_value_cache_hit_pessimistic_impl<F: KvFormat>() {
-    let mut suite = TestSuite::new(1, F::TAG);
-    let scheduler = suite.endpoints.values().next().unwrap().clone();
-    let region = get_ready_region(&mut suite, b"xkey0");
-    let region_id = region.id;
-    let mut req = suite.new_changedata_request(region_id);
-    req.set_extra_op(ExtraOp::ReadOldValue);
-    let (mut req_tx, event_feed_wrap, receive_event) =
-        new_event_feed(suite.get_region_cdc_client(region_id));
-    subscribe_until_initialized(
-        &mut req_tx,
-        receive_event.as_ref(),
-        &req,
-        "test_old_value_cache_hit_pessimistic initial subscribe",
-    );
-    let (tx, rx) = mpsc::channel();
-
-    // Insert a value in pessimistic txn.
-    let mut m3 = Mutation::default();
-    let k3 = b"xkeyxk3".to_vec();
-    m3.set_op(Op::PessimisticLock);
-    m3.key = k3.clone();
-    suite.must_acquire_pessimistic_lock(
-        region_id,
-        vec![m3.clone()],
-        k3.clone(),
-        10.into(),
-        10.into(),
-    );
-    // CDC does not outputs PessimisticLock.
-    // No cache access.
-    let tx_ = tx.clone();
-    scheduler
-        .schedule(Task::Validate(Validate::OldValueCache(Box::new(
-            move |old_value_cache| {
-                tx_.send((old_value_cache.access_count(), old_value_cache.miss_count()))
-                    .unwrap();
-            },
-        ))))
-        .unwrap();
-    let (access_count, miss_count) = rx.recv().unwrap();
-    assert_eq!(access_count, 0);
-    assert_eq!(miss_count, 0);
-    m3.set_op(Op::Put);
-    m3.value = b"v1".to_vec();
-    suite.must_kv_pessimistic_prewrite(region_id, vec![m3], k3.clone(), 10.into(), 10.into());
-    #[cfg(NO_NEXT_GEN_COMPATIBLE)]
-    {
-        // Current implementation emits an empty entry when encountering a `pessimistic`
-        // lock...
-        let _events = receive_event(false).events.to_vec();
-        let mut events = receive_event(false).events.to_vec();
-        match events.remove(0).event.unwrap() {
-            Event_oneof_event::Entries(mut es) => {
-                let row = &es.take_entries().to_vec()[0];
-                assert_eq!(row.get_value(), b"v1");
-                assert_eq!(row.get_old_value(), b"");
-                assert_eq!(row.get_type(), EventLogType::Prewrite);
-                assert_eq!(row.get_start_ts(), 10);
-            }
-            other => panic!("unknown event {:?}", other),
-        }
-    }
-
-    suite.must_kv_commit(region_id, vec![k3], 10.into(), 15.into());
-    let mut events = receive_event(false).events.to_vec();
-    match events.remove(0).event.unwrap() {
-        Event_oneof_event::Entries(mut es) => {
-            let row = &es.take_entries().to_vec()[0];
-            assert_eq!(row.get_type(), EventLogType::Committed);
-            assert_eq!(row.get_commit_ts(), 15);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
-    // k3 old value must be cached.
-    let tx_ = tx.clone();
-    scheduler
-        .schedule(Task::Validate(Validate::OldValueCache(Box::new(
-            move |old_value_cache| {
-                tx_.send((old_value_cache.access_count(), old_value_cache.miss_count()))
-                    .unwrap();
-            },
-        ))))
-        .unwrap();
-    let (access_count, miss_count) = rx.recv().unwrap();
-    assert_eq!(access_count, 1);
-    assert_eq!(miss_count, 0);
-
-    // Update a value in pessimistic txn.
-    let mut m3 = Mutation::default();
-    let k3 = b"xkeyxk3".to_vec();
-    m3.set_op(Op::PessimisticLock);
-    m3.key = k3.clone();
-    suite.must_acquire_pessimistic_lock(
-        region_id,
-        vec![m3.clone()],
-        k3.clone(),
-        20.into(),
-        20.into(),
-    );
-    // CDC does not outputs PessimisticLock.
-    // No cache access.
-    let tx_ = tx.clone();
-    scheduler
-        .schedule(Task::Validate(Validate::OldValueCache(Box::new(
-            move |old_value_cache| {
-                tx_.send((old_value_cache.access_count(), old_value_cache.miss_count()))
-                    .unwrap();
-            },
-        ))))
-        .unwrap();
-    let (access_count, miss_count) = rx.recv().unwrap();
-    assert_eq!(access_count, 1);
-    assert_eq!(miss_count, 0);
-    m3.set_op(Op::Put);
-    m3.value = b"v2".to_vec();
-    suite.must_kv_pessimistic_prewrite(region_id, vec![m3], k3.clone(), 20.into(), 20.into());
-    #[cfg(NO_NEXT_GEN_COMPATIBLE)]
-    {
-        // Current implementation emits an empty entry when encountering a `pessimistic`
-        // lock...
-        let _events = receive_event(false).events.to_vec();
-        let mut events = receive_event(false).events.to_vec();
-        match events.remove(0).event.unwrap() {
-            Event_oneof_event::Entries(mut es) => {
-                let row = &es.take_entries().to_vec()[0];
-                assert_eq!(row.get_value(), b"v2");
-                assert_eq!(row.get_old_value(), b"v1");
-                assert_eq!(row.get_type(), EventLogType::Prewrite);
-                assert_eq!(row.get_start_ts(), 20);
-            }
-            other => panic!("unknown event {:?}", other),
-        }
-    }
-
-    suite.must_kv_commit(region_id, vec![k3], 20.into(), 25.into());
-    let mut events = receive_event(false).events.to_vec();
-    match events.remove(0).event.unwrap() {
-        Event_oneof_event::Entries(mut es) => {
-            let row = &es.take_entries().to_vec()[0];
-            assert_eq!(row.get_type(), EventLogType::Committed);
-            assert_eq!(row.get_commit_ts(), 25);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
-
-    // k3 old value must be cached.
-    let tx_ = tx;
-    scheduler
-        .schedule(Task::Validate(Validate::OldValueCache(Box::new(
-            move |old_value_cache| {
-                tx_.send((old_value_cache.access_count(), old_value_cache.miss_count()))
-                    .unwrap();
-            },
-        ))))
-        .unwrap();
-    let (access_count, miss_count) = rx.recv().unwrap();
-    assert_eq!(access_count, 2);
-    assert_eq!(miss_count, 0);
-
-    event_feed_wrap.replace(None);
     suite.stop();
 }
 

@@ -1761,9 +1761,19 @@ impl BuildingWorker {
             | Error::PdError(_)
             | Error::HyperError(_)
             | Error::RegionsIntegrityError(_) => true,
+            Error::SecurityClientError(err) => Self::is_security_client_error_retryable(err),
             Error::MultiErrors(errs) => errs.iter().all(Self::is_ingest_error_retryable),
             _ => false,
         }
+    }
+
+    fn is_security_client_error_retryable(err: &security::HttpClientError) -> bool {
+        matches!(
+            err,
+            security::HttpClientError::Timeout(_)
+                | security::HttpClientError::Hyper(_)
+                | security::HttpClientError::HyperUtil(_)
+        )
     }
 
     fn ingest_group_to_range(
@@ -2377,5 +2387,18 @@ mod tests {
         let index_key2 = encode_index_seek_key(table_id, 4, b"");
         let index_prefix2 = range_split_prefix(&index_key2, 0, false);
         assert_ne!(index_prefix, index_prefix2);
+    }
+
+    #[test]
+    fn test_security_client_error_retryability() {
+        let timeout = Error::SecurityClientError(security::HttpClientError::Timeout(
+            "request timeout".to_owned(),
+        ));
+        assert!(BuildingWorker::is_ingest_error_retryable(&timeout));
+
+        let invalid_uri = Error::SecurityClientError(security::HttpClientError::InvalidUri(
+            "http://[::1".parse::<http::Uri>().unwrap_err(),
+        ));
+        assert!(!BuildingWorker::is_ingest_error_retryable(&invalid_uri));
     }
 }

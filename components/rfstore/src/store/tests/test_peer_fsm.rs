@@ -27,7 +27,7 @@ use kvproto::{
 };
 use protobuf::Message;
 use raft::StateRole::{Follower, Leader};
-use raft_proto::eraftpb::{Entry, EntryType};
+use raft_proto::eraftpb::{Entry, EntryType, MessageType};
 use raftstore::{coprocessor::ObserveHandle, store::fsm::ChangeObserver};
 use tikv_util::{
     codec::bytes::encode_bytes,
@@ -243,7 +243,7 @@ fn test_peer_fsm_create() {
         crate::store::worker::ReadRunner::new(
             engines.raft.clone(),
             RaftRouter::new(
-                tikv_util::mpsc::unbounded().0,
+                crate::raft_router_peer_channel(0).0,
                 tikv_util::mpsc::unbounded().0,
             ),
         ),
@@ -535,6 +535,70 @@ fn test_propose_raft_command() {
     }));
     handler.propose_raft_command(RaftCmdRequest::default(), TraceContext::default(), cb, None);
     // Mark shutdown to avoid panic on CmdEpochChecker drop.
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_encryption_pause_drops_append_without_appending() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+
+    fsm.peer.raft_group.raft.state = Leader;
+    let paused_index = fsm.peer.get_store().applied_index() + 1;
+    let apply_result = MsgApplyResult {
+        peer_id: fsm.peer.peer_id(),
+        results: VecDeque::default(),
+        apply_state: fsm.peer.get_store().apply_state(),
+        metrics: ApplyMetrics::default(),
+        bucket_stat: None,
+        encryption_paused_index: Some(paused_index),
+    };
+    fsm.peer.post_apply(&mut raft_ctx, &apply_result);
+
+    assert_eq!(fsm.peer.get_role(), Leader);
+    assert_eq!(fsm.peer.encryption_paused_index, Some(paused_index));
+
+    let last_index = fsm.peer.get_store().last_index();
+    let last_term = fsm.peer.get_store().last_term();
+    let commit_index = fsm.peer.get_store().commit_index();
+    fsm.peer.raft_group.raft.msgs.clear();
+
+    let mut entry = Entry::default();
+    entry.set_index(last_index + 1);
+    entry.set_term(fsm.peer.term());
+
+    let mut append = raft_proto::eraftpb::Message::default();
+    append.set_msg_type(MessageType::MsgAppend);
+    append.set_from(2);
+    append.set_to(fsm.peer.peer_id());
+    append.set_term(fsm.peer.term());
+    append.set_index(last_index);
+    append.set_log_term(last_term);
+    append.set_commit(commit_index);
+    append.mut_entries().push(entry);
+
+    let mut empty_append = append.clone();
+    empty_append.clear_entries();
+
+    fsm.peer.step(&mut raft_ctx, append).unwrap();
+
+    assert_eq!(fsm.peer.get_store().last_index(), last_index);
+    assert!(fsm.peer.raft_group.raft.msgs.is_empty());
+
+    fsm.peer.step(&mut raft_ctx, empty_append).unwrap();
+
+    assert_eq!(fsm.peer.get_store().last_index(), last_index);
+    assert!(fsm.peer.raft_group.raft.msgs.is_empty());
+    assert_eq!(
+        raft_ctx
+            .raft_metrics
+            .message_dropped
+            .encryption_apply_paused
+            .get(),
+        2
+    );
+
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
 }
@@ -1071,6 +1135,7 @@ fn test_serialize_encryption_meta_proposals() {
         apply_state,
         metrics: Default::default(),
         bucket_stat: None,
+        encryption_paused_index: None,
     };
     fsm.peer.post_apply(&mut raft_ctx, &apply_result);
     assert!(fsm.peer.pending_encryption_meta_change.is_none());
@@ -2105,7 +2170,7 @@ fn test_retry_pending_prepare_merge_routes_through_store_fsm() {
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
     // Intercept StoreMsg sent by `Peer::post_apply`.
-    let (peer_sender, _peer_rx) = tikv_util::mpsc::unbounded();
+    let (peer_sender, _peer_rx) = crate::raft_router_peer_channel(0);
     let (store_sender, store_rx) = tikv_util::mpsc::unbounded();
     raft_ctx.global.router = RaftRouter::new(peer_sender, store_sender);
 
@@ -2137,6 +2202,7 @@ fn test_retry_pending_prepare_merge_routes_through_store_fsm() {
         apply_state: RaftApplyState::new(applied_index, fsm.peer.get_store().applied_index_term()),
         metrics: ApplyMetrics::default(),
         bucket_stat: None,
+        encryption_paused_index: None,
     };
     fsm.peer.post_apply(&mut raft_ctx, &apply_result);
 
@@ -2252,7 +2318,7 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
         None,
     )
     .unwrap();
-    fsm.peer.encryption_key = Some(key1.clone());
+    fsm.peer.encryption_state = cloud_encryption::EncryptionState::Ready(key1.clone());
 
     // Before preprocess, key manager only knows meta1, so switching to meta2's
     // header should fail.
@@ -2284,12 +2350,7 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
     }
 
     assert_eq!(
-        fsm.peer
-            .encryption_key
-            .as_ref()
-            .unwrap()
-            .get_key_id()
-            .unwrap(),
+        fsm.peer.encryption_state.data_key_id().unwrap(),
         meta2.get_current().get_data_key_id()
     );
     key1.switch_if_header_mismatch(header2).unwrap();
@@ -2337,7 +2398,7 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
         None,
     )
     .unwrap();
-    fsm.peer.encryption_key = Some(key1.clone());
+    fsm.peer.encryption_state = cloud_encryption::EncryptionState::Ready(key1.clone());
 
     let region_id = fsm.peer.region().get_id();
     let ver = fsm.peer.get_store().shard_meta.as_ref().unwrap().ver;
@@ -2366,12 +2427,7 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
     }
 
     assert_eq!(
-        fsm.peer
-            .encryption_key
-            .as_ref()
-            .unwrap()
-            .get_key_id()
-            .unwrap(),
+        fsm.peer.encryption_state.data_key_id().unwrap(),
         key1.get_key_id().unwrap()
     );
     assert!(

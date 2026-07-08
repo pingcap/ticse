@@ -13,12 +13,14 @@ use std::{
 };
 
 use causal_ts::{CausalTsProvider, CausalTsProviderImpl};
+use cloud_encryption::EncryptionKey;
 use collections::{HashMap, HashMapEntry, HashSet};
 use concurrency_manager::ConcurrencyManager;
 use crossbeam::atomic::AtomicCell;
 use fail::fail_point;
 use futures::compat::Future01CompatExt;
 use grpcio::Environment;
+use kvengine::txn_chunk_manager::TxnChunkManager;
 use kvproto::{
     cdcpb::{
         ChangeDataRequest, ClusterIdMismatch as ErrorClusterIdMismatch,
@@ -167,6 +169,16 @@ pub enum Validate {
     UnresolvedRegion(Box<dyn FnOnce(usize) + Send>),
 }
 
+/// Context required to expand ordered txn-file CDC records outside raft apply.
+#[derive(Clone)]
+pub struct TxnFileLoaderContext {
+    pub region_id: u64,
+    pub region_version: u64,
+    pub keyspace_id: u32,
+    pub txn_chunk_manager: TxnChunkManager,
+    pub encryption_key: Option<EncryptionKey>,
+}
+
 pub enum Task {
     Register {
         request: ChangeDataRequest,
@@ -179,6 +191,7 @@ pub enum Task {
     MultiBatch {
         multi: Vec<CmdBatch>,
         old_value_cb: OldValueCallback,
+        txn_file_loader: Option<TxnFileLoaderContext>,
     },
     MinTs {
         regions: Vec<u64>,
@@ -909,7 +922,12 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             "region_id" => region_id, "request_id" => ?request_id, "conn_id" => ?conn.get_id());
     }
 
-    pub fn on_multi_batch(&mut self, multi: Vec<CmdBatch>, old_value_cb: OldValueCallback) {
+    pub fn on_multi_batch(
+        &mut self,
+        multi: Vec<CmdBatch>,
+        old_value_cb: OldValueCallback,
+        txn_file_loader: Option<TxnFileLoaderContext>,
+    ) {
         fail_point!("cdc_before_handle_multi_batch", |_| {});
         let size = multi.iter().map(|b| b.size()).sum();
         self.sink_memory_quota.free(size);
@@ -925,6 +943,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                 if let Err(e) = delegate.on_batch(
                     batch,
                     &old_value_cb,
+                    txn_file_loader.as_ref(),
                     &mut self.old_value_cache,
                     &mut statistics,
                 ) {
@@ -1134,7 +1153,8 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> Runnable for Endpoint<T,
             Task::MultiBatch {
                 multi,
                 old_value_cb,
-            } => self.on_multi_batch(multi, old_value_cb),
+                txn_file_loader,
+            } => self.on_multi_batch(multi, old_value_cb, txn_file_loader),
             Task::OpenConn { conn } => self.on_open_conn(conn),
             Task::RegisterMinTsEvent {
                 leader_resolver,
@@ -1283,8 +1303,8 @@ pub mod tests {
     use raftstore::store::fsm::ChangeObserver;
     use rfstore::{
         errors::{Error as RfStoreError, Result as RaftStoreResult},
-        router::{CdcRaftRouter, RaftRouter},
-        store::{PeerMsg, ReadDelegate, StoreMeta, StoreMsg},
+        router::{CdcRaftRouter, RaftRouter, RaftRouterReceiver},
+        store::{ReadDelegate, StoreMeta, StoreMsg},
     };
     use test_pd_client::TestPdClient;
     use tikv::server::DEFAULT_CLUSTER_ID;
@@ -1360,7 +1380,7 @@ pub mod tests {
         endpoint: Endpoint<MockCdcRaftRouter, StoreMeta>,
         cdc_handle: MockCdcRaftRouter,
         task_rx: ReceiverWrapper<Task>,
-        raft_rx: tikv_util::mpsc::Receiver<(u64, Box<PeerMsg>)>,
+        raft_rx: RaftRouterReceiver,
         #[allow(dead_code)]
         store_rx: tikv_util::mpsc::Receiver<StoreMsg>,
         leader_resolver: Option<LeadershipResolver>,
@@ -1409,7 +1429,7 @@ pub mod tests {
         causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
     ) -> TestEndpointSuite {
         let (task_sched, task_rx) = dummy_scheduler();
-        let (raft_tx, raft_rx) = tikv_util::mpsc::unbounded();
+        let (raft_tx, raft_rx) = rfstore::raft_router_peer_channel(0);
         let (store_tx, store_rx) = tikv_util::mpsc::unbounded();
         let raft_router = RaftRouter::new(raft_tx, store_tx);
         let cdc_handle = MockCdcRaftRouter::new(raft_router.clone());

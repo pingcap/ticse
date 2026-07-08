@@ -36,7 +36,10 @@ use test_cloud_server::{
     try_wait_async,
 };
 use test_pd_client::PdWrapper;
-use tikv::{config::TikvConfig, server::config::GrpcCompressionType};
+use tikv::{
+    config::TikvConfig, server::config::GrpcCompressionType,
+    storage::TXN_FILE_LOCK_REJECT_IN_NORMAL_PATH_COUNTER,
+};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
@@ -81,7 +84,7 @@ const PD_PORT_DEFAULT: u16 = 2379;
 const PD_HEALTHY_TIMEOUT: Duration = Duration::from_secs(30);
 const PD_TSO_SVC_COUNT: usize = 2;
 
-const TIDB_BIN_ENV_KEY: &str = "TIDB_BIN";
+pub(crate) const TIDB_BIN_ENV_KEY: &str = "TIDB_BIN";
 const TIDB_NEXT_GEN_BIN_ENV_KEY: &str = "TIDB_NEXT_GEN_BIN";
 const TIDB_PORT_ENV_KEY: &str = "TIDB_PORT";
 const TIDB_PORT_DEFAULT: u16 = 4000;
@@ -115,6 +118,7 @@ pub(crate) const UNIQUE_WORKLOAD_KEYSPACE: u32 = 1; // Keyspace starts from 1.
 pub(crate) const COLUMNAR_WORKLOAD_SWITCH_ENV_KEY: &str = "COLUMNAR_WORKLOAD";
 pub(crate) const COLUMNAR_WORKLOAD_KEYSPACE: u32 = 1;
 pub(crate) const ENABLE_TIFLASH_WRITE_NODE_ENV_KEY: &str = "ENABLE_TIFLASH_WRITE_NODE";
+pub(crate) const ENABLE_COLUMNAR_VECTOR_WORKLOAD_ENV_KEY: &str = "ENABLE_COLUMNAR_VECTOR_WORKLOAD";
 pub(crate) const ENABLE_COLUMNAR_FULLTEXT_WORKLOAD_ENV_KEY: &str =
     "ENABLE_COLUMNAR_FULLTEXT_WORKLOAD";
 
@@ -154,7 +158,7 @@ fn test_random_with_tidb() {
     // Prepare.
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("oss_");
     let security_conf = new_security_config();
-    let tc = prepare_tidb_cluster(&security_conf, &switches);
+    let tc = prepare_tidb_cluster(&security_conf, &switches, INITIAL_KEYSPACE_COUNT);
     let mut cluster = prepare_cluster(
         &dfs_config,
         &security_conf,
@@ -168,7 +172,14 @@ fn test_random_with_tidb() {
     let keyspace_manager = cluster.keyspace_manager().clone();
 
     let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
-    start_components(&tc, tikv_worker_addr, &switches, &dfs_config, &runtime);
+    start_components(
+        &tc,
+        tikv_worker_addr,
+        &switches,
+        &dfs_config,
+        &runtime,
+        INITIAL_KEYSPACE_COUNT,
+    );
     prepare_workloads(&tc, &keyspace_manager, &switches, &runtime);
     let tables = block_on(collect_tables(&tc, &keyspace_manager, &switches));
     let running = Running::new_start();
@@ -233,6 +244,7 @@ fn test_random_with_tidb() {
 pub(crate) fn prepare_tidb_cluster(
     security_config: &SecurityConfig,
     switches: &Switches,
+    initial_keyspace_count: usize,
 ) -> TidbCluster {
     let pd_bin = std::env::var(PD_BIN_ENV_KEY).expect("env PD_BIN is not set");
     let pd_port_base = std::env::var(PD_PORT_ENV_KEY)
@@ -282,7 +294,7 @@ pub(crate) fn prepare_tidb_cluster(
         tidb_port_base,
         tidb_status_port_base,
         tiflash_bin.map(PathBuf::from),
-        INITIAL_KEYSPACE_COUNT as u16,
+        initial_keyspace_count as u16,
         security_config,
         switches.tidb_next_gen,
     );
@@ -402,6 +414,7 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(500);
         conf.raft_store.local_file_gc_timeout = ReadableDuration::secs(60);
         conf.raft_store.local_file_gc_tick_interval = ReadableDuration::secs(10);
+        conf.raft_store.notify_capacity = 4096; // Small capacity to trigger more eviction.
 
         conf.rocksdb.writecf.block_size = ReadableSize::kb(2);
         conf.rocksdb.writecf.target_file_size_base = KV_TARGET_FILE_SIZE;
@@ -463,6 +476,8 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.storage.check_backup_ts = switches.txn_check_backup_ts;
         conf.gc.enable_safe_point_v2 = true;
 
+        conf.cdc.enable = switches.enable_tikv_cdc;
+
         if switches.remote_cop_min_block_size > 0 {
             let tikv_worker_idx = *tikv_worker_nodes.choose(&mut rng).unwrap();
             let cop_worker_url = tikv_worker_cop_url(tikv_worker_idx);
@@ -498,6 +513,7 @@ pub(crate) fn start_components(
     switches: &Switches,
     dfs_config: &DFSConfig,
     runtime: &Runtime,
+    initial_keyspace_count: usize,
 ) {
     let mut tasks = vec![];
 
@@ -508,7 +524,7 @@ pub(crate) fn start_components(
         let gc_lifetime = switches.tidb_gc_lifetime.clone();
         runtime.spawn(async move {
             tc.start_tidb(
-                INITIAL_KEYSPACE_COUNT as u16,
+                initial_keyspace_count as u16,
                 TIDB_HEALTHY_TIMEOUT,
                 TIDB_LOG_LEVEL,
                 StartTidbOptions {
@@ -594,6 +610,7 @@ pub(crate) fn prepare_workloads(
             keyspace_manager.clone(),
             COLUMNAR_WORKLOAD_KEYSPACE,
             switches.vector_common_handle,
+            switches.enable_columnar_vector_workload,
             switches.enable_columnar_fulltext_workload,
         )));
     }
@@ -602,7 +619,7 @@ pub(crate) fn prepare_workloads(
         .unwrap();
 }
 
-async fn prepare_tidb_variables(
+pub(crate) async fn prepare_tidb_variables(
     tc: &TidbCluster,
     keyspace_manager: &KeyspaceManager,
     switches: &Switches,
@@ -624,7 +641,9 @@ async fn prepare_tidb_variables(
         for &(var, value) in &variables {
             let sql = format!("SET GLOBAL {} = {}", var, value as i64);
             info!("{}: TiDB var: {}", keyspace_id, sql);
-            conn.execute(sql.as_str()).await.unwrap();
+            conn.execute(crate::sql_util::audited_sql(&sql))
+                .await
+                .unwrap();
         }
         conn.detach(); // Drop the connection, as we set global variables only.
     }
@@ -634,7 +653,10 @@ async fn prepare_tidb_variables(
         let pool = connect_tidb(tc, keyspace_manager, keyspace_id).await;
         for &(var, expect) in &variables {
             let sql = format!("SELECT @@{var}");
-            let row = pool.fetch_one(sql.as_str()).await.unwrap();
+            let row = pool
+                .fetch_one(crate::sql_util::audited_sql(&sql))
+                .await
+                .unwrap();
             let val: i64 = row.get(0);
             info!("{}: TiDB var: {} = {}", keyspace_id, var, val);
             assert_eq!(val, expect as i64, "{} {} {}", sql, val, expect);
@@ -886,7 +908,16 @@ pub(crate) async fn verify_cluster(
     if switches.ia_table_ratio > 0.0 {
         check_storage_class(cluster, tables, Duration::from_secs(240));
     }
-    assert_eq!(ENGINE_IA_SYNC_READ_COUNTER.get(), 0);
+    assert_eq!(
+        ENGINE_IA_SYNC_READ_COUNTER.get(),
+        0,
+        "unexpected IA sync reads"
+    );
+    assert_eq!(
+        TXN_FILE_LOCK_REJECT_IN_NORMAL_PATH_COUNTER.get(),
+        0,
+        "unexpected txn-file lock rejects on normal path"
+    );
 
     // Check statistics.
     // Check after verify data, to ensure that PD heartbeat have updated region
@@ -979,12 +1010,12 @@ async fn connect_tidb_impl(
     tidb_opts: ConnectTidbOptions,
 ) -> sqlx::MySqlPool {
     let params = get_tidb_conn_params(tc, keyspace_manager, keyspace_id);
-    let mut opts = sqlx::mysql::MySqlConnectOptions::new()
+    let opts = sqlx::mysql::MySqlConnectOptions::new()
         .host(&params.host)
         .port(params.port)
         .username(&params.user)
-        .database("test");
-    opts.log_statements(tidb_opts.statements_log_level)
+        .database("test")
+        .log_statements(tidb_opts.statements_log_level)
         .log_slow_statements(log::LevelFilter::Warn, Duration::from_secs(30));
     sqlx::mysql::MySqlPoolOptions::new()
         .max_connections(100)
@@ -1043,7 +1074,7 @@ where
 {
     let query = "SELECT TIDB_TABLE_ID, TIDB_STORAGE_CLASS FROM INFORMATION_SCHEMA.TABLES \
                        WHERE TABLE_SCHEMA = ? and TABLE_NAME = ? LIMIT 1";
-    let row = sqlx::query(query)
+    let row = crate::sql_util::query(query)
         .bind(db)
         .bind(table)
         .fetch_one(executor)
@@ -1111,11 +1142,16 @@ pub(crate) struct Switches {
     pub enable_columnar_normal_workload: bool,
     pub enable_columnar_dynamic_workload: bool,
     pub enable_columnar_partition_workload: bool,
+    pub enable_columnar_vector_workload: bool,
     pub enable_columnar_fulltext_workload: bool,
     pub enable_blob: bool,
+    pub enable_tikv_cdc: bool,
+
     pub rep_log_level: String, // Log level of "rep-" components: "info", "debug".
     pub rep_resolve_locks_fp_ratio: f64,
     pub rep_lazy_load_shards: bool,
+    pub rep_cdc_newarch: bool,
+    pub cdc_keyspace_count: usize,
 }
 
 impl Switches {
@@ -1150,14 +1186,20 @@ impl Switches {
         let enable_columnar_normal_workload = env_switch("ENABLE_COLUMNAR_NORMAL_WORKLOAD");
         let enable_columnar_dynamic_workload = env_switch("ENABLE_COLUMNAR_DYNAMIC_WORKLOAD");
         let enable_columnar_partition_workload = env_switch("ENABLE_COLUMNAR_PARTITION_WORKLOAD");
+        let enable_columnar_vector_workload = env_switch(ENABLE_COLUMNAR_VECTOR_WORKLOAD_ENV_KEY);
         let enable_columnar_fulltext_workload =
             env_switch(ENABLE_COLUMNAR_FULLTEXT_WORKLOAD_ENV_KEY);
         let enable_blob = env_switch_opt("ENABLE_BLOB", 1);
+        let enable_tikv_cdc = false;
+
         let rep_log_level = env_param("REP_LOG_LEVEL", "info".to_string());
         let rep_resolve_locks_fp_ratio =
             env_param("REP_RESOLVE_LOCKS_FP_RATIO", 0.05f64).clamp(0.0, 1.0);
         let rep_lazy_load_shards =
             rng.gen_bool(env_param("REP_LAZY_LOAD_SHARDS_RATIO", 0.5f64).clamp(0.0, 1.0));
+        let rep_cdc_newarch = env_switch_opt("REP_CDC_NEWARCH", 0);
+        let cdc_keyspace_count = env_param("CDC_KEYSPACE_COUNT", 2);
+
         Self {
             for_serverless,
             remote_cop_min_block_size,
@@ -1183,11 +1225,15 @@ impl Switches {
             enable_columnar_normal_workload,
             enable_columnar_dynamic_workload,
             enable_columnar_partition_workload,
+            enable_columnar_vector_workload,
             enable_columnar_fulltext_workload,
             enable_blob,
+            enable_tikv_cdc,
             rep_log_level,
             rep_resolve_locks_fp_ratio,
             rep_lazy_load_shards,
+            rep_cdc_newarch,
+            cdc_keyspace_count,
         }
     }
 }

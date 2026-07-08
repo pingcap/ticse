@@ -452,6 +452,29 @@ Why this matters:
 - Read amplification and scan workloads can stall if not isolated.
 - The read pool improves tail latency under load.
 
+Keyspace fairness and admission:
+- Keyspace fairness is a Yatp read-pool feature. Do not enable it with the Tokio
+  read pool unless that runtime grows an equivalent custom queue and accounting
+  path.
+- The implementation entry point is `components/tikv_util/src/yatp_pool/mod.rs`.
+  `YatpPoolBuilder::build_keyspace_fair_pool` installs a custom Yatp queue,
+  `YatpKeyspaceFairQueue` routes tasks by keyspace, and
+  `MultiLevelInnerQueue` preserves Yatp-style multilevel priority inside one
+  selected keyspace.
+- `YatpKeyspaceFairQueue` wraps `tikv_util::fairness::MultiGroupFairQueue`.
+  Virtual time is measured in microseconds and is charged by the read-pool
+  execution path, not by queue pop itself.
+- The shared fairness utilities in `tikv_util::fairness` provide bounded
+  scheduler consistency, not strict linearizability. `len()` is a progress hint:
+  after a `push` returns, or after the producer notifies using that return as the
+  boundary, later pops should not report empty while that task remains
+  unpopped. A `pop` racing with an in-progress `push` is allowed to see no ready
+  task.
+- `FairRegistry` and `MultiGroupFairQueue` are designed for a small or moderate
+  number of mostly stable groups, such as active keyspaces. Group creation and
+  cleanup take the registry write lock and should remain rare; per-task or
+  high-churn group keys are a poor fit.
+
 ### 8.3 Remote coprocessor execution
 
 cloud_worker can execute coprocessor requests remotely.
@@ -843,6 +866,9 @@ kvengine invariants:
 - ChangeSets must be applied in strict sequence order.
 - meta_seq must not move backward or skip ahead of change sets.
 - SnapVersion for memtables must be monotonically increasing per shard.
+- `txn_types::Key::from_raw` must receive outer/raw keys. Do not pass
+  `kvengine::table::InnerKey`, `OwnedInnerKey`, or inner-key iterator bytes to
+  it unless the correct outer key has first been reconstructed.
 
 merged_engine invariants:
 - Store progress must be monotonic across epochs and offsets.
@@ -852,6 +878,11 @@ merged_engine invariants:
 CDC invariants:
 - resolved-ts must not advance past synced regions.
 - Event feed initialization must flush apply observer before scans.
+- CDC event rows and CDC lock accounting must use TiKV raw outer keys; in API
+  v2, those keys include the keyspace prefix. Observed ranges, downstream
+  filtering, and `Delegate.lock_tracker` must not use stripped
+  `kvengine::table::InnerKey` bytes unless they have first been reconstructed
+  back into the correct outer key.
 
 ## 16. Failure modes and recovery playbook
 
@@ -896,6 +927,8 @@ Key rfengine signals:
 Key rfstore signals:
 - Apply worker queue size indicates apply lag.
 - Raft ready batching and persistence timing indicate IO pressure.
+- `tikv_rfstore_router_raft_message_dropped_total{type=full}` indicates pressure in the
+  main router -> raft worker queue when raft-message backlog is being bounded.
 
 Key kvengine signals:
 - Flush and compaction queue sizes indicate background IO backpressure.
@@ -930,6 +963,19 @@ Specific cautions:
   rollback /
   check-txn-status / resolve-lock / resolve-lock-lite cleanup paths
   unblocked for existing txn-file locks.
+- Non-prewrite txn-file commands compare the build-time optional txn-file
+  snapshot with the process-time snapshot before emitting `WriteData.txn_file`.
+  When present, the command snapshot starts from live txn-file lock metadata:
+  `lock_val_prefix` is set and `user_meta` stays empty so the snapshot is still
+  classified as locked. Finalizing paths such as commit, rollback, and expired
+  check-txn-status convert that same snapshot into committed or rolled-back
+  metadata by setting `user_meta` and clearing `lock_val_prefix`; prewrite,
+  heartbeat, min-commit-ts pushes, missing-lock, and no-op paths must not be
+  treated as always-finalizing. Missing build-time
+  locks must stay explicit; do not reintroduce synthetic whole-region
+  `TxnFileRef` metadata. The missing-lock scheduler latch marker is only for
+  txn-file command ordering and must never be persisted or used as lock coverage
+  for normal per-key commands.
 - rfstore now schedules txn-file active resolve only from the leader
   maintenance tick, using preprocessed `ShardMeta` and the preprocessed region
   start key as synthetic routing metadata; split rejection paths must stay
