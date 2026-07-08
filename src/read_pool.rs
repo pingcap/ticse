@@ -59,8 +59,6 @@ const RUNNING_TASKS_PER_THREAD_THRESHOLD: i64 = 3;
 const TOKIO_REPORTER_TICK_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 const FAIR_GLOBAL_CPU_TOKEN_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 const FAIR_GLOBAL_CPU_TOKEN_MAX_RETRY_INTERVAL: Duration = Duration::from_millis(100);
-const FAIR_GLOBAL_CPU_TOKEN_WARN_INTERVAL_SECS: u64 = 5;
-static LAST_FAIR_GLOBAL_CPU_TOKEN_WAIT_WARN_TIME_SECS: AtomicU64 = AtomicU64::new(0);
 
 pub enum ReadPool {
     FuturePools {
@@ -188,14 +186,17 @@ impl FairGlobalCpuAdmissionController {
 }
 
 impl FairQueueAdmissionController for FairGlobalCpuAdmissionController {
-    fn precheck(&self, keyspace_id: u32) -> FairQueueAdmissionResult {
+    fn precheck(&self, _keyspace_id: u32) -> FairQueueAdmissionResult {
         if !self.is_enabled() {
             return FairQueueAdmissionResult::Bypassed;
         }
         if self.read_limiter.has_positive_fair_global_cpu_poll_tokens() {
             return FairQueueAdmissionResult::Ready;
         }
-        maybe_log_fair_global_cpu_wait(keyspace_id);
+        // TODO(#5480): add fair-gate observability before enabling this path in
+        // production. The fair path should expose admit/pending counters and a
+        // per-keyspace token-wait histogram instead of logging expected global
+        // bucket waits.
         let max_retry_interval = self
             .read_limiter
             .cpu_throttle_refill_interval()
@@ -246,24 +247,6 @@ impl Drop for FairGlobalCpuAdmission {
     fn drop(&mut self) {
         self.controller.unregister(self.admission_id);
     }
-}
-
-fn maybe_log_fair_global_cpu_wait(keyspace_id: u32) {
-    let now_secs = Instant::now_coarse().second().max(0) as u64;
-    let last = LAST_FAIR_GLOBAL_CPU_TOKEN_WAIT_WARN_TIME_SECS.load(Ordering::Relaxed);
-    if now_secs.saturating_sub(last) < FAIR_GLOBAL_CPU_TOKEN_WARN_INTERVAL_SECS {
-        return;
-    }
-    if LAST_FAIR_GLOBAL_CPU_TOKEN_WAIT_WARN_TIME_SECS
-        .compare_exchange(last, now_secs, Ordering::Relaxed, Ordering::Relaxed)
-        .is_err()
-    {
-        return;
-    }
-    warn!(
-        "[CPU throttle] Waiting for fair read-pool global CPU token";
-        "keyspace_id" => keyspace_id,
-    );
 }
 
 #[pin_project(PinnedDrop)]
