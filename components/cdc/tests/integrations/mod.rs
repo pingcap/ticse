@@ -7,6 +7,7 @@
 
 mod test_cdc;
 mod test_flow_control;
+mod test_txn_file;
 
 #[path = "../mod.rs"]
 mod testsuite;
