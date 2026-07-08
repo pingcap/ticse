@@ -1835,17 +1835,6 @@ fn parse_fulltext_indexes(
                     index_def.set_max_gram(metadata.max_gram);
                     index_def.set_granularity(metadata.granularity.clone());
                     index_def.set_case_insensitive(metadata.case_insensitive);
-                    info!(
-                        "parsed fulltext ngram index metadata";
-                        "index_id" => idx_info.id,
-                        "index_name" => %idx_info.idx_name.o,
-                        "col_id" => col_id,
-                        "parser_type" => %fts_info.parser_type,
-                        "min_gram" => metadata.min_gram,
-                        "max_gram" => metadata.max_gram,
-                        "granularity" => %metadata.granularity,
-                        "case_insensitive" => metadata.case_insensitive,
-                    );
                 }
                 idxes.push(index_def);
             }
@@ -1887,11 +1876,18 @@ fn normalize_fulltext_metadata(
         return Ok(None);
     }
 
-    let (min_gram, max_gram) = match (min_gram, max_gram) {
-        (Some(min_gram), Some(max_gram)) => (min_gram, max_gram),
+    let (min_gram, max_gram, granularity, case_insensitive) = match (
+        min_gram,
+        max_gram,
+        granularity,
+        case_insensitive,
+    ) {
+        (Some(min_gram), Some(max_gram), Some(granularity), Some(case_insensitive)) => {
+            (min_gram, max_gram, granularity, case_insensitive)
+        }
         _ => {
             return Err(SchemaError(format!(
-                "{index_desc} must set both min_gram and max_gram: min_gram={min_gram:?}, max_gram={max_gram:?}"
+                "{index_desc} must set min_gram, max_gram, granularity and case_insensitive: min_gram={min_gram:?}, max_gram={max_gram:?}, granularity={granularity:?}, case_insensitive={case_insensitive:?}"
             )));
         }
     };
@@ -1912,21 +1908,15 @@ fn normalize_fulltext_metadata(
         )));
     }
 
-    let granularity = match granularity {
-        None => FULLTEXT_NGRAM_GRANULARITY_WORD.to_string(),
-        Some(value) if value.eq_ignore_ascii_case(FULLTEXT_NGRAM_GRANULARITY_WORD) => {
-            FULLTEXT_NGRAM_GRANULARITY_WORD.to_string()
-        }
-        Some(value) if value.eq_ignore_ascii_case(FULLTEXT_NGRAM_GRANULARITY_CHAR) => {
-            FULLTEXT_NGRAM_GRANULARITY_CHAR.to_string()
-        }
-        Some(value) => {
-            return Err(SchemaError(format!(
-                "{index_desc} has invalid granularity={value}; granularity must be WORD or CHAR"
-            )));
-        }
+    let granularity = if granularity.eq_ignore_ascii_case(FULLTEXT_NGRAM_GRANULARITY_WORD) {
+        FULLTEXT_NGRAM_GRANULARITY_WORD.to_string()
+    } else if granularity.eq_ignore_ascii_case(FULLTEXT_NGRAM_GRANULARITY_CHAR) {
+        FULLTEXT_NGRAM_GRANULARITY_CHAR.to_string()
+    } else {
+        return Err(SchemaError(format!(
+            "{index_desc} has invalid granularity={granularity}; granularity must be WORD or CHAR"
+        )));
     };
-    let case_insensitive = case_insensitive.unwrap_or(true);
 
     Ok(Some(FullTextNgramMetadata {
         min_gram,
