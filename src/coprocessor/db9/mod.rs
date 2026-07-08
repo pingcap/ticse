@@ -7,7 +7,6 @@ use std::{
     convert::{TryFrom, TryInto},
     io::Cursor,
     str::FromStr,
-    sync::Arc,
     time::Instant,
 };
 
@@ -36,10 +35,6 @@ use tidb_query_common::{
     util::convert_to_prefix_next,
 };
 use tikv_alloc::trace::MemoryTraceGuard;
-use tikv_util::{
-    metrics::{NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC, ThrottleType},
-    quota_limiter::QuotaLimiter,
-};
 use txn_types::Key;
 
 mod functions;
@@ -1675,7 +1670,6 @@ where
     max_resp_size: u64,
     extra_storage_accessor: Option<A>,
     scan_limiter: Option<ScanLimiterRef>,
-    quota_limiter: Arc<QuotaLimiter>,
     scanner_snap: Option<S>,
     row_fetch_snap: Option<S>,
     req_ctx: ReqContext,
@@ -1695,14 +1689,12 @@ where
         max_resp_size: u64,
         extra_storage_accessor: Option<A>,
         scan_limiter: Option<ScanLimiterRef>,
-        quota_limiter: Arc<QuotaLimiter>,
     ) -> Result<Self> {
         Ok(Self {
             scan_prefix: expected_scan_prefix(&req)?,
             max_resp_size,
             extra_storage_accessor,
             scan_limiter,
-            quota_limiter,
             req,
             scanner_snap: Some(snap.clone()),
             row_fetch_snap: Some(snap),
@@ -5265,18 +5257,7 @@ where
 {
     async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
         let begin = Instant::now();
-        let mut sample = self.quota_limiter.new_sample(true);
-        let (cpu_time, result) = sample.observe_cpu_async(self.handle_request_inner()).await;
-        sample.add_cpu_time(cpu_time);
-        if self.exec_stats.read_bytes > 0 {
-            sample.add_read_bytes(self.exec_stats.read_bytes);
-        }
-        let quota_delay = self.quota_limiter.consume_sample(sample, true).await;
-        if !quota_delay.is_zero() {
-            NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
-                .get(ThrottleType::dag)
-                .inc_by(quota_delay.as_micros() as u64);
-        }
+        let result = self.handle_request_inner().await;
         self.exec_stats.process_nanos = begin.elapsed().as_nanos().min(u64::MAX as u128) as u64;
 
         result

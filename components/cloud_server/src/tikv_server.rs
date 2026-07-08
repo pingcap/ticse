@@ -106,7 +106,6 @@ use tikv_util::{
     get_panic_region_count,
     memory::MemoryQuota,
     mpsc,
-    quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
     sys::{
         SysQuota, register_memory_usage_high_water,
         thread::{GRPC_SERVER_THREAD, StdThreadBuildWrapper, ThreadBuildWrapper},
@@ -189,7 +188,6 @@ pub struct TikvServer {
     // is Some when config.cdc.enable.
     check_leader_worker: Option<Worker>,
     background_worker: Worker,
-    quota_limiter: Arc<QuotaLimiter>,
     io_rate_limiter: Arc<IoRateLimiter>,
     overload_protector: OverloadProtector,
     flow_controller: Arc<FlowController>,
@@ -407,18 +405,6 @@ impl TikvServer {
             config.storage.check_backup_ts,
         );
 
-        // use different quota for front-end and back-end requests
-        let quota_limiter = Arc::new(QuotaLimiter::new(
-            config.quota.foreground_cpu_time,
-            config.quota.foreground_write_bandwidth,
-            config.quota.foreground_read_bandwidth,
-            config.quota.background_cpu_time,
-            config.quota.background_write_bandwidth,
-            config.quota.background_read_bandwidth,
-            config.quota.max_delay_duration,
-            config.quota.enable_auto_tune,
-        ));
-
         let mut causal_ts_provider = None;
         // Currently, casual ts is only used in cdc.
         if config.cdc.enable && config.storage.api_version() == ApiVersion::V2 {
@@ -516,7 +502,6 @@ impl TikvServer {
             env,
             check_leader_worker,
             background_worker,
-            quota_limiter,
             io_rate_limiter,
             overload_protector,
             flow_controller: Arc::new(flow_controller),
@@ -763,12 +748,6 @@ impl TikvServer {
 
         let cfg_controller = self.cfg_controller.as_mut().unwrap();
 
-        cfg_controller.register(
-            tikv::config::Module::Quota,
-            Box::new(QuotaLimitConfigManager::new(Arc::clone(
-                &self.quota_limiter,
-            ))),
-        );
         cfg_controller.register(tikv::config::Module::Log, Box::new(LogConfigManager));
         cfg_controller.register(tikv::config::Module::Memory, Box::new(MemoryConfigManager));
 
@@ -981,7 +960,6 @@ impl TikvServer {
             self.flow_controller.clone(),
             reporter,
             resource_tag_factory.clone(),
-            Arc::clone(&self.quota_limiter),
             self.pd_client.feature_gate().clone(),
             Some(self.region_info_accessor.clone()),
         )
@@ -1053,7 +1031,6 @@ impl TikvServer {
             self.concurrency_manager.clone(),
             region_info_accessor,
             resource_tag_factory,
-            Arc::new(QuotaLimiter::default()),
             Some(self.overload_protector.clone()),
             self.security_mgr.clone(),
         );
