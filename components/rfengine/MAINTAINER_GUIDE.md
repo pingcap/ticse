@@ -694,18 +694,18 @@ When a sync writer rotates:
 The snapshot is prepared by the compaction worker:
 
 - It uses the MANIFEST (excluding tombstones) to enumerate peers.
-- It aggregates rlog files by keyspace into one rlog object.
-- It appends a `StoreRaftLogBackupMeta` footer describing the object layout.
-- For large rlog objects, it starts a multipart upload and uploads parts while
-  constructing the object. The part upload concurrency is bounded, and uploaded
-  parts stay invisible until the DFS worker completes the multipart upload.
+- For inline snapshot rlog objects, it reads local rlog files, aggregates them
+  by keyspace into one in-memory object, and appends a
+  `StoreRaftLogBackupMeta` footer describing the object layout.
+- For multipart snapshot rlog objects, it reads local rlog files and uploads
+  multipart parts directly, then sends the unfinished multipart uploader to the
+  DFS worker.
 
 The DFS worker then:
 
 - Verifies all WAL chunks up to `delayed_to_epoch` are uploaded.
 - Uploads snapshot meta first.
-- Completes the pending multipart upload for the snapshot rlog object last, or
-  uploads the inline rlog object last when multipart upload was not used.
+- Uploads the inline rlog object or completes the multipart rlog object last.
 - Marks healthy only after a successful snapshot when all WAL uploads succeeded.
 
 Rationale:
@@ -714,6 +714,12 @@ Rationale:
 - The delayed epoch ensures snapshots reference a consistent WAL prefix.
 - Multipart upload is intentionally scoped to large rlog objects; snapshot meta
   and WAL chunks keep using regular object puts.
+- Multipart part upload intentionally runs in the compaction worker. If object
+  storage stalls, compaction can stall too; this bounds memory growth and keeps
+  the implementation simple.
+- Normal compaction deletion remains path-targeted. On restart, rfengine may
+  scan the local directory and remove orphan rlog files that are no longer
+  referenced by a non-empty MANIFEST.
 
 ## Backup and restore flows
 
@@ -912,8 +918,9 @@ durability and retention implications.
 - The default is 4 GiB, below S3's 5 GiB single PUT object limit.
 - `0` disables multipart upload.
 - When non-zero, snapshot rlog objects at or above this threshold are uploaded
-  with DFS multipart upload while the object is being constructed.
-- Snapshot rlog objects larger than 10 GiB are rejected as oversize.
+  with DFS multipart upload while the compact worker builds the object; the DFS
+  worker only completes the prepared multipart upload after writing snapshot
+  meta.
 - Snapshot meta objects and WAL chunk objects are not affected by this knob.
 
 ### `snapshot_rlog_multipart_upload_concurrency`
@@ -923,6 +930,13 @@ durability and retention implications.
 - The default is 4.
 - Bounds the number of snapshot rlog parts uploading concurrently, limiting
   memory used by part buffers during large snapshot backup.
+
+### `snapshot_rlog_max_object_size`
+
+- Only used when lightweight backup is enabled.
+- The default is 10 GiB.
+- Snapshot rlog backup fails with `SnapshotOversize` if the built rlog object
+  exceeds this configured upper limit.
 
 ### `rlog_cache_capacity` and `rlog_cache_size_threshold`
 

@@ -98,6 +98,27 @@ impl PeerFile {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct RlogFileKey {
+    pub(crate) peer_id: u64,
+    pub(crate) first_index: u64,
+    pub(crate) last_index: u64,
+}
+
+impl RlogFileKey {
+    pub(crate) fn new(peer_id: u64, first_index: u64, last_index: u64) -> Self {
+        Self {
+            peer_id,
+            first_index,
+            last_index,
+        }
+    }
+
+    fn path(&self, dir: &Path) -> PathBuf {
+        raft_log_file_name(dir, self.peer_id, self.first_index, self.last_index)
+    }
+}
+
 impl From<&rfenginepb::RaftLogFile> for PeerFile {
     fn from(file: &rfenginepb::RaftLogFile) -> Self {
         Self {
@@ -154,6 +175,9 @@ impl Manifest {
             file_data = &file_data[length..];
         }
         self.truncate_all_files();
+        if self.offset > 0 {
+            self.delete_orphan_rlog_files()?;
+        }
         info!("init manifest epoch {}", self.epoch_id);
         Ok(())
     }
@@ -282,6 +306,32 @@ impl Manifest {
             }
             delete_obsolete_rlog_files(dir, engine_id, peer_id, peer_meta, obsolete_files);
         }
+    }
+
+    fn delete_orphan_rlog_files(&self) -> crate::Result<()> {
+        let dir = self.file_path.parent().unwrap();
+        let mut live_files = HashSet::new();
+        for (&peer_id, peer_meta) in &self.peers {
+            for file in &peer_meta.files {
+                live_files.insert(RlogFileKey::new(peer_id, file.first_index, file.last_index));
+            }
+        }
+
+        let engine_id = self.engine_id.load(Ordering::SeqCst);
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let Some(file) = parse_rlog_file_key(entry.path().as_path()) else {
+                continue;
+            };
+            if live_files.contains(&file) {
+                continue;
+            }
+            delete_rlog_file(dir, engine_id, file, "success");
+        }
+        Ok(())
     }
 
     pub(crate) fn peer_rlog_files(&self) -> HashMap<u64, VecDeque<PeerFile>> {
@@ -497,35 +547,10 @@ fn delete_obsolete_rlog_files(
     let mut removed_file_count = 0;
     let mut last_index = 0;
     for file in obsolete_files.local_files {
-        let filename = raft_log_file_name(dir, peer_id, file.first_index, file.last_index);
-        let file_size = match fs::metadata(filename.as_path()) {
-            Ok(metadata) => metadata.len(),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                error!(
-                    "{}:{} failed to get obsolete rlog file metadata {:?}, {:?}",
-                    engine_id, peer_meta.region_id, filename, err
-                );
-                RFENGINE_RLOG_GC_SIZE
-                    .with_label_values(&["error"])
-                    .observe(0.0);
-                continue;
-            }
-        };
-        if let Err(err) = fs::remove_file(filename.as_path()) {
-            error!(
-                "{}:{} failed to remove obsolete rlog file {:?}, {:?}",
-                engine_id, peer_meta.region_id, filename, err
-            );
-            RFENGINE_RLOG_GC_SIZE
-                .with_label_values(&["error"])
-                .observe(file_size as f64);
-        } else {
+        let file_key = RlogFileKey::new(peer_id, file.first_index, file.last_index);
+        if delete_rlog_file(dir, engine_id, file_key, "success") {
             removed_file_count += 1;
             last_index = file.last_index;
-            RFENGINE_RLOG_GC_SIZE
-                .with_label_values(&["success"])
-                .observe(file_size as f64);
         }
     }
     info!(
@@ -537,6 +562,59 @@ fn delete_obsolete_rlog_files(
         last_index,
         peer_meta.truncated_idx
     );
+}
+
+fn delete_rlog_file(dir: &Path, engine_id: u64, file: RlogFileKey, success_label: &str) -> bool {
+    let filename = file.path(dir);
+    let file_size = match fs::metadata(filename.as_path()) {
+        Ok(metadata) => metadata.len(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
+        Err(err) => {
+            error!(
+                "{} failed to get obsolete rlog file metadata {:?}, {:?}",
+                engine_id, filename, err
+            );
+            RFENGINE_RLOG_GC_SIZE
+                .with_label_values(&["error"])
+                .observe(0.0);
+            return false;
+        }
+    };
+    if let Err(err) = fs::remove_file(filename.as_path()) {
+        error!(
+            "{} failed to remove obsolete rlog file {:?}, {:?}",
+            engine_id, filename, err
+        );
+        RFENGINE_RLOG_GC_SIZE
+            .with_label_values(&["error"])
+            .observe(file_size as f64);
+        false
+    } else {
+        RFENGINE_RLOG_GC_SIZE
+            .with_label_values(&[success_label])
+            .observe(file_size as f64);
+        true
+    }
+}
+
+fn parse_rlog_file_key(path: &Path) -> Option<RlogFileKey> {
+    let file_name = path.file_name()?.to_str()?;
+    let stem = file_name.strip_suffix(".rlog")?;
+    let mut parts = stem.split('_');
+    let peer_id = parse_fixed_hex_u64(parts.next()?)?;
+    let first_index = parse_fixed_hex_u64(parts.next()?)?;
+    let last_index = parse_fixed_hex_u64(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(RlogFileKey::new(peer_id, first_index, last_index))
+}
+
+fn parse_fixed_hex_u64(value: &str) -> Option<u64> {
+    if value.len() != 16 || !value.as_bytes().iter().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(value, 16).ok()
 }
 
 fn effective_rlog_file_last_indexes(files: &VecDeque<PeerFile>) -> Vec<Option<u64>> {
@@ -840,6 +918,23 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(retained_files, vec![rewritten_file]);
         assert!(raft_log_file_name(tmp_path, peer_id, 10, 20).exists());
+    }
+
+    #[test]
+    fn test_open_removes_orphan_rlog_files() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+        let peer_id = 1;
+        let file = File::create(manifest_path(tmp_path)).unwrap();
+        let mut change_set = rfenginepb::ChangeSet::new();
+        change_set.set_epoch_id(1);
+        persist_change_set(&file, 0, &change_set).unwrap();
+        drop(file);
+        write_rlog_file(tmp_path, peer_id, 1, 10);
+
+        let _manifest = Manifest::open(tmp_path, Arc::new(AtomicU64::new(999))).unwrap();
+
+        assert!(!raft_log_file_name(tmp_path, peer_id, 1, 10).exists());
     }
 
     #[test]

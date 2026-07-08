@@ -83,6 +83,8 @@ struct CompletedPart {
     part_number: u64,
     #[serde(rename = "ETag")]
     e_tag: String,
+    #[serde(rename = "ChecksumCRC32")]
+    checksum_crc32: Option<String>,
 }
 
 struct ServiceContext {
@@ -1005,15 +1007,16 @@ impl ObjectStorageService {
             part_data.extend_from_slice(&chunk);
         }
 
-        // Generate ETag (simple hash for now)
-        let e_tag = format!("{:x}", crc32fast::hash(&part_data));
+        // Generate ETag (simple hash for now). S3 returns quoted ETags and the
+        // complete request must send back the exact value from UploadPart.
+        let e_tag = format!("\"{:x}\"", crc32fast::hash(&part_data));
 
         // Store part info
         ctx.add_part_to_upload(&upload_id, part_number, e_tag.clone(), part_data)?;
 
         Ok(Response::builder()
             .status(StatusCode::OK)
-            .header("ETag", format!("\"{e_tag}\""))
+            .header("ETag", e_tag)
             .body(Body::empty())
             .unwrap())
     }
@@ -1337,7 +1340,7 @@ mod tests {
 
     use bytes::Bytes;
     use chrono::TimeZone;
-    use engine_traits::{GetObjectOptions, ObjectStorage};
+    use engine_traits::GetObjectOptions;
     use futures::future::join_all;
     use kvengine::{
         dfs,
@@ -1989,22 +1992,30 @@ mod tests {
         let key = "multipart/file.txt";
 
         // Begin multipart upload.
-        let upload_id = ObjectStorage::begin_upload(&s3fs, key).unwrap();
+        let upload_id = runtime.block_on(Dfs::begin_upload(&s3fs, key)).unwrap();
         assert!(!upload_id.is_empty());
 
         // Upload parts.
         let part1_data = Bytes::from("Hello, ");
         let part2_data = Bytes::from("World!");
 
-        let e_tag1 = ObjectStorage::upload_part(&s3fs, key, &upload_id, 1, part1_data).unwrap();
-        let e_tag2 = ObjectStorage::upload_part(&s3fs, key, &upload_id, 2, part2_data).unwrap();
+        let uploaded_part1 = runtime
+            .block_on(Dfs::upload_part(&s3fs, key, &upload_id, 1, part1_data))
+            .unwrap();
+        let uploaded_part2 = runtime
+            .block_on(Dfs::upload_part(&s3fs, key, &upload_id, 2, part2_data))
+            .unwrap();
 
-        assert!(!e_tag1.is_empty());
-        assert!(!e_tag2.is_empty());
+        assert!(!uploaded_part1.e_tag.is_empty());
+        assert!(!uploaded_part2.e_tag.is_empty());
 
         // Complete multipart upload.
-        let parts = vec![(1, e_tag1), (2, e_tag2)];
-        ObjectStorage::complete_multipart_upload(&s3fs, key, &upload_id, parts).unwrap();
+        let parts = vec![uploaded_part1, uploaded_part2];
+        runtime
+            .block_on(Dfs::complete_multipart_upload(
+                &s3fs, key, &upload_id, parts,
+            ))
+            .unwrap();
         let data = runtime
             .block_on(s3fs.get_object(
                 format!("{}/{}", s3fs.get_prefix(), key),
@@ -2025,16 +2036,33 @@ mod tests {
         let (_temp_dir, mut oss, mut dfs_config) = prepare_dfs("test_abort_bucket");
         dfs_config.conn_options.max_retry_count = 0;
         let s3fs = S3Fs::new_from_config(dfs_config);
+        let runtime = s3fs.get_runtime();
 
         let key = "multipart/aborted.txt";
-        let upload_id = ObjectStorage::begin_upload(&s3fs, key).unwrap();
-        let e_tag =
-            ObjectStorage::upload_part(&s3fs, key, &upload_id, 1, Bytes::from("partial")).unwrap();
-        assert!(!e_tag.is_empty());
+        let upload_id = runtime.block_on(Dfs::begin_upload(&s3fs, key)).unwrap();
+        let uploaded_part = runtime
+            .block_on(Dfs::upload_part(
+                &s3fs,
+                key,
+                &upload_id,
+                1,
+                Bytes::from("partial"),
+            ))
+            .unwrap();
+        assert!(!uploaded_part.e_tag.is_empty());
 
-        ObjectStorage::abort_multipart_upload(&s3fs, key, &upload_id).unwrap();
+        runtime
+            .block_on(Dfs::abort_multipart_upload(&s3fs, key, &upload_id))
+            .unwrap();
 
-        let err = ObjectStorage::upload_part(&s3fs, key, &upload_id, 2, Bytes::from("after abort"))
+        let err = runtime
+            .block_on(Dfs::upload_part(
+                &s3fs,
+                key,
+                &upload_id,
+                2,
+                Bytes::from("after abort"),
+            ))
             .unwrap_err();
         assert!(
             err.contains("404") || err.contains("Not Found"),

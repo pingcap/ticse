@@ -321,6 +321,7 @@ impl RfEngineCore {
                         cfg.wal_chunk_target_file_size.0 as usize,
                         cfg.snapshot_rlog_multipart_upload_threshold.0 as usize,
                         cfg.snapshot_rlog_multipart_upload_concurrency,
+                        cfg.snapshot_rlog_max_object_size.0 as usize,
                         CompressionType::Lz4Compression,
                         CompressionType::Lz4Compression,
                         cfg.rlog_cache_capacity.0 as usize,

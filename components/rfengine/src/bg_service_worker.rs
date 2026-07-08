@@ -25,7 +25,7 @@ use arc_swap::ArcSwap;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{BufMut, BytesMut};
 use file_system::IoRateLimiter;
-use kvengine::dfs::Dfs;
+use kvengine::dfs::{Dfs, MultiPartUploader};
 use protobuf::Message;
 use rfenginepb::{
     KeySpaceBackupMeta, RaftLogBackupFile, RaftLogFile, StoreBackupMeta, StoreRaftLogBackupMeta,
@@ -61,7 +61,7 @@ macro_rules! try_force_stop_err {
 use crate::{
     compact::SubCompactionPool,
     manifest::{Manifest, PeerFile},
-    metrics::{self, RFENGINE_BACKUP_COUNTER, RFENGINE_BACKUP_DURATION_HISTOGRAM},
+    metrics::{RFENGINE_BACKUP_COUNTER, RFENGINE_BACKUP_DURATION_HISTOGRAM},
     write_batch::PeerBatch,
     *,
 };
@@ -87,6 +87,105 @@ impl WorkerHandle {
 struct WeightedPeerBatch {
     peer_batch: PeerBatch,
     estimated_size: usize,
+}
+
+enum SnapshotRlogObjectBuilder {
+    Inline {
+        key: String,
+        object: BytesMut,
+        max_object_size: usize,
+    },
+    Multipart {
+        uploader: MultiPartUploader,
+        max_object_size: usize,
+    },
+}
+
+impl SnapshotRlogObjectBuilder {
+    fn new(
+        dfs: Option<&Arc<dyn Dfs>>,
+        key: String,
+        estimated_rlog_size: usize,
+        multipart_threshold: usize,
+        multipart_concurrency: usize,
+        max_object_size: usize,
+    ) -> Result<Self> {
+        let estimated_object_size =
+            estimated_rlog_size.saturating_add(SNAPSHOT_RLOG_META_RESERVED_SIZE);
+        if should_use_snapshot_rlog_multipart_upload(estimated_object_size, multipart_threshold) {
+            let dfs = dfs.ok_or_else(|| {
+                Error::Dfs("snapshot rlog multipart upload requires DFS".to_string())
+            })?;
+            return Ok(Self::Multipart {
+                uploader: MultiPartUploader::new(
+                    Arc::clone(dfs),
+                    key,
+                    SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
+                    multipart_concurrency,
+                )
+                .map_err(Error::Dfs)?,
+                max_object_size,
+            });
+        }
+
+        Ok(Self::Inline {
+            key,
+            object: BytesMut::with_capacity(estimated_object_size.min(max_object_size)),
+            max_object_size,
+        })
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            SnapshotRlogObjectBuilder::Inline { object, .. } => object.len(),
+            SnapshotRlogObjectBuilder::Multipart { uploader, .. } => uploader.len(),
+        }
+    }
+
+    fn max_object_size(&self) -> usize {
+        match self {
+            SnapshotRlogObjectBuilder::Inline {
+                max_object_size, ..
+            }
+            | SnapshotRlogObjectBuilder::Multipart {
+                max_object_size, ..
+            } => *max_object_size,
+        }
+    }
+
+    fn put_slice(&mut self, data: &[u8]) -> Result<()> {
+        let object_size = self
+            .len()
+            .checked_add(data.len())
+            .ok_or(Error::SnapshotOversize(u64::MAX))?;
+        if object_size > self.max_object_size() {
+            return Err(Error::SnapshotOversize(object_size as u64));
+        }
+
+        match self {
+            SnapshotRlogObjectBuilder::Inline { object, .. } => {
+                object.put_slice(data);
+                Ok(())
+            }
+            SnapshotRlogObjectBuilder::Multipart { uploader, .. } => {
+                uploader.upload_part(data).map_err(Error::Dfs)
+            }
+        }
+    }
+
+    fn finish(self) -> Result<PreparedSnapshotRlogObject> {
+        match self {
+            SnapshotRlogObjectBuilder::Inline { key, object, .. } => {
+                Ok(PreparedSnapshotRlogObject::Inline {
+                    key,
+                    data: object.freeze(),
+                })
+            }
+            SnapshotRlogObjectBuilder::Multipart { uploader, .. } => Ok(
+                PreparedSnapshotRlogObject::Multipart(uploader.finish().map_err(Error::Dfs)?),
+            ),
+        }
+    }
 }
 
 fn build_sub_batches_for_compaction(
@@ -168,8 +267,8 @@ pub(crate) struct CompactWorker {
     rlog_compression_type: CompressionType,
     snapshot_rlog_multipart_upload_threshold: usize,
     snapshot_rlog_multipart_upload_concurrency: usize,
+    snapshot_rlog_max_object_size: usize,
     snapshot_rlog_multipart_dfs: Option<Arc<dyn Dfs>>,
-    statistic: Arc<DfsMeter>,
 
     rate_limiter: Option<Arc<IoRateLimiter>>,
 
@@ -197,258 +296,6 @@ struct CachedWriteBatch {
     wb: WriteBatch,
 }
 
-enum SnapshotRlogObjectBuilder {
-    Inline { key: String, object: BytesMut },
-    Multipart(SnapshotRlogMultipartBuilder),
-}
-
-impl SnapshotRlogObjectBuilder {
-    fn new(
-        key: String,
-        estimated_rlog_size: usize,
-        multipart_threshold: usize,
-        multipart_concurrency: usize,
-        dfs: Option<Arc<dyn Dfs>>,
-        statistic: Arc<DfsMeter>,
-    ) -> Result<Self> {
-        ensure_snapshot_rlog_object_size_within_limit(estimated_rlog_size)?;
-        let estimated_object_size =
-            estimated_rlog_size.saturating_add(SNAPSHOT_RLOG_META_RESERVED_SIZE);
-        if should_use_snapshot_rlog_multipart_upload(estimated_object_size, multipart_threshold) {
-            let dfs = dfs.ok_or_else(|| {
-                Error::Dfs("snapshot rlog multipart upload requires dfs".to_owned())
-            })?;
-            return Ok(Self::Multipart(SnapshotRlogMultipartBuilder::new(
-                dfs,
-                key,
-                SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
-                multipart_concurrency,
-                statistic,
-            )?));
-        }
-
-        Ok(Self::Inline {
-            key,
-            object: BytesMut::with_capacity(estimated_object_size),
-        })
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            SnapshotRlogObjectBuilder::Inline { object, .. } => object.len(),
-            SnapshotRlogObjectBuilder::Multipart(builder) => builder.len(),
-        }
-    }
-
-    fn put_slice(&mut self, data: &[u8]) -> Result<()> {
-        match self {
-            SnapshotRlogObjectBuilder::Inline { object, .. } => {
-                ensure_snapshot_rlog_object_size_within_limit(
-                    object.len().saturating_add(data.len()),
-                )?;
-                object.put_slice(data);
-                Ok(())
-            }
-            SnapshotRlogObjectBuilder::Multipart(builder) => builder.put_slice(data),
-        }
-    }
-
-    fn finish(self) -> Result<PreparedSnapshotRlogObject> {
-        match self {
-            SnapshotRlogObjectBuilder::Inline { key, object } => {
-                Ok(PreparedSnapshotRlogObject::Inline {
-                    key,
-                    data: object.freeze(),
-                })
-            }
-            SnapshotRlogObjectBuilder::Multipart(builder) => builder.finish(),
-        }
-    }
-}
-
-struct SnapshotRlogMultipartBuilder {
-    dfs: Arc<dyn Dfs>,
-    key: String,
-    upload_id: String,
-    part_size: usize,
-    max_uploading_parts: usize,
-    next_part_number: u64,
-    len: usize,
-    current_part: BytesMut,
-    parts: Vec<(u64, String)>,
-    upload_handles: VecDeque<JoinHandle<Result<(u64, String)>>>,
-    statistic: Arc<DfsMeter>,
-    abort_on_drop: bool,
-}
-
-struct DfsRunningUploadGuard;
-
-impl DfsRunningUploadGuard {
-    fn new() -> Self {
-        metrics::RFENGINE_DFS_RUNNING_UPLOADS.inc();
-        Self
-    }
-}
-
-impl Drop for DfsRunningUploadGuard {
-    fn drop(&mut self) {
-        metrics::RFENGINE_DFS_RUNNING_UPLOADS.dec();
-    }
-}
-
-impl SnapshotRlogMultipartBuilder {
-    fn new(
-        dfs: Arc<dyn Dfs>,
-        key: String,
-        part_size: usize,
-        max_uploading_parts: usize,
-        statistic: Arc<DfsMeter>,
-    ) -> Result<Self> {
-        if part_size == 0 {
-            return Err(Error::Dfs(
-                "snapshot rlog multipart upload part size must be non-zero".to_owned(),
-            ));
-        }
-        if max_uploading_parts == 0 {
-            return Err(Error::Dfs(
-                "snapshot rlog multipart upload concurrency must be non-zero".to_owned(),
-            ));
-        }
-
-        let upload_id = dfs.begin_upload(&key).map_err(Error::Dfs)?;
-        Ok(Self {
-            dfs,
-            key,
-            upload_id,
-            part_size,
-            max_uploading_parts,
-            next_part_number: 1,
-            len: 0,
-            current_part: BytesMut::with_capacity(part_size),
-            parts: Vec::new(),
-            upload_handles: VecDeque::new(),
-            statistic,
-            abort_on_drop: true,
-        })
-    }
-
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    fn put_slice(&mut self, mut data: &[u8]) -> Result<()> {
-        let new_len = self.len.saturating_add(data.len());
-        ensure_snapshot_rlog_object_size_within_limit(new_len)?;
-        self.len = new_len;
-        while !data.is_empty() {
-            let remaining_part_capacity = self.part_size - self.current_part.len();
-            let to_write = std::cmp::min(remaining_part_capacity, data.len());
-            self.current_part.put_slice(&data[..to_write]);
-            data = &data[to_write..];
-
-            if self.current_part.len() == self.part_size {
-                self.flush_current_part()?;
-            }
-        }
-        Ok(())
-    }
-
-    fn finish(mut self) -> Result<PreparedSnapshotRlogObject> {
-        self.flush_current_part()?;
-        self.join_all_uploads()?;
-
-        let dfs = Arc::clone(&self.dfs);
-        let key = std::mem::take(&mut self.key);
-        let upload_id = std::mem::take(&mut self.upload_id);
-        let parts = std::mem::take(&mut self.parts);
-        let len = self.len;
-        self.abort_on_drop = false;
-        Ok(PreparedSnapshotRlogObject::Multipart(
-            PendingSnapshotRlogMultipartUpload::new(dfs, key, upload_id, parts, len),
-        ))
-    }
-
-    fn flush_current_part(&mut self) -> Result<()> {
-        if self.current_part.is_empty() {
-            return Ok(());
-        }
-
-        let part = self.current_part.split().freeze();
-        let part_len = part.len();
-        let part_number = self.next_part_number;
-        self.next_part_number += 1;
-        let dfs = Arc::clone(&self.dfs);
-        let key = self.key.clone();
-        let upload_id = self.upload_id.clone();
-        let statistic = Arc::clone(&self.statistic);
-        let handle = thread::spawn(move || {
-            let _running_upload = DfsRunningUploadGuard::new();
-            let upload_res = dfs.upload_part(&key, &upload_id, part_number, part);
-            let e_tag = upload_res.map_err(Error::Dfs)?;
-            statistic.observe_request(part_len as u64);
-            Ok((part_number, e_tag))
-        });
-        self.upload_handles.push_back(handle);
-
-        if self.upload_handles.len() >= self.max_uploading_parts {
-            self.join_next_upload()?;
-        }
-        Ok(())
-    }
-
-    fn join_next_upload(&mut self) -> Result<()> {
-        let handle = self.upload_handles.pop_front().unwrap();
-        let part = handle.join().map_err(|_| {
-            Error::Dfs("snapshot rlog multipart upload part thread panicked".to_owned())
-        })??;
-        self.parts.push(part);
-        Ok(())
-    }
-
-    fn join_all_uploads(&mut self) -> Result<()> {
-        while !self.upload_handles.is_empty() {
-            self.join_next_upload()?;
-        }
-        Ok(())
-    }
-
-    fn abort(&mut self) {
-        if !self.abort_on_drop {
-            return;
-        }
-        self.abort_on_drop = false;
-        while let Some(handle) = self.upload_handles.pop_front() {
-            if let Err(err) = handle.join() {
-                warn!("snapshot rlog multipart upload part thread panicked before abort";
-                    "key" => &self.key,
-                    "upload_id" => &self.upload_id,
-                    "err" => ?err,
-                );
-            }
-        }
-        if let Err(abort_err) = self.dfs.abort_multipart_upload(&self.key, &self.upload_id) {
-            warn!("abort snapshot rlog multipart upload failed";
-                "key" => &self.key,
-                "upload_id" => &self.upload_id,
-                "err" => ?abort_err,
-            );
-        }
-    }
-}
-
-impl Drop for SnapshotRlogMultipartBuilder {
-    fn drop(&mut self) {
-        self.abort();
-    }
-}
-
-fn ensure_snapshot_rlog_object_size_within_limit(object_size: usize) -> Result<()> {
-    if object_size as u64 > MAX_SNAPSHOT_RLOG_OBJECT_SIZE {
-        return Err(Error::SnapshotOversize(object_size as u64));
-    }
-    Ok(())
-}
-
 impl CompactWorker {
     pub(crate) fn new(
         dir: PathBuf,
@@ -457,33 +304,16 @@ impl CompactWorker {
         snap_tx: Sender<ObjectStorageTask>,
         manifest: Manifest,
         compacted_epoch: Arc<AtomicU32>,
-        lightweight_backup: Option<&(LightweightBackupConfig, Arc<dyn Dfs>)>,
-        statistic: Arc<DfsMeter>,
+        rlog_cache: Arc<RwLock<RlogCache>>,
+        rlog_compression_type: CompressionType,
+        snapshot_rlog_multipart_upload_threshold: usize,
+        snapshot_rlog_multipart_upload_concurrency: usize,
+        snapshot_rlog_max_object_size: usize,
+        snapshot_rlog_multipart_dfs: Option<Arc<dyn Dfs>>,
         rate_limiter: Option<Arc<IoRateLimiter>>,
         #[cfg(any(test, feature = "testexport"))] force_stop: Arc<AtomicBool>,
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
     ) -> Self {
-        let (rlog_cache, compress_type, multipart_threshold, multipart_concurrency, multipart_dfs) =
-            if let Some((config, dfs)) = lightweight_backup {
-                (
-                    Arc::new(RwLock::from(RlogCache::new(
-                        config.rlog_cache_capacity,
-                        config.rlog_cache_size_threshold,
-                    ))),
-                    config.rlog_compression_type,
-                    config.snapshot_rlog_multipart_upload_threshold,
-                    config.snapshot_rlog_multipart_upload_concurrency,
-                    Some(Arc::clone(dfs)),
-                )
-            } else {
-                (
-                    Arc::new(RwLock::from(RlogCache::none())),
-                    CompressionType::NoCompression,
-                    0,
-                    1,
-                    None,
-                )
-            };
         let epoch_rotate_len = cfg.epoch_rotate_len;
         let delay_compaction_epoches = cfg.delay_compaction_epoches as u32;
         let rlog_file_size = cfg.rlog_file_size.0 as u32;
@@ -506,11 +336,11 @@ impl CompactWorker {
             epoch_rotate_len,
             delay_compaction_epoches,
             rlog_cache,
-            rlog_compression_type: compress_type,
-            snapshot_rlog_multipart_upload_threshold: multipart_threshold,
-            snapshot_rlog_multipart_upload_concurrency: multipart_concurrency,
-            snapshot_rlog_multipart_dfs: multipart_dfs,
-            statistic,
+            rlog_compression_type,
+            snapshot_rlog_multipart_upload_threshold,
+            snapshot_rlog_multipart_upload_concurrency,
+            snapshot_rlog_max_object_size,
+            snapshot_rlog_multipart_dfs,
             rate_limiter,
             rlog_file_size,
             #[cfg(any(test, feature = "testexport"))]
@@ -923,14 +753,25 @@ impl CompactWorker {
         let rlog_obj = rlog_obj_res.unwrap();
         backup_meta.set_manifest(manifest);
         let duration = timer.saturating_elapsed();
-        info!(
-            "{}: snapshot backup epoch {} prepare rlog file size: {}, raft meta offset {}, takes {:?}",
-            engine_id,
-            epoch_id,
-            rlog_obj.len(),
-            backup_meta.raft_meta_start_off,
-            duration,
-        );
+        if rlog_obj.is_multipart() {
+            info!(
+                "{}: snapshot backup epoch {} prepared multipart rlog object size: {}, raft meta offset {}, takes {:?}",
+                engine_id,
+                epoch_id,
+                rlog_obj.len(),
+                backup_meta.raft_meta_start_off,
+                duration,
+            );
+        } else {
+            info!(
+                "{}: snapshot backup epoch {} prepare rlog object size: {}, raft meta offset {}, takes {:?}",
+                engine_id,
+                epoch_id,
+                rlog_obj.len(),
+                backup_meta.raft_meta_start_off,
+                duration,
+            );
+        }
         ENGINE_TAKE_SNAPSHOT_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
         let prepared_snap = PreparedSnapshot {
             store_meta: backup_meta,
@@ -961,7 +802,9 @@ impl CompactWorker {
         }
     }
 
-    // Aggregate all raft logs into one file by keyspace id.
+    // Aggregate small raft-log snapshots into one local object. Large snapshots
+    // upload multipart parts here and leave the final complete operation to the
+    // DFS worker, so rlog is still made visible after snapshot meta.
     fn backup_raft_log_files(
         &mut self,
         manifest: &rfenginepb::ChangeSet,
@@ -1005,22 +848,22 @@ impl CompactWorker {
                         .len() as usize
                 };
                 raft_log_size = raft_log_size.saturating_add(rlog_size);
-                ensure_snapshot_rlog_object_size_within_limit(raft_log_size)?;
             }
             keyspace_map
                 .entry(keyspace_id)
                 .and_modify(|k| k.append(&mut files))
                 .or_insert_with(|| files);
         }
+
         let delayed_to_epoch_id = get_delayed_to_epoch_id(manifest);
         let object_key = snapshot_rlog_key(store_id, delayed_to_epoch_id);
         let mut object = SnapshotRlogObjectBuilder::new(
+            self.snapshot_rlog_multipart_dfs.as_ref(),
             object_key,
             raft_log_size,
             self.snapshot_rlog_multipart_upload_threshold,
             self.snapshot_rlog_multipart_upload_concurrency,
-            self.snapshot_rlog_multipart_dfs.clone(),
-            Arc::clone(&self.statistic),
+            self.snapshot_rlog_max_object_size,
         )?;
         let mut rlog_meta = StoreRaftLogBackupMeta::default();
         rlog_meta.mut_header().version = 2;
@@ -1028,7 +871,6 @@ impl CompactWorker {
             .mut_header()
             .set_compression_type(self.rlog_compression_type.to());
 
-        // Aggregate the raft log data with keyspace id.
         let (mut total_file_cnt, mut cached_file_cnt, mut cached_file_size) = (0, 0, 0);
         for (keyspace_id, files) in keyspace_map {
             let mut keyspace_meta = KeySpaceBackupMeta::default();
@@ -1044,7 +886,6 @@ impl CompactWorker {
                         raft_log_file_name(&self.dir, peer_id, file.first_index, file.last_index);
                     let data = fs::read(file_name)?;
                     {
-                        // Free the lock to update the rlog_cache with new cache.
                         drop(rlog_cache);
                         self.rlog_cache
                             .write()
@@ -1295,18 +1136,13 @@ pub(crate) fn backup_callback(
 mod tests {
     use std::{
         collections::HashMap,
-        convert::TryFrom,
         fs, iter,
-        sync::{
-            Mutex,
-            atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
-        },
-        time::Duration,
+        sync::atomic::{AtomicBool, AtomicU32, AtomicU64},
     };
 
     use async_trait::async_trait;
     use bytes::{Buf, Bytes};
-    use kvengine::dfs::Options;
+    use kvengine::dfs::{MultipartUploadPart, Options};
     use kvproto::raft_serverpb::RegionLocalState;
     use protobuf::Message;
     use rand::{Rng, distributions::Alphanumeric};
@@ -1325,98 +1161,37 @@ mod tests {
 
     const RANDOM_STR_MAX_LEN: usize = 1024;
 
-    fn generate_random_str() -> Vec<u8> {
-        let mut rng = rand::thread_rng();
-        let len = rng.gen::<usize>() % RANDOM_STR_MAX_LEN + 1;
-        iter::repeat(())
-            .map(|()| rng.sample(Alphanumeric))
-            .take(len)
-            .collect()
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    enum MultipartBuilderCall {
-        Begin {
-            key: String,
-        },
-        Part {
-            key: String,
-            part_number: u64,
-            len: usize,
-        },
-        Complete {
-            key: String,
-            parts: Vec<(u64, String)>,
-        },
-        Abort {
-            key: String,
-            upload_id: String,
-        },
-    }
-
-    struct MultipartBuilderTestDfs {
+    struct MultipartSnapshotTestDfs {
         runtime: tokio::runtime::Runtime,
-        calls: Mutex<Vec<MultipartBuilderCall>>,
-        active_uploads: AtomicUsize,
-        max_active_uploads: AtomicUsize,
     }
 
-    impl MultipartBuilderTestDfs {
+    impl MultipartSnapshotTestDfs {
         fn new() -> Self {
             Self {
                 runtime: tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .unwrap(),
-                calls: Mutex::new(vec![]),
-                active_uploads: AtomicUsize::new(0),
-                max_active_uploads: AtomicUsize::new(0),
-            }
-        }
-
-        fn calls(&self) -> Vec<MultipartBuilderCall> {
-            self.calls.lock().unwrap().clone()
-        }
-
-        fn record(&self, call: MultipartBuilderCall) {
-            self.calls.lock().unwrap().push(call);
-        }
-
-        fn observe_active_upload(&self) {
-            let active = self.active_uploads.fetch_add(1, Ordering::SeqCst) + 1;
-            let mut max_active = self.max_active_uploads.load(Ordering::SeqCst);
-            while active > max_active {
-                match self.max_active_uploads.compare_exchange(
-                    max_active,
-                    active,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                ) {
-                    Ok(_) => break,
-                    Err(current) => max_active = current,
-                }
             }
         }
     }
 
+    fn unsupported_dfs_op<T>() -> kvengine::dfs::Result<T> {
+        Err(kvengine::dfs::Error::Other("unsupported".to_string()))
+    }
+
     #[async_trait]
-    impl Dfs for MultipartBuilderTestDfs {
+    impl Dfs for MultipartSnapshotTestDfs {
         async fn exists(&self, _file_id: u64, _opts: Options) -> kvengine::dfs::Result<bool> {
-            Err(kvengine::dfs::Error::Other(
-                "exists is unsupported in MultipartBuilderTestDfs".to_owned(),
-            ))
+            unsupported_dfs_op()
         }
 
         async fn size(&self, _file_id: u64, _opts: Options) -> kvengine::dfs::Result<u64> {
-            Err(kvengine::dfs::Error::Other(
-                "size is unsupported in MultipartBuilderTestDfs".to_owned(),
-            ))
+            unsupported_dfs_op()
         }
 
         async fn read_file(&self, _file_id: u64, _opts: Options) -> kvengine::dfs::Result<Bytes> {
-            Err(kvengine::dfs::Error::Other(
-                "read_file is unsupported in MultipartBuilderTestDfs".to_owned(),
-            ))
+            unsupported_dfs_op()
         }
 
         async fn create(
@@ -1425,9 +1200,7 @@ mod tests {
             _data: Bytes,
             _opts: Options,
         ) -> kvengine::dfs::Result<()> {
-            Err(kvengine::dfs::Error::Other(
-                "create is unsupported in MultipartBuilderTestDfs".to_owned(),
-            ))
+            unsupported_dfs_op()
         }
 
         async fn remove(&self, _file_id: u64, _file_len: Option<u64>, _opts: Options) {}
@@ -1437,9 +1210,7 @@ mod tests {
             _file_id: u64,
             _opts: Options,
         ) -> kvengine::dfs::Result<()> {
-            Err(kvengine::dfs::Error::Other(
-                "permanently_remove is unsupported in MultipartBuilderTestDfs".to_owned(),
-            ))
+            unsupported_dfs_op()
         }
 
         fn get_runtime(&self) -> &tokio::runtime::Runtime {
@@ -1450,210 +1221,49 @@ mod tests {
             String::new()
         }
 
-        fn begin_upload(&self, key: &str) -> std::result::Result<String, String> {
-            self.record(MultipartBuilderCall::Begin {
-                key: key.to_owned(),
-            });
-            Ok("upload-id".to_owned())
+        async fn begin_upload(&self, _key: &str) -> std::result::Result<String, String> {
+            Ok("upload-id".to_string())
         }
 
-        fn upload_part(
+        async fn upload_part(
             &self,
-            key: &str,
+            _key: &str,
             _upload_id: &str,
             part_number: u64,
-            data: Bytes,
-        ) -> std::result::Result<String, String> {
-            self.observe_active_upload();
-            std::thread::sleep(Duration::from_millis(10));
-            self.record(MultipartBuilderCall::Part {
-                key: key.to_owned(),
+            _data: Bytes,
+        ) -> std::result::Result<MultipartUploadPart, String> {
+            Ok(MultipartUploadPart {
                 part_number,
-                len: data.len(),
-            });
-            self.active_uploads.fetch_sub(1, Ordering::SeqCst);
-            Ok(format!("etag-{}", part_number))
+                e_tag: format!("etag-{part_number}"),
+                checksum_crc32: None,
+            })
         }
 
-        fn complete_multipart_upload(
+        async fn complete_multipart_upload(
             &self,
-            key: &str,
+            _key: &str,
             _upload_id: &str,
-            parts: Vec<(u64, String)>,
+            _parts: Vec<MultipartUploadPart>,
         ) -> std::result::Result<(), String> {
-            self.record(MultipartBuilderCall::Complete {
-                key: key.to_owned(),
-                parts,
-            });
             Ok(())
         }
 
-        fn abort_multipart_upload(
+        async fn abort_multipart_upload(
             &self,
-            key: &str,
-            upload_id: &str,
+            _key: &str,
+            _upload_id: &str,
         ) -> std::result::Result<(), String> {
-            self.record(MultipartBuilderCall::Abort {
-                key: key.to_owned(),
-                upload_id: upload_id.to_owned(),
-            });
             Ok(())
         }
     }
 
-    #[test]
-    fn test_snapshot_rlog_multipart_builder_limits_upload_concurrency() {
-        let dfs = Arc::new(MultipartBuilderTestDfs::new());
-        let dfs_for_builder: Arc<dyn Dfs> = dfs.clone();
-        let statistic = Arc::new(DfsMeter::default());
-        let mut builder =
-            SnapshotRlogMultipartBuilder::new(dfs_for_builder, "rlog".to_owned(), 4, 2, statistic)
-                .unwrap();
-
-        builder.put_slice(b"abcdefghijklmnopqrst").unwrap();
-        let rlog_obj = builder.finish().unwrap();
-        assert_eq!(rlog_obj.len(), 20);
-
-        let pending_upload = match rlog_obj {
-            PreparedSnapshotRlogObject::Multipart(upload) => upload,
-            PreparedSnapshotRlogObject::Inline { .. } => panic!("expected multipart rlog object"),
-        };
-        pending_upload.complete().unwrap();
-
-        let calls = dfs.calls();
-        assert_eq!(
-            calls.first(),
-            Some(&MultipartBuilderCall::Begin {
-                key: "rlog".to_owned()
-            })
-        );
-        assert!(
-            !calls
-                .iter()
-                .any(|call| matches!(call, MultipartBuilderCall::Abort { .. }))
-        );
-        let mut parts = calls
-            .iter()
-            .filter_map(|call| match call {
-                MultipartBuilderCall::Part {
-                    key,
-                    part_number,
-                    len,
-                } => Some((key.clone(), *part_number, *len)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        parts.sort_by_key(|(_, part_number, _)| *part_number);
-        assert_eq!(
-            parts,
-            vec![
-                ("rlog".to_owned(), 1, 4),
-                ("rlog".to_owned(), 2, 4),
-                ("rlog".to_owned(), 3, 4),
-                ("rlog".to_owned(), 4, 4),
-                ("rlog".to_owned(), 5, 4),
-            ]
-        );
-        assert_eq!(
-            calls.last(),
-            Some(&MultipartBuilderCall::Complete {
-                key: "rlog".to_owned(),
-                parts: vec![
-                    (1, "etag-1".to_owned()),
-                    (2, "etag-2".to_owned()),
-                    (3, "etag-3".to_owned()),
-                    (4, "etag-4".to_owned()),
-                    (5, "etag-5".to_owned()),
-                ],
-            })
-        );
-        assert!(dfs.max_active_uploads.load(Ordering::SeqCst) <= 2);
-    }
-
-    #[test]
-    fn test_snapshot_rlog_multipart_pending_upload_aborts_on_drop() {
-        let dfs = Arc::new(MultipartBuilderTestDfs::new());
-        let dfs_for_builder: Arc<dyn Dfs> = dfs.clone();
-        let statistic = Arc::new(DfsMeter::default());
-        let mut builder =
-            SnapshotRlogMultipartBuilder::new(dfs_for_builder, "rlog".to_owned(), 4, 1, statistic)
-                .unwrap();
-
-        builder.put_slice(b"abcd").unwrap();
-        let rlog_obj = builder.finish().unwrap();
-        drop(rlog_obj);
-
-        let calls = dfs.calls();
-        assert!(
-            !calls
-                .iter()
-                .any(|call| matches!(call, MultipartBuilderCall::Complete { .. }))
-        );
-        assert!(calls.iter().any(|call| matches!(
-            call,
-            MultipartBuilderCall::Abort { key, upload_id }
-                if key == "rlog" && upload_id == "upload-id"
-        )));
-    }
-
-    #[test]
-    fn test_snapshot_rlog_object_builder_uses_multipart_at_threshold() {
-        let dfs = Arc::new(MultipartBuilderTestDfs::new());
-        let dfs_for_builder: Arc<dyn Dfs> = dfs.clone();
-        let statistic = Arc::new(DfsMeter::default());
-        let estimated_rlog_size = 4;
-        let threshold = estimated_rlog_size + SNAPSHOT_RLOG_META_RESERVED_SIZE;
-
-        let builder = SnapshotRlogObjectBuilder::new(
-            "rlog".to_owned(),
-            estimated_rlog_size,
-            threshold,
-            1,
-            Some(dfs_for_builder),
-            statistic,
-        )
-        .unwrap();
-
-        assert!(matches!(&builder, SnapshotRlogObjectBuilder::Multipart(_)));
-        drop(builder);
-
-        let calls = dfs.calls();
-        assert_eq!(
-            calls.first(),
-            Some(&MultipartBuilderCall::Begin {
-                key: "rlog".to_owned()
-            })
-        );
-        assert!(calls.iter().any(|call| matches!(
-            call,
-            MultipartBuilderCall::Abort { key, upload_id }
-                if key == "rlog" && upload_id == "upload-id"
-        )));
-    }
-
-    #[test]
-    fn test_snapshot_rlog_object_builder_rejects_oversize() {
-        let statistic = Arc::new(DfsMeter::default());
-        let oversize = usize::try_from(MAX_SNAPSHOT_RLOG_OBJECT_SIZE + 1).unwrap();
-
-        let err = match SnapshotRlogObjectBuilder::new(
-            "rlog".to_owned(),
-            oversize,
-            0,
-            1,
-            None,
-            statistic,
-        ) {
-            Ok(_) => panic!("expected oversize snapshot rlog object to be rejected"),
-            Err(err) => err,
-        };
-
-        match err {
-            Error::SnapshotOversize(size) => {
-                assert_eq!(size, MAX_SNAPSHOT_RLOG_OBJECT_SIZE + 1);
-            }
-            other => panic!("unexpected error: {:?}", other),
-        }
+    fn generate_random_str() -> Vec<u8> {
+        let mut rng = rand::thread_rng();
+        let len = rng.gen::<usize>() % RANDOM_STR_MAX_LEN + 1;
+        iter::repeat(())
+            .map(|()| rng.sample(Alphanumeric))
+            .take(len)
+            .collect()
     }
 
     fn new_peer_batch_with_payload(
@@ -1713,6 +1323,17 @@ mod tests {
         assert_eq!(cache.get_rlog_data(peer_id, &file2), Some(&b"b"[..]));
     }
 
+    #[test]
+    fn test_snapshot_rlog_object_builder_reports_oversize() {
+        let mut builder =
+            SnapshotRlogObjectBuilder::new(None, "rlog".to_string(), 0, 0, 1, 3).unwrap();
+
+        builder.put_slice(b"abc").unwrap();
+        let err = builder.put_slice(b"d").unwrap_err();
+
+        assert!(matches!(err, Error::SnapshotOversize(4)));
+    }
+
     #[rstest::rstest]
     #[case(false, false)]
     #[case::with_cache(true, false)]
@@ -1734,8 +1355,12 @@ mod tests {
             dfs_tx,
             manifest,
             AtomicU32::new(0).into(),
+            Arc::new(RwLock::from(RlogCache::none())),
+            CompressionType::NoCompression,
+            0,
+            1,
+            MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
             None,
-            Arc::new(DfsMeter::default()),
             None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(ArcSwap::default()),
@@ -1863,8 +1488,12 @@ mod tests {
             dfs_tx,
             manifest,
             AtomicU32::new(0).into(),
+            Arc::new(RwLock::from(RlogCache::none())),
+            CompressionType::NoCompression,
+            0,
+            1,
+            MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
             None,
-            Arc::new(DfsMeter::default()),
             None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(ArcSwap::default()),
@@ -1911,6 +1540,70 @@ mod tests {
             }
             other => panic!("unexpected error: {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_backup_raft_log_files_returns_multipart_at_threshold() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+        defer!(fs::remove_dir_all(tmp_path).unwrap());
+        let (_, rx) = tikv_util::mpsc::unbounded();
+        let (dfs_tx, _dfs_rx) = tikv_util::mpsc::unbounded();
+        let engine_id = 999;
+        let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
+        let snapshot_dfs: Arc<dyn Dfs> = Arc::new(MultipartSnapshotTestDfs::new());
+        let cfg = RfEngineConfig::default();
+        let mut worker = CompactWorker::new(
+            tmp_path.to_path_buf(),
+            &cfg,
+            rx,
+            dfs_tx,
+            manifest,
+            AtomicU32::new(0).into(),
+            Arc::new(RwLock::from(RlogCache::none())),
+            CompressionType::NoCompression,
+            1,
+            1,
+            MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
+            Some(snapshot_dfs),
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(ArcSwap::default()),
+        );
+
+        let peer_id = 7;
+        let first_index = 1;
+        let last_index = 10;
+        let mut raft_log_file = rfenginepb::RaftLogFile::default();
+        raft_log_file.set_first_index(first_index);
+        raft_log_file.set_last_index(last_index);
+        fs::write(
+            raft_log_file_name(tmp_path, peer_id, first_index, last_index),
+            b"rlog",
+        )
+        .unwrap();
+
+        let mut peer = rfenginepb::PeerMeta::new();
+        peer.set_peer_id(peer_id);
+        peer.set_region_id(peer_id * 2);
+        peer.set_truncated_index(first_index);
+        peer.set_keyspace_id(1);
+        write_keyspace_state(&mut peer, 1);
+        peer.mut_files().push(raft_log_file);
+
+        let mut change_set = ChangeSet::new();
+        change_set.mut_peers().push(peer);
+
+        let mut store_meta = StoreBackupMeta::default();
+        let rlog_obj = worker
+            .backup_raft_log_files(&change_set, &mut store_meta)
+            .unwrap();
+
+        assert!(rlog_obj.is_multipart());
+        assert!(rlog_obj.as_inline_bytes().is_none());
+        assert!(store_meta.raft_meta_start_off > 0);
+        assert!(rlog_obj.len() > store_meta.raft_meta_start_off as usize);
     }
 
     fn generate_rlog_files(
@@ -1966,8 +1659,12 @@ mod tests {
             dfs_tx,
             manifest,
             AtomicU32::new(0).into(),
+            Arc::new(RwLock::from(RlogCache::none())),
+            CompressionType::NoCompression,
+            0,
+            1,
+            MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
             None,
-            Arc::new(DfsMeter::default()),
             None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(ArcSwap::default()),
@@ -2160,8 +1857,12 @@ mod tests {
             dfs_tx,
             manifest,
             AtomicU32::new(0).into(),
+            Arc::new(RwLock::from(RlogCache::none())),
+            CompressionType::NoCompression,
+            0,
+            1,
+            MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
             None,
-            Arc::new(DfsMeter::default()),
             None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(ArcSwap::default()),
@@ -2223,8 +1924,12 @@ mod tests {
             dfs_tx,
             manifest,
             AtomicU32::new(0).into(),
+            Arc::new(RwLock::from(RlogCache::none())),
+            CompressionType::NoCompression,
+            0,
+            1,
+            MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
             None,
-            Arc::new(DfsMeter::default()),
             None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(ArcSwap::default()),

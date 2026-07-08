@@ -44,7 +44,7 @@ use tokio::runtime::Runtime;
 use crate::dfs::{
     self, Dfs, Error, FileType, KVENGINE_DFS_LATENCY, KVENGINE_DFS_LATENCY_WITH_RETRY,
     KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_THROTTLED,
-    KVENGINE_DFS_THROUGHPUT, MetricsFileType, Options, ReservableWriter,
+    KVENGINE_DFS_THROUGHPUT, MetricsFileType, MultipartUploadPart, Options, ReservableWriter,
     config::{Config, ConnOptions},
     fingerprint64, get_file_type_from_key,
 };
@@ -75,8 +75,15 @@ pub const COS_STORAGE_CLASS_ARCHIVE: &str = "MAZ_ARCHIVE";
 pub const COS_STORAGE_CLASS_INTELLIGENT_TIERING: &str = "MAZ_INTELLIGENT_TIERING";
 
 const AWS_DOMAIN_STRING: &str = "amazonaws.com";
+const S3_CHECKSUM_ALGORITHM_CRC32: &str = "CRC32";
+const S3_CHECKSUM_ALGORITHM_HEADER: &str = "x-amz-checksum-algorithm";
+const S3_CHECKSUM_CRC32_HEADER: &str = "x-amz-checksum-crc32";
 
 const SMALL_FILE_THRESHOLD_BYTES: u64 = 1024 * 1024; // 1MB
+
+fn encode_checksum_crc32(checksum: u32) -> String {
+    base64::encode(checksum.to_be_bytes())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageClass {
@@ -1167,12 +1174,12 @@ impl S3FsCore {
             }
             if let Some(checksum) = checksum {
                 if self.is_on_aws() {
-                    // `x-amz-checksum-crc32c` value is base64 encoded in big-endian order.
-                    let checksum = base64::encode(checksum.to_be_bytes());
-                    req.add_header("x-amz-checksum-crc32", &checksum);
+                    // `x-amz-checksum-crc32` value is base64 encoded in big-endian order.
+                    let checksum = encode_checksum_crc32(checksum);
+                    req.add_header(S3_CHECKSUM_CRC32_HEADER, &checksum);
                 } else {
                     debug!(
-                        "{} ignore x-amz-checksum-crc32c which is not supported by {}",
+                        "{} ignore x-amz-checksum-crc32 which is not supported by {}",
                         key, self.hostname
                     );
                 }
@@ -1517,6 +1524,7 @@ impl S3FsCore {
         &self,
         key: &str,
         storage_class: Option<&str>,
+        checksum_algorithm: Option<&str>,
     ) -> Result<String, dfs::Error> {
         if self.read_only {
             return Err(Error::ReadOnly);
@@ -1544,6 +1552,16 @@ impl S3FsCore {
                     debug!(
                         "{} ignore storage_class {} which is not supported by {}",
                         key, storage_class, self.hostname
+                    );
+                }
+            }
+            if let Some(checksum_algorithm) = checksum_algorithm {
+                if self.is_on_aws() {
+                    req.add_header(S3_CHECKSUM_ALGORITHM_HEADER, checksum_algorithm);
+                } else {
+                    debug!(
+                        "{} ignore x-amz-checksum-algorithm which is not supported by {}",
+                        key, self.hostname
                     );
                 }
             }
@@ -1605,16 +1623,13 @@ impl S3FsCore {
         Ok(res.upload_id)
     }
 
-    // TODO: Add multipart checksum support. S3 checksum validation must be
-    // negotiated at CreateMultipartUpload and carried through UploadPart and
-    // CompleteMultipartUpload, which requires extending ObjectStorage part
-    // metadata beyond ETag.
     pub async fn upload_part(
         &self,
         key: &str,
         upload_id: &str,
         part_number: u64,
         data: Bytes,
+        checksum: Option<u32>,
     ) -> Result<String, dfs::Error> {
         if self.read_only {
             return Err(Error::ReadOnly);
@@ -1630,6 +1645,17 @@ impl S3FsCore {
             req.add_param("uploadId", upload_id);
             req.add_param("partNumber", &part_number.to_string());
             req.add_header("Content-Length", &format!("{}", data.len()));
+            if let Some(checksum) = checksum {
+                if self.is_on_aws() {
+                    let checksum = encode_checksum_crc32(checksum);
+                    req.add_header(S3_CHECKSUM_CRC32_HEADER, &checksum);
+                } else {
+                    debug!(
+                        "{} ignore x-amz-checksum-crc32 for part {} which is not supported by {}",
+                        key, part_number, self.hostname
+                    );
+                }
+            }
             let data = data.clone();
             let stream = futures::stream::once(async move { Ok(data) });
             req.set_payload_stream(rusoto_core::ByteStream::new(stream));
@@ -1686,7 +1712,7 @@ impl S3FsCore {
     ) -> Result<String, RusotoError<UploadPartError>> {
         let resp = self.dispatch(req, UploadPartError::from_response).await?;
         if let Some(e_tag) = resp.headers.get("ETag") {
-            return Ok(normalize_multipart_e_tag(e_tag));
+            return Ok(e_tag.to_string());
         }
         Err(RusotoError::ParseError(
             "Upload part missing ETag in response".to_string(),
@@ -1697,7 +1723,7 @@ impl S3FsCore {
         &self,
         key: &str,
         upload_id: &str,
-        parts: Vec<(u64, String)>,
+        parts: Vec<MultipartUploadPart>,
     ) -> Result<(), dfs::Error> {
         if self.read_only {
             return Err(Error::ReadOnly);
@@ -1708,9 +1734,10 @@ impl S3FsCore {
         let complete_multipart_upload = CompleteMultipartUpload {
             parts: parts
                 .into_iter()
-                .map(|(part_number, e_tag)| CompletedPart {
-                    part_number,
-                    e_tag: normalize_multipart_e_tag(&e_tag),
+                .map(|part| CompletedPart {
+                    part_number: part.part_number,
+                    e_tag: part.e_tag,
+                    checksum_crc32: part.checksum_crc32.map(encode_checksum_crc32),
                 })
                 .collect(),
         };
@@ -2024,51 +2051,6 @@ impl ObjectStorage for S3Fs {
             .map(|v| (v.0, v.2))
             .map_err(|err| format!("list failed {:?}", err))
     }
-
-    fn begin_upload(&self, key: &str) -> Result<String, String> {
-        let runtime = self.get_runtime();
-        let storage_class_default = self.storage_class_str(StorageClass::Default);
-        runtime
-            .block_on(self.core.begin_upload(key, Some(storage_class_default)))
-            .map_err(|err| format!("begin upload failed {:?}", err))
-    }
-
-    fn upload_part(
-        &self,
-        key: &str,
-        upload_id: &str,
-        part_number: u64,
-        data: Bytes,
-    ) -> Result<String, String> {
-        let runtime = self.get_runtime();
-        runtime
-            .block_on(self.core.upload_part(key, upload_id, part_number, data))
-            .map_err(|err| {
-                format!(
-                    "upload part key:{} num: {} failed {:?}",
-                    key, part_number, err
-                )
-            })
-    }
-
-    fn complete_multipart_upload(
-        &self,
-        key: &str,
-        upload_id: &str,
-        parts: Vec<(u64, String)>,
-    ) -> Result<(), String> {
-        let runtime = self.get_runtime();
-        runtime
-            .block_on(self.core.complete_multipart_upload(key, upload_id, parts))
-            .map_err(|err| format!("complete upload key:{} failed {:?}", key, err))
-    }
-
-    fn abort_multipart_upload(&self, key: &str, upload_id: &str) -> Result<(), String> {
-        let runtime = self.get_runtime();
-        runtime
-            .block_on(self.core.abort_multipart_upload(key, upload_id))
-            .map_err(|err| format!("abort upload key:{} failed {:?}", key, err))
-    }
 }
 
 #[async_trait]
@@ -2266,35 +2248,69 @@ impl Dfs for S3Fs {
         ObjectStorage::put_objects(self, objects)
     }
 
-    fn begin_upload(&self, key: &str) -> std::result::Result<String, String> {
-        ObjectStorage::begin_upload(self, key)
+    async fn begin_upload(&self, key: &str) -> std::result::Result<String, String> {
+        let storage_class_default = self.storage_class_str(StorageClass::Default);
+        let checksum_algorithm = if self.is_on_aws() {
+            Some(S3_CHECKSUM_ALGORITHM_CRC32)
+        } else {
+            None
+        };
+        self.core
+            .begin_upload(key, Some(storage_class_default), checksum_algorithm)
+            .await
+            .map_err(|err| format!("begin upload failed {:?}", err))
     }
 
-    fn upload_part(
+    async fn upload_part(
         &self,
         key: &str,
         upload_id: &str,
         part_number: u64,
         data: Bytes,
-    ) -> std::result::Result<String, String> {
-        ObjectStorage::upload_part(self, key, upload_id, part_number, data)
+    ) -> std::result::Result<MultipartUploadPart, String> {
+        let checksum_crc32 = if self.is_on_aws() {
+            Some(crc32fast::hash(&data))
+        } else {
+            None
+        };
+        let e_tag = self
+            .core
+            .upload_part(key, upload_id, part_number, data, checksum_crc32)
+            .await
+            .map_err(|err| {
+                format!(
+                    "upload part key:{} num: {} failed {:?}",
+                    key, part_number, err
+                )
+            })?;
+        Ok(MultipartUploadPart {
+            part_number,
+            e_tag,
+            checksum_crc32,
+        })
     }
 
-    fn complete_multipart_upload(
+    async fn complete_multipart_upload(
         &self,
         key: &str,
         upload_id: &str,
-        parts: Vec<(u64, String)>,
+        parts: Vec<MultipartUploadPart>,
     ) -> std::result::Result<(), String> {
-        ObjectStorage::complete_multipart_upload(self, key, upload_id, parts)
+        self.core
+            .complete_multipart_upload(key, upload_id, parts)
+            .await
+            .map_err(|err| format!("complete upload key:{} failed {:?}", key, err))
     }
 
-    fn abort_multipart_upload(
+    async fn abort_multipart_upload(
         &self,
         key: &str,
         upload_id: &str,
     ) -> std::result::Result<(), String> {
-        ObjectStorage::abort_multipart_upload(self, key, upload_id)
+        self.core
+            .abort_multipart_upload(key, upload_id)
+            .await
+            .map_err(|err| format!("abort upload key:{} failed {:?}", key, err))
     }
 
     async fn raw_copy_object(
@@ -2496,14 +2512,6 @@ struct InitiateMultipartUploadResult {
     upload_id: String,
 }
 
-fn normalize_multipart_e_tag(e_tag: &str) -> String {
-    e_tag
-        .strip_prefix('"')
-        .and_then(|v| v.strip_suffix('"'))
-        .unwrap_or(e_tag)
-        .to_string()
-}
-
 #[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 #[serde(rename_all = "PascalCase")]
@@ -2526,6 +2534,11 @@ struct CompletedPart {
     part_number: u64,
     #[serde(rename = "$unflatten=ETag")]
     e_tag: String,
+    #[serde(
+        rename = "$unflatten=ChecksumCRC32",
+        skip_serializing_if = "Option::is_none"
+    )]
+    checksum_crc32: Option<String>,
 }
 
 struct Response {
@@ -3058,18 +3071,33 @@ mod tests {
             parts: vec![
                 CompletedPart {
                     part_number: 1,
-                    e_tag: "etag-1".to_string(),
+                    e_tag: "\"etag-1\"".to_string(),
+                    checksum_crc32: None,
                 },
                 CompletedPart {
                     part_number: 2,
-                    e_tag: "etag-&-2".to_string(),
+                    e_tag: "\"etag-&-2\"".to_string(),
+                    checksum_crc32: None,
                 },
             ],
         };
 
         assert_eq!(
             upload.to_xml(),
-            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>etag-1</ETag></Part><Part><PartNumber>2</PartNumber><ETag>etag-&amp;-2</ETag></Part></CompleteMultipartUpload>"
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;etag-1&quot;</ETag></Part><Part><PartNumber>2</PartNumber><ETag>&quot;etag-&amp;-2&quot;</ETag></Part></CompleteMultipartUpload>"
+        );
+
+        let upload = CompleteMultipartUpload {
+            parts: vec![CompletedPart {
+                part_number: 1,
+                e_tag: "\"etag-1\"".to_string(),
+                checksum_crc32: Some(encode_checksum_crc32(0x01020304)),
+            }],
+        };
+
+        assert_eq!(
+            upload.to_xml(),
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;etag-1&quot;</ETag><ChecksumCRC32>AQIDBA==</ChecksumCRC32></Part></CompleteMultipartUpload>"
         );
     }
 
@@ -3190,7 +3218,11 @@ mod tests {
                 .complete_multipart_upload(
                     "multipart-key",
                     "upload-id",
-                    vec![(1, "etag-1".to_owned())],
+                    vec![MultipartUploadPart {
+                        part_number: 1,
+                        e_tag: "etag-1".to_owned(),
+                        checksum_crc32: None,
+                    }],
                 )
                 .await
         });
@@ -3224,7 +3256,11 @@ mod tests {
                 .complete_multipart_upload(
                     "multipart-key",
                     "upload-id",
-                    vec![(1, "etag-1".to_owned())],
+                    vec![MultipartUploadPart {
+                        part_number: 1,
+                        e_tag: "etag-1".to_owned(),
+                        checksum_crc32: None,
+                    }],
                 )
                 .await
         });
@@ -3262,20 +3298,26 @@ mod tests {
         let key = format!("multipart-env-test/{now_millis}/object.bin");
         let abort_key = format!("multipart-env-test/{now_millis}/aborted.bin");
         let s3fs = S3Fs::new_from_config(config);
+        let runtime = s3fs.get_runtime();
 
         let part1 = Bytes::from(vec![b'a'; 5 * 1024 * 1024]);
         let part2 = Bytes::from_static(b"tail");
-        let upload_id = ObjectStorage::begin_upload(&s3fs, &key).unwrap();
-        let e_tag1 = ObjectStorage::upload_part(&s3fs, &key, &upload_id, 1, part1.clone()).unwrap();
-        let e_tag2 = ObjectStorage::upload_part(&s3fs, &key, &upload_id, 2, part2.clone()).unwrap();
+        let upload_id = runtime.block_on(Dfs::begin_upload(&s3fs, &key)).unwrap();
+        let uploaded_part1 = runtime
+            .block_on(Dfs::upload_part(&s3fs, &key, &upload_id, 1, part1.clone()))
+            .unwrap();
+        let uploaded_part2 = runtime
+            .block_on(Dfs::upload_part(&s3fs, &key, &upload_id, 2, part2.clone()))
+            .unwrap();
 
-        ObjectStorage::complete_multipart_upload(
-            &s3fs,
-            &key,
-            &upload_id,
-            vec![(1, e_tag1), (2, e_tag2)],
-        )
-        .unwrap();
+        runtime
+            .block_on(Dfs::complete_multipart_upload(
+                &s3fs,
+                &key,
+                &upload_id,
+                vec![uploaded_part1, uploaded_part2],
+            ))
+            .unwrap();
 
         let data = ObjectStorage::get_objects(
             &s3fs,
@@ -3291,15 +3333,30 @@ mod tests {
         assert_eq!(&data[part1.len()..], part2.as_ref());
 
         let full_key = format!("{}/{}", s3fs.get_prefix(), key);
-        s3fs.get_runtime()
+        runtime
             .block_on(s3fs.delete_object(full_key, key.clone()))
             .unwrap();
 
-        let abort_upload_id = ObjectStorage::begin_upload(&s3fs, &abort_key).unwrap();
-        let abort_e_tag =
-            ObjectStorage::upload_part(&s3fs, &abort_key, &abort_upload_id, 1, part1).unwrap();
-        assert!(!abort_e_tag.is_empty());
-        ObjectStorage::abort_multipart_upload(&s3fs, &abort_key, &abort_upload_id).unwrap();
+        let abort_upload_id = runtime
+            .block_on(Dfs::begin_upload(&s3fs, &abort_key))
+            .unwrap();
+        let abort_part = runtime
+            .block_on(Dfs::upload_part(
+                &s3fs,
+                &abort_key,
+                &abort_upload_id,
+                1,
+                part1,
+            ))
+            .unwrap();
+        assert!(!abort_part.e_tag.is_empty());
+        runtime
+            .block_on(Dfs::abort_multipart_upload(
+                &s3fs,
+                &abort_key,
+                &abort_upload_id,
+            ))
+            .unwrap();
     }
 
     #[test]

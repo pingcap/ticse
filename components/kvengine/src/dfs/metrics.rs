@@ -2,8 +2,9 @@
 
 use lazy_static::lazy_static;
 use prometheus::{
-    Histogram, HistogramVec, IntCounter, IntCounterVec, exponential_buckets, register_histogram,
-    register_histogram_vec, register_int_counter, register_int_counter_vec,
+    Histogram, HistogramVec, IntCounter, IntCounterVec, IntGauge, exponential_buckets,
+    register_histogram, register_histogram_vec, register_int_counter, register_int_counter_vec,
+    register_int_gauge,
 };
 use prometheus_static_metric::{auto_flush_from, make_auto_flush_static_metric};
 
@@ -148,6 +149,11 @@ lazy_static! {
          because the caller did not provide a size hint (Schema / TxnChunk / Fts). \
          Expected to stay low-volume; sustained growth means those file types \
          now contribute meaningful bytes and should be covered by the quota.",
+    )
+    .unwrap();
+    pub static ref KVENGINE_DFS_MULTIPART_RUNNING_UPLOADS: IntGauge = register_int_gauge!(
+        "kv_engine_dfs_multipart_running_uploads",
+        "Number of running DFS multipart upload part requests",
     )
     .unwrap();
 }
