@@ -1473,6 +1473,13 @@ impl<E: Engine> Endpoint<E> {
         }
         // Pre-admission: if low-priority DAG throttle is enabled, do the keyspace
         // limiter wait and then allocate tokens with the same wait-retry logic.
+        //
+        // TODO(#5480): intermediate fair-gate state. When the fair global CPU gate
+        // is active, this legacy DAG admission path is intentionally skipped,
+        // including keyspace limiter wait, low-priority DAG sub-bucket, keyspace
+        // buckets, and tenant caps. Admission then happens in the fair read-pool
+        // wrapper against the global bucket only. Converge these paths when
+        // keyspace-level throttle moves into the fair pool.
         let (cpu_token_handle, estimated_cpu_us_opt) = if let Some(read_limiter) =
             read_limiter.as_ref().filter(|_| {
                 !fair_global_cpu_gate_active

@@ -2245,10 +2245,16 @@ impl CpuThrottleManager {
 
     /// Allocate a fair read-pool poll-level global CPU token.
     ///
-    /// This path intentionally bypasses keyspace buckets, tenant caps, PD
-    /// service-limit quotas, burst fair allocation, and request-level adaptive
-    /// estimation. It may overdraw the global bucket and create debt; the
-    /// caller must reconcile the returned handle with actual poll CPU.
+    /// TODO(#5480): intermediate fair-gate state. This poll-level path replaces
+    /// the legacy DAG admission while keyspace fairness is enabled: tenant
+    /// caps, keyspace buckets, PD service-limit quotas, low-priority DAG
+    /// sub-bucket, burst fair allocation, keyspace fair-share logic, and
+    /// request-level adaptive estimation are not consulted here.
+    /// Keyspace-level throttle will be folded into the fair read pool in a
+    /// follow-up; until then, fair DAG admission is global-bucket-only.
+    ///
+    /// It may overdraw the global bucket and create debt; the caller must
+    /// reconcile the returned handle with actual poll CPU.
     pub fn allocate_fair_global_cpu_poll(
         &self,
         keyspace_id: u32,
