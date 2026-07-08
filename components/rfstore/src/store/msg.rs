@@ -1,7 +1,13 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{collections::VecDeque, fmt, fmt::Debug, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    fmt,
+    fmt::Debug,
+    sync::Arc,
+    time::{Duration, Instant as StdInstant},
+};
 
 use cloud_encryption::EncryptionState;
 use health_controller::{InspectFactor, LatencyInspector};
@@ -66,9 +72,34 @@ pub enum PeerMsg {
     },
     Persisted(PersistReady),
     RaftlogFetched(crate::store::worker::FetchedLogs),
+    ColdRegionTick,
+    ColdReadIndexTimeout,
+    ColdCampaignRetry,
+    ColdLeaderProbeTimeout,
     Idle(PeerInbox),
     WakeUp(PeerInbox),
     StoreMsgForWakeUp(StoreMsg),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ColdCampaignReason {
+    ReadIndexTimeout {
+        leader_id: u64,
+    },
+    LeaderUnknown,
+    LeaderStoreDown {
+        store_id: u64,
+        suspected_store_ids: Vec<u64>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ColdCampaignRetry {
+    /// Next time the raft worker may ask the cold peer to retry campaign.
+    pub(crate) deadline: StdInstant,
+    /// Upper bound for this retry series. Rescheduling preserves this instant.
+    pub(crate) retry_until: StdInstant,
+    pub(crate) reason: ColdCampaignReason,
 }
 
 impl PeerMsg {
@@ -118,6 +149,10 @@ impl PeerMsg {
             PeerMsg::PrepareTxnFileResult { .. } => "PrepareTxnFileResult",
             PeerMsg::Persisted(_) => "Persisted",
             PeerMsg::RaftlogFetched(_) => "RaftlogFetched",
+            PeerMsg::ColdRegionTick => "ColdRegionTick",
+            PeerMsg::ColdReadIndexTimeout => "ColdReadIndexTimeout",
+            PeerMsg::ColdCampaignRetry => "ColdCampaignRetry",
+            PeerMsg::ColdLeaderProbeTimeout => "ColdLeaderProbeTimeout",
             PeerMsg::Idle(_) => "Idle",
             PeerMsg::WakeUp(_) => "WakeUp",
             PeerMsg::StoreMsgForWakeUp(_) => "StoreMsgForWakeUp",
@@ -140,6 +175,10 @@ impl PeerMsg {
             PeerMsg::PrepareTxnFileResult { .. } => 12,
             PeerMsg::Persisted(_) => 13,
             PeerMsg::RaftlogFetched(_) => 17,
+            PeerMsg::ColdRegionTick => 18,
+            PeerMsg::ColdReadIndexTimeout => 19,
+            PeerMsg::ColdCampaignRetry => 20,
+            PeerMsg::ColdLeaderProbeTimeout => 21,
             PeerMsg::Idle(_) => 14,
             PeerMsg::WakeUp(_) => 15,
             PeerMsg::StoreMsgForWakeUp(_) => 16,
@@ -619,6 +658,13 @@ impl fmt::Debug for Callback {
 pub enum SignificantMsg {
     StoreUnreachable {
         store_id: u64,
+    },
+    /// A cold peer's cached leader store passed the local down-store recovery
+    /// grace period. The peer must re-check leadership and deterministic
+    /// candidacy before campaigning.
+    ColdLeaderStoreDown {
+        store_id: u64,
+        suspected_store_ids: Vec<u64>,
     },
     /// Capture changes of a region.
     CaptureChange {

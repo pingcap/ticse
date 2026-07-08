@@ -467,6 +467,12 @@ impl DiskFullPeers {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ColdLeaderProbe {
+    pub(crate) id: Uuid,
+    pub(crate) deadline: StdInstant,
+}
+
 pub(crate) struct Peer {
     /// The ID of the Region which this Peer belongs to.
     pub(crate) region_id: u64,
@@ -570,6 +576,13 @@ pub(crate) struct Peer {
     reported_leader_id: u64,
     leader_missing_time: Option<Instant>,
     leader_lease: Lease,
+    /// Runtime-only state indicating that this peer is cold and should avoid
+    /// periodic Raft background work.
+    cold: bool,
+    /// Last low-frequency region heartbeat sent while this peer is a cold
+    /// leader.
+    cold_last_region_heartbeat: Option<Instant>,
+    cold_leader_probe: Option<ColdLeaderProbe>,
 
     pub(crate) peer_stat: PeerStat,
 
@@ -721,6 +734,9 @@ impl Peer {
             delay_destroy_merged_target: None,
             reported_leader_id: 0,
             leader_missing_time: Some(Instant::now()),
+            cold: false,
+            cold_last_region_heartbeat: None,
+            cold_leader_probe: None,
             max_apply_unpersisted_log_limit: cfg.max_apply_unpersisted_log_limit,
             enable_apply_unpersisted_log_state: false,
             min_safe_index_for_unpersisted_apply: last_index,
@@ -1026,6 +1042,157 @@ impl Peer {
         if let Some(paused_index) = paused_index {
             self.set_encryption_paused_index(Some(paused_index));
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_cold(&self) -> bool {
+        self.cold
+    }
+
+    pub(crate) fn set_cold(&mut self, cold: bool, reason: &'static str) {
+        if self.cold == cold {
+            return;
+        }
+        self.cold = cold;
+        if !cold {
+            self.cold_last_region_heartbeat = None;
+            self.cold_leader_probe = None;
+        }
+        info!(
+            "update cold peer state";
+            "tag" => self.tag(),
+            "peer_id" => self.peer_id(),
+            "cold" => cold,
+            "reason" => reason,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn has_pending_reads(&self) -> bool {
+        self.pending_reads.has_unresolved()
+    }
+
+    pub(crate) fn pending_read_timeout_after(&self, timeout: Duration) -> Option<Duration> {
+        self.pending_reads
+            .next_unresolved_timeout_after(monotonic_raw_now(), timeout)
+    }
+
+    pub(crate) fn cold_region_heartbeat_due(&self, interval: Duration) -> bool {
+        self.is_cold()
+            && self.is_leader()
+            && self
+                .cold_last_region_heartbeat
+                .is_none_or(|last| last.saturating_elapsed() >= interval)
+    }
+
+    pub(crate) fn mark_cold_region_heartbeat_sent(&mut self) {
+        self.cold_last_region_heartbeat = Some(Instant::now_coarse());
+    }
+
+    pub(crate) fn cold_leader_probe_deadline(&mut self) -> Option<StdInstant> {
+        if !self.is_cold() || self.is_leader() || self.leader_id() != raft::INVALID_ID {
+            self.cold_leader_probe = None;
+        }
+        self.cold_leader_probe.as_ref().map(|probe| probe.deadline)
+    }
+
+    pub(crate) fn cold_leader_probe_timed_out(&mut self) -> bool {
+        if !self.is_cold() || self.is_leader() || self.leader_id() != raft::INVALID_ID {
+            self.cold_leader_probe = None;
+            return false;
+        }
+        let Some(probe) = self.cold_leader_probe.as_ref() else {
+            return false;
+        };
+        if probe.deadline > StdInstant::now() {
+            return false;
+        }
+        self.cold_leader_probe = None;
+        true
+    }
+
+    pub(crate) fn maybe_send_cold_leader_probe(
+        &mut self,
+        ctx: &mut RaftContext,
+        timeout: Duration,
+    ) -> bool {
+        if !self.is_cold() || self.is_leader() || self.leader_id() != raft::INVALID_ID {
+            self.cold_leader_probe = None;
+            return false;
+        }
+        // Keep even an expired probe until the timeout handler consumes it, so
+        // repeated foreground reads cannot keep pushing out the campaign.
+        if self.cold_leader_probe.is_some() {
+            return false;
+        }
+
+        let id = Uuid::new_v4();
+        let payload = ReadIndexContext {
+            id,
+            request: None,
+            locked: None,
+        }
+        .to_bytes();
+        let mut targets = self
+            .region()
+            .get_peers()
+            .iter()
+            .filter(|peer| {
+                peer.get_id() != self.peer_id()
+                    && peer.get_role() != PeerRole::Learner
+                    && !peer.get_is_witness()
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        targets.sort_by_key(|peer| (peer.get_store_id(), peer.get_id()));
+        targets.truncate(2);
+
+        let mut messages = Vec::with_capacity(targets.len());
+        for target in targets {
+            let mut entry = Entry::default();
+            entry.set_data(payload.clone().into());
+            let mut msg = eraftpb::Message::default();
+            msg.set_msg_type(MessageType::MsgReadIndex);
+            msg.set_from(self.peer_id());
+            msg.set_to(target.get_id());
+            msg.mut_entries().push(entry);
+            if let Some(mut raft_msg) = self.build_raft_message(msg) {
+                raft_msg.set_to_peer(target);
+                messages.push(raft_msg);
+            }
+        }
+        if messages.is_empty() {
+            return false;
+        }
+
+        self.cold_leader_probe = Some(ColdLeaderProbe {
+            id,
+            deadline: StdInstant::now() + timeout,
+        });
+        self.send_raft_messages(ctx, messages);
+        true
+    }
+
+    pub(crate) fn observe_cold_leader_probe_response(
+        &mut self,
+        probe_id: Uuid,
+        leader_id: u64,
+    ) -> bool {
+        let Some(probe) = self.cold_leader_probe.as_ref() else {
+            return false;
+        };
+        if probe.id != probe_id || leader_id == raft::INVALID_ID {
+            return false;
+        }
+        self.cold_leader_probe = None;
+        if self.is_leader() {
+            return false;
+        }
+        if self.raft_group.raft.leader_id != leader_id {
+            self.raft_group.raft.leader_id = leader_id;
+            self.on_leader_changed(leader_id, self.term());
+        }
+        true
     }
 
     #[inline]
@@ -4167,6 +4334,21 @@ impl Peer {
         // which would cause a long time waiting for a read response. Then we
         // should return an error directly in this situation.
         if !self.is_leader() && self.leader_id() == INVALID_ID {
+            if self.is_cold() {
+                info!(
+                    "cold follower starts request-driven campaign for leaderless read-index";
+                    "tag" => self.tag(),
+                    "peer_id" => self.peer_id(),
+                );
+                if let Err(err) = self.raft_group.campaign() {
+                    warn!(
+                        "cold follower request-driven campaign failed";
+                        "tag" => self.tag(),
+                        "peer_id" => self.peer_id(),
+                        "err" => ?err,
+                    );
+                }
+            }
             ctx.raft_metrics.invalid_proposal.read_index_no_leader.inc();
             cmd_resp::bind_error(&mut err_resp, Error::NotLeader(self.region_id, None));
             cb.invoke_with_response(err_resp);

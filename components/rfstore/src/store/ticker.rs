@@ -179,6 +179,14 @@ impl Ticker {
         sched.run_at = self.tick + sched.interval;
     }
 
+    pub(crate) fn reschedule_elapsed_peer_ticks(&mut self) {
+        for sched in &mut self.schedules {
+            if sched.interval != 0 && sched.run_at != 0 && sched.run_at <= self.tick {
+                sched.run_at = self.tick + sched.interval;
+            }
+        }
+    }
+
     fn is_on_schedule(&self, idx: usize) -> bool {
         let sched = &self.schedules[idx];
         sched.run_at == self.tick
@@ -351,5 +359,33 @@ mod tests {
         ticker.tick_clock();
 
         assert!(ticker.is_on_tick(PEER_TICK_SPLIT_CHECK));
+    }
+
+    #[test]
+    fn test_reschedule_elapsed_peer_ticks_rearms_missed_ticks() {
+        let mut cfg = Config::new();
+        cfg.raft_base_tick_interval = ReadableDuration::secs(1);
+        cfg.split_region_check_tick_interval = ReadableDuration::secs(1);
+        cfg.file_gc_compaction_check_tick_interval = ReadableDuration::ZERO;
+
+        let mut ticker = Ticker::new(&cfg);
+        ticker.schedule(PEER_TICK_RAFT);
+        ticker.schedule(PEER_TICK_SPLIT_CHECK);
+        ticker.schedule(PEER_TICK_FILE_GC_COMPACTION_CHECK);
+
+        ticker.tick_clock();
+        assert!(ticker.is_on_tick(PEER_TICK_RAFT));
+        assert!(ticker.is_on_tick(PEER_TICK_SPLIT_CHECK));
+        assert!(!ticker.is_on_tick(PEER_TICK_FILE_GC_COMPACTION_CHECK));
+
+        ticker.reschedule_elapsed_peer_ticks();
+        assert!(!ticker.is_on_tick(PEER_TICK_RAFT));
+        assert!(!ticker.is_on_tick(PEER_TICK_SPLIT_CHECK));
+        assert!(!ticker.is_on_tick(PEER_TICK_FILE_GC_COMPACTION_CHECK));
+
+        ticker.tick_clock();
+        assert!(ticker.is_on_tick(PEER_TICK_RAFT));
+        assert!(ticker.is_on_tick(PEER_TICK_SPLIT_CHECK));
+        assert!(!ticker.is_on_tick(PEER_TICK_FILE_GC_COMPACTION_CHECK));
     }
 }

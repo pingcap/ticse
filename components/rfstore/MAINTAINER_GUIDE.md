@@ -217,12 +217,54 @@ Rationale for this layout.
 - IO batching improves throughput and reduces sync overhead.
 - Idle peers should not wake busy threads for heartbeats.
 
-Idle peer offloading criteria.
-- A peer is considered idle after `peer_idle_duration` with no activity.
-- It must not be pending removal and must be initialized.
-- It must not be applying a snapshot (`SnapState::Relax` only).
-- It must have applied to `last_index` and have no pending persist ready.
-- Idle peers are moved to the idle worker and woken only by non heartbeat messages.
+Idle and cold peer criteria.
+- When `cold_region.enabled` is false, the legacy idle criteria still apply: a
+  peer is considered idle after `peer_idle_duration` with no activity.
+- When `cold_region.enabled` is true, `peer_idle_duration` becomes a
+  compatibility placeholder. The idle worker is not started, and cold peers
+  stay in the main raft worker.
+- In cold-region mode, cold eligibility controls whether the peer skips periodic
+  Raft work: initialized, not pending removal, not applying snapshot, shard data
+  persisted, and whole-keyspace or empty shard timestamp guards satisfied. A
+  non-cold peer must also be applied to `last_index` before entering `Cold`;
+  already-cold peers may keep `Cold` across short Raft-only unapplied gaps such
+  as election no-op entries.
+- Cold peers stay in `peers` for routing and local metadata lookup, but they are
+  removed from the main worker's active segment-tick set. A separate cold
+  region ticker registers all cold peers and sweeps them over
+  `cold_region.region_heartbeat_interval` using 1024 segments. Registration
+  into this ticker does not emit an immediate cold tick.
+- Cold eligibility is not refreshed after every ready for active peers. Active
+  peers check whether they can enter `Cold` on `PEER_TICK_MAINTENANCE`; peers
+  already in `Cold` still refresh on cold-specific messages so they can leave
+  `Cold` promptly when eligibility changes.
+- Active peers that stay active do not enqueue cold tick schedule updates after
+  every ready. The raft worker only updates cold scheduling when the peer was
+  cold or remains cold.
+- On a cold region tick, the peer first refreshes cold eligibility. A cold
+  leader sends a low-frequency region heartbeat to PD when due. A cold follower
+  with a known leader does no background work. A cold follower with
+  `leader_id == INVALID_ID` sends a read-index leader-discovery probe to up to
+  two other voters; a probe response restores the cached leader id, and probe
+  timeout campaigns while the peer stays `Cold`.
+- Pending cold follower read-index work uses a request-local timeout. When the
+  timeout expires, the worker sends a one-shot timeout message so the follower
+  campaigns while remaining `Cold`. Deadlines are stored in a map plus min-heap
+  so the raft loop checks only expired candidates instead of scanning every
+  pending cold read. The worker caps the number of read timeout messages sent in
+  one receive loop, matching the leader-discovery probe timeout pacing.
+  If the first campaign is lost or rejected, the peer registers a cold campaign
+  retry deadline. The raft worker drains that retry heap at a bounded rate per
+  raft base tick, so recovery does not move a large number of cold peers into
+  ordinary Raft ticks at once. Request-driven retry is limited to a small window
+  after the timeout; down-store retry is limited to the configured recovery
+  target duration, with one election timeout as the minimum useful window.
+  The timed-out request may be cleared by role change and return `StaleCommand`;
+  this is intentional, and the client retry uses the recovered leader or a fresh
+  read-index request.
+- A leaderless foreground read on a cold follower does not wait for a sweep
+  probe. It starts request-driven campaign immediately, returns retryable
+  `NotLeader(region, None)`, and leaves the request to normal client retry.
 
 ## Batching, fairness, and backpressure
 rfstore batches work to balance throughput and latency.
@@ -1124,9 +1166,41 @@ Split and merge behavior.
   may execute concurrently on one store; the default is `4` and it is online
   configurable with validation `>= 1`.
 
-Peer idling.
-- `peer_idle_duration` determines when peers move to the idle worker.
-- `idle_worker_tick_slow` reduces heartbeat overhead for idle peers.
+Peer idling and cold regions.
+- With `cold_region.enabled = false`, `peer_idle_duration` determines when peers
+  move to the idle worker and `idle_worker_tick_slow` reduces heartbeat overhead
+  for idle peers.
+- With `cold_region.enabled = true`, the idle worker is disabled at startup and
+  `peer_idle_duration` remains only for compatibility.
+- The cold region ticker registers all cold peers and sweeps them over
+  `cold_region.region_heartbeat_interval` using 1024 segments. Cold leaders
+  report region heartbeat when their segment is reached and the heartbeat is
+  due. Cold followers do not run periodic Raft ticks inside the Raft state
+  machine; if their leader is unknown, the cold sweep sends a bounded
+  leader-discovery read-index probe.
+- Unresolved read-index work uses a request-local timeout and then campaigns
+  while staying in `Cold`. The worker keeps read timeout deadlines in a min-heap
+  and validates each expired entry against the current deadline map before
+  sending the timeout message; dispatch is capped per receive loop.
+  Leader-discovery probes use the same timeout budget and a separate deadline
+  heap, also capped per receive loop. Campaign retry uses a separate cold retry
+  heap that is drained at a bounded rate per raft base tick and bounded by a
+  source-specific retry window. The read timeout path restores leadership but
+  does not preserve the original read across role change; it may return
+  `StaleCommand` and rely on client retry. The leaderless foreground read path
+  starts request-driven campaign immediately and returns retryable
+  `NotLeader(region, None)`.
+- Store-unreachable signals are recorded for cold-region recovery. After
+  `cold_region.store_down_grace_period`, store ticks scan cold followers in
+  range order and send a recovery campaign only to the deterministic candidate
+  for regions whose cached leader is on the suspected-down store. The peer stays
+  in `Cold`; follow-up campaigns are driven by the bounded cold retry heap.
+  This is a local unreachable approximation; wire an explicit PD down-store
+  signal before relying on it as exact PD store-down semantics.
+- Store-level unreachable broadcasts iterate only the active peer tick set.
+  Cold peers are recovered only by the grace-period cursor scan above, so a
+  single store failure does not enqueue an unreachable message for every cold
+  region at once.
 
 Log GC.
 - `raft_log_gc_tick_interval` schedules log GC.

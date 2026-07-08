@@ -59,6 +59,37 @@ impl Default for TxnFileLockActiveResolveConfig {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct ColdRegionConfig {
+    /// Enables cold-region on-demand Raft activity.
+    pub enabled: bool,
+    /// The minimum age of shard max_ts before a region can enter Cold.
+    pub max_ts_threshold: ReadableDuration,
+    /// Timeout budget for cold read-index probes.
+    pub read_index_timeout: ReadableDuration,
+    /// Grace period before down-store cold recovery is allowed.
+    pub store_down_grace_period: ReadableDuration,
+    /// Target duration for a full local down-store cold-region scan.
+    pub down_store_recovery_target_duration: ReadableDuration,
+    /// Low-frequency region heartbeat interval for cold leaders.
+    pub region_heartbeat_interval: ReadableDuration,
+}
+
+impl Default for ColdRegionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_ts_threshold: ReadableDuration::hours(24),
+            read_index_timeout: ReadableDuration::secs(10),
+            store_down_grace_period: ReadableDuration::minutes(10),
+            down_store_recovery_target_duration: ReadableDuration::minutes(10),
+            region_heartbeat_interval: ReadableDuration::minutes(5),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -523,6 +554,9 @@ pub struct Config {
     /// if no kv raft log entries exceeds this value, gc will be triggered.
     pub raft_log_gc_no_kv_count: u64,
 
+    #[online_config(skip)]
+    pub cold_region: ColdRegionConfig,
+
     pub peer_idle_duration: ReadableDuration,
 
     /// Discount factor for IA kv size when folding it into approximate kv size.
@@ -697,6 +731,7 @@ impl Default for Config {
             file_gc_compaction_check_tick_interval: ReadableDuration::secs(10),
             update_gc_safe_point_interval: ReadableDuration::secs(60),
             raft_log_gc_no_kv_count: 4,
+            cold_region: ColdRegionConfig::default(),
             min_pending_apply_region_count: 10,
             store_busy_apply_check_window: ReadableDuration::hours(3),
             startup_peer_per_batch: 10_000,
@@ -831,6 +866,49 @@ impl Config {
             return Err(box_err!(
                 "raftstore.txn-file-lock-active-resolve.concurrency should be >= 1"
             ));
+        }
+        if self.cold_region.enabled {
+            if self.cold_region.max_ts_threshold.as_millis() == 0 {
+                return Err(box_err!(
+                    "raftstore.cold-region.max-ts-threshold should be greater than 0"
+                ));
+            }
+            if self.cold_region.read_index_timeout.as_millis() == 0 {
+                return Err(box_err!(
+                    "raftstore.cold-region.read-index-timeout should be greater than 0"
+                ));
+            }
+            if self
+                .cold_region
+                .down_store_recovery_target_duration
+                .as_millis()
+                == 0
+            {
+                return Err(box_err!(
+                    "raftstore.cold-region.down-store-recovery-target-duration should be \
+                     greater than 0"
+                ));
+            }
+            if self
+                .cold_region
+                .down_store_recovery_target_duration
+                .as_millis()
+                < self.raft_base_tick_interval.as_millis()
+            {
+                return Err(box_err!(
+                    "raftstore.cold-region.down-store-recovery-target-duration should be greater \
+                     than or equal to raft-base-tick-interval"
+                ));
+            }
+            let region_heartbeat_interval = self.cold_region.region_heartbeat_interval.as_millis();
+            if region_heartbeat_interval == 0
+                || region_heartbeat_interval < self.raft_base_tick_interval.as_millis()
+            {
+                return Err(box_err!(
+                    "raftstore.cold-region.region-heartbeat-interval should be greater than \
+                     or equal to raft-base-tick-interval"
+                ));
+            }
         }
 
         let election_timeout =
@@ -1167,6 +1245,14 @@ mod tests {
         threshold = "45s"
         concurrency = 6
 
+        [cold-region]
+        enabled = true
+        max-ts-threshold = "12h"
+        read-index-timeout = "2s"
+        store-down-grace-period = "2m"
+        down-store-recovery-target-duration = "8m"
+        region-heartbeat-interval = "6m"
+
         "#;
         let cfg: Config = toml::from_str(content).unwrap();
         assert_eq!(cfg.report_region_flow_interval, ReadableDuration::secs(55));
@@ -1185,6 +1271,27 @@ mod tests {
             ReadableDuration::secs(45)
         );
         assert_eq!(cfg.txn_file_lock_active_resolve.concurrency, 6);
+        assert!(cfg.cold_region.enabled);
+        assert_eq!(
+            cfg.cold_region.max_ts_threshold,
+            ReadableDuration::hours(12)
+        );
+        assert_eq!(
+            cfg.cold_region.read_index_timeout,
+            ReadableDuration::secs(2)
+        );
+        assert_eq!(
+            cfg.cold_region.store_down_grace_period,
+            ReadableDuration::minutes(2)
+        );
+        assert_eq!(
+            cfg.cold_region.down_store_recovery_target_duration,
+            ReadableDuration::minutes(8)
+        );
+        assert_eq!(
+            cfg.cold_region.region_heartbeat_interval,
+            ReadableDuration::minutes(6)
+        );
     }
 
     #[test]
@@ -1345,6 +1452,54 @@ mod tests {
             err.to_string().contains(
                 "file_gc_compaction_check_tick_interval should be 0 (disabled) or at least raft_base_tick_interval"
             ),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_cold_region_heartbeat_interval_below_raft_base() {
+        let mut cfg = Config::new();
+        cfg.cold_region.enabled = true;
+        cfg.raft_base_tick_interval = ReadableDuration::secs(5);
+        cfg.cold_region.region_heartbeat_interval = ReadableDuration::secs(1);
+
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("cold-region.region-heartbeat-interval should be greater than"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_cold_recovery_target_duration_below_raft_base() {
+        let mut cfg = Config::new();
+        cfg.cold_region.enabled = true;
+        cfg.raft_base_tick_interval = ReadableDuration::secs(5);
+        cfg.cold_region.down_store_recovery_target_duration = ReadableDuration::secs(1);
+
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("cold-region.down-store-recovery-target-duration should be greater than"),
             "unexpected error: {}",
             err
         );

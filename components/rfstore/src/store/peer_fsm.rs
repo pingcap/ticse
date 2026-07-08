@@ -7,8 +7,10 @@ use std::{
     mem,
     ops::{Deref, DerefMut},
     sync::{Arc, atomic::Ordering},
+    time::{Duration, Instant as StdInstant},
 };
 
+use api_version::api_v2::is_whole_keyspace_range;
 use bytes::Buf;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
@@ -60,13 +62,13 @@ use super::{
 use crate::{
     DiscardReason, Error, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG, RaftStoreRouter, Result,
     store::{
-        ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, CustomRaftLogType, Engines,
-        MsgApplyResult, PEER_TICK_CHECK_LONG, PEER_TICK_FILE_GC_COMPACTION_CHECK,
-        PEER_TICK_MAINTENANCE, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC,
-        PEER_TICK_REACTIVATE_MEMORY_LOCK, PEER_TICK_SPLIT_CHECK, PdTask, PeerMsg, PersistReady,
-        RAFT_INIT_LOG_INDEX, RaftApplyState, RaftCommand, RaftContext, ReadIndexContext,
-        SignificantMsg, SnapState, SplitSource, StoreMeta, StoreMsg, Ticker,
-        TrimOverBoundParameter,
+        ApplyMetrics, ApplyMsg, CasualMessage, ColdCampaignReason, ColdCampaignRetry, Config,
+        CustomBuilder, CustomRaftLogType, Engines, MsgApplyResult, PEER_TICK_CHECK_LONG,
+        PEER_TICK_FILE_GC_COMPACTION_CHECK, PEER_TICK_MAINTENANCE, PEER_TICK_PD_HEARTBEAT,
+        PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_REACTIVATE_MEMORY_LOCK,
+        PEER_TICK_SPLIT_CHECK, PdTask, PeerMsg, PersistReady, RAFT_INIT_LOG_INDEX, RaftApplyState,
+        RaftCommand, RaftContext, ReadIndexContext, SignificantMsg, SnapState, SplitSource,
+        StoreMeta, StoreMsg, Ticker, TrimOverBoundParameter,
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
         ingest::convert_sst,
         load_last_peer_state,
@@ -152,6 +154,48 @@ fn new_read_index_request(
     cmd
 }
 
+fn is_read_only_raft_command(msg: &RaftCmdRequest) -> bool {
+    !msg.get_requests().is_empty()
+        && msg.get_requests().iter().all(|req| {
+            matches!(
+                req.get_cmd_type(),
+                CmdType::Get | CmdType::Snap | CmdType::ReadIndex
+            )
+        })
+}
+
+fn is_cold_recovery_candidate(
+    region: &Region,
+    local_store_id: u64,
+    suspected_store_ids: &[u64],
+) -> bool {
+    let mut voters = region
+        .get_peers()
+        .iter()
+        .filter(|peer| {
+            !suspected_store_ids.contains(&peer.get_store_id())
+                && !peer.get_is_witness()
+                && !is_learner(peer)
+        })
+        .collect::<Vec<_>>();
+    if voters.is_empty() {
+        return false;
+    }
+    voters.sort_by_key(|peer| (peer.get_store_id(), peer.get_id()));
+
+    let epoch = region.get_region_epoch();
+    let mut hash_input = [0_u8; 24];
+    hash_input[0..8].copy_from_slice(&region.get_id().to_le_bytes());
+    hash_input[8..16].copy_from_slice(&epoch.get_version().to_le_bytes());
+    hash_input[16..24].copy_from_slice(&epoch.get_conf_ver().to_le_bytes());
+    let mut checksum = crc32c::crc32c(&hash_input);
+    for store_id in suspected_store_ids {
+        checksum = crc32c::crc32c_append(checksum, &store_id.to_le_bytes());
+    }
+    let candidate = checksum as usize % voters.len();
+    voters[candidate].get_store_id() == local_store_id
+}
+
 pub struct PeerFsm {
     pub(crate) peer: Peer,
     pub(crate) stopped: bool,
@@ -160,6 +204,7 @@ pub struct PeerFsm {
     /// Counter for reactivating in-memory pessimistic locks after leader
     /// transfer fails.
     pub(crate) reactivate_memory_lock_ticks: usize,
+    cold_campaign_retry: Option<ColdCampaignRetry>,
 }
 
 impl PeerFsm {
@@ -195,6 +240,7 @@ impl PeerFsm {
             reactivate_memory_lock_ticks: 0,
             ticker: Ticker::new(cfg),
             startup_state: Arc::new(StartupPeerState::default()),
+            cold_campaign_retry: None,
         })
     }
 
@@ -229,6 +275,7 @@ impl PeerFsm {
             reactivate_memory_lock_ticks: 0,
             ticker: Ticker::new(cfg),
             startup_state: Arc::new(StartupPeerState::default()),
+            cold_campaign_retry: None,
         })
     }
 
@@ -264,6 +311,180 @@ impl PeerFsm {
         ctx.global
             .router
             .send_store(StoreMsg::PeerStartupConnected(self.region_id()));
+    }
+
+    pub(crate) fn refresh_cold_state(&mut self, ctx: &RaftContext) {
+        if !ctx.cfg.cold_region.enabled {
+            self.set_cold(false, "disabled");
+            return;
+        }
+
+        let eligible = self.is_cold_eligible(ctx);
+        self.set_cold(eligible, if eligible { "eligible" } else { "ineligible" });
+    }
+
+    fn set_cold(&mut self, cold: bool, reason: &'static str) {
+        let was_cold = self.peer.is_cold();
+        self.peer.set_cold(cold, reason);
+        if !cold {
+            self.cold_campaign_retry = None;
+        }
+        if was_cold && !cold {
+            self.ticker.reschedule_elapsed_peer_ticks();
+        }
+    }
+
+    pub(crate) fn regular_tick_active(&self) -> bool {
+        !self.peer.is_cold()
+    }
+
+    pub(crate) fn cold_region_tick_active(&self) -> bool {
+        self.peer.is_cold()
+    }
+
+    pub(crate) fn cold_read_timeout_after(&self, cfg: &Config) -> Option<std::time::Duration> {
+        if !self.peer.is_cold() || self.peer.is_leader() || !self.peer.has_pending_reads() {
+            return None;
+        }
+        if self.cold_read_index_campaign_retry_active() {
+            return None;
+        }
+        self.peer
+            .pending_read_timeout_after(cfg.cold_region.read_index_timeout.0)
+    }
+
+    pub(crate) fn cold_leader_probe_deadline(&mut self) -> Option<StdInstant> {
+        self.peer.cold_leader_probe_deadline()
+    }
+
+    pub(crate) fn schedule_cold_campaign_retry(
+        &mut self,
+        cfg: &Config,
+        reason: ColdCampaignReason,
+        retry_for: Duration,
+    ) {
+        if !self.peer.is_cold() || self.peer.is_leader() {
+            self.cold_campaign_retry = None;
+            return;
+        }
+        let now = StdInstant::now();
+        let retry_until = self
+            .cold_campaign_retry
+            .as_ref()
+            .filter(|retry| retry.reason == reason && retry.retry_until > now)
+            .map(|retry| retry.retry_until)
+            .unwrap_or(now + retry_for);
+        if retry_until <= now {
+            self.cold_campaign_retry = None;
+            return;
+        }
+        let deadline = cmp::min(now + cfg.raft_election_timeout(), retry_until);
+        self.cold_campaign_retry = Some(ColdCampaignRetry {
+            deadline,
+            retry_until,
+            reason,
+        });
+    }
+
+    pub(crate) fn cold_campaign_retry(&mut self) -> Option<ColdCampaignRetry> {
+        let retry = self.cold_campaign_retry.clone()?;
+        if retry.retry_until > StdInstant::now()
+            && self.is_cold_campaign_retry_active(&retry.reason)
+        {
+            return Some(retry);
+        }
+        self.cold_campaign_retry = None;
+        None
+    }
+
+    fn is_cold_campaign_retry_active(&self, reason: &ColdCampaignReason) -> bool {
+        if !self.peer.is_cold() || self.peer.is_leader() {
+            return false;
+        }
+        match reason {
+            ColdCampaignReason::ReadIndexTimeout { leader_id } => {
+                let current_leader_id = self.peer.leader_id();
+                current_leader_id == raft::INVALID_ID || current_leader_id == *leader_id
+            }
+            ColdCampaignReason::LeaderUnknown => self.peer.leader_id() == raft::INVALID_ID,
+            ColdCampaignReason::LeaderStoreDown {
+                store_id,
+                suspected_store_ids,
+            } => {
+                self.cold_cached_leader_store_id() == Some(*store_id)
+                    && self.is_cold_down_store_recovery_candidate(suspected_store_ids)
+            }
+        }
+    }
+
+    fn cold_read_index_campaign_retry_active(&self) -> bool {
+        self.cold_campaign_retry.as_ref().is_some_and(|retry| {
+            matches!(retry.reason, ColdCampaignReason::ReadIndexTimeout { .. })
+        })
+    }
+
+    pub(crate) fn is_cold_eligible(&self, ctx: &RaftContext) -> bool {
+        if !ctx.cfg.cold_region.enabled
+            || self.stopped
+            || self.startup_state.is_inactive()
+            || self.peer.pending_remove
+            || self.peer.need_campaign
+            || !self.peer.is_initialized()
+            || self.peer.is_applying_snapshot()
+            || self.peer.has_pending_snapshot()
+        {
+            return false;
+        }
+
+        let store = self.peer.get_store();
+        if store.snap_state != SnapState::Relax {
+            return false;
+        }
+        if !self.peer.is_cold() && store.applied_index() != store.last_index() {
+            return false;
+        }
+
+        let Some(shard) = ctx.global.engines.kv.get_shard(self.region_id()) else {
+            return false;
+        };
+        if !shard.data_all_persisted() {
+            return false;
+        }
+
+        let max_ts = shard.get_max_ts();
+        let empty_region = max_ts == 0 && shard.get_estimated_size() == 0;
+        if empty_region {
+            return true;
+        }
+
+        let region = self.peer.region();
+        if !is_whole_keyspace_range(region.get_start_key(), region.get_end_key()) {
+            return false;
+        }
+
+        let max_ts_physical = TimeStamp::new(max_ts).physical();
+        let threshold_ms = ctx.cfg.cold_region.max_ts_threshold.as_millis();
+        max_ts_physical.saturating_add(threshold_ms) < TimeStamp::physical_now()
+    }
+
+    pub(crate) fn cold_cached_leader_store_id(&self) -> Option<u64> {
+        if !self.peer.is_cold() || self.peer.is_leader() {
+            return None;
+        }
+        self.peer
+            .get_peer_from_cache(self.peer.leader_id())
+            .map(|peer| peer.get_store_id())
+    }
+
+    pub(crate) fn is_cold_down_store_recovery_candidate(
+        &self,
+        suspected_store_ids: &[u64],
+    ) -> bool {
+        is_cold_recovery_candidate(
+            self.peer.region(),
+            self.peer.peer.get_store_id(),
+            suspected_store_ids,
+        )
     }
 }
 
@@ -335,6 +556,10 @@ impl<'a> PeerMsgHandler<'a> {
                     self.propose_raft_command(cmd.request, cmd.trace_ctx, cmd.callback, None);
                 }
                 PeerMsg::Tick => self.on_tick(),
+                PeerMsg::ColdRegionTick => self.on_cold_region_tick(),
+                PeerMsg::ColdReadIndexTimeout => self.on_cold_read_index_timeout(),
+                PeerMsg::ColdCampaignRetry => self.on_cold_campaign_retry(),
+                PeerMsg::ColdLeaderProbeTimeout => self.on_cold_leader_probe_timeout(),
                 PeerMsg::ApplyResult(res) => {
                     self.on_apply_result(res);
                 }
@@ -441,6 +666,18 @@ impl<'a> PeerMsgHandler<'a> {
         self.fsm.peer.adjust_cfg_if_changed(self.ctx);
         self.fsm.ticker.update_peer_ticker(&self.ctx.cfg);
         self.ticker.tick_clock();
+        if self.fsm.peer.is_cold() {
+            self.fsm.refresh_cold_state(self.ctx);
+            if self.fsm.peer.is_cold() {
+                return;
+            }
+        }
+        if self.ticker.is_on_tick(PEER_TICK_MAINTENANCE) {
+            self.fsm.refresh_cold_state(self.ctx);
+            if self.fsm.peer.is_cold() {
+                return;
+            }
+        }
         if self.ticker.is_on_tick(PEER_TICK_RAFT) {
             self.on_raft_base_tick();
         }
@@ -467,6 +704,155 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
+    fn on_cold_region_tick(&mut self) {
+        self.fsm.refresh_cold_state(self.ctx);
+        if !self.fsm.peer.is_cold() {
+            return;
+        }
+        if self.fsm.peer.is_leader() {
+            if !self
+                .fsm
+                .peer
+                .cold_region_heartbeat_due(self.ctx.cfg.cold_region.region_heartbeat_interval.0)
+            {
+                return;
+            }
+
+            self.fsm.peer.check_peers();
+            self.update_max_lag_metrics();
+            self.fsm.peer.heartbeat_pd(self.ctx, true);
+            self.fsm.peer.mark_cold_region_heartbeat_sent();
+            return;
+        }
+        if self.fsm.peer.leader_id() == raft::INVALID_ID
+            && self.fsm.peer.maybe_send_cold_leader_probe(
+                self.ctx,
+                self.ctx.cfg.cold_region.read_index_timeout.0,
+            )
+        {
+            info!(
+                "cold follower probes peers to discover leader";
+                "tag" => self.fsm.peer.tag(),
+                "peer_id" => self.fsm.peer_id(),
+            );
+        }
+    }
+
+    fn on_cold_read_index_timeout(&mut self) {
+        self.fsm.refresh_cold_state(self.ctx);
+        if !self.fsm.peer.is_cold()
+            || self.fsm.peer.is_leader()
+            || self.fsm.cold_read_index_campaign_retry_active()
+            || self
+                .fsm
+                .peer
+                .pending_read_timeout_after(self.ctx.cfg.cold_region.read_index_timeout.0)
+                != Some(std::time::Duration::default())
+        {
+            return;
+        }
+        info!(
+            "cold follower read-index timed out, starts cold request-driven campaign";
+            "tag" => self.fsm.peer.tag(),
+            "leader_id" => self.fsm.peer.leader_id(),
+        );
+        let leader_id = self.fsm.peer.leader_id();
+        if let Err(err) = self.fsm.peer.raft_group.campaign() {
+            warn!(
+                "cold follower request-driven campaign failed";
+                "tag" => self.fsm.peer.tag(),
+                "leader_id" => self.fsm.peer.leader_id(),
+                "err" => ?err,
+            );
+        }
+        self.fsm.schedule_cold_campaign_retry(
+            &self.ctx.cfg,
+            ColdCampaignReason::ReadIndexTimeout { leader_id },
+            self.ctx.cfg.raft_election_timeout() * 2,
+        );
+    }
+
+    fn on_cold_campaign_retry(&mut self) {
+        self.fsm.refresh_cold_state(self.ctx);
+        let Some(retry) = self.fsm.cold_campaign_retry() else {
+            return;
+        };
+        let reason = retry.reason;
+
+        match &reason {
+            ColdCampaignReason::ReadIndexTimeout { .. } => {
+                info!(
+                    "cold follower retries request-driven campaign";
+                    "tag" => self.fsm.peer.tag(),
+                    "leader_id" => self.fsm.peer.leader_id(),
+                );
+            }
+            ColdCampaignReason::LeaderUnknown => {
+                info!(
+                    "cold follower retries leader-discovery campaign";
+                    "tag" => self.fsm.peer.tag(),
+                    "leader_id" => self.fsm.peer.leader_id(),
+                );
+            }
+            ColdCampaignReason::LeaderStoreDown { store_id, .. } => {
+                info!(
+                    "cold region retries down-store recovery campaign";
+                    "tag" => self.fsm.peer.tag(),
+                    "down_store_id" => *store_id,
+                    "leader_id" => self.fsm.peer.leader_id(),
+                );
+            }
+        }
+
+        if let Err(err) = self.fsm.peer.raft_group.campaign() {
+            warn!(
+                "cold campaign retry failed";
+                "tag" => self.fsm.peer.tag(),
+                "leader_id" => self.fsm.peer.leader_id(),
+                "err" => ?err,
+            );
+        }
+        let retry_for = match &reason {
+            ColdCampaignReason::ReadIndexTimeout { .. } => self.ctx.cfg.raft_election_timeout() * 2,
+            ColdCampaignReason::LeaderUnknown => self.ctx.cfg.raft_election_timeout() * 2,
+            ColdCampaignReason::LeaderStoreDown { .. } => cmp::max(
+                self.ctx
+                    .cfg
+                    .cold_region
+                    .down_store_recovery_target_duration
+                    .0,
+                self.ctx.cfg.raft_election_timeout(),
+            ),
+        };
+        self.fsm
+            .schedule_cold_campaign_retry(&self.ctx.cfg, reason, retry_for);
+    }
+
+    fn on_cold_leader_probe_timeout(&mut self) {
+        self.fsm.refresh_cold_state(self.ctx);
+        if !self.fsm.peer.cold_leader_probe_timed_out() {
+            return;
+        }
+        info!(
+            "cold follower leader probe timed out, starts campaign";
+            "tag" => self.fsm.peer.tag(),
+            "leader_id" => self.fsm.peer.leader_id(),
+        );
+        if let Err(err) = self.fsm.peer.raft_group.campaign() {
+            warn!(
+                "cold follower leader-discovery campaign failed";
+                "tag" => self.fsm.peer.tag(),
+                "leader_id" => self.fsm.peer.leader_id(),
+                "err" => ?err,
+            );
+        }
+        self.fsm.schedule_cold_campaign_retry(
+            &self.ctx.cfg,
+            ColdCampaignReason::LeaderUnknown,
+            self.ctx.cfg.raft_election_timeout() * 2,
+        );
+    }
+
     fn start(&mut self) {
         self.ticker.schedule(PEER_TICK_RAFT);
         self.ticker.schedule(PEER_TICK_PD_HEARTBEAT);
@@ -475,6 +861,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
         self.ticker.schedule(PEER_TICK_CHECK_LONG);
         self.ticker.schedule(PEER_TICK_FILE_GC_COMPACTION_CHECK);
+        self.fsm.refresh_cold_state(self.ctx);
         if GLOBAL_SERVER_READINESS
             .startup_peer_activation_completed
             .load(Ordering::Relaxed)
@@ -566,6 +953,12 @@ impl<'a> PeerMsgHandler<'a> {
                     }
                 }
             }
+            SignificantMsg::ColdLeaderStoreDown {
+                store_id,
+                suspected_store_ids,
+            } => {
+                self.on_cold_leader_store_down(store_id, &suspected_store_ids);
+            }
             SignificantMsg::CaptureChange {
                 cmd,
                 region_epoch,
@@ -576,6 +969,46 @@ impl<'a> PeerMsgHandler<'a> {
                 self.on_leader_callback(cb);
             }
         }
+    }
+
+    fn on_cold_leader_store_down(&mut self, down_store_id: u64, suspected_store_ids: &[u64]) {
+        self.fsm.refresh_cold_state(self.ctx);
+        if self.fsm.cold_cached_leader_store_id() != Some(down_store_id)
+            || !self
+                .fsm
+                .is_cold_down_store_recovery_candidate(suspected_store_ids)
+        {
+            return;
+        }
+        info!(
+            "cold region starts down-store recovery campaign";
+            "tag" => self.fsm.peer.tag(),
+            "down_store_id" => down_store_id,
+            "leader_id" => self.fsm.peer.leader_id(),
+        );
+        if let Err(err) = self.fsm.peer.raft_group.campaign() {
+            warn!(
+                "cold region down-store recovery campaign failed";
+                "tag" => self.fsm.peer.tag(),
+                "down_store_id" => down_store_id,
+                "err" => ?err,
+            );
+        }
+        self.fsm.schedule_cold_campaign_retry(
+            &self.ctx.cfg,
+            ColdCampaignReason::LeaderStoreDown {
+                store_id: down_store_id,
+                suspected_store_ids: suspected_store_ids.to_vec(),
+            },
+            cmp::max(
+                self.ctx
+                    .cfg
+                    .cold_region
+                    .down_store_recovery_target_duration
+                    .0,
+                self.ctx.cfg.raft_election_timeout(),
+            ),
+        );
     }
 
     #[inline]
@@ -990,6 +1423,15 @@ impl<'a> PeerMsgHandler<'a> {
         let regions_to_destroy = self.check_snapshot(&msg)?;
 
         let from_peer_id = msg.get_from_peer().get_id();
+        let cold_leader_probe_response = if msg_type == MessageType::MsgReadIndexResp {
+            msg.get_message()
+                .get_entries()
+                .first()
+                .and_then(|entry| ReadIndexContext::parse(entry.get_data()).ok())
+                .map(|ctx| ctx.id)
+        } else {
+            None
+        };
         self.fsm.peer.insert_peer_cache(msg.take_from_peer());
 
         let result = if msg_type == MessageType::MsgTransferLeader {
@@ -1009,6 +1451,19 @@ impl<'a> PeerMsgHandler<'a> {
             self.fsm.peer.step(self.ctx, msg.take_message())
         };
 
+        if result.is_ok()
+            && cold_leader_probe_response.is_some_and(|probe_id| {
+                self.fsm
+                    .peer
+                    .observe_cold_leader_probe_response(probe_id, from_peer_id)
+            })
+        {
+            info!(
+                "cold follower discovered leader by read-index probe";
+                "tag" => self.fsm.peer.tag(),
+                "leader_id" => from_peer_id,
+            );
+        }
         if is_snapshot && self.fsm.peer.has_pending_snapshot() {
             self.destroy_regions_for_snapshot(regions_to_destroy);
         }
@@ -1544,6 +1999,9 @@ impl<'a> PeerMsgHandler<'a> {
         if self.fsm.peer.pending_remove {
             notify_req_region_removed(self.region_id(), cb);
             return;
+        }
+        if self.fsm.peer.is_cold() && !is_read_only_raft_command(&msg) {
+            self.fsm.set_cold(false, "proposal");
         }
         self.peer.last_active_time = tikv_util::time::Instant::now_coarse();
 
@@ -3991,6 +4449,58 @@ mod tests {
     use kvenginepb::fts::FtsFieldLayout;
 
     use super::*;
+
+    #[test]
+    fn test_is_read_only_raft_command() {
+        let mut read = RaftCmdRequest::default();
+        let mut get = Request::default();
+        get.set_cmd_type(CmdType::Get);
+        read.mut_requests().push(get);
+        let mut snap = Request::default();
+        snap.set_cmd_type(CmdType::Snap);
+        read.mut_requests().push(snap);
+        assert!(is_read_only_raft_command(&read));
+
+        let mut read_index = RaftCmdRequest::default();
+        let mut req = Request::default();
+        req.set_cmd_type(CmdType::ReadIndex);
+        read_index.mut_requests().push(req);
+        assert!(is_read_only_raft_command(&read_index));
+
+        let mut write = RaftCmdRequest::default();
+        let mut put = Request::default();
+        put.set_cmd_type(CmdType::Put);
+        write.mut_requests().push(put);
+        assert!(!is_read_only_raft_command(&write));
+
+        assert!(!is_read_only_raft_command(&RaftCmdRequest::default()));
+    }
+
+    #[test]
+    fn test_cold_recovery_candidate_is_unique_and_excludes_suspected_stores() {
+        let mut region = Region::default();
+        region.set_id(42);
+        region.mut_region_epoch().set_version(7);
+        region.mut_region_epoch().set_conf_ver(3);
+        for store_id in 1..=5 {
+            region
+                .mut_peers()
+                .push(tikv_util::store::new_peer(store_id, store_id + 100));
+        }
+
+        let suspected_store_ids = vec![2, 4];
+        let candidate_count = region
+            .get_peers()
+            .iter()
+            .filter(|peer| {
+                is_cold_recovery_candidate(&region, peer.get_store_id(), &suspected_store_ids)
+            })
+            .count();
+        assert_eq!(candidate_count, 1);
+        for store_id in suspected_store_ids {
+            assert!(!is_cold_recovery_candidate(&region, store_id, &[2, 4]));
+        }
+    }
 
     // Across the whole window each shard refreshes exactly once, on the tick
     // selected by `shard_id % WINDOW`. That selection is the stagger: which

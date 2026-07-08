@@ -136,6 +136,23 @@ impl ReadIndexQueue {
         self.ready_cnt != self.reads.len()
     }
 
+    pub fn next_unresolved_timeout_after(
+        &self,
+        now: Timespec,
+        timeout: Duration,
+    ) -> Option<Duration> {
+        let read = self
+            .reads
+            .iter()
+            .skip(self.ready_cnt)
+            .find(|read| read.read_index.is_none())?;
+        if now <= read.propose_time {
+            return Some(timeout);
+        }
+        let elapsed = Duration::try_from(now - read.propose_time).unwrap_or_default();
+        Some(timeout.checked_sub(elapsed).unwrap_or_default())
+    }
+
     /// Clear all commands in the queue. if `notify_removed` contains an
     /// `region_id`, notify the request's callback that the region is
     /// removed.
@@ -441,6 +458,32 @@ mod memtrace {
 #[cfg(test)]
 mod read_index_ctx_tests {
     use super::*;
+
+    #[test]
+    fn test_next_unresolved_timeout_after_uses_oldest_pending_read() {
+        let propose_time = Timespec::new(10, 0);
+        let timeout = Duration::from_secs(5);
+        let mut queue = ReadIndexQueue::default();
+        queue.push_back(
+            ReadIndexRequest::with_command(
+                Uuid::new_v4(),
+                RaftCmdRequest::default(),
+                Callback::None,
+                propose_time,
+            ),
+            false,
+        );
+
+        assert_eq!(
+            queue.next_unresolved_timeout_after(Timespec::new(13, 0), timeout),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            queue.next_unresolved_timeout_after(Timespec::new(16, 0), timeout),
+            Some(Duration::default())
+        );
+        queue.clear_all(None);
+    }
 
     // Test backward compatibility
     #[test]
