@@ -147,6 +147,7 @@ fn test_restore_keyspace_with_archive(#[case] encryption_mode: TestEncryptionMod
     test_util::init_log_for_test();
     test_restore_archived_keyspace_opt(TestRestoreKeyspaceOptions {
         encryption_mode,
+        with_missing_backup_meta_day: matches!(encryption_mode, TestEncryptionMode::Disabled),
         ..Default::default()
     });
 }
@@ -352,6 +353,7 @@ struct TestRestoreKeyspaceOptions {
     expire_store_backup: bool,
     with_failpoints: bool,
     nodes_count: usize,
+    with_missing_backup_meta_day: bool,
 }
 
 impl Default for TestRestoreKeyspaceOptions {
@@ -363,6 +365,7 @@ impl Default for TestRestoreKeyspaceOptions {
             expire_store_backup: false,
             with_failpoints: false,
             nodes_count: NODES_COUNT,
+            with_missing_backup_meta_day: false,
         }
     }
 }
@@ -820,6 +823,7 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
                 data_count,
                 options.expire_store_backup,
                 options.with_failpoints,
+                options.with_missing_backup_meta_day && case_idx == 0 && loop_idx == 0,
                 &runtime,
             );
         }
@@ -840,6 +844,7 @@ fn test_restore_archived_keyspace_impl(
     data_count: usize,
     expire_store_backup: bool,
     with_failpoints: bool,
+    with_missing_backup_meta_day: bool,
     runtime: &Runtime,
 ) {
     step!("case: {}:{}", case_idx, loop_idx);
@@ -864,6 +869,9 @@ fn test_restore_archived_keyspace_impl(
     let mut archive_config = archive::ArchiveConfig {
         dfs: dfs_config.clone(),
         max_archive_file_size: 1024 * 32,
+        // This legacy knob is ignored. Keep it explicit so the archive gap
+        // below verifies automatic lookahead behavior with the deprecated value.
+        skip_no_meta_days: 0,
         dry_run: false,
         security: security_config.clone(),
         ..Default::default()
@@ -953,6 +961,21 @@ fn test_restore_archived_keyspace_impl(
             date_time.date()
         );
 
+        // The second backup is two calendar days after the first one. The
+        // archive must skip the missing meta day and still archive the first
+        // backup against this next real backup.
+        if with_missing_backup_meta_day && idx == 1 {
+            let first_backup_date = chrono::NaiveDateTime::from_timestamp_millis(
+                TimeStamp::from(backup_ts_list[0]).physical() as i64,
+            )
+            .unwrap()
+            .date();
+            let archive_reader =
+                archive::ArchiveReader::new(s3fs.clone(), &first_backup_date).unwrap();
+            let archived_meta = archive_reader.read_meta_file().unwrap();
+            assert_eq!(archived_meta.backup_ts, backup_ts_list[0]);
+        }
+
         if idx > 0 && expire_store_backup {
             // Expire snapshots after archiving. Keep WAL chunks so replay can
             // still build continuous chunk ranges during restore.
@@ -978,6 +1001,13 @@ fn test_restore_archived_keyspace_impl(
                 &format!("return({})", date_time.timestamp_millis()),
             )
             .unwrap();
+        }
+        if with_missing_backup_meta_day && idx == 0 {
+            // Leave one calendar day without backup meta.
+            let skipped_date = date_time.date();
+            date_time = date_time.checked_add_days(chrono::Days::new(1)).unwrap();
+            pd_client.set_tso(TimeStamp::compose(date_time.timestamp_millis() as u64, 0));
+            step!("skip backup meta on {}", skipped_date);
         }
     }
 

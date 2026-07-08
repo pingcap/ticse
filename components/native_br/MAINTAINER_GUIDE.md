@@ -615,6 +615,8 @@ It is intentionally separated from the main backup flow.
 
 The archive process:
 - Iterates daily backups in order.
+- Looks ahead to the next real backup when a day has no backup meta; the
+  legacy `skip-no-meta-days` setting is ignored.
 - Computes **deleted files** between consecutive days.
 - Writes deleted files and WAL/rlog into compact packages.
 - Emits an index describing object addresses.
