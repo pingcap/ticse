@@ -17,7 +17,7 @@ use std::{
 };
 
 use bytes::BufMut;
-use cloud_encryption::{EncryptionKeyManager, MasterKey};
+use cloud_encryption::{EncryptionKeyManager, EncryptionState, MasterKey};
 use collections::HashSet;
 use crossbeam::channel::RecvTimeoutError;
 use dashmap::{mapref::entry::Entry, DashMap};
@@ -571,7 +571,7 @@ impl EngineCore {
             meta.use_ia(),
             None,
             table_filter,
-            None,
+            EncryptionState::Disabled,
         )?;
         self.ingest(change_set, false)?;
         let shard = self.get_shard(meta.id);
@@ -593,7 +593,7 @@ impl EngineCore {
             meta.use_ia(),
             None,
             table_filter,
-            None,
+            EncryptionState::Disabled,
         )?;
         let shard = self.new_shard_from_change_set(change_set);
         shard.refresh_states();
@@ -688,6 +688,16 @@ impl EngineCore {
             return Some(ptr.new_snap_access());
         }
         None
+    }
+
+    pub fn try_get_snap_access(&self, id: u64, ver: u64) -> Result<Option<SnapAccess>> {
+        let Some(ptr) = self.shards.get(&id) else {
+            return Ok(None);
+        };
+        if ptr.ver != ver {
+            return Ok(None);
+        }
+        Ok(Some(ptr.try_new_snap_access()?))
     }
 
     pub fn get_shard(&self, id: u64) -> Option<Arc<Shard>> {
@@ -816,7 +826,7 @@ impl EngineCore {
         while let Some(mem_tbl) = mem_tbls.pop() {
             // writable mem-table's version is 0.
             if mem_tbl.get_version() != 0 {
-                tasks.push(FlushTask::new_normal(shard, mem_tbl));
+                tasks.push(FlushTask::new_normal(shard, mem_tbl)?);
             }
         }
         if !tasks.is_empty() {
@@ -876,7 +886,7 @@ impl EngineCore {
                 max_ts,
                 properties,
             },
-        )]));
+        )?]));
         Ok(())
     }
 
@@ -915,7 +925,7 @@ impl EngineCore {
             ZSTD_COMPRESSION,
             zstd_compression_lvl,
             checksum_type,
-            shard.get_encryption_key().clone(),
+            shard.try_get_encryption_key()?,
         );
         let mut fids = vec![];
 

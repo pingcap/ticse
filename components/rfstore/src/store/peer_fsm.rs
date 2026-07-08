@@ -564,6 +564,9 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
+        self.fsm
+            .peer
+            .record_encryption_pause_from_apply_result(res.encryption_paused_index);
         fail_point!("on_apply_res", |_| {});
         if !self.fsm.peer.pending_apply_results.is_empty() {
             // Apply results should be handled in order but there is a pending one, so
@@ -1517,7 +1520,17 @@ impl<'a> PeerMsgHandler<'a> {
     fn split_by_iterate(&mut self, shard: Arc<Shard>) {
         let split_keys = self.ctx.cfg.region_split_keys;
         let split_max_keys = split_keys * 3 / 2;
-        let snap = shard.new_snap_access();
+        let snap = match shard.try_new_snap_access() {
+            Ok(snap) => snap,
+            Err(err) => {
+                warn!(
+                    "{} skip split by iterate because snapshot access is unavailable",
+                    self.peer.tag();
+                    "err" => ?err,
+                );
+                return;
+            }
+        };
         let mut iter = snap.new_iterator(0, false, false, None, true);
         iter.rewind();
         let mut i = 0;
@@ -1542,10 +1555,16 @@ impl<'a> PeerMsgHandler<'a> {
     // send a message.
     fn on_switch_mem_table_check_tick(&mut self) {
         self.ticker.schedule(PEER_TICK_SWITCH_MEM_TABLE_CHECK);
+        let region_id = self.region_id();
+        if self.peer.encryption_paused_index.is_some() {
+            self.ctx
+                .apply_msgs
+                .msgs
+                .push(ApplyMsg::Maintenance { region_id });
+        }
         if !self.peer.is_leader() {
             return;
         }
-        let region_id = self.region_id();
         self.ctx
             .apply_msgs
             .msgs
@@ -2146,6 +2165,7 @@ impl<'a> PeerMsgHandler<'a> {
                 apply_state,
                 metrics: ApplyMetrics::default(),
                 bucket_stat: None,
+                encryption_paused_index: None,
             };
             info!(
                 "{} apply snapshot finished, snapshot index {}",
@@ -2197,7 +2217,7 @@ impl<'a> PeerMsgHandler<'a> {
             self.ctx.apply_msgs.msgs.push(ApplyMsg::Registration(reg));
             self.ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
                 cs: change_set,
-                encryption_key: self.peer.encryption_key.clone(),
+                encryption_state: self.peer.encryption_state.clone(),
                 reload_snap: None,
                 shard_use_ia: false, // reset by snapshot
             });

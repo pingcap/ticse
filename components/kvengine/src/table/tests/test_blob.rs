@@ -2,6 +2,8 @@
 
 use std::{mem::size_of, sync::Arc};
 
+use cloud_encryption::EncryptionState;
+
 use super::*;
 use crate::table::{
     blobtable::{blobtable::BlobTable, builder::BlobTableBuilder, BlobRef},
@@ -73,7 +75,12 @@ pub(crate) fn build_blob_test_table_with_kvs(kvs: &Vec<(String, String)>) -> (Ss
     let blob_file = InMemFile::new(blob_fid, bytes);
 
     (
-        SsTable::new(Arc::new(sst_file), new_test_cache(), None).unwrap(),
+        SsTable::new(
+            Arc::new(sst_file),
+            new_test_cache(),
+            EncryptionState::Disabled,
+        )
+        .unwrap(),
         BlobTable::new(Arc::new(blob_file)).unwrap(),
     )
 }

@@ -206,7 +206,7 @@ mod tests {
             file::InMemFile, sstable::BlockCache, InnerKey, TxnChunk, TxnCtx, TxnFile, TxnFileId,
             TxnFileIterator,
         },
-        Iterator, UserMeta, GLOBAL_SHARD_END_KEY,
+        EncryptionState, Iterator, UserMeta, GLOBAL_SHARD_END_KEY,
     };
 
     use crate::txn_chunk::{
@@ -264,7 +264,7 @@ mod tests {
         let txn_chunk = TxnChunk::new(
             Arc::new(InMemFile::new(155, chunk_data)),
             BlockCache::None,
-            None,
+            EncryptionState::Disabled,
         )
         .unwrap();
         let user_meta = UserMeta::new(1, 2).to_array().to_vec();

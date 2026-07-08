@@ -62,6 +62,7 @@ pub mod tests;
 pub mod debug;
 
 pub use apply::*;
+pub use cloud_encryption::{EncryptionState, ToEncryptionState};
 pub use compaction::*;
 use concat_iterator::ConcatIterator;
 #[cfg(test)]

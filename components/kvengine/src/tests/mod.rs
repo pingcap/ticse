@@ -16,7 +16,7 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
-use cloud_encryption::{EncryptionKey, MasterKey};
+use cloud_encryption::{EncryptionKey, EncryptionState, MasterKey};
 use kvenginepb as pb;
 use rand::prelude::*;
 use rstest::rstest;
@@ -528,7 +528,7 @@ fn test_lock_cf_repeatable_read() {
             3000,
             [false, false, false],
         );
-        let l0_tbl3 = L0Table::new(l0_file3, BlockCache::None, false, None)
+        let l0_tbl3 = L0Table::new(l0_file3, BlockCache::None, false, EncryptionState::Disabled)
             .unwrap()
             .unwrap();
         let l0_file4 = new_l0table_file(
@@ -539,7 +539,7 @@ fn test_lock_cf_repeatable_read() {
             4000,
             [false, true, false],
         );
-        let l0_tbl4 = L0Table::new(l0_file4, BlockCache::None, false, None)
+        let l0_tbl4 = L0Table::new(l0_file4, BlockCache::None, false, EncryptionState::Disabled)
             .unwrap()
             .unwrap();
 
@@ -577,7 +577,10 @@ fn test_lock_cf_repeatable_read() {
             vec![],
         );
         wb.set_property(TXN_FILE_REF, &txn_file_refs);
-        engine.txn_chunk_mgr.prepare(chunk_id, None).unwrap();
+        engine
+            .txn_chunk_mgr
+            .prepare(chunk_id, cloud_encryption::EncryptionState::Disabled)
+            .unwrap();
         write_data(wb, &applier_tx)
     } + base_ver;
 
@@ -768,7 +771,7 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
                 ([0, start, 0], [0, end, 0])
             };
             let l0_file = new_l0table_file(&engine, id, begins, ends, id, [false, false, false]);
-            let l0_tbl = L0Table::new(l0_file, BlockCache::None, false, None)
+            let l0_tbl = L0Table::new(l0_file, BlockCache::None, false, EncryptionState::Disabled)
                 .unwrap()
                 .unwrap();
             l0_tables.push(l0_tbl);
@@ -948,7 +951,7 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
                 ([0, start, 0], [0, end, 0])
             };
             let l0_file = new_l0table_file(&engine, id, begins, ends, id, [false, false, false]);
-            let l0_tbl = L0Table::new(l0_file, BlockCache::None, false, None)
+            let l0_tbl = L0Table::new(l0_file, BlockCache::None, false, EncryptionState::Disabled)
                 .unwrap()
                 .unwrap();
             l0_tables.push(l0_tbl);
@@ -1092,12 +1095,19 @@ fn test_l0table_ignore_lock() {
         [false, false, false],
     );
 
-    let l0table = L0Table::new(file.clone(), BlockCache::None, false, None).unwrap();
+    let l0table = L0Table::new(
+        file.clone(),
+        BlockCache::None,
+        false,
+        EncryptionState::Disabled,
+    )
+    .unwrap();
     assert!(l0table.is_some());
 
     // l0table would be none when `ignore_lock` is true and only LOCK_CF has data.
     // See https://github.com/tidbcloud/cloud-storage-engine/issues/1026.
-    let l0table_ignore_lock = L0Table::new(file, BlockCache::None, true, None).unwrap();
+    let l0table_ignore_lock =
+        L0Table::new(file, BlockCache::None, true, EncryptionState::Disabled).unwrap();
     assert!(l0table_ignore_lock.is_none());
 }
 
@@ -1123,9 +1133,14 @@ fn test_get_access_details() {
         3000,
         [false, false, false],
     );
-    let l0_tbl_1 = L0Table::new(l0_file_1, BlockCache::None, false, None)
-        .unwrap()
-        .unwrap();
+    let l0_tbl_1 = L0Table::new(
+        l0_file_1,
+        BlockCache::None,
+        false,
+        EncryptionState::Disabled,
+    )
+    .unwrap()
+    .unwrap();
     let l0_file_2 = new_l0table_file(
         &engine,
         4000,
@@ -1134,9 +1149,14 @@ fn test_get_access_details() {
         4000,
         [false, false, false],
     );
-    let l0_tbl_2 = L0Table::new(l0_file_2, BlockCache::None, false, None)
-        .unwrap()
-        .unwrap();
+    let l0_tbl_2 = L0Table::new(
+        l0_file_2,
+        BlockCache::None,
+        false,
+        EncryptionState::Disabled,
+    )
+    .unwrap()
+    .unwrap();
 
     let mut cfs = shard.get_data().cfs.clone();
     cfs[LOCK_CF] = cf_builder.build();
@@ -1924,7 +1944,7 @@ async fn new_table(
         .await
         .unwrap();
     let file = InMemFile::new(id, data).await;
-    SsTable::new(Arc::new(file), BlockCache::None, None).unwrap()
+    SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap()
 }
 
 fn new_extra_cf_table(
@@ -1986,7 +2006,7 @@ fn new_extra_cf_table_entries(
     let opts = dfs::Options::default();
     dfs_create_table(engine.fs.as_ref(), id, data.clone(), opts).unwrap();
     let file = InMemFile::new(id, data);
-    SsTable::new(Arc::new(file), BlockCache::None, None).unwrap()
+    SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap()
 }
 
 fn new_extra_cf_l0_table(
@@ -2043,7 +2063,7 @@ fn new_extra_cf_l0_table_entries(
     let runtime = fs.get_runtime();
     runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
     let file = Arc::new(InMemFile::new(id, data));
-    L0Table::new(file, BlockCache::None, false, None)
+    L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled)
         .unwrap()
         .unwrap()
 }

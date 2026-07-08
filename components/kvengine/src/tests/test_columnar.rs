@@ -38,7 +38,8 @@ use crate::{
         keyspace_prefix, new_test_engine_opt, prepare_table_region, try_wait, Splitter, TestEngine,
         DEF_BLOCK_SIZE, KEYSPACE_ID,
     },
-    DeletePrefixes, IdVer, LevelHandler, SnapAccess, DEL_PREFIXES_KEY, EXTRA_CF, LOCK_CF, WRITE_CF,
+    DeletePrefixes, EncryptionState, IdVer, LevelHandler, SnapAccess, DEL_PREFIXES_KEY, EXTRA_CF,
+    LOCK_CF, WRITE_CF,
 };
 
 #[test]
@@ -1115,5 +1116,5 @@ fn new_sst_table_for_columnar(
     let runtime = fs.get_runtime();
     runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
     let file = InMemFile::new(id, data);
-    SsTable::new(Arc::new(file), BlockCache::None, None).unwrap()
+    SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap()
 }

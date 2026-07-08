@@ -9,7 +9,7 @@ use std::{
 };
 
 use bytes::Buf;
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::EncryptionState;
 use kvenginepb as pb;
 use schema::schema::StorageClass;
 use tikv_util::defer;
@@ -107,15 +107,15 @@ impl ChangeSet {
         file: Arc<dyn File>,
         meta: &FileMeta,
         cache: BlockCache,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<()> {
         match meta.file_type {
             FileType::Sst => {
                 if meta.level == 0 {
-                    let l0_table = L0Table::new(file, cache, false, encryption_key)?;
+                    let l0_table = L0Table::new(file, cache, false, encryption_state)?;
                     self.l0_tables.insert(id, l0_table.unwrap());
                 } else {
-                    let ln_table = SsTable::new(file, cache, encryption_key)?;
+                    let ln_table = SsTable::new(file, cache, encryption_state)?;
                     self.ln_tables.insert(id, ln_table);
                 }
             }
