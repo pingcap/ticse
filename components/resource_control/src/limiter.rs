@@ -238,6 +238,18 @@ impl ReadLimiter {
         }
     }
 
+    pub fn try_reserve_global_cpu(
+        &self,
+        keyspace_id: u32,
+        estimated_cpu_us: u64,
+    ) -> Result<crate::GlobalCpuTokenReservation, ThrottleError> {
+        let manager = self.cpu_throttle_manager.read().unwrap().clone();
+        let Some(ref manager) = manager else {
+            return Err(ThrottleError::GlobalCpuExhausted);
+        };
+        manager.try_reserve_global_cpu(keyspace_id, estimated_cpu_us)
+    }
+
     pub fn try_allocate_low_priority_dag_cpu(
         &self,
         keyspace_id: u32,

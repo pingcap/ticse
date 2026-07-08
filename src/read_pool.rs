@@ -3,6 +3,7 @@
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     fmt,
     future::Future,
     pin::Pin,
@@ -22,18 +23,17 @@ use kvproto::kvrpcpb::CommandPri;
 use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResult};
 use pin_project::pin_project;
 use prometheus::{IntCounter, IntGauge};
-use resource_control::{CpuTokenHandle, ReadLimiter, ThrottleError};
+use resource_control::{CpuTokenHandle, GlobalCpuTokenReservation, ReadLimiter, ThrottleError};
 use thiserror::Error;
 use tikv_util::{
     fairness::FairnessRecorder,
-    retry::sleep_async,
     sys::{SysQuota, cpu_time::ProcessStat, thread::ThreadBuildWrapper},
     time::Instant,
     worker::{Runnable, RunnableWithTimer, Scheduler, Worker},
     yatp_pool::{
-        self, FuturePool, KeyspaceInnerMetrics, KeyspaceInnerMetricsHandle, KeyspaceMetrics,
-        PoolTicker, ScalableTokioHandle, ScalableTokioRuntime, YatpKeyspaceFairQueue,
-        YatpPoolBuilder,
+        self, FairQueueAdmissionController, FairQueueAdmissionResult, FuturePool,
+        KeyspaceInnerMetrics, KeyspaceInnerMetricsHandle, KeyspaceMetrics, PoolTicker,
+        ScalableTokioHandle, ScalableTokioRuntime, YatpKeyspaceFairQueue, YatpPoolBuilder,
     },
 };
 use tracker::TrackedFuture;
@@ -72,7 +72,7 @@ pub enum ReadPool {
     Yatp {
         pool: yatp::ThreadPool<TaskCell>,
         keyspace_fair_queue: Option<Arc<YatpKeyspaceFairQueue>>,
-        fair_global_cpu_limiter: Option<ReadLimiter>,
+        fair_global_cpu_admission_controller: Option<Arc<FairGlobalCpuAdmissionController>>,
         fairness_use_wall_time: Arc<AtomicBool>,
         fairness_slice_precharge_us: Arc<AtomicU64>,
         keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
@@ -114,57 +114,132 @@ pub trait ReadPoolTaskPollCpuRecorder: fmt::Debug + Send + Sync {
     fn finish(&self) {}
 }
 
-struct FairGlobalCpuGate {
-    allocation_future: BoxFuture<'static, Result<Arc<CpuTokenHandle>, ThrottleError>>,
-}
-
-impl FairGlobalCpuGate {
-    fn new(read_limiter: ReadLimiter, keyspace_id: u32, request_deadline: StdInstant) -> Self {
-        Self {
-            allocation_future: Box::pin(wait_for_fair_global_cpu_token(
-                read_limiter,
-                keyspace_id,
-                request_deadline,
-            )),
-        }
-    }
-
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Arc<CpuTokenHandle>, ThrottleError>> {
-        self.allocation_future.as_mut().poll(cx)
-    }
-}
-
-async fn wait_for_fair_global_cpu_token(
-    read_limiter: ReadLimiter,
-    keyspace_id: u32,
+struct FairGlobalCpuAdmissionState {
     request_deadline: StdInstant,
-) -> Result<Arc<CpuTokenHandle>, ThrottleError> {
-    let max_retry_interval = read_limiter
-        .cpu_throttle_refill_interval()
-        .unwrap_or(FAIR_GLOBAL_CPU_TOKEN_MAX_RETRY_INTERVAL)
-        .min(FAIR_GLOBAL_CPU_TOKEN_MAX_RETRY_INTERVAL);
-    let mut retry_interval = FAIR_GLOBAL_CPU_TOKEN_RETRY_INTERVAL.min(max_retry_interval);
-    loop {
-        let now = StdInstant::now();
-        if now >= request_deadline {
-            return Err(ThrottleError::RequestTimeout);
+    token_handle: Option<Arc<CpuTokenHandle>>,
+}
+
+pub struct FairGlobalCpuAdmissionController {
+    read_limiter: ReadLimiter,
+    next_admission_id: AtomicU64,
+    next_reservation_id: AtomicU64,
+    tasks: Mutex<HashMap<u64, FairGlobalCpuAdmissionState>>,
+    reservations: Mutex<HashMap<u64, GlobalCpuTokenReservation>>,
+}
+
+impl FairGlobalCpuAdmissionController {
+    fn new(read_limiter: ReadLimiter) -> Self {
+        Self {
+            read_limiter,
+            next_admission_id: AtomicU64::new(1),
+            next_reservation_id: AtomicU64::new(1),
+            tasks: Mutex::new(HashMap::new()),
+            reservations: Mutex::new(HashMap::new()),
         }
-        let estimated_cpu_us = read_limiter.get_estimated_global_cpu_per_request_us(keyspace_id);
-        match read_limiter.try_allocate_global_cpu(keyspace_id, estimated_cpu_us, request_deadline)
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.read_limiter.is_cpu_throttle_enabled()
+    }
+
+    fn register(self: &Arc<Self>, request_deadline: StdInstant) -> FairGlobalCpuAdmission {
+        let admission_id = self.next_admission_id.fetch_add(1, Ordering::Relaxed);
+        self.tasks.lock().unwrap().insert(
+            admission_id,
+            FairGlobalCpuAdmissionState {
+                request_deadline,
+                token_handle: None,
+            },
+        );
+        FairGlobalCpuAdmission {
+            admission_id,
+            controller: self.clone(),
+        }
+    }
+
+    fn unregister(&self, admission_id: u64) {
+        self.tasks.lock().unwrap().remove(&admission_id);
+    }
+
+    fn take_token(&self, admission_id: u64) -> Option<Arc<CpuTokenHandle>> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let token = tasks.get_mut(&admission_id)?.token_handle.take()?;
+        tasks.remove(&admission_id);
+        Some(token)
+    }
+}
+
+impl FairQueueAdmissionController for FairGlobalCpuAdmissionController {
+    fn reserve(&self, keyspace_id: u32) -> FairQueueAdmissionResult {
+        if !self.is_enabled() {
+            return FairQueueAdmissionResult::Bypassed;
+        }
+        let estimated_cpu_us = self
+            .read_limiter
+            .get_estimated_global_cpu_per_request_us(keyspace_id);
+        match self
+            .read_limiter
+            .try_reserve_global_cpu(keyspace_id, estimated_cpu_us)
         {
-            Ok(handle) => return Ok(Arc::new(handle)),
+            Ok(reservation) => {
+                let reservation_id = self.next_reservation_id.fetch_add(1, Ordering::Relaxed);
+                self.reservations
+                    .lock()
+                    .unwrap()
+                    .insert(reservation_id, reservation);
+                FairQueueAdmissionResult::Reserved { reservation_id }
+            }
             Err(err) => {
                 maybe_log_fair_global_cpu_wait(keyspace_id, estimated_cpu_us, &err);
-                let now = StdInstant::now();
-                if now >= request_deadline {
-                    return Err(ThrottleError::RequestTimeout);
+                let max_retry_interval = self
+                    .read_limiter
+                    .cpu_throttle_refill_interval()
+                    .unwrap_or(FAIR_GLOBAL_CPU_TOKEN_MAX_RETRY_INTERVAL)
+                    .min(FAIR_GLOBAL_CPU_TOKEN_MAX_RETRY_INTERVAL);
+                let retry_interval = FAIR_GLOBAL_CPU_TOKEN_RETRY_INTERVAL.min(max_retry_interval);
+                FairQueueAdmissionResult::Pending {
+                    retry_at: StdInstant::now() + retry_interval,
                 }
-                let wait_duration =
-                    retry_interval.min(request_deadline.saturating_duration_since(now));
-                sleep_async(wait_duration).await;
-                retry_interval = (retry_interval + retry_interval).min(max_retry_interval);
             }
         }
+    }
+
+    fn commit(&self, admission_id: u64, reservation_id: u64) {
+        let Some(reservation) = self.reservations.lock().unwrap().remove(&reservation_id) else {
+            return;
+        };
+        let mut tasks = self.tasks.lock().unwrap();
+        let Some(state) = tasks.get_mut(&admission_id) else {
+            drop(reservation);
+            return;
+        };
+        let handle = reservation.into_handle(state.request_deadline);
+        state.token_handle = Some(Arc::new(handle));
+    }
+
+    fn release(&self, reservation_id: u64) {
+        self.reservations.lock().unwrap().remove(&reservation_id);
+    }
+}
+
+struct FairGlobalCpuAdmission {
+    admission_id: u64,
+    controller: Arc<FairGlobalCpuAdmissionController>,
+}
+
+impl FairGlobalCpuAdmission {
+    fn admission_id(&self) -> u64 {
+        self.admission_id
+    }
+
+    fn take_token(&self) -> Option<Arc<CpuTokenHandle>> {
+        self.controller.take_token(self.admission_id)
+    }
+}
+
+impl Drop for FairGlobalCpuAdmission {
+    fn drop(&mut self) {
+        self.controller.unregister(self.admission_id);
     }
 }
 
@@ -196,7 +271,7 @@ pub struct ObserveReadPoolTaskFuture<F> {
     fairness_recorder: Option<Arc<dyn FairnessRecorder<u32>>>,
     fairness_use_wall_time: bool,
     fairness_slice_precharge_us: u64,
-    fair_global_cpu_gate: Option<FairGlobalCpuGate>,
+    fair_global_cpu_admission: Option<FairGlobalCpuAdmission>,
     fair_global_cpu_token: Option<Arc<CpuTokenHandle>>,
     fair_global_cpu_used_us: u64,
     fair_global_cpu_allocation: Option<BoxFuture<'static, Result<u64, ThrottleError>>>,
@@ -212,7 +287,7 @@ impl<F> ObserveReadPoolTaskFuture<F> {
             fairness_recorder: None,
             fairness_use_wall_time: false,
             fairness_slice_precharge_us: 0,
-            fair_global_cpu_gate: None,
+            fair_global_cpu_admission: None,
             fair_global_cpu_token: None,
             fair_global_cpu_used_us: 0,
             fair_global_cpu_allocation: None,
@@ -232,20 +307,25 @@ impl<F> ObserveReadPoolTaskFuture<F> {
         self.fairness_slice_precharge_us = slice_precharge_us;
     }
 
-    fn set_fair_global_cpu_limiter(&mut self, read_limiter: Option<ReadLimiter>) {
+    fn set_fair_global_cpu_admission(
+        &mut self,
+        controller: Option<Arc<FairGlobalCpuAdmissionController>>,
+    ) -> Option<u64> {
         let request_deadline = self
             .poll_cpu_recorder
             .as_ref()
             .filter(|recorder| recorder.uses_fair_global_cpu_gate())
             .and_then(|recorder| recorder.request_deadline());
-        let (Some(read_limiter), Some(request_deadline)) = (read_limiter, request_deadline) else {
-            return;
+        let (Some(controller), Some(request_deadline)) = (controller, request_deadline) else {
+            return None;
         };
-        self.fair_global_cpu_gate = Some(FairGlobalCpuGate::new(
-            read_limiter,
-            self.keyspace_id,
-            request_deadline,
-        ));
+        if !controller.is_enabled() {
+            return None;
+        }
+        let admission = controller.register(request_deadline);
+        let admission_id = admission.admission_id();
+        self.fair_global_cpu_admission = Some(admission);
+        Some(admission_id)
     }
 
     fn set_poll_cpu_recorder(
@@ -265,24 +345,14 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        if let Some(gate) = this.fair_global_cpu_gate.as_mut() {
-            match gate.poll(cx) {
-                Poll::Ready(Ok(token)) => {
+        if this.fair_global_cpu_token.is_none() {
+            if let Some(admission) = this.fair_global_cpu_admission.as_ref() {
+                if let Some(token) = admission.take_token() {
                     if let Some(recorder) = this.poll_cpu_recorder.as_ref() {
                         recorder.set_cpu_token_handle(token.clone());
                     }
                     *this.fair_global_cpu_token = Some(token);
-                    *this.fair_global_cpu_gate = None;
                 }
-                Poll::Ready(Err(err)) => {
-                    warn!(
-                        "[CPU throttle] Fair read-pool global CPU token gate failed, continuing task";
-                        "keyspace_id" => *this.keyspace_id,
-                        "error" => ?err,
-                    );
-                    *this.fair_global_cpu_gate = None;
-                }
-                Poll::Pending => return Poll::Pending,
             }
         }
         loop {
@@ -421,7 +491,7 @@ impl ReadPool {
             ReadPool::Yatp {
                 pool,
                 keyspace_fair_queue,
-                fair_global_cpu_limiter,
+                fair_global_cpu_admission_controller,
                 fairness_use_wall_time,
                 fairness_slice_precharge_us,
                 keyspace_metrics,
@@ -432,7 +502,7 @@ impl ReadPool {
             } => ReadPoolHandle::Yatp {
                 remote: pool.remote().clone(),
                 keyspace_fair_queue: keyspace_fair_queue.clone(),
-                fair_global_cpu_limiter: fair_global_cpu_limiter.clone(),
+                fair_global_cpu_admission_controller: fair_global_cpu_admission_controller.clone(),
                 fairness_use_wall_time: fairness_use_wall_time.clone(),
                 fairness_slice_precharge_us: fairness_slice_precharge_us.clone(),
                 keyspace_metrics: keyspace_metrics.clone(),
@@ -478,7 +548,7 @@ pub enum ReadPoolHandle {
     Yatp {
         remote: Remote<TaskCell>,
         keyspace_fair_queue: Option<Arc<YatpKeyspaceFairQueue>>,
-        fair_global_cpu_limiter: Option<ReadLimiter>,
+        fair_global_cpu_admission_controller: Option<Arc<FairGlobalCpuAdmissionController>>,
         fairness_use_wall_time: Arc<AtomicBool>,
         fairness_slice_precharge_us: Arc<AtomicU64>,
         keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
@@ -557,7 +627,7 @@ impl ReadPoolHandle {
             ReadPoolHandle::Yatp {
                 remote,
                 keyspace_fair_queue,
-                fair_global_cpu_limiter,
+                fair_global_cpu_admission_controller,
                 fairness_use_wall_time,
                 fairness_slice_precharge_us,
                 keyspace_metrics,
@@ -598,7 +668,15 @@ impl ReadPoolHandle {
                         fairness_use_wall_time.load(Ordering::Relaxed),
                         fairness_slice_precharge_us.load(Ordering::Relaxed),
                     );
-                    f.set_fair_global_cpu_limiter(fair_global_cpu_limiter.clone());
+                    if let Some(admission_id) = f
+                        .set_fair_global_cpu_admission(fair_global_cpu_admission_controller.clone())
+                    {
+                        yatp_pool::set_task_keyspace_id_with_admission_id(
+                            &mut extras,
+                            keyspace_id,
+                            admission_id,
+                        );
+                    }
                 }
                 let task_cell = TaskCell::new(
                     TrackedFuture::new(async move {
@@ -717,9 +795,9 @@ impl ReadPoolHandle {
         match self {
             ReadPoolHandle::Yatp {
                 keyspace_fair_queue: Some(_),
-                fair_global_cpu_limiter: Some(limiter),
+                fair_global_cpu_admission_controller: Some(controller),
                 ..
-            } => limiter.is_cpu_throttle_enabled(),
+            } => controller.is_enabled(),
             _ => false,
         }
     }
@@ -910,16 +988,21 @@ pub fn build_yatp_read_pool_with_read_limiter<E: Engine, R: FlowStatsReporter>(
             destroy_tls_engine::<E>();
         });
 
-    let (pool, keyspace_fair_queue) = if config.keyspace_fairness.enabled {
-        let (pool, keyspace_fair_queue) = builder.build_keyspace_fair_pool();
-        (pool, Some(keyspace_fair_queue))
-    } else {
-        (builder.build_multi_level_pool(), None)
-    };
-    let fair_global_cpu_limiter = if config.keyspace_fairness.enabled {
-        read_limiter.filter(|limiter| limiter.is_cpu_throttle_enabled())
+    let fair_global_cpu_admission_controller = if config.keyspace_fairness.enabled {
+        read_limiter
+            .filter(|limiter| limiter.is_cpu_throttle_enabled())
+            .map(|limiter| Arc::new(FairGlobalCpuAdmissionController::new(limiter)))
     } else {
         None
+    };
+    let (pool, keyspace_fair_queue) = if config.keyspace_fairness.enabled {
+        let controller = fair_global_cpu_admission_controller
+            .as_ref()
+            .map(|controller| controller.clone() as Arc<dyn FairQueueAdmissionController>);
+        let (pool, queue) = builder.build_keyspace_fair_pool(controller);
+        (pool, Some(queue))
+    } else {
+        (builder.build_multi_level_pool(), None)
     };
     let max_tasks = config
         .max_tasks_per_worker
@@ -927,7 +1010,7 @@ pub fn build_yatp_read_pool_with_read_limiter<E: Engine, R: FlowStatsReporter>(
     ReadPool::Yatp {
         pool,
         keyspace_fair_queue,
-        fair_global_cpu_limiter,
+        fair_global_cpu_admission_controller,
         fairness_use_wall_time: Arc::new(AtomicBool::new(config.keyspace_fairness.use_wall_time)),
         fairness_slice_precharge_us: Arc::new(AtomicU64::new(
             config.keyspace_fairness.slice_precharge_us,
@@ -1886,7 +1969,7 @@ mod tests {
     }
 
     #[test]
-    fn test_yatp_read_pool_fair_global_cpu_gate_skips_unmarked_tasks() {
+    fn test_yatp_read_pool_fair_global_cpu_gate_releases_unmarked_tasks() {
         const KEYSPACE_ID: u32 = 14;
         let engine = TestEngineBuilder::new().build().unwrap();
         let (read_limiter, manager) = fair_global_cpu_read_limiter(1_000);
@@ -1898,15 +1981,7 @@ mod tests {
         );
         let handle = pool.handle();
         assert!(handle.uses_fair_global_cpu_gate());
-
-        let _guard = manager
-            .try_allocate_global_cpu(
-                KEYSPACE_ID,
-                manager.global_available(),
-                Instant::now() + Duration::from_secs(5),
-            )
-            .unwrap();
-        assert_eq!(manager.global_available(), 0);
+        assert_eq!(manager.global_available(), 1_000);
 
         let (started_tx, started_rx) = mpsc::channel();
         handle
@@ -1921,23 +1996,29 @@ mod tests {
             .unwrap();
 
         started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(manager.global_available(), 0);
+        assert_eq!(manager.global_available(), 1_000);
     }
 
     #[test]
-    fn test_yatp_read_pool_fair_global_cpu_gate_respects_request_deadline() {
+    fn test_fair_global_cpu_admission_token_respects_request_deadline() {
         const KEYSPACE_ID: u32 = 13;
-        let engine = TestEngineBuilder::new().build().unwrap();
         let (read_limiter, manager) = fair_global_cpu_read_limiter(1_000);
-        let pool = build_yatp_read_pool_with_read_limiter(
-            &keyspace_fairness_yatp_config(),
-            DummyReporter,
-            engine,
-            Some(read_limiter),
+        let controller = Arc::new(FairGlobalCpuAdmissionController::new(read_limiter));
+        let admission = controller.register(StdInstant::now() + Duration::from_millis(30));
+        let admission_id = admission.admission_id();
+        let reservation_id = match controller.reserve(KEYSPACE_ID) {
+            FairQueueAdmissionResult::Reserved { reservation_id } => reservation_id,
+            FairQueueAdmissionResult::Bypassed => panic!("CPU throttle should be enabled"),
+            FairQueueAdmissionResult::Pending { .. } => {
+                panic!("global bucket should have enough tokens")
+            }
+        };
+        controller.commit(admission_id, reservation_id);
+        let token = admission.take_token().unwrap();
+        assert_eq!(
+            manager.global_available(),
+            1_000 - manager.get_estimated_global_cpu_per_request_us(KEYSPACE_ID)
         );
-        let handle = pool.handle();
-        assert!(handle.uses_fair_global_cpu_gate());
-
         let _guard = manager
             .try_allocate_global_cpu(
                 KEYSPACE_ID,
@@ -1947,42 +2028,23 @@ mod tests {
             .unwrap();
         assert_eq!(manager.global_available(), 0);
 
-        let recorder = Arc::new(TestPollCpuRecorder {
-            observed_nanos: AtomicU64::new(0),
-            finishes: AtomicUsize::new(0),
-            request_deadline: Some(StdInstant::now() + Duration::from_millis(30)),
-            uses_fair_global_cpu_gate: true,
-        });
-        let (started_tx, started_rx) = mpsc::channel();
-        handle
-            .spawn_with_poll_cpu_recorder(
-                async move {
-                    started_tx.send(()).unwrap();
-                },
-                CommandPri::Normal,
-                KEYSPACE_ID,
-                1,
-                Some(recorder),
-            )
-            .unwrap();
-
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(manager.global_available(), 0);
+        let res = block_on(token.allocate_more_with_wait(1));
+        assert!(matches!(res, Err(ThrottleError::RequestTimeout)));
     }
 
     #[test]
-    fn test_read_pool_task_global_cpu_wait_does_not_charge_fairness_vt() {
+    fn test_read_pool_task_uses_committed_fair_global_cpu_admission() {
         const KEYSPACE_ID: u32 = 12;
-        let (read_limiter, manager) = fair_global_cpu_read_limiter(1_000);
-        let _guard = manager
-            .try_allocate_global_cpu(
-                KEYSPACE_ID,
-                manager.global_available(),
-                Instant::now() + Duration::from_secs(5),
-            )
-            .unwrap();
+        let (read_limiter, manager) = fair_global_cpu_read_limiter(1_000_000);
         let fairness_recorder = Arc::new(TestFairnessRecorder::default());
-        let mut f = ObserveReadPoolTaskFuture::new(async {}, KEYSPACE_ID);
+        let controller = Arc::new(FairGlobalCpuAdmissionController::new(read_limiter));
+        let (_finish_tx, finish_rx) = futures::channel::oneshot::channel::<()>();
+        let mut f = ObserveReadPoolTaskFuture::new(
+            async move {
+                let _ = finish_rx.await;
+            },
+            KEYSPACE_ID,
+        );
         f.set_fairness_recorder(
             Some(fairness_recorder.clone() as Arc<dyn FairnessRecorder<u32>>),
             true,
@@ -1997,13 +2059,28 @@ mod tests {
         f.set_poll_cpu_recorder(Some(
             poll_cpu_recorder as Arc<dyn ReadPoolTaskPollCpuRecorder>,
         ));
-        f.set_fair_global_cpu_limiter(Some(read_limiter));
+        let admission_id = f
+            .set_fair_global_cpu_admission(Some(controller.clone()))
+            .unwrap();
+        let reservation_id = match controller.reserve(KEYSPACE_ID) {
+            FairQueueAdmissionResult::Reserved { reservation_id } => reservation_id,
+            FairQueueAdmissionResult::Bypassed => panic!("CPU throttle should be enabled"),
+            FairQueueAdmissionResult::Pending { .. } => {
+                panic!("global bucket should have enough tokens")
+            }
+        };
+        controller.commit(admission_id, reservation_id);
 
         let mut f = Box::pin(f);
         let waker = futures::task::noop_waker();
         let mut cx = Context::from_waker(&waker);
         assert!(f.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(fairness_recorder.total_vt(), 0);
+        assert_eq!(
+            manager.global_available(),
+            1_000_000 - manager.get_estimated_global_cpu_per_request_us(KEYSPACE_ID)
+        );
+        drop(f);
+        assert!(manager.global_available() > 0);
     }
 
     #[test]
