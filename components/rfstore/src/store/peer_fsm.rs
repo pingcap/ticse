@@ -35,7 +35,7 @@ use parking_lot::RwLockWriteGuard;
 use protobuf::Message;
 use raft::{self, GetEntriesContext, Storage, eraftpb::MessageType};
 use raft_proto::eraftpb;
-use raftstore::store::{LocksStatus, fsm::ChangeObserver, util};
+use raftstore::store::{LocksStatus, fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT, util};
 use tikv_util::{
     GLOBAL_SERVER_READINESS, box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
@@ -1898,6 +1898,7 @@ impl<'a> PeerMsgHandler<'a> {
         cb: Callback,
         source: SplitSource,
     ) {
+        let is_load_split = source == SplitSource::Load;
         if let Err(e) = self.validate_split_region(&region_epoch, &split_keys) {
             info!(
                 "prepare split error";
@@ -1907,6 +1908,9 @@ impl<'a> PeerMsgHandler<'a> {
                 "source" => %source,
                 "error" => ?e,
             );
+            if is_load_split {
+                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+            }
             let (resp, key_errs) = new_with_key_error(e);
             cb.invoke_with_response_ext(resp, key_errs);
             return;
@@ -1939,6 +1943,9 @@ impl<'a> PeerMsgHandler<'a> {
             );
             let err = e.to_string();
             if let PdTask::AskBatchSplit { callback, .. } = e.into_inner() {
+                if is_load_split {
+                    LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                }
                 let schedule_err: Box<dyn std::error::Error + Send + Sync> =
                     box_err!("failed to schedule ask batch split: {}", err);
                 callback.invoke_with_response(message_error(schedule_err));
