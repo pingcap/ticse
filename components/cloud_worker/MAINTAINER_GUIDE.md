@@ -571,7 +571,9 @@ and only used when `worker_scaler.run` is enabled.
 - `spawn_data_size` threshold.
 - `spawn_running_tasks` threshold.
 - Maximum allowed task size (`max_size`).
- - Shared pool task concurrency and pool replica limits.
+- Shared pool task concurrency and pool replica limits.
+- Optional per-keyspace-per-scaler assigned task limit
+  (`worker_scaler.max_tasks_per_keyspace_per_scaler`).
 
 ### Key responsibilities
 
@@ -612,6 +614,20 @@ Shared pool specifics:
   (`request-cpu=4`, `limit-cpu=4`, `request-memory=15Gi`, `limit-memory=15Gi`,
   `storage-size-gb=64`, `worker-num=1`).
 - Shared StatefulSet uses `persistentVolumeClaimRetentionPolicy.whenScaled=Delete` to let Kubernetes delete PVCs for scaled-down replicas.
+
+Per-keyspace task limiting:
+- `worker_scaler.max_tasks_per_keyspace_per_scaler` defaults to `0`, which means disabled.
+- When enabled, the scaler parses the keyspace id as `u32` from the task-id prefix
+  (`{keyspace-id}-{lightning-task-id}-{table-id}-{engine-id}`).
+- The count includes task-specific worker pods, shared-pool task assignments,
+  and in-flight scaler reservations known by the current worker scaler process.
+- The legacy TOML key `max-tasks-per-keyspace` is still accepted as a
+  compatibility alias for `max-tasks-per-keyspace-per-scaler`.
+- A retry for an already assigned task bypasses the limit; only new assignments
+  are rejected once the keyspace reaches the configured limit.
+- In-flight reservations are released after successful assignment, when formal
+  tracking moves to the dedicated-worker or shared-pool task map, and also if
+  worker assignment fails.
 
 ### Per-task volume layout
 
@@ -656,6 +672,10 @@ Reasoning:
 - Kubernetes API errors are logged and retried on the next loop.
 - Worker scaler has a hard limit of tasks to avoid runaway creation.
 - If a pod never becomes Ready, the task is rejected.
+- Stale StatefulSet/Service cleanup after a `409 AlreadyExists` path is only
+  attempted after a pod-ready wait timeout. A single transient Kubernetes
+  `get pod` error only clears local placeholders and resources created by this
+  scaler attempt.
 
 --------------------------------------------------------------------------
 ## Transaction Chunk Builder

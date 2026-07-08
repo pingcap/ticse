@@ -21,7 +21,10 @@ use k8s_openapi::{
             EnvVar, PersistentVolumeClaim, Pod, Service, ServicePort, ServiceSpec, VolumeMount,
         },
     },
-    apimachinery::pkg::{apis::meta::v1::ObjectMeta, util::intstr::IntOrString},
+    apimachinery::pkg::{
+        apis::meta::v1::{ObjectMeta, Time},
+        util::intstr::IntOrString,
+    },
     serde_json,
 };
 use kube::{
@@ -37,7 +40,7 @@ use load_data::{
 use security::SecurityManager;
 use serde_json::json;
 use tikv_util::{box_err, config::ReadableSize, error, info, time::Instant, warn};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::{
     error::{Error, Result},
@@ -55,6 +58,7 @@ const DEFAULT_NAMESPACE: &str = "tidb-serverless";
 const DEFAULT_TEMPLATE_STS_NAME: &str = "tikv-api";
 const DEFAULT_WORKER_COUNT_LIMIT: usize = 1024;
 const DEFAULT_WAIT_POD_READY_TIMEOUT: u64 = 60 * 5;
+const DEFAULT_STALE_WORKER_RESOURCE_AGE_SEC: u64 = DEFAULT_WAIT_POD_READY_TIMEOUT * 2;
 const DEFAULT_POD_WARM_UP_SECCONDS: i64 = 60 * 10;
 const DEFAULT_SHARED_POOL_NAME: &str = "ldw-shared";
 const DEFAULT_SHARED_MIN_REPLICAS: usize = 1;
@@ -62,6 +66,7 @@ const DEFAULT_SHARED_MAX_REPLICAS: usize = 64;
 const DEFAULT_SHARED_SCALE_UP_TASKS_PER_POD: usize = 16;
 const DEFAULT_SHARED_MAX_TASKS_PER_POD: usize = 24;
 const DEFAULT_SHARED_IDLE_POD_EXPIRE_SEC: i64 = 60 * 10;
+const DEFAULT_MAX_TASKS_PER_KEYSPACE: usize = 0;
 
 const APP_LABEL: &str = "app";
 const K8S_LABEL_NAME: &str = "app.kubernetes.io/name";
@@ -132,6 +137,10 @@ pub struct WorkerScalerConfig {
     pub shared_scale_up_tasks_per_pod: usize,
     pub shared_max_tasks_per_pod: usize,
     pub shared_idle_pod_expire_sec: i64,
+    /// Per worker-scaler process limit for scaler-assigned load data tasks in
+    /// one keyspace.
+    #[serde(alias = "max-tasks-per-keyspace")]
+    pub max_tasks_per_keyspace_per_scaler: usize,
 }
 
 impl Default for WorkerScalerConfig {
@@ -161,6 +170,7 @@ impl Default for WorkerScalerConfig {
             shared_scale_up_tasks_per_pod: DEFAULT_SHARED_SCALE_UP_TASKS_PER_POD,
             shared_max_tasks_per_pod: DEFAULT_SHARED_MAX_TASKS_PER_POD,
             shared_idle_pod_expire_sec: DEFAULT_SHARED_IDLE_POD_EXPIRE_SEC,
+            max_tasks_per_keyspace_per_scaler: DEFAULT_MAX_TASKS_PER_KEYSPACE,
         }
     }
 }
@@ -265,6 +275,8 @@ pub(crate) struct WorkerScalerCore {
     pods_map: DashMap<String, Arc<RwLock<WorkerPod>>>,
     shared_pods: DashMap<String, Arc<RwLock<SharedWorkerPod>>>,
     shared_task_map: DashMap<String, String>,
+    keyspace_task_reservations: DashMap<u32, HashSet<String>>,
+    keyspace_task_limit_locks: DashMap<u32, Arc<Mutex<()>>>,
     security_mgr: Arc<SecurityManager>,
 }
 
@@ -450,6 +462,117 @@ impl SharedWorkerPod {
     }
 }
 
+struct KeyspaceTaskReservation<'a> {
+    reservations: &'a DashMap<u32, HashSet<String>>,
+    keyspace_id: u32,
+    task_id: String,
+    released: bool,
+}
+
+impl<'a> KeyspaceTaskReservation<'a> {
+    fn new(
+        reservations: &'a DashMap<u32, HashSet<String>>,
+        keyspace_id: u32,
+        task_id: String,
+    ) -> Self {
+        Self {
+            reservations,
+            keyspace_id,
+            task_id,
+            released: false,
+        }
+    }
+
+    fn commit(mut self) {
+        self.release();
+        self.released = true;
+    }
+
+    fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        if let Some(mut task_ids) = self.reservations.get_mut(&self.keyspace_id) {
+            task_ids.remove(&self.task_id);
+            let should_remove_keyspace = task_ids.is_empty();
+            drop(task_ids);
+            if should_remove_keyspace {
+                self.reservations
+                    .remove_if(&self.keyspace_id, |_, task_ids| task_ids.is_empty());
+            }
+        }
+        self.released = true;
+    }
+}
+
+impl Drop for KeyspaceTaskReservation<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WorkerCreationResources {
+    inserted_placeholder: bool,
+    created_sts: bool,
+    created_svc: bool,
+}
+
+impl WorkerCreationResources {
+    fn new(inserted_placeholder: bool) -> Self {
+        Self {
+            inserted_placeholder,
+            ..Default::default()
+        }
+    }
+
+    fn mark_sts_created(&mut self) {
+        self.created_sts = true;
+    }
+
+    fn mark_svc_created(&mut self) {
+        self.created_svc = true;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerCreationCleanupMode {
+    LocalOnly,
+    CheckStaleResources,
+}
+
+impl WorkerCreationCleanupMode {
+    fn should_check_stale_resources(self) -> bool {
+        matches!(self, Self::CheckStaleResources)
+    }
+}
+
+#[derive(Debug)]
+enum WaitWorkerPodReadyError {
+    Timeout { pod_name: String, timeout: Duration },
+    K8s(kube::Error),
+}
+
+impl WaitWorkerPodReadyError {
+    fn cleanup_mode(&self) -> WorkerCreationCleanupMode {
+        match self {
+            Self::Timeout { .. } => WorkerCreationCleanupMode::CheckStaleResources,
+            Self::K8s(_) => WorkerCreationCleanupMode::LocalOnly,
+        }
+    }
+
+    fn message(&self) -> String {
+        match self {
+            Self::Timeout { pod_name, timeout } => format!(
+                "wait worker {} ready timeout after {}s",
+                pod_name,
+                timeout.as_secs()
+            ),
+            Self::K8s(err) => err.to_string(),
+        }
+    }
+}
+
 impl WorkerScaler {
     pub(crate) async fn new(
         cfg: &WorkerScalerConfig,
@@ -477,6 +600,8 @@ impl WorkerScaler {
                 pods_map: dashmap::DashMap::default(),
                 shared_pods: dashmap::DashMap::default(),
                 shared_task_map: dashmap::DashMap::default(),
+                keyspace_task_reservations: dashmap::DashMap::default(),
+                keyspace_task_limit_locks: dashmap::DashMap::default(),
                 config,
                 cluster_id,
                 in_k8s,
@@ -796,22 +921,34 @@ impl WorkerScaler {
             )));
         }
 
-        match self.pods_map.entry(task_id.to_string()) {
+        let mut reservation = self.reserve_keyspace_task_slot(task_id).await?;
+        let inserted_placeholder = match self.pods_map.entry(task_id.to_string()) {
             Entry::Occupied(_) => {
                 // don't return directly because the pod may be not ready.
+                false
             }
             Entry::Vacant(e) => {
                 let mut worker_pod = WorkerPod::default();
                 worker_pod.name = new_worker_pod_name(task_id);
                 e.insert(Arc::new(RwLock::new(worker_pod)));
+                true
             }
+        };
+        if inserted_placeholder {
+            if let Some(reservation) = reservation.take() {
+                reservation.commit();
+            }
+        } else {
+            drop(reservation.take());
         }
+        let mut tracked_resources = WorkerCreationResources::new(inserted_placeholder);
 
         let sts_config = get_sts_config(data_size_gb, &self.config);
         let sts_name = new_worker_sts_name(task_id);
         let svc_name = new_worker_svc_name(task_id);
         match self.create_sts(task_id, sts_name.clone(), sts_config).await {
             Ok(()) => {
+                tracked_resources.mark_sts_created();
                 info!("created sts {}", sts_name);
             }
             Err(kube::Error::Api(e)) if e.code == 409 => {
@@ -819,6 +956,12 @@ impl WorkerScaler {
             }
             Err(e) => {
                 error!("failed to create sts {}, error {}", sts_name, e.to_string());
+                self.clean_up_failed_worker_creation(
+                    task_id,
+                    tracked_resources,
+                    WorkerCreationCleanupMode::LocalOnly,
+                )
+                .await;
                 return Err(Error::K8sError(e.to_string()));
             }
         }
@@ -832,6 +975,7 @@ impl WorkerScaler {
             .await
         {
             Ok(()) => {
+                tracked_resources.mark_svc_created();
                 info!("created svc {}", svc_name);
             }
             Err(kube::Error::Api(e)) if e.code == 409 => {
@@ -839,6 +983,12 @@ impl WorkerScaler {
             }
             Err(e) => {
                 error!("failed to create svc {}, error {}", svc_name, e.to_string());
+                self.clean_up_failed_worker_creation(
+                    task_id,
+                    tracked_resources,
+                    WorkerCreationCleanupMode::LocalOnly,
+                )
+                .await;
                 return Err(Error::K8sError(e.to_string()));
             }
         }
@@ -857,12 +1007,102 @@ impl WorkerScaler {
                 Ok(())
             }
             Err(err) => {
-                error!(
-                    "{} wait worker pod ready error {}",
-                    task_id,
-                    err.to_string()
-                );
-                Err(Error::CheckError(err.to_string()))
+                let cleanup_mode = err.cleanup_mode();
+                let err_msg = err.message();
+                error!("{} wait worker pod ready error {}", task_id, err_msg);
+                self.clean_up_failed_worker_creation(task_id, tracked_resources, cleanup_mode)
+                    .await;
+                Err(Error::CheckError(err_msg))
+            }
+        }
+    }
+
+    async fn clean_up_failed_worker_creation(
+        &self,
+        task_id: &str,
+        tracked_resources: WorkerCreationResources,
+        cleanup_mode: WorkerCreationCleanupMode,
+    ) {
+        if tracked_resources.created_svc {
+            self.delete_svc(task_id).await;
+        }
+        if tracked_resources.created_sts {
+            self.delete_sts(task_id).await;
+            self.delete_pvc(task_id).await;
+        }
+        if cleanup_mode.should_check_stale_resources()
+            && tracked_resources.inserted_placeholder
+            && (!tracked_resources.created_sts || !tracked_resources.created_svc)
+        {
+            self.maybe_clean_up_stale_worker_resources(
+                task_id,
+                Duration::from_secs(DEFAULT_STALE_WORKER_RESOURCE_AGE_SEC),
+            )
+            .await;
+        }
+        if tracked_resources.inserted_placeholder {
+            self.pods_map.remove(task_id);
+        }
+    }
+
+    async fn maybe_clean_up_stale_worker_resources(&self, task_id: &str, min_age: Duration) {
+        let now = chrono::Utc::now();
+        let stale_svc = self.is_worker_svc_stale(task_id, now, min_age).await;
+        let stale_sts = self.is_worker_sts_stale(task_id, now, min_age).await;
+        if !stale_svc && !stale_sts {
+            return;
+        }
+
+        warn!(
+            "{} clean up stale load data worker resources",
+            task_id;
+            "stale_svc" => stale_svc,
+            "stale_sts" => stale_sts,
+            "min_age_secs" => min_age.as_secs(),
+        );
+        if stale_svc {
+            self.delete_svc(task_id).await;
+        }
+        if stale_sts {
+            self.delete_sts(task_id).await;
+            self.delete_pvc(task_id).await;
+        }
+    }
+
+    async fn is_worker_sts_stale(
+        &self,
+        task_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+        min_age: Duration,
+    ) -> bool {
+        let sts_name = new_worker_sts_name(task_id);
+        match self.sts_api.get(&sts_name).await {
+            Ok(sts) => {
+                is_resource_older_than(sts.metadata.creation_timestamp.as_ref(), now, min_age)
+            }
+            Err(kube::Error::Api(err)) if err.code == 404 => false,
+            Err(err) => {
+                warn!("check stale sts {} err {:?}", sts_name, err);
+                false
+            }
+        }
+    }
+
+    async fn is_worker_svc_stale(
+        &self,
+        task_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+        min_age: Duration,
+    ) -> bool {
+        let svc_name = new_worker_svc_name(task_id);
+        match self.svc_api.get(&svc_name).await {
+            Ok(svc) => {
+                is_resource_older_than(svc.metadata.creation_timestamp.as_ref(), now, min_age)
+            }
+            Err(kube::Error::Api(err)) if err.code == 404 => false,
+            Err(err) => {
+                warn!("check stale svc {} err {:?}", svc_name, err);
+                false
             }
         }
     }
@@ -1160,19 +1400,29 @@ impl WorkerScaler {
         Ok(())
     }
 
-    async fn wait_worker_pod_ready(&self, task_id: &str, timeout: Duration) -> kube::Result<Pod> {
+    async fn wait_worker_pod_ready(
+        &self,
+        task_id: &str,
+        timeout: Duration,
+    ) -> std::result::Result<Pod, WaitWorkerPodReadyError> {
         let start = Instant::now();
         let pod_name = new_worker_pod_name(task_id);
         loop {
             if start.saturating_elapsed() > timeout {
-                return Err(kube::Error::Service(box_err!(format!(
-                    "wait worker {} ready timeout",
-                    pod_name
-                ))));
+                return Err(WaitWorkerPodReadyError::Timeout {
+                    pod_name: pod_name.clone(),
+                    timeout,
+                });
             }
             tokio::time::sleep(Duration::from_secs(3)).await;
 
-            let pod = self.pod_api.get(&pod_name).await?;
+            let pod = match self.pod_api.get(&pod_name).await {
+                Ok(pod) => pod,
+                Err(kube::Error::Api(err)) if err.code == 404 => {
+                    continue;
+                }
+                Err(err) => return Err(WaitWorkerPodReadyError::K8s(err)),
+            };
             if pod.status.is_none() {
                 continue;
             }
@@ -1708,6 +1958,8 @@ impl WorkerScaler {
             return Ok(addr);
         }
 
+        let mut reservation = self.reserve_keyspace_task_slot(task_id).await?;
+
         self.ensure_shared_pool_resources()
             .await
             .map_err(|err| Error::K8sError(err.to_string()))?;
@@ -1763,17 +2015,28 @@ impl WorkerScaler {
         ) {
             return Err(Error::SharedWorkerPodScaledDown);
         }
-        let is_new_assignment = self
-            .shared_task_map
-            .insert(task_id.to_string(), assigned_pod.clone())
-            .is_none();
+        match self.shared_task_map.entry(task_id.to_string()) {
+            Entry::Occupied(entry) => {
+                drop(reservation.take());
+                let pod_name = entry.get().clone();
+                return self
+                    .get_shared_worker_addr(&pod_name)
+                    .ok_or_else(|| Error::CheckError("shared worker address missing".to_string()));
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(assigned_pod.clone());
+                if let Some(reservation) = reservation.take() {
+                    reservation.commit();
+                }
+            }
+        }
 
         let scale_up_threshold = self
             .config
             .shared_scale_up_tasks_per_pod
             .max(1)
             .min(self.config.shared_max_tasks_per_pod.max(1));
-        if is_new_assignment && running_tasks >= scale_up_threshold {
+        if running_tasks >= scale_up_threshold {
             let desired = self.shared_desired_replicas(total_running_tasks + 1);
             let current_replicas = self
                 .shared_pool_current_replicas()
@@ -1791,6 +2054,21 @@ impl WorkerScaler {
 
         self.get_shared_worker_addr(&assigned_pod)
             .ok_or_else(|| Error::CheckError("shared worker address missing".to_string()))
+    }
+
+    async fn reserve_keyspace_task_slot(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<KeyspaceTaskReservation<'_>>> {
+        reserve_keyspace_task_slot(
+            self.config.max_tasks_per_keyspace_per_scaler,
+            task_id,
+            &self.pods_map,
+            &self.shared_task_map,
+            &self.keyspace_task_reservations,
+            &self.keyspace_task_limit_locks,
+        )
+        .await
     }
 
     async fn shared_pool_total_running_tasks(&self) -> usize {
@@ -1949,6 +2227,119 @@ fn parse_task_id_by_pvc_name(pvc_name: &str) -> String {
     "".to_string()
 }
 
+fn is_resource_older_than(
+    creation_timestamp: Option<&Time>,
+    now: chrono::DateTime<chrono::Utc>,
+    min_age: Duration,
+) -> bool {
+    let Some(creation_timestamp) = creation_timestamp else {
+        return false;
+    };
+    match now.signed_duration_since(creation_timestamp.0).to_std() {
+        Ok(age) => age >= min_age,
+        Err(_) => false,
+    }
+}
+
+async fn reserve_keyspace_task_slot<'a>(
+    max_tasks_per_keyspace_per_scaler: usize,
+    task_id: &str,
+    pods_map: &DashMap<String, Arc<RwLock<WorkerPod>>>,
+    shared_task_map: &DashMap<String, String>,
+    keyspace_task_reservations: &'a DashMap<u32, HashSet<String>>,
+    keyspace_task_limit_locks: &DashMap<u32, Arc<Mutex<()>>>,
+) -> Result<Option<KeyspaceTaskReservation<'a>>> {
+    if max_tasks_per_keyspace_per_scaler == 0
+        || has_assigned_task(pods_map, shared_task_map, task_id)
+    {
+        return Ok(None);
+    }
+
+    let keyspace_id = parse_keyspace_id_from_task_id(task_id)
+        .ok_or_else(|| Error::CheckError(format!("invalid load data task id {}", task_id)))?;
+    let lock = keyspace_task_limit_locks
+        .entry(keyspace_id)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone();
+    let _guard = lock.lock().await;
+
+    if has_assigned_task(pods_map, shared_task_map, task_id) {
+        return Ok(None);
+    }
+
+    let current = tracked_task_count_by_keyspace(
+        pods_map,
+        shared_task_map,
+        keyspace_task_reservations,
+        keyspace_id,
+    );
+    if current >= max_tasks_per_keyspace_per_scaler {
+        return Err(Error::CheckError(format!(
+            "load data task count limit for keyspace {} reached in this worker scaler: current {}, limit {}",
+            keyspace_id, current, max_tasks_per_keyspace_per_scaler
+        )));
+    }
+
+    match keyspace_task_reservations.entry(keyspace_id) {
+        Entry::Occupied(mut entry) => {
+            entry.get_mut().insert(task_id.to_string());
+        }
+        Entry::Vacant(entry) => {
+            let mut task_ids = HashSet::new();
+            task_ids.insert(task_id.to_string());
+            entry.insert(task_ids);
+        }
+    }
+    Ok(Some(KeyspaceTaskReservation::new(
+        keyspace_task_reservations,
+        keyspace_id,
+        task_id.to_string(),
+    )))
+}
+
+fn has_assigned_task(
+    pods_map: &DashMap<String, Arc<RwLock<WorkerPod>>>,
+    shared_task_map: &DashMap<String, String>,
+    task_id: &str,
+) -> bool {
+    pods_map.contains_key(task_id) || shared_task_map.contains_key(task_id)
+}
+
+fn tracked_task_count_by_keyspace(
+    pods_map: &DashMap<String, Arc<RwLock<WorkerPod>>>,
+    shared_task_map: &DashMap<String, String>,
+    keyspace_task_reservations: &DashMap<u32, HashSet<String>>,
+    keyspace_id: u32,
+) -> usize {
+    let mut task_ids = HashSet::new();
+    for entry in pods_map.iter() {
+        if task_id_belongs_to_keyspace(entry.key(), keyspace_id) {
+            task_ids.insert(entry.key().clone());
+        }
+    }
+    for entry in shared_task_map.iter() {
+        if task_id_belongs_to_keyspace(entry.key(), keyspace_id) {
+            task_ids.insert(entry.key().clone());
+        }
+    }
+    if let Some(reserved_task_ids) = keyspace_task_reservations.get(&keyspace_id) {
+        task_ids.extend(reserved_task_ids.iter().cloned());
+    }
+    task_ids.len()
+}
+
+fn parse_keyspace_id_from_task_id(task_id: &str) -> Option<u32> {
+    let (keyspace_id, _) = task_id.split_once('-')?;
+    if keyspace_id.is_empty() || !keyspace_id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    keyspace_id.parse().ok()
+}
+
+fn task_id_belongs_to_keyspace(task_id: &str, keyspace_id: u32) -> bool {
+    parse_keyspace_id_from_task_id(task_id) == Some(keyspace_id)
+}
+
 fn new_worker_sts_name(task_id: &str) -> String {
     format!("ldw-{}", task_id)
 }
@@ -2081,22 +2472,37 @@ fn find_sts_config(data_size_gb: usize, config: &WorkerScalerConfig) -> StsConfi
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::HashSet, sync::Arc};
+
+    use dashmap::DashMap;
     use k8s_openapi::{
         api::core::v1::{Pod, PodCondition},
         apimachinery::pkg::apis::meta::v1::Time,
     };
     use load_data::task::LoadTaskStates;
     use rand::prelude::*;
+    use tikv_util::box_err;
+    use tokio::sync::RwLock;
 
     use crate::worker_scaler::{
-        SharedWorkerPod, StsConfig, WORKER_SCALER_QUERY_FAILURES_LIMIT, WorkerPod, WorkerScaler,
+        SharedWorkerPod, StsConfig, WORKER_SCALER_QUERY_FAILURES_LIMIT, WaitWorkerPodReadyError,
+        WorkerCreationCleanupMode, WorkerCreationResources, WorkerPod, WorkerScaler,
         WorkerScalerConfig, find_sts_config, gen_default_shared_sts_configs,
-        gen_default_sts_configs, get_shared_sts_config, new_worker_pod_name, new_worker_svc_name,
-        parse_task_id_by_pod_name, parse_task_id_by_pvc_name,
+        gen_default_sts_configs, get_shared_sts_config, has_assigned_task, is_resource_older_than,
+        new_worker_pod_name, new_worker_svc_name, parse_keyspace_id_from_task_id,
+        parse_task_id_by_pod_name, parse_task_id_by_pvc_name, reserve_keyspace_task_slot,
+        task_id_belongs_to_keyspace, tracked_task_count_by_keyspace,
     };
 
     fn new_worker_pvc_name(pvc_template_name: &str, task_id: &str) -> String {
         format!("{}-ldw-{}-0", pvc_template_name, task_id)
+    }
+
+    fn insert_dedicated_task(pods_map: &DashMap<String, Arc<RwLock<WorkerPod>>>, task_id: &str) {
+        pods_map.insert(
+            task_id.to_string(),
+            Arc::new(RwLock::new(WorkerPod::default())),
+        );
     }
 
     #[test]
@@ -2320,6 +2726,432 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_keyspace_id_from_task_id() {
+        assert_eq!(
+            parse_keyspace_id_from_task_id("1-1701753296955293956-139-0"),
+            Some(1)
+        );
+        assert_eq!(
+            parse_keyspace_id_from_task_id("1-1701753296955293956-139--1"),
+            Some(1)
+        );
+        assert_eq!(parse_keyspace_id_from_task_id(""), None);
+        assert_eq!(parse_keyspace_id_from_task_id("-taskid-1-0"), None);
+        assert_eq!(parse_keyspace_id_from_task_id("taskid"), None);
+        assert_eq!(parse_keyspace_id_from_task_id("abc-taskid-1-0"), None);
+        assert_eq!(parse_keyspace_id_from_task_id("1x-taskid-1-0"), None);
+
+        assert!(task_id_belongs_to_keyspace("1-taskid-1-0", 1));
+        assert!(!task_id_belongs_to_keyspace("10-taskid-1-0", 1));
+    }
+
+    #[test]
+    fn test_is_resource_older_than() {
+        let now = chrono::Utc::now();
+        let old = Time(now - chrono::Duration::seconds(601));
+        let fresh = Time(now - chrono::Duration::seconds(10));
+
+        assert!(is_resource_older_than(
+            Some(&old),
+            now,
+            std::time::Duration::from_secs(600)
+        ));
+        assert!(!is_resource_older_than(
+            Some(&fresh),
+            now,
+            std::time::Duration::from_secs(600)
+        ));
+        assert!(!is_resource_older_than(
+            None,
+            now,
+            std::time::Duration::from_secs(600)
+        ));
+    }
+
+    #[test]
+    fn test_tracked_task_count_by_keyspace() {
+        let pods_map = DashMap::new();
+        let shared_task_map = DashMap::new();
+        let keyspace_task_reservations = DashMap::new();
+
+        insert_dedicated_task(&pods_map, "1-dedicated-1-0");
+        insert_dedicated_task(&pods_map, "10-dedicated-1-0");
+        shared_task_map.insert("1-shared-1--1".to_string(), "ldw-shared-0".to_string());
+        shared_task_map.insert("2-shared-1-0".to_string(), "ldw-shared-0".to_string());
+
+        let mut reserved_tasks = HashSet::new();
+        reserved_tasks.insert("1-reserved-1-0".to_string());
+        keyspace_task_reservations.insert(1, reserved_tasks);
+
+        assert_eq!(
+            tracked_task_count_by_keyspace(
+                &pods_map,
+                &shared_task_map,
+                &keyspace_task_reservations,
+                1
+            ),
+            3
+        );
+        assert_eq!(
+            tracked_task_count_by_keyspace(
+                &pods_map,
+                &shared_task_map,
+                &keyspace_task_reservations,
+                10
+            ),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn test_keyspace_task_limit_rejects_new_task() {
+        let pods_map = DashMap::new();
+        let shared_task_map = DashMap::new();
+        let keyspace_task_reservations = DashMap::new();
+        let keyspace_task_limit_locks = DashMap::new();
+
+        insert_dedicated_task(&pods_map, "1-dedicated-1-0");
+        shared_task_map.insert("1-shared-1-0".to_string(), "ldw-shared-0".to_string());
+
+        let err = match reserve_keyspace_task_slot(
+            2,
+            "1-new-1-0",
+            &pods_map,
+            &shared_task_map,
+            &keyspace_task_reservations,
+            &keyspace_task_limit_locks,
+        )
+        .await
+        {
+            Ok(_) => panic!("new task should be rejected when keyspace reaches the limit"),
+            Err(err) => err,
+        };
+        assert!(format!("{:?}", err).contains("keyspace 1"));
+    }
+
+    #[tokio::test]
+    async fn test_keyspace_task_limit_allows_assigned_task_retry() {
+        let pods_map = DashMap::new();
+        let shared_task_map = DashMap::new();
+        let keyspace_task_reservations = DashMap::new();
+        let keyspace_task_limit_locks = DashMap::new();
+
+        insert_dedicated_task(&pods_map, "1-dedicated-1-0");
+        assert!(has_assigned_task(
+            &pods_map,
+            &shared_task_map,
+            "1-dedicated-1-0"
+        ));
+
+        let reservation = reserve_keyspace_task_slot(
+            1,
+            "1-dedicated-1-0",
+            &pods_map,
+            &shared_task_map,
+            &keyspace_task_reservations,
+            &keyspace_task_limit_locks,
+        )
+        .await
+        .unwrap();
+        assert!(reservation.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_keyspace_task_reservation_is_released_on_failure() {
+        let pods_map = DashMap::new();
+        let shared_task_map = DashMap::new();
+        let keyspace_task_reservations = DashMap::new();
+        let keyspace_task_limit_locks = DashMap::new();
+
+        let reservation = reserve_keyspace_task_slot(
+            1,
+            "1-reserved-1-0",
+            &pods_map,
+            &shared_task_map,
+            &keyspace_task_reservations,
+            &keyspace_task_limit_locks,
+        )
+        .await
+        .unwrap();
+        assert!(reservation.is_some());
+        assert_eq!(
+            tracked_task_count_by_keyspace(
+                &pods_map,
+                &shared_task_map,
+                &keyspace_task_reservations,
+                1
+            ),
+            1
+        );
+
+        drop(reservation);
+        assert_eq!(
+            tracked_task_count_by_keyspace(
+                &pods_map,
+                &shared_task_map,
+                &keyspace_task_reservations,
+                1
+            ),
+            0
+        );
+
+        let next_reservation = reserve_keyspace_task_slot(
+            1,
+            "1-next-1-0",
+            &pods_map,
+            &shared_task_map,
+            &keyspace_task_reservations,
+            &keyspace_task_limit_locks,
+        )
+        .await
+        .unwrap();
+        assert!(next_reservation.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_keyspace_task_reservation_commit_releases_reservation() {
+        let pods_map = DashMap::new();
+        let shared_task_map = DashMap::new();
+        let keyspace_task_reservations = DashMap::new();
+        let keyspace_task_limit_locks = DashMap::new();
+
+        let reservation = reserve_keyspace_task_slot(
+            1,
+            "1-dedicated-1-0",
+            &pods_map,
+            &shared_task_map,
+            &keyspace_task_reservations,
+            &keyspace_task_limit_locks,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        insert_dedicated_task(&pods_map, "1-dedicated-1-0");
+        reservation.commit();
+
+        assert!(keyspace_task_reservations.get(&1).is_none());
+        assert_eq!(
+            tracked_task_count_by_keyspace(
+                &pods_map,
+                &shared_task_map,
+                &keyspace_task_reservations,
+                1
+            ),
+            1
+        );
+
+        pods_map.remove("1-dedicated-1-0");
+        assert_eq!(
+            tracked_task_count_by_keyspace(
+                &pods_map,
+                &shared_task_map,
+                &keyspace_task_reservations,
+                1
+            ),
+            0
+        );
+        assert!(
+            reserve_keyspace_task_slot(
+                1,
+                "1-next-1-0",
+                &pods_map,
+                &shared_task_map,
+                &keyspace_task_reservations,
+                &keyspace_task_limit_locks,
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_shared_task_cleanup_restores_keyspace_task_quota() {
+        let pods_map = DashMap::new();
+        let shared_task_map = DashMap::new();
+        let keyspace_task_reservations = DashMap::new();
+        let keyspace_task_limit_locks = DashMap::new();
+
+        let reservation = reserve_keyspace_task_slot(
+            1,
+            "1-shared-1-0",
+            &pods_map,
+            &shared_task_map,
+            &keyspace_task_reservations,
+            &keyspace_task_limit_locks,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        shared_task_map.insert("1-shared-1-0".to_string(), "ldw-shared-0".to_string());
+        reservation.commit();
+
+        let err = match reserve_keyspace_task_slot(
+            1,
+            "1-blocked-1-0",
+            &pods_map,
+            &shared_task_map,
+            &keyspace_task_reservations,
+            &keyspace_task_limit_locks,
+        )
+        .await
+        {
+            Ok(_) => panic!("new task should be rejected before shared task cleanup"),
+            Err(err) => err,
+        };
+        assert!(format!("{:?}", err).contains("keyspace 1"));
+
+        shared_task_map.remove("1-shared-1-0");
+        assert!(
+            reserve_keyspace_task_slot(
+                1,
+                "1-next-1-0",
+                &pods_map,
+                &shared_task_map,
+                &keyspace_task_reservations,
+                &keyspace_task_limit_locks,
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dedicated_placeholder_cleanup_restores_keyspace_task_quota() {
+        let pods_map = DashMap::new();
+        let shared_task_map = DashMap::new();
+        let keyspace_task_reservations = DashMap::new();
+        let keyspace_task_limit_locks = DashMap::new();
+
+        let reservation = reserve_keyspace_task_slot(
+            1,
+            "1-placeholder-1-0",
+            &pods_map,
+            &shared_task_map,
+            &keyspace_task_reservations,
+            &keyspace_task_limit_locks,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        insert_dedicated_task(&pods_map, "1-placeholder-1-0");
+        reservation.commit();
+        pods_map.remove("1-placeholder-1-0");
+
+        assert_eq!(
+            tracked_task_count_by_keyspace(
+                &pods_map,
+                &shared_task_map,
+                &keyspace_task_reservations,
+                1
+            ),
+            0
+        );
+        assert!(
+            reserve_keyspace_task_slot(
+                1,
+                "1-next-1-0",
+                &pods_map,
+                &shared_task_map,
+                &keyspace_task_reservations,
+                &keyspace_task_limit_locks,
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn test_created_resources_are_tracked_for_failure_cleanup() {
+        let mut tracked_resources = WorkerCreationResources::new(true);
+
+        tracked_resources.mark_sts_created();
+        tracked_resources.mark_svc_created();
+
+        assert!(tracked_resources.inserted_placeholder);
+        assert!(tracked_resources.created_sts);
+        assert!(tracked_resources.created_svc);
+    }
+
+    #[test]
+    fn test_already_exists_resources_are_not_tracked_for_failure_cleanup() {
+        let tracked_resources = WorkerCreationResources::new(true);
+
+        // A 409 AlreadyExists may belong to another scaler instance. Without an
+        // owner proof, this failure path must only remove the local placeholder
+        // and must not delete the existing Kubernetes resources.
+        assert!(tracked_resources.inserted_placeholder);
+        assert!(!tracked_resources.created_sts);
+        assert!(!tracked_resources.created_svc);
+    }
+
+    #[test]
+    fn test_existing_worker_retry_does_not_track_resources_for_failure_cleanup() {
+        let tracked_resources = WorkerCreationResources::new(false);
+
+        // Entry::Occupied is a retry for an already tracked task. Even if the
+        // idempotent create calls return 409, a later timeout must not delete
+        // the existing worker's underlying Kubernetes resources.
+        assert!(!tracked_resources.inserted_placeholder);
+        assert!(!tracked_resources.created_sts);
+        assert!(!tracked_resources.created_svc);
+    }
+
+    #[test]
+    fn test_wait_worker_pod_ready_error_cleanup_mode() {
+        let timeout = WaitWorkerPodReadyError::Timeout {
+            pod_name: "ldw-1-task-1-0-0".to_string(),
+            timeout: std::time::Duration::from_secs(300),
+        };
+        assert_eq!(
+            timeout.cleanup_mode(),
+            WorkerCreationCleanupMode::CheckStaleResources
+        );
+        assert!(timeout.cleanup_mode().should_check_stale_resources());
+
+        let api_error = WaitWorkerPodReadyError::K8s(kube::Error::Service(box_err!(format!(
+            "temporary pod get error"
+        ))));
+        assert_eq!(
+            api_error.cleanup_mode(),
+            WorkerCreationCleanupMode::LocalOnly
+        );
+        assert!(!api_error.cleanup_mode().should_check_stale_resources());
+    }
+
+    #[tokio::test]
+    async fn test_keyspace_task_reservation_release_keeps_new_reservation() {
+        let pods_map = DashMap::new();
+        let shared_task_map = DashMap::new();
+        let keyspace_task_reservations = DashMap::new();
+        let keyspace_task_limit_locks = DashMap::new();
+
+        let reservation = reserve_keyspace_task_slot(
+            2,
+            "1-old-1-0",
+            &pods_map,
+            &shared_task_map,
+            &keyspace_task_reservations,
+            &keyspace_task_limit_locks,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        keyspace_task_reservations
+            .get_mut(&1)
+            .unwrap()
+            .insert("1-new-1-0".to_string());
+
+        drop(reservation);
+
+        let reservations = keyspace_task_reservations.get(&1).unwrap();
+        assert!(!reservations.contains("1-old-1-0"));
+        assert!(reservations.contains("1-new-1-0"));
+    }
+
+    #[test]
     fn test_is_shared_pod_out_of_replicas() {
         assert!(!WorkerScaler::is_shared_pod_out_of_replicas(
             "ldw-shared-0",
@@ -2401,6 +3233,17 @@ mod tests {
         let mut target_sts_configs: Vec<_> = sts_configs_map.into_iter().map(|c| c.1).collect();
         target_sts_configs.sort_by(|a, b| a.min_data_size_gb.cmp(&b.min_data_size_gb));
         assert_eq!(config.sts_configs, target_sts_configs);
+    }
+
+    #[test]
+    fn test_worker_scaler_config_keyspace_limit_alias() {
+        let legacy_config: WorkerScalerConfig =
+            toml::from_str("max-tasks-per-keyspace = 3").unwrap();
+        assert_eq!(legacy_config.max_tasks_per_keyspace_per_scaler, 3);
+
+        let config: WorkerScalerConfig =
+            toml::from_str("max-tasks-per-keyspace-per-scaler = 4").unwrap();
+        assert_eq!(config.max_tasks_per_keyspace_per_scaler, 4);
     }
 
     #[test]
