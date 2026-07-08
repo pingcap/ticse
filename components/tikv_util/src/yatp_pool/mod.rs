@@ -42,39 +42,43 @@ use crate::{
 
 pub(crate) const TICK_INTERVAL: Duration = Duration::from_secs(1);
 const TASK_METADATA_KEYSPACE_ID_LEN: usize = size_of::<u32>();
-const TASK_METADATA_WITH_ADMISSION_LEN: usize = size_of::<u32>() + size_of::<u64>();
+const TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN: usize =
+    size_of::<u32>() + size_of::<u64>() + size_of::<u8>();
 const DEFAULT_TASK_KEYSPACE_ID: u32 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TaskMetadata {
     keyspace_id: u32,
     admission_id: Option<u64>,
+    fair_cpu_task_type: Option<u8>,
 }
 
 pub fn set_task_keyspace_id(extras: &mut Extras, keyspace_id: u32) {
     extras.set_metadata(keyspace_id.to_be_bytes().to_vec());
 }
 
-pub fn set_task_keyspace_id_with_admission_id(
+pub fn set_task_keyspace_id_with_fair_cpu_admission(
     extras: &mut Extras,
     keyspace_id: u32,
     admission_id: u64,
+    task_type: u8,
 ) {
-    let mut metadata = Vec::with_capacity(TASK_METADATA_WITH_ADMISSION_LEN);
+    let mut metadata = Vec::with_capacity(TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN);
     metadata.extend_from_slice(&keyspace_id.to_be_bytes());
     metadata.extend_from_slice(&admission_id.to_be_bytes());
+    metadata.push(task_type);
     extras.set_metadata(metadata);
 }
 
 fn task_metadata_from_metadata(metadata: &[u8]) -> TaskMetadata {
     let keyspace_id = if metadata.len() == TASK_METADATA_KEYSPACE_ID_LEN
-        || metadata.len() == TASK_METADATA_WITH_ADMISSION_LEN
+        || metadata.len() == TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN
     {
         u32::from_be_bytes([metadata[0], metadata[1], metadata[2], metadata[3]])
     } else {
         DEFAULT_TASK_KEYSPACE_ID
     };
-    let admission_id = if metadata.len() == TASK_METADATA_WITH_ADMISSION_LEN {
+    let admission_id = if metadata.len() == TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN {
         Some(u64::from_be_bytes([
             metadata[4],
             metadata[5],
@@ -88,9 +92,15 @@ fn task_metadata_from_metadata(metadata: &[u8]) -> TaskMetadata {
     } else {
         None
     };
+    let fair_cpu_task_type = if metadata.len() == TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN {
+        Some(metadata[12])
+    } else {
+        None
+    };
     TaskMetadata {
         keyspace_id,
         admission_id,
+        fair_cpu_task_type,
     }
 }
 
@@ -126,46 +136,15 @@ pub trait PoolTicker: Send + Clone + 'static {
 }
 
 pub enum FairQueueAdmissionResult {
-    Reserved { reservation_id: u64 },
+    Ready,
     Bypassed,
     Pending { retry_at: std::time::Instant },
 }
 
 pub trait FairQueueAdmissionController: Send + Sync + 'static {
-    fn reserve(&self, keyspace_id: u32) -> FairQueueAdmissionResult;
+    fn precheck(&self, keyspace_id: u32) -> FairQueueAdmissionResult;
 
-    fn commit(&self, admission_id: u64, reservation_id: u64);
-
-    fn release(&self, reservation_id: u64);
-}
-
-struct FairQueueAdmissionReservation {
-    controller: Arc<dyn FairQueueAdmissionController>,
-    reservation_id: u64,
-    committed: bool,
-}
-
-impl FairQueueAdmissionReservation {
-    fn new(controller: Arc<dyn FairQueueAdmissionController>, reservation_id: u64) -> Self {
-        Self {
-            controller,
-            reservation_id,
-            committed: false,
-        }
-    }
-
-    fn commit(mut self, admission_id: u64) {
-        self.controller.commit(admission_id, self.reservation_id);
-        self.committed = true;
-    }
-}
-
-impl Drop for FairQueueAdmissionReservation {
-    fn drop(&mut self) {
-        if !self.committed {
-            self.controller.release(self.reservation_id);
-        }
-    }
+    fn admit(&self, keyspace_id: u32, admission_id: u64, task_type: u8);
 }
 
 #[derive(Clone)]
@@ -1031,37 +1010,29 @@ impl YatpKeyspaceFairQueue {
         }
     }
 
-    fn reserve_for_keyspace(
-        &self,
-        keyspace_id: u32,
-    ) -> FairPopPrecheckResult<Option<FairQueueAdmissionReservation>> {
+    fn precheck_keyspace(&self, keyspace_id: u32) -> FairPopPrecheckResult<()> {
         let Some(controller) = self.admission_controller.as_ref() else {
-            return FairPopPrecheckResult::Ready(None);
+            return FairPopPrecheckResult::Ready(());
         };
-        match controller.reserve(keyspace_id) {
-            FairQueueAdmissionResult::Reserved { reservation_id } => {
-                FairPopPrecheckResult::Ready(Some(FairQueueAdmissionReservation::new(
-                    controller.clone(),
-                    reservation_id,
-                )))
+        match controller.precheck(keyspace_id) {
+            FairQueueAdmissionResult::Ready | FairQueueAdmissionResult::Bypassed => {
+                FairPopPrecheckResult::Ready(())
             }
-            FairQueueAdmissionResult::Bypassed => FairPopPrecheckResult::Ready(None),
             FairQueueAdmissionResult::Pending { retry_at } => {
                 FairPopPrecheckResult::Pending { retry_at }
             }
         }
     }
 
-    fn commit_or_release_reservation(
-        &self,
-        task_cell: &mut TaskCell,
-        reservation: Option<FairQueueAdmissionReservation>,
-    ) {
-        let Some(reservation) = reservation else {
+    fn admit_popped_task(&self, task_cell: &mut TaskCell) {
+        let Some(controller) = self.admission_controller.as_ref() else {
             return;
         };
-        if let Some(admission_id) = task_metadata(task_cell).admission_id {
-            reservation.commit(admission_id);
+        let metadata = task_metadata(task_cell);
+        if let (Some(admission_id), Some(task_type)) =
+            (metadata.admission_id, metadata.fair_cpu_task_type)
+        {
+            controller.admit(metadata.keyspace_id, admission_id, task_type);
         }
     }
 }
@@ -1079,14 +1050,14 @@ impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
     fn pop(&self) -> PopResult<TaskCell> {
         match self
             .inner
-            .pop_with_precheck(|keyspace_id| self.reserve_for_keyspace(keyspace_id))
+            .pop_with_precheck(|keyspace_id| self.precheck_keyspace(keyspace_id))
         {
             FairPopResult::Ready {
                 task,
-                reservation,
+                reservation: (),
             } => {
                 let mut task_cell = task.into_task_cell();
-                self.commit_or_release_reservation(&mut task_cell, reservation);
+                self.admit_popped_task(&mut task_cell);
                 let schedule_time = task_cell
                     .mut_extras()
                     .schedule_time()
@@ -1175,9 +1146,19 @@ mod tests {
         )
     }
 
-    fn new_test_task_with_admission(task_id: u64, keyspace_id: u32, admission_id: u64) -> TaskCell {
+    fn new_test_task_with_fair_cpu_admission(
+        task_id: u64,
+        keyspace_id: u32,
+        admission_id: u64,
+        task_type: u8,
+    ) -> TaskCell {
         let mut extras = Extras::new_multilevel(task_id, None);
-        set_task_keyspace_id_with_admission_id(&mut extras, keyspace_id, admission_id);
+        set_task_keyspace_id_with_fair_cpu_admission(
+            &mut extras,
+            keyspace_id,
+            admission_id,
+            task_type,
+        );
         TaskCell::new(std::future::pending(), extras)
     }
 
@@ -1288,61 +1269,46 @@ mod tests {
 
     #[derive(Default)]
     struct TestAdmissionController {
-        next_reservation_id: AtomicU64,
         pending: AtomicBool,
-        reserves: Mutex<Vec<u32>>,
-        commits: Mutex<Vec<(u64, u64)>>,
-        releases: Mutex<Vec<u64>>,
+        prechecks: Mutex<Vec<u32>>,
+        admits: Mutex<Vec<(u32, u64, u8)>>,
     }
 
     impl TestAdmissionController {
         fn new() -> Self {
-            Self {
-                next_reservation_id: AtomicU64::new(1),
-                ..Default::default()
-            }
+            Self::default()
         }
 
         fn set_pending(&self, pending: bool) {
             self.pending.store(pending, Ordering::SeqCst);
         }
 
-        fn reserves(&self) -> Vec<u32> {
-            self.reserves.lock().unwrap().clone()
+        fn prechecks(&self) -> Vec<u32> {
+            self.prechecks.lock().unwrap().clone()
         }
 
-        fn commits(&self) -> Vec<(u64, u64)> {
-            self.commits.lock().unwrap().clone()
-        }
-
-        fn releases(&self) -> Vec<u64> {
-            self.releases.lock().unwrap().clone()
+        fn admits(&self) -> Vec<(u32, u64, u8)> {
+            self.admits.lock().unwrap().clone()
         }
     }
 
     impl FairQueueAdmissionController for TestAdmissionController {
-        fn reserve(&self, keyspace_id: u32) -> FairQueueAdmissionResult {
-            self.reserves.lock().unwrap().push(keyspace_id);
+        fn precheck(&self, keyspace_id: u32) -> FairQueueAdmissionResult {
+            self.prechecks.lock().unwrap().push(keyspace_id);
             if self.pending.load(Ordering::SeqCst) {
                 return FairQueueAdmissionResult::Pending {
                     retry_at: std::time::Instant::now() + Duration::from_secs(1),
                 };
             }
 
-            FairQueueAdmissionResult::Reserved {
-                reservation_id: self.next_reservation_id.fetch_add(1, Ordering::SeqCst),
-            }
+            FairQueueAdmissionResult::Ready
         }
 
-        fn commit(&self, admission_id: u64, reservation_id: u64) {
-            self.commits
+        fn admit(&self, keyspace_id: u32, admission_id: u64, task_type: u8) {
+            self.admits
                 .lock()
                 .unwrap()
-                .push((admission_id, reservation_id));
-        }
-
-        fn release(&self, reservation_id: u64) {
-            self.releases.lock().unwrap().push(reservation_id);
+                .push((keyspace_id, admission_id, task_type));
         }
     }
 
@@ -1443,14 +1409,15 @@ mod tests {
         assert_eq!(extras.metadata(), 42u32.to_be_bytes());
         assert_eq!(task_keyspace_id_from_metadata(extras.metadata()), 42);
 
-        set_task_keyspace_id_with_admission_id(&mut extras, 43, 99);
+        set_task_keyspace_id_with_fair_cpu_admission(&mut extras, 44, 100, 7);
 
-        assert_eq!(task_keyspace_id_from_metadata(extras.metadata()), 43);
+        assert_eq!(task_keyspace_id_from_metadata(extras.metadata()), 44);
         assert_eq!(
             task_metadata_from_metadata(extras.metadata()),
             TaskMetadata {
-                keyspace_id: 43,
-                admission_id: Some(99),
+                keyspace_id: 44,
+                admission_id: Some(100),
+                fair_cpu_task_type: Some(7),
             }
         );
     }
@@ -1467,6 +1434,10 @@ mod tests {
         );
         assert_eq!(
             task_keyspace_id_from_metadata(&[1, 0, 0, 0, 42]),
+            DEFAULT_TASK_KEYSPACE_ID
+        );
+        assert_eq!(
+            task_keyspace_id_from_metadata(&[0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 99]),
             DEFAULT_TASK_KEYSPACE_ID
         );
     }
@@ -1883,38 +1854,35 @@ mod tests {
             PopResult::Ready(_) => panic!("pending admission should not pop a task"),
             PopResult::Empty => panic!("queue should still have a pending task"),
         }
-        assert_eq!(controller.reserves(), vec![42]);
-        assert!(controller.commits().is_empty());
-        assert!(controller.releases().is_empty());
+        assert_eq!(controller.prechecks(), vec![42]);
+        assert!(controller.admits().is_empty());
 
         controller.set_pending(false);
         assert_eq!(pop_task_id(&queue), 1);
     }
 
     #[test]
-    fn test_keyspace_fair_queue_commits_admission_for_marked_task() {
+    fn test_keyspace_fair_queue_admits_fair_cpu_marked_task() {
         let controller = Arc::new(TestAdmissionController::new());
         let queue = YatpKeyspaceFairQueue::new(None, Some(controller.clone()));
 
-        queue.push(new_test_task_with_admission(1, 42, 99));
+        queue.push(new_test_task_with_fair_cpu_admission(1, 42, 99, 7));
 
         assert_eq!(pop_task_id(&queue), 1);
-        assert_eq!(controller.reserves(), vec![42]);
-        assert_eq!(controller.commits(), vec![(99, 1)]);
-        assert!(controller.releases().is_empty());
+        assert_eq!(controller.prechecks(), vec![42]);
+        assert_eq!(controller.admits(), vec![(42, 99, 7)]);
     }
 
     #[test]
-    fn test_keyspace_fair_queue_releases_admission_for_unmarked_task() {
+    fn test_keyspace_fair_queue_does_not_admit_unmarked_task() {
         let controller = Arc::new(TestAdmissionController::new());
         let queue = YatpKeyspaceFairQueue::new(None, Some(controller.clone()));
 
         queue.push(new_test_task(1, Some(42)));
 
         assert_eq!(pop_task_id(&queue), 1);
-        assert_eq!(controller.reserves(), vec![42]);
-        assert!(controller.commits().is_empty());
-        assert_eq!(controller.releases(), vec![1]);
+        assert_eq!(controller.prechecks(), vec![42]);
+        assert!(controller.admits().is_empty());
     }
 
     #[test]

@@ -22,9 +22,7 @@ pub use collector::{ResourceCollector, ThreadCollector};
 pub use config::{Config, ConfigManager};
 pub use controller::ResourceController;
 pub use cpu_config::CpuThrottleConfig;
-pub use cpu_throttle::{
-    CpuThrottleManager, CpuTokenBucket, CpuTokenHandle, GlobalCpuTokenReservation, ThrottleError,
-};
+pub use cpu_throttle::{CpuThrottleManager, CpuTokenBucket, CpuTokenHandle, ThrottleError};
 pub use cpu_token_check_future::{CpuTokenCheckFuture, CpuTokenError};
 pub use event::{Metric, ResourceEvent, Scope, Severity, SeverityThreshold};
 use hub::{EventHub, ResourceHub};

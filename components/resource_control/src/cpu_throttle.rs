@@ -16,11 +16,11 @@ use crate::{
     metrics::{
         CPU_THROTTLE_ALLOCATIONS, CPU_THROTTLE_BURST_COUNT, CPU_THROTTLE_BURST_TOKENS_USED,
         CPU_THROTTLE_FAIR_ALLOCATIONS, CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE,
-        CPU_THROTTLE_GLOBAL_BUCKET_CAPACITY, CPU_THROTTLE_GLOBAL_REFILL_RATE,
-        CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE, CPU_THROTTLE_KEYSPACE_BUCKET_CAPACITY,
-        CPU_THROTTLE_KEYSPACE_DEBT_US, CPU_THROTTLE_KEYSPACE_INFLIGHT_US,
-        CPU_THROTTLE_KEYSPACE_REFILL_RATE, CPU_THROTTLE_LOW_PRIORITY_DAG_ALLOCATIONS,
-        CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_AVAILABLE,
+        CPU_THROTTLE_GLOBAL_BUCKET_CAPACITY, CPU_THROTTLE_GLOBAL_BUCKET_DEBT_US,
+        CPU_THROTTLE_GLOBAL_REFILL_RATE, CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE,
+        CPU_THROTTLE_KEYSPACE_BUCKET_CAPACITY, CPU_THROTTLE_KEYSPACE_DEBT_US,
+        CPU_THROTTLE_KEYSPACE_INFLIGHT_US, CPU_THROTTLE_KEYSPACE_REFILL_RATE,
+        CPU_THROTTLE_LOW_PRIORITY_DAG_ALLOCATIONS, CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_AVAILABLE,
         CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_CAPACITY, CPU_THROTTLE_LOW_PRIORITY_DAG_REFILL_RATE,
         CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS, CPU_THROTTLE_TENANT_CAP_QUOTA_US,
         CPU_THROTTLE_TENANT_CAP_RATIO, CPU_TOKEN_RUNTIME_ALLOCATIONS,
@@ -148,6 +148,11 @@ fn update_keyspace_inflight_metrics(keyspace_id: u32, inflight_us: u64, capacity
     CPU_THROTTLE_KEYSPACE_DEBT_US
         .with_label_values(&[keyspace_label])
         .set(clamp_gauge_value(debt));
+}
+
+fn update_global_bucket_metrics(bucket: &CpuTokenBucket) {
+    CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE.set(clamp_gauge_value(bucket.available()));
+    CPU_THROTTLE_GLOBAL_BUCKET_DEBT_US.set(clamp_gauge_value(bucket.debt()));
 }
 
 fn inflight_add(inflight: &DashMap<u32, AtomicU64>, keyspace_id: u32, delta_us: u64) -> u64 {
@@ -279,6 +284,109 @@ impl AdaptiveEstimator {
                     info!(
                         "[CPU throttle] Adaptive estimate updated";
                         "keyspace_id" => keyspace_id,
+                        "window_id" => entry.window_id,
+                        "avg_cpu_us" => avg,
+                        "old_estimate_us" => old_est,
+                        "new_estimate_us" => entry.estimate_us,
+                    );
+                }
+            }
+            entry.window_id = window_id;
+            entry.sum_us = 0;
+            entry.count = 0;
+        }
+        entry.sum_us = entry.sum_us.saturating_add(actual_cpu_us);
+        entry.count = entry.count.saturating_add(1);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct AdaptivePollEstimateKey {
+    keyspace_id: u32,
+    task_type: u8,
+}
+
+#[derive(Debug)]
+pub(crate) struct AdaptivePollEstimator {
+    alpha: f64,
+    default_estimate_us: u64,
+    interval_ms: u64,
+    start_instant: Instant,
+    keyspace_defaults: std::collections::HashMap<u32, u64>,
+    estimates: DashMap<AdaptivePollEstimateKey, AdaptiveEstimateEntry>,
+}
+
+impl AdaptivePollEstimator {
+    fn new(
+        default_estimate_us: u64,
+        interval_ms: u64,
+        keyspace_defaults: std::collections::HashMap<u32, u64>,
+    ) -> Self {
+        AdaptivePollEstimator {
+            alpha: ADAPTIVE_ESTIMATE_ALPHA,
+            default_estimate_us: default_estimate_us.max(1),
+            interval_ms: interval_ms.max(1),
+            start_instant: Instant::now(),
+            keyspace_defaults,
+            estimates: DashMap::new(),
+        }
+    }
+
+    fn default_for_keyspace(&self, keyspace_id: u32) -> u64 {
+        self.keyspace_defaults
+            .get(&keyspace_id)
+            .copied()
+            .unwrap_or(self.default_estimate_us)
+            .max(1)
+    }
+
+    fn get(&self, keyspace_id: u32, task_type: u8) -> u64 {
+        let key = AdaptivePollEstimateKey {
+            keyspace_id,
+            task_type,
+        };
+        self.estimates
+            .get(&key)
+            .map(|v| v.value().estimate_us)
+            .unwrap_or_else(|| self.default_for_keyspace(keyspace_id))
+    }
+
+    fn current_window_id(&self) -> u64 {
+        let elapsed_ms = self.start_instant.elapsed().as_millis() as u64;
+        elapsed_ms / self.interval_ms
+    }
+
+    fn observe(&self, keyspace_id: u32, task_type: u8, actual_cpu_us: u64) {
+        if actual_cpu_us == 0 {
+            return;
+        }
+        let window_id = self.current_window_id();
+        let key = AdaptivePollEstimateKey {
+            keyspace_id,
+            task_type,
+        };
+        let default_estimate_us = self.default_for_keyspace(keyspace_id);
+        let mut entry = self.estimates.entry(key).or_insert(AdaptiveEstimateEntry {
+            estimate_us: default_estimate_us,
+            window_id,
+            sum_us: 0,
+            count: 0,
+            last_log_ms: 0,
+        });
+        if entry.window_id != window_id {
+            if let Some(avg) = entry.sum_us.checked_div(entry.count) {
+                let old_est = entry.estimate_us;
+                let new_est = (entry.estimate_us as f64 * (1.0 - self.alpha)
+                    + avg as f64 * self.alpha) as u64;
+                entry.estimate_us = new_est.max(1);
+                let elapsed_ms = self.start_instant.elapsed().as_millis() as u64;
+                if elapsed_ms.saturating_sub(entry.last_log_ms) >= ADAPTIVE_ESTIMATE_LOG_INTERVAL_MS
+                {
+                    entry.last_log_ms = elapsed_ms;
+                    info!(
+                        "[CPU throttle] Adaptive poll estimate updated";
+                        "keyspace_id" => keyspace_id,
+                        "task_type" => task_type,
                         "window_id" => entry.window_id,
                         "avg_cpu_us" => avg,
                         "old_estimate_us" => old_est,
@@ -434,6 +542,8 @@ pub struct CpuTokenBucket {
     capacity_us: AtomicU64,
     /// Currently available tokens
     available_tokens: AtomicU64,
+    /// Tokens overdrawn by debt-enabled allocations.
+    debt_tokens: AtomicU64,
     /// Base refill rate (tokens per refill interval)
     base_refill_rate_us: AtomicU64,
     /// Current refill rate (tokens per refill interval), can be adjusted
@@ -473,6 +583,7 @@ impl CpuTokenBucket {
         CpuTokenBucket {
             capacity_us: AtomicU64::new(capacity_us),
             available_tokens: AtomicU64::new(capacity_us),
+            debt_tokens: AtomicU64::new(0),
             base_refill_rate_us: AtomicU64::new(refill_rate_us),
             current_refill_rate_us: AtomicU64::new(refill_rate_us),
             refill_interval,
@@ -518,19 +629,80 @@ impl CpuTokenBucket {
         }
     }
 
-    /// Release tokens back to the bucket
+    /// Allocate tokens and allow the bucket to go into debt.
     ///
-    /// # Arguments
-    /// * `tokens` - Number of tokens to release
-    pub fn release(&self, tokens: u64) {
-        if !self.enabled.load(Ordering::Relaxed) {
+    /// This is intentionally separate from [`CpuTokenBucket::try_allocate`].
+    /// Existing CPU throttle paths keep their hard-fail semantics, while the
+    /// fair read-pool poll-level path can precharge work after a positive
+    /// availability check and reconcile the actual CPU cost later.
+    pub fn allocate_with_debt(&self, tokens: u64) {
+        if tokens == 0 || !self.enabled.load(Ordering::Relaxed) {
             return;
         }
 
         loop {
             let current = self.available_tokens.load(Ordering::Acquire);
+            if current >= tokens {
+                if self
+                    .available_tokens
+                    .compare_exchange(
+                        current,
+                        current - tokens,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    return;
+                }
+                continue;
+            }
+
+            if self
+                .available_tokens
+                .compare_exchange(current, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                self.debt_tokens
+                    .fetch_add(tokens - current, Ordering::AcqRel);
+                return;
+            }
+        }
+    }
+
+    /// Release tokens back to the bucket
+    ///
+    /// # Arguments
+    /// * `tokens` - Number of tokens to release
+    pub fn release(&self, tokens: u64) {
+        if tokens == 0 || !self.enabled.load(Ordering::Relaxed) {
+            return;
+        }
+
+        let mut remaining = tokens;
+        loop {
+            let debt = self.debt_tokens.load(Ordering::Acquire);
+            if debt == 0 {
+                break;
+            }
+            let repay = remaining.min(debt);
+            if self
+                .debt_tokens
+                .compare_exchange(debt, debt - repay, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                remaining -= repay;
+                if remaining == 0 {
+                    return;
+                }
+                continue;
+            }
+        }
+
+        loop {
+            let current = self.available_tokens.load(Ordering::Acquire);
             let capacity = self.capacity_us.load(Ordering::Acquire);
-            let new_value = current.saturating_add(tokens).min(capacity);
+            let new_value = current.saturating_add(remaining).min(capacity);
 
             if self
                 .available_tokens
@@ -580,8 +752,6 @@ impl CpuTokenBucket {
         }
 
         let refill_rate = self.current_refill_rate_us.load(Ordering::Relaxed);
-        let capacity = self.capacity_us.load(Ordering::Acquire);
-
         // Skip refill for unlimited quota (represented by u64::MAX)
         // to avoid overflow issues in saturating_mul
         if refill_rate == u64::MAX {
@@ -591,19 +761,7 @@ impl CpuTokenBucket {
 
         let intervals = elapsed_ms / interval_ms;
         let tokens_to_add = refill_rate.saturating_mul(intervals);
-
-        loop {
-            let current = self.available_tokens.load(Ordering::Acquire);
-            let new_value = current.saturating_add(tokens_to_add).min(capacity);
-
-            if self
-                .available_tokens
-                .compare_exchange(current, new_value, Ordering::Release, Ordering::Relaxed)
-                .is_ok()
-            {
-                break;
-            }
-        }
+        self.release(tokens_to_add);
 
         *last = now;
     }
@@ -611,6 +769,19 @@ impl CpuTokenBucket {
     /// Get current available tokens
     pub fn available(&self) -> u64 {
         self.available_tokens.load(Ordering::Relaxed)
+    }
+
+    /// Get current debt tokens.
+    pub fn debt(&self) -> u64 {
+        self.debt_tokens.load(Ordering::Relaxed)
+    }
+
+    /// Returns whether the bucket has positive net availability after debt.
+    pub fn has_positive_available_with_debt(&self) -> bool {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return true;
+        }
+        self.available_tokens.load(Ordering::Acquire) > self.debt_tokens.load(Ordering::Acquire)
     }
 
     /// Check if allocation can proceed within interval limit
@@ -896,69 +1067,6 @@ pub struct CpuTokenHandle {
     pub(crate) last_periodic_allocation_log: Arc<RwLock<Instant>>,
 }
 
-/// A global-only CPU token reservation that has not been attached to a request
-/// deadline yet.
-///
-/// Fair read-pool admission may need to reserve global tokens before it can pop
-/// the concrete task and read that task's request deadline. The reservation
-/// releases tokens on drop unless it is converted into a [`CpuTokenHandle`].
-pub struct GlobalCpuTokenReservation {
-    keyspace_id: u32,
-    allocated_us: u64,
-    global_bucket: Arc<CpuTokenBucket>,
-    keyspace_burst_allowed: bool,
-    cpu_usage_monitor: Arc<RwLock<CpuUsageMonitor>>,
-    config: Arc<CpuThrottleConfig>,
-    adaptive_estimator: Option<Arc<AdaptiveEstimator>>,
-    burst_usage_tracker: Arc<BurstUsageTracker>,
-    last_dynamic_burst_log: Arc<RwLock<Instant>>,
-    last_periodic_allocation_log: Arc<RwLock<Instant>>,
-}
-
-impl GlobalCpuTokenReservation {
-    pub fn allocated(&self) -> u64 {
-        self.allocated_us
-    }
-
-    pub fn into_handle(mut self, request_deadline: Instant) -> CpuTokenHandle {
-        let allocated_us = std::mem::take(&mut self.allocated_us);
-        CpuTokenHandle {
-            keyspace_id: self.keyspace_id,
-            allocated_us: AtomicU64::new(allocated_us),
-            keyspace_allocated_us: AtomicU64::new(0),
-            global_allocated_us: AtomicU64::new(allocated_us),
-            actual_used_us: AtomicU64::new(0),
-            global_bucket: self.global_bucket.clone(),
-            keyspace_bucket: None,
-            low_priority_bucket: None,
-            keyspace_inflight_allocated_us: None,
-            low_priority_allocated_us: AtomicU64::new(0),
-            low_priority_inflight_allocated_us: None,
-            is_burst: AtomicBool::new(false),
-            request_deadline,
-            skip_throttle: false,
-            keyspace_burst_allowed: self.keyspace_burst_allowed,
-            cpu_usage_monitor: Some(self.cpu_usage_monitor.clone()),
-            config: Some(self.config.clone()),
-            adaptive_estimator: self.adaptive_estimator.clone(),
-            burst_usage_token: None,
-            burst_usage_tracker: Some(self.burst_usage_tracker.clone()),
-            last_dynamic_burst_log: self.last_dynamic_burst_log.clone(),
-            last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
-        }
-    }
-}
-
-impl Drop for GlobalCpuTokenReservation {
-    fn drop(&mut self) {
-        if self.allocated_us == 0 {
-            return;
-        }
-        self.global_bucket.release(self.allocated_us);
-        CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE.set(clamp_gauge_value(self.global_bucket.available()));
-    }
-}
-
 impl CpuTokenHandle {
     /// Sleep helper function compatible with yatp runtime
     /// Uses global timer handle for truly async sleep without thread blocking
@@ -1208,7 +1316,7 @@ impl CpuTokenHandle {
     }
 
     fn update_available_metrics(&self) {
-        CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE.set(clamp_gauge_value(self.global_bucket.available()));
+        update_global_bucket_metrics(&self.global_bucket);
         if let Some(ref bucket) = self.low_priority_bucket {
             CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_AVAILABLE
                 .set(clamp_gauge_value(bucket.available()));
@@ -1573,6 +1681,8 @@ pub struct CpuThrottleManager {
     keyspace_burst_enabled: DashMap<u32, bool>,
     /// Adaptive estimator for per-keyspace estimated CPU time per request
     adaptive_estimator: Option<Arc<AdaptiveEstimator>>,
+    /// Adaptive estimator for fair read-pool poll-level global CPU precharge.
+    fair_poll_adaptive_estimator: Option<Arc<AdaptivePollEstimator>>,
     /// Last time "Global CPU exhausted" warning was logged
     last_global_exhausted_log: Arc<RwLock<Instant>>,
     /// Last time "Keyspace CPU exhausted" warning was logged
@@ -1721,6 +1831,15 @@ impl CpuThrottleManager {
         } else {
             None
         };
+        let fair_poll_adaptive_estimator = if config.enable_adaptive_estimated_cpu_per_request_us {
+            Some(Arc::new(AdaptivePollEstimator::new(
+                config.estimated_cpu_per_request_us,
+                config.stats_interval_ms,
+                keyspace_estimated_cpu_per_request_us_map.clone(),
+            )))
+        } else {
+            None
+        };
         let keyspace_estimated_cpu_per_request_us =
             Arc::new(keyspace_estimated_cpu_per_request_us_map);
         let keyspace_burst_enabled = DashMap::new();
@@ -1756,7 +1875,7 @@ impl CpuThrottleManager {
         }
 
         CPU_THROTTLE_GLOBAL_BUCKET_CAPACITY.set(clamp_gauge_value(global_cpu_us));
-        CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE.set(clamp_gauge_value(global_bucket.available()));
+        update_global_bucket_metrics(&global_bucket);
         CPU_THROTTLE_GLOBAL_REFILL_RATE.set(clamp_gauge_value(global_bucket.current_refill_rate()));
         CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_CAPACITY
             .set(clamp_gauge_value(low_priority_dag_bucket.capacity()));
@@ -1821,6 +1940,7 @@ impl CpuThrottleManager {
             keyspace_estimated_cpu_per_request_us,
             keyspace_burst_enabled,
             adaptive_estimator,
+            fair_poll_adaptive_estimator,
             last_global_exhausted_log: Arc::new(RwLock::new(Instant::now())),
             last_keyspace_exhausted_log: Arc::new(RwLock::new(Instant::now())),
             last_burst_activated_log: Arc::new(RwLock::new(Instant::now())),
@@ -2035,11 +2155,11 @@ impl CpuThrottleManager {
         Ok(())
     }
 
-    fn try_reserve_global_only(
+    fn try_allocate_global_bucket_only(
         &self,
         keyspace_id: u32,
         estimated_cpu_us: u64,
-    ) -> Result<GlobalCpuTokenReservation, ThrottleError> {
+    ) -> Result<(), ThrottleError> {
         if !self.global_bucket.try_allocate(estimated_cpu_us) {
             CPU_THROTTLE_ALLOCATIONS
                 .with_label_values(&["global_exhausted"])
@@ -2073,20 +2193,8 @@ impl CpuThrottleManager {
         CPU_THROTTLE_ALLOCATIONS
             .with_label_values(&["success"])
             .inc();
-        let reservation = GlobalCpuTokenReservation {
-            keyspace_id,
-            allocated_us: estimated_cpu_us,
-            global_bucket: self.global_bucket.clone(),
-            keyspace_burst_allowed: self.is_keyspace_burst_allowed(keyspace_id),
-            cpu_usage_monitor: self.cpu_usage_monitor.clone(),
-            config: self.build_handle_config(),
-            adaptive_estimator: self.adaptive_estimator.clone(),
-            burst_usage_tracker: self.burst_usage_tracker.clone(),
-            last_dynamic_burst_log: self.last_dynamic_burst_log.clone(),
-            last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
-        };
-        CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE.set(clamp_gauge_value(self.global_bucket.available()));
-        Ok(reservation)
+        update_global_bucket_metrics(&self.global_bucket);
+        Ok(())
     }
 
     fn try_allocate_global_only(
@@ -2095,42 +2203,117 @@ impl CpuThrottleManager {
         estimated_cpu_us: u64,
         request_deadline: Instant,
     ) -> Result<(CpuTokenHandle, bool), ThrottleError> {
-        let handle = self
-            .try_reserve_global_only(keyspace_id, estimated_cpu_us)?
-            .into_handle(request_deadline);
+        self.try_allocate_global_bucket_only(keyspace_id, estimated_cpu_us)?;
+        let handle = CpuTokenHandle {
+            keyspace_id,
+            allocated_us: AtomicU64::new(estimated_cpu_us),
+            keyspace_allocated_us: AtomicU64::new(0),
+            global_allocated_us: AtomicU64::new(estimated_cpu_us),
+            actual_used_us: AtomicU64::new(0),
+            global_bucket: self.global_bucket.clone(),
+            keyspace_bucket: None,
+            low_priority_bucket: None,
+            keyspace_inflight_allocated_us: None,
+            low_priority_allocated_us: AtomicU64::new(0),
+            low_priority_inflight_allocated_us: None,
+            is_burst: AtomicBool::new(false),
+            request_deadline,
+            skip_throttle: false,
+            keyspace_burst_allowed: self.is_keyspace_burst_allowed(keyspace_id),
+            cpu_usage_monitor: Some(self.cpu_usage_monitor.clone()),
+            config: Some(self.build_handle_config()),
+            adaptive_estimator: self.adaptive_estimator.clone(),
+            burst_usage_token: None,
+            burst_usage_tracker: Some(self.burst_usage_tracker.clone()),
+            last_dynamic_burst_log: self.last_dynamic_burst_log.clone(),
+            last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
+        };
         handle.update_available_metrics();
         Ok((handle, false))
     }
 
-    /// Try to allocate CPU tokens from the global bucket only.
+    /// Returns whether fair read-pool polling may pop a candidate task.
     ///
-    /// This path is used by keyspace-fair scheduling, where the fair queue
-    /// already decides tenant ordering and the CPU token bucket only enforces
-    /// the node-wide read CPU budget. It intentionally bypasses keyspace
-    /// buckets, tenant caps, PD service-limit quotas, and burst fair-share
-    /// logic.
-    pub fn try_allocate_global_cpu(
-        &self,
-        keyspace_id: u32,
-        estimated_cpu_us: u64,
-        request_deadline: Instant,
-    ) -> Result<CpuTokenHandle, ThrottleError> {
+    /// This is a coarse precheck used before the fair queue can see task
+    /// metadata. It only gates on positive global net availability. The actual
+    /// DAG poll precharge happens after pop and may create debt.
+    pub fn has_positive_fair_global_cpu_poll_tokens(&self) -> bool {
         self.global_bucket.refill();
-        self.try_allocate_global_only(keyspace_id, estimated_cpu_us, request_deadline)
-            .map(|(handle, _is_burst)| handle)
+        update_global_bucket_metrics(&self.global_bucket);
+        self.global_bucket.has_positive_available_with_debt()
     }
 
-    /// Try to reserve CPU tokens from the global bucket only.
+    /// Allocate a fair read-pool poll-level global CPU token.
     ///
-    /// The returned reservation releases tokens on drop unless it is converted
-    /// into a [`CpuTokenHandle`] with the concrete request deadline.
-    pub fn try_reserve_global_cpu(
+    /// This path intentionally bypasses keyspace buckets, tenant caps, PD
+    /// service-limit quotas, burst fair allocation, and request-level adaptive
+    /// estimation. It may overdraw the global bucket and create debt; the
+    /// caller must reconcile the returned handle with actual poll CPU.
+    pub fn allocate_fair_global_cpu_poll(
         &self,
         keyspace_id: u32,
-        estimated_cpu_us: u64,
-    ) -> Result<GlobalCpuTokenReservation, ThrottleError> {
+        task_type: u8,
+        request_deadline: Instant,
+    ) -> CpuTokenHandle {
         self.global_bucket.refill();
-        self.try_reserve_global_only(keyspace_id, estimated_cpu_us)
+        let allocated_us = self.get_estimated_fair_global_cpu_per_poll_us(keyspace_id, task_type);
+        self.global_bucket.allocate_with_debt(allocated_us);
+        CPU_THROTTLE_ALLOCATIONS
+            .with_label_values(&["success"])
+            .inc();
+        update_global_bucket_metrics(&self.global_bucket);
+
+        let mut config = (*self.build_handle_config()).clone();
+        config.enable_runtime_token_management = false;
+        CpuTokenHandle {
+            keyspace_id,
+            allocated_us: AtomicU64::new(allocated_us),
+            keyspace_allocated_us: AtomicU64::new(0),
+            global_allocated_us: AtomicU64::new(allocated_us),
+            actual_used_us: AtomicU64::new(0),
+            global_bucket: self.global_bucket.clone(),
+            keyspace_bucket: None,
+            low_priority_bucket: None,
+            keyspace_inflight_allocated_us: None,
+            low_priority_allocated_us: AtomicU64::new(0),
+            low_priority_inflight_allocated_us: None,
+            is_burst: AtomicBool::new(false),
+            request_deadline,
+            skip_throttle: false,
+            keyspace_burst_allowed: self.is_keyspace_burst_allowed(keyspace_id),
+            cpu_usage_monitor: Some(self.cpu_usage_monitor.clone()),
+            config: Some(Arc::new(config)),
+            adaptive_estimator: None,
+            burst_usage_token: None,
+            burst_usage_tracker: None,
+            last_dynamic_burst_log: self.last_dynamic_burst_log.clone(),
+            last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
+        }
+    }
+
+    /// Reconcile a fair poll-level token with actual CPU consumption.
+    pub fn reconcile_fair_global_cpu_poll(
+        &self,
+        token: &CpuTokenHandle,
+        task_type: u8,
+        actual_cpu_us: u64,
+    ) {
+        token.record_actual_usage(actual_cpu_us);
+        let allocated_us = token.allocated();
+        if actual_cpu_us > allocated_us {
+            let additional_us = actual_cpu_us - allocated_us;
+            self.global_bucket.allocate_with_debt(additional_us);
+            token
+                .global_allocated_us
+                .fetch_add(additional_us, Ordering::AcqRel);
+            token
+                .allocated_us
+                .fetch_add(additional_us, Ordering::AcqRel);
+        }
+        if let Some(ref estimator) = self.fair_poll_adaptive_estimator {
+            estimator.observe(token.keyspace_id(), task_type, actual_cpu_us);
+        }
+        update_global_bucket_metrics(&self.global_bucket);
     }
 
     /// Try to allocate CPU tokens with burst support
@@ -2424,8 +2607,7 @@ impl CpuThrottleManager {
                                     self.burst_usage_tracker
                                         .release_global(window_id, estimated_cpu_us);
                                 }
-                                CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE
-                                    .set(clamp_gauge_value(self.global_bucket.available()));
+                                update_global_bucket_metrics(&self.global_bucket);
                                 CPU_THROTTLE_ALLOCATIONS
                                     .with_label_values(&["fair_share_exceeded"])
                                     .inc();
@@ -3057,7 +3239,7 @@ impl CpuThrottleManager {
     /// Perform refill on all buckets
     pub fn refill_all(&self) {
         self.global_bucket.refill();
-        CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE.set(clamp_gauge_value(self.global_bucket.available()));
+        update_global_bucket_metrics(&self.global_bucket);
         self.low_priority_dag_bucket.refill();
         CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_AVAILABLE
             .set(clamp_gauge_value(self.low_priority_dag_bucket.available()));
@@ -3073,6 +3255,11 @@ impl CpuThrottleManager {
     /// Get global bucket available tokens
     pub fn global_available(&self) -> u64 {
         self.global_bucket.available()
+    }
+
+    /// Get global bucket debt tokens.
+    pub fn global_debt(&self) -> u64 {
+        self.global_bucket.debt()
     }
 
     /// Get global bucket capacity in microseconds per interval
@@ -3314,15 +3501,6 @@ impl CpuThrottleManager {
         keyspace_cap.min(global_cap).min(low_priority_cap).max(1)
     }
 
-    fn get_global_capacity_cap(&self) -> u64 {
-        let divisor = if self.config.enable_runtime_token_management {
-            10
-        } else {
-            1
-        };
-        (self.global_bucket.capacity() / divisor).max(1)
-    }
-
     fn estimated_cpu_per_request_us(
         &self,
         keyspace_id: u32,
@@ -3342,9 +3520,9 @@ impl CpuThrottleManager {
         estimated.min(cap).max(1) // Ensure > 0
     }
 
-    fn estimated_global_cpu_per_request_us(&self, keyspace_id: u32) -> u64 {
-        let estimated = if let Some(ref estimator) = self.adaptive_estimator {
-            estimator.get(keyspace_id)
+    fn estimated_fair_global_cpu_per_poll_us(&self, keyspace_id: u32, task_type: u8) -> u64 {
+        let estimated = if let Some(ref estimator) = self.fair_poll_adaptive_estimator {
+            estimator.get(keyspace_id, task_type)
         } else {
             self.keyspace_estimated_cpu_per_request_us
                 .get(&keyspace_id)
@@ -3352,7 +3530,7 @@ impl CpuThrottleManager {
                 .unwrap_or(self.config.estimated_cpu_per_request_us)
         };
 
-        estimated.min(self.get_global_capacity_cap()).max(1)
+        estimated.min(self.global_bucket.capacity().max(1)).max(1)
     }
 
     /// Get the estimated CPU time per request for a keyspace
@@ -3368,13 +3546,14 @@ impl CpuThrottleManager {
         self.estimated_cpu_per_request_us(keyspace_id, true)
     }
 
-    /// Get the estimated CPU time for a global-only allocation.
-    ///
-    /// Unlike the regular estimate, this is capped only by the global bucket
-    /// because keyspace-fair scheduling must not depend on keyspace bucket
-    /// presence or size.
-    pub fn get_estimated_global_cpu_per_request_us(&self, keyspace_id: u32) -> u64 {
-        self.estimated_global_cpu_per_request_us(keyspace_id)
+    /// Get the estimated CPU time for a fair read-pool poll-level global
+    /// allocation.
+    pub fn get_estimated_fair_global_cpu_per_poll_us(
+        &self,
+        keyspace_id: u32,
+        task_type: u8,
+    ) -> u64 {
+        self.estimated_fair_global_cpu_per_poll_us(keyspace_id, task_type)
     }
 }
 
@@ -3401,6 +3580,29 @@ mod tests {
         // Test successful second allocation
         assert!(bucket.try_allocate(3000));
         assert_eq!(bucket.available(), 2000);
+    }
+
+    #[test]
+    fn test_token_bucket_debt_allocation_and_release() {
+        let bucket = CpuTokenBucket::new(100, 100, Duration::from_millis(100), 0);
+
+        assert!(!bucket.try_allocate(150));
+        assert_eq!(bucket.available(), 100);
+        assert_eq!(bucket.debt(), 0);
+
+        bucket.allocate_with_debt(150);
+        assert_eq!(bucket.available(), 0);
+        assert_eq!(bucket.debt(), 50);
+        assert!(!bucket.has_positive_available_with_debt());
+
+        bucket.release(30);
+        assert_eq!(bucket.available(), 0);
+        assert_eq!(bucket.debt(), 20);
+
+        bucket.release(50);
+        assert_eq!(bucket.available(), 30);
+        assert_eq!(bucket.debt(), 0);
+        assert!(bucket.has_positive_available_with_debt());
     }
 
     #[test]
@@ -3635,7 +3837,7 @@ mod tests {
         let _keyspace_handle = manager.try_allocate(1, 100, deadline).unwrap();
         assert_eq!(manager.keyspace_available(1), Some(0));
 
-        let _global_handle = manager.try_allocate_global_cpu(1, 500, deadline).unwrap();
+        let (_global_handle, _) = manager.try_allocate_global_only(1, 500, deadline).unwrap();
         assert_eq!(manager.global_available(), 400);
         assert_eq!(manager.keyspace_available(1), Some(0));
     }
@@ -3647,39 +3849,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
 
         {
-            let handle = manager.try_allocate_global_cpu(42, 400, deadline).unwrap();
-            assert_eq!(manager.global_available(), 600);
-            handle.record_actual_usage(150);
-        }
-
-        assert_eq!(manager.global_available(), 850);
-    }
-
-    #[test]
-    fn test_global_only_reservation_refunds_on_drop() {
-        let config = CpuThrottleConfig::default();
-        let manager = CpuThrottleManager::new(config, 1_000, std::collections::HashMap::new());
-
-        {
-            let reservation = manager.try_reserve_global_cpu(42, 400).unwrap();
-            assert_eq!(reservation.allocated(), 400);
-            assert_eq!(manager.global_available(), 600);
-        }
-
-        assert_eq!(manager.global_available(), 1_000);
-    }
-
-    #[test]
-    fn test_global_only_reservation_handle_refunds_unused_tokens_on_drop() {
-        let config = CpuThrottleConfig::default();
-        let manager = CpuThrottleManager::new(config, 1_000, std::collections::HashMap::new());
-        let deadline = Instant::now() + Duration::from_secs(5);
-
-        {
-            let handle = manager
-                .try_reserve_global_cpu(42, 400)
-                .unwrap()
-                .into_handle(deadline);
+            let (handle, _) = manager.try_allocate_global_only(42, 400, deadline).unwrap();
             assert_eq!(manager.global_available(), 600);
             handle.record_actual_usage(150);
         }
@@ -3696,28 +3866,68 @@ mod tests {
         let manager = CpuThrottleManager::new(config, 1_000, keyspace_quotas);
         let deadline = Instant::now() + Duration::from_secs(5);
 
-        let handle = manager.try_allocate_global_cpu(1, 100, deadline).unwrap();
+        let (handle, _) = manager.try_allocate_global_only(1, 100, deadline).unwrap();
         assert!(handle.allocate_more(200));
         assert_eq!(manager.global_available(), 700);
         assert_eq!(manager.keyspace_available(1), Some(100));
     }
 
     #[test]
-    fn test_global_only_reservation_runtime_allocation_uses_global_bucket_only() {
+    fn test_fair_global_cpu_poll_reconcile_refunds_unused_tokens() {
         let mut config = CpuThrottleConfig::default();
-        config.enforce_global_limit = true;
-        let mut keyspace_quotas = std::collections::HashMap::new();
-        keyspace_quotas.insert(1, 100);
-        let manager = CpuThrottleManager::new(config, 1_000, keyspace_quotas);
+        config.estimated_cpu_per_request_us = 100;
+        let manager = CpuThrottleManager::new(config, 1_000, std::collections::HashMap::new());
         let deadline = Instant::now() + Duration::from_secs(5);
 
-        let handle = manager
-            .try_reserve_global_cpu(1, 100)
-            .unwrap()
-            .into_handle(deadline);
-        assert!(handle.allocate_more(200));
-        assert_eq!(manager.global_available(), 700);
-        assert_eq!(manager.keyspace_available(1), Some(100));
+        {
+            let handle = manager.allocate_fair_global_cpu_poll(1, 1, deadline);
+            assert_eq!(manager.global_available(), 900);
+            manager.reconcile_fair_global_cpu_poll(&handle, 1, 40);
+        }
+
+        assert_eq!(manager.global_available(), 960);
+        assert_eq!(manager.global_debt(), 0);
+    }
+
+    #[test]
+    fn test_fair_global_cpu_poll_reconcile_can_create_debt() {
+        let mut config = CpuThrottleConfig::default();
+        config.estimated_cpu_per_request_us = 100;
+        let manager = CpuThrottleManager::new(config, 100, std::collections::HashMap::new());
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        {
+            let handle = manager.allocate_fair_global_cpu_poll(1, 1, deadline);
+            assert_eq!(manager.global_available(), 0);
+            assert_eq!(manager.global_debt(), 0);
+            manager.reconcile_fair_global_cpu_poll(&handle, 1, 150);
+        }
+
+        assert_eq!(manager.global_available(), 0);
+        assert_eq!(manager.global_debt(), 50);
+    }
+
+    #[test]
+    fn test_fair_global_cpu_poll_estimator_does_not_update_request_estimator() {
+        let mut config = CpuThrottleConfig::default();
+        config.estimated_cpu_per_request_us = 100;
+        config.enable_adaptive_estimated_cpu_per_request_us = true;
+        config.stats_interval_ms = 1;
+        let manager = CpuThrottleManager::new(config, 10_000, std::collections::HashMap::new());
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        {
+            let handle = manager.allocate_fair_global_cpu_poll(1, 1, deadline);
+            manager.reconcile_fair_global_cpu_poll(&handle, 1, 1_000);
+        }
+        thread::sleep(Duration::from_millis(2));
+        {
+            let handle = manager.allocate_fair_global_cpu_poll(1, 1, deadline);
+            manager.reconcile_fair_global_cpu_poll(&handle, 1, 1_000);
+        }
+
+        assert!(manager.get_estimated_fair_global_cpu_per_poll_us(1, 1) > 100);
+        assert_eq!(manager.get_estimated_cpu_per_request_us(1), 100);
     }
 
     #[test]
