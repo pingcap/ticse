@@ -11,6 +11,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use cloud_encryption::EncryptionState;
 use tikv_util::time::Instant;
 use txn_types::{ClusterGcStates, GcState};
 
@@ -87,7 +88,7 @@ fn build_sst_with_tombs(
     let runtime = fs.get_runtime();
     runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
     let file = InMemFile::new(id, data);
-    SsTable::new(Arc::new(file), BlockCache::None, None).unwrap()
+    SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap()
 }
 
 /// L0 counterpart of `build_sst_with_tombs`; entries go to WRITE_CF.
@@ -118,7 +119,7 @@ fn build_l0_with_tombs(
     let runtime = fs.get_runtime();
     runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
     let file = Arc::new(InMemFile::new(id, data));
-    L0Table::new(file, BlockCache::None, false, None)
+    L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled)
         .unwrap()
         .unwrap()
 }
@@ -167,7 +168,7 @@ fn build_split_l0_with_tombs(
     let runtime = fs.get_runtime();
     runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
     let file = Arc::new(InMemFile::new(id, data));
-    L0Table::new(file, BlockCache::None, true, None)
+    L0Table::new(file, BlockCache::None, true, EncryptionState::Disabled)
         .unwrap()
         .unwrap()
 }
@@ -223,7 +224,7 @@ fn build_sst_with_old_versions(
     let runtime = fs.get_runtime();
     runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
     let file = InMemFile::new(id, data);
-    SsTable::new(Arc::new(file), BlockCache::None, None).unwrap()
+    SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap()
 }
 
 /// L0 counterpart of `build_sst_with_old_versions`.
@@ -250,7 +251,7 @@ fn build_l0_with_old_versions(
     let runtime = fs.get_runtime();
     runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
     let file = Arc::new(InMemFile::new(id, data));
-    L0Table::new(file, BlockCache::None, false, None)
+    L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled)
         .unwrap()
         .unwrap()
 }
@@ -2064,7 +2065,7 @@ fn build_sst_mixed_tombs_and_old(
     let runtime = fs.get_runtime();
     runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
     let file = InMemFile::new(id, data);
-    SsTable::new(Arc::new(file), BlockCache::None, None).unwrap()
+    SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap()
 }
 
 /// L0 counterpart of `build_sst_mixed_tombs_and_old`; entries go to WRITE_CF.
@@ -2099,7 +2100,7 @@ fn build_l0_mixed_tombs_and_old(
     let runtime = fs.get_runtime();
     runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
     let file = Arc::new(InMemFile::new(id, data));
-    L0Table::new(file, BlockCache::None, false, None)
+    L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled)
         .unwrap()
         .unwrap()
 }
