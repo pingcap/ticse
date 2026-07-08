@@ -1120,8 +1120,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             init,
         ));
         self.dispatch_scan_jobs();
-        info!("cdc register region"; "changefeed_id" => request.get_changefeed_id(),
-            "priority" => scan_priority.as_str(),
+        info!("cdc register region"; "priority" => scan_priority.as_str(),
             "downstream_id" => ?downstream_id, "region_id" => region_id,
             "request_id" => ?request_id, "conn_id" => ?conn_id);
     }
