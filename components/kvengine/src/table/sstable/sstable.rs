@@ -411,8 +411,6 @@ impl SsTableCore {
         }
         let keyspace_id = ActiveLayout::parse_keyspace_identity(smallest_buf.chunk())
             .map(|identity| identity.keyspace_id().get());
-        let encryption_key =
-            encryption_key.map(|k| k.switch_if_header_mismatch(encryption_ver).unwrap());
         let core = Self {
             file,
             cache,
