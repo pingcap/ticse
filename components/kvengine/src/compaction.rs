@@ -405,7 +405,7 @@ pub const CURRENT_COMPACTOR_VERSION: u32 = 3;
 
 pub const INCOMPATIBLE_COMPACTOR_ERROR_CODE: StatusCode = StatusCode::NOT_IMPLEMENTED;
 
-#[derive(Default, Debug, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct CompactionRequest {
@@ -433,6 +433,32 @@ pub struct CompactionRequest {
 
     /// The size in bytes of input tables used as source of compaction.
     pub input_size: u64,
+}
+
+impl std::fmt::Debug for CompactionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompactionRequest")
+            .field("engine_id", &self.engine_id)
+            .field("shard_id", &self.shard_id)
+            .field("shard_ver", &self.shard_ver)
+            .field("outer_start", &hex::encode(&self.outer_start))
+            .field("outer_end", &hex::encode(&self.outer_end))
+            .field("inner_key_off", &self.inner_key_off)
+            .field("file_ids", &self.file_ids)
+            .field("compaction_tp", &self.compaction_tp)
+            .field("compactor_version", &self.compactor_version)
+            .field("gc_safe_point", &self.gc_safe_point)
+            .field(
+                "exported_encryption_key",
+                &hex::encode(&self.exported_encryption_key),
+            )
+            .field(
+                "exported_encryption_meta",
+                &hex::encode(&self.exported_encryption_meta),
+            )
+            .field("input_size", &self.input_size)
+            .finish()
+    }
 }
 
 impl CompactionRequest {
