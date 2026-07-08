@@ -156,6 +156,9 @@ endif
 
 export DOCKER_IMAGE_NAME ?= "pingcap/tikv"
 export DOCKER_IMAGE_TAG ?= "latest"
+export NEXTGEN_TIKV_BASE_IMAGE ?= hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:release-nextgen-202603
+export NEXTGEN_TIKV_IMAGE ?= tikv:release-nextgen-202603-local
+DOCKER_COMPOSE_TIKV_IMAGE_CONTEXT ?= $(BIN_PATH)/docker-compose-tikv-image
 
 # Turn on cargo pipelining to add more build parallelism. This has shown decent
 # speedups in TiKV.
@@ -179,6 +182,7 @@ endif
 .PHONY: audit check-protobuf clippy format pre-format pre-clippy pre-audit print-build-info unset-override
 .PHONY: all build clean dev check-udeps doc error-code fuzz run test
 .PHONY: docker docker-tag docker-tag-with-git-hash docker-tag-with-git-tag
+.PHONY: docker-compose-tikv-binaries docker-compose-tikv-server docker-compose-tikv-image
 .PHONY: ctl dist_artifacts dist_tarballs x-build-dist
 .PHONY: build_dist_release dist_release dist_unportable_release
 .PHONY: fail_release prof_release release unportable_release
@@ -435,6 +439,46 @@ docker:
 		--build-arg GIT_TAG=${TIKV_BUILD_GIT_TAG} \
 		--build-arg GIT_BRANCH=${TIKV_BUILD_GIT_BRANCH} \
 		.
+
+# Build debug TiKV binaries for quick local Docker Compose validation.
+docker-compose-tikv-binaries: export TIKV_PROFILE=debug
+docker-compose-tikv-binaries: export NEXT_GEN=1
+ifeq ($(TIKV_FRAME_POINTER),1)
+docker-compose-tikv-binaries:
+	rustup component add rust-src
+	cargo build --no-default-features --features "${ENABLE_FEATURES}" \
+		--bin tikv-server \
+		--bin tikv-worker \
+		-Z build-std=core,std,alloc,proc_macro,test \
+		-Z unstable-options \
+		--target "${TIKV_BUILD_RUSTC_TARGET}" \
+		--out-dir "${CARGO_TARGET_DIR}/debug"
+else
+docker-compose-tikv-binaries:
+	cargo build --no-default-features --features "${ENABLE_FEATURES}" --bin tikv-server --bin tikv-worker
+endif
+
+docker-compose-tikv-server: docker-compose-tikv-binaries
+
+# Build a local TiKV image for Docker Compose by replacing /tikv-server and
+# /tikv-worker in the release-nextgen base image.
+docker-compose-tikv-image: docker-compose-tikv-binaries
+	@test -x "${CARGO_TARGET_DIR}/debug/tikv-server"
+	@test -x "${CARGO_TARGET_DIR}/debug/tikv-worker"
+	@rm -rf "${DOCKER_COMPOSE_TIKV_IMAGE_CONTEXT}"
+	@mkdir -p "${DOCKER_COMPOSE_TIKV_IMAGE_CONTEXT}"
+	@cp -f "${CARGO_TARGET_DIR}/debug/tikv-server" "${DOCKER_COMPOSE_TIKV_IMAGE_CONTEXT}/tikv-server"
+	@cp -f "${CARGO_TARGET_DIR}/debug/tikv-worker" "${DOCKER_COMPOSE_TIKV_IMAGE_CONTEXT}/tikv-worker"
+	@cp -f scripts/docker-compose/Dockerfile.tikv-binaries "${DOCKER_COMPOSE_TIKV_IMAGE_CONTEXT}/Dockerfile"
+	docker build \
+		--build-arg BASE_IMAGE="${NEXTGEN_TIKV_BASE_IMAGE}" \
+		--build-arg GIT_HASH="${TIKV_BUILD_GIT_HASH}" \
+		--build-arg GIT_TAG="${TIKV_BUILD_GIT_TAG}" \
+		--build-arg GIT_BRANCH="${TIKV_BUILD_GIT_BRANCH}" \
+		-t "${NEXTGEN_TIKV_IMAGE}" \
+		"${DOCKER_COMPOSE_TIKV_IMAGE_CONTEXT}"
+	@echo "Built ${NEXTGEN_TIKV_IMAGE} from ${NEXTGEN_TIKV_BASE_IMAGE}"
+	@echo "Use with compose: cd scripts/docker-compose && NEXTGEN_TIKV_IMAGE=${NEXTGEN_TIKV_IMAGE} docker compose up -d --force-recreate"
 
 ## The driver for script/run-cargo.sh
 ## ----------------------------------
