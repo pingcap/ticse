@@ -46,6 +46,7 @@ pub mod branch_hint;
 pub mod buffer_vec;
 pub mod codec;
 pub mod config;
+pub mod cpu_observe;
 pub mod future;
 #[macro_use]
 pub mod macros;
@@ -63,7 +64,6 @@ pub mod memory;
 pub mod merge_range;
 pub mod metrics;
 pub mod mpsc;
-pub mod quota_limiter;
 pub mod retry;
 pub mod rolling_retriever;
 pub mod store;

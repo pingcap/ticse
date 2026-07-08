@@ -18,11 +18,7 @@ use tidb_query_datatype::{
     codec::table::{CommonHandle, IntHandle},
     expr::{EvalConfig, EvalContext, EvalWarnings},
 };
-use tikv_util::{
-    deadline::Deadline,
-    metrics::{NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC, ThrottleType},
-    quota_limiter::{CpuObserveFuture, QuotaLimiter},
-};
+use tikv_util::{cpu_observe::CpuObserveFuture, deadline::Deadline};
 use tipb::{
     self, Chunk, DagRequest, EncodeType, ExecType, ExecutorExecutionSummary, FieldType,
     SelectResponse, StreamResponse,
@@ -181,8 +177,6 @@ pub struct BatchExecutorsRunner<SS> {
     /// value, the response will be returned early and the the client will
     /// send a new request with the unprocessed range.
     max_resp_size: u64,
-
-    quota_limiter: Arc<QuotaLimiter>,
 
     /// Optional runtime CPU budget enforced at DAG batch boundaries.
     copr_runtime_budget: Option<CoprRuntimeBudgetRef>,
@@ -766,7 +760,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         paging_size: Option<u64>,
         paging_size_bytes: Option<u64>,
         max_resp_size: u64,
-        quota_limiter: Arc<QuotaLimiter>,
         snap: Option<kvengine::SnapAccess>,
     ) -> Result<Self> {
         let executors_len = req.get_executors().len();
@@ -866,7 +859,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             paging_size,
             paging_size_bytes,
             max_resp_size,
-            quota_limiter,
             copr_runtime_budget: None,
             intermediate_channels,
             reserved_intermediate_results: None,
@@ -938,13 +930,8 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
 
         loop {
             let mut chunk = Chunk::default();
-            let mut sample = self.quota_limiter.new_sample(true);
-            // Only observe thread CPU time when either the quota limiter needs
-            // it or a coprocessor runtime budget is installed. With neither
-            // (the default path, e.g. tenant-max-cpu-ratio = 0), skip the
-            // per-batch ThreadTime sampling to avoid a perf regression.
-            let observe_cpu = sample.cpu_limit_enabled() || self.copr_runtime_budget.is_some();
-            let (drained, record_len, read_bytes_len) = {
+            let observe_cpu = self.copr_runtime_budget.is_some();
+            let (drained, record_len, _read_bytes_len) = {
                 let (cpu_time, res) = CpuObserveFuture::new_with_enabled(
                     self.internal_handle_request(
                         false,
@@ -957,7 +944,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                     observe_cpu,
                 )
                 .await;
-                sample.add_cpu_time(cpu_time);
                 if let Some((budget, cpu_delta_us)) = self.copr_runtime_batch(cpu_time) {
                     budget.on_batch(cpu_delta_us).await?;
                 }
@@ -965,17 +951,8 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                 (drained, record_len, read_bytes_len)
             };
 
-            if read_bytes_len > 0 {
-                sample.add_read_bytes(read_bytes_len);
-            }
             if self.paging_size_bytes.is_some() {
                 scanned_bytes_all = self.out_most_executor.peek_scanned_bytes_sum();
-            }
-            let quota_delay = self.quota_limiter.consume_sample(sample, true).await;
-            if !quota_delay.is_zero() {
-                NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
-                    .get(ThrottleType::dag)
-                    .inc_by(quota_delay.as_micros() as u64);
             }
 
             if record_len > 0 {
@@ -1600,7 +1577,6 @@ mod tests {
             None,
             paging_size_bytes,
             u64::MAX,
-            Arc::new(QuotaLimiter::default()),
             None,
         )
     }

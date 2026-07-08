@@ -2,8 +2,6 @@
 
 The current resource control mechanisms of nextgen tikv are as follows:
 
-- **QuotaLimiter**: Limit the bytes/CPU time for foreground and background tasks
-    
 - **IoRateLimiter**: Limit the IO (WriteOnly/ReadOnly/All_IO) rate and perform traffic control based on priority (High/Medium/Low)
     
 - **WriteRateLimiter**: Limit the write rate to prevent the storage layer from being overloaded

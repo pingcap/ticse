@@ -3341,38 +3341,6 @@ def FlowControl() -> RowPanel:
             ),
         ]
     )
-    layout.row(
-        [
-            graph_panel(
-                title="Txn command throttled duration",
-                description="Throttle time for txn storage commands in 1 minute.",
-                yaxes=yaxes(left_format=UNITS.MICRO_SECONDS),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_txn_command_throttle_time_total",
-                            by_labels=["type"],
-                        ),
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="Non-txn command throttled duration",
-                description="Throttle time for non-txn related processing like analyze or dag in 1 minute.",
-                yaxes=yaxes(left_format=UNITS.MICRO_SECONDS),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_non_txn_command_throttle_time_total",
-                            by_labels=["type"],
-                        ),
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-        ]
-    )
     return layout.row_panel
 
 

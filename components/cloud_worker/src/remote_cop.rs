@@ -146,7 +146,6 @@ impl Tikv for CopService {
         delegate_req.set_start_ts(req.get_start_ts());
         let max_handle_duration = self.cfg.max_handle_duration;
         let snap_ctx = self.ctx.get_snap_ctx(None);
-        let quota_limiter = self.ctx.quota_limiter.clone();
         let mem_limiter = self.ctx.memory_limiter.clone();
         let peer = Some(ctx.peer());
         let max_resp_size = self.ctx.config.cop_max_resp_size.0;
@@ -187,7 +186,6 @@ impl Tikv for CopService {
                     peer,
                     max_handle_duration,
                     max_resp_size,
-                    quota_limiter.clone(),
                     snapshot,
                 )
                 .await

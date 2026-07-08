@@ -56,7 +56,6 @@ use tikv_util::{
     http_response, info,
     memory::MemoryLimiter,
     metrics::{dump, dump_to},
-    quota_limiter::QuotaLimiter,
     time::Instant,
     warn,
 };
@@ -93,7 +92,6 @@ pub(crate) struct Context {
     pub pd: Arc<dyn PdClient>,
     pub master_key: MasterKey,
     pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
-    pub quota_limiter: Arc<QuotaLimiter>,
     pub block_cache: BlockCache,
     pub columnar_meta_cache: ColumnarMetaCache,
     pub schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
@@ -707,7 +705,6 @@ async fn handle_remote_coprocessor_internal(
             None,
             remaining_duration,
             ctx.config.cop_max_resp_size.0,
-            ctx.quota_limiter.clone(),
             snap,
         )
         .await;

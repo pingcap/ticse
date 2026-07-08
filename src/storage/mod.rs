@@ -76,7 +76,7 @@ use std::{
 use api_version::{ApiV1, ApiV2, KeyMode, KvFormat, api_v2::DEFAULT_KEYSPACE_ID};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
-use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE, CfName, DATA_CFS};
+use engine_traits::{CfName, DATA_CFS};
 use futures::prelude::*;
 use hex;
 use kvproto::{
@@ -99,7 +99,6 @@ use tikv_kv::{OnAppliedCb, SnapshotExt};
 use tikv_util::{
     Either,
     future::try_poll,
-    quota_limiter::QuotaLimiter,
     time::{Instant, ThreadReadId, duration_to_sec},
     txn_debug,
 };
@@ -192,8 +191,6 @@ pub struct Storage<E: Engine, L: LockManager, F: KvFormat> {
 
     api_version: ApiVersion, // TODO: remove this. Use `Api` instead.
 
-    quota_limiter: Arc<QuotaLimiter>,
-
     _phantom: PhantomData<F>,
 }
 
@@ -219,7 +216,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Clone for Storage<E, L, F> {
             concurrency_manager: self.concurrency_manager.clone(),
             api_version: self.api_version,
             resource_tag_factory: self.resource_tag_factory.clone(),
-            quota_limiter: Arc::clone(&self.quota_limiter),
             _phantom: PhantomData,
         }
     }
@@ -270,7 +266,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         flow_controller: Arc<FlowController>,
         reporter: R,
         resource_tag_factory: ResourceTagFactory,
-        quota_limiter: Arc<QuotaLimiter>,
         feature_gate: FeatureGate,
         region_info_accessor: Option<RegionInfoAccessor>,
     ) -> Result<Self> {
@@ -285,7 +280,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             flow_controller,
             reporter,
             resource_tag_factory.clone(),
-            Arc::clone(&quota_limiter),
             feature_gate,
             scheduler_pool,
             region_info_accessor,
@@ -302,7 +296,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             max_key_size: config.max_key_size,
             api_version: config.api_version(),
             resource_tag_factory,
-            quota_limiter,
             _phantom: PhantomData,
         })
     }
@@ -603,9 +596,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
 
-        let quota_limiter = self.quota_limiter.clone();
-        let mut sample = quota_limiter.new_sample(true);
-
         tls_collect_query(
             ctx.get_region_id(),
             ctx.get_peer(),
@@ -660,14 +650,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         !ctx.get_not_fill_cache(),
                     );
                     let res = if snap_store.is_sync() {
-                        let _guard = sample.observe_cpu();
                         snap_store.get(&key, &mut statistics)
                     } else {
-                        let (cpu_time, res) = sample
-                            .observe_cpu_async(snap_store.get_async(&key, &mut statistics))
-                            .await;
-                        sample.add_cpu_time(cpu_time);
-                        res
+                        snap_store.get_async(&key, &mut statistics).await
                     };
                     // map storage::txn::Error -> storage::Error
                     res.map_err(Error::from).inspect(|_| {
@@ -698,15 +683,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     .as_ref()
                     .map_or(0, |v| v.len());
                 record_network_out_bytes(result_len as u64);
-                let read_bytes = key.len() + result_len;
-                sample.add_read_bytes(read_bytes);
-                let quota_delay = quota_limiter.consume_sample(sample, true).await;
-                if !quota_delay.is_zero() {
-                    TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
-                        .get(CMD)
-                        .inc_by(quota_delay.as_micros() as u64);
-                }
-
                 let stage_finished_ts = Instant::now();
                 let snapshot_wait_time =
                     stage_snap_recv_ts.saturating_duration_since(stage_begin_ts);
@@ -988,8 +964,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .new_tag_with_key_ranges(&ctx, key_ranges);
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
-        let quota_limiter = self.quota_limiter.clone();
-        let mut sample = quota_limiter.new_sample(true);
         let res = self.read_pool.spawn_handle(
             async move {
                 let stage_scheduled_ts = Instant::now();
@@ -1048,16 +1022,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         );
                         let mut stats = Statistics::default();
                         let res = if snap_store.is_sync() {
-                            let _guard = sample.observe_cpu();
                             snap_store.batch_get(&keys, &mut statistics)
                         } else {
-                            let (cpu_time, res) = sample
-                                .observe_cpu_async(
-                                    snap_store.batch_get_async(&keys, &mut statistics),
-                                )
-                                .await;
-                            sample.add_cpu_time(cpu_time);
-                            res
+                            snap_store.batch_get_async(&keys, &mut statistics).await
                         };
                         let result = res.map_err(Error::from).map(|v| {
                             let kv_pairs: Vec<_> = v
@@ -1101,17 +1068,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     SCHED_HISTOGRAM_VEC_STATIC.get(CMD).observe(duration_to_sec(
                         now.saturating_duration_since(command_duration),
                     ));
-
-                    let read_bytes = stats.cf_statistics(CF_DEFAULT).flow_stats.read_bytes
-                        + stats.cf_statistics(CF_LOCK).flow_stats.read_bytes
-                        + stats.cf_statistics(CF_WRITE).flow_stats.read_bytes;
-                    sample.add_read_bytes(read_bytes);
-                    let quota_delay = quota_limiter.consume_sample(sample, true).await;
-                    if !quota_delay.is_zero() {
-                        TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
-                            .get(CMD)
-                            .inc_by(quota_delay.as_micros() as u64);
-                    }
 
                     let stage_finished_ts = Instant::now();
                     let schedule_wait_time =
@@ -2053,7 +2009,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             self.resource_tag_factory,
-            Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
             None,
         )
@@ -2087,7 +2042,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
             None,
         )
@@ -2498,7 +2452,7 @@ mod tests {
 
     use api_version::ApiV2;
     use collections::HashMap;
-    use engine_traits::{CF_LOCK, CF_RAFT, CF_WRITE};
+    use engine_traits::{CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE};
     use error_code::ErrorCodeExt;
     use errors::extract_key_error;
     use futures::executor::block_on;
