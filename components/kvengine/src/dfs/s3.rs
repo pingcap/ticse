@@ -1523,7 +1523,10 @@ impl S3FsCore {
         }
         let full_key = format!("{}/{}", self.prefix, key);
         let mut retry_cnt = 0;
+        let metrics_file_type = MetricsFileType::from(get_file_type_from_key(&full_key));
+        let start_time_with_retry = Instant::now();
         loop {
+            let start_time = Instant::now();
             let mut req = self.new_request("POST", &full_key);
             req.params.put_key("uploads");
             if let Some(storage_class) = storage_class {
@@ -1546,12 +1549,28 @@ impl S3FsCore {
             }
             match self.dispatch_begin_upload_request(req).await {
                 Ok(upload_id) => {
+                    KVENGINE_DFS_LATENCY
+                        .begin_multipart_upload
+                        .get(metrics_file_type)
+                        .observe(start_time.saturating_elapsed().as_secs_f64());
+                    KVENGINE_DFS_LATENCY_WITH_RETRY
+                        .begin_multipart_upload
+                        .get(metrics_file_type)
+                        .observe(start_time_with_retry.saturating_elapsed().as_secs_f64());
+                    KVENGINE_DFS_REQUEST_COUNTER
+                        .begin_multipart_upload
+                        .get(metrics_file_type)
+                        .inc();
                     return Ok(upload_id);
                 }
                 Err(err) => {
                     if self.is_multipart_upload_err_retryable(&err)
                         && retry_cnt < self.opts.max_retry_count
                     {
+                        KVENGINE_DFS_RETRY_COUNTER
+                            .begin_multipart_upload
+                            .get(metrics_file_type)
+                            .inc();
                         retry_cnt += 1;
                         let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
                         warn!(
@@ -1586,6 +1605,10 @@ impl S3FsCore {
         Ok(res.upload_id)
     }
 
+    // TODO: Add multipart checksum support. S3 checksum validation must be
+    // negotiated at CreateMultipartUpload and carried through UploadPart and
+    // CompleteMultipartUpload, which requires extending ObjectStorage part
+    // metadata beyond ETag.
     pub async fn upload_part(
         &self,
         key: &str,
@@ -1598,7 +1621,11 @@ impl S3FsCore {
         }
         let full_key = format!("{}/{}", self.prefix, key);
         let mut retry_cnt = 0;
+        let data_len = data.len();
+        let metrics_file_type = MetricsFileType::from(get_file_type_from_key(&full_key));
+        let start_time_with_retry = Instant::now();
         loop {
+            let start_time = Instant::now();
             let mut req = self.new_request("PUT", &full_key);
             req.add_param("uploadId", upload_id);
             req.add_param("partNumber", &part_number.to_string());
@@ -1608,12 +1635,33 @@ impl S3FsCore {
             req.set_payload_stream(rusoto_core::ByteStream::new(stream));
             match self.dispatch_upload_part_request(req).await {
                 Ok(e_tag) => {
+                    KVENGINE_DFS_THROUGHPUT
+                        .s3
+                        .upload_part
+                        .get(metrics_file_type)
+                        .inc_by(data_len as u64);
+                    KVENGINE_DFS_LATENCY
+                        .upload_part
+                        .get(metrics_file_type)
+                        .observe(start_time.saturating_elapsed().as_secs_f64());
+                    KVENGINE_DFS_LATENCY_WITH_RETRY
+                        .upload_part
+                        .get(metrics_file_type)
+                        .observe(start_time_with_retry.saturating_elapsed().as_secs_f64());
+                    KVENGINE_DFS_REQUEST_COUNTER
+                        .upload_part
+                        .get(metrics_file_type)
+                        .inc();
                     return Ok(e_tag);
                 }
                 Err(err) => {
                     if self.is_multipart_upload_err_retryable(&err)
                         && retry_cnt < self.opts.max_retry_count
                     {
+                        KVENGINE_DFS_RETRY_COUNTER
+                            .upload_part
+                            .get(metrics_file_type)
+                            .inc();
                         retry_cnt += 1;
                         let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
                         warn!(
@@ -1656,6 +1704,7 @@ impl S3FsCore {
         }
         let full_key = format!("{}/{}", self.prefix, key);
         let mut retry_cnt = 0;
+        let metrics_file_type = MetricsFileType::from(get_file_type_from_key(&full_key));
         let complete_multipart_upload = CompleteMultipartUpload {
             parts: parts
                 .into_iter()
@@ -1666,13 +1715,27 @@ impl S3FsCore {
                 .collect(),
         };
         let body = complete_multipart_upload.to_xml();
+        let start_time_with_retry = Instant::now();
         loop {
+            let start_time = Instant::now();
             let mut req = self.new_request("POST", &full_key);
             req.add_param("uploadId", upload_id);
             req.add_header("Content-Length", &format!("{}", body.len()));
             req.set_payload(Some(body.clone().into_bytes()));
             match self.dispatch_complete_multipart_upload_request(req).await {
                 Ok(_) => {
+                    KVENGINE_DFS_LATENCY
+                        .complete_multipart_upload
+                        .get(metrics_file_type)
+                        .observe(start_time.saturating_elapsed().as_secs_f64());
+                    KVENGINE_DFS_LATENCY_WITH_RETRY
+                        .complete_multipart_upload
+                        .get(metrics_file_type)
+                        .observe(start_time_with_retry.saturating_elapsed().as_secs_f64());
+                    KVENGINE_DFS_REQUEST_COUNTER
+                        .complete_multipart_upload
+                        .get(metrics_file_type)
+                        .inc();
                     return Ok(());
                 }
                 Err(err) => {
@@ -1689,6 +1752,10 @@ impl S3FsCore {
                     if (retryable_complete_body_err || retryable_request_err)
                         && retry_cnt < self.opts.max_retry_count
                     {
+                        KVENGINE_DFS_RETRY_COUNTER
+                            .complete_multipart_upload
+                            .get(metrics_file_type)
+                            .inc();
                         retry_cnt += 1;
                         let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
                         warn!(
@@ -1749,7 +1816,10 @@ impl S3FsCore {
         }
         let full_key = format!("{}/{}", self.prefix, key);
         let mut retry_cnt = 0;
+        let metrics_file_type = MetricsFileType::from(get_file_type_from_key(&full_key));
+        let start_time_with_retry = Instant::now();
         loop {
+            let start_time = Instant::now();
             let mut req = self.new_request("DELETE", &full_key);
             req.add_param("uploadId", upload_id);
             match self
@@ -1757,12 +1827,28 @@ impl S3FsCore {
                 .await
             {
                 Ok(_) => {
+                    KVENGINE_DFS_LATENCY
+                        .abort_multipart_upload
+                        .get(metrics_file_type)
+                        .observe(start_time.saturating_elapsed().as_secs_f64());
+                    KVENGINE_DFS_LATENCY_WITH_RETRY
+                        .abort_multipart_upload
+                        .get(metrics_file_type)
+                        .observe(start_time_with_retry.saturating_elapsed().as_secs_f64());
+                    KVENGINE_DFS_REQUEST_COUNTER
+                        .abort_multipart_upload
+                        .get(metrics_file_type)
+                        .inc();
                     return Ok(());
                 }
                 Err(err) => {
                     if self.is_multipart_upload_err_retryable(&err)
                         && retry_cnt < self.opts.max_retry_count
                     {
+                        KVENGINE_DFS_RETRY_COUNTER
+                            .abort_multipart_upload
+                            .get(metrics_file_type)
+                            .inc();
                         retry_cnt += 1;
                         let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
                         warn!(
@@ -2428,16 +2514,7 @@ struct CompleteMultipartUpload {
 
 impl CompleteMultipartUpload {
     fn to_xml(&self) -> String {
-        let mut xml = String::from("<CompleteMultipartUpload>");
-        for part in &self.parts {
-            xml.push_str("<Part><PartNumber>");
-            xml.push_str(&part.part_number.to_string());
-            xml.push_str("</PartNumber><ETag>");
-            xml.push_str(&escape_xml_text(&part.e_tag));
-            xml.push_str("</ETag></Part>");
-        }
-        xml.push_str("</CompleteMultipartUpload>");
-        xml
+        quick_xml::se::to_string(self).unwrap()
     }
 }
 
@@ -2445,14 +2522,10 @@ impl CompleteMultipartUpload {
 #[serde(default)]
 #[serde(rename_all = "PascalCase")]
 struct CompletedPart {
-    #[serde(rename = "PartNumber")]
+    #[serde(rename = "$unflatten=PartNumber")]
     part_number: u64,
-    #[serde(rename = "ETag")]
+    #[serde(rename = "$unflatten=ETag")]
     e_tag: String,
-}
-
-fn escape_xml_text(text: &str) -> String {
-    String::from_utf8(quick_xml::escape::escape(text.as_bytes()).into_owned()).unwrap()
 }
 
 struct Response {
@@ -3168,6 +3241,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires DFS_S3_* environment and a real S3-compatible bucket"]
     fn test_s3_multipart_upload_with_env_config() {
         ::test_util::init_log_for_test();
 
