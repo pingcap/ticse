@@ -92,6 +92,9 @@ pub trait ReadPoolTaskPollCpuRecorder: fmt::Debug + Send + Sync {
     /// Records thread CPU time consumed by one poll call.
     fn observe_poll_cpu_time(&self, cpu_time: Duration);
 
+    /// Records CPU tokens precharged for one fair-gated poll call.
+    fn observe_fair_poll_estimated_cpu_us(&self, _estimated_cpu_us: u64) {}
+
     /// Attaches the CPU token handle used by the read-pool task wrapper.
     fn set_cpu_token_handle(&self, _token_handle: Arc<CpuTokenHandle>) {}
 
@@ -122,6 +125,10 @@ struct FairGlobalCpuPollToken {
 }
 
 impl FairGlobalCpuPollToken {
+    fn allocated(&self) -> u64 {
+        self.handle.allocated()
+    }
+
     fn reconcile(self, actual_cpu_us: u64) {
         self.read_limiter.reconcile_fair_global_cpu_poll(
             &self.handle,
@@ -327,6 +334,9 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
             .fair_global_cpu_admission
             .as_ref()
             .and_then(|admission| admission.take_poll_token());
+        let fair_poll_estimated_cpu_us = fair_poll_token
+            .as_ref()
+            .map(FairGlobalCpuPollToken::allocated);
         if this.fairness_recorder.is_none()
             && this.poll_cpu_recorder.is_none()
             && this.keyspace_inner_metrics.is_none()
@@ -352,6 +362,9 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
         }
         if let Some(recorder) = this.poll_cpu_recorder.as_ref() {
             recorder.observe_poll_cpu_time(cpu_time);
+            if let Some(estimated_cpu_us) = fair_poll_estimated_cpu_us {
+                recorder.observe_fair_poll_estimated_cpu_us(estimated_cpu_us);
+            }
         }
         if let Some(metrics) = this.keyspace_inner_metrics.as_ref() {
             metrics.observe_task_cpu_time(cpu_time);
@@ -1512,6 +1525,7 @@ mod tests {
     #[derive(Debug)]
     struct TestPollCpuRecorder {
         observed_nanos: AtomicU64,
+        estimated_cpu_us: AtomicU64,
         finishes: AtomicUsize,
         request_deadline: Option<StdInstant>,
         uses_fair_global_cpu_gate: bool,
@@ -1522,6 +1536,11 @@ mod tests {
         fn observe_poll_cpu_time(&self, cpu_time: Duration) {
             self.observed_nanos
                 .fetch_add(cpu_time.as_nanos() as u64, Ordering::SeqCst);
+        }
+
+        fn observe_fair_poll_estimated_cpu_us(&self, estimated_cpu_us: u64) {
+            self.estimated_cpu_us
+                .fetch_add(estimated_cpu_us, Ordering::SeqCst);
         }
 
         fn request_deadline(&self) -> Option<StdInstant> {
@@ -1631,6 +1650,7 @@ mod tests {
     fn test_read_pool_task_poll_cpu_recorder_observes_and_finishes_once() {
         let recorder = Arc::new(TestPollCpuRecorder {
             observed_nanos: AtomicU64::new(0),
+            estimated_cpu_us: AtomicU64::new(0),
             finishes: AtomicUsize::new(0),
             request_deadline: None,
             uses_fair_global_cpu_gate: false,
@@ -1660,6 +1680,7 @@ mod tests {
         let fairness_recorder = Arc::new(TestFairnessRecorder::default());
         let poll_cpu_recorder = Arc::new(TestPollCpuRecorder {
             observed_nanos: AtomicU64::new(0),
+            estimated_cpu_us: AtomicU64::new(0),
             finishes: AtomicUsize::new(0),
             request_deadline: None,
             uses_fair_global_cpu_gate: false,
@@ -1861,6 +1882,7 @@ mod tests {
         let (started_tx, started_rx) = mpsc::channel();
         let recorder = Arc::new(TestPollCpuRecorder {
             observed_nanos: AtomicU64::new(0),
+            estimated_cpu_us: AtomicU64::new(0),
             finishes: AtomicUsize::new(0),
             request_deadline: Some(StdInstant::now() + Duration::from_secs(5)),
             uses_fair_global_cpu_gate: true,
@@ -1980,13 +2002,14 @@ mod tests {
         );
         let poll_cpu_recorder = Arc::new(TestPollCpuRecorder {
             observed_nanos: AtomicU64::new(0),
+            estimated_cpu_us: AtomicU64::new(0),
             finishes: AtomicUsize::new(0),
             request_deadline: Some(StdInstant::now() + Duration::from_secs(5)),
             uses_fair_global_cpu_gate: true,
             fair_global_cpu_task_type: Some(TASK_TYPE),
         });
         f.set_poll_cpu_recorder(Some(
-            poll_cpu_recorder as Arc<dyn ReadPoolTaskPollCpuRecorder>,
+            poll_cpu_recorder.clone() as Arc<dyn ReadPoolTaskPollCpuRecorder>
         ));
         let (admission_id, task_type) = f
             .set_fair_global_cpu_admission(Some(controller.clone()))
@@ -2001,6 +2024,10 @@ mod tests {
         let waker = futures::task::noop_waker();
         let mut cx = Context::from_waker(&waker);
         assert!(f.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(
+            poll_cpu_recorder.estimated_cpu_us.load(Ordering::SeqCst),
+            estimated_us
+        );
         assert!(manager.global_available() > 1_000_000 - estimated_us);
         drop(f);
     }
