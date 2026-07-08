@@ -22,9 +22,7 @@ use tikv::{
     read_pool::ReadPool,
     storage::RocksEngine,
 };
-use tikv_util::{
-    config::ReadableDuration, quota_limiter::QuotaLimiter, thread_group::GroupProperties,
-};
+use tikv_util::{config::ReadableDuration, thread_group::GroupProperties};
 use txn_types::{Key, TimeStamp};
 
 use crate::resource_metering::test_suite::TestSuite;
@@ -231,7 +229,6 @@ fn setup_test_suite() -> (TestSuite, Store<RocksEngine>, Endpoint<RocksEngine>) 
         cm,
         None,
         test_suite.get_tag_factory(),
-        Arc::new(QuotaLimiter::default()),
         None,
         Arc::new(SecurityManager::default()),
     );
