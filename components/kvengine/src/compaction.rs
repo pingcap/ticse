@@ -1094,12 +1094,10 @@ impl Engine {
             Some(CompactionPriority::L0 { file_candidate, .. }) => {
                 let label = match file_candidate {
                     Some(_) => "l0_file_gc",
-                    None => "l0",
+                    None => COMPACTION_TYPE_L0,
                 };
                 ENGINE_COMPACTION_TRIGGER_COUNTER
-
-
-                    .with_label_values(&[COMPACTION_TYPE_L0])
+                    .with_label_values(&[label])
                     .inc();
                 self.trigger_l0_compaction(&shard, file_candidate).await
             }
@@ -1120,12 +1118,10 @@ impl Engine {
                         "l1_plus_file_gc"
                     }
                 } else {
-                    "l1_plus"
+                    COMPACTION_TYPE_L1_PLUS
                 };
                 ENGINE_COMPACTION_TRIGGER_COUNTER
-
-
-                    .with_label_values(&[COMPACTION_TYPE_L1_PLUS])
+                    .with_label_values(&[label])
                     .inc();
                 self.trigger_l1_plus_compaction(&shard, cf, level, file_gc)
                     .await
