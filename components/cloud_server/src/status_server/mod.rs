@@ -904,7 +904,15 @@ impl StatusServer {
                     }
                 }
                 let start = Instant::now_coarse();
-                let snap_access = shard.new_snap_access();
+                let snap_access = match shard.try_new_snap_access() {
+                    Ok(snap_access) => snap_access,
+                    Err(err) => {
+                        return Ok(make_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            err.to_string(),
+                        ));
+                    }
+                };
                 let outer_start = if query_pairs.contains_key("start_key") {
                     match hex::decode(query_pairs.get("start_key").unwrap().to_string()) {
                         Ok(v) => std::cmp::max(v.into(), shard.outer_start.clone()),
@@ -1008,21 +1016,29 @@ impl StatusServer {
     ) -> hyper::Result<Response<Body>> {
         let path = req.uri().path();
         let last = get_last_path_segment(path);
-        let meta_bin = u64::from_str(last)
-            .map(|id| {
-                engine
-                    .get_shard(id)
-                    .map(|shard| {
-                        let (_, meta_bin) = shard.new_snap_access().marshal(
-                            &[(shard.outer_start.clone(), shard.outer_end.clone())],
-                            false,
-                            false,
-                        );
-                        meta_bin
-                    })
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
+        let meta_bin = match u64::from_str(last) {
+            Ok(id) => match engine.get_shard(id) {
+                Some(shard) => {
+                    let snap_access = match shard.try_new_snap_access() {
+                        Ok(snap_access) => snap_access,
+                        Err(err) => {
+                            return Ok(make_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                err.to_string(),
+                            ));
+                        }
+                    };
+                    let (_, meta_bin) = snap_access.marshal(
+                        &[(shard.outer_start.clone(), shard.outer_end.clone())],
+                        false,
+                        false,
+                    );
+                    meta_bin
+                }
+                None => Vec::new(),
+            },
+            Err(_) => Vec::new(),
+        };
         Ok(Response::builder().body(Body::from(meta_bin)).unwrap())
     }
 

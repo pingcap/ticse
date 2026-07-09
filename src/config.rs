@@ -1417,6 +1417,19 @@ impl Default for MetricConfig {
         }
     }
 }
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct FairnessConfig {
+    #[online_config(skip)]
+    pub enabled: bool,
+    pub slice_precharge_us: u64,
+    pub use_wall_time: bool,
+}
+
+const MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US: u64 = 1_000_000;
+
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -1431,6 +1444,8 @@ pub struct UnifiedReadPoolConfig {
     pub auto_adjust_pool_size: bool,
     // FIXME: Add more configs when they are effective in yatp
     pub use_tokio: bool,
+    #[online_config(submodule)]
+    pub keyspace_fairness: FairnessConfig,
 }
 
 impl UnifiedReadPoolConfig {
@@ -1463,7 +1478,17 @@ impl UnifiedReadPoolConfig {
         }
         // disable auto_adjust_pool_size when tokio is used.
         if self.use_tokio && self.auto_adjust_pool_size {
-            return Err("aauto_adjust_pool_size is not supported when tokio is used".into());
+            return Err("auto_adjust_pool_size is not supported when tokio is used".into());
+        }
+        if self.use_tokio && self.keyspace_fairness.enabled {
+            return Err("enable_keyspace_fairness is not supported when tokio is used".into());
+        }
+        if self.keyspace_fairness.slice_precharge_us > MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US {
+            return Err(format!(
+                "readpool.unified.keyspace-fairness.slice-precharge-us should be <= {}",
+                MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US
+            )
+            .into());
         }
         Ok(())
     }
@@ -1484,6 +1509,7 @@ impl Default for UnifiedReadPoolConfig {
             max_tasks_per_worker: DEFAULT_READPOOL_MAX_TASKS_PER_WORKER,
             auto_adjust_pool_size: false,
             use_tokio: true,
+            keyspace_fairness: FairnessConfig::default(),
         }
     }
 }
@@ -1501,6 +1527,7 @@ mod unified_read_pool_tests {
             max_tasks_per_worker: 2000,
             auto_adjust_pool_size: false,
             use_tokio: true,
+            keyspace_fairness: FairnessConfig::default(),
         };
         cfg.validate().unwrap();
         let cfg = UnifiedReadPoolConfig {
@@ -1543,6 +1570,44 @@ mod unified_read_pool_tests {
                 UNIFIED_READPOOL_MIN_CONCURRENCY,
                 SysQuota::cpu_cores_quota() as usize,
             ) + 1,
+            ..cfg
+        };
+        invalid_cfg.validate().unwrap_err();
+
+        let invalid_cfg = UnifiedReadPoolConfig {
+            use_tokio: true,
+            keyspace_fairness: FairnessConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            ..cfg
+        };
+        invalid_cfg.validate().unwrap_err();
+
+        let cfg = UnifiedReadPoolConfig {
+            use_tokio: false,
+            keyspace_fairness: FairnessConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            ..cfg
+        };
+        cfg.validate().unwrap();
+
+        let cfg = UnifiedReadPoolConfig {
+            keyspace_fairness: FairnessConfig {
+                slice_precharge_us: MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US,
+                ..cfg.keyspace_fairness
+            },
+            ..cfg
+        };
+        cfg.validate().unwrap();
+
+        let invalid_cfg = UnifiedReadPoolConfig {
+            keyspace_fairness: FairnessConfig {
+                slice_precharge_us: MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US + 1,
+                ..cfg.keyspace_fairness
+            },
             ..cfg
         };
         invalid_cfg.validate().unwrap_err();
@@ -1823,9 +1888,7 @@ impl ReadPoolConfig {
     }
 
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
-        if self.is_unified_pool_enabled() {
-            self.unified.validate()?;
-        }
+        self.unified.validate()?;
         self.storage.validate()?;
         self.coprocessor.validate()?;
         Ok(())
@@ -1838,7 +1901,8 @@ mod readpool_tests {
 
     #[test]
     fn test_unified_disabled() {
-        // Allow invalid yatp config when yatp is not used.
+        // The cloud_server binary always builds the unified read pool, so the
+        // unified config must be valid even when legacy gates are disabled.
         let unified = UnifiedReadPoolConfig {
             min_thread_count: 0,
             max_thread_count: 0,
@@ -1846,6 +1910,7 @@ mod readpool_tests {
             max_tasks_per_worker: 0,
             auto_adjust_pool_size: false,
             use_tokio: true,
+            keyspace_fairness: FairnessConfig::default(),
         };
         unified.validate().unwrap_err();
         let storage = StorageReadPoolConfig {
@@ -1864,7 +1929,7 @@ mod readpool_tests {
             coprocessor,
         };
         assert!(!cfg.is_unified_pool_enabled());
-        cfg.validate().unwrap();
+        cfg.validate().unwrap_err();
 
         // Storage and coprocessor config must be valid when yatp is not used.
         let unified = UnifiedReadPoolConfig::default();
@@ -1886,6 +1951,33 @@ mod readpool_tests {
         };
         assert!(!invalid_cfg.is_unified_pool_enabled());
         invalid_cfg.validate().unwrap_err();
+    }
+
+    #[test]
+    fn test_keyspace_fairness_validated_when_unified_gate_is_disabled() {
+        let cfg = ReadPoolConfig {
+            unified: UnifiedReadPoolConfig {
+                use_tokio: false,
+                keyspace_fairness: FairnessConfig {
+                    enabled: true,
+                    slice_precharge_us: MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US + 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            storage: StorageReadPoolConfig {
+                use_unified_pool: Some(false),
+                ..Default::default()
+            },
+            coprocessor: CoprReadPoolConfig {
+                use_unified_pool: Some(false),
+                ..Default::default()
+            },
+        };
+
+        assert!(!cfg.is_unified_pool_enabled());
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("slice-precharge-us"));
     }
 
     #[test]
@@ -2486,44 +2578,30 @@ impl ConfigManager for MemoryConfigManager {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
-pub struct QuotaConfig {
-    pub foreground_cpu_time: usize,
-    pub foreground_write_bandwidth: ReadableSize,
-    pub foreground_read_bandwidth: ReadableSize,
-    pub max_delay_duration: ReadableDuration,
-    pub background_cpu_time: usize,
-    pub background_write_bandwidth: ReadableSize,
-    pub background_read_bandwidth: ReadableSize,
-    pub enable_auto_tune: bool,
+#[doc(hidden)]
+pub struct DeprecatedQuotaConfig {
+    pub foreground_cpu_time: Option<usize>,
+    pub foreground_write_bandwidth: Option<ReadableSize>,
+    pub foreground_read_bandwidth: Option<ReadableSize>,
+    pub max_delay_duration: Option<ReadableDuration>,
+    pub background_cpu_time: Option<usize>,
+    pub background_write_bandwidth: Option<ReadableSize>,
+    pub background_read_bandwidth: Option<ReadableSize>,
+    pub enable_auto_tune: Option<bool>,
 }
 
-impl Default for QuotaConfig {
-    fn default() -> Self {
-        Self {
-            foreground_cpu_time: 0,
-            foreground_write_bandwidth: ReadableSize(0),
-            foreground_read_bandwidth: ReadableSize(0),
-            max_delay_duration: ReadableDuration::millis(500),
-            background_cpu_time: 0,
-            background_write_bandwidth: ReadableSize(0),
-            background_read_bandwidth: ReadableSize(0),
-            enable_auto_tune: false,
-        }
-    }
-}
-
-impl QuotaConfig {
-    pub fn validate(&self) -> Result<(), Box<dyn Error>> {
-        const MAX_DELAY_DURATION: ReadableDuration = ReadableDuration::micros(u64::MAX / 1000);
-
-        if self.max_delay_duration > MAX_DELAY_DURATION {
-            return Err(format!("quota.max-delay-duration must <= {}", MAX_DELAY_DURATION).into());
-        }
-
-        Ok(())
+impl DeprecatedQuotaConfig {
+    fn has_effective_setting(&self) -> bool {
+        self.foreground_cpu_time.is_some_and(|v| v > 0)
+            || self.foreground_write_bandwidth.is_some_and(|v| v.0 > 0)
+            || self.foreground_read_bandwidth.is_some_and(|v| v.0 > 0)
+            || self.background_cpu_time.is_some_and(|v| v > 0)
+            || self.background_write_bandwidth.is_some_and(|v| v.0 > 0)
+            || self.background_read_bandwidth.is_some_and(|v| v.0 > 0)
+            || self.enable_auto_tune.unwrap_or(false)
     }
 }
 
@@ -2591,8 +2669,12 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub memory: MemoryConfig,
 
-    #[online_config(submodule)]
-    pub quota: QuotaConfig,
+    // Deprecated. Kept only so old config files containing [quota] can still be
+    // accepted during upgrade. The old quota limiter runtime has been removed.
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
+    #[online_config(skip)]
+    pub quota: Option<DeprecatedQuotaConfig>,
 
     #[online_config(submodule)]
     pub readpool: ReadPoolConfig,
@@ -2701,7 +2783,7 @@ impl Default for TikvConfig {
             recovery_mode: false,
             log: LogConfig::default(),
             memory: MemoryConfig::default(),
-            quota: QuotaConfig::default(),
+            quota: None,
             readpool: ReadPoolConfig::default(),
             server: ServerConfig::default(),
             metric: MetricConfig::default(),
@@ -2750,6 +2832,14 @@ impl TikvConfig {
         self.log.validate()?;
         self.readpool.validate()?;
         self.storage.validate()?;
+        if self.readpool.unified.keyspace_fairness.enabled
+            && !self.storage.use_separated_scheduler_pool
+        {
+            return Err(
+                "keyspace fairness is not supported when scheduler pool is merged with read pool"
+                    .into(),
+            );
+        }
 
         if self.cfg_path.is_empty() {
             self.cfg_path = Path::new(&self.storage.data_dir)
@@ -2857,7 +2947,6 @@ impl TikvConfig {
         self.gc.validate()?;
         self.resolved_ts.validate()?;
         self.resource_metering.validate()?;
-        self.quota.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.kvengine.validate()?;
 
@@ -3120,6 +3209,21 @@ impl TikvConfig {
             // override new configuration using old values.
             self.server.end_point_max_tasks = None;
         }
+        if self.server.end_point_max_concurrency.is_some() {
+            warn!(
+                "deprecated configuration, {} is no longer used and ignored.",
+                "server.end-point-max-concurrency",
+            );
+            self.server.end_point_max_concurrency = None;
+        }
+        if let Some(quota) = self.quota.take() {
+            if quota.has_effective_setting() {
+                warn!(
+                    "deprecated configuration, {} is no longer used and ignored.",
+                    "quota",
+                );
+            }
+        }
         if self.raft_store.clean_stale_peer_delay.as_secs() > 0 {
             warn!(
                 "deprecated configuration, {} is no longer used and ignored.",
@@ -3373,12 +3477,8 @@ impl TikvConfig {
         // BatchSystemConfig submodules
         cfg.apply_batch_system.pool_size = rfstore.apply_batch_system.pool_size;
         cfg.apply_batch_system.max_batch_size = rfstore.apply_batch_system.max_batch_size;
-        cfg.apply_batch_system.low_priority_pool_size =
-            rfstore.apply_batch_system.low_priority_pool_size;
         cfg.store_batch_system.pool_size = rfstore.store_batch_system.pool_size;
         cfg.store_batch_system.max_batch_size = rfstore.store_batch_system.max_batch_size;
-        cfg.store_batch_system.low_priority_pool_size =
-            rfstore.store_batch_system.low_priority_pool_size;
         cfg
     }
 }
@@ -3708,7 +3808,6 @@ pub enum Module {
     Overload,
     ResourceControl,
     BackupStream,
-    Quota,
     Kvengine,
     Log,
     Memory,
@@ -3740,7 +3839,6 @@ impl From<&str> for Module {
             "resource_metering" => Module::ResourceMetering,
             "overload" => Module::Overload,
             "resource_control" => Module::ResourceControl,
-            "quota" => Module::Quota,
             "kvengine" => Module::Kvengine,
             "log" => Module::Log,
             "memory" => Module::Memory,
@@ -3865,11 +3963,10 @@ impl ConfigController {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::sync::Arc;
 
     use api_version::KvFormat;
     use case_macros::*;
-    use futures::executor::block_on;
     use grpcio::ResourceQuota;
     use itertools::Itertools;
     use slog::Level;
@@ -3878,7 +3975,6 @@ mod tests {
     use tikv_util::{
         config::VersionTrack,
         logger::{get_log_level, txn_info_logging_enabled},
-        quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
         sys::SysQuota,
     };
 
@@ -4475,119 +4571,6 @@ mod tests {
         assert_eq!(diff[0].1.as_str(), "fallback");
     }
 
-    #[test]
-    fn test_change_quota_config() {
-        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
-        cfg.quota.foreground_cpu_time = 1000;
-        cfg.quota.foreground_write_bandwidth = ReadableSize::mb(128);
-        cfg.quota.foreground_read_bandwidth = ReadableSize::mb(256);
-        cfg.quota.background_cpu_time = 1000;
-        cfg.quota.background_write_bandwidth = ReadableSize::mb(128);
-        cfg.quota.background_read_bandwidth = ReadableSize::mb(256);
-        cfg.quota.max_delay_duration = ReadableDuration::secs(1);
-        cfg.validate().unwrap();
-
-        let quota_limiter = Arc::new(QuotaLimiter::new(
-            cfg.quota.foreground_cpu_time,
-            cfg.quota.foreground_write_bandwidth,
-            cfg.quota.foreground_read_bandwidth,
-            cfg.quota.background_cpu_time,
-            cfg.quota.background_write_bandwidth,
-            cfg.quota.background_read_bandwidth,
-            cfg.quota.max_delay_duration,
-            false,
-        ));
-
-        let cfg_controller = ConfigController::new(cfg.clone());
-        cfg_controller.register(
-            Module::Quota,
-            Box::new(QuotaLimitConfigManager::new(Arc::clone(&quota_limiter))),
-        );
-        assert_eq!(cfg_controller.get_current(), cfg);
-
-        // u64::MAX ns casts to 213503d.
-        cfg_controller
-            .update_config("quota.max-delay-duration", "213504d")
-            .unwrap_err();
-        assert_eq!(cfg_controller.get_current(), cfg);
-
-        cfg_controller
-            .update_config("quota.foreground-cpu-time", "2000")
-            .unwrap();
-        cfg.quota.foreground_cpu_time = 2000;
-        assert_eq!(cfg_controller.get_current(), cfg);
-
-        cfg_controller
-            .update_config("quota.foreground-write-bandwidth", "256MB")
-            .unwrap();
-        cfg.quota.foreground_write_bandwidth = ReadableSize::mb(256);
-        assert_eq!(cfg_controller.get_current(), cfg);
-
-        let mut sample = quota_limiter.new_sample(true);
-        sample.add_read_bytes(ReadableSize::mb(32).0 as usize);
-        let should_delay = block_on(quota_limiter.consume_sample(sample, true));
-        assert_eq!(should_delay, Duration::from_millis(125));
-
-        cfg_controller
-            .update_config("quota.foreground-read-bandwidth", "512MB")
-            .unwrap();
-        cfg.quota.foreground_read_bandwidth = ReadableSize::mb(512);
-        assert_eq!(cfg_controller.get_current(), cfg);
-        let mut sample = quota_limiter.new_sample(true);
-        sample.add_write_bytes(ReadableSize::mb(128).0 as usize);
-        let should_delay = block_on(quota_limiter.consume_sample(sample, true));
-        assert_eq!(should_delay, Duration::from_millis(500));
-
-        cfg_controller
-            .update_config("quota.background-cpu-time", "2000")
-            .unwrap();
-        cfg.quota.background_cpu_time = 2000;
-        assert_eq!(cfg_controller.get_current(), cfg);
-
-        cfg_controller
-            .update_config("quota.background-write-bandwidth", "256MB")
-            .unwrap();
-        cfg.quota.background_write_bandwidth = ReadableSize::mb(256);
-        assert_eq!(cfg_controller.get_current(), cfg);
-
-        let mut sample = quota_limiter.new_sample(false);
-        sample.add_read_bytes(ReadableSize::mb(32).0 as usize);
-        let should_delay = block_on(quota_limiter.consume_sample(sample, false));
-        assert_eq!(should_delay, Duration::from_millis(125));
-
-        cfg_controller
-            .update_config("quota.background-read-bandwidth", "512MB")
-            .unwrap();
-        cfg.quota.background_read_bandwidth = ReadableSize::mb(512);
-        assert_eq!(cfg_controller.get_current(), cfg);
-        let mut sample = quota_limiter.new_sample(false);
-        sample.add_write_bytes(ReadableSize::mb(128).0 as usize);
-        let should_delay = block_on(quota_limiter.consume_sample(sample, false));
-        assert_eq!(should_delay, Duration::from_millis(500));
-
-        cfg_controller
-            .update_config("quota.max-delay-duration", "50ms")
-            .unwrap();
-        cfg.quota.max_delay_duration = ReadableDuration::millis(50);
-        assert_eq!(cfg_controller.get_current(), cfg);
-        let mut sample = quota_limiter.new_sample(true);
-        sample.add_write_bytes(ReadableSize::mb(128).0 as usize);
-        let should_delay = block_on(quota_limiter.consume_sample(sample, true));
-        assert_eq!(should_delay, Duration::from_millis(50));
-
-        let mut sample = quota_limiter.new_sample(false);
-        sample.add_write_bytes(ReadableSize::mb(128).0 as usize);
-        let should_delay = block_on(quota_limiter.consume_sample(sample, false));
-        assert_eq!(should_delay, Duration::from_millis(50));
-
-        assert_eq!(cfg.quota.enable_auto_tune, false);
-        cfg_controller
-            .update_config("quota.enable-auto-tune", "true")
-            .unwrap();
-        cfg.quota.enable_auto_tune = true;
-        assert_eq!(cfg_controller.get_current(), cfg);
-    }
-
     struct DummyCfgMgr;
 
     impl ConfigManager for DummyCfgMgr {
@@ -4709,6 +4692,22 @@ mod tests {
     }
 
     #[test]
+    fn test_deprecated_end_point_max_concurrency() {
+        // Old configs may still set `server.end-point-max-concurrency`. The
+        // coprocessor concurrency limiter has been removed, so the knob must be
+        // accepted (not rejected) and then ignored/cleared with a warning,
+        // rather than silently kept.
+        let content = r#"
+        [server]
+        end-point-max-concurrency = 32
+        "#;
+        let mut cfg: TikvConfig = toml::from_str(content).unwrap();
+        assert_eq!(cfg.server.end_point_max_concurrency, Some(32));
+        cfg.compatible_adjust();
+        assert_eq!(cfg.server.end_point_max_concurrency, None);
+    }
+
+    #[test]
     fn test_unrecognized_config_keys() {
         let mut temp_config_file = tempfile::NamedTempFile::new().unwrap();
         let temp_config_writer = temp_config_file.as_file_mut();
@@ -4747,6 +4746,69 @@ mod tests {
     }
 
     #[test]
+    fn test_deprecated_quota_config_is_accepted_but_not_serialized() {
+        let mut temp_config_file = tempfile::NamedTempFile::new().unwrap();
+        let temp_config_writer = temp_config_file.as_file_mut();
+        temp_config_writer
+            .write_all(
+                br#"
+                    [quota]
+                    foreground-cpu-time = 1000
+                    foreground-write-bandwidth = "128MB"
+                    foreground-read-bandwidth = "256MB"
+                    background-cpu-time = 500
+                    background-write-bandwidth = "64MB"
+                    background-read-bandwidth = "32MB"
+                    max-delay-duration = "500ms"
+                    enable-auto-tune = true
+                "#,
+            )
+            .unwrap();
+        temp_config_writer.sync_data().unwrap();
+
+        let mut unrecognized_keys = Vec::new();
+        let mut cfg =
+            TikvConfig::from_file(temp_config_file.path(), Some(&mut unrecognized_keys)).unwrap();
+        cfg.validate().unwrap();
+
+        assert_eq!(unrecognized_keys, Vec::<String>::new());
+        assert_eq!(cfg.quota.as_ref().unwrap().foreground_cpu_time, Some(1000));
+
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!serialized.contains("[quota]"));
+        assert!(!serialized.contains("foreground-cpu-time"));
+
+        cfg.compatible_adjust();
+        assert!(cfg.quota.is_none());
+    }
+
+    #[test]
+    fn test_deprecated_quota_effective_setting_ignores_delay_cap() {
+        let mut quota = DeprecatedQuotaConfig {
+            foreground_cpu_time: Some(0),
+            foreground_write_bandwidth: Some(ReadableSize(0)),
+            foreground_read_bandwidth: Some(ReadableSize(0)),
+            max_delay_duration: Some(ReadableDuration::millis(500)),
+            background_cpu_time: Some(0),
+            background_write_bandwidth: Some(ReadableSize(0)),
+            background_read_bandwidth: Some(ReadableSize(0)),
+            enable_auto_tune: Some(false),
+        };
+        assert!(!quota.has_effective_setting());
+
+        quota.foreground_cpu_time = Some(1);
+        assert!(quota.has_effective_setting());
+
+        quota.foreground_cpu_time = Some(0);
+        quota.foreground_write_bandwidth = Some(ReadableSize::kb(1));
+        assert!(quota.has_effective_setting());
+
+        quota.foreground_write_bandwidth = Some(ReadableSize(0));
+        quota.enable_auto_tune = Some(true);
+        assert!(quota.has_effective_setting());
+    }
+
+    #[test]
     fn test_validate_tikv_config() {
         let mut cfg = TikvConfig::default();
         cfg.validate().unwrap();
@@ -4776,6 +4838,33 @@ mod tests {
         cfg.storage.block_cache.capacity = Some(ReadableSize(system * 3 / 4));
         cfg.validate().unwrap();
         assert_eq!(cfg.memory_usage_limit.unwrap(), ReadableSize(system));
+    }
+
+    #[test]
+    fn test_keyspace_fairness_rejects_merged_scheduler_pool() {
+        let mut cfg = TikvConfig::default();
+        cfg.readpool.storage.use_unified_pool = Some(true);
+        cfg.readpool.coprocessor.use_unified_pool = Some(true);
+        cfg.readpool.unified.use_tokio = false;
+        cfg.readpool.unified.keyspace_fairness.enabled = true;
+        cfg.resource_control.enabled = false;
+
+        cfg.storage.use_separated_scheduler_pool = false;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("scheduler pool is merged with read pool"));
+
+        cfg.storage.use_separated_scheduler_pool = true;
+        cfg.validate().unwrap();
+
+        let mut legacy_gate_cfg = TikvConfig::default();
+        legacy_gate_cfg.readpool.storage.use_unified_pool = Some(false);
+        legacy_gate_cfg.readpool.coprocessor.use_unified_pool = Some(false);
+        legacy_gate_cfg.readpool.unified.use_tokio = false;
+        legacy_gate_cfg.readpool.unified.keyspace_fairness.enabled = true;
+        legacy_gate_cfg.resource_control.enabled = false;
+        legacy_gate_cfg.storage.use_separated_scheduler_pool = false;
+        let err = legacy_gate_cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("scheduler pool is merged with read pool"));
     }
 
     #[test]
@@ -5026,7 +5115,6 @@ mod tests {
         cfg.server.grpc_concurrency = default_cfg.server.grpc_concurrency;
         cfg.server.grpc_raft_conn_num = default_cfg.server.grpc_raft_conn_num;
         cfg.server.background_thread_count = default_cfg.server.background_thread_count;
-        cfg.server.end_point_max_concurrency = default_cfg.server.end_point_max_concurrency;
         cfg.storage.scheduler_worker_pool_size = default_cfg.storage.scheduler_worker_pool_size;
         cfg.rocksdb.max_background_jobs = default_cfg.rocksdb.max_background_jobs;
         cfg.rocksdb.max_background_flushes = default_cfg.rocksdb.max_background_flushes;

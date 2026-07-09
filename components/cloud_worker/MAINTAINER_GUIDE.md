@@ -272,11 +272,6 @@ Design rationale:
 - Vector-index compaction is CPU heavy and must not queue long.
 - Use semaphores instead of queues to keep timeouts simple.
 
-### QuotaLimiter
-
-- Used in remote coprocessor execution paths.
-- Limits per-request resource usage inside coprocessor.
-
 ### Thread pools and runtime separation
 
 - Heavy work is delegated to the `worker-server` runtime.
@@ -426,7 +421,6 @@ which then proxies a request back to a CSE node.
 ### Concurrency and memory protection
 
 - MemoryLimiter is applied to snapshot construction.
-- QuotaLimiter is used for coprocessor execution.
 - The gRPC server has explicit channel settings to avoid
   default low limits for message size.
 
@@ -607,6 +601,9 @@ Shared pool specifics:
 - The pool uses a dedicated StatefulSet and headless Service.
 - Tasks are routed to a specific shared pod to preserve per-task state.
 - The pool scales based on total running tasks and per-pod capacity.
+- The default minimum replica count is zero, so the pool can scale to zero after
+  all shared pods are idle for `shared_idle_pod_expire_sec`; set
+  `worker_scaler.shared_min_replicas = 1` or higher to keep warm replicas.
 - `worker_scaler.shared_sts_config` can override shared-pool pod resources and placement.
   If it is unset (or invalid), shared pool creation falls back to built-in shared defaults
   (`request-cpu=4`, `limit-cpu=4`, `request-memory=15Gi`, `limit-memory=15Gi`,

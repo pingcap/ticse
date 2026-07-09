@@ -167,19 +167,6 @@ lazy_static! {
         "Total bytes of response body"
     )
     .unwrap();
-    pub static ref COPR_ACQUIRE_SEMAPHORE_TYPE: CoprAcquireSemaphoreTypeCounterVec =
-        register_static_int_counter_vec!(
-            CoprAcquireSemaphoreTypeCounterVec,
-            "tikv_coprocessor_acquire_semaphore_type",
-            "The acquire type of the coprocessor semaphore",
-            &["type"],
-        )
-        .unwrap();
-    pub static ref COPR_WAITING_FOR_SEMAPHORE: IntGauge = register_int_gauge!(
-        "tikv_coprocessor_waiting_for_semaphore",
-        "The number of tasks waiting for the semaphore"
-    )
-    .unwrap();
     pub static ref COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM: Histogram = register_histogram!(
         "tikv_coprocessor_remote_dag_estimate_blocks",
         "Bucketed histogram of remote dag estimate blocks",
@@ -197,6 +184,12 @@ lazy_static! {
         "tikv_coprocessor_remote_decision_total",
         "Total number of remote coprocessor offload decisions",
         &["result", "reason"],
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_FALLBACK_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_remote_fallback_total",
+        "Total number of remote coprocessor requests that fall back to local execution",
+        &["reason"],
     )
     .unwrap();
     pub static ref COPR_DB9_STRING_OUTPUT_LIMIT_EXCEEDED: IntCounterVec = register_int_counter_vec!(
@@ -225,17 +218,6 @@ lazy_static! {
         .unwrap();
     pub static ref MEM_LOCK_CHECK_HISTOGRAM_VEC_STATIC: MemLockCheckHistogramVec =
         auto_flush_from!(MEM_LOCK_CHECK_HISTOGRAM_VEC, MemLockCheckHistogramVec);
-}
-
-make_static_metric! {
-    pub label_enum AcquireSemaphoreType {
-        unacquired,
-        acquired,
-    }
-
-    pub struct CoprAcquireSemaphoreTypeCounterVec: IntCounter {
-        "type" => AcquireSemaphoreType,
-    }
 }
 
 pub struct CopLocalMetrics {

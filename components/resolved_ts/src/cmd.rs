@@ -57,6 +57,7 @@ impl ChangeLog {
                     term: _,
                     mut request,
                     mut response,
+                    cdc_extra: _,
                 } = cmd;
                 if !response.get_header().has_error() {
                     if !request.has_admin_request() {

@@ -65,16 +65,25 @@ use pd_client::{
 use prometheus::local::LocalHistogram;
 use protobuf::Message;
 use raft::{StateRole, eraftpb::ConfChangeType};
-use raftstore::store::{ReadStats, TxnExt, WriteStats, util, util::ConfChangeKind};
+use raftstore::store::{
+    ReadStats, TxnExt, WriteStats, metrics::LOAD_BASE_SPLIT_EVENT, util, util::ConfChangeKind,
+};
 use resource_control::TransferLeaderLimiter;
-use resource_metering::{Collector, RawRecords};
+use resource_metering::{
+    Collector, CollectorGuard, CollectorRegHandle, RawRecords, RegionCpuRecord,
+};
+use slog::Level;
 use tikv_util::{
     GLOBAL_SERVER_READINESS,
     codec::bytes::decode_bytes,
     debug, defer, error, info,
+    logger::get_log_level,
     metrics::ThreadInfoStatistics,
     store::QueryStats,
-    sys::{SysQuota, disk, thread::StdThreadBuildWrapper},
+    sys::{
+        SysQuota, disk,
+        thread::{StdThreadBuildWrapper, matches_thread_name_prefix},
+    },
     thd_name,
     time::{Instant as TiInstant, UnixSecs},
     timer::GLOBAL_TIMER_HANDLE,
@@ -90,7 +99,7 @@ use crate::{
     RaftRouter, RaftStoreRouter,
     store::{
         Callback, CasualMessage, Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag,
-        RegionIdVer, RegionMap, SplitValidator, StoreInfo, StoreMsg,
+        RegionIdVer, RegionMap, SplitSource, SplitValidator, StoreInfo, StoreMsg,
         encode_split_flag_encryption_keys, encode_split_flag_encryption_metas, raw_end_key,
         raw_start_key,
     },
@@ -327,7 +336,9 @@ fn subtract_keyspace_storage_size_metric(
 
 impl Ord for PeerCmpReadStat {
     fn cmp(&self, other: &Self) -> CmpOrdering {
-        self.report_stat.cmp(&other.report_stat)
+        self.report_stat
+            .cmp(&other.report_stat)
+            .then_with(|| self.region_id.cmp(&other.region_id))
     }
 }
 
@@ -335,13 +346,13 @@ impl Eq for PeerCmpReadStat {}
 
 impl PartialEq for PeerCmpReadStat {
     fn eq(&self, other: &Self) -> bool {
-        self.report_stat == other.report_stat
+        self.report_stat == other.report_stat && self.region_id == other.region_id
     }
 }
 
 impl PartialOrd for PeerCmpReadStat {
     fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
-        Some(self.report_stat.cmp(&other.report_stat))
+        Some(self.cmp(other))
     }
 }
 
@@ -749,6 +760,7 @@ where
     inspect_raft_latency_interval: Duration, // for raft mount path
     inspect_kvdb_latency_interval: Duration, // for kvdb mount path
     inspect_network_interval: Duration,
+    region_cpu_records_collector: Option<CollectorGuard>,
 }
 
 impl<T> StatsMonitor<T>
@@ -785,12 +797,16 @@ where
             inspect_raft_latency_interval,
             inspect_kvdb_latency_interval,
             inspect_network_interval,
+            region_cpu_records_collector: None,
         }
     }
 
     // Collecting thread information and obtaining qps informations.
     // They run together in the same thread by taking module at different intervals.
-    pub fn start(&mut self) -> Result<(), std::io::Error> {
+    pub fn start(
+        &mut self,
+        collector_reg_handle: CollectorRegHandle,
+    ) -> Result<(), std::io::Error> {
         if self.collect_tick_interval
             < cmp::min(
                 get_minimal_inspect_tick_interval(
@@ -806,6 +822,9 @@ where
             );
             return Ok(());
         }
+        let region_cpu_records_collector =
+            collector_reg_handle.register(Box::new(self.reporter.clone()), false);
+        info!("registered region cpu records collector for rfstore");
         let mut timer_cnt = 0; // to run functions with different intervals in a loop
         let tick_interval = self.collect_tick_interval;
         let collect_store_infos_interval =
@@ -867,6 +886,7 @@ where
             })?;
 
         self.handle = Some(h);
+        self.region_cpu_records_collector = Some(region_cpu_records_collector);
         Ok(())
     }
 
@@ -893,6 +913,7 @@ where
                 error!("join stats collector failed"; "err" => ?e);
             }
         }
+        self.region_cpu_records_collector.take();
     }
 
     #[inline]
@@ -935,8 +956,13 @@ pub struct PdRunner {
     // calls Runner's run() on Task received.
     scheduler: Scheduler<PdTask>,
 
-    // region_id -> total_cpu_time_ms (since last region heartbeat)
-    region_cpu_records: HashMap<u64, u32>,
+    // region_id -> CPU time breakdown accumulated for region heartbeat reporting.
+    // Region heartbeat is sent by the leader, but these counters follow the
+    // same local-peer scope as read bytes/keys/query stats and may include
+    // follower or stale reads served by this store.
+    region_cpu_records_since_region_heartbeat: HashMap<u64, RegionCpuRecord>,
+    // region_id -> CPU time breakdown accumulated for store heartbeat peer stats.
+    region_cpu_records_since_store_heartbeat: HashMap<u64, RegionCpuRecord>,
 
     concurrency_manager: ConcurrencyManager,
     remote: Remote<yatp::task::future::TaskCell>,
@@ -965,8 +991,20 @@ const HOTSPOT_KEY_RATE_THRESHOLD: u64 = 128;
 const HOTSPOT_QUERY_RATE_THRESHOLD: u64 = 128;
 const HOTSPOT_BYTE_RATE_THRESHOLD: u64 = 8 * 1024;
 const HOTSPOT_REPORT_CAPACITY: usize = 1000;
+const HOTSPOT_REPORT_METRICS: usize = 5;
+const UNIFIED_READ_POOL_THREAD: &str = "unified-read";
+// Keep scheduler matching broad for CPU attribution. It matches both
+// `sched-worker-*` and `sched-*` thread families.
+const SCHEDULER_THREAD_PREFIX: &str = "sched";
 
-// TODO: support dyamic configure threshold in future
+// TODO: support dynamic configure threshold in future.
+fn hotspot_cpu_usage_report_threshold() -> u64 {
+    #[cfg(feature = "failpoints")]
+    fail_point!("mock_hotspot_threshold", |_| { 0 });
+
+    1
+}
+
 fn hotspot_key_report_threshold() -> u64 {
     #[cfg(feature = "failpoints")]
     fail_point!("mock_hotspot_threshold", |_| { 0 });
@@ -988,6 +1026,197 @@ fn hotspot_query_num_report_threshold() -> u64 {
     HOTSPOT_QUERY_RATE_THRESHOLD * 10
 }
 
+#[inline]
+fn matches_scheduler_thread_name(thread_name: &str) -> bool {
+    matches_thread_name_prefix(thread_name, SCHEDULER_THREAD_PREFIX)
+}
+
+#[inline]
+fn should_report_hotspot_read_peer(
+    read_bytes: u64,
+    read_keys: u64,
+    query_stats: &QueryStats,
+    unified_read_cpu_usage: u64,
+) -> bool {
+    !(read_bytes < hotspot_byte_report_threshold()
+        && read_keys < hotspot_key_report_threshold()
+        && query_stats.get_read_query_num() < hotspot_query_num_report_threshold()
+        && unified_read_cpu_usage < hotspot_cpu_usage_report_threshold())
+}
+
+const STORE_HEARTBEAT_TOPN_LOG_LIMIT: usize = 5;
+const STORE_HEARTBEAT_TOPN_LOG_MIN_CPU: u64 = 10;
+
+#[derive(Debug)]
+struct TopReadCpuPeer {
+    region_id: u64,
+    read_cpu: u64,
+    sched_cpu: u64,
+}
+
+fn should_log_store_heartbeat_top_read_cpu() -> bool {
+    matches!(get_log_level(), Some(Level::Debug) | Some(Level::Trace))
+}
+
+fn log_store_heartbeat_top_read_cpu(
+    store_id: u64,
+    interval_seconds: u64,
+    report_peers: &HashMap<u64, pdpb::PeerStat>,
+) {
+    if report_peers.is_empty() {
+        return;
+    }
+
+    let mut top_peers: Vec<TopReadCpuPeer> = report_peers
+        .values()
+        .map(|stat| TopReadCpuPeer {
+            region_id: stat.get_region_id(),
+            read_cpu: stat.get_cpu_stats().get_unified_read(),
+            sched_cpu: stat.get_cpu_stats().get_scheduler(),
+        })
+        .collect();
+    top_peers.sort_unstable_by(|lhs, rhs| {
+        rhs.read_cpu
+            .cmp(&lhs.read_cpu)
+            .then_with(|| rhs.sched_cpu.cmp(&lhs.sched_cpu))
+            .then_with(|| lhs.region_id.cmp(&rhs.region_id))
+    });
+    if top_peers[0].read_cpu < STORE_HEARTBEAT_TOPN_LOG_MIN_CPU {
+        return;
+    }
+    top_peers.truncate(STORE_HEARTBEAT_TOPN_LOG_LIMIT);
+    let top_peers_max_cpu = top_peers[0].read_cpu;
+    let top_peers_avg_cpu =
+        top_peers.iter().map(|peer| peer.read_cpu).sum::<u64>() / top_peers.len() as u64;
+    let top_peers_p50_cpu = if top_peers.len() % 2 == 1 {
+        top_peers[top_peers.len() / 2].read_cpu
+    } else {
+        let upper = top_peers[(top_peers.len() / 2) - 1].read_cpu;
+        let lower = top_peers[top_peers.len() / 2].read_cpu;
+        (upper + lower) / 2
+    };
+
+    debug!(
+        "store heartbeat top read cpu peers";
+        "store_id" => store_id,
+        "interval_seconds" => interval_seconds,
+        "reported_peers_count" => report_peers.len(),
+        "top_peers_max_cpu" => top_peers_max_cpu,
+        "top_peers_avg_cpu" => top_peers_avg_cpu,
+        "top_peers_p50_cpu" => top_peers_p50_cpu,
+        "top_peers" => ?top_peers,
+    );
+}
+
+#[derive(Default)]
+struct RegionCpuUsage {
+    unified_read_cpu_usage: u64,
+    scheduler_cpu_usage: u64,
+}
+
+fn cpu_usage_from_millis(cpu_time_ms: u64, interval_seconds: u64) -> u64 {
+    if interval_seconds == 0 {
+        return 0;
+    }
+    ((Duration::from_millis(cpu_time_ms).as_secs_f64() * 100.0) / interval_seconds as f64) as u64
+}
+
+fn calculate_region_cpu_usage(
+    cpu_record: RegionCpuRecord,
+    interval_seconds: u64,
+) -> RegionCpuUsage {
+    RegionCpuUsage {
+        unified_read_cpu_usage: cpu_usage_from_millis(
+            cpu_record.unified_read_cpu_time_ms as u64,
+            interval_seconds,
+        ),
+        scheduler_cpu_usage: cpu_usage_from_millis(
+            cpu_record.scheduler_cpu_time_ms as u64,
+            interval_seconds,
+        ),
+    }
+}
+
+fn report_interval_start(start_ts: UnixSecs, last_report_ts: UnixSecs) -> UnixSecs {
+    if last_report_ts.is_zero() {
+        start_ts
+    } else {
+        last_report_ts
+    }
+}
+
+struct StoreHeartbeatPeerReport {
+    report_peers: HashMap<u64, pdpb::PeerStat>,
+    // Keep raw CPU milliseconds so store-level region_sum gauges can convert
+    // after aggregation instead of truncating per region first.
+    region_unified_read_cpu_time_ms_sum: u64,
+    region_scheduler_cpu_time_ms_sum: u64,
+}
+
+fn collect_report_peers_for_store_heartbeat(
+    region_peers: &mut HashMap<u64, PeerStat>,
+    region_cpu_records_since_store_heartbeat: &mut HashMap<u64, RegionCpuRecord>,
+    interval_seconds: u64,
+) -> StoreHeartbeatPeerReport {
+    let has_interval = interval_seconds > 0;
+    let mut report_peers = HashMap::default();
+    let mut region_unified_read_cpu_time_ms_sum = 0;
+    let mut region_scheduler_cpu_time_ms_sum = 0;
+    for (region_id, region_peer) in region_peers.iter_mut() {
+        let read_bytes = region_peer.read_bytes - region_peer.last_store_report_read_bytes;
+        let read_keys = region_peer.read_keys - region_peer.last_store_report_read_keys;
+        let query_stats = region_peer
+            .query_stats
+            .sub_query_stats(&region_peer.last_store_report_query_stats);
+        let cpu_record = region_cpu_records_since_store_heartbeat
+            .remove(region_id)
+            .unwrap_or_default();
+        let cpu_usage = if has_interval {
+            calculate_region_cpu_usage(cpu_record, interval_seconds)
+        } else {
+            RegionCpuUsage::default()
+        };
+        if has_interval {
+            region_unified_read_cpu_time_ms_sum += cpu_record.unified_read_cpu_time_ms as u64;
+            region_scheduler_cpu_time_ms_sum += cpu_record.scheduler_cpu_time_ms as u64;
+        }
+        region_peer.last_store_report_read_bytes = region_peer.read_bytes;
+        region_peer.last_store_report_read_keys = region_peer.read_keys;
+        region_peer
+            .last_store_report_query_stats
+            .fill_query_stats(&region_peer.query_stats);
+        // Store heartbeat still reports read hotspots, so CPU admission only
+        // uses unified-read pool CPU. If store heartbeat later also reports
+        // write hotspots, scheduler CPU should be folded into this check.
+        if !should_report_hotspot_read_peer(
+            read_bytes,
+            read_keys,
+            &query_stats,
+            cpu_usage.unified_read_cpu_usage,
+        ) {
+            continue;
+        }
+        let mut read_stat = pdpb::PeerStat::default();
+        read_stat.set_region_id(*region_id);
+        read_stat.set_read_keys(read_keys);
+        read_stat.set_read_bytes(read_bytes);
+        read_stat.set_query_stats(query_stats.0);
+        let mut cpu_stats = pdpb::CpuStats::default();
+        cpu_stats.set_unified_read(cpu_usage.unified_read_cpu_usage);
+        cpu_stats.set_scheduler(cpu_usage.scheduler_cpu_usage);
+        read_stat.set_cpu_stats(cpu_stats);
+        report_peers.insert(*region_id, read_stat);
+    }
+    // Drain orphan CPU records for regions that are no longer tracked in
+    // `region_peers` to avoid stale accumulation after destroy or merge.
+    region_cpu_records_since_store_heartbeat.clear();
+    StoreHeartbeatPeerReport {
+        report_peers,
+        region_unified_read_cpu_time_ms_sum,
+        region_scheduler_cpu_time_ms_sum,
+    }
+}
+
 impl PdRunner {
     #[allow(unused)]
     const INTERVAL_DIVISOR: u32 = 2;
@@ -1007,6 +1236,7 @@ impl PdRunner {
         skip_storage_size_metrics_threshold: u64,
         enable_safe_point_v2: bool,
         health_controller: HealthController,
+        collector_reg_handle: CollectorRegHandle,
     ) -> PdRunner {
         // Initialize the `StoreStat` with the sepecified inpsecting threshold for CPU
         // usage, which is used to lower down the bias when updating `SlowScore`.
@@ -1022,7 +1252,7 @@ impl PdRunner {
             cfg.inspect_network_interval.0,
             WrappedScheduler(scheduler.clone()),
         );
-        if let Err(e) = stats_monitor.start() {
+        if let Err(e) = stats_monitor.start(collector_reg_handle) {
             error!("failed to start stats collector, error = {:?}", e);
         }
 
@@ -1048,7 +1278,8 @@ impl PdRunner {
             store_map: HashMap::default(),
             start_ts: UnixSecs::now(),
             scheduler,
-            region_cpu_records: HashMap::default(),
+            region_cpu_records_since_region_heartbeat: HashMap::default(),
+            region_cpu_records_since_store_heartbeat: HashMap::default(),
             concurrency_manager,
             remote,
             background_worker_remote,
@@ -1095,6 +1326,7 @@ impl PdRunner {
         remote: Remote<yatp::task::future::TaskCell>,
         kv: kvengine::Engine,
     ) {
+        let is_load_split = reason == SplitReason::Load;
         if split_keys.is_empty() {
             info!("empty split key, skip ask batch split";
                 "region" => tag);
@@ -1138,6 +1370,7 @@ impl PdRunner {
                             "region" => tag,
                             "err" => ?e,
                         );
+                        Self::record_load_split_failed(is_load_split);
                         return;
                     }
                     Ok(cfg) => {
@@ -1159,6 +1392,7 @@ impl PdRunner {
                                     "config" => ?cfg,
                                     "current_encryption_mode" => ?current_encryption_mode,
                                 );
+                                Self::record_load_split_failed(is_load_split);
                                 return;
                             }
                         };
@@ -1198,9 +1432,15 @@ impl PdRunner {
                 "legacy_keyspaces" => ?legacy_keyspaces,
                 "meta_keyspaces" => ?meta_keyspaces,
             );
+            Self::record_load_split_failed(is_load_split);
             return;
         }
 
+        let callback = if is_load_split {
+            Self::load_base_split_callback(callback)
+        } else {
+            callback
+        };
         let resp = pd_client.ask_batch_split(region.clone(), split_keys.len(), reason);
         let f = async move {
             match resp.await {
@@ -1220,6 +1460,7 @@ impl PdRunner {
                                 "failed to prepare/persist CMEK encryption metas";
                                 "err" => format_args!("{:#}", err),
                             );
+                            Self::record_load_split_failed(is_load_split);
                             return;
                         }
                     };
@@ -1248,7 +1489,9 @@ impl PdRunner {
                         };
                         header.set_flag_data(flag_data);
                     }
-                    router.send_command(req, TraceContext::default(), callback);
+                    if !router.send_command_checked(req, TraceContext::default(), callback) {
+                        Self::record_load_split_failed(is_load_split);
+                    }
                 }
                 Err(e) => {
                     warn!(
@@ -1256,10 +1499,28 @@ impl PdRunner {
                         "region" => tag,
                         "err" => ?e,
                     );
+                    Self::record_load_split_failed(is_load_split);
                 }
             }
         };
         remote.spawn(f);
+    }
+
+    fn record_load_split_failed(is_load_split: bool) {
+        if is_load_split {
+            LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+        }
+    }
+
+    fn load_base_split_callback(callback: Callback) -> Callback {
+        Callback::write(Box::new(move |resp| {
+            if resp.response.get_header().has_error() {
+                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+            } else {
+                LOAD_BASE_SPLIT_EVENT.split_success.inc();
+            }
+            callback.invoke_with_response_ext(resp.response, resp.key_errors);
+        }))
     }
 
     fn handle_heartbeat(
@@ -1579,33 +1840,63 @@ impl PdRunner {
         store_info: Option<StoreInfo>,
         _send_detailed_report: bool,
     ) {
-        let mut report_peers = HashMap::default();
-        for (region_id, region_peer) in &mut self.region_peers {
-            let read_bytes = region_peer.read_bytes - region_peer.last_store_report_read_bytes;
-            let read_keys = region_peer.read_keys - region_peer.last_store_report_read_keys;
-            let query_stats = region_peer
-                .query_stats
-                .sub_query_stats(&region_peer.last_store_report_query_stats);
-            region_peer.last_store_report_read_bytes = region_peer.read_bytes;
-            region_peer.last_store_report_read_keys = region_peer.read_keys;
-            region_peer
-                .last_store_report_query_stats
-                .fill_query_stats(&region_peer.query_stats);
-            if read_bytes < hotspot_byte_report_threshold()
-                && read_keys < hotspot_key_report_threshold()
-                && query_stats.get_read_query_num() < hotspot_query_num_report_threshold()
-            {
-                continue;
+        let now = UnixSecs::now();
+        // If `store_info` is None, the given store heartbeat is fake. Keep
+        // peer deltas and CPU records untouched so the next real heartbeat
+        // still reports a full interval.
+        if store_info.is_some() {
+            let report_start_ts =
+                report_interval_start(self.start_ts, self.store_stat.last_report_ts);
+            let interval_seconds = now
+                .into_inner()
+                .saturating_sub(report_start_ts.into_inner());
+            let StoreHeartbeatPeerReport {
+                report_peers,
+                region_unified_read_cpu_time_ms_sum,
+                region_scheduler_cpu_time_ms_sum,
+            } = collect_report_peers_for_store_heartbeat(
+                &mut self.region_peers,
+                &mut self.region_cpu_records_since_store_heartbeat,
+                interval_seconds,
+            );
+            if should_log_store_heartbeat_top_read_cpu() {
+                log_store_heartbeat_top_read_cpu(self.store_id, interval_seconds, &report_peers);
             }
-            let mut read_stat = pdpb::PeerStat::default();
-            read_stat.set_region_id(*region_id);
-            read_stat.set_read_keys(read_keys);
-            read_stat.set_read_bytes(read_bytes);
-            read_stat.set_query_stats(query_stats.0);
-            report_peers.insert(*region_id, read_stat);
-        }
 
-        stats = collect_report_read_peer_stats(HOTSPOT_REPORT_CAPACITY, report_peers, stats);
+            let (mut store_unified_read, mut store_scheduler) = (0_u64, 0_u64);
+            for record in &self.store_stat.store_cpu_usages {
+                let name = record.get_key();
+                if matches_thread_name_prefix(name, UNIFIED_READ_POOL_THREAD) {
+                    store_unified_read += record.get_value();
+                } else if matches_scheduler_thread_name(name) {
+                    store_scheduler += record.get_value();
+                }
+            }
+            crate::store::metrics::STORE_CPU_POOL_GAUGE_VEC
+                .unified_read
+                .store_level
+                .set(store_unified_read as i64);
+            crate::store::metrics::STORE_CPU_POOL_GAUGE_VEC
+                .unified_read
+                .region_sum
+                .set(
+                    cpu_usage_from_millis(region_unified_read_cpu_time_ms_sum, interval_seconds)
+                        as i64,
+                );
+            crate::store::metrics::STORE_CPU_POOL_GAUGE_VEC
+                .scheduler
+                .store_level
+                .set(store_scheduler as i64);
+            crate::store::metrics::STORE_CPU_POOL_GAUGE_VEC
+                .scheduler
+                .region_sum
+                .set(
+                    cpu_usage_from_millis(region_scheduler_cpu_time_ms_sum, interval_seconds)
+                        as i64,
+                );
+
+            stats = collect_report_read_peer_stats(HOTSPOT_REPORT_CAPACITY, report_peers, stats);
+        }
 
         let (capacity, used_size, available) = if store_info.is_some() {
             match collect_engine_size(store_info.as_ref()) {
@@ -1935,13 +2226,13 @@ impl PdRunner {
                             region_epoch: epoch,
                             split_keys: split_region.take_keys().into(),
                             callback: Callback::None,
-                            source: "pd".into(),
+                            source: SplitSource::Pd("heartbeat.use_key"),
                         }
                     } else {
                         CasualMessage::HalfSplitRegion {
                             region_epoch: epoch,
                             policy: split_region.get_policy(),
-                            source: "pd",
+                            source: SplitSource::Pd("heartbeat.half_split"),
                         }
                     };
                     router.send(region_id, PeerMsg::CasualMessage(msg));
@@ -2017,18 +2308,30 @@ impl PdRunner {
     fn handle_region_cpu_records(&mut self, records: Arc<RawRecords>) {
         // Send Region CPU info to AutoSplitController inside the stats_monitor.
         self.stats_monitor.maybe_send_cpu_stats(&records);
-        calculate_region_cpu_records(self.store_id, records, &mut self.region_cpu_records);
+        calculate_region_cpu_records(
+            self.store_id,
+            records.clone(),
+            &mut self.region_cpu_records_since_region_heartbeat,
+        );
+        calculate_region_cpu_records(
+            self.store_id,
+            records,
+            &mut self.region_cpu_records_since_store_heartbeat,
+        );
     }
 
     fn handle_destroy_peer(&mut self, region_id: u64, keyspace_id: Option<u32>) {
         self.region_map.remove(region_id);
         self.region_buckets.remove(&region_id);
-        match self.region_peers.remove(&region_id) {
-            None => {}
-            Some(_) => {
-                let tag = PeerTag::new(self.store_id, RegionIdVer::new(region_id, 0));
-                info!("remove peer statistic record in pd"; "region" => tag)
-            }
+        let removed = remove_peer_stat_from_maps(
+            region_id,
+            &mut self.region_peers,
+            &mut self.region_cpu_records_since_region_heartbeat,
+            &mut self.region_cpu_records_since_store_heartbeat,
+        );
+        if removed {
+            let tag = PeerTag::new(self.store_id, RegionIdVer::new(region_id, 0));
+            info!("remove peer statistic record in pd"; "region" => tag)
         }
         self.update_region_storage_size_metric(region_id, keyspace_id, None, None, None);
     }
@@ -2464,11 +2767,11 @@ impl Runnable for PdRunner {
                     written_keys_delta,
                     last_report_ts,
                     query_stats,
+                    cpu_usage,
+                    cpu_stats,
                 ) = {
-                    let peer_stat = self
-                        .region_peers
-                        .entry(hb_task.region.get_id())
-                        .or_default();
+                    let region_id = hb_task.region.get_id();
+                    let peer_stat = self.region_peers.entry(region_id).or_default();
                     // Initialize written keys/bytes last report fields on first heartbeat.
                     // This avoids reporting huge deltas on the first report.
                     if !peer_stat.has_first_region_heartbeat_reported {
@@ -2509,6 +2812,29 @@ impl Runnable for PdRunner {
                     if last_report_ts.is_zero() {
                         last_report_ts = self.start_ts;
                     }
+                    let (cpu_usage, cpu_stats) = {
+                        let cpu_record = self
+                            .region_cpu_records_since_region_heartbeat
+                            .remove(&region_id)
+                            .unwrap_or_default();
+                        let interval_seconds = unix_secs_now
+                            .into_inner()
+                            .saturating_sub(last_report_ts.into_inner());
+                        if interval_seconds > 0 {
+                            let total = cpu_usage_from_millis(
+                                cpu_record.cpu_time_ms as u64,
+                                interval_seconds,
+                            );
+                            let cpu_usage =
+                                calculate_region_cpu_usage(cpu_record, interval_seconds);
+                            let mut cpu_stats = pdpb::CpuStats::default();
+                            cpu_stats.set_unified_read(cpu_usage.unified_read_cpu_usage);
+                            cpu_stats.set_scheduler(cpu_usage.scheduler_cpu_usage);
+                            (total, cpu_stats)
+                        } else {
+                            (0, pdpb::CpuStats::default())
+                        }
+                    };
                     (
                         read_bytes_delta,
                         read_keys_delta,
@@ -2516,6 +2842,8 @@ impl Runnable for PdRunner {
                         written_keys_delta,
                         last_report_ts,
                         query_stats.0,
+                        cpu_usage,
+                        cpu_stats,
                     )
                 };
                 let skip_storage_size_metric =
@@ -2551,7 +2879,8 @@ impl Runnable for PdRunner {
                         approximate_columnar_size: hb_task.approximate_columnar_size,
                         approximate_columnar_kv_size: hb_task.approximate_columnar_kv_size,
                         last_report_ts,
-                        cpu_usage: 0,
+                        cpu_usage,
+                        cpu_stats,
                     },
                     hb_task.replication_status,
                     skip_storage_size_metric,
@@ -2622,7 +2951,7 @@ impl Runnable for PdRunner {
 fn calculate_region_cpu_records(
     store_id: u64,
     records: Arc<RawRecords>,
-    region_cpu_records: &mut HashMap<u64, u32>,
+    region_cpu_records: &mut HashMap<u64, RegionCpuRecord>,
 ) {
     for (tag, record) in &records.records {
         let record_store_id = tag.store_id;
@@ -2630,7 +2959,10 @@ fn calculate_region_cpu_records(
             continue;
         }
         // Reporting a region heartbeat later will clear the corresponding record.
-        *region_cpu_records.entry(tag.region_id).or_insert(0) += record.cpu_time;
+        region_cpu_records
+            .entry(tag.region_id)
+            .or_default()
+            .merge_raw_record(record);
     }
 }
 
@@ -2791,9 +3123,9 @@ fn send_admin_request(
     peer: metapb::Peer,
     request: AdminRequest,
     callback: Callback,
-) {
+) -> bool {
     let req = new_admin_command(region_id, epoch, peer, request);
-    router.send_command(req, TraceContext::default(), callback);
+    router.send_command_checked(req, TraceContext::default(), callback)
 }
 
 /// Sends a raft message to destroy the specified stale Peer
@@ -2817,7 +3149,7 @@ fn collect_report_read_peer_stats(
     mut report_read_stats: HashMap<u64, pdpb::PeerStat>,
     mut stats: pdpb::StoreStats,
 ) -> pdpb::StoreStats {
-    if report_read_stats.len() < capacity * 3 {
+    if report_read_stats.len() < capacity * HOTSPOT_REPORT_METRICS {
         for (_, read_stat) in report_read_stats {
             stats.peer_stats.push(read_stat);
         }
@@ -2826,6 +3158,8 @@ fn collect_report_read_peer_stats(
     let mut keys_topn_report = TopN::new(capacity);
     let mut bytes_topn_report = TopN::new(capacity);
     let mut stats_topn_report = TopN::new(capacity);
+    let mut cpu_topn_report = TopN::new(capacity);
+    let mut scheduler_cpu_topn_report = TopN::new(capacity);
     for read_stat in report_read_stats.values() {
         let mut cmp_stat = PeerCmpReadStat::default();
         cmp_stat.region_id = read_stat.region_id;
@@ -2838,6 +3172,11 @@ fn collect_report_read_peer_stats(
         let mut query_cmp_stat = cmp_stat.clone();
         query_cmp_stat.report_stat = get_read_query_num(read_stat.get_query_stats());
         stats_topn_report.push(query_cmp_stat);
+        let mut cpu_cmp_stat = cmp_stat.clone();
+        cpu_cmp_stat.report_stat = read_stat.get_cpu_stats().get_unified_read();
+        cpu_topn_report.push(cpu_cmp_stat);
+        cmp_stat.report_stat = read_stat.get_cpu_stats().get_scheduler();
+        scheduler_cpu_topn_report.push(cmp_stat);
     }
 
     for x in keys_topn_report {
@@ -2857,11 +3196,35 @@ fn collect_report_read_peer_stats(
             stats.peer_stats.push(report_stat);
         }
     }
+
+    for x in cpu_topn_report {
+        if let Some(report_stat) = report_read_stats.remove(&x.region_id) {
+            stats.peer_stats.push(report_stat);
+        }
+    }
+
+    for x in scheduler_cpu_topn_report {
+        if let Some(report_stat) = report_read_stats.remove(&x.region_id) {
+            stats.peer_stats.push(report_stat);
+        }
+    }
     stats
 }
 
 fn get_read_query_num(stat: &pdpb::QueryStats) -> u64 {
     stat.get_get() + stat.get_coprocessor() + stat.get_scan()
+}
+
+fn remove_peer_stat_from_maps(
+    region_id: u64,
+    region_peers: &mut HashMap<u64, PeerStat>,
+    region_cpu_records_since_region_heartbeat: &mut HashMap<u64, RegionCpuRecord>,
+    region_cpu_records_since_store_heartbeat: &mut HashMap<u64, RegionCpuRecord>,
+) -> bool {
+    let removed = region_peers.remove(&region_id).is_some();
+    region_cpu_records_since_region_heartbeat.remove(&region_id);
+    region_cpu_records_since_store_heartbeat.remove(&region_id);
+    removed
 }
 
 pub async fn prepare_and_persist_encryption_metas(
@@ -2987,10 +3350,308 @@ mod tests {
     use kvengine::dfs::Dfs;
     use pd_client::PdClient;
     use protobuf::Message;
+    use resource_metering::{RawRecord, TagInfos, ThreadPoolType};
     use security::SecurityConfig;
     use test_pd_client::PdWrapper;
 
     use super::*;
+
+    fn tag(store_id: u64, region_id: u64) -> Arc<TagInfos> {
+        Arc::new(TagInfos {
+            store_id,
+            region_id,
+            peer_id: region_id + 10,
+            key_ranges: vec![],
+            extra_attachment: Arc::default(),
+        })
+    }
+
+    #[test]
+    fn test_calculate_region_cpu_records_tracks_pool_breakdown() {
+        let mut record = RawRecord::default();
+        record.add_cpu_time(11, ThreadPoolType::UnifiedRead);
+        record.add_cpu_time(13, ThreadPoolType::Scheduler);
+        record.add_cpu_time(17, ThreadPoolType::Unknown);
+
+        let mut records = RawRecords::default();
+        records.records.insert(tag(1, 10), record);
+        records.records.insert(tag(2, 10), {
+            let mut record = RawRecord::default();
+            record.add_cpu_time(100, ThreadPoolType::UnifiedRead);
+            record
+        });
+
+        let mut region_cpu_records = HashMap::default();
+        calculate_region_cpu_records(1, Arc::new(records), &mut region_cpu_records);
+
+        let region_record = region_cpu_records.get(&10).unwrap();
+        assert_eq!(region_record.cpu_time_ms, 41);
+        assert_eq!(region_record.unified_read_cpu_time_ms, 11);
+        assert_eq!(region_record.scheduler_cpu_time_ms, 13);
+        assert!(!region_cpu_records.contains_key(&2));
+    }
+
+    #[test]
+    fn test_collect_report_peers_for_store_heartbeat_reports_unified_read_cpu_hotspot() {
+        let mut region_peers = HashMap::default();
+        region_peers.insert(10, PeerStat::default());
+        let mut region_cpu_records = HashMap::default();
+        region_cpu_records.insert(
+            10,
+            RegionCpuRecord {
+                cpu_time_ms: 10,
+                unified_read_cpu_time_ms: 10,
+                scheduler_cpu_time_ms: 5,
+            },
+        );
+
+        let report =
+            collect_report_peers_for_store_heartbeat(&mut region_peers, &mut region_cpu_records, 1);
+
+        assert!(region_cpu_records.is_empty());
+        assert_eq!(report.region_unified_read_cpu_time_ms_sum, 10);
+        assert_eq!(report.region_scheduler_cpu_time_ms_sum, 5);
+        let peer = report.report_peers.get(&10).unwrap();
+        assert_eq!(peer.get_cpu_stats().get_unified_read(), 1);
+        assert_eq!(peer.get_cpu_stats().get_scheduler(), 0);
+    }
+
+    #[test]
+    fn test_collect_report_peers_for_store_heartbeat_does_not_report_scheduler_only_hotspot() {
+        let mut region_peers = HashMap::default();
+        region_peers.insert(10, PeerStat::default());
+        let mut region_cpu_records = HashMap::default();
+        region_cpu_records.insert(
+            10,
+            RegionCpuRecord {
+                cpu_time_ms: 10,
+                unified_read_cpu_time_ms: 0,
+                scheduler_cpu_time_ms: 10,
+            },
+        );
+
+        let report =
+            collect_report_peers_for_store_heartbeat(&mut region_peers, &mut region_cpu_records, 1);
+
+        assert!(report.report_peers.is_empty());
+        assert!(region_cpu_records.is_empty());
+    }
+
+    #[test]
+    fn test_collect_report_peers_for_store_heartbeat_clears_orphan_cpu_records() {
+        let mut region_peers = HashMap::default();
+        region_peers.insert(10, PeerStat::default());
+        let mut region_cpu_records = HashMap::default();
+        region_cpu_records.insert(
+            10,
+            RegionCpuRecord {
+                cpu_time_ms: 10,
+                unified_read_cpu_time_ms: 10,
+                scheduler_cpu_time_ms: 5,
+            },
+        );
+        region_cpu_records.insert(
+            20,
+            RegionCpuRecord {
+                cpu_time_ms: 100,
+                unified_read_cpu_time_ms: 100,
+                scheduler_cpu_time_ms: 100,
+            },
+        );
+
+        let report =
+            collect_report_peers_for_store_heartbeat(&mut region_peers, &mut region_cpu_records, 1);
+
+        assert!(region_cpu_records.is_empty());
+        assert_eq!(report.region_unified_read_cpu_time_ms_sum, 10);
+        assert_eq!(report.region_scheduler_cpu_time_ms_sum, 5);
+    }
+
+    #[test]
+    fn test_collect_report_peers_for_store_heartbeat_ignores_untracked_cpu_for_hotspot() {
+        let mut region_peers = HashMap::default();
+        let mut region_cpu_records = HashMap::default();
+        region_cpu_records.insert(
+            10,
+            RegionCpuRecord {
+                cpu_time_ms: 100,
+                unified_read_cpu_time_ms: 100,
+                scheduler_cpu_time_ms: 100,
+            },
+        );
+
+        let report =
+            collect_report_peers_for_store_heartbeat(&mut region_peers, &mut region_cpu_records, 1);
+
+        assert!(region_cpu_records.is_empty());
+        assert!(report.report_peers.is_empty());
+        assert_eq!(report.region_unified_read_cpu_time_ms_sum, 0);
+        assert_eq!(report.region_scheduler_cpu_time_ms_sum, 0);
+    }
+
+    #[test]
+    fn test_collect_report_peers_for_store_heartbeat_zero_interval_drains_without_cpu() {
+        let mut region_peers = HashMap::default();
+        region_peers.insert(
+            10,
+            PeerStat {
+                read_bytes: hotspot_byte_report_threshold(),
+                ..Default::default()
+            },
+        );
+        let mut region_cpu_records = HashMap::default();
+        region_cpu_records.insert(
+            10,
+            RegionCpuRecord {
+                cpu_time_ms: 100,
+                unified_read_cpu_time_ms: 100,
+                scheduler_cpu_time_ms: 100,
+            },
+        );
+
+        let report =
+            collect_report_peers_for_store_heartbeat(&mut region_peers, &mut region_cpu_records, 0);
+
+        assert!(region_cpu_records.is_empty());
+        assert_eq!(report.region_unified_read_cpu_time_ms_sum, 0);
+        assert_eq!(report.region_scheduler_cpu_time_ms_sum, 0);
+        let peer = report.report_peers.get(&10).unwrap();
+        assert_eq!(peer.get_cpu_stats().get_unified_read(), 0);
+        assert_eq!(peer.get_cpu_stats().get_scheduler(), 0);
+    }
+
+    #[test]
+    fn test_collect_report_peers_for_store_heartbeat_accumulates_cpu_time_before_rounding() {
+        let mut region_peers = HashMap::default();
+        region_peers.insert(10, PeerStat::default());
+        region_peers.insert(20, PeerStat::default());
+        let mut region_cpu_records = HashMap::default();
+        for region_id in [10, 20] {
+            region_cpu_records.insert(
+                region_id,
+                RegionCpuRecord {
+                    cpu_time_ms: 5,
+                    unified_read_cpu_time_ms: 5,
+                    scheduler_cpu_time_ms: 5,
+                },
+            );
+        }
+
+        let report =
+            collect_report_peers_for_store_heartbeat(&mut region_peers, &mut region_cpu_records, 1);
+
+        assert!(report.report_peers.is_empty());
+        assert_eq!(report.region_unified_read_cpu_time_ms_sum, 10);
+        assert_eq!(report.region_scheduler_cpu_time_ms_sum, 10);
+        assert_eq!(
+            cpu_usage_from_millis(report.region_unified_read_cpu_time_ms_sum, 1),
+            1
+        );
+        assert_eq!(
+            cpu_usage_from_millis(report.region_scheduler_cpu_time_ms_sum, 1),
+            1
+        );
+    }
+
+    #[test]
+    fn test_calculate_region_cpu_usage_converts_pools_independently() {
+        let usage = calculate_region_cpu_usage(
+            RegionCpuRecord {
+                cpu_time_ms: 50,
+                unified_read_cpu_time_ms: 20,
+                scheduler_cpu_time_ms: 30,
+            },
+            1,
+        );
+
+        assert_eq!(usage.unified_read_cpu_usage, 2);
+        assert_eq!(usage.scheduler_cpu_usage, 3);
+    }
+
+    #[test]
+    fn test_should_report_hotspot_read_peer_with_cpu_threshold() {
+        assert!(!should_report_hotspot_read_peer(
+            0,
+            0,
+            &QueryStats::default(),
+            hotspot_cpu_usage_report_threshold() - 1,
+        ));
+        assert!(should_report_hotspot_read_peer(
+            0,
+            0,
+            &QueryStats::default(),
+            hotspot_cpu_usage_report_threshold(),
+        ));
+    }
+
+    #[test]
+    fn test_collect_report_read_peer_stats_keeps_cpu_topn() {
+        let mut report_read_stats = HashMap::default();
+        for region_id in 0..6 {
+            let mut peer_stat = pdpb::PeerStat::default();
+            peer_stat.set_region_id(region_id);
+            peer_stat.set_read_keys(10 - region_id);
+            peer_stat.set_read_bytes(10 - region_id);
+            let mut cpu_stats = pdpb::CpuStats::default();
+            if region_id == 5 {
+                cpu_stats.set_unified_read(100);
+            }
+            peer_stat.set_cpu_stats(cpu_stats);
+            report_read_stats.insert(region_id, peer_stat);
+        }
+
+        let stats =
+            collect_report_read_peer_stats(1, report_read_stats, pdpb::StoreStats::default());
+
+        assert_eq!(stats.get_peer_stats().len(), 2);
+        assert!(stats.get_peer_stats().iter().any(|stat| {
+            stat.get_region_id() == 5 && stat.get_cpu_stats().get_unified_read() == 100
+        }));
+    }
+
+    #[test]
+    fn test_report_interval_start_uses_runner_start_for_first_report() {
+        assert_eq!(
+            report_interval_start(UnixSecs::from(10), UnixSecs::zero()).into_inner(),
+            10
+        );
+        assert_eq!(
+            report_interval_start(UnixSecs::from(10), UnixSecs::from(20)).into_inner(),
+            20
+        );
+    }
+
+    #[test]
+    fn test_remove_peer_stat_from_maps_removes_cpu_records() {
+        let mut region_peers = HashMap::default();
+        region_peers.insert(10, PeerStat::default());
+        let mut region_heartbeat_cpu_records = HashMap::default();
+        region_heartbeat_cpu_records.insert(
+            10,
+            RegionCpuRecord {
+                cpu_time_ms: 1,
+                ..Default::default()
+            },
+        );
+        let mut store_heartbeat_cpu_records = HashMap::default();
+        store_heartbeat_cpu_records.insert(
+            10,
+            RegionCpuRecord {
+                cpu_time_ms: 2,
+                ..Default::default()
+            },
+        );
+
+        assert!(remove_peer_stat_from_maps(
+            10,
+            &mut region_peers,
+            &mut region_heartbeat_cpu_records,
+            &mut store_heartbeat_cpu_records,
+        ));
+        assert!(region_peers.is_empty());
+        assert!(region_heartbeat_cpu_records.is_empty());
+        assert!(store_heartbeat_cpu_records.is_empty());
+    }
 
     fn new_sample_cfg() -> KeyspaceEncryptionConfig {
         let mut encryption_context = std::collections::BTreeMap::new();

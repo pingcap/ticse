@@ -3,8 +3,6 @@
 
 mod storage_impl;
 
-use std::sync::Arc;
-
 use api_version::KvFormat;
 use async_trait::async_trait;
 use kvproto::{
@@ -26,7 +24,6 @@ pub use self::storage_impl::TikvStorage;
 use crate::{
     coprocessor::{Deadline, RequestHandler, Result, metrics::*, scan_limiter::ScanLimiterRef},
     storage::{Statistics, Store},
-    tikv_util::quota_limiter::QuotaLimiter,
 };
 
 pub struct DagHandlerBuilder<R, S>
@@ -43,8 +40,8 @@ where
     batch_row_limit: usize,
     is_cache_enabled: bool,
     paging_size: Option<u64>,
+    paging_size_bytes: Option<u64>,
     max_resp_size: u64,
-    quota_limiter: Arc<QuotaLimiter>,
     scan_limiter: Option<ScanLimiterRef>,
 }
 
@@ -62,8 +59,8 @@ where
         batch_row_limit: usize,
         is_cache_enabled: bool,
         paging_size: Option<u64>,
+        paging_size_bytes: Option<u64>,
         max_resp_size: u64,
-        quota_limiter: Arc<QuotaLimiter>,
     ) -> Self {
         DagHandlerBuilder {
             req,
@@ -75,8 +72,8 @@ where
             batch_row_limit,
             is_cache_enabled,
             paging_size,
+            paging_size_bytes,
             max_resp_size,
-            quota_limiter,
             scan_limiter: None,
         }
     }
@@ -107,8 +104,8 @@ where
             self.is_cache_enabled,
             self.batch_row_limit,
             self.paging_size,
+            self.paging_size_bytes,
             self.max_resp_size,
-            self.quota_limiter,
         )?
         .into_boxed())
     }
@@ -176,8 +173,8 @@ impl BatchDagHandler {
         is_cache_enabled: bool,
         streaming_batch_limit: usize,
         paging_size: Option<u64>,
+        paging_size_bytes: Option<u64>,
         max_resp_size: u64,
-        quota_limiter: Arc<QuotaLimiter>,
     ) -> Result<Self> {
         let snap = store.get_kvengine_snap();
         let extra_storage_accessor =
@@ -192,8 +189,8 @@ impl BatchDagHandler {
                 deadline,
                 streaming_batch_limit,
                 paging_size,
+                paging_size_bytes,
                 max_resp_size,
-                quota_limiter,
                 snap,
             )?,
             data_version,

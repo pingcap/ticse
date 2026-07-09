@@ -17,7 +17,7 @@ dashmap = { workspace = true }
 derive_more = { workspace = true }
 fxhash = { workspace = true }
 hmac = "0.10.1"
-kvenginepb = { workspace = true, default-features = false }
+kvenginepb = { workspace = true }
 kvproto = { workspace = true }
 lazy_static = { workspace = true }
 log = { workspace = true }
@@ -35,5 +35,6 @@ tencentcloud = { workspace = true }
 thiserror = { workspace = true }
 tikv_util = { workspace = true }
 tokio = { workspace = true }
+volcengine = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 zeroize = "1.8"

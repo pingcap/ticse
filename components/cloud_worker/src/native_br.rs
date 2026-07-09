@@ -1655,7 +1655,7 @@ pub mod v1x {
         time::Duration,
     };
 
-    use chrono::{DateTime, DurationRound, NaiveDateTime, Utc};
+    use chrono::{DateTime, DurationRound, NaiveDate, NaiveDateTime, Utc};
     use futures::{StreamExt, TryStreamExt, stream::FuturesUnordered};
     use http::{Method, StatusCode};
     use hyper::{Body, Request, Response};
@@ -1663,8 +1663,12 @@ pub mod v1x {
     use kvenginepb::PackedBackup;
     use kvproto::metapb::Store;
     use native_br::{
+        archive::get_latest_archive_date,
         backup::{self, BackupType, IncrementalBackupFile, backup_file_full_path},
-        common::{get_all_incremental_backups, send_request_to_store},
+        common::{
+            INCREMENTAL_BACKUP_FOLDER_FORMAT, get_all_incremental_backups, send_request_to_store,
+        },
+        error::Error as NativeBrError,
         packing::{
             CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep, PackConfig, PackContext,
             ReportCopyStepTrait, ReportPackBackupStepTrait, ReportUnpackStepTrait, UnpackRun,
@@ -2394,6 +2398,20 @@ pub mod v1x {
         s3_override: S3Override,
         #[serde(flatten)]
         query: GetBackupQuery,
+    }
+
+    #[derive(Deserialize)]
+    pub struct BackupStatusRequest {
+        start_date: Option<NaiveDate>,
+        #[serde(flatten)]
+        s3_override: S3Override,
+    }
+
+    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct BackupStatusResponse {
+        pub last_archived_date: Option<NaiveDate>,
+        pub first_auto_backup_time: Option<DateTime<Utc>>,
+        pub last_auto_backup_time: Option<DateTime<Utc>>,
     }
 
     #[derive(Deserialize)]
@@ -3332,6 +3350,15 @@ pub mod v1x {
                 }
                 _ => method_not_allowed(&ctx),
             },
+            [.., "backup", "status"] => match method {
+                Method::GET => {
+                    let res = handle_backup_status(ctx)
+                        .await
+                        .json_with_status(StatusCode::OK);
+                    (res, "x_get_backup_status")
+                }
+                _ => method_not_allowed(&ctx),
+            },
             [.., "exotic_backup"] => match method {
                 Method::GET => {
                     let res = handle_query_exotic_backup(ctx)
@@ -3534,6 +3561,92 @@ pub mod v1x {
             v1_compat_name: Some(backup.created_at().format(BACKUP_NAME_FORMAT).to_string()),
         };
         Ok(actual_backup)
+    }
+
+    fn earliest_backup_date() -> NaiveDate {
+        NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()
+    }
+
+    async fn get_first_auto_backup_time(
+        dfs: &dyn Dfs,
+        start_date: NaiveDate,
+    ) -> Result<Option<DateTime<Utc>>> {
+        let (backups, _) = get_all_incremental_backups(dfs, &start_date, None, 1).await?;
+        Ok(backups.first().map(|backup| backup.created_at().to_owned()))
+    }
+
+    async fn get_optional_latest_archive_date(
+        dfs: Arc<dyn Dfs>,
+        start_date: NaiveDate,
+    ) -> Result<Option<NaiveDate>> {
+        spawn_blocking(
+            move || match get_latest_archive_date(dfs.as_ref(), &start_date) {
+                Ok(date) => Ok(Some(date)),
+                Err(NativeBrError::ArchiveError(msg))
+                    if msg.starts_with("No archives have been found since that day") =>
+                {
+                    Ok(None)
+                }
+                Err(err) => Err(err.into()),
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn get_last_auto_backup_time(
+        dfs: &dyn Dfs,
+        start_date: NaiveDate,
+    ) -> Result<Option<DateTime<Utc>>> {
+        let mut start_key = format!("{}/", start_date.format(INCREMENTAL_BACKUP_FOLDER_FORMAT));
+        let mut last_backup = None;
+        loop {
+            let (files, more, next_start_after) =
+                dfs.list(&start_key, Some("backup/"), None).await?;
+            if let Some(backup) = files
+                .into_iter()
+                .rev()
+                .filter_map(|file| IncrementalBackupFile::try_from_full_path(&file.key))
+                .next()
+            {
+                last_backup = Some(backup);
+            }
+
+            if !more {
+                break;
+            }
+            start_key = next_start_after.ok_or_else(|| {
+                Error::Other(box_err!(
+                    "dfs list returned has_more without next_start_after"
+                ))
+            })?;
+        }
+        Ok(last_backup.map(|backup| backup.created_at().to_owned()))
+    }
+
+    async fn handle_backup_status(ctx: HttpRequestContext) -> HttpResult<BackupStatusResponse> {
+        let req: BackupStatusRequest = ctx.query_params()?;
+        let dfs = ctx.br.overridden_storage_local(&req.s3_override);
+        let start_date = req.start_date.unwrap_or_else(earliest_backup_date);
+
+        let first_auto_backup_time = get_first_auto_backup_time(dfs.as_ref(), start_date).await?;
+        let last_archived_date =
+            get_optional_latest_archive_date(Arc::clone(&*dfs), start_date).await?;
+        let scan_start_date = last_archived_date.max(
+            first_auto_backup_time
+                .as_ref()
+                .map(|time| time.date_naive()),
+        );
+        let last_auto_backup_time = match scan_start_date {
+            Some(start_date) => get_last_auto_backup_time(dfs.as_ref(), start_date).await?,
+            None => None,
+        };
+
+        Ok(BackupStatusResponse {
+            last_archived_date,
+            first_auto_backup_time,
+            last_auto_backup_time,
+        })
     }
 
     async fn handle_list_backup(ctx: HttpRequestContext) -> HttpResult<ListBackupResponse> {
@@ -4071,7 +4184,7 @@ pub mod v1x {
 pub mod test_utils {
     use std::sync::Arc;
 
-    use chrono::{DateTime, Utc};
+    use chrono::{DateTime, NaiveDate, Utc};
     use security::{HttpResult, RestfulClient, SecurityManager};
     use tikv_util::box_try;
 
@@ -4337,6 +4450,22 @@ pub mod test_utils {
             Ok(box_try!(
                 self.inner
                     .put(format!("api/v1/x/task/slow_backup/{id}"), &DummyRequest {})
+                    .await
+            ))
+        }
+
+        pub async fn get_backup_status(
+            &self,
+            start_date: Option<NaiveDate>,
+        ) -> HttpResult<super::v1x::BackupStatusResponse> {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            if let Some(start_date) = start_date {
+                ser.append_pair("start_date", &start_date.to_string());
+            }
+            let query = ser.finish();
+            Ok(box_try!(
+                self.inner
+                    .get(format!("api/v1/x/backup/status?{query}"))
                     .await
             ))
         }
