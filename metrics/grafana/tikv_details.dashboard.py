@@ -3046,7 +3046,26 @@ def UnifiedReadPool() -> RowPanel:
         'name=~"unified-read.*"',
         'keyspace_id=~"$keyspace_id"',
     ]
-    yatp_keyspace_by_labels = ["instance", "keyspace_id"]
+    yatp_keyspace_by_labels = ["keyspace_id"]
+
+    def keyspace_task_time_per_slice_expr(metric: str):
+        return expr_operator(
+            expr_operator(
+                expr_sum_rate(
+                    metric,
+                    label_selectors=yatp_keyspace_label_selectors,
+                    by_labels=yatp_keyspace_by_labels,
+                ),
+                "/",
+                expr_sum_rate(
+                    "tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count",
+                    label_selectors=yatp_keyspace_label_selectors,
+                    by_labels=yatp_keyspace_by_labels,
+                ),
+            ),
+            "*",
+            "1000",
+        )
 
     # Row 1: Wait/Schedule Duration + Running Tasks
     layout.row(
@@ -3178,7 +3197,7 @@ def UnifiedReadPool() -> RowPanel:
                             label_selectors=yatp_keyspace_label_selectors,
                             by_labels=yatp_keyspace_by_labels,
                         ),
-                        legend_format="cpu-{{ instance }}-KS{{ keyspace_id }}",
+                        legend_format="cpu-KSID-{{keyspace_id}}",
                     ),
                     target(
                         expr=expr_sum_rate(
@@ -3186,13 +3205,7 @@ def UnifiedReadPool() -> RowPanel:
                             label_selectors=yatp_keyspace_label_selectors,
                             by_labels=yatp_keyspace_by_labels,
                         ),
-                        legend_format="wall-{{ instance }}-KS{{ keyspace_id }}",
-                    ),
-                ],
-                series_overrides=[
-                    series_override(
-                        alias="/^wall-/",
-                        dashes=True,
+                        legend_format="wall-KSID-{{keyspace_id}}",
                     ),
                 ],
             ),
@@ -3206,6 +3219,7 @@ def UnifiedReadPool() -> RowPanel:
                 hide_p9999=True,
                 hide_count=True,
                 additional_groupby=False,
+                legend_label_prefix="KSID-",
             ),
         ]
     )
@@ -3221,6 +3235,7 @@ def UnifiedReadPool() -> RowPanel:
                 hide_p9999=True,
                 hide_count=True,
                 additional_groupby=False,
+                legend_label_prefix="KSID-",
             ),
             heatmap_panel(
                 title="Keyspace Fair Queue Task Slice Waits",
@@ -3232,8 +3247,27 @@ def UnifiedReadPool() -> RowPanel:
             ),
         ]
     )
-    layout.half_row(
+    layout.row(
         [
+            graph_panel(
+                title="Keyspace Avg Task CPU / Wall Time Per Slice",
+                description="Average CPU and wall time consumed by each popped YATP read-pool task slice for each keyspace.",
+                yaxes=yaxes(left_format=UNITS.MILLI_SECONDS),
+                targets=[
+                    target(
+                        expr=keyspace_task_time_per_slice_expr(
+                            "tikv_yatp_pool_keyspace_task_cpu_seconds_total"
+                        ),
+                        legend_format="cpu-KSID-{{keyspace_id}}",
+                    ),
+                    target(
+                        expr=keyspace_task_time_per_slice_expr(
+                            "tikv_yatp_pool_keyspace_task_wall_seconds_total"
+                        ),
+                        legend_format="wall-KSID-{{keyspace_id}}",
+                    ),
+                ],
+            ),
             graph_panel(
                 title="Active Fair Keyspace Groups",
                 description="Current number of keyspace groups in the YATP keyspace fair queue.",

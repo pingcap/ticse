@@ -554,11 +554,9 @@ where
 
     /// Decreases an entry's virtual time.
     ///
-    /// This is intended to correct an earlier precharge. The registry's
-    /// `max_vt` is not reduced, so future entries and lag clamping still use
-    /// the highest virtual time observed before this correction. The corrected
-    /// entry is not allowed to fall below `max_vt - max_vt_lag`. Returns
-    /// `false` if `key` is not registered.
+    /// This is intended to correct an earlier precharge. The entry may move
+    /// backward, but the registry's `max_vt` is not reduced. Returns `false` if
+    /// `key` is not registered.
     pub fn decrease_entry_vt(&self, key: K, dec: u64) -> bool {
         let guard = self.entries.read().unwrap();
         match guard.get(&key) {
@@ -646,6 +644,11 @@ where
         loop {
             let old_vt = entry.virtual_time.load(Ordering::Acquire);
             let max_vt = self.max_vt.load(Ordering::Acquire);
+            // Correction is bounded by the same lag window as normal fair
+            // selection. Concurrent precharges may temporarily advance `max_vt`
+            // by about `inflight_precharges * precharge`; callers should keep
+            // each precharge much smaller than `max_vt_lag` because correction
+            // can lower this entry but does not roll back the global watermark.
             let min_vt = max_vt.saturating_sub(self.max_vt_lag);
             let new_vt = old_vt.saturating_sub(dec).max(min_vt);
             if entry
