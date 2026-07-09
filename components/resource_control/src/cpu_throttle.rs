@@ -216,8 +216,22 @@ fn atomic_saturating_sub(value: &AtomicU64, delta_us: u64) -> u64 {
     }
 }
 
+fn atomic_saturating_add(value: &AtomicU64, delta_us: u64) -> u64 {
+    loop {
+        let current = value.load(Ordering::Acquire);
+        let new_value = current.saturating_add(delta_us);
+        if value
+            .compare_exchange(current, new_value, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            return new_value;
+        }
+    }
+}
+
 const ADAPTIVE_ESTIMATE_ALPHA: f64 = 0.2;
 const ADAPTIVE_ESTIMATE_LOG_INTERVAL_MS: u64 = 5000;
+const ADAPTIVE_DISPATCH_ESTIMATE_ROTATING_WINDOW: u64 = u64::MAX;
 
 #[derive(Debug, Clone, Copy)]
 struct AdaptiveEstimateEntry {
@@ -329,6 +343,126 @@ struct AdaptiveDispatchEstimateKey {
     task_type: u8,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct AdaptiveDispatchEstimateLog {
+    window_id: u64,
+    avg_cpu_us: u64,
+    old_estimate_us: u64,
+    new_estimate_us: u64,
+}
+
+#[derive(Debug)]
+struct AdaptiveDispatchEstimateEntry {
+    estimate_us: AtomicU64,
+    window_id: AtomicU64,
+    sum_us: AtomicU64,
+    count: AtomicU64,
+    last_log_ms: AtomicU64,
+    active_observers: AtomicU64,
+}
+
+impl AdaptiveDispatchEstimateEntry {
+    fn new(estimate_us: u64, window_id: u64) -> Self {
+        AdaptiveDispatchEstimateEntry {
+            estimate_us: AtomicU64::new(estimate_us.max(1)),
+            window_id: AtomicU64::new(window_id),
+            sum_us: AtomicU64::new(0),
+            count: AtomicU64::new(0),
+            last_log_ms: AtomicU64::new(0),
+            active_observers: AtomicU64::new(0),
+        }
+    }
+
+    fn estimate_us(&self) -> u64 {
+        self.estimate_us.load(Ordering::Acquire).max(1)
+    }
+
+    fn record_in_current_window(&self, actual_cpu_us: u64) {
+        loop {
+            let window_id = self.window_id.load(Ordering::Acquire);
+            if window_id == ADAPTIVE_DISPATCH_ESTIMATE_ROTATING_WINDOW {
+                std::hint::spin_loop();
+                continue;
+            }
+
+            self.active_observers.fetch_add(1, Ordering::AcqRel);
+            if self.window_id.load(Ordering::Acquire) == window_id {
+                atomic_saturating_add(&self.sum_us, actual_cpu_us);
+                atomic_saturating_add(&self.count, 1);
+                self.active_observers.fetch_sub(1, Ordering::AcqRel);
+                return;
+            }
+            self.active_observers.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn observe(
+        &self,
+        window_id: u64,
+        actual_cpu_us: u64,
+        alpha: f64,
+        elapsed_ms: u64,
+    ) -> Option<AdaptiveDispatchEstimateLog> {
+        loop {
+            let current_window = self.window_id.load(Ordering::Acquire);
+            if current_window == ADAPTIVE_DISPATCH_ESTIMATE_ROTATING_WINDOW {
+                std::hint::spin_loop();
+                continue;
+            }
+            if current_window >= window_id {
+                self.record_in_current_window(actual_cpu_us);
+                return None;
+            }
+
+            if self
+                .window_id
+                .compare_exchange(
+                    current_window,
+                    ADAPTIVE_DISPATCH_ESTIMATE_ROTATING_WINDOW,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                continue;
+            }
+
+            while self.active_observers.load(Ordering::Acquire) != 0 {
+                std::hint::spin_loop();
+            }
+
+            let sum_us = self.sum_us.swap(0, Ordering::AcqRel);
+            let count = self.count.swap(0, Ordering::AcqRel);
+            let log_update = if let Some(avg) = sum_us.checked_div(count) {
+                let old_estimate_us = self.estimate_us();
+                let new_estimate_us =
+                    (old_estimate_us as f64 * (1.0 - alpha) + avg as f64 * alpha) as u64;
+                let new_estimate_us = new_estimate_us.max(1);
+                self.estimate_us.store(new_estimate_us, Ordering::Release);
+
+                let last_log_ms = self.last_log_ms.load(Ordering::Acquire);
+                if elapsed_ms.saturating_sub(last_log_ms) >= ADAPTIVE_ESTIMATE_LOG_INTERVAL_MS {
+                    self.last_log_ms.store(elapsed_ms, Ordering::Release);
+                    Some(AdaptiveDispatchEstimateLog {
+                        window_id: current_window,
+                        avg_cpu_us: avg,
+                        old_estimate_us,
+                        new_estimate_us,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            self.window_id.store(window_id, Ordering::Release);
+            self.record_in_current_window(actual_cpu_us);
+            return log_update;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct AdaptiveDispatchEstimator {
     alpha: f64,
@@ -336,9 +470,10 @@ pub(crate) struct AdaptiveDispatchEstimator {
     interval_ms: u64,
     start_instant: Instant,
     keyspace_defaults: std::collections::HashMap<u32, u64>,
-    // TODO(#5480): replace the DashMap entry write-lock on every dispatch
-    // settle with an atomic estimator before production enablement.
-    estimates: DashMap<AdaptiveDispatchEstimateKey, AdaptiveEstimateEntry>,
+    // Same-window dispatch settles use atomic counters after a DashMap read
+    // lookup. TODO(#5480): consider worker-TLS aggregation plus tick flush if
+    // these atomics are still hot before production enablement.
+    estimates: DashMap<AdaptiveDispatchEstimateKey, AdaptiveDispatchEstimateEntry>,
 }
 
 impl AdaptiveDispatchEstimator {
@@ -372,7 +507,7 @@ impl AdaptiveDispatchEstimator {
         };
         self.estimates
             .get(&key)
-            .map(|v| v.value().estimate_us)
+            .map(|v| v.value().estimate_us())
             .unwrap_or_else(|| self.default_for_keyspace(keyspace_id))
     }
 
@@ -385,50 +520,33 @@ impl AdaptiveDispatchEstimator {
         if actual_cpu_us == 0 {
             return;
         }
-        let mut log_update = None;
         let window_id = self.current_window_id();
+        let elapsed_ms = self.start_instant.elapsed().as_millis() as u64;
         let key = AdaptiveDispatchEstimateKey {
             keyspace_id,
             task_type,
         };
-        let default_estimate_us = self.default_for_keyspace(keyspace_id);
-        let mut entry = self.estimates.entry(key).or_insert(AdaptiveEstimateEntry {
-            estimate_us: default_estimate_us,
-            window_id,
-            sum_us: 0,
-            count: 0,
-            last_log_ms: 0,
-        });
-        if entry.window_id != window_id {
-            if let Some(avg) = entry.sum_us.checked_div(entry.count) {
-                let old_est = entry.estimate_us;
-                let new_est = (entry.estimate_us as f64 * (1.0 - self.alpha)
-                    + avg as f64 * self.alpha) as u64;
-                entry.estimate_us = new_est.max(1);
-                let elapsed_ms = self.start_instant.elapsed().as_millis() as u64;
-                if elapsed_ms.saturating_sub(entry.last_log_ms) >= ADAPTIVE_ESTIMATE_LOG_INTERVAL_MS
-                {
-                    entry.last_log_ms = elapsed_ms;
-                    log_update = Some((entry.window_id, avg, old_est, entry.estimate_us));
-                }
-            }
-            entry.window_id = window_id;
-            entry.sum_us = 0;
-            entry.count = 0;
-        }
-        entry.sum_us = entry.sum_us.saturating_add(actual_cpu_us);
-        entry.count = entry.count.saturating_add(1);
-        drop(entry);
+        let log_update = if let Some(entry) = self.estimates.get(&key) {
+            entry
+                .value()
+                .observe(window_id, actual_cpu_us, self.alpha, elapsed_ms)
+        } else {
+            let default_estimate_us = self.default_for_keyspace(keyspace_id);
+            let entry = self.estimates.entry(key).or_insert_with(|| {
+                AdaptiveDispatchEstimateEntry::new(default_estimate_us, window_id)
+            });
+            entry.observe(window_id, actual_cpu_us, self.alpha, elapsed_ms)
+        };
 
-        if let Some((log_window_id, avg, old_est, new_est)) = log_update {
+        if let Some(log_update) = log_update {
             info!(
                 "[CPU throttle] Adaptive poll estimate updated";
                 "keyspace_id" => keyspace_id,
                 "task_type" => task_type,
-                "window_id" => log_window_id,
-                "avg_cpu_us" => avg,
-                "old_estimate_us" => old_est,
-                "new_estimate_us" => new_est,
+                "window_id" => log_update.window_id,
+                "avg_cpu_us" => log_update.avg_cpu_us,
+                "old_estimate_us" => log_update.old_estimate_us,
+                "new_estimate_us" => log_update.new_estimate_us,
             );
         }
     }
@@ -3940,6 +4058,31 @@ mod tests {
 
         assert!(manager.get_estimated_fair_global_cpu_per_dispatch_us(1, 1) > 100);
         assert_eq!(manager.get_estimated_cpu_per_request_us(1), 100);
+    }
+
+    #[test]
+    fn test_fair_global_cpu_dispatch_estimator_concurrent_observe() {
+        let estimator = Arc::new(AdaptiveDispatchEstimator::new(
+            100,
+            1,
+            std::collections::HashMap::new(),
+        ));
+
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                let estimator = estimator.clone();
+                scope.spawn(move || {
+                    for _ in 0..100 {
+                        estimator.observe(1, 1, 1_000);
+                    }
+                });
+            }
+        });
+
+        thread::sleep(Duration::from_millis(2));
+        estimator.observe(1, 1, 1_000);
+
+        assert!(estimator.get(1, 1) > 100);
     }
 
     #[test]
