@@ -31,6 +31,14 @@ PD_PID=""
 TIKV_PID=""
 TIDB_KEYSPACE1_PID=""
 TIDB_KEYSPACE2_PID=""
+PD_DATA_DIR=""
+TIKV_DATA_DIR=""
+TIDB_KEYSPACE1_TEMP_DIR=""
+TIDB_KEYSPACE2_TEMP_DIR=""
+PD_LOG_FILE=""
+TIKV_LOG_FILE=""
+TIDB_KEYSPACE1_LOG_FILE=""
+TIDB_KEYSPACE2_LOG_FILE=""
 
 die() {
     echo "Error: $*" >&2
@@ -83,6 +91,9 @@ require_cloud_storage_engine() {
 
 check_port() {
     local port="$1"
+
+    [[ "${port}" =~ ^[0-9]+$ ]] || die "port must be numeric: ${port}"
+    ((port >= 1 && port <= 65535)) || die "port out of range: ${port}"
 
     if (echo >/dev/tcp/127.0.0.1/"${port}") >/dev/null 2>&1; then
         die "127.0.0.1:${port} is already in use"
@@ -159,25 +170,44 @@ write_cluster_env() {
     local env_file="${OUTPUT_DIR}/cluster.env"
     local tmp_file="${env_file}.tmp"
 
-    cat >"${tmp_file}" <<EOF
-DATA_DIR=${DATA_DIR}
-PD_CLIENT_PORT=${PD_CLIENT_PORT}
-PD_PEER_PORT=${PD_PEER_PORT}
-PD_ADDR=127.0.0.1:${PD_CLIENT_PORT}
-PD_URL=http://127.0.0.1:${PD_CLIENT_PORT}
-TIKV_PORT=${TIKV_PORT}
-TIKV_STATUS_PORT=${TIKV_STATUS_PORT}
-TIKV_METRICS_URL=http://127.0.0.1:${TIKV_STATUS_PORT}/metrics
-TIDB_KEYSPACE1_PORT=${TIDB_KEYSPACE1_PORT}
-TIDB_KEYSPACE1_STATUS_PORT=${TIDB_KEYSPACE1_STATUS_PORT}
-TIDB_KEYSPACE2_PORT=${TIDB_KEYSPACE2_PORT}
-TIDB_KEYSPACE2_STATUS_PORT=${TIDB_KEYSPACE2_STATUS_PORT}
-PD_PID=${PD_PID}
-TIKV_PID=${TIKV_PID}
-TIDB_KEYSPACE1_PID=${TIDB_KEYSPACE1_PID}
-TIDB_KEYSPACE2_PID=${TIDB_KEYSPACE2_PID}
-EOF
+    : >"${tmp_file}"
+    write_env_var "${tmp_file}" DATA_DIR "${DATA_DIR}"
+    write_env_var "${tmp_file}" PD_CLIENT_PORT "${PD_CLIENT_PORT}"
+    write_env_var "${tmp_file}" PD_PEER_PORT "${PD_PEER_PORT}"
+    write_env_var "${tmp_file}" PD_ADDR "127.0.0.1:${PD_CLIENT_PORT}"
+    write_env_var "${tmp_file}" PD_URL "http://127.0.0.1:${PD_CLIENT_PORT}"
+    write_env_var "${tmp_file}" TIKV_PORT "${TIKV_PORT}"
+    write_env_var "${tmp_file}" TIKV_STATUS_PORT "${TIKV_STATUS_PORT}"
+    write_env_var "${tmp_file}" TIKV_METRICS_URL "http://127.0.0.1:${TIKV_STATUS_PORT}/metrics"
+    write_env_var "${tmp_file}" TIDB_KEYSPACE1_PORT "${TIDB_KEYSPACE1_PORT}"
+    write_env_var "${tmp_file}" TIDB_KEYSPACE1_STATUS_PORT "${TIDB_KEYSPACE1_STATUS_PORT}"
+    write_env_var "${tmp_file}" TIDB_KEYSPACE2_PORT "${TIDB_KEYSPACE2_PORT}"
+    write_env_var "${tmp_file}" TIDB_KEYSPACE2_STATUS_PORT "${TIDB_KEYSPACE2_STATUS_PORT}"
+    write_env_var "${tmp_file}" TIDB_BIN "${TIDB_BIN}"
+    write_env_var "${tmp_file}" PD_BIN "${PD_BIN}"
+    write_env_var "${tmp_file}" TIKV_BIN "${TIKV_BIN}"
+    write_env_var "${tmp_file}" PD_DATA_DIR "${PD_DATA_DIR}"
+    write_env_var "${tmp_file}" TIKV_DATA_DIR "${TIKV_DATA_DIR}"
+    write_env_var "${tmp_file}" TIDB_KEYSPACE1_TEMP_DIR "${TIDB_KEYSPACE1_TEMP_DIR}"
+    write_env_var "${tmp_file}" TIDB_KEYSPACE2_TEMP_DIR "${TIDB_KEYSPACE2_TEMP_DIR}"
+    write_env_var "${tmp_file}" PD_LOG_FILE "${PD_LOG_FILE}"
+    write_env_var "${tmp_file}" TIKV_LOG_FILE "${TIKV_LOG_FILE}"
+    write_env_var "${tmp_file}" TIDB_KEYSPACE1_LOG_FILE "${TIDB_KEYSPACE1_LOG_FILE}"
+    write_env_var "${tmp_file}" TIDB_KEYSPACE2_LOG_FILE "${TIDB_KEYSPACE2_LOG_FILE}"
+    write_env_var "${tmp_file}" PD_PID "${PD_PID}"
+    write_env_var "${tmp_file}" TIKV_PID "${TIKV_PID}"
+    write_env_var "${tmp_file}" TIDB_KEYSPACE1_PID "${TIDB_KEYSPACE1_PID}"
+    write_env_var "${tmp_file}" TIDB_KEYSPACE2_PID "${TIDB_KEYSPACE2_PID}"
     mv "${tmp_file}" "${env_file}"
+}
+
+write_env_var() {
+    local file="$1"
+    local name="$2"
+    local value="$3"
+
+    printf '%s=' "${name}" >>"${file}"
+    printf '%q\n' "${value}" >>"${file}"
 }
 
 main() {
@@ -215,6 +245,15 @@ main() {
         "${DATA_DIR}/config" \
         "${OUTPUT_DIR}"
 
+    PD_DATA_DIR="${DATA_DIR}/pd/data"
+    TIKV_DATA_DIR="${DATA_DIR}/tikv/data"
+    TIDB_KEYSPACE1_TEMP_DIR="${DATA_DIR}/tidb/keyspace1/tmp"
+    TIDB_KEYSPACE2_TEMP_DIR="${DATA_DIR}/tidb/keyspace2/tmp"
+    PD_LOG_FILE="${DATA_DIR}/logs/pd.log"
+    TIKV_LOG_FILE="${DATA_DIR}/logs/tikv.log"
+    TIDB_KEYSPACE1_LOG_FILE="${DATA_DIR}/logs/tidb-keyspace1.log"
+    TIDB_KEYSPACE2_LOG_FILE="${DATA_DIR}/logs/tidb-keyspace2.log"
+
     cp "${SCRIPT_DIR}/config/pd.toml" "${DATA_DIR}/config/pd.toml"
     render_tikv_config
 
@@ -223,26 +262,26 @@ main() {
     "${PD_BIN}" \
         --name=pd \
         --config="${DATA_DIR}/config/pd.toml" \
-        --data-dir="${DATA_DIR}/pd/data" \
+        --data-dir="${PD_DATA_DIR}" \
         --client-urls="http://127.0.0.1:${PD_CLIENT_PORT}" \
         --advertise-client-urls="http://127.0.0.1:${PD_CLIENT_PORT}" \
         --peer-urls="http://127.0.0.1:${PD_PEER_PORT}" \
         --advertise-peer-urls="http://127.0.0.1:${PD_PEER_PORT}" \
         --initial-cluster="pd=http://127.0.0.1:${PD_PEER_PORT}" \
         --force-new-cluster \
-        --log-file="${DATA_DIR}/logs/pd.log" &
+        --log-file="${PD_LOG_FILE}" &
     PD_PID="$!"
     pids+=("${PD_PID}")
     wait_port "PD" "${PD_CLIENT_PORT}"
 
     "${TIKV_BIN}" \
         --config="${DATA_DIR}/config/tikv.toml" \
-        --data-dir="${DATA_DIR}/tikv/data" \
+        --data-dir="${TIKV_DATA_DIR}" \
         --addr="127.0.0.1:${TIKV_PORT}" \
         --advertise-addr="127.0.0.1:${TIKV_PORT}" \
         --status-addr="127.0.0.1:${TIKV_STATUS_PORT}" \
         --pd-endpoints="127.0.0.1:${PD_CLIENT_PORT}" \
-        --log-file="${DATA_DIR}/logs/tikv.log" &
+        --log-file="${TIKV_LOG_FILE}" &
     TIKV_PID="$!"
     pids+=("${TIKV_PID}")
     wait_port "TiKV status" "${TIKV_STATUS_PORT}"
@@ -255,8 +294,8 @@ main() {
         --status="${TIDB_KEYSPACE1_STATUS_PORT}" \
         --keyspace-name=keyspace1 \
         --tidb-service-scope=dxf_service \
-        --temp-dir="${DATA_DIR}/tidb/keyspace1/tmp" \
-        --log-file="${DATA_DIR}/logs/tidb-keyspace1.log" &
+        --temp-dir="${TIDB_KEYSPACE1_TEMP_DIR}" \
+        --log-file="${TIDB_KEYSPACE1_LOG_FILE}" &
     TIDB_KEYSPACE1_PID="$!"
     pids+=("${TIDB_KEYSPACE1_PID}")
     wait_port "TiDB keyspace1" "${TIDB_KEYSPACE1_PORT}"
@@ -269,8 +308,8 @@ main() {
         --status="${TIDB_KEYSPACE2_STATUS_PORT}" \
         --keyspace-name=keyspace2 \
         --tidb-service-scope=dxf_service \
-        --temp-dir="${DATA_DIR}/tidb/keyspace2/tmp" \
-        --log-file="${DATA_DIR}/logs/tidb-keyspace2.log" &
+        --temp-dir="${TIDB_KEYSPACE2_TEMP_DIR}" \
+        --log-file="${TIDB_KEYSPACE2_LOG_FILE}" &
     TIDB_KEYSPACE2_PID="$!"
     pids+=("${TIDB_KEYSPACE2_PID}")
     wait_port "TiDB keyspace2" "${TIDB_KEYSPACE2_PORT}"
