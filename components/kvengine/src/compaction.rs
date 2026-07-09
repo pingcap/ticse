@@ -6798,22 +6798,6 @@ async fn columnar_major_compact(
     id_allocator: &mut LocalIdAllocator,
 ) -> Result<pb::ColumnarCompaction> {
     let mut stats = CompactionFileStats::default();
-    let result = columnar_major_compact_impl(ctx, major_compaction, id_allocator, &mut stats).await;
-    match result {
-        Ok(ret) => {
-            stats.observe(COMPACTION_TYPE_COLUMNAR_MAJOR);
-            Ok(ret)
-        }
-        Err(e) => Err(e),
-    }
-}
-
-async fn columnar_major_compact_impl(
-    ctx: &CompactionCtx,
-    major_compaction: &ColumnarMajorCompaction,
-    id_allocator: &mut LocalIdAllocator,
-    stats: &mut CompactionFileStats,
-) -> Result<pb::ColumnarCompaction> {
     let mut ret = pb::ColumnarCompaction::new();
     ret.set_snap_version(major_compaction.snap_version.into_inner());
     ret.set_target_level(major_compaction.target_level);
@@ -6858,7 +6842,7 @@ async fn columnar_major_compact_impl(
             major_compaction,
             id_allocator,
             schema_file.clone(),
-            stats,
+            &mut stats,
         )
         .await?
     } else {
@@ -6871,7 +6855,7 @@ async fn columnar_major_compact_impl(
                 major_compaction,
                 id_allocator,
                 schema_file,
-                stats,
+                &mut stats,
             )
             .await?
         } else {
@@ -6889,6 +6873,7 @@ async fn columnar_major_compact_impl(
         "{} columnar_major_compaction, tbl_changes: {:?}",
         tag, columnar_changes
     );
+    stats.observe(COMPACTION_TYPE_COLUMNAR_MAJOR);
     Ok(ret)
 }
 
