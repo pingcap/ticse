@@ -239,7 +239,9 @@ state 仍按完整整数精确比较。
    - 检查 TiDB、PD、TiKV binary 可执行。
    - 校验 TiDB 和 PD 是 Next Generation binary。
    - 校验 TiKV 是 Cloud Storage Engine binary。
-   - 启动 PD、TiKV、TiDB for `keyspace1`、TiDB for `keyspace2`。
+   - 启动 PD 和 TiKV。
+   - 临时启动 TiDB for `SYSTEM` bootstrap，等待 SQL ready 后停止它。
+   - 启动 TiDB for `keyspace1` 和 TiDB for `keyspace2`。
    - 等待 PD API、TiKV `/metrics`，以及两个 TiDB SQL 端口可用。
 
 2. 确认 keyspace。
