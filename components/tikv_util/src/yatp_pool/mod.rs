@@ -9,7 +9,7 @@ use std::{
     collections::HashMap,
     mem::size_of,
     sync::{
-        Arc, Weak,
+        Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -338,16 +338,16 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
 
     pub fn build_keyspace_fair_pool(
         &mut self,
-    ) -> (ThreadPool<TaskCell>, Arc<dyn FairnessRecorder<u32>>) {
+    ) -> (ThreadPool<TaskCell>, Arc<YatpKeyspaceFairQueue>) {
         let (builder, read_pool_runner) = self.create_builder();
         let name = self.name_prefix.as_deref().unwrap_or("yatp_pool");
         let queue = Arc::new(YatpKeyspaceFairQueue::new(self.keyspace_metrics.clone()));
-        let recorder = queue.get_fairness_recorder();
+        let keyspace_fair_queue = queue.clone();
         let custom_builder = CustomBuilder::new(CustomConfig::default().name(Some(name)), queue);
         let runner_builder = custom_builder.runner_builder(CloneRunnerBuilder(read_pool_runner));
         (
             builder.build_with_queue_and_runner(QueueType::Custom(custom_builder), runner_builder),
-            recorder,
+            keyspace_fair_queue,
         )
     }
 
@@ -485,10 +485,10 @@ impl GroupInnerQueue<KeyspaceFairTaskCell> for MultiLevelInnerQueue {
             if let Some(task_cell) = self.levels[level % multilevel::LEVEL_NUM].pop() {
                 self.len.fetch_sub(1, Ordering::AcqRel);
                 let mut task_cell = task_cell;
-                let popped_before_current = self
-                    .fair_queue_popped_task_count
-                    .fetch_add(1, Ordering::Relaxed);
                 if let Some(metrics) = self.metrics.as_ref() {
+                    let popped_before_current = self
+                        .fair_queue_popped_task_count
+                        .fetch_add(1, Ordering::Relaxed);
                     metrics.observe_fair_queue_popped_task_slice(
                         &mut task_cell,
                         popped_before_current,
@@ -700,7 +700,6 @@ impl KeyspaceInnerMetrics {
 pub struct KeyspaceInnerMetricsHandle {
     last_active_seconds: AtomicU64,
     metrics: KeyspaceInnerMetrics,
-    parent: Weak<KeyspaceMetrics>,
 }
 
 impl KeyspaceInnerMetricsHandle {
@@ -709,7 +708,6 @@ impl KeyspaceInnerMetricsHandle {
         Self {
             last_active_seconds: AtomicU64::new(now_coarse_secs()),
             metrics,
-            parent: Arc::downgrade(&parent),
         }
     }
 
@@ -768,13 +766,6 @@ impl KeyspaceInnerMetricsHandle {
     }
 
     #[inline]
-    pub fn clear_inactive_keyspace_metrics_if_needed(&self) -> usize {
-        self.parent.upgrade().map_or(0, |parent| {
-            parent.clear_inactive_keyspace_metrics_if_needed()
-        })
-    }
-
-    #[inline]
     fn renew_active(&self) {
         self.last_active_seconds
             .store(now_coarse_secs(), Ordering::Relaxed);
@@ -810,18 +801,17 @@ fn now_coarse_secs() -> u64 {
 ///
 /// Virtual time is accounted in microseconds. This queue does not charge
 /// virtual time by itself. Instead,
-/// [`YatpPoolBuilder::build_keyspace_fair_pool`] returns a [`FairnessRecorder`]
-/// to the read pool, and `ObserveReadPoolTaskFuture` charges configured
-/// precharge plus measured CPU time or wall time in microseconds.
+/// [`YatpKeyspaceFairQueue::get_fairness_recorder`] returns a
+/// [`FairnessRecorder`] to the read pool, and `ObserveReadPoolTaskFuture`
+/// charges configured precharge plus measured CPU time or wall time in
+/// microseconds.
 /// `KEYSPACE_FAIR_MAX_VT_LAG` is therefore a microsecond lag window.
 ///
-/// The queue owns the lifecycle of per-keyspace queues. Periodic maintenance is
-/// triggered opportunistically from `push`. It refreshes group-count metrics
-/// and removes empty keyspaces that have been inactive for
-/// `MAX_KEYSPACE_INACTIVE_SECS`, with inactive cleanup additionally throttled
-/// by `KEYSPACE_FAIR_INACTIVE_CLEANUP_INTERVAL` so the hot path usually
-/// performs only a relaxed timestamp read.
-struct YatpKeyspaceFairQueue {
+/// The queue owns the lifecycle of per-keyspace queues. Periodic maintenance
+/// refreshes group-count metrics and removes empty keyspaces that have been
+/// inactive for `MAX_KEYSPACE_INACTIVE_SECS`, with inactive cleanup
+/// additionally throttled by `KEYSPACE_FAIR_INACTIVE_CLEANUP_INTERVAL`.
+pub struct YatpKeyspaceFairQueue {
     /// Per-keyspace fair queue. Virtual time is measured in microseconds.
     inner: Arc<MultiGroupFairQueue<u32, KeyspaceFairTaskCell, MultiLevelInnerQueue>>,
     /// Metrics used by keyspace-level read-pool observability.
@@ -874,7 +864,9 @@ impl YatpKeyspaceFairQueue {
         self.inner.clone()
     }
 
-    fn maintain_queue_if_needed(&self) {
+    /// Runs periodic queue maintenance when the maintenance interval has
+    /// elapsed.
+    pub fn maintain_queue_if_needed(&self) {
         let now_secs = now_coarse_secs();
         let last_maintenance_secs = self.last_maintenance_secs.load(Ordering::Relaxed);
         if now_secs.saturating_sub(last_maintenance_secs)
@@ -946,7 +938,6 @@ impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
             self.fair_queue_popped_task_count.load(Ordering::Relaxed),
         );
         self.inner.push(keyspace_id, task_cell);
-        self.maintain_queue_if_needed();
     }
 
     fn pop(&self) -> PopResult<TaskCell> {
@@ -1416,6 +1407,7 @@ mod tests {
             YatpKeyspaceFairQueue::KEYSPACE_FAIR_MAINTENANCE_INTERVAL.as_secs(),
         );
         queue.push(new_test_task(4, Some(KEYSPACE_2)));
+        queue.maintain_queue_if_needed();
 
         assert_eq!(group_count.get(), 2);
         assert_eq!(histogram_2.get_sample_count(), 2);
@@ -1716,13 +1708,13 @@ mod tests {
         set_mock_now_coarse_secs(
             YatpKeyspaceFairQueue::KEYSPACE_FAIR_INACTIVE_CLEANUP_INTERVAL.as_secs() - 1,
         );
-        queue.push(new_test_task(2, Some(2)));
-        assert_eq!(queue.inner.group_count(), 2);
+        queue.maintain_queue_if_needed();
+        assert_eq!(queue.inner.group_count(), 1);
         assert_eq!(queue.last_inactive_cleanup_secs.load(Ordering::Relaxed), 0);
 
         set_mock_now_coarse_secs(YatpKeyspaceFairQueue::MAX_KEYSPACE_INACTIVE_SECS + 1);
-        queue.push(new_test_task(3, Some(3)));
-        assert_eq!(queue.inner.group_count(), 2);
+        queue.maintain_queue_if_needed();
+        assert_eq!(queue.inner.group_count(), 0);
         assert_eq!(
             queue.last_inactive_cleanup_secs.load(Ordering::Relaxed),
             YatpKeyspaceFairQueue::MAX_KEYSPACE_INACTIVE_SECS + 1
@@ -1739,12 +1731,12 @@ mod tests {
         assert_eq!(queue.inner.group_count(), 1);
 
         set_mock_now_coarse_secs(YatpKeyspaceFairQueue::MAX_KEYSPACE_INACTIVE_SECS);
-        queue.push(new_test_task(2, Some(2)));
-        assert_eq!(queue.inner.group_count(), 2);
+        queue.maintain_queue_if_needed();
+        assert_eq!(queue.inner.group_count(), 1);
 
         set_mock_now_coarse_secs(YatpKeyspaceFairQueue::MAX_KEYSPACE_INACTIVE_SECS + 61);
-        queue.push(new_test_task(3, Some(3)));
-        assert_eq!(queue.inner.group_count(), 2);
+        queue.maintain_queue_if_needed();
+        assert_eq!(queue.inner.group_count(), 0);
         assert_eq!(
             queue.last_inactive_cleanup_secs.load(Ordering::Relaxed),
             YatpKeyspaceFairQueue::MAX_KEYSPACE_INACTIVE_SECS + 61
