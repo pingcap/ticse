@@ -69,6 +69,9 @@ pub enum PeerMsg {
     Idle(PeerInbox),
     WakeUp(PeerInbox),
     StoreMsgForWakeUp(StoreMsg),
+    /// Result of asynchronous witness message processing, sent back from
+    /// a spawned task to be applied on the raft worker thread.
+    WitnessResult(crate::store::witness_storage::WitnessTaskResult),
 }
 
 impl PeerMsg {
@@ -121,6 +124,7 @@ impl PeerMsg {
             PeerMsg::Idle(_) => "Idle",
             PeerMsg::WakeUp(_) => "WakeUp",
             PeerMsg::StoreMsgForWakeUp(_) => "StoreMsgForWakeUp",
+            PeerMsg::WitnessResult(_) => "WitnessResult",
         }
     }
 
@@ -143,6 +147,7 @@ impl PeerMsg {
             PeerMsg::Idle(_) => 14,
             PeerMsg::WakeUp(_) => 15,
             PeerMsg::StoreMsgForWakeUp(_) => 16,
+            PeerMsg::WitnessResult(_) => 18,
         }
     }
 }

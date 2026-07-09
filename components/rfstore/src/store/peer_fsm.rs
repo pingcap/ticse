@@ -321,6 +321,9 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::StoreMsgForWakeUp(store_msg) => {
                     self.ctx.global.router.send_store(store_msg);
                 }
+                PeerMsg::WitnessResult(result) => {
+                    self.peer.on_witness_result(result);
+                }
             }
         }
     }

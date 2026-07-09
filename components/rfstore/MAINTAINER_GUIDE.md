@@ -433,6 +433,19 @@ Idle worker behavior.
 - In idle mode, persist messages are sent directly by the raft worker.
 - This keeps idle peers idle while still making progress on heartbeats.
 
+Witness message processing.
+- `handle_witness_messages` is called from `handle_raft_ready` to process
+  `WitnessMessage`s emitted by raft-rs.
+- Each message involves storage I/O (load + CAS save to `WitnessStorage`).
+- When the storage backend exposes a tokio runtime (`runtime_handle()`),
+  processing is offloaded via `spawn_blocking` so the raft worker is not
+  blocked. Results are routed back as `PeerMsg::WitnessResult` and applied
+  in `Peer::on_witness_result` on the next worker tick.
+- When no runtime is available (`InMemoryWitnessStorage` in tests),
+  processing runs synchronously inline.
+- `RawNode` methods (`step`, `confirm_witness_append`, `reject_witness_append`)
+  are always called on the raft worker thread because `RawNode` is not `Send`.
+
 ## Persistence pipeline (rfengine and IO worker)
 Persistence is split between the raft loop and the IO worker.
 

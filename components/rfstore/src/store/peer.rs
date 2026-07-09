@@ -87,7 +87,7 @@ use crate::{
             CSE_WITNESS_STORAGE_OP_LATENCY, CSE_WITNESS_VOTE_LATENCY, RAFT_ENTRY_CRYPT_DURATION,
             STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE, record_txn_file_split_denied,
         },
-        witness_storage::StorageVersion,
+        witness_storage::{StorageVersion, WitnessStorage, WitnessTaskResult},
     },
 };
 
@@ -1947,12 +1947,18 @@ impl Peer {
         }
     }
 
-    /// Processes witness messages from `Ready` locally.
+    /// Processes witness messages from `Ready`.
     ///
     /// Witness is a pure logical entity — no physical peer, no gRPC.
     /// Each `WitnessMessage` emitted by raft-rs is processed via
     /// [`Witness::process`], with state persisted to `WitnessStorage`
     /// (etcd). Vote responses are injected back into raft via `step()`.
+    ///
+    /// When the storage backend exposes a tokio runtime (via
+    /// `runtime_handle()`), each message's I/O is offloaded to the
+    /// blocking thread pool so the raft worker is not blocked. Results
+    /// are routed back via [`RaftRouter`] as [`PeerMsg::WitnessResult`]
+    /// and applied in [`on_witness_result`].
     fn handle_witness_messages(&mut self, ctx: &mut RaftContext, ready: &mut Ready) {
         let witness_msgs = ready.take_witness_messages();
         if witness_msgs.is_empty() {
@@ -1971,182 +1977,75 @@ impl Peer {
             }
         };
 
+        let runtime_handle = storage.runtime_handle();
+        let router = ctx.global.router.clone();
+        let region_id = self.region_id;
+
         for msg in witness_msgs {
             CSE_WITNESS_MESSAGE_COUNT.inc();
 
-            let is_vote = matches!(
+            let vote_start = if matches!(
                 msg.msg_type,
                 MessageType::MsgRequestVote | MessageType::MsgRequestPreVote
-            );
-            let vote_start = if is_vote {
+            ) {
                 Some(tikv_util::time::Instant::now_coarse())
             } else {
                 None
             };
 
-            let witness_id = msg.to;
-
-            // Load existing witness state (or create a new one for first contact).
-            let op_start = tikv_util::time::Instant::now_coarse();
-            let load_result = (|| {
-                fail_point!("witness_load_err", |_| {
-                    Err(box_err!("witness_load_err failpoint"))
+            if let Some(handle) = &runtime_handle {
+                // Async path: offload storage I/O to the tokio blocking
+                // pool so the raft worker thread is not blocked.
+                let storage = storage.clone();
+                let router = router.clone();
+                handle.spawn_blocking(move || {
+                    let result = process_witness_message(&*storage, region_id, msg);
+                    if let Some(start) = vote_start {
+                        CSE_WITNESS_VOTE_LATENCY.observe(start.saturating_elapsed().as_secs_f64());
+                    }
+                    if let Some(result) = result {
+                        router.send(region_id, PeerMsg::WitnessResult(result));
+                    }
                 });
-                storage.load(self.region_id)
-            })();
-            CSE_WITNESS_STORAGE_OP_LATENCY
-                .with_label_values(&["load"])
-                .observe(op_start.saturating_elapsed().as_secs_f64());
-            let (mut witness, version) = match load_result {
-                Ok(Some((hs, ver))) => {
-                    let mut w = Witness::new(witness_id);
-                    w.restore(&hs);
-                    (w, ver)
+            } else {
+                // Sync path (InMemoryWitnessStorage in tests): process inline.
+                let result = process_witness_message(&**storage, region_id, msg);
+                if let Some(start) = vote_start {
+                    CSE_WITNESS_VOTE_LATENCY.observe(start.saturating_elapsed().as_secs_f64());
                 }
-                Ok(None) => (Witness::new(witness_id), StorageVersion::initial()),
-                Err(e) => {
-                    CSE_WITNESS_STORAGE_OP_FAILED.inc();
+                if let Some(result) = result {
+                    self.on_witness_result(result);
+                }
+            }
+        }
+    }
+
+    /// Applies a witness task result on the raft worker thread.
+    ///
+    /// Called synchronously from `handle_witness_messages` (sync path) or
+    /// asynchronously when a `PeerMsg::WitnessResult` is received (async
+    /// path).  `RawNode` methods called here must run on the worker thread
+    /// because `RawNode` is not `Send`.
+    pub(crate) fn on_witness_result(&mut self, result: WitnessTaskResult) {
+        match result {
+            WitnessTaskResult::VoteResponse(resp) => {
+                fail_point!("witness_after_cas_before_step", |_| {
+                    panic!("witness_after_cas_before_step failpoint");
+                });
+                if let Err(e) = self.raft_group.step(resp) {
                     warn!(
-                        "failed to load witness state";
+                        "failed to step witness vote response";
                         "tag" => self.tag(),
                         "region_id" => self.region_id,
                         "error" => ?e,
                     );
-                    continue;
-                }
-            };
-
-            let is_pre_vote = msg.msg_type == MessageType::MsgRequestPreVote;
-
-            match witness.process(&msg) {
-                Some(WitnessResponse::Persist(hs)) => {
-                    let op_start = tikv_util::time::Instant::now_coarse();
-                    let cas_result = (|| {
-                        fail_point!("witness_cas_save_err", |_| {
-                            Err(box_err!("witness_cas_save_err failpoint"))
-                        });
-                        if let Some(ms) = fail::eval("witness_cas_save_delay", |t| {
-                            t.and_then(|s: String| s.parse::<u64>().ok())
-                        })
-                        .flatten()
-                        {
-                            std::thread::sleep(std::time::Duration::from_millis(ms));
-                        }
-                        storage.cas_save(self.region_id, &hs, &version)
-                    })();
-                    match cas_result {
-                        Ok(true) => {
-                            // CAS succeeded: activate shortcut replication so
-                            // subsequent commits synthesize the witness ack
-                            // without further storage I/O.
-                            self.raft_group.confirm_witness_append(witness_id);
-                        }
-                        Ok(false) => {
-                            // CAS version mismatch — another write raced ahead.
-                            // Reset pending so maybe_commit retries on next tick.
-                            debug!(
-                                "witness state CAS mismatch, will retry on next message";
-                                "tag" => self.tag(),
-                                "region_id" => self.region_id,
-                            );
-                            self.raft_group.reject_witness_append(witness_id);
-                        }
-                        Err(e) => {
-                            CSE_WITNESS_STORAGE_OP_FAILED.inc();
-                            warn!(
-                                "failed to persist witness state";
-                                "tag" => self.tag(),
-                                "region_id" => self.region_id,
-                                "error" => ?e,
-                            );
-                            self.raft_group.reject_witness_append(witness_id);
-                        }
-                    }
-                    CSE_WITNESS_STORAGE_OP_LATENCY
-                        .with_label_values(&["save"])
-                        .observe(op_start.saturating_elapsed().as_secs_f64());
-                }
-                Some(WitnessResponse::VoteGrant(grant)) => {
-                    // For a real vote (not pre-vote), the witness must persist
-                    // its updated hard state so it doesn't double-vote.
-                    if grant && !is_pre_vote {
-                        let hs = witness.to_hard_state();
-                        let op_start = tikv_util::time::Instant::now_coarse();
-                        let cas_result = (|| {
-                            fail_point!("witness_cas_save_err", |_| {
-                                Err(box_err!("witness_cas_save_err failpoint"))
-                            });
-                            if let Some(ms) = fail::eval("witness_cas_save_delay", |t| {
-                                t.and_then(|s: String| s.parse::<u64>().ok())
-                            })
-                            .flatten()
-                            {
-                                std::thread::sleep(std::time::Duration::from_millis(ms));
-                            }
-                            storage.cas_save(self.region_id, &hs, &version)
-                        })();
-                        match cas_result {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                // CAS failed — another write changed the state;
-                                // discard this vote to avoid inconsistency.
-                                continue;
-                            }
-                            Err(e) => {
-                                CSE_WITNESS_STORAGE_OP_FAILED.inc();
-                                warn!(
-                                    "failed to persist witness vote state";
-                                    "tag" => self.tag(),
-                                    "region_id" => self.region_id,
-                                    "error" => ?e,
-                                );
-                                continue;
-                            }
-                        }
-                        CSE_WITNESS_STORAGE_OP_LATENCY
-                            .with_label_values(&["save"])
-                            .observe(op_start.saturating_elapsed().as_secs_f64());
-                    }
-
-                    // Build the vote-response message and inject locally.
-                    let mut resp = eraftpb::Message::default();
-                    // Use the matching response type: raft-rs drops a
-                    // MsgRequestVoteResponse while in PreCandidate state, and
-                    // vice-versa, so the type must match the original request.
-                    if is_pre_vote {
-                        resp.set_msg_type(MessageType::MsgRequestPreVoteResponse);
-                    } else {
-                        resp.set_msg_type(MessageType::MsgRequestVoteResponse);
-                    }
-                    resp.from = msg.to;
-                    resp.to = msg.from;
-                    resp.term = witness.term;
-                    resp.reject = !grant;
-                    // Crash simulation: CAS succeeded but step hasn't happened.
-                    fail_point!("witness_after_cas_before_step", |_| {
-                        panic!("witness_after_cas_before_step failpoint");
-                    });
-                    if let Err(e) = self.raft_group.step(resp) {
-                        warn!(
-                            "failed to step witness vote response";
-                            "tag" => self.tag(),
-                            "region_id" => self.region_id,
-                            "error" => ?e,
-                        );
-                    }
-                }
-                None => {
-                    // Stale or irrelevant message. If this was an append that
-                    // was pending CAS confirmation, reset the pending flag so
-                    // maybe_commit can retry on the next tick.
-                    if msg.msg_type == MessageType::MsgAppend {
-                        self.raft_group.reject_witness_append(witness_id);
-                    }
                 }
             }
-
-            if let Some(start) = vote_start {
-                CSE_WITNESS_VOTE_LATENCY.observe(start.saturating_elapsed().as_secs_f64());
+            WitnessTaskResult::AppendConfirmed(witness_id) => {
+                self.raft_group.confirm_witness_append(witness_id);
+            }
+            WitnessTaskResult::AppendRejected(witness_id) => {
+                self.raft_group.reject_witness_append(witness_id);
             }
         }
     }
@@ -5847,6 +5746,161 @@ mod tests {
                 assert_eq!(resumed_txn_file.start_ts(), txn_file.start_ts());
             }
             other => panic!("unexpected apply msg: {:?}", other),
+        }
+    }
+}
+
+/// Processes a single witness message: loads state, runs [`Witness::process`],
+/// and performs CAS persistence if needed.
+///
+/// Returns the action to apply on the raft worker thread, or `None` if the
+/// message was stale / irrelevant and no action is needed.
+///
+/// This is a free function (not a method on `Peer`) so it can be spawned on
+/// a separate thread without borrowing `&mut Peer`.
+fn process_witness_message(
+    storage: &dyn WitnessStorage,
+    region_id: u64,
+    msg: eraftpb::WitnessMessage,
+) -> Option<WitnessTaskResult> {
+    let witness_id = msg.to;
+
+    // Load existing witness state (or create a new one for first contact).
+    let op_start = tikv_util::time::Instant::now_coarse();
+    let load_result = (|| {
+        fail_point!("witness_load_err", |_| {
+            Err(box_err!("witness_load_err failpoint"))
+        });
+        storage.load(region_id)
+    })();
+    CSE_WITNESS_STORAGE_OP_LATENCY
+        .with_label_values(&["load"])
+        .observe(op_start.saturating_elapsed().as_secs_f64());
+    let (mut witness, version) = match load_result {
+        Ok(Some((hs, ver))) => {
+            let mut w = Witness::new(witness_id);
+            w.restore(&hs);
+            (w, ver)
+        }
+        Ok(None) => (Witness::new(witness_id), StorageVersion::initial()),
+        Err(e) => {
+            CSE_WITNESS_STORAGE_OP_FAILED.inc();
+            warn!(
+                "failed to load witness state";
+                "region_id" => region_id,
+                "error" => ?e,
+            );
+            return None;
+        }
+    };
+
+    let is_pre_vote = msg.msg_type == MessageType::MsgRequestPreVote;
+
+    match witness.process(&msg) {
+        Some(WitnessResponse::Persist(hs)) => {
+            let op_start = tikv_util::time::Instant::now_coarse();
+            let cas_result = (|| {
+                fail_point!("witness_cas_save_err", |_| {
+                    Err(box_err!("witness_cas_save_err failpoint"))
+                });
+                if let Some(ms) = fail::eval("witness_cas_save_delay", |t| {
+                    t.and_then(|s: String| s.parse::<u64>().ok())
+                })
+                .flatten()
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
+                storage.cas_save(region_id, &hs, &version)
+            })();
+            CSE_WITNESS_STORAGE_OP_LATENCY
+                .with_label_values(&["save"])
+                .observe(op_start.saturating_elapsed().as_secs_f64());
+            match cas_result {
+                Ok(true) => Some(WitnessTaskResult::AppendConfirmed(witness_id)),
+                Ok(false) => {
+                    debug!(
+                        "witness state CAS mismatch, will retry on next message";
+                        "region_id" => region_id,
+                    );
+                    Some(WitnessTaskResult::AppendRejected(witness_id))
+                }
+                Err(e) => {
+                    CSE_WITNESS_STORAGE_OP_FAILED.inc();
+                    warn!(
+                        "failed to persist witness state";
+                        "region_id" => region_id,
+                        "error" => ?e,
+                    );
+                    Some(WitnessTaskResult::AppendRejected(witness_id))
+                }
+            }
+        }
+        Some(WitnessResponse::VoteGrant(grant)) => {
+            // For a real vote (not pre-vote), the witness must persist its
+            // updated hard state so it doesn't double-vote.
+            if grant && !is_pre_vote {
+                let hs = witness.to_hard_state();
+                let op_start = tikv_util::time::Instant::now_coarse();
+                let cas_result = (|| {
+                    fail_point!("witness_cas_save_err", |_| {
+                        Err(box_err!("witness_cas_save_err failpoint"))
+                    });
+                    if let Some(ms) = fail::eval("witness_cas_save_delay", |t| {
+                        t.and_then(|s: String| s.parse::<u64>().ok())
+                    })
+                    .flatten()
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                    }
+                    storage.cas_save(region_id, &hs, &version)
+                })();
+                CSE_WITNESS_STORAGE_OP_LATENCY
+                    .with_label_values(&["save"])
+                    .observe(op_start.saturating_elapsed().as_secs_f64());
+                match cas_result {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        // CAS failed — another write changed the state;
+                        // discard this vote to avoid inconsistency.
+                        return None;
+                    }
+                    Err(e) => {
+                        CSE_WITNESS_STORAGE_OP_FAILED.inc();
+                        warn!(
+                            "failed to persist witness vote state";
+                            "region_id" => region_id,
+                            "error" => ?e,
+                        );
+                        return None;
+                    }
+                }
+            }
+
+            // Build the vote-response message.
+            let mut resp = eraftpb::Message::default();
+            // Use the matching response type: raft-rs drops a
+            // MsgRequestVoteResponse while in PreCandidate state, and
+            // vice-versa, so the type must match the original request.
+            if is_pre_vote {
+                resp.set_msg_type(MessageType::MsgRequestPreVoteResponse);
+            } else {
+                resp.set_msg_type(MessageType::MsgRequestVoteResponse);
+            }
+            resp.from = msg.to;
+            resp.to = msg.from;
+            resp.term = witness.term;
+            resp.reject = !grant;
+            Some(WitnessTaskResult::VoteResponse(resp))
+        }
+        None => {
+            // Stale or irrelevant message. If this was an append that
+            // was pending CAS confirmation, reset the pending flag so
+            // maybe_commit can retry on the next tick.
+            if msg.msg_type == MessageType::MsgAppend {
+                Some(WitnessTaskResult::AppendRejected(witness_id))
+            } else {
+                None
+            }
         }
     }
 }

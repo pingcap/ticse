@@ -7,7 +7,7 @@ use std::{
 };
 
 use fail::fail_point;
-use protobuf::Message;
+use protobuf::Message as _;
 use raft_proto::eraftpb::WitnessHardState;
 use security::SecurityConfig;
 use tikv_util::warn;
@@ -25,6 +25,44 @@ impl StorageVersion {
     /// Initial version for first-time creation (key doesn't exist yet).
     pub fn initial() -> Self {
         Self(Vec::new())
+    }
+}
+
+/// Result of asynchronous witness message processing.
+///
+/// Produced by a spawned task and sent back to the raft worker via
+/// `RaftRouter` for injection into the local raft state machine.
+/// See `Peer::on_witness_result` for how each variant is applied.
+pub enum WitnessTaskResult {
+    /// A vote response to inject via `RawNode::step()`.
+    VoteResponse(raft_proto::eraftpb::Message),
+    /// CAS succeeded for witness append — call `confirm_witness_append()`.
+    AppendConfirmed(u64),
+    /// CAS failed (mismatch or error) for witness append — call
+    /// `reject_witness_append()`.
+    AppendRejected(u64),
+}
+
+impl std::fmt::Debug for WitnessTaskResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WitnessTaskResult::VoteResponse(msg) => f
+                .debug_struct("WitnessTaskResult::VoteResponse")
+                .field("msg_type", &msg.msg_type)
+                .field("from", &msg.from)
+                .field("to", &msg.to)
+                .field("term", &msg.term)
+                .field("reject", &msg.reject)
+                .finish(),
+            WitnessTaskResult::AppendConfirmed(id) => f
+                .debug_tuple("WitnessTaskResult::AppendConfirmed")
+                .field(id)
+                .finish(),
+            WitnessTaskResult::AppendRejected(id) => f
+                .debug_tuple("WitnessTaskResult::AppendRejected")
+                .field(id)
+                .finish(),
+        }
     }
 }
 
@@ -49,6 +87,16 @@ pub trait WitnessStorage: Send + Sync {
 
     /// Unconditional delete (for cleanup on RemoveNode / Region destroy).
     fn delete(&self, region_id: u64) -> Result<()>;
+
+    /// Returns a handle to a tokio runtime for asynchronous execution.
+    ///
+    /// When `Some`, witness message processing is offloaded to this runtime
+    /// via `spawn_blocking`, so the raft worker thread is not blocked by
+    /// storage I/O. When `None`, processing runs synchronously on the
+    /// caller's thread (used by `InMemoryWitnessStorage` in tests).
+    fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -267,6 +315,10 @@ impl WitnessStorage for EtcdWitnessStorage {
             .block_on(client.delete(key, None))
             .map_err(|e| Error::Other(Box::new(e)))?;
         Ok(())
+    }
+
+    fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        Some(self.rt.handle().clone())
     }
 }
 
