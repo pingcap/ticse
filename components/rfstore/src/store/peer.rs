@@ -1371,13 +1371,27 @@ impl Peer {
             return;
         }
 
-        if self.peer_heartbeats.len() == self.region().get_peers().len() {
+        // Count non-witness peers (witness peers are excluded from
+        // heartbeat tracking — they never send Raft messages).
+        let non_witness_count = self
+            .region()
+            .get_peers()
+            .iter()
+            .filter(|p| !p.get_is_witness())
+            .count();
+        if self.peer_heartbeats.len() == non_witness_count {
             return;
         }
 
         // Insert heartbeats in case that some peers never response heartbeats.
         let region = self.raft_group.store().region();
         for peer in region.get_peers() {
+            // Witness peers are logical nodes (WitnessStorage in PD etcd) and
+            // never send Raft messages — skip them, otherwise they would
+            // always appear as "down" after max_peer_down_duration elapses.
+            if peer.get_is_witness() {
+                continue;
+            }
             self.peer_heartbeats
                 .entry(peer.get_id())
                 .or_insert_with(Instant::now);
@@ -1390,6 +1404,14 @@ impl Peer {
         let mut down_peer_ids = Vec::new();
         for p in self.region().get_peers() {
             if p.get_id() == self.peer.get_id() {
+                continue;
+            }
+            // Witness peers are logical nodes stored in PD etcd (WitnessStorage),
+            // not physical TiKV peers. They never send Raft messages, so their
+            // peer_heartbeats entries would never be refreshed, causing them to
+            // always appear as down. Skip them here — witness health is tracked
+            // via WitnessStorage CAS, not Raft peer communication.
+            if p.get_is_witness() {
                 continue;
             }
             if let Some(instant) = self.peer_heartbeats.get(&p.get_id()) {

@@ -24,11 +24,10 @@ use encryption_conf_change::{
     CancelRolloutJobRequest, EncryptionConfChangeError, EncryptionConfChangeManager,
     OwnerCheckMode, StartRolloutJobRequest,
 };
-use flate2::{Compression, write::GzEncoder};
 use futures::{compat::Compat01As03, future::ok, prelude::*};
 use hyper::{
     self, Body, Method, Request, Response, Server, StatusCode, header,
-    header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue},
+    header::{CONTENT_TYPE, HeaderValue},
     server::{
         Builder as HyperBuilder,
         accept::Accept,
@@ -87,7 +86,7 @@ use tikv_util::{
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
     init_task_local_sync,
     logger::set_log_level,
-    metrics::{dump, dump_to},
+    metrics::dump,
     shutdown_runtimes,
     store::find_peer,
     sys::thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
@@ -3352,26 +3351,17 @@ impl StatusServer {
     }
 
     fn handle_get_metrics(
-        req: Request<Body>,
+        _req: Request<Body>,
         mgr: &ConfigController,
     ) -> hyper::Result<Response<Body>> {
         let should_simplify = mgr.get_current().server.simplify_metrics;
-        let gz_encoding = client_accept_gzip(&req);
-        let metrics = if gz_encoding {
-            // gzip can reduce the body size to less than 1/10.
-            let mut encoder = GzEncoder::new(vec![], Compression::default());
-            dump_to(&mut encoder, should_simplify);
-            encoder.finish().unwrap()
-        } else {
-            dump(should_simplify).into_bytes()
-        };
+        // NOTE: Disabled gzip compression because CSE's dump_to + GzEncoder causes
+        // a busy-loop hang (status-server threads spin at 100% CPU).
+        // Prometheus on localhost doesn't benefit from gzip anyway.
+        let metrics = dump(should_simplify).into_bytes();
         let mut resp = Response::new(metrics.into());
         resp.headers_mut()
             .insert(CONTENT_TYPE, HeaderValue::from_static(TEXT_FORMAT));
-        if gz_encoding {
-            resp.headers_mut()
-                .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-        }
 
         Ok(resp)
     }
@@ -3865,22 +3855,6 @@ async fn handle_fail_points_request(req: Request<Body>) -> hyper::Result<Respons
     }
 }
 
-// check if the client allow return response with gzip compression
-// the following logic is port from prometheus's golang:
-// https://github.com/prometheus/client_golang/blob/24172847e35ba46025c49d90b8846b59eb5d9ead/prometheus/promhttp/http.go#L155-L176
-fn client_accept_gzip(req: &Request<Body>) -> bool {
-    let encoding = req
-        .headers()
-        .get(ACCEPT_ENCODING)
-        .map(|enc| enc.to_str().unwrap_or_default())
-        .unwrap_or_default();
-    encoding
-        .split(',')
-        .map(|s| s.trim())
-        .any(|s| s == "gzip" || s.starts_with("gzip;"))
-}
-
-// Decode different type of json value to string value
 fn decode_json(
     data: &[u8],
 ) -> std::result::Result<std::collections::HashMap<String, String>, Box<dyn std::error::Error>> {
