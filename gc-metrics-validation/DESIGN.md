@@ -225,9 +225,9 @@ payload 使用确定性的 blake2b 伪随机字节生成。这样负载可复现
 断言必须基于抓取到的 `output/metrics.txt` 和 PD GC state 输出。失败时，脚本
 必须输出缺失或多余的 series，以及当前观察到的 label set。
 
-Prometheus text exposition 会把大整数 safe point 作为浮点数输出，TSO 的低位
-logical 部分可能被舍入。因此 metrics 侧断言比较 TSO physical 部分；PD API
-返回的 JSON state 仍按完整整数精确比较。
+Prometheus text exposition 会把大整数 safe point 作为浮点数输出，低位可能被
+舍入。因此 metrics 侧断言允许一个很小的整数舍入容忍值；PD API 返回的 JSON
+state 仍按完整整数精确比较。
 
 ## 主验证流程
 

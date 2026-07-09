@@ -77,8 +77,8 @@ TIKV_BIN=/path/to/tikv-server \
 safe point metric。
 
 `verify-metrics.py` 会用 PD API 返回值精确校验 PD GC state。对 Prometheus
-metrics 文本中的 safe point，它比较 TSO physical 部分，因为大整数 safe
-point 在 Prometheus text exposition 中可能丢失少量 logical 低位精度。
+metrics 文本中的 safe point，它允许一个很小的整数舍入容忍值，因为大整数
+safe point 在 Prometheus text exposition 中可能丢失少量低位精度。
 
 启动过程中，脚本会临时启动一个绑定到 `SYSTEM` keyspace 的 TiDB，用于完成
 next-gen kernel 的 SYSTEM keyspace bootstrap。这个临时 TiDB 默认占用 SQL
