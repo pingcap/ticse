@@ -955,6 +955,11 @@ impl ColumnarFile {
         self.core.estimated_kv_size
     }
 
+    /// Sum of `TableMeta::rows()` across all tables in this columnar file.
+    pub fn estimated_rows(&self) -> usize {
+        self.core.tables.values().map(|meta| meta.rows()).sum()
+    }
+
     pub fn to_columnar_create(&self, lvl: usize) -> ColumnarCreate {
         let mut columnar_create = ColumnarCreate::new();
         columnar_create.set_id(self.id());

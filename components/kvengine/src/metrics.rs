@@ -600,10 +600,25 @@ lazy_static! {
             &["type", "kind", "format"]
         )
         .unwrap();
-    pub static ref ENGINE_COMPACTION_TASK_HANDLED_INPUT_THROUGHPUT: HistogramVec =
+    pub static ref ENGINE_COMPACTION_PROCESS_ROWS_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_compaction_process_rows_total",
+            "Total rows processed by compaction",
+            &["type", "kind", "format"]
+        )
+        .unwrap();
+    pub static ref ENGINE_COMPACTION_TASK_HANDLED_BYTES_THROUGHPUT: HistogramVec =
         register_histogram_vec!(
-            "kv_engine_compaction_task_handled_input_throughput",
-            "Per-task compaction handled input kv size throughput in bytes per second",
+            "kv_engine_compaction_task_handled_bytes_throughput",
+            "Per-task compaction handled input kv size (uncompressed) throughput in bytes per second",
+            &["type"],
+            exponential_buckets(1024.0, 2.0, 22).unwrap()
+        )
+        .unwrap();
+    pub static ref ENGINE_COMPACTION_TASK_HANDLED_ROWS_THROUGHPUT: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_compaction_task_handled_rows_throughput",
+            "Per-task compaction handled input rows throughput in rows per second",
             &["type"],
             exponential_buckets(1024.0, 2.0, 22).unwrap()
         )

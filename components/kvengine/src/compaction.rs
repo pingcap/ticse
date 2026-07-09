@@ -60,8 +60,9 @@ use crate::{
     Iterator, LOCK_CF, WRITE_CF, dfs,
     dfs::FileType,
     metrics::{
-        ENGINE_COMPACTION_PROCESS_BYTES_TOTAL, ENGINE_COMPACTION_RESULT_COUNTER,
-        ENGINE_COMPACTION_TASK_HANDLED_INPUT_THROUGHPUT, ENGINE_COMPACTION_TRIGGER_COUNTER,
+        ENGINE_COMPACTION_PROCESS_BYTES_TOTAL, ENGINE_COMPACTION_PROCESS_ROWS_TOTAL,
+        ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TASK_HANDLED_BYTES_THROUGHPUT,
+        ENGINE_COMPACTION_TASK_HANDLED_ROWS_THROUGHPUT, ENGINE_COMPACTION_TRIGGER_COUNTER,
     },
     shard::DeletePrefixes,
     table::{
@@ -1377,6 +1378,7 @@ impl Engine {
         for t in &data.l0_tbls {
             if del_prefixes.cover_range(t.smallest(), t.biggest()) {
                 direct_destroy_stats.input_kv_from_sst += t.kv_size();
+                direct_destroy_stats.input_rows_from_sst += t.entries() as u64;
                 let mut delete = pb::TableDelete::default();
                 delete.set_id(t.id());
                 delete.set_level(0);
@@ -1396,6 +1398,7 @@ impl Engine {
                 for t in lh.tables.as_slice() {
                     if del_prefixes.cover_range(t.smallest(), t.biggest()) {
                         direct_destroy_stats.input_kv_from_sst += t.kv_size;
+                        direct_destroy_stats.input_rows_from_sst += t.entries as u64;
                         let mut delete = pb::TableDelete::default();
                         delete.set_id(t.id());
                         delete.set_level(lh.level as u32);
@@ -1417,6 +1420,7 @@ impl Engine {
             for t in cl.files.iter() {
                 if del_prefixes.cover_range(t.get_smallest(), t.get_biggest()) {
                     direct_destroy_stats.input_kv_from_columnar += t.get_estimated_kv_size() as u64;
+                    direct_destroy_stats.input_rows_from_columnar += t.estimated_rows() as u64;
                     let mut delete = pb::ColumnarDelete::default();
                     delete.set_id(t.id());
                     delete.set_level(cl.level as u32);
@@ -1620,6 +1624,7 @@ impl Engine {
             let table_bound = t.data_bound();
             if !shard_bound.overlap_bound(table_bound) {
                 direct_destroy_stats.input_kv_from_sst += t.kv_size();
+                direct_destroy_stats.input_rows_from_sst += t.entries() as u64;
                 let mut delete = pb::TableDelete::default();
                 delete.set_id(t.id());
                 delete.set_level(0);
@@ -1635,6 +1640,7 @@ impl Engine {
                 let table_bound = t.data_bound();
                 if !shard_bound.overlap_bound(table_bound) {
                     direct_destroy_stats.input_kv_from_sst += t.kv_size;
+                    direct_destroy_stats.input_rows_from_sst += t.entries as u64;
                     let mut delete = pb::TableDelete::default();
                     delete.set_id(t.id());
                     delete.set_level(lh.level as u32);
@@ -1654,8 +1660,8 @@ impl Engine {
                 if !shard_bound.overlap_bound(table_bound) {
                     // -----smallest-----biggest-----[start----------end)
                     // [start----------end)-----smallest-----biggest-----
-                    direct_destroy_stats.input_kv_from_columnar +=
-                        t.get_estimated_kv_size() as u64;
+                    direct_destroy_stats.input_kv_from_columnar += t.get_estimated_kv_size() as u64;
+                    direct_destroy_stats.input_rows_from_columnar += t.estimated_rows() as u64;
                     let mut delete = pb::ColumnarDelete::default();
                     delete.set_id(t.id());
                     delete.set_level(cl.level as u32);
@@ -4802,6 +4808,7 @@ async fn compact_destroy_range(
     let dfs = &ctx.dfs;
     let compression_lvl = ctx.compression_lvl;
     let checksum_type = ctx.checksum_type;
+    let mut output_rows: u64 = 0;
     assert!(!del_prefix.is_empty() && !files.is_empty());
     assert!(files.len() <= req.file_ids.len());
 
@@ -4837,6 +4844,7 @@ async fn compact_destroy_range(
                 .unwrap()
                 .unwrap();
             stats.input_kv_from_sst += t.kv_size();
+            stats.input_rows_from_sst += t.entries() as u64;
             let mut builder = L0Builder::new(
                 new_id,
                 block_size,
@@ -4855,6 +4863,7 @@ async fn compact_destroy_range(
                         }
                         if !del_prefixes.cover_prefix(key) {
                             builder.add(cf, key, &iter.value(), None)?;
+                            output_rows += 1;
                         }
                         iter.next_all_version();
                     }
@@ -4869,6 +4878,7 @@ async fn compact_destroy_range(
             let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
             stats.input_kv_from_sst += t.kv_size;
+            stats.input_rows_from_sst += t.entries as u64;
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -4886,6 +4896,7 @@ async fn compact_destroy_range(
                 }
                 if !del_prefixes.cover_prefix(key) {
                     builder.add(key, &iter.value(), None)?;
+                    output_rows += 1;
                 }
                 iter.next_all_version();
             }
@@ -4897,6 +4908,7 @@ async fn compact_destroy_range(
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
         stats.output_compressed_from_sst += data.len() as u64;
+        stats.output_rows_from_sst += output_rows;
         let dfs_clone = dfs.clone();
         let task = dfs.get_runtime().spawn(async move {
             dfs_clone
@@ -4997,6 +5009,7 @@ async fn compact_destroy_range_for_columnar(
         let columnar_file =
             ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone()).unwrap();
         stats.input_kv_from_columnar += columnar_file.get_estimated_kv_size() as u64;
+        stats.input_rows_from_columnar += columnar_file.estimated_rows() as u64;
         let mut delete = pb::ColumnarDelete::new();
         delete.set_id(id);
         delete.set_level(level);
@@ -5092,6 +5105,7 @@ async fn compact_truncate_ts(
     let dfs = &ctx.dfs;
     let compression_lvl = ctx.compression_lvl;
     let checksum_type = ctx.checksum_type;
+    let mut output_rows: u64 = 0;
     assert!(!files.is_empty());
 
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
@@ -5126,6 +5140,7 @@ async fn compact_truncate_ts(
                 .unwrap()
                 .unwrap();
             stats.input_kv_from_sst += t.kv_size();
+            stats.input_rows_from_sst += t.entries() as u64;
             let mut builder = L0Builder::new(
                 new_id,
                 block_size,
@@ -5144,6 +5159,7 @@ async fn compact_truncate_ts(
                         // TODO: handle async commit
                         if cf == LOCK_CF || value.version <= truncate_ts {
                             builder.add(cf, key, &value, None)?;
+                            output_rows += 1;
                         }
                         iter.next_all_version();
                     }
@@ -5158,6 +5174,7 @@ async fn compact_truncate_ts(
             let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
             stats.input_kv_from_sst += t.kv_size;
+            stats.input_rows_from_sst += t.entries as u64;
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -5175,6 +5192,7 @@ async fn compact_truncate_ts(
                 // TODO: handle async commit
                 if cf as usize == LOCK_CF || value.version <= truncate_ts {
                     builder.add(key, &value, None)?;
+                    output_rows += 1;
                 }
                 iter.next_all_version();
             }
@@ -5186,6 +5204,7 @@ async fn compact_truncate_ts(
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
         stats.output_compressed_from_sst += data.len() as u64;
+        stats.output_rows_from_sst += output_rows;
         let dfs_clone = dfs.clone();
         let task = dfs.get_runtime().spawn(async move {
             dfs_clone
@@ -5273,6 +5292,7 @@ async fn compact_truncate_ts_for_columnar(
         let columnar_file =
             ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone()).unwrap();
         stats.input_kv_from_columnar += columnar_file.get_estimated_kv_size() as u64;
+        stats.input_rows_from_columnar += columnar_file.estimated_rows() as u64;
         let mut delete = pb::ColumnarDelete::new();
         delete.set_id(id);
         delete.set_level(level);
@@ -5362,6 +5382,7 @@ async fn compact_trim_over_bound(
     let dfs = &ctx.dfs;
     let compression_lvl = ctx.compression_lvl;
     let checksum_tp = ctx.checksum_type;
+    let mut output_rows: u64 = 0;
     assert!(!files.is_empty());
     assert!(files.len() <= req.file_ids.len());
 
@@ -5398,6 +5419,7 @@ async fn compact_trim_over_bound(
                 .unwrap()
                 .unwrap();
             stats.input_kv_from_sst += t.kv_size();
+            stats.input_rows_from_sst += t.entries() as u64;
             let mut builder = L0Builder::new(
                 new_id,
                 block_size,
@@ -5415,6 +5437,7 @@ async fn compact_trim_over_bound(
                             break;
                         }
                         builder.add(cf, key, &iter.value(), None)?;
+                        output_rows += 1;
                         iter.next_all_version();
                     }
                 }
@@ -5428,6 +5451,7 @@ async fn compact_trim_over_bound(
             let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
             stats.input_kv_from_sst += t.kv_size;
+            stats.input_rows_from_sst += t.entries as u64;
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -5444,6 +5468,7 @@ async fn compact_trim_over_bound(
                     break;
                 }
                 builder.add(key, &iter.value(), None)?;
+                output_rows += 1;
                 iter.next_all_version();
             }
             if builder.is_empty() {
@@ -5454,6 +5479,7 @@ async fn compact_trim_over_bound(
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
         stats.output_compressed_from_sst += data.len() as u64;
+        stats.output_rows_from_sst += output_rows;
         let dfs_clone = dfs.clone();
         let task = dfs.get_runtime().spawn(async move {
             dfs_clone
@@ -5541,6 +5567,7 @@ async fn compact_trim_over_bound_for_columnar(
         let columnar_file =
             ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone()).unwrap();
         stats.input_kv_from_columnar += columnar_file.get_estimated_kv_size() as u64;
+        stats.input_rows_from_columnar += columnar_file.estimated_rows() as u64;
         let mut delete = pb::ColumnarDelete::new();
         delete.set_id(id);
         delete.set_level(level);
@@ -5777,6 +5804,14 @@ struct CompactionFileStats {
     output_compressed_from_sst: u64,
     /// Compressed bytes of output files produced from columnar-sourced data.
     output_compressed_from_columnar: u64,
+    /// Sum of `entries` from source SST (row-format) tables.
+    input_rows_from_sst: u64,
+    /// Sum of estimated rows from source columnar tables.
+    input_rows_from_columnar: u64,
+    /// Rows written to output SST files.
+    output_rows_from_sst: u64,
+    /// Rows written to output columnar files.
+    output_rows_from_columnar: u64,
 }
 
 impl Default for CompactionFileStats {
@@ -5789,6 +5824,10 @@ impl Default for CompactionFileStats {
             input_kv_from_columnar: 0,
             output_compressed_from_sst: 0,
             output_compressed_from_columnar: 0,
+            input_rows_from_sst: 0,
+            input_rows_from_columnar: 0,
+            output_rows_from_sst: 0,
+            output_rows_from_columnar: 0,
         }
     }
 }
@@ -5840,6 +5879,28 @@ impl CompactionFileStats {
                 .inc_by(self.output_compressed_from_columnar);
         }
 
+        if self.input_rows_from_sst > 0 {
+            ENGINE_COMPACTION_PROCESS_ROWS_TOTAL
+                .with_label_values(&[compaction_type, "input_row", "sst"])
+                .inc_by(self.input_rows_from_sst);
+        }
+        if self.input_rows_from_columnar > 0 {
+            ENGINE_COMPACTION_PROCESS_ROWS_TOTAL
+                .with_label_values(&[compaction_type, "input_row", "columnar"])
+                .inc_by(self.input_rows_from_columnar);
+        }
+        if self.output_rows_from_sst > 0 {
+            ENGINE_COMPACTION_PROCESS_ROWS_TOTAL
+                .with_label_values(&[compaction_type, "output_row", "sst"])
+                .inc_by(self.output_rows_from_sst);
+        }
+        if self.output_rows_from_columnar > 0 {
+            ENGINE_COMPACTION_PROCESS_ROWS_TOTAL
+                .with_label_values(&[compaction_type, "output_row", "columnar"])
+                .inc_by(self.output_rows_from_columnar);
+        }
+
+        // input bytes (uncompressed)
         let input_kv_bytes = self.input_kv_from_sst + self.input_kv_from_columnar;
         if input_kv_bytes == 0 {
             return;
@@ -5849,9 +5910,17 @@ impl CompactionFileStats {
             return;
         }
         let throughput = input_kv_bytes as f64 / elapsed.as_secs_f64();
-        ENGINE_COMPACTION_TASK_HANDLED_INPUT_THROUGHPUT
+        ENGINE_COMPACTION_TASK_HANDLED_BYTES_THROUGHPUT
             .with_label_values(&[compaction_type])
             .observe(throughput);
+
+        let input_rows = self.input_rows_from_sst + self.input_rows_from_columnar;
+        if input_rows > 0 {
+            let throughput = input_rows as f64 / elapsed.as_secs_f64();
+            ENGINE_COMPACTION_TASK_HANDLED_ROWS_THROUGHPUT
+                .with_label_values(&[compaction_type])
+                .observe(throughput);
+        }
     }
 }
 
@@ -5947,6 +6016,7 @@ async fn compact_for_cf(
     };
     let mut cnt = 0;
     let mut output_compressed_bytes: u64 = 0;
+    let mut output_rows: u64 = 0;
     let mut last_key = BytesMut::new();
     // Whether to skip the entry if it has the same key as the last entry iterated.
     // This will be set to true when:
@@ -6035,6 +6105,7 @@ async fn compact_for_cf(
                                 &table::Value::new_tombstone(val.version),
                                 None,
                             )?;
+                            output_rows += 1;
                         }
                         iter.next_all_version();
                         continue;
@@ -6051,6 +6122,7 @@ async fn compact_for_cf(
             if val.is_blob_ref() {
                 if blob_tables.is_empty() {
                     sst_builder.add(key, &val, None)?;
+                    output_rows += 1;
                 } else {
                     // If it is a blob link, we need to deref it and may need to decompress it as
                     // well.
@@ -6097,17 +6169,21 @@ async fn compact_for_cf(
                             already_compressed,
                         )?;
                         sst_builder.add(key, &val, Some(new_blob_ref))?;
+                        output_rows += 1;
                     } else {
                         val.fill_in_blob(blob_or_compressed_blob);
                         sst_builder.add(key, &val, None)?;
+                        output_rows += 1;
                     }
                 }
             } else if val.value_len() >= bt_config.min_blob_size as usize {
                 let blob_ref = bt_builder.add(key, &val)?;
                 val.set_blob_ref();
                 sst_builder.add(key, &val, Some(blob_ref))?;
+                output_rows += 1;
             } else {
                 sst_builder.add(key, &val, None)?;
+                output_rows += 1;
             }
         } else {
             // If we are not building blob tables, we can still convert blob refs to inline
@@ -6133,6 +6209,7 @@ async fn compact_for_cf(
                 val.fill_in_blob(blob);
             }
             sst_builder.add(key, &val, None)?;
+            output_rows += 1;
         }
         iter.next_all_version();
     }
@@ -6179,6 +6256,7 @@ async fn compact_for_cf(
         return Err(errors.pop().unwrap().into());
     }
     stats.output_compressed_from_sst += output_compressed_bytes;
+    stats.output_rows_from_sst += output_rows;
     Ok((sst_creates, blob_table_creates))
 }
 
@@ -6206,6 +6284,7 @@ async fn l0_compact(
         for cf in 0..NUM_CFS {
             if let Some(tbl) = l0_tbl.get_cf(cf) {
                 stats.input_kv_from_sst += tbl.kv_size;
+                stats.input_rows_from_sst += tbl.entries() as u64;
             }
         }
     }
@@ -6303,6 +6382,8 @@ async fn l1_plus_compact(
     // Track input kv_size from source tables.
     stats.input_kv_from_sst = upper_tables.iter().map(|t| t.kv_size).sum::<u64>()
         + lower_tables.iter().map(|t| t.kv_size).sum::<u64>();
+    stats.input_rows_from_sst = upper_tables.iter().map(|t| t.entries as u64).sum::<u64>()
+        + lower_tables.iter().map(|t| t.entries as u64).sum::<u64>();
     let upper_iter = Box::new(ConcatIterator::new_with_tables(upper_tables, false, false));
     let lower_iter = Box::new(ConcatIterator::new_with_tables(lower_tables, false, false));
     let mut iter = table::new_merge_iterator(vec![upper_iter, lower_iter], false);
@@ -6364,6 +6445,7 @@ async fn major_compact(
         for cf in 0..NUM_CFS {
             if let Some(tbl) = l0_tbl.get_cf(cf) {
                 stats.input_kv_from_sst += tbl.kv_size;
+                stats.input_rows_from_sst += tbl.entries() as u64;
             }
         }
     }
@@ -6404,6 +6486,7 @@ async fn major_compact(
                 let mut tables = files_to_tables(files, ctx.encryption_key.clone());
                 // Track input kv_size from source Ln tables.
                 stats.input_kv_from_sst += tables.iter().map(|t| t.kv_size).sum::<u64>();
+                stats.input_rows_from_sst += tables.iter().map(|t| t.entries as u64).sum::<u64>();
                 tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
                 let level_concat_iter =
                     Box::new(ConcatIterator::new_with_tables(tables, false, false));
@@ -6475,6 +6558,7 @@ async fn compact_table_for_columnar(
         block_offset = tbl_builder.append_block(&block, block_offset);
         let estimated_size = tbl_builder.get_estimated_size() + file_builder.estimated_size;
         if estimated_size > columnar_config.max_columnar_table_size {
+            output_stats.output_rows_from_columnar += tbl_builder.row_count() as u64;
             file_builder.add_table(tbl_builder);
             *cnt += 1;
             persist_columnar_file(
@@ -6506,6 +6590,7 @@ async fn compact_table_for_columnar(
         }
     }
     if !tbl_builder.is_empty() {
+        output_stats.output_rows_from_columnar += tbl_builder.row_count() as u64;
         file_builder.add_table(tbl_builder);
     }
     Ok(())
@@ -6649,6 +6734,7 @@ async fn columnar_major_compact_for_add_tables(
         return Ok(table_changes);
     }
     stats.input_kv_from_sst = tbls.iter().map(|t| t.kv_size).sum();
+    stats.input_rows_from_sst = tbls.iter().map(|t| t.entries as u64).sum();
     let snap_version = if major_compaction.target_level == 2 {
         None
     } else {
@@ -6722,6 +6808,7 @@ async fn columnar_major_compact_for_clear_tables(
         let file = columnar_files.remove(&file_id).unwrap();
         let columnar_table = ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone())?;
         stats.input_kv_from_columnar += columnar_table.get_estimated_kv_size() as u64;
+        stats.input_rows_from_columnar += columnar_table.estimated_rows() as u64;
         let mut overlap_tables = schema_file
             .overlap_columnar_tables(columnar_table.get_smallest(), columnar_table.get_biggest());
         if overlap_tables.is_empty() {
@@ -6956,6 +7043,7 @@ async fn convert_row_file_to_columnar_file(
     for l0_tbl in &l0_tbls {
         if let Some(tbl) = l0_tbl.get_cf(WRITE_CF) {
             stats.input_kv_from_sst += tbl.kv_size;
+            stats.input_rows_from_sst += tbl.entries() as u64;
         }
     }
     if columnar_compaction.columnar_table_ids.is_empty() {
@@ -7108,6 +7196,7 @@ async fn compact_columnar_l0_files(
     let col_tbls = files_to_columnar_tables(col_files, ctx.columnar_meta_cache.clone());
     for col_tbl in &col_tbls {
         stats.input_kv_from_columnar += col_tbl.get_estimated_kv_size() as u64;
+        stats.input_rows_from_columnar += col_tbl.estimated_rows() as u64;
     }
     let snap_version = col_tbls
         .iter()
@@ -7269,6 +7358,7 @@ async fn compact_columnar_l1_files(
     l2_tbls.sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()));
     for col_tbl in l1_tbls.iter().chain(l2_tbls.iter()) {
         stats.input_kv_from_columnar += col_tbl.get_estimated_kv_size() as u64;
+        stats.input_rows_from_columnar += col_tbl.estimated_rows() as u64;
     }
     for tbl in &l2_tbls {
         smallest = smallest.min(tbl.get_smallest());
@@ -7433,6 +7523,7 @@ async fn compact_all_columnar_files(
     for tbls in all_col_tbls.values() {
         for col_tbl in tbls {
             stats.input_kv_from_columnar += col_tbl.get_estimated_kv_size() as u64;
+            stats.input_rows_from_columnar += col_tbl.estimated_rows() as u64;
         }
     }
     // TODO: remove the sort here after tikv-server upgraded.
