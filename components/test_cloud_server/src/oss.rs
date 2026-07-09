@@ -14,7 +14,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 use anyhow::{Context, anyhow, bail};
@@ -43,12 +43,8 @@ type HttpResult = std::result::Result<Response<Body>, hyper::Error>;
 type DelayRules = Arc<DashMap<String /* path keyword */, u64 /* delay ms */>>;
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 struct MultipartUpload {
-    upload_id: String,
-    key: String,
     parts: HashMap<u64, (String, Vec<u8>)>, // part_number -> (ETag, data)
-    created_at: SystemTime,
 }
 
 #[derive(Debug, Clone)]
@@ -130,7 +126,7 @@ impl ServiceContext {
         self.tagging.lock().unwrap().remove(&file_path);
     }
 
-    fn create_multipart_upload(&self, key: String) -> String {
+    fn create_multipart_upload(&self) -> String {
         lazy_static::lazy_static! {
             static ref UPLOAD_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
         }
@@ -139,10 +135,7 @@ impl ServiceContext {
             UPLOAD_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
         );
         let upload = MultipartUpload {
-            upload_id: upload_id.clone(),
-            key: key.clone(),
             parts: HashMap::new(),
-            created_at: SystemTime::now(),
         };
         self.multipart_uploads
             .uploads
@@ -429,8 +422,7 @@ impl ObjectStorageService {
     }
 
     fn make_file_path(store_path: &Path, uri: &str) -> PathBuf {
-        let path_without_prefix = uri.strip_prefix('/').unwrap_or(uri);
-        store_path.join(path_without_prefix)
+        store_path.join(uri.strip_prefix('/').unwrap())
     }
 
     async fn handle_put_object(
@@ -953,7 +945,7 @@ impl ObjectStorageService {
             uri_path, bucket, key
         );
 
-        let upload_id = ctx.create_multipart_upload(full_key.to_string());
+        let upload_id = ctx.create_multipart_upload();
 
         let result = InitiateMultipartUploadResult {
             bucket: bucket.to_string(), // Mock bucket name
@@ -1076,7 +1068,7 @@ impl ObjectStorageService {
         let etag = format!("\"{:x}\"", crc32fast::hash(&buf));
 
         // Combine all parts into the final file
-        let file_path = Self::make_file_path(&ctx.store_path, full_key);
+        let file_path = Self::make_file_path(&ctx.store_path, &format!("/{full_key}"));
         let parent = file_path
             .parent()
             .ok_or(anyhow!("fail to get parent for {:?}", file_path))?;

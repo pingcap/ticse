@@ -63,7 +63,7 @@ use crate::{
 pub struct MultipartUploadPart {
     /// The 1-based part number used by the object storage service.
     pub part_number: u64,
-    /// The normalized ETag returned by the object storage service.
+    /// The exact ETag returned by the object storage service.
     pub e_tag: String,
     /// Optional CRC32 checksum using the same representation as single-object
     /// uploads.

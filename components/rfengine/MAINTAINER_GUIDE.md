@@ -717,9 +717,6 @@ Rationale:
 - Multipart part upload intentionally runs in the compaction worker. If object
   storage stalls, compaction can stall too; this bounds memory growth and keeps
   the implementation simple.
-- Normal compaction deletion remains path-targeted. On restart, rfengine may
-  scan the local directory and remove orphan rlog files that are no longer
-  referenced by a non-empty MANIFEST.
 
 ## Backup and restore flows
 
