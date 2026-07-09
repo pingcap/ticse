@@ -1,6 +1,12 @@
 // Copyright 2023 PingCAP, Inc.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use api_version::ApiV2;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -400,6 +406,7 @@ impl RlogHeader {
 pub(crate) struct RlogCache {
     size_threshold: usize,
     inner: Option<QuickCache<RlogCacheKey, RlogCacheValue, RlogWeighter>>,
+    runtime_enabled: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -424,12 +431,25 @@ struct RlogCacheValue {
 
 impl RlogCache {
     pub(crate) fn new(capacity: usize, size_threshold: usize) -> Self {
+        Self::build(capacity, size_threshold, Arc::new(AtomicBool::new(true)))
+    }
+
+    pub(crate) fn new_with_runtime_enabled(
+        capacity: usize,
+        size_threshold: usize,
+        runtime_enabled: Arc<AtomicBool>,
+    ) -> Self {
+        Self::build(capacity, size_threshold, runtime_enabled)
+    }
+
+    fn build(capacity: usize, size_threshold: usize, runtime_enabled: Arc<AtomicBool>) -> Self {
         // Consider `size_threshold / 2` as average rlog size.
         let inner =
             QuickCache::with_weighter(capacity * 2 / size_threshold, capacity as u64, RlogWeighter);
         Self {
             size_threshold,
             inner: Some(inner),
+            runtime_enabled,
         }
     }
 
@@ -437,15 +457,33 @@ impl RlogCache {
         Self {
             size_threshold: 0,
             inner: None,
+            runtime_enabled: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    fn is_runtime_enabled(&self) -> bool {
+        self.runtime_enabled.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        if let Some(inner) = self.inner.as_mut() {
+            inner.clear();
         }
     }
 
     pub(crate) fn cache_size(&self) -> u64 {
+        if !self.is_runtime_enabled() {
+            return 0;
+        }
         self.inner.as_ref().map(|x| x.weight()).unwrap_or_default()
     }
 
     pub(crate) fn add_rlog(&mut self, peer_id: u64, rlog: &RaftLogFile, rlog_data: &[u8]) -> bool /* is_cached */
     {
+        let runtime_enabled = self.is_runtime_enabled();
+        if !runtime_enabled {
+            return false;
+        }
         if let Some(inner) = self.inner.as_mut() {
             let k = RlogCacheKey {
                 peer_id,
@@ -476,6 +514,9 @@ impl RlogCache {
     }
 
     pub fn get_rlog_data(&self, peer_id: u64, rlog: &RaftLogFile) -> Option<&[u8]> {
+        if !self.is_runtime_enabled() {
+            return None;
+        }
         let inner = self.inner.as_ref()?;
         let k = RlogCacheKey {
             peer_id,

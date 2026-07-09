@@ -619,6 +619,9 @@ Runtime toggling:
   worker enable or disable handling.
 - Disabling lightweight backup makes the worker stop accepting WAL, rotate,
   flush, and snapshot work, and marks its health unhealthy.
+- Disabling lightweight backup also makes the rlog cache dormant. Cache reads
+  miss, cache writes are skipped, and the compact worker is asked to clear
+  existing cache entries.
 - Enabling lightweight backup records the required WAL upload from the current
   async WAL position. The worker is marked healthy only after object storage
   covers that required upload. If remote WAL history cannot be rebuilt, the
@@ -929,6 +932,8 @@ durability and retention implications.
 ### `rlog_cache_capacity` and `rlog_cache_size_threshold`
 
 - Only used when lightweight backup is enabled.
+- If DFS is configured but runtime lightweight backup is disabled, the cache
+  object may exist but does not serve reads or accept writes.
 - Cache capacity is a memory budget for snapshot acceleration.
 - The size threshold controls which rlog files are cached.
 - `rlog_cache_size_threshold` must be non-zero when lightweight backup is

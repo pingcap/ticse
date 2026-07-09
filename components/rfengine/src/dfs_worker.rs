@@ -296,7 +296,7 @@ impl ObjectStorageWorker {
     pub(crate) fn new(
         config: LightweightBackupConfig,
         dfs: Arc<dyn Dfs>,
-        runtime_state: ObjectStorageRuntimeState,
+        initial_state: ObjectStorageRuntimeState,
         epoch_id: u32,
         epoch_rotate_len: usize,
         engine_id: Arc<AtomicU64>,
@@ -331,7 +331,7 @@ impl ObjectStorageWorker {
             skip_sync_before_epoch: 0,
             statistic,
             last_chunk_upload_time: Instant::now(),
-            runtime_state,
+            runtime_state: initial_state,
         }
     }
 

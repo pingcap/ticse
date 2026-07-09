@@ -3,8 +3,6 @@
 
 #[cfg(test)]
 use std::io::Write;
-#[cfg(any(test, feature = "testexport"))]
-use std::sync::atomic::AtomicBool;
 use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
@@ -14,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, RwLock,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
     thread::JoinHandle,
@@ -204,15 +202,17 @@ impl CompactWorker {
         manifest: Manifest,
         compacted_epoch: Arc<AtomicU32>,
         lightweight_backup: Option<&LightweightBackupConfig>,
+        lightweight: Arc<AtomicBool>,
         rate_limiter: Option<Arc<IoRateLimiter>>,
         #[cfg(any(test, feature = "testexport"))] force_stop: Arc<AtomicBool>,
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
     ) -> Self {
         let (rlog_cache, compress_type) = if let Some(config) = lightweight_backup {
             (
-                Arc::new(RwLock::from(RlogCache::new(
+                Arc::new(RwLock::from(RlogCache::new_with_runtime_enabled(
                     config.rlog_cache_capacity,
                     config.rlog_cache_size_threshold,
+                    lightweight,
                 ))),
                 config.rlog_compression_type,
             )
@@ -269,6 +269,9 @@ impl CompactWorker {
                 } => self.handle_rotate(epoch_id, cache_wb_for_compact, require_snapshot),
                 CompactTask::PrepareSnapshot => {
                     self.handle_prepare_snapshot_backup();
+                }
+                CompactTask::ClearRlogCache => {
+                    self.rlog_cache.write().unwrap().clear();
                 }
                 CompactTask::Close => return,
             }
@@ -940,6 +943,7 @@ pub(crate) enum CompactTask {
         wb: Arc<Vec<PeerBatch>>,
     },
     PrepareSnapshot,
+    ClearRlogCache,
     Close,
 }
 
@@ -1119,6 +1123,35 @@ mod tests {
         assert_eq!(cache.get_rlog_data(peer_id, &file2), Some(&b"b"[..]));
     }
 
+    #[test]
+    fn test_rlog_cache_dormant_when_runtime_disabled() {
+        let enabled = Arc::new(AtomicBool::new(true));
+        let mut cache = RlogCache::new_with_runtime_enabled(1024, 64, enabled.clone());
+        let peer_id = 7;
+
+        let mut file = RaftLogFile::default();
+        file.first_index = 1;
+        file.last_index = 10;
+
+        assert!(cache.add_rlog(peer_id, &file, b"old"));
+        assert_eq!(cache.get_rlog_data(peer_id, &file), Some(&b"old"[..]));
+
+        enabled.store(false, Ordering::SeqCst);
+        assert_eq!(cache.cache_size(), 0);
+        assert_eq!(cache.get_rlog_data(peer_id, &file), None);
+        cache.clear();
+
+        enabled.store(true, Ordering::SeqCst);
+        assert_eq!(cache.get_rlog_data(peer_id, &file), None);
+
+        enabled.store(false, Ordering::SeqCst);
+        assert!(!cache.add_rlog(peer_id, &file, b"new"));
+
+        enabled.store(true, Ordering::SeqCst);
+        assert!(cache.add_rlog(peer_id, &file, b"new"));
+        assert_eq!(cache.get_rlog_data(peer_id, &file), Some(&b"new"[..]));
+    }
+
     #[rstest::rstest]
     #[case(false, false)]
     #[case::with_cache(true, false)]
@@ -1141,6 +1174,7 @@ mod tests {
             manifest,
             AtomicU32::new(0).into(),
             None,
+            Arc::new(AtomicBool::new(false)),
             None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(ArcSwap::default()),
@@ -1267,6 +1301,7 @@ mod tests {
             manifest,
             AtomicU32::new(0).into(),
             None,
+            Arc::new(AtomicBool::new(false)),
             None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(ArcSwap::default()),
@@ -1368,6 +1403,7 @@ mod tests {
             manifest,
             AtomicU32::new(0).into(),
             None,
+            Arc::new(AtomicBool::new(false)),
             None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(ArcSwap::default()),
@@ -1559,6 +1595,7 @@ mod tests {
             manifest,
             AtomicU32::new(0).into(),
             None,
+            Arc::new(AtomicBool::new(false)),
             None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(ArcSwap::default()),
@@ -1621,6 +1658,7 @@ mod tests {
             manifest,
             AtomicU32::new(0).into(),
             None,
+            Arc::new(AtomicBool::new(false)),
             None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(ArcSwap::default()),

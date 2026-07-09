@@ -163,6 +163,7 @@ impl ServiceWorker {
             manifest,
             compacted_epoch.clone(),
             lightweight_backup.as_ref().map(|(cfg, ..)| cfg),
+            lightweight.clone(),
             compact_rate_limiter,
             #[cfg(any(test, feature = "testexport"))]
             compact_force_stop,
@@ -513,6 +514,8 @@ impl ServiceWorker {
             }
         } else {
             self.lightweight.store(false, Ordering::SeqCst);
+            self.compact_worker_handle
+                .try_send(CompactTask::ClearRlogCache);
             self.dfs_worker_healthy.set_unhealthy();
             let Some(dfs_worker_handle) = self.dfs_worker_handle.as_ref() else {
                 drop(callback);
