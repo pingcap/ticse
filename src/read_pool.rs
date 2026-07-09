@@ -93,7 +93,7 @@ pub trait ReadPoolTaskPollCpuRecorder: fmt::Debug + Send + Sync {
     fn observe_poll_cpu_time(&self, cpu_time: Duration);
 
     /// Records CPU tokens precharged for one fair-gated dispatch.
-    fn observe_fair_estimated_cpu_us(&self, _estimated_cpu_us: u64) {}
+    fn observe_fair_dispatch_estimated_cpu_us(&self, _estimated_cpu_us: u64) {}
 
     /// Attaches the CPU token handle used by the read-pool task wrapper.
     fn set_cpu_token_handle(&self, _token_handle: Arc<CpuTokenHandle>) {}
@@ -128,8 +128,11 @@ struct FairGlobalCpuPermit {
 
 impl FairCpuPermit for FairGlobalCpuPermit {
     fn settle(self: Box<Self>, actual_cpu_us: u64) {
-        self.manager
-            .reconcile_fair_global_cpu_poll(&self.handle, self.task_type, actual_cpu_us);
+        self.manager.reconcile_fair_global_cpu_dispatch(
+            &self.handle,
+            self.task_type,
+            actual_cpu_us,
+        );
     }
 
     fn take_recordable_estimated_cpu_us(&mut self) -> Option<u64> {
@@ -169,7 +172,10 @@ impl FairQueueAdmissionController for FairGlobalCpuAdmissionController {
         if !self.is_enabled() {
             return FairQueueAdmissionResult::Bypassed;
         }
-        if self.read_limiter.has_positive_fair_global_cpu_poll_tokens() {
+        if self
+            .read_limiter
+            .has_positive_fair_global_cpu_dispatch_tokens()
+        {
             return FairQueueAdmissionResult::Ready;
         }
         // TODO(#5480): add fair-gate observability before enabling this path in
@@ -194,7 +200,7 @@ impl FairQueueAdmissionController for FairGlobalCpuAdmissionController {
         let Some(manager) = self.read_limiter.get_cpu_throttle_manager() else {
             return FairAdmitOutcome::Bypassed;
         };
-        let handle = manager.allocate_fair_global_cpu_poll(keyspace_id, task_type, deadline);
+        let handle = manager.allocate_fair_global_cpu_dispatch(keyspace_id, task_type, deadline);
         FairAdmitOutcome::Admitted(Box::new(FairGlobalCpuPermit {
             manager,
             task_type,
@@ -301,7 +307,7 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
             })
             .and_then(|estimated| estimated)
             {
-                recorder.observe_fair_estimated_cpu_us(estimated_cpu_us);
+                recorder.observe_fair_dispatch_estimated_cpu_us(estimated_cpu_us);
             }
         }
         if let Some(metrics) = this.keyspace_inner_metrics.as_ref() {
@@ -1478,7 +1484,7 @@ mod tests {
                 .fetch_add(cpu_time.as_nanos() as u64, Ordering::SeqCst);
         }
 
-        fn observe_fair_estimated_cpu_us(&self, estimated_cpu_us: u64) {
+        fn observe_fair_dispatch_estimated_cpu_us(&self, estimated_cpu_us: u64) {
             self.estimated_cpu_us
                 .fetch_add(estimated_cpu_us, Ordering::SeqCst);
         }
@@ -1812,7 +1818,7 @@ mod tests {
         let handle = pool.handle();
         assert!(handle.uses_fair_global_cpu_gate());
 
-        let guard = manager.allocate_fair_global_cpu_poll(
+        let guard = manager.allocate_fair_global_cpu_dispatch(
             KEYSPACE_ID,
             1,
             Instant::now() + Duration::from_secs(5),
@@ -1888,7 +1894,7 @@ mod tests {
             controller.precheck(KEYSPACE_ID),
             FairQueueAdmissionResult::Ready
         ));
-        let _guard = manager.allocate_fair_global_cpu_poll(
+        let _guard = manager.allocate_fair_global_cpu_dispatch(
             KEYSPACE_ID,
             1,
             Instant::now() + Duration::from_secs(5),
@@ -1902,7 +1908,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fair_global_cpu_admission_reconciles_poll_debt() {
+    fn test_fair_global_cpu_admission_reconciles_dispatch_debt() {
         const KEYSPACE_ID: u32 = 13;
         const TASK_TYPE: u8 = 1;
         let (read_limiter, manager) = fair_global_cpu_read_limiter(100);
@@ -1926,7 +1932,7 @@ mod tests {
     }
 
     #[test]
-    fn test_read_pool_task_uses_fair_global_cpu_poll_admission() {
+    fn test_read_pool_task_uses_fair_global_cpu_dispatch_admission() {
         const KEYSPACE_ID: u32 = 12;
         const TASK_TYPE: u8 = 1;
         let (read_limiter, manager) = fair_global_cpu_read_limiter(1_000_000);
@@ -1960,7 +1966,7 @@ mod tests {
             .unwrap();
         assert_eq!(task_type, TASK_TYPE);
         let estimated_us =
-            manager.get_estimated_fair_global_cpu_per_poll_us(KEYSPACE_ID, TASK_TYPE);
+            manager.get_estimated_fair_global_cpu_per_dispatch_us(KEYSPACE_ID, TASK_TYPE);
         let permit = match controller.admit(KEYSPACE_ID, TASK_TYPE, request_deadline) {
             FairAdmitOutcome::Admitted(permit) => permit,
             FairAdmitOutcome::Bypassed => panic!("fair global cpu admission should admit"),
@@ -1972,10 +1978,12 @@ mod tests {
         let waker = futures::task::noop_waker();
         let mut cx = Context::from_waker(&waker);
         assert!(f.as_mut().poll(&mut cx).is_pending());
+        assert!(f.as_mut().poll(&mut cx).is_pending());
         assert_eq!(
             poll_cpu_recorder.estimated_cpu_us.load(Ordering::SeqCst),
             estimated_us
         );
+        assert!(poll_cpu_recorder.observed_nanos.load(Ordering::SeqCst) > 0);
         let permit = yatp_pool::take_fair_cpu_permit().unwrap();
         permit.settle(0);
         assert_eq!(manager.global_available(), 1_000_000);
@@ -2029,7 +2037,7 @@ mod tests {
         );
         let handle = pool.handle();
         assert!(!handle.uses_fair_global_cpu_gate());
-        let guard = manager.allocate_fair_global_cpu_poll(
+        let guard = manager.allocate_fair_global_cpu_dispatch(
             DEFAULT_KEYSPACE_ID,
             1,
             Instant::now() + Duration::from_secs(5),

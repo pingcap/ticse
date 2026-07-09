@@ -219,16 +219,16 @@ impl ReadLimiter {
         }
     }
 
-    pub fn has_positive_fair_global_cpu_poll_tokens(&self) -> bool {
+    pub fn has_positive_fair_global_cpu_dispatch_tokens(&self) -> bool {
         self.cpu_throttle_manager
             .read()
             .unwrap()
             .as_ref()
-            .map(|manager| manager.has_positive_fair_global_cpu_poll_tokens())
+            .map(|manager| manager.has_positive_fair_global_cpu_dispatch_tokens())
             .unwrap_or(true)
     }
 
-    pub fn allocate_fair_global_cpu_poll(
+    pub fn allocate_fair_global_cpu_dispatch(
         &self,
         keyspace_id: u32,
         task_type: u8,
@@ -239,18 +239,18 @@ impl ReadLimiter {
             .unwrap()
             .as_ref()
             .map(|manager| {
-                manager.allocate_fair_global_cpu_poll(keyspace_id, task_type, request_deadline)
+                manager.allocate_fair_global_cpu_dispatch(keyspace_id, task_type, request_deadline)
             })
     }
 
-    pub fn reconcile_fair_global_cpu_poll(
+    pub fn reconcile_fair_global_cpu_dispatch(
         &self,
         token: &crate::CpuTokenHandle,
         task_type: u8,
         actual_cpu_us: u64,
     ) {
         if let Some(ref manager) = *self.cpu_throttle_manager.read().unwrap() {
-            manager.reconcile_fair_global_cpu_poll(token, task_type, actual_cpu_us);
+            manager.reconcile_fair_global_cpu_dispatch(token, task_type, actual_cpu_us);
         }
     }
 
@@ -291,14 +291,14 @@ impl ReadLimiter {
         }
     }
 
-    pub fn get_estimated_fair_global_cpu_per_poll_us(
+    pub fn get_estimated_fair_global_cpu_per_dispatch_us(
         &self,
         keyspace_id: u32,
         task_type: u8,
     ) -> u64 {
         let guard = self.cpu_throttle_manager.read().unwrap();
         if let Some(ref manager) = *guard {
-            manager.get_estimated_fair_global_cpu_per_poll_us(keyspace_id, task_type)
+            manager.get_estimated_fair_global_cpu_per_dispatch_us(keyspace_id, task_type)
         } else {
             1000
         }
