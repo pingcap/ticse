@@ -1614,10 +1614,12 @@ impl Engine {
         let mut overlaps = vec![];
         let mut col_overlaps = vec![];
         let mut total_size = 0;
+        let mut direct_destroy_stats = CompactionFileStats::default();
         let shard_bound = shard.data_bound();
         for t in &data.l0_tbls {
             let table_bound = t.data_bound();
             if !shard_bound.overlap_bound(table_bound) {
+                direct_destroy_stats.input_kv_from_sst += t.kv_size();
                 let mut delete = pb::TableDelete::default();
                 delete.set_id(t.id());
                 delete.set_level(0);
@@ -1632,6 +1634,7 @@ impl Engine {
             for t in lh.tables.iter() {
                 let table_bound = t.data_bound();
                 if !shard_bound.overlap_bound(table_bound) {
+                    direct_destroy_stats.input_kv_from_sst += t.kv_size;
                     let mut delete = pb::TableDelete::default();
                     delete.set_id(t.id());
                     delete.set_level(lh.level as u32);
@@ -1651,6 +1654,8 @@ impl Engine {
                 if !shard_bound.overlap_bound(table_bound) {
                     // -----smallest-----biggest-----[start----------end)
                     // [start----------end)-----smallest-----biggest-----
+                    direct_destroy_stats.input_kv_from_columnar +=
+                        t.get_estimated_kv_size() as u64;
                     let mut delete = pb::ColumnarDelete::default();
                     delete.set_id(t.id());
                     delete.set_level(cl.level as u32);
@@ -1679,6 +1684,7 @@ impl Engine {
 
         let need_fts = fts_pending.has_tasks();
         let mut cs = if overlaps.is_empty() && col_overlaps.is_empty() && !need_fts {
+            direct_destroy_stats.observe(COMPACTION_TYPE_TRIM_OVER_BOUND);
             let mut cs = pb::ChangeSet::default();
             cs.mut_trim_over_bound().set_table_deletes(deletes.into());
             cs.mut_trim_over_bound()
@@ -1705,6 +1711,7 @@ impl Engine {
             req.input_size = total_size;
             req.compaction_tp = CompactionType::InPlaceWithColumnar(inplace_compaction);
             let mut cs = self.comp_client.compact(req).await?;
+            direct_destroy_stats.observe(COMPACTION_TYPE_TRIM_OVER_BOUND);
             let tc = cs.mut_trim_over_bound();
             deletes.extend(tc.take_table_deletes().into_iter());
             columnar_deletes.extend(tc.take_columnar_deletes().into_iter());
