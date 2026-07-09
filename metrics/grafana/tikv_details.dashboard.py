@@ -4909,6 +4909,26 @@ def CoprocessorDetail() -> RowPanel:
     layout.row(
         [
             graph_panel(
+                title="Remote Copr Offload Reasons",
+                description="The QPS of TiKV remote coprocessor decisions that choose remote execution, by low-cardinality reason",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_coprocessor_remote_decision_total",
+                            label_selectors=['result="remote"'],
+                            by_labels=["reason"],
+                        ),
+                        legend_format="{{reason}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
                 title="Total Ops Details (Table Scan)",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
