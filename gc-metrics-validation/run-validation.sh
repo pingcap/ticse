@@ -43,12 +43,16 @@ die() {
 }
 
 print_failure_artifacts() {
-    cat >&2 <<'EOF'
+    cat >&2 <<EOF
 Validation failed. Inspect:
   gc-metrics-validation/output/metrics.txt
   gc-metrics-validation/output/report.json
-  ${DATA_DIR}/logs
 EOF
+    if [[ -n "${DATA_DIR:-}" ]]; then
+        echo "  ${DATA_DIR}/logs" >&2
+    else
+        echo '  ${DATA_DIR}/logs' >&2
+    fi
 }
 
 cleanup_on_exit() {

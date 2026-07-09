@@ -71,6 +71,22 @@ TIKV_BIN=/path/to/tikv-server \
 写入、GC safe point 推进、metrics scrape，以及 `verify-metrics.py` 断言。
 成功或失败后，默认都会停止本次验证启动的集群。
 
+默认 TiKV 验证配置会把 RocksDB default/write CF 的 write buffer 调到 `1MiB`，
+负载脚本会写入确定性的伪随机 payload。这样本地 `2MiB` 大 keyspace 负载能在
+短时间内进入 storage-size sample，触发 `1MiB` 阈值下的 per-keyspace GC
+safe point metric。
+
+`verify-metrics.py` 会用 PD API 返回值精确校验 PD GC state。对 Prometheus
+metrics 文本中的 safe point，它比较 TSO physical 部分，因为大整数 safe
+point 在 Prometheus text exposition 中可能丢失少量 logical 低位精度。
+
+启动过程中，脚本会临时启动一个绑定到 `SYSTEM` keyspace 的 TiDB，用于完成
+next-gen kernel 的 SYSTEM keyspace bootstrap。这个临时 TiDB 默认占用 SQL
+端口 `4000` 和 status 端口 `10080`，SQL ready 后会被停止；默认 live
+cluster 只保留 `keyspace1` 和 `keyspace2` 两个 TiDB。可以通过
+`TIDB_SYSTEM_BOOTSTRAP_PORT` 和 `TIDB_SYSTEM_BOOTSTRAP_STATUS_PORT` 覆盖这
+两个临时端口。
+
 ## 50MiB 模式
 
 如果要接近默认线上阈值验证，可以提高阈值并写入更大的大 keyspace 负载：

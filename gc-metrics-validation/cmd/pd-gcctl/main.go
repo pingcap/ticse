@@ -15,9 +15,11 @@ import (
 	"strings"
 	"time"
 
+	pingcaplog "github.com/pingcap/log"
 	pd "github.com/tikv/pd/client"
 	clientgc "github.com/tikv/pd/client/clients/gc"
 	"github.com/tikv/pd/client/pkg/caller"
+	"go.uber.org/zap/zapcore"
 )
 
 const defaultPDAddr = "127.0.0.1:2379"
@@ -88,6 +90,8 @@ func main() {
 }
 
 func run(args []string, stdout io.Writer, stderr io.Writer) error {
+	configureLibraryLogging()
+
 	cfg, args, err := parseGlobalFlags(args)
 	if err != nil {
 		printUsage(stderr)
@@ -112,6 +116,10 @@ func run(args []string, stdout io.Writer, stderr io.Writer) error {
 		printUsage(stderr)
 		return fmt.Errorf("unknown command %q", args[0])
 	}
+}
+
+func configureLibraryLogging() {
+	pingcaplog.SetLevel(zapcore.FatalLevel)
 }
 
 func printUsage(w io.Writer) {

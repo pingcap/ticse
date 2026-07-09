@@ -91,10 +91,19 @@ gc-metrics-validation/
 - PD peer: `127.0.0.1:2380`
 - TiKV raft: `127.0.0.1:20160`
 - TiKV status: `127.0.0.1:20180`
+- Temporary TiDB for SYSTEM bootstrap: `127.0.0.1:4000`
+- Temporary TiDB status for SYSTEM bootstrap: `127.0.0.1:10080`
 - TiDB for `keyspace1`: `127.0.0.1:4001`
 - TiDB status for `keyspace1`: `127.0.0.1:10081`
 - TiDB for `keyspace2`: `127.0.0.1:4002`
 - TiDB status for `keyspace2`: `127.0.0.1:10082`
+
+Next-gen TiDB requires the `SYSTEM` keyspace to be bootstrapped before user
+keyspace TiDBs start. The startup script therefore starts a temporary
+`--keyspace-name=SYSTEM` TiDB after PD and TiKV are ready, waits for SQL
+readiness, then stops it before starting the long-lived `keyspace1` and
+`keyspace2` TiDB processes. This temporary process is not written to
+`cluster.env`.
 
 `start-gc-metrics-cluster.sh` 从 `~/bin/start-tidb-x` 拷贝并改造。它不能修改
 原脚本。脚本默认使用当前 worktree 下的 TiKV binary，也支持通过环境变量
@@ -127,6 +136,14 @@ enabled = true
 
 [gc]
 enable-safe-point-v2 = true
+
+[rocksdb.defaultcf]
+write-buffer-size = "1MiB"
+max-write-buffer-number = 2
+
+[rocksdb.writecf]
+write-buffer-size = "1MiB"
+max-write-buffer-number = 2
 ```
 
 PD 验证配置必须预创建两个 keyspace：
@@ -139,6 +156,10 @@ pre-alloc = ["keyspace1", "keyspace2"]
 `report-store-size-with-keyspace-name = true` 很重要。它让 storage-size metrics
 使用 `keyspace_name` label，并让 TiKV 启动时预加载 keyspace name cache。
 这样验证结果不会被 `<unknown_...>` fallback 干扰。
+
+默认本地 smoke 会把 default/write CF 的 write buffer 调到 `1MiB`。这是为了让
+`keyspace2` 的 `2MiB` 负载快速 flush 并进入 region approximate size，从而在
+60 秒轮询窗口内触发 `skip-storage-size-metrics-threshold = "1MiB"`。
 
 ## 组件职责
 
@@ -191,6 +212,9 @@ go run ./cmd/pd-gcctl --pd 127.0.0.1:2379 states
 - `keyspace1` 写入约 `256KiB`，低于默认 `1MiB` 阈值。
 - `keyspace2` 写入约 `2MiB`，高于默认 `1MiB` 阈值。
 
+payload 使用确定性的 blake2b 伪随机字节生成。这样负载可复现，同时避免重复
+字节被压缩后无法推高 storage-size sample。
+
 脚本必须支持通过环境变量调整写入量，便于切换到 `50MiB` 默认阈值验证。
 
 ### `scripts/verify-metrics.py`
@@ -200,6 +224,10 @@ go run ./cmd/pd-gcctl --pd 127.0.0.1:2379 states
 
 断言必须基于抓取到的 `output/metrics.txt` 和 PD GC state 输出。失败时，脚本
 必须输出缺失或多余的 series，以及当前观察到的 label set。
+
+Prometheus text exposition 会把大整数 safe point 作为浮点数输出，TSO 的低位
+logical 部分可能被舍入。因此 metrics 侧断言比较 TSO physical 部分；PD API
+返回的 JSON state 仍按完整整数精确比较。
 
 ## 主验证流程
 
@@ -329,6 +357,8 @@ PD_CLIENT_PORT=2379
 PD_PEER_PORT=2380
 TIKV_PORT=20160
 TIKV_STATUS_PORT=20180
+TIDB_SYSTEM_BOOTSTRAP_PORT=4000
+TIDB_SYSTEM_BOOTSTRAP_STATUS_PORT=10080
 TIDB_KEYSPACE1_PORT=4001
 TIDB_KEYSPACE1_STATUS_PORT=10081
 TIDB_KEYSPACE2_PORT=4002

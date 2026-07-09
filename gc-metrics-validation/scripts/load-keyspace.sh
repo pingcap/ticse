@@ -121,14 +121,34 @@ main() {
 
     "${client}" --host="${host}" --port="${port}" -u root <"${root_dir}/sql/prepare.sql" >>"${log_file}" 2>&1
 
-    {
-        echo "USE gc_metrics_validation;"
-        printf 'DELETE FROM kv_payload WHERE id > %d;\n' "${row_count}"
-        for ((i = 1; i <= row_count; i++)); do
-            printf 'INSERT INTO kv_payload (id, payload) VALUES (%d, UNHEX(REPEAT("%02x", %d))) ON DUPLICATE KEY UPDATE payload = VALUES(payload), updated_at = CURRENT_TIMESTAMP;\n' \
-                "${i}" "$((i % 256))" "${row_payload_bytes}"
-        done
-    } | "${client}" --host="${host}" --port="${port}" -u root >>"${log_file}" 2>&1
+    python3 - "${row_count}" "${row_payload_bytes}" <<'PY' |
+import hashlib
+import sys
+
+row_count = int(sys.argv[1])
+row_payload_bytes = int(sys.argv[2])
+
+print("USE gc_metrics_validation;")
+print(f"DELETE FROM kv_payload WHERE id > {row_count};")
+for row_id in range(1, row_count + 1):
+    remaining = row_payload_bytes
+    chunk_id = 0
+    chunks = []
+    while remaining > 0:
+        digest_size = min(remaining, hashlib.blake2b.MAX_DIGEST_SIZE)
+        seed = f"gc-metrics:{row_id}:{chunk_id}".encode("ascii")
+        chunks.append(hashlib.blake2b(seed, digest_size=digest_size).hexdigest())
+        remaining -= digest_size
+        chunk_id += 1
+    payload_hex = "".join(chunks)
+    print(
+        "INSERT INTO kv_payload (id, payload) "
+        f"VALUES ({row_id}, UNHEX('{payload_hex}')) "
+        "ON DUPLICATE KEY UPDATE payload = VALUES(payload), "
+        "updated_at = CURRENT_TIMESTAMP;"
+    )
+PY
+        "${client}" --host="${host}" --port="${port}" -u root >>"${log_file}" 2>&1
 }
 
 main "$@"

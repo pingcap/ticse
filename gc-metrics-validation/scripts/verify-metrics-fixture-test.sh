@@ -87,6 +87,32 @@ expect_basic_compatibility_success() {
         --expected-large-gc-safe-point 222
 }
 
+expect_prometheus_safe_point_rounding_success() {
+    local report="${WORK_DIR}/rounded-safe-point.json"
+    local expected_safe_point="467555466948640769"
+    local rounded_metric_value="467555466948640800"
+
+    cat >"${WORK_DIR}/rounded-metrics.txt" <<EOF
+tikv_keyspace_size_bytes{keyspace_name="keyspace1"} 262144
+tikv_keyspace_size_bytes{keyspace_name="keyspace2"} 2097152
+tikv_raftstore_keyspace_gc_safe_points{keyspace_name="keyspace2"} ${rounded_metric_value}
+tikv_gcworker_autogc_safe_point 111
+EOF
+    write_states "${WORK_DIR}/rounded-states.json" 111 "${expected_safe_point}" 1
+
+    python3 "${SCRIPT_DIR}/verify-metrics.py" \
+        --metrics "${WORK_DIR}/rounded-metrics.txt" \
+        --pd-states "${WORK_DIR}/rounded-states.json" \
+        --report "${report}" \
+        --threshold-bytes 1048576 \
+        --small-keyspace keyspace1 \
+        --large-keyspace keyspace2 \
+        --expected-large-gc-safe-point "${expected_safe_point}" \
+        --small-keyspace-id 101 \
+        --large-keyspace-id 202 \
+        --expected-small-gc-safe-point 111
+}
+
 write_metrics "${WORK_DIR}/metrics.txt"
 
 write_states "${WORK_DIR}/pd-gc-states.json" 111 222 0
@@ -98,3 +124,4 @@ expect_failure zero_small_gc_safe_point
 write_states "${WORK_DIR}/pd-gc-states.json" 111 222 1
 expect_success
 expect_basic_compatibility_success
+expect_prometheus_safe_point_rounding_success

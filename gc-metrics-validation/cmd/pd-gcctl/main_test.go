@@ -9,7 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	pingcaplog "github.com/pingcap/log"
 	clientgc "github.com/tikv/pd/client/clients/gc"
+	"go.uber.org/zap/zapcore"
 )
 
 var (
@@ -68,6 +70,20 @@ func TestValidateAdvanceOptionsRequiresExplicitKeyspaceID(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "--keyspace-id is required") {
 		t.Fatalf("expected clear keyspace-id error, got %v", err)
+	}
+}
+
+func TestConfigureLibraryLoggingSuppressesPDClientInfoLogs(t *testing.T) {
+	previousLevel := pingcaplog.GetLevel()
+	t.Cleanup(func() {
+		pingcaplog.SetLevel(previousLevel)
+	})
+
+	pingcaplog.SetLevel(zapcore.InfoLevel)
+	configureLibraryLogging()
+
+	if got := pingcaplog.GetLevel(); got != zapcore.FatalLevel {
+		t.Fatalf("expected library log level %s, got %s", zapcore.FatalLevel, got)
 	}
 }
 

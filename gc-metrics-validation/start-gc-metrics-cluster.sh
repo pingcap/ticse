@@ -19,6 +19,8 @@ PD_CLIENT_PORT="${PD_CLIENT_PORT:-2379}"
 PD_PEER_PORT="${PD_PEER_PORT:-2380}"
 TIKV_PORT="${TIKV_PORT:-20160}"
 TIKV_STATUS_PORT="${TIKV_STATUS_PORT:-20180}"
+TIDB_SYSTEM_BOOTSTRAP_PORT="${TIDB_SYSTEM_BOOTSTRAP_PORT:-4000}"
+TIDB_SYSTEM_BOOTSTRAP_STATUS_PORT="${TIDB_SYSTEM_BOOTSTRAP_STATUS_PORT:-10080}"
 TIDB_KEYSPACE1_PORT="${TIDB_KEYSPACE1_PORT:-4001}"
 TIDB_KEYSPACE1_STATUS_PORT="${TIDB_KEYSPACE1_STATUS_PORT:-10081}"
 TIDB_KEYSPACE2_PORT="${TIDB_KEYSPACE2_PORT:-4002}"
@@ -30,14 +32,17 @@ DATA_DIR="${DATA_DIR:-}"
 pids=()
 PD_PID=""
 TIKV_PID=""
+TIDB_SYSTEM_BOOTSTRAP_PID=""
 TIDB_KEYSPACE1_PID=""
 TIDB_KEYSPACE2_PID=""
 PD_DATA_DIR=""
 TIKV_DATA_DIR=""
+TIDB_SYSTEM_BOOTSTRAP_TEMP_DIR=""
 TIDB_KEYSPACE1_TEMP_DIR=""
 TIDB_KEYSPACE2_TEMP_DIR=""
 PD_LOG_FILE=""
 TIKV_LOG_FILE=""
+TIDB_SYSTEM_BOOTSTRAP_LOG_FILE=""
 TIDB_KEYSPACE1_LOG_FILE=""
 TIDB_KEYSPACE2_LOG_FILE=""
 
@@ -112,6 +117,20 @@ check_processes() {
     done
 }
 
+remove_pid() {
+    local target="$1"
+    local pid
+    local remaining=()
+
+    for pid in "${pids[@]}"; do
+        if [[ "${pid}" != "${target}" ]]; then
+            remaining+=("${pid}")
+        fi
+    done
+
+    pids=("${remaining[@]}")
+}
+
 wait_port() {
     local name="$1"
     local port="$2"
@@ -125,6 +144,31 @@ wait_port() {
     done
 
     die "timed out waiting for ${name} on 127.0.0.1:${port}"
+}
+
+stop_system_bootstrap_tidb() {
+    local pid="${TIDB_SYSTEM_BOOTSTRAP_PID}"
+
+    [[ -n "${pid}" ]] || return
+
+    if kill -0 "${pid}" >/dev/null 2>&1; then
+        kill -TERM "${pid}" >/dev/null 2>&1 || true
+    fi
+
+    for _ in $(seq 1 10); do
+        if ! kill -0 "${pid}" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 1
+    done
+
+    if kill -0 "${pid}" >/dev/null 2>&1; then
+        kill -KILL "${pid}" >/dev/null 2>&1 || true
+    fi
+
+    wait "${pid}" >/dev/null 2>&1 || true
+    remove_pid "${pid}"
+    TIDB_SYSTEM_BOOTSTRAP_PID=""
 }
 
 cleanup() {
@@ -259,6 +303,8 @@ main() {
     check_port "${PD_PEER_PORT}"
     check_port "${TIKV_PORT}"
     check_port "${TIKV_STATUS_PORT}"
+    check_port "${TIDB_SYSTEM_BOOTSTRAP_PORT}"
+    check_port "${TIDB_SYSTEM_BOOTSTRAP_STATUS_PORT}"
     check_port "${TIDB_KEYSPACE1_PORT}"
     check_port "${TIDB_KEYSPACE1_STATUS_PORT}"
     check_port "${TIDB_KEYSPACE2_PORT}"
@@ -274,6 +320,7 @@ main() {
     mkdir -p \
         "${DATA_DIR}/pd/data" \
         "${DATA_DIR}/tikv/data" \
+        "${DATA_DIR}/tidb/system/tmp" \
         "${DATA_DIR}/tidb/keyspace1/tmp" \
         "${DATA_DIR}/tidb/keyspace2/tmp" \
         "${DATA_DIR}/logs" \
@@ -282,10 +329,12 @@ main() {
 
     PD_DATA_DIR="${DATA_DIR}/pd/data"
     TIKV_DATA_DIR="${DATA_DIR}/tikv/data"
+    TIDB_SYSTEM_BOOTSTRAP_TEMP_DIR="${DATA_DIR}/tidb/system/tmp"
     TIDB_KEYSPACE1_TEMP_DIR="${DATA_DIR}/tidb/keyspace1/tmp"
     TIDB_KEYSPACE2_TEMP_DIR="${DATA_DIR}/tidb/keyspace2/tmp"
     PD_LOG_FILE="${DATA_DIR}/logs/pd.log"
     TIKV_LOG_FILE="${DATA_DIR}/logs/tikv.log"
+    TIDB_SYSTEM_BOOTSTRAP_LOG_FILE="${DATA_DIR}/logs/tidb-system-bootstrap.log"
     TIDB_KEYSPACE1_LOG_FILE="${DATA_DIR}/logs/tidb-keyspace1.log"
     TIDB_KEYSPACE2_LOG_FILE="${DATA_DIR}/logs/tidb-keyspace2.log"
 
@@ -320,6 +369,25 @@ main() {
     TIKV_PID="$!"
     pids+=("${TIKV_PID}")
     wait_port "TiKV status" "${TIKV_STATUS_PORT}"
+
+    NEXT_GEN=1 "${TIDB_BIN}" \
+        --store=tikv \
+        --path="127.0.0.1:${PD_CLIENT_PORT}" \
+        --host=127.0.0.1 \
+        -P="${TIDB_SYSTEM_BOOTSTRAP_PORT}" \
+        --status="${TIDB_SYSTEM_BOOTSTRAP_STATUS_PORT}" \
+        --keyspace-name=SYSTEM \
+        --tidb-service-scope=dxf_service \
+        --temp-dir="${TIDB_SYSTEM_BOOTSTRAP_TEMP_DIR}" \
+        --log-file="${TIDB_SYSTEM_BOOTSTRAP_LOG_FILE}" &
+    TIDB_SYSTEM_BOOTSTRAP_PID="$!"
+    pids+=("${TIDB_SYSTEM_BOOTSTRAP_PID}")
+    wait_port "TiDB SYSTEM bootstrap" "${TIDB_SYSTEM_BOOTSTRAP_PORT}"
+    check_processes
+    "${WAIT_MYSQL_SCRIPT}" 127.0.0.1 "${TIDB_SYSTEM_BOOTSTRAP_PORT}" "TiDB SYSTEM bootstrap" 60
+    check_processes
+    stop_system_bootstrap_tidb
+    check_processes
 
     NEXT_GEN=1 "${TIDB_BIN}" \
         --store=tikv \

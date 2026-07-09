@@ -10,6 +10,7 @@ from pathlib import Path
 
 
 METRIC_RE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(.*)\})?\s+(\S+)(?:\s+.*)?$")
+TSO_LOGICAL_BITS = 18
 
 
 def parse_labels(raw_labels):
@@ -142,6 +143,14 @@ def decimal_to_json(value):
     return str(value)
 
 
+def tso_physical(value):
+    return int(value) >> TSO_LOGICAL_BITS
+
+
+def same_tso_physical(expected, observed):
+    return tso_physical(expected) == tso_physical(observed)
+
+
 def add_check(checks, name, passed, details):
     checks.append(
         {
@@ -260,11 +269,17 @@ def verify(args):
     add_check(
         checks,
         "large_keyspace_gc_safe_point_matches_expected",
-        large_gc_metric_present and all(value == expected_large_gc_safe_point for value in large_gc_values),
+        large_gc_metric_present
+        and all(
+            same_tso_physical(expected_large_gc_safe_point, value)
+            for value in large_gc_values
+        ),
         {
             "keyspace": args.large_keyspace,
             "expected": decimal_to_json(expected_large_gc_safe_point),
+            "expected_tso_physical": tso_physical(expected_large_gc_safe_point),
             "observed": [decimal_to_json(value) for value in large_gc_values],
+            "observed_tso_physical": [tso_physical(value) for value in large_gc_values],
         },
     )
     add_check(

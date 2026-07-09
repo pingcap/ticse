@@ -17,3 +17,11 @@ enabled = true
 
 [gc]
 enable-safe-point-v2 = true
+
+[rocksdb.defaultcf]
+write-buffer-size = "1MiB"
+max-write-buffer-number = 2
+
+[rocksdb.writecf]
+write-buffer-size = "1MiB"
+max-write-buffer-number = 2
