@@ -88,13 +88,13 @@ fn clamp_i128_to_i64(value: i128) -> i64 {
     value.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
-fn net_tokens_to_available(net_tokens: i64) -> u64 {
-    net_tokens.max(0) as u64
+fn token_balance_to_available(token_balance: i64) -> u64 {
+    token_balance.max(0) as u64
 }
 
-fn net_tokens_to_debt(net_tokens: i64) -> u64 {
-    if net_tokens < 0 {
-        (-(i128::from(net_tokens))) as u64
+fn token_balance_to_debt(token_balance: i64) -> u64 {
+    if token_balance < 0 {
+        (-(i128::from(token_balance))) as u64
     } else {
         0
     }
@@ -571,8 +571,9 @@ pub(crate) struct BurstUsageToken {
 pub struct CpuTokenBucket {
     /// Bucket capacity in microseconds
     capacity_us: AtomicU64,
-    /// Net available tokens. Negative values represent debt.
-    net_tokens: AtomicI64,
+    /// Signed token balance. Positive values are available tokens and negative
+    /// values are debt.
+    token_balance: AtomicI64,
     /// Base refill rate (tokens per refill interval)
     base_refill_rate_us: AtomicU64,
     /// Current refill rate (tokens per refill interval), can be adjusted
@@ -615,7 +616,7 @@ impl CpuTokenBucket {
         let start_instant = Instant::now();
         CpuTokenBucket {
             capacity_us: AtomicU64::new(capacity_us),
-            net_tokens: AtomicI64::new(token_amount_to_i64(capacity_us)),
+            token_balance: AtomicI64::new(token_amount_to_i64(capacity_us)),
             base_refill_rate_us: AtomicU64::new(refill_rate_us),
             current_refill_rate_us: AtomicU64::new(refill_rate_us),
             refill_interval,
@@ -655,13 +656,13 @@ impl CpuTokenBucket {
         let tokens = token_amount_to_i64(tokens);
 
         loop {
-            let current = self.net_tokens.load(Ordering::Acquire);
+            let current = self.token_balance.load(Ordering::Acquire);
             if current < tokens {
                 return false;
             }
 
             if self
-                .net_tokens
+                .token_balance
                 .compare_exchange(
                     current,
                     current - tokens,
@@ -688,21 +689,11 @@ impl CpuTokenBucket {
 
         let tokens = token_amount_to_i64(tokens);
 
-        loop {
-            let current = self.net_tokens.load(Ordering::Acquire);
-            if self
-                .net_tokens
-                .compare_exchange(
-                    current,
-                    current.saturating_sub(tokens),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                return;
-            }
-        }
+        let _ = self
+            .token_balance
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                Some(current.saturating_sub(tokens))
+            });
     }
 
     /// Release tokens back to the bucket
@@ -717,12 +708,12 @@ impl CpuTokenBucket {
         let tokens = token_amount_to_i64(tokens);
 
         loop {
-            let current = self.net_tokens.load(Ordering::Acquire);
+            let current = self.token_balance.load(Ordering::Acquire);
             let capacity = self.capacity_as_i64();
             let new_value = current.saturating_add(tokens).min(capacity);
 
             if self
-                .net_tokens
+                .token_balance
                 .compare_exchange(current, new_value, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
@@ -778,20 +769,20 @@ impl CpuTokenBucket {
 
     /// Get current available tokens
     pub fn available(&self) -> u64 {
-        net_tokens_to_available(self.net_tokens.load(Ordering::Relaxed))
+        token_balance_to_available(self.token_balance.load(Ordering::Relaxed))
     }
 
     /// Get current debt tokens.
     pub fn debt(&self) -> u64 {
-        net_tokens_to_debt(self.net_tokens.load(Ordering::Relaxed))
+        token_balance_to_debt(self.token_balance.load(Ordering::Relaxed))
     }
 
-    /// Returns whether the bucket has positive net availability after debt.
+    /// Returns whether the bucket has positive token balance after debt.
     pub fn has_positive_available_with_debt(&self) -> bool {
         if !self.enabled.load(Ordering::Relaxed) {
             return true;
         }
-        self.net_tokens.load(Ordering::Acquire) > 0
+        self.token_balance.load(Ordering::Acquire) > 0
     }
 
     /// Check if allocation can proceed within interval limit
@@ -980,17 +971,17 @@ impl CpuTokenBucket {
     /// Update bucket capacity and refill rate while preserving consumed tokens.
     pub fn update_quota(&self, new_capacity_us: u64, new_refill_rate_us: u64) {
         let old_capacity = token_amount_to_i128(self.capacity_us.load(Ordering::Acquire));
-        let current_net = i128::from(self.net_tokens.load(Ordering::Acquire));
-        let consumed = old_capacity.saturating_sub(current_net);
+        let current_balance = i128::from(self.token_balance.load(Ordering::Acquire));
+        let consumed = old_capacity.saturating_sub(current_balance);
         let new_capacity = token_amount_to_i128(new_capacity_us);
-        let new_net = clamp_i128_to_i64(new_capacity.saturating_sub(consumed));
+        let new_balance = clamp_i128_to_i64(new_capacity.saturating_sub(consumed));
 
         self.capacity_us.store(new_capacity_us, Ordering::Release);
         self.base_refill_rate_us
             .store(new_refill_rate_us, Ordering::Release);
         self.current_refill_rate_us
             .store(new_refill_rate_us, Ordering::Release);
-        self.net_tokens.store(new_net, Ordering::Release);
+        self.token_balance.store(new_balance, Ordering::Release);
     }
 
     fn update_quota_reserving_inflight(
@@ -1011,7 +1002,7 @@ impl CpuTokenBucket {
             .store(new_refill_rate_us, Ordering::Release);
         self.current_refill_rate_us
             .store(new_refill_rate_us, Ordering::Release);
-        self.net_tokens
+        self.token_balance
             .store(clamp_i128_to_i64(new_available), Ordering::Release);
     }
 
@@ -3335,7 +3326,7 @@ impl CpuThrottleManager {
             bucket
         };
         if inflight_us > quota_us {
-            bucket.net_tokens.store(0, Ordering::Release);
+            bucket.token_balance.store(0, Ordering::Release);
         }
 
         // Update quota map
