@@ -1436,7 +1436,8 @@ mod tests {
         let handle = pool.handle();
         let observed_handle = handle.clone();
         let worker = Worker::new("test-read-pool-config-manager-keyspace-fairness");
-        let mut manager = ReadPoolConfigManager::new(handle, &worker, 1, false);
+        let (pool_size_notifier, _pool_size_receiver) = mpsc::sync_channel(10);
+        let mut manager = ReadPoolConfigManager::new(handle, pool_size_notifier, &worker, 1, false);
 
         let mut keyspace_fairness = ConfigChange::default();
         keyspace_fairness.insert("use_wall_time".to_owned(), ConfigValue::Bool(true));
