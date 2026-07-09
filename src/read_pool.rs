@@ -154,42 +154,33 @@ impl FairCpuPermit for FairGlobalCpuPermit {
 }
 
 pub struct FairGlobalCpuAdmissionController {
-    read_limiter: ReadLimiter,
+    manager: Arc<CpuThrottleManager>,
+    retry_interval: Duration,
 }
 
 impl FairGlobalCpuAdmissionController {
-    fn new(read_limiter: ReadLimiter) -> Self {
-        Self { read_limiter }
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.read_limiter.is_cpu_throttle_enabled()
+    fn new(manager: Arc<CpuThrottleManager>) -> Self {
+        let max_retry_interval = Duration::from_millis(manager.refill_interval_ms().max(1))
+            .min(FAIR_GLOBAL_CPU_TOKEN_MAX_RETRY_INTERVAL);
+        let retry_interval = FAIR_GLOBAL_CPU_TOKEN_RETRY_INTERVAL.min(max_retry_interval);
+        Self {
+            manager,
+            retry_interval,
+        }
     }
 }
 
 impl FairQueueAdmissionController for FairGlobalCpuAdmissionController {
     fn precheck(&self, _keyspace_id: u32) -> FairQueueAdmissionResult {
-        if !self.is_enabled() {
-            return FairQueueAdmissionResult::Bypassed;
-        }
-        if self
-            .read_limiter
-            .has_positive_fair_global_cpu_dispatch_tokens()
-        {
+        if self.manager.has_positive_fair_global_cpu_dispatch_tokens() {
             return FairQueueAdmissionResult::Ready;
         }
         // TODO(#5480): add fair-gate observability before enabling this path in
         // production. The fair path should expose admit/pending counters and a
         // per-keyspace token-wait histogram instead of logging expected global
         // bucket waits.
-        let max_retry_interval = self
-            .read_limiter
-            .cpu_throttle_refill_interval()
-            .unwrap_or(FAIR_GLOBAL_CPU_TOKEN_MAX_RETRY_INTERVAL)
-            .min(FAIR_GLOBAL_CPU_TOKEN_MAX_RETRY_INTERVAL);
-        let retry_interval = FAIR_GLOBAL_CPU_TOKEN_RETRY_INTERVAL.min(max_retry_interval);
         FairQueueAdmissionResult::Pending {
-            retry_at: StdInstant::now() + retry_interval,
+            retry_at: StdInstant::now() + self.retry_interval,
         }
     }
 
@@ -197,12 +188,11 @@ impl FairQueueAdmissionController for FairGlobalCpuAdmissionController {
         if StdInstant::now() >= deadline {
             return FairAdmitOutcome::Bypassed;
         }
-        let Some(manager) = self.read_limiter.get_cpu_throttle_manager() else {
-            return FairAdmitOutcome::Bypassed;
-        };
-        let handle = manager.allocate_fair_global_cpu_dispatch(keyspace_id, task_type, deadline);
+        let handle =
+            self.manager
+                .allocate_fair_global_cpu_dispatch(keyspace_id, task_type, deadline);
         FairAdmitOutcome::Admitted(Box::new(FairGlobalCpuPermit {
-            manager,
+            manager: self.manager.clone(),
             task_type,
             handle,
             observed_batch_cpu_us: 0,
@@ -257,10 +247,7 @@ impl<F> ObserveReadPoolTaskFuture<F> {
             .filter(|recorder| recorder.uses_fair_global_cpu_gate())?;
         let request_deadline = recorder.request_deadline()?;
         let task_type = recorder.fair_global_cpu_task_type()?;
-        let controller = controller?;
-        if !controller.is_enabled() {
-            return None;
-        }
+        controller?;
         Some((task_type, request_deadline))
     }
 
@@ -662,14 +649,14 @@ impl ReadPoolHandle {
     /// Whether this handle enforces global CPU tokens in the keyspace fair
     /// read-pool wrapper.
     pub fn uses_fair_global_cpu_gate(&self) -> bool {
-        match self {
+        matches!(
+            self,
             ReadPoolHandle::Yatp {
                 keyspace_fair_queue: Some(_),
-                fair_global_cpu_admission_controller: Some(controller),
+                fair_global_cpu_admission_controller: Some(_),
                 ..
-            } => controller.is_enabled(),
-            _ => false,
-        }
+            }
+        )
     }
 
     pub fn scale_pool_size(&mut self, max_thread_count: usize) {
@@ -860,8 +847,8 @@ pub fn build_yatp_read_pool_with_read_limiter<E: Engine, R: FlowStatsReporter>(
 
     let fair_global_cpu_admission_controller = if config.keyspace_fairness.enabled {
         read_limiter
-            .filter(|limiter| limiter.is_cpu_throttle_enabled())
-            .map(|limiter| Arc::new(FairGlobalCpuAdmissionController::new(limiter)))
+            .and_then(|limiter| limiter.get_cpu_throttle_manager())
+            .map(|manager| Arc::new(FairGlobalCpuAdmissionController::new(manager)))
     } else {
         None
     };
@@ -1887,8 +1874,8 @@ mod tests {
     #[test]
     fn test_fair_global_cpu_admission_precheck_waits_when_global_bucket_is_empty() {
         const KEYSPACE_ID: u32 = 13;
-        let (read_limiter, manager) = fair_global_cpu_read_limiter(1_000);
-        let controller = Arc::new(FairGlobalCpuAdmissionController::new(read_limiter));
+        let (_read_limiter, manager) = fair_global_cpu_read_limiter(1_000);
+        let controller = Arc::new(FairGlobalCpuAdmissionController::new(manager.clone()));
 
         assert!(matches!(
             controller.precheck(KEYSPACE_ID),
@@ -1911,8 +1898,8 @@ mod tests {
     fn test_fair_global_cpu_admission_reconciles_dispatch_debt() {
         const KEYSPACE_ID: u32 = 13;
         const TASK_TYPE: u8 = 1;
-        let (read_limiter, manager) = fair_global_cpu_read_limiter(100);
-        let controller = Arc::new(FairGlobalCpuAdmissionController::new(read_limiter));
+        let (_read_limiter, manager) = fair_global_cpu_read_limiter(100);
+        let controller = Arc::new(FairGlobalCpuAdmissionController::new(manager.clone()));
 
         let permit = match controller.admit(
             KEYSPACE_ID,
@@ -1935,9 +1922,9 @@ mod tests {
     fn test_read_pool_task_uses_fair_global_cpu_dispatch_admission() {
         const KEYSPACE_ID: u32 = 12;
         const TASK_TYPE: u8 = 1;
-        let (read_limiter, manager) = fair_global_cpu_read_limiter(1_000_000);
+        let (_read_limiter, manager) = fair_global_cpu_read_limiter(1_000_000);
         let fairness_recorder = Arc::new(TestFairnessRecorder::default());
-        let controller = Arc::new(FairGlobalCpuAdmissionController::new(read_limiter));
+        let controller = Arc::new(FairGlobalCpuAdmissionController::new(manager.clone()));
         let (_finish_tx, finish_rx) = futures::channel::oneshot::channel::<()>();
         let mut f = ObserveReadPoolTaskFuture::new(
             async move {

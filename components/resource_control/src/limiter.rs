@@ -219,41 +219,6 @@ impl ReadLimiter {
         }
     }
 
-    pub fn has_positive_fair_global_cpu_dispatch_tokens(&self) -> bool {
-        self.cpu_throttle_manager
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|manager| manager.has_positive_fair_global_cpu_dispatch_tokens())
-            .unwrap_or(true)
-    }
-
-    pub fn allocate_fair_global_cpu_dispatch(
-        &self,
-        keyspace_id: u32,
-        task_type: u8,
-        request_deadline: Instant,
-    ) -> Option<crate::CpuTokenHandle> {
-        self.cpu_throttle_manager
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|manager| {
-                manager.allocate_fair_global_cpu_dispatch(keyspace_id, task_type, request_deadline)
-            })
-    }
-
-    pub fn reconcile_fair_global_cpu_dispatch(
-        &self,
-        token: &crate::CpuTokenHandle,
-        task_type: u8,
-        actual_cpu_us: u64,
-    ) {
-        if let Some(ref manager) = *self.cpu_throttle_manager.read().unwrap() {
-            manager.reconcile_fair_global_cpu_dispatch(token, task_type, actual_cpu_us);
-        }
-    }
-
     pub fn try_allocate_low_priority_dag_cpu(
         &self,
         keyspace_id: u32,
@@ -286,19 +251,6 @@ impl ReadLimiter {
         let guard = self.cpu_throttle_manager.read().unwrap();
         if let Some(ref manager) = *guard {
             manager.get_estimated_cpu_per_low_priority_dag_request_us(keyspace_id)
-        } else {
-            1000
-        }
-    }
-
-    pub fn get_estimated_fair_global_cpu_per_dispatch_us(
-        &self,
-        keyspace_id: u32,
-        task_type: u8,
-    ) -> u64 {
-        let guard = self.cpu_throttle_manager.read().unwrap();
-        if let Some(ref manager) = *guard {
-            manager.get_estimated_fair_global_cpu_per_dispatch_us(keyspace_id, task_type)
         } else {
             1000
         }
