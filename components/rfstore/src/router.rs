@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use crossbeam::channel::TrySendError;
 use kvproto::{
-    errorpb, metapb,
+    errorpb,
+    metapb::{self, RegionEpoch},
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse},
     raft_serverpb::RaftMessage,
 };
@@ -18,12 +19,13 @@ use tikv_util::{
     warn,
 };
 use trace_event::types::TraceContext;
+use txn_types::Key;
 
 use crate::{
     Result as RaftStoreResult,
     store::{
         Callback, CasualMessage, CasualRouter, LocalReader, PeerMsg, ProposalRouter, RaftCommand,
-        SignificantMsg, StoreMsg, StoreRouter, cmd_resp::message_error,
+        SignificantMsg, SplitSource, StoreMsg, StoreRouter, cmd_resp::message_error,
         metrics::RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL,
     },
 };
@@ -163,10 +165,27 @@ impl RaftRouter {
         }
     }
 
-    pub(crate) fn send(&self, id: u64, msg: PeerMsg) {
+    pub(crate) fn try_send(&self, id: u64, msg: PeerMsg) -> bool {
         if let Err(err) = self.peer_sender.force_send((id, Box::new(msg))) {
-            warn!("send failed {:?}", err)
+            warn!("send failed {:?}", err);
+            return false;
         }
+        true
+    }
+
+    pub(crate) fn send(&self, id: u64, msg: PeerMsg) {
+        self.try_send(id, msg);
+    }
+
+    pub(crate) fn send_command_checked(
+        &self,
+        req: RaftCmdRequest,
+        trace_ctx: TraceContext,
+        cb: Callback,
+    ) -> bool {
+        let region_id = req.get_header().get_region_id();
+        let cmd = RaftCommand::new(req, trace_ctx, cb);
+        self.try_send(region_id, PeerMsg::RaftCommand(cmd))
     }
 
     pub(crate) fn send_engine_change_set(&self, id: u64, cs: kvenginepb::ChangeSet, cb: Callback) {
@@ -208,6 +227,19 @@ impl RaftRouter {
         let region_id = msg.get_region_id();
         let raft_msg = PeerMsg::RaftMessage(msg);
         self.send(region_id, raft_msg);
+    }
+
+    pub fn ask_load_split(&self, region_id: u64, region_epoch: RegionEpoch, split_key: Key) {
+        Self::send(
+            self,
+            region_id,
+            PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+                region_epoch,
+                split_keys: vec![split_key.into_encoded()],
+                callback: Callback::None,
+                source: SplitSource::Load,
+            }),
+        )
     }
 }
 
