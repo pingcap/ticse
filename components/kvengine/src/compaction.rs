@@ -5917,7 +5917,7 @@ async fn compact_for_cf(
         sst_builder.set_is_lock_cf();
     }
     let mut cur_blob_table_id = 0;
-    // Owns the decompressed blob value while reading from the orginal blob
+    // Owns the decompressed blob value while reading from the original blob
     // table, to reduce the memory re-allocation.
     let mut decompressed_blob_buf = vec![];
     let mut decryption_buf = vec![];

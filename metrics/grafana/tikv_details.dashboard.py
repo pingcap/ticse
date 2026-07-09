@@ -6376,6 +6376,8 @@ def KvEngineCompaction() -> RowPanel:
                 metric="kv_engine_compaction_task_handled_input_throughput",
                 yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
                 by_labels=["type"],
+                hide_avg=True,
+                hide_count=True,
             ),
         ]
     )
