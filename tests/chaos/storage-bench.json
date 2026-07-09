@@ -1,0 +1,28 @@
+{
+  "data_mb": 2000,
+  "duration_s": 360.629220683,
+  "pass": true,
+  "regions": 71,
+  "row_count": 10485760,
+  "stores": [
+    {
+      "id": 1,
+      "address": "127.0.0.1:20160",
+      "state": "Up",
+      "used_mb": 5897.216
+    },
+    {
+      "id": 4,
+      "address": "127.0.0.1:20161",
+      "state": "Up",
+      "used_mb": 4417.536
+    },
+    {
+      "id": 275,
+      "address": "127.0.0.1:42805",
+      "state": "Up",
+      "used_mb": 4574.208
+    }
+  ],
+  "total_rows": 10485760
+}

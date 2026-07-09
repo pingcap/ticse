@@ -1,117 +1,102 @@
 # CSE L3 Chaos Tests
 
+Chaos testing framework for 2F1A witness topology. Verifies that the
+cluster handles kill, pause, partition, and cascade failures without
+data loss or split brain.
+
 ## Quick Start
 
 ### Attach Mode (default — requires a running cluster)
 
 ```bash
-# 1. Build TiKV
-cd <repo> && make build
+# Terminal 1: Start cluster (blocks until Ctrl+C)
+source tests/chaos/env.sh
+bash tests/chaos/run.sh start-cluster
 
-# 2. Start cluster (PD + TiKV + TiDB)
-#    Use your preferred method, or the existing start script:
-./run/start.sh
-
-# 3. Check cluster is 2F1A-ready
-make chaos-check
-
-# 4. Run all chaos tests
-make chaos-test
+# Terminal 2: Run chaos test
+bash tests/chaos/run.sh attach
 ```
 
-### Managed Mode (starts its own cluster)
+Or a single command with custom settings:
 
 ```bash
-# Build TiKV first
-cd <repo> && make build
-
-# Set required binary paths
-export PD_BIN=/path/to/pd-server
-export TIDB_BIN=/path/to/tidb-server
-export MINIO_BIN=/path/to/minio
-export MC_BIN=/path/to/mc
-
-# Run managed chaos test
-make chaos-test-managed
+bash tests/chaos/run.sh attach -- --nemesis cascade --workload bank --time-limit 5m
 ```
 
-## Single Test Commands
+### Managed Mode (self-contained — starts and stops its own cluster)
 
 ```bash
-# Check cluster health + 2F1A config
-make chaos-check
-
-# Run specific tests via the unified runner
-./tests/chaos/run.sh check          # Verify cluster
-./tests/chaos/run.sh degrade        # Kill/restart voter
-./tests/chaos/run.sh cascade        # Cascade failure
-./tests/chaos/run.sh cas [N]        # CAS safety (N elections, default 10)
-./tests/chaos/run.sh workload       # Go chaos framework (attach mode)
-./tests/chaos/run.sh managed        # Go chaos framework (managed mode)
-./tests/chaos/run.sh all            # All of the above
+source tests/chaos/env.sh
+bash tests/chaos/run.sh managed
 ```
 
-## Managed vs Attach Mode
+## Commands
 
-| Aspect | Attach | Managed |
-|--------|--------|---------|
-| Cluster lifecycle | External — you start/stop it | Automatic — managed by chaos-test |
-| Required env vars | `PD_ADDR`, `TIDB_ADDR` | `PD_BIN`, `TIDB_BIN`, `MINIO_BIN`, `MC_BIN` |
-| Best for | Iterative testing against a long-running cluster | CI/CD and automated test runs |
-| Flags | `--attach` (default) | `--managed` |
+```bash
+bash tests/chaos/run.sh start-cluster   # Start MinIO + tiup playground, block until Ctrl+C
+bash tests/chaos/run.sh check           # Verify cluster health + 2F1A witness config
+bash tests/chaos/run.sh attach          # Run chaos-test against existing cluster
+bash tests/chaos/run.sh managed         # One-shot: start cluster → chaos → stop
+```
+
+## Nemesis Types
+
+| Flag | Description |
+|------|-------------|
+| `kill` | SIGKILL one TiKV, wait, restart. |
+| `pause` | SIGSTOP one TiKV, wait, SIGCONT. Measures unavailability via write probe. |
+| `partition` | Isolate TiKV↔TiKV traffic using net_cls cgroup + iptables. TiDB↔TiKV remains intact. |
+| `cascade` | Kill voter A → wait 20s → kill voter B → verify unavailable → restart both. |
+| `cascade-2` | Same as cascade but reverses kill order. |
+
+## Workloads
+
+| Flag | Description |
+|------|-------------|
+| `counter` | Increment a shared counter; verify total = sum of increments. |
+| `bank` | Transfer money between accounts; verify total balance unchanged. |
+| `set` | INSERT IGNORE records; verify no data loss. |
 
 ## Environment Variables
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `PD_ADDR` | `http://127.0.0.1:2379` | PD endpoint |
-| `TIDB_ADDR` | `127.0.0.1:4000` | TiDB address |
-| `TIKV_BIN` | `<repo>/target/debug/tikv-server` | TiKV binary path |
-| `CHAOS_COUNT` | `10` | CAS election iterations |
-| `CHAOS_TIME` | `30s` | Workload test duration (managed) / `2m` (attach) |
-| `CHAOS_WORKLOAD` | `counter` | Workload types (managed) / `counter,bank` (attach) |
-| `CHAOS_NEMESIS` | `none` | Nemesis types (managed) / `kill` (attach) |
-| `CHAOS_OUTPUT` | `report-managed.json` | Report output path (managed) / `report.json` (attach) |
-| `CHAOS_CONCURRENCY` | `4` | Workload concurrency (managed) |
-| `PD_BIN` | — | **Required for managed mode** — Path to pd-server |
-| `TIDB_BIN` | — | **Required for managed mode** — Path to tidb-server |
-| `MINIO_BIN` | — | **Required for managed mode** — Path to minio |
-| `MC_BIN` | — | **Required for managed mode** — Path to mc (MinIO Client) |
-
-## Prerequisites
-
-## Prerequisites
-
-- **Linux** (iptables/tc for partition tests; kill -9 for process injection)
-- **Go 1.21+** (for chaos-test binary)
-- **`jq`** (JSON query tool)
-- **MySQL client** (`mysql` CLI for TiDB SQL workloads)
-- **PD + TiDB binaries** (for cluster setup)
+| `MINIO_BIN` | — | Path to minio (required) |
+| `MC_BIN` | — | Path to mc MinIO Client (required) |
+| `TIKV_BIN` | `<repo>/target/debug/tikv-server` | TiKV binary |
+| `PD_ADDR` | `127.0.0.1:2379` | PD endpoint for attach mode |
+| `CHAOS_TIME` | `2m` | Test duration |
+| `CHAOS_WORKLOAD` | `bank` | Comma-separated workloads |
+| `CHAOS_NEMESIS` | `kill` | Comma-separated nemesis |
+| `CHAOS_KILL_TARGET` | `random` | Kill target: random, follower, leader |
+| `CHAOS_CONCURRENCY` | `4` | Workers per workload |
+| `CHAOS_OUTPUT` | `report.json` | Report output path |
 
 ## Architecture
 
 ```
 tests/chaos/
-├── run.sh              # Unified entry point (this file)
-├── main.go             # Go chaos framework (Counter/Bank + nemesis)
+├── run.sh              # Unified entry point
+├── start-cluster.sh    # Start MinIO + tiup playground
+├── env.sh              # Environment variables (source before use)
+├── main.go             # CLI entry point
 ├── cluster.go          # PD API client + store management
-├── workload.go         # Counter workload
-├── workload_bank.go    # Bank workload
-├── nemesis.go          # Nemesis interface + KillNemesis
-├── checker.go          # Invariant checker + reporter
+├── managed_cluster.go  # Managed cluster lifecycle
+├── nemesis.go          # Nemesis interface + implementations
+├── workload.go         # Counter workload interface
+├── workload_bank.go    # Bank workload (transfers)
+├── workload_set.go     # SET workload (INSERT IGNORE)
+├── checker.go          # Invariant checker + report generation
+├── probe.go            # Write probe for availability measurement
+├── retry.go            # Retry logic with transient error detection
 ├── tikv_args.go        # TiKV argument helpers
-├── go.mod / go.sum     # Go module
-├── manual/
-│   ├── lib.sh          # Common bash library (discovery, kill, restart)
-│   ├── kill-voter.sh   # Kill follower, verify degradation
-│   ├── restart-voter.sh# Restart voter, verify recovery
-│   ├── cascade-failure.sh  # Cascade: kill both voters, verify safety
-│   ├── cas-election.sh # CAS safety: repeated elections test
-│   └── partition.sh    # Network partition (requires root)
+└── go.mod / go.sum     # Go module
 ```
 
-## Portability
+## Prerequisites
 
-All paths are repo-relative. Override via environment variables for custom setups:
-- `TIKV_BIN` — Point to a release build on another machine
-- `PD_ADDR` + `TIDB_ADDR` — Point to cluster on another host
+- **Linux** (iptables/tc for partition tests; cgroup support)
+- **Go 1.21+** (for chaos-test binary)
+- **`mysql` CLI** (for TiDB SQL workloads)
+- **MinIO** (S3 storage backend)
+- **tiup** (cluster orchestration)

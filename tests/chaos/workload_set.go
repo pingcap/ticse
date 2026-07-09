@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 )
@@ -56,7 +57,13 @@ func (w *SetWorkload) Run(ctx context.Context, cluster *Cluster, concurrency int
 				key := counter.Add(1)
 				val := key
 
-				_, err := db.ExecContext(ctx, "INSERT INTO chaos_set (k, v) VALUES (?, ?)", key, val)
+				// Use INSERT IGNORE: if the INSERT succeeded earlier but the
+				// response was lost (common during partition/kill), the retry
+				// is a no-op instead of a Duplicate entry error.
+				err := withRetry(ctx, 5, func() error {
+					_, e := db.ExecContext(ctx, "INSERT IGNORE INTO chaos_set (k, v) VALUES (?, ?)", key, val)
+					return e
+				})
 				if err != nil {
 					if ctx.Err() != nil {
 						return
@@ -80,7 +87,10 @@ func (w *SetWorkload) Run(ctx context.Context, cluster *Cluster, concurrency int
 	wg.Wait()
 
 	// Verify: read all keys from DB and check against written set.
-	rows, err := db.QueryContext(ctx, "SELECT k FROM chaos_set")
+	// Use a fresh context — the workload ctx may already be expired.
+	verifyCtx, verifyCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer verifyCancel()
+	rows, err := db.QueryContext(verifyCtx, "SELECT k FROM chaos_set")
 	if err != nil {
 		return fmt.Errorf("select all: %w", err)
 	}

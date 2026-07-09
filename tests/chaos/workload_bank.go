@@ -115,6 +115,14 @@ func (w *BankWorkload) Run(ctx context.Context, cluster *Cluster, concurrency in
 				err = tx.QueryRowContext(ctx, "SELECT balance FROM chaos_bank WHERE id = ? FOR UPDATE", first).Scan(&bal1)
 				if err != nil {
 					tx.Rollback()
+					if ctx.Err() != nil {
+						return
+					}
+					// Transient errors are retried by the outer loop; only
+					// report non-transient failures.
+					if isTransientError(err) {
+						continue
+					}
 					reporter.RecordCheck("bank_read", false,
 						fmt.Sprintf("worker %d: read %d: %v", workerID, first, err))
 					canceled.Store(true)
@@ -124,6 +132,12 @@ func (w *BankWorkload) Run(ctx context.Context, cluster *Cluster, concurrency in
 				err = tx.QueryRowContext(ctx, "SELECT balance FROM chaos_bank WHERE id = ? FOR UPDATE", second).Scan(&bal2)
 				if err != nil {
 					tx.Rollback()
+					if ctx.Err() != nil {
+						return
+					}
+					if isTransientError(err) {
+						continue
+					}
 					reporter.RecordCheck("bank_read", false,
 						fmt.Sprintf("worker %d: read %d: %v", workerID, second, err))
 					canceled.Store(true)
@@ -146,6 +160,12 @@ func (w *BankWorkload) Run(ctx context.Context, cluster *Cluster, concurrency in
 
 				if _, err := tx.ExecContext(ctx, "UPDATE chaos_bank SET balance = ? WHERE id = ?", newFrom, from); err != nil {
 					tx.Rollback()
+					if ctx.Err() != nil {
+						return
+					}
+					if isTransientError(err) {
+						continue
+					}
 					reporter.RecordCheck("bank_write", false,
 						fmt.Sprintf("worker %d: update %d: %v", workerID, from, err))
 					canceled.Store(true)
@@ -154,6 +174,12 @@ func (w *BankWorkload) Run(ctx context.Context, cluster *Cluster, concurrency in
 
 				if _, err := tx.ExecContext(ctx, "UPDATE chaos_bank SET balance = ? WHERE id = ?", newTo, to); err != nil {
 					tx.Rollback()
+					if ctx.Err() != nil {
+						return
+					}
+					if isTransientError(err) {
+						continue
+					}
 					reporter.RecordCheck("bank_write", false,
 						fmt.Sprintf("worker %d: update %d: %v", workerID, to, err))
 					canceled.Store(true)
@@ -161,6 +187,12 @@ func (w *BankWorkload) Run(ctx context.Context, cluster *Cluster, concurrency in
 				}
 
 				if err := tx.Commit(); err != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					if isTransientError(err) {
+						continue
+					}
 					reporter.RecordCheck("bank_commit", false,
 						fmt.Sprintf("worker %d: commit: %v", workerID, err))
 					canceled.Store(true)

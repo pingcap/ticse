@@ -99,7 +99,7 @@ func (c *Cluster) GetStoreInfo() ([]StoreInfo, error) {
 	if err := c.pdGet("/pd/api/v1/stores", &resp); err != nil {
 		return nil, err
 	}
-		infos := make([]StoreInfo, 0, len(resp.Stores))
+	infos := make([]StoreInfo, 0, len(resp.Stores))
 	for _, e := range resp.Stores {
 		infos = append(infos, StoreInfo{
 			ID:         e.Store.ID,

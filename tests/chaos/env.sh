@@ -1,28 +1,25 @@
-# ─── CSE Chaos Test Environment ───
-# Source with: source tests/chaos/env.sh
-# Then just run: bash tests/chaos/run.sh managed
+# ─── CSE Chaos Test Environment (genius 本机) ───
+#   source tests/chaos/env.sh
+#   bash tests/chaos/run.sh start-cluster    # 终端1
+#   bash tests/chaos/run.sh attach           # 终端2
 
-# ─── 切 root 后重新 source 本文件依然有效 ───
-# 所有路径已写死，不依赖 $HOME
-
-export REPO_ROOT="/home/genius/project/cloud-storage-engine"
-
-# Binaries
+# ─── Binaries ───
 export MINIO_BIN="/home/genius/Downloads/minio"
 export MC_BIN="/home/genius/Downloads/mc"
-export TIKV_BIN="$REPO_ROOT/target/debug/tikv-server"
 export PD_BINPATH="/home/genius/project/pd-cse/bin/pd-server"
 
-# tiup + go（不在 PATH 上时手动加）
-export PATH="/home/genius/.tiup/bin:/home/genius/project/go/bin:$PATH"
-export GOROOT="/home/genius/project/go"
+# ─── Auto-detected (不用改) ───
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+export TIKV_BIN="${TIKV_BIN:-$REPO_ROOT/target/debug/tikv-server}"
 
-# Cluster (for attach mode, set PD_ADDR to the running cluster's PD endpoint)
-# export PD_ADDR="127.0.0.1:2379"
+# ─── tiup + go PATH ───
+export PATH="${HOME}/.tiup/bin:${HOME}/project/go/bin:${PATH:-}"
 
-export CHAOS_TIME=300s                # test duration
-export CHAOS_KILL_TARGET=random       # random|follower|leader
-export CHAOS_WORKLOAD=counter,bank    # counter|bank|set (comma-separated)
-export CHAOS_CONCURRENCY=4
-export CHAOS_NEMESIS=kill,partition   # kill|pause|partition|none (comma-separated)
-export CHAOS_OUTPUT=/tmp/chaos-report.json
+# ─── Chaos test defaults ───
+export CHAOS_TIME="${CHAOS_TIME:-2m}"
+export CHAOS_WORKLOAD="${CHAOS_WORKLOAD:-bank}"
+export CHAOS_NEMESIS="${CHAOS_NEMESIS:-kill}"
+export CHAOS_KILL_TARGET="${CHAOS_KILL_TARGET:-random}"
+export CHAOS_CONCURRENCY="${CHAOS_CONCURRENCY:-4}"
+export CHAOS_OUTPUT="${CHAOS_OUTPUT:-report.json}"

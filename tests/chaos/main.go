@@ -15,10 +15,9 @@ import (
 func main() {
 	// CLI flags — attach mode.
 	pdEndpoints := flag.String("pd-endpoints", "127.0.0.1:2379", "PD endpoints")
-	tikvBin := flag.String("tikv-bin", "../../target/debug/tikv-server", "TiKV binary path")
 	tikvCount := flag.Int("tikv-count", 2, "Number of TiKV nodes")
 	workloadFlag := flag.String("workload", "none", "Comma-separated workloads: counter,bank,set")
-	nemesisFlag := flag.String("nemesis", "none", "Comma-separated nemesis: kill,pause,partition")
+	nemesisFlag := flag.String("nemesis", "none", "Comma-separated nemesis: kill,pause,partition,cascade,cascade-2")
 	killTargetFlag := flag.String("kill-target", "follower", "Kill nemesis target: random, follower, leader")
 	concurrency := flag.Int("concurrency", 8, "Worker concurrency per workload")
 	timeLimit := flag.Duration("time-limit", 10*time.Second, "How long to run")
@@ -33,6 +32,18 @@ func main() {
 	tidbBinpath := flag.String("tidb-binpath", "", "TiDB binary path (managed mode, optional, default: tiup-managed)")
 	tikvCountManaged := flag.Int("tikv-count-managed", 2, "Number of TiKV nodes (managed mode)")
 	flag.Parse()
+
+	// --- Storage benchmark mode ---
+	if *storageLoad {
+		runStorageLoad()
+		return
+	}
+
+	// --- Scale test mode ---
+	if *scaleTest {
+		runScaleTest()
+		return
+	}
 
 	_ = tikvCount
 
@@ -177,6 +188,10 @@ func runWorkloads(cluster *Cluster, workloadFlag, nemesisFlag, killTargetFlag st
 				target = KillTargetFollower
 			}
 			nemeses = append(nemeses, &PartitionNemesis{Target: target})
+		case "cascade":
+			nemeses = append(nemeses, &CascadeNemesis{Order: 1})
+		case "cascade-2":
+			nemeses = append(nemeses, &CascadeNemesis{Order: 2})
 		case "none":
 			// No nemesis.
 		default:
@@ -214,7 +229,7 @@ func runWorkloads(cluster *Cluster, workloadFlag, nemesisFlag, killTargetFlag st
 				case <-ticker.C:
 					for _, nem := range nemeses {
 						fmt.Printf("[nemesis] Injecting %s ...\n", nem.Name())
-						if err := nem.Inject(cluster); err != nil {
+						if err := nem.Inject(cluster, reporter); err != nil {
 							reporter.RecordCheck("nemesis_"+nem.Name(), false,
 								"Injection failed: "+err.Error())
 						} else {
@@ -244,13 +259,33 @@ func runWorkloads(cluster *Cluster, workloadFlag, nemesisFlag, killTargetFlag st
 		}(wl)
 	}
 
-	// Wait for workloads to finish (or context expiry if none).
-	wg.Wait()
-	<-ctx.Done()
+	// Wait for workloads or context expiry, whichever comes first.
+	waitDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+		// Workloads finished naturally.
+	case <-ctx.Done():
+		fmt.Println("\n[timeout] Time limit reached — waiting for in-flight ops to drain ...")
+	}
+	cancel() // cancel again to be safe (ctx from WithTimeout may already be done)
 
 	// Stop nemesis.
 	nemCancel()
-	nemWg.Wait()
+	// Give nemesis a grace period to finish its current Inject, then force-return.
+	nemDone := make(chan struct{})
+	go func() {
+		nemWg.Wait()
+		close(nemDone)
+	}()
+	select {
+	case <-nemDone:
+	case <-time.After(10 * time.Second):
+		fmt.Println("\n[timeout] Nemesis cleanup taking too long — forcing exit")
+	}
 
 	// Final cluster health check.
 	fmt.Println("\n[final] Running final cluster health check ...")

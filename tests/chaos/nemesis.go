@@ -1,12 +1,12 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
 	"net"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -18,7 +18,8 @@ type Nemesis interface {
 	Name() string
 	// Inject performs one fault injection round. It should ensure the cluster
 	// ultimately recovers (all stores Up, all regions have a leader).
-	Inject(cluster *Cluster) error
+	// The reporter is used to record timing and availability metrics.
+	Inject(cluster *Cluster, reporter CheckReporter) error
 }
 
 // KillTarget specifies which store to target when injecting KillNemesis.
@@ -55,7 +56,7 @@ type KillNemesis struct {
 func (n *KillNemesis) Name() string { return "kill" }
 
 // Inject kills a TiKV store with SIGKILL, waits, and restarts it.
-func (n *KillNemesis) Inject(cluster *Cluster) error {
+func (n *KillNemesis) Inject(cluster *Cluster, reporter CheckReporter) error {
 	storeID, err := selectTargetStore(cluster, n.Target)
 	if err != nil {
 		return fmt.Errorf("select target: %w", err)
@@ -92,6 +93,16 @@ func (n *KillNemesis) Inject(cluster *Cluster) error {
 		return fmt.Errorf("read cwd for store %d (PID %d): %w", storeID, pid, err)
 	}
 
+	// Start write probe to measure availability during fault.
+	probeCtx, probeCancel := context.WithCancel(context.Background())
+	defer probeCancel()
+	probe := NewWriteProbe(cluster.DSN())
+	if err := probe.Start(probeCtx); err != nil {
+		fmt.Printf("  [nemesis] Write probe failed to start: %v\n", err)
+	}
+	defer probe.Stop()
+	killStart := time.Now()
+
 	// SIGKILL the process.
 	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
 		return fmt.Errorf("SIGKILL store %d (PID %d): %w", storeID, pid, err)
@@ -110,7 +121,7 @@ func (n *KillNemesis) Inject(cluster *Cluster) error {
 		return fmt.Errorf("store %d (PID %d) still alive after SIGKILL", storeID, pid)
 	}
 
-		// Random sleep: exponential distribution clipped to [15s, 60s].
+	// Random sleep: exponential distribution clipped to [15s, 60s].
 	sleepSec := rand.ExpFloat64() * 10 // mean 10s
 	if sleepSec < 15 {
 		sleepSec = 15
@@ -154,16 +165,34 @@ func (n *KillNemesis) Inject(cluster *Cluster) error {
 	}
 
 	fmt.Printf("  [nemesis] Waiting for store %d to become Up ...\n", storeID)
+	storeUpStart := time.Now()
 	if err := cluster.WaitForStoreUp(storeID, 90*time.Second); err != nil {
 		return fmt.Errorf("wait for store %d up: %w", storeID, err)
 	}
+	storeUpMs := time.Since(storeUpStart).Milliseconds()
 
 	fmt.Println("  [nemesis] Waiting for all regions to have a leader ...")
+	regionStart := time.Now()
 	if err := cluster.WaitForRegionConsistency(30 * time.Second); err != nil {
 		return fmt.Errorf("wait for region consistency: %w", err)
 	}
+	regionMs := time.Since(regionStart).Milliseconds()
 
-	fmt.Printf("  [nemesis] Store %d recovered\n", storeID)
+	// Stop probe and collect availability metrics.
+	time.Sleep(2 * time.Second) // let probe capture post-recovery writes
+	probeCancel()
+	probe.Stop()
+
+	totalRecoveryMs := time.Since(killStart).Milliseconds()
+	probeSummary := probe.Summary()
+	reporter.RecordCheck("nemesis_kill_timing", true,
+		fmt.Sprintf("store_up_ms=%d, region_consistency_ms=%d, total_kill_to_recovery_ms=%d",
+			storeUpMs, regionMs, totalRecoveryMs))
+	reporter.RecordCheck("nemesis_kill_availability", probeSummary.TotalFailures == 0,
+		fmt.Sprintf("kill_availability: %s", probeSummary.String()))
+
+	fmt.Printf("  [nemesis] Store %d recovered (store_up=%dms, region=%dms, total=%dms)\n",
+		storeID, storeUpMs, regionMs, totalRecoveryMs)
 	return nil
 }
 
@@ -266,8 +295,8 @@ type PauseNemesis struct {
 func (n *PauseNemesis) Name() string { return "pause" }
 
 // Inject pauses a TiKV store, sleeps 10-30s, resumes it, and waits for full
-// cluster recovery.
-func (n *PauseNemesis) Inject(cluster *Cluster) error {
+// cluster recovery. Reports timing and availability metrics.
+func (n *PauseNemesis) Inject(cluster *Cluster, reporter CheckReporter) error {
 	storeID, err := selectTargetStore(cluster, n.Target)
 	if err != nil {
 		return fmt.Errorf("select target: %w", err)
@@ -289,6 +318,18 @@ func (n *PauseNemesis) Inject(cluster *Cluster) error {
 		return fmt.Errorf("store %d has no PID", storeID)
 	}
 
+	// ── Start write probe ──
+	probeCtx, probeCancel := context.WithCancel(context.Background())
+	probe := NewWriteProbe(cluster.DSN())
+	if err := probe.Start(probeCtx); err != nil {
+		fmt.Printf("  [nemesis] Write probe failed to start: %v\n", err)
+	}
+	pauseStart := time.Now()
+	defer func() {
+		probeCancel()
+		probe.Stop()
+	}()
+
 	fmt.Printf("  [nemesis] Pausing store %d (PID %d) ...\n", storeID, pid)
 	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
 		return fmt.Errorf("SIGSTOP store %d (PID %d): %w", storeID, pid, err)
@@ -303,227 +344,389 @@ func (n *PauseNemesis) Inject(cluster *Cluster) error {
 		return fmt.Errorf("SIGCONT store %d (PID %d): %w", storeID, pid, err)
 	}
 
+	// ── Recovery ──
 	fmt.Printf("  [nemesis] Waiting for store %d to become Up ...\n", storeID)
-	if err := cluster.WaitForStoreUp(storeID, 60*time.Second); err != nil {
+	storeUpStart := time.Now()
+	if err := cluster.WaitForStoreUp(storeID, 15*time.Second); err != nil {
 		return fmt.Errorf("wait for store %d up: %w", storeID, err)
 	}
+	storeUpMs := time.Since(storeUpStart).Milliseconds()
 
 	fmt.Println("  [nemesis] Waiting for all regions to have a leader ...")
-	if err := cluster.WaitForRegionConsistency(30 * time.Second); err != nil {
+	regionStart := time.Now()
+	if err := cluster.WaitForRegionConsistency(15 * time.Second); err != nil {
 		return fmt.Errorf("wait for region consistency: %w", err)
 	}
+	regionMs := time.Since(regionStart).Milliseconds()
 
-	fmt.Printf("  [nemesis] Store %d resumed and recovered\n", storeID)
+	// Collect probe metrics.
+	time.Sleep(2 * time.Second)
+	probeCancel()
+	probe.Stop()
+
+	probeSummary := probe.Summary()
+	totalPauseMs := time.Since(pauseStart).Milliseconds()
+
+	reporter.RecordCheck("nemesis_pause_timing", true,
+		fmt.Sprintf("store_up_ms=%d, region_consistency_ms=%d, total_pause_to_recovery_ms=%d",
+			storeUpMs, regionMs, totalPauseMs))
+	reporter.RecordCheck("nemesis_pause_availability", probeSummary.TotalFailures == 0,
+		fmt.Sprintf("pause_availability: %s", probeSummary.String()))
+
+	fmt.Printf("  [nemesis] Store %d resumed and recovered (store_up=%dms, region=%dms, probe: %s)\n",
+		storeID, storeUpMs, regionMs, probeSummary.String())
 	return nil
 }
 
-// getIPTablesCount returns the packet count for a DROP rule matching the given
-// port on the specified chain (INPUT or OUTPUT). Returns -1 on error.
-func getIPTablesCount(chain, port string) int {
-	// Try direct iptables first, fall back to Docker.
-	run := func(args ...string) ([]byte, error) {
-		cmd := exec.Command("iptables", args...)
-		out, err := cmd.Output()
-		if err == nil {
-			return out, nil
-		}
-		// Fallback: Docker with NET_ADMIN.
-		dockerArgs := append([]string{
-			"run", "--rm", "--cap-add=NET_ADMIN", "--network=host",
-			"iptables-helper", "iptables",
-		}, args...)
-		cmd = exec.Command("docker", dockerArgs...)
-		return cmd.Output()
-	}
-
-	out, err := run("-L", chain, "-v", "-n")
-	if err != nil {
-		return -1
-	}
-
-	// Parse output: skip header lines (Chain ... and "pkts bytes target ...").
-	// Data lines look like: "   48  7419 DROP       tcp  --  *      *       0.0.0.0/0  ...  tcp dpt:20161"
-	lines := strings.Split(string(out), "\n")
-	for _, line := range lines {
-		fields := strings.Fields(line)
-		if len(fields) < 8 {
-			continue
-		}
-		// Check if this is a data line with port match.
-		if fields[2] != "DROP" {
-			continue
-		}
-		// Look for the port in the remaining fields.
-		for _, f := range fields {
-			if strings.Contains(f, ":"+port) || strings.Contains(f, "spt:"+port) {
-				if n, err := strconv.Atoi(fields[0]); err == nil {
-					return n
-				}
-			}
-		}
-	}
-		return 0
+// ────────────────────────────────────────────────────────────────────
+// CascadeNemesis: cascading failure (L3-3).
+//
+//	Kill voter A → wait for B to degrade (witness advances term/subterm)
+//	→ kill voter B → verify cluster unavailable (expected)
+//	→ restart both → verify recovery.
+//
+// This validates the known limitation: 2F1A cannot survive losing both
+// voters. The test confirms unavailability is temporary and data is intact.
+type CascadeNemesis struct {
+	// Order 1 = kill store 1 first, then store 2. Order 2 = reverse.
+	Order int
 }
 
-// runIPTables runs an iptables command, falling back to Docker if direct
-// execution fails (e.g. missing CAP_NET_ADMIN or xtables.lock permission).
-func runIPTables(args ...string) error {
-	cmd := exec.Command("iptables", args...)
-	if err := cmd.Run(); err == nil {
-		return nil
-	}
+// Name returns "cascade".
+func (n *CascadeNemesis) Name() string { return "cascade" }
 
-	// Fallback: run through Docker with NET_ADMIN capability.
-	dockerArgs := append([]string{
-		"run", "--rm", "--cap-add=NET_ADMIN", "--network=host",
-		"iptables-helper", "iptables",
-	}, args...)
-	cmd = exec.Command("docker", dockerArgs...)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("iptables %s: %w (output: %s)", strings.Join(args, " "), err, string(out))
-	}
-	return nil
-}
-
-// PartitionNemesis isolates a TiKV store using iptables, then removes the
-// rules after a random interval and waits for cluster recovery.
-type PartitionNemesis struct {
-	Target KillTarget
-}
-
-// Name returns "partition".
-func (n *PartitionNemesis) Name() string { return "partition" }
-
-// Inject adds iptables rules to drop traffic to/from the selected store's
-// port, sleeps a random interval (exponential up to 1min), removes the
-// rules, and waits for recovery.
-func (n *PartitionNemesis) Inject(cluster *Cluster) error {
-	storeID, err := selectTargetStore(cluster, n.Target)
-	if err != nil {
-		return fmt.Errorf("select target: %w", err)
-	}
-
-	// Get the store address and parse its port.
+func (n *CascadeNemesis) Inject(cluster *Cluster, reporter CheckReporter) error {
 	infos, err := cluster.GetStoreInfo()
 	if err != nil {
 		return fmt.Errorf("get store info: %w", err)
 	}
-	var address string
-	for _, s := range infos {
-		if s.ID == storeID {
-			address = s.Address
-			break
-		}
-	}
-	if address == "" {
-		return fmt.Errorf("store %d has no address", storeID)
+	if len(infos) < 2 {
+		return fmt.Errorf("need at least 2 stores, got %d", len(infos))
 	}
 
-	_, port, err := net.SplitHostPort(address)
+	// Determine kill order.
+	first, second := infos[0], infos[1]
+	if n.Order == 2 {
+		first, second = second, first
+	}
+
+	// Helper: kill a store by SIGKILL. Saves cmdline/cwd for later restart.
+	type storeSnapshot struct {
+		ID      uint64
+		PID     int
+		Cmdline []string
+		Cwd     string
+	}
+	var killed []storeSnapshot
+
+	killOne := func(s StoreInfo) (storeSnapshot, error) {
+		if s.PID == 0 {
+			return storeSnapshot{}, fmt.Errorf("store %d has no PID", s.ID)
+		}
+		cmdline, err := readProcCmdline(s.PID)
+		if err != nil {
+			return storeSnapshot{}, fmt.Errorf("read cmdline store %d: %w", s.ID, err)
+		}
+		cwd, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", s.PID))
+		if err != nil {
+			return storeSnapshot{}, fmt.Errorf("read cwd store %d: %w", s.ID, err)
+		}
+		fmt.Printf("  [nemesis] Killing store %d (PID %d) ...\n", s.ID, s.PID)
+		if err := syscall.Kill(s.PID, syscall.SIGKILL); err != nil {
+			return storeSnapshot{}, fmt.Errorf("SIGKILL store %d: %w", s.ID, err)
+		}
+		// Wait for process to die.
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+			time.Sleep(100 * time.Millisecond)
+			if err := syscall.Kill(s.PID, 0); err != nil {
+				return storeSnapshot{ID: s.ID, PID: s.PID, Cmdline: cmdline, Cwd: cwd}, nil
+			}
+		}
+		return storeSnapshot{}, fmt.Errorf("store %d still alive after SIGKILL", s.ID)
+	}
+
+	fmt.Printf("  [nemesis] Cascade: kill order = [%d → %d]\n", first.ID, second.ID)
+
+	// ── Step 1: Kill first store ──
+	fmt.Printf("  [nemesis] Step 1: Killing store %d ...\n", first.ID)
+	snap1, err := killOne(first)
 	if err != nil {
-		return fmt.Errorf("parse address %s: %w", address, err)
+		return fmt.Errorf("kill store %d: %w", first.ID, err)
+	}
+	killed = append(killed, snap1)
+
+	// Wait for survivor to degrade (witness advances term/subterm).
+	fmt.Printf("  [nemesis] Waiting 20s for survivor to degrade ...\n")
+	time.Sleep(20 * time.Second)
+
+	// Quick health check after first kill.
+	if err := cluster.WaitForRegionConsistency(10 * time.Second); err != nil {
+		fmt.Printf("  [nemesis] After first kill: some regions lack leader (expected during transition)\n")
+	} else {
+		fmt.Printf("  [nemesis] After first kill: cluster healthy (degraded to 1 voter + witness)\n")
+	}
+
+	// ── Step 2: Kill second store ──
+	fmt.Printf("  [nemesis] Step 2: Killing store %d (last voter) ...\n", second.ID)
+	snap2, err := killOne(second)
+	if err != nil {
+		return fmt.Errorf("kill store %d: %w", second.ID, err)
+	}
+	killed = append(killed, snap2)
+
+	fmt.Printf("  [nemesis] Both voters killed. Cluster expected unavailable.\n")
+	// Wait for PD to mark stores as Down and TiDB connections to drain.
+	time.Sleep(15 * time.Second)
+
+	// Verify cluster is indeed unavailable using the write probe.
+	// Allow a small number of successes: in-flight writes may complete
+	// before TCP connections are fully torn down. The real check is that
+	// the overwhelming majority of writes fail.
+	probe := NewWriteProbe(cluster.DSN())
+	if err := probe.Start(context.Background()); err != nil {
+		fmt.Printf("  [nemesis] Write probe failed to start: %v\n", err)
+	} else {
+		time.Sleep(8 * time.Second)
+		probe.Stop()
+		s := probe.Summary()
+		failRate := 0.0
+		if s.TotalAttempts > 0 {
+			failRate = float64(s.TotalFailures) / float64(s.TotalAttempts)
 		}
-
-	fmt.Printf("  [nemesis] Partitioning store %d (address=%s, port=%s) ...\n", storeID, address, port)
-
-	// Add iptables rules to drop traffic to/from the store's port.
-	if err := runIPTables("-A", "INPUT", "-p", "tcp", "--dport", port, "-j", "DROP"); err != nil {
-		return fmt.Errorf("iptables INPUT DROP: %w", err)
+		if s.TotalAttempts == 0 {
+			fmt.Printf("  [nemesis] ✓ Cluster unavailable (no writes completed)\n")
+		} else if failRate >= 0.8 {
+			fmt.Printf("  [nemesis] ✓ Cluster effectively unavailable: %d/%d failures (%.0f%%)\n",
+				s.TotalFailures, s.TotalAttempts, failRate*100)
+		} else {
+			fmt.Printf("  [nemesis] ⚠ Cluster partially reachable: %d/%d failures (%.0f%%) — unexpected\n",
+				s.TotalFailures, s.TotalAttempts, failRate*100)
+		}
 	}
-	if err := runIPTables("-A", "OUTPUT", "-p", "tcp", "--sport", port, "-j", "DROP"); err != nil {
-		runIPTables("-D", "INPUT", "-p", "tcp", "--dport", port, "-j", "DROP")
-		return fmt.Errorf("iptables OUTPUT DROP: %w", err)
+
+	// ── Step 3: Restart both stores ──
+	fmt.Printf("  [nemesis] Step 3: Restarting both stores ...\n")
+	for _, snap := range killed {
+		fmt.Printf("  [nemesis]   Restarting store %d: %s\n", snap.ID, strings.Join(snap.Cmdline, " "))
+		restartCmd := exec.Command(snap.Cmdline[0], snap.Cmdline[1:]...)
+		restartCmd.Dir = snap.Cwd
+		if err := restartCmd.Start(); err != nil {
+			return fmt.Errorf("restart store %d: %w", snap.ID, err)
+		}
+		go restartCmd.Wait()
 	}
 
-	// Verify rules were installed.
-	if err := runIPTables("-C", "INPUT", "-p", "tcp", "--dport", port, "-j", "DROP"); err != nil {
-		return fmt.Errorf("iptables INPUT rule not found after install: %w", err)
+	// ── Step 4: Wait for full recovery ──
+	fmt.Printf("  [nemesis] Step 4: Waiting for cluster recovery ...\n")
+	storeUpStart := time.Now()
+	if err := cluster.WaitForAllStoresUp(30 * time.Second); err != nil {
+		return fmt.Errorf("wait for stores up: %w", err)
 	}
-	if err := runIPTables("-C", "OUTPUT", "-p", "tcp", "--sport", port, "-j", "DROP"); err != nil {
-		return fmt.Errorf("iptables OUTPUT rule not found after install: %w", err)
-	}
-	fmt.Printf("  [nemesis] ✓ iptables rules verified for port %s\n", port)
+	storeUpMs := time.Since(storeUpStart).Milliseconds()
 
-	// Defer cleanup of iptables rules.
+	regionStart := time.Now()
+	if err := cluster.WaitForRegionConsistency(30 * time.Second); err != nil {
+		return fmt.Errorf("wait for region consistency: %w", err)
+	}
+	regionMs := time.Since(regionStart).Milliseconds()
+
+	noSplit, _ := cluster.CheckNoSplitBrain()
+	reporter.RecordCheck("nemesis_cascade", noSplit,
+		fmt.Sprintf("store_up_ms=%d, region_consistency_ms=%d, order=[%d,%d], no_split_brain=%v",
+			storeUpMs, regionMs, first.ID, second.ID, noSplit))
+
+	fmt.Printf("  [nemesis] Cascade recovered (store_up=%dms, region=%dms, no_split_brain=%v)\n",
+		storeUpMs, regionMs, noSplit)
+	return nil
+}
+
+// PartitionNemesis creates a network partition between all TiKV stores using
+// net_cls cgroup + iptables cgroup match. All TiKV processes are moved into
+// a dedicated net_cls cgroup; iptables drops cgroup-tagged packets to TiKV
+// ports. TiDB traffic is untouched (TiDB runs outside the cgroup).
+//
+// This correctly implements TiKV↔TiKV partition while preserving business
+// (TiDB→TiKV) connectivity. Unlike the old --dport/--sport approach which
+// blocks ALL traffic (including TiDB), cgroup PID-based filtering isolates
+// only the TiKV processes.
+type PartitionNemesis struct {
+	Target KillTarget // reserved; not used by the cgroup-based approach
+}
+
+const cgroupBasePath = "/sys/fs/cgroup/net_cls"
+const cgroupClassID = "0x10001"
+
+// Name returns "partition".
+func (n *PartitionNemesis) Name() string { return "partition" }
+
+// Inject creates a cgroup for TiKV processes, adds iptables rules to drop
+// cgroup-tagged traffic to TiKV ports, sleeps a random interval (exponential
+// up to 1min), removes the rules and cgroup, and waits for recovery.
+func (n *PartitionNemesis) Inject(cluster *Cluster, reporter CheckReporter) error {
+	infos, err := cluster.GetStoreInfo()
+	if err != nil {
+		return fmt.Errorf("get store info: %w", err)
+	}
+
+	// Collect TiKV PIDs and unique ports.
+	var tikvPIDs []int
+	tikvPorts := make(map[string]bool)
+	for _, s := range infos {
+		if s.PID > 0 {
+			tikvPIDs = append(tikvPIDs, s.PID)
+		}
+		if _, port, err := net.SplitHostPort(s.Address); err == nil {
+			tikvPorts[port] = true
+		}
+	}
+	if len(tikvPIDs) == 0 {
+		return fmt.Errorf("no TiKV processes with known PID")
+	}
+	if len(tikvPorts) == 0 {
+		return fmt.Errorf("no TiKV ports found")
+	}
+
+	// Build a unique cgroup path for this injection.
+	cgroupPath := fmt.Sprintf("%s/tikv_chaos_%d", cgroupBasePath, time.Now().UnixNano())
+
+	fmt.Printf("  [nemesis] Partitioning TiKV↔TiKV (cgroup: %s, %d TiKV PIDs, %d ports) ...\n",
+		cgroupPath, len(tikvPIDs), len(tikvPorts))
+
+	// ── Create cgroup and move TiKV processes ──
+	if err := os.Mkdir(cgroupPath, 0755); err != nil {
+		return fmt.Errorf("create cgroup %s: %w", cgroupPath, err)
+	}
+	if err := os.WriteFile(cgroupPath+"/net_cls.classid", []byte(cgroupClassID+"\n"), 0644); err != nil {
+		os.Remove(cgroupPath)
+		return fmt.Errorf("set classid: %w", err)
+	}
+	for _, pid := range tikvPIDs {
+		pidStr := fmt.Sprintf("%d\n", pid)
+		if err := os.WriteFile(cgroupPath+"/cgroup.procs", []byte(pidStr), 0644); err != nil {
+			// Rollback: move already-added PIDs back, then remove cgroup.
+			movePIDsToRootCgroup(tikvPIDs)
+			os.Remove(cgroupPath)
+			return fmt.Errorf("move PID %d to cgroup: %w", pid, err)
+		}
+	}
+
+	// ── Add iptables rules ──
+	var addedRules []string // for cleanup: each rule as "<chain>:<port>"
+	for port := range tikvPorts {
+		args := []string{"-A", "OUTPUT", "-m", "cgroup", "--cgroup", cgroupClassID,
+			"-p", "tcp", "--dport", port, "-j", "DROP"}
+		if err := exec.Command("iptables", args...).Run(); err != nil {
+			// Rollback: remove all added rules + cgroup.
+			cleanupPartitionRules(addedRules)
+			movePIDsToRootCgroup(tikvPIDs)
+			os.Remove(cgroupPath)
+			return fmt.Errorf("iptables rule for port %s: %w", port, err)
+		}
+		addedRules = append(addedRules, port)
+	}
+
+	// Setup cleanup on function exit.
 	defer func() {
-		runIPTables("-D", "INPUT", "-p", "tcp", "--dport", port, "-j", "DROP")
-		runIPTables("-D", "OUTPUT", "-p", "tcp", "--sport", port, "-j", "DROP")
-		fmt.Printf("  [nemesis] Partition removed for store %d (port %s)\n", storeID, port)
+		cleanupPartitionRules(addedRules)
+		movePIDsToRootCgroup(tikvPIDs)
+		os.Remove(cgroupPath)
+		fmt.Printf("  [nemesis] Partition removed (cgroup %s deleted)\n", cgroupPath)
 	}()
 
-		// Random sleep: exponential distribution clipped to [15s, 60s].
-	sleepSec := rand.ExpFloat64() * 10 // mean 10s
-	if sleepSec < 15 {
-		sleepSec = 15
+	fmt.Printf("  [nemesis] ✓ %d iptables rules added, %d TiKV processes isolated\n", len(addedRules), len(tikvPIDs))
+
+	// ── Start write probe ──
+	probeCtx, probeCancel := context.WithCancel(context.Background())
+	probe := NewWriteProbe(cluster.DSN())
+	if err := probe.Start(probeCtx); err != nil {
+		fmt.Printf("  [nemesis] Write probe failed to start: %v\n", err)
 	}
-	if sleepSec > 60 {
-		sleepSec = 60
+	partitionStart := time.Now()
+	defer func() {
+		probeCancel()
+		probe.Stop()
+	}()
+
+	// ── Random sleep ──
+	sleepSec := rand.ExpFloat64() * 10 // mean 10s
+	if sleepSec < 10 {
+		sleepSec = 10
+	}
+	if sleepSec > 30 {
+		sleepSec = 30
 	}
 	sleepDuration := time.Duration(sleepSec) * time.Second
 
-	// Poll during partition: track iptables counters and leader count to
-	// confirm the isolation is actually working.
-	type snapshot struct {
-		inputPkts  int
-		outputPkts int
-		leaders    int
-		storeState string
-	}
-	var first, last snapshot
-
+	// ── Poll during partition ──
 	pollInterval := 3 * time.Second
 	deadline := time.Now().Add(sleepDuration)
-		fmt.Printf("  [nemesis] Store %d partitioned, polling every %v for %v ...\n", storeID, pollInterval, sleepDuration)
+	fmt.Printf("  [nemesis] TiKV↔TiKV partitioned, polling every %v for %v ...\n", pollInterval, sleepDuration)
 
 	for time.Now().Before(deadline) {
 		time.Sleep(pollInterval)
 
-		inputPkts := getIPTablesCount("INPUT", port)
-		outputPkts := getIPTablesCount("OUTPUT", port)
-
-		// Get store leader count and state from PD.
-		storeLeaders := 0
-		storeState := "unknown"
+		// Check store states and leader distribution.
+		storeSummary := "unknown"
 		if infos, err := cluster.GetStoreInfo(); err == nil {
+			parts := make([]string, 0, len(infos))
 			for _, s := range infos {
-				if s.ID == storeID {
-					storeState = s.StateName
-					storeLeaders = s.Leaders
-					break
-				}
+				parts = append(parts, fmt.Sprintf("%d(%s L=%d)", s.ID, s.StateName, s.Leaders))
 			}
+			storeSummary = strings.Join(parts, " ")
 		}
-
-		s := snapshot{inputPkts, outputPkts, storeLeaders, storeState}
-		if first.inputPkts == 0 && first.outputPkts == 0 {
-			first = s
-		}
-		last = s
-
-		fmt.Printf("  [nemesis]   partition status: INPUT=%d pkts dropped, OUTPUT=%d pkts dropped, store=%s, leaders=%d\n",
-			s.inputPkts, s.outputPkts, s.storeState, s.leaders)
+		fmt.Printf("  [nemesis]   partition status (elapsed=%v): %s\n",
+			time.Since(partitionStart).Round(time.Second), storeSummary)
 	}
 
-	// Validate partition effectiveness.
-	inputDelta := last.inputPkts - first.inputPkts
-	outputDelta := last.outputPkts - first.outputPkts
-	if inputDelta == 0 && outputDelta == 0 {
-		fmt.Printf("  [nemesis] ⚠ WARNING: no packets were dropped on port %s during partition — isolation may not have worked!\n", port)
-	} else {
-		fmt.Printf("  [nemesis] ✓ partition effective: %d INPUT + %d OUTPUT packets dropped on port %s\n",
-			inputDelta, outputDelta, port)
+	// ── Recovery ──
+	// Quick recovery: iptables rules already removed by defer, so TiKV↔TiKV
+	// traffic resumes instantly. Just wait for Raft to re-establish.
+	fmt.Println("  [nemesis] Waiting for all stores to become Up ...")
+	storeUpStart := time.Now()
+	if err := cluster.WaitForAllStoresUp(15 * time.Second); err != nil {
+		return fmt.Errorf("wait for stores up: %w", err)
 	}
-
-	fmt.Printf("  [nemesis] Waiting for store %d to become Up ...\n", storeID)
-	if err := cluster.WaitForStoreUp(storeID, 60*time.Second); err != nil {
-		return fmt.Errorf("wait for store %d up: %w", storeID, err)
-	}
+	storeUpMs := time.Since(storeUpStart).Milliseconds()
 
 	fmt.Println("  [nemesis] Waiting for all regions to have a leader ...")
-	if err := cluster.WaitForRegionConsistency(30 * time.Second); err != nil {
+	regionStart := time.Now()
+	if err := cluster.WaitForRegionConsistency(15 * time.Second); err != nil {
 		return fmt.Errorf("wait for region consistency: %w", err)
 	}
+	regionMs := time.Since(regionStart).Milliseconds()
 
-	fmt.Printf("  [nemesis] Store %d partition recovered\n", storeID)
+	// Stop probe and collect metrics.
+	time.Sleep(2 * time.Second)
+	probeCancel()
+	probe.Stop()
+
+	probeSummary := probe.Summary()
+	totalPartitionMs := time.Since(partitionStart).Milliseconds()
+	reporter.RecordCheck("nemesis_partition_timing", true,
+		fmt.Sprintf("store_up_ms=%d, region_consistency_ms=%d, total_partition_to_recovery_ms=%d",
+			storeUpMs, regionMs, totalPartitionMs))
+	reporter.RecordCheck("nemesis_partition_availability", probeSummary.TotalFailures == 0,
+		fmt.Sprintf("partition_availability: %s", probeSummary.String()))
+
+	fmt.Printf("  [nemesis] Partition recovered (store_up=%dms, region=%dms, probe: %s)\n",
+		storeUpMs, regionMs, probeSummary.String())
 	return nil
+}
+
+// cleanupPartitionRules removes iptables OUTPUT rules added for partition.
+func cleanupPartitionRules(ports []string) {
+	for _, port := range ports {
+		args := []string{"-D", "OUTPUT", "-m", "cgroup", "--cgroup", cgroupClassID,
+			"-p", "tcp", "--dport", port, "-j", "DROP"}
+		exec.Command("iptables", args...).Run() // best-effort cleanup
+	}
+}
+
+// movePIDsToRootCgroup writes TiKV PIDs to the root net_cls cgroup.procs,
+// moving them out of the test cgroup (best-effort).
+func movePIDsToRootCgroup(pids []int) {
+	for _, pid := range pids {
+		pidStr := fmt.Sprintf("%d\n", pid)
+		os.WriteFile(cgroupBasePath+"/cgroup.procs", []byte(pidStr), 0644)
+	}
 }

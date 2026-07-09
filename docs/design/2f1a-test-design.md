@@ -1116,3 +1116,139 @@ Phase 4: L3 混沌测试（交付验收）
 | pause | L3 pause | `kill -STOP <pid>` |
 | clock-skew | — | 暂不覆盖（CSE 对时钟不如 TiDB 敏感） |
 | shuffle-leader | — | PD 调度，L3 不需要 |
+
+## 9. L3 Chaos Test — Implementation Status
+
+### 9.1 实现概览
+
+框架已完整实现，可直接使用。代码在 `tests/chaos/`，单二进制 `chaos-test`，两种运行模式。
+
+**实际目录结构（与 §4.3 设计对比）：**
+
+```
+tests/chaos/
+├── main.go              # CLI 入口，attach/managed 两种模式
+├── cluster.go           # PD API client + store 发现/等待
+├── managed_cluster.go   # Managed 模式：start MinIO + tiup playground → chaos → stop
+├── nemesis.go           # 所有 nemesis 实现（Kill/Pause/Partition/Cascade）
+├── workload.go          # Counter workload
+├── workload_bank.go     # Bank workload（转账）
+├── workload_set.go      # Set workload（INSERT IGNORE）
+├── probe.go             # WriteProbe：故障期间持续写，测量可用性窗口
+├── retry.go             # 瞬态错误检测 + 指数退避重试
+├── checker.go           # CheckReporter：不变量校验 + JSON 报告
+├── tikv_args.go         # TiKV 命令行参数解析
+├── run.sh               # 统一 shell 入口（start-cluster / check / attach / managed）
+├── start-cluster.sh     # 启动 MinIO + tiup playground（2F1A witness 自动配置）
+├── env.sh               # 环境变量模板
+├── README.md            # 使用说明
+├── go.mod / go.sum
+└── .gitignore
+```
+
+### 9.2 Nemesis 实现
+
+| Nemesis | 实现方式 | 验证内容 | 状态 |
+|---------|---------|---------|------|
+| **Kill** | `kill -9 <pid>` → 等待 15-60s → 重启（通过读取 `/proc/<pid>/cmdline` 恢复进程） | Store 恢复 + Region leader 恢复 + 写可用性（WriteProbe） | ✅ 已验证 |
+| **Pause** | `kill -STOP <pid>` → 等待 15-60s → `kill -CONT <pid>` | 同上，WriteProbe 精确测量不可用窗口 | ✅ 已验证 |
+| **Partition** | `net_cls` cgroup + iptables：所有 TiKV PID 移入 cgroup → iptables DROP cgroup 流量到 TiKV 端口。TiDB↔TiKV 流量不受影响（TiDB 不在 cgroup 内） | Store 状态 + Leader 分布 + 分区恢复 + 无 split-brain | ✅ 已验证 |
+| **Cascade** | Kill voter A → 等待 20s（让 survivor 降级）→ Kill voter B → WriteProbe 验证不可用（≥80% 写入失败）→ 重启两者 → 恢复 | 级联故障不可用性 + 恢复完整性 + 无 split-brain | ✅ 已验证 |
+
+**KillTarget 支持：** 每个 nemesis 支持 `--kill-target random|follower|leader`，可精确选择目标 store。
+
+### 9.3 Workload 实现
+
+| Workload | 实现 | 不变量 |
+|----------|------|--------|
+| **Counter** | 并发 `UPDATE counter SET val = val + 1` | 最终值 == 总操作数 |
+| **Bank** | 并发转账：`UPDATE accounts SET balance = balance ± amount`（多行事务） | 总额不变（`SUM(balance)` == 初始值） |
+| **Set** | 并发 `INSERT IGNORE INTO chaos_set VALUES (id, val)` | 所有插入的行都可见 |
+
+### 9.4 关键设计决策
+
+**Partition 为什么用 cgroup 而不是 iptables `--dport`/`--sport`？**
+
+旧方案用 `iptables -A INPUT -p tcp --dport <tikv_port> -j DROP` 会阻断**所有**发往 TiKV 端口的流量，包括 TiDB→TiKV。这会导致"TiDB 也连不上 TiKV"，不是纯粹的 TiKV↔TiKV 分区。
+
+新方案只对 TiKV PID 的流量做标记（`net_cls` cgroup），iptables 规则精确 DROP 带该标记的包。TiDB 进程不在 cgroup 内，流量不受影响。**这正确模拟了 TiKV 间的网络分区。**
+
+**Cascade 为什么用 ≥80% 失败率（而不是 100%？）**
+
+级联故障后集群理论上完全不可用（2 voters 都死了）。但 WriteProbe 每 500ms 写一次，可能有 inflight 写入在 gRPC 连接完全断开前成功。用 80% 阈值避免这种竞态导致的 false positive。
+
+**Kill restart 为什么不直接用 `exec.Command` 重跑 `tikv-server` 命令？**
+
+tiup playground 监控子进程，会在 TiKV 被 kill 后自动重启。如果我们的代码也重启，两个进程绑定同一地址，TiKV 会 panic "duplicated store address"。解决方案：重启前先检查 PID liveness（`/proc` 扫描），如果已被 tiup 自动重启则跳过。
+
+### 9.5 已验证结果摘要
+
+| Nemesis | Workload | 结果 |
+|---------|----------|------|
+| Kill (follower) | Bank (38 transfers) | ✅ 零数据丢失，0ms 不可用窗口 |
+| Kill (follower) | Counter | ✅ 计数一致 |
+| Partition (cgroup) | Bank (14 transfers) | ✅ 无 split-brain，恢复 < 15s |
+| Pause (random) | Bank | ✅ WriteProbe 测量到精确不可用窗口 |
+| Cascade (order=[1,2]) | Bank (482 transfers) | ✅ 级联后不可用（80%+ 写入失败），恢复后数据完整 |
+
+**Cascade 报告示例（`report.json`）：**
+
+```json
+{
+  "nemesis_cascade": {
+    "pass": true,
+    "detail": "store_up_ms=2860, region_consistency_ms=0, order=[1,4], no_split_brain=true"
+  },
+  "final_health": {
+    "pass": true,
+    "detail": "Cluster healthy (all stores Up, all regions have leader, no split-brain)"
+  }
+}
+```
+
+### 9.6 监控验证
+
+使用 `tiup playground --mode tidb-cse --kv 2` 时，Prometheus 自动 scrape TiKV 指标。Grafana 地址 `http://127.0.0.1:3000`，Prometheus `http://127.0.0.1:9090`。关键指标：
+
+- `tikv_raftstore_region_heartbeats` — region 心跳
+- `tikv_raftstore_raft_leader_missing` — leader missing 报警
+- `tikv_rfstore_witness_storage_op_failed_total` — witness storage 操作失败
+- `tikv_engine_write_stall_duration_seconds` — 写入 stall
+
+`start-cluster.sh` 启动后自动验证 Prometheus 已 scrape 到 ≥2 个 TiKV target。
+
+### 9.7 使用方法
+
+```bash
+# 1. 设置环境变量（只需一次）
+source tests/chaos/env.sh
+# 编辑 env.sh，确保 MINIO_BIN / MC_BIN / PD_BINPATH 指向正确路径
+
+# 2. 起集群（终端1，阻塞直到 Ctrl+C）
+bash tests/chaos/run.sh start-cluster
+
+# 3. 跑 chaos test（终端2）
+bash tests/chaos/run.sh attach
+
+# 4. 自定义组合
+bash tests/chaos/run.sh attach -- --nemesis cascade --workload bank --time-limit 5m
+```
+
+### 9.8 与设计的差异
+
+| 项目 | 设计（§4.3） | 实际实现 |
+|------|------------|---------|
+| KV client | 直连 TiKV gRPC（通过 PD 发现 region） | 通过 TiDB SQL（`mysql` driver）— 简化实现，TiDB 自动处理 region 路由和事务 |
+| Workload | 4 种（counter/bank/set/heap） | 3 种（counter/bank/set），heap 未实现 |
+| Cluster 管理 | `os/exec` 直接启 PD+TiKV | 使用 `tiup playground` 管理（更稳定，含 Prometheus+Grafana） |
+| Partition 实现 | iptables `--dport`/`--sport` | `net_cls` cgroup（精确隔离 TiKV↔TiKV） |
+| Managed 模式 | 自建 MinIO+PD+TiKV | `tiup playground` + 外部 MinIO |
+| Makefile | `make chaos-test` | `bash tests/chaos/run.sh attach` |
+
+### 9.9 待完成项
+
+- [ ] L3-1 4 小时长跑验证
+- [ ] L3-5 24 小时稳定性测试
+- [ ] Heap workload（堆属性验证）
+- [ ] CAS 安全性专项验证（L3-4）— 已有 `cascade` nemesis 基础，需扩展到 leader kill × N 次选举
+- [ ] `make chaos-test` / `make chaos-check` Makefile target

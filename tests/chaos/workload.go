@@ -83,6 +83,10 @@ func (w *CounterWorkload) Run(ctx context.Context, cluster *Cluster, concurrency
 					if ctx.Err() != nil {
 						return
 					}
+					// Transient errors are retried by the outer loop.
+					if isTransientError(err) {
+						continue
+					}
 					reporter.RecordCheck("counter_tx", false,
 						fmt.Sprintf("worker %d: begin tx: %v", workerID, err))
 					canceled.Store(true)
@@ -96,6 +100,9 @@ func (w *CounterWorkload) Run(ctx context.Context, cluster *Cluster, concurrency
 					// Context cancellation is expected at time limit — exit silently.
 					if ctx.Err() != nil {
 						return
+					}
+					if isTransientError(err) {
+						continue
 					}
 					reporter.RecordCheck("counter_read", false,
 						fmt.Sprintf("worker %d: select error: %v", workerID, err))
@@ -120,6 +127,9 @@ func (w *CounterWorkload) Run(ctx context.Context, cluster *Cluster, concurrency
 					if ctx.Err() != nil {
 						return
 					}
+					if isTransientError(err) {
+						continue
+					}
 					reporter.RecordCheck("counter_write", false,
 						fmt.Sprintf("worker %d: update error: %v", workerID, err))
 					canceled.Store(true)
@@ -129,6 +139,9 @@ func (w *CounterWorkload) Run(ctx context.Context, cluster *Cluster, concurrency
 				if err := tx.Commit(); err != nil {
 					if ctx.Err() != nil {
 						return
+					}
+					if isTransientError(err) {
+						continue
 					}
 					reporter.RecordCheck("counter_commit", false,
 						fmt.Sprintf("worker %d: commit error: %v", workerID, err))

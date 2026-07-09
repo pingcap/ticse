@@ -889,3 +889,56 @@ Witness 的外部存储状态（`WitnessHardState`）有独立的生命周期，
 - **etcd-io/raft PR #168**：Extended Raft 原始提案 <https://github.com/etcd-io/raft/pull/168>
 - **etcd-io/raft issue #133**：2F1A Witness 支持讨论 <https://github.com/etcd-io/raft/issues/133>
 - **方案选型决策记录**：`doc/design/2f1a-investigation-report.md`（调研）、`doc/design/2f1a-debate.md`（正反辩论）、`doc/design/2f1a-cost-benefit-analysis.md`（成本分析）——记录了从方案探索到最终选型的完整决策过程
+
+## 附录 A：混沌验证结果
+
+### A.1 验证目标
+
+验证 2F1A Extended Raft witness 机制在单节点故障场景下的自动恢复能力：当集群中一个 TiKV voter 被隔离时，业务能否**在不修复故障的前提下**仅凭 witness 投票完成 leader 选举并恢复服务。
+
+### A.2 测试环境
+
+- **部署方式**：`tests/chaos/start-cluster-2f1a.sh` 一键启动
+- **集群规模**：PD（tiup 管理）+ 2 个 TiKV（127.0.0.1 / 127.0.0.2）+ TiDB + MinIO + Prometheus + Grafana
+- **Region 数量**：~65（全部配置 witness）
+- **故障注入方式**：`kill -STOP`（SIGSTOP）冻结目标 TiKV 进程
+
+### A.3 为什么用 SIGSTOP 而非 iptables
+
+在 loopback 环境下，Linux 对所有 outgoing 连接选择 `127.0.0.1` 作为源 IP（无论 bind 地址）。因此 `iptables -s 127.0.0.2` 永远不会匹配。仅用 `-d 127.0.0.2` 会创建**非对称分区**：被"隔离"的节点仍能向 PD/witness 发送心跳和写入，进入 degraded mode 并推进 subterm，导致 witness 状态污染（`last_log_index` 超前于存活 voter），后续选举时 witness 拒绝投票。
+
+SIGSTOP 干净地冻结进程：无心跳、无 witness 更新、无 degraded mode 副作用。
+
+### A.4 验证结果
+
+| 指标 | 结果 |
+|------|------|
+| 故障前 leader 分布 | Store 1: 11, Store 6: 54 |
+| 故障后 leader 分布 | Store 1: 65（全部接管） |
+| 新选举 leader 数 | 55 |
+| Witness 投票批准 | 110（每个 region 2 票：pre-vote + vote） |
+| Witness 投票拒绝 | **0** |
+| 首个 leader 选举延迟 | **3 秒**（SIGSTOP 后） |
+| 全部 leader 选举完成 | **9 秒**（SIGSTOP 后） |
+| SQL 读恢复 | ✓ |
+| SQL 写恢复 | ✓ |
+| 故障节点是否恢复 | **否**（SIGSTOP 持续，不修复） |
+
+### A.5 单 Region 选举流程（4 毫秒完成）
+
+```
+13:14:10.947  starting a new election          (term 7)
+13:14:10.947  became pre-candidate              (term 7)
+13:14:10.947  broadcasting pre-vote request     (→ Store 6 peer)
+13:14:10.948  witness vote=true  ← PRE-VOTE 批准 (approvals=2, rejections=0)
+13:14:10.948  became candidate                  (term 8)
+13:14:10.948  broadcasting vote request
+13:14:10.951  witness vote=true  ← 正式投票批准  (approvals=2, rejections=0)
+13:14:10.951  became leader at term 8           ← 完成
+```
+
+**关键观察**：witness 在 pre-vote 和正式投票两轮中均立即批准，无需重试。`approvals=2` 表示存活 voter 的自投票 + witness 票，满足 quorum。
+
+### A.6 结论
+
+Extended Raft witness 机制在单 voter 故障场景下**完全可用**：集群在 ~10 秒内自动恢复全部 region 的 leader 选举和 SQL 读写能力，无需修复故障节点。验证脚本位于 `tests/chaos/test-witness-recovery.sh`。

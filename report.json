@@ -1,7 +1,7 @@
 {
-  "total": 11,
-  "passed": 3,
-  "failed": 8,
+  "total": 114,
+  "passed": 97,
+  "failed": 17,
   "details": [
     {
       "name": "counter_read",
@@ -11,12 +11,12 @@
     {
       "name": "counter_read",
       "pass": false,
-      "detail": "worker 4: select error: Error 1105 (HY000): tikv aborts txn: Error(Txn(Error(Other(\"[src/storage/txn/commands/acquire_pessimistic_lock.rs:80]: allow_lock_with_conflict is not supported on cloud-engine\"))))"
+      "detail": "worker 6: select error: Error 1105 (HY000): tikv aborts txn: Error(Txn(Error(Other(\"[src/storage/txn/commands/acquire_pessimistic_lock.rs:80]: allow_lock_with_conflict is not supported on cloud-engine\"))))"
     },
     {
       "name": "counter_read",
       "pass": false,
-      "detail": "worker 6: select error: Error 1105 (HY000): tikv aborts txn: Error(Txn(Error(Other(\"[src/storage/txn/commands/acquire_pessimistic_lock.rs:80]: allow_lock_with_conflict is not supported on cloud-engine\"))))"
+      "detail": "worker 1: select error: Error 1105 (HY000): tikv aborts txn: Error(Txn(Error(Other(\"[src/storage/txn/commands/acquire_pessimistic_lock.rs:80]: allow_lock_with_conflict is not supported on cloud-engine\"))))"
     },
     {
       "name": "counter_read",
@@ -31,7 +31,7 @@
     {
       "name": "counter_read",
       "pass": false,
-      "detail": "worker 1: select error: Error 1105 (HY000): tikv aborts txn: Error(Txn(Error(Other(\"[src/storage/txn/commands/acquire_pessimistic_lock.rs:80]: allow_lock_with_conflict is not supported on cloud-engine\"))))"
+      "detail": "worker 2: select error: Error 1105 (HY000): tikv aborts txn: Error(Txn(Error(Other(\"[src/storage/txn/commands/acquire_pessimistic_lock.rs:80]: allow_lock_with_conflict is not supported on cloud-engine\"))))"
     },
     {
       "name": "counter_read",
@@ -41,7 +41,7 @@
     {
       "name": "counter_read",
       "pass": false,
-      "detail": "worker 2: select error: Error 1105 (HY000): tikv aborts txn: Error(Txn(Error(Other(\"[src/storage/txn/commands/acquire_pessimistic_lock.rs:80]: allow_lock_with_conflict is not supported on cloud-engine\"))))"
+      "detail": "worker 4: select error: Error 1105 (HY000): tikv aborts txn: Error(Txn(Error(Other(\"[src/storage/txn/commands/acquire_pessimistic_lock.rs:80]: allow_lock_with_conflict is not supported on cloud-engine\"))))"
     },
     {
       "name": "counter_final",
@@ -52,6 +52,521 @@
       "name": "workload_counter",
       "pass": true,
       "detail": "Completed successfully"
+    },
+    {
+      "name": "bank_read",
+      "pass": false,
+      "detail": "worker 4: read 1: Error 1105 (HY000): tikv aborts txn: Error(Txn(Error(Other(\"[src/storage/txn/commands/acquire_pessimistic_lock.rs:80]: allow_lock_with_conflict is not supported on cloud-engine\"))))"
+    },
+    {
+      "name": "bank_read",
+      "pass": false,
+      "detail": "worker 3: read 6: Error 1105 (HY000): tikv aborts txn: Error(Txn(Error(Other(\"[src/storage/txn/commands/acquire_pessimistic_lock.rs:80]: allow_lock_with_conflict is not supported on cloud-engine\"))))"
+    },
+    {
+      "name": "bank_read",
+      "pass": false,
+      "detail": "worker 1: read 8: Error 1105 (HY000): tikv aborts txn: Error(Txn(Error(Other(\"[src/storage/txn/commands/acquire_pessimistic_lock.rs:80]: allow_lock_with_conflict is not supported on cloud-engine\"))))"
+    },
+    {
+      "name": "bank_read",
+      "pass": false,
+      "detail": "worker 2: read 0: Error 1105 (HY000): tikv aborts txn: Error(Txn(Error(Other(\"[src/storage/txn/commands/acquire_pessimistic_lock.rs:80]: allow_lock_with_conflict is not supported on cloud-engine\"))))"
+    },
+    {
+      "name": "bank_read",
+      "pass": false,
+      "detail": "worker 6: read 4: Error 1105 (HY000): tikv aborts txn: Error(Txn(Error(Other(\"[src/storage/txn/commands/acquire_pessimistic_lock.rs:80]: allow_lock_with_conflict is not supported on cloud-engine\"))))"
+    },
+    {
+      "name": "bank_read",
+      "pass": false,
+      "detail": "worker 5: read 0: Error 1105 (HY000): tikv aborts txn: Error(Txn(Error(Other(\"[src/storage/txn/commands/acquire_pessimistic_lock.rs:80]: allow_lock_with_conflict is not supported on cloud-engine\"))))"
+    },
+    {
+      "name": "bank_read",
+      "pass": false,
+      "detail": "worker 0: read 5: Error 1105 (HY000): tikv aborts txn: Error(Txn(Error(Other(\"[src/storage/txn/commands/acquire_pessimistic_lock.rs:80]: allow_lock_with_conflict is not supported on cloud-engine\"))))"
+    },
+    {
+      "name": "bank_read",
+      "pass": false,
+      "detail": "worker 7: read 3: Error 1105 (HY000): tikv aborts txn: Error(Txn(Error(Other(\"[src/storage/txn/commands/acquire_pessimistic_lock.rs:80]: allow_lock_with_conflict is not supported on cloud-engine\"))))"
+    },
+    {
+      "name": "bank_final",
+      "pass": true,
+      "detail": "total_transfers=0, verifications=0"
+    },
+    {
+      "name": "workload_bank",
+      "pass": true,
+      "detail": "Completed successfully"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=100, last_key=101"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=200, last_key=200"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=300, last_key=300"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=400, last_key=400"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=500, last_key=500"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=600, last_key=601"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=700, last_key=700"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=800, last_key=800"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=900, last_key=900"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=1000, last_key=1000"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=1100, last_key=1102"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=1200, last_key=1200"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=1300, last_key=1300"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=1400, last_key=1398"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=1500, last_key=1502"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=1600, last_key=1601"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=1700, last_key=1700"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=1800, last_key=1800"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=1900, last_key=1902"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=2000, last_key=2001"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=2100, last_key=2100"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=2200, last_key=2203"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=2300, last_key=2300"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=2400, last_key=2400"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=2500, last_key=2500"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=2600, last_key=2601"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=2700, last_key=2700"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=2800, last_key=2800"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=2900, last_key=2900"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=3000, last_key=3000"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=3100, last_key=3100"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=3200, last_key=3197"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=3300, last_key=3300"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=3400, last_key=3400"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=3500, last_key=3502"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=3600, last_key=3602"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=3700, last_key=3700"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=3800, last_key=3799"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=3900, last_key=3900"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=4000, last_key=4001"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=4100, last_key=4101"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=4200, last_key=4201"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=4300, last_key=4301"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=4400, last_key=4401"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=4500, last_key=4501"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=4600, last_key=4600"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=4700, last_key=4701"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=4800, last_key=4800"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=4900, last_key=4899"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=5000, last_key=5000"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=5100, last_key=5099"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=5200, last_key=5202"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=5300, last_key=5302"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=5400, last_key=5400"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=5500, last_key=5501"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=5600, last_key=5600"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=5700, last_key=5699"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=5800, last_key=5798"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=5900, last_key=5898"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=6000, last_key=5999"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=6100, last_key=6100"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=6200, last_key=6201"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=6300, last_key=6299"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=6400, last_key=6401"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=6500, last_key=6500"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=6600, last_key=6602"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=6700, last_key=6700"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=6800, last_key=6800"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=6900, last_key=6902"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=7000, last_key=6998"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=7100, last_key=7101"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=7200, last_key=7200"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=7300, last_key=7300"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=7400, last_key=7400"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=7500, last_key=7501"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=7600, last_key=7599"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=7700, last_key=7701"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=7800, last_key=7797"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=7900, last_key=7900"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=8000, last_key=7998"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=8100, last_key=8100"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=8200, last_key=8200"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=8300, last_key=8300"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=8400, last_key=8400"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=8500, last_key=8501"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=8600, last_key=8599"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=8700, last_key=8700"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=8800, last_key=8800"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=8900, last_key=8900"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=9000, last_key=8999"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=9100, last_key=9099"
+    },
+    {
+      "name": "set_progress",
+      "pass": true,
+      "detail": "ops=9200, last_key=9199"
+    },
+    {
+      "name": "workload_set",
+      "pass": false,
+      "detail": "Failed: select all: context deadline exceeded"
     },
     {
       "name": "final_health",

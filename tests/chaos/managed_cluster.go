@@ -529,7 +529,7 @@ func (mc *ManagedCluster) waitWitnessRegions(timeout time.Duration) error {
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
-		return fmt.Errorf("not all regions have witness peers within %v", timeout)
+	return fmt.Errorf("not all regions have witness peers within %v", timeout)
 }
 
 // disableFairLocking disables fair locking to avoid allow_lock_with_conflict
