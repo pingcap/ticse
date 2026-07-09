@@ -16,6 +16,7 @@ import (
 	"time"
 
 	pd "github.com/tikv/pd/client"
+	clientgc "github.com/tikv/pd/client/clients/gc"
 	"github.com/tikv/pd/client/pkg/caller"
 )
 
@@ -32,6 +33,28 @@ type advanceOptions struct {
 	safePoint         string
 }
 
+type pdGCClient interface {
+	GetTS(ctx context.Context) (int64, int64, error)
+	GetGCInternalController(keyspaceID uint32) gcController
+}
+
+type gcController interface {
+	AdvanceTxnSafePoint(ctx context.Context, target uint64) (clientgc.AdvanceTxnSafePointResult, error)
+	AdvanceGCSafePoint(ctx context.Context, target uint64) (clientgc.AdvanceGCSafePointResult, error)
+}
+
+type pdGCClientAdapter struct {
+	cli pd.Client
+}
+
+func (c pdGCClientAdapter) GetTS(ctx context.Context) (int64, int64, error) {
+	return c.cli.GetTS(ctx)
+}
+
+func (c pdGCClientAdapter) GetGCInternalController(keyspaceID uint32) gcController {
+	return c.cli.GetGCInternalController(keyspaceID)
+}
+
 type keyspaceIDOutput struct {
 	Name string `json:"name"`
 	ID   uint32 `json:"id"`
@@ -42,7 +65,7 @@ type advanceOutput struct {
 	Target             uint64 `json:"target"`
 	OldTxnSafePoint    uint64 `json:"old_txn_safe_point"`
 	NewTxnSafePoint    uint64 `json:"new_txn_safe_point"`
-	BlockerDescription string `json:"blocker_description,omitempty"`
+	BlockerDescription string `json:"blocker_description"`
 	OldGCSafePoint     uint64 `json:"old_gc_safe_point"`
 	NewGCSafePoint     uint64 `json:"new_gc_safe_point"`
 }
@@ -174,6 +197,14 @@ func runAdvance(cfg globalConfig, args []string, stdout io.Writer, stderr io.Wri
 	}
 	defer cli.Close()
 
+	return advanceWithClient(ctx, pdGCClientAdapter{cli: cli}, opts, stdout)
+}
+
+func advanceWithClient(ctx context.Context, cli pdGCClient, opts advanceOptions, stdout io.Writer) error {
+	if err := validateAdvanceOptions(opts); err != nil {
+		return err
+	}
+
 	target, err := resolveSafePoint(ctx, cli, opts.safePoint)
 	if err != nil {
 		return err
@@ -252,7 +283,9 @@ func writeStatesJSON(stdout io.Writer, states []stateOutput) error {
 	return writeJSON(stdout, statesOutput{States: states})
 }
 
-func resolveSafePoint(ctx context.Context, cli pd.Client, safePoint string) (uint64, error) {
+func resolveSafePoint(ctx context.Context, cli interface {
+	GetTS(ctx context.Context) (int64, int64, error)
+}, safePoint string) (uint64, error) {
 	if safePoint != "auto" {
 		target, err := strconv.ParseUint(safePoint, 10, 64)
 		if err != nil {
