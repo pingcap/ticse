@@ -1,6 +1,9 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{sync::*, time::Duration};
+use std::{
+    sync::*,
+    time::{Duration, Instant},
+};
 
 use api_version::{test_kv_format_impl, KvFormat};
 use cdc::{Task, Validate};
@@ -744,46 +747,67 @@ fn test_region_split() {
     suite.cluster.must_split(&region, b"k0");
     let mut events = receive_event(false).events.to_vec();
     assert_eq!(events.len(), 1);
-    match events.pop().unwrap().event.unwrap() {
+    let split_regions = match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Error(err) => {
             assert!(err.has_epoch_not_match(), "{:?}", err);
+            err.get_epoch_not_match().get_current_regions().to_vec()
         }
         other => panic!("unknown event {:?}", other),
-    }
+    };
     // Try to subscribe region again.
-    // With cloud enigne, we should use `k1` as the start key was encoded. Or we
-    // will get the other region. (Not sure how this case works on TiKV...)
-    let region = suite.cluster.get_region(b"k1");
-    // Ensure it is the previous region.
+    // Reuse the authoritative region metadata returned by EpochNotMatch.
+    // Immediately querying `cluster.get_region()` after `must_split()` is racy on
+    // cloud-engine: the local region cache can still report the pre-split epoch,
+    // and CDC will correctly reject the resubscribe request as stale.
+    let region = split_regions
+        .iter()
+        .find(|region| region.get_id() == req.get_region_id())
+        .unwrap();
     assert_eq!(req.get_region_id(), region.get_id());
-    req.set_region_epoch(region.get_region_epoch().clone());
-    block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1);
-    match events.pop().unwrap().event.unwrap() {
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 1, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+    let mut subscribe_until_initialized = |req: ChangeDataRequest| {
+        let region_id = req.get_region_id();
+        let timer = Instant::now();
+        loop {
+            block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
+            let mut events = receive_event(false).events.to_vec();
+            assert_eq!(events.len(), 1, "{:?}", events);
+            match events.pop().unwrap().event.unwrap() {
+                Event_oneof_event::Entries(es) => {
+                    assert!(es.entries.len() == 1, "{:?}", es);
+                    let e = &es.entries[0];
+                    assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+                    return;
+                }
+                Event_oneof_event::Error(err) if err.has_region_not_found() => {
+                    assert!(
+                        timer.elapsed() <= Duration::from_secs(5),
+                        "timed out waiting for region {} to initialize after split; last error = {:?}",
+                        region_id,
+                        err
+                    );
+                    // RegionInfoAccessor can publish the new split region before
+                    // that region has applied an entry in its current term. CDC
+                    // initialization uses a read-index request and may see a
+                    // transient stale command mapped to region_not_found.
+                    sleep_ms(20);
+                }
+                other => panic!("unknown event {:?}", other),
+            }
         }
-        other => panic!("unknown event {:?}", other),
-    }
+    };
+
+    req.set_region_epoch(region.get_region_epoch().clone());
+    subscribe_until_initialized(req.clone());
 
     // Try to subscribe region again.
-    let region1 = suite.cluster.get_region(&[]);
-    req.region_id = region1.get_id();
-    req.set_region_epoch(region1.get_region_epoch().clone());
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1);
-    match events.pop().unwrap().event.unwrap() {
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 1, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
+    let region1 = split_regions
+        .iter()
+        .find(|region| region.get_id() != req.get_region_id())
+        .unwrap();
+    let mut req1 = req;
+    req1.region_id = region1.get_id();
+    req1.set_region_epoch(region1.get_region_epoch().clone());
+    subscribe_until_initialized(req1);
 
     // Make sure resolved ts can be advanced normally.
     let mut counter = 0;
