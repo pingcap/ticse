@@ -27,6 +27,17 @@ require_non_negative_integer() {
     fi
 }
 
+require_option_value() {
+    local option="$1"
+    local value="${2:-}"
+
+    if [[ -z "${value}" || "${value}" == --* ]]; then
+        echo "${option} requires a value" >&2
+        usage
+        exit 2
+    fi
+}
+
 main() {
     local host=""
     local port=""
@@ -44,18 +55,22 @@ main() {
     while [[ "$#" -gt 0 ]]; do
         case "$1" in
             --host)
+                require_option_value "$1" "${2:-}"
                 host="${2:-}"
                 shift 2
                 ;;
             --port)
+                require_option_value "$1" "${2:-}"
                 port="${2:-}"
                 shift 2
                 ;;
             --bytes)
+                require_option_value "$1" "${2:-}"
                 target_bytes="${2:-}"
                 shift 2
                 ;;
             --tag)
+                require_option_value "$1" "${2:-}"
                 tag="${2:-}"
                 shift 2
                 ;;
@@ -108,6 +123,7 @@ main() {
 
     {
         echo "USE gc_metrics_validation;"
+        printf 'DELETE FROM kv_payload WHERE id > %d;\n' "${row_count}"
         for ((i = 1; i <= row_count; i++)); do
             printf 'INSERT INTO kv_payload (id, payload) VALUES (%d, UNHEX(REPEAT("%02x", %d))) ON DUPLICATE KEY UPDATE payload = VALUES(payload), updated_at = CURRENT_TIMESTAMP;\n' \
                 "${i}" "$((i % 256))" "${row_payload_bytes}"

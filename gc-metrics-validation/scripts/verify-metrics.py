@@ -115,6 +115,17 @@ def keyspace_sizes(samples):
     return sizes
 
 
+def unknown_keyspace_label_values(samples):
+    unknown_values = set()
+    for sample in samples:
+        if sample["name"] != "tikv_raftstore_keyspace_gc_safe_points":
+            continue
+        for value in sample["labels"].values():
+            if value.startswith("<unknown_"):
+                unknown_values.add(value)
+    return sorted(unknown_values)
+
+
 def decimal_to_json(value):
     if value.is_finite() and value == value.to_integral_value():
         return int(value)
@@ -150,14 +161,10 @@ def verify(args):
         args.small_keyspace,
     )
     legacy_gc_values = metric_values(samples, "tikv_gcworker_autogc_safe_point")
-    unknown_keyspace_labels = sorted(
-        {
-            sample["labels"].get("keyspace_name")
-            for sample in samples
-            if sample["name"] == "tikv_raftstore_keyspace_gc_safe_points"
-            and sample["labels"].get("keyspace_name", "").startswith("<unknown_")
-        }
-    )
+    unknown_keyspace_labels = unknown_keyspace_label_values(samples)
+    large_gc_metric_present = len(large_gc_values) > 0
+    small_gc_metric_present = len(small_gc_values) > 0
+    legacy_null_keyspace_metric_present = len(legacy_gc_values) > 0
 
     checks = []
     add_check(
@@ -183,7 +190,7 @@ def verify(args):
     add_check(
         checks,
         "large_keyspace_gc_safe_point_present",
-        len(large_gc_values) > 0,
+        large_gc_metric_present,
         {
             "keyspace": args.large_keyspace,
             "sample_count": len(large_gc_values),
@@ -192,7 +199,7 @@ def verify(args):
     add_check(
         checks,
         "large_keyspace_gc_safe_point_matches_expected",
-        len(large_gc_values) > 0 and all(value == expected_large_gc_safe_point for value in large_gc_values),
+        large_gc_metric_present and all(value == expected_large_gc_safe_point for value in large_gc_values),
         {
             "keyspace": args.large_keyspace,
             "expected": decimal_to_json(expected_large_gc_safe_point),
@@ -202,7 +209,7 @@ def verify(args):
     add_check(
         checks,
         "small_keyspace_gc_safe_point_absent",
-        len(small_gc_values) == 0,
+        not small_gc_metric_present,
         {
             "keyspace": args.small_keyspace,
             "sample_count": len(small_gc_values),
@@ -212,7 +219,7 @@ def verify(args):
     add_check(
         checks,
         "legacy_gc_safe_point_present",
-        len(legacy_gc_values) > 0,
+        legacy_null_keyspace_metric_present,
         {
             "sample_count": len(legacy_gc_values),
             "observed": [decimal_to_json(value) for value in legacy_gc_values],
@@ -228,7 +235,30 @@ def verify(args):
         },
     )
 
+    observed_large_gc_safe_point = large_gc_values[0] if large_gc_values else None
     report = {
+        "threshold_bytes": decimal_to_json(threshold),
+        "keyspaces": {
+            "small": {
+                "name": args.small_keyspace,
+                "size_bytes": decimal_to_json(small_size),
+                "gc_metric_present": small_gc_metric_present,
+            },
+            "large": {
+                "name": args.large_keyspace,
+                "size_bytes": decimal_to_json(large_size),
+                "gc_metric_present": large_gc_metric_present,
+                "expected_gc_safe_point": decimal_to_json(expected_large_gc_safe_point),
+                "observed_gc_safe_point": (
+                    decimal_to_json(observed_large_gc_safe_point)
+                    if observed_large_gc_safe_point is not None
+                    else None
+                ),
+            },
+        },
+        "legacy_null_keyspace_metric_present": legacy_null_keyspace_metric_present,
+        "unknown_keyspace_labels": unknown_keyspace_labels,
+        "stale_cleanup": "skipped",
         "passed": all(check["passed"] for check in checks),
         "checks": checks,
         "inputs": {
