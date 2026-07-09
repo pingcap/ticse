@@ -313,6 +313,8 @@ pub(crate) struct AdaptiveDispatchEstimator {
     interval_ms: u64,
     start_instant: Instant,
     keyspace_defaults: std::collections::HashMap<u32, u64>,
+    // TODO(#5480): replace the DashMap entry write-lock on every dispatch
+    // settle with an atomic estimator before production enablement.
     estimates: DashMap<AdaptiveDispatchEstimateKey, AdaptiveEstimateEntry>,
 }
 
@@ -729,15 +731,18 @@ impl CpuTokenBucket {
         }
     }
 
-    /// Refill tokens based on elapsed time
-    pub fn refill(&self) {
+    /// Refill tokens based on elapsed time.
+    ///
+    /// Returns `true` when this call advances the refill timestamp and performs
+    /// the interval's refill work.
+    pub fn refill(&self) -> bool {
         if !self.enabled.load(Ordering::Relaxed) {
-            return;
+            return false;
         }
 
         let interval_ms = self.refill_interval.as_millis() as u64;
         if interval_ms == 0 {
-            return;
+            return false;
         }
 
         loop {
@@ -745,7 +750,7 @@ impl CpuTokenBucket {
             let last_ms = self.last_refill_elapsed_ms.load(Ordering::Acquire);
             let elapsed_ms = now_ms.saturating_sub(last_ms);
             if elapsed_ms < interval_ms {
-                return;
+                return false;
             }
 
             if self
@@ -761,13 +766,13 @@ impl CpuTokenBucket {
             // to avoid overflow issues in saturating_mul. The timestamp is
             // already advanced by the CAS, matching the previous behavior.
             if refill_rate == u64::MAX {
-                return;
+                return true;
             }
 
             let intervals = elapsed_ms / interval_ms;
             let tokens_to_add = refill_rate.saturating_mul(intervals);
             self.release(tokens_to_add);
-            return;
+            return true;
         }
     }
 
@@ -1067,9 +1072,9 @@ pub struct CpuTokenHandle {
     /// Burst usage tracker for global burst budget
     pub(crate) burst_usage_tracker: Option<Arc<BurstUsageTracker>>,
     /// Last time "Switched to dynamic burst mode" log was printed
-    pub(crate) last_dynamic_burst_log: Arc<RwLock<Instant>>,
+    pub(crate) last_dynamic_burst_log: Option<Arc<RwLock<Instant>>>,
     /// Last time "CPU token periodic allocation succeeded" log was printed
-    pub(crate) last_periodic_allocation_log: Arc<RwLock<Instant>>,
+    pub(crate) last_periodic_allocation_log: Option<Arc<RwLock<Instant>>>,
 }
 
 impl CpuTokenHandle {
@@ -1282,13 +1287,17 @@ impl CpuTokenHandle {
                     let should_log = if self.config.as_ref().is_some_and(|c| c.debug) {
                         true
                     } else {
-                        let mut last_log = self.last_dynamic_burst_log.write().unwrap();
-                        if last_log.elapsed() >= Duration::from_secs(5) {
-                            *last_log = Instant::now();
-                            true
-                        } else {
-                            false
-                        }
+                        self.last_dynamic_burst_log
+                            .as_ref()
+                            .is_some_and(|last_log| {
+                                let mut last_log = last_log.write().unwrap();
+                                if last_log.elapsed() >= Duration::from_secs(5) {
+                                    *last_log = Instant::now();
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
                     };
 
                     if should_log {
@@ -2232,8 +2241,8 @@ impl CpuThrottleManager {
             adaptive_estimator: self.adaptive_estimator.clone(),
             burst_usage_token: None,
             burst_usage_tracker: Some(self.burst_usage_tracker.clone()),
-            last_dynamic_burst_log: self.last_dynamic_burst_log.clone(),
-            last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
+            last_dynamic_burst_log: Some(self.last_dynamic_burst_log.clone()),
+            last_periodic_allocation_log: Some(self.last_periodic_allocation_log.clone()),
         };
         handle.update_available_metrics();
         Ok((handle, false))
@@ -2246,7 +2255,9 @@ impl CpuThrottleManager {
     /// metadata. It only gates on positive global net availability. The actual
     /// DAG dispatch precharge happens after pop and may create debt.
     pub fn has_positive_fair_global_cpu_dispatch_tokens(&self) -> bool {
-        self.global_bucket.refill();
+        if self.global_bucket.refill() {
+            update_global_bucket_metrics(&self.global_bucket);
+        }
         self.global_bucket.has_positive_available_with_debt()
     }
 
@@ -2278,8 +2289,6 @@ impl CpuThrottleManager {
             .inc();
         update_global_bucket_metrics(&self.global_bucket);
 
-        let mut config = self.build_handle_config_value();
-        config.enable_runtime_token_management = false;
         CpuTokenHandle {
             keyspace_id,
             allocated_us: AtomicU64::new(allocated_us),
@@ -2295,14 +2304,14 @@ impl CpuThrottleManager {
             is_burst: AtomicBool::new(false),
             request_deadline,
             skip_throttle: false,
-            keyspace_burst_allowed: self.is_keyspace_burst_allowed(keyspace_id),
-            cpu_usage_monitor: Some(self.cpu_usage_monitor.clone()),
-            config: Some(Arc::new(config)),
+            keyspace_burst_allowed: false,
+            cpu_usage_monitor: None,
+            config: None,
             adaptive_estimator: None,
             burst_usage_token: None,
             burst_usage_tracker: None,
-            last_dynamic_burst_log: self.last_dynamic_burst_log.clone(),
-            last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
+            last_dynamic_burst_log: None,
+            last_periodic_allocation_log: None,
         }
     }
 
@@ -2417,8 +2426,10 @@ impl CpuThrottleManager {
                         adaptive_estimator: None,
                         burst_usage_token: None,
                         burst_usage_tracker: None,
-                        last_dynamic_burst_log: self.last_dynamic_burst_log.clone(),
-                        last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
+                        last_dynamic_burst_log: Some(self.last_dynamic_burst_log.clone()),
+                        last_periodic_allocation_log: Some(
+                            self.last_periodic_allocation_log.clone(),
+                        ),
                     },
                     false,
                 ));
@@ -2505,8 +2516,8 @@ impl CpuThrottleManager {
                     adaptive_estimator: self.adaptive_estimator.clone(),
                     burst_usage_token: None,
                     burst_usage_tracker: Some(self.burst_usage_tracker.clone()),
-                    last_dynamic_burst_log: self.last_dynamic_burst_log.clone(),
-                    last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
+                    last_dynamic_burst_log: Some(self.last_dynamic_burst_log.clone()),
+                    last_periodic_allocation_log: Some(self.last_periodic_allocation_log.clone()),
                 };
                 handle.inflight_add(estimated_cpu_us);
                 handle.update_available_metrics();
@@ -2724,8 +2735,8 @@ impl CpuThrottleManager {
                     adaptive_estimator: self.adaptive_estimator.clone(),
                     burst_usage_token,
                     burst_usage_tracker: Some(self.burst_usage_tracker.clone()),
-                    last_dynamic_burst_log: self.last_dynamic_burst_log.clone(),
-                    last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
+                    last_dynamic_burst_log: Some(self.last_dynamic_burst_log.clone()),
+                    last_periodic_allocation_log: Some(self.last_periodic_allocation_log.clone()),
                 };
                 handle.update_available_metrics();
                 Ok((handle, true))
@@ -3736,8 +3747,8 @@ mod tests {
                 adaptive_estimator: None,
                 burst_usage_token: None,
                 burst_usage_tracker: None,
-                last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
-                last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
+                last_dynamic_burst_log: Some(Arc::new(RwLock::new(Instant::now()))),
+                last_periodic_allocation_log: Some(Arc::new(RwLock::new(Instant::now()))),
             };
 
             // Handle is in scope
@@ -3799,8 +3810,8 @@ mod tests {
                 adaptive_estimator: None,
                 burst_usage_token: None,
                 burst_usage_tracker: None,
-                last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
-                last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
+                last_dynamic_burst_log: Some(Arc::new(RwLock::new(Instant::now()))),
+                last_periodic_allocation_log: Some(Arc::new(RwLock::new(Instant::now()))),
             };
 
             assert!(handle.allocate_more(1000));
@@ -4822,8 +4833,8 @@ mod tests {
             adaptive_estimator: None,
             burst_usage_token: None,
             burst_usage_tracker: None,
-            last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
-            last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
+            last_dynamic_burst_log: Some(Arc::new(RwLock::new(Instant::now()))),
+            last_periodic_allocation_log: Some(Arc::new(RwLock::new(Instant::now()))),
         };
 
         assert!(!handle.allocate_more(1000));
@@ -4875,8 +4886,8 @@ mod tests {
                 adaptive_estimator: None,
                 burst_usage_token: None,
                 burst_usage_tracker: None,
-                last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
-                last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
+                last_dynamic_burst_log: Some(Arc::new(RwLock::new(Instant::now()))),
+                last_periodic_allocation_log: Some(Arc::new(RwLock::new(Instant::now()))),
             });
 
             let barrier = Arc::new(Barrier::new(thread_count + 1));
@@ -4960,8 +4971,8 @@ mod tests {
                 adaptive_estimator: None,
                 burst_usage_token: None,
                 burst_usage_tracker: None,
-                last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
-                last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
+                last_dynamic_burst_log: Some(Arc::new(RwLock::new(Instant::now()))),
+                last_periodic_allocation_log: Some(Arc::new(RwLock::new(Instant::now()))),
             });
 
             let barrier = Arc::new(Barrier::new(thread_count + 1));

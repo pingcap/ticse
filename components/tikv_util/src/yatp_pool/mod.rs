@@ -1156,6 +1156,9 @@ impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
     }
 
     fn pop(&self) -> PopResult<TaskCell> {
+        if self.inner.is_empty() {
+            return PopResult::Empty;
+        }
         if let Some(controller) = self.admission_controller.as_ref() {
             if let FairQueueAdmissionResult::Pending { retry_at } = controller.precheck() {
                 return PopResult::Pending { retry_at };
@@ -1971,6 +1974,28 @@ mod tests {
         controller.set_pending(false);
         assert_eq!(pop_task_id(&queue), 1);
         assert_eq!(controller.precheck_count(), 2);
+    }
+
+    #[test]
+    fn test_keyspace_fair_queue_empty_does_not_precheck_admission() {
+        let controller = Arc::new(TestAdmissionController::new());
+        controller.set_pending(true);
+        let queue = YatpKeyspaceFairQueue::new(Some(controller.clone()));
+
+        match queue.pop() {
+            PopResult::Empty => {}
+            PopResult::Pending { .. } => panic!("empty queue should not wait for admission"),
+            PopResult::Ready(_) => panic!("empty queue should not pop a task"),
+        }
+        assert_eq!(controller.precheck_count(), 0);
+
+        queue.push(new_test_task(1, Some(42)));
+        match queue.pop() {
+            PopResult::Pending { .. } => {}
+            PopResult::Ready(_) => panic!("pending admission should still gate a queued task"),
+            PopResult::Empty => panic!("queue should have a gated task"),
+        }
+        assert_eq!(controller.precheck_count(), 1);
     }
 
     #[test]
