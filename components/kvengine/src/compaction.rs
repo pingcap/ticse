@@ -4430,14 +4430,14 @@ async fn load_table_files_from_dfs(
 fn files_to_l0_tables(
     files: Vec<Arc<dyn File>>,
     encryption_key: Option<EncryptionKey>,
-) -> Vec<sstable::L0Table> {
+) -> Result<Vec<sstable::L0Table>> {
     files
         .into_iter()
         .map(|f| {
+            let id = f.id();
             let encryption_state = encryption_key.to_encryption_state();
-            sstable::L0Table::new(f, BlockCache::None, false, encryption_state)
-                .unwrap()
-                .unwrap()
+            sstable::L0Table::new(f, BlockCache::None, false, encryption_state)?
+                .ok_or_else(|| -> Error { box_err!("unexpected empty L0 table {}", id) })
         })
         .collect()
 }
@@ -4445,12 +4445,16 @@ fn files_to_l0_tables(
 fn files_to_tables(
     files: Vec<Arc<dyn File>>,
     encryption_key: Option<EncryptionKey>,
-) -> Vec<sstable::SsTable> {
+) -> Result<Vec<sstable::SsTable>> {
     files
         .into_iter()
         .map(|f| {
             let encryption_state = encryption_key.to_encryption_state();
-            sstable::SsTable::new(f, BlockCache::None, encryption_state).unwrap()
+            Ok(sstable::SsTable::new(
+                f,
+                BlockCache::None,
+                encryption_state,
+            )?)
         })
         .collect()
 }
@@ -4458,10 +4462,10 @@ fn files_to_tables(
 fn files_to_columnar_tables(
     files: Vec<Arc<dyn File>>,
     columnar_meta_cache: ColumnarMetaCache,
-) -> Vec<ColumnarFile> {
+) -> Result<Vec<ColumnarFile>> {
     files
         .into_iter()
-        .map(|f| ColumnarFile::open(f, None, columnar_meta_cache.clone()).unwrap())
+        .map(|f| Ok(ColumnarFile::open(f, None, columnar_meta_cache.clone())?))
         .collect()
 }
 
@@ -5011,9 +5015,8 @@ async fn compact_destroy_range(
         let file = table_files.remove(&id).unwrap();
         let (data, smallest, biggest, meta_offset) = if level == 0 {
             let encryption_state = ctx.encryption_key.to_encryption_state();
-            let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
-                .unwrap()
-                .unwrap();
+            let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)?
+                .ok_or_else(|| -> Error { box_err!("unexpected empty L0 table {}", id) })?;
             stats.input_kv_from_sst += t.kv_size();
             stats.input_rows_from_sst += t.entries() as u64;
             let mut builder = L0Builder::new(
@@ -5047,7 +5050,7 @@ async fn compact_destroy_range(
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
             let encryption_state = ctx.encryption_key.to_encryption_state();
-            let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
+            let t = sstable::SsTable::new(file, BlockCache::None, encryption_state)?;
             stats.input_kv_from_sst += t.kv_size;
             stats.input_rows_from_sst += t.entries as u64;
             let mut builder = sstable::Builder::new(
@@ -5163,7 +5166,7 @@ async fn compact_destroy_range_for_columnar(
         .await?
         .pop()
         .unwrap();
-        SchemaFile::open(file).unwrap()
+        SchemaFile::open(file)?
     };
 
     let mut deletes = vec![];
@@ -5177,8 +5180,7 @@ async fn compact_destroy_range_for_columnar(
     columnar_table_ids.sort();
     for &(id, level) in files.iter() {
         let file = columnar_files.remove(&id).unwrap();
-        let columnar_file =
-            ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone()).unwrap();
+        let columnar_file = ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone())?;
         stats.input_kv_from_columnar += columnar_file.get_estimated_kv_size() as u64;
         stats.input_rows_from_columnar += columnar_file.estimated_rows() as u64;
         let mut delete = pb::ColumnarDelete::new();
@@ -5307,9 +5309,8 @@ async fn compact_truncate_ts(
 
         let (data, smallest, biggest, meta_offset) = if level == 0 {
             let encryption_state = ctx.encryption_key.to_encryption_state();
-            let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
-                .unwrap()
-                .unwrap();
+            let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)?
+                .ok_or_else(|| -> Error { box_err!("unexpected empty L0 table {}", id) })?;
             stats.input_kv_from_sst += t.kv_size();
             stats.input_rows_from_sst += t.entries() as u64;
             let mut builder = L0Builder::new(
@@ -5343,7 +5344,7 @@ async fn compact_truncate_ts(
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
             let encryption_state = ctx.encryption_key.to_encryption_state();
-            let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
+            let t = sstable::SsTable::new(file, BlockCache::None, encryption_state)?;
             stats.input_kv_from_sst += t.kv_size;
             stats.input_rows_from_sst += t.entries as u64;
             let mut builder = sstable::Builder::new(
@@ -5448,7 +5449,7 @@ async fn compact_truncate_ts_for_columnar(
         .await?
         .pop()
         .unwrap();
-        SchemaFile::open(file).unwrap()
+        SchemaFile::open(file)?
     };
 
     let mut deletes = vec![];
@@ -5460,8 +5461,7 @@ async fn compact_truncate_ts_for_columnar(
     columnar_table_ids.sort();
     for &(id, level) in files.iter() {
         let file = columnar_files.remove(&id).unwrap();
-        let columnar_file =
-            ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone()).unwrap();
+        let columnar_file = ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone())?;
         stats.input_kv_from_columnar += columnar_file.get_estimated_kv_size() as u64;
         stats.input_rows_from_columnar += columnar_file.estimated_rows() as u64;
         let mut delete = pb::ColumnarDelete::new();
@@ -5586,9 +5586,8 @@ async fn compact_trim_over_bound(
 
         let (data, smallest, biggest, meta_offset) = if level == 0 {
             let encryption_state = ctx.encryption_key.to_encryption_state();
-            let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
-                .unwrap()
-                .unwrap();
+            let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)?
+                .ok_or_else(|| -> Error { box_err!("unexpected empty L0 table {}", id) })?;
             stats.input_kv_from_sst += t.kv_size();
             stats.input_rows_from_sst += t.entries() as u64;
             let mut builder = L0Builder::new(
@@ -5620,7 +5619,7 @@ async fn compact_trim_over_bound(
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
             let encryption_state = ctx.encryption_key.to_encryption_state();
-            let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
+            let t = sstable::SsTable::new(file, BlockCache::None, encryption_state)?;
             stats.input_kv_from_sst += t.kv_size;
             stats.input_rows_from_sst += t.entries as u64;
             let mut builder = sstable::Builder::new(
@@ -5723,7 +5722,7 @@ async fn compact_trim_over_bound_for_columnar(
         .await?
         .pop()
         .unwrap();
-        SchemaFile::open(file).unwrap()
+        SchemaFile::open(file)?
     };
 
     let mut deletes = vec![];
@@ -5735,8 +5734,7 @@ async fn compact_trim_over_bound_for_columnar(
     columnar_table_ids.sort();
     for &(id, level) in files.iter() {
         let file = columnar_files.remove(&id).unwrap();
-        let columnar_file =
-            ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone()).unwrap();
+        let columnar_file = ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone())?;
         stats.input_kv_from_columnar += columnar_file.get_estimated_kv_size() as u64;
         stats.input_rows_from_columnar += columnar_file.estimated_rows() as u64;
         let mut delete = pb::ColumnarDelete::new();
@@ -6485,7 +6483,7 @@ async fn l0_compact(
     // file in the window between loading it and reading its footer. Used by the
     // GC-vs-compaction race regression test.
     fail_point!("l0_compact_after_load_input_files");
-    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
+    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone())?;
     l0_tbls.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
     // Track input kv_size from source L0 tables.
     for l0_tbl in &l0_tbls {
@@ -6519,7 +6517,7 @@ async fn l0_compact(
             ctx.for_restore,
         )
         .await?;
-        let mut l1_tbls = files_to_tables(l1_files, ctx.encryption_key.clone());
+        let mut l1_tbls = files_to_tables(l1_files, ctx.encryption_key.clone())?;
         l1_tbls.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
         // Track input from L1 tables that participate in the merge.
         for t in &l1_tbls {
@@ -6585,7 +6583,7 @@ async fn l1_plus_compact(
         ctx.for_restore,
     )
     .await?;
-    let mut upper_tables = files_to_tables(upper_files, ctx.encryption_key.clone());
+    let mut upper_tables = files_to_tables(upper_files, ctx.encryption_key.clone())?;
     upper_tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
     let lower_files = load_table_files(
         &l1_plus_compaction.lower_level,
@@ -6595,7 +6593,7 @@ async fn l1_plus_compact(
         ctx.for_restore,
     )
     .await?;
-    let mut lower_tables = files_to_tables(lower_files, ctx.encryption_key.clone());
+    let mut lower_tables = files_to_tables(lower_files, ctx.encryption_key.clone())?;
     lower_tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
     // Track input kv_size from source tables.
     stats.input_kv_from_sst = upper_tables.iter().map(|t| t.kv_size).sum::<u64>()
@@ -6661,7 +6659,7 @@ async fn major_compact(
         ctx.for_restore,
     )
     .await?;
-    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
+    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone())?;
     l0_tbls.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
     // Track input kv_size from source L0 tables (sum across all CFs).
     for l0_tbl in &l0_tbls {
@@ -6706,7 +6704,7 @@ async fn major_compact(
                     ctx.for_restore,
                 )
                 .await?;
-                let mut tables = files_to_tables(files, ctx.encryption_key.clone());
+                let mut tables = files_to_tables(files, ctx.encryption_key.clone())?;
                 // Track input kv_size from source Ln tables.
                 stats.input_kv_from_sst += tables.iter().map(|t| t.kv_size).sum::<u64>();
                 stats.input_rows_from_sst += tables.iter().map(|t| t.entries as u64).sum::<u64>();
@@ -6930,7 +6928,7 @@ async fn columnar_major_compact_for_add_tables(
         ctx.for_restore,
     )
     .await?;
-    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
+    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone())?;
     l0_tbls.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
     let mut tbls = vec![];
     for l0_tbl in &l0_tbls {
@@ -6947,7 +6945,7 @@ async fn columnar_major_compact_for_add_tables(
             ctx.for_restore,
         )
         .await?;
-        let mut tables = files_to_tables(files, ctx.encryption_key.clone());
+        let mut tables = files_to_tables(files, ctx.encryption_key.clone())?;
         tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
         tables.iter().for_each(|tbl| {
             tbls.push(tbl.clone());
@@ -7271,7 +7269,7 @@ async fn convert_row_file_to_columnar_file(
         ctx.for_restore,
     )
     .await?;
-    let l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
+    let l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone())?;
     for l0_tbl in &l0_tbls {
         if let Some(tbl) = l0_tbl.get_cf(WRITE_CF) {
             stats.input_kv_from_sst += tbl.kv_size;
@@ -7425,7 +7423,7 @@ async fn compact_columnar_l0_files(
         false,
     )
     .await?;
-    let col_tbls = files_to_columnar_tables(col_files, ctx.columnar_meta_cache.clone());
+    let col_tbls = files_to_columnar_tables(col_files, ctx.columnar_meta_cache.clone())?;
     for col_tbl in &col_tbls {
         stats.input_kv_from_columnar += col_tbl.get_estimated_kv_size() as u64;
         stats.input_rows_from_columnar += col_tbl.estimated_rows() as u64;
@@ -7568,7 +7566,7 @@ async fn compact_columnar_l1_files(
     if l1_tbl_files.is_empty() {
         return Ok(ret);
     }
-    let l1_tbls = files_to_columnar_tables(l1_tbl_files, ctx.columnar_meta_cache.clone());
+    let l1_tbls = files_to_columnar_tables(l1_tbl_files, ctx.columnar_meta_cache.clone())?;
     let mut smallest = l1_tbls.iter().map(|f| f.get_smallest()).min().unwrap();
     let mut biggest = l1_tbls.iter().map(|f| f.get_biggest()).max().unwrap();
     for tbl in &l1_tbls {
@@ -7586,7 +7584,7 @@ async fn compact_columnar_l1_files(
         false,
     )
     .await?;
-    let mut l2_tbls = files_to_columnar_tables(l2_tbl_files, ctx.columnar_meta_cache.clone());
+    let mut l2_tbls = files_to_columnar_tables(l2_tbl_files, ctx.columnar_meta_cache.clone())?;
     l2_tbls.sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()));
     for col_tbl in l1_tbls.iter().chain(l2_tbls.iter()) {
         stats.input_kv_from_columnar += col_tbl.get_estimated_kv_size() as u64;
@@ -7740,7 +7738,7 @@ async fn compact_all_columnar_files(
     for (&level, tbl_ids) in &col_file_ids {
         let tbl_files =
             load_table_files(tbl_ids, fs.clone(), opts, ctx.local_dirs.as_ref(), false).await?;
-        let mut tbls = files_to_columnar_tables(tbl_files, ctx.columnar_meta_cache.clone());
+        let mut tbls = files_to_columnar_tables(tbl_files, ctx.columnar_meta_cache.clone())?;
         if level == 2 {
             tbls.sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()));
         }
@@ -9030,17 +9028,13 @@ mod tests {
         data
     }
 
-    // Reproduces the local-file GC vs. stale-compaction race that panics at
-    // `files_to_l0_tables` (it `unwrap()`s `Err(NotFound)`).
+    // Reproduces the local-file GC vs. stale-compaction race where the input
+    // table becomes unreadable while compaction is materializing input tables.
     //
-    // The failpoint `l0_compact_after_load_input_files` mimics local file GC
-    // deleting an input SST in the window after the compaction loads it but
-    // before it reads the table footer.
-    //
-    // Background: the eager-open path keeps the fd in a per-file `FdCache`, so
-    // an unlinked-after-open file should still be readable. Whether that holds
-    // depends on the `FdCache` capacity actually retaining the fd; if it does
-    // not, the read falls back to re-`open`ing the unlinked path and panics.
+    // The eager-open path usually keeps the fd in a per-file `FdCache`, so
+    // unlinking alone no longer guarantees a read failure. The test injects an
+    // input read error after local file GC removes the file, and verifies the
+    // compaction aborts with an error instead of panicking.
     #[cfg(feature = "failpoints")]
     #[test]
     fn test_local_compaction_input_file_gc_race() {
@@ -9062,16 +9056,20 @@ mod tests {
         let file_path = local_dir.join(new_sst_filename(INPUT_ID));
         std::fs::write(&file_path, &data).unwrap();
 
-        // GC removes the local input file once compaction has loaded it.
+        // GC removes the local input file once compaction has loaded it. Then
+        // force the next local input read to fail so fd cache cannot mask the
+        // error path under test.
         let path_for_fp = file_path.clone();
         fail::cfg_callback("l0_compact_after_load_input_files", move || {
             let _ = std::fs::remove_file(&path_for_fp);
+            fail::cfg("local_file_read_io_error", "1*return").unwrap();
         })
         .unwrap();
         // Clean up on scope exit so the failpoint does not leak to other tests
         // even if `local_compact` panics (the exact failure mode under test).
         use tikv_util::defer;
         defer! { fail::remove("l0_compact_after_load_input_files") }
+        defer! { fail::remove("local_file_read_io_error") }
 
         let req = CompactionRequest {
             engine_id: 1,
@@ -9087,6 +9085,7 @@ mod tests {
                 multi_cf_l1_tables: vec![vec![]; NUM_CFS],
                 sst_config: TableBuilderOptions::default(),
                 bt_config: None,
+                metrics_type: String::new(),
             }),
             compactor_version: CURRENT_COMPACTOR_VERSION,
             gc_safe_point: 0,
@@ -9109,11 +9108,11 @@ mod tests {
 
         let result = rt.block_on(local_compact(&ctx));
 
+        let err = result.expect_err("unreadable compaction input must abort with an error");
         assert!(
-            result.is_ok(),
-            "local_compact must tolerate the GC-removed input file, but \
-             failed: {:?}",
-            result.err()
+            format!("{:?}", err).contains("injected EIO"),
+            "unexpected error: {:?}",
+            err
         );
     }
 
