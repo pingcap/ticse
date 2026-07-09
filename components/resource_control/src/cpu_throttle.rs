@@ -300,28 +300,28 @@ impl AdaptiveEstimator {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct AdaptivePollEstimateKey {
+struct AdaptiveDispatchEstimateKey {
     keyspace_id: u32,
     task_type: u8,
 }
 
 #[derive(Debug)]
-pub(crate) struct AdaptivePollEstimator {
+pub(crate) struct AdaptiveDispatchEstimator {
     alpha: f64,
     default_estimate_us: u64,
     interval_ms: u64,
     start_instant: Instant,
     keyspace_defaults: std::collections::HashMap<u32, u64>,
-    estimates: DashMap<AdaptivePollEstimateKey, AdaptiveEstimateEntry>,
+    estimates: DashMap<AdaptiveDispatchEstimateKey, AdaptiveEstimateEntry>,
 }
 
-impl AdaptivePollEstimator {
+impl AdaptiveDispatchEstimator {
     fn new(
         default_estimate_us: u64,
         interval_ms: u64,
         keyspace_defaults: std::collections::HashMap<u32, u64>,
     ) -> Self {
-        AdaptivePollEstimator {
+        AdaptiveDispatchEstimator {
             alpha: ADAPTIVE_ESTIMATE_ALPHA,
             default_estimate_us: default_estimate_us.max(1),
             interval_ms: interval_ms.max(1),
@@ -340,7 +340,7 @@ impl AdaptivePollEstimator {
     }
 
     fn get(&self, keyspace_id: u32, task_type: u8) -> u64 {
-        let key = AdaptivePollEstimateKey {
+        let key = AdaptiveDispatchEstimateKey {
             keyspace_id,
             task_type,
         };
@@ -360,7 +360,7 @@ impl AdaptivePollEstimator {
             return;
         }
         let window_id = self.current_window_id();
-        let key = AdaptivePollEstimateKey {
+        let key = AdaptiveDispatchEstimateKey {
             keyspace_id,
             task_type,
         };
@@ -1682,7 +1682,7 @@ pub struct CpuThrottleManager {
     adaptive_estimator: Option<Arc<AdaptiveEstimator>>,
     /// Adaptive estimator for fair read-pool dispatch-level global CPU
     /// precharge.
-    fair_poll_adaptive_estimator: Option<Arc<AdaptivePollEstimator>>,
+    fair_dispatch_adaptive_estimator: Option<Arc<AdaptiveDispatchEstimator>>,
     /// Last time "Global CPU exhausted" warning was logged
     last_global_exhausted_log: Arc<RwLock<Instant>>,
     /// Last time "Keyspace CPU exhausted" warning was logged
@@ -1831,15 +1831,16 @@ impl CpuThrottleManager {
         } else {
             None
         };
-        let fair_poll_adaptive_estimator = if config.enable_adaptive_estimated_cpu_per_request_us {
-            Some(Arc::new(AdaptivePollEstimator::new(
-                config.estimated_cpu_per_request_us,
-                config.stats_interval_ms,
-                keyspace_estimated_cpu_per_request_us_map.clone(),
-            )))
-        } else {
-            None
-        };
+        let fair_dispatch_adaptive_estimator =
+            if config.enable_adaptive_estimated_cpu_per_request_us {
+                Some(Arc::new(AdaptiveDispatchEstimator::new(
+                    config.estimated_cpu_per_request_us,
+                    config.stats_interval_ms,
+                    keyspace_estimated_cpu_per_request_us_map.clone(),
+                )))
+            } else {
+                None
+            };
         let keyspace_estimated_cpu_per_request_us =
             Arc::new(keyspace_estimated_cpu_per_request_us_map);
         let keyspace_burst_enabled = DashMap::new();
@@ -1940,7 +1941,7 @@ impl CpuThrottleManager {
             keyspace_estimated_cpu_per_request_us,
             keyspace_burst_enabled,
             adaptive_estimator,
-            fair_poll_adaptive_estimator,
+            fair_dispatch_adaptive_estimator,
             last_global_exhausted_log: Arc::new(RwLock::new(Instant::now())),
             last_keyspace_exhausted_log: Arc::new(RwLock::new(Instant::now())),
             last_burst_activated_log: Arc::new(RwLock::new(Instant::now())),
@@ -2232,12 +2233,13 @@ impl CpuThrottleManager {
         Ok((handle, false))
     }
 
-    /// Returns whether fair read-pool polling may pop a candidate task.
+    /// Returns whether fair read-pool dispatch admission may pop a candidate
+    /// task.
     ///
     /// This is a coarse precheck used before the fair queue can see task
     /// metadata. It only gates on positive global net availability. The actual
-    /// DAG poll precharge happens after pop and may create debt.
-    pub fn has_positive_fair_global_cpu_poll_tokens(&self) -> bool {
+    /// DAG dispatch precharge happens after pop and may create debt.
+    pub fn has_positive_fair_global_cpu_dispatch_tokens(&self) -> bool {
         self.global_bucket.refill();
         update_global_bucket_metrics(&self.global_bucket);
         self.global_bucket.has_positive_available_with_debt()
@@ -2255,15 +2257,16 @@ impl CpuThrottleManager {
     /// global-bucket-only.
     ///
     /// It may overdraw the global bucket and create debt; the caller must
-    /// reconcile the returned handle with actual poll CPU.
-    pub fn allocate_fair_global_cpu_poll(
+    /// reconcile the returned handle with actual dispatch CPU.
+    pub fn allocate_fair_global_cpu_dispatch(
         &self,
         keyspace_id: u32,
         task_type: u8,
         request_deadline: Instant,
     ) -> CpuTokenHandle {
         self.global_bucket.refill();
-        let allocated_us = self.get_estimated_fair_global_cpu_per_poll_us(keyspace_id, task_type);
+        let allocated_us =
+            self.get_estimated_fair_global_cpu_per_dispatch_us(keyspace_id, task_type);
         self.global_bucket.allocate_with_debt(allocated_us);
         CPU_THROTTLE_ALLOCATIONS
             .with_label_values(&["success"])
@@ -2299,7 +2302,7 @@ impl CpuThrottleManager {
     }
 
     /// Reconcile a fair dispatch-level token with actual CPU consumption.
-    pub fn reconcile_fair_global_cpu_poll(
+    pub fn reconcile_fair_global_cpu_dispatch(
         &self,
         token: &CpuTokenHandle,
         task_type: u8,
@@ -2317,7 +2320,7 @@ impl CpuThrottleManager {
                 .allocated_us
                 .fetch_add(additional_us, Ordering::AcqRel);
         }
-        if let Some(ref estimator) = self.fair_poll_adaptive_estimator {
+        if let Some(ref estimator) = self.fair_dispatch_adaptive_estimator {
             estimator.observe(token.keyspace_id(), task_type, actual_cpu_us);
         }
         update_global_bucket_metrics(&self.global_bucket);
@@ -3527,8 +3530,8 @@ impl CpuThrottleManager {
         estimated.min(cap).max(1) // Ensure > 0
     }
 
-    fn estimated_fair_global_cpu_per_poll_us(&self, keyspace_id: u32, task_type: u8) -> u64 {
-        let estimated = if let Some(ref estimator) = self.fair_poll_adaptive_estimator {
+    fn estimated_fair_global_cpu_per_dispatch_us(&self, keyspace_id: u32, task_type: u8) -> u64 {
+        let estimated = if let Some(ref estimator) = self.fair_dispatch_adaptive_estimator {
             estimator.get(keyspace_id, task_type)
         } else {
             self.keyspace_estimated_cpu_per_request_us
@@ -3555,12 +3558,12 @@ impl CpuThrottleManager {
 
     /// Get the estimated CPU time for a fair read-pool dispatch-level global
     /// allocation.
-    pub fn get_estimated_fair_global_cpu_per_poll_us(
+    pub fn get_estimated_fair_global_cpu_per_dispatch_us(
         &self,
         keyspace_id: u32,
         task_type: u8,
     ) -> u64 {
-        self.estimated_fair_global_cpu_per_poll_us(keyspace_id, task_type)
+        self.estimated_fair_global_cpu_per_dispatch_us(keyspace_id, task_type)
     }
 }
 
@@ -3880,16 +3883,16 @@ mod tests {
     }
 
     #[test]
-    fn test_fair_global_cpu_poll_reconcile_refunds_unused_tokens() {
+    fn test_fair_global_cpu_dispatch_reconcile_refunds_unused_tokens() {
         let mut config = CpuThrottleConfig::default();
         config.estimated_cpu_per_request_us = 100;
         let manager = CpuThrottleManager::new(config, 1_000, std::collections::HashMap::new());
         let deadline = Instant::now() + Duration::from_secs(5);
 
         {
-            let handle = manager.allocate_fair_global_cpu_poll(1, 1, deadline);
+            let handle = manager.allocate_fair_global_cpu_dispatch(1, 1, deadline);
             assert_eq!(manager.global_available(), 900);
-            manager.reconcile_fair_global_cpu_poll(&handle, 1, 40);
+            manager.reconcile_fair_global_cpu_dispatch(&handle, 1, 40);
         }
 
         assert_eq!(manager.global_available(), 960);
@@ -3897,17 +3900,17 @@ mod tests {
     }
 
     #[test]
-    fn test_fair_global_cpu_poll_reconcile_can_create_debt() {
+    fn test_fair_global_cpu_dispatch_reconcile_can_create_debt() {
         let mut config = CpuThrottleConfig::default();
         config.estimated_cpu_per_request_us = 100;
         let manager = CpuThrottleManager::new(config, 100, std::collections::HashMap::new());
         let deadline = Instant::now() + Duration::from_secs(5);
 
         {
-            let handle = manager.allocate_fair_global_cpu_poll(1, 1, deadline);
+            let handle = manager.allocate_fair_global_cpu_dispatch(1, 1, deadline);
             assert_eq!(manager.global_available(), 0);
             assert_eq!(manager.global_debt(), 0);
-            manager.reconcile_fair_global_cpu_poll(&handle, 1, 150);
+            manager.reconcile_fair_global_cpu_dispatch(&handle, 1, 150);
         }
 
         assert_eq!(manager.global_available(), 0);
@@ -3915,7 +3918,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fair_global_cpu_poll_estimator_does_not_update_request_estimator() {
+    fn test_fair_global_cpu_dispatch_estimator_does_not_update_request_estimator() {
         let mut config = CpuThrottleConfig::default();
         config.estimated_cpu_per_request_us = 100;
         config.enable_adaptive_estimated_cpu_per_request_us = true;
@@ -3924,16 +3927,16 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
 
         {
-            let handle = manager.allocate_fair_global_cpu_poll(1, 1, deadline);
-            manager.reconcile_fair_global_cpu_poll(&handle, 1, 1_000);
+            let handle = manager.allocate_fair_global_cpu_dispatch(1, 1, deadline);
+            manager.reconcile_fair_global_cpu_dispatch(&handle, 1, 1_000);
         }
         thread::sleep(Duration::from_millis(2));
         {
-            let handle = manager.allocate_fair_global_cpu_poll(1, 1, deadline);
-            manager.reconcile_fair_global_cpu_poll(&handle, 1, 1_000);
+            let handle = manager.allocate_fair_global_cpu_dispatch(1, 1, deadline);
+            manager.reconcile_fair_global_cpu_dispatch(&handle, 1, 1_000);
         }
 
-        assert!(manager.get_estimated_fair_global_cpu_per_poll_us(1, 1) > 100);
+        assert!(manager.get_estimated_fair_global_cpu_per_dispatch_us(1, 1) > 100);
         assert_eq!(manager.get_estimated_cpu_per_request_us(1), 100);
     }
 

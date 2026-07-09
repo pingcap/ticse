@@ -365,7 +365,7 @@ struct CoprReadPoolPollCpuRecorder {
     resource_debug: bool,
     token_handle: Mutex<Option<Arc<CpuTokenHandle>>>,
     poll_cpu_us: AtomicU64,
-    estimated_fair_cpu_us: AtomicU64,
+    estimated_fair_dispatch_cpu_us: AtomicU64,
     finished: AtomicBool,
     resource_publisher: Arc<dyn ResourcePublisher>,
 }
@@ -377,8 +377,8 @@ impl fmt::Debug for CoprReadPoolPollCpuRecorder {
             .field("region_id", &self.region_id)
             .field("poll_cpu_us", &self.poll_cpu_us.load(Ordering::Acquire))
             .field(
-                "estimated_fair_cpu_us",
-                &self.estimated_fair_cpu_us.load(Ordering::Acquire),
+                "estimated_fair_dispatch_cpu_us",
+                &self.estimated_fair_dispatch_cpu_us.load(Ordering::Acquire),
             )
             .finish_non_exhaustive()
     }
@@ -401,7 +401,7 @@ impl CoprReadPoolPollCpuRecorder {
             resource_debug,
             token_handle: Mutex::new(None),
             poll_cpu_us: AtomicU64::new(0),
-            estimated_fair_cpu_us: AtomicU64::new(0),
+            estimated_fair_dispatch_cpu_us: AtomicU64::new(0),
             finished: AtomicBool::new(false),
             resource_publisher,
         }
@@ -418,8 +418,8 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
             .fetch_add(duration_to_us(cpu_time), Ordering::AcqRel);
     }
 
-    fn observe_fair_estimated_cpu_us(&self, estimated_cpu_us: u64) {
-        self.estimated_fair_cpu_us
+    fn observe_fair_dispatch_estimated_cpu_us(&self, estimated_cpu_us: u64) {
+        self.estimated_fair_dispatch_cpu_us
             .fetch_add(estimated_cpu_us, Ordering::AcqRel);
     }
 
@@ -453,11 +453,15 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
         CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM
             .with_label_values(&[&keyspace_id])
             .observe(poll_cpu_us as f64 / 1_000_000.0);
-        let estimated_fair_cpu_us = self.estimated_fair_cpu_us.load(Ordering::Acquire);
-        if estimated_fair_cpu_us > 0 {
+        // Fair read-pool admission estimates one YATP dispatch at a time. Keep
+        // publishing the old request-level ratio by aggregating all dispatch
+        // estimates observed by this request.
+        let estimated_fair_dispatch_cpu_us =
+            self.estimated_fair_dispatch_cpu_us.load(Ordering::Acquire);
+        if estimated_fair_dispatch_cpu_us > 0 {
             CPU_THROTTLE_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM
                 .with_label_values(&[&keyspace_id])
-                .observe(poll_cpu_us as f64 / estimated_fair_cpu_us as f64);
+                .observe(poll_cpu_us as f64 / estimated_fair_dispatch_cpu_us as f64);
         }
 
         if let Some(token_handle) = self.token_handle.lock().unwrap().clone() {
@@ -6921,7 +6925,7 @@ mod tests {
             .as_ref()
             .and_then(|read_limiter| read_limiter.get_cpu_throttle_manager())
             .expect("cpu throttle manager should exist");
-        let guard = manager.allocate_fair_global_cpu_poll(
+        let guard = manager.allocate_fair_global_cpu_dispatch(
             1,
             FAIR_GLOBAL_CPU_TASK_TYPE_DAG_SELECT,
             std::time::Instant::now() + Duration::from_secs(5),
@@ -7014,7 +7018,7 @@ mod tests {
         let manager = read_limiter
             .get_cpu_throttle_manager()
             .expect("cpu throttle manager should exist");
-        let guard = manager.allocate_fair_global_cpu_poll(
+        let guard = manager.allocate_fair_global_cpu_dispatch(
             1,
             FAIR_GLOBAL_CPU_TASK_TYPE_DAG_SELECT,
             std::time::Instant::now() + Duration::from_secs(5),
