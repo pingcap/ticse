@@ -132,7 +132,16 @@ pub enum FairCpuBudgetAction {
 }
 
 pub trait FairCpuPermit: Send + 'static {
-    /// Settle this dispatch with its actual CPU consumption.
+    /// Settle this YATP scheduler dispatch with its actual CPU consumption.
+    ///
+    /// This boundary is one `FutureRunner::handle()` call, not a strict single
+    /// `Future::poll()` slice. When there is no preemptive ready work, YATP may
+    /// immediately repoll a rescheduled task inside the same handle call, so
+    /// one fair CPU permit can cover multiple polls. The fair DAG runtime
+    /// budget uses `yield_to_scheduler()` when the permit is exhausted to
+    /// force the task back through queue pop/admission; stricter per-poll
+    /// charging can be added later if this dispatch-level trade-off becomes
+    /// too coarse.
     fn settle(self: Box<Self>, actual_cpu_us: u64);
 
     /// Returns this dispatch's estimated CPU once for request-level metric
