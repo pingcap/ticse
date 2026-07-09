@@ -262,6 +262,8 @@ pub(crate) struct ObjectStorageWorker {
     // snapshot.
     skip_sync_before_epoch: u32,
     statistic: Arc<DfsMeter>,
+    enabled: bool,
+    pending_enable_progress: Option<(u32, u64)>,
 }
 
 impl ObjectStorageWorker {
@@ -276,6 +278,7 @@ impl ObjectStorageWorker {
     pub(crate) fn new(
         config: LightweightBackupConfig,
         dfs: Arc<dyn Dfs>,
+        enabled: bool,
         epoch_id: u32,
         epoch_rotate_len: usize,
         engine_id: Arc<AtomicU64>,
@@ -310,6 +313,8 @@ impl ObjectStorageWorker {
             skip_sync_before_epoch: 0,
             statistic,
             last_chunk_upload_time: Instant::now(),
+            enabled,
+            pending_enable_progress: None,
         }
     }
 
@@ -411,33 +416,17 @@ impl ObjectStorageWorker {
     }
 
     pub(crate) fn run(&mut self) {
-        match self.init() {
-            Ok(()) => {
-                if self.need_snapshot_after_init() {
-                    // Send task to compact worker to trigger a snapshot.
-                    self.compact_worker_tx
-                        .send(CompactTask::PrepareSnapshot)
-                        .unwrap();
-                    self.snapshot_state = SnapshotState::Preparing;
-                }
-                info!("dfs worker init ok, set healthy");
-                self.healthy.set_healthy();
-            }
-            Err(err) => {
-                error!("dfs worker init failed, keep unhealthy"; "err" => ?err);
-                // calling set_unhealthy to update metrics to trigger alarm.
-                self.healthy.set_unhealthy();
-                // trigger snapshot to recover the healthy.
-                self.compact_worker_tx
-                    .send(CompactTask::PrepareSnapshot)
-                    .unwrap();
-                self.snapshot_state = SnapshotState::Preparing;
-            }
+        if self.enabled {
+            self.enable_at_epoch(self.epoch_id);
+        } else {
+            self.healthy.set_unhealthy();
         }
         loop {
             let recv_res = self.task_rx.recv_timeout(Duration::from_millis(100));
-            self.try_wait_uploads();
-            self.try_wait_snap_and_recover_healthy();
+            if self.enabled {
+                self.try_wait_uploads();
+                self.try_wait_snap_and_recover_healthy();
+            }
             let task = match recv_res {
                 Ok(task) => task,
                 Err(err) => {
@@ -453,13 +442,31 @@ impl ObjectStorageWorker {
                 return;
             }
             match task {
+                ObjectStorageTask::Enable {
+                    epoch_id,
+                    file_off,
+                    callback,
+                } => {
+                    self.enable_at_progress(epoch_id, file_off);
+                    drop(callback);
+                }
+                ObjectStorageTask::Disable { callback } => {
+                    self.disable();
+                    drop(callback);
+                }
                 ObjectStorageTask::Sync { epoch_id, file_off } => {
+                    if !self.enabled {
+                        continue;
+                    }
                     if let Err(err) = self.handle_sync(epoch_id, file_off) {
                         error!("dfs worker handle_sync failed, set unhealthy"; "err" => ?err);
                         self.set_unhealthy(epoch_id);
                     }
                 }
                 ObjectStorageTask::Rotate { epoch_id, file_off } => {
+                    if !self.enabled {
+                        continue;
+                    }
                     if self.need_sync_on_rotate(epoch_id, file_off) {
                         info!("{} dfs worker need sync before rotate", self.get_engine_id();
                             "current_epoch" => self.epoch_id, "current_sync_off" => self.sync_off,
@@ -477,6 +484,10 @@ impl ObjectStorageWorker {
                     self.handle_rotate(epoch_id);
                 }
                 ObjectStorageTask::Flush(notify) => {
+                    if !self.enabled {
+                        drop(notify);
+                        continue;
+                    }
                     // Send flush task before close in normal case. If close without flush, we can
                     // construct the case for wal chunk recovery in random test.
                     if !self.buf.is_empty() {
@@ -488,9 +499,15 @@ impl ObjectStorageWorker {
                 }
                 ObjectStorageTask::Snapshot(res) => match res {
                     Ok(prepared_snap) => {
+                        if !self.enabled {
+                            continue;
+                        }
                         self.handle_snapshot(prepared_snap);
                     }
                     Err(err) => {
+                        if !self.enabled {
+                            continue;
+                        }
                         error!("dfs worker prepare snapshot failed, set unhealthy"; "err" => ?err);
                         self.set_unhealthy(self.epoch_id);
                         self.snapshot_state = SnapshotState::Idle;
@@ -499,6 +516,97 @@ impl ObjectStorageWorker {
                 ObjectStorageTask::Close => unreachable!(),
             }
         }
+    }
+
+    fn enable_at_epoch(&mut self, epoch_id: u32) {
+        self.enable(epoch_id, None);
+    }
+
+    fn enable_at_progress(&mut self, epoch_id: u32, file_off: u64) {
+        self.enable(epoch_id, Some(file_off));
+    }
+
+    fn enable(&mut self, epoch_id: u32, progress: Option<u64>) {
+        self.enabled = true;
+        self.healthy.set_unhealthy();
+        self.reset(epoch_id);
+        self.background_uploads.clear();
+        self.upload_results.clear();
+        self.snapshot_state = SnapshotState::Idle;
+        self.persisted_snap_delayed_to_epoch = 0;
+        self.skip_sync_before_epoch = 0;
+        self.pending_enable_progress = progress.map(|file_off| (epoch_id, file_off));
+        // If init fails, catch-up runs after snapshot upload succeeds.
+        let init_res = self
+            .init()
+            .and_then(|_| self.catch_up_pending_enable_progress());
+        match &init_res {
+            Ok(()) => {
+                if self.need_snapshot_after_init() {
+                    self.compact_worker_tx
+                        .send(CompactTask::PrepareSnapshot)
+                        .unwrap();
+                    self.snapshot_state = SnapshotState::Preparing;
+                }
+                info!("dfs worker init ok, set healthy");
+                self.healthy.set_healthy();
+            }
+            Err(err) => {
+                error!("dfs worker init failed, keep unhealthy"; "err" => ?err);
+                self.healthy.set_unhealthy();
+                self.compact_worker_tx
+                    .send(CompactTask::PrepareSnapshot)
+                    .unwrap();
+                self.snapshot_state = SnapshotState::Preparing;
+            }
+        }
+    }
+
+    fn catch_up_pending_enable_progress(&mut self) -> Result<()> {
+        let Some((epoch_id, file_off)) = self.pending_enable_progress else {
+            return Ok(());
+        };
+        self.catch_up_to_progress(epoch_id, file_off)?;
+        self.pending_enable_progress = None;
+        Ok(())
+    }
+
+    fn catch_up_to_progress(&mut self, epoch_id: u32, file_off: u64) -> Result<()> {
+        if (self.epoch_id, self.sync_off) < (epoch_id, file_off) {
+            self.handle_sync(epoch_id, file_off)?;
+        }
+        // The current epoch may not rotate or reach the chunk target before backup.
+        if !self.buf.is_empty() {
+            self.next_chunk(false);
+        }
+        // A failed rebuilt epoch leaves a gap before the enable-time progress.
+        self.wait_uploads();
+        if self.upload_results.iter().any(|(_, success)| !success) {
+            return Err(Error::Dfs("catch up wal upload failed".to_string()));
+        }
+        Ok(())
+    }
+
+    fn disable(&mut self) {
+        if self.enabled {
+            if !self.buf.is_empty() {
+                self.next_chunk(false);
+            }
+            self.wait_uploads();
+            self.wait_snap_and_recover_healthy();
+        }
+        self.enabled = false;
+        self.healthy.set_unhealthy();
+        self.buf.clear();
+        self.async_wal_file = None;
+        self.background_uploads.clear();
+        self.upload_results.clear();
+        self.snapshot_state = SnapshotState::Idle;
+        self.persisted_snap_delayed_to_epoch = 0;
+        self.skip_sync_before_epoch = 0;
+        self.pending_enable_progress = None;
+        self.start_off = 0;
+        self.sync_off = 0;
     }
 
     fn try_wait_uploads(&mut self) {
@@ -583,6 +691,12 @@ impl ObjectStorageWorker {
                 );
                 self.persisted_snap_delayed_to_epoch = snap.delayed_to_epoch_id;
                 if !self.healthy.is_healthy() {
+                    // Snapshot recovery does not include the open enable-time WAL.
+                    if let Err(err) = self.catch_up_pending_enable_progress() {
+                        error!("dfs worker catch up pending enable progress failed"; "err" => ?err);
+                        self.set_unhealthy(snap.delayed_to_epoch_id);
+                        return;
+                    }
                     for (chunk, success) in self.upload_results.iter() {
                         if !success {
                             warn!(
@@ -1148,8 +1262,22 @@ impl ChunkHeader {
 
 #[derive(Debug)]
 pub(crate) enum ObjectStorageTask {
-    Sync { epoch_id: u32, file_off: u64 }, // Sync the `epoch_id` wal file to `file_off`.
-    Rotate { epoch_id: u32, file_off: u64 }, // Rotate to next epoch.
+    Enable {
+        epoch_id: u32,
+        file_off: u64,
+        callback: NotifyOnDrop,
+    },
+    Disable {
+        callback: NotifyOnDrop,
+    },
+    Sync {
+        epoch_id: u32,
+        file_off: u64,
+    }, // Sync the `epoch_id` wal file to `file_off`.
+    Rotate {
+        epoch_id: u32,
+        file_off: u64,
+    }, // Rotate to next epoch.
     Snapshot(Result<PreparedSnapshot>),
     Flush(NotifyOnDrop), // Trigger flush the last chunk, mainly for test.
     Close,
@@ -1300,6 +1428,7 @@ mod tests {
                 None,
             ),
             dfs,
+            true,
             1,
             4,
             Arc::new(AtomicU64::new(1)),
@@ -1351,6 +1480,7 @@ mod tests {
                 None,
             ),
             dfs,
+            true,
             1,
             4,
             Arc::new(AtomicU64::new(1)),
@@ -1448,6 +1578,7 @@ mod tests {
                 flush_interval.map(ReadableDuration),
             ),
             dfs,
+            true,
             1,
             4,
             Arc::new(AtomicU64::new(1)),

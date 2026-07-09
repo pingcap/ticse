@@ -610,6 +610,19 @@ Lightweight backup is enabled when:
 When enabled, the DFS worker uploads WAL chunks and periodic snapshots.
 It exposes a health flag used by backup endpoints.
 
+Runtime toggling:
+
+- If DFS is configured, the DFS worker is created once and kept alive.
+- Disabling lightweight backup makes the worker stop accepting WAL, rotate,
+  flush, and snapshot work, and marks its health unhealthy.
+- Enabling lightweight backup reinitializes DFS-worker state at the current
+  async WAL progress, then catches up WAL chunks to that progress before
+  marking the worker healthy. If remote WAL history cannot be rebuilt, the
+  worker remains unhealthy and requests a snapshot to establish a new remote
+  baseline.
+- Backup requests are accepted only while lightweight backup is enabled and
+  the DFS worker is healthy.
+
 ### WAL chunk format
 
 A WAL chunk is a slice of an epoch WAL file.

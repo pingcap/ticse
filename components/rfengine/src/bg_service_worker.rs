@@ -25,7 +25,6 @@ use arc_swap::ArcSwap;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{BufMut, Bytes, BytesMut};
 use file_system::IoRateLimiter;
-use kvengine::dfs::Dfs;
 use protobuf::Message;
 use rfenginepb::{
     KeySpaceBackupMeta, RaftLogBackupFile, RaftLogFile, StoreBackupMeta, StoreRaftLogBackupMeta,
@@ -204,12 +203,12 @@ impl CompactWorker {
         snap_tx: Sender<ObjectStorageTask>,
         manifest: Manifest,
         compacted_epoch: Arc<AtomicU32>,
-        lightweight_backup: Option<&(LightweightBackupConfig, Arc<dyn Dfs>)>,
+        lightweight_backup: Option<&LightweightBackupConfig>,
         rate_limiter: Option<Arc<IoRateLimiter>>,
         #[cfg(any(test, feature = "testexport"))] force_stop: Arc<AtomicBool>,
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
     ) -> Self {
-        let (rlog_cache, compress_type) = if let Some((config, _)) = lightweight_backup {
+        let (rlog_cache, compress_type) = if let Some(config) = lightweight_backup {
             (
                 Arc::new(RwLock::from(RlogCache::new(
                     config.rlog_cache_capacity,
