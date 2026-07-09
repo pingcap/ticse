@@ -6,6 +6,7 @@ set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUTPUT_DIR="${SCRIPT_DIR}/output"
+WAIT_MYSQL_SCRIPT="${SCRIPT_DIR}/scripts/wait-mysql.sh"
 
 TIDB_REPO="${TIDB_REPO:-${HOME}/dev/pingcap/tidb}"
 PD_REPO="${PD_REPO:-${HOME}/dev/pingcap/pd}"
@@ -333,6 +334,9 @@ main() {
     TIDB_KEYSPACE1_PID="$!"
     pids+=("${TIDB_KEYSPACE1_PID}")
     wait_port "TiDB keyspace1" "${TIDB_KEYSPACE1_PORT}"
+    check_processes
+    "${WAIT_MYSQL_SCRIPT}" 127.0.0.1 "${TIDB_KEYSPACE1_PORT}" "TiDB keyspace1 SQL" 60
+    check_processes
 
     NEXT_GEN=1 "${TIDB_BIN}" \
         --store=tikv \
@@ -347,6 +351,9 @@ main() {
     TIDB_KEYSPACE2_PID="$!"
     pids+=("${TIDB_KEYSPACE2_PID}")
     wait_port "TiDB keyspace2" "${TIDB_KEYSPACE2_PORT}"
+    check_processes
+    "${WAIT_MYSQL_SCRIPT}" 127.0.0.1 "${TIDB_KEYSPACE2_PORT}" "TiDB keyspace2 SQL" 60
+    check_processes
 
     write_cluster_env
 
