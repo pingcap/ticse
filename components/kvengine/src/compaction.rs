@@ -5744,7 +5744,7 @@ impl Default for CompactionFileStats {
 
 /// Which input format a particular output file originated from.
 ///
-/// Used by `CompactionFileStats::record_output` so that compressed output
+/// Used by `CompactionFileStats::record_source` so that compressed output
 /// bytes are attributed to the correct `source` label in
 /// `ENGINE_COMPACTION_PROCESS_BYTES_TOTAL`.
 #[derive(Clone, Copy)]

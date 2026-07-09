@@ -313,7 +313,7 @@ async fn handle_compaction_internal(
 ///
 /// Performs three layers of admission control before building a
 /// `CompactionCtx` and delegating to `kvengine::local_compact` on a
-/// thread-pool worker
+/// thread-pool worker.
 async fn execute_remote_compaction(
     ctx: Arc<Context>,
     comp_req: CompactionRequest,

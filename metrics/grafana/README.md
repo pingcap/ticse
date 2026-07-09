@@ -40,7 +40,7 @@ uv sync
 
 # Generate JSON
 .venv/bin/generate-dashboard -o tikv_details.json tikv_details.dashboard.py
-```
+sha256sum tikv_details.json > tikv_details.json.sha256
 
 #### Adding Dependencies
 
@@ -55,4 +55,5 @@ uv add <package-name>
 | `common.py` | Shared helpers: `graph_panel`, `target`, `expr_sum_rate`, `Layout`, etc. |
 | `tikv_details.dashboard.py` | TiKV Details main dashboard |
 | `tikv_details.json` | Generated JSON — do not edit manually |
+| `tikv_details.json.sha256` | SHA256 checksum of `tikv_details.json` (generated alongside the JSON) |
 | `pyproject.toml` | Project metadata and dependency declarations |
