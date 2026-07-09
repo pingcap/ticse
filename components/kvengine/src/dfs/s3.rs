@@ -1816,21 +1816,12 @@ impl S3FsCore {
                 "complete multipart upload got 200 without CompleteMultipartUploadResult, invalid UTF-8 body: {}",
                 e
             )))?;
-        match xml_root_element_matches(body_str, b"CompleteMultipartUploadResult") {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(CompleteMultipartUploadResponseError::UnexpectedBody(
-                format!(
-                    "complete multipart upload got 200 without CompleteMultipartUploadResult: {}",
-                    body_str
-                ),
-            )),
-            Err(err) => Err(CompleteMultipartUploadResponseError::UnexpectedBody(
-                format!(
-                    "complete multipart upload got 200 without CompleteMultipartUploadResult, invalid XML: {}, body: {}",
-                    err, body_str
-                ),
-            )),
-        }
+        quick_xml::de::from_str::<CompleteMultipartUploadResult>(body_str)
+            .map(|_| ())
+            .map_err(|err| CompleteMultipartUploadResponseError::UnexpectedBody(format!(
+                "complete multipart upload got 200 without CompleteMultipartUploadResult: {}, body: {}",
+                err, body_str
+            )))
     }
 
     pub async fn abort_multipart_upload(
@@ -1912,29 +1903,6 @@ impl Debug for CompleteMultipartUploadResponseError {
 impl From<HttpDispatchError> for CompleteMultipartUploadResponseError {
     fn from(err: HttpDispatchError) -> Self {
         Self::Request(RusotoError::HttpDispatch(err))
-    }
-}
-
-fn xml_root_element_matches(body: &str, expected_root: &[u8]) -> Result<bool, String> {
-    let mut reader = quick_xml::Reader::from_str(body);
-    reader.trim_text(true);
-    let mut buf = Vec::new();
-    loop {
-        let event = reader.read_event(&mut buf).map_err(|err| err.to_string())?;
-        match event {
-            quick_xml::events::Event::Start(element) | quick_xml::events::Event::Empty(element) => {
-                return Ok(element.local_name() == expected_root);
-            }
-            quick_xml::events::Event::Decl(_)
-            | quick_xml::events::Event::PI(_)
-            | quick_xml::events::Event::Comment(_)
-            | quick_xml::events::Event::DocType(_) => {}
-            quick_xml::events::Event::Eof => return Ok(false),
-            quick_xml::events::Event::Text(_)
-            | quick_xml::events::Event::CData(_)
-            | quick_xml::events::Event::End(_) => return Ok(false),
-        }
-        buf.clear();
     }
 }
 
@@ -2510,6 +2478,16 @@ struct InitiateMultipartUploadResult {
     bucket: String,
     key: String,
     upload_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+struct CompleteMultipartUploadResult {
+    location: String,
+    bucket: String,
+    key: String,
+    #[serde(rename = "ETag")]
+    e_tag: String,
 }
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
