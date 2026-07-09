@@ -1533,14 +1533,14 @@ impl<E: Engine> Endpoint<E> {
         let peer = tracker.req_ctx.context.peer.clone().into_option();
 
         let runtime_check_handle = if fair_global_cpu_gate_active {
-            if handler.set_copr_runtime_budget(Some(Arc::new(FairDispatchRuntimeBudget))) {
-                if resource_debug {
-                    info!(
-                        "[CPU throttle] Fair dispatch runtime budget enabled";
-                        "keyspace_id" => keyspace_id,
-                        "region_id" => region_id,
-                    );
-                }
+            if handler.set_copr_runtime_budget(Some(Arc::new(FairDispatchRuntimeBudget)))
+                && resource_debug
+            {
+                info!(
+                    "[CPU throttle] Fair dispatch runtime budget enabled";
+                    "keyspace_id" => keyspace_id,
+                    "region_id" => region_id,
+                );
             }
             None
         } else {
