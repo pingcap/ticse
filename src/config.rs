@@ -1424,6 +1424,13 @@ impl Default for MetricConfig {
 pub struct FairnessConfig {
     #[online_config(skip)]
     pub enabled: bool,
+    /// Virtual time charged before polling one task.
+    ///
+    /// It is recommended to keep this much smaller than the YATP keyspace fair
+    /// queue's max virtual-time lag. Multiple read-pool workers can precharge
+    /// the same keyspace concurrently; a small value keeps the temporary global
+    /// max virtual-time advance bounded because later correction does not roll
+    /// back that global watermark.
     pub slice_precharge_us: u64,
     pub use_wall_time: bool,
 }
