@@ -177,7 +177,14 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
             } else {
                 cpu_time.as_micros()
             } as u64;
-            recorder.increase_vt(keyspace_id, used_us);
+            if used_us >= fairness_slice_precharge_us {
+                let extra_used_us = used_us - fairness_slice_precharge_us;
+                if extra_used_us > 0 {
+                    recorder.increase_vt(keyspace_id, extra_used_us);
+                }
+            } else {
+                recorder.decrease_vt(keyspace_id, fairness_slice_precharge_us - used_us);
+            }
         }
         res
     }
@@ -1288,21 +1295,28 @@ mod tests {
 
     #[derive(Default)]
     struct TestFairnessRecorder {
-        charges: Mutex<Vec<(u32, u64)>>,
+        charges: Mutex<Vec<(u32, i64)>>,
     }
 
     impl FairnessRecorder<u32> for TestFairnessRecorder {
         fn increase_vt(&self, keyspace_id: u32, vt: u64) {
-            self.charges.lock().unwrap().push((keyspace_id, vt));
+            self.charges.lock().unwrap().push((keyspace_id, vt as i64));
+        }
+
+        fn decrease_vt(&self, keyspace_id: u32, vt: u64) {
+            self.charges
+                .lock()
+                .unwrap()
+                .push((keyspace_id, -(vt as i64)));
         }
     }
 
     impl TestFairnessRecorder {
-        fn total_vt(&self) -> u64 {
+        fn total_vt(&self) -> i64 {
             self.charges.lock().unwrap().iter().map(|(_, vt)| *vt).sum()
         }
 
-        fn charges(&self) -> Vec<(u32, u64)> {
+        fn charges(&self) -> Vec<(u32, i64)> {
             self.charges.lock().unwrap().clone()
         }
     }
@@ -1398,12 +1412,12 @@ mod tests {
 
         let charges = fairness_recorder.charges();
         assert!(
-            charges.contains(&(KEYSPACE_ID, SLICE_PRECHARGE_US)),
+            charges.contains(&(KEYSPACE_ID, SLICE_PRECHARGE_US as i64)),
             "{:?}",
             charges
         );
         assert!(
-            charges.len() >= 2 && fairness_recorder.total_vt() > SLICE_PRECHARGE_US,
+            charges.len() >= 2 && fairness_recorder.total_vt() > SLICE_PRECHARGE_US as i64,
             "{:?}",
             charges
         );
@@ -1416,6 +1430,37 @@ mod tests {
         );
         assert!(poll_cpu_recorder.observed_nanos.load(Ordering::SeqCst) > 0);
         assert_eq!(poll_cpu_recorder.finishes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_read_pool_task_fairness_recorder_corrects_precharge_downward() {
+        const KEYSPACE_ID: u32 = 42;
+        const SLICE_PRECHARGE_US: u64 = 1_000_000;
+
+        let fairness_recorder = Arc::new(TestFairnessRecorder::default());
+        let mut f = ObserveReadPoolTaskFuture::new(async {}, KEYSPACE_ID);
+        f.set_fairness_recorder(
+            Some(fairness_recorder.clone() as Arc<dyn FairnessRecorder<u32>>),
+            false,
+            SLICE_PRECHARGE_US,
+        );
+
+        block_on(f);
+
+        let charges = fairness_recorder.charges();
+        assert!(
+            charges.contains(&(KEYSPACE_ID, SLICE_PRECHARGE_US as i64)),
+            "{:?}",
+            charges
+        );
+        assert!(
+            charges
+                .iter()
+                .any(|(keyspace_id, vt)| *keyspace_id == KEYSPACE_ID && *vt < 0),
+            "{:?}",
+            charges
+        );
+        assert!(fairness_recorder.total_vt() < SLICE_PRECHARGE_US as i64);
     }
 
     #[test]
