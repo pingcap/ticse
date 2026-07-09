@@ -3,7 +3,7 @@
 use std::{
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -73,6 +73,30 @@ fn clamp_gauge_value(value: u64) -> i64 {
         i64::MAX
     } else {
         value as i64
+    }
+}
+
+fn token_amount_to_i64(tokens: u64) -> i64 {
+    tokens.min(i64::MAX as u64) as i64
+}
+
+fn token_amount_to_i128(tokens: u64) -> i128 {
+    i128::from(token_amount_to_i64(tokens))
+}
+
+fn clamp_i128_to_i64(value: i128) -> i64 {
+    value.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+fn net_tokens_to_available(net_tokens: i64) -> u64 {
+    net_tokens.max(0) as u64
+}
+
+fn net_tokens_to_debt(net_tokens: i64) -> u64 {
+    if net_tokens < 0 {
+        (-(i128::from(net_tokens))) as u64
+    } else {
+        0
     }
 }
 
@@ -548,10 +572,8 @@ pub(crate) struct BurstUsageToken {
 pub struct CpuTokenBucket {
     /// Bucket capacity in microseconds
     capacity_us: AtomicU64,
-    /// Currently available tokens
-    available_tokens: AtomicU64,
-    /// Tokens overdrawn by debt-enabled allocations.
-    debt_tokens: AtomicU64,
+    /// Net available tokens. Negative values represent debt.
+    net_tokens: AtomicI64,
     /// Base refill rate (tokens per refill interval)
     base_refill_rate_us: AtomicU64,
     /// Current refill rate (tokens per refill interval), can be adjusted
@@ -594,8 +616,7 @@ impl CpuTokenBucket {
         let start_instant = Instant::now();
         CpuTokenBucket {
             capacity_us: AtomicU64::new(capacity_us),
-            available_tokens: AtomicU64::new(capacity_us),
-            debt_tokens: AtomicU64::new(0),
+            net_tokens: AtomicI64::new(token_amount_to_i64(capacity_us)),
             base_refill_rate_us: AtomicU64::new(refill_rate_us),
             current_refill_rate_us: AtomicU64::new(refill_rate_us),
             refill_interval,
@@ -613,6 +634,10 @@ impl CpuTokenBucket {
         elapsed_ms.min(u128::from(u64::MAX)) as u64
     }
 
+    fn capacity_as_i64(&self) -> i64 {
+        token_amount_to_i64(self.capacity_us.load(Ordering::Acquire))
+    }
+
     /// Try to allocate tokens from the bucket
     ///
     /// # Arguments
@@ -624,20 +649,25 @@ impl CpuTokenBucket {
         if !self.enabled.load(Ordering::Relaxed) {
             return true;
         }
+        if tokens == 0 {
+            return true;
+        }
+
+        let tokens = token_amount_to_i64(tokens);
 
         loop {
-            let current = self.available_tokens.load(Ordering::Acquire);
+            let current = self.net_tokens.load(Ordering::Acquire);
             if current < tokens {
                 return false;
             }
 
             if self
-                .available_tokens
+                .net_tokens
                 .compare_exchange(
                     current,
                     current - tokens,
-                    Ordering::Release,
-                    Ordering::Relaxed,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
                 )
                 .is_ok()
             {
@@ -657,31 +687,20 @@ impl CpuTokenBucket {
             return;
         }
 
-        loop {
-            let current = self.available_tokens.load(Ordering::Acquire);
-            if current >= tokens {
-                if self
-                    .available_tokens
-                    .compare_exchange(
-                        current,
-                        current - tokens,
-                        Ordering::AcqRel,
-                        Ordering::Relaxed,
-                    )
-                    .is_ok()
-                {
-                    return;
-                }
-                continue;
-            }
+        let tokens = token_amount_to_i64(tokens);
 
+        loop {
+            let current = self.net_tokens.load(Ordering::Acquire);
             if self
-                .available_tokens
-                .compare_exchange(current, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .net_tokens
+                .compare_exchange(
+                    current,
+                    current.saturating_sub(tokens),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
                 .is_ok()
             {
-                self.debt_tokens
-                    .fetch_add(tokens - current, Ordering::AcqRel);
                 return;
             }
         }
@@ -696,34 +715,16 @@ impl CpuTokenBucket {
             return;
         }
 
-        let mut remaining = tokens;
-        loop {
-            let debt = self.debt_tokens.load(Ordering::Acquire);
-            if debt == 0 {
-                break;
-            }
-            let repay = remaining.min(debt);
-            if self
-                .debt_tokens
-                .compare_exchange(debt, debt - repay, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                remaining -= repay;
-                if remaining == 0 {
-                    return;
-                }
-                continue;
-            }
-        }
+        let tokens = token_amount_to_i64(tokens);
 
         loop {
-            let current = self.available_tokens.load(Ordering::Acquire);
-            let capacity = self.capacity_us.load(Ordering::Acquire);
-            let new_value = current.saturating_add(remaining).min(capacity);
+            let current = self.net_tokens.load(Ordering::Acquire);
+            let capacity = self.capacity_as_i64();
+            let new_value = current.saturating_add(tokens).min(capacity);
 
             if self
-                .available_tokens
-                .compare_exchange(current, new_value, Ordering::Release, Ordering::Relaxed)
+                .net_tokens
+                .compare_exchange(current, new_value, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
                 break;
@@ -778,12 +779,12 @@ impl CpuTokenBucket {
 
     /// Get current available tokens
     pub fn available(&self) -> u64 {
-        self.available_tokens.load(Ordering::Relaxed)
+        net_tokens_to_available(self.net_tokens.load(Ordering::Relaxed))
     }
 
     /// Get current debt tokens.
     pub fn debt(&self) -> u64 {
-        self.debt_tokens.load(Ordering::Relaxed)
+        net_tokens_to_debt(self.net_tokens.load(Ordering::Relaxed))
     }
 
     /// Returns whether the bucket has positive net availability after debt.
@@ -791,7 +792,7 @@ impl CpuTokenBucket {
         if !self.enabled.load(Ordering::Relaxed) {
             return true;
         }
-        self.available_tokens.load(Ordering::Acquire) > self.debt_tokens.load(Ordering::Acquire)
+        self.net_tokens.load(Ordering::Acquire) > 0
     }
 
     /// Check if allocation can proceed within interval limit
@@ -979,25 +980,18 @@ impl CpuTokenBucket {
 
     /// Update bucket capacity and refill rate while preserving consumed tokens.
     pub fn update_quota(&self, new_capacity_us: u64, new_refill_rate_us: u64) {
-        let old_capacity = self.capacity_us.load(Ordering::Acquire);
-        let current_available = self.available_tokens.load(Ordering::Acquire);
-        let new_available = if new_capacity_us >= old_capacity {
-            let increase = new_capacity_us - old_capacity;
-            current_available
-                .saturating_add(increase)
-                .min(new_capacity_us)
-        } else {
-            let decrease = old_capacity - new_capacity_us;
-            current_available.saturating_sub(decrease)
-        };
+        let old_capacity = token_amount_to_i128(self.capacity_us.load(Ordering::Acquire));
+        let current_net = i128::from(self.net_tokens.load(Ordering::Acquire));
+        let consumed = old_capacity.saturating_sub(current_net);
+        let new_capacity = token_amount_to_i128(new_capacity_us);
+        let new_net = clamp_i128_to_i64(new_capacity.saturating_sub(consumed));
 
         self.capacity_us.store(new_capacity_us, Ordering::Release);
         self.base_refill_rate_us
             .store(new_refill_rate_us, Ordering::Release);
         self.current_refill_rate_us
             .store(new_refill_rate_us, Ordering::Release);
-        self.available_tokens
-            .store(new_available, Ordering::Release);
+        self.net_tokens.store(new_net, Ordering::Release);
     }
 
     fn update_quota_reserving_inflight(
@@ -1006,19 +1000,20 @@ impl CpuTokenBucket {
         new_refill_rate_us: u64,
         inflight_allocated_us: u64,
     ) {
-        let old_capacity = self.capacity_us.load(Ordering::Acquire);
-        let current_available = self.available_tokens.load(Ordering::Acquire);
+        let old_capacity = token_amount_to_i128(self.capacity_us.load(Ordering::Acquire));
+        let current_available = token_amount_to_i128(self.available());
         let old_consumed = old_capacity.saturating_sub(current_available);
-        let reserved = old_consumed.max(inflight_allocated_us);
-        let new_available = new_capacity_us.saturating_sub(reserved);
+        let reserved = old_consumed.max(token_amount_to_i128(inflight_allocated_us));
+        let new_capacity = token_amount_to_i128(new_capacity_us);
+        let new_available = (new_capacity - reserved).max(0);
 
         self.capacity_us.store(new_capacity_us, Ordering::Release);
         self.base_refill_rate_us
             .store(new_refill_rate_us, Ordering::Release);
         self.current_refill_rate_us
             .store(new_refill_rate_us, Ordering::Release);
-        self.available_tokens
-            .store(new_available, Ordering::Release);
+        self.net_tokens
+            .store(clamp_i128_to_i64(new_available), Ordering::Release);
     }
 
     /// Set enabled state
@@ -3341,7 +3336,7 @@ impl CpuThrottleManager {
             bucket
         };
         if inflight_us > quota_us {
-            bucket.available_tokens.store(0, Ordering::Release);
+            bucket.net_tokens.store(0, Ordering::Release);
         }
 
         // Update quota map
@@ -3628,6 +3623,7 @@ mod tests {
         bucket.release(30);
         assert_eq!(bucket.available(), 0);
         assert_eq!(bucket.debt(), 20);
+        assert!(!bucket.try_allocate(1));
 
         bucket.release(50);
         assert_eq!(bucket.available(), 30);
