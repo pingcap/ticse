@@ -47,7 +47,7 @@ use crate::{
     manifest::{Manifest, manifest_path, persist_change_set},
     metrics::*,
     peers::RaftPeers,
-    service_worker::{ServiceTask, ServiceWorker, WalProgress},
+    service_worker::{DfsWorkerStatus, ServiceTask, ServiceWorker, WalProgress},
     write_batch::{PeerBatch, WriteBatch},
     *,
 };
@@ -624,6 +624,10 @@ impl RfEngineCore {
         self.try_send_task(ServiceTask::GetProgress { callback });
     }
 
+    pub fn get_dfs_worker_status(&self, callback: Box<dyn FnOnce(Result<DfsWorkerStatus>) + Send>) {
+        self.try_send_task(ServiceTask::GetDfsWorkerStatus { callback });
+    }
+
     pub fn backup(&self, mut task: BackupTask) {
         if !self.is_async_wal_enabled() {
             // Note: when async wal is enabled, `file_off` is acquired from
@@ -658,6 +662,9 @@ impl RfEngineCore {
             match task {
                 ServiceTask::Dump { callback, .. } => callback(Err(Error::Other(err_msg))),
                 ServiceTask::GetProgress { callback } => callback(Err(Error::Other(err_msg))),
+                ServiceTask::GetDfsWorkerStatus { callback } => {
+                    callback(Err(Error::Other(err_msg)))
+                }
                 ServiceTask::Backup(task) => (task.callback)(Err(Error::Backup(err_msg))),
                 _ => {}
             }

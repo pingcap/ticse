@@ -103,6 +103,7 @@ The interfaces and failure modes shape many design choices.
 
 - **Store status HTTP**
   - `/rfengine/backup`: trigger store-side lightweight backup.
+  - `/rfengine/dfs_worker`: query or toggle store-side lightweight backup state.
   - `/rfengine/wal_chunk`: fetch online WAL chunk (tail of epoch).
   - `/restore-shard`: restore snapshot data to a region.
   - `/kvengine/files_with_type`: list file IDs by type for throttling.

@@ -1042,6 +1042,7 @@ Cluster and region operations.
 
 Storage engine operations.
 - rfengine backup and WAL progress tracking.
+- rfengine DFS worker status and runtime lightweight-backup toggle.
 - Restore shard (ChangeSet based).
 - DFS file read and write helpers.
 - Columnar build and cleanup.

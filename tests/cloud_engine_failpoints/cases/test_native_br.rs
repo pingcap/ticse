@@ -15,7 +15,7 @@ use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::native_br::{
     BackupItem, RestoreState,
     test_utils::NativeBrSvcClient,
-    v1x::{Backup, PackedBackupView, S3Override, TaskState},
+    v1x::{Backup, PackedBackupView, S3Override, SlowBackupResponse, SlowBackupType, TaskState},
 };
 use collections::HashMap;
 use fail::cfg_callback;
@@ -799,6 +799,112 @@ fn test_native_br_service_x(
 
     fail::remove(mock_get_keyspace_fp);
     fail::remove(mock_get_keyspace_fp2);
+}
+
+#[test]
+fn test_slow_backup() {
+    native_br::common::step_to_stdout();
+
+    const KEYSPACE_ID: u32 = 1;
+    const DATA_LEN: usize = 100;
+    const VALUE_SIZE: usize = 64;
+
+    let runtime = Runtime::new().unwrap();
+    let _enter = runtime.enter();
+
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("slow_backup_");
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let nodes = alloc_node_id_vec(3);
+    let mut cluster = ServerClusterBuilder::new(nodes.clone(), |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.rfengine.lightweight_backup = false;
+    })
+    .pd(pd_wrapper)
+    .build();
+    let tikv_worker_id = alloc_node_id();
+    cluster.start_tikv_workers(vec![tikv_worker_id], TikvWorkerOptions::default());
+    cluster.wait_region_replicated(&[], 3);
+
+    let pd_client = cluster.get_pd_client();
+    let cluster_id = pd_client.get_cluster_id().unwrap();
+    let mut client = cluster.new_client();
+    client.split_keyspace(KEYSPACE_ID);
+    let i_to_key = i_to_keyspace_key(KEYSPACE_ID);
+    client.put_kv(0..DATA_LEN, &i_to_key, random_value::<VALUE_SIZE>);
+    client.verify_data_with_ref_store();
+
+    let security_mgr = Arc::new(SecurityManager::default());
+    let br_cli =
+        NativeBrSvcClient::new(cluster_id, cluster.tikv_worker_endpoints(), security_mgr).unwrap();
+
+    let err = br_cli.create_lightweight_backup().unwrap_err();
+    assert!(
+        err.to_string().contains("slow_backup"),
+        "unexpected error: {:?}",
+        err
+    );
+
+    let task = block_on(br_cli.slow_backup(1)).unwrap();
+    info!("slow backup task created: {:?}", task);
+    TryWaiter::timeout(30).interval(1).must_wait(
+        || {
+            let task = block_on(br_cli.get_task_status(1)).unwrap();
+            assert!(
+                !matches!(task.state(), TaskState::Error { .. }),
+                "slow backup failed: {:?}",
+                task
+            );
+            task.state().is_done()
+        },
+        || "slow backup not done".to_string(),
+    );
+
+    let task = block_on(br_cli.get_task_status(1)).unwrap();
+    let TaskState::Done { info } = task.state() else {
+        panic!("slow backup not done: {:?}", task);
+    };
+    let resp = serde_json::from_value::<SlowBackupResponse>(info.clone()).unwrap();
+    assert_eq!(resp.backup_type, SlowBackupType::Heavy);
+    assert!(resp.path.contains("/backup/"), "{:?}", resp);
+    assert!(resp.path.ends_with(".meta"), "{:?}", resp);
+
+    let task_json = serde_json::to_value(&task).unwrap();
+    let state_trans = task_json["state_trans"].as_array().unwrap();
+    for expected in [
+        "Running::enable_lightweight_backup",
+        "Running::backup_lightweight",
+        "Running::disable_lightweight_backup",
+    ] {
+        assert!(
+            state_trans
+                .iter()
+                .any(|trans| trans["to"].as_str().is_some_and(|to| to == expected)),
+            "missing state transition {}: {:?}",
+            expected,
+            state_trans
+        );
+    }
+
+    TryWaiter::timeout(10).interval(1).must_wait(
+        || {
+            nodes.iter().all(|node_id| {
+                !cluster
+                    .get_rfengine(*node_id)
+                    .is_lightweight_backup_enabled()
+            })
+        },
+        || "lightweight backup not disabled after slow backup".to_string(),
+    );
+
+    let err = br_cli.create_lightweight_backup().unwrap_err();
+    assert!(
+        err.to_string().contains("slow_backup"),
+        "unexpected error after slow backup: {:?}",
+        err
+    );
+
+    cluster.stop();
+    oss.shutdown();
 }
 
 #[test]

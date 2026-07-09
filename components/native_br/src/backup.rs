@@ -2,6 +2,7 @@
 
 use std::{
     path::Path,
+    sync::Arc,
     time::{Duration, Instant as StdInstant, SystemTime, UNIX_EPOCH},
 };
 
@@ -42,6 +43,8 @@ pub const BACKUP_TS_TTL_DEFAULT: ReadableDuration = ReadableDuration::secs(60);
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub type SharedResult<T> = std::result::Result<T, SharedError>;
+pub type StoreBackupProgressReporter =
+    Arc<dyn Fn(u64 /* store_id */, bool /* succeed */) + Send + Sync>;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum BackupType {
@@ -250,7 +253,7 @@ pub fn backup_cluster_with_ts(
     backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
-    backup_cluster_with_ts_and_pd_meta_provider(
+    backup_cluster_with_ts_and_pd_meta_provider_impl(
         config,
         backup_type,
         name,
@@ -258,6 +261,28 @@ pub fn backup_cluster_with_ts(
         backup_ts,
         last_backup_meta,
         None,
+        None,
+    )
+}
+
+pub fn backup_cluster_with_ts_and_store_progress(
+    config: BackupConfig,
+    backup_type: BackupType,
+    name: String,
+    pd_client: &dyn PdClient,
+    backup_ts: u64,
+    last_backup_meta: Option<ClusterBackupMeta>,
+    store_progress_reporter: Option<StoreBackupProgressReporter>,
+) -> Result<(String, ClusterBackupMeta)> {
+    backup_cluster_with_ts_and_pd_meta_provider_impl(
+        config,
+        backup_type,
+        name,
+        pd_client,
+        backup_ts,
+        last_backup_meta,
+        None,
+        store_progress_reporter,
     )
 }
 
@@ -269,6 +294,28 @@ pub fn backup_cluster_with_ts_and_pd_meta_provider(
     backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
     pd_meta_provider: Option<&dyn PdMetaProvider>,
+) -> Result<(String, ClusterBackupMeta)> {
+    backup_cluster_with_ts_and_pd_meta_provider_impl(
+        config,
+        backup_type,
+        name,
+        pd_client,
+        backup_ts,
+        last_backup_meta,
+        pd_meta_provider,
+        None,
+    )
+}
+
+fn backup_cluster_with_ts_and_pd_meta_provider_impl(
+    config: BackupConfig,
+    backup_type: BackupType,
+    name: String,
+    pd_client: &dyn PdClient,
+    backup_ts: u64,
+    last_backup_meta: Option<ClusterBackupMeta>,
+    pd_meta_provider: Option<&dyn PdMetaProvider>,
+    store_progress_reporter: Option<StoreBackupProgressReporter>,
 ) -> Result<(String, ClusterBackupMeta)> {
     let begin = Instant::now();
     let mut stores = get_all_stores_except_tiflash(pd_client)?;
@@ -329,6 +376,7 @@ pub fn backup_cluster_with_ts_and_pd_meta_provider(
             stores.clone(),
             config.timeout.0 / 2,
             &mut cluster_backup_meta,
+            store_progress_reporter.as_ref(),
         )) {
             Ok(tolerated_err_stores) => {
                 break tolerated_err_stores;
@@ -398,6 +446,7 @@ async fn backup_stores(
     stores: Vec<Store>,
     timeout: Duration,
     cluster_backup_meta: &mut ClusterBackupMeta,
+    store_progress_reporter: Option<&StoreBackupProgressReporter>,
 ) -> Result<Vec<Store> /* tolerated_err_stores */> {
     let mut tasks = tokio::task::JoinSet::new();
     let cluster_id = cluster_backup_meta.cluster_id;
@@ -417,6 +466,9 @@ async fn backup_stores(
     while let Some(res) = tasks.join_next().await {
         let (store, res) =
             res.map_err(|e| Error::BackupError(format!("backup stores: join task failed: {e:?}")))?;
+        if let Some(reporter) = store_progress_reporter {
+            reporter(store.id, res.is_ok());
+        }
         match res {
             Ok(store_backup_meta) => {
                 merge_store_backup_meta(cluster_backup_meta, store_backup_meta);

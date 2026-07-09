@@ -38,8 +38,9 @@ use crate::{
     last_wal_chunk_file_key,
     manifest::Manifest,
     metrics::{self, RFENGINE_DFS_WORKER_HEALTHY_GAUGE},
-    parse_delayed_to_epoch_from_snapshot_key, snapshot_store_meta_key, wal_chunk_file_key,
-    wal_chunk_file_prefix, wal_file_name,
+    parse_delayed_to_epoch_from_snapshot_key,
+    service_worker::DfsWorkerStatus,
+    snapshot_store_meta_key, wal_chunk_file_key, wal_chunk_file_prefix, wal_file_name,
     writer::EPOCH_SNAPSHOT_LEN,
 };
 
@@ -482,6 +483,9 @@ impl ObjectStorageWorker {
                     self.disable();
                     drop(callback);
                 }
+                ObjectStorageTask::GetStatus { callback } => {
+                    callback(Ok(self.status()));
+                }
                 ObjectStorageTask::Sync { epoch_id, file_off } => {
                     if !self.runtime_state.accepts_work() {
                         continue;
@@ -627,6 +631,16 @@ impl ObjectStorageWorker {
         self.skip_sync_before_epoch = 0;
         self.start_off = 0;
         self.sync_off = 0;
+    }
+
+    fn status(&self) -> DfsWorkerStatus {
+        let enabled = self.runtime_state.accepts_work();
+        DfsWorkerStatus {
+            epoch: enabled.then_some(self.epoch_id),
+            synced_off: enabled.then_some(self.sync_off),
+            healthy: Some(self.healthy.is_healthy()),
+            enabled,
+        }
     }
 
     fn try_wait_uploads(&mut self) {
@@ -1283,7 +1297,6 @@ impl ChunkHeader {
     }
 }
 
-#[derive(Debug)]
 pub(crate) enum ObjectStorageTask {
     Enable {
         required_upload: RequiredWalUpload,
@@ -1291,6 +1304,9 @@ pub(crate) enum ObjectStorageTask {
     },
     Disable {
         callback: NotifyOnDrop,
+    },
+    GetStatus {
+        callback: Box<dyn FnOnce(Result<DfsWorkerStatus>) + Send>,
     },
     Sync {
         epoch_id: u32,
@@ -1303,6 +1319,29 @@ pub(crate) enum ObjectStorageTask {
     Snapshot(Result<PreparedSnapshot>),
     Flush(NotifyOnDrop), // Trigger flush the last chunk, mainly for test.
     Close,
+}
+
+impl Debug for ObjectStorageTask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ObjectStorageTask::Enable { .. } => f.write_str("ObjectStorageTask::Enable"),
+            ObjectStorageTask::Disable { .. } => f.write_str("ObjectStorageTask::Disable"),
+            ObjectStorageTask::GetStatus { .. } => f.write_str("ObjectStorageTask::GetStatus"),
+            ObjectStorageTask::Sync { epoch_id, file_off } => f
+                .debug_struct("ObjectStorageTask::Sync")
+                .field("epoch_id", epoch_id)
+                .field("file_off", file_off)
+                .finish(),
+            ObjectStorageTask::Rotate { epoch_id, file_off } => f
+                .debug_struct("ObjectStorageTask::Rotate")
+                .field("epoch_id", epoch_id)
+                .field("file_off", file_off)
+                .finish(),
+            ObjectStorageTask::Snapshot(_) => f.write_str("ObjectStorageTask::Snapshot"),
+            ObjectStorageTask::Flush(_) => f.write_str("ObjectStorageTask::Flush"),
+            ObjectStorageTask::Close => f.write_str("ObjectStorageTask::Close"),
+        }
+    }
 }
 
 pub(crate) struct PreparedSnapshot {

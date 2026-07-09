@@ -719,6 +719,8 @@ It runs inside the worker process and handles:
 - `GET /api/v1/restore_keyspace/<id>`: query status.
 - `DELETE /api/v1/restore_keyspace/<id>`: delete task.
 - `GET /api/v1/restore_keyspace`: list all tasks.
+- `PUT /api/v1/x/task/slow_backup/<id>`: run a task that temporarily enables
+  lightweight backup when needed, takes a lightweight backup, then disables it.
 
 The actual parameters are in code and may evolve.
 The key correctness points are in the restore state machine.

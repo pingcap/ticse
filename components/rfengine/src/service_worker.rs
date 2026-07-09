@@ -66,6 +66,28 @@ pub struct WalProgress {
     pub offset: u64,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DfsWorkerStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub synced_off: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub healthy: Option<bool>,
+    pub enabled: bool,
+}
+
+impl DfsWorkerStatus {
+    pub(crate) fn unavailable(enabled: bool) -> Self {
+        Self {
+            epoch: None,
+            synced_off: None,
+            healthy: None,
+            enabled,
+        }
+    }
+}
+
 pub(crate) enum ServiceTask {
     Dump {
         epoch_id: u32,
@@ -75,6 +97,9 @@ pub(crate) enum ServiceTask {
     },
     GetProgress {
         callback: Box<dyn FnOnce(Result<WalProgress>) + Send>,
+    },
+    GetDfsWorkerStatus {
+        callback: Box<dyn FnOnce(Result<DfsWorkerStatus>) + Send>,
     },
     Rotate {
         epoch_id: u32,
@@ -103,6 +128,9 @@ impl fmt::Debug for ServiceTask {
         match self {
             ServiceTask::Dump { .. } => write!(f, "ServiceTask::Dump"),
             ServiceTask::GetProgress { .. } => write!(f, "ServiceTask::GetProgress"),
+            ServiceTask::GetDfsWorkerStatus { .. } => {
+                write!(f, "ServiceTask::GetDfsWorkerStatus")
+            }
             ServiceTask::Rotate { .. } => write!(f, "ServiceTask::Rotate"),
             ServiceTask::Write { .. } => write!(f, "ServiceTask::Write"),
             ServiceTask::Backup(_) => write!(f, "ServiceTask::Backup"),
@@ -259,6 +287,9 @@ impl ServiceWorker {
                 }
                 ServiceTask::GetProgress { callback } => {
                     self.handle_get_progress(callback);
+                }
+                ServiceTask::GetDfsWorkerStatus { callback } => {
+                    self.handle_get_dfs_worker_status(callback);
                 }
                 ServiceTask::Backup(task) => {
                     self.handle_backup(task);
@@ -421,6 +452,22 @@ impl ServiceWorker {
             Err(Error::AsyncWriterDisabled)
         };
         callback(res);
+    }
+
+    fn handle_get_dfs_worker_status(
+        &mut self,
+        callback: Box<dyn FnOnce(Result<DfsWorkerStatus>) + Send>,
+    ) {
+        let enabled = self.lightweight.load(Ordering::SeqCst);
+        let Some(dfs_worker_handle) = self.dfs_worker_handle.as_ref() else {
+            callback(Ok(DfsWorkerStatus::unavailable(enabled)));
+            return;
+        };
+        if let Err(SendError(crate::dfs_worker::ObjectStorageTask::GetStatus { callback })) =
+            dfs_worker_handle.send(crate::dfs_worker::ObjectStorageTask::GetStatus { callback })
+        {
+            callback(Err(Error::Other("dfs worker is closed".to_string())));
+        }
     }
 
     fn handle_flush(&mut self, sender: NotifyOnDrop) {

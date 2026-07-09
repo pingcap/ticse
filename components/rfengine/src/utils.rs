@@ -430,6 +430,7 @@ struct RlogCacheValue {
 }
 
 impl RlogCache {
+    #[cfg(test)]
     pub(crate) fn new(capacity: usize, size_threshold: usize) -> Self {
         Self::build(capacity, size_threshold, Arc::new(AtomicBool::new(true)))
     }
