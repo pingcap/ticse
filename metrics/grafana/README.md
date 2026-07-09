@@ -40,7 +40,11 @@ uv sync
 
 # Generate JSON
 .venv/bin/generate-dashboard -o tikv_details.json tikv_details.dashboard.py
-sha256sum tikv_details.json > tikv_details.json.sha256
+
+# Checksum (run from repo root to match the Docker-generated path prefix)
+cd ../..
+sha256sum ./metrics/grafana/tikv_details.json > metrics/grafana/tikv_details.json.sha256
+```
 
 #### Adding Dependencies
 
