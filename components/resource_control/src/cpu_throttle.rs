@@ -551,8 +551,11 @@ pub struct CpuTokenBucket {
     current_refill_rate_us: AtomicU64,
     /// Refill interval
     refill_interval: Duration,
-    /// Last refill timestamp
-    last_refill: RwLock<Instant>,
+    /// Last refill timestamp, as elapsed milliseconds since `start_instant`.
+    ///
+    /// `refill` is also called by fair read-pool admission before every pop
+    /// attempt, so keep the no-refill fast path lock-free.
+    last_refill_elapsed_ms: AtomicU64,
     /// Whether this bucket is enabled
     enabled: AtomicBool,
     /// Tokens allocated in current refill interval (for burst limiting)
@@ -580,6 +583,7 @@ impl CpuTokenBucket {
         refill_interval: Duration,
         interval_allocation_limit: u64,
     ) -> Self {
+        let start_instant = Instant::now();
         CpuTokenBucket {
             capacity_us: AtomicU64::new(capacity_us),
             available_tokens: AtomicU64::new(capacity_us),
@@ -587,13 +591,18 @@ impl CpuTokenBucket {
             base_refill_rate_us: AtomicU64::new(refill_rate_us),
             current_refill_rate_us: AtomicU64::new(refill_rate_us),
             refill_interval,
-            last_refill: RwLock::new(Instant::now()),
+            last_refill_elapsed_ms: AtomicU64::new(0),
             enabled: AtomicBool::new(true),
             allocated_in_interval: AtomicU64::new(0),
             interval_allocation_limit: AtomicU64::new(interval_allocation_limit),
             last_interval_id: AtomicU64::new(0),
-            start_instant: Instant::now(),
+            start_instant,
         }
+    }
+
+    fn elapsed_since_start_ms(&self) -> u64 {
+        let elapsed_ms = self.start_instant.elapsed().as_millis();
+        elapsed_ms.min(u128::from(u64::MAX)) as u64
     }
 
     /// Try to allocate tokens from the bucket
@@ -725,45 +734,35 @@ impl CpuTokenBucket {
             return;
         }
 
-        // Fast-path: check with a shared read lock so concurrent callers do not
-        // serialize on a write lock when no refill is needed (the common case).
-        // Use saturating_duration_since so that if another thread refills after
-        // `now` is captured (making *last > now), we get Duration::ZERO instead
-        // of a panic.
-        let now = Instant::now();
-        {
-            let last = self.last_refill.read().unwrap();
-            if (now.saturating_duration_since(*last).as_millis() as u64) < interval_ms {
+        loop {
+            let now_ms = self.elapsed_since_start_ms();
+            let last_ms = self.last_refill_elapsed_ms.load(Ordering::Acquire);
+            let elapsed_ms = now_ms.saturating_sub(last_ms);
+            if elapsed_ms < interval_ms {
                 return;
             }
-        }
 
-        // Slow-path: acquire write lock and re-check (double-checked locking).
-        // Only one thread will actually perform the refill; the rest will find
-        // elapsed_ms < interval_ms after the first writer updates the timestamp.
-        // Re-sample `now` inside the lock: since Instant is monotonic and we
-        // hold the exclusive write lock, the fresh value is guaranteed >= *last,
-        // so duration_since is panic-free here.
-        let mut last = self.last_refill.write().unwrap();
-        let now = Instant::now();
-        let elapsed_ms = now.duration_since(*last).as_millis() as u64;
-        if elapsed_ms < interval_ms {
+            if self
+                .last_refill_elapsed_ms
+                .compare_exchange(last_ms, now_ms, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+
+            let refill_rate = self.current_refill_rate_us.load(Ordering::Relaxed);
+            // Skip refill for unlimited quota (represented by u64::MAX)
+            // to avoid overflow issues in saturating_mul. The timestamp is
+            // already advanced by the CAS, matching the previous behavior.
+            if refill_rate == u64::MAX {
+                return;
+            }
+
+            let intervals = elapsed_ms / interval_ms;
+            let tokens_to_add = refill_rate.saturating_mul(intervals);
+            self.release(tokens_to_add);
             return;
         }
-
-        let refill_rate = self.current_refill_rate_us.load(Ordering::Relaxed);
-        // Skip refill for unlimited quota (represented by u64::MAX)
-        // to avoid overflow issues in saturating_mul
-        if refill_rate == u64::MAX {
-            *last = now;
-            return;
-        }
-
-        let intervals = elapsed_ms / interval_ms;
-        let tokens_to_add = refill_rate.saturating_mul(intervals);
-        self.release(tokens_to_add);
-
-        *last = now;
     }
 
     /// Get current available tokens
@@ -3651,15 +3650,13 @@ mod tests {
     #[test]
     fn test_token_bucket_refill_interval() {
         let interval = Duration::from_millis(200);
-        let bucket = CpuTokenBucket::new(20000, 5000, interval, 0);
+        let mut bucket = CpuTokenBucket::new(20000, 5000, interval, 0);
 
         assert!(bucket.try_allocate(20000));
         assert_eq!(bucket.available(), 0);
 
-        {
-            let mut last_refill = bucket.last_refill.write().unwrap();
-            *last_refill = Instant::now() - Duration::from_millis(450);
-        }
+        bucket.start_instant = Instant::now() - Duration::from_millis(450);
+        bucket.last_refill_elapsed_ms.store(0, Ordering::Release);
 
         bucket.refill();
         assert_eq!(bucket.available(), 10000);
@@ -3668,17 +3665,15 @@ mod tests {
     #[test]
     fn test_token_bucket_unlimited_quota() {
         // Test that unlimited quota (u64::MAX) doesn't cause overflow in refill
-        let bucket = CpuTokenBucket::new(u64::MAX, u64::MAX, Duration::from_millis(100), 0);
+        let mut bucket = CpuTokenBucket::new(u64::MAX, u64::MAX, Duration::from_millis(100), 0);
 
         // Allocate some tokens
         assert!(bucket.try_allocate(10000));
         let available_before = bucket.available();
 
         // Simulate elapsed time and refill
-        {
-            let mut last_refill = bucket.last_refill.write().unwrap();
-            *last_refill = Instant::now() - Duration::from_millis(250);
-        }
+        bucket.start_instant = Instant::now() - Duration::from_millis(250);
+        bucket.last_refill_elapsed_ms.store(0, Ordering::Release);
 
         // Refill should skip the refill logic for u64::MAX
         bucket.refill();
