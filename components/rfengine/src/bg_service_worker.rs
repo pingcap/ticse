@@ -107,6 +107,7 @@ impl SnapshotRlogObjectBuilder {
         key: String,
         estimated_rlog_size: usize,
         multipart_threshold: usize,
+        multipart_part_size: usize,
         multipart_concurrency: usize,
         max_object_size: usize,
     ) -> Result<Self> {
@@ -120,7 +121,7 @@ impl SnapshotRlogObjectBuilder {
                 uploader: MultiPartUploader::new(
                     Arc::clone(dfs),
                     key,
-                    SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
+                    multipart_part_size,
                     multipart_concurrency,
                 )
                 .map_err(Error::Dfs)?,
@@ -266,6 +267,7 @@ pub(crate) struct CompactWorker {
     rlog_cache: Arc<RwLock<RlogCache>>,
     rlog_compression_type: CompressionType,
     snapshot_rlog_multipart_upload_threshold: usize,
+    snapshot_rlog_multipart_upload_part_size: usize,
     snapshot_rlog_multipart_upload_concurrency: usize,
     snapshot_rlog_max_object_size: usize,
     snapshot_rlog_multipart_dfs: Option<Arc<dyn Dfs>>,
@@ -307,6 +309,7 @@ impl CompactWorker {
         rlog_cache: Arc<RwLock<RlogCache>>,
         rlog_compression_type: CompressionType,
         snapshot_rlog_multipart_upload_threshold: usize,
+        snapshot_rlog_multipart_upload_part_size: usize,
         snapshot_rlog_multipart_upload_concurrency: usize,
         snapshot_rlog_max_object_size: usize,
         snapshot_rlog_multipart_dfs: Option<Arc<dyn Dfs>>,
@@ -338,6 +341,7 @@ impl CompactWorker {
             rlog_cache,
             rlog_compression_type,
             snapshot_rlog_multipart_upload_threshold,
+            snapshot_rlog_multipart_upload_part_size,
             snapshot_rlog_multipart_upload_concurrency,
             snapshot_rlog_max_object_size,
             snapshot_rlog_multipart_dfs,
@@ -862,6 +866,7 @@ impl CompactWorker {
             object_key,
             raft_log_size,
             self.snapshot_rlog_multipart_upload_threshold,
+            self.snapshot_rlog_multipart_upload_part_size,
             self.snapshot_rlog_multipart_upload_concurrency,
             self.snapshot_rlog_max_object_size,
         )?;
@@ -1326,7 +1331,7 @@ mod tests {
     #[test]
     fn test_snapshot_rlog_object_builder_reports_oversize() {
         let mut builder =
-            SnapshotRlogObjectBuilder::new(None, "rlog".to_string(), 0, 0, 1, 3).unwrap();
+            SnapshotRlogObjectBuilder::new(None, "rlog".to_string(), 0, 0, 1, 1, 3).unwrap();
 
         builder.put_slice(b"abc").unwrap();
         let err = builder.put_slice(b"d").unwrap_err();
@@ -1358,6 +1363,7 @@ mod tests {
             Arc::new(RwLock::from(RlogCache::none())),
             CompressionType::NoCompression,
             0,
+            DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
             1,
             MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
             None,
@@ -1491,6 +1497,7 @@ mod tests {
             Arc::new(RwLock::from(RlogCache::none())),
             CompressionType::NoCompression,
             0,
+            DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
             1,
             MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
             None,
@@ -1564,6 +1571,7 @@ mod tests {
             Arc::new(RwLock::from(RlogCache::none())),
             CompressionType::NoCompression,
             1,
+            2,
             1,
             MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
             Some(snapshot_dfs),
@@ -1662,6 +1670,7 @@ mod tests {
             Arc::new(RwLock::from(RlogCache::none())),
             CompressionType::NoCompression,
             0,
+            DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
             1,
             MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
             None,
@@ -1860,6 +1869,7 @@ mod tests {
             Arc::new(RwLock::from(RlogCache::none())),
             CompressionType::NoCompression,
             0,
+            DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
             1,
             MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
             None,
@@ -1927,6 +1937,7 @@ mod tests {
             Arc::new(RwLock::from(RlogCache::none())),
             CompressionType::NoCompression,
             0,
+            DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
             1,
             MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
             None,

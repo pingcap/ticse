@@ -29,8 +29,8 @@ use tikv_util::{
 };
 
 use crate::{
-    BackupTask, CompressionType, DfsMeter, Error, MAX_SNAPSHOT_RLOG_OBJECT_SIZE, NotifyOnDrop,
-    Result, RfEngineConfig, RlogCache,
+    BackupTask, CompressionType, DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE, DfsMeter, Error,
+    MAX_SNAPSHOT_RLOG_OBJECT_SIZE, NotifyOnDrop, Result, RfEngineConfig, RlogCache,
     bg_service_worker::{CompactTask, CompactWorker, WorkerHandle, backup_callback, wal_file_name},
     dfs_worker::{Healthy, LightweightBackupConfig, ObjectStorageTask, ObjectStorageWorker},
     log_batch::RaftLogBlock,
@@ -155,6 +155,10 @@ impl ServiceWorker {
             .as_ref()
             .map(|(config, _)| config.snapshot_rlog_multipart_upload_threshold)
             .unwrap_or_default();
+        let snapshot_rlog_multipart_upload_part_size = lightweight_backup
+            .as_ref()
+            .map(|(config, _)| config.snapshot_rlog_multipart_upload_part_size)
+            .unwrap_or(DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE);
         let snapshot_rlog_multipart_upload_concurrency = lightweight_backup
             .as_ref()
             .map(|(config, _)| config.snapshot_rlog_multipart_upload_concurrency)
@@ -175,6 +179,7 @@ impl ServiceWorker {
             Arc::clone(&rlog_cache),
             rlog_compression_type,
             snapshot_rlog_multipart_upload_threshold,
+            snapshot_rlog_multipart_upload_part_size,
             snapshot_rlog_multipart_upload_concurrency,
             snapshot_rlog_max_object_size,
             snapshot_rlog_multipart_dfs,

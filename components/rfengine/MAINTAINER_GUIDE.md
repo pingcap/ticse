@@ -717,6 +717,9 @@ Rationale:
 - Multipart part upload intentionally runs in the compaction worker. If object
   storage stalls, compaction can stall too; this bounds memory growth and keeps
   the implementation simple.
+- `new_test_config` lowers the multipart threshold and part size with 50%
+  probability so random tests cover the multipart, multi-part, and concurrent
+  upload paths.
 
 ## Backup and restore flows
 
@@ -927,6 +930,16 @@ durability and retention implications.
 - The default is 4.
 - Bounds the number of snapshot rlog parts uploading concurrently, limiting
   memory used by part buffers during large snapshot backup.
+
+### `snapshot_rlog_multipart_upload_part_size`
+
+- Only used when lightweight backup and snapshot rlog multipart upload are
+  enabled.
+- The default is 64 MiB.
+- Smaller values create more parts and increase request count; larger values
+  increase per-part retry cost and memory held by each in-flight upload.
+- Test configs may lower this value together with the multipart threshold to
+  exercise multi-part and concurrent uploads on small random-test snapshots.
 
 ### `snapshot_rlog_max_object_size`
 

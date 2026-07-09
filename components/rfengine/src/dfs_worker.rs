@@ -43,7 +43,7 @@ use crate::{
     writer::EPOCH_SNAPSHOT_LEN,
 };
 
-pub(crate) const SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE: usize = 64 * 1024 * 1024;
+pub(crate) const DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE: usize = 64 * 1024 * 1024;
 
 /// DFS request statistics meter.
 /// Used to observe the uploaded bytes and request count.
@@ -162,11 +162,16 @@ impl PreparedSnapshotRlogObject {
         }
     }
 
-    fn upload(self, dfs: Arc<dyn Dfs>) -> Result<()> {
+    fn persist_to_dfs(self, dfs: Arc<dyn Dfs>) -> Result<()> {
         match self {
             PreparedSnapshotRlogObject::Inline { key, data } => {
-                dfs.put_objects(vec![(key, data)]).map_err(Error::Dfs)
+                metrics::RFENGINE_DFS_RUNNING_UPLOADS.inc();
+                let res = dfs.put_objects(vec![(key, data)]).map_err(Error::Dfs);
+                metrics::RFENGINE_DFS_RUNNING_UPLOADS.dec();
+                res
             }
+            // Multipart parts were uploaded by the compact worker. The DFS
+            // worker only completes the prepared multipart upload here.
             PreparedSnapshotRlogObject::Multipart(upload) => upload.complete().map_err(Error::Dfs),
         }
     }
@@ -177,6 +182,7 @@ pub(crate) struct LightweightBackupConfig {
     pub(crate) dir: PathBuf,
     pub(crate) wal_chunk_target_file_size: usize,
     pub(crate) snapshot_rlog_multipart_upload_threshold: usize,
+    pub(crate) snapshot_rlog_multipart_upload_part_size: usize,
     pub(crate) snapshot_rlog_multipart_upload_concurrency: usize,
     pub(crate) snapshot_rlog_max_object_size: usize,
     pub(crate) compression_type: CompressionType,
@@ -196,6 +202,7 @@ impl LightweightBackupConfig {
         dir: PathBuf,
         wal_chunk_target_file_size: usize,
         snapshot_rlog_multipart_upload_threshold: usize,
+        snapshot_rlog_multipart_upload_part_size: usize,
         snapshot_rlog_multipart_upload_concurrency: usize,
         snapshot_rlog_max_object_size: usize,
         compression_type: CompressionType,
@@ -209,6 +216,7 @@ impl LightweightBackupConfig {
             dir,
             wal_chunk_target_file_size,
             snapshot_rlog_multipart_upload_threshold,
+            snapshot_rlog_multipart_upload_part_size,
             snapshot_rlog_multipart_upload_concurrency,
             snapshot_rlog_max_object_size,
             compression_type,
@@ -946,15 +954,7 @@ impl ObjectStorageWorker {
 
                 let rlog_key = prepared_rlog_obj.key().to_owned();
                 let rlog_len = prepared_rlog_obj.len();
-                let rlog_is_multipart = prepared_rlog_obj.is_multipart();
-                let rlog_upload_res = if rlog_is_multipart {
-                    prepared_rlog_obj.upload(Arc::clone(&dfs))
-                } else {
-                    metrics::RFENGINE_DFS_RUNNING_UPLOADS.inc();
-                    let res = prepared_rlog_obj.upload(Arc::clone(&dfs));
-                    metrics::RFENGINE_DFS_RUNNING_UPLOADS.dec();
-                    res
-                };
+                let rlog_upload_res = prepared_rlog_obj.persist_to_dfs(Arc::clone(&dfs));
                 if let Err(err) = rlog_upload_res {
                     error!("{} put snapshot object failed", engine_id;
                         "key" => rlog_key,
@@ -1511,7 +1511,7 @@ mod tests {
             key: "rlog".to_string(),
             data: Bytes::from_static(b"1234"),
         }
-        .upload(dfs_for_upload)
+        .persist_to_dfs(dfs_for_upload)
         .unwrap();
 
         assert_eq!(
@@ -1533,7 +1533,7 @@ mod tests {
         uploader.upload_part(b"1234").unwrap();
         let dfs_for_upload: Arc<dyn Dfs> = dfs.clone();
         PreparedSnapshotRlogObject::Multipart(uploader.finish().unwrap())
-            .upload(dfs_for_upload)
+            .persist_to_dfs(dfs_for_upload)
             .unwrap();
 
         assert_eq!(
@@ -1607,6 +1607,7 @@ mod tests {
                 std::env::temp_dir(),
                 1024 * 1024,
                 0,
+                DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
                 1,
                 MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
                 CompressionType::Lz4Compression,
@@ -1661,6 +1662,7 @@ mod tests {
                 std::env::temp_dir(),
                 1024 * 1024,
                 0,
+                DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
                 1,
                 MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
                 CompressionType::Lz4Compression,
@@ -1761,6 +1763,7 @@ mod tests {
                 std::env::temp_dir(),
                 target_file_size,
                 0,
+                DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
                 1,
                 MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize,
                 CompressionType::Lz4Compression,
