@@ -359,6 +359,7 @@ impl AdaptiveDispatchEstimator {
         if actual_cpu_us == 0 {
             return;
         }
+        let mut log_update = None;
         let window_id = self.current_window_id();
         let key = AdaptiveDispatchEstimateKey {
             keyspace_id,
@@ -382,15 +383,7 @@ impl AdaptiveDispatchEstimator {
                 if elapsed_ms.saturating_sub(entry.last_log_ms) >= ADAPTIVE_ESTIMATE_LOG_INTERVAL_MS
                 {
                     entry.last_log_ms = elapsed_ms;
-                    info!(
-                        "[CPU throttle] Adaptive poll estimate updated";
-                        "keyspace_id" => keyspace_id,
-                        "task_type" => task_type,
-                        "window_id" => entry.window_id,
-                        "avg_cpu_us" => avg,
-                        "old_estimate_us" => old_est,
-                        "new_estimate_us" => entry.estimate_us,
-                    );
+                    log_update = Some((entry.window_id, avg, old_est, entry.estimate_us));
                 }
             }
             entry.window_id = window_id;
@@ -399,6 +392,19 @@ impl AdaptiveDispatchEstimator {
         }
         entry.sum_us = entry.sum_us.saturating_add(actual_cpu_us);
         entry.count = entry.count.saturating_add(1);
+        drop(entry);
+
+        if let Some((log_window_id, avg, old_est, new_est)) = log_update {
+            info!(
+                "[CPU throttle] Adaptive poll estimate updated";
+                "keyspace_id" => keyspace_id,
+                "task_type" => task_type,
+                "window_id" => log_window_id,
+                "avg_cpu_us" => avg,
+                "old_estimate_us" => old_est,
+                "new_estimate_us" => new_est,
+            );
+        }
     }
 }
 
@@ -2240,7 +2246,6 @@ impl CpuThrottleManager {
     /// DAG dispatch precharge happens after pop and may create debt.
     pub fn has_positive_fair_global_cpu_dispatch_tokens(&self) -> bool {
         self.global_bucket.refill();
-        update_global_bucket_metrics(&self.global_bucket);
         self.global_bucket.has_positive_available_with_debt()
     }
 
@@ -2272,7 +2277,7 @@ impl CpuThrottleManager {
             .inc();
         update_global_bucket_metrics(&self.global_bucket);
 
-        let mut config = (*self.build_handle_config()).clone();
+        let mut config = self.build_handle_config_value();
         config.enable_runtime_token_management = false;
         CpuTokenHandle {
             keyspace_id,
@@ -3232,7 +3237,7 @@ impl CpuThrottleManager {
         }
     }
 
-    fn build_handle_config(&self) -> Arc<CpuThrottleConfig> {
+    fn build_handle_config_value(&self) -> CpuThrottleConfig {
         let mut config = (*self.config).clone();
         config.enable_fair_allocation = self.fair_allocation_enabled.load(Ordering::Acquire);
         config.fair_allocation_threshold =
@@ -3242,7 +3247,11 @@ impl CpuThrottleManager {
         config.enforce_global_limit = self.enforce_global_limit_enabled.load(Ordering::Acquire);
         config.tenant_max_cpu_ratio = self.tenant_max_cpu_ratio();
         config.debug = self.debug_enabled.load(Ordering::Acquire);
-        Arc::new(config)
+        config
+    }
+
+    fn build_handle_config(&self) -> Arc<CpuThrottleConfig> {
+        Arc::new(self.build_handle_config_value())
     }
 
     /// Perform refill on all buckets
