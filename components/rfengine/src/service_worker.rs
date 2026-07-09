@@ -29,7 +29,10 @@ use tikv_util::{
 use crate::{
     BackupTask, DfsMeter, Error, NotifyOnDrop, Result, RfEngineConfig,
     bg_service_worker::{CompactTask, CompactWorker, WorkerHandle, backup_callback, wal_file_name},
-    dfs_worker::{Healthy, LightweightBackupConfig, ObjectStorageTask, ObjectStorageWorker},
+    dfs_worker::{
+        Healthy, LightweightBackupConfig, ObjectStorageRuntimeState, ObjectStorageTask,
+        ObjectStorageWorker, RequiredWalUpload,
+    },
     log_batch::RaftLogBlock,
     manifest::{Manifest, PeerFile},
     write_batch::PeerBatch,
@@ -177,10 +180,23 @@ impl ServiceWorker {
 
         let service_worker_epoch = Arc::new(AtomicU32::new(epoch_id));
         let dfs_worker_handle = if let Some((cfg, s3fs, enabled)) = lightweight_backup {
+            let runtime_state = if enabled {
+                async_wal_writer
+                    .as_ref()
+                    .map(|writer| ObjectStorageRuntimeState::Enabling {
+                        required_upload: RequiredWalUpload {
+                            epoch_id: writer.epoch_id,
+                            file_off: writer.file_off,
+                        },
+                    })
+                    .unwrap_or(ObjectStorageRuntimeState::Disabled)
+            } else {
+                ObjectStorageRuntimeState::Disabled
+            };
             let mut dfs_worker = ObjectStorageWorker::new(
                 cfg,
                 s3fs,
-                enabled,
+                runtime_state,
                 epoch_id,
                 epoch_rotate_len,
                 engine_id.clone(),
@@ -459,6 +475,13 @@ impl ServiceWorker {
     }
 
     fn handle_set_lightweight_backup(&mut self, enabled: bool, callback: NotifyOnDrop) {
+        if self.lightweight.load(Ordering::SeqCst) == enabled {
+            // Repeated same-state toggles are idempotent. In particular, forwarding a
+            // duplicate Enable would make the DFS worker restart enable recovery and
+            // discard the in-flight upload/snapshot context from the previous Enable.
+            drop(callback);
+            return;
+        }
         if enabled {
             let Some(async_writer) = self.async_wal_writer.as_ref() else {
                 warn!("skip enabling lightweight backup: async wal writer is not set");
@@ -474,8 +497,10 @@ impl ServiceWorker {
             self.lightweight.store(true, Ordering::SeqCst);
             if let Err(SendError(ObjectStorageTask::Enable { callback, .. })) = dfs_worker_handle
                 .send(ObjectStorageTask::Enable {
-                    epoch_id: async_writer.epoch_id,
-                    file_off: async_writer.file_off,
+                    required_upload: RequiredWalUpload {
+                        epoch_id: async_writer.epoch_id,
+                        file_off: async_writer.file_off,
+                    },
                     callback,
                 })
             {

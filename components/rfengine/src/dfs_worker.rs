@@ -166,6 +166,25 @@ struct BackgroundWal {
     join_handle: JoinHandle<Result<()>>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RequiredWalUpload {
+    pub(crate) epoch_id: u32,
+    pub(crate) file_off: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ObjectStorageRuntimeState {
+    Disabled,
+    Enabling { required_upload: RequiredWalUpload },
+    Enabled,
+}
+
+impl ObjectStorageRuntimeState {
+    fn accepts_work(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+}
+
 struct BackgroundSnapshot {
     delayed_to_epoch_id: u32,
     join_handle: JoinHandle<Result<()>>,
@@ -262,8 +281,7 @@ pub(crate) struct ObjectStorageWorker {
     // snapshot.
     skip_sync_before_epoch: u32,
     statistic: Arc<DfsMeter>,
-    enabled: bool,
-    pending_enable_progress: Option<(u32, u64)>,
+    runtime_state: ObjectStorageRuntimeState,
 }
 
 impl ObjectStorageWorker {
@@ -278,7 +296,7 @@ impl ObjectStorageWorker {
     pub(crate) fn new(
         config: LightweightBackupConfig,
         dfs: Arc<dyn Dfs>,
-        enabled: bool,
+        runtime_state: ObjectStorageRuntimeState,
         epoch_id: u32,
         epoch_rotate_len: usize,
         engine_id: Arc<AtomicU64>,
@@ -313,8 +331,7 @@ impl ObjectStorageWorker {
             skip_sync_before_epoch: 0,
             statistic,
             last_chunk_upload_time: Instant::now(),
-            enabled,
-            pending_enable_progress: None,
+            runtime_state,
         }
     }
 
@@ -416,14 +433,19 @@ impl ObjectStorageWorker {
     }
 
     pub(crate) fn run(&mut self) {
-        if self.enabled {
-            self.enable_at_epoch(self.epoch_id);
-        } else {
-            self.healthy.set_unhealthy();
+        match self.runtime_state {
+            ObjectStorageRuntimeState::Enabling { required_upload } => self.enable(required_upload),
+            ObjectStorageRuntimeState::Disabled => {
+                // Runtime toggling keeps the DFS worker alive even when lightweight backup
+                // starts disabled. Keep its public health unhealthy until a later Enable
+                // initializes object-storage state and uploads its required WAL position.
+                self.healthy.set_unhealthy();
+            }
+            ObjectStorageRuntimeState::Enabled => unreachable!(),
         }
         loop {
             let recv_res = self.task_rx.recv_timeout(Duration::from_millis(100));
-            if self.enabled {
+            if self.runtime_state.accepts_work() {
                 self.try_wait_uploads();
                 self.try_wait_snap_and_recover_healthy();
             }
@@ -443,11 +465,17 @@ impl ObjectStorageWorker {
             }
             match task {
                 ObjectStorageTask::Enable {
-                    epoch_id,
-                    file_off,
+                    required_upload,
                     callback,
                 } => {
-                    self.enable_at_progress(epoch_id, file_off);
+                    if self.runtime_state.accepts_work() {
+                        // A duplicate Enable must not restart object-storage recovery.
+                        // Restarting would drop the current upload/snapshot bookkeeping
+                        // while detached upload tasks may still be writing objects.
+                        drop(callback);
+                        continue;
+                    }
+                    self.enable(required_upload);
                     drop(callback);
                 }
                 ObjectStorageTask::Disable { callback } => {
@@ -455,7 +483,7 @@ impl ObjectStorageWorker {
                     drop(callback);
                 }
                 ObjectStorageTask::Sync { epoch_id, file_off } => {
-                    if !self.enabled {
+                    if !self.runtime_state.accepts_work() {
                         continue;
                     }
                     if let Err(err) = self.handle_sync(epoch_id, file_off) {
@@ -464,7 +492,7 @@ impl ObjectStorageWorker {
                     }
                 }
                 ObjectStorageTask::Rotate { epoch_id, file_off } => {
-                    if !self.enabled {
+                    if !self.runtime_state.accepts_work() {
                         continue;
                     }
                     if self.need_sync_on_rotate(epoch_id, file_off) {
@@ -484,7 +512,7 @@ impl ObjectStorageWorker {
                     self.handle_rotate(epoch_id);
                 }
                 ObjectStorageTask::Flush(notify) => {
-                    if !self.enabled {
+                    if !self.runtime_state.accepts_work() {
                         drop(notify);
                         continue;
                     }
@@ -499,13 +527,13 @@ impl ObjectStorageWorker {
                 }
                 ObjectStorageTask::Snapshot(res) => match res {
                     Ok(prepared_snap) => {
-                        if !self.enabled {
+                        if !self.runtime_state.accepts_work() {
                             continue;
                         }
                         self.handle_snapshot(prepared_snap);
                     }
                     Err(err) => {
-                        if !self.enabled {
+                        if !self.runtime_state.accepts_work() {
                             continue;
                         }
                         error!("dfs worker prepare snapshot failed, set unhealthy"; "err" => ?err);
@@ -518,28 +546,21 @@ impl ObjectStorageWorker {
         }
     }
 
-    fn enable_at_epoch(&mut self, epoch_id: u32) {
-        self.enable(epoch_id, None);
-    }
-
-    fn enable_at_progress(&mut self, epoch_id: u32, file_off: u64) {
-        self.enable(epoch_id, Some(file_off));
-    }
-
-    fn enable(&mut self, epoch_id: u32, progress: Option<u64>) {
-        self.enabled = true;
+    fn enable(&mut self, required_upload: RequiredWalUpload) {
+        self.runtime_state = ObjectStorageRuntimeState::Enabling { required_upload };
         self.healthy.set_unhealthy();
-        self.reset(epoch_id);
+        self.reset(required_upload.epoch_id);
         self.background_uploads.clear();
         self.upload_results.clear();
         self.snapshot_state = SnapshotState::Idle;
         self.persisted_snap_delayed_to_epoch = 0;
         self.skip_sync_before_epoch = 0;
-        self.pending_enable_progress = progress.map(|file_off| (epoch_id, file_off));
-        // If init fails, catch-up runs after snapshot upload succeeds.
+        // If init fails, the worker stays Enabling while snapshot recovery runs
+        // asynchronously. The Enable-time WAL boundary is checked again after
+        // that snapshot succeeds, before the worker may report healthy.
         let init_res = self
             .init()
-            .and_then(|_| self.catch_up_pending_enable_progress());
+            .and_then(|_| self.finish_enable_required_upload());
         match &init_res {
             Ok(()) => {
                 if self.need_snapshot_after_init() {
@@ -562,40 +583,40 @@ impl ObjectStorageWorker {
         }
     }
 
-    fn catch_up_pending_enable_progress(&mut self) -> Result<()> {
-        let Some((epoch_id, file_off)) = self.pending_enable_progress else {
+    fn finish_enable_required_upload(&mut self) -> Result<()> {
+        let ObjectStorageRuntimeState::Enabling { required_upload } = self.runtime_state else {
             return Ok(());
         };
-        self.catch_up_to_progress(epoch_id, file_off)?;
-        self.pending_enable_progress = None;
+        self.upload_wal_until(required_upload)?;
+        self.runtime_state = ObjectStorageRuntimeState::Enabled;
         Ok(())
     }
 
-    fn catch_up_to_progress(&mut self, epoch_id: u32, file_off: u64) -> Result<()> {
-        if (self.epoch_id, self.sync_off) < (epoch_id, file_off) {
-            self.handle_sync(epoch_id, file_off)?;
+    fn upload_wal_until(&mut self, required_upload: RequiredWalUpload) -> Result<()> {
+        if (self.epoch_id, self.sync_off) < (required_upload.epoch_id, required_upload.file_off) {
+            self.handle_sync(required_upload.epoch_id, required_upload.file_off)?;
         }
         // The current epoch may not rotate or reach the chunk target before backup.
         if !self.buf.is_empty() {
             self.next_chunk(false);
         }
-        // A failed rebuilt epoch leaves a gap before the enable-time progress.
+        // A failed rebuilt epoch leaves a gap before the required WAL upload.
         self.wait_uploads();
         if self.upload_results.iter().any(|(_, success)| !success) {
-            return Err(Error::Dfs("catch up wal upload failed".to_string()));
+            return Err(Error::Dfs("required WAL upload failed".to_string()));
         }
         Ok(())
     }
 
     fn disable(&mut self) {
-        if self.enabled {
+        if self.runtime_state.accepts_work() {
             if !self.buf.is_empty() {
                 self.next_chunk(false);
             }
             self.wait_uploads();
             self.wait_snap_and_recover_healthy();
         }
-        self.enabled = false;
+        self.runtime_state = ObjectStorageRuntimeState::Disabled;
         self.healthy.set_unhealthy();
         self.buf.clear();
         self.async_wal_file = None;
@@ -604,7 +625,6 @@ impl ObjectStorageWorker {
         self.snapshot_state = SnapshotState::Idle;
         self.persisted_snap_delayed_to_epoch = 0;
         self.skip_sync_before_epoch = 0;
-        self.pending_enable_progress = None;
         self.start_off = 0;
         self.sync_off = 0;
     }
@@ -691,9 +711,12 @@ impl ObjectStorageWorker {
                 );
                 self.persisted_snap_delayed_to_epoch = snap.delayed_to_epoch_id;
                 if !self.healthy.is_healthy() {
-                    // Snapshot recovery does not include the open enable-time WAL.
-                    if let Err(err) = self.catch_up_pending_enable_progress() {
-                        error!("dfs worker catch up pending enable progress failed"; "err" => ?err);
+                    // Snapshot recovery covers closed delayed epochs. It does not
+                    // prove that object storage contains the open WAL boundary
+                    // captured by Enable, so Enabling must finish that upload
+                    // before publishing healthy.
+                    if let Err(err) = self.finish_enable_required_upload() {
+                        error!("dfs worker upload required WAL before healthy failed"; "err" => ?err);
                         self.set_unhealthy(snap.delayed_to_epoch_id);
                         return;
                     }
@@ -1263,8 +1286,7 @@ impl ChunkHeader {
 #[derive(Debug)]
 pub(crate) enum ObjectStorageTask {
     Enable {
-        epoch_id: u32,
-        file_off: u64,
+        required_upload: RequiredWalUpload,
         callback: NotifyOnDrop,
     },
     Disable {
@@ -1428,7 +1450,7 @@ mod tests {
                 None,
             ),
             dfs,
-            true,
+            ObjectStorageRuntimeState::Disabled,
             1,
             4,
             Arc::new(AtomicU64::new(1)),
@@ -1480,7 +1502,7 @@ mod tests {
                 None,
             ),
             dfs,
-            true,
+            ObjectStorageRuntimeState::Disabled,
             1,
             4,
             Arc::new(AtomicU64::new(1)),
@@ -1578,7 +1600,7 @@ mod tests {
                 flush_interval.map(ReadableDuration),
             ),
             dfs,
-            true,
+            ObjectStorageRuntimeState::Disabled,
             1,
             4,
             Arc::new(AtomicU64::new(1)),

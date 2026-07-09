@@ -613,11 +613,13 @@ It exposes a health flag used by backup endpoints.
 Runtime toggling:
 
 - If DFS is configured, the DFS worker is created once and kept alive.
+- Repeating the current toggle state is idempotent and does not restart DFS
+  worker enable or disable handling.
 - Disabling lightweight backup makes the worker stop accepting WAL, rotate,
   flush, and snapshot work, and marks its health unhealthy.
-- Enabling lightweight backup reinitializes DFS-worker state at the current
-  async WAL progress, then catches up WAL chunks to that progress before
-  marking the worker healthy. If remote WAL history cannot be rebuilt, the
+- Enabling lightweight backup records the required WAL upload from the current
+  async WAL position. The worker is marked healthy only after object storage
+  covers that required upload. If remote WAL history cannot be rebuilt, the
   worker remains unhealthy and requests a snapshot to establish a new remote
   baseline.
 - Backup requests are accepted only while lightweight backup is enabled and
@@ -653,6 +655,15 @@ WAL chunk
 The helper `get_integral_wal_chunks` implements this greedy selection.
 
 ### DFS worker state machine
+
+Runtime enable state:
+
+- `Disabled`: ignores WAL, rotate, flush, and snapshot work.
+- `Enabling`: accepts work but still carries the Enable-time WAL boundary that
+  must be uploaded before the worker can publish healthy.
+- `Enabled`: accepts work and has no pending Enable-time WAL boundary.
+
+Snapshot state:
 
 The DFS worker is modeled as a small state machine:
 
