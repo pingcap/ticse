@@ -3,22 +3,6 @@ import sys
 
 sys.path.append(os.path.dirname(__file__))
 
-from grafanalib import formatunits as UNITS
-from grafanalib.core import (
-    GRAPH_TOOLTIP_MODE_SHARED_CROSSHAIR,
-    HIDE_VARIABLE,
-    NULL_AS_NULL,
-    SHOW,
-    Dashboard,
-    GraphThreshold,
-    Panel,
-    RowPanel,
-    SeriesOverride,
-    StatValueMappingItem,
-    StatValueMappings,
-    Templating,
-)
-
 from common import (
     DATASOURCE,
     DATASOURCE_INPUT,
@@ -51,6 +35,21 @@ from common import (
     template,
     yaxes,
     yaxis,
+)
+from grafanalib import formatunits as UNITS
+from grafanalib.core import (
+    GRAPH_TOOLTIP_MODE_SHARED_CROSSHAIR,
+    HIDE_VARIABLE,
+    NULL_AS_NULL,
+    SHOW,
+    Dashboard,
+    GraphThreshold,
+    Panel,
+    RowPanel,
+    SeriesOverride,
+    StatValueMappingItem,
+    StatValueMappings,
+    Templating,
 )
 
 #### Metrics Definition Start ####
@@ -6355,7 +6354,7 @@ def KvEngineCompaction() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Compaction Process Throughput",
+                title="Compaction Process Bytes Throughput",
                 description="Bytes processed by compaction (input KV / output compressed),"
                 " broken down by type, kind, and format",
                 yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
@@ -6370,11 +6369,40 @@ def KvEngineCompaction() -> RowPanel:
                     ),
                 ],
             ),
+            graph_panel(
+                title="Compaction Process Rows Throughput",
+                description="Rows processed by compaction (input/output),"
+                " broken down by type, kind, and format",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_compaction_process_rows_total",
+                            by_labels=["type", "kind", "format"],
+                        ),
+                        legend_format="{{type}}-{{kind}}-{{format}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
             graph_panel_histogram_quantiles(
-                title="Compaction Task Input Throughput",
+                title="Compaction Task Input Bytes Throughput",
                 description="Per-task compaction input throughput (bytes/sec), by type",
-                metric="kv_engine_compaction_task_handled_input_throughput",
+                metric="kv_engine_compaction_task_handled_bytes_throughput",
                 yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
+                by_labels=["type"],
+                hide_avg=True,
+                hide_count=True,
+            ),
+            graph_panel_histogram_quantiles(
+                title="Compaction Task Input Rows Throughput",
+                description="Per-task compaction input throughput (rows/sec), by type",
+                metric="kv_engine_compaction_task_handled_rows_throughput",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 by_labels=["type"],
                 hide_avg=True,
                 hide_count=True,
