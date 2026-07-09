@@ -4374,7 +4374,11 @@ impl crate::table::fts::FtsDedSnapVersionAllocator for LocalIdAllocator {
     }
 }
 
-async fn compact_inplace_with_columnar(
+/// In-place compaction: rewrite row SSTs, columnar tables, and FTS files
+/// to filter out data matching the operation spec (destroy range, truncate
+/// timestamp, or trim over-bound). Each file is opened, filtered entry by
+/// entry, and written back at the same level — no cross-file merging.
+async fn inplace_compact(
     ctx: &CompactionCtx,
     inplace: &InPlaceCompactionCtx,
     cs: &mut pb::ChangeSet,
@@ -4391,6 +4395,7 @@ async fn compact_inplace_with_columnar(
                         &inplace.file_ids,
                         id_allocator,
                         del_prefix,
+                        &mut columnar_stats,
                     )
                     .await?
                 } else {
@@ -4430,6 +4435,7 @@ async fn compact_inplace_with_columnar(
                         inplace.block_size,
                         &inplace.file_ids,
                         id_allocator,
+                        &mut columnar_stats,
                     )
                     .await?
                 } else {
@@ -4469,6 +4475,7 @@ async fn compact_inplace_with_columnar(
                         &inplace.file_ids,
                         id_allocator,
                         *truncate_ts,
+                        &mut columnar_stats,
                     )
                     .await?
                 } else {
@@ -4541,7 +4548,7 @@ pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
     let mut id_allocator = LocalIdAllocator::new(ctx.id_allocator.clone(), req.file_ids.clone());
     match &req.compaction_tp {
         CompactionType::InPlaceWithColumnar(inplace) => {
-            compact_inplace_with_columnar(ctx, inplace, &mut cs, &mut id_allocator).await?;
+            inplace_compact(ctx, inplace, &mut cs, &mut id_allocator).await?;
         }
         CompactionType::L0(l0_compaction) => {
             cs.set_compaction(l0_compact(ctx, l0_compaction, &mut id_allocator).await?);
@@ -4782,6 +4789,7 @@ async fn compact_destroy_range(
     files: &[(u64, u32, i32)],
     id_allocator: &mut LocalIdAllocator,
     del_prefix: &[u8],
+    stats: &mut CompactionFileStats,
 ) -> Result<pb::TableChange> {
     let req = &ctx.req;
     let dfs = &ctx.dfs;
@@ -4821,6 +4829,7 @@ async fn compact_destroy_range(
             let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
                 .unwrap()
                 .unwrap();
+            stats.input_kv_from_sst += t.kv_size();
             let mut builder = L0Builder::new(
                 new_id,
                 block_size,
@@ -4852,6 +4861,7 @@ async fn compact_destroy_range(
         } else {
             let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
+            stats.input_kv_from_sst += t.kv_size;
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -4879,6 +4889,7 @@ async fn compact_destroy_range(
             let res = builder.finish(0, &mut buf)?;
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
+        stats.output_compressed_from_sst += data.len() as u64;
         let dfs_clone = dfs.clone();
         let task = dfs.get_runtime().spawn(async move {
             dfs_clone
@@ -5068,6 +5079,7 @@ async fn compact_truncate_ts(
     files: &[(u64, u32, i32)],
     id_allocator: &mut LocalIdAllocator,
     truncate_ts: u64,
+    stats: &mut CompactionFileStats,
 ) -> Result<pb::TableChange> {
     let req = &ctx.req;
     let dfs = &ctx.dfs;
@@ -5106,6 +5118,7 @@ async fn compact_truncate_ts(
             let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
                 .unwrap()
                 .unwrap();
+            stats.input_kv_from_sst += t.kv_size();
             let mut builder = L0Builder::new(
                 new_id,
                 block_size,
@@ -5137,6 +5150,7 @@ async fn compact_truncate_ts(
         } else {
             let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
+            stats.input_kv_from_sst += t.kv_size;
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -5164,7 +5178,7 @@ async fn compact_truncate_ts(
             let res = builder.finish(0, &mut buf)?;
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
-
+        stats.output_compressed_from_sst += data.len() as u64;
         let dfs_clone = dfs.clone();
         let task = dfs.get_runtime().spawn(async move {
             dfs_clone
@@ -5335,6 +5349,7 @@ async fn compact_trim_over_bound(
     block_size: usize,
     files: &[(u64, u32, i32)],
     id_allocator: &mut LocalIdAllocator,
+    stats: &mut CompactionFileStats,
 ) -> Result<pb::TableChange> {
     let req = &ctx.req;
     let dfs = &ctx.dfs;
@@ -5375,6 +5390,7 @@ async fn compact_trim_over_bound(
             let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
                 .unwrap()
                 .unwrap();
+            stats.input_kv_from_sst += t.kv_size();
             let mut builder = L0Builder::new(
                 new_id,
                 block_size,
@@ -5404,6 +5420,7 @@ async fn compact_trim_over_bound(
         } else {
             let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::SsTable::new(file, BlockCache::None, encryption_state).unwrap();
+            stats.input_kv_from_sst += t.kv_size;
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -5429,6 +5446,7 @@ async fn compact_trim_over_bound(
             let res = builder.finish(0, &mut buf)?;
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
+        stats.output_compressed_from_sst += data.len() as u64;
         let dfs_clone = dfs.clone();
         let task = dfs.get_runtime().spawn(async move {
             dfs_clone
