@@ -207,7 +207,41 @@ write_env_var() {
     local value="$3"
 
     printf '%s=' "${name}" >>"${file}"
-    printf '%q\n' "${value}" >>"${file}"
+    encode_env_value "${value}" >>"${file}"
+    printf '\n' >>"${file}"
+}
+
+encode_env_value() {
+    local value="$1"
+    local encoded=""
+    local i
+    local char
+
+    for ((i = 0; i < ${#value}; i++)); do
+        char="${value:i:1}"
+        case "${char}" in
+        "\\")
+            encoded+="\\\\"
+            ;;
+        "'")
+            encoded+="\\'"
+            ;;
+        $'\t')
+            encoded+="\\t"
+            ;;
+        $'\n')
+            encoded+="\\n"
+            ;;
+        $'\r')
+            encoded+="\\r"
+            ;;
+        *)
+            encoded+="${char}"
+            ;;
+        esac
+    done
+
+    printf "\$'%s'" "${encoded}"
 }
 
 main() {

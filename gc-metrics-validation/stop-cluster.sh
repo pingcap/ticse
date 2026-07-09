@@ -53,34 +53,46 @@ is_allowed_env_name() {
 
 decode_env_value() {
     local encoded="$1"
+    local body
     local decoded=""
     local i
     local char
+    local escaped
 
-    if [[ "${encoded}" == "''" ]]; then
-        printf '%s' ""
-        return
-    fi
+    [[ "${encoded}" == \$\'*\' ]] || return 1
+    body="${encoded:2:${#encoded}-3}"
 
-    [[ "${encoded}" != '$'* ]] || return 1
-
-    for ((i = 0; i < ${#encoded}; i++)); do
-        char="${encoded:i:1}"
+    for ((i = 0; i < ${#body}; i++)); do
+        char="${body:i:1}"
         if [[ "${char}" == "\\" ]]; then
             ((i++))
-            ((i < ${#encoded})) || return 1
-            decoded+="${encoded:i:1}"
+            ((i < ${#body})) || return 1
+            escaped="${body:i:1}"
+            case "${escaped}" in
+            "\\")
+                decoded+="\\"
+                ;;
+            "'")
+                decoded+="'"
+                ;;
+            t)
+                decoded+=$'\t'
+                ;;
+            n)
+                decoded+=$'\n'
+                ;;
+            r)
+                decoded+=$'\r'
+                ;;
+            *)
+                return 1
+                ;;
+            esac
             continue
         fi
 
-        case "${char}" in
-        [' ;&|><`(){}$'])
-            return 1
-            ;;
-        *)
-            decoded+="${char}"
-            ;;
-        esac
+        [[ "${char}" != "'" ]] || return 1
+        decoded+="${char}"
     done
 
     printf '%s' "${decoded}"
