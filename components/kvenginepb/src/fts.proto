@@ -31,8 +31,8 @@ message FullTextIndexDef {
   oneof granularity_present {
     string granularity = 13;
   }
-  oneof case_insensitive_present {
-    bool case_insensitive = 14;
+  oneof lower_case_present {
+    bool lower_case = 14;
   }
 }
 

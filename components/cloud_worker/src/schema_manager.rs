@@ -1834,7 +1834,7 @@ fn parse_fulltext_indexes(
                     index_def.set_min_gram(metadata.min_gram);
                     index_def.set_max_gram(metadata.max_gram);
                     index_def.set_granularity(metadata.granularity.clone());
-                    index_def.set_case_insensitive(metadata.case_insensitive);
+                    index_def.set_lower_case(metadata.lower_case);
                 }
                 idxes.push(index_def);
             }
@@ -1847,7 +1847,7 @@ struct FullTextNgramMetadata {
     min_gram: u64,
     max_gram: u64,
     granularity: String,
-    case_insensitive: bool,
+    lower_case: bool,
 }
 
 fn normalize_fulltext_metadata(
@@ -1857,37 +1857,34 @@ fn normalize_fulltext_metadata(
     let min_gram = fts_info.min_gram;
     let max_gram = fts_info.max_gram;
     let granularity = fts_info.granularity.as_deref();
-    let case_insensitive = fts_info.case_insensitive;
+    let lower_case = fts_info.lower_case;
     let index_desc = format!(
         "fulltext index id={}, name={}, parser_type={}",
         idx_info.id, idx_info.idx_name.o, fts_info.parser_type
     );
 
     if fts_info.parser_type != FULLTEXT_NGRAM_PARSER_TYPE {
-        if min_gram.is_some()
-            || max_gram.is_some()
-            || granularity.is_some()
-            || case_insensitive.is_some()
+        if min_gram.is_some() || max_gram.is_some() || granularity.is_some() || lower_case.is_some()
         {
             return Err(SchemaError(format!(
-                "{index_desc} must not set ngram parameters: min_gram={min_gram:?}, max_gram={max_gram:?}, granularity={granularity:?}, case_insensitive={case_insensitive:?}"
+                "{index_desc} must not set ngram parameters: min_gram={min_gram:?}, max_gram={max_gram:?}, granularity={granularity:?}, lower_case={lower_case:?}"
             )));
         }
         return Ok(None);
     }
 
-    let (min_gram, max_gram, granularity, case_insensitive) = match (
+    let (min_gram, max_gram, granularity, lower_case) = match (
         min_gram,
         max_gram,
         granularity,
-        case_insensitive,
+        lower_case,
     ) {
-        (Some(min_gram), Some(max_gram), Some(granularity), Some(case_insensitive)) => {
-            (min_gram, max_gram, granularity, case_insensitive)
+        (Some(min_gram), Some(max_gram), Some(granularity), Some(lower_case)) => {
+            (min_gram, max_gram, granularity, lower_case)
         }
         _ => {
             return Err(SchemaError(format!(
-                "{index_desc} must set min_gram, max_gram, granularity and case_insensitive: min_gram={min_gram:?}, max_gram={max_gram:?}, granularity={granularity:?}, case_insensitive={case_insensitive:?}"
+                "{index_desc} must set min_gram, max_gram, granularity and lower_case: min_gram={min_gram:?}, max_gram={max_gram:?}, granularity={granularity:?}, lower_case={lower_case:?}"
             )));
         }
     };
@@ -1922,7 +1919,7 @@ fn normalize_fulltext_metadata(
         min_gram,
         max_gram,
         granularity,
-        case_insensitive,
+        lower_case,
     }))
 }
 
@@ -2296,14 +2293,14 @@ mod tests {
     }
 
     #[test]
-    fn test_normalize_fulltext_ngram_metadata_preserves_case_sensitive() {
+    fn test_normalize_fulltext_ngram_metadata_preserves_lower_case_false() {
         let idx_info = fulltext_index_info();
         let fts_info = FullTextIndexInfo {
             parser_type: FULLTEXT_NGRAM_PARSER_TYPE.to_string(),
             min_gram: Some(2),
             max_gram: Some(2),
             granularity: Some(FULLTEXT_NGRAM_GRANULARITY_WORD.to_string()),
-            case_insensitive: Some(false),
+            lower_case: Some(false),
         };
 
         let metadata = normalize_fulltext_metadata(&idx_info, &fts_info)
@@ -2313,7 +2310,7 @@ mod tests {
         assert_eq!(metadata.min_gram, 2);
         assert_eq!(metadata.max_gram, 2);
         assert_eq!(metadata.granularity, FULLTEXT_NGRAM_GRANULARITY_WORD);
-        assert!(!metadata.case_insensitive);
+        assert!(!metadata.lower_case);
     }
 
     #[test]

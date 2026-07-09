@@ -38,7 +38,7 @@ pub struct FullTextIndexDef {
     pub min_gram_present: ::std::option::Option<FullTextIndexDef_oneof_min_gram_present>,
     pub max_gram_present: ::std::option::Option<FullTextIndexDef_oneof_max_gram_present>,
     pub granularity_present: ::std::option::Option<FullTextIndexDef_oneof_granularity_present>,
-    pub case_insensitive_present: ::std::option::Option<FullTextIndexDef_oneof_case_insensitive_present>,
+    pub lower_case_present: ::std::option::Option<FullTextIndexDef_oneof_lower_case_present>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -90,14 +90,14 @@ impl ::protobuf::PbPrint for FullTextIndexDef_oneof_granularity_present {
 }
 
 #[derive(Clone,PartialEq)]
-pub enum FullTextIndexDef_oneof_case_insensitive_present {
-    CaseInsensitive(bool),
+pub enum FullTextIndexDef_oneof_lower_case_present {
+    LowerCase(bool),
 }
 
-impl ::protobuf::PbPrint for FullTextIndexDef_oneof_case_insensitive_present {
+impl ::protobuf::PbPrint for FullTextIndexDef_oneof_lower_case_present {
     fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         match self {
-            FullTextIndexDef_oneof_case_insensitive_present::CaseInsensitive(v) => ::protobuf::PbPrint::fmt(v, name, buf),
+            FullTextIndexDef_oneof_lower_case_present::LowerCase(v) => ::protobuf::PbPrint::fmt(v, name, buf),
         }
     }
 }
@@ -313,29 +313,29 @@ impl FullTextIndexDef {
         }
     }
 
-    // bool case_insensitive = 14;
+    // bool lower_case = 14;
 
 
-    pub fn get_case_insensitive(&self) -> bool {
-        match self.case_insensitive_present {
-            ::std::option::Option::Some(FullTextIndexDef_oneof_case_insensitive_present::CaseInsensitive(v)) => v,
+    pub fn get_lower_case(&self) -> bool {
+        match self.lower_case_present {
+            ::std::option::Option::Some(FullTextIndexDef_oneof_lower_case_present::LowerCase(v)) => v,
             _ => false,
         }
     }
-    pub fn clear_case_insensitive(&mut self) {
-        self.case_insensitive_present = ::std::option::Option::None;
+    pub fn clear_lower_case(&mut self) {
+        self.lower_case_present = ::std::option::Option::None;
     }
 
-    pub fn has_case_insensitive(&self) -> bool {
-        match self.case_insensitive_present {
-            ::std::option::Option::Some(FullTextIndexDef_oneof_case_insensitive_present::CaseInsensitive(..)) => true,
+    pub fn has_lower_case(&self) -> bool {
+        match self.lower_case_present {
+            ::std::option::Option::Some(FullTextIndexDef_oneof_lower_case_present::LowerCase(..)) => true,
             _ => false,
         }
     }
 
     // Param is passed by value, moved
-    pub fn set_case_insensitive(&mut self, v: bool) {
-        self.case_insensitive_present = ::std::option::Option::Some(FullTextIndexDef_oneof_case_insensitive_present::CaseInsensitive(v))
+    pub fn set_lower_case(&mut self, v: bool) {
+        self.lower_case_present = ::std::option::Option::Some(FullTextIndexDef_oneof_lower_case_present::LowerCase(v))
     }
 }
 
@@ -393,7 +393,7 @@ impl ::protobuf::Message for FullTextIndexDef {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
-                    self.case_insensitive_present = ::std::option::Option::Some(FullTextIndexDef_oneof_case_insensitive_present::CaseInsensitive(is.read_bool()?));
+                    self.lower_case_present = ::std::option::Option::Some(FullTextIndexDef_oneof_lower_case_present::LowerCase(is.read_bool()?));
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -443,9 +443,9 @@ impl ::protobuf::Message for FullTextIndexDef {
                 },
             };
         }
-        if let ::std::option::Option::Some(ref v) = self.case_insensitive_present {
+        if let ::std::option::Option::Some(ref v) = self.lower_case_present {
             match v {
-                &FullTextIndexDef_oneof_case_insensitive_present::CaseInsensitive(v) => {
+                &FullTextIndexDef_oneof_lower_case_present::LowerCase(v) => {
                     my_size += 2;
                 },
             };
@@ -492,9 +492,9 @@ impl ::protobuf::Message for FullTextIndexDef {
                 },
             };
         }
-        if let ::std::option::Option::Some(ref v) = self.case_insensitive_present {
+        if let ::std::option::Option::Some(ref v) = self.lower_case_present {
             match v {
-                &FullTextIndexDef_oneof_case_insensitive_present::CaseInsensitive(v) => {
+                &FullTextIndexDef_oneof_lower_case_present::LowerCase(v) => {
                     os.write_bool(14, v)?;
                 },
             };
@@ -582,9 +582,9 @@ impl ::protobuf::Message for FullTextIndexDef {
                     FullTextIndexDef::get_granularity,
                 ));
                 fields.push(::protobuf::reflect::accessor::make_singular_bool_accessor::<_>(
-                    "case_insensitive",
-                    FullTextIndexDef::has_case_insensitive,
-                    FullTextIndexDef::get_case_insensitive,
+                    "lower_case",
+                    FullTextIndexDef::has_lower_case,
+                    FullTextIndexDef::get_lower_case,
                 ));
                 ::protobuf::reflect::MessageDescriptor::new::<FullTextIndexDef>(
                     "FullTextIndexDef",
@@ -616,7 +616,7 @@ impl ::protobuf::Clear for FullTextIndexDef {
         self.min_gram_present = ::std::option::Option::None;
         self.max_gram_present = ::std::option::Option::None;
         self.granularity_present = ::std::option::Option::None;
-        self.case_insensitive_present = ::std::option::Option::None;
+        self.lower_case_present = ::std::option::Option::None;
         self.unknown_fields.clear();
     }
 }
@@ -634,7 +634,7 @@ impl ::protobuf::PbPrint for FullTextIndexDef {
         ::protobuf::PbPrint::fmt(&self.min_gram_present, "min_gram_present", buf);
         ::protobuf::PbPrint::fmt(&self.max_gram_present, "max_gram_present", buf);
         ::protobuf::PbPrint::fmt(&self.granularity_present, "granularity_present", buf);
-        ::protobuf::PbPrint::fmt(&self.case_insensitive_present, "case_insensitive_present", buf);
+        ::protobuf::PbPrint::fmt(&self.lower_case_present, "lower_case_present", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -653,7 +653,7 @@ impl ::std::fmt::Debug for FullTextIndexDef {
         ::protobuf::PbPrint::fmt(&self.min_gram_present, "min_gram_present", &mut s);
         ::protobuf::PbPrint::fmt(&self.max_gram_present, "max_gram_present", &mut s);
         ::protobuf::PbPrint::fmt(&self.granularity_present, "granularity_present", &mut s);
-        ::protobuf::PbPrint::fmt(&self.case_insensitive_present, "case_insensitive_present", &mut s);
+        ::protobuf::PbPrint::fmt(&self.lower_case_present, "lower_case_present", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -4324,62 +4324,62 @@ impl ::protobuf::reflect::ProtobufValue for FtsFieldLayout {
 }
 
 static file_descriptor_proto_data: &'static [u8] = b"\
-    \n\tfts.proto\x12\x08enginepb\"\xb8\x02\n\x10FullTextIndexDef\x12\x12\n\
+    \n\tfts.proto\x12\x08enginepb\"\xac\x02\n\x10FullTextIndexDef\x12\x12\n\
     \x08index_id\x18\x01\x20\x01(\x03B\0\x12\x10\n\x06col_id\x18\x02\x20\x01\
     (\x03B\0\x12\x11\n\x07col_ids\x18\x03\x20\x03(\x03B\0\x12\x14\n\nindex_n\
     ame\x18\x04\x20\x01(\tB\0\x12\x15\n\x0bparser_type\x18\n\x20\x01(\tB\0\
     \x12\x14\n\x08min_gram\x18\x0b\x20\x01(\x04H\0B\0\x12\x14\n\x08max_gram\
     \x18\x0c\x20\x01(\x04H\x01B\0\x12\x17\n\x0bgranularity\x18\r\x20\x01(\tH\
-    \x02B\0\x12\x1c\n\x10case_insensitive\x18\x0e\x20\x01(\x08H\x03B\0B\x12\
-    \n\x10min_gram_presentB\x12\n\x10max_gram_presentB\x15\n\x13granularity_\
-    presentB\x1a\n\x18case_insensitive_present:\0\"W\n\x14PackedFileIndexBlo\
-    ck\x12\x1f\n\x15data_block_start_keys\x18\x01\x20\x03(\x0cB\0\x12\x1c\n\
-    \x12data_block_offsets\x18\x02\x20\x03(\rB\0:\0\"\x93\x03\n\x13PackedFil\
-    ePropBlock\x12\x19\n\x0fsmallest_lp_key\x18\x01\x20\x01(\x0cB\0\x12\x18\
-    \n\x0elargest_lp_key\x18\x02\x20\x01(\x0cB\0\x12\x13\n\ttotal_lps\x18\
-    \x03\x20\x01(\rB\0\x12\x1b\n\x11total_index_bytes\x18\x04\x20\x01(\rB\0\
-    \x12\x1a\n\x10total_keys_bytes\x18\x05\x20\x01(\rB\0\x12\x16\n\x0csmalle\
-    st_key\x18\x06\x20\x01(\x0cB\0\x12\x15\n\x0bbiggest_key\x18\x07\x20\x01(\
-    \x0cB\0\x12\x13\n\ttable_ids\x18\x08\x20\x03(\x03B\0\x12\x12\n\x08pk_tot\
-    al\x18\t\x20\x01(\x04B\0\x12\x18\n\x0epk_live_unique\x18\n\x20\x01(\x04B\
-    \0\x126\n\x14smallest_table_index\x18\x0b\x20\x01(\x0b2\x16.enginepb.Tab\
-    leIndexIdB\0\x125\n\x13largest_table_index\x18\x0c\x20\x01(\x0b2\x16.eng\
-    inepb.TableIndexIdB\0\x12\x16\n\x0csnap_version\x18\r\x20\x01(\x04B\0:\0\
-    \"\x9e\x01\n\x11PackedFileLpProps\x12\x0e\n\x04n_pk\x18\x01\x20\x01(\rB\
-    \0\x12\x17\n\ris_int_handle\x18\x02\x20\x01(\x08B\0\x12\x12\n\x08table_i\
-    d\x18\x03\x20\x01(\x03B\0\x12\x12\n\x08index_id\x18\x04\x20\x01(\x03B\0\
-    \x126\n\x0etantivy_layout\x18\x05\x20\x01(\x0b2\x1c.enginepb.TantivyInde\
-    xLayoutB\0:\0\"8\n\x0cTableIndexId\x12\x12\n\x08table_id\x18\x01\x20\x01\
-    (\x03B\0\x12\x12\n\x08index_id\x18\x02\x20\x01(\x03B\0:\0\"\x84\x01\n\
-    \x13FtsTrackedIndexMeta\x12\x12\n\x08table_id\x18\x01\x20\x01(\x03B\0\
-    \x12\x12\n\x08index_id\x18\x02\x20\x01(\x03B\0\x12\x11\n\x07col_ids\x18\
-    \x03\x20\x03(\x03B\0\x120\n\x0cfield_layout\x18\x04\x20\x01(\x0e2\x18.en\
-    ginepb.FtsFieldLayoutB\0:\0\"0\n\nOffsetSize\x12\x10\n\x06offset\x18\x01\
-    \x20\x01(\x04B\0\x12\x0e\n\x04size\x18\x02\x20\x01(\x04B\0:\0\"\xcd\x02\
-    \n\x12TantivyIndexLayout\x12$\n\x04meta\x18\x01\x20\x01(\x0b2\x14.engine\
-    pb.OffsetSizeB\0\x12'\n\x07managed\x18\x02\x20\x01(\x0b2\x14.enginepb.Of\
-    fsetSizeB\0\x12$\n\x04term\x18\x03\x20\x01(\x0b2\x14.enginepb.OffsetSize\
-    B\0\x12#\n\x03idx\x18\x04\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12#\
-    \n\x03pos\x18\x05\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12%\n\x05sto\
-    re\x18\x06\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12$\n\x04fast\x18\
-    \x07\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12)\n\tfieldnorm\x18\x08\
-    \x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0:\0\"\xa8\x01\n\rDedFileIBlock\
-    \x12\x1a\n\x10hblock_start_key\x18\x01\x20\x03(\x0cB\0\x12\x18\n\x0ehblo\
-    ck_offsets\x18\x02\x20\x03(\x04B\0\x12\x1c\n\x12hblock_start_docid\x18\
-    \x03\x20\x03(\rB\0\x12#\n\x19hblock_handle_rank_stride\x18\x04\x20\x01(\
-    \rB\0\x12\x1c\n\x12hblock_handle_rank\x18\x05\x20\x03(\rB\0:\0\"\xca\x02\
-    \n\x10DedFilePropBlock\x12\x10\n\x06lp_key\x18\x01\x20\x01(\x0cB\0\x12\
+    \x02B\0\x12\x16\n\nlower_case\x18\x0e\x20\x01(\x08H\x03B\0B\x12\n\x10min\
+    _gram_presentB\x12\n\x10max_gram_presentB\x15\n\x13granularity_presentB\
+    \x14\n\x12lower_case_present:\0\"W\n\x14PackedFileIndexBlock\x12\x1f\n\
+    \x15data_block_start_keys\x18\x01\x20\x03(\x0cB\0\x12\x1c\n\x12data_bloc\
+    k_offsets\x18\x02\x20\x03(\rB\0:\0\"\x93\x03\n\x13PackedFilePropBlock\
+    \x12\x19\n\x0fsmallest_lp_key\x18\x01\x20\x01(\x0cB\0\x12\x18\n\x0elarge\
+    st_lp_key\x18\x02\x20\x01(\x0cB\0\x12\x13\n\ttotal_lps\x18\x03\x20\x01(\
+    \rB\0\x12\x1b\n\x11total_index_bytes\x18\x04\x20\x01(\rB\0\x12\x1a\n\x10\
+    total_keys_bytes\x18\x05\x20\x01(\rB\0\x12\x16\n\x0csmallest_key\x18\x06\
+    \x20\x01(\x0cB\0\x12\x15\n\x0bbiggest_key\x18\x07\x20\x01(\x0cB\0\x12\
+    \x13\n\ttable_ids\x18\x08\x20\x03(\x03B\0\x12\x12\n\x08pk_total\x18\t\
+    \x20\x01(\x04B\0\x12\x18\n\x0epk_live_unique\x18\n\x20\x01(\x04B\0\x126\
+    \n\x14smallest_table_index\x18\x0b\x20\x01(\x0b2\x16.enginepb.TableIndex\
+    IdB\0\x125\n\x13largest_table_index\x18\x0c\x20\x01(\x0b2\x16.enginepb.T\
+    ableIndexIdB\0\x12\x16\n\x0csnap_version\x18\r\x20\x01(\x04B\0:\0\"\x9e\
+    \x01\n\x11PackedFileLpProps\x12\x0e\n\x04n_pk\x18\x01\x20\x01(\rB\0\x12\
     \x17\n\ris_int_handle\x18\x02\x20\x01(\x08B\0\x12\x12\n\x08table_id\x18\
-    \x03\x20\x01(\x03B\0\x12\x12\n\x08index_id\x18\x04\x20\x01(\x03B\0\x12\
-    \x16\n\x0csnap_version\x18\x05\x20\x01(\x04B\0\x12\x12\n\x08pk_total\x18\
-    \n\x20\x01(\x04B\0\x12\x18\n\x0epk_live_unique\x18\x0b\x20\x01(\x04B\0\
-    \x12\x16\n\x0csmallest_key\x18\x14\x20\x01(\x0cB\0\x12\x15\n\x0bbiggest_\
-    key\x18\x15\x20\x01(\x0cB\0\x126\n\x0etantivy_layout\x18\x1e\x20\x01(\
-    \x0b2\x1c.enginepb.TantivyIndexLayoutB\0\x12\x19\n\x0fidx_sub_offsets\
-    \x18\x1f\x20\x03(\x04B\0\x12\x19\n\x0fpos_sub_offsets\x18\x20\x20\x03(\
-    \x04B\0:\0*z\n\x0eFtsFieldLayout\x12\x20\n\x1cFTS_FIELD_LAYOUT_UNSPECIFI\
-    ED\x10\0\x12\x20\n\x1cFTS_FIELD_LAYOUT_LEGACY_BODY\x10\x01\x12\"\n\x1eFT\
-    S_FIELD_LAYOUT_COL_ID_STRING\x10\x02\x1a\0B\0b\x06proto3\
+    \x03\x20\x01(\x03B\0\x12\x12\n\x08index_id\x18\x04\x20\x01(\x03B\0\x126\
+    \n\x0etantivy_layout\x18\x05\x20\x01(\x0b2\x1c.enginepb.TantivyIndexLayo\
+    utB\0:\0\"8\n\x0cTableIndexId\x12\x12\n\x08table_id\x18\x01\x20\x01(\x03\
+    B\0\x12\x12\n\x08index_id\x18\x02\x20\x01(\x03B\0:\0\"\x84\x01\n\x13FtsT\
+    rackedIndexMeta\x12\x12\n\x08table_id\x18\x01\x20\x01(\x03B\0\x12\x12\n\
+    \x08index_id\x18\x02\x20\x01(\x03B\0\x12\x11\n\x07col_ids\x18\x03\x20\
+    \x03(\x03B\0\x120\n\x0cfield_layout\x18\x04\x20\x01(\x0e2\x18.enginepb.F\
+    tsFieldLayoutB\0:\0\"0\n\nOffsetSize\x12\x10\n\x06offset\x18\x01\x20\x01\
+    (\x04B\0\x12\x0e\n\x04size\x18\x02\x20\x01(\x04B\0:\0\"\xcd\x02\n\x12Tan\
+    tivyIndexLayout\x12$\n\x04meta\x18\x01\x20\x01(\x0b2\x14.enginepb.Offset\
+    SizeB\0\x12'\n\x07managed\x18\x02\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\
+    \0\x12$\n\x04term\x18\x03\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12#\
+    \n\x03idx\x18\x04\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12#\n\x03pos\
+    \x18\x05\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12%\n\x05store\x18\
+    \x06\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12$\n\x04fast\x18\x07\x20\
+    \x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12)\n\tfieldnorm\x18\x08\x20\x01(\
+    \x0b2\x14.enginepb.OffsetSizeB\0:\0\"\xa8\x01\n\rDedFileIBlock\x12\x1a\n\
+    \x10hblock_start_key\x18\x01\x20\x03(\x0cB\0\x12\x18\n\x0ehblock_offsets\
+    \x18\x02\x20\x03(\x04B\0\x12\x1c\n\x12hblock_start_docid\x18\x03\x20\x03\
+    (\rB\0\x12#\n\x19hblock_handle_rank_stride\x18\x04\x20\x01(\rB\0\x12\x1c\
+    \n\x12hblock_handle_rank\x18\x05\x20\x03(\rB\0:\0\"\xca\x02\n\x10DedFile\
+    PropBlock\x12\x10\n\x06lp_key\x18\x01\x20\x01(\x0cB\0\x12\x17\n\ris_int_\
+    handle\x18\x02\x20\x01(\x08B\0\x12\x12\n\x08table_id\x18\x03\x20\x01(\
+    \x03B\0\x12\x12\n\x08index_id\x18\x04\x20\x01(\x03B\0\x12\x16\n\x0csnap_\
+    version\x18\x05\x20\x01(\x04B\0\x12\x12\n\x08pk_total\x18\n\x20\x01(\x04\
+    B\0\x12\x18\n\x0epk_live_unique\x18\x0b\x20\x01(\x04B\0\x12\x16\n\x0csma\
+    llest_key\x18\x14\x20\x01(\x0cB\0\x12\x15\n\x0bbiggest_key\x18\x15\x20\
+    \x01(\x0cB\0\x126\n\x0etantivy_layout\x18\x1e\x20\x01(\x0b2\x1c.enginepb\
+    .TantivyIndexLayoutB\0\x12\x19\n\x0fidx_sub_offsets\x18\x1f\x20\x03(\x04\
+    B\0\x12\x19\n\x0fpos_sub_offsets\x18\x20\x20\x03(\x04B\0:\0*z\n\x0eFtsFi\
+    eldLayout\x12\x20\n\x1cFTS_FIELD_LAYOUT_UNSPECIFIED\x10\0\x12\x20\n\x1cF\
+    TS_FIELD_LAYOUT_LEGACY_BODY\x10\x01\x12\"\n\x1eFTS_FIELD_LAYOUT_COL_ID_S\
+    TRING\x10\x02\x1a\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

@@ -189,7 +189,7 @@ pub struct FullTextIndexInfo {
     pub min_gram: Option<u64>,
     pub max_gram: Option<u64>,
     pub granularity: Option<String>,
-    pub case_insensitive: Option<bool>,
+    pub lower_case: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
