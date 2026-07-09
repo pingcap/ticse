@@ -43,14 +43,11 @@ die() {
 }
 
 print_failure_artifacts() {
-    local logs_dir
-
-    logs_dir="${DATA_DIR:-\${DATA_DIR}}/logs"
-    cat >&2 <<EOF
+    cat >&2 <<'EOF'
 Validation failed. Inspect:
   gc-metrics-validation/output/metrics.txt
   gc-metrics-validation/output/report.json
-  ${logs_dir}
+  ${DATA_DIR}/logs
 EOF
 }
 
@@ -127,7 +124,10 @@ pd_gcctl() {
 
 run_verifier() {
     local threshold_bytes="$1"
-    local expected_large_gc_safe_point="$2"
+    local small_keyspace_id="$2"
+    local large_keyspace_id="$3"
+    local expected_small_gc_safe_point="$4"
+    local expected_large_gc_safe_point="$5"
     local allow_unknown_args=()
 
     if [[ "${ALLOW_UNKNOWN_KEYSPACE_LABEL}" == "1" ]]; then
@@ -142,12 +142,19 @@ run_verifier() {
         --small-keyspace keyspace1 \
         --large-keyspace keyspace2 \
         --expected-large-gc-safe-point "${expected_large_gc_safe_point}" \
+        --small-keyspace-id "${small_keyspace_id}" \
+        --large-keyspace-id "${large_keyspace_id}" \
+        --expected-small-gc-safe-point "${expected_small_gc_safe_point}" \
+        --data-dir "${DATA_DIR}" \
         "${allow_unknown_args[@]}"
 }
 
 poll_metrics_until_verified() {
     local threshold_bytes="$1"
-    local expected_large_gc_safe_point="$2"
+    local small_keyspace_id="$2"
+    local large_keyspace_id="$3"
+    local expected_small_gc_safe_point="$4"
+    local expected_large_gc_safe_point="$5"
     local deadline
     local verify_status
 
@@ -157,7 +164,12 @@ poll_metrics_until_verified() {
         "${SCRAPE_SCRIPT}" "${TIKV_METRICS_URL}" "${OUTPUT_DIR}/metrics.txt"
 
         set +e
-        run_verifier "${threshold_bytes}" "${expected_large_gc_safe_point}"
+        run_verifier \
+            "${threshold_bytes}" \
+            "${small_keyspace_id}" \
+            "${large_keyspace_id}" \
+            "${expected_small_gc_safe_point}" \
+            "${expected_large_gc_safe_point}"
         verify_status=$?
         set -e
 
@@ -179,6 +191,7 @@ main() {
     local keyspace2_id
     local advance_keyspace1_json
     local advance_keyspace2_json
+    local expected_small_gc_safe_point
     local expected_large_gc_safe_point
 
     require_non_negative_integer "SMALL_BYTES" "${SMALL_BYTES}"
@@ -237,6 +250,7 @@ main() {
     echo "Advancing PD GC safe points..."
     advance_keyspace1_json="$(pd_gcctl --pd "${PD_ADDR}" advance --keyspace-id "${keyspace1_id}" --safe-point auto)"
     echo "${advance_keyspace1_json}" >"${OUTPUT_DIR}/advance-keyspace1.json"
+    expected_small_gc_safe_point="$(json_number_field new_gc_safe_point <<<"${advance_keyspace1_json}")"
     advance_keyspace2_json="$(pd_gcctl --pd "${PD_ADDR}" advance --keyspace-id "${keyspace2_id}" --safe-point auto)"
     echo "${advance_keyspace2_json}" >"${OUTPUT_DIR}/advance-keyspace2.json"
     expected_large_gc_safe_point="$(json_number_field new_gc_safe_point <<<"${advance_keyspace2_json}")"
@@ -244,7 +258,12 @@ main() {
     pd_gcctl --pd "${PD_ADDR}" states >"${OUTPUT_DIR}/pd-gc-states.json"
 
     echo "Polling metrics for up to 60s..."
-    poll_metrics_until_verified "${threshold_bytes}" "${expected_large_gc_safe_point}"
+    poll_metrics_until_verified \
+        "${threshold_bytes}" \
+        "${keyspace1_id}" \
+        "${keyspace2_id}" \
+        "${expected_small_gc_safe_point}" \
+        "${expected_large_gc_safe_point}"
 
     echo "Validation passed. Report: ${OUTPUT_DIR}/report.json"
 }

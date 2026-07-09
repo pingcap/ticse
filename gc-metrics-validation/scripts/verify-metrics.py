@@ -92,6 +92,16 @@ def load_pd_states(path):
         return json.load(file)
 
 
+def pd_states_by_keyspace_id(pd_states):
+    states_by_id = {}
+    for state in pd_states.get("states", []):
+        keyspace_id = state.get("keyspace_id")
+        if keyspace_id is None:
+            continue
+        states_by_id[int(keyspace_id)] = state
+    return states_by_id
+
+
 def metric_values(samples, name, keyspace_name=None):
     values = []
     for sample in samples:
@@ -140,6 +150,57 @@ def add_check(checks, name, passed, details):
             "details": details,
         }
     )
+
+
+def add_pd_state_strict_checks(checks, pd_states, args):
+    states_by_id = pd_states_by_keyspace_id(pd_states)
+    expected = {
+        args.small_keyspace: {
+            "keyspace_id": args.small_keyspace_id,
+            "gc_safe_point": int(args.expected_small_gc_safe_point),
+        },
+        args.large_keyspace: {
+            "keyspace_id": args.large_keyspace_id,
+            "gc_safe_point": int(args.expected_large_gc_safe_point),
+        },
+    }
+
+    for keyspace_name, expectation in expected.items():
+        state = states_by_id.get(expectation["keyspace_id"])
+        gc_safe_point = state.get("gc_safe_point") if state is not None else None
+        gc_safe_point_matches = gc_safe_point is not None and int(gc_safe_point) == expectation["gc_safe_point"]
+        gc_safe_point_nonzero = gc_safe_point is not None and int(gc_safe_point) != 0
+        add_check(
+            checks,
+            f"pd_gc_state_present_for_{keyspace_name}",
+            state is not None,
+            {
+                "keyspace": keyspace_name,
+                "keyspace_id": expectation["keyspace_id"],
+                "observed_keyspace_ids": sorted(states_by_id),
+            },
+        )
+        add_check(
+            checks,
+            f"pd_gc_safe_point_nonzero_for_{keyspace_name}",
+            state is not None and gc_safe_point_nonzero,
+            {
+                "keyspace": keyspace_name,
+                "keyspace_id": expectation["keyspace_id"],
+                "observed_gc_safe_point": gc_safe_point,
+            },
+        )
+        add_check(
+            checks,
+            f"pd_gc_safe_point_matches_expected_for_{keyspace_name}",
+            state is not None and gc_safe_point_matches,
+            {
+                "keyspace": keyspace_name,
+                "keyspace_id": expectation["keyspace_id"],
+                "expected_gc_safe_point": expectation["gc_safe_point"],
+                "observed_gc_safe_point": gc_safe_point,
+            },
+        )
 
 
 def verify(args):
@@ -235,8 +296,16 @@ def verify(args):
         },
     )
 
+    if args.small_keyspace_id is not None or args.large_keyspace_id is not None or args.expected_small_gc_safe_point is not None:
+        if args.small_keyspace_id is None or args.large_keyspace_id is None or args.expected_small_gc_safe_point is None:
+            raise ValueError(
+                "--small-keyspace-id, --large-keyspace-id, and --expected-small-gc-safe-point must be set together"
+            )
+        add_pd_state_strict_checks(checks, pd_states, args)
+
     observed_large_gc_safe_point = large_gc_values[0] if large_gc_values else None
     report = {
+        "data_dir": args.data_dir,
         "threshold_bytes": decimal_to_json(threshold),
         "keyspaces": {
             "small": {
@@ -287,6 +356,10 @@ def parse_args():
     parser.add_argument("--large-keyspace", required=True)
     parser.add_argument("--expected-large-gc-safe-point", required=True)
     parser.add_argument("--allow-unknown-keyspace-label", action="store_true")
+    parser.add_argument("--small-keyspace-id", type=int)
+    parser.add_argument("--large-keyspace-id", type=int)
+    parser.add_argument("--expected-small-gc-safe-point")
+    parser.add_argument("--data-dir")
     return parser.parse_args()
 
 

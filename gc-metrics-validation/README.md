@@ -14,6 +14,10 @@ GC safe point，抓取 TiKV `/metrics`，并生成验证报告。
 legacy 指标 `tikv_gcworker_autogc_safe_point` 仍存在，并检查新指标没有使用
 `<unknown_...>` keyspace label。
 
+默认流程也会校验 PD GC states。它检查 `keyspace1` 和 `keyspace2` 的 state
+都存在、`gc_safe_point` 非零，并且等于本轮 `pd-gcctl advance` 返回的
+`new_gc_safe_point`。
+
 默认流程不启动 Prometheus 或 Grafana，也不覆盖 dashboard 页面渲染。
 
 ## 依赖
@@ -98,7 +102,8 @@ KEEP_CLUSTER=1 ./gc-metrics-validation/run-validation.sh
 - `cluster.env`：集群端口、metrics URL、data dir，以及进程信息。
 - `metrics.txt`：最后一次从 TiKV `/metrics` 抓取的 Prometheus 文本。
 - `pd-gc-states.json`：`pd-gcctl states` 返回的 PD GC states。
-- `report.json`：`verify-metrics.py` 生成的结构化验证报告。
+- `report.json`：`verify-metrics.py` 生成的结构化验证报告，顶层包含
+  `data_dir` 字段。
 - `mysql-keyspace1.log` 和 `mysql-keyspace2.log`：负载写入日志。
 
 集群进程日志写入 `${DATA_DIR}/logs/`。`DATA_DIR` 会记录在
