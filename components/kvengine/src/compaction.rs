@@ -4808,7 +4808,6 @@ async fn compact_destroy_range(
     let dfs = &ctx.dfs;
     let compression_lvl = ctx.compression_lvl;
     let checksum_type = ctx.checksum_type;
-    let mut output_rows: u64 = 0;
     assert!(!del_prefix.is_empty() && !files.is_empty());
     assert!(files.len() <= req.file_ids.len());
 
@@ -4831,6 +4830,7 @@ async fn compact_destroy_range(
     let del_prefixes = DeletePrefixes::unmarshal(del_prefix, req.keyspace_id());
     let mut tasks = Vec::with_capacity(req.file_ids.len());
     for &(id, level, cf) in files.iter() {
+        let mut output_rows: u64 = 0;
         let new_id = id_allocator.alloc_id().await?;
         let mut delete = pb::TableDelete::new();
         delete.set_id(id);
@@ -5105,7 +5105,6 @@ async fn compact_truncate_ts(
     let dfs = &ctx.dfs;
     let compression_lvl = ctx.compression_lvl;
     let checksum_type = ctx.checksum_type;
-    let mut output_rows: u64 = 0;
     assert!(!files.is_empty());
 
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
@@ -5126,6 +5125,7 @@ async fn compact_truncate_ts(
     let mut creates = vec![];
     let mut tasks = Vec::with_capacity(req.file_ids.len());
     for &(id, level, cf) in files.iter() {
+        let mut output_rows: u64 = 0;
         let new_id = id_allocator.alloc_id().await?;
         let file = table_files.remove(&id).unwrap();
         let mut delete = pb::TableDelete::new();
@@ -5382,7 +5382,6 @@ async fn compact_trim_over_bound(
     let dfs = &ctx.dfs;
     let compression_lvl = ctx.compression_lvl;
     let checksum_tp = ctx.checksum_type;
-    let mut output_rows: u64 = 0;
     assert!(!files.is_empty());
     assert!(files.len() <= req.file_ids.len());
 
@@ -5404,6 +5403,7 @@ async fn compact_trim_over_bound(
     let mut creates = vec![];
     let mut tasks = Vec::with_capacity(req.file_ids.len());
     for &(id, level, cf) in files.iter() {
+        let mut output_rows: u64 = 0;
         let new_id = id_allocator.alloc_id().await?;
         let file = table_files.remove(&id).unwrap();
 
@@ -6313,6 +6313,11 @@ async fn l0_compact(
         .await?;
         let mut l1_tbls = files_to_tables(l1_files, ctx.encryption_key.clone());
         l1_tbls.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
+        // Track input from L1 tables that participate in the merge.
+        for t in &l1_tbls {
+            stats.input_kv_from_sst += t.kv_size;
+            stats.input_rows_from_sst += t.entries as u64;
+        }
         let mut iters: Vec<Box<dyn table::Iterator>> = vec![];
         for l0_tbl in &l0_tbls {
             if let Some(tbl) = l0_tbl.get_cf(cf) {
