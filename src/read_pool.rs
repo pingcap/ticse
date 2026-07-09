@@ -171,7 +171,7 @@ impl FairGlobalCpuAdmissionController {
 }
 
 impl FairQueueAdmissionController for FairGlobalCpuAdmissionController {
-    fn precheck(&self, _keyspace_id: u32) -> FairQueueAdmissionResult {
+    fn precheck(&self) -> FairQueueAdmissionResult {
         if self.manager.has_positive_fair_global_cpu_dispatch_tokens() {
             return FairQueueAdmissionResult::Ready;
         }
@@ -1878,7 +1878,7 @@ mod tests {
         let controller = Arc::new(FairGlobalCpuAdmissionController::new(manager.clone()));
 
         assert!(matches!(
-            controller.precheck(KEYSPACE_ID),
+            controller.precheck(),
             FairQueueAdmissionResult::Ready
         ));
         let _guard = manager.allocate_fair_global_cpu_dispatch(
@@ -1889,7 +1889,7 @@ mod tests {
         assert_eq!(manager.global_available(), 0);
 
         assert!(matches!(
-            controller.precheck(KEYSPACE_ID),
+            controller.precheck(),
             FairQueueAdmissionResult::Pending { .. }
         ));
     }

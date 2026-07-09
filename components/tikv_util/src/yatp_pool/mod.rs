@@ -36,10 +36,7 @@ use yatp::{
 };
 
 use crate::{
-    fairness::{
-        FairPopPrecheckResult, FairPopResult, FairnessRecorder, GroupInnerQueue,
-        MultiGroupFairQueue,
-    },
+    fairness::{FairnessRecorder, GroupInnerQueue, MultiGroupFairQueue},
     thread_group::GroupProperties,
     time::{Duration, Instant},
 };
@@ -263,7 +260,7 @@ pub enum FairQueueAdmissionResult {
 }
 
 pub trait FairQueueAdmissionController: Send + Sync + 'static {
-    fn precheck(&self, keyspace_id: u32) -> FairQueueAdmissionResult;
+    fn precheck(&self) -> FairQueueAdmissionResult;
 
     fn admit(&self, keyspace_id: u32, task_type: u8, deadline: StdInstant) -> FairAdmitOutcome;
 }
@@ -1132,20 +1129,6 @@ impl YatpKeyspaceFairQueue {
         }
     }
 
-    fn precheck_keyspace(&self, keyspace_id: u32) -> FairPopPrecheckResult<()> {
-        let Some(controller) = self.admission_controller.as_ref() else {
-            return FairPopPrecheckResult::Ready(());
-        };
-        match controller.precheck(keyspace_id) {
-            FairQueueAdmissionResult::Ready | FairQueueAdmissionResult::Bypassed => {
-                FairPopPrecheckResult::Ready(())
-            }
-            FairQueueAdmissionResult::Pending { retry_at } => {
-                FairPopPrecheckResult::Pending { retry_at }
-            }
-        }
-    }
-
     fn admit_popped_task(&self, task_cell: &mut TaskCell) {
         clear_stale_fair_cpu_permit();
         let Some(controller) = self.admission_controller.as_ref() else {
@@ -1173,14 +1156,13 @@ impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
     }
 
     fn pop(&self) -> PopResult<TaskCell> {
-        match self
-            .inner
-            .pop_with_precheck(|keyspace_id| self.precheck_keyspace(keyspace_id))
-        {
-            FairPopResult::Ready {
-                task,
-                reservation: (),
-            } => {
+        if let Some(controller) = self.admission_controller.as_ref() {
+            if let FairQueueAdmissionResult::Pending { retry_at } = controller.precheck() {
+                return PopResult::Pending { retry_at };
+            }
+        }
+        match self.inner.pop() {
+            Some(task) => {
                 let mut task_cell = task.into_task_cell();
                 self.admit_popped_task(&mut task_cell);
                 let schedule_time = task_cell
@@ -1193,8 +1175,7 @@ impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
                     from_local: false,
                 })
             }
-            FairPopResult::Pending { retry_at } => PopResult::Pending { retry_at },
-            FairPopResult::Empty => PopResult::Empty,
+            None => PopResult::Empty,
         }
     }
 
@@ -1400,7 +1381,7 @@ mod tests {
     #[derive(Default)]
     struct TestAdmissionController {
         pending: AtomicBool,
-        prechecks: Mutex<Vec<u32>>,
+        prechecks: AtomicUsize,
         admits: Mutex<Vec<(u32, u8)>>,
     }
 
@@ -1413,8 +1394,8 @@ mod tests {
             self.pending.store(pending, Ordering::SeqCst);
         }
 
-        fn prechecks(&self) -> Vec<u32> {
-            self.prechecks.lock().unwrap().clone()
+        fn precheck_count(&self) -> usize {
+            self.prechecks.load(Ordering::SeqCst)
         }
 
         fn admits(&self) -> Vec<(u32, u8)> {
@@ -1423,8 +1404,8 @@ mod tests {
     }
 
     impl FairQueueAdmissionController for TestAdmissionController {
-        fn precheck(&self, keyspace_id: u32) -> FairQueueAdmissionResult {
-            self.prechecks.lock().unwrap().push(keyspace_id);
+        fn precheck(&self) -> FairQueueAdmissionResult {
+            self.prechecks.fetch_add(1, Ordering::SeqCst);
             if self.pending.load(Ordering::SeqCst) {
                 return FairQueueAdmissionResult::Pending {
                     retry_at: std::time::Instant::now() + Duration::from_secs(1),
@@ -1984,11 +1965,12 @@ mod tests {
             PopResult::Ready(_) => panic!("pending admission should not pop a task"),
             PopResult::Empty => panic!("queue should still have a pending task"),
         }
-        assert_eq!(controller.prechecks(), vec![42]);
+        assert_eq!(controller.precheck_count(), 1);
         assert!(controller.admits().is_empty());
 
         controller.set_pending(false);
         assert_eq!(pop_task_id(&queue), 1);
+        assert_eq!(controller.precheck_count(), 2);
     }
 
     #[test]
@@ -1999,7 +1981,7 @@ mod tests {
         queue.push(new_test_task_with_fair_cpu_admission(1, 42, 7));
 
         assert_eq!(pop_task_id(&queue), 1);
-        assert_eq!(controller.prechecks(), vec![42]);
+        assert_eq!(controller.precheck_count(), 1);
         assert_eq!(controller.admits(), vec![(42, 7)]);
     }
 
@@ -2011,7 +1993,7 @@ mod tests {
         queue.push(new_test_task(1, Some(42)));
 
         assert_eq!(pop_task_id(&queue), 1);
-        assert_eq!(controller.prechecks(), vec![42]);
+        assert_eq!(controller.precheck_count(), 1);
         assert!(controller.admits().is_empty());
     }
 
