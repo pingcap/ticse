@@ -7,17 +7,21 @@ mod tokio_pool;
 
 use std::{
     array,
+    cell::RefCell,
     collections::HashMap,
     mem::size_of,
     sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    time::Instant as StdInstant,
 };
 
+use cpu_time::ThreadTime;
 use crossbeam::queue::SegQueue;
 use fail::fail_point;
 pub use future_pool::{Full, FuturePool};
+use lazy_static::lazy_static;
 use parking_lot::{Mutex, RwLock};
 use prometheus::{Counter, Histogram, IntGauge, local::LocalHistogram};
 use rand::prelude::*;
@@ -43,15 +47,30 @@ use crate::{
 
 pub(crate) const TICK_INTERVAL: Duration = Duration::from_secs(1);
 const TASK_METADATA_KEYSPACE_ID_LEN: usize = size_of::<u32>();
+const TASK_METADATA_FLAG_FAIR_CPU_GATED: u8 = 0b0000_0001;
 const TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN: usize =
-    size_of::<u32>() + size_of::<u64>() + size_of::<u8>();
+    size_of::<u32>() + size_of::<u8>() + size_of::<u8>() + size_of::<u64>();
 const DEFAULT_TASK_KEYSPACE_ID: u32 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TaskMetadata {
     keyspace_id: u32,
-    admission_id: Option<u64>,
     fair_cpu_task_type: Option<u8>,
+    fair_cpu_deadline: Option<StdInstant>,
+}
+
+lazy_static! {
+    static ref PROCESS_EPOCH: StdInstant = StdInstant::now();
+}
+
+fn encode_deadline(deadline: StdInstant) -> u64 {
+    deadline
+        .saturating_duration_since(*PROCESS_EPOCH)
+        .as_nanos() as u64
+}
+
+fn decode_deadline(deadline_ns: u64) -> StdInstant {
+    *PROCESS_EPOCH + Duration::from_nanos(deadline_ns)
 }
 
 pub fn set_task_keyspace_id(extras: &mut Extras, keyspace_id: u32) {
@@ -61,13 +80,14 @@ pub fn set_task_keyspace_id(extras: &mut Extras, keyspace_id: u32) {
 pub fn set_task_keyspace_id_with_fair_cpu_admission(
     extras: &mut Extras,
     keyspace_id: u32,
-    admission_id: u64,
     task_type: u8,
+    deadline: StdInstant,
 ) {
     let mut metadata = Vec::with_capacity(TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN);
     metadata.extend_from_slice(&keyspace_id.to_be_bytes());
-    metadata.extend_from_slice(&admission_id.to_be_bytes());
+    metadata.push(TASK_METADATA_FLAG_FAIR_CPU_GATED);
     metadata.push(task_type);
+    metadata.extend_from_slice(&encode_deadline(deadline).to_be_bytes());
     extras.set_metadata(metadata);
 }
 
@@ -79,29 +99,130 @@ fn task_metadata_from_metadata(metadata: &[u8]) -> TaskMetadata {
     } else {
         DEFAULT_TASK_KEYSPACE_ID
     };
-    let admission_id = if metadata.len() == TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN {
-        Some(u64::from_be_bytes([
-            metadata[4],
-            metadata[5],
-            metadata[6],
-            metadata[7],
-            metadata[8],
-            metadata[9],
-            metadata[10],
-            metadata[11],
-        ]))
+    let flags = if metadata.len() == TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN {
+        metadata[4]
     } else {
-        None
+        0
     };
-    let fair_cpu_task_type = if metadata.len() == TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN {
-        Some(metadata[12])
-    } else {
-        None
-    };
+    let is_fair_cpu_gated = flags & TASK_METADATA_FLAG_FAIR_CPU_GATED != 0;
+    let fair_cpu_task_type =
+        if metadata.len() == TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN && is_fair_cpu_gated {
+            Some(metadata[5])
+        } else {
+            None
+        };
+    let fair_cpu_deadline =
+        if metadata.len() == TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN && is_fair_cpu_gated {
+            Some(decode_deadline(u64::from_be_bytes([
+                metadata[6],
+                metadata[7],
+                metadata[8],
+                metadata[9],
+                metadata[10],
+                metadata[11],
+                metadata[12],
+                metadata[13],
+            ])))
+        } else {
+            None
+        };
     TaskMetadata {
         keyspace_id,
-        admission_id,
         fair_cpu_task_type,
+        fair_cpu_deadline,
+    }
+}
+
+pub enum FairCpuBudgetAction {
+    Continue,
+    YieldToScheduler,
+}
+
+pub trait FairCpuPermit: Send + 'static {
+    /// Settle this dispatch with its actual CPU consumption.
+    fn settle(self: Box<Self>, actual_cpu_us: u64);
+
+    /// Returns this dispatch's estimated CPU once for request-level metric
+    /// aggregation.
+    fn take_recordable_estimated_cpu_us(&mut self) -> Option<u64> {
+        None
+    }
+
+    /// Check the current dispatch budget synchronously. This must not allocate
+    /// or wait; scarcity is handled by the queue precheck on the next dispatch.
+    fn on_batch(&mut self, cpu_delta_us: u64) -> FairCpuBudgetAction;
+}
+
+pub enum FairAdmitOutcome {
+    Bypassed,
+    Admitted(Box<dyn FairCpuPermit>),
+}
+
+thread_local! {
+    static FAIR_CPU_PERMIT: RefCell<Option<Box<dyn FairCpuPermit>>> = const { RefCell::new(None) };
+}
+
+pub fn install_fair_cpu_permit(permit: Box<dyn FairCpuPermit>) {
+    FAIR_CPU_PERMIT.with(|slot| {
+        let old = slot.borrow_mut().replace(permit);
+        debug_assert!(
+            old.is_none(),
+            "stale fair CPU permit should be swept before install"
+        );
+        drop(old);
+    });
+}
+
+pub fn take_fair_cpu_permit() -> Option<Box<dyn FairCpuPermit>> {
+    FAIR_CPU_PERMIT.with(|slot| slot.borrow_mut().take())
+}
+
+pub fn has_fair_cpu_permit() -> bool {
+    FAIR_CPU_PERMIT.with(|slot| slot.borrow().is_some())
+}
+
+pub fn with_fair_cpu_permit_mut<R>(f: impl FnOnce(&mut dyn FairCpuPermit) -> R) -> Option<R> {
+    FAIR_CPU_PERMIT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        slot.as_deref_mut().map(f)
+    })
+}
+
+struct FairCpuGuard {
+    cpu_timer: ThreadTime,
+}
+
+impl FairCpuGuard {
+    fn new() -> Self {
+        Self {
+            cpu_timer: ThreadTime::now(),
+        }
+    }
+}
+
+impl Drop for FairCpuGuard {
+    fn drop(&mut self) {
+        if let Some(permit) = take_fair_cpu_permit() {
+            permit.settle(self.cpu_timer.elapsed().as_micros() as u64);
+        }
+    }
+}
+
+fn maybe_fair_cpu_guard() -> Option<FairCpuGuard> {
+    has_fair_cpu_permit().then(FairCpuGuard::new)
+}
+
+fn clear_stale_fair_cpu_permit() {
+    if let Some(permit) = take_fair_cpu_permit() {
+        permit.settle(0);
+    }
+}
+
+fn fair_cpu_metadata(task_cell: &mut TaskCell) -> Option<(u8, StdInstant)> {
+    let metadata = task_metadata(task_cell);
+    match (metadata.fair_cpu_task_type, metadata.fair_cpu_deadline) {
+        (Some(task_type), Some(deadline)) => Some((task_type, deadline)),
+        _ => None,
     }
 }
 
@@ -145,7 +266,7 @@ pub enum FairQueueAdmissionResult {
 pub trait FairQueueAdmissionController: Send + Sync + 'static {
     fn precheck(&self, keyspace_id: u32) -> FairQueueAdmissionResult;
 
-    fn admit(&self, keyspace_id: u32, admission_id: u64, task_type: u8);
+    fn admit(&self, keyspace_id: u32, task_type: u8, deadline: StdInstant) -> FairAdmitOutcome;
 }
 
 #[derive(Clone)]
@@ -238,6 +359,7 @@ impl<T: PoolTicker> Runner for YatpPoolRunner<T> {
             self.schedule_wait_duration
                 .observe(schedule_time.elapsed().as_secs_f64());
         }
+        let _fair_cpu_guard = maybe_fair_cpu_guard();
         let finished = self.inner.handle(local, task_cell);
         if self.ticker.try_tick() {
             self.schedule_wait_duration.flush();
@@ -1026,14 +1148,17 @@ impl YatpKeyspaceFairQueue {
     }
 
     fn admit_popped_task(&self, task_cell: &mut TaskCell) {
+        clear_stale_fair_cpu_permit();
         let Some(controller) = self.admission_controller.as_ref() else {
             return;
         };
         let metadata = task_metadata(task_cell);
-        if let (Some(admission_id), Some(task_type)) =
-            (metadata.admission_id, metadata.fair_cpu_task_type)
-        {
-            controller.admit(metadata.keyspace_id, admission_id, task_type);
+        let Some((task_type, deadline)) = fair_cpu_metadata(task_cell) else {
+            return;
+        };
+        match controller.admit(metadata.keyspace_id, task_type, deadline) {
+            FairAdmitOutcome::Admitted(permit) => install_fair_cpu_permit(permit),
+            FairAdmitOutcome::Bypassed => {}
         }
     }
 }
@@ -1156,15 +1281,14 @@ mod tests {
     fn new_test_task_with_fair_cpu_admission(
         task_id: u64,
         keyspace_id: u32,
-        admission_id: u64,
         task_type: u8,
     ) -> TaskCell {
         let mut extras = Extras::new_multilevel(task_id, None);
         set_task_keyspace_id_with_fair_cpu_admission(
             &mut extras,
             keyspace_id,
-            admission_id,
             task_type,
+            StdInstant::now() + Duration::from_secs(5),
         );
         TaskCell::new(std::future::pending(), extras)
     }
@@ -1278,7 +1402,7 @@ mod tests {
     struct TestAdmissionController {
         pending: AtomicBool,
         prechecks: Mutex<Vec<u32>>,
-        admits: Mutex<Vec<(u32, u64, u8)>>,
+        admits: Mutex<Vec<(u32, u8)>>,
     }
 
     impl TestAdmissionController {
@@ -1294,7 +1418,7 @@ mod tests {
             self.prechecks.lock().unwrap().clone()
         }
 
-        fn admits(&self) -> Vec<(u32, u64, u8)> {
+        fn admits(&self) -> Vec<(u32, u8)> {
             self.admits.lock().unwrap().clone()
         }
     }
@@ -1311,11 +1435,14 @@ mod tests {
             FairQueueAdmissionResult::Ready
         }
 
-        fn admit(&self, keyspace_id: u32, admission_id: u64, task_type: u8) {
-            self.admits
-                .lock()
-                .unwrap()
-                .push((keyspace_id, admission_id, task_type));
+        fn admit(
+            &self,
+            keyspace_id: u32,
+            task_type: u8,
+            _deadline: StdInstant,
+        ) -> FairAdmitOutcome {
+            self.admits.lock().unwrap().push((keyspace_id, task_type));
+            FairAdmitOutcome::Bypassed
         }
     }
 
@@ -1416,17 +1543,14 @@ mod tests {
         assert_eq!(extras.metadata(), 42u32.to_be_bytes());
         assert_eq!(task_keyspace_id_from_metadata(extras.metadata()), 42);
 
-        set_task_keyspace_id_with_fair_cpu_admission(&mut extras, 44, 100, 7);
+        let deadline = StdInstant::now() + Duration::from_secs(5);
+        set_task_keyspace_id_with_fair_cpu_admission(&mut extras, 44, 7, deadline);
 
         assert_eq!(task_keyspace_id_from_metadata(extras.metadata()), 44);
-        assert_eq!(
-            task_metadata_from_metadata(extras.metadata()),
-            TaskMetadata {
-                keyspace_id: 44,
-                admission_id: Some(100),
-                fair_cpu_task_type: Some(7),
-            }
-        );
+        let metadata = task_metadata_from_metadata(extras.metadata());
+        assert_eq!(metadata.keyspace_id, 44);
+        assert_eq!(metadata.fair_cpu_task_type, Some(7));
+        assert_eq!(metadata.fair_cpu_deadline, Some(deadline));
     }
 
     #[test]
@@ -1873,11 +1997,11 @@ mod tests {
         let controller = Arc::new(TestAdmissionController::new());
         let queue = YatpKeyspaceFairQueue::new(None, Some(controller.clone()));
 
-        queue.push(new_test_task_with_fair_cpu_admission(1, 42, 99, 7));
+        queue.push(new_test_task_with_fair_cpu_admission(1, 42, 7));
 
         assert_eq!(pop_task_id(&queue), 1);
         assert_eq!(controller.prechecks(), vec![42]);
-        assert_eq!(controller.admits(), vec![(42, 99, 7)]);
+        assert_eq!(controller.admits(), vec![(42, 7)]);
     }
 
     #[test]

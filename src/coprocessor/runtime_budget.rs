@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use resource_control::{CpuTokenHandle, ThrottleError};
 use tidb_query_common::{Result, error::StorageError};
 use tidb_query_executors::interface::CoprRuntimeBudget;
+use tikv_util::yatp_pool::{self, FairCpuBudgetAction};
 
 use crate::coprocessor::Error;
 
@@ -26,6 +27,9 @@ impl CpuTokenRuntimeBudget {
         }
     }
 }
+
+/// DAG batch-level CPU budget backed by the current YATP dispatch fair permit.
+pub struct FairDispatchRuntimeBudget;
 
 #[async_trait]
 impl CoprRuntimeBudget for CpuTokenRuntimeBudget {
@@ -91,6 +95,18 @@ impl CoprRuntimeBudget for CpuTokenRuntimeBudget {
                 }
             }
         }
+    }
+}
+
+#[async_trait]
+impl CoprRuntimeBudget for FairDispatchRuntimeBudget {
+    async fn on_batch(&self, cpu_delta_us: u64) -> Result<()> {
+        let action = yatp_pool::with_fair_cpu_permit_mut(|permit| permit.on_batch(cpu_delta_us))
+            .unwrap_or(FairCpuBudgetAction::Continue);
+        if matches!(action, FairCpuBudgetAction::YieldToScheduler) {
+            yatp::task::future::reschedule().await;
+        }
+        Ok(())
     }
 }
 

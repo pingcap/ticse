@@ -632,7 +632,7 @@ impl CpuTokenBucket {
     ///
     /// This is intentionally separate from [`CpuTokenBucket::try_allocate`].
     /// Existing CPU throttle paths keep their hard-fail semantics, while the
-    /// fair read-pool poll-level path can precharge work after a positive
+    /// fair read-pool dispatch path can precharge work after a positive
     /// availability check and reconcile the actual CPU cost later.
     pub fn allocate_with_debt(&self, tokens: u64) {
         if tokens == 0 || !self.enabled.load(Ordering::Relaxed) {
@@ -1680,7 +1680,8 @@ pub struct CpuThrottleManager {
     keyspace_burst_enabled: DashMap<u32, bool>,
     /// Adaptive estimator for per-keyspace estimated CPU time per request
     adaptive_estimator: Option<Arc<AdaptiveEstimator>>,
-    /// Adaptive estimator for fair read-pool poll-level global CPU precharge.
+    /// Adaptive estimator for fair read-pool dispatch-level global CPU
+    /// precharge.
     fair_poll_adaptive_estimator: Option<Arc<AdaptivePollEstimator>>,
     /// Last time "Global CPU exhausted" warning was logged
     last_global_exhausted_log: Arc<RwLock<Instant>>,
@@ -2242,15 +2243,16 @@ impl CpuThrottleManager {
         self.global_bucket.has_positive_available_with_debt()
     }
 
-    /// Allocate a fair read-pool poll-level global CPU token.
+    /// Allocate a fair read-pool dispatch-level global CPU token.
     ///
-    /// TODO(#5480): intermediate fair-gate state. This poll-level path replaces
-    /// the legacy DAG admission while keyspace fairness is enabled: tenant
-    /// caps, keyspace buckets, PD service-limit quotas, low-priority DAG
-    /// sub-bucket, burst fair allocation, keyspace fair-share logic, and
-    /// request-level adaptive estimation are not consulted here.
-    /// Keyspace-level throttle will be folded into the fair read pool in a
-    /// follow-up; until then, fair DAG admission is global-bucket-only.
+    /// TODO(#5480): intermediate fair-gate state. This dispatch-level path
+    /// replaces the legacy DAG admission while keyspace fairness is
+    /// enabled: tenant caps, keyspace buckets, PD service-limit quotas,
+    /// low-priority DAG sub-bucket, burst fair allocation, keyspace
+    /// fair-share logic, and request-level adaptive estimation are not
+    /// consulted here. Keyspace-level throttle will be folded into the fair
+    /// read pool in a follow-up; until then, fair DAG admission is
+    /// global-bucket-only.
     ///
     /// It may overdraw the global bucket and create debt; the caller must
     /// reconcile the returned handle with actual poll CPU.
@@ -2296,7 +2298,7 @@ impl CpuThrottleManager {
         }
     }
 
-    /// Reconcile a fair poll-level token with actual CPU consumption.
+    /// Reconcile a fair dispatch-level token with actual CPU consumption.
     pub fn reconcile_fair_global_cpu_poll(
         &self,
         token: &CpuTokenHandle,
@@ -3551,7 +3553,7 @@ impl CpuThrottleManager {
         self.estimated_cpu_per_request_us(keyspace_id, true)
     }
 
-    /// Get the estimated CPU time for a fair read-pool poll-level global
+    /// Get the estimated CPU time for a fair read-pool dispatch-level global
     /// allocation.
     pub fn get_estimated_fair_global_cpu_per_poll_us(
         &self,
