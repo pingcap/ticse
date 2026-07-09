@@ -125,23 +125,47 @@ impl WitnessStorage for InMemoryWitnessStorage {
 /// Each region's witness state is stored at key
 /// `/cse/witness/{region_id}/state`. CAS uses etcd transactions
 /// comparing `mod_revision` to prevent lost updates.
+///
+/// The etcd client is `Clone`-able (all internal state is `Arc`-based).
+/// Each operation clones the client, allowing concurrent requests for
+/// different regions without blocking each other. A semaphore limits
+/// the maximum number of in-flight etcd requests to avoid overwhelming
+/// the etcd cluster during a burst.
 pub struct EtcdWitnessStorage {
-    client: Mutex<etcd_client::Client>,
+    client: etcd_client::Client,
     rt: tokio::runtime::Runtime,
+    concurrency_limiter: Arc<tokio::sync::Semaphore>,
 }
+
+/// Maximum number of concurrent in-flight etcd requests for witness
+/// storage operations. During a store/AZ failure, every affected region
+/// may generate ~2–3 etcd operations (load + CAS), so this bound
+/// provides back-pressure without serialising unrelated regions.
+const WITNESS_ETCD_MAX_CONCURRENCY: usize = 128;
 
 impl EtcdWitnessStorage {
     /// Creates a new etcd witness storage from an existing client.
     pub fn new(client: etcd_client::Client, rt: tokio::runtime::Runtime) -> Self {
         Self {
-            client: Mutex::new(client),
+            client,
             rt,
+            concurrency_limiter: Arc::new(tokio::sync::Semaphore::new(
+                WITNESS_ETCD_MAX_CONCURRENCY,
+            )),
         }
     }
 
     /// Builds the etcd key for a region's witness state.
     fn key(region_id: u64) -> String {
         format!("/cse/witness/{}/state", region_id)
+    }
+
+    /// Acquires a concurrency permit, blocking the calling thread until one
+    /// is available. Must be called before any etcd operation.
+    fn acquire_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        self.rt
+            .block_on(self.concurrency_limiter.clone().acquire_owned())
+            .map_err(|e| Error::Other(Box::new(e)))
     }
 }
 
@@ -188,7 +212,8 @@ pub fn create_etcd_witness_storage(
 impl WitnessStorage for EtcdWitnessStorage {
     fn load(&self, region_id: u64) -> Result<Option<(WitnessHardState, StorageVersion)>> {
         let key = Self::key(region_id);
-        let mut client = self.client.lock().unwrap();
+        let _permit = self.acquire_permit()?;
+        let mut client = self.client.clone();
         let resp = self
             .rt
             .block_on(client.get(key.clone(), None))
@@ -220,7 +245,8 @@ impl WitnessStorage for EtcdWitnessStorage {
             )])
             .and_then(vec![etcd_client::TxnOp::put(key, value, None)])
             .or_else(vec![]);
-        let mut client = self.client.lock().unwrap();
+        let _permit = self.acquire_permit()?;
+        let mut client = self.client.clone();
         let resp = self
             .rt
             .block_on(client.txn(txn))
@@ -235,7 +261,8 @@ impl WitnessStorage for EtcdWitnessStorage {
             ))))
         });
         let key = Self::key(region_id);
-        let mut client = self.client.lock().unwrap();
+        let _permit = self.acquire_permit()?;
+        let mut client = self.client.clone();
         self.rt
             .block_on(client.delete(key, None))
             .map_err(|e| Error::Other(Box::new(e)))?;
