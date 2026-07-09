@@ -122,6 +122,17 @@ pd_gcctl() {
     (cd "${SCRIPT_DIR}" && go run ./cmd/pd-gcctl "$@")
 }
 
+clear_stale_artifacts() {
+    rm -f \
+        "${OUTPUT_DIR}/metrics.txt" \
+        "${OUTPUT_DIR}/report.json" \
+        "${OUTPUT_DIR}/pd-gc-states.json" \
+        "${OUTPUT_DIR}/advance-keyspace1.json" \
+        "${OUTPUT_DIR}/advance-keyspace2.json" \
+        "${OUTPUT_DIR}/mysql-keyspace1.log" \
+        "${OUTPUT_DIR}/mysql-keyspace2.log"
+}
+
 run_verifier() {
     local threshold_bytes="$1"
     local small_keyspace_id="$2"
@@ -156,12 +167,24 @@ poll_metrics_until_verified() {
     local expected_small_gc_safe_point="$4"
     local expected_large_gc_safe_point="$5"
     local deadline
+    local scrape_status
     local verify_status
+    local last_status
 
     deadline=$((SECONDS + 60))
-    verify_status=1
+    last_status=1
     while ((SECONDS <= deadline)); do
+        set +e
         "${SCRAPE_SCRIPT}" "${TIKV_METRICS_URL}" "${OUTPUT_DIR}/metrics.txt"
+        scrape_status=$?
+        set -e
+
+        if [[ "${scrape_status}" -ne 0 ]]; then
+            echo "Warning: failed to scrape TiKV metrics; retrying until timeout." >&2
+            last_status="${scrape_status}"
+            sleep 2
+            continue
+        fi
 
         set +e
         run_verifier \
@@ -177,10 +200,12 @@ poll_metrics_until_verified() {
             return 0
         fi
 
+        echo "Warning: metrics verification is not ready yet; retrying until timeout." >&2
+        last_status="${verify_status}"
         sleep 2
     done
 
-    return "${verify_status}"
+    return "${last_status}"
 }
 
 main() {
@@ -210,6 +235,7 @@ main() {
     fi
 
     mkdir -p "${OUTPUT_DIR}"
+    clear_stale_artifacts
     trap cleanup_on_exit EXIT INT TERM
 
     echo "Starting GC metrics validation cluster..."

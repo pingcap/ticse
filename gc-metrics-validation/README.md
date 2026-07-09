@@ -37,7 +37,12 @@ legacy 指标 `tikv_gcworker_autogc_safe_point` 仍存在，并检查新指标�
 - TiKV：当前 worktree 的 `target/release/tikv-server`，不存在时使用
   `bin/tikv-server`
 
-你可以通过环境变量指定 binary 路径：
+启动脚本会校验 binary 类型。TiDB 和 PD 的 `-V` 输出必须包含
+`Kernel Type: Next Generation`，TiKV 的 `-V` 输出必须表明它是 Cloud
+Storage Engine build。
+
+你可以通过环境变量指定 binary 路径，但指定后的 binary 仍必须满足上述类型
+校验：
 
 ```bash
 TIDB_BIN=/path/to/tidb-server \
