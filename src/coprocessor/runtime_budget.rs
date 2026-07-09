@@ -104,7 +104,7 @@ impl CoprRuntimeBudget for FairDispatchRuntimeBudget {
         let action = yatp_pool::with_fair_cpu_permit_mut(|permit| permit.on_batch(cpu_delta_us))
             .unwrap_or(FairCpuBudgetAction::Continue);
         if matches!(action, FairCpuBudgetAction::YieldToScheduler) {
-            yatp::task::future::reschedule().await;
+            yatp::task::future::yield_to_scheduler().await;
         }
         Ok(())
     }

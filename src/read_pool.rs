@@ -846,6 +846,9 @@ pub fn build_yatp_read_pool_with_read_limiter<E: Engine, R: FlowStatsReporter>(
             destroy_tls_engine::<E>();
         });
 
+    // TODO(#5480): this controller is captured when the read pool is built. If
+    // CPU throttle is enabled dynamically after boot, the fair global CPU gate
+    // requires a read-pool restart/rebuild before it becomes active.
     let fair_global_cpu_admission_controller = if config.keyspace_fairness.enabled {
         read_limiter
             .and_then(|limiter| limiter.get_cpu_throttle_manager())
