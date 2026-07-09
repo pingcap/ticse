@@ -89,15 +89,15 @@ impl BenchPool {
             .keyspace_metrics(keyspace_metrics.clone())
             .after_start(move || register_thread_cpu.register_current_thread());
 
-        let (pool, fairness_recorder) = if config.fairness {
-            let (pool, recorder) = builder.build_keyspace_fair_pool();
-            (pool, Some(recorder))
+        let (pool, keyspace_fair_queue) = if config.fairness {
+            let (pool, keyspace_fair_queue) = builder.build_keyspace_fair_pool();
+            (pool, Some(keyspace_fair_queue))
         } else {
             (builder.build_multi_level_pool(), None)
         };
         let read_pool = ReadPool::Yatp {
             pool,
-            fairness_recorder,
+            keyspace_fair_queue,
             fairness_use_wall_time: Arc::new(AtomicBool::new(true)),
             fairness_slice_precharge_us: Arc::new(AtomicU64::new(0)),
             keyspace_metrics,
