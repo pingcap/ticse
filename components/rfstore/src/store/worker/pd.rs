@@ -347,6 +347,19 @@ fn update_keyspace_gc_safe_point_metrics(
     *last_reported_keyspace_labels = desired_keyspace_labels;
 }
 
+fn clear_keyspace_gc_safe_point_metrics(
+    last_reported_gc_safe_point_keyspace_labels: &Mutex<HashSet<String>>,
+) {
+    let keyspace_gc_safe_points_metric =
+        &raftstore::store::metrics::KEYSPACE_GC_SAFE_POINTS_GAUGE_VEC;
+    let mut last_reported_keyspace_labels = last_reported_gc_safe_point_keyspace_labels
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for keyspace_label in last_reported_keyspace_labels.drain() {
+        let _ = keyspace_gc_safe_points_metric.remove_label_values(&[keyspace_label.as_str()]);
+    }
+}
+
 fn upsert_region_storage_size_metric_cache(
     region_storage_size_metrics: &mut HashMap<u64, RegionStorageSizeMetric>,
     region_id: u64,
@@ -2560,6 +2573,9 @@ impl PdRunner {
                     if matches!(err, pd_client::Error::Incompatible)
                         || pd_client::grpc_error_is_unimplemented(&err) =>
                 {
+                    clear_keyspace_gc_safe_point_metrics(
+                        &last_reported_gc_safe_point_keyspace_labels,
+                    );
                     kv.set_fallback_to_legacy_gc_api(true);
                     fallback_to_legacy_gc_api_start_time
                         .store(UnixSecs::now().into_inner(), Ordering::Release);
@@ -3993,8 +4009,7 @@ mod tests {
         txn_types::ClusterGcStates::new(HashMap::from_iter(states), TiInstant::now())
     }
 
-    #[test]
-    fn test_update_keyspace_gc_safe_point_metrics_removes_stale_series() {
+    fn init_keyspace_manager_for_gc_safe_point_tests() {
         let pd_client: Arc<dyn PdClient> = PdWrapper::new_test(1, &SecurityConfig::default(), None)
             .test_client()
             .unwrap();
@@ -4005,7 +4020,11 @@ mod tests {
                 ..Default::default()
             },
         );
+    }
 
+    #[test]
+    fn test_update_keyspace_gc_safe_point_metrics_removes_stale_series() {
+        init_keyspace_manager_for_gc_safe_point_tests();
         let keyspace_id = 800_001;
         let reportable = collections::HashSet::from_iter([keyspace_id]);
         let reported_labels = Mutex::new(HashSet::default());
@@ -4040,6 +4059,29 @@ mod tests {
             &reported_labels,
         );
         assert!(metric.remove_label_values(&[label_value]).is_err());
+    }
+
+    #[test]
+    fn test_clear_keyspace_gc_safe_point_metrics_removes_reported_series() {
+        init_keyspace_manager_for_gc_safe_point_tests();
+        let keyspace_id = 800_002;
+        let reportable = collections::HashSet::from_iter([keyspace_id]);
+        let reported_labels = Mutex::new(HashSet::default());
+        let metric = &raftstore::store::metrics::KEYSPACE_GC_SAFE_POINTS_GAUGE_VEC;
+        let label = gc_safe_point_metric_label(keyspace_id);
+        let label_value = label.as_str();
+
+        update_keyspace_gc_safe_point_metrics(
+            &cluster_gc_states([(keyspace_id, gc_state(keyspace_id, 42))]),
+            &reportable,
+            &reported_labels,
+        );
+        assert_eq!(metric.with_label_values(&[label_value]).get(), 42);
+
+        clear_keyspace_gc_safe_point_metrics(&reported_labels);
+
+        assert!(metric.remove_label_values(&[label_value]).is_err());
+        assert!(reported_labels.lock().unwrap().is_empty());
     }
 
     #[test]
