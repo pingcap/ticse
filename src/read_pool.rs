@@ -515,7 +515,10 @@ impl ReadPoolHandle {
                     CommandPri::Low => Some(2),
                 };
                 let mut extras = Extras::new_multilevel(task_id, fixed_level);
-                yatp_pool::set_task_keyspace_id(&mut extras, keyspace_id);
+                let mut task_meta = yatp_pool::TaskMetadata {
+                    keyspace_id,
+                    fair_cpu_admission: None,
+                };
                 if let Some(queue) = keyspace_fair_queue {
                     f.set_fairness_recorder(
                         Some(queue.get_fairness_recorder()),
@@ -527,14 +530,13 @@ impl ReadPoolHandle {
                             fair_global_cpu_admission_controller.clone(),
                         )
                     {
-                        yatp_pool::set_task_keyspace_id_with_fair_cpu_admission(
-                            &mut extras,
-                            keyspace_id,
+                        task_meta.fair_cpu_admission = Some(yatp_pool::FairCpuAdmissionMetadata {
                             task_type,
-                            request_deadline,
-                        );
+                            deadline: request_deadline,
+                        });
                     }
                 }
+                yatp_pool::set_task_meta(&mut extras, &task_meta);
                 let task_cell = TaskCell::new(
                     TrackedFuture::new(async move {
                         f.await;
@@ -805,14 +807,6 @@ fn create_keyspace_metrics_from_tikv_prom(pool_name: &str) -> Arc<KeyspaceMetric
 }
 
 pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
-    config: &UnifiedReadPoolConfig,
-    reporter: R,
-    engine: E,
-) -> ReadPool {
-    build_yatp_read_pool_with_read_limiter(config, reporter, engine, None)
-}
-
-pub fn build_yatp_read_pool_with_read_limiter<E: Engine, R: FlowStatsReporter>(
     config: &UnifiedReadPoolConfig,
     reporter: R,
     engine: E,
@@ -1756,7 +1750,7 @@ mod tests {
             },
             ..Default::default()
         };
-        match build_yatp_read_pool(&config, DummyReporter, engine) {
+        match build_yatp_read_pool(&config, DummyReporter, engine, None) {
             ReadPool::Yatp {
                 keyspace_fair_queue,
                 fairness_use_wall_time,
@@ -1779,7 +1773,7 @@ mod tests {
             },
             ..config
         };
-        match build_yatp_read_pool(&config, DummyReporter, engine) {
+        match build_yatp_read_pool(&config, DummyReporter, engine, None) {
             ReadPool::Yatp {
                 keyspace_fair_queue,
                 fairness_use_wall_time,
@@ -1799,7 +1793,7 @@ mod tests {
         const KEYSPACE_ID: u32 = 11;
         let engine = TestEngineBuilder::new().build().unwrap();
         let (read_limiter, manager) = fair_global_cpu_read_limiter(1_000);
-        let pool = build_yatp_read_pool_with_read_limiter(
+        let pool = build_yatp_read_pool(
             &keyspace_fairness_yatp_config(),
             DummyReporter,
             engine,
@@ -1848,7 +1842,7 @@ mod tests {
         const KEYSPACE_ID: u32 = 14;
         let engine = TestEngineBuilder::new().build().unwrap();
         let (read_limiter, manager) = fair_global_cpu_read_limiter(1_000);
-        let pool = build_yatp_read_pool_with_read_limiter(
+        let pool = build_yatp_read_pool(
             &keyspace_fairness_yatp_config(),
             DummyReporter,
             engine,
@@ -1984,7 +1978,7 @@ mod tests {
     fn test_yatp_read_pool_fairness_without_cpu_throttle_skips_global_gate() {
         let engine = TestEngineBuilder::new().build().unwrap();
         let read_limiter = ReadLimiter::new(resource_control::Config::default());
-        let pool = build_yatp_read_pool_with_read_limiter(
+        let pool = build_yatp_read_pool(
             &keyspace_fairness_yatp_config(),
             DummyReporter,
             engine,
@@ -2019,12 +2013,7 @@ mod tests {
             },
             ..keyspace_fairness_yatp_config()
         };
-        let pool = build_yatp_read_pool_with_read_limiter(
-            &config,
-            DummyReporter,
-            engine,
-            Some(read_limiter),
-        );
+        let pool = build_yatp_read_pool(&config, DummyReporter, engine, Some(read_limiter));
         let handle = pool.handle();
         assert!(!handle.uses_fair_global_cpu_gate());
         let guard = manager.allocate_fair_global_cpu_dispatch(
@@ -2059,7 +2048,7 @@ mod tests {
             },
             ..keyspace_fairness_yatp_config()
         };
-        let pool = build_yatp_read_pool(&config, DummyReporter, engine);
+        let pool = build_yatp_read_pool(&config, DummyReporter, engine, None);
         let handle = pool.handle();
 
         handle.set_fairness_use_wall_time(true);
@@ -2081,7 +2070,12 @@ mod tests {
     #[test]
     fn test_read_pool_config_manager_dispatches_keyspace_fairness_online_config() {
         let engine = TestEngineBuilder::new().build().unwrap();
-        let pool = build_yatp_read_pool(&keyspace_fairness_yatp_config(), DummyReporter, engine);
+        let pool = build_yatp_read_pool(
+            &keyspace_fairness_yatp_config(),
+            DummyReporter,
+            engine,
+            None,
+        );
         let handle = pool.handle();
         let observed_handle = handle.clone();
         let worker = Worker::new("test-read-pool-config-manager-keyspace-fairness");
@@ -2116,7 +2110,12 @@ mod tests {
     #[test]
     fn test_yatp_read_pool_spawn_routes_task_by_keyspace_metadata() {
         let engine = TestEngineBuilder::new().build().unwrap();
-        let pool = build_yatp_read_pool(&keyspace_fairness_yatp_config(), DummyReporter, engine);
+        let pool = build_yatp_read_pool(
+            &keyspace_fairness_yatp_config(),
+            DummyReporter,
+            engine,
+            None,
+        );
         let handle = pool.handle();
         let recorder = yatp_fairness_recorder(&handle);
         let (warmup_tx, warmup_rx) = mpsc::channel();
@@ -2335,7 +2334,7 @@ mod tests {
         // max running tasks number should be 2*1 = 2
 
         let engine = TestEngineBuilder::new().build().unwrap();
-        let pool = build_yatp_read_pool(&config, DummyReporter, engine);
+        let pool = build_yatp_read_pool(&config, DummyReporter, engine, None);
 
         let gen_task = || {
             let (tx, rx) = oneshot::channel::<()>();
@@ -2390,7 +2389,7 @@ mod tests {
         // max running tasks number should be 2*1 = 2
 
         let engine = TestEngineBuilder::new().build().unwrap();
-        let pool = build_yatp_read_pool(&config, DummyReporter, engine);
+        let pool = build_yatp_read_pool(&config, DummyReporter, engine, None);
 
         let gen_task = || {
             let (tx, rx) = oneshot::channel::<()>();
