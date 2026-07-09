@@ -2,6 +2,7 @@
 
 use std::{
     fs,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -11,8 +12,12 @@ use std::{
 };
 
 use api_version::ApiV2;
-use kvproto::kvrpcpb::Op;
-use rfengine::RFENGINE_DFS_WORKER_HEALTHY_GAUGE;
+use kvengine::dfs::{Dfs, new_dfs_from_config};
+use kvproto::{kvrpcpb::Op, metapb::Region, raft_serverpb::RegionLocalState};
+use protobuf::Message;
+use raft_proto::eraftpb::{Entry, EntryType};
+use rand::RngCore;
+use rfengine::{RFENGINE_DFS_WORKER_HEALTHY_GAUGE, WriteBatch, region_state_key};
 use test_cloud_server::{
     ServerCluster, alloc_node_id_vec,
     client::{MutateOptions, PrewriteExt, TxnMutations},
@@ -22,7 +27,10 @@ use test_cloud_server::{
 };
 use test_pd_client::PdClientExt;
 use tikv::config::TikvConfig;
-use tikv_util::{config::ReadableSize, info};
+use tikv_util::{
+    config::{ReadableDuration, ReadableSize},
+    info,
+};
 
 use crate::cases::{i_to_key, i_to_keyspace_key, random_value_1kb};
 
@@ -108,6 +116,100 @@ fn test_rfengine_recover_from_unhealthy() {
     client.verify_data_with_ref_store();
     cluster.stop();
     oss.shutdown();
+}
+
+#[test]
+fn test_enable_retries_failed_required_wal_upload_after_snapshot() {
+    const PUT_WAL_CHUNK_ERROR_FP: &str = "dfs_worker_put_wal_chunk_error";
+
+    let (temp_dir, mut oss, mut dfs_conf) = prepare_dfs("rfengine_enable_required_wal_retry");
+    dfs_conf.conn_options.dispatch_timeout = ReadableDuration::millis(100);
+    dfs_conf.conn_options.write_timeout_per_mb = ReadableDuration::millis(100);
+    dfs_conf.conn_options.max_retry_count = 1;
+
+    let mut rf_cfg = rfengine::RfEngineConfig::default();
+    rf_cfg.wal_chunk_target_file_size = ReadableSize::kb(128);
+    rf_cfg.target_file_size = ReadableSize::kb(512);
+    rf_cfg.lightweight_backup = false;
+    rf_cfg.wal_sync_dir = format!("{}/wal", temp_dir.path().to_str().unwrap());
+    fs::create_dir_all(&rf_cfg.wal_sync_dir).unwrap();
+
+    let dir = temp_dir.path().join("raftdb");
+    let dfs = new_dfs_from_config(dfs_conf);
+    let raft = open_engine(dir.as_path(), &rf_cfg, dfs);
+    init_raft_data(&raft);
+
+    let mut entry_index = 1;
+    append_logs(&raft, &mut entry_index, 64 * 1024, 1);
+
+    fail::cfg(PUT_WAL_CHUNK_ERROR_FP, "1*return").unwrap();
+    futures::executor::block_on(raft.set_lightweight_backup_enabled(true));
+    fail::remove(PUT_WAL_CHUNK_ERROR_FP);
+
+    assert!(raft.is_lightweight_backup_enabled());
+    assert!(
+        !raft.is_dfs_worker_healthy(),
+        "the injected required WAL upload failure should keep dfs worker unhealthy"
+    );
+
+    // Regression guard: Enable recovery must retry the failed required WAL chunk
+    // before validating upload_results, otherwise the stale failed result blocks
+    // the snapshot recovery path from ever publishing healthy.
+    wait_health(
+        &raft,
+        true,
+        "wait enable retry failed required WAL upload after snapshot",
+    );
+
+    raft.stop_worker(false);
+    oss.shutdown();
+}
+
+fn init_raft_data(raft: &rfengine::RfEngine) {
+    let mut wb = WriteBatch::new();
+    let key = region_state_key(1);
+    let mut region_local_state = RegionLocalState::new();
+    let mut region = Region::new();
+    region.set_id(1);
+    region_local_state.set_region(region);
+    let val = region_local_state.write_to_bytes().unwrap();
+    wb.set_state_bytes(1, 1, 0, key, val.into());
+    raft.write(wb).unwrap();
+}
+
+fn open_engine(
+    dir: &Path,
+    cfg: &rfengine::RfEngineConfig,
+    dfs: Arc<dyn Dfs>,
+) -> rfengine::RfEngine {
+    let raft = rfengine::RfEngine::open(dir, cfg, None, Some(dfs)).unwrap();
+    raft.set_engine_id(100);
+    raft
+}
+
+fn wait_health(raft: &rfengine::RfEngine, healthy: bool, label: &str) {
+    must_wait(
+        || raft.is_dfs_worker_healthy() == healthy,
+        15,
+        || label.to_string(),
+    );
+}
+
+fn append_logs(engine: &rfengine::RfEngine, entry_index: &mut u64, payload: usize, count: usize) {
+    let mut rng = rand::thread_rng();
+    for _ in 0..count {
+        let mut entry = Entry::new();
+        entry.set_index(*entry_index);
+        entry.set_term(1);
+        entry.set_entry_type(EntryType::EntryNormal);
+        let mut data_buf = vec![0u8; payload];
+        rng.fill_bytes(&mut data_buf);
+        entry.set_data(data_buf.into());
+        let mut wb = WriteBatch::new();
+        wb.append_raft_log(1, 1, 0, &entry);
+        engine.write(wb).unwrap();
+        *entry_index += 1;
+    }
 }
 
 // Background (Linux durability model):

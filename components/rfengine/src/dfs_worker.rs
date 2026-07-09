@@ -729,6 +729,15 @@ impl ObjectStorageWorker {
                     // prove that object storage contains the open WAL boundary
                     // captured by Enable, so Enabling must finish that upload
                     // before publishing healthy.
+                    // A failed Enable attempt may already have left a failed
+                    // required WAL chunk in upload_results. Retry those chunks
+                    // before finish_enable_required_upload(), because that
+                    // validation rejects any remaining failed upload result.
+                    if let Err(err) = self.retry_failed_wal_uploads() {
+                        error!("dfs worker retry failed WAL before healthy failed"; "err" => ?err);
+                        self.set_unhealthy(snap.delayed_to_epoch_id);
+                        return;
+                    }
                     if let Err(err) = self.finish_enable_required_upload() {
                         error!("dfs worker upload required WAL before healthy failed"; "err" => ?err);
                         self.set_unhealthy(snap.delayed_to_epoch_id);
@@ -1059,27 +1068,104 @@ impl ObjectStorageWorker {
 
     pub(crate) fn take_chunk_data(&mut self) -> Result<Vec<u8>> {
         debug_assert_eq!(self.buf.len() as u64, self.sync_off - self.start_off);
-
-        let chunk_header = ChunkHeader::new(self.compression_type());
-        let buf_len = self.buf.len();
-        let mut chunk = Vec::with_capacity(ChunkHeader::len() + buf_len);
-        chunk_header.encode_to(&mut chunk);
-        // Get slice of the buffer but keep the memory.
-        let res = if self.need_compression() {
-            compress_lz4(&self.buf, &mut chunk).map(|_| chunk).map_err(|err| {
-                error!("{} take chunk data: compress_lz4 failed", self.get_engine_id(); "err" => ?err);
-                Error::Io(IoError::new(err, "compress_chunk".to_string()))
-            })
-        } else {
-            chunk.extend_from_slice(&self.buf);
-            Ok(chunk)
-        };
+        let res = self.encode_wal_chunk_data(&self.buf);
 
         // Always clear the buf. Otherwise, when error occurs, chunks of different epoch
         // will be combined.
         self.buf.clear();
         self.start_off = self.sync_off;
         res
+    }
+
+    fn encode_wal_chunk_data(&self, data: &[u8]) -> Result<Vec<u8>> {
+        let chunk_header = ChunkHeader::new(self.compression_type());
+        let mut chunk = Vec::with_capacity(ChunkHeader::len() + data.len());
+        chunk_header.encode_to(&mut chunk);
+        if self.need_compression() {
+            compress_lz4(data, &mut chunk).map(|_| chunk).map_err(|err| {
+                error!("{} encode wal chunk data: compress_lz4 failed", self.get_engine_id(); "err" => ?err);
+                Error::Io(IoError::new(err, "compress_chunk".to_string()))
+            })
+        } else {
+            chunk.extend_from_slice(data);
+            Ok(chunk)
+        }
+    }
+
+    fn retry_failed_wal_uploads(&mut self) -> Result<()> {
+        let failed_chunks = self
+            .upload_results
+            .iter()
+            .filter_map(|(chunk, success)| (!*success).then_some(chunk.clone()))
+            .collect::<Vec<_>>();
+        for chunk in failed_chunks {
+            self.retry_failed_wal_upload(&chunk)?;
+            for (uploaded_chunk, success) in &mut self.upload_results {
+                if *uploaded_chunk == chunk {
+                    *success = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn retry_failed_wal_upload(&mut self, wal_chunk: &WalChunkMeta) -> Result<()> {
+        let store_id = self.get_engine_id();
+        let file_key = wal_chunk.key.clone();
+        let chunk = self.read_wal_chunk_data(wal_chunk)?;
+        let length = chunk.len();
+        let fs = self.dfs.clone();
+        let mut mem_limiter = self.memory_limiter.clone();
+        let stat = Arc::clone(&self.statistic);
+        info!(
+            "{}: retry failed WAL chunk {} len {}",
+            store_id, file_key, length
+        );
+        let handle = self.dfs.get_runtime().spawn_blocking(move || {
+            let _acquired = mem_limiter.acquire(length)?;
+            metrics::RFENGINE_DFS_RUNNING_UPLOADS.inc();
+            let res = fs
+                .put_objects(vec![(file_key, Bytes::from(chunk))])
+                .map_err(Error::Dfs);
+            stat.observe_request(length as u64);
+            metrics::RFENGINE_DFS_RUNNING_UPLOADS.dec();
+            res
+        });
+        self.dfs
+            .get_runtime()
+            .block_on(handle)
+            .map_err(|err| Error::Other(format!("retry failed WAL upload join failed: {err:?}")))?
+    }
+
+    fn read_wal_chunk_data(&self, wal_chunk: &WalChunkMeta) -> Result<Vec<u8>> {
+        if wal_chunk.epoch <= self.overwritten_epoch() {
+            error!("{}: retry failed WAL chunk: epoch is overwritten", self.get_engine_id();
+                "chunk" => ?wal_chunk, "overwritten_epoch" => self.overwritten_epoch());
+            return Err(Error::WalEpochOverwritten {
+                epoch_id: wal_chunk.epoch,
+            });
+        }
+        let file = fs::File::open(wal_file_name(
+            self.config.dir.as_path(),
+            wal_chunk.epoch,
+            self.epoch_rotate_len,
+        ))?;
+        let file_len = file.metadata()?.len();
+        if wal_chunk.end_off > file_len {
+            error!("{}: retry failed WAL chunk: chunk exceeds WAL file", self.get_engine_id();
+                "chunk" => ?wal_chunk, "file_len" => file_len);
+            return Err(Error::Eof);
+        }
+        let chunk_len = wal_chunk.size().try_into().map_err(|_| {
+            Error::Other(format!(
+                "WAL chunk {} size {} exceeds usize",
+                wal_chunk.key,
+                wal_chunk.size()
+            ))
+        })?;
+        let mut buf = vec![0; chunk_len];
+        file.read_exact_at(&mut buf, wal_chunk.start_off)?;
+        self.encode_wal_chunk_data(&buf)
     }
 
     /// Wait all background uploads to finish.
