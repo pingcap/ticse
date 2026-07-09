@@ -21,6 +21,17 @@ import (
 
 const defaultPDAddr = "127.0.0.1:2379"
 
+type globalConfig struct {
+	pdAddr string
+}
+
+type advanceOptions struct {
+	pdAddr            string
+	keyspaceID        uint64
+	keyspaceIDPresent bool
+	safePoint         string
+}
+
 type keyspaceIDOutput struct {
 	Name string `json:"name"`
 	ID   uint32 `json:"id"`
@@ -42,6 +53,10 @@ type stateOutput struct {
 	GCSafePoint  uint64 `json:"gc_safe_point"`
 }
 
+type statesOutput struct {
+	States []stateOutput `json:"states"`
+}
+
 func main() {
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -50,6 +65,11 @@ func main() {
 }
 
 func run(args []string, stdout io.Writer, stderr io.Writer) error {
+	cfg, args, err := parseGlobalFlags(args)
+	if err != nil {
+		printUsage(stderr)
+		return err
+	}
 	if len(args) == 0 {
 		printUsage(stderr)
 		return errors.New("missing command")
@@ -57,11 +77,11 @@ func run(args []string, stdout io.Writer, stderr io.Writer) error {
 
 	switch args[0] {
 	case "keyspace-id":
-		return runKeyspaceID(args[1:], stdout, stderr)
+		return runKeyspaceID(cfg, args[1:], stdout, stderr)
 	case "advance":
-		return runAdvance(args[1:], stdout)
+		return runAdvance(cfg, args[1:], stdout, stderr)
 	case "states":
-		return runStates(args[1:], stdout)
+		return runStates(cfg, args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		printUsage(stdout)
 		return nil
@@ -72,16 +92,49 @@ func run(args []string, stdout io.Writer, stderr io.Writer) error {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage: pd-gcctl <keyspace-id|advance|states> [flags]")
+	fmt.Fprintln(w, "usage: pd-gcctl [--pd addr] <keyspace-id|advance|states> [flags]")
 }
 
-func runKeyspaceID(args []string, stdout io.Writer, stderr io.Writer) error {
+func parseGlobalFlags(args []string) (globalConfig, []string, error) {
+	cfg := globalConfig{pdAddr: defaultPDAddr}
+	for len(args) > 0 {
+		switch args[0] {
+		case "--pd":
+			if len(args) < 2 {
+				return cfg, nil, errors.New("--pd requires a value")
+			}
+			cfg.pdAddr = args[1]
+			args = args[2:]
+		case "-pd":
+			if len(args) < 2 {
+				return cfg, nil, errors.New("-pd requires a value")
+			}
+			cfg.pdAddr = args[1]
+			args = args[2:]
+		default:
+			if strings.HasPrefix(args[0], "--pd=") {
+				cfg.pdAddr = strings.TrimPrefix(args[0], "--pd=")
+				args = args[1:]
+				continue
+			}
+			if strings.HasPrefix(args[0], "-pd=") {
+				cfg.pdAddr = strings.TrimPrefix(args[0], "-pd=")
+				args = args[1:]
+				continue
+			}
+			return cfg, args, nil
+		}
+	}
+	return cfg, args, nil
+}
+
+func runKeyspaceID(cfg globalConfig, args []string, stdout io.Writer, stderr io.Writer) error {
 	fs := flag.NewFlagSet("keyspace-id", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	pdAddr := fs.String("pd", defaultPDAddr, "PD address")
+	pdAddr := fs.String("pd", cfg.pdAddr, "PD address")
 	name := fs.String("name", "", "keyspace name")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return fmt.Errorf("parse keyspace-id flags: %w", err)
 	}
 	if *name == "" {
 		return errors.New("--name is required")
@@ -94,47 +147,50 @@ func runKeyspaceID(args []string, stdout io.Writer, stderr io.Writer) error {
 	return writeJSON(stdout, keyspaceIDOutput{Name: *name, ID: id})
 }
 
-func runAdvance(args []string, stdout io.Writer) error {
+func runAdvance(cfg globalConfig, args []string, stdout io.Writer, stderr io.Writer) error {
 	fs := flag.NewFlagSet("advance", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	pdAddr := fs.String("pd", defaultPDAddr, "PD address")
-	keyspaceID := fs.Uint64("keyspace-id", 0, "keyspace ID")
-	safePoint := fs.String("safe-point", "", "safe point target or auto")
+	fs.SetOutput(stderr)
+	opts := advanceOptions{pdAddr: cfg.pdAddr}
+	fs.StringVar(&opts.pdAddr, "pd", cfg.pdAddr, "PD address")
+	fs.Uint64Var(&opts.keyspaceID, "keyspace-id", 0, "keyspace ID")
+	fs.StringVar(&opts.safePoint, "safe-point", "", "safe point target or auto")
 	if err := fs.Parse(args); err != nil {
+		return fmt.Errorf("parse advance flags: %w", err)
+	}
+	fs.Visit(func(flag *flag.Flag) {
+		if flag.Name == "keyspace-id" {
+			opts.keyspaceIDPresent = true
+		}
+	})
+	if err := validateAdvanceOptions(opts); err != nil {
 		return err
-	}
-	if *safePoint == "" {
-		return errors.New("--safe-point is required")
-	}
-	if *keyspaceID > uint64(^uint32(0)) {
-		return fmt.Errorf("--keyspace-id %d exceeds uint32", *keyspaceID)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cli, err := pd.NewClientWithContext(ctx, caller.TestComponent, []string{*pdAddr}, pd.SecurityOption{})
+	cli, err := pd.NewClientWithContext(ctx, caller.TestComponent, []string{opts.pdAddr}, pd.SecurityOption{})
 	if err != nil {
 		return fmt.Errorf("create PD client: %w", err)
 	}
 	defer cli.Close()
 
-	target, err := resolveSafePoint(ctx, cli, *safePoint)
+	target, err := resolveSafePoint(ctx, cli, opts.safePoint)
 	if err != nil {
 		return err
 	}
 
-	controller := cli.GetGCInternalController(uint32(*keyspaceID))
+	controller := cli.GetGCInternalController(uint32(opts.keyspaceID))
 	txnResult, err := controller.AdvanceTxnSafePoint(ctx, target)
 	if err != nil {
-		return fmt.Errorf("advance txn safe point for keyspace %d to %d: %w", *keyspaceID, target, err)
+		return fmt.Errorf("advance txn safe point for keyspace %d to %d: %w", opts.keyspaceID, target, err)
 	}
 	gcResult, err := controller.AdvanceGCSafePoint(ctx, txnResult.NewTxnSafePoint)
 	if err != nil {
-		return fmt.Errorf("advance GC safe point for keyspace %d to %d: %w", *keyspaceID, txnResult.NewTxnSafePoint, err)
+		return fmt.Errorf("advance GC safe point for keyspace %d to %d: %w", opts.keyspaceID, txnResult.NewTxnSafePoint, err)
 	}
 
 	return writeJSON(stdout, advanceOutput{
-		KeyspaceID:         uint32(*keyspaceID),
+		KeyspaceID:         uint32(opts.keyspaceID),
 		Target:             target,
 		OldTxnSafePoint:    txnResult.OldTxnSafePoint,
 		NewTxnSafePoint:    txnResult.NewTxnSafePoint,
@@ -144,12 +200,25 @@ func runAdvance(args []string, stdout io.Writer) error {
 	})
 }
 
-func runStates(args []string, stdout io.Writer) error {
+func validateAdvanceOptions(opts advanceOptions) error {
+	if !opts.keyspaceIDPresent {
+		return errors.New("--keyspace-id is required")
+	}
+	if opts.safePoint == "" {
+		return errors.New("--safe-point is required")
+	}
+	if opts.keyspaceID > uint64(^uint32(0)) {
+		return fmt.Errorf("--keyspace-id %d exceeds uint32", opts.keyspaceID)
+	}
+	return nil
+}
+
+func runStates(cfg globalConfig, args []string, stdout io.Writer, stderr io.Writer) error {
 	fs := flag.NewFlagSet("states", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	pdAddr := fs.String("pd", defaultPDAddr, "PD address")
+	fs.SetOutput(stderr)
+	pdAddr := fs.String("pd", cfg.pdAddr, "PD address")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return fmt.Errorf("parse states flags: %w", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -173,10 +242,14 @@ func runStates(args []string, stdout io.Writer) error {
 			GCSafePoint:  state.GCSafePoint,
 		})
 	}
-	sort.Slice(output, func(i, j int) bool {
-		return output[i].KeyspaceID < output[j].KeyspaceID
+	return writeStatesJSON(stdout, output)
+}
+
+func writeStatesJSON(stdout io.Writer, states []stateOutput) error {
+	sort.Slice(states, func(i, j int) bool {
+		return states[i].KeyspaceID < states[j].KeyspaceID
 	})
-	return writeJSON(stdout, output)
+	return writeJSON(stdout, statesOutput{States: states})
 }
 
 func resolveSafePoint(ctx context.Context, cli pd.Client, safePoint string) (uint64, error) {
