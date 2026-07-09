@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::bail;
 use bytes::Bytes;
-use cloud_encryption::{EncryptionKey, EncryptionState, ToEncryptionState};
+use cloud_encryption::{EncryptionKey, EncryptionKeyError, EncryptionState, ToEncryptionState};
 use collections::HashMap;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
@@ -13,7 +13,8 @@ use tikv_util::Either;
 use txn_types::{Lock, LockType, SharedLocks, TimeStamp};
 
 use crate::{
-    GLOBAL_SHARD_END_KEY, LOCK_CF, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch,
+    Error, GLOBAL_SHARD_END_KEY, LOCK_CF, PendingFileType, TXN_FILE_REF, UserMeta, WRITE_CF,
+    WriteBatch,
     dfs::{self, FileType},
     meta::ShardMeta,
     table::{
@@ -443,6 +444,47 @@ fn test_attached_txn_file_rebased_to_final_snap_version(
     let snap = engine.get_snap_access(1).unwrap();
     let lock_txn_file = snap.get_lock_txn_file(start_ts).unwrap();
     assert_eq!(lock_txn_file.version(), expected_version);
+}
+
+#[test]
+fn test_write_checked_keeps_pending_txn_files_on_encryption_error() {
+    ::test_util::init_log_for_test();
+    let (engine, _tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+    let sequence = 9;
+    let start_ts = 4_201;
+    let chunk_id = 40_201;
+    let mut wb = build_attached_prewrite_wb(&engine, chunk_id, start_ts, 200, 300, None);
+    wb.set_sequence(sequence);
+    engine.track_unapplied_pending_files_txn_file(
+        1,
+        sequence,
+        PendingFileType::TxnFile,
+        vec![chunk_id],
+    );
+
+    let shard = engine.get_shard(1).unwrap();
+    shard.set_encryption_state(EncryptionState::from_error(
+        None,
+        EncryptionKeyError::MasterKeyUnavailable("test kms outage".to_owned()),
+    ));
+
+    let err = engine.write_checked(&mut wb, b"").unwrap_err();
+    assert!(matches!(err, Error::EncryptionKeyUnavailable(_)));
+    assert!(shard.get_unapplied_pending_files().contains(&chunk_id));
+
+    shard.set_encryption_state(EncryptionState::Disabled);
+    engine.write_checked(&mut wb, b"").unwrap();
+    assert!(!shard.get_unapplied_pending_files().contains(&chunk_id));
+}
+
+#[test]
+#[should_panic(expected = "unable to get shard")]
+fn test_write_checked_panics_on_missing_shard() {
+    ::test_util::init_log_for_test();
+    let (engine, _tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+    let mut wb = WriteBatch::new(999);
+
+    let _ = engine.write_checked(&mut wb, b"");
 }
 
 #[test]

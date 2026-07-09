@@ -2825,6 +2825,96 @@ def RaftAdmin() -> RowPanel:
     layout.row(
         [
             graph_panel(
+                title="Observed region CPU for load-base split",
+                description=(
+                    "Per-region CPU observed before load-fit filtering when "
+                    "load-base split evaluates regions. Unit follows other CPU "
+                    "panels: 100% means one CPU core. This is pre-load-fit "
+                    "decision input; use the tail distribution to tune split "
+                    "thresholds. Use additional_groupby=instance only when "
+                    "drilling into a specific TiKV; keep it as none for large "
+                    "clusters."
+                ),
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_operator(
+                            expr_histogram_quantile(
+                                0.9999,
+                                "tikv_load_base_split_region_load",
+                                label_selectors=['type="cpu_millicores"'],
+                            ),
+                            "/",
+                            "1000",
+                        ),
+                        legend_format="99.99%",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_operator(
+                            expr_histogram_quantile(
+                                0.99,
+                                "tikv_load_base_split_region_load",
+                                label_selectors=['type="cpu_millicores"'],
+                            ),
+                            "/",
+                            "1000",
+                        ),
+                        legend_format="99%",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_operator(
+                            expr_histogram_avg(
+                                "tikv_load_base_split_region_load",
+                                label_selectors=['type="cpu_millicores"'],
+                                by_labels=[],
+                            ),
+                            "/",
+                            "1000",
+                        ),
+                        legend_format="avg",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel_histogram_quantiles(
+                title="Observed region QPS for load-base split",
+                description=(
+                    "Per-region QPS observed before load-fit filtering when "
+                    "load-base split evaluates regions. This is pre-load-fit "
+                    "decision input; use the tail distribution to tune split "
+                    "thresholds. Use additional_groupby=instance only when "
+                    "drilling into a specific TiKV; keep it as none for large "
+                    "clusters."
+                ),
+                yaxes=yaxes(left_format=UNITS.REQUESTS_PER_SEC),
+                metric="tikv_load_base_split_region_load",
+                label_selectors=['type="qps"'],
+                hide_count=True,
+                additional_groupby=True,
+            ),
+            graph_panel_histogram_quantiles(
+                title="Observed region read bytes for load-base split",
+                description=(
+                    "Per-region read bytes observed before load-fit filtering "
+                    "when load-base split evaluates regions. Unit: KiB. This is "
+                    "pre-load-fit decision input; use the tail distribution to "
+                    "tune split thresholds. Use additional_groupby=instance only "
+                    "when drilling into a specific TiKV; keep it as none for "
+                    "large clusters."
+                ),
+                yaxes=yaxes(left_format=UNITS.KIBI_BYTES),
+                metric="tikv_load_base_split_region_load",
+                label_selectors=['type="bytes_kib"'],
+                hide_count=True,
+                additional_groupby=True,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
                 title="Peer in Flashback State",
                 targets=[
                     target(
@@ -3343,38 +3433,6 @@ def FlowControl() -> RowPanel:
                 title="Throttle duration",
                 metric="tikv_scheduler_throttle_duration_seconds_bucket",
                 yaxis=yaxis(format=UNITS.SECONDS),
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel(
-                title="Txn command throttled duration",
-                description="Throttle time for txn storage commands in 1 minute.",
-                yaxes=yaxes(left_format=UNITS.MICRO_SECONDS),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_txn_command_throttle_time_total",
-                            by_labels=["type"],
-                        ),
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="Non-txn command throttled duration",
-                description="Throttle time for non-txn related processing like analyze or dag in 1 minute.",
-                yaxes=yaxes(left_format=UNITS.MICRO_SECONDS),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_non_txn_command_throttle_time_total",
-                            by_labels=["type"],
-                        ),
-                        additional_groupby=True,
-                    ),
-                ],
             ),
         ]
     )
@@ -8465,6 +8523,31 @@ def Encryption() -> RowPanel:
                     ),
                 ],
             ),
+            graph_panel(
+                title="Encryption errors",
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_encryption_key_unavailable_count",
+                            by_labels=["instance", "reason"],
+                        ),
+                        legend_format=r"key-unavailable-{{instance}}-{{reason}}",
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "tikv_encryption_keyspace_cmek_health_check_failure_count",
+                        ),
+                        legend_format=r"health-check-failed-{{instance}}",
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "tikv_rfstore_encryption_apply_paused_peers",
+                        ),
+                        legend_format=r"cmek-apply-paused-{{instance}}",
+                    ),
+                ],
+                thresholds=[GraphThreshold(value=0.0)],
+            ),
         ]
     )
     layout.row(
@@ -8513,11 +8596,12 @@ def Encryption() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Encrypted key switch count",
-                description="Number of times TiKV switches to a previous data key to decrypt older data.",
+                title="Encrypted key switch rate",
+                description="Rate of TiKV switching to a previous data key to decrypt older data.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
                     target(
-                        expr=expr_sum(
+                        expr=expr_sum_rate(
                             "tikv_encryption_key_switch_count",
                         ),
                         legend_format="{{instance}}",

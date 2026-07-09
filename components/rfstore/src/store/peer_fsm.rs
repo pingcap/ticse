@@ -35,7 +35,7 @@ use parking_lot::RwLockWriteGuard;
 use protobuf::Message;
 use raft::{self, GetEntriesContext, Storage, eraftpb::MessageType};
 use raft_proto::eraftpb;
-use raftstore::store::{LocksStatus, fsm::ChangeObserver, util};
+use raftstore::store::{LocksStatus, fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT, util};
 use tikv_util::{
     GLOBAL_SERVER_READINESS, box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
@@ -61,7 +61,8 @@ use crate::{
         PEER_TICK_MAINTENANCE, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC,
         PEER_TICK_REACTIVATE_MEMORY_LOCK, PEER_TICK_SPLIT_CHECK, PdTask, PeerMsg, PersistReady,
         RAFT_INIT_LOG_INDEX, RaftApplyState, RaftCommand, RaftContext, ReadIndexContext,
-        SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker, TrimOverBoundParameter,
+        SignificantMsg, SnapState, SplitSource, StoreMeta, StoreMsg, Ticker,
+        TrimOverBoundParameter,
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
         ingest::convert_sst,
         load_last_peer_state,
@@ -341,7 +342,7 @@ impl<'a> PeerMsgHandler<'a> {
                 callback,
                 source,
             } => {
-                self.on_prepare_split_region(region_epoch, split_keys, callback, &source);
+                self.on_prepare_split_region(region_epoch, split_keys, callback, source);
             }
             CasualMessage::HalfSplitRegion {
                 region_epoch,
@@ -626,6 +627,9 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
+        self.fsm
+            .peer
+            .record_encryption_pause_from_apply_result(res.encryption_paused_index);
         fail_point!("on_apply_res", |_| {});
         if !self.fsm.peer.pending_apply_results.is_empty() {
             // Apply results should be handled in order but there is a pending one, so
@@ -1631,14 +1635,14 @@ impl<'a> PeerMsgHandler<'a> {
         &mut self,
         region_epoch: RegionEpoch,
         policy: CheckPolicy,
-        source: &str,
+        source: SplitSource,
     ) {
         info!(
             "on half split";
             "tag" => self.peer.tag(),
             "peer_id" => self.fsm.peer_id(),
             "policy" => ?policy,
-            "source" => source,
+            "source" => %source,
         );
         if !self.fsm.peer.is_leader() {
             // region on this store is no longer leader, skipped.
@@ -1892,17 +1896,21 @@ impl<'a> PeerMsgHandler<'a> {
         region_epoch: metapb::RegionEpoch,
         split_keys: Vec<Vec<u8>>,
         cb: Callback,
-        source: &str,
+        source: SplitSource,
     ) {
+        let is_load_split = source == SplitSource::Load;
         if let Err(e) = self.validate_split_region(&region_epoch, &split_keys) {
             info!(
                 "prepare split error";
                 "tag" => self.peer.tag(),
                 "peer_id" => self.fsm.peer_id(),
                 "split_keys" => %KeysInfoFormatter(split_keys.iter()),
-                "source" => source,
+                "source" => %source,
                 "error" => ?e,
             );
+            if is_load_split {
+                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+            }
             let (resp, key_errs) = new_with_key_error(e);
             cb.invoke_with_response_ext(resp, key_errs);
             return;
@@ -1912,15 +1920,22 @@ impl<'a> PeerMsgHandler<'a> {
             "tag" => self.peer.tag(),
             "peer_id" => self.fsm.peer_id(),
             "split_keys" => %KeysInfoFormatter(split_keys.iter()),
-            "source" => source,
+            "source" => %source,
         );
+        // Only load-based split should be tagged as Load. Other explicit split
+        // requests are admin splits and must not be blocked by PD's auto-split
+        // disable signal, which applies to Size/Load automatic split only.
+        let reason = match &source {
+            SplitSource::Load => SplitReason::Load,
+            SplitSource::Schema | SplitSource::Pd(_) | SplitSource::Peer(_) => SplitReason::Admin,
+        };
         let task = PdTask::AskBatchSplit {
             region: self.region().clone(),
             split_keys,
             peer: self.peer.peer.clone(),
             right_derive: true,
             callback: cb,
-            reason: SplitReason::Size,
+            reason,
         };
         if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
             error!(
@@ -1931,6 +1946,9 @@ impl<'a> PeerMsgHandler<'a> {
             );
             let err = e.to_string();
             if let PdTask::AskBatchSplit { callback, .. } = e.into_inner() {
+                if is_load_split {
+                    LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                }
                 let schedule_err: Box<dyn std::error::Error + Send + Sync> =
                     box_err!("failed to schedule ask batch split: {}", err);
                 callback.invoke_with_response(message_error(schedule_err));
@@ -2578,6 +2596,7 @@ impl<'a> PeerMsgHandler<'a> {
                 apply_state,
                 metrics: ApplyMetrics::default(),
                 bucket_stat: None,
+                encryption_paused_index: None,
             };
             info!(
                 "{} apply snapshot finished, snapshot index {}",

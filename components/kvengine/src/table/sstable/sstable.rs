@@ -1645,6 +1645,21 @@ mod tests {
         Arc::new(file::InMemFile::new(sst_fid, buf.into()).await)
     }
 
+    fn new_test_v2_encryption_state() -> EncryptionState {
+        let key = EncryptionKey::new(
+            vec![1; 32],
+            vec![2; 32],
+            cloud_encryption::KEY_TYPE_AES_256_CTR,
+        )
+        .with_key_id(1)
+        .unwrap();
+        assert_ne!(key.encryption_header(), 0);
+        EncryptionState::Ready(
+            key.with_keyspace_id(7)
+                .with_key_manager(Arc::new(cloud_encryption::EncryptionKeyManager::new())),
+        )
+    }
+
     #[maybe_async::both]
     async fn build_test_multi_version_table_file(prefix: &str, n: usize) -> Arc<file::InMemFile> {
         let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -1952,6 +1967,36 @@ mod tests {
                 )
                 .await;
             assert!(v.is_empty())
+        }
+    }
+
+    #[maybe_async::test]
+    async fn test_v2_key_reads_legacy_unencrypted_sst_header_zero_as_noop() {
+        // Keep this compatibility test: enabling CMEK for API v2 must not make
+        // older unencrypted SSTs unreadable. A zero encryption header still
+        // means plaintext/noop even when the shard has a ready encryption key.
+        let kvs = generate_key_values("key", 8);
+        let table = SsTable::new(
+            build_test_table_file(&kvs).await,
+            BlockCache::None,
+            new_test_v2_encryption_state(),
+        )
+        .unwrap();
+        assert_eq!(table.encryption_ver(), 0);
+
+        for (key, value) in kvs {
+            let key_hash = farmhash::fingerprint64(key.as_bytes());
+            let mut owned_value = vec![];
+            let got = table
+                .get(
+                    InnerKey::from_inner_buf(key.as_bytes()),
+                    u64::MAX,
+                    key_hash,
+                    &mut owned_value,
+                    1,
+                )
+                .await;
+            assert_eq!(got.get_value(), value.as_bytes());
         }
     }
 

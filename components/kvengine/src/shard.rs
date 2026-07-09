@@ -2806,7 +2806,7 @@ impl Shard {
     pub fn try_get_encryption_key(&self) -> Result<Option<EncryptionKey>> {
         let key_state = self.encryption_state.read().unwrap().clone();
         let encryption_key = key_state.resolve_ready_key().map_err(|err| {
-            Error::RemoteRead(format!(
+            Error::EncryptionKeyUnavailable(format!(
                 "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject read before accessing encrypted data: {}",
                 self.range.keyspace_id,
                 self.tag(),

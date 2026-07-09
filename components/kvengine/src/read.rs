@@ -230,7 +230,7 @@ impl SnapAccess {
             ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
         )
         .map_err(|err| {
-            Error::RemoteRead(format!(
+            Error::EncryptionKeyUnavailable(format!(
                 "[CMEK] KMS key is unavailable for remote snapshot {}; reject read before accessing encrypted data: {}",
                 tag, err
             ))
