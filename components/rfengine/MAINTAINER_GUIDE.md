@@ -613,6 +613,8 @@ It exposes a health flag used by backup endpoints.
 Runtime toggling:
 
 - If DFS is configured, the DFS worker is created once and kept alive.
+- `lightweight_backup` config only selects the DFS worker's startup state; the
+  public enabled flag reflects the worker's current runtime enable state.
 - Repeating the current toggle state is idempotent and does not restart DFS
   worker enable or disable handling.
 - Disabling lightweight backup makes the worker stop accepting WAL, rotate,

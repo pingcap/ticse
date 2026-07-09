@@ -180,7 +180,7 @@ pub(crate) enum ObjectStorageRuntimeState {
 }
 
 impl ObjectStorageRuntimeState {
-    fn accepts_work(self) -> bool {
+    pub(crate) fn accepts_work(self) -> bool {
         !matches!(self, Self::Disabled)
     }
 }

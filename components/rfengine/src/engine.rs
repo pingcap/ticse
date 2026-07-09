@@ -271,7 +271,7 @@ impl RfEngineCore {
             task_sender: service_tx,
             service_worker_handle: Mutex::new(None),
             engine_id,
-            lightweight: Arc::new(AtomicBool::new(cfg.lightweight_backup)),
+            lightweight: Arc::new(AtomicBool::new(false)),
             dfs_worker_healthy: dfs_worker_healthy.clone(),
             epoch_rotate_len: cfg.epoch_rotate_len,
             current_epoch_id: Arc::new(AtomicU32::new(0)),

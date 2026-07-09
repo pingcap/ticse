@@ -179,6 +179,7 @@ impl ServiceWorker {
         let epoch_rotate_len = cfg.epoch_rotate_len;
 
         let service_worker_epoch = Arc::new(AtomicU32::new(epoch_id));
+        let mut current_lightweight_enabled = false;
         let dfs_worker_handle = if let Some((cfg, s3fs, enabled)) = lightweight_backup {
             let runtime_state = if enabled {
                 async_wal_writer
@@ -193,6 +194,7 @@ impl ServiceWorker {
             } else {
                 ObjectStorageRuntimeState::Disabled
             };
+            current_lightweight_enabled = runtime_state.accepts_work();
             let mut dfs_worker = ObjectStorageWorker::new(
                 cfg,
                 s3fs,
@@ -217,6 +219,7 @@ impl ServiceWorker {
         } else {
             None
         };
+        lightweight.store(current_lightweight_enabled, Ordering::SeqCst);
         ServiceWorker {
             engine_id,
             epoch_id: service_worker_epoch,
@@ -282,7 +285,7 @@ impl ServiceWorker {
     }
 
     fn is_lightweight_enabled(&self) -> bool {
-        self.lightweight.load(Ordering::SeqCst) && self.dfs_worker_handle.is_some()
+        self.lightweight.load(Ordering::SeqCst)
     }
 
     fn get_engine_id(&self) -> u64 {
