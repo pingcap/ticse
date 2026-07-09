@@ -1378,7 +1378,7 @@ impl Engine {
         for t in &data.l0_tbls {
             if del_prefixes.cover_range(t.smallest(), t.biggest()) {
                 direct_destroy_stats.input_kv_from_sst += t.kv_size();
-                direct_destroy_stats.input_rows_from_sst += t.entries() as u64;
+                direct_destroy_stats.input_rows_from_sst += t.entries();
                 let mut delete = pb::TableDelete::default();
                 delete.set_id(t.id());
                 delete.set_level(0);
@@ -1624,7 +1624,7 @@ impl Engine {
             let table_bound = t.data_bound();
             if !shard_bound.overlap_bound(table_bound) {
                 direct_destroy_stats.input_kv_from_sst += t.kv_size();
-                direct_destroy_stats.input_rows_from_sst += t.entries() as u64;
+                direct_destroy_stats.input_rows_from_sst += t.entries();
                 let mut delete = pb::TableDelete::default();
                 delete.set_id(t.id());
                 delete.set_level(0);
@@ -5835,7 +5835,7 @@ impl Default for CompactionFileStats {
 /// Which input format a particular output file originated from.
 ///
 /// Used by `CompactionFileStats::record_source` so that compressed output
-/// bytes are attributed to the correct `source` label in
+/// bytes are attributed to the correct `format` label in
 /// `ENGINE_COMPACTION_PROCESS_BYTES_TOTAL`.
 #[derive(Clone, Copy)]
 enum CompactionBytesSource {
@@ -6284,7 +6284,7 @@ async fn l0_compact(
         for cf in 0..NUM_CFS {
             if let Some(tbl) = l0_tbl.get_cf(cf) {
                 stats.input_kv_from_sst += tbl.kv_size;
-                stats.input_rows_from_sst += tbl.entries() as u64;
+                stats.input_rows_from_sst += tbl.entries as u64;
             }
         }
     }
@@ -6445,7 +6445,7 @@ async fn major_compact(
         for cf in 0..NUM_CFS {
             if let Some(tbl) = l0_tbl.get_cf(cf) {
                 stats.input_kv_from_sst += tbl.kv_size;
-                stats.input_rows_from_sst += tbl.entries() as u64;
+                stats.input_rows_from_sst += tbl.entries as u64;
             }
         }
     }
@@ -7043,7 +7043,7 @@ async fn convert_row_file_to_columnar_file(
     for l0_tbl in &l0_tbls {
         if let Some(tbl) = l0_tbl.get_cf(WRITE_CF) {
             stats.input_kv_from_sst += tbl.kv_size;
-            stats.input_rows_from_sst += tbl.entries() as u64;
+            stats.input_rows_from_sst += tbl.entries as u64;
         }
     }
     if columnar_compaction.columnar_table_ids.is_empty() {

@@ -575,7 +575,7 @@ impl ColumnarTableBuilder {
         self.handle_builder.row_count == 0
     }
 
-    pub fn row_count(&self) -> u32 {
+    pub(crate) fn row_count(&self) -> u32 {
         self.handle_builder.row_count
     }
 }
