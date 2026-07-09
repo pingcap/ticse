@@ -50,10 +50,15 @@ const TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN: usize =
 const DEFAULT_TASK_KEYSPACE_ID: u32 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TaskMetadata {
-    keyspace_id: u32,
-    fair_cpu_task_type: Option<u8>,
-    fair_cpu_deadline: Option<StdInstant>,
+pub struct FairCpuAdmissionMetadata {
+    pub task_type: u8,
+    pub deadline: StdInstant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskMetadata {
+    pub keyspace_id: u32,
+    pub fair_cpu_admission: Option<FairCpuAdmissionMetadata>,
 }
 
 lazy_static! {
@@ -70,22 +75,18 @@ fn decode_deadline(deadline_ns: u64) -> StdInstant {
     *PROCESS_EPOCH + Duration::from_nanos(deadline_ns)
 }
 
-pub fn set_task_keyspace_id(extras: &mut Extras, keyspace_id: u32) {
-    extras.set_metadata(keyspace_id.to_be_bytes().to_vec());
-}
-
-pub fn set_task_keyspace_id_with_fair_cpu_admission(
-    extras: &mut Extras,
-    keyspace_id: u32,
-    task_type: u8,
-    deadline: StdInstant,
-) {
-    let mut metadata = Vec::with_capacity(TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN);
-    metadata.extend_from_slice(&keyspace_id.to_be_bytes());
-    metadata.push(TASK_METADATA_FLAG_FAIR_CPU_GATED);
-    metadata.push(task_type);
-    metadata.extend_from_slice(&encode_deadline(deadline).to_be_bytes());
-    extras.set_metadata(metadata);
+pub fn set_task_meta(extras: &mut Extras, meta: &TaskMetadata) {
+    match meta.fair_cpu_admission {
+        Some(fair_cpu_admission) => {
+            let mut metadata = Vec::with_capacity(TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN);
+            metadata.extend_from_slice(&meta.keyspace_id.to_be_bytes());
+            metadata.push(TASK_METADATA_FLAG_FAIR_CPU_GATED);
+            metadata.push(fair_cpu_admission.task_type);
+            metadata.extend_from_slice(&encode_deadline(fair_cpu_admission.deadline).to_be_bytes());
+            extras.set_metadata(metadata);
+        }
+        None => extras.set_metadata(meta.keyspace_id.to_be_bytes().to_vec()),
+    }
 }
 
 fn task_metadata_from_metadata(metadata: &[u8]) -> TaskMetadata {
@@ -102,31 +103,27 @@ fn task_metadata_from_metadata(metadata: &[u8]) -> TaskMetadata {
         0
     };
     let is_fair_cpu_gated = flags & TASK_METADATA_FLAG_FAIR_CPU_GATED != 0;
-    let fair_cpu_task_type =
+    let fair_cpu_admission =
         if metadata.len() == TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN && is_fair_cpu_gated {
-            Some(metadata[5])
-        } else {
-            None
-        };
-    let fair_cpu_deadline =
-        if metadata.len() == TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN && is_fair_cpu_gated {
-            Some(decode_deadline(u64::from_be_bytes([
-                metadata[6],
-                metadata[7],
-                metadata[8],
-                metadata[9],
-                metadata[10],
-                metadata[11],
-                metadata[12],
-                metadata[13],
-            ])))
+            Some(FairCpuAdmissionMetadata {
+                task_type: metadata[5],
+                deadline: decode_deadline(u64::from_be_bytes([
+                    metadata[6],
+                    metadata[7],
+                    metadata[8],
+                    metadata[9],
+                    metadata[10],
+                    metadata[11],
+                    metadata[12],
+                    metadata[13],
+                ])),
+            })
         } else {
             None
         };
     TaskMetadata {
         keyspace_id,
-        fair_cpu_task_type,
-        fair_cpu_deadline,
+        fair_cpu_admission,
     }
 }
 
@@ -217,10 +214,9 @@ fn clear_stale_fair_cpu_permit() {
 
 fn fair_cpu_metadata(task_cell: &mut TaskCell) -> Option<(u8, StdInstant)> {
     let metadata = task_metadata(task_cell);
-    match (metadata.fair_cpu_task_type, metadata.fair_cpu_deadline) {
-        (Some(task_type), Some(deadline)) => Some((task_type, deadline)),
-        _ => None,
-    }
+    metadata
+        .fair_cpu_admission
+        .map(|admission| (admission.task_type, admission.deadline))
 }
 
 fn task_keyspace_id_from_metadata(metadata: &[u8]) -> u32 {
@@ -985,7 +981,7 @@ fn now_coarse_secs() -> u64 {
 /// enabled.
 ///
 /// The read-pool submit path stores a `u32` keyspace id in each task's YATP
-/// metadata with [`set_task_keyspace_id`]. `push` decodes that id and routes
+/// metadata with [`set_task_meta`]. `push` decodes that id and routes
 /// the task into a per-keyspace [`MultiLevelInnerQueue`]. Tasks without valid
 /// keyspace metadata are assigned to keyspace `0`.
 ///
@@ -1242,7 +1238,13 @@ mod tests {
     ) -> TaskCell {
         let mut extras = Extras::new_multilevel(task_id, fixed_level);
         if let Some(keyspace_id) = keyspace_id {
-            set_task_keyspace_id(&mut extras, keyspace_id);
+            set_task_meta(
+                &mut extras,
+                &TaskMetadata {
+                    keyspace_id,
+                    fair_cpu_admission: None,
+                },
+            );
         }
         TaskCell::new(std::future::pending(), extras)
     }
@@ -1268,11 +1270,15 @@ mod tests {
         task_type: u8,
     ) -> TaskCell {
         let mut extras = Extras::new_multilevel(task_id, None);
-        set_task_keyspace_id_with_fair_cpu_admission(
+        set_task_meta(
             &mut extras,
-            keyspace_id,
-            task_type,
-            StdInstant::now() + Duration::from_secs(5),
+            &TaskMetadata {
+                keyspace_id,
+                fair_cpu_admission: Some(FairCpuAdmissionMetadata {
+                    task_type,
+                    deadline: StdInstant::now() + Duration::from_secs(5),
+                }),
+            },
         );
         TaskCell::new(std::future::pending(), extras)
     }
@@ -1522,19 +1528,39 @@ mod tests {
     fn test_task_keyspace_id_metadata_roundtrip() {
         let mut extras = Extras::new_multilevel(1, None);
 
-        set_task_keyspace_id(&mut extras, 42);
+        set_task_meta(
+            &mut extras,
+            &TaskMetadata {
+                keyspace_id: 42,
+                fair_cpu_admission: None,
+            },
+        );
 
         assert_eq!(extras.metadata(), 42u32.to_be_bytes());
         assert_eq!(task_keyspace_id_from_metadata(extras.metadata()), 42);
 
         let deadline = StdInstant::now() + Duration::from_secs(5);
-        set_task_keyspace_id_with_fair_cpu_admission(&mut extras, 44, 7, deadline);
+        set_task_meta(
+            &mut extras,
+            &TaskMetadata {
+                keyspace_id: 44,
+                fair_cpu_admission: Some(FairCpuAdmissionMetadata {
+                    task_type: 7,
+                    deadline,
+                }),
+            },
+        );
 
         assert_eq!(task_keyspace_id_from_metadata(extras.metadata()), 44);
         let metadata = task_metadata_from_metadata(extras.metadata());
         assert_eq!(metadata.keyspace_id, 44);
-        assert_eq!(metadata.fair_cpu_task_type, Some(7));
-        assert_eq!(metadata.fair_cpu_deadline, Some(deadline));
+        assert_eq!(
+            metadata.fair_cpu_admission,
+            Some(FairCpuAdmissionMetadata {
+                task_type: 7,
+                deadline,
+            })
+        );
     }
 
     #[test]
