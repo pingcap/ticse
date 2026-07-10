@@ -65,6 +65,12 @@ impl ReadSubscriberData {
                 .update_enabled(new_config.get_read_enabled());
         }
         if self.config.dry_run != new_config.dry_run {
+            if let (true, Some(manager)) = (
+                self.config.dry_run && !new_config.dry_run,
+                self.cpu_throttle_manager.as_ref(),
+            ) {
+                manager.reset_fair_global_cpu_after_dry_run();
+            }
             self.read_limiter.update_dry_run(new_config.dry_run);
         }
         if self.config.limiter_timeout != new_config.limiter_timeout {
