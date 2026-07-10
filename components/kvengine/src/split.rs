@@ -721,8 +721,11 @@ impl Engine {
     fn merge_fts(old_data: &ShardData, source: &ChangeSet) -> FtsLevels {
         let mut fts_levels = (*old_data.fts_levels).clone();
         let source_snap = source.get_snapshot();
+        for meta in source_snap.get_fts_index_metas() {
+            fts_levels.track_index_meta(meta.get_table_id(), meta.get_index_id(), meta.clone());
+        }
         for tbl_idx in source_snap.get_fts_indexes() {
-            fts_levels.track_index(tbl_idx.table_id, tbl_idx.index_id);
+            fts_levels.track_legacy_index(tbl_idx.table_id, tbl_idx.index_id);
         }
         if !source_snap.get_fts_l0_files().is_empty() {
             let mut new_files = vec![];
@@ -901,10 +904,10 @@ fn split_fts_levels(
     }
     let mut new_levels = FtsLevels::default();
     new_levels.l0_snap_version = old_levels.l0_snap_version;
-    for (table_id, index_ids) in old_levels.iter_tracked_indexes() {
+    for (table_id, index_metas) in old_levels.iter_tracked_indexes() {
         if columnar_table_ids.contains(table_id) {
-            for &index_id in index_ids {
-                new_levels.track_index(*table_id, index_id);
+            for (&index_id, meta) in index_metas {
+                new_levels.track_index_meta(*table_id, index_id, meta.clone());
             }
         }
     }
