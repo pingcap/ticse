@@ -1766,17 +1766,7 @@ impl S3FsCore {
                     return Ok(());
                 }
                 Err(err) => {
-                    let retryable_complete_body_err = matches!(
-                        &err,
-                        CompleteMultipartUploadResponseError::UnexpectedBody(_)
-                    );
-                    let retryable_request_err = match &err {
-                        CompleteMultipartUploadResponseError::Request(err) => {
-                            self.is_multipart_upload_err_retryable(err)
-                        }
-                        CompleteMultipartUploadResponseError::UnexpectedBody(_) => false,
-                    };
-                    if (retryable_complete_body_err || retryable_request_err)
+                    if self.is_complete_multipart_upload_err_retryable(&err)
                         && retry_cnt < self.opts.max_retry_count
                     {
                         KVENGINE_DFS_RETRY_COUNTER
@@ -1822,6 +1812,18 @@ impl S3FsCore {
                 "complete multipart upload got 200 without CompleteMultipartUploadResult: {}, body: {}",
                 err, body_str
             )))
+    }
+
+    fn is_complete_multipart_upload_err_retryable(
+        &self,
+        err: &CompleteMultipartUploadResponseError,
+    ) -> bool {
+        match err {
+            CompleteMultipartUploadResponseError::Request(err) => {
+                self.is_multipart_upload_err_retryable(err)
+            }
+            CompleteMultipartUploadResponseError::UnexpectedBody(_) => true,
+        }
     }
 
     pub async fn abort_multipart_upload(
