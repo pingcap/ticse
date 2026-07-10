@@ -64,6 +64,9 @@ impl ReadSubscriberData {
             self.read_limiter
                 .update_enabled(new_config.get_read_enabled());
         }
+        if self.config.dry_run != new_config.dry_run {
+            self.read_limiter.update_dry_run(new_config.dry_run);
+        }
         if self.config.limiter_timeout != new_config.limiter_timeout {
             self.read_limiter
                 .update_timeout(new_config.limiter_timeout.0);
