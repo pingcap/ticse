@@ -1991,6 +1991,8 @@ mod tests {
             task_slice_wait_duration_histogram.get_sample_count(),
             TASK_COUNT
         );
+    }
+
     #[test]
     fn test_keyspace_fair_queue_admission_pending_does_not_pop() {
         let controller = Arc::new(TestAdmissionController::new());
@@ -2016,7 +2018,7 @@ mod tests {
     fn test_keyspace_fair_queue_empty_does_not_precheck_admission() {
         let controller = Arc::new(TestAdmissionController::new());
         controller.set_pending(true);
-        let queue = YatpKeyspaceFairQueue::new(Some(controller.clone()));
+        let queue = YatpKeyspaceFairQueue::new(None, Some(controller.clone()));
 
         match queue.pop() {
             PopResult::Empty => {}
