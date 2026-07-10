@@ -216,22 +216,8 @@ fn atomic_saturating_sub(value: &AtomicU64, delta_us: u64) -> u64 {
     }
 }
 
-fn atomic_saturating_add(value: &AtomicU64, delta_us: u64) -> u64 {
-    loop {
-        let current = value.load(Ordering::Acquire);
-        let new_value = current.saturating_add(delta_us);
-        if value
-            .compare_exchange(current, new_value, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            return new_value;
-        }
-    }
-}
-
 const ADAPTIVE_ESTIMATE_ALPHA: f64 = 0.2;
 const ADAPTIVE_ESTIMATE_LOG_INTERVAL_MS: u64 = 5000;
-const ADAPTIVE_DISPATCH_ESTIMATE_ROTATING_WINDOW: u64 = u64::MAX;
 
 #[derive(Debug, Clone, Copy)]
 struct AdaptiveEstimateEntry {
@@ -334,221 +320,6 @@ impl AdaptiveEstimator {
         }
         entry.sum_us = entry.sum_us.saturating_add(actual_cpu_us);
         entry.count = entry.count.saturating_add(1);
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct AdaptiveDispatchEstimateKey {
-    keyspace_id: u32,
-    task_type: u8,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct AdaptiveDispatchEstimateLog {
-    window_id: u64,
-    avg_cpu_us: u64,
-    old_estimate_us: u64,
-    new_estimate_us: u64,
-}
-
-#[derive(Debug)]
-struct AdaptiveDispatchEstimateEntry {
-    estimate_us: AtomicU64,
-    window_id: AtomicU64,
-    sum_us: AtomicU64,
-    count: AtomicU64,
-    last_log_ms: AtomicU64,
-    active_observers: AtomicU64,
-}
-
-impl AdaptiveDispatchEstimateEntry {
-    fn new(estimate_us: u64, window_id: u64) -> Self {
-        AdaptiveDispatchEstimateEntry {
-            estimate_us: AtomicU64::new(estimate_us.max(1)),
-            window_id: AtomicU64::new(window_id),
-            sum_us: AtomicU64::new(0),
-            count: AtomicU64::new(0),
-            last_log_ms: AtomicU64::new(0),
-            active_observers: AtomicU64::new(0),
-        }
-    }
-
-    fn estimate_us(&self) -> u64 {
-        self.estimate_us.load(Ordering::Acquire).max(1)
-    }
-
-    fn record_in_current_window(&self, actual_cpu_us: u64) {
-        loop {
-            let window_id = self.window_id.load(Ordering::Acquire);
-            if window_id == ADAPTIVE_DISPATCH_ESTIMATE_ROTATING_WINDOW {
-                std::hint::spin_loop();
-                continue;
-            }
-
-            self.active_observers.fetch_add(1, Ordering::AcqRel);
-            if self.window_id.load(Ordering::Acquire) == window_id {
-                atomic_saturating_add(&self.sum_us, actual_cpu_us);
-                atomic_saturating_add(&self.count, 1);
-                self.active_observers.fetch_sub(1, Ordering::AcqRel);
-                return;
-            }
-            self.active_observers.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-
-    fn observe(
-        &self,
-        window_id: u64,
-        actual_cpu_us: u64,
-        alpha: f64,
-        elapsed_ms: u64,
-    ) -> Option<AdaptiveDispatchEstimateLog> {
-        loop {
-            let current_window = self.window_id.load(Ordering::Acquire);
-            if current_window == ADAPTIVE_DISPATCH_ESTIMATE_ROTATING_WINDOW {
-                std::hint::spin_loop();
-                continue;
-            }
-            if current_window >= window_id {
-                self.record_in_current_window(actual_cpu_us);
-                return None;
-            }
-
-            if self
-                .window_id
-                .compare_exchange(
-                    current_window,
-                    ADAPTIVE_DISPATCH_ESTIMATE_ROTATING_WINDOW,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_err()
-            {
-                continue;
-            }
-
-            while self.active_observers.load(Ordering::Acquire) != 0 {
-                std::hint::spin_loop();
-            }
-
-            let sum_us = self.sum_us.swap(0, Ordering::AcqRel);
-            let count = self.count.swap(0, Ordering::AcqRel);
-            let log_update = if let Some(avg) = sum_us.checked_div(count) {
-                let old_estimate_us = self.estimate_us();
-                let new_estimate_us =
-                    (old_estimate_us as f64 * (1.0 - alpha) + avg as f64 * alpha) as u64;
-                let new_estimate_us = new_estimate_us.max(1);
-                self.estimate_us.store(new_estimate_us, Ordering::Release);
-
-                let last_log_ms = self.last_log_ms.load(Ordering::Acquire);
-                if elapsed_ms.saturating_sub(last_log_ms) >= ADAPTIVE_ESTIMATE_LOG_INTERVAL_MS {
-                    self.last_log_ms.store(elapsed_ms, Ordering::Release);
-                    Some(AdaptiveDispatchEstimateLog {
-                        window_id: current_window,
-                        avg_cpu_us: avg,
-                        old_estimate_us,
-                        new_estimate_us,
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            self.window_id.store(window_id, Ordering::Release);
-            self.record_in_current_window(actual_cpu_us);
-            return log_update;
-        }
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct AdaptiveDispatchEstimator {
-    alpha: f64,
-    default_estimate_us: u64,
-    interval_ms: u64,
-    start_instant: Instant,
-    keyspace_defaults: std::collections::HashMap<u32, u64>,
-    // Same-window dispatch settles use atomic counters after a DashMap read
-    // lookup. TODO(#5480): consider worker-TLS aggregation plus tick flush if
-    // these atomics are still hot before production enablement.
-    estimates: DashMap<AdaptiveDispatchEstimateKey, AdaptiveDispatchEstimateEntry>,
-}
-
-impl AdaptiveDispatchEstimator {
-    fn new(
-        default_estimate_us: u64,
-        interval_ms: u64,
-        keyspace_defaults: std::collections::HashMap<u32, u64>,
-    ) -> Self {
-        AdaptiveDispatchEstimator {
-            alpha: ADAPTIVE_ESTIMATE_ALPHA,
-            default_estimate_us: default_estimate_us.max(1),
-            interval_ms: interval_ms.max(1),
-            start_instant: Instant::now(),
-            keyspace_defaults,
-            estimates: DashMap::new(),
-        }
-    }
-
-    fn default_for_keyspace(&self, keyspace_id: u32) -> u64 {
-        self.keyspace_defaults
-            .get(&keyspace_id)
-            .copied()
-            .unwrap_or(self.default_estimate_us)
-            .max(1)
-    }
-
-    fn get(&self, keyspace_id: u32, task_type: u8) -> u64 {
-        let key = AdaptiveDispatchEstimateKey {
-            keyspace_id,
-            task_type,
-        };
-        self.estimates
-            .get(&key)
-            .map(|v| v.value().estimate_us())
-            .unwrap_or_else(|| self.default_for_keyspace(keyspace_id))
-    }
-
-    fn current_window_id(&self) -> u64 {
-        let elapsed_ms = self.start_instant.elapsed().as_millis() as u64;
-        elapsed_ms / self.interval_ms
-    }
-
-    fn observe(&self, keyspace_id: u32, task_type: u8, actual_cpu_us: u64) {
-        if actual_cpu_us == 0 {
-            return;
-        }
-        let window_id = self.current_window_id();
-        let elapsed_ms = self.start_instant.elapsed().as_millis() as u64;
-        let key = AdaptiveDispatchEstimateKey {
-            keyspace_id,
-            task_type,
-        };
-        let log_update = if let Some(entry) = self.estimates.get(&key) {
-            entry
-                .value()
-                .observe(window_id, actual_cpu_us, self.alpha, elapsed_ms)
-        } else {
-            let default_estimate_us = self.default_for_keyspace(keyspace_id);
-            let entry = self.estimates.entry(key).or_insert_with(|| {
-                AdaptiveDispatchEstimateEntry::new(default_estimate_us, window_id)
-            });
-            entry.observe(window_id, actual_cpu_us, self.alpha, elapsed_ms)
-        };
-
-        if let Some(log_update) = log_update {
-            info!(
-                "[CPU throttle] Adaptive poll estimate updated";
-                "keyspace_id" => keyspace_id,
-                "task_type" => task_type,
-                "window_id" => log_update.window_id,
-                "avg_cpu_us" => log_update.avg_cpu_us,
-                "old_estimate_us" => log_update.old_estimate_us,
-                "new_estimate_us" => log_update.new_estimate_us,
-            );
-        }
     }
 }
 
@@ -798,8 +569,8 @@ impl CpuTokenBucket {
     ///
     /// This is intentionally separate from [`CpuTokenBucket::try_allocate`].
     /// Existing CPU throttle paths keep their hard-fail semantics, while the
-    /// fair read-pool dispatch path can precharge work after a positive
-    /// availability check and reconcile the actual CPU cost later.
+    /// fair read-pool path charges measured CPU at executor checkpoints and
+    /// allows bounded debt before yielding.
     pub fn allocate_with_debt(&self, tokens: u64) {
         if tokens == 0 || !self.enabled.load(Ordering::Relaxed) {
             return;
@@ -1798,9 +1569,6 @@ pub struct CpuThrottleManager {
     keyspace_burst_enabled: DashMap<u32, bool>,
     /// Adaptive estimator for per-keyspace estimated CPU time per request
     adaptive_estimator: Option<Arc<AdaptiveEstimator>>,
-    /// Adaptive estimator for fair read-pool dispatch-level global CPU
-    /// precharge.
-    fair_dispatch_adaptive_estimator: Option<Arc<AdaptiveDispatchEstimator>>,
     /// Last time "Global CPU exhausted" warning was logged
     last_global_exhausted_log: Arc<RwLock<Instant>>,
     /// Last time "Keyspace CPU exhausted" warning was logged
@@ -1949,16 +1717,6 @@ impl CpuThrottleManager {
         } else {
             None
         };
-        let fair_dispatch_adaptive_estimator =
-            if config.enable_adaptive_estimated_cpu_per_request_us {
-                Some(Arc::new(AdaptiveDispatchEstimator::new(
-                    config.estimated_cpu_per_request_us,
-                    config.stats_interval_ms,
-                    keyspace_estimated_cpu_per_request_us_map.clone(),
-                )))
-            } else {
-                None
-            };
         let keyspace_estimated_cpu_per_request_us =
             Arc::new(keyspace_estimated_cpu_per_request_us_map);
         let keyspace_burst_enabled = DashMap::new();
@@ -2059,7 +1817,6 @@ impl CpuThrottleManager {
             keyspace_estimated_cpu_per_request_us,
             keyspace_burst_enabled,
             adaptive_estimator,
-            fair_dispatch_adaptive_estimator,
             last_global_exhausted_log: Arc::new(RwLock::new(Instant::now())),
             last_keyspace_exhausted_log: Arc::new(RwLock::new(Instant::now())),
             last_burst_activated_log: Arc::new(RwLock::new(Instant::now())),
@@ -2355,8 +2112,9 @@ impl CpuThrottleManager {
     /// task.
     ///
     /// This is a coarse precheck used before the fair queue can see task
-    /// metadata. It only gates on positive global net availability. The actual
-    /// DAG dispatch precharge happens after pop and may create debt.
+    /// metadata. It only gates on positive global net availability. Actual DAG
+    /// CPU usage is charged at executor checkpoints after pop and may create
+    /// debt.
     pub fn has_positive_fair_global_cpu_dispatch_tokens(&self) -> bool {
         if self.global_bucket.refill() {
             update_global_bucket_metrics(&self.global_bucket);
@@ -2364,83 +2122,23 @@ impl CpuThrottleManager {
         self.global_bucket.has_positive_available_with_debt()
     }
 
-    /// Allocate a fair read-pool dispatch-level global CPU token.
+    /// Charge actual fair read-pool dispatch CPU usage to the global bucket.
     ///
     /// TODO(#5480): intermediate fair-gate state. This dispatch-level path
-    /// replaces the legacy DAG admission while keyspace fairness is
-    /// enabled: tenant caps, keyspace buckets, PD service-limit quotas,
-    /// low-priority DAG sub-bucket, burst fair allocation, keyspace
-    /// fair-share logic, and request-level adaptive estimation are not
-    /// consulted here. Keyspace-level throttle will be folded into the fair
-    /// read pool in a follow-up; until then, fair DAG admission is
-    /// global-bucket-only.
+    /// replaces the legacy DAG admission while keyspace fairness is enabled:
+    /// tenant caps, keyspace buckets, PD service-limit quotas, low-priority DAG
+    /// sub-bucket, burst fair allocation, keyspace fair-share logic, and
+    /// request-level adaptive estimation are not consulted here.
     ///
-    /// It may overdraw the global bucket and create debt; the caller must
-    /// reconcile the returned handle with actual dispatch CPU.
-    pub fn allocate_fair_global_cpu_dispatch(
-        &self,
-        keyspace_id: u32,
-        task_type: u8,
-        request_deadline: Instant,
-    ) -> CpuTokenHandle {
+    /// Returns `true` when the charge creates global debt and the caller should
+    /// yield.
+    pub fn consume_fair_global_cpu(&self, cpu_delta_us: u64) -> bool {
         self.global_bucket.refill();
-        let allocated_us =
-            self.get_estimated_fair_global_cpu_per_dispatch_us(keyspace_id, task_type);
-        self.global_bucket.allocate_with_debt(allocated_us);
-        CPU_THROTTLE_ALLOCATIONS
-            .with_label_values(&["success"])
-            .inc();
-        update_global_bucket_metrics(&self.global_bucket);
-
-        CpuTokenHandle {
-            keyspace_id,
-            allocated_us: AtomicU64::new(allocated_us),
-            keyspace_allocated_us: AtomicU64::new(0),
-            global_allocated_us: AtomicU64::new(allocated_us),
-            actual_used_us: AtomicU64::new(0),
-            global_bucket: self.global_bucket.clone(),
-            keyspace_bucket: None,
-            low_priority_bucket: None,
-            keyspace_inflight_allocated_us: None,
-            low_priority_allocated_us: AtomicU64::new(0),
-            low_priority_inflight_allocated_us: None,
-            is_burst: AtomicBool::new(false),
-            request_deadline,
-            skip_throttle: false,
-            keyspace_burst_allowed: false,
-            cpu_usage_monitor: None,
-            config: None,
-            adaptive_estimator: None,
-            burst_usage_token: None,
-            burst_usage_tracker: None,
-            last_dynamic_burst_log: None,
-            last_periodic_allocation_log: None,
-        }
-    }
-
-    /// Reconcile a fair dispatch-level token with actual CPU consumption.
-    pub fn reconcile_fair_global_cpu_dispatch(
-        &self,
-        token: &CpuTokenHandle,
-        task_type: u8,
-        actual_cpu_us: u64,
-    ) {
-        token.record_actual_usage(actual_cpu_us);
-        let allocated_us = token.allocated();
-        if actual_cpu_us > allocated_us {
-            let additional_us = actual_cpu_us - allocated_us;
-            self.global_bucket.allocate_with_debt(additional_us);
-            token
-                .global_allocated_us
-                .fetch_add(additional_us, Ordering::AcqRel);
-            token
-                .allocated_us
-                .fetch_add(additional_us, Ordering::AcqRel);
-        }
-        if let Some(ref estimator) = self.fair_dispatch_adaptive_estimator {
-            estimator.observe(token.keyspace_id(), task_type, actual_cpu_us);
+        if cpu_delta_us > 0 {
+            self.global_bucket.allocate_with_debt(cpu_delta_us);
         }
         update_global_bucket_metrics(&self.global_bucket);
+        self.global_bucket.debt() > 0
     }
 
     /// Try to allocate CPU tokens with burst support
@@ -3653,19 +3351,6 @@ impl CpuThrottleManager {
         estimated.min(cap).max(1) // Ensure > 0
     }
 
-    fn estimated_fair_global_cpu_per_dispatch_us(&self, keyspace_id: u32, task_type: u8) -> u64 {
-        let estimated = if let Some(ref estimator) = self.fair_dispatch_adaptive_estimator {
-            estimator.get(keyspace_id, task_type)
-        } else {
-            self.keyspace_estimated_cpu_per_request_us
-                .get(&keyspace_id)
-                .copied()
-                .unwrap_or(self.config.estimated_cpu_per_request_us)
-        };
-
-        estimated.min(self.global_bucket.capacity().max(1)).max(1)
-    }
-
     /// Get the estimated CPU time per request for a keyspace
     /// Applies cap to prevent estimates from exceeding bucket capacity
     pub fn get_estimated_cpu_per_request_us(&self, keyspace_id: u32) -> u64 {
@@ -3677,16 +3362,6 @@ impl CpuThrottleManager {
     /// regular keyspace/global capacity caps.
     pub fn get_estimated_cpu_per_low_priority_dag_request_us(&self, keyspace_id: u32) -> u64 {
         self.estimated_cpu_per_request_us(keyspace_id, true)
-    }
-
-    /// Get the estimated CPU time for a fair read-pool dispatch-level global
-    /// allocation.
-    pub fn get_estimated_fair_global_cpu_per_dispatch_us(
-        &self,
-        keyspace_id: u32,
-        task_type: u8,
-    ) -> u64 {
-        self.estimated_fair_global_cpu_per_dispatch_us(keyspace_id, task_type)
     }
 }
 
@@ -4003,86 +3678,41 @@ mod tests {
     }
 
     #[test]
-    fn test_fair_global_cpu_dispatch_reconcile_refunds_unused_tokens() {
-        let mut config = CpuThrottleConfig::default();
-        config.estimated_cpu_per_request_us = 100;
+    fn test_consume_fair_global_cpu_positive_balance_continues() {
+        let config = CpuThrottleConfig::default();
         let manager = CpuThrottleManager::new(config, 1_000, std::collections::HashMap::new());
-        let deadline = Instant::now() + Duration::from_secs(5);
 
-        {
-            let handle = manager.allocate_fair_global_cpu_dispatch(1, 1, deadline);
-            assert_eq!(manager.global_available(), 900);
-            manager.reconcile_fair_global_cpu_dispatch(&handle, 1, 40);
-        }
+        assert!(!manager.consume_fair_global_cpu(400));
+        assert_eq!(manager.global_available(), 600);
+        assert_eq!(manager.global_debt(), 0);
 
-        assert_eq!(manager.global_available(), 960);
+        assert!(!manager.consume_fair_global_cpu(600));
+        assert_eq!(manager.global_available(), 0);
         assert_eq!(manager.global_debt(), 0);
     }
 
     #[test]
-    fn test_fair_global_cpu_dispatch_reconcile_can_create_debt() {
-        let mut config = CpuThrottleConfig::default();
-        config.estimated_cpu_per_request_us = 100;
+    fn test_consume_fair_global_cpu_debt_yields() {
+        let config = CpuThrottleConfig::default();
         let manager = CpuThrottleManager::new(config, 100, std::collections::HashMap::new());
-        let deadline = Instant::now() + Duration::from_secs(5);
 
-        {
-            let handle = manager.allocate_fair_global_cpu_dispatch(1, 1, deadline);
-            assert_eq!(manager.global_available(), 0);
-            assert_eq!(manager.global_debt(), 0);
-            manager.reconcile_fair_global_cpu_dispatch(&handle, 1, 150);
-        }
-
+        assert!(manager.consume_fair_global_cpu(150));
         assert_eq!(manager.global_available(), 0);
         assert_eq!(manager.global_debt(), 50);
     }
 
     #[test]
-    fn test_fair_global_cpu_dispatch_estimator_does_not_update_request_estimator() {
+    fn test_consume_fair_global_cpu_refill_recovers() {
         let mut config = CpuThrottleConfig::default();
-        config.estimated_cpu_per_request_us = 100;
-        config.enable_adaptive_estimated_cpu_per_request_us = true;
-        config.stats_interval_ms = 1;
-        let manager = CpuThrottleManager::new(config, 10_000, std::collections::HashMap::new());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        config.refill_interval_ms = 1;
+        let manager = CpuThrottleManager::new(config, 100, std::collections::HashMap::new());
 
-        {
-            let handle = manager.allocate_fair_global_cpu_dispatch(1, 1, deadline);
-            manager.reconcile_fair_global_cpu_dispatch(&handle, 1, 1_000);
-        }
+        assert!(manager.consume_fair_global_cpu(150));
         thread::sleep(Duration::from_millis(2));
-        {
-            let handle = manager.allocate_fair_global_cpu_dispatch(1, 1, deadline);
-            manager.reconcile_fair_global_cpu_dispatch(&handle, 1, 1_000);
-        }
 
-        assert!(manager.get_estimated_fair_global_cpu_per_dispatch_us(1, 1) > 100);
-        assert_eq!(manager.get_estimated_cpu_per_request_us(1), 100);
-    }
-
-    #[test]
-    fn test_fair_global_cpu_dispatch_estimator_concurrent_observe() {
-        let estimator = Arc::new(AdaptiveDispatchEstimator::new(
-            100,
-            1,
-            std::collections::HashMap::new(),
-        ));
-
-        thread::scope(|scope| {
-            for _ in 0..4 {
-                let estimator = estimator.clone();
-                scope.spawn(move || {
-                    for _ in 0..100 {
-                        estimator.observe(1, 1, 1_000);
-                    }
-                });
-            }
-        });
-
-        thread::sleep(Duration::from_millis(2));
-        estimator.observe(1, 1, 1_000);
-
-        assert!(estimator.get(1, 1) > 100);
+        assert!(!manager.consume_fair_global_cpu(0));
+        assert!(manager.global_available() > 0);
+        assert_eq!(manager.global_debt(), 0);
     }
 
     #[test]
