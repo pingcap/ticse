@@ -88,7 +88,7 @@ cd "$CWD" || exit 1
 
 if [ "$GIT_UPDATE" -eq 1 ]; then
     git pull
-    git merge origin/cloud-engine --signoff --no-edit
+    git merge origin/release-nextgen-202603 --signoff --no-edit
 fi
 ./make-bin.sh "${MAKE_BIN_ARGS[@]}"
 
