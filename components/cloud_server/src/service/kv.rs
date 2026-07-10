@@ -37,7 +37,7 @@ use protobuf::Message;
 use rfstore::{
     Error as RaftStoreError,
     router::RaftStoreRouter,
-    store::{Callback, CasualMessage, CheckLeaderTask, PeerTag, RegionIdVer},
+    store::{Callback, CasualMessage, CheckLeaderTask, PeerTag, RegionIdVer, SplitSource},
 };
 use tikv::{
     coprocessor::Endpoint,
@@ -737,7 +737,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             region_epoch: req.take_context().take_region_epoch(),
             split_keys,
             callback: Callback::write(cb),
-            source: ctx.peer().into(),
+            source: SplitSource::Peer(ctx.peer()),
         };
 
         self.ch.send_casual_msg(region_id, req);

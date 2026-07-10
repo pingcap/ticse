@@ -14,7 +14,7 @@ use anyhow::bail;
 use bstr::ByteSlice;
 use bytes::Bytes;
 use causal_ts::CausalTsProviderImpl;
-use cloud_server::{RaftKv, TikvServer, server::GRPC_THREAD_PREFIX};
+use cloud_server::{RaftKv, TikvServer};
 use cloud_worker::{CloudWorker, local_gc::LocalGcConfig, native_br::NativeBrConfig};
 use dashmap::DashMap;
 use engine_traits::ObjectCache;
@@ -58,7 +58,7 @@ use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     error, info,
     store::find_peer,
-    sys::SysQuota,
+    sys::{SysQuota, thread::GRPC_SERVER_THREAD},
     thd_name,
     thread_group::GroupProperties,
     time::Instant,
@@ -251,7 +251,7 @@ impl ServerCluster {
         let env = Arc::new(
             EnvBuilder::new()
                 .cq_count(config.server.grpc_concurrency)
-                .name_prefix(thd_name!(format!("{}-{}", GRPC_THREAD_PREFIX, node_id)))
+                .name_prefix(thd_name!(format!("{}-{}", GRPC_SERVER_THREAD, node_id)))
                 .after_start(move || {
                     tikv_util::thread_group::set_properties(props.clone());
                     // SAFETY: we will call `remove_thread_memory_accessor` at before_stop.
@@ -1628,6 +1628,13 @@ pub fn new_test_config(
     config.rfengine.wal_chunk_target_file_size = ReadableSize::kb(16);
     config.rfengine.wal_sync_dir = format!("{}/{}/wal", base_dir.to_str().unwrap(), node_id);
     config.rfengine.enable_compact_rate_limiter = rng.gen_bool(0.5);
+    if rng.gen_bool(0.5) {
+        // Random tests usually build small snapshots, so lower the threshold to
+        // exercise the multipart snapshot path, multiple parts, and concurrency.
+        config.rfengine.snapshot_rlog_multipart_upload_threshold = ReadableSize(1);
+        config.rfengine.snapshot_rlog_multipart_upload_part_size = ReadableSize::kb(64);
+        config.rfengine.snapshot_rlog_multipart_upload_concurrency = 2;
+    }
     config.rfengine.epoch_rotate_len = rng.gen_range(4..=8);
     config.rfengine.delay_compaction_epoches = config.rfengine.epoch_rotate_len - 4;
     // config.rfengine.wal_secondary_dir = format!("{}/{}/wal2",

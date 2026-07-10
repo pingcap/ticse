@@ -118,6 +118,7 @@ pub(crate) const UNIQUE_WORKLOAD_KEYSPACE: u32 = 1; // Keyspace starts from 1.
 pub(crate) const COLUMNAR_WORKLOAD_SWITCH_ENV_KEY: &str = "COLUMNAR_WORKLOAD";
 pub(crate) const COLUMNAR_WORKLOAD_KEYSPACE: u32 = 1;
 pub(crate) const ENABLE_TIFLASH_WRITE_NODE_ENV_KEY: &str = "ENABLE_TIFLASH_WRITE_NODE";
+pub(crate) const ENABLE_COLUMNAR_VECTOR_WORKLOAD_ENV_KEY: &str = "ENABLE_COLUMNAR_VECTOR_WORKLOAD";
 pub(crate) const ENABLE_COLUMNAR_FULLTEXT_WORKLOAD_ENV_KEY: &str =
     "ENABLE_COLUMNAR_FULLTEXT_WORKLOAD";
 
@@ -609,6 +610,7 @@ pub(crate) fn prepare_workloads(
             keyspace_manager.clone(),
             COLUMNAR_WORKLOAD_KEYSPACE,
             switches.vector_common_handle,
+            switches.enable_columnar_vector_workload,
             switches.enable_columnar_fulltext_workload,
         )));
     }
@@ -1140,6 +1142,7 @@ pub(crate) struct Switches {
     pub enable_columnar_normal_workload: bool,
     pub enable_columnar_dynamic_workload: bool,
     pub enable_columnar_partition_workload: bool,
+    pub enable_columnar_vector_workload: bool,
     pub enable_columnar_fulltext_workload: bool,
     pub enable_blob: bool,
     pub enable_tikv_cdc: bool,
@@ -1183,6 +1186,7 @@ impl Switches {
         let enable_columnar_normal_workload = env_switch("ENABLE_COLUMNAR_NORMAL_WORKLOAD");
         let enable_columnar_dynamic_workload = env_switch("ENABLE_COLUMNAR_DYNAMIC_WORKLOAD");
         let enable_columnar_partition_workload = env_switch("ENABLE_COLUMNAR_PARTITION_WORKLOAD");
+        let enable_columnar_vector_workload = env_switch(ENABLE_COLUMNAR_VECTOR_WORKLOAD_ENV_KEY);
         let enable_columnar_fulltext_workload =
             env_switch(ENABLE_COLUMNAR_FULLTEXT_WORKLOAD_ENV_KEY);
         let enable_blob = env_switch_opt("ENABLE_BLOB", 1);
@@ -1221,6 +1225,7 @@ impl Switches {
             enable_columnar_normal_workload,
             enable_columnar_dynamic_workload,
             enable_columnar_partition_workload,
+            enable_columnar_vector_workload,
             enable_columnar_fulltext_workload,
             enable_blob,
             enable_tikv_cdc,

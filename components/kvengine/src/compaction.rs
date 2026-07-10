@@ -27,7 +27,10 @@ use file_system::IoType;
 use futures::future::try_join_all;
 use http::StatusCode;
 use itertools::{Either, Itertools};
-use kvenginepb::{self as pb, ColumnarCreate, fts::TableIndexId};
+use kvenginepb::{
+    self as pb, ColumnarCreate,
+    fts::{FtsFieldLayout, TableIndexId},
+};
 use pb::{BlobCreate, TableCreate, VectorIndexFile};
 use protobuf::Message;
 use security::{HttpClientOptions, SecurityManager};
@@ -79,8 +82,8 @@ use crate::{
             ColumnarToFtsL0Opts, DedicatedFile, DedicatedFileBuilderOptions, EDedicatedFile,
             FtsBuildOptions, FtsCache, FtsLevels, InplaceResult, InplaceSpec,
             KeyRange as FtsKeyRange, PackedFile, PackedFileBuilderOptions, PackedFileMergeOpt,
-            columnar_to_fts_l0, merge_fts_l0_l1, merge_fts_l2_files, rewrite_dedicated_file,
-            rewrite_packed_file,
+            columnar_to_fts_l0, merge_fts_l0_l1, merge_fts_l2_files, new_legacy_tracked_index_meta,
+            rewrite_dedicated_file, rewrite_packed_file, tracked_index_meta_from_index_def,
         },
         get_local_dir,
         schema_file::SchemaFile,
@@ -101,6 +104,29 @@ const MAJOR_COMPACTION_MIN_REQUEST_VERSION: u32 = 3;
 const MAX_SKIP_L1_TABLES: usize = 16;
 
 const MAX_DELTA_VECTOR_SIZE_PERCENT: usize = 10; // 10% of the max_file_size
+
+fn legacy_tracked_meta_from_schema(
+    schema_file: &SchemaFile,
+    table_id: i64,
+    index_id: i64,
+) -> pb::fts::FtsTrackedIndexMeta {
+    schema_file
+        .get_table(table_id)
+        .and_then(|schema| {
+            schema
+                .fulltext_indexes
+                .iter()
+                .find(|index_def| index_def.get_index_id() == index_id)
+        })
+        .map(|index_def| {
+            tracked_index_meta_from_index_def(
+                table_id,
+                index_def,
+                FtsFieldLayout::FtsFieldLayoutLegacyBody,
+            )
+        })
+        .unwrap_or_else(|| new_legacy_tracked_index_meta(table_id, index_id))
+}
 
 static RETRY_INTERVAL: Duration = Duration::from_secs(600);
 
@@ -2826,9 +2852,16 @@ impl Engine {
                 index_id_msg.set_table_id(table_id);
                 index_id_msg.set_index_id(index_id);
                 fts_update.mut_add_tracked_indexes().push(index_id_msg);
+                fts_update
+                    .mut_add_tracked_index_metas()
+                    .push(legacy_tracked_meta_from_schema(
+                        &schema_file,
+                        table_id,
+                        index_id,
+                    ));
             }
 
-            let num_indexes = fts_update.get_add_tracked_indexes().len();
+            let num_indexes = fts_update.get_add_tracked_index_metas().len();
 
             // Updating tracked index is a small metadata update, so no need to go through
             // the full remote compaction path.
@@ -2975,7 +3008,7 @@ impl Engine {
         let tracked_indexes: Vec<(i64, i64)> = levels
             .iter_tracked_indexes()
             .flat_map(|(table_id, indexes)| {
-                indexes.iter().map(move |index_id| (*table_id, *index_id))
+                indexes.keys().map(move |index_id| (*table_id, *index_id))
             })
             .collect();
 
@@ -7338,7 +7371,7 @@ async fn fts_add_index_update(
     // Process each new index separately to ensure proper partitioning
     let conversion_opts = ColumnarToFtsL0Opts {
         columnar_files: &columnar_files,
-        schema_file,
+        schema_file: schema_file.clone(),
         index_pairs: &req.fts_indexes_to_add,
         encryption_key: ctx.encryption_key.clone(),
         snap_version: req.current_snap_version,
@@ -7351,8 +7384,7 @@ async fn fts_add_index_update(
             box_err!("Failed to convert historical columnar to FTS: {:?}", e)
         })?;
 
-    // Create result protobuf message
-    // FtsAddIndex sets add_tracked_indexes with the new indexes being added
+    // Create result protobuf message.
     let mut ret = pb::FtsUpdate::default();
     // NOTE: Do NOT touch `pending_columnar_l0_ids` here.
     //
@@ -7371,6 +7403,12 @@ async fn fts_add_index_update(
         index_id.set_table_id(info.0);
         index_id.set_index_id(info.1);
         ret.mut_add_tracked_indexes().push(index_id);
+        ret.mut_add_tracked_index_metas()
+            .push(legacy_tracked_meta_from_schema(
+                &schema_file,
+                info.0,
+                info.1,
+            ));
     }
 
     if convert_outputs.is_empty() {
@@ -7667,6 +7705,11 @@ pub(crate) enum CompactMsg {
     Stop,
 }
 
+struct RunningCompaction {
+    task_id: u64,
+    obsolete: bool,
+}
+
 pub(crate) struct CompactRunner {
     engine: Engine,
     rx: tikv_util::mpsc::Receiver<CompactMsg>,
@@ -7677,8 +7720,10 @@ pub(crate) struct CompactRunner {
     /// may arrive and conflict with the new tasks. So we use task_id to
     /// detect and discard obsolete tasks.
     task_id: u64,
-    /// `running` contains shards' running compaction `task_id`s.
-    running: HashMap<IdVer, u64 /* task_id */>,
+    /// `running` contains spawned compaction tasks that still occupy compaction
+    /// concurrency. A task can become obsolete after `Clear`, but it must keep
+    /// its slot until `Finish` because the spawned future is still executing.
+    running: HashMap<IdVer, RunningCompaction>,
     /// `notified` contains shards that have finished a compaction job and been
     /// notified to apply it.
     notified: HashSet<IdVer>,
@@ -7795,7 +7840,13 @@ impl CompactRunner {
 
         self.task_id += 1;
         let task_id = self.task_id;
-        self.running.insert(id_ver, task_id);
+        self.running.insert(
+            id_ver,
+            RunningCompaction {
+                task_id,
+                obsolete: false,
+            },
+        );
         self.pending.remove(&id_ver); // Remove from pending if it's there.
         let engine = self.engine.clone();
         self.thread_pool
@@ -7817,19 +7868,25 @@ impl CompactRunner {
         result: Option<Result<pb::ChangeSet>>,
     ) {
         let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
-        if self
-            .running
-            .get(&id_ver)
-            .map(|id| *id != task_id)
-            .unwrap_or(true)
-        {
+        let obsolete = match self.running.get(&id_ver) {
+            Some(running) if running.task_id == task_id => running.obsolete,
+            _ => {
+                info!(
+                    "shard {} discard old term compaction result {:?}",
+                    tag, result
+                );
+                return;
+            }
+        };
+        self.running.remove(&id_ver);
+        if obsolete {
             info!(
-                "shard {} discard old term compaction result {:?}",
+                "shard {} discard obsolete compaction result {:?}",
                 tag, result
             );
+            self.schedule_pending_compaction();
             return;
         }
-        self.running.remove(&id_ver);
 
         let need_reset_compacting = match result {
             Some(Ok(resp)) => {
@@ -7910,7 +7967,9 @@ impl CompactRunner {
     }
 
     fn clear(&mut self, id_ver: IdVer) {
-        self.running.remove(&id_ver);
+        if let Some(running) = self.running.get_mut(&id_ver) {
+            running.obsolete = true;
+        }
         self.notified.remove(&id_ver);
         self.pending.remove(&id_ver);
         self.schedule_pending_compaction()
@@ -8087,6 +8146,35 @@ mod tests {
             "unexpected error: {}",
             err_msg
         );
+    }
+
+    #[test]
+    fn test_clear_keeps_running_slot_until_finish() {
+        let (engine, _) =
+            crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
+                opts.num_compactors = 1;
+            });
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
+        let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+        let id_ver = IdVer::new(42, 7);
+
+        runner.running.insert(
+            id_ver,
+            RunningCompaction {
+                task_id: 1,
+                obsolete: false,
+            },
+        );
+        assert!(runner.is_full());
+
+        runner.clear(id_ver);
+        assert!(runner.is_full());
+        assert!(runner.running.get(&id_ver).unwrap().obsolete);
+
+        runner.compaction_finished(id_ver, 1, Some(Ok(pb::ChangeSet::new())));
+        assert!(!runner.is_full());
+        assert!(!runner.running.contains_key(&id_ver));
+        assert!(!runner.notified.contains(&id_ver));
     }
 
     #[test]

@@ -474,6 +474,11 @@ Keyspace fairness and admission:
   number of mostly stable groups, such as active keyspaces. Group creation and
   cleanup take the registry write lock and should remain rare; per-task or
   high-churn group keys are a poor fit.
+- Per-keyspace read-pool metrics are disabled by default. When
+  `readpool.unified.enable-yatp-keyspace-metrics` is enabled and the keyspace-fair
+  YATP queue is in use, the fair queue reports a histogram of each keyspace
+  queue length observed when tasks enter the queue, plus a periodically
+  refreshed gauge for the current number of keyspace groups.
 
 ### 8.3 Remote coprocessor execution
 
@@ -866,6 +871,9 @@ kvengine invariants:
 - ChangeSets must be applied in strict sequence order.
 - meta_seq must not move backward or skip ahead of change sets.
 - SnapVersion for memtables must be monotonically increasing per shard.
+- `txn_types::Key::from_raw` must receive outer/raw keys. Do not pass
+  `kvengine::table::InnerKey`, `OwnedInnerKey`, or inner-key iterator bytes to
+  it unless the correct outer key has first been reconstructed.
 
 merged_engine invariants:
 - Store progress must be monotonic across epochs and offsets.
@@ -875,6 +883,11 @@ merged_engine invariants:
 CDC invariants:
 - resolved-ts must not advance past synced regions.
 - Event feed initialization must flush apply observer before scans.
+- CDC event rows and CDC lock accounting must use TiKV raw outer keys; in API
+  v2, those keys include the keyspace prefix. Observed ranges, downstream
+  filtering, and `Delegate.lock_tracker` must not use stripped
+  `kvengine::table::InnerKey` bytes unless they have first been reconstructed
+  back into the correct outer key.
 
 ## 16. Failure modes and recovery playbook
 

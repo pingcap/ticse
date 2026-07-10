@@ -63,7 +63,7 @@ pub struct ArchiveArgs {
     /// Concurrency on number of TiKV stores when perform restoration.
     #[clap(long, default_value_t = 3)]
     pub store_concurrency: usize,
-    /// Skip days without cluster backup meta.
+    /// Deprecated and ignored.
     #[clap(long, default_value_t = 0)]
     pub skip_no_meta_days: usize,
     /// Skip abnormal shards, use `,` to separate multiple shard ids
