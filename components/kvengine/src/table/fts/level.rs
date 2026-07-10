@@ -410,6 +410,9 @@ impl FtsLevels {
 
     /// Add a legacy single-field FTS index for tracking.
     pub fn track_legacy_index(&mut self, table_id: i64, index_id: i64) {
+        if self.has_tracked_index(table_id, index_id) {
+            return;
+        }
         self.track_index_meta(
             table_id,
             index_id,
@@ -446,6 +449,37 @@ impl FtsLevels {
             }
             None => {
                 indexes.insert(index_id, meta);
+            }
+        }
+    }
+
+    /// Try to hydrate missing tracked column ids from the latest schema file.
+    pub fn track_missing_fts_col_ids(
+        &mut self,
+        schema_file: Option<&crate::table::schema_file::SchemaFile>,
+    ) {
+        let Some(schema_file) = schema_file else {
+            return;
+        };
+        for (&table_id, indexes) in &mut self.tracked_indexes {
+            let Some(schema) = schema_file.get_table(table_id) else {
+                continue;
+            };
+            for meta in indexes.values_mut() {
+                if !meta.get_col_ids().is_empty() {
+                    continue;
+                }
+                let Some(index_def) = schema
+                    .fulltext_indexes
+                    .iter()
+                    .find(|index_def| index_def.get_index_id() == meta.get_index_id())
+                else {
+                    continue;
+                };
+                meta.set_col_ids(tracked_index_col_ids_for_layout(
+                    index_def,
+                    meta.get_field_layout(),
+                ));
             }
         }
     }

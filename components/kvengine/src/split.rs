@@ -725,9 +725,6 @@ impl Engine {
             fts_levels.track_index_meta(meta.get_table_id(), meta.get_index_id(), meta.clone());
         }
         for tbl_idx in source_snap.get_fts_indexes() {
-            if fts_levels.has_tracked_index(tbl_idx.table_id, tbl_idx.index_id) {
-                continue;
-            }
             fts_levels.track_legacy_index(tbl_idx.table_id, tbl_idx.index_id);
         }
         if !source_snap.get_fts_l0_files().is_empty() {

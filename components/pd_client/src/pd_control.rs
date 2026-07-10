@@ -409,7 +409,10 @@ impl PdControl {
 #[cfg(feature = "testexport")]
 impl PdControl {
     fn is_http_client_error_retryable(err: &HttpClientError) -> bool {
-        matches!(err, HttpClientError::Timeout(_) | HttpClientError::Hyper(_))
+        matches!(
+            err,
+            HttpClientError::Timeout(_) | HttpClientError::Hyper(_) | HttpClientError::HyperUtil(_)
+        )
     }
 
     pub async fn merge_regions_by_key(

@@ -65,7 +65,9 @@ use pd_client::{
 use prometheus::local::LocalHistogram;
 use protobuf::Message;
 use raft::{StateRole, eraftpb::ConfChangeType};
-use raftstore::store::{ReadStats, TxnExt, WriteStats, util, util::ConfChangeKind};
+use raftstore::store::{
+    ReadStats, TxnExt, WriteStats, metrics::LOAD_BASE_SPLIT_EVENT, util, util::ConfChangeKind,
+};
 use resource_control::TransferLeaderLimiter;
 use resource_metering::{
     Collector, CollectorGuard, CollectorRegHandle, RawRecords, RegionCpuRecord,
@@ -97,7 +99,7 @@ use crate::{
     RaftRouter, RaftStoreRouter,
     store::{
         Callback, CasualMessage, Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag,
-        RegionIdVer, RegionMap, SplitValidator, StoreInfo, StoreMsg,
+        RegionIdVer, RegionMap, SplitSource, SplitValidator, StoreInfo, StoreMsg,
         encode_split_flag_encryption_keys, encode_split_flag_encryption_metas, raw_end_key,
         raw_start_key,
     },
@@ -1324,6 +1326,7 @@ impl PdRunner {
         remote: Remote<yatp::task::future::TaskCell>,
         kv: kvengine::Engine,
     ) {
+        let is_load_split = reason == SplitReason::Load;
         if split_keys.is_empty() {
             info!("empty split key, skip ask batch split";
                 "region" => tag);
@@ -1367,6 +1370,7 @@ impl PdRunner {
                             "region" => tag,
                             "err" => ?e,
                         );
+                        Self::record_load_split_failed(is_load_split);
                         return;
                     }
                     Ok(cfg) => {
@@ -1388,6 +1392,7 @@ impl PdRunner {
                                     "config" => ?cfg,
                                     "current_encryption_mode" => ?current_encryption_mode,
                                 );
+                                Self::record_load_split_failed(is_load_split);
                                 return;
                             }
                         };
@@ -1427,9 +1432,15 @@ impl PdRunner {
                 "legacy_keyspaces" => ?legacy_keyspaces,
                 "meta_keyspaces" => ?meta_keyspaces,
             );
+            Self::record_load_split_failed(is_load_split);
             return;
         }
 
+        let callback = if is_load_split {
+            Self::load_base_split_callback(callback)
+        } else {
+            callback
+        };
         let resp = pd_client.ask_batch_split(region.clone(), split_keys.len(), reason);
         let f = async move {
             match resp.await {
@@ -1449,6 +1460,7 @@ impl PdRunner {
                                 "failed to prepare/persist CMEK encryption metas";
                                 "err" => format_args!("{:#}", err),
                             );
+                            Self::record_load_split_failed(is_load_split);
                             return;
                         }
                     };
@@ -1477,7 +1489,9 @@ impl PdRunner {
                         };
                         header.set_flag_data(flag_data);
                     }
-                    router.send_command(req, TraceContext::default(), callback);
+                    if !router.send_command_checked(req, TraceContext::default(), callback) {
+                        Self::record_load_split_failed(is_load_split);
+                    }
                 }
                 Err(e) => {
                     warn!(
@@ -1485,10 +1499,28 @@ impl PdRunner {
                         "region" => tag,
                         "err" => ?e,
                     );
+                    Self::record_load_split_failed(is_load_split);
                 }
             }
         };
         remote.spawn(f);
+    }
+
+    fn record_load_split_failed(is_load_split: bool) {
+        if is_load_split {
+            LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+        }
+    }
+
+    fn load_base_split_callback(callback: Callback) -> Callback {
+        Callback::write(Box::new(move |resp| {
+            if resp.response.get_header().has_error() {
+                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+            } else {
+                LOAD_BASE_SPLIT_EVENT.split_success.inc();
+            }
+            callback.invoke_with_response_ext(resp.response, resp.key_errors);
+        }))
     }
 
     fn handle_heartbeat(
@@ -2194,13 +2226,13 @@ impl PdRunner {
                             region_epoch: epoch,
                             split_keys: split_region.take_keys().into(),
                             callback: Callback::None,
-                            source: "pd".into(),
+                            source: SplitSource::Pd("heartbeat.use_key"),
                         }
                     } else {
                         CasualMessage::HalfSplitRegion {
                             region_epoch: epoch,
                             policy: split_region.get_policy(),
-                            source: "pd",
+                            source: SplitSource::Pd("heartbeat.half_split"),
                         }
                     };
                     router.send(region_id, PeerMsg::CasualMessage(msg));
@@ -3091,9 +3123,9 @@ fn send_admin_request(
     peer: metapb::Peer,
     request: AdminRequest,
     callback: Callback,
-) {
+) -> bool {
     let req = new_admin_command(region_id, epoch, peer, request);
-    router.send_command(req, TraceContext::default(), callback);
+    router.send_command_checked(req, TraceContext::default(), callback)
 }
 
 /// Sends a raft message to destroy the specified stale Peer

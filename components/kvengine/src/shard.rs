@@ -2806,7 +2806,7 @@ impl Shard {
     pub fn try_get_encryption_key(&self) -> Result<Option<EncryptionKey>> {
         let key_state = self.encryption_state.read().unwrap().clone();
         let encryption_key = key_state.resolve_ready_key().map_err(|err| {
-            Error::RemoteRead(format!(
+            Error::EncryptionKeyUnavailable(format!(
                 "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject read before accessing encrypted data: {}",
                 self.range.keyspace_id,
                 self.tag(),
@@ -3196,10 +3196,11 @@ impl ShardDataBuilder {
         for vec_idx in vector_indexes.get_mut_all() {
             vec_idx.update_extra_columnar_files(&col_levels);
         }
-        let fts_levels = self
+        let mut fts_levels = self
             .fts_levels
             .take()
             .unwrap_or_else(|| (*self.old.fts_levels).clone());
+        fts_levels.track_missing_fts_col_ids(schema_file.as_ref());
         ShardData::new(
             self.range.take().unwrap_or_else(|| self.old.range.clone()),
             self.inner_key_off.take().unwrap_or(self.old.inner_key_off),

@@ -450,6 +450,12 @@ pub(crate) fn remove_thread_name_from_map() {
     THREAD_NAME_HASHMAP.lock().unwrap().remove(&tid);
 }
 
+/// Thread prefix for gRPC server worker threads.
+pub const GRPC_SERVER_THREAD: &str = "grpc-server";
+
+/// Thread prefix for unified read pool worker threads.
+pub const UNIFIED_READ_POOL_THREAD: &str = "unified-read-pool";
+
 const LINUX_THREAD_NAME_MAX_LEN: usize = 15;
 
 /// Returns whether `thread_name` belongs to a thread family whose prefix is
