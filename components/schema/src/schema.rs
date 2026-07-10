@@ -185,11 +185,31 @@ pub struct VectorIndexInfo {
 /// Aligned with TiDB: pkg/parser/model/index_full_text.go
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FullTextIndexInfo {
+    #[serde(default)]
     pub parser_type: String,
-    pub min_gram: Option<u64>,
-    pub max_gram: Option<u64>,
-    pub granularity: Option<String>,
-    pub lower_case: Option<bool>,
+    #[serde(default)]
+    pub column_parsers: Vec<FullTextColumnParserInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FullTextColumnParserInfo {
+    pub column_id: i64,
+    #[serde(default)]
+    pub parsers: Vec<FullTextParserInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FullTextParserInfo {
+    pub parser_type: String,
+    pub ngram: Option<FullTextNgramParserInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FullTextNgramParserInfo {
+    pub min_gram: u64,
+    pub max_gram: u64,
+    pub granularity: String,
+    pub lower_case: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

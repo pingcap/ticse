@@ -33,11 +33,7 @@ pub struct FullTextIndexDef {
     pub col_id: i64,
     pub col_ids: ::std::vec::Vec<i64>,
     pub parser_type: ::std::string::String,
-    // message oneof groups
-    pub min_gram_present: ::std::option::Option<FullTextIndexDef_oneof_min_gram_present>,
-    pub max_gram_present: ::std::option::Option<FullTextIndexDef_oneof_max_gram_present>,
-    pub granularity_present: ::std::option::Option<FullTextIndexDef_oneof_granularity_present>,
-    pub lower_case_present: ::std::option::Option<FullTextIndexDef_oneof_lower_case_present>,
+    pub column_parsers: ::protobuf::RepeatedField<FullTextColumnParserDef>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -46,58 +42,6 @@ pub struct FullTextIndexDef {
 impl<'a> ::std::default::Default for &'a FullTextIndexDef {
     fn default() -> &'a FullTextIndexDef {
         <FullTextIndexDef as ::protobuf::Message>::default_instance()
-    }
-}
-
-#[derive(Clone,PartialEq)]
-pub enum FullTextIndexDef_oneof_min_gram_present {
-    MinGram(u64),
-}
-
-impl ::protobuf::PbPrint for FullTextIndexDef_oneof_min_gram_present {
-    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
-        match self {
-            FullTextIndexDef_oneof_min_gram_present::MinGram(v) => ::protobuf::PbPrint::fmt(v, name, buf),
-        }
-    }
-}
-
-#[derive(Clone,PartialEq)]
-pub enum FullTextIndexDef_oneof_max_gram_present {
-    MaxGram(u64),
-}
-
-impl ::protobuf::PbPrint for FullTextIndexDef_oneof_max_gram_present {
-    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
-        match self {
-            FullTextIndexDef_oneof_max_gram_present::MaxGram(v) => ::protobuf::PbPrint::fmt(v, name, buf),
-        }
-    }
-}
-
-#[derive(Clone,PartialEq)]
-pub enum FullTextIndexDef_oneof_granularity_present {
-    Granularity(::std::string::String),
-}
-
-impl ::protobuf::PbPrint for FullTextIndexDef_oneof_granularity_present {
-    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
-        match self {
-            FullTextIndexDef_oneof_granularity_present::Granularity(v) => ::protobuf::PbPrint::fmt(v, name, buf),
-        }
-    }
-}
-
-#[derive(Clone,PartialEq)]
-pub enum FullTextIndexDef_oneof_lower_case_present {
-    LowerCase(bool),
-}
-
-impl ::protobuf::PbPrint for FullTextIndexDef_oneof_lower_case_present {
-    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
-        match self {
-            FullTextIndexDef_oneof_lower_case_present::LowerCase(v) => ::protobuf::PbPrint::fmt(v, name, buf),
-        }
     }
 }
 
@@ -187,133 +131,39 @@ impl FullTextIndexDef {
         ::std::mem::replace(&mut self.parser_type, ::std::string::String::new())
     }
 
-    // uint64 min_gram = 11;
+    // repeated .enginepb.FullTextColumnParserDef column_parsers = 20;
 
 
-    pub fn get_min_gram(&self) -> u64 {
-        match self.min_gram_present {
-            ::std::option::Option::Some(FullTextIndexDef_oneof_min_gram_present::MinGram(v)) => v,
-            _ => 0,
-        }
+    pub fn get_column_parsers(&self) -> &[FullTextColumnParserDef] {
+        &self.column_parsers
     }
-    pub fn clear_min_gram(&mut self) {
-        self.min_gram_present = ::std::option::Option::None;
-    }
-
-    pub fn has_min_gram(&self) -> bool {
-        match self.min_gram_present {
-            ::std::option::Option::Some(FullTextIndexDef_oneof_min_gram_present::MinGram(..)) => true,
-            _ => false,
-        }
+    pub fn clear_column_parsers(&mut self) {
+        self.column_parsers.clear();
     }
 
     // Param is passed by value, moved
-    pub fn set_min_gram(&mut self, v: u64) {
-        self.min_gram_present = ::std::option::Option::Some(FullTextIndexDef_oneof_min_gram_present::MinGram(v))
-    }
-
-    // uint64 max_gram = 12;
-
-
-    pub fn get_max_gram(&self) -> u64 {
-        match self.max_gram_present {
-            ::std::option::Option::Some(FullTextIndexDef_oneof_max_gram_present::MaxGram(v)) => v,
-            _ => 0,
-        }
-    }
-    pub fn clear_max_gram(&mut self) {
-        self.max_gram_present = ::std::option::Option::None;
-    }
-
-    pub fn has_max_gram(&self) -> bool {
-        match self.max_gram_present {
-            ::std::option::Option::Some(FullTextIndexDef_oneof_max_gram_present::MaxGram(..)) => true,
-            _ => false,
-        }
-    }
-
-    // Param is passed by value, moved
-    pub fn set_max_gram(&mut self, v: u64) {
-        self.max_gram_present = ::std::option::Option::Some(FullTextIndexDef_oneof_max_gram_present::MaxGram(v))
-    }
-
-    // string granularity = 13;
-
-
-    pub fn get_granularity(&self) -> &str {
-        match self.granularity_present {
-            ::std::option::Option::Some(FullTextIndexDef_oneof_granularity_present::Granularity(ref v)) => v,
-            _ => "",
-        }
-    }
-    pub fn clear_granularity(&mut self) {
-        self.granularity_present = ::std::option::Option::None;
-    }
-
-    pub fn has_granularity(&self) -> bool {
-        match self.granularity_present {
-            ::std::option::Option::Some(FullTextIndexDef_oneof_granularity_present::Granularity(..)) => true,
-            _ => false,
-        }
-    }
-
-    // Param is passed by value, moved
-    pub fn set_granularity(&mut self, v: ::std::string::String) {
-        self.granularity_present = ::std::option::Option::Some(FullTextIndexDef_oneof_granularity_present::Granularity(v))
+    pub fn set_column_parsers(&mut self, v: ::protobuf::RepeatedField<FullTextColumnParserDef>) {
+        self.column_parsers = v;
     }
 
     // Mutable pointer to the field.
-    pub fn mut_granularity(&mut self) -> &mut ::std::string::String {
-        if let ::std::option::Option::Some(FullTextIndexDef_oneof_granularity_present::Granularity(_)) = self.granularity_present {
-        } else {
-            self.granularity_present = ::std::option::Option::Some(FullTextIndexDef_oneof_granularity_present::Granularity(::std::string::String::new()));
-        }
-        match self.granularity_present {
-            ::std::option::Option::Some(FullTextIndexDef_oneof_granularity_present::Granularity(ref mut v)) => v,
-            _ => panic!(),
-        }
+    pub fn mut_column_parsers(&mut self) -> &mut ::protobuf::RepeatedField<FullTextColumnParserDef> {
+        &mut self.column_parsers
     }
 
     // Take field
-    pub fn take_granularity(&mut self) -> ::std::string::String {
-        if self.has_granularity() {
-            match self.granularity_present.take() {
-                ::std::option::Option::Some(FullTextIndexDef_oneof_granularity_present::Granularity(v)) => v,
-                _ => panic!(),
-            }
-        } else {
-            ::std::string::String::new()
-        }
-    }
-
-    // bool lower_case = 14;
-
-
-    pub fn get_lower_case(&self) -> bool {
-        match self.lower_case_present {
-            ::std::option::Option::Some(FullTextIndexDef_oneof_lower_case_present::LowerCase(v)) => v,
-            _ => false,
-        }
-    }
-    pub fn clear_lower_case(&mut self) {
-        self.lower_case_present = ::std::option::Option::None;
-    }
-
-    pub fn has_lower_case(&self) -> bool {
-        match self.lower_case_present {
-            ::std::option::Option::Some(FullTextIndexDef_oneof_lower_case_present::LowerCase(..)) => true,
-            _ => false,
-        }
-    }
-
-    // Param is passed by value, moved
-    pub fn set_lower_case(&mut self, v: bool) {
-        self.lower_case_present = ::std::option::Option::Some(FullTextIndexDef_oneof_lower_case_present::LowerCase(v))
+    pub fn take_column_parsers(&mut self) -> ::protobuf::RepeatedField<FullTextColumnParserDef> {
+        ::std::mem::replace(&mut self.column_parsers, ::protobuf::RepeatedField::new())
     }
 }
 
 impl ::protobuf::Message for FullTextIndexDef {
     fn is_initialized(&self) -> bool {
+        for v in &self.column_parsers {
+            if !v.is_initialized() {
+                return false;
+            }
+        };
         true
     }
 
@@ -341,29 +191,8 @@ impl ::protobuf::Message for FullTextIndexDef {
                 10 => {
                     ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.parser_type)?;
                 },
-                11 => {
-                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
-                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
-                    }
-                    self.min_gram_present = ::std::option::Option::Some(FullTextIndexDef_oneof_min_gram_present::MinGram(is.read_uint64()?));
-                },
-                12 => {
-                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
-                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
-                    }
-                    self.max_gram_present = ::std::option::Option::Some(FullTextIndexDef_oneof_max_gram_present::MaxGram(is.read_uint64()?));
-                },
-                13 => {
-                    if wire_type != ::protobuf::wire_format::WireTypeLengthDelimited {
-                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
-                    }
-                    self.granularity_present = ::std::option::Option::Some(FullTextIndexDef_oneof_granularity_present::Granularity(is.read_string()?));
-                },
-                14 => {
-                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
-                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
-                    }
-                    self.lower_case_present = ::std::option::Option::Some(FullTextIndexDef_oneof_lower_case_present::LowerCase(is.read_bool()?));
+                20 => {
+                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.column_parsers)?;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -389,34 +218,10 @@ impl ::protobuf::Message for FullTextIndexDef {
         if !self.parser_type.is_empty() {
             my_size += ::protobuf::rt::string_size(10, &self.parser_type);
         }
-        if let ::std::option::Option::Some(ref v) = self.min_gram_present {
-            match v {
-                &FullTextIndexDef_oneof_min_gram_present::MinGram(v) => {
-                    my_size += ::protobuf::rt::value_size(11, v, ::protobuf::wire_format::WireTypeVarint);
-                },
-            };
-        }
-        if let ::std::option::Option::Some(ref v) = self.max_gram_present {
-            match v {
-                &FullTextIndexDef_oneof_max_gram_present::MaxGram(v) => {
-                    my_size += ::protobuf::rt::value_size(12, v, ::protobuf::wire_format::WireTypeVarint);
-                },
-            };
-        }
-        if let ::std::option::Option::Some(ref v) = self.granularity_present {
-            match v {
-                &FullTextIndexDef_oneof_granularity_present::Granularity(ref v) => {
-                    my_size += ::protobuf::rt::string_size(13, &v);
-                },
-            };
-        }
-        if let ::std::option::Option::Some(ref v) = self.lower_case_present {
-            match v {
-                &FullTextIndexDef_oneof_lower_case_present::LowerCase(v) => {
-                    my_size += 2;
-                },
-            };
-        }
+        for value in &self.column_parsers {
+            let len = value.compute_size();
+            my_size += 2 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
+        };
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -435,34 +240,11 @@ impl ::protobuf::Message for FullTextIndexDef {
         if !self.parser_type.is_empty() {
             os.write_string(10, &self.parser_type)?;
         }
-        if let ::std::option::Option::Some(ref v) = self.min_gram_present {
-            match v {
-                &FullTextIndexDef_oneof_min_gram_present::MinGram(v) => {
-                    os.write_uint64(11, v)?;
-                },
-            };
-        }
-        if let ::std::option::Option::Some(ref v) = self.max_gram_present {
-            match v {
-                &FullTextIndexDef_oneof_max_gram_present::MaxGram(v) => {
-                    os.write_uint64(12, v)?;
-                },
-            };
-        }
-        if let ::std::option::Option::Some(ref v) = self.granularity_present {
-            match v {
-                &FullTextIndexDef_oneof_granularity_present::Granularity(ref v) => {
-                    os.write_string(13, v)?;
-                },
-            };
-        }
-        if let ::std::option::Option::Some(ref v) = self.lower_case_present {
-            match v {
-                &FullTextIndexDef_oneof_lower_case_present::LowerCase(v) => {
-                    os.write_bool(14, v)?;
-                },
-            };
-        }
+        for v in &self.column_parsers {
+            os.write_tag(20, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_raw_varint32(v.get_cached_size())?;
+            v.write_to_with_cached_sizes(os)?;
+        };
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -525,25 +307,10 @@ impl ::protobuf::Message for FullTextIndexDef {
                     |m: &FullTextIndexDef| { &m.parser_type },
                     |m: &mut FullTextIndexDef| { &mut m.parser_type },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_u64_accessor::<_>(
-                    "min_gram",
-                    FullTextIndexDef::has_min_gram,
-                    FullTextIndexDef::get_min_gram,
-                ));
-                fields.push(::protobuf::reflect::accessor::make_singular_u64_accessor::<_>(
-                    "max_gram",
-                    FullTextIndexDef::has_max_gram,
-                    FullTextIndexDef::get_max_gram,
-                ));
-                fields.push(::protobuf::reflect::accessor::make_singular_string_accessor::<_>(
-                    "granularity",
-                    FullTextIndexDef::has_granularity,
-                    FullTextIndexDef::get_granularity,
-                ));
-                fields.push(::protobuf::reflect::accessor::make_singular_bool_accessor::<_>(
-                    "lower_case",
-                    FullTextIndexDef::has_lower_case,
-                    FullTextIndexDef::get_lower_case,
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FullTextColumnParserDef>>(
+                    "column_parsers",
+                    |m: &FullTextIndexDef| { &m.column_parsers },
+                    |m: &mut FullTextIndexDef| { &mut m.column_parsers },
                 ));
                 ::protobuf::reflect::MessageDescriptor::new::<FullTextIndexDef>(
                     "FullTextIndexDef",
@@ -571,10 +338,7 @@ impl ::protobuf::Clear for FullTextIndexDef {
         self.col_id = 0;
         self.col_ids.clear();
         self.parser_type.clear();
-        self.min_gram_present = ::std::option::Option::None;
-        self.max_gram_present = ::std::option::Option::None;
-        self.granularity_present = ::std::option::Option::None;
-        self.lower_case_present = ::std::option::Option::None;
+        self.column_parsers.clear();
         self.unknown_fields.clear();
     }
 }
@@ -588,10 +352,7 @@ impl ::protobuf::PbPrint for FullTextIndexDef {
         ::protobuf::PbPrint::fmt(&self.col_id, "col_id", buf);
         ::protobuf::PbPrint::fmt(&self.col_ids, "col_ids", buf);
         ::protobuf::PbPrint::fmt(&self.parser_type, "parser_type", buf);
-        ::protobuf::PbPrint::fmt(&self.min_gram_present, "min_gram_present", buf);
-        ::protobuf::PbPrint::fmt(&self.max_gram_present, "max_gram_present", buf);
-        ::protobuf::PbPrint::fmt(&self.granularity_present, "granularity_present", buf);
-        ::protobuf::PbPrint::fmt(&self.lower_case_present, "lower_case_present", buf);
+        ::protobuf::PbPrint::fmt(&self.column_parsers, "column_parsers", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -606,15 +367,819 @@ impl ::std::fmt::Debug for FullTextIndexDef {
         ::protobuf::PbPrint::fmt(&self.col_id, "col_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.col_ids, "col_ids", &mut s);
         ::protobuf::PbPrint::fmt(&self.parser_type, "parser_type", &mut s);
-        ::protobuf::PbPrint::fmt(&self.min_gram_present, "min_gram_present", &mut s);
-        ::protobuf::PbPrint::fmt(&self.max_gram_present, "max_gram_present", &mut s);
-        ::protobuf::PbPrint::fmt(&self.granularity_present, "granularity_present", &mut s);
-        ::protobuf::PbPrint::fmt(&self.lower_case_present, "lower_case_present", &mut s);
+        ::protobuf::PbPrint::fmt(&self.column_parsers, "column_parsers", &mut s);
         write!(f, "{}", s)
     }
 }
 
 impl ::protobuf::reflect::ProtobufValue for FullTextIndexDef {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
+        ::protobuf::reflect::ProtobufValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+pub struct FullTextColumnParserDef {
+    // message fields
+    pub col_id: i64,
+    pub parsers: ::protobuf::RepeatedField<FullTextParserDef>,
+    // special fields
+    pub unknown_fields: ::protobuf::UnknownFields,
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a FullTextColumnParserDef {
+    fn default() -> &'a FullTextColumnParserDef {
+        <FullTextColumnParserDef as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl FullTextColumnParserDef {
+    pub fn new() -> FullTextColumnParserDef {
+        ::std::default::Default::default()
+    }
+
+    // int64 col_id = 1;
+
+
+    pub fn get_col_id(&self) -> i64 {
+        self.col_id
+    }
+    pub fn clear_col_id(&mut self) {
+        self.col_id = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_col_id(&mut self, v: i64) {
+        self.col_id = v;
+    }
+
+    // repeated .enginepb.FullTextParserDef parsers = 2;
+
+
+    pub fn get_parsers(&self) -> &[FullTextParserDef] {
+        &self.parsers
+    }
+    pub fn clear_parsers(&mut self) {
+        self.parsers.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_parsers(&mut self, v: ::protobuf::RepeatedField<FullTextParserDef>) {
+        self.parsers = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_parsers(&mut self) -> &mut ::protobuf::RepeatedField<FullTextParserDef> {
+        &mut self.parsers
+    }
+
+    // Take field
+    pub fn take_parsers(&mut self) -> ::protobuf::RepeatedField<FullTextParserDef> {
+        ::std::mem::replace(&mut self.parsers, ::protobuf::RepeatedField::new())
+    }
+}
+
+impl ::protobuf::Message for FullTextColumnParserDef {
+    fn is_initialized(&self) -> bool {
+        for v in &self.parsers {
+            if !v.is_initialized() {
+                return false;
+            }
+        };
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_int64()?;
+                    self.col_id = tmp;
+                },
+                2 => {
+                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.parsers)?;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if self.col_id != 0 {
+            my_size += ::protobuf::rt::value_size(1, self.col_id, ::protobuf::wire_format::WireTypeVarint);
+        }
+        for value in &self.parsers {
+            let len = value.compute_size();
+            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
+        };
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
+        if self.col_id != 0 {
+            os.write_int64(1, self.col_id)?;
+        }
+        for v in &self.parsers {
+            os.write_tag(2, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_raw_varint32(v.get_cached_size())?;
+            v.write_to_with_cached_sizes(os)?;
+        };
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn ::std::any::Any {
+        self as &dyn ::std::any::Any
+    }
+    fn as_any_mut(&mut self) -> &mut dyn ::std::any::Any {
+        self as &mut dyn ::std::any::Any
+    }
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn ::std::any::Any> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> FullTextColumnParserDef {
+        FullTextColumnParserDef::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static mut descriptor: ::protobuf::lazy::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const ::protobuf::reflect::MessageDescriptor,
+        };
+        unsafe {
+            descriptor.get(|| {
+                let mut fields = ::std::vec::Vec::new();
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeInt64>(
+                    "col_id",
+                    |m: &FullTextColumnParserDef| { &m.col_id },
+                    |m: &mut FullTextColumnParserDef| { &mut m.col_id },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FullTextParserDef>>(
+                    "parsers",
+                    |m: &FullTextColumnParserDef| { &m.parsers },
+                    |m: &mut FullTextColumnParserDef| { &mut m.parsers },
+                ));
+                ::protobuf::reflect::MessageDescriptor::new::<FullTextColumnParserDef>(
+                    "FullTextColumnParserDef",
+                    fields,
+                    file_descriptor_proto()
+                )
+            })
+        }
+    }
+
+    fn default_instance() -> &'static FullTextColumnParserDef {
+        static mut instance: ::protobuf::lazy::Lazy<FullTextColumnParserDef> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const FullTextColumnParserDef,
+        };
+        unsafe {
+            instance.get(FullTextColumnParserDef::new)
+        }
+    }
+}
+
+impl ::protobuf::Clear for FullTextColumnParserDef {
+    fn clear(&mut self) {
+        self.col_id = 0;
+        self.parsers.clear();
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::protobuf::PbPrint for FullTextColumnParserDef {
+    #[allow(unused_variables)]
+    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
+        ::protobuf::push_message_start(name, buf);
+        let old_len = buf.len();
+        ::protobuf::PbPrint::fmt(&self.col_id, "col_id", buf);
+        ::protobuf::PbPrint::fmt(&self.parsers, "parsers", buf);
+        if old_len < buf.len() {
+          buf.push(' ');
+        }
+        buf.push('}');
+    }
+}
+impl ::std::fmt::Debug for FullTextColumnParserDef {
+    #[allow(unused_variables)]
+    fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
+        let mut s = ::std::string::String::new();
+        ::protobuf::PbPrint::fmt(&self.col_id, "col_id", &mut s);
+        ::protobuf::PbPrint::fmt(&self.parsers, "parsers", &mut s);
+        write!(f, "{}", s)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for FullTextColumnParserDef {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
+        ::protobuf::reflect::ProtobufValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+pub struct FullTextParserDef {
+    // message fields
+    pub parser_type: ::std::string::String,
+    // message oneof groups
+    pub params: ::std::option::Option<FullTextParserDef_oneof_params>,
+    // special fields
+    pub unknown_fields: ::protobuf::UnknownFields,
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a FullTextParserDef {
+    fn default() -> &'a FullTextParserDef {
+        <FullTextParserDef as ::protobuf::Message>::default_instance()
+    }
+}
+
+#[derive(Clone,PartialEq)]
+pub enum FullTextParserDef_oneof_params {
+    Ngram(FullTextNgramParserDef),
+}
+
+impl ::protobuf::PbPrint for FullTextParserDef_oneof_params {
+    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
+        match self {
+            FullTextParserDef_oneof_params::Ngram(v) => ::protobuf::PbPrint::fmt(v, name, buf),
+        }
+    }
+}
+
+impl FullTextParserDef {
+    pub fn new() -> FullTextParserDef {
+        ::std::default::Default::default()
+    }
+
+    // string parser_type = 1;
+
+
+    pub fn get_parser_type(&self) -> &str {
+        &self.parser_type
+    }
+    pub fn clear_parser_type(&mut self) {
+        self.parser_type.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_parser_type(&mut self, v: ::std::string::String) {
+        self.parser_type = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_parser_type(&mut self) -> &mut ::std::string::String {
+        &mut self.parser_type
+    }
+
+    // Take field
+    pub fn take_parser_type(&mut self) -> ::std::string::String {
+        ::std::mem::replace(&mut self.parser_type, ::std::string::String::new())
+    }
+
+    // .enginepb.FullTextNgramParserDef ngram = 2;
+
+
+    pub fn get_ngram(&self) -> &FullTextNgramParserDef {
+        match self.params {
+            ::std::option::Option::Some(FullTextParserDef_oneof_params::Ngram(ref v)) => v,
+            _ => FullTextNgramParserDef::default_instance(),
+        }
+    }
+    pub fn clear_ngram(&mut self) {
+        self.params = ::std::option::Option::None;
+    }
+
+    pub fn has_ngram(&self) -> bool {
+        match self.params {
+            ::std::option::Option::Some(FullTextParserDef_oneof_params::Ngram(..)) => true,
+            _ => false,
+        }
+    }
+
+    // Param is passed by value, moved
+    pub fn set_ngram(&mut self, v: FullTextNgramParserDef) {
+        self.params = ::std::option::Option::Some(FullTextParserDef_oneof_params::Ngram(v))
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_ngram(&mut self) -> &mut FullTextNgramParserDef {
+        if let ::std::option::Option::Some(FullTextParserDef_oneof_params::Ngram(_)) = self.params {
+        } else {
+            self.params = ::std::option::Option::Some(FullTextParserDef_oneof_params::Ngram(FullTextNgramParserDef::new()));
+        }
+        match self.params {
+            ::std::option::Option::Some(FullTextParserDef_oneof_params::Ngram(ref mut v)) => v,
+            _ => panic!(),
+        }
+    }
+
+    // Take field
+    pub fn take_ngram(&mut self) -> FullTextNgramParserDef {
+        if self.has_ngram() {
+            match self.params.take() {
+                ::std::option::Option::Some(FullTextParserDef_oneof_params::Ngram(v)) => v,
+                _ => panic!(),
+            }
+        } else {
+            FullTextNgramParserDef::new()
+        }
+    }
+}
+
+impl ::protobuf::Message for FullTextParserDef {
+    fn is_initialized(&self) -> bool {
+        if let Some(FullTextParserDef_oneof_params::Ngram(ref v)) = self.params {
+            if !v.is_initialized() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.parser_type)?;
+                },
+                2 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeLengthDelimited {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    self.params = ::std::option::Option::Some(FullTextParserDef_oneof_params::Ngram(is.read_message()?));
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if !self.parser_type.is_empty() {
+            my_size += ::protobuf::rt::string_size(1, &self.parser_type);
+        }
+        if let ::std::option::Option::Some(ref v) = self.params {
+            match v {
+                &FullTextParserDef_oneof_params::Ngram(ref v) => {
+                    let len = v.compute_size();
+                    my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
+                },
+            };
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
+        if !self.parser_type.is_empty() {
+            os.write_string(1, &self.parser_type)?;
+        }
+        if let ::std::option::Option::Some(ref v) = self.params {
+            match v {
+                &FullTextParserDef_oneof_params::Ngram(ref v) => {
+                    os.write_tag(2, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+                    os.write_raw_varint32(v.get_cached_size())?;
+                    v.write_to_with_cached_sizes(os)?;
+                },
+            };
+        }
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn ::std::any::Any {
+        self as &dyn ::std::any::Any
+    }
+    fn as_any_mut(&mut self) -> &mut dyn ::std::any::Any {
+        self as &mut dyn ::std::any::Any
+    }
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn ::std::any::Any> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> FullTextParserDef {
+        FullTextParserDef::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static mut descriptor: ::protobuf::lazy::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const ::protobuf::reflect::MessageDescriptor,
+        };
+        unsafe {
+            descriptor.get(|| {
+                let mut fields = ::std::vec::Vec::new();
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeString>(
+                    "parser_type",
+                    |m: &FullTextParserDef| { &m.parser_type },
+                    |m: &mut FullTextParserDef| { &mut m.parser_type },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_singular_message_accessor::<_, FullTextNgramParserDef>(
+                    "ngram",
+                    FullTextParserDef::has_ngram,
+                    FullTextParserDef::get_ngram,
+                ));
+                ::protobuf::reflect::MessageDescriptor::new::<FullTextParserDef>(
+                    "FullTextParserDef",
+                    fields,
+                    file_descriptor_proto()
+                )
+            })
+        }
+    }
+
+    fn default_instance() -> &'static FullTextParserDef {
+        static mut instance: ::protobuf::lazy::Lazy<FullTextParserDef> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const FullTextParserDef,
+        };
+        unsafe {
+            instance.get(FullTextParserDef::new)
+        }
+    }
+}
+
+impl ::protobuf::Clear for FullTextParserDef {
+    fn clear(&mut self) {
+        self.parser_type.clear();
+        self.params = ::std::option::Option::None;
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::protobuf::PbPrint for FullTextParserDef {
+    #[allow(unused_variables)]
+    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
+        ::protobuf::push_message_start(name, buf);
+        let old_len = buf.len();
+        ::protobuf::PbPrint::fmt(&self.parser_type, "parser_type", buf);
+        ::protobuf::PbPrint::fmt(&self.params, "params", buf);
+        if old_len < buf.len() {
+          buf.push(' ');
+        }
+        buf.push('}');
+    }
+}
+impl ::std::fmt::Debug for FullTextParserDef {
+    #[allow(unused_variables)]
+    fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
+        let mut s = ::std::string::String::new();
+        ::protobuf::PbPrint::fmt(&self.parser_type, "parser_type", &mut s);
+        ::protobuf::PbPrint::fmt(&self.params, "params", &mut s);
+        write!(f, "{}", s)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for FullTextParserDef {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
+        ::protobuf::reflect::ProtobufValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+pub struct FullTextNgramParserDef {
+    // message fields
+    pub min_gram: u64,
+    pub max_gram: u64,
+    pub granularity: ::std::string::String,
+    pub lower_case: bool,
+    // special fields
+    pub unknown_fields: ::protobuf::UnknownFields,
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a FullTextNgramParserDef {
+    fn default() -> &'a FullTextNgramParserDef {
+        <FullTextNgramParserDef as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl FullTextNgramParserDef {
+    pub fn new() -> FullTextNgramParserDef {
+        ::std::default::Default::default()
+    }
+
+    // uint64 min_gram = 1;
+
+
+    pub fn get_min_gram(&self) -> u64 {
+        self.min_gram
+    }
+    pub fn clear_min_gram(&mut self) {
+        self.min_gram = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_min_gram(&mut self, v: u64) {
+        self.min_gram = v;
+    }
+
+    // uint64 max_gram = 2;
+
+
+    pub fn get_max_gram(&self) -> u64 {
+        self.max_gram
+    }
+    pub fn clear_max_gram(&mut self) {
+        self.max_gram = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_max_gram(&mut self, v: u64) {
+        self.max_gram = v;
+    }
+
+    // string granularity = 3;
+
+
+    pub fn get_granularity(&self) -> &str {
+        &self.granularity
+    }
+    pub fn clear_granularity(&mut self) {
+        self.granularity.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_granularity(&mut self, v: ::std::string::String) {
+        self.granularity = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_granularity(&mut self) -> &mut ::std::string::String {
+        &mut self.granularity
+    }
+
+    // Take field
+    pub fn take_granularity(&mut self) -> ::std::string::String {
+        ::std::mem::replace(&mut self.granularity, ::std::string::String::new())
+    }
+
+    // bool lower_case = 4;
+
+
+    pub fn get_lower_case(&self) -> bool {
+        self.lower_case
+    }
+    pub fn clear_lower_case(&mut self) {
+        self.lower_case = false;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_lower_case(&mut self, v: bool) {
+        self.lower_case = v;
+    }
+}
+
+impl ::protobuf::Message for FullTextNgramParserDef {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.min_gram = tmp;
+                },
+                2 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.max_gram = tmp;
+                },
+                3 => {
+                    ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.granularity)?;
+                },
+                4 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_bool()?;
+                    self.lower_case = tmp;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if self.min_gram != 0 {
+            my_size += ::protobuf::rt::value_size(1, self.min_gram, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.max_gram != 0 {
+            my_size += ::protobuf::rt::value_size(2, self.max_gram, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if !self.granularity.is_empty() {
+            my_size += ::protobuf::rt::string_size(3, &self.granularity);
+        }
+        if self.lower_case != false {
+            my_size += 2;
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
+        if self.min_gram != 0 {
+            os.write_uint64(1, self.min_gram)?;
+        }
+        if self.max_gram != 0 {
+            os.write_uint64(2, self.max_gram)?;
+        }
+        if !self.granularity.is_empty() {
+            os.write_string(3, &self.granularity)?;
+        }
+        if self.lower_case != false {
+            os.write_bool(4, self.lower_case)?;
+        }
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn ::std::any::Any {
+        self as &dyn ::std::any::Any
+    }
+    fn as_any_mut(&mut self) -> &mut dyn ::std::any::Any {
+        self as &mut dyn ::std::any::Any
+    }
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn ::std::any::Any> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> FullTextNgramParserDef {
+        FullTextNgramParserDef::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static mut descriptor: ::protobuf::lazy::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const ::protobuf::reflect::MessageDescriptor,
+        };
+        unsafe {
+            descriptor.get(|| {
+                let mut fields = ::std::vec::Vec::new();
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "min_gram",
+                    |m: &FullTextNgramParserDef| { &m.min_gram },
+                    |m: &mut FullTextNgramParserDef| { &mut m.min_gram },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "max_gram",
+                    |m: &FullTextNgramParserDef| { &m.max_gram },
+                    |m: &mut FullTextNgramParserDef| { &mut m.max_gram },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeString>(
+                    "granularity",
+                    |m: &FullTextNgramParserDef| { &m.granularity },
+                    |m: &mut FullTextNgramParserDef| { &mut m.granularity },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBool>(
+                    "lower_case",
+                    |m: &FullTextNgramParserDef| { &m.lower_case },
+                    |m: &mut FullTextNgramParserDef| { &mut m.lower_case },
+                ));
+                ::protobuf::reflect::MessageDescriptor::new::<FullTextNgramParserDef>(
+                    "FullTextNgramParserDef",
+                    fields,
+                    file_descriptor_proto()
+                )
+            })
+        }
+    }
+
+    fn default_instance() -> &'static FullTextNgramParserDef {
+        static mut instance: ::protobuf::lazy::Lazy<FullTextNgramParserDef> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const FullTextNgramParserDef,
+        };
+        unsafe {
+            instance.get(FullTextNgramParserDef::new)
+        }
+    }
+}
+
+impl ::protobuf::Clear for FullTextNgramParserDef {
+    fn clear(&mut self) {
+        self.min_gram = 0;
+        self.max_gram = 0;
+        self.granularity.clear();
+        self.lower_case = false;
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::protobuf::PbPrint for FullTextNgramParserDef {
+    #[allow(unused_variables)]
+    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
+        ::protobuf::push_message_start(name, buf);
+        let old_len = buf.len();
+        ::protobuf::PbPrint::fmt(&self.min_gram, "min_gram", buf);
+        ::protobuf::PbPrint::fmt(&self.max_gram, "max_gram", buf);
+        ::protobuf::PbPrint::fmt(&self.granularity, "granularity", buf);
+        ::protobuf::PbPrint::fmt(&self.lower_case, "lower_case", buf);
+        if old_len < buf.len() {
+          buf.push(' ');
+        }
+        buf.push('}');
+    }
+}
+impl ::std::fmt::Debug for FullTextNgramParserDef {
+    #[allow(unused_variables)]
+    fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
+        let mut s = ::std::string::String::new();
+        ::protobuf::PbPrint::fmt(&self.min_gram, "min_gram", &mut s);
+        ::protobuf::PbPrint::fmt(&self.max_gram, "max_gram", &mut s);
+        ::protobuf::PbPrint::fmt(&self.granularity, "granularity", &mut s);
+        ::protobuf::PbPrint::fmt(&self.lower_case, "lower_case", &mut s);
+        write!(f, "{}", s)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for FullTextNgramParserDef {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
@@ -4280,62 +4845,66 @@ impl ::protobuf::reflect::ProtobufValue for FtsFieldLayout {
 }
 
 static file_descriptor_proto_data: &'static [u8] = b"\
-    \n\tfts.proto\x12\x08enginepb\"\x96\x02\n\x10FullTextIndexDef\x12\x12\n\
+    \n\tfts.proto\x12\x08enginepb\"\xa1\x01\n\x10FullTextIndexDef\x12\x12\n\
     \x08index_id\x18\x01\x20\x01(\x03B\0\x12\x10\n\x06col_id\x18\x02\x20\x01\
     (\x03B\0\x12\x11\n\x07col_ids\x18\x03\x20\x03(\x03B\0\x12\x15\n\x0bparse\
-    r_type\x18\n\x20\x01(\tB\0\x12\x14\n\x08min_gram\x18\x0b\x20\x01(\x04H\0\
-    B\0\x12\x14\n\x08max_gram\x18\x0c\x20\x01(\x04H\x01B\0\x12\x17\n\x0bgran\
-    ularity\x18\r\x20\x01(\tH\x02B\0\x12\x16\n\nlower_case\x18\x0e\x20\x01(\
-    \x08H\x03B\0B\x12\n\x10min_gram_presentB\x12\n\x10max_gram_presentB\x15\
-    \n\x13granularity_presentB\x14\n\x12lower_case_present:\0\"W\n\x14Packed\
-    FileIndexBlock\x12\x1f\n\x15data_block_start_keys\x18\x01\x20\x03(\x0cB\
-    \0\x12\x1c\n\x12data_block_offsets\x18\x02\x20\x03(\rB\0:\0\"\x93\x03\n\
-    \x13PackedFilePropBlock\x12\x19\n\x0fsmallest_lp_key\x18\x01\x20\x01(\
-    \x0cB\0\x12\x18\n\x0elargest_lp_key\x18\x02\x20\x01(\x0cB\0\x12\x13\n\tt\
-    otal_lps\x18\x03\x20\x01(\rB\0\x12\x1b\n\x11total_index_bytes\x18\x04\
-    \x20\x01(\rB\0\x12\x1a\n\x10total_keys_bytes\x18\x05\x20\x01(\rB\0\x12\
-    \x16\n\x0csmallest_key\x18\x06\x20\x01(\x0cB\0\x12\x15\n\x0bbiggest_key\
-    \x18\x07\x20\x01(\x0cB\0\x12\x13\n\ttable_ids\x18\x08\x20\x03(\x03B\0\
-    \x12\x12\n\x08pk_total\x18\t\x20\x01(\x04B\0\x12\x18\n\x0epk_live_unique\
-    \x18\n\x20\x01(\x04B\0\x126\n\x14smallest_table_index\x18\x0b\x20\x01(\
-    \x0b2\x16.enginepb.TableIndexIdB\0\x125\n\x13largest_table_index\x18\x0c\
-    \x20\x01(\x0b2\x16.enginepb.TableIndexIdB\0\x12\x16\n\x0csnap_version\
-    \x18\r\x20\x01(\x04B\0:\0\"\x9e\x01\n\x11PackedFileLpProps\x12\x0e\n\x04\
-    n_pk\x18\x01\x20\x01(\rB\0\x12\x17\n\ris_int_handle\x18\x02\x20\x01(\x08\
-    B\0\x12\x12\n\x08table_id\x18\x03\x20\x01(\x03B\0\x12\x12\n\x08index_id\
-    \x18\x04\x20\x01(\x03B\0\x126\n\x0etantivy_layout\x18\x05\x20\x01(\x0b2\
-    \x1c.enginepb.TantivyIndexLayoutB\0:\0\"8\n\x0cTableIndexId\x12\x12\n\
-    \x08table_id\x18\x01\x20\x01(\x03B\0\x12\x12\n\x08index_id\x18\x02\x20\
-    \x01(\x03B\0:\0\"\x84\x01\n\x13FtsTrackedIndexMeta\x12\x12\n\x08table_id\
-    \x18\x01\x20\x01(\x03B\0\x12\x12\n\x08index_id\x18\x02\x20\x01(\x03B\0\
-    \x12\x11\n\x07col_ids\x18\x03\x20\x03(\x03B\0\x120\n\x0cfield_layout\x18\
-    \x04\x20\x01(\x0e2\x18.enginepb.FtsFieldLayoutB\0:\0\"0\n\nOffsetSize\
-    \x12\x10\n\x06offset\x18\x01\x20\x01(\x04B\0\x12\x0e\n\x04size\x18\x02\
-    \x20\x01(\x04B\0:\0\"\xcd\x02\n\x12TantivyIndexLayout\x12$\n\x04meta\x18\
-    \x01\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12'\n\x07managed\x18\x02\
-    \x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12$\n\x04term\x18\x03\x20\x01\
-    (\x0b2\x14.enginepb.OffsetSizeB\0\x12#\n\x03idx\x18\x04\x20\x01(\x0b2\
-    \x14.enginepb.OffsetSizeB\0\x12#\n\x03pos\x18\x05\x20\x01(\x0b2\x14.engi\
-    nepb.OffsetSizeB\0\x12%\n\x05store\x18\x06\x20\x01(\x0b2\x14.enginepb.Of\
-    fsetSizeB\0\x12$\n\x04fast\x18\x07\x20\x01(\x0b2\x14.enginepb.OffsetSize\
-    B\0\x12)\n\tfieldnorm\x18\x08\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0:\
-    \0\"\xa8\x01\n\rDedFileIBlock\x12\x1a\n\x10hblock_start_key\x18\x01\x20\
-    \x03(\x0cB\0\x12\x18\n\x0ehblock_offsets\x18\x02\x20\x03(\x04B\0\x12\x1c\
-    \n\x12hblock_start_docid\x18\x03\x20\x03(\rB\0\x12#\n\x19hblock_handle_r\
-    ank_stride\x18\x04\x20\x01(\rB\0\x12\x1c\n\x12hblock_handle_rank\x18\x05\
-    \x20\x03(\rB\0:\0\"\xca\x02\n\x10DedFilePropBlock\x12\x10\n\x06lp_key\
-    \x18\x01\x20\x01(\x0cB\0\x12\x17\n\ris_int_handle\x18\x02\x20\x01(\x08B\
-    \0\x12\x12\n\x08table_id\x18\x03\x20\x01(\x03B\0\x12\x12\n\x08index_id\
-    \x18\x04\x20\x01(\x03B\0\x12\x16\n\x0csnap_version\x18\x05\x20\x01(\x04B\
-    \0\x12\x12\n\x08pk_total\x18\n\x20\x01(\x04B\0\x12\x18\n\x0epk_live_uniq\
-    ue\x18\x0b\x20\x01(\x04B\0\x12\x16\n\x0csmallest_key\x18\x14\x20\x01(\
-    \x0cB\0\x12\x15\n\x0bbiggest_key\x18\x15\x20\x01(\x0cB\0\x126\n\x0etanti\
-    vy_layout\x18\x1e\x20\x01(\x0b2\x1c.enginepb.TantivyIndexLayoutB\0\x12\
-    \x19\n\x0fidx_sub_offsets\x18\x1f\x20\x03(\x04B\0\x12\x19\n\x0fpos_sub_o\
-    ffsets\x18\x20\x20\x03(\x04B\0:\0*z\n\x0eFtsFieldLayout\x12\x20\n\x1cFTS\
-    _FIELD_LAYOUT_UNSPECIFIED\x10\0\x12\x20\n\x1cFTS_FIELD_LAYOUT_LEGACY_BOD\
-    Y\x10\x01\x12\"\n\x1eFTS_FIELD_LAYOUT_COL_ID_STRING\x10\x02\x1a\0B\0b\
-    \x06proto3\
+    r_type\x18\n\x20\x01(\tB\0\x12;\n\x0ecolumn_parsers\x18\x14\x20\x03(\x0b\
+    2!.enginepb.FullTextColumnParserDefB\0:\0\"]\n\x17FullTextColumnParserDe\
+    f\x12\x10\n\x06col_id\x18\x01\x20\x01(\x03B\0\x12.\n\x07parsers\x18\x02\
+    \x20\x03(\x0b2\x1b.enginepb.FullTextParserDefB\0:\0\"k\n\x11FullTextPars\
+    erDef\x12\x15\n\x0bparser_type\x18\x01\x20\x01(\tB\0\x123\n\x05ngram\x18\
+    \x02\x20\x01(\x0b2\x20.enginepb.FullTextNgramParserDefH\0B\0B\x08\n\x06p\
+    arams:\0\"o\n\x16FullTextNgramParserDef\x12\x12\n\x08min_gram\x18\x01\
+    \x20\x01(\x04B\0\x12\x12\n\x08max_gram\x18\x02\x20\x01(\x04B\0\x12\x15\n\
+    \x0bgranularity\x18\x03\x20\x01(\tB\0\x12\x14\n\nlower_case\x18\x04\x20\
+    \x01(\x08B\0:\0\"W\n\x14PackedFileIndexBlock\x12\x1f\n\x15data_block_sta\
+    rt_keys\x18\x01\x20\x03(\x0cB\0\x12\x1c\n\x12data_block_offsets\x18\x02\
+    \x20\x03(\rB\0:\0\"\x93\x03\n\x13PackedFilePropBlock\x12\x19\n\x0fsmalle\
+    st_lp_key\x18\x01\x20\x01(\x0cB\0\x12\x18\n\x0elargest_lp_key\x18\x02\
+    \x20\x01(\x0cB\0\x12\x13\n\ttotal_lps\x18\x03\x20\x01(\rB\0\x12\x1b\n\
+    \x11total_index_bytes\x18\x04\x20\x01(\rB\0\x12\x1a\n\x10total_keys_byte\
+    s\x18\x05\x20\x01(\rB\0\x12\x16\n\x0csmallest_key\x18\x06\x20\x01(\x0cB\
+    \0\x12\x15\n\x0bbiggest_key\x18\x07\x20\x01(\x0cB\0\x12\x13\n\ttable_ids\
+    \x18\x08\x20\x03(\x03B\0\x12\x12\n\x08pk_total\x18\t\x20\x01(\x04B\0\x12\
+    \x18\n\x0epk_live_unique\x18\n\x20\x01(\x04B\0\x126\n\x14smallest_table_\
+    index\x18\x0b\x20\x01(\x0b2\x16.enginepb.TableIndexIdB\0\x125\n\x13large\
+    st_table_index\x18\x0c\x20\x01(\x0b2\x16.enginepb.TableIndexIdB\0\x12\
+    \x16\n\x0csnap_version\x18\r\x20\x01(\x04B\0:\0\"\x9e\x01\n\x11PackedFil\
+    eLpProps\x12\x0e\n\x04n_pk\x18\x01\x20\x01(\rB\0\x12\x17\n\ris_int_handl\
+    e\x18\x02\x20\x01(\x08B\0\x12\x12\n\x08table_id\x18\x03\x20\x01(\x03B\0\
+    \x12\x12\n\x08index_id\x18\x04\x20\x01(\x03B\0\x126\n\x0etantivy_layout\
+    \x18\x05\x20\x01(\x0b2\x1c.enginepb.TantivyIndexLayoutB\0:\0\"8\n\x0cTab\
+    leIndexId\x12\x12\n\x08table_id\x18\x01\x20\x01(\x03B\0\x12\x12\n\x08ind\
+    ex_id\x18\x02\x20\x01(\x03B\0:\0\"\x84\x01\n\x13FtsTrackedIndexMeta\x12\
+    \x12\n\x08table_id\x18\x01\x20\x01(\x03B\0\x12\x12\n\x08index_id\x18\x02\
+    \x20\x01(\x03B\0\x12\x11\n\x07col_ids\x18\x03\x20\x03(\x03B\0\x120\n\x0c\
+    field_layout\x18\x04\x20\x01(\x0e2\x18.enginepb.FtsFieldLayoutB\0:\0\"0\
+    \n\nOffsetSize\x12\x10\n\x06offset\x18\x01\x20\x01(\x04B\0\x12\x0e\n\x04\
+    size\x18\x02\x20\x01(\x04B\0:\0\"\xcd\x02\n\x12TantivyIndexLayout\x12$\n\
+    \x04meta\x18\x01\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12'\n\x07mana\
+    ged\x18\x02\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12$\n\x04term\x18\
+    \x03\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12#\n\x03idx\x18\x04\x20\
+    \x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12#\n\x03pos\x18\x05\x20\x01(\x0b\
+    2\x14.enginepb.OffsetSizeB\0\x12%\n\x05store\x18\x06\x20\x01(\x0b2\x14.e\
+    nginepb.OffsetSizeB\0\x12$\n\x04fast\x18\x07\x20\x01(\x0b2\x14.enginepb.\
+    OffsetSizeB\0\x12)\n\tfieldnorm\x18\x08\x20\x01(\x0b2\x14.enginepb.Offse\
+    tSizeB\0:\0\"\xa8\x01\n\rDedFileIBlock\x12\x1a\n\x10hblock_start_key\x18\
+    \x01\x20\x03(\x0cB\0\x12\x18\n\x0ehblock_offsets\x18\x02\x20\x03(\x04B\0\
+    \x12\x1c\n\x12hblock_start_docid\x18\x03\x20\x03(\rB\0\x12#\n\x19hblock_\
+    handle_rank_stride\x18\x04\x20\x01(\rB\0\x12\x1c\n\x12hblock_handle_rank\
+    \x18\x05\x20\x03(\rB\0:\0\"\xca\x02\n\x10DedFilePropBlock\x12\x10\n\x06l\
+    p_key\x18\x01\x20\x01(\x0cB\0\x12\x17\n\ris_int_handle\x18\x02\x20\x01(\
+    \x08B\0\x12\x12\n\x08table_id\x18\x03\x20\x01(\x03B\0\x12\x12\n\x08index\
+    _id\x18\x04\x20\x01(\x03B\0\x12\x16\n\x0csnap_version\x18\x05\x20\x01(\
+    \x04B\0\x12\x12\n\x08pk_total\x18\n\x20\x01(\x04B\0\x12\x18\n\x0epk_live\
+    _unique\x18\x0b\x20\x01(\x04B\0\x12\x16\n\x0csmallest_key\x18\x14\x20\
+    \x01(\x0cB\0\x12\x15\n\x0bbiggest_key\x18\x15\x20\x01(\x0cB\0\x126\n\x0e\
+    tantivy_layout\x18\x1e\x20\x01(\x0b2\x1c.enginepb.TantivyIndexLayoutB\0\
+    \x12\x19\n\x0fidx_sub_offsets\x18\x1f\x20\x03(\x04B\0\x12\x19\n\x0fpos_s\
+    ub_offsets\x18\x20\x20\x03(\x04B\0:\0*z\n\x0eFtsFieldLayout\x12\x20\n\
+    \x1cFTS_FIELD_LAYOUT_UNSPECIFIED\x10\0\x12\x20\n\x1cFTS_FIELD_LAYOUT_LEG\
+    ACY_BODY\x10\x01\x12\"\n\x1eFTS_FIELD_LAYOUT_COL_ID_STRING\x10\x02\x1a\0\
+    B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

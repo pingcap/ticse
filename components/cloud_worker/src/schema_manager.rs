@@ -40,7 +40,8 @@ use rfstore::store::PdIdAllocator;
 use schema::{
     DEFAULT_SCAN_BATCH_SIZE, SchemaSyncResult,
     schema::{
-        ColumnInfo, FullTextIndexInfo, IndexInfo, StorageClassSpec, TableInfo, VectorIndexInfo,
+        ColumnInfo, FullTextColumnParserInfo, FullTextIndexInfo, FullTextNgramParserInfo,
+        FullTextParserInfo, IndexInfo, StorageClassSpec, TableInfo, VectorIndexInfo,
         convert_column_infos_to_tipb,
     },
 };
@@ -1793,44 +1794,22 @@ fn parse_fulltext_indexes(
                 if idx_info.idx_cols.is_empty() {
                     continue;
                 }
-                let ngram_metadata = normalize_fulltext_metadata(idx_info, fts_info)?;
-                let mut col_ids = Vec::with_capacity(idx_info.idx_cols.len());
-                for idx_col in &idx_info.idx_cols {
-                    if idx_col.offset < 0 {
-                        return Err(SchemaError(format!(
-                            "fulltext index id={}, name={} has invalid column offset {}",
-                            idx_info.id, idx_info.idx_name.o, idx_col.offset
-                        )));
-                    }
-                    let column_offset = idx_col.offset as usize;
-                    let col_id = ti_cols
-                        .get(column_offset)
-                        .ok_or_else(|| {
-                            SchemaError(format!(
-                                "fulltext index id={}, name={} column offset {} is out of range, columns={}",
-                                idx_info.id,
-                                idx_info.idx_name.o,
-                                idx_col.offset,
-                                ti_cols.len()
-                            ))
-                        })?
-                        .id;
-                    col_ids.push(col_id);
-                }
+                let mut col_ids: Vec<i64> = idx_info
+                    .idx_cols
+                    .iter()
+                    .map(|idx_col| ti_cols[idx_col.offset as usize].id)
+                    .collect();
                 col_ids.sort_unstable();
-                let col_id = col_ids[0];
+                let column_parsers = build_fulltext_column_parsers(idx_info, fts_info, &col_ids)?;
                 let mut index_def = kvenginepb::fts::FullTextIndexDef {
                     index_id: idx_info.id,
-                    col_id,
+                    col_id: col_ids[0],
                     col_ids,
-                    parser_type: fts_info.parser_type.clone(),
+                    parser_type: fulltext_legacy_parser_type(fts_info),
                     ..Default::default()
                 };
-                if let Some(metadata) = ngram_metadata {
-                    index_def.set_min_gram(metadata.min_gram);
-                    index_def.set_max_gram(metadata.max_gram);
-                    index_def.set_granularity(metadata.granularity.clone());
-                    index_def.set_lower_case(metadata.lower_case);
+                for column_parser in column_parsers {
+                    index_def.mut_column_parsers().push(column_parser);
                 }
                 idxes.push(index_def);
             }
@@ -1846,76 +1825,173 @@ struct FullTextNgramMetadata {
     lower_case: bool,
 }
 
-fn normalize_fulltext_metadata(
+fn fulltext_legacy_parser_type(fts_info: &FullTextIndexInfo) -> String {
+    if !fts_info.parser_type.is_empty() {
+        return fts_info.parser_type.clone();
+    }
+    fts_info
+        .column_parsers
+        .iter()
+        .flat_map(|column_parser| column_parser.parsers.iter())
+        .map(|parser| parser.parser_type.clone())
+        .next()
+        .unwrap_or_default()
+}
+
+fn build_fulltext_column_parsers(
     idx_info: &IndexInfo,
     fts_info: &FullTextIndexInfo,
+    col_ids: &[i64],
+) -> Result<Vec<kvenginepb::fts::FullTextColumnParserDef>> {
+    if fts_info.column_parsers.is_empty() {
+        return build_legacy_fulltext_column_parsers(idx_info, fts_info, col_ids);
+    }
+
+    let mut column_parsers = Vec::with_capacity(fts_info.column_parsers.len());
+    for column_parser_info in &fts_info.column_parsers {
+        if !col_ids.contains(&column_parser_info.column_id) {
+            return Err(SchemaError(format!(
+                "fulltext index id={}, name={} has parser metadata for non-index column id={}",
+                idx_info.id, idx_info.idx_name.o, column_parser_info.column_id
+            )));
+        }
+        column_parsers.push(build_fulltext_column_parser_def(
+            idx_info,
+            column_parser_info,
+        )?);
+    }
+    Ok(column_parsers)
+}
+
+fn build_legacy_fulltext_column_parsers(
+    idx_info: &IndexInfo,
+    fts_info: &FullTextIndexInfo,
+    col_ids: &[i64],
+) -> Result<Vec<kvenginepb::fts::FullTextColumnParserDef>> {
+    let parser_info = FullTextParserInfo {
+        parser_type: fts_info.parser_type.clone(),
+        ngram: None,
+    };
+    col_ids
+        .iter()
+        .map(|col_id| {
+            let column_parser_info = FullTextColumnParserInfo {
+                column_id: *col_id,
+                parsers: vec![parser_info.clone()],
+            };
+            build_fulltext_column_parser_def(idx_info, &column_parser_info)
+        })
+        .collect()
+}
+
+fn build_fulltext_column_parser_def(
+    idx_info: &IndexInfo,
+    column_parser_info: &FullTextColumnParserInfo,
+) -> Result<kvenginepb::fts::FullTextColumnParserDef> {
+    if column_parser_info.parsers.is_empty() {
+        return Err(SchemaError(format!(
+            "fulltext index id={}, name={} must set at least one parser for column id={}",
+            idx_info.id, idx_info.idx_name.o, column_parser_info.column_id
+        )));
+    }
+    let mut column_parser_def = kvenginepb::fts::FullTextColumnParserDef::new();
+    column_parser_def.set_col_id(column_parser_info.column_id);
+    for parser_info in &column_parser_info.parsers {
+        column_parser_def
+            .mut_parsers()
+            .push(build_fulltext_parser_def(idx_info, parser_info)?);
+    }
+    Ok(column_parser_def)
+}
+
+fn build_fulltext_parser_def(
+    idx_info: &IndexInfo,
+    parser_info: &FullTextParserInfo,
+) -> Result<kvenginepb::fts::FullTextParserDef> {
+    let metadata = normalize_fulltext_metadata(
+        idx_info,
+        &parser_info.parser_type,
+        parser_info.ngram.as_ref(),
+    )?;
+    let mut parser_def = kvenginepb::fts::FullTextParserDef::new();
+    parser_def.set_parser_type(parser_info.parser_type.clone());
+    if let Some(metadata) = metadata {
+        let mut ngram_def = kvenginepb::fts::FullTextNgramParserDef::new();
+        ngram_def.set_min_gram(metadata.min_gram);
+        ngram_def.set_max_gram(metadata.max_gram);
+        ngram_def.set_granularity(metadata.granularity);
+        ngram_def.set_lower_case(metadata.lower_case);
+        parser_def.set_ngram(ngram_def);
+    }
+    Ok(parser_def)
+}
+
+fn normalize_fulltext_metadata(
+    idx_info: &IndexInfo,
+    parser_type: &str,
+    ngram: Option<&FullTextNgramParserInfo>,
 ) -> Result<Option<FullTextNgramMetadata>> {
-    let min_gram = fts_info.min_gram;
-    let max_gram = fts_info.max_gram;
-    let granularity = fts_info.granularity.as_deref();
-    let lower_case = fts_info.lower_case;
     let index_desc = format!(
         "fulltext index id={}, name={}, parser_type={}",
-        idx_info.id, idx_info.idx_name.o, fts_info.parser_type
+        idx_info.id, idx_info.idx_name.o, parser_type
     );
 
-    if fts_info.parser_type != FULLTEXT_NGRAM_PARSER_TYPE {
-        if min_gram.is_some() || max_gram.is_some() || granularity.is_some() || lower_case.is_some()
-        {
+    if parser_type != FULLTEXT_NGRAM_PARSER_TYPE {
+        if ngram.is_some() {
             return Err(SchemaError(format!(
-                "{index_desc} must not set ngram parameters: min_gram={min_gram:?}, max_gram={max_gram:?}, granularity={granularity:?}, lower_case={lower_case:?}"
+                "{index_desc} must not set ngram parameters"
             )));
         }
         return Ok(None);
     }
 
-    let (min_gram, max_gram, granularity, lower_case) = match (
-        min_gram,
-        max_gram,
-        granularity,
-        lower_case,
-    ) {
-        (Some(min_gram), Some(max_gram), Some(granularity), Some(lower_case)) => {
-            (min_gram, max_gram, granularity, lower_case)
-        }
-        _ => {
-            return Err(SchemaError(format!(
-                "{index_desc} must set min_gram, max_gram, granularity and lower_case: min_gram={min_gram:?}, max_gram={max_gram:?}, granularity={granularity:?}, lower_case={lower_case:?}"
-            )));
-        }
+    let Some(ngram) = ngram else {
+        return Err(SchemaError(format!(
+            "{index_desc} must set ngram parameters"
+        )));
     };
 
-    if min_gram < FULLTEXT_NGRAM_MIN_GRAM_LIMIT {
+    if ngram.min_gram < FULLTEXT_NGRAM_MIN_GRAM_LIMIT {
         return Err(SchemaError(format!(
-            "{index_desc} has invalid min_gram={min_gram}; min_gram must be at least {FULLTEXT_NGRAM_MIN_GRAM_LIMIT}"
+            "{index_desc} has invalid min_gram={}; min_gram must be at least {FULLTEXT_NGRAM_MIN_GRAM_LIMIT}",
+            ngram.min_gram
         )));
     }
-    if min_gram > max_gram {
+    if ngram.min_gram > ngram.max_gram {
         return Err(SchemaError(format!(
-            "{index_desc} has invalid gram range: min_gram={min_gram}, max_gram={max_gram}; min_gram must be <= max_gram"
+            "{index_desc} has invalid gram range: min_gram={}, max_gram={}; min_gram must be <= max_gram",
+            ngram.min_gram, ngram.max_gram
         )));
     }
-    if max_gram > FULLTEXT_NGRAM_MAX_GRAM_LIMIT {
+    if ngram.max_gram > FULLTEXT_NGRAM_MAX_GRAM_LIMIT {
         return Err(SchemaError(format!(
-            "{index_desc} has invalid max_gram={max_gram}; max_gram must be <= {FULLTEXT_NGRAM_MAX_GRAM_LIMIT}"
+            "{index_desc} has invalid max_gram={}; max_gram must be <= {FULLTEXT_NGRAM_MAX_GRAM_LIMIT}",
+            ngram.max_gram
         )));
     }
 
-    let granularity = if granularity.eq_ignore_ascii_case(FULLTEXT_NGRAM_GRANULARITY_WORD) {
+    let granularity = if ngram
+        .granularity
+        .eq_ignore_ascii_case(FULLTEXT_NGRAM_GRANULARITY_WORD)
+    {
         FULLTEXT_NGRAM_GRANULARITY_WORD.to_string()
-    } else if granularity.eq_ignore_ascii_case(FULLTEXT_NGRAM_GRANULARITY_CHAR) {
+    } else if ngram
+        .granularity
+        .eq_ignore_ascii_case(FULLTEXT_NGRAM_GRANULARITY_CHAR)
+    {
         FULLTEXT_NGRAM_GRANULARITY_CHAR.to_string()
     } else {
         return Err(SchemaError(format!(
-            "{index_desc} has invalid granularity={granularity}; granularity must be WORD or CHAR"
+            "{index_desc} has invalid granularity={}; granularity must be WORD or CHAR",
+            ngram.granularity
         )));
     };
 
     Ok(Some(FullTextNgramMetadata {
-        min_gram,
-        max_gram,
+        min_gram: ngram.min_gram,
+        max_gram: ngram.max_gram,
         granularity,
-        lower_case,
+        lower_case: ngram.lower_case,
     }))
 }
 
@@ -2208,8 +2284,9 @@ mod tests {
         },
     };
     use schema::schema::{
-        CiStr, ColumnInfo, FieldType, FullTextIndexInfo, IndexInfo, STATE_PUBLIC, StorageClassSpec,
-        TableInfo, TiFlashReplica,
+        CiStr, ColumnInfo, FieldType, FullTextColumnParserInfo, FullTextIndexInfo,
+        FullTextNgramParserInfo, FullTextParserInfo, IndexColumn, IndexInfo, STATE_PUBLIC,
+        StorageClassSpec, TableInfo, TiFlashReplica,
     };
     use tikv_util::info;
 
@@ -2294,10 +2371,7 @@ mod tests {
         let mut idx_info = fulltext_index_info();
         idx_info.full_text_index = Some(FullTextIndexInfo {
             parser_type: FULLTEXT_NGRAM_PARSER_TYPE.to_string(),
-            min_gram: None,
-            max_gram: None,
-            granularity: None,
-            lower_case: None,
+            column_parsers: vec![],
         });
         let idx_infos = vec![idx_info];
 
@@ -2308,19 +2382,67 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_fulltext_indexes_stores_column_parsers() {
+        let table_info = columnar_table_info(1);
+        let mut idx_info = fulltext_index_info();
+        idx_info.idx_cols = vec![IndexColumn {
+            name: CiStr {
+                o: "title".to_string(),
+                l: "title".to_string(),
+            },
+            offset: 0,
+            length: -1,
+        }];
+        idx_info.full_text_index = Some(FullTextIndexInfo {
+            parser_type: FULLTEXT_NGRAM_PARSER_TYPE.to_string(),
+            column_parsers: vec![FullTextColumnParserInfo {
+                column_id: 1,
+                parsers: vec![FullTextParserInfo {
+                    parser_type: FULLTEXT_NGRAM_PARSER_TYPE.to_string(),
+                    ngram: Some(FullTextNgramParserInfo {
+                        min_gram: 2,
+                        max_gram: 3,
+                        granularity: FULLTEXT_NGRAM_GRANULARITY_CHAR.to_string(),
+                        lower_case: false,
+                    }),
+                }],
+            }],
+        });
+        let idx_infos = vec![idx_info];
+
+        let idxes =
+            parse_fulltext_indexes(table_info.cols.as_ref().unwrap(), Some(&idx_infos)).unwrap();
+
+        assert_eq!(idxes.len(), 1);
+        assert_eq!(idxes[0].parser_type, FULLTEXT_NGRAM_PARSER_TYPE);
+        assert_eq!(idxes[0].column_parsers.len(), 1);
+        assert_eq!(idxes[0].column_parsers[0].col_id, 1);
+        assert_eq!(idxes[0].column_parsers[0].parsers.len(), 1);
+        let parser = &idxes[0].column_parsers[0].parsers[0];
+        assert_eq!(parser.parser_type, FULLTEXT_NGRAM_PARSER_TYPE);
+        assert_eq!(parser.get_ngram().get_min_gram(), 2);
+        assert_eq!(parser.get_ngram().get_max_gram(), 3);
+        assert_eq!(
+            parser.get_ngram().get_granularity(),
+            FULLTEXT_NGRAM_GRANULARITY_CHAR
+        );
+        assert!(!parser.get_ngram().get_lower_case());
+    }
+
+    #[test]
     fn test_normalize_fulltext_ngram_metadata_preserves_lower_case_false() {
         let idx_info = fulltext_index_info();
-        let fts_info = FullTextIndexInfo {
-            parser_type: FULLTEXT_NGRAM_PARSER_TYPE.to_string(),
-            min_gram: Some(2),
-            max_gram: Some(2),
-            granularity: Some(FULLTEXT_NGRAM_GRANULARITY_WORD.to_string()),
-            lower_case: Some(false),
+        let ngram = FullTextNgramParserInfo {
+            min_gram: 2,
+            max_gram: 2,
+            granularity: FULLTEXT_NGRAM_GRANULARITY_WORD.to_string(),
+            lower_case: false,
         };
 
-        let metadata = normalize_fulltext_metadata(&idx_info, &fts_info)
-            .unwrap()
-            .unwrap();
+        let metadata =
+            normalize_fulltext_metadata(&idx_info, FULLTEXT_NGRAM_PARSER_TYPE, Some(&ngram))
+                .unwrap()
+                .unwrap();
 
         assert_eq!(metadata.min_gram, 2);
         assert_eq!(metadata.max_gram, 2);

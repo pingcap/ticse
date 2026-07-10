@@ -21,18 +21,27 @@ message FullTextIndexDef {
   repeated int64 col_ids = 3;
 
   string parser_type = 10;
-  oneof min_gram_present {
-    uint64 min_gram = 11;
+
+  repeated FullTextColumnParserDef column_parsers = 20;
+}
+
+message FullTextColumnParserDef {
+  int64 col_id = 1;
+  repeated FullTextParserDef parsers = 2;
+}
+
+message FullTextParserDef {
+  string parser_type = 1;
+  oneof params {
+    FullTextNgramParserDef ngram = 2;
   }
-  oneof max_gram_present {
-    uint64 max_gram = 12;
-  }
-  oneof granularity_present {
-    string granularity = 13;
-  }
-  oneof lower_case_present {
-    bool lower_case = 14;
-  }
+}
+
+message FullTextNgramParserDef {
+  uint64 min_gram = 1;
+  uint64 max_gram = 2;
+  string granularity = 3;
+  bool lower_case = 4;
 }
 
 // ----------------- PackedFile -----------------
