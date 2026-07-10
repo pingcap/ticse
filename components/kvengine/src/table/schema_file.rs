@@ -647,10 +647,16 @@ fn fulltext_indexes_from_table_info(
                 if index.idx_cols.is_empty() {
                     continue;
                 }
-                let column_id = columns[index.idx_cols[0].offset as usize].id;
+                let mut column_ids = index
+                    .idx_cols
+                    .iter()
+                    .map(|index_column| columns[index_column.offset as usize].id)
+                    .collect::<Vec<_>>();
+                column_ids.sort_unstable();
                 fulltext_indexes.push(FullTextIndexDef {
                     index_id: index.id,
-                    col_id: column_id,
+                    col_id: column_ids[0],
+                    col_ids: column_ids,
                     parser_type: fulltext_index.parser_type.clone(),
                     ..Default::default()
                 });

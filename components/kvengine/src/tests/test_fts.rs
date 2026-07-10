@@ -1929,6 +1929,13 @@ fn test_fts_split_merge() {
             .collect::<Vec<_>>()
             .into(),
     );
+    snap.set_fts_index_metas(
+        levels_low
+            .iter_tracked_index_metas()
+            .map(|(_, _, m)| m.clone())
+            .collect::<Vec<_>>()
+            .into(),
+    );
     snap.set_fts_l0_files(
         levels_low
             .l0()
