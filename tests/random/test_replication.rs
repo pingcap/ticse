@@ -49,6 +49,10 @@ const NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(180);
 fn test_random_replication() {
     init_logger();
     logger::set_log_level(get_log_level());
+    let _rep_dir_guard = tempfile::Builder::new().prefix("rep_").tempdir().unwrap();
+    let rep_dir = _rep_dir_guard.path().to_path_buf();
+    tikv_util::set_panic_hook(false, rep_dir.to_str().unwrap());
+
     let prepare_time = Instant::now_coarse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -70,12 +74,11 @@ fn test_random_replication() {
     info!("switches: {:?}", switches);
 
     // Start local provider in advance.
-    let rep_dir = tempfile::Builder::new().prefix("rep_").tempdir().unwrap();
-    let rep_dir = rep_dir.path();
-    let rep_dir_copy = rep_dir.to_path_buf();
+    let rep_dir_copy = rep_dir.clone();
     let rep_log_level = switches.rep_log_level.clone();
     let local_provider_task = runtime.spawn_blocking(move || {
-        let mut local_provider = LocalProvider::new(KEYSPACE_ID, rep_dir_copy, 6000, rep_log_level);
+        let mut local_provider =
+            LocalProvider::new(KEYSPACE_ID, rep_dir_copy, 6000, rep_log_level, false);
         local_provider.start(LOCAL_TIDB_HEALTHY_TIMEOUT);
         local_provider
     });
