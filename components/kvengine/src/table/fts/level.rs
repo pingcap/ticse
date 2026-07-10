@@ -13,8 +13,8 @@ pub type TrackedFtsIndexMap =
     HashMap<i64 /* table_id */, HashMap<i64 /* index_id */, FtsTrackedIndexMeta>>;
 
 pub fn fulltext_index_col_ids(index_def: &FullTextIndexDef) -> Vec<i64> {
-    if !index_def.col_ids.is_empty() {
-        index_def.col_ids.clone()
+    if !index_def.columns.is_empty() {
+        index_def.columns.iter().map(|col| col.col_id).collect()
     } else if index_def.col_id != 0 {
         vec![index_def.col_id]
     } else {
@@ -669,6 +669,8 @@ fn should_remove_l1(file: &PackedFile, tracked: &HashSet<(i64, i64)>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use kvenginepb::fts::FullTextColumnDef;
+
     use super::*;
 
     #[test]
@@ -716,5 +718,27 @@ mod tests {
             1
         );
         multi_col_layout.select_field_layout(303).unwrap_err();
+    }
+
+    #[test]
+    fn test_fulltext_index_col_ids_uses_columns() {
+        let mut index_def = FullTextIndexDef::new();
+        index_def.set_col_id(7);
+        let mut first_col = FullTextColumnDef::new();
+        first_col.set_col_id(11);
+        index_def.mut_columns().push(first_col);
+        let mut second_col = FullTextColumnDef::new();
+        second_col.set_col_id(13);
+        index_def.mut_columns().push(second_col);
+
+        assert_eq!(fulltext_index_col_ids(&index_def), vec![11, 13]);
+    }
+
+    #[test]
+    fn test_fulltext_index_col_ids_falls_back_to_legacy_col_id() {
+        let mut index_def = FullTextIndexDef::new();
+        index_def.set_col_id(7);
+
+        assert_eq!(fulltext_index_col_ids(&index_def), vec![7]);
     }
 }

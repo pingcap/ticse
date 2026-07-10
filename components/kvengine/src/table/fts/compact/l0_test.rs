@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use clara_fts::test_util::{PlainFtsQueryInfo, make_unscored_query};
-use kvenginepb::fts::{FtsFieldLayout, FullTextIndexDef};
+use kvenginepb::fts::{FtsFieldLayout, FullTextColumnDef, FullTextIndexDef};
 use tidb_query_datatype::FieldTypeTp;
 
 use super::{ColumnarToFtsL0Opts, columnar_to_fts_l0};
@@ -175,16 +175,22 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
 async fn test_columnar_l0_to_fts_multi_column_layout_selects_requested_field() -> Result<()> {
     let table_id = 31;
 
+    let mut index_def = FullTextIndexDef {
+        index_id: 2,
+        col_id: 7,
+        parser_type: "STANDARD_V1".to_string(),
+        ..Default::default()
+    };
+    for col_id in [8, 7] {
+        let mut column = FullTextColumnDef::new();
+        column.set_col_id(col_id);
+        index_def.mut_columns().push(column);
+    }
+
     let schema = SchemaBuilder::<IntPk>::new(table_id)
         .column(7, FieldTypeTp::String)
         .column(8, FieldTypeTp::String)
-        .fts_index(FullTextIndexDef {
-            index_id: 2,
-            col_id: 7,
-            col_ids: vec![8, 7],
-            parser_type: "STANDARD_V1".to_string(),
-            ..Default::default()
-        })
+        .fts_index(index_def)
         .schema();
     let schema_file = new_schema_file(&[&schema]);
 

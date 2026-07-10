@@ -948,6 +948,8 @@ Steps:
 Key rationale:
 - Schema files are incremental but must remain self-contained.
 - Removing obsolete tables prevents stale metadata use.
+- Full-text index columns are sorted by column id and duplicate ids are rejected
+  before serialization, keeping legacy fallbacks and physical field layouts stable.
 
 ### Upload and broadcast
 

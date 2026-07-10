@@ -199,9 +199,31 @@ pub struct FullTextColumnParserInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FullTextParserInfo {
-    pub parser_type: String,
-    pub ngram: Option<FullTextNgramParserInfo>,
+#[serde(tag = "parser_type")]
+pub enum FullTextParserInfo {
+    #[serde(rename = "STANDARD_V1")]
+    Standard,
+    #[serde(rename = "MULTILINGUAL_V1")]
+    Multilingual,
+    #[serde(rename = "NGRAM_V1")]
+    Ngram { ngram: FullTextNgramParserInfo },
+}
+
+impl FullTextParserInfo {
+    pub fn parser_type(&self) -> &'static str {
+        match self {
+            Self::Standard => "STANDARD_V1",
+            Self::Multilingual => "MULTILINGUAL_V1",
+            Self::Ngram { .. } => "NGRAM_V1",
+        }
+    }
+
+    pub fn ngram(&self) -> Option<&FullTextNgramParserInfo> {
+        match self {
+            Self::Ngram { ngram } => Some(ngram),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

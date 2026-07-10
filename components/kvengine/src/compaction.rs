@@ -82,9 +82,9 @@ use crate::{
             ColumnarToFtsL0Opts, DedicatedFile, DedicatedFileBuilderOptions, EDedicatedFile,
             FtsBuildOptions, FtsCache, FtsLevels, InplaceResult, InplaceSpec,
             KeyRange as FtsKeyRange, PackedFile, PackedFileBuilderOptions, PackedFileMergeOpt,
-            columnar_to_fts_l0, merge_fts_l0_l1, merge_fts_l2_files, new_legacy_tracked_index_meta,
-            rewrite_dedicated_file, rewrite_packed_file, tracked_index_layout_from_tracked_meta,
-            tracked_index_meta_from_index_def,
+            columnar_to_fts_l0, fulltext_index_col_ids, merge_fts_l0_l1, merge_fts_l2_files,
+            new_legacy_tracked_index_meta, rewrite_dedicated_file, rewrite_packed_file,
+            tracked_index_layout_from_tracked_meta, tracked_index_meta_from_index_def,
         },
         get_local_dir,
         schema_file::SchemaFile,
@@ -121,7 +121,7 @@ fn tracked_meta_from_schema_for_new_index(
                 .find(|index_def| index_def.get_index_id() == index_id)
         })
         .map(|index_def| {
-            let has_index_cols = !index_def.col_ids.is_empty() || index_def.col_id != 0;
+            let has_index_cols = !fulltext_index_col_ids(index_def).is_empty();
             let field_layout = if use_legacy_field_layout || !has_index_cols {
                 FtsFieldLayout::FtsFieldLayoutLegacyBody
             } else {
@@ -8197,7 +8197,7 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use kvenginepb::fts::{FtsFieldLayout, FullTextIndexDef};
+    use kvenginepb::fts::{FtsFieldLayout, FullTextColumnDef, FullTextIndexDef};
     use tidb_query_datatype::FieldTypeTp;
 
     use super::*;
@@ -8205,6 +8205,12 @@ mod tests {
         IntPk, new_tracked_index_meta,
         test_util::{SchemaBuilder, new_schema_file},
     };
+
+    fn add_fulltext_column(index_def: &mut FullTextIndexDef, col_id: i64) {
+        let mut column = FullTextColumnDef::new();
+        column.set_col_id(col_id);
+        index_def.mut_columns().push(column);
+    }
 
     // The leftward expansion must stop once folding in the next same-level
     // neighbor would push the merge past `max_expand_size`, mirroring the
@@ -8596,7 +8602,8 @@ mod tests {
         let mut multi_col_index = FullTextIndexDef::new();
         multi_col_index.set_index_id(8);
         multi_col_index.set_col_id(101);
-        multi_col_index.set_col_ids(vec![202, 101]);
+        add_fulltext_column(&mut multi_col_index, 202);
+        add_fulltext_column(&mut multi_col_index, 101);
 
         let multi_col_schema = SchemaBuilder::<IntPk>::new(11)
             .column(101, FieldTypeTp::String)
@@ -8627,7 +8634,8 @@ mod tests {
         let mut index = FullTextIndexDef::new();
         index.set_index_id(8);
         index.set_col_id(101);
-        index.set_col_ids(vec![202, 101]);
+        add_fulltext_column(&mut index, 202);
+        add_fulltext_column(&mut index, 101);
 
         let schema = SchemaBuilder::<IntPk>::new(11)
             .column(101, FieldTypeTp::String)

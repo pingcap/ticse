@@ -1799,17 +1799,17 @@ fn parse_fulltext_indexes(
                     .iter()
                     .map(|idx_col| ti_cols[idx_col.offset as usize].id)
                     .collect();
+                // Keep the legacy single-column fallback stable.
                 col_ids.sort_unstable();
-                let column_parsers = build_fulltext_column_parsers(idx_info, fts_info, &col_ids)?;
+                let columns = build_fulltext_columns(idx_info, fts_info, &col_ids)?;
                 let mut index_def = kvenginepb::fts::FullTextIndexDef {
                     index_id: idx_info.id,
                     col_id: col_ids[0],
-                    col_ids,
                     parser_type: fulltext_legacy_parser_type(fts_info),
                     ..Default::default()
                 };
-                for column_parser in column_parsers {
-                    index_def.mut_column_parsers().push(column_parser);
+                for column in columns {
+                    index_def.mut_columns().push(column);
                 }
                 idxes.push(index_def);
             }
@@ -1833,88 +1833,109 @@ fn fulltext_legacy_parser_type(fts_info: &FullTextIndexInfo) -> String {
         .column_parsers
         .iter()
         .flat_map(|column_parser| column_parser.parsers.iter())
-        .map(|parser| parser.parser_type.clone())
+        .map(|parser| parser.parser_type().to_string())
         .next()
         .unwrap_or_default()
 }
 
-fn build_fulltext_column_parsers(
+fn build_fulltext_columns(
     idx_info: &IndexInfo,
     fts_info: &FullTextIndexInfo,
     col_ids: &[i64],
-) -> Result<Vec<kvenginepb::fts::FullTextColumnParserDef>> {
-    if fts_info.column_parsers.is_empty() {
-        return build_legacy_fulltext_column_parsers(idx_info, fts_info, col_ids);
-    }
-
-    let mut column_parsers = Vec::with_capacity(fts_info.column_parsers.len());
-    for column_parser_info in &fts_info.column_parsers {
-        if !col_ids.contains(&column_parser_info.column_id) {
-            return Err(SchemaError(format!(
-                "fulltext index id={}, name={} has parser metadata for non-index column id={}",
-                idx_info.id, idx_info.idx_name.o, column_parser_info.column_id
-            )));
+) -> Result<Vec<kvenginepb::fts::FullTextColumnDef>> {
+    let mut columns = if fts_info.column_parsers.is_empty() {
+        build_legacy_fulltext_columns(idx_info, fts_info, col_ids)?
+    } else {
+        let mut columns = Vec::with_capacity(fts_info.column_parsers.len());
+        for column_parser_info in &fts_info.column_parsers {
+            if !col_ids.contains(&column_parser_info.column_id) {
+                return Err(SchemaError(format!(
+                    "fulltext index id={}, name={} has parser metadata for non-index column id={}",
+                    idx_info.id, idx_info.idx_name.o, column_parser_info.column_id
+                )));
+            }
+            columns.push(build_fulltext_column_def(idx_info, column_parser_info)?);
         }
-        column_parsers.push(build_fulltext_column_parser_def(
-            idx_info,
-            column_parser_info,
-        )?);
+        columns
+    };
+    columns.sort_unstable_by_key(|column| column.col_id);
+    if let Some(duplicate) = columns
+        .windows(2)
+        .find(|pair| pair[0].col_id == pair[1].col_id)
+    {
+        return Err(SchemaError(format!(
+            "fulltext index id={}, name={} has duplicate column id={}",
+            idx_info.id, idx_info.idx_name.o, duplicate[0].col_id
+        )));
     }
-    Ok(column_parsers)
+    Ok(columns)
 }
 
-fn build_legacy_fulltext_column_parsers(
+fn build_legacy_fulltext_columns(
     idx_info: &IndexInfo,
     fts_info: &FullTextIndexInfo,
     col_ids: &[i64],
-) -> Result<Vec<kvenginepb::fts::FullTextColumnParserDef>> {
-    let parser_info = FullTextParserInfo {
-        parser_type: fts_info.parser_type.clone(),
-        ngram: None,
-    };
+) -> Result<Vec<kvenginepb::fts::FullTextColumnDef>> {
     col_ids
         .iter()
         .map(|col_id| {
-            let column_parser_info = FullTextColumnParserInfo {
-                column_id: *col_id,
-                parsers: vec![parser_info.clone()],
-            };
-            build_fulltext_column_parser_def(idx_info, &column_parser_info)
+            let mut column_def = kvenginepb::fts::FullTextColumnDef::new();
+            column_def.set_col_id(*col_id);
+            column_def
+                .mut_parsers()
+                .push(build_legacy_fulltext_parser_def(
+                    idx_info,
+                    &fts_info.parser_type,
+                )?);
+            Ok(column_def)
         })
         .collect()
 }
 
-fn build_fulltext_column_parser_def(
+fn build_fulltext_column_def(
     idx_info: &IndexInfo,
     column_parser_info: &FullTextColumnParserInfo,
-) -> Result<kvenginepb::fts::FullTextColumnParserDef> {
+) -> Result<kvenginepb::fts::FullTextColumnDef> {
     if column_parser_info.parsers.is_empty() {
         return Err(SchemaError(format!(
             "fulltext index id={}, name={} must set at least one parser for column id={}",
             idx_info.id, idx_info.idx_name.o, column_parser_info.column_id
         )));
     }
-    let mut column_parser_def = kvenginepb::fts::FullTextColumnParserDef::new();
-    column_parser_def.set_col_id(column_parser_info.column_id);
+    let mut column_def = kvenginepb::fts::FullTextColumnDef::new();
+    column_def.set_col_id(column_parser_info.column_id);
     for parser_info in &column_parser_info.parsers {
-        column_parser_def
+        column_def
             .mut_parsers()
             .push(build_fulltext_parser_def(idx_info, parser_info)?);
     }
-    Ok(column_parser_def)
+    Ok(column_def)
+}
+
+fn build_legacy_fulltext_parser_def(
+    idx_info: &IndexInfo,
+    parser_type: &str,
+) -> Result<kvenginepb::fts::FullTextParserDef> {
+    let metadata = normalize_fulltext_metadata(idx_info, parser_type, None)?;
+    let mut parser_def = kvenginepb::fts::FullTextParserDef::new();
+    parser_def.set_parser_type(parser_type.to_string());
+    if metadata.is_some() {
+        return Err(SchemaError(format!(
+            "fulltext index id={}, name={}, parser_type={} must set parser metadata in column_parsers",
+            idx_info.id, idx_info.idx_name.o, parser_type
+        )));
+    }
+    Ok(parser_def)
 }
 
 fn build_fulltext_parser_def(
     idx_info: &IndexInfo,
     parser_info: &FullTextParserInfo,
 ) -> Result<kvenginepb::fts::FullTextParserDef> {
-    let metadata = normalize_fulltext_metadata(
-        idx_info,
-        &parser_info.parser_type,
-        parser_info.ngram.as_ref(),
-    )?;
+    let parser_type = parser_info.parser_type();
+    let metadata = normalize_fulltext_metadata(idx_info, parser_type, parser_info.ngram())?;
     let mut parser_def = kvenginepb::fts::FullTextParserDef::new();
-    parser_def.set_parser_type(parser_info.parser_type.clone());
+    parser_def.set_parser_type(parser_type.to_string());
     if let Some(metadata) = metadata {
         let mut ngram_def = kvenginepb::fts::FullTextNgramParserDef::new();
         ngram_def.set_min_gram(metadata.min_gram);
@@ -2397,14 +2418,13 @@ mod tests {
             parser_type: FULLTEXT_NGRAM_PARSER_TYPE.to_string(),
             column_parsers: vec![FullTextColumnParserInfo {
                 column_id: 1,
-                parsers: vec![FullTextParserInfo {
-                    parser_type: FULLTEXT_NGRAM_PARSER_TYPE.to_string(),
-                    ngram: Some(FullTextNgramParserInfo {
+                parsers: vec![FullTextParserInfo::Ngram {
+                    ngram: FullTextNgramParserInfo {
                         min_gram: 2,
                         max_gram: 3,
                         granularity: FULLTEXT_NGRAM_GRANULARITY_CHAR.to_string(),
                         lower_case: false,
-                    }),
+                    },
                 }],
             }],
         });
@@ -2415,10 +2435,10 @@ mod tests {
 
         assert_eq!(idxes.len(), 1);
         assert_eq!(idxes[0].parser_type, FULLTEXT_NGRAM_PARSER_TYPE);
-        assert_eq!(idxes[0].column_parsers.len(), 1);
-        assert_eq!(idxes[0].column_parsers[0].col_id, 1);
-        assert_eq!(idxes[0].column_parsers[0].parsers.len(), 1);
-        let parser = &idxes[0].column_parsers[0].parsers[0];
+        assert_eq!(idxes[0].columns.len(), 1);
+        assert_eq!(idxes[0].columns[0].col_id, 1);
+        assert_eq!(idxes[0].columns[0].parsers.len(), 1);
+        let parser = &idxes[0].columns[0].parsers[0];
         assert_eq!(parser.parser_type, FULLTEXT_NGRAM_PARSER_TYPE);
         assert_eq!(parser.get_ngram().get_min_gram(), 2);
         assert_eq!(parser.get_ngram().get_max_gram(), 3);
@@ -2427,6 +2447,58 @@ mod tests {
             FULLTEXT_NGRAM_GRANULARITY_CHAR
         );
         assert!(!parser.get_ngram().get_lower_case());
+    }
+
+    #[test]
+    fn test_build_fulltext_columns_sorts_by_column_id() {
+        let idx_info = fulltext_index_info();
+        let fts_info = FullTextIndexInfo {
+            parser_type: String::new(),
+            column_parsers: vec![
+                FullTextColumnParserInfo {
+                    column_id: 2,
+                    parsers: vec![FullTextParserInfo::Standard],
+                },
+                FullTextColumnParserInfo {
+                    column_id: 1,
+                    parsers: vec![FullTextParserInfo::Multilingual],
+                },
+            ],
+        };
+
+        let columns = build_fulltext_columns(&idx_info, &fts_info, &[1, 2]).unwrap();
+
+        assert_eq!(
+            columns
+                .iter()
+                .map(|column| column.col_id)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(columns[0].parsers[0].parser_type, "MULTILINGUAL_V1");
+        assert_eq!(columns[1].parsers[0].parser_type, "STANDARD_V1");
+    }
+
+    #[test]
+    fn test_build_fulltext_columns_rejects_duplicate_column_id() {
+        let idx_info = fulltext_index_info();
+        let fts_info = FullTextIndexInfo {
+            parser_type: String::new(),
+            column_parsers: vec![
+                FullTextColumnParserInfo {
+                    column_id: 1,
+                    parsers: vec![FullTextParserInfo::Standard],
+                },
+                FullTextColumnParserInfo {
+                    column_id: 1,
+                    parsers: vec![FullTextParserInfo::Multilingual],
+                },
+            ],
+        };
+
+        let err = build_fulltext_columns(&idx_info, &fts_info, &[1]).unwrap_err();
+
+        assert!(err.to_string().contains("duplicate column id=1"));
     }
 
     #[test]

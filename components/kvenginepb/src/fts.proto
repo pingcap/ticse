@@ -18,14 +18,13 @@ package enginepb;
 message FullTextIndexDef {
   int64 index_id = 1;
   int64 col_id = 2;
-  repeated int64 col_ids = 3;
 
   string parser_type = 10;
 
-  repeated FullTextColumnParserDef column_parsers = 20;
+  repeated FullTextColumnDef columns = 20;
 }
 
-message FullTextColumnParserDef {
+message FullTextColumnDef {
   int64 col_id = 1;
   repeated FullTextParserDef parsers = 2;
 }
