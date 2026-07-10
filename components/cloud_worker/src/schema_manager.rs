@@ -1791,10 +1791,7 @@ fn parse_fulltext_indexes(
         for idx_info in idx_infos {
             if let Some(fts_info) = &idx_info.full_text_index {
                 if idx_info.idx_cols.is_empty() {
-                    return Err(SchemaError(format!(
-                        "fulltext index id={}, name={} must specify a column",
-                        idx_info.id, idx_info.idx_name.o
-                    )));
+                    continue;
                 }
                 let ngram_metadata = normalize_fulltext_metadata(idx_info, fts_info)?;
                 let mut col_ids = Vec::with_capacity(idx_info.idx_cols.len());
@@ -2289,6 +2286,25 @@ mod tests {
             vector_index: None,
             full_text_index: None,
         }
+    }
+
+    #[test]
+    fn test_parse_fulltext_indexes_skips_empty_idx_cols() {
+        let table_info = columnar_table_info(1);
+        let mut idx_info = fulltext_index_info();
+        idx_info.full_text_index = Some(FullTextIndexInfo {
+            parser_type: FULLTEXT_NGRAM_PARSER_TYPE.to_string(),
+            min_gram: None,
+            max_gram: None,
+            granularity: None,
+            lower_case: None,
+        });
+        let idx_infos = vec![idx_info];
+
+        let idxes =
+            parse_fulltext_indexes(table_info.cols.as_ref().unwrap(), Some(&idx_infos)).unwrap();
+
+        assert!(idxes.is_empty());
     }
 
     #[test]
