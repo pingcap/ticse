@@ -533,6 +533,10 @@ pub struct L0Compaction {
     multi_cf_l1_tables: Vec<Vec<u64>>,
     sst_config: TableBuilderOptions,
     bt_config: Option<BlobTableBuildOptions>,
+    /// Metrics `type` label for process/throughput counters; empty falls back
+    /// to `l0` for requests from older compactors.
+    #[serde(default)]
+    metrics_type: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -546,6 +550,10 @@ pub struct L1PlusCompaction {
     upper_level: Vec<u64>,
     lower_level: Vec<u64>,
     sst_config: TableBuilderOptions,
+    /// Metrics `type` label for process/throughput counters; empty falls back
+    /// to `l1_plus` for requests from older compactors.
+    #[serde(default)]
+    metrics_type: String,
 }
 
 /// Intra-columnar leveled compaction.
@@ -1145,10 +1153,7 @@ impl Engine {
         )));
         match shard.get_compaction_priority() {
             Some(CompactionPriority::L0 { file_candidate, .. }) => {
-                let label = match file_candidate {
-                    Some(_) => "l0_file_gc",
-                    None => COMPACTION_TYPE_L0,
-                };
+                let label = l0_compaction_metrics_type(file_candidate);
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[label])
                     .inc();
@@ -1157,22 +1162,14 @@ impl Engine {
             Some(CompactionPriority::L1Plus {
                 cf, level, file_gc, ..
             }) => {
-                let label = if file_gc {
-                    let bottommost_level = shard
-                        .get_data()
-                        .get_cf(cf as usize)
-                        .levels
-                        .last()
-                        .unwrap()
-                        .level;
-                    if level == bottommost_level {
-                        "l1_plus_file_gc_l3"
-                    } else {
-                        "l1_plus_file_gc"
-                    }
-                } else {
-                    COMPACTION_TYPE_L1_PLUS
-                };
+                let bottommost_level = shard
+                    .get_data()
+                    .get_cf(cf as usize)
+                    .levels
+                    .last()
+                    .unwrap()
+                    .level;
+                let label = l1_plus_compaction_metrics_type(file_gc, level, bottommost_level);
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[label])
                     .inc();
@@ -2200,6 +2197,7 @@ impl Engine {
             multi_cf_l1_tables: multi_cfs_l1_tbls,
             sst_config,
             bt_config,
+            metrics_type: l0_compaction_metrics_type(candidate).to_string(),
         };
         req.input_size = total_size;
         req.compaction_tp = CompactionType::L0(l0_compaction);
@@ -2427,6 +2425,8 @@ impl Engine {
             upper_level: req_upper_ids,
             lower_level: req_lower_ids,
             sst_config,
+            metrics_type: l1_plus_compaction_metrics_type(file_gc, level, bottommost_level)
+                .to_string(),
         };
         shard.record_max_used_gc_safe_point(l1_plus.gc_safe_point.into());
         req.input_size = upper_size + lower_size;
@@ -5814,13 +5814,40 @@ fn persist_blob_table(
 }
 
 const COMPACTION_TYPE_L0: &str = "l0";
+const COMPACTION_TYPE_L0_FILE_GC: &str = "l0_file_gc";
 const COMPACTION_TYPE_L1_PLUS: &str = "l1_plus";
+const COMPACTION_TYPE_L1_PLUS_FILE_GC: &str = "l1_plus_file_gc";
+const COMPACTION_TYPE_L1_PLUS_FILE_GC_L3: &str = "l1_plus_file_gc_l3";
 const COMPACTION_TYPE_MAJOR: &str = "major";
 const COMPACTION_TYPE_COLUMNAR_MAJOR: &str = "columnar_major";
 const COMPACTION_TYPE_COLUMNAR: &str = "columnar";
 const COMPACTION_TYPE_DESTROY_RANGE: &str = "destroy_range";
 const COMPACTION_TYPE_TRUNCATE_TS: &str = "truncate_ts";
 const COMPACTION_TYPE_TRIM_OVER_BOUND: &str = "trim_over_bound";
+
+fn l0_compaction_metrics_type(file_candidate: Option<u64>) -> &'static str {
+    if file_candidate.is_some() {
+        COMPACTION_TYPE_L0_FILE_GC
+    } else {
+        COMPACTION_TYPE_L0
+    }
+}
+
+fn l1_plus_compaction_metrics_type(
+    file_gc: bool,
+    level: usize,
+    bottommost_level: usize,
+) -> &'static str {
+    if file_gc {
+        if level == bottommost_level {
+            COMPACTION_TYPE_L1_PLUS_FILE_GC_L3
+        } else {
+            COMPACTION_TYPE_L1_PLUS_FILE_GC
+        }
+    } else {
+        COMPACTION_TYPE_L1_PLUS
+    }
+}
 
 /// Per-task compaction I/O statistics.
 ///
@@ -6384,7 +6411,12 @@ async fn l0_compact(
     }
     comp.set_table_creates(all_sst_creates.into());
     comp.set_blob_tables(all_bt_creates.into());
-    stats.observe(COMPACTION_TYPE_L0);
+    let metrics_type = if l0_compaction.metrics_type.is_empty() {
+        COMPACTION_TYPE_L0
+    } else {
+        l0_compaction.metrics_type.as_str()
+    };
+    stats.observe(metrics_type);
     Ok(comp)
 }
 
@@ -6447,7 +6479,12 @@ async fn l1_plus_compact(
     comp.set_level(l1_plus_compaction.level as u32);
     comp.set_table_creates(sst_creates.into());
     comp.set_bottom_deletes(l1_plus_compaction.lower_level.clone());
-    stats.observe(COMPACTION_TYPE_L1_PLUS);
+    let metrics_type = if l1_plus_compaction.metrics_type.is_empty() {
+        COMPACTION_TYPE_L1_PLUS
+    } else {
+        l1_plus_compaction.metrics_type.as_str()
+    };
+    stats.observe(metrics_type);
     Ok(comp)
 }
 
@@ -8629,6 +8666,63 @@ mod tests {
             "left expansion must stop at the size cap; got {}",
             pick.upper_left_idx
         );
+    }
+
+    #[test]
+    fn test_l0_compaction_metrics_type() {
+        assert_eq!(l0_compaction_metrics_type(None), COMPACTION_TYPE_L0);
+        assert_eq!(
+            l0_compaction_metrics_type(Some(42)),
+            COMPACTION_TYPE_L0_FILE_GC
+        );
+    }
+
+    #[test]
+    fn test_l1_plus_compaction_metrics_type() {
+        assert_eq!(
+            l1_plus_compaction_metrics_type(false, 2, 3),
+            COMPACTION_TYPE_L1_PLUS
+        );
+        assert_eq!(
+            l1_plus_compaction_metrics_type(true, 2, 3),
+            COMPACTION_TYPE_L1_PLUS_FILE_GC
+        );
+        assert_eq!(
+            l1_plus_compaction_metrics_type(true, 3, 3),
+            COMPACTION_TYPE_L1_PLUS_FILE_GC_L3
+        );
+    }
+
+    #[test]
+    fn test_l0_compaction_metrics_type_serde() {
+        let with_type = L0Compaction {
+            metrics_type: COMPACTION_TYPE_L0_FILE_GC.to_string(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&with_type).unwrap();
+        let decoded: L0Compaction = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.metrics_type, COMPACTION_TYPE_L0_FILE_GC);
+
+        let without_type: L0Compaction =
+            serde_json::from_str(r#"{"gc_safe_point":0,"l0_tables":[],"multi_cf_l1_tables":[],"sst_config":{"block_size":0,"max_table_size":0,"compression_tps":[0,0,0],"compression_lvl":0,"flush_split_l0":false},"bt_config":null}"#).unwrap();
+        assert!(without_type.metrics_type.is_empty());
+    }
+
+    #[test]
+    fn test_l1_plus_compaction_metrics_type_serde() {
+        let with_type = L1PlusCompaction {
+            metrics_type: COMPACTION_TYPE_L1_PLUS_FILE_GC_L3.to_string(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&with_type).unwrap();
+        let decoded: L1PlusCompaction = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.metrics_type, COMPACTION_TYPE_L1_PLUS_FILE_GC_L3);
+
+        let without_type: L1PlusCompaction = serde_json::from_str(
+            r#"{"cf":0,"level":0,"gc_safe_point":0,"keep_latest_obsolete_tombstone":false,"upper_level":[],"lower_level":[],"sst_config":{"block_size":0,"max_table_size":0,"compression_tps":[0,0,0],"compression_lvl":0,"flush_split_l0":false}}"#,
+        )
+        .unwrap();
+        assert!(without_type.metrics_type.is_empty());
     }
 
     #[test]
