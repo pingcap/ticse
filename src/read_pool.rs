@@ -2177,7 +2177,6 @@ mod tests {
             )
             .unwrap();
         warmup_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        recorder.increase_vt(1, 2_000_000);
 
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -2219,14 +2218,15 @@ mod tests {
             )
             .unwrap();
 
+        // Advance keyspace 1 only after both target tasks have been routed into
+        // their groups, so the assertion does not depend on new-group VT setup.
+        recorder.increase_vt(1, 2_000_000);
         release_tx.send(()).unwrap();
 
-        let mut order = vec![
-            order_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            order_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-        ];
-        order.sort_unstable();
-        assert_eq!(order, vec![1, 2]);
+        // Keyspace 2 has the lower VT and must be selected first. This also
+        // verifies that spawn propagated each keyspace ID into task metadata.
+        assert_eq!(order_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
+        assert_eq!(order_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
     }
 
     #[test]
