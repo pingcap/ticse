@@ -1751,7 +1751,7 @@ impl<'a> PeerMsgHandler<'a> {
             peer: self.peer.peer.clone(),
             right_derive: true,
             callback: cb,
-            reason: SplitReason::Size,
+            reason: SplitReason::Admin,
         };
         self.ctx.global.pd_scheduler.schedule(task).unwrap();
     }

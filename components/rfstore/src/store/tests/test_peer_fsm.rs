@@ -9,7 +9,7 @@ use kvengine::table::{
 use kvenginepb::TxnFileRef;
 use kvproto::{
     metapb,
-    pdpb::CheckPolicy,
+    pdpb::{CheckPolicy, SplitReason},
     raft_cmdpb::{
         AdminCmdType, AdminRequest, CmdType, CommitMergeRequest, PrepareMergeRequest,
         RaftCmdRequest, Request,
@@ -532,6 +532,110 @@ fn test_half_split_region() {
         wait_for_task_completion(&pd_scheduler);
         assert_eq!(rx.len(), 1, "expected a scheduled task");
     }
+}
+
+#[test]
+fn test_tidb_split_region_schedules_admin_split_reason() {
+    ::test_util::init_log_for_test();
+    let (pd_scheduler, mut pd_receiver) = tikv_util::worker::dummy_scheduler();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig {
+        pd_scheduler: Some(pd_scheduler),
+    });
+    fsm.peer.raft_group.raft.state = Leader;
+
+    let region = fsm.peer.region().clone();
+    let split_key = encode_bytes(b"tidb-split-key");
+    handle_peer_msgs(
+        &mut fsm,
+        &mut raft_ctx,
+        vec![PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+            region_epoch: region.get_region_epoch().clone(),
+            split_keys: vec![split_key.clone()],
+            callback: Callback::None,
+            source: "tidb".into(),
+        })],
+    );
+
+    let task = pd_receiver
+        .recv_timeout(TASK_RECV_TIMEOUT)
+        .expect("expected TiDB split request to schedule a PD split task");
+    match task {
+        PdTask::AskBatchSplit {
+            region: scheduled_region,
+            split_keys,
+            peer,
+            right_derive,
+            reason,
+            ..
+        } => {
+            assert_eq!(scheduled_region.get_id(), region.get_id());
+            assert_eq!(split_keys, vec![split_key]);
+            assert_eq!(peer, fsm.peer.peer.clone());
+            assert!(right_derive);
+            assert_eq!(reason, SplitReason::Admin);
+        }
+        other => panic!("unexpected PD task: {}", other),
+    }
+    assert!(pd_receiver.try_recv().is_err());
+
+    // Mark shutdown to avoid panic on CmdEpochChecker drop.
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_half_split_region_schedules_admin_split_reason() {
+    ::test_util::init_log_for_test();
+    let (pd_scheduler, mut pd_receiver) = tikv_util::worker::dummy_scheduler();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig {
+        pd_scheduler: Some(pd_scheduler),
+    });
+    fsm.peer.raft_group.raft.state = Leader;
+
+    let region = fsm.peer.region().clone();
+    let mut bucket_stats = pd_client::BucketStat::default();
+    let mut meta = pd_client::BucketMeta::default();
+    meta.keys = vec![
+        encode_bytes(b"k0"),
+        encode_bytes(b"k1"),
+        encode_bytes(b"k2"),
+        encode_bytes(b"k3"),
+    ];
+    bucket_stats.meta = Arc::new(meta);
+    fsm.peer.buckets = Some(bucket_stats);
+
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    handler.on_schedule_half_split_region(
+        region.get_region_epoch().clone(),
+        CheckPolicy::Usekey,
+        "pd",
+    );
+
+    let task = pd_receiver
+        .recv_timeout(TASK_RECV_TIMEOUT)
+        .expect("expected half split request to schedule a PD split task");
+    match task {
+        PdTask::AskBatchSplit {
+            region: scheduled_region,
+            split_keys,
+            peer,
+            right_derive,
+            reason,
+            ..
+        } => {
+            assert_eq!(scheduled_region.get_id(), region.get_id());
+            assert_eq!(split_keys, vec![encode_bytes(b"k2")]);
+            assert_eq!(peer, fsm.peer.peer.clone());
+            assert!(right_derive);
+            assert_eq!(reason, SplitReason::Admin);
+        }
+        other => panic!("unexpected PD task: {}", other),
+    }
+    assert!(pd_receiver.try_recv().is_err());
+
+    // Mark shutdown to avoid panic on CmdEpochChecker drop.
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
 }
 
 #[test]
