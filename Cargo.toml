@@ -190,6 +190,7 @@ yatp = { workspace = true }
 
 [dev-dependencies]
 api_version = { workspace = true, features = ["testexport"] }
+async-channel = { workspace = true }
 cloud_server = { workspace = true, features = ["testexport"] }
 hyper-openssl = { workspace = true }
 kvengine = { workspace = true, features = ["testexport"] }
@@ -202,6 +203,11 @@ test_sst_importer = { workspace = true }
 test_util = { workspace = true }
 tokio = { workspace = true }
 zipf = { workspace = true }
+
+[[bench]]
+name = "yatp_fair_pool"
+path = "components/tikv_util/benches/yatp_fair_pool/mod.rs"
+test = true
 
 [patch.crates-io]
 # TODO: remove this when new raft-rs is published.
