@@ -97,6 +97,9 @@
 
 ### Per-batch processing
 - WAL chunks are decoded into rfengine `WriteBatch` instances.
+- Origin and merged rfengine instances share the merged-engine encryption
+  context, allowing WAL ingestion to decode both legacy V2 batches and
+  key-segmented V3 batches.
 - For each region in the batch:
   - If the region is tombstone or uninitialized, it is skipped.
   - A new `RegionProgress` is created when the region is first seen.

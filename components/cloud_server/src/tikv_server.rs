@@ -27,7 +27,7 @@ use std::{
 
 use api_version::{KvFormat, dispatch_api_version};
 use causal_ts::CausalTsProviderImpl;
-use cloud_encryption::MasterKey;
+use cloud_encryption::{EncryptionKeyManager, MasterKey};
 use concurrency_manager::{ConcurrencyManager, LIMIT_VALID_TIME_MULTIPLIER, PdClientToTsoProvider};
 use engine_rocks::from_rocks_compression_type;
 use engine_traits::{CF_DEFAULT, CF_WRITE};
@@ -1435,6 +1435,24 @@ impl TikvServer {
         RfEngine::open(raft_db_path, &conf.rfengine, Some(data_dir), dfs)
     }
 
+    pub fn init_raft_engine_with_encryption(
+        conf: &TikvConfig,
+        dfs: Option<Arc<dyn Dfs>>,
+        master_key: MasterKey,
+        key_manager: Arc<EncryptionKeyManager>,
+    ) -> rfengine::Result<RfEngine> {
+        let raft_db_path = Path::new(&conf.raft_store.raftdb_path);
+        let data_dir = Path::new(&conf.storage.data_dir);
+        RfEngine::open_with_encryption(
+            raft_db_path,
+            &conf.rfengine,
+            Some(data_dir),
+            dfs,
+            master_key,
+            key_manager,
+        )
+    }
+
     pub fn kv_engine_path(conf: &TikvConfig) -> PathBuf {
         PathBuf::from(conf.storage.data_dir.clone()).join(Path::new("db"))
     }
@@ -1618,7 +1636,13 @@ impl TikvServer {
             .filter(|(_, count)| *count > 1)
             .map(|(id, _)| id)
             .collect::<Vec<_>>();
-        let rf_engine = Self::init_raft_engine(conf, Some(dfs.clone())).unwrap();
+        let rf_engine = Self::init_raft_engine_with_encryption(
+            conf,
+            Some(dfs.clone()),
+            master_key.clone(),
+            Arc::new(EncryptionKeyManager::new()),
+        )
+        .unwrap();
         let (black_list_tables, black_list_keyspaces) = Self::escalate_blacklist_level(
             &rf_engine,
             &panic_region_ids,

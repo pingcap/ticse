@@ -35,6 +35,7 @@ use crate::{
     dfs_worker::{Healthy, LightweightBackupConfig, ObjectStorageTask, ObjectStorageWorker},
     log_batch::RaftLogBlock,
     manifest::{Manifest, PeerFile},
+    wal_encryption::WalEncryption,
     write_batch::PeerBatch,
     writer::WalWriter,
 };
@@ -132,6 +133,7 @@ impl ServiceWorker {
         compact_rate_limiter: Option<Arc<IoRateLimiter>>,
         #[cfg(any(test, feature = "testexport"))] compact_force_stop: Arc<AtomicBool>,
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
+        wal_encryption: Option<Arc<WalEncryption>>,
     ) -> Self {
         // Create a statistic object for the DFS worker.
         let statistic = Arc::new(DfsMeter::default());
@@ -187,6 +189,7 @@ impl ServiceWorker {
             #[cfg(any(test, feature = "testexport"))]
             compact_force_stop,
             peer_rlog_files,
+            wal_encryption,
         );
         let handle = std::thread::Builder::new()
             .name("compact-wal-worker".to_string())

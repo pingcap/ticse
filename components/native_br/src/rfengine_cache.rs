@@ -14,7 +14,7 @@ use pd_client::PdClient;
 use rfengine::{RfEngine, RfEngineConfig};
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use tikv::config::TikvConfig;
-use tikv_util::{config::ReadableSize, info};
+use tikv_util::{box_try, config::ReadableSize, info};
 
 // The minimum GC life time is actually 10 minutes, we reserve 2 minute in case
 // backup takes too long.
@@ -174,6 +174,11 @@ impl RfEngineCache {
             return Err(Error::BackupError("failed to get backup meta".to_string()));
         };
         let keyspace_ids: Vec<u32> = self.collect_valid_keyspaces(&backup_meta);
+        let master_key = box_try!(
+            core.dfs
+                .get_runtime()
+                .block_on(core.config.security.new_master_key())
+        );
         // clear previous cache.
         // TODO: support incremental update rfengine cache.
         for (_, engine) in core.engines.drain() {
@@ -208,6 +213,7 @@ impl RfEngineCache {
                 &core.config,
                 object_cache.clone(),
                 false,
+                master_key.clone(),
             )?;
             core.engines.insert(store_id, rfengine);
         }

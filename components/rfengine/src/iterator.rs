@@ -15,8 +15,9 @@ use crate::{
     Error, Result, WriteBatch,
     bg_service_worker::wal_file_name,
     load::is_last_wal,
+    wal_encryption::{SEGMENTED_BATCH_ENCODING, WalEncryption},
     write_batch::PeerBatch,
-    writer::{BATCH_HEADER_SIZE, DmaBuffer, WalHeader},
+    writer::{BATCH_HEADER_SIZE, DmaBuffer, Version, WalHeader},
 };
 
 pub struct WalIterator<R: Read> {
@@ -24,15 +25,32 @@ pub struct WalIterator<R: Read> {
     buf: BytesMut,
     pub(crate) offset: u64,
     reader: R,
+    version: Option<Version>,
+    wal_encryption: Option<std::sync::Arc<WalEncryption>>,
 }
 
 pub(crate) const MAX_BATCH_SIZE: usize = 256 * 1024 * 1024;
 
 impl WalIterator<BufReader<fs::File>> {
+    #[allow(dead_code)]
     pub(crate) fn new(dir: &Path, epoch_id: u32, epoch_rotate_len: usize) -> std::io::Result<Self> {
+        Self::new_with_encryption(dir, epoch_id, epoch_rotate_len, None)
+    }
+
+    pub(crate) fn new_with_encryption(
+        dir: &Path,
+        epoch_id: u32,
+        epoch_rotate_len: usize,
+        wal_encryption: Option<std::sync::Arc<WalEncryption>>,
+    ) -> std::io::Result<Self> {
         let filename = wal_file_name(dir, epoch_id, epoch_rotate_len);
         let fd = fs::File::open(filename)?;
-        Ok(Self::new_from_reader(BufReader::new(fd), epoch_id, 0))
+        Ok(Self::new_from_reader_with_encryption(
+            BufReader::new(fd),
+            epoch_id,
+            0,
+            wal_encryption,
+        ))
     }
 }
 
@@ -44,11 +62,22 @@ impl<B: bytes::Buf> WalIterator<bytes::buf::Reader<B>> {
 
 impl<R: Read> WalIterator<R> {
     pub fn new_from_reader(reader: R, epoch_id: u32, offset: u64) -> Self {
+        Self::new_from_reader_with_encryption(reader, epoch_id, offset, None)
+    }
+
+    pub(crate) fn new_from_reader_with_encryption(
+        reader: R,
+        epoch_id: u32,
+        offset: u64,
+        wal_encryption: Option<std::sync::Arc<WalEncryption>>,
+    ) -> Self {
         Self {
             epoch_id,
             buf: BytesMut::new(),
             offset,
             reader,
+            version: None,
+            wal_encryption,
         }
     }
 
@@ -171,6 +200,7 @@ impl<R: Read> WalIterator<R> {
                         data: buf.to_vec(),
                     });
                 }
+                self.version = Some(header.version);
                 Ok(())
             }
             Err(err) => {
@@ -249,6 +279,38 @@ impl<R: Read> WalIterator<R> {
             });
         }
         self.offset += aligned_length as u64;
+        if batch.len() < 4 {
+            return Err(Error::Corruption {
+                msg: "WAL batch is missing its encoding marker".into(),
+                epoch_id,
+                offset: self.offset,
+                data: batch.to_vec(),
+            });
+        }
+        let marker = (&batch[..4]).get_u32_le();
+        if marker == SEGMENTED_BATCH_ENCODING {
+            if self.version == Some(Version::V2) {
+                return Err(Error::Corruption {
+                    msg: format!("unknown WAL batch encoding {marker}"),
+                    epoch_id,
+                    offset: self.offset,
+                    data: batch.to_vec(),
+                });
+            }
+            return self
+                .wal_encryption
+                .as_ref()
+                .ok_or_else(|| Error::Other("WAL encryption context is missing".into()))?
+                .decode_batch(batch);
+        }
+        if marker > 1 {
+            return Err(Error::Corruption {
+                msg: format!("unknown WAL batch encoding {marker}"),
+                epoch_id,
+                offset: self.offset,
+                data: batch.to_vec(),
+            });
+        }
         let (mut compression_type, batch_data) = batch.split_at(4);
         let compression = compression_type.get_u32_le() > 0;
         if compression {

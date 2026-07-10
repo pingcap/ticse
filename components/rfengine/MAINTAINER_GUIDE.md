@@ -247,7 +247,7 @@ WAL file
   |   payload_len (u32)           |
   +-------------------------------+
   | BatchPayload                  |
-  |   compression_flag (u32)      |
+  |   encoding (u32)              |
   |   [orig_len (u32), if compressed] |
   |   [compressed bytes, if compressed] |
   |   [raw bytes, if not]         |
@@ -259,7 +259,12 @@ WAL file
 ```
 
 - The checksum covers the payload only, not the header.
-- Compression flag is `0` (no compression) or `1` (lz4).
+- V2 and legacy V3 payload encodings are `0` (no compression) or `1` (lz4).
+- V3 encoding `2` contains a metadata block plus independently compressed and
+  encrypted raft-log segments. Each segment contains all entries in the write
+  batch that use the same encryption key, including entries from different
+  peers. The segment header records the keyspace, encryption header, IV, and,
+  for legacy encryption, the master-key-wrapped data key.
 - EOF header is used to detect the last valid batch during recovery.
 
 ### WAL compression
@@ -268,6 +273,18 @@ WAL file
 - Compression is enabled if batch size >= `batch_compression_threshold`.
 - LZ4 is used because it balances CPU and compression ratio.
 - The uncompressed length is stored before the compressed bytes.
+- When raft entries are encrypted, rfengine transiently decrypts them, groups
+  entries by data key, compresses each group, and encrypts the compressed
+  segment with that key. WAL replay restores the original per-entry encrypted
+  representation before loading it into memory or compacting it to rlog.
+- Segments are used only when their aggregate plaintext reaches the threshold
+  and the complete segmented payload is smaller than the legacy raw payload.
+  Otherwise the batch keeps the legacy encoding.
+- Existing V2 WAL files remain V2 until the next rotation. Once encrypted peer
+  state exists and `enable_encrypted_wal_compression` is enabled, newly rotated
+  files use V3; unencrypted stores remain on V2. Readers accept both versions.
+- The feature is opt-in for rollback safety. Enable it only after every binary
+  that may open the WAL, including restore tools, understands V3.
 
 Rationale:
 - Large raft entries (e.g., snapshots) benefit significantly from compression.

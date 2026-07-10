@@ -1073,6 +1073,7 @@ impl BackupCluster {
                 None
             };
             let restore_conf_cp = restore_conf.clone();
+            let master_key = cluster.master_key.clone();
             let object_cache = object_cache.clone();
             let rfengine_cache = rfengine_cache.clone();
             std::thread::spawn(move || {
@@ -1091,6 +1092,7 @@ impl BackupCluster {
                     rfengine_cache,
                     truncate_ts,
                     offline_packing,
+                    master_key,
                 );
                 if let Err(err) = &res {
                     warn!(
@@ -1286,6 +1288,7 @@ impl BackupCluster {
         restore_conf: &RestoreConfig,
         object_cache: Option<ObjectCache>,
         offline_packing: bool,
+        master_key: MasterKey,
     ) -> Result<RfEngine> {
         let object_cache_no_hook: Option<ObjectCacheWithHook> = object_cache.map(Into::into);
         let rlog_files = if let Some((date, store_meta)) = &archive_store_meta {
@@ -1310,7 +1313,12 @@ impl BackupCluster {
         )
         .map_err(|x| Error::RfEngine(x))?;
 
-        let rf_engine = TikvServer::init_raft_engine(conf, None)?;
+        let rf_engine = TikvServer::init_raft_engine_with_encryption(
+            conf,
+            None,
+            master_key,
+            Arc::new(EncryptionKeyManager::new()),
+        )?;
 
         // When archiving or offline packing, the dfs should have complete wal chunks.
         let complete_wal_chunks = archiving || offline_packing;
@@ -1362,6 +1370,7 @@ impl BackupCluster {
         rfengine_cache: Option<RfEngineCache>,
         truncate_ts: u64,
         offline_packing: bool,
+        master_key: MasterKey,
     ) -> Result<RfEngine> {
         if let (Some(cache), None) = (&rfengine_cache, &archive_store_meta) {
             let raft_db_path = Path::new(&conf.raft_store.raftdb_path);
@@ -1393,6 +1402,7 @@ impl BackupCluster {
             restore_conf,
             object_cache,
             offline_packing,
+            master_key,
         )
     }
 

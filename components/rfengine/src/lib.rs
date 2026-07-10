@@ -27,6 +27,7 @@ pub mod load;
 mod log_batch;
 pub mod manifest;
 mod metrics;
+mod wal_encryption;
 #[cfg(feature = "testexport")]
 pub use metrics::{
     RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER, RFENGINE_DFS_WORKER_HEALTHY_GAUGE,

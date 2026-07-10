@@ -1636,6 +1636,18 @@ impl EncryptionKeyManager {
         }
     }
 
+    /// Returns the data key identified by a persisted encryption header.
+    ///
+    /// Storage engines use this when a file segment can contain data written
+    /// by an older rotated key rather than the keyspace's current key.
+    pub fn data_key_by_header(
+        &self,
+        keyspace_id: u32,
+        encryption_header: u32,
+    ) -> Result<EncryptionKey> {
+        self.get_data_key_by_header(keyspace_id, encryption_header)
+    }
+
     fn start_cmek_health_check_task(&self, mut shutdown_rx: watch::Receiver<bool>) {
         let runtime = self.runtime.clone();
         let active_keyspace_counts = self.keyspace_active_shard_counts.clone();

@@ -382,8 +382,11 @@ cloud_server opens and configures both rfengine and kvengine.
 This is where cloud-specific storage behavior is bound in.
 
 ### rfengine
-rfengine is opened by `init_raft_engine`.
-It is given the raftdb path, data dir, and optional DFS handle.
+rfengine is opened by `init_raft_engine_with_encryption` in the server path.
+It is given the raftdb path, data dir, optional DFS handle, resolved master key,
+and a key manager so encrypted WAL batches can be compressed before encryption.
+`init_raft_engine` remains available to callers that only need the legacy WAL
+format.
 
 Why DFS matters for rfengine.
 - rfengine can place or access raft WAL chunks on DFS.

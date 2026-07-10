@@ -25,6 +25,7 @@ use api_version::ApiV2;
 use arc_swap::ArcSwap;
 use bytes::{Buf, Bytes};
 use chrono::Utc;
+use cloud_encryption::{EncryptionKeyManager, MasterKey};
 use file_system::{IoRateLimitMode, IoRateLimiter, open_direct_file};
 use futures::{Future, FutureExt};
 use kvengine::dfs::Dfs;
@@ -50,6 +51,7 @@ use crate::{
     metrics::*,
     peers::RaftPeers,
     service_worker::{ServiceTask, ServiceWorker, WalProgress},
+    wal_encryption::WalEncryption,
     write_batch::{PeerBatch, WriteBatch},
     *,
 };
@@ -86,6 +88,22 @@ impl RfEngine {
     pub fn wal_dir(&self) -> Option<&Path> {
         Some(self.core.wal_dir())
     }
+
+    /// Creates a WAL iterator that can decode the formats supported by this
+    /// engine, including encrypted V3 segments.
+    pub fn wal_iterator_from_reader<R: std::io::Read>(
+        &self,
+        reader: R,
+        epoch_id: u32,
+        offset: u64,
+    ) -> WalIterator<R> {
+        WalIterator::new_from_reader_with_encryption(
+            reader,
+            epoch_id,
+            offset,
+            self.wal_encryption.clone(),
+        )
+    }
 }
 
 impl RfEngine {
@@ -97,7 +115,24 @@ impl RfEngine {
         data_dir: Option<&Path>, // for check panic mark file exists
         dfs: Option<Arc<dyn Dfs>>,
     ) -> Result<Self> {
-        let core = RfEngineCore::open(dir, cfg, data_dir, dfs)?;
+        let core = RfEngineCore::open(dir, cfg, data_dir, dfs, None)?;
+        Ok(Self {
+            core: Arc::new(core),
+        })
+    }
+
+    /// Opens rfengine with the keys required to compress encrypted WAL entries
+    /// before encrypting them as a batch segment.
+    pub fn open_with_encryption(
+        dir: &Path,
+        cfg: &Config,
+        data_dir: Option<&Path>,
+        dfs: Option<Arc<dyn Dfs>>,
+        master_key: MasterKey,
+        key_manager: Arc<EncryptionKeyManager>,
+    ) -> Result<Self> {
+        let wal_encryption = Arc::new(WalEncryption::new(master_key, key_manager));
+        let core = RfEngineCore::open(dir, cfg, data_dir, dfs, Some(wal_encryption))?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -160,6 +195,8 @@ pub struct RfEngineCore {
     pub(crate) last_rotate_time: Arc<AtomicI64>,
     pub(crate) force_rotation_interval: Option<Duration>,
 
+    pub(crate) wal_encryption: Option<Arc<WalEncryption>>,
+
     _lock: fslock::LockFile, // hold lock to avoid release
 
     #[cfg(any(test, feature = "testexport"))]
@@ -179,6 +216,7 @@ impl RfEngineCore {
         cfg: &Config,
         data_dir: Option<&Path>,
         dfs: Option<Arc<dyn Dfs>>,
+        wal_encryption: Option<Arc<WalEncryption>>,
     ) -> Result<Self> {
         if !cfg!(feature = "testexport")
             && (cfg.rlog_file_size.0 < MIN_RLOG_FILE_SIZE || cfg.rlog_file_size.0 > u32::MAX as u64)
@@ -234,6 +272,11 @@ impl RfEngineCore {
 
         let engine_id = Arc::new(AtomicU64::new(0));
         let manifest = Manifest::open(dir, engine_id.clone())?;
+        if let Some(wal_encryption) = &wal_encryption {
+            for (&peer_id, peer_meta) in &manifest.peers {
+                wal_encryption.register_peer_meta(peer_id, peer_meta);
+            }
+        }
         let (service_tx, service_rx) = tikv_util::mpsc::unbounded();
         let compacted_epoch = Arc::new(AtomicU32::new(manifest.epoch_id));
         let wal_dir = wal_sync_dir.as_deref().unwrap_or(dir);
@@ -242,16 +285,23 @@ impl RfEngineCore {
         } else {
             WriterType::Sync
         };
-        let writer = WalWriter::new(wal_dir, cfg, compacted_epoch.clone(), writer_type);
+        let writer = WalWriter::new_with_encryption(
+            wal_dir,
+            cfg,
+            compacted_epoch.clone(),
+            writer_type,
+            wal_encryption.clone(),
+        );
         let writer_ext = if cfg.wal_secondary_dir.is_empty() {
             WalWriterExt::SingleWriter(writer)
         } else {
             let wal_secondary_dir = PathBuf::from(&cfg.wal_secondary_dir);
-            let secondary_writer = WalWriter::new(
+            let secondary_writer = WalWriter::new_with_encryption(
                 &wal_secondary_dir,
                 cfg,
                 compacted_epoch.clone(),
                 writer_type,
+                wal_encryption.clone(),
             );
             WalWriterExt::DoubleWriter(DoubleWriter::new(
                 writer,
@@ -282,6 +332,7 @@ impl RfEngineCore {
             dfs_statistics: Arc::default(),
             last_rotate_time: Arc::new(AtomicI64::new(now_unix_millis())),
             force_rotation_interval: cfg.force_rotate_interval.map(|v| v.0),
+            wal_encryption: wal_encryption.clone(),
             _lock: lock,
             #[cfg(any(test, feature = "testexport"))]
             compact_force_stop: compact_force_stop.clone(),
@@ -294,8 +345,13 @@ impl RfEngineCore {
             let async_wal_writer = if let Some((async_epoch_id, async_offset)) = async_epoch_offset
             {
                 debug_assert!(en.is_async_wal_enabled());
-                let mut async_wal_writer =
-                    WalWriter::new(dir, cfg, compacted_epoch.clone(), WriterType::Async);
+                let mut async_wal_writer = WalWriter::new_with_encryption(
+                    dir,
+                    cfg,
+                    compacted_epoch.clone(),
+                    WriterType::Async,
+                    wal_encryption.clone(),
+                );
                 async_wal_writer.open_file(async_epoch_id, async_offset)?;
                 Some(async_wal_writer)
             } else {
@@ -356,6 +412,7 @@ impl RfEngineCore {
                 #[cfg(any(test, feature = "testexport"))]
                 compact_force_stop,
                 peer_rlog_files,
+                wal_encryption,
             );
             if let Some(dfs_statistic) = service_worker.dfs_statistic() {
                 en.dfs_statistics = dfs_statistic
@@ -669,7 +726,7 @@ impl RfEngineCore {
         target_dir: &Path,
         cfg: &Config,
     ) -> Result<RfEngine> {
-        let mut new_engine = Self::open(target_dir, cfg, None, None)?;
+        let mut new_engine = Self::open(target_dir, cfg, None, None, self.wal_encryption.clone())?;
         new_engine.peers = self.peers.clone_keyspace(keyspace_id);
         Ok(RfEngine {
             core: Arc::new(new_engine),

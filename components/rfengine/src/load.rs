@@ -98,7 +98,12 @@ impl RfEngineCore {
         let mut async_batch_cnt = 0;
         let mut async_offset = 0;
         if self.is_async_wal_enabled() && load_async {
-            let mut async_it = WalIterator::new(&self.dir, epoch_id, self.epoch_rotate_len)?;
+            let mut async_it = WalIterator::new_with_encryption(
+                &self.dir,
+                epoch_id,
+                self.epoch_rotate_len,
+                self.wal_encryption.clone(),
+            )?;
             let async_res = async_it.iterate_batch(|_, _| {
                 async_batch_cnt += 1;
             });
@@ -119,7 +124,12 @@ impl RfEngineCore {
             }
         }
         let mut sync_batch_idx = 0;
-        let mut it = WalIterator::new(self.wal_dir(), epoch_id, self.epoch_rotate_len)?;
+        let mut it = WalIterator::new_with_encryption(
+            self.wal_dir(),
+            epoch_id,
+            self.epoch_rotate_len,
+            self.wal_encryption.clone(),
+        )?;
         it.iterate_batch_with_corruption_truncation(
             self.wal_dir(),
             self.epoch_rotate_len,
@@ -171,7 +181,12 @@ impl RfEngineCore {
         end_offset: u64, // u64::MAX means replay all the chunk
         full_restore: bool,
     ) -> Result<()> {
-        let mut it = WalIterator::new_from_reader(reader, epoch_id, 0);
+        let mut it = WalIterator::new_from_reader_with_encryption(
+            reader,
+            epoch_id,
+            0,
+            self.wal_encryption.clone(),
+        );
         it.iterate_batch(|data, offset| {
             // `offset` is the data read position after `data` be read.
             if offset > end_offset {

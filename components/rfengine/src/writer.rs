@@ -27,7 +27,9 @@ use tikv_util::{
     warn,
 };
 
-use crate::{config::Config, load::wal_exists, write_batch::PeerBatch, *};
+use crate::{
+    config::Config, load::wal_exists, wal_encryption::WalEncryption, write_batch::PeerBatch, *,
+};
 
 pub(crate) const EPOCH_SNAPSHOT_LEN: u32 = 8;
 
@@ -176,12 +178,14 @@ const WAL_MAGIC_NUMBER: u64 = 0xf126b8135c90588e;
 #[repr(u64)]
 pub(crate) enum Version {
     V2 = 2,
+    V3 = 3,
 }
 
 impl Version {
     fn from(version: u64) -> Result<Version> {
         match version {
             2 => Ok(Version::V2),
+            3 => Ok(Version::V3),
             _ => Err(Error::Corruption {
                 msg: format!("WAL version mismatch: version {:x}", version),
                 epoch_id: 0,
@@ -302,16 +306,37 @@ pub(crate) struct WalWriter {
     pub(crate) write_throttle_duration: Duration,
     pub(crate) epoch_rotate_len: usize,
     pub(crate) max_batch_size: usize,
+    enable_encrypted_wal_compression: bool,
+    wal_encryption: Option<Arc<WalEncryption>>,
 }
 
 impl WalWriter {
+    #[allow(dead_code)]
     pub(crate) fn new(
         dir: &Path,
         cfg: &Config,
         compacted_epoch: Arc<AtomicU32>,
         writer_type: WriterType,
     ) -> Self {
-        let version = Version::V2;
+        Self::new_with_encryption(dir, cfg, compacted_epoch, writer_type, None)
+    }
+
+    pub(crate) fn new_with_encryption(
+        dir: &Path,
+        cfg: &Config,
+        compacted_epoch: Arc<AtomicU32>,
+        writer_type: WriterType,
+        wal_encryption: Option<Arc<WalEncryption>>,
+    ) -> Self {
+        let version = if cfg.enable_encrypted_wal_compression
+            && wal_encryption
+                .as_ref()
+                .is_some_and(|wal_encryption| wal_encryption.is_enabled())
+        {
+            Version::V3
+        } else {
+            Version::V2
+        };
         let mut buf = DmaBuffer::new(INITIAL_BUF_SIZE);
         buf.ensure_space(BATCH_HEADER_SIZE);
         // Safety: ensured enough space and `flush` will init the header.
@@ -338,6 +363,8 @@ impl WalWriter {
             write_throttle_duration,
             epoch_rotate_len,
             max_batch_size,
+            enable_encrypted_wal_compression: cfg.enable_encrypted_wal_compression,
+            wal_encryption,
         }
     }
 
@@ -380,7 +407,7 @@ impl WalWriter {
             self.write_header()?;
         } else {
             match check_wal_header(self.dir.as_path(), epoch_id, self.epoch_rotate_len) {
-                Ok(_) => {}
+                Ok(header) => self.version = header.version,
                 Err(Error::Eof) => {
                     self.file_off = 0;
                     self.write_header()?;
@@ -407,8 +434,12 @@ impl WalWriter {
         }
     }
 
-    pub(crate) fn flush(&mut self, request_rotate: bool) -> Result<(u32, u64, bool)> {
-        self.compress_batch();
+    pub(crate) fn flush(
+        &mut self,
+        wb: &[PeerBatch],
+        request_rotate: bool,
+    ) -> Result<(u32, u64, bool)> {
+        self.encode_batch(wb)?;
         let batch = self.buf.as_mut();
         let (mut batch_header, batch_payload) = batch.split_at_mut(BATCH_HEADER_SIZE);
         let checksum = crc32c::crc32c(batch_payload);
@@ -477,6 +508,11 @@ impl WalWriter {
         for peer_batch in wb {
             self.append_region_data(peer_batch);
         }
+        if self.version == Version::V2 {
+            if let Some(wal_encryption) = &self.wal_encryption {
+                wal_encryption.observe_batch(wb);
+            }
+        }
         if self.batch_buf.len() > self.max_batch_size {
             // The batch is unexpectedly too large, we reject the write, find the culprit
             // region and later panic can blacklist it.
@@ -488,7 +524,7 @@ impl WalWriter {
             );
             return Err(Error::MaxBatchSizeExceeded);
         }
-        self.flush(request_rotate)
+        self.flush(wb, request_rotate)
     }
 
     fn find_largest_region(&self, wb: &[PeerBatch]) -> u64 {
@@ -501,12 +537,11 @@ impl WalWriter {
     fn compress_batch(&mut self) {
         unsafe {
             let compression = self.batch_buf.len() >= self.compression_threshold;
-            let compression_type = u32::from(compression);
-            self.buf.ensure_space(4);
-            self.buf.chunk_mut().put_u32_le(compression_type);
-            self.buf.advance_mut(4);
+            let payload_start = self.buf.len();
             if compression {
-                self.buf.ensure_space(4);
+                self.buf.ensure_space(8);
+                self.buf.chunk_mut().put_u32_le(1);
+                self.buf.advance_mut(4);
                 self.buf.chunk_mut().put_u32_le(self.batch_buf.len() as u32);
                 self.buf.advance_mut(4);
                 let compress_bound = lz4::liblz4::LZ4_compressBound(self.batch_buf.len() as i32);
@@ -520,13 +555,42 @@ impl WalWriter {
                     compress_bound,
                 ) as usize;
                 self.buf.advance_mut(size);
-            } else {
+                if self.buf.len() - payload_start < self.batch_buf.len() + 4 {
+                    self.batch_buf.truncate(0);
+                    return;
+                }
+                self.buf.truncate(payload_start);
+            }
+            {
+                self.buf.ensure_space(4 + self.batch_buf.len());
+                self.buf.chunk_mut().put_u32_le(0);
+                self.buf.advance_mut(4);
                 self.buf.ensure_space(self.batch_buf.len());
                 self.buf.chunk_mut().put_slice(self.batch_buf.as_ref());
                 self.buf.advance_mut(self.batch_buf.len());
             }
             self.batch_buf.truncate(0);
         }
+    }
+
+    fn encode_batch(&mut self, wb: &[PeerBatch]) -> Result<()> {
+        if self.version == Version::V3 && self.enable_encrypted_wal_compression {
+            if let Some(wal_encryption) = &self.wal_encryption {
+                if let Some(encoded) =
+                    wal_encryption.encode_batch(wb, self.compression_threshold)?
+                {
+                    self.buf.ensure_space(encoded.len());
+                    unsafe {
+                        self.buf.chunk_mut().put_slice(&encoded);
+                        self.buf.advance_mut(encoded.len());
+                    }
+                    self.batch_buf.truncate(0);
+                    return Ok(());
+                }
+            }
+        }
+        self.compress_batch();
+        Ok(())
     }
 
     fn should_rotate(&self, ignore_size: bool) -> bool {
@@ -560,6 +624,16 @@ impl WalWriter {
 
     pub(crate) fn rotate(&mut self) -> Result<()> {
         let timer = Instant::now_coarse();
+        self.version = if self.enable_encrypted_wal_compression
+            && self
+                .wal_encryption
+                .as_ref()
+                .is_some_and(|wal_encryption| wal_encryption.is_enabled())
+        {
+            Version::V3
+        } else {
+            Version::V2
+        };
         self.open_file(self.epoch_id + 1, 0)?;
         ENGINE_ROTATE_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         Ok(())
@@ -637,6 +711,7 @@ fn load_epoch_offset(
     wal_dir: &Path,
     manifest_epoch: u32,
     epoch_rotate_len: usize,
+    wal_encryption: Option<Arc<WalEncryption>>,
 ) -> Result<(u32, u64)> {
     let mut epoch_id = manifest_epoch + 1;
     if !wal_exists(wal_dir, epoch_id, epoch_rotate_len) {
@@ -646,7 +721,8 @@ fn load_epoch_offset(
     while wal_exists(wal_dir, epoch_id + 1, epoch_rotate_len) {
         epoch_id += 1;
     }
-    let mut iter = WalIterator::new(wal_dir, epoch_id, epoch_rotate_len)?;
+    let mut iter =
+        WalIterator::new_with_encryption(wal_dir, epoch_id, epoch_rotate_len, wal_encryption)?;
     iter.iterate_batch_with_corruption_truncation(wal_dir, epoch_rotate_len, |_, _| {})?;
     Ok((epoch_id, iter.offset))
 }
@@ -672,6 +748,7 @@ impl DoubleWriter {
             &secondary_writer.dir,
             manifest_epoch,
             primary_writer.epoch_rotate_len,
+            primary_writer.wal_encryption.clone(),
         )?;
         let total_size = Arc::new(AtomicUsize::new(0));
         let (primary_sender, primary_handle) =
@@ -693,11 +770,20 @@ impl DoubleWriter {
         secondary_dir: &PathBuf,
         manifest_epoch: u32,
         epoch_rotate_len: usize,
+        wal_encryption: Option<Arc<WalEncryption>>,
     ) -> Result<()> {
-        let (primary_epoch_id, primary_file_off) =
-            load_epoch_offset(primary_dir.as_path(), manifest_epoch, epoch_rotate_len)?;
-        let (secondary_epoch_id, secondary_file_off) =
-            load_epoch_offset(secondary_dir.as_path(), manifest_epoch, epoch_rotate_len)?;
+        let (primary_epoch_id, primary_file_off) = load_epoch_offset(
+            primary_dir.as_path(),
+            manifest_epoch,
+            epoch_rotate_len,
+            wal_encryption.clone(),
+        )?;
+        let (secondary_epoch_id, secondary_file_off) = load_epoch_offset(
+            secondary_dir.as_path(),
+            manifest_epoch,
+            epoch_rotate_len,
+            wal_encryption,
+        )?;
         let mut faster_dir = primary_dir;
         let mut faster_epoch = primary_epoch_id;
         let mut faster_file_off = primary_file_off;

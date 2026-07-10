@@ -64,8 +64,7 @@ use raftstore::coprocessor::{
     RegionInfoAccessor,
 };
 use rfengine::{
-    RaftLogOp, RfEngine, TRUNCATE_ALL_INDEX, WriteBatch, iterator::WalIterator, raft_state_key,
-    region_state_key,
+    RaftLogOp, RfEngine, TRUNCATE_ALL_INDEX, WriteBatch, raft_state_key, region_state_key,
 };
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::{
@@ -571,11 +570,13 @@ impl MergedEngine {
 
         let mut merged_cfg = rfengine::RfEngineConfig::default();
         merged_cfg.disable_rlog_offloading();
-        let raft = box_try!(RfEngine::open(
+        let raft = box_try!(RfEngine::open_with_encryption(
             merged_dir.as_path(),
             &merged_cfg,
             None,
-            None
+            None,
+            ctx.master_key.clone(),
+            ctx.encryption_key_manager.clone(),
         ));
         let merged_store_id = ctx.config.merged_store_id;
         if let Some(store_ident) = rfengine::load_store_ident(&raft) {
@@ -1500,7 +1501,14 @@ impl MergedEngine {
         let data_dir = Path::new(&store_config.storage.data_dir);
         let mut rfengine_cfg = store_config.rfengine.clone();
         rfengine_cfg.disable_rlog_offloading();
-        let rf_engine = RfEngine::open(raft_db_path, &rfengine_cfg, Some(data_dir), None)?;
+        let rf_engine = RfEngine::open_with_encryption(
+            raft_db_path,
+            &rfengine_cfg,
+            Some(data_dir),
+            None,
+            ctx.master_key.clone(),
+            ctx.encryption_key_manager.clone(),
+        )?;
         let cache_dir = store_path.join("cache");
         box_try!(fs::create_dir_all(&cache_dir));
         let ctx = ReplayWalLogsContext {
@@ -1678,7 +1686,9 @@ impl MergedEngine {
         } else {
             return Err(Error::StoreProgressNotFound(store_id));
         };
-        let mut wal_iterator = WalIterator::new_from_reader(reader, epoch_id, start_off);
+        let mut wal_iterator = self
+            .raft
+            .wal_iterator_from_reader(reader, epoch_id, start_off);
         // Collect all write batches first, to avoid partial update if any error occurs.
         // RegionProgress::upsert_entry is NOT reentrant.
         let mut origin_batches = Vec::new();

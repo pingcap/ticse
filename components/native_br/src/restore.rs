@@ -8,6 +8,7 @@ use std::{
 };
 
 use api_version::ApiV2;
+use cloud_encryption::{EncryptionKeyManager, MasterKey};
 use cloud_server::TikvServer;
 use etcd_client::{Compare, CompareOp, Txn, TxnOp};
 use kvengine::dfs::{DFSConfig, Dfs, new_dfs_from_config};
@@ -72,6 +73,10 @@ pub fn restore_tikv(
     dfs_conf.read_only = true; // Set read only for safety.
     let dfs = new_dfs_from_config(dfs_conf);
     let cluster_backup = get_cluster_backup_meta(dfs.as_ref(), name);
+    let master_key = dfs
+        .get_runtime()
+        .block_on(config.security.new_master_key())
+        .unwrap();
     let dfs_clone = dfs.clone();
     // Get the alloc_id in the cluster latest backup meta.
     let latest_cluster_backup = dfs_clone
@@ -116,6 +121,7 @@ pub fn restore_tikv(
             &tikv_conf,
             dfs,
             config.lower_memory,
+            master_key,
         )
         .unwrap();
 
@@ -245,6 +251,7 @@ fn setup_raft_engine(
     conf: &TikvConfig,
     dfs: Arc<dyn Dfs>,
     lower_memory: bool,
+    master_key: MasterKey,
 ) -> Result<()> {
     let rlog_files = collect_snapshot_meta_rlog_files(
         dfs.clone(),
@@ -265,7 +272,12 @@ fn setup_raft_engine(
     .map_err(|x| Error::RfEngine(x))?;
     let snap_epoch = rlog_files.snap_epoch;
 
-    let rf_engine = TikvServer::init_raft_engine(conf, None)?;
+    let rf_engine = TikvServer::init_raft_engine_with_encryption(
+        conf,
+        None,
+        master_key,
+        Arc::new(EncryptionKeyManager::new()),
+    )?;
     rf_engine.set_engine_id(store_id);
     let cache_dir = if lower_memory {
         let dir = Path::new(&conf.storage.data_dir).join("cache");

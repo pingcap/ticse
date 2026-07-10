@@ -22,6 +22,11 @@ pub struct Config {
     ///
     /// Default: "8KB"
     pub batch_compression_threshold: ReadableSize,
+    /// Compress encrypted Raft entries together before encrypting WAL segments.
+    /// Keep this disabled until every binary that may open the WAL supports V3.
+    ///
+    /// Default: false
+    pub enable_encrypted_wal_compression: bool,
     /// Target file size for rotating log files.
     ///
     /// Default: "512MB"
@@ -190,6 +195,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             batch_compression_threshold: ReadableSize::kb(8),
+            enable_encrypted_wal_compression: false,
             target_file_size: ReadableSize::mb(512),
             worker_rate_limit: ReadableSize::mb(125),
             wal_sync_dir: "".to_owned(),

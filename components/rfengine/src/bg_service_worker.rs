@@ -62,6 +62,7 @@ use crate::{
     compact::SubCompactionPool,
     manifest::{Manifest, PeerFile},
     metrics::{RFENGINE_BACKUP_COUNTER, RFENGINE_BACKUP_DURATION_HISTOGRAM},
+    wal_encryption::WalEncryption,
     write_batch::PeerBatch,
     *,
 };
@@ -285,6 +286,7 @@ pub(crate) struct CompactWorker {
     peer_rlog_files: Option<Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>>,
     sub_compaction_pool: SubCompactionPool,
     compaction_batch_size: usize,
+    wal_encryption: Option<Arc<WalEncryption>>,
 
     // cache write batches used for compaction, each write belongs to exact 1 epoch.
     cached_write_batches: VecDeque<CachedWriteBatch>,
@@ -316,6 +318,7 @@ impl CompactWorker {
         rate_limiter: Option<Arc<IoRateLimiter>>,
         #[cfg(any(test, feature = "testexport"))] force_stop: Arc<AtomicBool>,
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
+        wal_encryption: Option<Arc<WalEncryption>>,
     ) -> Self {
         let epoch_rotate_len = cfg.epoch_rotate_len;
         let delay_compaction_epoches = cfg.delay_compaction_epoches as u32;
@@ -352,6 +355,7 @@ impl CompactWorker {
             peer_rlog_files: cfg.rlog_offloading_enabled().then_some(peer_rlog_files),
             sub_compaction_pool: SubCompactionPool::new(cfg.compaction_concurrency),
             compaction_batch_size: cfg.compaction_batch_size,
+            wal_encryption,
             cached_write_batches: VecDeque::new(),
             current_batch: CachedWriteBatch::default(),
         }
@@ -569,7 +573,12 @@ impl CompactWorker {
 
     fn load_wal(&self, epoch_id: u32) -> Result<WriteBatch> {
         let mut batch = WriteBatch::default();
-        let mut it = WalIterator::new(&self.dir, epoch_id, self.epoch_rotate_len)?;
+        let mut it = WalIterator::new_with_encryption(
+            &self.dir,
+            epoch_id,
+            self.epoch_rotate_len,
+            self.wal_encryption.clone(),
+        )?;
         it.iterate_batch(|data, _| {
             iterate_peer_batch(data, |region_batch| {
                 batch.merge_peer(region_batch);
@@ -1370,6 +1379,7 @@ mod tests {
             None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(ArcSwap::default()),
+            None,
         );
         worker.rlog_cache = Arc::new(RwLock::from(if with_cache {
             RlogCache::new(RANDOM_STR_MAX_LEN * 80, RANDOM_STR_MAX_LEN / 2)
@@ -1504,6 +1514,7 @@ mod tests {
             None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(ArcSwap::default()),
+            None,
         );
 
         let peer_id = 7;
@@ -1578,6 +1589,7 @@ mod tests {
             None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(ArcSwap::default()),
+            None,
         );
 
         let peer_id = 7;
@@ -1677,6 +1689,7 @@ mod tests {
             None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(ArcSwap::default()),
+            None,
         );
         worker.rlog_cache = Arc::new(RwLock::from(if with_cache {
             RlogCache::new(RANDOM_STR_MAX_LEN * 100 * 5, RANDOM_STR_MAX_LEN * 100 / 2)
@@ -1876,6 +1889,7 @@ mod tests {
             None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(ArcSwap::default()),
+            None,
         );
 
         let mut peer_batch = PeerBatch::new(1, 1000, 1);
@@ -1944,6 +1958,7 @@ mod tests {
             None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(ArcSwap::default()),
+            None,
         );
         let peer_id = 1001;
         let (raft_log_file, _) = generate_rlog_files(

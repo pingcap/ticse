@@ -351,6 +351,8 @@ Important invariants:
 - After `BackupCluster` is built, the cached key is reused for WAL scanning
   and kvengine setup. Do not issue a second KMS decrypt from later helper
   paths.
+- Restored rfengine instances also receive that cached master key and an
+  encryption key manager so both V2 and segmented V3 WAL chunks can be replayed.
 
 ### Shard selection and leader choice
 
