@@ -1785,11 +1785,18 @@ fn parse_fulltext_indexes(
     if let Some(idx_infos) = idx_infos {
         for idx_info in idx_infos {
             if let Some(fts_info) = &idx_info.full_text_index {
-                let column_offset = idx_info.idx_cols[0].offset as usize;
-                let col_id = ti_cols[column_offset].id; // TODO (wenxuan): Support multi-column
+                if idx_info.idx_cols.is_empty() {
+                    continue;
+                }
+                let col_ids: Vec<i64> = idx_info
+                    .idx_cols
+                    .iter()
+                    .map(|idx_col| ti_cols[idx_col.offset as usize].id)
+                    .collect();
                 idxes.push(kvenginepb::fts::FullTextIndexDef {
                     index_id: idx_info.id,
-                    col_id,
+                    col_id: col_ids[0],
+                    col_ids,
                     parser_type: fts_info.parser_type.clone(),
                     ..Default::default()
                 });

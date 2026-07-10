@@ -8463,6 +8463,7 @@ version = "0.0.1"
 dependencies = [
  "api_version",
  "arc-swap 1.7.1",
+ "async-trait",
  "byteorder",
  "bytes",
  "chrono",
@@ -11156,6 +11157,7 @@ version = "8.5.4"
 dependencies = [
  "anyhow",
  "api_version",
+ "async-channel",
  "async-stream 0.2.0",
  "async-trait",
  "backtrace",
