@@ -41,7 +41,6 @@ use kvproto::{
     metapb,
 };
 use online_config::ConfigManager;
-use overload_protector::{CopTaskStats, OverloadProtector};
 use protobuf::{CodedInputStream, Message};
 use raftstore::{RegionInfoAccessor, coprocessor::RegionInfoProvider};
 use resource_control::{
@@ -518,8 +517,6 @@ pub struct Endpoint<E: Engine> {
 
     remote_pool: Option<Arc<tokio::runtime::Runtime>>,
 
-    pub overload_protector: Option<OverloadProtector>,
-
     security_mgr: Arc<SecurityManager>,
 
     pub resource_publisher: Option<Arc<dyn ResourcePublisher>>,
@@ -773,7 +770,6 @@ impl<E: Engine> Endpoint<E> {
         concurrency_manager: ConcurrencyManager,
         region_info_accessor: Option<RegionInfoAccessor>,
         resource_tag_factory: ResourceTagFactory,
-        overload_protector: Option<OverloadProtector>,
         security_mgr: Arc<SecurityManager>,
     ) -> Self {
         let memory_quota = Arc::new(MemoryQuota::new(cfg.end_point_memory_quota.0 as _));
@@ -798,7 +794,6 @@ impl<E: Engine> Endpoint<E> {
             _phantom: Default::default(),
             remote_ctx: None,
             remote_pool: None,
-            overload_protector,
             security_mgr,
             resource_publisher: None,
             resource_controller: None,
@@ -1801,21 +1796,6 @@ impl<E: Engine> Endpoint<E> {
         mut req: coppb::Request,
         peer: Option<String>,
     ) -> impl Future<Output = MemoryTraceGuard<coppb::Response>> {
-        let overload_protector = self.overload_protector.clone();
-        let start_ts = req.start_ts;
-        if let Some(protector) = &overload_protector {
-            if let Some(stats) = protector.is_overloaded(req.start_ts) {
-                let store_id = req.get_context().get_peer().get_store_id();
-                return async move {
-                    make_error_response(Error::OverloadProtection(format!(
-                        "{:?} on store {}",
-                        stats, store_id
-                    )))
-                    .into()
-                }
-                .boxed();
-            }
-        }
         {
             let ctx_ref = req.get_context();
             let keyspace_id = ctx_ref.get_keyspace_id();
@@ -1884,10 +1864,6 @@ impl<E: Engine> Endpoint<E> {
                     GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
                         tracker.write_scan_detail(res.mut_exec_details_v2().mut_scan_detail_v2());
                     });
-                    if let Some(protector) = overload_protector {
-                        let stats = make_cop_task_stats(start_ts, &res);
-                        protector.report_cop_task_stats(stats);
-                    }
                     res
                 }
             };
@@ -2700,10 +2676,6 @@ macro_rules! make_error_response_common {
                 errorpb.set_server_is_busy(server_is_busy_err);
                 $resp.set_region_error(errorpb);
             }
-            Error::OverloadProtection(_) => {
-                $tag = "overload_protection";
-                $resp.set_other_error($e.to_string());
-            }
             Error::RemoteNetwork(_) => {
                 $tag = "remote_network";
                 $resp.set_other_error($e.to_string());
@@ -2797,10 +2769,6 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
             errorpb.set_server_is_busy(server_is_busy_err);
             resp.set_region_error(errorpb);
         }
-        Error::OverloadProtection(_) => {
-            tag = "overload_protection";
-            resp.set_other_error(e.to_string());
-        }
         Error::RemoteNetwork(_) => {
             tag = "remote_network";
             resp.set_other_error(e.to_string());
@@ -2838,28 +2806,6 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
     };
     COPR_REQ_ERROR.with_label_values(&[tag]).inc();
     resp
-}
-
-fn make_cop_task_stats(start_ts: u64, resp: &coppb::Response) -> CopTaskStats {
-    let mut stats = CopTaskStats::default();
-    stats.task_id = start_ts;
-    stats.num_reqs = 1;
-    let exec_details = resp.get_exec_details_v2();
-    stats.num_keys = exec_details.get_scan_detail_v2().get_processed_versions();
-    stats.data_size = exec_details
-        .get_scan_detail_v2()
-        .get_processed_versions_size();
-    stats.duration_ms = exec_details.get_time_detail().get_process_wall_time_ms() as u32;
-    for batch_resp in resp.get_batch_responses() {
-        stats.num_reqs += 1;
-        let exec_details = batch_resp.get_exec_details_v2();
-        stats.num_keys += exec_details.get_scan_detail_v2().get_processed_versions();
-        stats.data_size += exec_details
-            .get_scan_detail_v2()
-            .get_processed_versions_size();
-        stats.duration_ms += exec_details.get_time_detail().get_process_wall_time_ms() as u32;
-    }
-    stats
 }
 
 /// ExtraSnapStoreAccessor is used to get the snapshot stores for the
@@ -3116,7 +3062,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -3498,7 +3443,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -3551,7 +3495,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            None,
             Arc::new(SecurityManager::default()),
         );
         copr.recursion_limit = 100;
@@ -3591,7 +3534,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -3616,7 +3558,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -3675,7 +3616,6 @@ mod tests {
             concurrency_manager,
             region_info_accessor,
             ResourceTagFactory::new_for_test(),
-            None,
             Arc::new(SecurityManager::default()),
         )
     }
@@ -5145,7 +5085,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -5171,7 +5110,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -5215,7 +5153,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -5981,7 +5918,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -6032,7 +5968,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -6060,7 +5995,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -6115,7 +6049,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -6145,7 +6078,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -6246,7 +6178,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -6317,7 +6248,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -6669,7 +6599,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -6756,7 +6685,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            None,
             Arc::new(SecurityManager::default()),
         );
         let mut req = coppb::Request::default();
@@ -7711,7 +7639,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -7771,7 +7698,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -7852,7 +7778,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            None,
             Arc::new(SecurityManager::default()),
         );
 
@@ -7915,7 +7840,6 @@ mod tests {
             cm,
             None,
             ResourceTagFactory::new_for_test(),
-            None,
             Arc::new(SecurityManager::default()),
         );
         copr.memory_quota.set_capacity(1);

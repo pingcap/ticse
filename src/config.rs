@@ -32,7 +32,6 @@ use kvproto::kvrpcpb::ApiVersion;
 use lazy_static::lazy_static;
 use memory_profile::MemoryProfileAutoDumpConfig;
 use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, Result as CfgResult};
-use overload_protector::OverloadConfig;
 use pd_client::Config as PdConfig;
 use raftstore::{
     coprocessor::{Config as CopConfig, RegionInfoAccessor},
@@ -2627,6 +2626,27 @@ impl DeprecatedQuotaConfig {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+#[doc(hidden)]
+pub struct DeprecatedOverloadConfig {
+    pub enable: Option<bool>,
+    pub max_keys: Option<u64>,
+    pub max_data_size: Option<ReadableSize>,
+    pub discard_keys: Option<u64>,
+    pub process_interval: Option<ReadableDuration>,
+    pub task_expire: Option<ReadableDuration>,
+}
+
+impl DeprecatedOverloadConfig {
+    fn has_effective_setting(&self) -> bool {
+        // The protector only ever acted when explicitly enabled; threshold
+        // values without `enable = true` never had any effect.
+        self.enable.unwrap_or(false)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -2775,8 +2795,13 @@ pub struct TikvConfig {
     #[online_config(skip)]
     pub dfs: DFSConfig,
 
-    #[online_config(submodule)]
-    pub overload: OverloadConfig,
+    // Deprecated. Kept only so old config files containing [overload] can
+    // still be accepted during upgrade. The overload protector runtime has
+    // been removed.
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
+    #[online_config(skip)]
+    pub overload: Option<DeprecatedOverloadConfig>,
 
     #[online_config(submodule)]
     pub resource_control: ResourceControlConfig,
@@ -2828,7 +2853,7 @@ impl Default for TikvConfig {
             resource_metering: ResourceMeteringConfig::default(),
             backup_stream: BackupStreamConfig::default(),
             dfs: DFSConfig::default(),
-            overload: OverloadConfig::default(),
+            overload: None,
             resource_control: ResourceControlConfig::default(),
             memory_profile_auto_dump: MemoryProfileAutoDumpConfig::default(),
         }
@@ -3243,6 +3268,14 @@ impl TikvConfig {
                 warn!(
                     "deprecated configuration, {} is no longer used and ignored.",
                     "quota",
+                );
+            }
+        }
+        if let Some(overload) = self.overload.take() {
+            if overload.has_effective_setting() {
+                warn!(
+                    "deprecated configuration, {} is no longer used and ignored.",
+                    "overload",
                 );
             }
         }
@@ -3827,7 +3860,6 @@ pub enum Module {
     Cdc,
     ResolvedTs,
     ResourceMetering,
-    Overload,
     ResourceControl,
     BackupStream,
     Kvengine,
@@ -3859,7 +3891,6 @@ impl From<&str> for Module {
             "cdc" => Module::Cdc,
             "resolved_ts" => Module::ResolvedTs,
             "resource_metering" => Module::ResourceMetering,
-            "overload" => Module::Overload,
             "resource_control" => Module::ResourceControl,
             "kvengine" => Module::Kvengine,
             "log" => Module::Log,
@@ -4828,6 +4859,61 @@ mod tests {
         quota.foreground_write_bandwidth = Some(ReadableSize(0));
         quota.enable_auto_tune = Some(true);
         assert!(quota.has_effective_setting());
+    }
+
+    #[test]
+    fn test_deprecated_overload_config_is_accepted_but_not_serialized() {
+        let mut temp_config_file = tempfile::NamedTempFile::new().unwrap();
+        let temp_config_writer = temp_config_file.as_file_mut();
+        temp_config_writer
+            .write_all(
+                br#"
+                    [overload]
+                    enable = true
+                    max-keys = 100000000
+                    max-data-size = "8GB"
+                    discard-keys = 5000
+                    process-interval = "15s"
+                    task-expire = "5m"
+                "#,
+            )
+            .unwrap();
+        temp_config_writer.sync_data().unwrap();
+
+        let mut unrecognized_keys = Vec::new();
+        let mut cfg =
+            TikvConfig::from_file(temp_config_file.path(), Some(&mut unrecognized_keys)).unwrap();
+        cfg.validate().unwrap();
+
+        assert_eq!(unrecognized_keys, Vec::<String>::new());
+        assert_eq!(cfg.overload.as_ref().unwrap().enable, Some(true));
+        assert_eq!(cfg.overload.as_ref().unwrap().max_keys, Some(100_000_000));
+
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        let serialized: toml::Value = toml::from_str(&serialized).unwrap();
+        assert!(serialized.get("overload").is_none());
+
+        cfg.compatible_adjust();
+        assert!(cfg.overload.is_none());
+    }
+
+    #[test]
+    fn test_deprecated_overload_effective_setting_requires_enable() {
+        let mut overload = DeprecatedOverloadConfig {
+            enable: Some(false),
+            max_keys: Some(100_000_000),
+            max_data_size: Some(ReadableSize::gb(8)),
+            discard_keys: Some(5000),
+            process_interval: Some(ReadableDuration::secs(15)),
+            task_expire: Some(ReadableDuration::minutes(5)),
+        };
+        assert!(!overload.has_effective_setting());
+
+        overload.enable = Some(true);
+        assert!(overload.has_effective_setting());
+
+        overload.enable = None;
+        assert!(!overload.has_effective_setting());
     }
 
     #[test]
