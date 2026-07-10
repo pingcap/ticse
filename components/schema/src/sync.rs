@@ -27,7 +27,6 @@ const STRING_DATA_TYPE: u8 = b's';
 const HASH_DATA_TYPE: u8 = b'h';
 
 const MAX_DIFF_VERSION: i64 = 256;
-
 /// The result of a schema synchronization for one keyspace at a specific
 /// snapshot.
 ///
@@ -77,6 +76,7 @@ pub async fn sync_schema(
     keyspace_id: u32,
     cur_version: Option<i64>,
     start_ts: TimeStamp,
+    scan_batch_size: u32,
 ) -> Result<SchemaSyncResult, String> {
     // Get schema version key from meta.
     let schema_version_data = kv_getter
@@ -103,13 +103,27 @@ pub async fn sync_schema(
             debug_assert!(false, "{} {} {}", keyspace_id, cur_version, schema_version);
             warn!("{}: sync_schema: current version > schema meta, need full sync", keyspace_id;
                 "cur_ver" => cur_version, "schema_ver" => schema_version);
-            return sync_all_schemas(kv_getter, kv_scanner, keyspace_id, schema_version, start_ts)
-                .await;
+            return sync_all_schemas(
+                kv_getter,
+                kv_scanner,
+                keyspace_id,
+                schema_version,
+                start_ts,
+                scan_batch_size,
+            )
+            .await;
         } else if cur_version + MAX_DIFF_VERSION < schema_version {
             info!("{}: sync_schema: diff too large, need full sync", keyspace_id;
                 "cur_ver" => cur_version, "schema_ver" => schema_version);
-            return sync_all_schemas(kv_getter, kv_scanner, keyspace_id, schema_version, start_ts)
-                .await;
+            return sync_all_schemas(
+                kv_getter,
+                kv_scanner,
+                keyspace_id,
+                schema_version,
+                start_ts,
+                scan_batch_size,
+            )
+            .await;
         }
 
         debug!(
@@ -139,6 +153,7 @@ pub async fn sync_schema(
                     keyspace_id,
                     schema_version,
                     start_ts,
+                    scan_batch_size,
                 )
                 .await;
             }
@@ -199,7 +214,15 @@ pub async fn sync_schema(
             is_full_sync: false,
         })
     } else {
-        sync_all_schemas(kv_getter, kv_scanner, keyspace_id, schema_version, start_ts).await
+        sync_all_schemas(
+            kv_getter,
+            kv_scanner,
+            keyspace_id,
+            schema_version,
+            start_ts,
+            scan_batch_size,
+        )
+        .await
     }
 }
 
@@ -239,10 +262,12 @@ async fn sync_all_schemas(
     keyspace_id: u32,
     schema_version: i64,
     start_ts: TimeStamp,
+    scan_batch_size: u32,
 ) -> Result<SchemaSyncResult, String> {
     let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
     let db_infos =
-        load_schema_with_required_changes(kv_scanner, &keyspace_prefix, start_ts).await?;
+        load_schema_with_required_changes(kv_scanner, &keyspace_prefix, start_ts, scan_batch_size)
+            .await?;
 
     // Check the latest schema diff exists, if not, use the previous schema version.
     // In TiDB, the schema version key and schema diff key are not persisted in the
@@ -386,6 +411,7 @@ mod tests {
     #[derive(Default)]
     struct MockKv {
         data: HashMap<Vec<u8>, Vec<u8>>,
+        scan_batch_size: usize,
     }
 
     #[async_trait]
@@ -410,7 +436,18 @@ mod tests {
             start: &[u8],
             end: &[u8],
             _start_ts: TimeStamp,
+            scan_batch_size: u32,
         ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+            let batch_size = if scan_batch_size == 0 {
+                self.scan_batch_size
+            } else {
+                scan_batch_size as usize
+            };
+            let batch_size = if batch_size == 0 {
+                usize::MAX
+            } else {
+                batch_size
+            };
             let mut pairs = self
                 .data
                 .iter()
@@ -418,6 +455,7 @@ mod tests {
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect::<Vec<_>>();
             pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            pairs.truncate(batch_size);
             Ok(pairs)
         }
     }
@@ -503,6 +541,7 @@ mod tests {
             keyspace_id,
             Some(9),
             TimeStamp::default(),
+            1024,
         ))
         .unwrap();
 
@@ -569,6 +608,7 @@ mod tests {
             keyspace_id,
             Some(9),
             TimeStamp::default(),
+            1024,
         ))
         .unwrap();
 
@@ -586,7 +626,10 @@ mod tests {
     fn test_sync_schema_full_sync_skips_tables_without_required_changes() {
         let keyspace_id = 44;
         let schema_id = 163;
-        let mut kv = MockKv::default();
+        let mut kv = MockKv {
+            scan_batch_size: 1,
+            ..Default::default()
+        };
         kv.data
             .insert(schema_version_key(keyspace_id), b"10".to_vec());
         kv.data.insert(
@@ -622,6 +665,7 @@ mod tests {
             keyspace_id,
             None,
             TimeStamp::default(),
+            1,
         ))
         .unwrap();
 

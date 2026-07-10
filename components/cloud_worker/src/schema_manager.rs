@@ -812,6 +812,7 @@ impl SchemaManager {
             keyspace_id,
             sync_from_version,
             start_ts,
+            self.config.scan_batch_size,
         )
         .await
         {
@@ -1684,40 +1685,23 @@ impl schema::KvScanner for SchemaManager {
         start: &[u8],
         end: &[u8],
         start_ts: TimeStamp,
+        scan_batch_size: u32,
     ) -> std::result::Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
         let txn_start_ts = tikv_client::Timestamp::from_version(start_ts.into_inner());
         let mut snapshot = self
             .txn_client
             .snapshot(txn_start_ts, TransactionOptions::new_pessimistic());
 
-        let mut pairs = Vec::new();
-        let mut current_key = start.to_vec();
-
-        loop {
-            let scan_range: BoundRange = (current_key.clone()..end.to_vec()).into();
-            let batch: Vec<KvPair> = snapshot
-                .scan(scan_range, self.config.scan_batch_size)
-                .await
-                .map_err(|e| e.to_string())?
-                .collect();
-            let batch_len = batch.len();
-            if batch_len == 0 {
-                // end of scan
-                break;
-            }
-            current_key = batch.last().unwrap().key().clone().into();
-            current_key.push(0);
-
-            for KvPair(key, val) in batch {
-                pairs.push((key.into(), val));
-            }
-            if batch_len < self.config.scan_batch_size as usize {
-                // end of scan, no need to continue
-                break;
-            }
-        }
-
-        Ok(pairs)
+        let scan_range: BoundRange = (start.to_vec()..end.to_vec()).into();
+        let batch: Vec<KvPair> = snapshot
+            .scan(scan_range, scan_batch_size)
+            .await
+            .map_err(|e| e.to_string())?
+            .collect();
+        Ok(batch
+            .into_iter()
+            .map(|KvPair(key, val)| (key.into(), val))
+            .collect())
     }
 }
 

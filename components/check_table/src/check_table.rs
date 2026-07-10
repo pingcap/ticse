@@ -54,6 +54,7 @@ use crate::check_table::Handle::{Common, Int};
 
 const TXN_CHUNK_WORKER_POOL_SIZE: usize = 2;
 const RESOLVE_LOCKS_BATCH_SIZE: usize = 1024;
+const SCHEMA_SCAN_BATCH_SIZE: usize = 1024;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
 #[serde(default)]
@@ -191,6 +192,7 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
             backup_reader.clone(),
             &keyspace_prefix,
             TimeStamp::new(check_table_ts),
+            SCHEMA_SCAN_BATCH_SIZE as u32,
         ))
         .unwrap();
         let starts_from_table_id = if idx == 0 {
@@ -695,11 +697,13 @@ impl schema::KvScanner for BackupReader {
         start: &[u8],
         end: &[u8],
         _start_ts: TimeStamp,
+        scan_batch_size: u32,
     ) -> Result<Vec<KvPair>, String> {
         let mut pairs = vec![];
+        let scan_batch_size = scan_batch_size as usize;
         self.iterate(start, end, |key, _, val| {
             pairs.push((key.to_vec(), val.to_vec()));
-            true
+            scan_batch_size == 0 || pairs.len() < scan_batch_size
         })?;
         Ok(pairs)
     }
