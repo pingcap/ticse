@@ -38,7 +38,7 @@ use native_br::common::send_request_to_store_with_retry;
 use pd_client::PdClient;
 use rfstore::store::PdIdAllocator;
 use schema::{
-    SchemaSyncResult,
+    DEFAULT_SCAN_BATCH_SIZE, SchemaSyncResult,
     schema::{
         ColumnInfo, IndexInfo, StorageClassSpec, TableInfo, VectorIndexInfo,
         convert_column_infos_to_tipb,
@@ -63,7 +63,6 @@ use crate::{
 
 const DEFAULT_TIMEOUT: ReadableDuration = ReadableDuration::secs(5);
 const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 128 * 1024 * 1024; // 128MB
-const SCAN_BATCH_SIZE: u32 = 1024;
 const KEYSPACE_REFRESH_INTERVAL: ReadableDuration = ReadableDuration::secs(30);
 const DEFAULT_SCHEMA_UPLOAD_CONCURRENCY: usize = 16;
 
@@ -377,6 +376,7 @@ pub struct SchemaManagerConfig {
     pub dir: PathBuf,
     pub keyspace_refresh_interval: ReadableDuration,
     pub http_timeout: ReadableDuration,
+    // `0` means using `u32::MAX` as the scan limit.
     pub scan_batch_size: u32,
     pub enabled: bool,
     // `blacklist_file` is a json file contains a list of keyspace_id.
@@ -395,7 +395,7 @@ impl Default for SchemaManagerConfig {
             dir: tempfile::tempdir().unwrap().keep(),
             keyspace_refresh_interval: KEYSPACE_REFRESH_INTERVAL,
             http_timeout: DEFAULT_TIMEOUT,
-            scan_batch_size: SCAN_BATCH_SIZE,
+            scan_batch_size: DEFAULT_SCAN_BATCH_SIZE,
             enabled: false,
             blacklist_file: PathBuf::new(), // Empty means no blacklist filtering.
             tikv_stores_tier: "".to_string(), // Empty means match all stores.
@@ -812,7 +812,6 @@ impl SchemaManager {
             keyspace_id,
             sync_from_version,
             start_ts,
-            self.config.scan_batch_size,
         )
         .await
         {
@@ -1685,7 +1684,6 @@ impl schema::KvScanner for SchemaManager {
         start: &[u8],
         end: &[u8],
         start_ts: TimeStamp,
-        scan_batch_size: u32,
     ) -> std::result::Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
         let txn_start_ts = tikv_client::Timestamp::from_version(start_ts.into_inner());
         let mut snapshot = self
@@ -1693,10 +1691,10 @@ impl schema::KvScanner for SchemaManager {
             .snapshot(txn_start_ts, TransactionOptions::new_pessimistic());
 
         let scan_range: BoundRange = (start.to_vec()..end.to_vec()).into();
-        let limit = if scan_batch_size == 0 {
-            self.config.scan_batch_size
+        let limit = if self.config.scan_batch_size == 0 {
+            u32::MAX
         } else {
-            scan_batch_size
+            self.config.scan_batch_size
         };
         let batch: Vec<KvPair> = snapshot
             .scan(scan_range, limit)
