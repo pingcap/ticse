@@ -65,7 +65,8 @@ use prometheus::local::LocalHistogram;
 use protobuf::Message;
 use raft::{StateRole, eraftpb::ConfChangeType};
 use raftstore::store::{
-    ReadStats, TxnExt, WriteStats, metrics::LOAD_BASE_SPLIT_EVENT, util, util::ConfChangeKind,
+    ReadStats, SplitConfigChange, TxnExt, WriteStats, metrics::LOAD_BASE_SPLIT_EVENT, util,
+    util::ConfChangeKind,
 };
 use resource_control::TransferLeaderLimiter;
 use resource_metering::{
@@ -754,7 +755,9 @@ where
     read_stats_sender: Option<SyncSender<ReadStats>>,
     cpu_stats_sender: Option<SyncSender<Arc<RawRecords>>>,
     collect_store_infos_interval: Duration,
-    load_base_split_check_interval: Duration, // Unimplemented!()
+    // The current staging PR drains inputs on this cadence; the follow-up PR
+    // adds split evaluation and execution.
+    load_base_split_check_interval: Duration,
     collect_tick_interval: Duration,
     inspect_raft_latency_interval: Duration, // for raft mount path
     inspect_kvdb_latency_interval: Duration, // for kvdb mount path
@@ -865,7 +868,6 @@ where
                 // make sure the record won't be disturbed.
                 let mut collect_store_infos_thread_stats = ThreadInfoStatistics::new();
                 let mut load_base_split_thread_stats = ThreadInfoStatistics::new();
-                let mut load_split_region_cpu_records_collector = None;
                 let mut auto_split_controller_ctx =
                     AutoSplitControllerContext::new(STATS_CHANNEL_CAPACITY_LIMIT);
                 while let Err(mpsc::RecvTimeoutError::Timeout) =
@@ -885,8 +887,6 @@ where
                             &cpu_stats_receiver,
                             &mut load_base_split_thread_stats,
                             &reporter,
-                            &collector_reg_handle,
-                            &mut load_split_region_cpu_records_collector,
                             &split_validator,
                         );
                     }
@@ -918,16 +918,20 @@ where
     }
 
     pub fn load_base_split(
-        _auto_split_controller: &mut AutoSplitController,
-        _auto_split_controller_ctx: &mut AutoSplitControllerContext,
-        _read_stats_receiver: &Receiver<ReadStats>,
-        _cpu_stats_receiver: &Receiver<Arc<RawRecords>>,
+        auto_split_controller: &mut AutoSplitController,
+        auto_split_controller_ctx: &mut AutoSplitControllerContext,
+        read_stats_receiver: &Receiver<ReadStats>,
+        cpu_stats_receiver: &Receiver<Arc<RawRecords>>,
         _thread_stats: &mut ThreadInfoStatistics,
         _reporter: &T,
-        _collector_reg_handle: &CollectorRegHandle,
-        _region_cpu_records_collector: &mut Option<CollectorGuard>,
         _split_validator: &SplitValidator,
     ) {
+        if auto_split_controller.refresh_and_check_cfg() == SplitConfigChange::ResetStats {
+            auto_split_controller_ctx.reset();
+        }
+        // The execution path is implemented by the next stacked PR. Until then,
+        // discard the bounded queues so the staging stub does not retain stats.
+        auto_split_controller_ctx.discard_pending_stats(read_stats_receiver, cpu_stats_receiver);
     }
 
     pub fn stop(&mut self) {

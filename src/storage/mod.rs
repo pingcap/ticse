@@ -73,7 +73,7 @@ use std::{
     },
 };
 
-use api_version::{ApiV1, ApiV2, KeyMode, KvFormat, api_v2::DEFAULT_KEYSPACE_ID};
+use api_version::{ApiV1, ApiV2, KeyMode, KvFormat};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::{CfName, DATA_CFS};
@@ -121,9 +121,7 @@ pub use self::{
     },
 };
 use self::{
-    kv::SnapContext,
-    metrics::{tls_maybe_take_read_stats, tls_merge_read_stats},
-    test_util::latest_feature_gate,
+    kv::SnapContext, metrics::tls_maybe_take_sync_read_stats, test_util::latest_feature_gate,
 };
 use crate::{
     read_pool::{ReadPool, ReadPoolHandle},
@@ -189,6 +187,8 @@ pub struct Storage<E: Engine, L: LockManager, F: KvFormat> {
 
     resource_tag_factory: ResourceTagFactory,
 
+    sync_read_stats_reporter: Arc<dyn Fn(ReadStats) + Send + Sync>,
+
     api_version: ApiVersion, // TODO: remove this. Use `Api` instead.
 
     _phantom: PhantomData<F>,
@@ -216,6 +216,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Clone for Storage<E, L, F> {
             concurrency_manager: self.concurrency_manager.clone(),
             api_version: self.api_version,
             resource_tag_factory: self.resource_tag_factory.clone(),
+            sync_read_stats_reporter: self.sync_read_stats_reporter.clone(),
             _phantom: PhantomData,
         }
     }
@@ -271,6 +272,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
     ) -> Result<Self> {
         assert_eq!(config.api_version(), F::TAG, "Api version not match");
 
+        let sync_read_stats_reporter: Arc<dyn Fn(ReadStats) + Send + Sync> = {
+            let reporter = reporter.clone();
+            Arc::new(move |read_stats| reporter.report_read_stats(read_stats))
+        };
         let sched = TxnScheduler::new(
             engine.clone(),
             lock_mgr,
@@ -296,6 +301,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             max_key_size: config.max_key_size,
             api_version: config.api_version(),
             resource_tag_factory,
+            sync_read_stats_reporter,
             _phantom: PhantomData,
         })
     }
@@ -596,15 +602,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
 
-        tls_collect_query(
-            ctx.get_region_id(),
-            ctx.get_peer(),
-            key.as_encoded(),
-            key.as_encoded(),
-            false,
-            QueryKind::Get,
-        );
-        self.maybe_flush_read_stats();
+        self.maybe_report_sync_read_stats();
 
         KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
         SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
@@ -639,6 +637,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             let is_sync = snapshot.is_sync();
             let stage_snap_recv_ts = Instant::now();
             let task = move |stage_scheduled_ts| async move {
+                tls_collect_query(
+                    ctx.get_region_id(),
+                    ctx.get_peer(),
+                    key.as_encoded(),
+                    key.as_encoded(),
+                    false,
+                    QueryKind::Get,
+                );
                 let begin_instant = Instant::now();
                 let buckets = snapshot.ext().get_buckets();
                 let mut statistics = Statistics::default();
@@ -739,18 +745,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         }
     }
 
-    fn maybe_flush_read_stats(&self) {
-        if let Some(read_stats) = tls_maybe_take_read_stats() {
-            let _ = self.read_pool.spawn(
-                async move {
-                    tls_merge_read_stats(read_stats);
-                },
-                CommandPri::Normal,
-                // This is a background TLS stats flush, not work for any
-                // specific request keyspace.
-                DEFAULT_KEYSPACE_ID,
-                thread_rng().next_u64(),
-            );
+    fn maybe_report_sync_read_stats(&self) {
+        if let Some(read_stats) = tls_maybe_take_sync_read_stats() {
+            (self.sync_read_stats_reporter)(read_stats);
         }
     }
 
