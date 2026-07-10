@@ -1495,8 +1495,6 @@ pub struct CpuThrottleManager {
     burst_threshold_bits: AtomicU64,
     /// Enforce global limit flag
     enforce_global_limit_enabled: AtomicBool,
-    /// Whether PD service_limit updates may manage keyspace quotas.
-    pd_service_limit_enabled: AtomicBool,
     /// Uniform tenant max CPU ratio (f64 bits). 0 disables cap mode.
     tenant_max_cpu_ratio_bits: AtomicU64,
     /// Pre-computed tenant cap quota in microseconds. 0 disables cap mode.
@@ -1637,7 +1635,6 @@ impl CpuThrottleManager {
         let burst_enabled = AtomicBool::new(config.enable_burst);
         let burst_threshold_bits = AtomicU64::new(config.burst_threshold.to_bits());
         let enforce_global_limit_enabled = AtomicBool::new(config.enforce_global_limit);
-        let pd_service_limit_enabled = AtomicBool::new(config.enable_pd_service_limit);
         let tenant_max_cpu_ratio_bits = AtomicU64::new(config.tenant_max_cpu_ratio.to_bits());
         let tenant_cap_quota_us = AtomicU64::new(config.compute_tenant_cap_quota_us().unwrap_or(0));
         let tenant_cap_idle_ttl_ms = AtomicU64::new(config.tenant_cap_idle_ttl_ms.max(1));
@@ -1750,7 +1747,6 @@ impl CpuThrottleManager {
             burst_enabled,
             burst_threshold_bits,
             enforce_global_limit_enabled,
-            pd_service_limit_enabled,
             tenant_max_cpu_ratio_bits,
             tenant_cap_quota_us,
             debug_enabled,
@@ -1827,10 +1823,6 @@ impl CpuThrottleManager {
 
     pub fn tenant_cap_enabled(&self) -> bool {
         self.tenant_cap_quota_us().is_some()
-    }
-
-    pub fn pd_service_limit_enabled(&self) -> bool {
-        self.pd_service_limit_enabled.load(Ordering::Acquire)
     }
 
     pub fn is_dynamic_adjustment_enabled(&self) -> bool {
@@ -2844,15 +2836,6 @@ impl CpuThrottleManager {
             .store(enabled, Ordering::Release);
     }
 
-    pub fn update_pd_service_limit_enabled(&self, enabled: bool) {
-        self.pd_service_limit_enabled
-            .store(enabled, Ordering::Release);
-    }
-
-    fn service_limit_can_mutate_keyspace(&self) -> bool {
-        self.pd_service_limit_enabled() && self.tenant_cap_quota_us().is_none()
-    }
-
     /// Update uniform tenant cap setting (hot update).
     pub fn update_tenant_max_cpu_ratio(&self, ratio: f64) {
         let quota_us =
@@ -3137,35 +3120,6 @@ impl CpuThrottleManager {
         for keyspace_id in new_keyspaces {
             self.config_keyspaces.insert(*keyspace_id);
         }
-    }
-
-    pub fn update_keyspace_quota_for_pd_service_limit(
-        &self,
-        keyspace_id: u32,
-        quota_us: u64,
-    ) -> bool {
-        if !self.service_limit_can_mutate_keyspace() {
-            tikv_util::warn!(
-                "[CPU throttle] Ignore PD service_limit quota update while disabled or tenant cap is enabled";
-                "keyspace_id" => keyspace_id,
-                "requested_quota_us" => quota_us,
-            );
-            return false;
-        }
-        self.update_keyspace_quota_inner(keyspace_id, quota_us);
-        true
-    }
-
-    pub fn remove_keyspace_for_pd_service_limit(&self, keyspace_id: u32) -> bool {
-        if !self.service_limit_can_mutate_keyspace() {
-            tikv_util::warn!(
-                "[CPU throttle] Ignore PD service_limit keyspace removal while disabled or tenant cap is enabled";
-                "keyspace_id" => keyspace_id,
-            );
-            return false;
-        }
-        self.remove_keyspace(keyspace_id);
-        true
     }
 
     /// Remove keyspace bucket
@@ -3715,7 +3669,6 @@ mod tests {
         let mut config = CpuThrottleConfig::default();
         config.enforce_global_limit = true;
         config.tenant_max_cpu_ratio = 0.4;
-        config.enable_pd_service_limit = false;
         config.enable_burst = false;
         config.enable_fair_allocation = false;
         config.enable_dynamic_adjustment = false;
@@ -3745,7 +3698,6 @@ mod tests {
         let mut config = CpuThrottleConfig::default();
         config.enforce_global_limit = true;
         config.tenant_max_cpu_ratio = 0.4;
-        config.enable_pd_service_limit = false;
         config.enable_burst = false;
         config.enable_fair_allocation = false;
         config.enable_dynamic_adjustment = false;
@@ -3784,7 +3736,6 @@ mod tests {
         let mut config = CpuThrottleConfig::default();
         config.enforce_global_limit = true;
         config.tenant_max_cpu_ratio = 0.4;
-        config.enable_pd_service_limit = false;
         config.enable_burst = false;
         config.enable_fair_allocation = false;
         config.enable_dynamic_adjustment = false;
@@ -3831,7 +3782,6 @@ mod tests {
             let mut config = CpuThrottleConfig::default();
             config.enforce_global_limit = true;
             config.tenant_max_cpu_ratio = 0.4;
-            config.enable_pd_service_limit = false;
             config.enable_burst = false;
             config.enable_fair_allocation = false;
             config.enable_dynamic_adjustment = false;
@@ -3892,7 +3842,6 @@ mod tests {
         let mut config = CpuThrottleConfig::default();
         config.enforce_global_limit = true;
         config.tenant_max_cpu_ratio = 0.4;
-        config.enable_pd_service_limit = false;
         config.enable_burst = false;
         config.enable_fair_allocation = false;
         config.enable_dynamic_adjustment = false;
@@ -3922,7 +3871,6 @@ mod tests {
         let mut config = CpuThrottleConfig::default();
         config.enforce_global_limit = true;
         config.tenant_max_cpu_ratio = 0.0;
-        config.enable_pd_service_limit = false;
         config.enable_burst = false;
         config.enable_fair_allocation = false;
         config.enable_dynamic_adjustment = false;
@@ -3963,7 +3911,6 @@ mod tests {
         let mut config = CpuThrottleConfig::default();
         config.enforce_global_limit = true;
         config.tenant_max_cpu_ratio = 0.0;
-        config.enable_pd_service_limit = false;
         config.enable_burst = false;
         config.enable_fair_allocation = false;
         config.enable_dynamic_adjustment = false;
@@ -3984,33 +3931,10 @@ mod tests {
     }
 
     #[test]
-    fn test_pd_service_limit_removal_ignored_in_tenant_cap_mode() {
-        let mut config = CpuThrottleConfig::default();
-        config.enforce_global_limit = true;
-        config.tenant_max_cpu_ratio = 0.4;
-        config.enable_pd_service_limit = false;
-        config.enable_burst = false;
-        config.enable_fair_allocation = false;
-        config.enable_dynamic_adjustment = false;
-        config.low_priority_dag_global_enabled = false;
-
-        let manager = CpuThrottleManager::new(config, 100_000, std::collections::HashMap::new());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let handle = manager.try_allocate(42, 1_000, deadline).unwrap();
-        assert!(!handle.skip_throttle);
-        drop(handle);
-
-        assert!(!manager.remove_keyspace_for_pd_service_limit(42));
-        assert!(manager.keyspace_available(42).is_some());
-        assert!(manager.tenant_cap_keyspaces.contains(&42));
-    }
-
-    #[test]
     fn test_tenant_cap_estimate_is_capped_before_bucket_creation() {
         let mut config = CpuThrottleConfig::default();
         config.enforce_global_limit = true;
         config.tenant_max_cpu_ratio = 0.01;
-        config.enable_pd_service_limit = false;
         config.enable_burst = false;
         config.enable_fair_allocation = false;
         config.enable_dynamic_adjustment = false;
@@ -4041,7 +3965,6 @@ mod tests {
         let mut config = CpuThrottleConfig::default();
         config.enforce_global_limit = true;
         config.tenant_max_cpu_ratio = 0.4;
-        config.enable_pd_service_limit = false;
         config.enable_burst = false;
         config.enable_fair_allocation = false;
         config.enable_dynamic_adjustment = false;
@@ -4083,7 +4006,6 @@ mod tests {
         let mut config = CpuThrottleConfig::default();
         config.enforce_global_limit = true;
         config.tenant_max_cpu_ratio = 0.4;
-        config.enable_pd_service_limit = false;
         config.enable_burst = false;
         config.enable_fair_allocation = false;
         config.enable_dynamic_adjustment = false;

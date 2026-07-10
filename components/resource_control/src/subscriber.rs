@@ -132,26 +132,6 @@ impl ReadSubscriberData {
                 manager.update_enforce_global_limit(new_cpu.enforce_global_limit);
             }
 
-            if old_cpu.enable_pd_service_limit != new_cpu.enable_pd_service_limit
-                || old_tenant_cap_enabled != new_tenant_cap_enabled
-                || old_cpu.pd_service_limit_fetch_interval
-                    != new_cpu.pd_service_limit_fetch_interval
-                || old_cpu.pd_service_limit_request_timeout
-                    != new_cpu.pd_service_limit_request_timeout
-                || old_cpu.pd_override_config != new_cpu.pd_override_config
-                || old_cpu.keyspace_cpu_quotas != new_cpu.keyspace_cpu_quotas
-            {
-                // Push the latest PD config into the resident fetcher *before*
-                // flipping the enabled flag, so the first fetch after a
-                // cap -> PD service_limit transition uses fresh config rather
-                // than startup-time values.
-                self.read_limiter
-                    .reconfigure_service_limit_fetcher(&new_config.to_cpu_throttle_config());
-                manager.update_pd_service_limit_enabled(
-                    new_cpu.enable_pd_service_limit && !new_tenant_cap_enabled,
-                );
-            }
-
             if old_cpu.enable_burst != new_cpu.enable_burst
                 || old_cpu.burst_threshold != new_cpu.burst_threshold
                 || old_cpu.keyspace_burst_enabled != new_cpu.keyspace_burst_enabled
@@ -790,7 +770,6 @@ mod tests {
         old_config.enabled = true;
         old_config.cpu_throttle.enabled = true;
         old_config.cpu_throttle.enforce_global_limit = true;
-        old_config.cpu_throttle.enable_pd_service_limit = false;
         old_config.cpu_throttle.keyspace_cpu_quotas = format!("{keyspace_id}:1000");
 
         let read_limiter = ReadLimiter::new(old_config.clone());

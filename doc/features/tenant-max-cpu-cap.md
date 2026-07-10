@@ -3,19 +3,20 @@
 > **Status**: Canonical design draft for task #1. Owner: @Codex.
 > **Clarified requirements** (from @debin-jia, 2026-05-26):
 > 1. Use only the existing CPU throttle **token bucket capability**; burst, fair allocation, and dynamic adjustment are all disabled by default.
-> 2. Do **not** derive each tenant's CPU resource limit from PD service_limit.
+> 2. Do **not** derive each tenant's CPU resource limit from PD; the former
+>    `service_limit` integration has been removed globally.
 > 3. Treat all tenants as **equal**: use one configured threshold (for example, 40%) as the uniform hard cap, and allow free competition within that cap.
 > 4. The global bucket limits node-level total CPU usage, while the per-tenant hard cap prevents any single tenant from overloading the node.
 
 ## 1. Background
 
-The `release-nextgen-202603` branch serves as the shared codebase for both **Essential** and **Premium** deployment modes. The existing keyspace-level CPU throttle provides a rich set of capabilities — global token bucket, per-keyspace token bucket, burst, fair allocation, dynamic refill rate adjustment, PD service_limit integration — designed primarily for Premium where the number of tenants is small and per-tenant configuration is feasible.
+The `release-nextgen-202603` branch serves as the shared codebase for both **Essential** and **Premium** deployment modes. The existing keyspace-level CPU throttle provides global and per-keyspace token buckets, burst, fair allocation, and dynamic refill rate adjustment. Static per-keyspace quota configuration remains available, while PD `service_limit` is not an enforcement input.
 
 **Essential is fundamentally different:**
 
 - **Many more tenants** — dozens to hundreds per TiKV node
 - **All tenants are equal** — no per-tenant weighting, no VIP tenants, no fair-share quotas
-- **No per-tenant configuration** — configuring `keyspace_cpu_quotas` or relying on PD service_limit for every tenant is impractical
+- **No per-tenant configuration** — configuring `keyspace_cpu_quotas` for every tenant is impractical
 - **Highest priority**: prevent any single tenant from bringing down the TiKV node
 
 In the current implementation (`cpu_throttle.rs`), keyspaces without configured quotas take the `skip_throttle = true` path — **completely bypassing tenant-level CPU control**. Also, the existing global bucket is only a hard node-level limit when `enforce_global_limit = true`; otherwise it is best-effort tracking after keyspace allocation. Essential needs to close both gaps.
@@ -26,7 +27,7 @@ In the current implementation (`cpu_throttle.rs`), keyspaces without configured 
 
 **Constraints**:
 - All tenants are equal — same hard cap for everyone
-- No per-tenant PD service_limit dependency
+- No PD/RU budget dependency
 - Burst, fair allocation, dynamic adjustment all **off by default** for Essential
 - Global bucket must be a hard node-level cap (`enforce_global_limit = true`)
 
@@ -141,7 +142,7 @@ if !self.keyspace_quotas.contains_key(&keyspace_id) {
 
 No more `skip_throttle`. Every keyspace gets a bucket. Every keyspace is bounded.
 
-For Essential, this should not depend on `keyspace_cpu_quotas`: the uniform tenant cap is the source of truth. The deployment profile should keep `keyspace-cpu-quotas = ""` and `enable-pd-service-limit = false`; config validation should reject conflicting settings while `tenant-max-cpu-ratio > 0`.
+For Essential, this should not depend on `keyspace_cpu_quotas`: the uniform tenant cap is the source of truth. The deployment profile should keep `keyspace-cpu-quotas = ""`; config validation should reject conflicting active settings while `tenant-max-cpu-ratio > 0`.
 
 ### 3.4 What We DON'T Use (Essential Defaults)
 
@@ -150,7 +151,7 @@ For Essential, this should not depend on `keyspace_cpu_quotas`: the uniform tena
 | **Burst** | `off` | Hard cap must not be bypassed. Tenants are equal, no reason to let one tenant exceed cap. |
 | **Fair allocation** | `off` | All tenants equal, no weighting needed. Free competition within the cap is the desired behavior. |
 | **Dynamic adjustment** | `off` | Fixed cap is simpler and more predictable. No need to adjust refill rates based on watermarks. |
-| **PD service_limit** | `off` | Essential tenants don't have per-tenant service limits. The uniform cap replaces PD-derived quotas. |
+| **PD service_limit** | removed | Billing/RU budgets are not TiKV read CPU enforcement inputs. |
 | **keyspace_cpu_quotas config** | Empty / rejected | No per-tenant quota config. The single `tenant_max_cpu_ratio` applies to all. |
 | **low-priority DAG global bucket** | `off` | Not needed for the Essential tenant cap. If enabled later, it must be an extra bucket before the same cap-aware tenant/global allocation path. |
 
@@ -158,14 +159,14 @@ For Essential, this should not depend on `keyspace_cpu_quotas`: the uniform tena
 
 ### 3.5 Premium Compatibility
 
-Premium continues to use the full feature set (burst, fair allocation, dynamic adjustment, PD service_limit). The Essential path is activated by setting `tenant_max_cpu_ratio > 0`. When `tenant_max_cpu_ratio = 0` (default), behavior is unchanged — `skip_throttle` still applies for unknown keyspaces.
+Premium continues to use burst, fair allocation, dynamic adjustment, and optional static keyspace quotas. The Essential path is activated by setting `tenant_max_cpu_ratio > 0`. When `tenant_max_cpu_ratio = 0` (default), `skip_throttle` still applies for unknown keyspaces.
 
 This means the two modes coexist in the same codebase via configuration:
 
-| Mode | `tenant-max-cpu-ratio` | Burst | Fair | Dynamic | PD service_limit |
-|------|----------------------|-------|------|---------|-----------------|
-| **Essential** | `0.4` | off | off | off | off |
-| **Premium** | `0.0` (default) | on | on | on | on |
+| Mode | `tenant-max-cpu-ratio` | Burst | Fair | Dynamic |
+|------|----------------------|-------|------|---------|
+| **Essential** | `0.4` | off | off | off |
+| **Premium** | `0.0` (default) | on | on | on |
 
 Essential must also set `enforce-global-limit = true`; otherwise the existing global bucket is not a strict node-level cap.
 
@@ -189,7 +190,6 @@ keyspace-cpu-quotas = ""          # Essential does not configure per-tenant quot
 enable-burst = false
 enable-fair-allocation = false
 enable-dynamic-adjustment = false
-enable-pd-service-limit = false
 low-priority-dag-global-enabled = false
 enable-runtime-token-management = true
 ```
@@ -223,7 +223,6 @@ pub tenant_cap_idle_ttl: ReadableDuration, // default: 10min, hot-updatable
   - `enable_burst = false`
   - `enable_fair_allocation = false`
   - `enable_dynamic_adjustment = false`
-  - `enable_pd_service_limit = false`
   - `low_priority_dag_global_enabled = false` unless its path is explicitly made cap-aware
   - `keyspace_cpu_quotas` is empty
 - Startup validation and online config hot update must use the same cross-field checks. If an online change tries to enable `tenant_max_cpu_ratio > 0` with a conflicting option, reject the entire config update.
@@ -281,9 +280,9 @@ if !self.keyspace_quotas.contains_key(&keyspace_id) {
 }
 ```
 
-`ensure_tenant_cap_bucket()` should create/update `keyspace_buckets`, insert the keyspace into `tenant_cap_keyspaces`, and set metrics. It should not write a per-tenant quota derived from PD service_limit.
+`ensure_tenant_cap_bucket()` should create/update `keyspace_buckets`, insert the keyspace into `tenant_cap_keyspaces`, and set metrics.
 
-When `tenant_max_cpu_ratio > 0`, configured or PD-derived keyspace quota updates should not change the effective Essential cap. The simplest first implementation is to reject the conflicting config combination, keep PD service_limit disabled, and treat all buckets created in this mode as uniform-cap buckets.
+When `tenant_max_cpu_ratio > 0`, configured keyspace quota updates should not change the effective Essential cap. Reject the conflicting config combination and treat all buckets created in this mode as uniform-cap buckets.
 
 `try_allocate_low_priority_dag_with_burst()` needs an explicit guard in cap mode. Because the existing code uses a global-only fallback when no keyspace quota exists, either keep `low_priority_dag_global_enabled = false` in Essential validation, or make that fallback call the same cap-aware tenant/global allocation path after the low-priority DAG bucket succeeds.
 
@@ -370,8 +369,8 @@ The coprocessor endpoint's retry loop already treats it as a retry-with-backoff 
 3. **Tenant cap + global cap**: With `enforce_global_limit = true`, when `tenant_max_cpu_ratio > max_read_cpu_ratio` (e.g., 0.7 cap with 0.6 global), global bucket is the effective bottleneck.
 4. **No skip_throttle**: Verify no keyspace gets `skip_throttle = true` when cap is active.
 5. **No cap bypass**: With cap active, keyspace exhaustion does not enter burst mode; `enable_burst = false` is enforced by config.
-6. **No PD/service-limit dependency**: With `enable_pd_service_limit = false`, tenant buckets are still auto-created and capped uniformly; no PD service_limit fetch is needed.
-7. **Conflicting config rejected**: Cap mode rejects non-empty `keyspace_cpu_quotas`, `enable_pd_service_limit = true`, `enable_fair_allocation = true`, `enable_dynamic_adjustment = true`, `enable_burst = true`, or `enforce_global_limit = false`.
+6. **No PD/service-limit dependency**: Tenant buckets are auto-created and capped uniformly without PD requests; legacy service-limit config is ignored.
+7. **Conflicting config rejected**: Cap mode rejects non-empty `keyspace_cpu_quotas`, `enable_fair_allocation = true`, `enable_dynamic_adjustment = true`, `enable_burst = true`, or `enforce_global_limit = false`.
 8. **Hot-update validation**: Online config changes with conflicting cap-mode settings are rejected as a whole.
 9. **Runtime top-up**: `CpuTokenCheckFuture` / `allocate_more` only deducts from the same tenant and global buckets in cap mode; no burst/global-only fallback.
 10. **Low-priority DAG disabled or cap-aware**: Essential defaults `low_priority_dag_global_enabled = false`; if enabled in a test profile, unknown keyspaces still pass tenant cap after the low-priority DAG bucket.

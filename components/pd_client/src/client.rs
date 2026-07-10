@@ -549,10 +549,6 @@ impl PdClient for RpcClient {
         Ok(self.cluster_id)
     }
 
-    fn get_leader_client_urls(&self) -> Vec<String> {
-        self.get_leader().get_client_urls().to_vec()
-    }
-
     fn bootstrap_cluster(
         &self,
         stores: metapb::Store,

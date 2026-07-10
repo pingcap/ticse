@@ -582,7 +582,6 @@ impl<E: Engine> Endpoint<E> {
         }
 
         let keyspace_id = req_ctx.context.keyspace_id;
-        read_limiter.register_keyspace_for_service_limit(keyspace_id);
         let estimated_cpu_us = if is_low_priority_dag {
             read_limiter.get_estimated_cpu_per_low_priority_dag_request_us(keyspace_id)
         } else {

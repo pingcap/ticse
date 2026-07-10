@@ -121,27 +121,6 @@ pub struct CpuThrottleConfig {
     /// Use true only when sum(keyspace_quotas) > global_quota and you want to
     /// enforce global limit
     pub enforce_global_limit: bool,
-
-    /// Enable periodic fetch of keyspace service_limit from PD
-    pub enable_pd_service_limit: bool,
-
-    /// PD service_limit fetch interval in milliseconds
-    pub pd_service_limit_fetch_interval_ms: u64,
-
-    /// PD service_limit request timeout in milliseconds
-    pub pd_service_limit_request_timeout_ms: u64,
-
-    /// TTL for handling keyspace 404 responses in milliseconds
-    pub pd_service_limit_ttl_ms: u64,
-
-    /// Consecutive 404 threshold to remove keyspace quota
-    pub pd_service_limit_consecutive_404: u64,
-
-    /// Update threshold for service_limit changes (0.0 - 1.0)
-    pub pd_service_limit_update_threshold: f64,
-
-    /// Whether PD values override config quotas when enabled
-    pub pd_override_config: bool,
 }
 
 impl Default for CpuThrottleConfig {
@@ -407,12 +386,6 @@ impl CpuThrottleConfig {
                         .to_string(),
                 );
             }
-            if self.enable_pd_service_limit {
-                return Err(
-                    "enable_pd_service_limit must be false when tenant_max_cpu_ratio is enabled"
-                        .to_string(),
-                );
-            }
             if self.enable_fair_allocation {
                 return Err(
                     "enable_fair_allocation must be false when tenant_max_cpu_ratio is enabled"
@@ -645,7 +618,6 @@ mod tests {
         config = CpuThrottleConfig::default();
         config.tenant_max_cpu_ratio = 0.4;
         config.enforce_global_limit = true;
-        config.enable_pd_service_limit = false;
         config.validate().unwrap();
 
         config.keyspace_cpu_quotas = "1:1000".to_string();
@@ -654,14 +626,9 @@ mod tests {
         config = CpuThrottleConfig::default();
         config.tenant_max_cpu_ratio = 0.4;
         config.enforce_global_limit = false;
-        config.enable_pd_service_limit = false;
         assert!(config.validate().is_err());
 
         config.enforce_global_limit = true;
-        config.enable_pd_service_limit = true;
-        assert!(config.validate().is_err());
-
-        config.enable_pd_service_limit = false;
         config.enable_burst = true;
         assert!(config.validate().is_err());
 
@@ -683,7 +650,6 @@ mod tests {
         let mut config = CpuThrottleConfig::default();
         config.tenant_max_cpu_ratio = f64::MIN_POSITIVE;
         config.enforce_global_limit = true;
-        config.enable_pd_service_limit = false;
 
         let err = config.validate().unwrap_err();
         assert!(err.contains("0us quota"));

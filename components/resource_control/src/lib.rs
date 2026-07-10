@@ -13,7 +13,6 @@ mod metrics;
 mod monitor;
 mod publisher;
 mod resource;
-mod service_limit_fetcher;
 mod subscriber;
 mod usage;
 mod util;
@@ -49,14 +48,11 @@ pub use metrics::{
     CPU_TOKEN_WAIT_DURATION_HISTOGRAM, CPU_USAGE_MONITOR_GLOBAL, CPU_USAGE_MONITOR_KEYSPACE,
     REQUEST_WAIT_HISTOGRAM_VEC, RESOURCE_CONTROL_GLOBAL_USAGE_SAMPLES,
     RESOURCE_CONTROL_KEYSPACE_USAGE_SAMPLES, RESOURCE_CONTROL_TICKS_TOTAL,
-    SERVICE_LIMIT_FETCH_DURATION, SERVICE_LIMIT_FETCH_TOTAL, SERVICE_LIMIT_KEYSPACE_QUOTA_US,
-    SERVICE_LIMIT_KEYSPACE_VALUE, SERVICE_LIMIT_LAST_SUCCESS_TIMESTAMP,
 };
 pub use monitor::TotalCpuMonitor;
 use publisher::EventPublisher;
 pub use publisher::ResourcePublisher;
 pub use resource::{CpuType, Resource, ResourceType, ResourceValue, Usage};
-pub use service_limit_fetcher::ServiceLimitFetcher;
 pub use subscriber::{
     ReadSubscriber, ResourceSubscriber, TotalCpuSubscriber, TransferLeaderSubscriber,
 };

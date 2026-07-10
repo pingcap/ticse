@@ -107,7 +107,7 @@ These ratios are pushed into `CpuThrottleManager` and exported as:
 
   
 
-## **Key Component 2:** **Keyspace Quota Source (Config + PD service_limit)**
+## **Key Component 2:** **Keyspace Quota Sources**
 
 **Config quotas**
 
@@ -119,28 +119,14 @@ These ratios are pushed into `CpuThrottleManager` and exported as:
 - Global bucket capacity is derived from `cpu_cores * max_read_cpu_ratio *
   refill_interval_ms * 1000`, so the global budget is tied to the read pool CPU budget.
 
-**PD service_limit (implemented)**
+**Uniform tenant cap**
 
-- The server periodically fetches each keyspace's `service_limit` (RU/s) from PD.
-- `service_limit = 0` means unlimited: it does **not** participate in proportional allocation.
-  The per-keyspace quota is removed unless `pd-override-config = false` and the
-  keyspace has a static config quota.
-- `service_limit > 0` participates in proportional allocation:
-  `quota_us = global_capacity_us * (service_limit_i / sum(service_limit))`.
-  This uses **ratios only** (no RU-to-CPU calibration is needed).
-- Updates are applied only when relative change exceeds
-  `pd-service-limit-update-threshold`.
-- PD unreachable: keep last successful quotas.
-
-**Keyspace discovery and lifecycle**
-
-- Known keyspaces = config quotas + runtime discovered keyspaces from coprocessor DAG requests.
-- Keyspace name is resolved via `to_keyspace_name()` from the local cache; if missing, skip this
-  round and let the background PD fetch populate the cache.
-- If the cached keyspace state is `Archived` or `Tombstone`, the keyspace is removed from tracking
-  and its quota is cleared.
-- PD `service_limit` 404s are treated as deletions only after
-  `pd-service-limit-consecutive-404` or `pd-service-limit-ttl`.
+- When `tenant-max-cpu-ratio > 0`, the manager creates the same CPU quota for
+  every keyspace observed on the read path.
+- PD `service_limit` is not a quota source. The former fetch-and-map runtime has
+  been removed so billing/RU budgets cannot change TiKV read CPU enforcement.
+- The former PD integration fields are accepted and serialized only for
+  upgrade/rollback compatibility. They are ignored and cannot be updated online.
 
 ## Key Component 3: Proportional Fair Allocation Algorithm
 
@@ -454,15 +440,6 @@ enabled = true
 keyspace-cpu-quotas = "1:1000,2:2000"
 enforce-global-limit = false
 
-# PD service_limit integration
-enable-pd-service-limit = true
-pd-service-limit-fetch-interval = "30s"
-pd-service-limit-request-timeout = "5s"
-pd-service-limit-ttl = "10m"
-pd-service-limit-consecutive-404 = 3
-pd-service-limit-update-threshold = 0.01
-pd-override-config = true
-
 estimated-cpu-per-request-us = 1000
 keyspace-estimated-cpu-per-request-us = "1:1500,2:5000"
 enable-adaptive-estimated-cpu-per-request-us = true
@@ -514,11 +491,6 @@ Key CPU throttle metrics:
 - `tikv_cpu_token_runtime_allocations_total{result}`
 - `tikv_cpu_throttle_request_cpu_time_seconds{keyspace_id}`
 - `tikv_cpu_throttle_request_actual_to_estimated_ratio{keyspace_id}`
-- `tikv_service_limit_fetch_total{result}`
-- `tikv_service_limit_fetch_duration_seconds`
-- `tikv_service_limit_last_success_timestamp`
-- `tikv_service_limit_keyspace_value{keyspace_id}`
-- `tikv_service_limit_keyspace_quota_us{keyspace_id}`
 
 # Behavior
 
