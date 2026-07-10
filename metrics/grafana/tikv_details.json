@@ -63,7 +63,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -256,7 +257,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -461,7 +463,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -594,7 +597,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -727,7 +731,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -860,7 +865,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -922,7 +928,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    process_cpu_seconds_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr).*\"}\n    [$__rate_interval]\n)) by (instance) ",
+              "expr": "sum(rate(\n    process_cpu_seconds_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -930,14 +936,14 @@
               "intervalFactor": 1,
               "legendFormat": "{{instance}}",
               "metric": "",
-              "query": "sum(rate(\n    process_cpu_seconds_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr).*\"}\n    [$__rate_interval]\n)) by (instance) ",
+              "query": "sum(rate(\n    process_cpu_seconds_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (instance) ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "((\n    tikv_server_cpu_cores_quota\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr).*\"}\n    \n))  ",
+              "expr": "((\n    tikv_server_cpu_cores_quota\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  ",
               "format": "time_series",
               "hide": true,
               "instant": false,
@@ -945,14 +951,14 @@
               "intervalFactor": 1,
               "legendFormat": "quota-{{instance}}",
               "metric": "",
-              "query": "((\n    tikv_server_cpu_cores_quota\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr).*\"}\n    \n))  ",
+              "query": "((\n    tikv_server_cpu_cores_quota\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "max((\n    tikv_server_cpu_cores_quota\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr).*\"}\n    \n))  ",
+              "expr": "max((\n    tikv_server_cpu_cores_quota\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -960,14 +966,14 @@
               "intervalFactor": 1,
               "legendFormat": "max-quota",
               "metric": "",
-              "query": "max((\n    tikv_server_cpu_cores_quota\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr).*\"}\n    \n))  ",
+              "query": "max((\n    tikv_server_cpu_cores_quota\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "min((\n    tikv_server_cpu_cores_quota\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr).*\"}\n    \n))  ",
+              "expr": "min((\n    tikv_server_cpu_cores_quota\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -975,7 +981,7 @@
               "intervalFactor": 1,
               "legendFormat": "min-quota",
               "metric": "",
-              "query": "min((\n    tikv_server_cpu_cores_quota\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr).*\"}\n    \n))  ",
+              "query": "min((\n    tikv_server_cpu_cores_quota\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -1038,7 +1044,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -1100,7 +1107,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum((\n    process_resident_memory_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr).*\"}\n    \n)) by (instance) ",
+              "expr": "sum((\n    process_resident_memory_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n)) by (instance) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -1108,14 +1115,14 @@
               "intervalFactor": 1,
               "legendFormat": "{{instance}}",
               "metric": "",
-              "query": "sum((\n    process_resident_memory_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr).*\"}\n    \n)) by (instance) ",
+              "query": "sum((\n    process_resident_memory_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n)) by (instance) ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "((\n    tikv_server_memory_quota_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr).*\"}\n    \n))  ",
+              "expr": "((\n    tikv_server_memory_quota_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  ",
               "format": "time_series",
               "hide": true,
               "instant": false,
@@ -1123,14 +1130,14 @@
               "intervalFactor": 1,
               "legendFormat": "quota-{{instance}}",
               "metric": "",
-              "query": "((\n    tikv_server_memory_quota_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr).*\"}\n    \n))  ",
+              "query": "((\n    tikv_server_memory_quota_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "max((\n    tikv_server_memory_quota_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr).*\"}\n    \n))  ",
+              "expr": "max((\n    tikv_server_memory_quota_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -1138,14 +1145,14 @@
               "intervalFactor": 1,
               "legendFormat": "max-quota",
               "metric": "",
-              "query": "max((\n    tikv_server_memory_quota_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr).*\"}\n    \n))  ",
+              "query": "max((\n    tikv_server_memory_quota_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "min((\n    tikv_server_memory_quota_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr).*\"}\n    \n))  ",
+              "expr": "min((\n    tikv_server_memory_quota_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -1153,7 +1160,7 @@
               "intervalFactor": 1,
               "legendFormat": "min-quota",
               "metric": "",
-              "query": "min((\n    tikv_server_memory_quota_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr).*\"}\n    \n))  ",
+              "query": "min((\n    tikv_server_memory_quota_bytes\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -1216,7 +1223,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -1349,7 +1357,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -1512,7 +1521,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -1645,7 +1655,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -1808,7 +1819,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -1941,7 +1953,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -2089,7 +2102,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -2151,7 +2165,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "(time() - ((\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr).*\"}\n    \n))  )",
+              "expr": "(time() - ((\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  )",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -2159,7 +2173,7 @@
               "intervalFactor": 1,
               "legendFormat": "{{instance}}",
               "metric": "",
-              "query": "(time() - ((\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr).*\"}\n    \n))  )",
+              "query": "(time() - ((\n    process_start_time_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    \n))  )",
               "refId": "",
               "step": 10,
               "target": ""
@@ -2273,7 +2287,8 @@
                     "yaxis": "left"
                   }
                 ]
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -2415,7 +2430,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -2623,7 +2639,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -2756,7 +2773,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -2889,7 +2907,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -3022,7 +3041,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -3155,7 +3175,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -3288,7 +3309,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -3421,7 +3443,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -3554,7 +3577,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -3702,7 +3726,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -3877,7 +3902,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -4010,7 +4036,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -4143,7 +4170,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -4381,7 +4409,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -4582,7 +4611,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -4783,7 +4813,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -5089,7 +5120,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -5327,7 +5359,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -5460,7 +5493,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -5871,7 +5905,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -6004,7 +6039,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -6152,7 +6188,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -6285,7 +6322,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -6427,7 +6465,8 @@
                     "yaxis": "left"
                   }
                 ]
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -6578,7 +6617,8 @@
                     "yaxis": "left"
                   }
                 ]
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -6750,7 +6790,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -6898,7 +6939,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -7088,7 +7130,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -7236,7 +7279,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -7369,7 +7413,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -7517,7 +7562,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -7665,7 +7711,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -7798,7 +7845,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -8006,7 +8054,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -8154,7 +8203,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -8287,7 +8337,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -8420,7 +8471,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -8548,6 +8600,7 @@
           "error": false,
           "fieldConfig": {
             "defaults": {
+              "color": null,
               "custom": {},
               "decimals": null,
               "mappings": [
@@ -8644,6 +8697,7 @@
           "error": false,
           "fieldConfig": {
             "defaults": {
+              "color": null,
               "custom": {},
               "decimals": null,
               "mappings": [
@@ -8787,7 +8841,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -8920,7 +8975,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -9158,7 +9214,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -9464,7 +9521,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -9770,7 +9828,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -10076,7 +10135,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -10382,7 +10442,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -10583,7 +10644,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -10773,7 +10835,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -10988,7 +11051,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -11120,7 +11184,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -11269,7 +11334,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -11401,7 +11467,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -11559,7 +11626,8 @@
                     "yaxis": "left"
                   }
                 ]
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -11709,7 +11777,8 @@
                     "yaxis": "left"
                   }
                 ]
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -11867,7 +11936,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -11999,7 +12069,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -12148,7 +12219,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -12280,7 +12352,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -12429,7 +12502,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -12561,7 +12635,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -12710,7 +12785,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -12842,7 +12918,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -13000,7 +13077,8 @@
                     "yaxis": "left"
                   }
                 ]
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -13150,7 +13228,8 @@
                     "yaxis": "left"
                   }
                 ]
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -13308,7 +13387,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -13440,7 +13520,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -13589,7 +13670,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -13721,7 +13803,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -13870,7 +13953,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -14002,7 +14086,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -14151,7 +14236,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -14283,7 +14369,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -14432,7 +14519,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -14564,7 +14652,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -14713,7 +14802,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -14845,7 +14935,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -14994,7 +15085,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -15126,7 +15218,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -15275,7 +15368,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -15407,7 +15501,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -15556,7 +15651,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -15688,7 +15784,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -15837,7 +15934,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -15969,7 +16067,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -16118,7 +16217,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -16251,7 +16351,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -16426,7 +16527,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -16603,7 +16705,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -16780,7 +16883,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -16999,7 +17103,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -17147,7 +17252,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -17295,7 +17401,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -17428,7 +17535,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -17618,7 +17726,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -17819,7 +17928,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -18020,7 +18130,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -18221,7 +18332,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -18422,7 +18534,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -18623,7 +18736,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -18824,7 +18938,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -19025,7 +19140,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -19226,7 +19342,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -19427,7 +19544,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -19628,7 +19746,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -19829,7 +19948,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -20177,7 +20297,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -20483,7 +20604,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -20789,7 +20911,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -21095,7 +21218,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -21401,7 +21525,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -21644,7 +21769,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -21777,7 +21903,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -21910,7 +22037,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -22043,7 +22171,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -22176,7 +22305,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -22309,7 +22439,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -22442,7 +22573,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -22575,7 +22707,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -22813,7 +22946,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -23119,7 +23253,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -23425,7 +23560,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -23836,7 +23972,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -23969,7 +24106,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -24159,7 +24297,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -24307,7 +24446,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -24665,7 +24805,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -25173,7 +25314,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -25306,7 +25448,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -25454,7 +25597,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -25587,7 +25731,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -25777,7 +25922,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -25910,7 +26056,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -26043,7 +26190,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -26176,7 +26324,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -26309,7 +26458,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -26442,7 +26592,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -26710,7 +26861,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -27016,7 +27168,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -27259,7 +27412,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -27392,7 +27546,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -27525,7 +27680,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -27658,7 +27814,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -27791,7 +27948,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -27924,7 +28082,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -28087,7 +28246,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -28250,7 +28410,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -28451,7 +28612,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -28652,7 +28814,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -28827,7 +28990,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -28960,7 +29124,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -29134,7 +29299,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -29309,7 +29475,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -29442,7 +29609,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -29575,7 +29743,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -29723,7 +29892,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -29871,7 +30041,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -30004,7 +30175,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -30167,7 +30339,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -30368,7 +30541,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -30531,7 +30705,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -30679,7 +30854,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -30827,7 +31003,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -30960,7 +31137,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -31088,6 +31266,7 @@
           "error": false,
           "fieldConfig": {
             "defaults": {
+              "color": null,
               "custom": {},
               "decimals": null,
               "mappings": [
@@ -31179,6 +31358,7 @@
           "error": false,
           "fieldConfig": {
             "defaults": {
+              "color": null,
               "custom": {},
               "decimals": null,
               "mappings": [],
@@ -31259,7 +31439,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -31392,7 +31573,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -31567,7 +31749,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -31745,7 +31928,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -31878,7 +32062,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -32041,7 +32226,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -32174,7 +32360,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -32337,7 +32524,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -32470,7 +32658,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -32633,7 +32822,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -32766,7 +32956,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -32967,7 +33158,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -33100,7 +33292,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -33301,7 +33494,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -33434,7 +33628,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -33672,7 +33867,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -33805,7 +34001,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -33938,7 +34135,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -34071,7 +34269,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -34204,7 +34403,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -34337,7 +34537,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -34470,7 +34671,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -34603,7 +34805,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -34751,7 +34954,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -34914,7 +35118,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -35062,7 +35267,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -35225,7 +35431,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -35358,7 +35565,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -35491,7 +35699,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -35624,7 +35833,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -35757,7 +35967,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -35958,7 +36169,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -36159,7 +36371,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -36360,7 +36573,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -36508,7 +36722,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -36641,7 +36856,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -36774,7 +36990,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -37027,7 +37244,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -37160,7 +37378,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -37308,7 +37527,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -37456,7 +37676,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -37589,7 +37810,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -37722,7 +37944,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -37870,7 +38093,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -38071,7 +38295,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -38219,7 +38444,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -38352,7 +38578,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -38485,7 +38712,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -38723,7 +38951,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -38924,7 +39153,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -39099,7 +39329,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -39277,7 +39508,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -39455,7 +39687,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -39633,7 +39866,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -39916,7 +40150,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -40117,7 +40352,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -40265,7 +40501,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -40413,7 +40650,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -40546,7 +40784,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -40784,7 +41023,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -41090,7 +41330,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -41396,7 +41637,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -41597,7 +41839,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -41760,7 +42003,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -41923,7 +42167,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -42071,7 +42316,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -42204,7 +42450,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -42352,7 +42599,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -42485,7 +42733,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -42633,7 +42882,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -42781,7 +43031,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -43061,7 +43312,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -43194,7 +43446,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -43327,7 +43580,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -43460,7 +43714,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -43593,7 +43848,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -43726,7 +43982,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -43901,7 +44158,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -44034,7 +44292,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -44167,7 +44426,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -44462,7 +44722,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -44610,7 +44871,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -44743,7 +45005,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -44876,7 +45139,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -45009,7 +45273,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -45142,7 +45407,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -45290,7 +45556,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -45438,7 +45705,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -45601,7 +45869,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -45734,7 +46003,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -45919,7 +46189,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -46067,7 +46338,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -46200,7 +46472,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -46348,7 +46621,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -46481,7 +46755,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -46614,7 +46889,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -46789,7 +47065,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -46937,7 +47214,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -47138,7 +47416,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -47339,7 +47618,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -47540,7 +47820,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -47741,7 +48022,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -47874,7 +48156,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -48007,7 +48290,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -48140,7 +48424,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -48273,7 +48558,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -48726,7 +49012,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -48927,7 +49214,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -49060,7 +49348,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -49193,7 +49482,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -49326,7 +49616,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -49459,7 +49750,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -49660,7 +49952,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -49793,7 +50086,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -49926,7 +50220,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -50101,7 +50396,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -50302,7 +50598,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -50503,7 +50800,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -50704,7 +51002,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -50905,7 +51204,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -51038,7 +51338,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -51171,7 +51472,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -51304,7 +51606,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -51437,7 +51740,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -51570,7 +51874,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -51808,7 +52113,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -52051,7 +52357,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -52199,7 +52506,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -52332,7 +52640,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -52480,7 +52789,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -52613,7 +52923,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -52746,7 +53057,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -52879,7 +53191,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -53027,7 +53340,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -53228,7 +53542,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -53534,7 +53849,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -53682,7 +53998,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -53857,7 +54174,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -54035,7 +54353,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -54236,7 +54555,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -54369,7 +54689,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -54502,7 +54823,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -54635,7 +54957,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -54768,7 +55091,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -54901,7 +55225,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -55029,6 +55354,7 @@
           "error": false,
           "fieldConfig": {
             "defaults": {
+              "color": null,
               "custom": {},
               "decimals": null,
               "mappings": null,
@@ -55104,6 +55430,7 @@
           "error": false,
           "fieldConfig": {
             "defaults": {
+              "color": null,
               "custom": {},
               "decimals": null,
               "mappings": null,
@@ -55184,7 +55511,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -55437,7 +55765,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -55570,7 +55899,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -55745,7 +56075,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -55877,7 +56208,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -56026,7 +56358,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -56159,7 +56492,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -56360,7 +56694,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -56508,7 +56843,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -56709,7 +57045,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -56842,7 +57179,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -56975,7 +57313,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -57108,7 +57447,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -57241,7 +57581,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -57479,7 +57820,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -57722,7 +58064,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -57855,7 +58198,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -57988,7 +58332,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -58121,7 +58466,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -58296,7 +58642,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -58429,7 +58776,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -58562,7 +58910,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -58710,7 +59059,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -58843,7 +59193,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -58976,7 +59327,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -59109,7 +59461,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -59284,7 +59637,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -59432,7 +59786,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -59607,7 +59962,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -59740,7 +60096,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -59873,7 +60230,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -60021,7 +60379,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -60184,7 +60543,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -60317,7 +60677,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -60450,7 +60811,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -60613,7 +60975,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -60761,7 +61124,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -60936,7 +61300,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -61068,7 +61433,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -61217,7 +61583,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -61349,7 +61716,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -61498,7 +61866,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -61630,7 +61999,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -61779,7 +62149,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -61912,7 +62283,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -62045,7 +62417,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -62178,7 +62551,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -62311,7 +62685,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -62444,7 +62819,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -62682,7 +63058,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -62815,7 +63192,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -62963,7 +63341,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -63111,7 +63490,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -63349,7 +63729,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -63482,7 +63863,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -63657,7 +64039,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -63789,7 +64172,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -63938,7 +64322,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -64101,7 +64486,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -64249,7 +64635,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -64382,7 +64769,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -64830,7 +65218,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -65278,7 +65667,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -65411,7 +65801,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -65544,7 +65935,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -65782,7 +66174,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -65957,7 +66350,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -66089,7 +66483,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -66238,7 +66633,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -66371,7 +66767,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -66714,7 +67111,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -67177,7 +67575,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -67445,7 +67844,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -67646,7 +68046,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -67847,7 +68248,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -67980,7 +68382,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 0,
@@ -68112,7 +68515,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -68261,7 +68665,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -68394,7 +68799,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -68527,7 +68933,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -68728,7 +69135,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -68861,7 +69269,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -69729,7 +70138,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -69877,7 +70287,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -70010,7 +70421,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -70143,7 +70555,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -70291,7 +70704,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -70461,6 +70875,7 @@
           "error": false,
           "fieldConfig": {
             "defaults": {
+              "color": null,
               "custom": {},
               "decimals": null,
               "mappings": [
@@ -70552,6 +70967,7 @@
           "error": false,
           "fieldConfig": {
             "defaults": {
+              "color": null,
               "custom": {},
               "decimals": null,
               "mappings": [
@@ -70648,6 +71064,7 @@
           "error": false,
           "fieldConfig": {
             "defaults": {
+              "color": null,
               "custom": {},
               "decimals": null,
               "mappings": null,
@@ -70723,6 +71140,7 @@
           "error": false,
           "fieldConfig": {
             "defaults": {
+              "color": null,
               "custom": {},
               "decimals": null,
               "mappings": null,
@@ -70798,6 +71216,7 @@
           "error": false,
           "fieldConfig": {
             "defaults": {
+              "color": null,
               "custom": {},
               "decimals": 0,
               "mappings": null,
@@ -70873,6 +71292,7 @@
           "error": false,
           "fieldConfig": {
             "defaults": {
+              "color": null,
               "custom": {},
               "decimals": 0,
               "mappings": null,
@@ -70948,6 +71368,7 @@
           "error": false,
           "fieldConfig": {
             "defaults": {
+              "color": null,
               "custom": {},
               "decimals": null,
               "mappings": null,
@@ -71023,6 +71444,7 @@
           "error": false,
           "fieldConfig": {
             "defaults": {
+              "color": null,
               "custom": {},
               "decimals": 0,
               "mappings": null,
@@ -71103,7 +71525,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 5,
@@ -71252,7 +71675,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -71385,7 +71809,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -71518,7 +71943,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -71651,7 +72077,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -71784,7 +72211,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -71932,7 +72360,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -72065,7 +72494,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -72198,7 +72628,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -73197,7 +73628,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -73330,7 +73762,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -73463,7 +73896,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -73596,7 +74030,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -73729,7 +74164,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -73862,7 +74298,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -73995,7 +74432,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -74128,7 +74566,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -74471,7 +74910,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -74604,7 +75044,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -74737,7 +75178,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -74870,7 +75312,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -75003,7 +75446,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -75136,7 +75580,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -75311,7 +75756,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -75459,7 +75905,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -75592,7 +76039,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -75725,7 +76173,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -75900,7 +76349,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -76033,7 +76483,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -76166,7 +76617,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -76299,7 +76751,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -76432,7 +76885,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -76565,7 +77019,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -76698,7 +77153,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -76760,7 +77216,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    tikv_memory_profile_auto_dump_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr).*\"}\n    [$__rate_interval]\n)) by (component, action) ",
+              "expr": "sum(rate(\n    tikv_memory_profile_auto_dump_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (component, action) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -76768,7 +77224,7 @@
               "intervalFactor": 1,
               "legendFormat": "{{component}}-{{action}}",
               "metric": "",
-              "query": "sum(rate(\n    tikv_memory_profile_auto_dump_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr).*\"}\n    [$__rate_interval]\n)) by (component, action) ",
+              "query": "sum(rate(\n    tikv_memory_profile_auto_dump_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",job=~\".*(tikv|copr|schema-manager).*\"}\n    [$__rate_interval]\n)) by (component, action) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -76873,7 +77329,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -77006,7 +77463,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -77139,7 +77597,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -77287,7 +77746,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -77420,7 +77880,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -77553,7 +78014,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -77686,7 +78148,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -77819,7 +78282,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -77952,7 +78416,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -78085,7 +78550,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -78218,7 +78684,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -78351,7 +78818,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -78484,7 +78952,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -78617,7 +79086,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -78765,7 +79235,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -78913,7 +79384,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -79091,7 +79563,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -79239,7 +79712,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -79372,7 +79846,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -79520,7 +79995,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -79653,7 +80129,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -79786,7 +80263,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -79919,7 +80397,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -80067,7 +80546,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -80215,7 +80695,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -80363,7 +80844,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -80511,7 +80993,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -80644,7 +81127,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -80819,7 +81303,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -81020,7 +81505,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -81195,7 +81681,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -81328,7 +81815,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -81470,7 +81958,8 @@
                     "yaxis": "left"
                   }
                 ]
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -81642,7 +82131,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -81843,7 +82333,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -82044,7 +82535,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -82245,7 +82737,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -82446,7 +82939,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -82621,7 +83115,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -82754,7 +83249,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -82887,7 +83383,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -83020,7 +83517,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -83153,7 +83651,8 @@
               "thresholds": {
                 "mode": "absolute",
                 "steps": []
-              }
+              },
+              "unit": ""
             }
           },
           "fill": 1,
@@ -83349,6 +83848,7 @@
           "error": false,
           "fieldConfig": {
             "defaults": {
+              "color": null,
               "custom": {},
               "decimals": null,
               "mappings": null,
@@ -83742,6 +84242,7 @@
   },
   "timepicker": {
     "hidden": false,
+    "nowDelay": null,
     "refresh_intervals": [
       "5s",
       "10s",
