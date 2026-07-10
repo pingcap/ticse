@@ -33,7 +33,10 @@ use native_br::{
     restore_keyspace::BackupCluster,
 };
 use protobuf::Message;
-use schema::schema::{DbInfo, STATE_PUBLIC, TableInfo};
+use schema::{
+    DEFAULT_SCAN_BATCH_SIZE,
+    schema::{DbInfo, STATE_PUBLIC, TableInfo},
+};
 use security::SecurityConfig;
 use serde_derive::{Deserialize, Serialize};
 use tidb_query_datatype::codec::{
@@ -54,7 +57,6 @@ use crate::check_table::Handle::{Common, Int};
 
 const TXN_CHUNK_WORKER_POOL_SIZE: usize = 2;
 const RESOLVE_LOCKS_BATCH_SIZE: usize = 1024;
-const SCHEMA_SCAN_BATCH_SIZE: usize = 1024;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
 #[serde(default)]
@@ -192,7 +194,6 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
             backup_reader.clone(),
             &keyspace_prefix,
             TimeStamp::new(check_table_ts),
-            SCHEMA_SCAN_BATCH_SIZE as u32,
         ))
         .unwrap();
         let starts_from_table_id = if idx == 0 {
@@ -511,6 +512,7 @@ pub(crate) struct BackupReader {
     snap_ctx: SnapCtx,
     metas: Arc<Vec<ShardMeta>>,
     snap_cache: Arc<Mutex<Option<SnapAccess>>>,
+    scan_batch_size: usize,
 }
 
 impl BackupReader {
@@ -547,6 +549,7 @@ impl BackupReader {
             snap_ctx,
             metas: Arc::new(metas),
             snap_cache: Arc::new(Mutex::new(None)),
+            scan_batch_size: DEFAULT_SCAN_BATCH_SIZE as usize,
         }
     }
 
@@ -697,13 +700,11 @@ impl schema::KvScanner for BackupReader {
         start: &[u8],
         end: &[u8],
         _start_ts: TimeStamp,
-        scan_batch_size: u32,
     ) -> Result<Vec<KvPair>, String> {
         let mut pairs = vec![];
-        let scan_batch_size = scan_batch_size as usize;
         self.iterate(start, end, |key, _, val| {
             pairs.push((key.to_vec(), val.to_vec()));
-            scan_batch_size == 0 || pairs.len() < scan_batch_size
+            self.scan_batch_size == 0 || pairs.len() < self.scan_batch_size
         })?;
         Ok(pairs)
     }

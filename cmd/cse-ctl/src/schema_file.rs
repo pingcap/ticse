@@ -11,7 +11,7 @@ use kvengine::{
     dfs::{DFSConfig, FileType},
     table::{file::InMemFile, schema_file::SchemaFile},
 };
-use schema::{KvGetter, KvScanner};
+use schema::{DEFAULT_SCAN_BATCH_SIZE, KvGetter, KvScanner};
 use security::SecurityConfig;
 use tikv_client::{
     BoundRange, Key, KvPair, TimestampExt, TransactionClient as TxnClient, TransactionOptions,
@@ -147,10 +147,10 @@ fn execute_show_schema_file(args: ShowSchemaArgs) {
 }
 
 const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 128 * 1024 * 1024; // 128MB
-const DEFAULT_SCAN_BATCH_SIZE: u32 = 1024;
 
 struct SchemaMetaKvClient {
     txn_client: TxnClient,
+    scan_batch_size: u32,
 }
 
 #[async_trait]
@@ -160,7 +160,6 @@ impl KvScanner for SchemaMetaKvClient {
         start: &[u8],
         end: &[u8],
         start_ts: TimeStamp,
-        scan_batch_size: u32,
     ) -> std::result::Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
         let txn_start_ts = tikv_client::Timestamp::from_version(start_ts.into_inner());
         let mut snapshot = self
@@ -168,13 +167,8 @@ impl KvScanner for SchemaMetaKvClient {
             .snapshot(txn_start_ts, TransactionOptions::new_pessimistic());
 
         let scan_range: BoundRange = (start.to_vec()..end.to_vec()).into();
-        let limit = if scan_batch_size == 0 {
-            DEFAULT_SCAN_BATCH_SIZE
-        } else {
-            scan_batch_size
-        };
         let batch: Vec<KvPair> = snapshot
-            .scan(scan_range, limit)
+            .scan(scan_range, self.scan_batch_size)
             .await
             .map_err(|e| e.to_string())?
             .collect();
@@ -279,21 +273,18 @@ fn execute_show_schema_meta(args: ShowSchemaArgs) {
                 .map_err(|e| format!("get timestamp failed: {e:?}"))?;
             let start_ts = TimeStamp::new(now.version());
 
-            let kv = Arc::new(SchemaMetaKvClient { txn_client });
+            let kv = Arc::new(SchemaMetaKvClient {
+                txn_client,
+                scan_batch_size: DEFAULT_SCAN_BATCH_SIZE,
+            });
             let kv_getter: Arc<dyn KvGetter> = kv.clone();
             let kv_scanner: Arc<dyn KvScanner> = kv.clone();
 
             let meta_schema_version =
                 schema::get_schema_version(kv_getter.clone(), args.keyspace_id, start_ts).await?;
-            let sync_result = schema::sync_schema(
-                kv_getter,
-                kv_scanner,
-                args.keyspace_id,
-                None,
-                start_ts,
-                DEFAULT_SCAN_BATCH_SIZE,
-            )
-            .await?;
+            let sync_result =
+                schema::sync_schema(kv_getter, kv_scanner, args.keyspace_id, None, start_ts)
+                    .await?;
             let synced_schema_version = sync_result.schema_version;
             let mut tables = sync_result.table_infos;
             if let Some(table_id) = args.table_id {

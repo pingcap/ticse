@@ -16,38 +16,34 @@ use crate::schema::{DbInfo, STATE_PUBLIC, TableInfo};
 
 const M_DBS: &[u8] = b"mDBs";
 const M_TABLE_PREFIX: &[u8] = b"Table";
+pub const DEFAULT_SCAN_BATCH_SIZE: u32 = 1024;
 
 pub async fn load_schema(
     kv_scanner: Arc<dyn KvScanner>,
     keyspace: &[u8],
     start_ts: TimeStamp,
-    scan_batch_size: u32,
 ) -> Result<Vec<DbInfo>, String> {
-    load_schema_internal(kv_scanner, keyspace, start_ts, scan_batch_size, false).await
+    load_schema_internal(kv_scanner, keyspace, start_ts, false).await
 }
 
 pub(crate) async fn load_schema_with_required_changes(
     kv_scanner: Arc<dyn KvScanner>,
     keyspace: &[u8],
     start_ts: TimeStamp,
-    scan_batch_size: u32,
 ) -> Result<Vec<DbInfo>, String> {
-    load_schema_internal(kv_scanner, keyspace, start_ts, scan_batch_size, true).await
+    load_schema_internal(kv_scanner, keyspace, start_ts, true).await
 }
 
 async fn load_schema_internal(
     kv_scanner: Arc<dyn KvScanner>,
     keyspace: &[u8],
     start_ts: TimeStamp,
-    scan_batch_size: u32,
     only_required_changes: bool,
 ) -> Result<Vec<DbInfo>, String> {
     let mut dbs = vec![];
     let (mut start, end) = dbs_range_keys(keyspace);
     loop {
-        let pairs = kv_scanner
-            .scan(&start, &end, start_ts, scan_batch_size)
-            .await?;
+        let pairs = kv_scanner.scan(&start, &end, start_ts).await?;
         if pairs.is_empty() {
             break;
         }
@@ -60,7 +56,7 @@ async fn load_schema_internal(
         start = next_scan_start_key(&pairs);
 
         for (key, value) in pairs {
-            let mut db = parse_public_db_info(&key, &value)?;
+            let mut db = parse_db_info(&key, &value)?;
             if db.state != STATE_PUBLIC {
                 continue;
             }
@@ -69,7 +65,6 @@ async fn load_schema_internal(
                 keyspace,
                 db.id,
                 start_ts,
-                scan_batch_size,
                 only_required_changes,
             )
             .await?;
@@ -86,7 +81,6 @@ async fn load_db_tables(
     keyspace: &[u8],
     db_id: i64,
     start_ts: TimeStamp,
-    scan_batch_size: u32,
     only_required_changes: bool,
 ) -> Result<Vec<TableInfo>, String> {
     let start_key = db_tables_start_key(keyspace, db_id);
@@ -95,9 +89,7 @@ async fn load_db_tables(
     let mut tables = vec![];
 
     loop {
-        let pairs = kv_scanner
-            .scan(&start, &end, start_ts, scan_batch_size)
-            .await?;
+        let pairs = kv_scanner.scan(&start, &end, start_ts).await?;
         if pairs.is_empty() {
             break;
         }
@@ -129,7 +121,7 @@ async fn load_db_tables(
     Ok(tables)
 }
 
-fn parse_public_db_info(key: &[u8], value: &[u8]) -> Result<DbInfo, String> {
+fn parse_db_info(key: &[u8], value: &[u8]) -> Result<DbInfo, String> {
     serde_json::from_slice(value).map_err(|err| {
         let key = log_wrappers::hex_encode_upper(key);
         let val = String::from_utf8_lossy(value);
@@ -174,16 +166,17 @@ fn next_scan_start_key(pairs: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
 
 #[async_trait]
 pub trait KvScanner: Send + Sync {
-    /// Scans at most one batch of kv pairs from `[start, end)`.
+    /// Scans one batch of kv pairs from `[start, end)`.
     ///
     /// Callers should continue scanning from the last returned key plus a
-    /// trailing `0` byte until an empty batch is returned.
+    /// trailing `0` byte until an empty batch is returned. Implementations may
+    /// return the whole remaining range when their configured batch size is
+    /// `0`.
     async fn scan(
         &self,
         start: &[u8],
         end: &[u8],
         start_ts: TimeStamp,
-        scan_batch_size: u32,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String>;
 }
 
@@ -212,17 +205,11 @@ mod tests {
             start: &[u8],
             end: &[u8],
             _start_ts: TimeStamp,
-            scan_batch_size: u32,
         ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
-            let batch_size = if scan_batch_size == 0 {
-                self.scan_batch_size
-            } else {
-                scan_batch_size as usize
-            };
-            let batch_size = if batch_size == 0 {
+            let batch_size = if self.scan_batch_size == 0 {
                 usize::MAX
             } else {
-                batch_size
+                self.scan_batch_size
             };
             let mut pairs = self
                 .data
@@ -258,13 +245,7 @@ mod tests {
         );
 
         let keyspace = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
-        let dbs = block_on(load_schema(
-            Arc::new(kv),
-            &keyspace,
-            TimeStamp::default(),
-            1,
-        ))
-        .unwrap();
+        let dbs = block_on(load_schema(Arc::new(kv), &keyspace, TimeStamp::default())).unwrap();
         assert_eq!(dbs.len(), 1);
         assert_eq!(dbs[0].id, db_id);
         let mut table_ids = dbs[0].tables.iter().map(|tbl| tbl.id).collect::<Vec<_>>();
@@ -305,7 +286,6 @@ mod tests {
             Arc::new(kv),
             &keyspace,
             TimeStamp::default(),
-            1,
         ))
         .unwrap();
 
