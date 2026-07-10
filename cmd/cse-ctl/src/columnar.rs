@@ -4,7 +4,7 @@ use std::{ops::Deref, path::PathBuf, sync::Arc};
 
 use clap::Args;
 use kvengine::{
-    dfs::{DFSConfig, Dfs, FileType, Options, S3Fs},
+    dfs::{DFSConfig, FileType},
     table::{
         columnar::{Block, ColumnarConcatReader, ColumnarFile, ColumnarMetaCache, ColumnarReader},
         file::{File, InMemFile},
@@ -133,13 +133,7 @@ fn load_schema_file_if_any(
             panic!("please specify only one of --schema-id or --schema-local")
         }
         (Some(schema_id), None) => {
-            let s3fs = S3Fs::new_from_config(config.dfs.clone());
-            let runtime = s3fs.get_runtime();
-            runtime
-                .block_on(
-                    s3fs.read_file(*schema_id, Options::default().with_type(FileType::Schema)),
-                )
-                .expect("failed to read schema file from dfs")
+            get_file_data_from_dfs(*schema_id, FileType::Schema, &config.dfs)
         }
         (None, Some(schema_local)) => crate::sst::get_file_data_from_local(schema_local),
     };

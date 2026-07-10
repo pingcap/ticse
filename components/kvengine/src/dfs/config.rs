@@ -36,7 +36,7 @@ pub struct Config {
     ///
     /// Set to 0 to disable (unlimited).
     ///
-    /// NOTE: Azure backend is not supported.
+    /// NOTE: Azure backend is not supported; S3/OSS and GCS are supported.
     pub max_read_throughput: ReadableSize,
 
     pub conn_options: ConnOptions,
@@ -169,5 +169,76 @@ impl Default for ConnOptions {
             keep_alive_duration: ReadableDuration(KEEP_ALIVE_INTERVAL),
             pool_idle_timeout: ReadableDuration(POOL_IDLE_TIMEOUT),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{env, ffi::OsString, sync::Mutex};
+
+    use super::*;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvRestore {
+        name: &'static str,
+        value: Option<OsString>,
+    }
+
+    impl EnvRestore {
+        fn set(name: &'static str, value: &str) -> Self {
+            let old = env::var_os(name);
+            env::set_var(name, value);
+            Self { name, value: old }
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            if let Some(value) = &self.value {
+                env::set_var(self.name, value);
+            } else {
+                env::remove_var(self.name);
+            }
+        }
+    }
+
+    #[test]
+    fn test_missing_backend_keeps_s3_default() {
+        let config: Config =
+            serde_json::from_str(r#"{"s3-endpoint":"https://oss.example.com"}"#).unwrap();
+
+        assert_eq!(config.backend, "s3");
+        assert_eq!(config.s3_endpoint, "https://oss.example.com");
+    }
+
+    #[test]
+    fn test_aws_and_aliyun_config_round_trip_keeps_backend() {
+        for endpoint in ["", "https://oss.example.com"] {
+            let config = Config {
+                s3_endpoint: endpoint.to_string(),
+                s3_bucket: "existing-bucket".to_string(),
+                ..Config::default()
+            };
+
+            let encoded = serde_json::to_string(&config).unwrap();
+            let decoded: Config = serde_json::from_str(&encoded).unwrap();
+
+            assert_eq!(decoded, config);
+            assert_eq!(decoded.backend, "s3");
+        }
+    }
+
+    #[test]
+    fn test_existing_backend_environment_override_is_unchanged() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _backend = EnvRestore::set("DFS_BACKEND", "s3");
+        let _endpoint = EnvRestore::set("DFS_S3_ENDPOINT", "https://oss.example.com");
+        let mut config = Config::default();
+
+        config.override_from_env();
+
+        assert_eq!(config.backend, "s3");
+        assert_eq!(config.s3_endpoint, "https://oss.example.com");
     }
 }

@@ -1170,6 +1170,14 @@ Why:
 - Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
 - S3-backed DFS supports storage class operations.
+- GCS is selected only by exact `backend=gcs`. It reuses the existing
+  bucket/prefix/endpoint fields, authenticates with ADC, and does not execute
+  any ADC or GCS code on S3/OSS paths.
+- GCS logical deletion is custom metadata. Permanent GC must use
+  `permanently_remove_if_marked_before`: it re-reads current metadata and sends
+  generation plus metageneration preconditions. A retain, replacement, or 412
+  response leaves the object intact for a later scan. Never replace this with
+  list-then-unconditional-delete.
 - `MultiPartUploader` owns DFS multipart upload state, bounds concurrent part
   uploads, and aborts unfinished uploads on drop. Multipart DFS primitives are
   async; the uploader keeps a synchronous buffering API for callers that only
@@ -1177,6 +1185,8 @@ Why:
 - S3 multipart upload uses the same AWS CRC32 checksum representation as
   single-object uploads. Uploaded part metadata carries the optional checksum
   through to the complete request.
+- GCS XML multipart upload preserves service-returned ETags verbatim. The S3
+  CRC32 representation is not a GCS CRC32C checksum and must not be reused.
 
 ### 24.2 File Naming And Directories
 
@@ -1240,7 +1250,8 @@ Why:
 - The transition limiter returns a remote-read charge. Commit the charge only
   after the remote load succeeds; dropping an uncommitted charge refunds the
   consumed limiter bytes.
-- Currently only S3 backend is supported.
+- S3/OSS and GCS honor the DFS read limiter; Azure does not currently support
+  it.
 
 ### 25.3 Low Space Threshold
 

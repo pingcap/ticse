@@ -38,6 +38,7 @@ bstr = { workspace = true }
 bytemuck = { workspace = true }
 byteorder = { workspace = true }
 bytes = { workspace = true }
+chrono = { workspace = true }
 clara_fts = { workspace = true }
 cloud_encryption = { workspace = true }
 codec = { workspace = true }
@@ -58,6 +59,7 @@ fslock = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
+http1 = { workspace = true }
 hyper = { workspace = true }
 hyper-rustls = { workspace = true }
 hyper-tls = { workspace = true }
@@ -98,6 +100,8 @@ slog = { workspace = true }
 slog-global = { workspace = true }
 slog-term = { workspace = true }
 stable_deref_trait = { workspace = true }
+tame-gcs = { workspace = true }
+tame-oauth = { workspace = true }
 tantivy = { workspace = true }
 tempfile = { workspace = true }
 tencentcloud = { workspace = true }

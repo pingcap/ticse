@@ -195,8 +195,8 @@ impl ServerCluster {
     fn prepare_dfs(config: &TikvConfig, pd_client: Arc<dyn PdClient>) -> Arc<dyn Dfs> {
         let dfs_conf = &config.dfs;
         match dfs_conf.backend.to_ascii_lowercase().as_str() {
-            "azure" => {
-                info!("prepare_dfs: use Azure");
+            "azure" | "gcs" => {
+                info!("prepare_dfs: use configured cloud backend"; "backend" => &dfs_conf.backend);
                 kvengine::dfs::new_dfs_from_config(dfs_conf.clone())
             }
             _ => {

@@ -129,6 +129,22 @@ use crate::{
     txn_file_lock_resolver::TxnFileLockResolverRunner,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DfsSelection {
+    Configured,
+    Builtin,
+    Memory,
+}
+
+fn select_dfs(config: &kvengine::dfs::DFSConfig) -> DfsSelection {
+    match config.backend.to_ascii_lowercase().as_str() {
+        "azure" | "gcs" => DfsSelection::Configured,
+        _ if config.s3_bucket.is_empty() && config.s3_endpoint.is_empty() => DfsSelection::Builtin,
+        _ if config.s3_endpoint == "memory" => DfsSelection::Memory,
+        _ => DfsSelection::Configured,
+    }
+}
+
 const RESERVED_OPEN_FDS: u64 = 1000;
 
 const DEFAULT_METRICS_FLUSH_INTERVAL: Duration = Duration::from_millis(10_000);
@@ -292,20 +308,15 @@ impl TikvServer {
         }
 
         let dfs_conf = &config.dfs;
-        let dfs: Arc<dyn Dfs> = match dfs_conf.backend.to_ascii_lowercase().as_str() {
-            "azure" => kvengine::dfs::new_dfs_from_config(dfs_conf.clone()),
-            _ => {
-                if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty() {
-                    info!("disable IA because builtin DFS is used");
-                    config.kvengine.ia = IaConfig::disabled();
-                    let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
-                    Arc::new(builtin_dfs)
-                } else if dfs_conf.s3_endpoint == "memory" {
-                    Arc::new(kvengine::dfs::InMemFs::new())
-                } else {
-                    kvengine::dfs::new_dfs_from_config(dfs_conf.clone())
-                }
+        let dfs: Arc<dyn Dfs> = match select_dfs(dfs_conf) {
+            DfsSelection::Configured => kvengine::dfs::new_dfs_from_config(dfs_conf.clone()),
+            DfsSelection::Builtin => {
+                info!("disable IA because builtin DFS is used");
+                config.kvengine.ia = IaConfig::disabled();
+                let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
+                Arc::new(builtin_dfs)
             }
+            DfsSelection::Memory => Arc::new(kvengine::dfs::InMemFs::new()),
         };
 
         (security_mgr, env, pd_client, dfs)
@@ -2197,5 +2208,41 @@ impl Stop for RefCell<Option<tokio::runtime::Runtime>> {
 impl Stop for Arc<resource_control::ServiceLimitFetcher> {
     fn stop(self: Box<Self>) {
         self.stop_and_join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_select_dfs_preserves_builtin_and_memory_rules() {
+        assert_eq!(
+            select_dfs(&kvengine::dfs::DFSConfig::default()),
+            DfsSelection::Builtin
+        );
+
+        let memory = kvengine::dfs::DFSConfig {
+            s3_endpoint: "memory".to_string(),
+            ..kvengine::dfs::DFSConfig::default()
+        };
+        assert_eq!(select_dfs(&memory), DfsSelection::Memory);
+
+        let s3 = kvengine::dfs::DFSConfig {
+            s3_bucket: "existing-bucket".to_string(),
+            ..kvengine::dfs::DFSConfig::default()
+        };
+        assert_eq!(select_dfs(&s3), DfsSelection::Configured);
+    }
+
+    #[test]
+    fn test_select_dfs_routes_gcs_before_empty_endpoint_fallback() {
+        let gcs = kvengine::dfs::DFSConfig {
+            backend: "gcs".to_string(),
+            s3_bucket: "gcs-bucket".to_string(),
+            ..kvengine::dfs::DFSConfig::default()
+        };
+
+        assert_eq!(select_dfs(&gcs), DfsSelection::Configured);
     }
 }

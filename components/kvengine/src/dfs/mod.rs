@@ -3,6 +3,7 @@
 
 mod azure;
 mod config;
+mod gcs;
 mod metrics;
 mod multipart_upload;
 mod remote_cached;
@@ -19,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     result,
     sync::{Arc, atomic::AtomicU64},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -31,6 +32,7 @@ pub use config::{
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage};
 use farmhash::fingerprint64;
 use file_system;
+pub use gcs::*;
 pub use metrics::*;
 pub use multipart_upload::*;
 use rand::Rng;
@@ -107,8 +109,37 @@ pub trait Dfs: Any + Sync + Send {
     /// `None` if file_len is unknown when invoke this method.
     async fn remove(&self, file_id: u64, file_len: Option<u64>, opts: Options);
 
+    /// Fallibly marks an object for provider-managed garbage collection.
+    ///
+    /// This is intentionally separate from `remove`, whose legacy signature
+    /// cannot report failures. Existing backends do not use this method.
+    async fn mark_for_gc(
+        &self,
+        _file_id: u64,
+        _file_len: Option<u64>,
+        _opts: Options,
+    ) -> Result<()> {
+        Err(Error::Other("mark_for_gc is unsupported".to_string()))
+    }
+
     /// Remove the file from DFS permanently.
     async fn permanently_remove(&self, file_id: u64, opts: Options) -> Result<()>;
+
+    /// Permanently removes the current object only when it is still marked for
+    /// deletion and its current metadata predates `cutoff`.
+    ///
+    /// Returns `true` only when an object was deleted. Existing backends do not
+    /// use this GCS GC safety contract.
+    async fn permanently_remove_if_marked_before(
+        &self,
+        _file_id: u64,
+        _opts: Options,
+        _cutoff: SystemTime,
+    ) -> Result<bool> {
+        Err(Error::Other(
+            "permanently_remove_if_marked_before is unsupported".to_string(),
+        ))
+    }
 
     /// get_runtime gets the tokio runtime for the DFS.
     fn get_runtime(&self) -> &tokio::runtime::Runtime;
@@ -380,6 +411,7 @@ pub async fn reserve_quota_async(
 pub fn new_dfs_from_config(conf: DFSConfig) -> Arc<dyn Dfs> {
     match conf.backend.to_ascii_lowercase().as_str() {
         "azure" => Arc::new(AzureFs::new_from_config(conf)),
+        "gcs" => Arc::new(GcsFs::new_from_config(conf)),
         _ => Arc::new(S3Fs::new_from_config(conf)),
     }
 }
@@ -399,6 +431,7 @@ fn build_read_speed_limiter(max_throughput: tikv_util::config::ReadableSize) -> 
 pub fn new_object_storage_from_config(conf: DFSConfig) -> Box<dyn ObjectStorage> {
     match conf.backend.to_ascii_lowercase().as_str() {
         "azure" => Box::new(AzureFs::new_from_config(conf)),
+        "gcs" => Box::new(GcsFs::new_from_config(conf)),
         _ => Box::new(S3Fs::new_from_config(conf)),
     }
 }
@@ -965,10 +998,127 @@ pub fn try_parse_other_file_id(key: &str) -> Option<(u64, FileType)> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::MetadataExt;
+    use std::{any::Any, env, ffi::OsString, os::unix::fs::MetadataExt, sync::Mutex};
 
     use super::*;
     use crate::dfs::LocalFs;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvRestore {
+        name: &'static str,
+        value: Option<OsString>,
+    }
+
+    impl EnvRestore {
+        fn set(name: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let old = env::var_os(name);
+            env::set_var(name, value);
+            Self { name, value: old }
+        }
+
+        fn remove(name: &'static str) -> Self {
+            let old = env::var_os(name);
+            env::remove_var(name);
+            Self { name, value: old }
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            if let Some(value) = &self.value {
+                env::set_var(self.name, value);
+            } else {
+                env::remove_var(self.name);
+            }
+        }
+    }
+
+    #[test]
+    fn test_dfs_factory_preserves_s3_fallback() {
+        for backend in ["s3", "S3", "unknown"] {
+            let mut config = DFSConfig::default();
+            config.backend = backend.to_string();
+
+            let dfs = new_dfs_from_config(config);
+
+            assert!(
+                (dfs.as_ref() as &dyn Any).is::<S3Fs>(),
+                "backend {} must keep using S3Fs",
+                backend
+            );
+        }
+    }
+
+    #[test]
+    fn test_dfs_factory_preserves_azure_branch() {
+        let mut config = DFSConfig::default();
+        config.backend = "azure".to_string();
+
+        let panic = match std::panic::catch_unwind(|| new_dfs_from_config(config)) {
+            Ok(_) => panic!("azure backend unexpectedly constructed without a container"),
+            Err(panic) => panic,
+        };
+        let message = if let Some(message) = panic.downcast_ref::<String>() {
+            message.as_str()
+        } else {
+            panic.downcast_ref::<&str>().copied().unwrap_or_default()
+        };
+
+        assert!(message.contains("failed to initialize azure dfs"));
+    }
+
+    #[test]
+    fn test_dfs_factories_construct_gcs_only_for_explicit_backend() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let adc_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            adc_dir.path().join("application_default_credentials.json"),
+            r#"{
+                "client_id":"test-client",
+                "client_secret":"test-secret",
+                "refresh_token":"test-refresh",
+                "type":"authorized_user"
+            }"#,
+        )
+        .unwrap();
+        let _cloudsdk = EnvRestore::set("CLOUDSDK_CONFIG", adc_dir.path());
+        let _service_account = EnvRestore::remove("GOOGLE_APPLICATION_CREDENTIALS");
+        let config = DFSConfig {
+            backend: "gcs".to_string(),
+            s3_bucket: "gcs-bucket".to_string(),
+            ..DFSConfig::default()
+        };
+
+        let dfs = new_dfs_from_config(config.clone());
+        assert!((dfs.as_ref() as &dyn Any).is::<GcsFs>());
+
+        let _object_storage = new_object_storage_from_config(config);
+    }
+
+    #[test]
+    fn test_gc_specific_methods_default_to_unsupported() {
+        let dfs = InMemFs::new();
+        let mark_err = dfs
+            .get_runtime()
+            .block_on(dfs.mark_for_gc(1, None, Options::default()))
+            .unwrap_err();
+        assert!(mark_err.to_string().contains("mark_for_gc is unsupported"));
+
+        let delete_err = dfs
+            .get_runtime()
+            .block_on(dfs.permanently_remove_if_marked_before(
+                1,
+                Options::default(),
+                std::time::SystemTime::now(),
+            ))
+            .unwrap_err();
+        assert!(
+            delete_err
+                .to_string()
+                .contains("permanently_remove_if_marked_before is unsupported")
+        );
+    }
 
     #[test]
     fn test_local_fs() {

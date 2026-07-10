@@ -10,7 +10,7 @@ use std::{
     result::Result as StdResult,
     sync::Arc,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use bytes::Buf;
@@ -127,6 +127,7 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
 
     let start_after = arg.start.unwrap_or_default();
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
+    let is_gcs = config.dfs.backend.eq_ignore_ascii_case("gcs");
     let dfs = new_dfs_from_config(config.dfs);
     if let Some(s3fs) = (dfs.as_ref() as &dyn std::any::Any).downcast_ref::<kvengine::dfs::S3Fs>() {
         s3fs.set_removed_files_to_ia(arg.removed_files_to_ia);
@@ -145,6 +146,7 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
         config.gc_lifetime,
         arg.concurrency,
         file_types_whitelist,
+        is_gcs,
     );
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -180,6 +182,13 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
 }
 
 fn validate_config(config: &DfsGcConfig) {
+    if config.dfs.backend.eq_ignore_ascii_case("gcs") {
+        assert!(
+            config.gc_lifetime.is_some(),
+            "gc_lifetime is required for backend=gcs; no object will be permanently deleted without it"
+        );
+        return;
+    }
     if config.gc_lifetime.is_some() {
         let s3_endpoint = url::Url::parse(&config.dfs.s3_endpoint).expect("parse dfs.s3_endpoint");
         // Assume that in test environment (e.g. minio) s3 endpoint must be configured
@@ -248,6 +257,7 @@ struct GcWorker {
     gc_lifetime: Option<chrono::Duration>,
     concurrency: usize,
     file_types_whitelist: Vec<FileType>,
+    is_gcs: bool,
 }
 
 #[derive(Default)]
@@ -306,6 +316,7 @@ impl GcWorker {
         gc_lifetime: Option<Duration>,
         concurrency: usize,
         file_types_whitelist: Vec<FileType>,
+        is_gcs: bool,
     ) -> Self {
         Self {
             pd,
@@ -315,6 +326,7 @@ impl GcWorker {
             gc_lifetime: gc_lifetime.map(|d| chrono::Duration::from_std(d).unwrap()),
             concurrency,
             file_types_whitelist,
+            is_gcs,
         }
     }
 
@@ -529,9 +541,16 @@ impl GcWorker {
         };
 
         if !removed {
-            self.dfs
-                .remove(s3_obj.file_id, Some(s3_obj.size), opts)
-                .await;
+            if self.is_gcs {
+                self.dfs
+                    .mark_for_gc(s3_obj.file_id, Some(s3_obj.size), opts)
+                    .await
+                    .map_err(Error::DfsError)?;
+            } else {
+                self.dfs
+                    .remove(s3_obj.file_id, Some(s3_obj.size), opts)
+                    .await;
+            }
             stat.lock().await.removed += 1;
             info!(
                 "{}.{} ({}) is removed",
@@ -541,22 +560,64 @@ impl GcWorker {
             let duration = *start_time - s3_obj.last_modified;
 
             if duration > gc_lifetime {
-                if let Err(err) = self.dfs.permanently_remove(s3_obj.file_id, opts).await {
-                    warn!("{} permanently_remove error: {:?}", s3_obj.file_id, err);
-                    return Err(Error::DfsError(err));
+                let removed = if self.is_gcs {
+                    let cutoff: SystemTime = (*start_time - gc_lifetime).into();
+                    self.dfs
+                        .permanently_remove_if_marked_before(s3_obj.file_id, opts, cutoff)
+                        .await
                 } else {
-                    info!(
-                        "{}.{} ({}) is permanently removed, removed at {} ({:.2} min)",
-                        s3_obj.file_id,
-                        s3_obj.ftype,
-                        &s3_obj.key,
-                        s3_obj.last_modified,
-                        duration.num_seconds() as f64 / 60.0
-                    );
-                    stat.lock().await.permanently_removed += 1;
+                    self.dfs
+                        .permanently_remove(s3_obj.file_id, opts)
+                        .await
+                        .map(|_| true)
+                };
+                match removed {
+                    Err(err) => {
+                        warn!("{} permanently_remove error: {:?}", s3_obj.file_id, err);
+                        return Err(Error::DfsError(err));
+                    }
+                    Ok(true) => {
+                        info!(
+                            "{}.{} ({}) is permanently removed, removed at {} ({:.2} min)",
+                            s3_obj.file_id,
+                            s3_obj.ftype,
+                            &s3_obj.key,
+                            s3_obj.last_modified,
+                            duration.num_seconds() as f64 / 60.0
+                        );
+                        stat.lock().await.permanently_removed += 1;
+                    }
+                    Ok(false) => {
+                        info!(
+                            "{}.{} ({}) remains because GCS state changed before conditional deletion",
+                            s3_obj.file_id, s3_obj.ftype, &s3_obj.key
+                        );
+                    }
                 }
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_gcs_requires_gc_lifetime_without_requiring_endpoint() {
+        let mut config = DfsGcConfig::default();
+        config.dfs.backend = "gcs".to_string();
+
+        std::panic::catch_unwind(|| validate_config(&config))
+            .expect_err("GCS dfsgc accepted a missing gc_lifetime");
+
+        config.gc_lifetime = Some(Duration::from_secs(3600));
+        validate_config(&config);
+    }
+
+    #[test]
+    fn test_existing_s3_without_gc_lifetime_remains_valid() {
+        validate_config(&DfsGcConfig::default());
     }
 }

@@ -225,9 +225,15 @@ Key steps.
 - Choose DFS implementation based on config.
 
 DFS selection logic (simplified).
+- Exact `backend=azure` and `backend=gcs` select their configured backend
+  before endpoint-based fallback rules.
 - If S3 bucket and endpoint are empty, use builtin DFS.
 - If endpoint is `memory`, use in-memory DFS for tests.
 - Else use S3 DFS with configured endpoint and credentials.
+
+The ordering is a compatibility boundary: existing S3/OSS configurations keep
+the historical fallback behavior, while GCS with an empty endpoint must not be
+mistaken for builtin DFS. GCS startup fails if ADC is unavailable.
 
 Important design note.
 - DFS choice happens before engines open because it affects engine paths.
@@ -418,6 +424,8 @@ DFS controls where data files are stored and how reads are performed.
 Paths and semantics.
 - builtin DFS uses PD-backed metadata for local operations.
 - S3 DFS uses an object store for file persistence.
+- GCS DFS uses native GCS JSON/XML APIs and ADC; it is never inferred from an
+  endpoint.
 - In-memory DFS is only for tests and does not persist data.
 
 ### IO rate limiter and store limiter

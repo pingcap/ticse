@@ -108,9 +108,13 @@ The interfaces and failure modes shape many design choices.
   - `/kvengine/files_with_type`: list file IDs by type for throttling.
   - `/tiflash/sync-region/keyspace/<id>`: check TiFlash replica status.
 
-- **S3-compatible object storage**
+- **Object storage**
   - Stores backup meta, WAL chunks, and archive packages.
-  - Accessed through `kvengine::dfs::S3Fs` with optional object cache.
+  - Accessed through the configured `kvengine::dfs::Dfs` backend with optional
+    object cache. S3/OSS use `S3Fs`; exact `backend=gcs` uses `GcsFs` and ADC.
+  - GCS supports same-scope rewrite/copy. S3-specific endpoint overrides and
+    exotic cross-provider sources must return an explicit unsupported error;
+    they must not be reinterpreted as GCS paths.
 
 ## Module map (what is complex vs obvious)
 
@@ -542,6 +546,10 @@ After a successful restore, all referenced SST/metadata files are
 explicitly "retained" in object storage.
 This is a guard against external cleanup policies that might
 otherwise delete files still needed by CSE nodes.
+For GCS, retain is a generation/metageneration-guarded metadata update. GCS GC
+also revalidates that marker and both versions immediately before DELETE, so a
+concurrent retain or object replacement cannot be deleted from stale list
+state.
 
 ## WAL collection and replay
 
