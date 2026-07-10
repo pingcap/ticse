@@ -4,6 +4,7 @@ set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLUSTER_ENV="${CLUSTER_ENV:-${SCRIPT_DIR}/output/cluster.env}"
+DRY_RUN="${GC_METRICS_VALIDATION_STOP_DRY_RUN:-0}"
 
 die() {
     echo "Error: $*" >&2
@@ -38,11 +39,17 @@ is_allowed_env_name() {
     local name="$1"
 
     case "${name}" in
-    DATA_DIR | PD_CLIENT_PORT | PD_PEER_PORT | PD_ADDR | PD_URL | TIKV_PORT | TIKV_STATUS_PORT | TIKV_METRICS_URL | \
+    DATA_DIR | PD_CLIENT_PORT | PD_PEER_PORT | PD_ADDR | PD_URL | \
+        TIKV_PORT | TIKV_STATUS_PORT | TIKV_METRICS_URL | TIKV_WORKER_PORT | \
         TIDB_KEYSPACE1_PORT | TIDB_KEYSPACE1_STATUS_PORT | TIDB_KEYSPACE2_PORT | TIDB_KEYSPACE2_STATUS_PORT | \
-        TIDB_BIN | PD_BIN | TIKV_BIN | PD_DATA_DIR | TIKV_DATA_DIR | TIDB_KEYSPACE1_TEMP_DIR | TIDB_KEYSPACE2_TEMP_DIR | \
-        PD_LOG_FILE | TIKV_LOG_FILE | TIDB_KEYSPACE1_LOG_FILE | TIDB_KEYSPACE2_LOG_FILE | \
-        PD_PID | TIKV_PID | TIDB_KEYSPACE1_PID | TIDB_KEYSPACE2_PID)
+        GRAFANA_PORT | GRAFANA_URL | GRAFANA_DASHBOARD_URL | IMPORT_TIKV_DASHBOARD | TIKV_DASHBOARD_FILE | \
+        TIDB_BIN | PD_BIN | TIKV_BIN | TIKV_WORKER_BIN | \
+        PD_DATA_DIR | TIKV_DATA_DIR | TIDB_SYSTEM_BOOTSTRAP_TEMP_DIR | TIDB_KEYSPACE1_TEMP_DIR | TIDB_KEYSPACE2_TEMP_DIR | \
+        PD_LOG_FILE | TIKV_LOG_FILE | TIKV_WORKER_LOG_FILE | TIDB_SYSTEM_BOOTSTRAP_LOG_FILE | \
+        TIDB_KEYSPACE1_LOG_FILE | TIDB_KEYSPACE2_LOG_FILE | \
+        PLAYGROUND_TAG | PLAYGROUND_PID | PLAYGROUND_LOG_FILE | \
+        MINIO_ENDPOINT | MINIO_BUCKET | MINIO_CONTAINER_NAME | MINIO_STARTED_BY_SCRIPT | MINIO_CONSOLE_URL | \
+        TIDB_KEYSPACE2_PID)
         return 0
         ;;
     *)
@@ -112,6 +119,14 @@ cmdline_has_arg() {
     tr '\0' '\n' <"/proc/${pid}/cmdline" | grep -Fx -- "${expected}" >/dev/null 2>&1
 }
 
+cmdline_contains() {
+    local pid="$1"
+    local expected="$2"
+
+    [[ -r "/proc/${pid}/cmdline" ]] || return 1
+    tr '\0' '\n' <"/proc/${pid}/cmdline" | grep -F -- "${expected}" >/dev/null 2>&1
+}
+
 cmdline_first_arg_matches() {
     local pid="$1"
     local expected="$2"
@@ -122,130 +137,140 @@ cmdline_first_arg_matches() {
     [[ "${first_arg}" == "${expected}" ]]
 }
 
-process_matches_role() {
+process_matches_tidb_keyspace2() {
     local pid="$1"
-    local role="$2"
 
     is_pid_alive "${pid}" || return 1
-
-    case "${role}" in
-    pd)
-        cmdline_first_arg_matches "${pid}" "${PD_BIN}" &&
-            cmdline_has_arg "${pid}" "--name=pd" &&
-            cmdline_has_arg "${pid}" "--data-dir=${PD_DATA_DIR}" &&
-            cmdline_has_arg "${pid}" "--client-urls=http://127.0.0.1:${PD_CLIENT_PORT}" &&
-            cmdline_has_arg "${pid}" "--log-file=${PD_LOG_FILE}"
-        ;;
-    tikv)
-        cmdline_first_arg_matches "${pid}" "${TIKV_BIN}" &&
-            cmdline_has_arg "${pid}" "--data-dir=${TIKV_DATA_DIR}" &&
-            cmdline_has_arg "${pid}" "--addr=127.0.0.1:${TIKV_PORT}" &&
-            cmdline_has_arg "${pid}" "--status-addr=127.0.0.1:${TIKV_STATUS_PORT}" &&
-            cmdline_has_arg "${pid}" "--pd-endpoints=127.0.0.1:${PD_CLIENT_PORT}" &&
-            cmdline_has_arg "${pid}" "--log-file=${TIKV_LOG_FILE}"
-        ;;
-    tidb-keyspace1)
-        cmdline_first_arg_matches "${pid}" "${TIDB_BIN}" &&
-            cmdline_has_arg "${pid}" "--store=tikv" &&
-            cmdline_has_arg "${pid}" "--path=127.0.0.1:${PD_CLIENT_PORT}" &&
-            cmdline_has_arg "${pid}" "-P=${TIDB_KEYSPACE1_PORT}" &&
-            cmdline_has_arg "${pid}" "--status=${TIDB_KEYSPACE1_STATUS_PORT}" &&
-            cmdline_has_arg "${pid}" "--keyspace-name=keyspace1" &&
-            cmdline_has_arg "${pid}" "--temp-dir=${TIDB_KEYSPACE1_TEMP_DIR}" &&
-            cmdline_has_arg "${pid}" "--log-file=${TIDB_KEYSPACE1_LOG_FILE}"
-        ;;
-    tidb-keyspace2)
-        cmdline_first_arg_matches "${pid}" "${TIDB_BIN}" &&
-            cmdline_has_arg "${pid}" "--store=tikv" &&
-            cmdline_has_arg "${pid}" "--path=127.0.0.1:${PD_CLIENT_PORT}" &&
-            cmdline_has_arg "${pid}" "-P=${TIDB_KEYSPACE2_PORT}" &&
-            cmdline_has_arg "${pid}" "--status=${TIDB_KEYSPACE2_STATUS_PORT}" &&
-            cmdline_has_arg "${pid}" "--keyspace-name=keyspace2" &&
-            cmdline_has_arg "${pid}" "--temp-dir=${TIDB_KEYSPACE2_TEMP_DIR}" &&
-            cmdline_has_arg "${pid}" "--log-file=${TIDB_KEYSPACE2_LOG_FILE}"
-        ;;
-    *)
-        return 1
-        ;;
-    esac
+    cmdline_first_arg_matches "${pid}" "${TIDB_BIN}" || return 1
+    cmdline_has_arg "${pid}" "--store=tikv" || return 1
+    cmdline_has_arg "${pid}" "--path=127.0.0.1:${PD_CLIENT_PORT}" || return 1
+    cmdline_has_arg "${pid}" "-P=${TIDB_KEYSPACE2_PORT}" || return 1
+    cmdline_has_arg "${pid}" "--status=${TIDB_KEYSPACE2_STATUS_PORT}" || return 1
+    cmdline_has_arg "${pid}" "--temp-dir=${TIDB_KEYSPACE2_TEMP_DIR}" || return 1
+    cmdline_has_arg "${pid}" "--log-file=${TIDB_KEYSPACE2_LOG_FILE}" || return 1
 }
 
-term_pid() {
+process_matches_playground() {
+    local pid="$1"
+
+    is_pid_alive "${pid}" || return 1
+    cmdline_contains "${pid}" "playground" || return 1
+    cmdline_contains "${pid}" "${PLAYGROUND_TAG}" || return 1
+}
+
+term_process() {
     local name="$1"
     local pid="$2"
-    local role="$3"
+    local matcher="$3"
 
-    if is_pid_alive "${pid}"; then
-        if ! process_matches_role "${pid}" "${role}"; then
-            warn "skipping ${name} (${pid}); process identity does not match ${CLUSTER_ENV}"
-            return 1
-        fi
+    [[ -n "${pid}" ]] || return 1
 
-        echo "Stopping ${name} (${pid})"
-        kill -TERM "${pid}" >/dev/null 2>&1 || true
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        echo "Stopping ${name} (${pid}) [dry-run]"
         return 0
     fi
 
-    return 1
+    if ! is_pid_alive "${pid}"; then
+        return 1
+    fi
+
+    if ! "${matcher}" "${pid}"; then
+        warn "skipping ${name} (${pid}); process identity does not match ${CLUSTER_ENV}"
+        return 1
+    fi
+
+    echo "Stopping ${name} (${pid})"
+    kill -TERM "${pid}" >/dev/null 2>&1 || true
+    return 0
 }
 
-kill_pid() {
+kill_process() {
     local name="$1"
     local pid="$2"
-    local role="$3"
+    local matcher="$3"
 
-    if is_pid_alive "${pid}"; then
-        if ! process_matches_role "${pid}" "${role}"; then
-            warn "skipping ${name} (${pid}); process identity does not match ${CLUSTER_ENV}"
-            return
-        fi
+    [[ -n "${pid}" ]] || return
 
-        echo "Killing ${name} (${pid})"
-        kill -KILL "${pid}" >/dev/null 2>&1 || true
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        return
     fi
+
+    if ! is_pid_alive "${pid}"; then
+        return
+    fi
+
+    if ! "${matcher}" "${pid}"; then
+        warn "skipping ${name} (${pid}); process identity does not match ${CLUSTER_ENV}"
+        return
+    fi
+
+    echo "Killing ${name} (${pid})"
+    kill -KILL "${pid}" >/dev/null 2>&1 || true
+}
+
+wait_until_stopped() {
+    local keyspace2_pid="$1"
+    local playground_pid="$2"
+    local alive
+
+    [[ "${DRY_RUN}" == "0" ]] || return 0
+
+    for _ in $(seq 1 20); do
+        alive=0
+        if [[ -n "${keyspace2_pid}" ]] && process_matches_tidb_keyspace2 "${keyspace2_pid}"; then
+            alive=1
+        fi
+        if [[ -n "${playground_pid}" ]] && process_matches_playground "${playground_pid}"; then
+            alive=1
+        fi
+        [[ "${alive}" == "0" ]] && return
+        sleep 1
+    done
+}
+
+stop_minio_if_owned() {
+    if [[ "${MINIO_STARTED_BY_SCRIPT:-0}" != "1" || -z "${MINIO_CONTAINER_NAME:-}" ]]; then
+        return
+    fi
+
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        echo "Stopping MinIO container ${MINIO_CONTAINER_NAME} [dry-run]"
+        return
+    fi
+
+    if ! command -v docker >/dev/null 2>&1; then
+        warn "docker not found; cannot stop MinIO container ${MINIO_CONTAINER_NAME}"
+        return
+    fi
+
+    echo "Stopping MinIO container ${MINIO_CONTAINER_NAME}"
+    docker stop "${MINIO_CONTAINER_NAME}" >/dev/null 2>&1 || true
 }
 
 main() {
     local required_vars=(
         DATA_DIR
         PD_CLIENT_PORT
-        TIKV_PORT
-        TIKV_STATUS_PORT
-        PD_PEER_PORT
         PD_ADDR
         PD_URL
+        TIKV_PORT
+        TIKV_STATUS_PORT
         TIKV_METRICS_URL
         TIDB_KEYSPACE1_PORT
-        TIDB_KEYSPACE1_STATUS_PORT
         TIDB_KEYSPACE2_PORT
         TIDB_KEYSPACE2_STATUS_PORT
         TIDB_BIN
-        PD_BIN
-        TIKV_BIN
-        PD_DATA_DIR
-        TIKV_DATA_DIR
-        TIDB_KEYSPACE1_TEMP_DIR
+        PLAYGROUND_TAG
+        PLAYGROUND_PID
         TIDB_KEYSPACE2_TEMP_DIR
-        PD_LOG_FILE
-        TIKV_LOG_FILE
-        TIDB_KEYSPACE1_LOG_FILE
         TIDB_KEYSPACE2_LOG_FILE
         TIDB_KEYSPACE2_PID
-        TIDB_KEYSPACE1_PID
-        TIKV_PID
-        PD_PID
-    )
-    local role_order=(
-        tidb-keyspace2
-        tidb-keyspace1
-        tikv
-        pd
     )
     local var
-    local role
-    local pid
-    local alive
-    declare -A confirmed_pids=()
+
+    if [[ "${DRY_RUN}" != "0" && "${DRY_RUN}" != "1" ]]; then
+        die "GC_METRICS_VALIDATION_STOP_DRY_RUN must be 0 or 1: ${DRY_RUN}"
+    fi
 
     read_cluster_env
 
@@ -253,36 +278,12 @@ main() {
         [[ -n "${!var:-}" ]] || die "${var} is missing from ${CLUSTER_ENV}"
     done
 
-    if term_pid "TiDB keyspace2" "${TIDB_KEYSPACE2_PID}" "tidb-keyspace2"; then
-        confirmed_pids[tidb-keyspace2]="${TIDB_KEYSPACE2_PID}"
-    fi
-    if term_pid "TiDB keyspace1" "${TIDB_KEYSPACE1_PID}" "tidb-keyspace1"; then
-        confirmed_pids[tidb-keyspace1]="${TIDB_KEYSPACE1_PID}"
-    fi
-    if term_pid "TiKV" "${TIKV_PID}" "tikv"; then
-        confirmed_pids[tikv]="${TIKV_PID}"
-    fi
-    if term_pid "PD" "${PD_PID}" "pd"; then
-        confirmed_pids[pd]="${PD_PID}"
-    fi
-
-    for _ in $(seq 1 10); do
-        alive=0
-        for role in "${role_order[@]}"; do
-            pid="${confirmed_pids[${role}]:-}"
-            if [[ -n "${pid}" ]] && process_matches_role "${pid}" "${role}"; then
-                alive=1
-                break
-            fi
-        done
-        [[ "${alive}" == "0" ]] && break
-        sleep 1
-    done
-
-    kill_pid "TiDB keyspace2" "${confirmed_pids[tidb-keyspace2]:-}" "tidb-keyspace2"
-    kill_pid "TiDB keyspace1" "${confirmed_pids[tidb-keyspace1]:-}" "tidb-keyspace1"
-    kill_pid "TiKV" "${confirmed_pids[tikv]:-}" "tikv"
-    kill_pid "PD" "${confirmed_pids[pd]:-}" "pd"
+    term_process "TiDB keyspace2" "${TIDB_KEYSPACE2_PID}" process_matches_tidb_keyspace2 || true
+    term_process "tiup playground" "${PLAYGROUND_PID}" process_matches_playground || true
+    wait_until_stopped "${TIDB_KEYSPACE2_PID}" "${PLAYGROUND_PID}"
+    kill_process "TiDB keyspace2" "${TIDB_KEYSPACE2_PID}" process_matches_tidb_keyspace2
+    kill_process "tiup playground" "${PLAYGROUND_PID}" process_matches_playground
+    stop_minio_if_owned
 }
 
 main "$@"

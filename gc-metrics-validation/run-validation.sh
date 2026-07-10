@@ -43,15 +43,25 @@ die() {
 }
 
 print_failure_artifacts() {
+    local cluster_env="${OUTPUT_DIR}/cluster.env"
+
+    if [[ -f "${cluster_env}" ]]; then
+        # shellcheck source=/dev/null
+        source "${cluster_env}" || true
+    fi
+
     cat >&2 <<EOF
 Validation failed. Inspect:
   gc-metrics-validation/output/metrics.txt
   gc-metrics-validation/output/report.json
 EOF
     if [[ -n "${DATA_DIR:-}" ]]; then
-        echo "  ${DATA_DIR}/logs" >&2
+        echo "  ${DATA_DIR}" >&2
     else
-        echo '  ${DATA_DIR}/logs' >&2
+        echo '  ${DATA_DIR}' >&2
+    fi
+    if [[ -n "${PLAYGROUND_LOG_FILE:-}" ]]; then
+        echo "  ${PLAYGROUND_LOG_FILE}" >&2
     fi
 }
 

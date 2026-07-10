@@ -39,8 +39,9 @@ storage-size 阈值并写入小规模负载，以便快速验证最关键的指�
 默认验证流程不覆盖所有 GC 或 dashboard 行为。以下内容不属于第一版默认
 范围：
 
-- 不启动 Prometheus 或 Grafana。
-- 不验证 Grafana dashboard 页面渲染。
+- 自动断言不通过 Prometheus 查询指标，而是直接抓取 TiKV `/metrics`。
+- 自动断言不验证 Grafana dashboard 页面渲染。启动脚本只负责导入当前
+  worktree 的 TiKV Details dashboard，方便手工检查。
 - 不默认模拟 legacy fallback，也就是
   `GetAllKeyspacesGCStates` 不可用时的清理行为。
 - 不替代已有 Rust 单元测试，例如
@@ -82,8 +83,10 @@ gc-metrics-validation/
 
 ## 集群拓扑
 
-验证集群由一个 PD、一个 TiKV，以及两个 TiDB 组成。两个 TiDB 分别绑定到
-不同 keyspace，这样 SQL 负载能明确写入目标 keyspace。
+验证集群由 tiup playground 启动一个 PD、一个 TiKV、一个 TiKV worker、
+Prometheus、Grafana、一个 `SYSTEM` TiDB，以及一个 `keyspace1` TiDB。验证脚本
+再额外启动一个 `keyspace2` TiDB。两个 user TiDB 分别绑定到不同 keyspace，
+这样 SQL 负载能明确写入目标 keyspace。
 
 默认端口如下：
 
@@ -91,23 +94,31 @@ gc-metrics-validation/
 - PD peer: `127.0.0.1:2380`
 - TiKV raft: `127.0.0.1:20160`
 - TiKV status: `127.0.0.1:20180`
-- Temporary TiDB for SYSTEM bootstrap: `127.0.0.1:4000`
-- Temporary TiDB status for SYSTEM bootstrap: `127.0.0.1:10080`
+- TiKV worker: `127.0.0.1:19000`
+- TiDB for SYSTEM bootstrap: `127.0.0.1:4000`
+- TiDB status for SYSTEM bootstrap: `127.0.0.1:10080`
 - TiDB for `keyspace1`: `127.0.0.1:4001`
 - TiDB status for `keyspace1`: `127.0.0.1:10081`
 - TiDB for `keyspace2`: `127.0.0.1:4002`
 - TiDB status for `keyspace2`: `127.0.0.1:10082`
+- Grafana: `127.0.0.1:3000`
+- MinIO S3 endpoint: `127.0.0.1:9000`
 
 Next-gen TiDB requires the `SYSTEM` keyspace to be bootstrapped before user
-keyspace TiDBs start. The startup script therefore starts a temporary
-`--keyspace-name=SYSTEM` TiDB after PD and TiKV are ready, waits for SQL
-readiness, then stops it before starting the long-lived `keyspace1` and
-`keyspace2` TiDB processes. This temporary process is not written to
-`cluster.env`.
+keyspace TiDBs start. The startup script delegates the main topology to
+`tiup playground --mode tidb-x`, which keeps the `SYSTEM` TiDB running and
+also starts Prometheus and Grafana. Current playground starts multiple user
+TiDBs in `keyspace1`, so the validation script starts `keyspace2` TiDB itself
+after playground is ready.
 
-`start-gc-metrics-cluster.sh` 从 `~/bin/start-tidb-x` 拷贝并改造。它不能修改
-原脚本。脚本默认使用当前 worktree 下的 TiKV binary，也支持通过环境变量
-显式指定 TiDB、PD、TiKV binary。
+TiUP playground 自带的 TiKV Details dashboard 可能落后于当前分支。启动脚本在
+Grafana ready 后会用当前 worktree 的 `metrics/grafana/tikv_details.json`
+覆盖 playground data dir 中的 provisioned dashboard，并触发 Grafana dashboard
+reload。这样手工查看的 `TiKV Side GC Safe Points` 面板会使用当前分支的
+PromQL。
+
+`start-gc-metrics-cluster.sh` 默认使用当前 worktree 下的 TiKV binary，也支持通过
+环境变量显式指定 TiDB、PD、TiKV binary。
 
 ## 关键配置
 
@@ -176,15 +187,19 @@ pre-alloc = ["keyspace1", "keyspace2"]
 ### `start-gc-metrics-cluster.sh`
 
 `start-gc-metrics-cluster.sh` 负责启动验证集群。它必须先检查端口和 binary，
-再写入配置并启动进程。
+准备 TiKV 配置和对象存储，再通过 tiup playground 启动主集群。Grafana ready
+后，脚本导入当前 worktree 的 TiKV Details dashboard。playground ready 后，
+脚本额外启动 `keyspace2` TiDB。
 
 脚本启动成功后写入 `output/cluster.env`。这个文件记录 data dir、端口、
 metrics URL，以及进程信息，供后续脚本复用。
 
 ### `stop-cluster.sh`
 
-`stop-cluster.sh` 读取 `output/cluster.env` 并停止验证集群。它只停止验证脚本
-启动的进程，不通过宽泛的进程名匹配杀掉其他本地进程。
+`stop-cluster.sh` 读取 `output/cluster.env` 并停止验证集群。它先停止脚本补充
+启动的 `keyspace2` TiDB，再停止 tiup playground。如果 MinIO 是本轮验证自动
+启动的，它还会停止对应 MinIO 容器。脚本只停止 `cluster.env` 记录的进程和容器，
+不通过宽泛的进程名匹配杀掉其他本地进程。
 
 ### `cmd/pd-gcctl`
 
@@ -239,10 +254,12 @@ state 仍按完整整数精确比较。
    - 检查 TiDB、PD、TiKV binary 可执行。
    - 校验 TiDB 和 PD 是 Next Generation binary。
    - 校验 TiKV 是 Cloud Storage Engine binary。
-   - 启动 PD 和 TiKV。
-   - 临时启动 TiDB for `SYSTEM` bootstrap，等待 SQL ready 后停止它。
-   - 启动 TiDB for `keyspace1` 和 TiDB for `keyspace2`。
-   - 等待 PD API、TiKV `/metrics`，以及两个 TiDB SQL 端口可用。
+   - 如有需要，自动启动 MinIO。
+   - 通过 `tiup playground --mode tidb-x` 启动 PD、TiKV、TiKV worker、
+     `SYSTEM` TiDB、`keyspace1` TiDB、Prometheus 和 Grafana。
+   - 用当前 worktree 的 TiKV Details dashboard 覆盖 playground 自带 dashboard。
+   - 额外启动 TiDB for `keyspace2`。
+   - 等待 PD API、TiKV `/metrics`、Grafana，以及两个 user TiDB SQL 端口可用。
 
 2. 确认 keyspace。
    - 使用 `pd-gcctl keyspace-id --name keyspace1` 获取 `keyspace1` ID。
@@ -353,18 +370,29 @@ TiKV metrics 必须满足这些条件：
 TIDB_BIN=/path/to/tidb-server
 PD_BIN=/path/to/pd-server
 TIKV_BIN=/path/to/tikv-server
+TIKV_WORKER_BIN=/path/to/tikv-worker
 
 # Ports.
 PD_CLIENT_PORT=2379
 PD_PEER_PORT=2380
 TIKV_PORT=20160
 TIKV_STATUS_PORT=20180
+TIKV_WORKER_PORT=19000
 TIDB_SYSTEM_BOOTSTRAP_PORT=4000
 TIDB_SYSTEM_BOOTSTRAP_STATUS_PORT=10080
 TIDB_KEYSPACE1_PORT=4001
 TIDB_KEYSPACE1_STATUS_PORT=10081
 TIDB_KEYSPACE2_PORT=4002
 TIDB_KEYSPACE2_STATUS_PORT=10082
+GRAFANA_PORT=3000
+
+# Object storage.
+START_MINIO=auto
+CSE_S3_ENDPOINT=http://127.0.0.1:9000
+CSE_BUCKET=tiflash
+CSE_ACCESS_KEY=minioadmin
+CSE_SECRET_KEY=minioadmin
+MINIO_CONSOLE_PORT=9001
 
 # Validation strength.
 GC_METRICS_THRESHOLD=1MiB
@@ -376,7 +404,7 @@ ROW_PAYLOAD_BYTES=8192
 KEEP_CLUSTER=0
 INCLUDE_STALE_CLEANUP=0
 ALLOW_UNKNOWN_KEYSPACE_LABEL=0
-DATA_DIR=
+PLAYGROUND_TAG=
 ```
 
 默认运行命令如下：
@@ -428,8 +456,9 @@ KEEP_CLUSTER=1 ./gc-metrics-validation/run-validation.sh
 - `mysql-keyspace1.log`
 - `mysql-keyspace2.log`
 
-集群进程日志保留在 `${DATA_DIR}/logs/` 下。`report.json` 需要记录 data dir
-路径，方便验证失败后定位 PD、TiKV、TiDB 日志。
+playground 管理的组件日志保留在 `${DATA_DIR}` 下的各组件目录中。
+`PLAYGROUND_LOG_FILE` 记录 playground stdout/stderr。`report.json` 需要记录
+data dir 路径，方便验证失败后定位 PD、TiKV、TiDB、Prometheus 和 Grafana 日志。
 
 ## 实现注意事项
 
