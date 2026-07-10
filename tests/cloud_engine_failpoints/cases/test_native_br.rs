@@ -50,7 +50,7 @@ use test_cloud_server::{
 };
 use test_pd_client::PdWrapper;
 use tikv::{config::TikvConfig, storage::mvcc::TimeStamp};
-use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration, info};
+use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration, defer, info};
 use tokio::runtime::Runtime;
 use txn_types::Key;
 
@@ -807,6 +807,7 @@ fn test_slow_backup() {
     const KEYSPACE_ID: u32 = 1;
     const DATA_LEN: usize = 100;
     const VALUE_SIZE: usize = 64;
+    const BACKUP_STORE_FP: &str = "native_br::backup_store";
 
     let runtime = Runtime::new().unwrap();
     let _enter = runtime.enter();
@@ -836,6 +837,21 @@ fn test_slow_backup() {
     let br_cli =
         NativeBrSvcClient::new(cluster_id, cluster.tikv_worker_endpoints(), security_mgr).unwrap();
 
+    let originally_enabled_node = nodes[0];
+    block_on(
+        cluster
+            .get_rfengine(originally_enabled_node)
+            .set_lightweight_backup_enabled(true),
+    );
+    TryWaiter::timeout(30).interval(1).must_wait(
+        || {
+            cluster
+                .get_rfengine(originally_enabled_node)
+                .is_dfs_worker_healthy()
+        },
+        || "originally enabled DFS worker did not become healthy".to_string(),
+    );
+
     let err = br_cli.create_lightweight_backup().unwrap_err();
     assert!(
         err.to_string().contains("slow_backup"),
@@ -843,8 +859,40 @@ fn test_slow_backup() {
         err
     );
 
+    fail::cfg(BACKUP_STORE_FP, "pause").unwrap();
+    defer!(fail::remove(BACKUP_STORE_FP));
+
     let task = block_on(br_cli.slow_backup(1)).unwrap();
     info!("slow backup task created: {:?}", task);
+    TryWaiter::timeout(30).interval(1).must_wait(
+        || {
+            let task = block_on(br_cli.get_task_status(1)).unwrap();
+            matches!(
+                task.state(),
+                TaskState::Running { step, .. } if step == "backup_lightweight"
+            )
+        },
+        || "first slow backup did not reach backup step".to_string(),
+    );
+
+    let task = block_on(br_cli.slow_backup(2)).unwrap();
+    info!("second slow backup task created: {:?}", task);
+    TryWaiter::timeout(10).interval(1).must_wait(
+        || {
+            let task = block_on(br_cli.get_task_status(2)).unwrap();
+            matches!(task.state(), TaskState::Init)
+        },
+        || "second slow backup did not start".to_string(),
+    );
+    thread::sleep(Duration::from_secs(1));
+    let second_task = block_on(br_cli.get_task_status(2)).unwrap();
+    assert!(
+        matches!(second_task.state(), TaskState::Init),
+        "second slow backup was not serialized: {:?}",
+        second_task
+    );
+
+    fail::remove(BACKUP_STORE_FP);
     TryWaiter::timeout(30).interval(1).must_wait(
         || {
             let task = block_on(br_cli.get_task_status(1)).unwrap();
@@ -857,6 +905,18 @@ fn test_slow_backup() {
         },
         || "slow backup not done".to_string(),
     );
+    TryWaiter::timeout(30).interval(1).must_wait(
+        || {
+            let task = block_on(br_cli.get_task_status(2)).unwrap();
+            assert!(
+                !matches!(task.state(), TaskState::Error { .. }),
+                "second slow backup failed: {:?}",
+                task
+            );
+            task.state().is_done()
+        },
+        || "second slow backup not done".to_string(),
+    );
 
     let task = block_on(br_cli.get_task_status(1)).unwrap();
     let TaskState::Done { info } = task.state() else {
@@ -866,6 +926,13 @@ fn test_slow_backup() {
     assert_eq!(resp.backup_type, SlowBackupType::Heavy);
     assert!(resp.path.contains("/backup/"), "{:?}", resp);
     assert!(resp.path.ends_with(".meta"), "{:?}", resp);
+
+    let second_task = block_on(br_cli.get_task_status(2)).unwrap();
+    let TaskState::Done { info } = second_task.state() else {
+        panic!("second slow backup not done: {:?}", second_task);
+    };
+    let second_resp = serde_json::from_value::<SlowBackupResponse>(info.clone()).unwrap();
+    assert_eq!(second_resp.backup_type, SlowBackupType::Heavy);
 
     let task_json = serde_json::to_value(&task).unwrap();
     let state_trans = task_json["state_trans"].as_array().unwrap();
@@ -887,12 +954,13 @@ fn test_slow_backup() {
     TryWaiter::timeout(10).interval(1).must_wait(
         || {
             nodes.iter().all(|node_id| {
-                !cluster
+                cluster
                     .get_rfengine(*node_id)
                     .is_lightweight_backup_enabled()
+                    == (*node_id == originally_enabled_node)
             })
         },
-        || "lightweight backup not disabled after slow backup".to_string(),
+        || "slow backup did not restore the original DFS worker states".to_string(),
     );
 
     let err = br_cli.create_lightweight_backup().unwrap_err();

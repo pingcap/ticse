@@ -780,6 +780,7 @@ pub(crate) struct BrContext {
     global_limiter: Limiter,
     rfengine_cache: Option<RfEngineCache>,
     pub v1x_tasks: RwLock<HashMap<u64, v1x::Task>>,
+    slow_backup_lock: tokio::sync::Mutex<()>,
 }
 
 impl BrContext {
@@ -1430,6 +1431,7 @@ impl NativeBrManager {
             global_limiter,
             rfengine_cache,
             v1x_tasks: Default::default(),
+            slow_backup_lock: Default::default(),
         };
         if let Err(err) = context.init() {
             warn!("BR context init failed: {:?}", err);
@@ -2819,6 +2821,40 @@ pub mod v1x {
         status.status.as_ref().is_some_and(|status| !status.enabled)
     }
 
+    fn stores_with_disabled_dfs_worker(
+        stores: &[Store],
+        statuses: &[StoreDfsWorkerStatus],
+    ) -> Result<Vec<Store>> {
+        if stores.len() != statuses.len() {
+            return Err(Error::CheckError(format!(
+                "queried {} DFS worker statuses for {} stores",
+                statuses.len(),
+                stores.len()
+            )));
+        }
+
+        let mut disabled_stores = Vec::new();
+        for (store, status) in stores.iter().zip(statuses) {
+            if store.id != status.store_id {
+                return Err(Error::CheckError(format!(
+                    "DFS worker status belongs to store {}, expected store {}",
+                    status.store_id, store.id
+                )));
+            }
+            let Some(worker_status) = status.status.as_ref() else {
+                return Err(Error::CheckError(format!(
+                    "failed to query DFS worker status for store {}: {}",
+                    store.id,
+                    status.error.as_deref().unwrap_or("unknown error")
+                )));
+            };
+            if !worker_status.enabled {
+                disabled_stores.push(store.clone());
+            }
+        }
+        Ok(disabled_stores)
+    }
+
     fn split_store_progress(
         statuses: &[StoreDfsWorkerStatus],
         completed: impl Fn(&StoreDfsWorkerStatus) -> bool,
@@ -3075,6 +3111,7 @@ pub mod v1x {
         cfg: &crate::Config,
         task_id: u64,
     ) -> Result<SlowBackupResponse> {
+        let _session_guard = cx.slow_backup_lock.lock().await;
         let stores = get_tikv_stores(&cx.pd_client)?;
         let timeout = cfg.native_br.instant_backup_timeout.0;
         let statuses = query_dfs_worker_statuses(&cx.pd_client, &stores, timeout).await?;
@@ -3086,15 +3123,15 @@ pub mod v1x {
             dfs_worker_enabled,
         );
 
-        let originally_enabled = statuses.iter().all(dfs_worker_enabled);
-        let backup_type = if originally_enabled {
+        let stores_to_enable = stores_with_disabled_dfs_worker(&stores, &statuses)?;
+        let backup_type = if stores_to_enable.is_empty() {
             SlowBackupType::Lightweight
         } else {
             let enable_result = async {
                 set_dfs_workers(
                     cx,
                     task_id,
-                    &stores,
+                    &stores_to_enable,
                     true,
                     "enable_lightweight_backup",
                     timeout,
@@ -3114,7 +3151,8 @@ pub mod v1x {
             .await;
             if let Err(err) = enable_result {
                 let disable_result =
-                    disable_dfs_workers_after_slow_backup(cx, task_id, &stores, timeout).await;
+                    disable_dfs_workers_after_slow_backup(cx, task_id, &stores_to_enable, timeout)
+                        .await;
                 if let Err(disable_err) = disable_result {
                     warn!("slow backup failed to disable lightweight backup after enable error";
                         "err" => ?disable_err);
@@ -3126,9 +3164,10 @@ pub mod v1x {
 
         let backup_result =
             create_slow_backup_file(cx, cfg, task_id, &stores, backup_type, timeout).await;
-        if backup_type == SlowBackupType::Heavy {
+        if !stores_to_enable.is_empty() {
             let disable_result =
-                disable_dfs_workers_after_slow_backup(cx, task_id, &stores, timeout).await;
+                disable_dfs_workers_after_slow_backup(cx, task_id, &stores_to_enable, timeout)
+                    .await;
             if backup_result.is_ok() {
                 disable_result?;
             } else if let Err(err) = disable_result {
