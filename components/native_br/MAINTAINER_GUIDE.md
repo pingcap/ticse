@@ -633,6 +633,19 @@ The archive process:
 - Writes deleted files and WAL/rlog into compact packages.
 - Emits an index describing object addresses.
 
+Empty archive input is a no-op, not an archive failure:
+- Missing archive indexes from the requested start date only means the
+  archiver should locate the first incremental backup.
+- If no incremental backup exists from that date, the archive command
+  succeeds without writing packages.
+- `BackupEmptyForKeyspace(0)` during full-range archiving means there is no
+  cluster data to archive for that backup date. The archiver keeps scanning
+  later dates instead of ending the whole archive window.
+  Other keyspace-empty errors remain restore errors.
+- An archive candidate is considered to have cluster data only when its
+  collected file map is non-empty. Empty candidates are kept as scan state
+  but never write archive packages or indexes.
+
 Why archive deleted files only?
 - Unchanged files remain referenced by newer backups.
 - Archiving only deleted files minimizes storage and avoids duplication.
