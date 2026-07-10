@@ -126,33 +126,20 @@ fn task_metadata_from_metadata(metadata: &[u8]) -> TaskMetadata {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FairCpuBudgetAction {
     Continue,
     YieldToScheduler,
 }
 
 pub trait FairCpuPermit: Send + 'static {
-    /// Settle this YATP scheduler dispatch with its actual CPU consumption.
+    /// Consume actual CPU used since the previous dispatch checkpoint.
     ///
-    /// This boundary is one `FutureRunner::handle()` call, not a strict single
-    /// `Future::poll()` slice. When there is no preemptive ready work, YATP may
-    /// immediately repoll a rescheduled task inside the same handle call, so
-    /// one fair CPU permit can cover multiple polls. The fair DAG runtime
-    /// budget uses `yield_to_scheduler()` when the permit is exhausted to
-    /// force the task back through queue pop/admission; stricter per-poll
-    /// charging can be added later if this dispatch-level trade-off becomes
-    /// too coarse.
-    fn settle(self: Box<Self>, actual_cpu_us: u64);
-
-    /// Returns this dispatch's estimated CPU once for request-level metric
-    /// aggregation.
-    fn take_recordable_estimated_cpu_us(&mut self) -> Option<u64> {
-        None
-    }
-
-    /// Check the current dispatch budget synchronously. This must not allocate
-    /// or wait; scarcity is handled by the queue precheck on the next dispatch.
-    fn on_batch(&mut self, cpu_delta_us: u64) -> FairCpuBudgetAction;
+    /// This operation must not allocate memory or wait. Returning
+    /// [`FairCpuBudgetAction::YieldToScheduler`] asks the DAG executor to yield
+    /// after the current `next_batch()` completes. Any CPU used after the last
+    /// executor checkpoint is consumed when the YATP dispatch guard drops.
+    fn consume(&mut self, cpu_delta_us: u64) -> FairCpuBudgetAction;
 }
 
 pub enum FairAdmitOutcome {
@@ -162,9 +149,10 @@ pub enum FairAdmitOutcome {
 
 thread_local! {
     static FAIR_CPU_PERMIT: RefCell<Option<Box<dyn FairCpuPermit>>> = const { RefCell::new(None) };
+    static FAIR_CPU_DISPATCH: RefCell<Option<FairCpuDispatch>> = const { RefCell::new(None) };
 }
 
-pub fn install_fair_cpu_permit(permit: Box<dyn FairCpuPermit>) {
+fn install_fair_cpu_permit(permit: Box<dyn FairCpuPermit>) {
     FAIR_CPU_PERMIT.with(|slot| {
         let old = slot.borrow_mut().replace(permit);
         debug_assert!(
@@ -175,38 +163,77 @@ pub fn install_fair_cpu_permit(permit: Box<dyn FairCpuPermit>) {
     });
 }
 
-pub fn take_fair_cpu_permit() -> Option<Box<dyn FairCpuPermit>> {
+fn take_fair_cpu_permit() -> Option<Box<dyn FairCpuPermit>> {
     FAIR_CPU_PERMIT.with(|slot| slot.borrow_mut().take())
 }
 
-pub fn has_fair_cpu_permit() -> bool {
+fn has_fair_cpu_permit() -> bool {
     FAIR_CPU_PERMIT.with(|slot| slot.borrow().is_some())
 }
 
-pub fn with_fair_cpu_permit_mut<R>(f: impl FnOnce(&mut dyn FairCpuPermit) -> R) -> Option<R> {
-    FAIR_CPU_PERMIT.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        slot.as_deref_mut().map(f)
-    })
-}
-
-struct FairCpuGuard {
+struct FairCpuDispatch {
     cpu_timer: ThreadTime,
+    consumed_cpu_us: u64,
 }
 
-impl FairCpuGuard {
+impl FairCpuDispatch {
     fn new() -> Self {
         Self {
             cpu_timer: ThreadTime::now(),
+            consumed_cpu_us: 0,
         }
+    }
+
+    fn take_cpu_delta_us(&mut self) -> u64 {
+        let total_cpu_us = self.cpu_timer.elapsed().as_micros() as u64;
+        let cpu_delta_us = total_cpu_us.saturating_sub(self.consumed_cpu_us);
+        self.consumed_cpu_us = total_cpu_us;
+        cpu_delta_us
+    }
+}
+
+/// Consume CPU used by the current YATP dispatch since its previous
+/// checkpoint.
+///
+/// The function is a no-op outside a fair-gated YATP dispatch. Callers should
+/// yield to YATP when it returns [`FairCpuBudgetAction::YieldToScheduler`].
+pub fn fair_cpu_checkpoint() -> FairCpuBudgetAction {
+    let cpu_delta_us = FAIR_CPU_DISPATCH.with(|slot| {
+        slot.borrow_mut()
+            .as_mut()
+            .map(FairCpuDispatch::take_cpu_delta_us)
+            .unwrap_or(0)
+    });
+    if cpu_delta_us == 0 {
+        return FairCpuBudgetAction::Continue;
+    }
+    FAIR_CPU_PERMIT.with(|slot| {
+        slot.borrow_mut()
+            .as_deref_mut()
+            .map(|permit| permit.consume(cpu_delta_us))
+            .unwrap_or(FairCpuBudgetAction::Continue)
+    })
+}
+
+struct FairCpuGuard;
+
+impl FairCpuGuard {
+    fn new() -> Self {
+        FAIR_CPU_DISPATCH.with(|slot| {
+            let old = slot.borrow_mut().replace(FairCpuDispatch::new());
+            debug_assert!(old.is_none(), "fair CPU dispatch must not be nested");
+        });
+        Self
     }
 }
 
 impl Drop for FairCpuGuard {
     fn drop(&mut self) {
-        if let Some(permit) = take_fair_cpu_permit() {
-            permit.settle(self.cpu_timer.elapsed().as_micros() as u64);
-        }
+        let _ = fair_cpu_checkpoint();
+        FAIR_CPU_DISPATCH.with(|slot| {
+            slot.borrow_mut().take();
+        });
+        drop(take_fair_cpu_permit());
     }
 }
 
@@ -215,9 +242,8 @@ fn maybe_fair_cpu_guard() -> Option<FairCpuGuard> {
 }
 
 fn clear_stale_fair_cpu_permit() {
-    if let Some(permit) = take_fair_cpu_permit() {
-        permit.settle(0);
-    }
+    debug_assert!(FAIR_CPU_DISPATCH.with(|slot| slot.borrow().is_none()));
+    drop(take_fair_cpu_permit());
 }
 
 fn fair_cpu_metadata(task_cell: &mut TaskCell) -> Option<(u8, StdInstant)> {
@@ -1444,6 +1470,62 @@ mod tests {
         }
     }
 
+    struct TestFairCpuPermit {
+        consumed_cpu_us: Arc<AtomicU64>,
+        action: FairCpuBudgetAction,
+    }
+
+    impl FairCpuPermit for TestFairCpuPermit {
+        fn consume(&mut self, cpu_delta_us: u64) -> FairCpuBudgetAction {
+            self.consumed_cpu_us
+                .fetch_add(cpu_delta_us, Ordering::SeqCst);
+            self.action
+        }
+    }
+
+    fn burn_thread_cpu(duration: Duration) {
+        let timer = ThreadTime::now();
+        while timer.elapsed() < duration {
+            std::hint::black_box(());
+        }
+    }
+
+    #[test]
+    fn test_fair_cpu_checkpoint_consumes_delta_and_guard_charges_tail() {
+        clear_stale_fair_cpu_permit();
+        let consumed_cpu_us = Arc::new(AtomicU64::new(0));
+        install_fair_cpu_permit(Box::new(TestFairCpuPermit {
+            consumed_cpu_us: consumed_cpu_us.clone(),
+            action: FairCpuBudgetAction::Continue,
+        }));
+        let guard = FairCpuGuard::new();
+
+        burn_thread_cpu(Duration::from_millis(2));
+        assert_eq!(fair_cpu_checkpoint(), FairCpuBudgetAction::Continue);
+        let consumed_at_checkpoint = consumed_cpu_us.load(Ordering::SeqCst);
+        assert!(consumed_at_checkpoint > 0);
+
+        burn_thread_cpu(Duration::from_millis(2));
+        drop(guard);
+        assert!(consumed_cpu_us.load(Ordering::SeqCst) > consumed_at_checkpoint);
+        assert!(!has_fair_cpu_permit());
+        assert!(FAIR_CPU_DISPATCH.with(|slot| slot.borrow().is_none()));
+    }
+
+    #[test]
+    fn test_fair_cpu_checkpoint_propagates_yield_action() {
+        clear_stale_fair_cpu_permit();
+        install_fair_cpu_permit(Box::new(TestFairCpuPermit {
+            consumed_cpu_us: Arc::new(AtomicU64::new(0)),
+            action: FairCpuBudgetAction::YieldToScheduler,
+        }));
+        let guard = FairCpuGuard::new();
+
+        burn_thread_cpu(Duration::from_millis(1));
+        assert_eq!(fair_cpu_checkpoint(), FairCpuBudgetAction::YieldToScheduler);
+        drop(guard);
+    }
+
     impl YatpTaskQueue<TaskCell> for TestMultiLevelTaskQueue {
         fn push(&self, task_cell: TaskCell) {
             self.inner.push(KeyspaceFairTaskCell::new(task_cell, 0));
@@ -1708,17 +1790,20 @@ mod tests {
         )
         .unwrap();
         let histogram_resolve_count = Arc::new(AtomicUsize::new(0));
-        let queue = YatpKeyspaceFairQueue::new(Some(new_test_keyspace_metrics(
-            POOL_NAME,
-            group_count.clone(),
-            queue_length.clone(),
-            queue_task_slice_waits.clone(),
-            queue_task_slice_wait_duration.clone(),
-            task_cpu_time.clone(),
-            task_wall_time.clone(),
-            Some(histogram_resolve_count.clone()),
+        let queue = YatpKeyspaceFairQueue::new(
+            Some(new_test_keyspace_metrics(
+                POOL_NAME,
+                group_count.clone(),
+                queue_length.clone(),
+                queue_task_slice_waits.clone(),
+                queue_task_slice_wait_duration.clone(),
+                task_cpu_time.clone(),
+                task_wall_time.clone(),
+                Some(histogram_resolve_count.clone()),
+                None,
+            )),
             None,
-        )), None);
+        );
         let keyspace_1 = KEYSPACE_1.to_string();
         let keyspace_2 = KEYSPACE_2.to_string();
         let histogram_1 = queue_length.with_label_values(&[POOL_NAME, &keyspace_1]);
@@ -1966,7 +2051,13 @@ mod tests {
         for task_id in 0..TASK_COUNT {
             let tx = tx.clone();
             let mut extras = Extras::new_multilevel(task_id, None);
-            set_task_keyspace_id(&mut extras, KEYSPACE_ID);
+            set_task_meta(
+                &mut extras,
+                &TaskMetadata {
+                    keyspace_id: KEYSPACE_ID,
+                    fair_cpu_admission: None,
+                },
+            );
             pool.spawn(TaskCell::new(
                 async move {
                     tx.send(()).unwrap();

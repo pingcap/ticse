@@ -95,7 +95,7 @@ use crate::{
             estimate_remote_dag_dispatch_extra_bytes, remote_cop_request_tag,
             try_remote_dag_handler,
         },
-        runtime_budget::{CpuTokenRuntimeBudget, FairDispatchRuntimeBudget},
+        runtime_budget::CpuTokenRuntimeBudget,
         scan_limiter::{ScanLimiterRef, ScanRateLimiter},
         tracker::Tracker,
         *,
@@ -373,7 +373,6 @@ struct CoprReadPoolPollCpuRecorder {
     resource_debug: bool,
     token_handle: Mutex<Option<Arc<CpuTokenHandle>>>,
     poll_cpu_us: AtomicU64,
-    estimated_fair_dispatch_cpu_us: AtomicU64,
     finished: AtomicBool,
     resource_publisher: Arc<dyn ResourcePublisher>,
 }
@@ -384,10 +383,6 @@ impl fmt::Debug for CoprReadPoolPollCpuRecorder {
             .field("keyspace_id", &self.keyspace_id)
             .field("region_id", &self.region_id)
             .field("poll_cpu_us", &self.poll_cpu_us.load(Ordering::Acquire))
-            .field(
-                "estimated_fair_dispatch_cpu_us",
-                &self.estimated_fair_dispatch_cpu_us.load(Ordering::Acquire),
-            )
             .finish_non_exhaustive()
     }
 }
@@ -409,7 +404,6 @@ impl CoprReadPoolPollCpuRecorder {
             resource_debug,
             token_handle: Mutex::new(None),
             poll_cpu_us: AtomicU64::new(0),
-            estimated_fair_dispatch_cpu_us: AtomicU64::new(0),
             finished: AtomicBool::new(false),
             resource_publisher,
         }
@@ -424,15 +418,6 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
     fn observe_poll_cpu_time(&self, cpu_time: Duration) {
         self.poll_cpu_us
             .fetch_add(duration_to_us(cpu_time), Ordering::AcqRel);
-    }
-
-    fn observe_fair_dispatch_estimated_cpu_us(&self, estimated_cpu_us: u64) {
-        self.estimated_fair_dispatch_cpu_us
-            .fetch_add(estimated_cpu_us, Ordering::AcqRel);
-    }
-
-    fn set_cpu_token_handle(&self, token_handle: Arc<CpuTokenHandle>) {
-        self.set_token_handle(token_handle);
     }
 
     fn request_deadline(&self) -> Option<StdInstant> {
@@ -461,16 +446,6 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
         CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM
             .with_label_values(&[&keyspace_id])
             .observe(poll_cpu_us as f64 / 1_000_000.0);
-        // Fair read-pool admission estimates one YATP dispatch at a time. Keep
-        // publishing the old request-level ratio by aggregating all dispatch
-        // estimates observed by this request.
-        let estimated_fair_dispatch_cpu_us =
-            self.estimated_fair_dispatch_cpu_us.load(Ordering::Acquire);
-        if estimated_fair_dispatch_cpu_us > 0 {
-            CPU_THROTTLE_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM
-                .with_label_values(&[&keyspace_id])
-                .observe(poll_cpu_us as f64 / estimated_fair_dispatch_cpu_us as f64);
-        }
 
         if let Some(token_handle) = self.token_handle.lock().unwrap().clone() {
             token_handle.record_actual_usage(poll_cpu_us);
@@ -1533,15 +1508,6 @@ impl<E: Engine> Endpoint<E> {
         let peer = tracker.req_ctx.context.peer.clone().into_option();
 
         let runtime_check_handle = if fair_global_cpu_gate_active {
-            if handler.set_copr_runtime_budget(Some(Arc::new(FairDispatchRuntimeBudget)))
-                && resource_debug
-            {
-                info!(
-                    "[CPU throttle] Fair dispatch runtime budget enabled";
-                    "keyspace_id" => keyspace_id,
-                    "region_id" => region_id,
-                );
-            }
             None
         } else {
             prepare_cpu_token_runtime_check(
@@ -4527,11 +4493,7 @@ mod tests {
             .as_ref()
             .and_then(|read_limiter| read_limiter.get_cpu_throttle_manager())
             .expect("cpu throttle manager should exist");
-        let guard = manager.allocate_fair_global_cpu_dispatch(
-            1,
-            FAIR_GLOBAL_CPU_TASK_TYPE_DAG_SELECT,
-            std::time::Instant::now() + Duration::from_secs(5),
-        );
+        assert!(!manager.consume_fair_global_cpu(1_000));
         assert_eq!(manager.global_available(), 0);
 
         let req_ctx =
@@ -4545,11 +4507,10 @@ mod tests {
 
         assert!(resp.get_other_error().is_empty());
         assert_eq!(manager.global_available(), 0);
-        drop(guard);
     }
 
     #[test]
-    fn test_fair_global_cpu_gate_installs_fair_dispatch_runtime_budget() {
+    fn test_fair_global_cpu_gate_does_not_install_legacy_runtime_budget() {
         let mut cpu_throttle_config = resource_control::CpuThrottleConfig::default();
         cpu_throttle_config.enabled = true;
         cpu_throttle_config.estimated_cpu_per_request_us = 1_000;
@@ -4598,7 +4559,7 @@ mod tests {
         .unwrap();
 
         assert!(resp.get_other_error().is_empty());
-        assert!(runtime_budget_installed.load(Ordering::SeqCst));
+        assert!(!runtime_budget_installed.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -4620,11 +4581,7 @@ mod tests {
         let manager = read_limiter
             .get_cpu_throttle_manager()
             .expect("cpu throttle manager should exist");
-        let guard = manager.allocate_fair_global_cpu_dispatch(
-            1,
-            FAIR_GLOBAL_CPU_TASK_TYPE_DAG_SELECT,
-            std::time::Instant::now() + Duration::from_secs(5),
-        );
+        assert!(!manager.consume_fair_global_cpu(1_000));
         assert_eq!(manager.global_available(), 0);
 
         let req_ctx =
@@ -4643,7 +4600,6 @@ mod tests {
         let admission = block_on(fallback_admission()).unwrap();
         assert!(admission.is_none());
         assert_eq!(manager.global_available(), 0);
-        drop(guard);
     }
 
     #[test]
