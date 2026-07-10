@@ -797,6 +797,12 @@ impl<E: Engine> Endpoint<E> {
         ))
     }
 
+    /// Builds the remote coprocessor context from the provided configuration.
+    ///
+    /// The context captures the current resource controller's total CPU
+    /// monitor. Installing a resource controller after this call does not
+    /// update the context. Use [`Self::configure_remote_coprocessor`] when
+    /// configuring both.
     pub fn set_remote_url(&mut self, kvengine_config: Arc<VersionTrack<KvEngineConfig>>) {
         let worker_threads = (SysQuota::cpu_cores_quota() as usize / 4).max(2);
         let pool = Arc::new(
@@ -838,6 +844,11 @@ impl<E: Engine> Endpoint<E> {
         self.set_remote_url(kvengine_config);
     }
 
+    /// Installs the resource controller used by the coprocessor endpoint.
+    ///
+    /// This does not update an existing remote coprocessor context. Use
+    /// [`Self::configure_remote_coprocessor`] when configuring both so the
+    /// context captures the controller's total CPU monitor.
     pub fn set_resource_controller(&mut self, mut controller: ResourceController) {
         self.resource_publisher = Some(controller.publisher());
         self.read_limiter = controller.get_read_limiter();
