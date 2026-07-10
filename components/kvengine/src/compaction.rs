@@ -587,6 +587,10 @@ pub struct ColumnarCompaction {
     schema_file_id: u64,
     columnar_table_ids: Vec<i64>,
     columnar_config: ColumnarTableBuildOptions,
+    /// Metrics `type` label for process/throughput counters; empty falls back
+    /// to `columnar` for requests from older compactors.
+    #[serde(default)]
+    metrics_type: String,
 }
 
 /// Cross-format full columnar rebuild (Columnar Major Compaction).
@@ -627,6 +631,10 @@ pub struct ColumnarMajorCompaction {
     /// Target level for newly created columnar files. Typically 2; degrades to
     /// 1 when the to-add tables overlap with existing L2 columnar files.
     target_level: u32,
+    /// Metrics `type` label for process/throughput counters; empty falls back
+    /// to `columnar_major` for requests from older compactors.
+    #[serde(default)]
+    metrics_type: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -1209,19 +1217,19 @@ impl Engine {
             Some(CompactionPriority::GcExtraFile) => self.trigger_gc_extra_file(&shard).transpose(),
             Some(CompactionPriority::L0ToColumnar) => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
-                    .with_label_values(&["l0_to_columnar"])
+                    .with_label_values(&[COMPACTION_TYPE_L0_TO_COLUMNAR])
                     .inc();
                 self.trigger_l0_to_columnar(&shard).await
             }
             Some(CompactionPriority::ColumnarL0 { .. }) => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
-                    .with_label_values(&["columnar_l0"])
+                    .with_label_values(&[COMPACTION_TYPE_COLUMNAR_L0])
                     .inc();
                 self.trigger_columnar_l0_compaction(&shard).await
             }
             Some(CompactionPriority::ColumnarL1 { .. }) => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
-                    .with_label_values(&["columnar_l1"])
+                    .with_label_values(&[COMPACTION_TYPE_COLUMNAR_L1])
                     .inc();
                 self.trigger_columnar_l1_compaction(&shard).await
             }
@@ -1233,13 +1241,13 @@ impl Engine {
             }) => {
                 if is_manual {
                     ENGINE_COMPACTION_TRIGGER_COUNTER
-                        .with_label_values(&["columnar_major_from_col"])
+                        .with_label_values(&[COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_COL])
                         .inc();
                     self.trigger_columnar_major_compaction_from_col(&shard, schema_version)
                         .await
                 } else {
                     ENGINE_COMPACTION_TRIGGER_COUNTER
-                        .with_label_values(&["columnar_major_from_sst"])
+                        .with_label_values(&[COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_SST])
                         .inc();
                     self.trigger_columnar_major_compaction_from_sst(
                         &shard,
@@ -1251,7 +1259,7 @@ impl Engine {
             }
             Some(CompactionPriority::ColumnarClear) => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
-                    .with_label_values(&["columnar_clear"])
+                    .with_label_values(&[COMPACTION_TYPE_COLUMNAR_CLEAR])
                     .inc();
                 self.trigger_remove_columnar_compaction(&shard).await
             }
@@ -2748,6 +2756,7 @@ impl Engine {
             snap_version: SnapVersion::zero(),
             columnar_config: self.opts.columnar_build_options,
             target_level: 2, // Set target level to 2 for clear columnar to reset l2_snap_version.
+            metrics_type: COMPACTION_TYPE_COLUMNAR_CLEAR.to_string(),
         };
         req.input_size = 1; // To help for detect that all `input_size` are set.
         req.compaction_tp = CompactionType::ColumnarMajor(columnar_major_compaction);
@@ -2795,6 +2804,7 @@ impl Engine {
             schema_file_id: schema_file.get_file_id(),
             columnar_table_ids,
             columnar_config: self.opts.columnar_build_options,
+            metrics_type: COMPACTION_TYPE_L0_TO_COLUMNAR.to_string(),
         };
         shard.record_max_used_gc_safe_point(columnar_compaction.gc_safe_point.into());
         req.input_size = total_size;
@@ -3474,6 +3484,7 @@ impl Engine {
             columnar_config,
             snap_version,
             target_level,
+            metrics_type: COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_SST.to_string(),
         };
         shard.record_max_used_gc_safe_point(major_compaction.gc_safe_point.into());
         req.input_size = total_size;
@@ -3567,6 +3578,7 @@ impl Engine {
             schema_file_id,
             columnar_table_ids,
             columnar_config: self.opts.columnar_build_options,
+            metrics_type: COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_COL.to_string(),
         };
         req.input_size = total_size;
         req.compaction_tp = CompactionType::Columnar(columnar_compaction);
@@ -3662,6 +3674,7 @@ impl Engine {
             schema_file_id,
             columnar_table_ids,
             columnar_config,
+            metrics_type: COMPACTION_TYPE_COLUMNAR_L0.to_string(),
         };
         shard.record_max_used_gc_safe_point(col_compaction.gc_safe_point.into());
         req.input_size = total_size;
@@ -3754,6 +3767,7 @@ impl Engine {
             schema_file_id,
             columnar_table_ids,
             columnar_config,
+            metrics_type: COMPACTION_TYPE_COLUMNAR_L1.to_string(),
         };
         shard.record_max_used_gc_safe_point(columnar_compaction.gc_safe_point.into());
         req.input_size = total_size;
@@ -5821,6 +5835,12 @@ const COMPACTION_TYPE_L1_PLUS_FILE_GC_L3: &str = "l1_plus_file_gc_l3";
 const COMPACTION_TYPE_MAJOR: &str = "major";
 const COMPACTION_TYPE_COLUMNAR_MAJOR: &str = "columnar_major";
 const COMPACTION_TYPE_COLUMNAR: &str = "columnar";
+const COMPACTION_TYPE_L0_TO_COLUMNAR: &str = "l0_to_columnar";
+const COMPACTION_TYPE_COLUMNAR_L0: &str = "columnar_l0";
+const COMPACTION_TYPE_COLUMNAR_L1: &str = "columnar_l1";
+const COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_COL: &str = "columnar_major_from_col";
+const COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_SST: &str = "columnar_major_from_sst";
+const COMPACTION_TYPE_COLUMNAR_CLEAR: &str = "columnar_clear";
 const COMPACTION_TYPE_DESTROY_RANGE: &str = "destroy_range";
 const COMPACTION_TYPE_TRUNCATE_TS: &str = "truncate_ts";
 const COMPACTION_TYPE_TRIM_OVER_BOUND: &str = "trim_over_bound";
@@ -7042,7 +7062,11 @@ async fn columnar_major_compact(
         "{} columnar_major_compaction, tbl_changes: {:?}",
         tag, columnar_changes
     );
-    stats.observe(COMPACTION_TYPE_COLUMNAR_MAJOR);
+    stats.observe(if major_compaction.metrics_type.is_empty() {
+        COMPACTION_TYPE_COLUMNAR_MAJOR
+    } else {
+        major_compaction.metrics_type.as_str()
+    });
     Ok(ret)
 }
 
@@ -7063,7 +7087,12 @@ async fn columnar_compact(
     .await;
     match result {
         Ok(ret) => {
-            stats.observe(COMPACTION_TYPE_COLUMNAR);
+            let metrics_type = if columnar_compaction.metrics_type.is_empty() {
+                COMPACTION_TYPE_COLUMNAR
+            } else {
+                columnar_compaction.metrics_type.as_str()
+            };
+            stats.observe(metrics_type);
             Ok(ret)
         }
         Err(e) => Err(e),
@@ -8720,6 +8749,43 @@ mod tests {
 
         let without_type: L1PlusCompaction = serde_json::from_str(
             r#"{"cf":0,"level":0,"gc_safe_point":0,"keep_latest_obsolete_tombstone":false,"upper_level":[],"lower_level":[],"sst_config":{"block_size":0,"max_table_size":0,"compression_tps":[0,0,0],"compression_lvl":0,"flush_split_l0":false}}"#,
+        )
+        .unwrap();
+        assert!(without_type.metrics_type.is_empty());
+    }
+
+    #[test]
+    fn test_columnar_compaction_metrics_type_serde() {
+        let with_type = ColumnarCompaction {
+            metrics_type: COMPACTION_TYPE_COLUMNAR_L0.to_string(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&with_type).unwrap();
+        let decoded: ColumnarCompaction = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.metrics_type, COMPACTION_TYPE_COLUMNAR_L0);
+
+        let without_type: ColumnarCompaction = serde_json::from_str(
+            r#"{"level":0,"gc_safe_point":0,"snap_version":0,"source_row_files":[],"source_columnar_files":[],"schema_file_id":0,"columnar_table_ids":[],"columnar_config":{"max_columnar_table_size":0,"pack_max_row_count":0,"pack_max_size":0}}"#,
+        )
+        .unwrap();
+        assert!(without_type.metrics_type.is_empty());
+    }
+
+    #[test]
+    fn test_columnar_major_compaction_metrics_type_serde() {
+        let with_type = ColumnarMajorCompaction {
+            metrics_type: COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_SST.to_string(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&with_type).unwrap();
+        let decoded: ColumnarMajorCompaction = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            decoded.metrics_type,
+            COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_SST
+        );
+
+        let without_type: ColumnarMajorCompaction = serde_json::from_str(
+            r#"{"gc_safe_point":0,"l0_tables":[],"ln_tables":[],"blob_tables":[],"old_columnar_tables":[],"schema_file_id":0,"table_ids":[[],[]],"columnar_config":{"max_columnar_table_size":0,"pack_max_row_count":0,"pack_max_size":0},"snap_version":0,"target_level":2}"#,
         )
         .unwrap();
         assert!(without_type.metrics_type.is_empty());
