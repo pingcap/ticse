@@ -32,7 +32,6 @@ pub struct FullTextIndexDef {
     pub index_id: i64,
     pub col_id: i64,
     pub col_ids: ::std::vec::Vec<i64>,
-    pub index_name: ::std::string::String,
     pub parser_type: ::std::string::String,
     // message oneof groups
     pub min_gram_present: ::std::option::Option<FullTextIndexDef_oneof_min_gram_present>,
@@ -160,32 +159,6 @@ impl FullTextIndexDef {
     // Take field
     pub fn take_col_ids(&mut self) -> ::std::vec::Vec<i64> {
         ::std::mem::replace(&mut self.col_ids, ::std::vec::Vec::new())
-    }
-
-    // string index_name = 4;
-
-
-    pub fn get_index_name(&self) -> &str {
-        &self.index_name
-    }
-    pub fn clear_index_name(&mut self) {
-        self.index_name.clear();
-    }
-
-    // Param is passed by value, moved
-    pub fn set_index_name(&mut self, v: ::std::string::String) {
-        self.index_name = v;
-    }
-
-    // Mutable pointer to the field.
-    // If field is not initialized, it is initialized with default value first.
-    pub fn mut_index_name(&mut self) -> &mut ::std::string::String {
-        &mut self.index_name
-    }
-
-    // Take field
-    pub fn take_index_name(&mut self) -> ::std::string::String {
-        ::std::mem::replace(&mut self.index_name, ::std::string::String::new())
     }
 
     // string parser_type = 10;
@@ -365,9 +338,6 @@ impl ::protobuf::Message for FullTextIndexDef {
                 3 => {
                     ::protobuf::rt::read_repeated_int64_into(wire_type, is, &mut self.col_ids)?;
                 },
-                4 => {
-                    ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.index_name)?;
-                },
                 10 => {
                     ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.parser_type)?;
                 },
@@ -416,9 +386,6 @@ impl ::protobuf::Message for FullTextIndexDef {
         for value in &self.col_ids {
             my_size += ::protobuf::rt::value_size(3, *value, ::protobuf::wire_format::WireTypeVarint);
         };
-        if !self.index_name.is_empty() {
-            my_size += ::protobuf::rt::string_size(4, &self.index_name);
-        }
         if !self.parser_type.is_empty() {
             my_size += ::protobuf::rt::string_size(10, &self.parser_type);
         }
@@ -465,9 +432,6 @@ impl ::protobuf::Message for FullTextIndexDef {
         for v in &self.col_ids {
             os.write_int64(3, *v)?;
         };
-        if !self.index_name.is_empty() {
-            os.write_string(4, &self.index_name)?;
-        }
         if !self.parser_type.is_empty() {
             os.write_string(10, &self.parser_type)?;
         }
@@ -557,11 +521,6 @@ impl ::protobuf::Message for FullTextIndexDef {
                     |m: &mut FullTextIndexDef| { &mut m.col_ids },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeString>(
-                    "index_name",
-                    |m: &FullTextIndexDef| { &m.index_name },
-                    |m: &mut FullTextIndexDef| { &mut m.index_name },
-                ));
-                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeString>(
                     "parser_type",
                     |m: &FullTextIndexDef| { &m.parser_type },
                     |m: &mut FullTextIndexDef| { &mut m.parser_type },
@@ -611,7 +570,6 @@ impl ::protobuf::Clear for FullTextIndexDef {
         self.index_id = 0;
         self.col_id = 0;
         self.col_ids.clear();
-        self.index_name.clear();
         self.parser_type.clear();
         self.min_gram_present = ::std::option::Option::None;
         self.max_gram_present = ::std::option::Option::None;
@@ -629,7 +587,6 @@ impl ::protobuf::PbPrint for FullTextIndexDef {
         ::protobuf::PbPrint::fmt(&self.index_id, "index_id", buf);
         ::protobuf::PbPrint::fmt(&self.col_id, "col_id", buf);
         ::protobuf::PbPrint::fmt(&self.col_ids, "col_ids", buf);
-        ::protobuf::PbPrint::fmt(&self.index_name, "index_name", buf);
         ::protobuf::PbPrint::fmt(&self.parser_type, "parser_type", buf);
         ::protobuf::PbPrint::fmt(&self.min_gram_present, "min_gram_present", buf);
         ::protobuf::PbPrint::fmt(&self.max_gram_present, "max_gram_present", buf);
@@ -648,7 +605,6 @@ impl ::std::fmt::Debug for FullTextIndexDef {
         ::protobuf::PbPrint::fmt(&self.index_id, "index_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.col_id, "col_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.col_ids, "col_ids", &mut s);
-        ::protobuf::PbPrint::fmt(&self.index_name, "index_name", &mut s);
         ::protobuf::PbPrint::fmt(&self.parser_type, "parser_type", &mut s);
         ::protobuf::PbPrint::fmt(&self.min_gram_present, "min_gram_present", &mut s);
         ::protobuf::PbPrint::fmt(&self.max_gram_present, "max_gram_present", &mut s);
@@ -4324,62 +4280,62 @@ impl ::protobuf::reflect::ProtobufValue for FtsFieldLayout {
 }
 
 static file_descriptor_proto_data: &'static [u8] = b"\
-    \n\tfts.proto\x12\x08enginepb\"\xac\x02\n\x10FullTextIndexDef\x12\x12\n\
+    \n\tfts.proto\x12\x08enginepb\"\x96\x02\n\x10FullTextIndexDef\x12\x12\n\
     \x08index_id\x18\x01\x20\x01(\x03B\0\x12\x10\n\x06col_id\x18\x02\x20\x01\
-    (\x03B\0\x12\x11\n\x07col_ids\x18\x03\x20\x03(\x03B\0\x12\x14\n\nindex_n\
-    ame\x18\x04\x20\x01(\tB\0\x12\x15\n\x0bparser_type\x18\n\x20\x01(\tB\0\
-    \x12\x14\n\x08min_gram\x18\x0b\x20\x01(\x04H\0B\0\x12\x14\n\x08max_gram\
-    \x18\x0c\x20\x01(\x04H\x01B\0\x12\x17\n\x0bgranularity\x18\r\x20\x01(\tH\
-    \x02B\0\x12\x16\n\nlower_case\x18\x0e\x20\x01(\x08H\x03B\0B\x12\n\x10min\
-    _gram_presentB\x12\n\x10max_gram_presentB\x15\n\x13granularity_presentB\
-    \x14\n\x12lower_case_present:\0\"W\n\x14PackedFileIndexBlock\x12\x1f\n\
-    \x15data_block_start_keys\x18\x01\x20\x03(\x0cB\0\x12\x1c\n\x12data_bloc\
-    k_offsets\x18\x02\x20\x03(\rB\0:\0\"\x93\x03\n\x13PackedFilePropBlock\
-    \x12\x19\n\x0fsmallest_lp_key\x18\x01\x20\x01(\x0cB\0\x12\x18\n\x0elarge\
-    st_lp_key\x18\x02\x20\x01(\x0cB\0\x12\x13\n\ttotal_lps\x18\x03\x20\x01(\
-    \rB\0\x12\x1b\n\x11total_index_bytes\x18\x04\x20\x01(\rB\0\x12\x1a\n\x10\
-    total_keys_bytes\x18\x05\x20\x01(\rB\0\x12\x16\n\x0csmallest_key\x18\x06\
-    \x20\x01(\x0cB\0\x12\x15\n\x0bbiggest_key\x18\x07\x20\x01(\x0cB\0\x12\
-    \x13\n\ttable_ids\x18\x08\x20\x03(\x03B\0\x12\x12\n\x08pk_total\x18\t\
-    \x20\x01(\x04B\0\x12\x18\n\x0epk_live_unique\x18\n\x20\x01(\x04B\0\x126\
-    \n\x14smallest_table_index\x18\x0b\x20\x01(\x0b2\x16.enginepb.TableIndex\
-    IdB\0\x125\n\x13largest_table_index\x18\x0c\x20\x01(\x0b2\x16.enginepb.T\
-    ableIndexIdB\0\x12\x16\n\x0csnap_version\x18\r\x20\x01(\x04B\0:\0\"\x9e\
-    \x01\n\x11PackedFileLpProps\x12\x0e\n\x04n_pk\x18\x01\x20\x01(\rB\0\x12\
-    \x17\n\ris_int_handle\x18\x02\x20\x01(\x08B\0\x12\x12\n\x08table_id\x18\
-    \x03\x20\x01(\x03B\0\x12\x12\n\x08index_id\x18\x04\x20\x01(\x03B\0\x126\
-    \n\x0etantivy_layout\x18\x05\x20\x01(\x0b2\x1c.enginepb.TantivyIndexLayo\
-    utB\0:\0\"8\n\x0cTableIndexId\x12\x12\n\x08table_id\x18\x01\x20\x01(\x03\
-    B\0\x12\x12\n\x08index_id\x18\x02\x20\x01(\x03B\0:\0\"\x84\x01\n\x13FtsT\
-    rackedIndexMeta\x12\x12\n\x08table_id\x18\x01\x20\x01(\x03B\0\x12\x12\n\
-    \x08index_id\x18\x02\x20\x01(\x03B\0\x12\x11\n\x07col_ids\x18\x03\x20\
-    \x03(\x03B\0\x120\n\x0cfield_layout\x18\x04\x20\x01(\x0e2\x18.enginepb.F\
-    tsFieldLayoutB\0:\0\"0\n\nOffsetSize\x12\x10\n\x06offset\x18\x01\x20\x01\
-    (\x04B\0\x12\x0e\n\x04size\x18\x02\x20\x01(\x04B\0:\0\"\xcd\x02\n\x12Tan\
-    tivyIndexLayout\x12$\n\x04meta\x18\x01\x20\x01(\x0b2\x14.enginepb.Offset\
-    SizeB\0\x12'\n\x07managed\x18\x02\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\
-    \0\x12$\n\x04term\x18\x03\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12#\
-    \n\x03idx\x18\x04\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12#\n\x03pos\
-    \x18\x05\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12%\n\x05store\x18\
-    \x06\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12$\n\x04fast\x18\x07\x20\
-    \x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12)\n\tfieldnorm\x18\x08\x20\x01(\
-    \x0b2\x14.enginepb.OffsetSizeB\0:\0\"\xa8\x01\n\rDedFileIBlock\x12\x1a\n\
-    \x10hblock_start_key\x18\x01\x20\x03(\x0cB\0\x12\x18\n\x0ehblock_offsets\
-    \x18\x02\x20\x03(\x04B\0\x12\x1c\n\x12hblock_start_docid\x18\x03\x20\x03\
-    (\rB\0\x12#\n\x19hblock_handle_rank_stride\x18\x04\x20\x01(\rB\0\x12\x1c\
-    \n\x12hblock_handle_rank\x18\x05\x20\x03(\rB\0:\0\"\xca\x02\n\x10DedFile\
-    PropBlock\x12\x10\n\x06lp_key\x18\x01\x20\x01(\x0cB\0\x12\x17\n\ris_int_\
-    handle\x18\x02\x20\x01(\x08B\0\x12\x12\n\x08table_id\x18\x03\x20\x01(\
-    \x03B\0\x12\x12\n\x08index_id\x18\x04\x20\x01(\x03B\0\x12\x16\n\x0csnap_\
-    version\x18\x05\x20\x01(\x04B\0\x12\x12\n\x08pk_total\x18\n\x20\x01(\x04\
-    B\0\x12\x18\n\x0epk_live_unique\x18\x0b\x20\x01(\x04B\0\x12\x16\n\x0csma\
-    llest_key\x18\x14\x20\x01(\x0cB\0\x12\x15\n\x0bbiggest_key\x18\x15\x20\
-    \x01(\x0cB\0\x126\n\x0etantivy_layout\x18\x1e\x20\x01(\x0b2\x1c.enginepb\
-    .TantivyIndexLayoutB\0\x12\x19\n\x0fidx_sub_offsets\x18\x1f\x20\x03(\x04\
-    B\0\x12\x19\n\x0fpos_sub_offsets\x18\x20\x20\x03(\x04B\0:\0*z\n\x0eFtsFi\
-    eldLayout\x12\x20\n\x1cFTS_FIELD_LAYOUT_UNSPECIFIED\x10\0\x12\x20\n\x1cF\
-    TS_FIELD_LAYOUT_LEGACY_BODY\x10\x01\x12\"\n\x1eFTS_FIELD_LAYOUT_COL_ID_S\
-    TRING\x10\x02\x1a\0B\0b\x06proto3\
+    (\x03B\0\x12\x11\n\x07col_ids\x18\x03\x20\x03(\x03B\0\x12\x15\n\x0bparse\
+    r_type\x18\n\x20\x01(\tB\0\x12\x14\n\x08min_gram\x18\x0b\x20\x01(\x04H\0\
+    B\0\x12\x14\n\x08max_gram\x18\x0c\x20\x01(\x04H\x01B\0\x12\x17\n\x0bgran\
+    ularity\x18\r\x20\x01(\tH\x02B\0\x12\x16\n\nlower_case\x18\x0e\x20\x01(\
+    \x08H\x03B\0B\x12\n\x10min_gram_presentB\x12\n\x10max_gram_presentB\x15\
+    \n\x13granularity_presentB\x14\n\x12lower_case_present:\0\"W\n\x14Packed\
+    FileIndexBlock\x12\x1f\n\x15data_block_start_keys\x18\x01\x20\x03(\x0cB\
+    \0\x12\x1c\n\x12data_block_offsets\x18\x02\x20\x03(\rB\0:\0\"\x93\x03\n\
+    \x13PackedFilePropBlock\x12\x19\n\x0fsmallest_lp_key\x18\x01\x20\x01(\
+    \x0cB\0\x12\x18\n\x0elargest_lp_key\x18\x02\x20\x01(\x0cB\0\x12\x13\n\tt\
+    otal_lps\x18\x03\x20\x01(\rB\0\x12\x1b\n\x11total_index_bytes\x18\x04\
+    \x20\x01(\rB\0\x12\x1a\n\x10total_keys_bytes\x18\x05\x20\x01(\rB\0\x12\
+    \x16\n\x0csmallest_key\x18\x06\x20\x01(\x0cB\0\x12\x15\n\x0bbiggest_key\
+    \x18\x07\x20\x01(\x0cB\0\x12\x13\n\ttable_ids\x18\x08\x20\x03(\x03B\0\
+    \x12\x12\n\x08pk_total\x18\t\x20\x01(\x04B\0\x12\x18\n\x0epk_live_unique\
+    \x18\n\x20\x01(\x04B\0\x126\n\x14smallest_table_index\x18\x0b\x20\x01(\
+    \x0b2\x16.enginepb.TableIndexIdB\0\x125\n\x13largest_table_index\x18\x0c\
+    \x20\x01(\x0b2\x16.enginepb.TableIndexIdB\0\x12\x16\n\x0csnap_version\
+    \x18\r\x20\x01(\x04B\0:\0\"\x9e\x01\n\x11PackedFileLpProps\x12\x0e\n\x04\
+    n_pk\x18\x01\x20\x01(\rB\0\x12\x17\n\ris_int_handle\x18\x02\x20\x01(\x08\
+    B\0\x12\x12\n\x08table_id\x18\x03\x20\x01(\x03B\0\x12\x12\n\x08index_id\
+    \x18\x04\x20\x01(\x03B\0\x126\n\x0etantivy_layout\x18\x05\x20\x01(\x0b2\
+    \x1c.enginepb.TantivyIndexLayoutB\0:\0\"8\n\x0cTableIndexId\x12\x12\n\
+    \x08table_id\x18\x01\x20\x01(\x03B\0\x12\x12\n\x08index_id\x18\x02\x20\
+    \x01(\x03B\0:\0\"\x84\x01\n\x13FtsTrackedIndexMeta\x12\x12\n\x08table_id\
+    \x18\x01\x20\x01(\x03B\0\x12\x12\n\x08index_id\x18\x02\x20\x01(\x03B\0\
+    \x12\x11\n\x07col_ids\x18\x03\x20\x03(\x03B\0\x120\n\x0cfield_layout\x18\
+    \x04\x20\x01(\x0e2\x18.enginepb.FtsFieldLayoutB\0:\0\"0\n\nOffsetSize\
+    \x12\x10\n\x06offset\x18\x01\x20\x01(\x04B\0\x12\x0e\n\x04size\x18\x02\
+    \x20\x01(\x04B\0:\0\"\xcd\x02\n\x12TantivyIndexLayout\x12$\n\x04meta\x18\
+    \x01\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12'\n\x07managed\x18\x02\
+    \x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0\x12$\n\x04term\x18\x03\x20\x01\
+    (\x0b2\x14.enginepb.OffsetSizeB\0\x12#\n\x03idx\x18\x04\x20\x01(\x0b2\
+    \x14.enginepb.OffsetSizeB\0\x12#\n\x03pos\x18\x05\x20\x01(\x0b2\x14.engi\
+    nepb.OffsetSizeB\0\x12%\n\x05store\x18\x06\x20\x01(\x0b2\x14.enginepb.Of\
+    fsetSizeB\0\x12$\n\x04fast\x18\x07\x20\x01(\x0b2\x14.enginepb.OffsetSize\
+    B\0\x12)\n\tfieldnorm\x18\x08\x20\x01(\x0b2\x14.enginepb.OffsetSizeB\0:\
+    \0\"\xa8\x01\n\rDedFileIBlock\x12\x1a\n\x10hblock_start_key\x18\x01\x20\
+    \x03(\x0cB\0\x12\x18\n\x0ehblock_offsets\x18\x02\x20\x03(\x04B\0\x12\x1c\
+    \n\x12hblock_start_docid\x18\x03\x20\x03(\rB\0\x12#\n\x19hblock_handle_r\
+    ank_stride\x18\x04\x20\x01(\rB\0\x12\x1c\n\x12hblock_handle_rank\x18\x05\
+    \x20\x03(\rB\0:\0\"\xca\x02\n\x10DedFilePropBlock\x12\x10\n\x06lp_key\
+    \x18\x01\x20\x01(\x0cB\0\x12\x17\n\ris_int_handle\x18\x02\x20\x01(\x08B\
+    \0\x12\x12\n\x08table_id\x18\x03\x20\x01(\x03B\0\x12\x12\n\x08index_id\
+    \x18\x04\x20\x01(\x03B\0\x12\x16\n\x0csnap_version\x18\x05\x20\x01(\x04B\
+    \0\x12\x12\n\x08pk_total\x18\n\x20\x01(\x04B\0\x12\x18\n\x0epk_live_uniq\
+    ue\x18\x0b\x20\x01(\x04B\0\x12\x16\n\x0csmallest_key\x18\x14\x20\x01(\
+    \x0cB\0\x12\x15\n\x0bbiggest_key\x18\x15\x20\x01(\x0cB\0\x126\n\x0etanti\
+    vy_layout\x18\x1e\x20\x01(\x0b2\x1c.enginepb.TantivyIndexLayoutB\0\x12\
+    \x19\n\x0fidx_sub_offsets\x18\x1f\x20\x03(\x04B\0\x12\x19\n\x0fpos_sub_o\
+    ffsets\x18\x20\x20\x03(\x04B\0:\0*z\n\x0eFtsFieldLayout\x12\x20\n\x1cFTS\
+    _FIELD_LAYOUT_UNSPECIFIED\x10\0\x12\x20\n\x1cFTS_FIELD_LAYOUT_LEGACY_BOD\
+    Y\x10\x01\x12\"\n\x1eFTS_FIELD_LAYOUT_COL_ID_STRING\x10\x02\x1a\0B\0b\
+    \x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

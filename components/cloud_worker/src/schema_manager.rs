@@ -1826,7 +1826,6 @@ fn parse_fulltext_indexes(
                     index_id: idx_info.id,
                     col_id,
                     col_ids,
-                    index_name: idx_info.idx_name.o.clone(),
                     parser_type: fts_info.parser_type.clone(),
                     ..Default::default()
                 };

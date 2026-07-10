@@ -19,7 +19,6 @@ message FullTextIndexDef {
   int64 index_id = 1;
   int64 col_id = 2;
   repeated int64 col_ids = 3;
-  string index_name = 4;
 
   string parser_type = 10;
   oneof min_gram_present {
