@@ -1693,8 +1693,13 @@ impl schema::KvScanner for SchemaManager {
             .snapshot(txn_start_ts, TransactionOptions::new_pessimistic());
 
         let scan_range: BoundRange = (start.to_vec()..end.to_vec()).into();
+        let limit = if scan_batch_size == 0 {
+            self.config.scan_batch_size
+        } else {
+            scan_batch_size
+        };
         let batch: Vec<KvPair> = snapshot
-            .scan(scan_range, scan_batch_size)
+            .scan(scan_range, limit)
             .await
             .map_err(|e| e.to_string())?
             .collect();
