@@ -8,7 +8,7 @@ docker run \
     --network host \
     -v "$root_dir/metrics:/metrics" \
     -e PYTHONDONTWRITEBYTECODE=1 \
-    docker.io/pyfound/black:23.11.0 \
+    docker.io/pyfound/black:26.5.1 \
     bash -c "
         set -euo pipefail
         pip install /metrics/grafana/
