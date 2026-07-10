@@ -1522,7 +1522,7 @@ impl Shard {
                 .fts_levels
                 .iter_tracked_indexes()
                 .flat_map(|(table_id, indexes)| {
-                    indexes.iter().map(move |index_id| (*table_id, *index_id))
+                    indexes.keys().map(move |index_id| (*table_id, *index_id))
                 })
                 .filter(|pair| !active_fts_indexes.contains(pair))
                 .collect();
@@ -1833,12 +1833,12 @@ impl Shard {
         // not consider them for incremental updates.
         let new_active_indexes = {
             let mut new_active_indexes = vec![];
-            for (table_id, index_ids) in data.fts_levels.iter_tracked_indexes() {
+            for (table_id, index_metas) in data.fts_levels.iter_tracked_indexes() {
                 let Some(full_schema) = schema_file.get_table(*table_id) else {
                     continue;
                 };
                 for fts_index in &full_schema.fulltext_indexes {
-                    if index_ids.contains(&fts_index.index_id) {
+                    if index_metas.contains_key(&fts_index.index_id) {
                         new_active_indexes.push((*table_id, fts_index.index_id));
                     }
                 }
@@ -1973,7 +1973,7 @@ impl Shard {
             .fts_levels
             .iter_tracked_indexes()
             .flat_map(|(table_id, indexes)| {
-                indexes.iter().map(move |index_id| (*table_id, *index_id))
+                indexes.keys().map(move |index_id| (*table_id, *index_id))
             })
             .collect();
         if tracked_indexes.is_empty() {
@@ -2029,7 +2029,7 @@ impl Shard {
             .fts_levels
             .iter_tracked_indexes()
             .flat_map(|(table_id, indexes)| {
-                indexes.iter().map(move |index_id| (*table_id, *index_id))
+                indexes.keys().map(move |index_id| (*table_id, *index_id))
             })
             .collect();
         if tracked_indexes.is_empty() {
@@ -3196,10 +3196,11 @@ impl ShardDataBuilder {
         for vec_idx in vector_indexes.get_mut_all() {
             vec_idx.update_extra_columnar_files(&col_levels);
         }
-        let fts_levels = self
+        let mut fts_levels = self
             .fts_levels
             .take()
             .unwrap_or_else(|| (*self.old.fts_levels).clone());
+        fts_levels.track_missing_fts_col_ids(schema_file.as_ref());
         ShardData::new(
             self.range.take().unwrap_or_else(|| self.old.range.clone()),
             self.inner_key_off.take().unwrap_or(self.old.inner_key_off),

@@ -4,6 +4,7 @@
 mod azure;
 mod config;
 mod metrics;
+mod multipart_upload;
 mod remote_cached;
 mod s3;
 mod s3_overlay;
@@ -31,6 +32,7 @@ use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, Ob
 use farmhash::fingerprint64;
 use file_system;
 pub use metrics::*;
+pub use multipart_upload::*;
 use rand::Rng;
 use regex::Regex;
 pub use remote_cached::*;
@@ -55,6 +57,18 @@ use crate::{
         sstable::{L0Table, SsTable},
     },
 };
+
+/// Metadata for one successfully uploaded multipart upload part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultipartUploadPart {
+    /// The 1-based part number used by the object storage service.
+    pub part_number: u64,
+    /// The exact ETag returned by the object storage service.
+    pub e_tag: String,
+    /// Optional CRC32 checksum using the same representation as single-object
+    /// uploads.
+    pub checksum_crc32: Option<u32>,
+}
 
 // DFS represents a distributed file system.
 #[async_trait]
@@ -228,6 +242,44 @@ pub trait Dfs: Any + Sync + Send {
 
     fn put_objects(&self, _objects: Vec<(String, Bytes)>) -> std::result::Result<(), String> {
         Err("put_objects is unsupported".to_string())
+    }
+
+    /// Initiates a multipart upload and returns its upload id.
+    async fn begin_upload(&self, key: &str) -> std::result::Result<String, String> {
+        Err(format!("multipart upload is not supported for {}", key))
+    }
+
+    /// Uploads one multipart upload part and returns its metadata.
+    async fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u64,
+        data: Bytes,
+    ) -> std::result::Result<MultipartUploadPart, String> {
+        let _ = (upload_id, part_number, data);
+        Err(format!("multipart upload is not supported for {}", key))
+    }
+
+    /// Completes a multipart upload task.
+    async fn complete_multipart_upload(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: Vec<MultipartUploadPart>,
+    ) -> std::result::Result<(), String> {
+        let _ = (upload_id, parts);
+        Err(format!("multipart upload is not supported for {}", key))
+    }
+
+    /// Aborts a multipart upload task and discards uploaded parts.
+    async fn abort_multipart_upload(
+        &self,
+        key: &str,
+        upload_id: &str,
+    ) -> std::result::Result<(), String> {
+        let _ = upload_id;
+        Err(format!("multipart upload is not supported for {}", key))
     }
 
     fn file_key(&self, file_id: u64, file_type: FileType) -> String {

@@ -103,7 +103,7 @@ pub struct MultiGroupFairQueue<K, T, Q> {
     /// Total counted tasks across groups.
     len: atomic::AtomicUsize,
     /// Factory used when a group is created on first push.
-    create_group_queue: Box<dyn Fn() -> Q + Send + Sync>,
+    create_group_queue: Box<dyn Fn(K) -> Q + Send + Sync>,
 }
 
 impl<K, T, Q> MultiGroupFairQueue<K, T, Q>
@@ -115,10 +115,10 @@ where
     ///
     /// `max_vt_lag` is passed to the underlying [`FairRegistry`] and uses the
     /// same virtual-time unit as the caller's accounting. `create_group_queue`
-    /// is called when a group is first created.
+    /// is called with the group key when a group is first created.
     pub fn new(
         max_vt_lag: u64,
-        create_group_queue: impl Fn() -> Q + Send + Sync + 'static,
+        create_group_queue: impl Fn(K) -> Q + Send + Sync + 'static,
     ) -> Self {
         Self {
             registry: FairRegistry::new(max_vt_lag),
@@ -136,7 +136,7 @@ where
     pub fn push(&self, key: K, task: T) {
         self.registry.ensure_entry_with_op(
             key,
-            || FairGroup::new(self.create_group_queue.as_ref()()),
+            || FairGroup::new(self.create_group_queue.as_ref()(key)),
             |g| {
                 // Count before publishing into the group queue. If the task were
                 // published first, a racing pop could take it and decrement the
@@ -265,6 +265,11 @@ where
     #[inline]
     fn increase_vt(&self, k: K, vt: u64) {
         self.registry.increase_vt(k, vt);
+    }
+
+    #[inline]
+    fn decrease_vt(&self, k: K, vt: u64) {
+        self.registry.decrease_vt(k, vt);
     }
 }
 
@@ -470,7 +475,8 @@ where
     /// if still missing, and then run `operate` under that write lock. The
     /// write-lock path blocks other registry methods, including
     /// [`FairRegistry::operate_entry`], [`FairRegistry::operate_min_vt_entry`],
-    /// and [`FairRegistry::increase_entry_vt`].
+    /// [`FairRegistry::increase_entry_vt`], and
+    /// [`FairRegistry::decrease_entry_vt`].
     pub fn ensure_entry_with_op<R>(
         &self,
         key: K,
@@ -546,14 +552,31 @@ where
         }
     }
 
+    /// Decreases an entry's virtual time.
+    ///
+    /// This is intended to correct an earlier precharge. The entry may move
+    /// backward, but the registry's `max_vt` is not reduced. Returns `false` if
+    /// `key` is not registered.
+    pub fn decrease_entry_vt(&self, key: K, dec: u64) -> bool {
+        let guard = self.entries.read().unwrap();
+        match guard.get(&key) {
+            Some(entry) => {
+                self.decrease_entry_ref_vt(entry, dec);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Removes an entry if it exists and satisfies `cond`.
     ///
     /// The condition is checked while holding the registry write lock. Returns
     /// the removed value, or `None` if the entry is missing or `cond` returns
     /// `false`. The write lock blocks other registry methods while `cond` runs,
     /// including [`FairRegistry::operate_entry`],
-    /// [`FairRegistry::operate_min_vt_entry`], and
-    /// [`FairRegistry::increase_entry_vt`].
+    /// [`FairRegistry::operate_min_vt_entry`],
+    /// [`FairRegistry::increase_entry_vt`], and
+    /// [`FairRegistry::decrease_entry_vt`].
     pub fn remove_if(&self, key: K, cond: impl Fn(&V) -> bool) -> Option<V> {
         let mut guard = self.entries.write().unwrap();
         if let Some(entry) = guard.get(&key) {
@@ -616,6 +639,27 @@ where
             }
         }
     }
+
+    fn decrease_entry_ref_vt(&self, entry: &FairRegistryEntry<K, V>, dec: u64) {
+        loop {
+            let old_vt = entry.virtual_time.load(Ordering::Acquire);
+            let max_vt = self.max_vt.load(Ordering::Acquire);
+            // Correction is bounded by the same lag window as normal fair
+            // selection. Concurrent precharges may temporarily advance `max_vt`
+            // by about `inflight_precharges * precharge`; callers should keep
+            // each precharge much smaller than `max_vt_lag` because correction
+            // can lower this entry but does not roll back the global watermark.
+            let min_vt = max_vt.saturating_sub(self.max_vt_lag);
+            let new_vt = old_vt.saturating_sub(dec).max(min_vt);
+            if entry
+                .virtual_time
+                .compare_exchange(old_vt, new_vt, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
 }
 
 /// Records virtual-time charges for fair scheduling.
@@ -628,12 +672,20 @@ pub trait FairnessRecorder<K: FairRegistryKey>: Send + Sync {
     /// The unit of `vt` is defined by the caller's fairness accounting, for
     /// example estimated reserved work or measured execution time.
     fn increase_vt(&self, k: K, vt: u64);
+
+    /// Decreases the virtual time of `k` by `vt`.
+    fn decrease_vt(&self, k: K, vt: u64);
 }
 
 impl<K: FairRegistryKey, V: FairRegistryValue> FairnessRecorder<K> for FairRegistry<K, V> {
     #[inline]
     fn increase_vt(&self, k: K, vt: u64) {
         self.increase_entry_vt(k, vt);
+    }
+
+    #[inline]
+    fn decrease_vt(&self, k: K, vt: u64) {
+        self.decrease_entry_vt(k, vt);
     }
 }
 
@@ -785,7 +837,7 @@ mod tests {
     }
 
     fn new_test_fair_queue<T: Send + 'static>() -> MultiGroupFairQueue<u32, T, TestInnerQueue<T>> {
-        MultiGroupFairQueue::new(100, TestInnerQueue::default)
+        MultiGroupFairQueue::new(100, |_| TestInnerQueue::default())
     }
 
     fn insert_empty_group<T: Send + 'static>(
@@ -1041,11 +1093,28 @@ mod tests {
     }
 
     #[test]
+    fn test_fair_registry_decrease_entry_vt_keeps_max_vt_and_lag_bound() {
+        let registry = FairRegistry::new(100);
+
+        registry.ensure_entry_with_op(1, || (), |_| ());
+        registry.increase_entry_vt(1, 1_000);
+        registry.decrease_entry_vt(1, 300);
+
+        assert_eq!(entry_vt(&registry, 1), 900);
+        assert_eq!(registry.max_vt.load(Ordering::Acquire), 1_000);
+
+        registry.decrease_entry_vt(1, 1_000);
+        assert_eq!(entry_vt(&registry, 1), 900);
+        assert_eq!(registry.max_vt.load(Ordering::Acquire), 1_000);
+    }
+
+    #[test]
     fn test_fair_registry_missing_key_paths_return_none_or_false() {
         let registry = FairRegistry::<u32, ()>::new(100);
 
         // Missing entries should not be created by accounting or cleanup helpers.
         assert!(!registry.increase_entry_vt(1, 10));
+        assert!(!registry.decrease_entry_vt(1, 10));
         assert_eq!(registry.remove_if(1, |_| true), None);
         assert_eq!(registry.entry_count(), 0);
     }
@@ -1475,7 +1544,7 @@ mod tests {
         let create_count = Arc::new(AtomicUsize::new(0));
         let queue = {
             let create_count = create_count.clone();
-            MultiGroupFairQueue::new(100, move || {
+            MultiGroupFairQueue::new(100, move |_| {
                 let index = create_count.fetch_add(1, Ordering::SeqCst);
                 MaybeFalseReadyInnerQueue::new(index == 0)
             })
@@ -1497,7 +1566,7 @@ mod tests {
 
     #[test]
     fn test_multi_group_fair_queue_pop_does_not_retry_skipped_false_ready_group() {
-        let queue = MultiGroupFairQueue::new(100, RetryPanicFalseReadyInnerQueue::default);
+        let queue = MultiGroupFairQueue::new(100, |_| RetryPanicFalseReadyInnerQueue::default());
 
         // The inner queue keeps reporting non-empty but returns None. The outer
         // pop must skip that group after one failed attempt; retrying it in the
@@ -1515,7 +1584,7 @@ mod tests {
 
     #[test]
     fn test_multi_group_fair_queue_returns_none_when_all_candidates_are_false_ready() {
-        let queue = MultiGroupFairQueue::new(100, || MaybeFalseReadyInnerQueue::new(true));
+        let queue = MultiGroupFairQueue::new(100, |_| MaybeFalseReadyInnerQueue::new(true));
 
         // This inner queue intentionally reports non-empty but returns None once.
         // With no other ready group, pop should skip it and then report no

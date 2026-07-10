@@ -1170,6 +1170,13 @@ Why:
 - Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
 - S3-backed DFS supports storage class operations.
+- `MultiPartUploader` owns DFS multipart upload state, bounds concurrent part
+  uploads, and aborts unfinished uploads on drop. Multipart DFS primitives are
+  async; the uploader keeps a synchronous buffering API for callers that only
+  feed bytes and later hand off completion ownership.
+- S3 multipart upload uses the same AWS CRC32 checksum representation as
+  single-object uploads. Uploaded part metadata carries the optional checksum
+  through to the complete request.
 
 ### 24.2 File Naming And Directories
 
