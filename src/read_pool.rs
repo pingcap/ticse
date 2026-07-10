@@ -139,6 +139,7 @@ pub struct FairGlobalCpuAdmissionController {
 
 impl FairGlobalCpuAdmissionController {
     fn new(manager: Arc<CpuThrottleManager>, read_limiter: ReadLimiter) -> Self {
+        manager.register_fair_global_cpu_gate();
         let max_retry_interval = Duration::from_millis(manager.refill_interval_ms().max(1))
             .min(FAIR_GLOBAL_CPU_TOKEN_MAX_RETRY_INTERVAL);
         let retry_interval = FAIR_GLOBAL_CPU_TOKEN_RETRY_INTERVAL.min(max_retry_interval);
@@ -1917,6 +1918,7 @@ mod tests {
         };
         let mut subscriber =
             resource_control::ReadSubscriber::new(read_limiter.clone(), resource_config.clone());
+        subscriber.set_cpu_throttle_manager(manager.clone());
 
         assert!(!manager.consume_fair_global_cpu(100));
         assert!(matches!(
@@ -1946,9 +1948,11 @@ mod tests {
         resource_config.dry_run = false;
         subscriber.update_config(&resource_config);
         assert!(!read_limiter.is_dry_run());
+        assert_eq!(manager.global_available(), 100);
+        assert_eq!(manager.global_debt(), 0);
         assert!(matches!(
             controller.precheck(),
-            FairQueueAdmissionResult::Pending { .. }
+            FairQueueAdmissionResult::Ready
         ));
     }
 

@@ -585,6 +585,18 @@ impl CpuTokenBucket {
             });
     }
 
+    fn reset_to_capacity(&self) {
+        let now_ms = self.elapsed_since_start_ms();
+        let interval_ms = self.refill_interval.as_millis() as u64;
+        self.last_refill_elapsed_ms.store(now_ms, Ordering::Release);
+        self.allocated_in_interval.store(0, Ordering::Release);
+        if let Some(interval_id) = now_ms.checked_div(interval_ms) {
+            self.last_interval_id.store(interval_id, Ordering::Release);
+        }
+        self.token_balance
+            .store(self.capacity_as_i64(), Ordering::Release);
+    }
+
     /// Release tokens back to the bucket
     ///
     /// # Arguments
@@ -1497,6 +1509,8 @@ impl Drop for CpuTokenHandle {
 pub struct CpuThrottleManager {
     /// Global token bucket
     global_bucket: Arc<CpuTokenBucket>,
+    /// Whether the keyspace-fair read pool owns global CPU accounting.
+    fair_global_cpu_gate_registered: AtomicBool,
     /// Low-priority DAG global token bucket
     low_priority_dag_bucket: Arc<CpuTokenBucket>,
     /// Tokens currently held by in-flight low-priority DAG requests.
@@ -1784,6 +1798,7 @@ impl CpuThrottleManager {
 
         CpuThrottleManager {
             global_bucket,
+            fair_global_cpu_gate_registered: AtomicBool::new(false),
             low_priority_dag_bucket,
             low_priority_dag_inflight_allocated_us,
             keyspace_buckets,
@@ -2122,6 +2137,12 @@ impl CpuThrottleManager {
         self.global_bucket.has_positive_available_with_debt()
     }
 
+    /// Mark this manager as owned by a keyspace-fair global CPU gate.
+    pub fn register_fair_global_cpu_gate(&self) {
+        self.fair_global_cpu_gate_registered
+            .store(true, Ordering::Release);
+    }
+
     /// Charge actual fair read-pool dispatch CPU usage to the global bucket.
     ///
     /// TODO(#5480): intermediate fair-gate state. This dispatch-level path
@@ -2139,6 +2160,15 @@ impl CpuThrottleManager {
         }
         update_global_bucket_metrics(&self.global_bucket);
         self.global_bucket.debt() > 0
+    }
+
+    /// Discard simulated fair-gate debt before leaving dry-run mode.
+    pub(crate) fn reset_fair_global_cpu_after_dry_run(&self) {
+        if !self.fair_global_cpu_gate_registered.load(Ordering::Acquire) {
+            return;
+        }
+        self.global_bucket.reset_to_capacity();
+        update_global_bucket_metrics(&self.global_bucket);
     }
 
     /// Try to allocate CPU tokens with burst support
@@ -3712,6 +3742,38 @@ mod tests {
 
         assert!(!manager.consume_fair_global_cpu(0));
         assert!(manager.global_available() > 0);
+        assert_eq!(manager.global_debt(), 0);
+    }
+
+    #[test]
+    fn test_token_bucket_reset_to_capacity_clears_debt_and_interval_usage() {
+        let bucket = CpuTokenBucket::new(100, 100, Duration::from_secs(60), 100);
+
+        bucket.allocate_with_debt(150);
+        assert_eq!(bucket.available(), 0);
+        assert_eq!(bucket.debt(), 50);
+        assert!(bucket.try_allocate_in_interval(100).is_some());
+        assert!(bucket.try_allocate_in_interval(1).is_none());
+
+        bucket.reset_to_capacity();
+
+        assert_eq!(bucket.available(), 100);
+        assert_eq!(bucket.debt(), 0);
+        assert!(bucket.try_allocate_in_interval(100).is_some());
+    }
+
+    #[test]
+    fn test_dry_run_reset_requires_registered_fair_global_cpu_gate() {
+        let config = CpuThrottleConfig::default();
+        let manager = CpuThrottleManager::new(config, 100, std::collections::HashMap::new());
+
+        assert!(manager.consume_fair_global_cpu(150));
+        manager.reset_fair_global_cpu_after_dry_run();
+        assert_eq!(manager.global_debt(), 50);
+
+        manager.register_fair_global_cpu_gate();
+        manager.reset_fair_global_cpu_after_dry_run();
+        assert_eq!(manager.global_available(), 100);
         assert_eq!(manager.global_debt(), 0);
     }
 
