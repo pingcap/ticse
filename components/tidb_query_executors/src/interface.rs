@@ -32,13 +32,6 @@ impl<C: ExecSummaryCollector, T> WithSummaryCollector<C, T> {
     }
 }
 
-/// Applies rate limiting for scan executors on a per-batch basis.
-#[async_trait]
-pub trait ScanLimiter: Send + Sync {
-    /// Called after a batch is produced with the batch's raw KV byte size.
-    async fn on_batch(&self, batch_bytes: usize) -> Result<()>;
-}
-
 /// Reports coprocessor runtime CPU usage at batch boundaries.
 #[async_trait]
 pub trait CoprRuntimeBudget: Send + Sync {
