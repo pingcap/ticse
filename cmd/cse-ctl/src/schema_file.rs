@@ -160,37 +160,23 @@ impl KvScanner for SchemaMetaKvClient {
         start: &[u8],
         end: &[u8],
         start_ts: TimeStamp,
+        scan_batch_size: u32,
     ) -> std::result::Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
         let txn_start_ts = tikv_client::Timestamp::from_version(start_ts.into_inner());
         let mut snapshot = self
             .txn_client
             .snapshot(txn_start_ts, TransactionOptions::new_pessimistic());
 
-        let mut pairs = Vec::new();
-        let mut current_key = start.to_vec();
-        loop {
-            let scan_range: BoundRange = (current_key.clone()..end.to_vec()).into();
-            let batch: Vec<KvPair> = snapshot
-                .scan(scan_range, DEFAULT_SCAN_BATCH_SIZE)
-                .await
-                .map_err(|e| e.to_string())?
-                .collect();
-            let batch_len = batch.len();
-            if batch_len == 0 {
-                break;
-            }
-            current_key = batch.last().unwrap().key().clone().into();
-            current_key.push(0);
-
-            for KvPair(key, val) in batch {
-                pairs.push((key.into(), val));
-            }
-            if batch_len < DEFAULT_SCAN_BATCH_SIZE as usize {
-                break;
-            }
-        }
-
-        Ok(pairs)
+        let scan_range: BoundRange = (start.to_vec()..end.to_vec()).into();
+        let batch: Vec<KvPair> = snapshot
+            .scan(scan_range, scan_batch_size)
+            .await
+            .map_err(|e| e.to_string())?
+            .collect();
+        Ok(batch
+            .into_iter()
+            .map(|KvPair(key, val)| (key.into(), val))
+            .collect())
     }
 }
 
@@ -294,9 +280,15 @@ fn execute_show_schema_meta(args: ShowSchemaArgs) {
 
             let meta_schema_version =
                 schema::get_schema_version(kv_getter.clone(), args.keyspace_id, start_ts).await?;
-            let sync_result =
-                schema::sync_schema(kv_getter, kv_scanner, args.keyspace_id, None, start_ts)
-                    .await?;
+            let sync_result = schema::sync_schema(
+                kv_getter,
+                kv_scanner,
+                args.keyspace_id,
+                None,
+                start_ts,
+                DEFAULT_SCAN_BATCH_SIZE,
+            )
+            .await?;
             let synced_schema_version = sync_result.schema_version;
             let mut tables = sync_result.table_infos;
             if let Some(table_id) = args.table_id {
