@@ -1888,7 +1888,7 @@ impl<'a> PeerMsgHandler<'a> {
             peer: self.peer.peer.clone(),
             right_derive: true,
             callback: cb,
-            reason: SplitReason::Size,
+            reason: SplitReason::Admin,
         };
         if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
             error!(
