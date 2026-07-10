@@ -428,13 +428,13 @@ def Cluster() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "process_cpu_seconds_total",
-                            label_selectors=['job=~".*(tikv|copr).*"'],
+                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
                         ),
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_server_cpu_cores_quota",
-                            label_selectors=['job=~".*(tikv|copr).*"'],
+                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
                         ),
                         legend_format=r"quota-{{instance}}",
                         hide=True,
@@ -442,7 +442,7 @@ def Cluster() -> RowPanel:
                     target(
                         expr=expr_max(
                             "tikv_server_cpu_cores_quota",
-                            label_selectors=['job=~".*(tikv|copr).*"'],
+                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
                             by_labels=[],
                         ),
                         legend_format=r"max-quota",
@@ -450,7 +450,7 @@ def Cluster() -> RowPanel:
                     target(
                         expr=expr_min(
                             "tikv_server_cpu_cores_quota",
-                            label_selectors=['job=~".*(tikv|copr).*"'],
+                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
                             by_labels=[],
                         ),
                         legend_format=r"min-quota",
@@ -465,13 +465,13 @@ def Cluster() -> RowPanel:
                     target(
                         expr=expr_sum(
                             "process_resident_memory_bytes",
-                            label_selectors=['job=~".*(tikv|copr).*"'],
+                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
                         ),
                     ),
                     target(
                         expr=expr_simple(
                             "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~".*(tikv|copr).*"'],
+                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
                         ),
                         legend_format=r"quota-{{instance}}",
                         hide=True,
@@ -479,7 +479,7 @@ def Cluster() -> RowPanel:
                     target(
                         expr=expr_max(
                             "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~".*(tikv|copr).*"'],
+                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
                             by_labels=[],
                         ),
                         legend_format=r"max-quota",
@@ -487,7 +487,7 @@ def Cluster() -> RowPanel:
                     target(
                         expr=expr_min(
                             "tikv_server_memory_quota_bytes",
-                            label_selectors=['job=~".*(tikv|copr).*"'],
+                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
                             by_labels=[],
                         ),
                         legend_format=r"min-quota",
@@ -636,7 +636,9 @@ def Cluster() -> RowPanel:
                             "-",
                             expr_simple(
                                 "process_start_time_seconds",
-                                label_selectors=['job=~".*(tikv|copr).*"'],
+                                label_selectors=[
+                                    'job=~".*(tikv|copr|schema-manager).*"'
+                                ],
                             ),
                         ),
                         legend_format=r"{{instance}}",
@@ -8328,7 +8330,7 @@ def Memory() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "tikv_memory_profile_auto_dump_total",
-                            label_selectors=['job=~".*(tikv|copr).*"'],
+                            label_selectors=['job=~".*(tikv|copr|schema-manager).*"'],
                             by_labels=["component", "action"],
                         ),
                         legend_format=r"{{component}}-{{action}}",
