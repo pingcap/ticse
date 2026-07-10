@@ -1618,6 +1618,13 @@ pub fn new_test_config(
     config.rfengine.wal_chunk_target_file_size = ReadableSize::kb(16);
     config.rfengine.wal_sync_dir = format!("{}/{}/wal", base_dir.to_str().unwrap(), node_id);
     config.rfengine.enable_compact_rate_limiter = rng.gen_bool(0.5);
+    if rng.gen_bool(0.5) {
+        // Random tests usually build small snapshots, so lower the threshold to
+        // exercise the multipart snapshot path, multiple parts, and concurrency.
+        config.rfengine.snapshot_rlog_multipart_upload_threshold = ReadableSize(1);
+        config.rfengine.snapshot_rlog_multipart_upload_part_size = ReadableSize::kb(64);
+        config.rfengine.snapshot_rlog_multipart_upload_concurrency = 2;
+    }
     config.rfengine.epoch_rotate_len = rng.gen_range(4..=8);
     config.rfengine.delay_compaction_epoches = config.rfengine.epoch_rotate_len - 4;
     // config.rfengine.wal_secondary_dir = format!("{}/{}/wal2",

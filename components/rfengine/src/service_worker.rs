@@ -8,7 +8,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicU32, AtomicU64, Ordering},
     },
     thread::JoinHandle,
@@ -29,7 +29,8 @@ use tikv_util::{
 };
 
 use crate::{
-    BackupTask, DfsMeter, Error, NotifyOnDrop, Result, RfEngineConfig,
+    BackupTask, CompressionType, DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE, DfsMeter, Error,
+    MAX_SNAPSHOT_RLOG_OBJECT_SIZE, NotifyOnDrop, Result, RfEngineConfig, RlogCache,
     bg_service_worker::{CompactTask, CompactWorker, WorkerHandle, backup_callback, wal_file_name},
     dfs_worker::{Healthy, LightweightBackupConfig, ObjectStorageTask, ObjectStorageWorker},
     log_batch::RaftLogBlock,
@@ -114,7 +115,7 @@ pub(crate) struct ServiceWorker {
     compact_worker_handle: WorkerHandle,
     dfs_worker_handle: Option<ObjectStorageWorkerHandle>,
     dfs_worker_healthy: Healthy,
-    // Shared statistic across dfs worker and compact worker
+    // DFS upload statistics collected by the DFS worker.
     statistics: Arc<DfsMeter>,
 }
 
@@ -132,12 +133,42 @@ impl ServiceWorker {
         #[cfg(any(test, feature = "testexport"))] compact_force_stop: Arc<AtomicBool>,
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
     ) -> Self {
-        // Create a shared statistic object for both compact worker and dfs worker.
+        // Create a statistic object for the DFS worker.
         let statistic = Arc::new(DfsMeter::default());
         let engine_id = manifest.engine_id.clone();
         let epoch_id = manifest.epoch_id + 1;
         let (compact_worker_tx, compact_rx) = tikv_util::mpsc::unbounded();
         let (dfs_worker_tx, dfs_worker_rx) = tikv_util::mpsc::unbounded();
+        let rlog_cache = Arc::new(RwLock::from(
+            lightweight_backup
+                .as_ref()
+                .map(|(config, _)| {
+                    RlogCache::new(config.rlog_cache_capacity, config.rlog_cache_size_threshold)
+                })
+                .unwrap_or_else(RlogCache::none),
+        ));
+        let rlog_compression_type = lightweight_backup
+            .as_ref()
+            .map(|(config, _)| config.rlog_compression_type)
+            .unwrap_or(CompressionType::NoCompression);
+        let snapshot_rlog_multipart_upload_threshold = lightweight_backup
+            .as_ref()
+            .map(|(config, _)| config.snapshot_rlog_multipart_upload_threshold)
+            .unwrap_or_default();
+        let snapshot_rlog_multipart_upload_part_size = lightweight_backup
+            .as_ref()
+            .map(|(config, _)| config.snapshot_rlog_multipart_upload_part_size)
+            .unwrap_or(DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE);
+        let snapshot_rlog_multipart_upload_concurrency = lightweight_backup
+            .as_ref()
+            .map(|(config, _)| config.snapshot_rlog_multipart_upload_concurrency)
+            .unwrap_or(1);
+        let snapshot_rlog_max_object_size = lightweight_backup
+            .as_ref()
+            .map(|(config, _)| config.snapshot_rlog_max_object_size)
+            .unwrap_or(MAX_SNAPSHOT_RLOG_OBJECT_SIZE as usize);
+        let snapshot_rlog_multipart_dfs =
+            lightweight_backup.as_ref().map(|(_, dfs)| Arc::clone(dfs));
         let mut compact_worker = CompactWorker::new(
             dir.clone(),
             cfg,
@@ -145,7 +176,13 @@ impl ServiceWorker {
             dfs_worker_tx.clone(),
             manifest,
             compacted_epoch.clone(),
-            lightweight_backup.as_ref(),
+            Arc::clone(&rlog_cache),
+            rlog_compression_type,
+            snapshot_rlog_multipart_upload_threshold,
+            snapshot_rlog_multipart_upload_part_size,
+            snapshot_rlog_multipart_upload_concurrency,
+            snapshot_rlog_max_object_size,
+            snapshot_rlog_multipart_dfs,
             compact_rate_limiter,
             #[cfg(any(test, feature = "testexport"))]
             compact_force_stop,

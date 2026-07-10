@@ -8181,6 +8181,7 @@ version = "0.0.1"
 dependencies = [
  "api_version",
  "arc-swap 1.7.1",
+ "async-trait",
  "byteorder",
  "bytes",
  "chrono",
