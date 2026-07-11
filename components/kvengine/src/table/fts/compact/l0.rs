@@ -133,7 +133,12 @@ pub async fn columnar_to_fts_l0(opts: ColumnarToFtsL0Opts<'_>) -> Result<Vec<Fts
             let full_schema = opts.schema_file.get_table(table_id).unwrap();
             needed_col_ids.clear();
             for idx in index_def {
-                needed_col_ids.insert(idx.col_id);
+                // try to keep compatible with legacy index def.
+                if idx.col_ids.is_empty() {
+                    needed_col_ids.insert(idx.col_id);
+                } else {
+                    needed_col_ids.extend(&idx.col_ids);
+                }
             }
             full_schema
                 .retain_columns(|col| needed_col_ids.contains(&col.get_column_id()))
