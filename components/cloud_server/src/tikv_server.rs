@@ -823,6 +823,7 @@ impl TikvServer {
         self.to_stop.push(txn_file_lock_resolve_worker);
 
         let unified_pool_cfg = &self.config.readpool.unified;
+        let read_limiter = self.resource_controller.get_read_limiter();
         let unified_read_pool = if unified_pool_cfg.use_tokio {
             build_tokio_pool(
                 &self.config.readpool.unified,
@@ -834,6 +835,7 @@ impl TikvServer {
                 &self.config.readpool.unified,
                 flow_reporter.clone(),
                 raft_kv.clone(),
+                read_limiter,
             )
         };
         cfg_controller.register(

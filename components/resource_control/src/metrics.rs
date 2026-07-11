@@ -44,6 +44,12 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref CPU_THROTTLE_GLOBAL_BUCKET_DEBT_US: IntGauge = register_int_gauge!(
+        "tikv_cpu_throttle_global_bucket_debt_us",
+        "CPU token debt in the global bucket (microseconds)"
+    )
+    .unwrap();
+
     pub static ref CPU_THROTTLE_GLOBAL_BUCKET_CAPACITY: IntGauge = register_int_gauge!(
         "tikv_cpu_throttle_global_bucket_capacity_us",
         "Capacity of global CPU token bucket (microseconds)"
