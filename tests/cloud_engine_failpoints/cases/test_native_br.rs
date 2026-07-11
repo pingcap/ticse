@@ -848,6 +848,7 @@ fn test_backup_status_api_reports_auto_and_archived_backups() {
     let mut client = cluster.new_client();
     client.split_keyspace(KEYSPACE_ID);
     let i_to_key = i_to_keyspace_key(KEYSPACE_ID);
+    let keyspace_region_id = client.get_region_by_key(&i_to_key(0)).id;
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
         skip_keyspace_meta: true,
@@ -857,6 +858,12 @@ fn test_backup_status_api_reports_auto_and_archived_backups() {
     pd_client.set_tso(TimeStamp::compose(day0.timestamp_millis() as u64, 0));
     client.put_kv(0..DATA_LEN, &i_to_key, random_value::<VALUE_SIZE>);
     client.verify_data_with_ref_store();
+    cluster.flush_memtable(keyspace_region_id).unwrap();
+    assert!(
+        cluster.wait_for_memtable_flushed(keyspace_region_id, Duration::from_secs(10)),
+        "memtable not flushed for keyspace region {}",
+        keyspace_region_id
+    );
     let backup_ts0 = client.get_ts().into_inner();
     let (backup_key0, backup_meta0) = backup::backup_cluster_with_ts(
         backup_config.clone(),
@@ -885,6 +892,12 @@ fn test_backup_status_api_reports_auto_and_archived_backups() {
         random_value::<VALUE_SIZE>,
     );
     client.verify_data_with_ref_store();
+    cluster.flush_memtable(keyspace_region_id).unwrap();
+    assert!(
+        cluster.wait_for_memtable_flushed(keyspace_region_id, Duration::from_secs(10)),
+        "memtable not flushed for keyspace region {}",
+        keyspace_region_id
+    );
     let backup_ts1 = client.get_ts().into_inner();
     let (_, backup_meta1) = backup::backup_cluster_with_ts(
         backup_config,
