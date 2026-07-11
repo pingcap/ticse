@@ -858,6 +858,8 @@ fn test_backup_status_api_reports_auto_and_archived_backups() {
     pd_client.set_tso(TimeStamp::compose(day0.timestamp_millis() as u64, 0));
     client.put_kv(0..DATA_LEN, &i_to_key, random_value::<VALUE_SIZE>);
     client.verify_data_with_ref_store();
+    // Archive discovers persisted shard files, so flush before backup to avoid
+    // treating an in-memory-only write as an empty backup.
     cluster.flush_memtable(keyspace_region_id).unwrap();
     assert!(
         cluster.wait_for_memtable_flushed(keyspace_region_id, Duration::from_secs(10)),
@@ -892,6 +894,8 @@ fn test_backup_status_api_reports_auto_and_archived_backups() {
         random_value::<VALUE_SIZE>,
     );
     client.verify_data_with_ref_store();
+    // Archive discovers persisted shard files, so flush before backup to avoid
+    // treating an in-memory-only write as an empty backup.
     cluster.flush_memtable(keyspace_region_id).unwrap();
     assert!(
         cluster.wait_for_memtable_flushed(keyspace_region_id, Duration::from_secs(10)),
