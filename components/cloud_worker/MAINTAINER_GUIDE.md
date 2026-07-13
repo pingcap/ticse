@@ -915,6 +915,14 @@ If a local schema file exists:
 - Store shard versions are checked to determine
   if a broadcast is needed even without rebuilding.
 
+If no local schema file exists, the current version is derived only from
+shards that still have columnar tables or a specified storage class. Stale
+schema tombstones without schema-managed data do not block synchronization.
+The derived version cannot by itself skip a full sync: an up-to-date early
+return also requires either a local schema file or a same-version default entry
+in the meta file. This prevents a partial broadcast from being mistaken for
+full convergence after local state is lost.
+
 Why clear on restore:
 - A restore can roll back schema version.
 - Old schema files are no longer valid for the new data.

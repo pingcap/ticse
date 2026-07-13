@@ -775,7 +775,12 @@ impl SchemaManager {
                 }
             };
 
-        if checked_version.is_some_and(|v| v == schema_version) {
+        let has_sync_evidence = has_schema_sync_evidence(
+            local_schema_file.is_some(),
+            self.meta_file.get_latest_file(keyspace_id),
+            schema_version,
+        );
+        if has_sync_evidence && checked_version.is_some_and(|v| v == schema_version) {
             debug!("{}: schema is up-to-date, skip", keyspace_id; "schema_ver" => schema_version,
                 "cur_ver" => ?cur_schema_version, "checked_ver" => ?checked_version);
             if self.meta_file.get_checked_version(keyspace_id).is_none() {
@@ -785,12 +790,6 @@ impl SchemaManager {
             if let Some(write_sequence) = update_write_sequence {
                 self.meta_file
                     .add_write_sequence(keyspace_id, write_sequence);
-            }
-            if local_schema_file.is_none() {
-                let res = self.meta_file.add_default_file(keyspace_id, schema_version);
-                if res.is_err() {
-                    self.remove_keyspace_local_file(keyspace_id)?;
-                }
             }
             return Ok(SyncedSchemaChanges {
                 schema_version,
@@ -2056,9 +2055,11 @@ pub async fn get_keyspace_stats_from_store(
 }
 
 fn get_stats_schema_version(keyspace_shard_stats: &[ShardStatsLite]) -> Option<i64> {
+    // A shard without schema-managed data may retain a stale schema version after
+    // its schema file is removed. Exclude it from the applied-version check.
     let mut valid_versions = keyspace_shard_stats
         .iter()
-        .filter(|s| s.schema_version > 0)
+        .filter(|s| s.schema_version > 0 && s.with_schema())
         .map(|s| s.schema_version);
 
     if let Some(first_version) = valid_versions.next() {
@@ -2071,6 +2072,16 @@ fn get_stats_schema_version(keyspace_shard_stats: &[ShardStatsLite]) -> Option<i
         // No valid schema version found, return 0.
         Some(0)
     }
+}
+
+fn has_schema_sync_evidence(
+    has_local_schema_file: bool,
+    latest_schema_file: Option<(u64, i64)>,
+    schema_version: i64,
+) -> bool {
+    has_local_schema_file
+        || latest_schema_file
+            .is_some_and(|(file_id, version)| file_id == 0 && version == schema_version)
 }
 
 #[inline]
@@ -2096,7 +2107,8 @@ mod tests {
         },
     };
     use schema::schema::{
-        ColumnInfo, FieldType, STATE_PUBLIC, StorageClassSpec, TableInfo, TiFlashReplica,
+        ColumnInfo, FieldType, STATE_PUBLIC, StorageClass, StorageClassSpec, TableInfo,
+        TiFlashReplica,
     };
     use tikv_util::info;
 
@@ -2153,6 +2165,42 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn test_get_stats_schema_version_ignores_shards_without_schema() {
+        let shard_stats = |schema_version, columnar_tables| ShardStatsLite {
+            schema_version,
+            columnar_tables,
+            ..Default::default()
+        };
+
+        let active = shard_stats(12, 1);
+        let stale_tombstone = shard_stats(11, 0);
+        assert_eq!(
+            get_stats_schema_version(&[active.clone(), stale_tombstone.clone()]),
+            Some(12)
+        );
+
+        let other_active_version = shard_stats(13, 1);
+        assert_eq!(
+            get_stats_schema_version(&[active, other_active_version]),
+            None
+        );
+        assert_eq!(get_stats_schema_version(&[stale_tombstone]), Some(0));
+
+        let mut storage_class_only = shard_stats(14, 0);
+        storage_class_only.storage_class_spec = StorageClassSpec::from(StorageClass::Ia);
+        assert_eq!(get_stats_schema_version(&[storage_class_only]), Some(14));
+    }
+
+    #[test]
+    fn test_schema_sync_requires_local_or_default_file_evidence() {
+        assert!(!has_schema_sync_evidence(false, None, 12));
+        assert!(!has_schema_sync_evidence(false, Some((100, 12)), 12));
+        assert!(!has_schema_sync_evidence(false, Some((0, 11)), 12));
+        assert!(has_schema_sync_evidence(false, Some((0, 12)), 12));
+        assert!(has_schema_sync_evidence(true, None, 12));
     }
 
     #[test]

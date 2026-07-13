@@ -21,7 +21,8 @@ use futures::{TryStreamExt, executor::block_on, future::ok};
 use http::StatusCode;
 use hyper::Body;
 use kvengine::{
-    ColumnarIndexStats, ColumnarStatusResp, Engine, STORAGE_CLASS_KEY, SnapAccess, WRITE_CF,
+    ColumnarIndexStats, ColumnarStatusResp, Engine, STORAGE_CLASS_KEY, ShardStatsLite, SnapAccess,
+    WRITE_CF,
     context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
     dfs,
     dfs::{FileType, new_dfs_from_config},
@@ -248,6 +249,98 @@ fn test_schema_file() {
         5,
         || "columnar status is not ready".to_string(),
     );
+}
+
+#[test]
+fn test_non_overlapping_schema_has_no_columnar_tables() {
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.kvengine.build_columnar = true;
+        conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
+    });
+    let dfs = cluster.get_dfs().unwrap();
+    let (keyspace_id, table_ids) = dfs
+        .get_runtime()
+        .block_on(create_keyspace_and_split_tables(&mut cluster));
+    let table_id = table_ids[3];
+    let status_addr = cluster.status_addr(node_id);
+    let kvengine = cluster.get_kvengine(node_id);
+    let pd_client = cluster.get_pd_client();
+    let table_region = pd_client
+        .get_region(&encode_bytes(&gen_row_key(keyspace_id, table_id, 0)))
+        .unwrap();
+    let table_shard = kvengine.get_shard(table_region.id).unwrap();
+
+    let mut client = cluster.new_client();
+    let ctx = Mutex::new(EvalContext::default());
+    client.put_kv(
+        0..200,
+        |i: usize| gen_row_key(keyspace_id, table_id, i),
+        |i: usize| gen_row_val(&ctx, i),
+    );
+
+    // Install schema and build columnar data so the shard requires schema.
+    let opts = dfs::Options::default().with_type(FileType::Schema);
+    let initial_schema_version = 10;
+    let initial_schema_file_id = 100;
+    let initial_schema_file = build_schema_file(
+        keyspace_id,
+        initial_schema_version,
+        build_schemas(vec![table_id]),
+        0,
+    );
+    dfs.get_runtime()
+        .block_on(dfs.create(initial_schema_file_id, initial_schema_file.into(), opts))
+        .unwrap();
+    must_wait(
+        || {
+            dfs.get_runtime().block_on(send_schema_file_request(
+                &status_addr,
+                keyspace_id,
+                initial_schema_file_id,
+            ));
+            table_shard
+                .get_schema_file()
+                .is_some_and(|schema| schema.get_version() == initial_schema_version)
+        },
+        10,
+        || "failed to install initial schema file".to_string(),
+    );
+    must_wait(
+        || table_shard.get_stats().columnar_tables > 0,
+        20,
+        || "failed to build columnar data".to_string(),
+    );
+    assert!(ShardStatsLite::from(table_shard.get_stats()).with_schema());
+
+    // A non-overlapping schema removes the schema file and columnar data. The
+    // resulting stale schema version must not make ShardStatsLite require schema.
+    let tombstone_schema_version = 11;
+    let tombstone_schema_file_id = 101;
+    let tombstone_schema_file = build_schema_file(keyspace_id, tombstone_schema_version, vec![], 0);
+    dfs.get_runtime()
+        .block_on(dfs.create(tombstone_schema_file_id, tombstone_schema_file.into(), opts))
+        .unwrap();
+    must_wait(
+        || {
+            dfs.get_runtime().block_on(send_schema_file_request(
+                &status_addr,
+                keyspace_id,
+                tombstone_schema_file_id,
+            ));
+            let stats = ShardStatsLite::from(table_shard.get_stats());
+            table_shard.get_schema_file().is_none()
+                && stats.schema_version == tombstone_schema_version
+                && !stats.with_schema()
+        },
+        20,
+        || "failed to remove non-overlapping schema".to_string(),
+    );
+
+    let stats = ShardStatsLite::from(table_shard.get_stats());
+    assert_eq!(stats.schema_version, tombstone_schema_version);
+    assert_eq!(stats.columnar_tables, 0);
+    assert!(!stats.with_schema());
 }
 
 #[test]
