@@ -13,8 +13,8 @@ use dashmap::DashMap;
 use tikv_util::{deadline::DeadlineError, error, info};
 
 use crate::{
-    ACTIVE_KEYSPACE_READ_BYTES, AtomicDuration, AtomicTime, Config, CpuThrottleConfig,
-    CpuThrottleManager, ServiceLimitFetcher, ThrottleError, TimeUnit, metrics::keyspace_label,
+    ACTIVE_KEYSPACE_READ_BYTES, AtomicDuration, AtomicTime, Config, CpuThrottleManager,
+    ThrottleError, TimeUnit, metrics::keyspace_label,
 };
 
 const MIN_WAIT_TIME_INTERVAL: Duration = Duration::from_millis(1);
@@ -43,7 +43,6 @@ pub struct ReadLimiterCore {
     pub(crate) max_wait_time: AtomicDuration,
     pub(crate) keyspace_limiters: DashMap<u32, (Instant, KeyspaceReadLimiter)>,
     pub(crate) cpu_throttle_manager: RwLock<Option<Arc<CpuThrottleManager>>>,
-    pub(crate) service_limit_fetcher: RwLock<Option<Arc<ServiceLimitFetcher>>>,
 }
 
 impl Deref for ReadLimiter {
@@ -66,7 +65,6 @@ impl ReadLimiterCore {
             max_wait_time: AtomicDuration::new(MAX_WAIT_TIME, TimeUnit::Millisecond),
             keyspace_limiters: DashMap::new(),
             cpu_throttle_manager: RwLock::new(None),
-            service_limit_fetcher: RwLock::new(None),
         }
     }
 }
@@ -154,37 +152,6 @@ impl ReadLimiter {
             .unwrap()
             .as_ref()
             .map(|manager| Duration::from_millis(manager.refill_interval_ms().max(1)))
-    }
-
-    pub fn set_service_limit_fetcher(&self, fetcher: Arc<ServiceLimitFetcher>) {
-        let mut guard = self.service_limit_fetcher.write().unwrap();
-        *guard = Some(fetcher);
-    }
-
-    /// Hot-update the resident service_limit fetcher's configuration, if one is
-    /// installed. Used by config subscription so a fetcher that started dormant
-    /// (e.g. boot in tenant cap mode) picks up the current PD config before it
-    /// is allowed to apply service limits.
-    pub fn reconfigure_service_limit_fetcher(&self, config: &CpuThrottleConfig) {
-        if let Some(ref fetcher) = *self.service_limit_fetcher.read().unwrap() {
-            fetcher.reconfigure(config);
-        }
-    }
-
-    pub fn register_keyspace_for_service_limit(&self, keyspace_id: u32) {
-        if self
-            .cpu_throttle_manager
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|manager| manager.tenant_cap_enabled())
-            .unwrap_or(false)
-        {
-            return;
-        }
-        if let Some(ref fetcher) = *self.service_limit_fetcher.read().unwrap() {
-            fetcher.register_keyspace(keyspace_id);
-        }
     }
 
     pub fn try_allocate_cpu(
