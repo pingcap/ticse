@@ -44,6 +44,7 @@ use kvengine::{
     dfs::Dfs,
     ia::util::IaConfig,
     limiter::{LimiterOptions, StoreLimiter},
+    metrics::flush_engine_properties,
 };
 use kvproto::{
     brpb::create_backup, cdcpb::create_change_data, deadlock::create_deadlock,
@@ -1303,9 +1304,11 @@ impl TikvServer {
         let mut io_metrics = IoMetricsManager::new(fetcher);
         let mut mem_trace_metrics = MemoryTraceManager::default();
         mem_trace_metrics.register_provider(MEMTRACE_RFSTORE.clone());
+        let kv = self.get_kv_engine();
         self.background_worker
             .spawn_interval_task(DEFAULT_METRICS_FLUSH_INTERVAL, move || {
                 let now = Instant::now();
+                flush_engine_properties(&kv);
                 io_metrics.flush(now);
                 mem_trace_metrics.flush(now);
             });

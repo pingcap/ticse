@@ -9,7 +9,7 @@ use prometheus_static_metric::*;
 
 use crate::*;
 
-pub fn flush_engine_properties(kv_engine: &Engine, _name: &str) {
+pub fn flush_engine_properties(kv_engine: &Engine) {
     let kv_all_shard_stats = kv_engine.get_all_shard_stats();
     Engine::update_region_huge_table_bytes_metrics(
         &kv_all_shard_stats,
