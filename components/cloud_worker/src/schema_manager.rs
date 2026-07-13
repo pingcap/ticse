@@ -1973,6 +1973,14 @@ fn build_fulltext_index_field_option(
             option_def.set_ngram(ngram_def);
         }
         FullTextIndexFieldOptionInfo::PathHierarchyV1 { path_hierarchy, .. } => {
+            if path_hierarchy.delimiter.is_empty() {
+                return Err(SchemaError(format!(
+                    "fulltext index id={}, name={}, analyzer_type={} requires a non-empty delimiter",
+                    idx_info.id,
+                    idx_info.idx_name.o,
+                    option_info.analyzer_type()
+                )));
+            }
             let mut path_hierarchy_def = kvenginepb::fts::PathHierarchyOption::new();
             path_hierarchy_def.set_delimiter(path_hierarchy.delimiter.clone());
             option_def.set_path_hierarchy(path_hierarchy_def);
@@ -2613,6 +2621,20 @@ mod tests {
         );
         assert!(!option.enable_bm25);
         assert_eq!(option.get_path_hierarchy().delimiter, "/");
+    }
+
+    #[test]
+    fn test_build_fulltext_index_field_option_rejects_empty_path_delimiter() {
+        let idx_info = fulltext_index_info();
+        let option_info = FullTextIndexFieldOption::PathHierarchyV1 {
+            enable_bm25: false,
+            path_hierarchy: FullTextPathHierarchyOption {
+                delimiter: String::new(),
+            },
+        };
+
+        let err = build_fulltext_index_field_option(&idx_info, &option_info).unwrap_err();
+        assert!(err.to_string().contains("requires a non-empty delimiter"));
     }
 
     #[test]

@@ -4,7 +4,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Result, anyhow, bail};
 use clara_fts::{IndexLayout, SingleFieldLayout};
-use kvenginepb::fts::{FtsFieldLayout, FtsTrackedIndexMeta, FullTextIndexDef};
+use kvenginepb::fts::{
+    FtsFieldLayout, FtsTrackedIndexMeta, FullTextAnalyzerType, FullTextIndexDef,
+    FullTextIndexFieldOption,
+};
+use tantivy::schema::Field;
 
 use super::{dedicated_file::EDedicatedFile, packed_file::PackedFile};
 use crate::table::SnapVersion;
@@ -14,7 +18,6 @@ pub type TrackedFtsIndexMap =
 
 pub fn fulltext_index_col_ids(index_def: &FullTextIndexDef) -> Vec<i64> {
     if !index_def.index_fields.is_empty() {
-        // TODO: column id can duplicate in index_fields, should we need to deduplicate?
         index_def
             .index_fields
             .iter()
@@ -56,12 +59,6 @@ fn normalize_tracked_col_ids(col_ids: &[i64], field_layout: FtsFieldLayout) {
                 !col_ids.is_empty(),
                 "col-id-string tracked index must contain at least one column"
             );
-            let mut unique_col_ids = HashSet::with_capacity(col_ids.len());
-            assert!(
-                col_ids.iter().all(|col_id| unique_col_ids.insert(*col_id)),
-                "col-id-string tracked index must contain unique columns, got {:?}",
-                col_ids
-            );
         }
     }
 }
@@ -87,19 +84,6 @@ fn validate_tracked_col_ids(
                     "col-id-string tracked index ({}, {}) requires at least 1 column",
                     meta.get_table_id(),
                     meta.get_index_id(),
-                );
-            }
-            let mut unique_col_ids = HashSet::with_capacity(meta.get_col_ids().len());
-            if !meta
-                .get_col_ids()
-                .iter()
-                .all(|col_id| unique_col_ids.insert(*col_id))
-            {
-                bail!(
-                    "col-id-string tracked index ({}, {}) requires unique col_ids, got {:?}",
-                    meta.get_table_id(),
-                    meta.get_index_id(),
-                    meta.get_col_ids()
                 );
             }
         }
@@ -159,10 +143,16 @@ pub fn tracked_index_col_ids_from_meta_or_index_def(
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TrackedIndexLayout {
+    /// Source SQL column ids in physical Tantivy field order.
     pub col_ids: Vec<i64>,
     pub field_layout: FtsFieldLayout,
+    /// Source SQL column id for each physical Tantivy field.
+    pub field_col_ids: Vec<i64>,
+    /// Proto field options in physical Tantivy field order. Legacy layouts
+    /// leave this empty.
+    pub field_options: Vec<FullTextIndexFieldOption>,
     pub index_layout: IndexLayout,
 }
 
@@ -170,12 +160,20 @@ impl TrackedIndexLayout {
     pub fn select_field_layout(&self, query_col_id: i64) -> Result<SingleFieldLayout> {
         match self.field_layout {
             FtsFieldLayout::FtsFieldLayoutLegacyBody
-            | FtsFieldLayout::FtsFieldLayoutUnspecified => {
-                Ok(self.index_layout.first_field().clone())
-            }
+            | FtsFieldLayout::FtsFieldLayoutUnspecified => self
+                .index_layout
+                .first_text_field()
+                .cloned()
+                .ok_or_else(|| anyhow!("legacy FTS layout has no text field")),
             FtsFieldLayout::FtsFieldLayoutColIdString => self
                 .index_layout
-                .field_by_name(&query_col_id.to_string())
+                .fields()
+                .iter()
+                .enumerate()
+                .find(|(field_idx, field)| {
+                    field.is_text() && self.field_col_ids.get(*field_idx) == Some(&query_col_id)
+                })
+                .map(|(_, field)| field.clone())
                 .ok_or_else(|| {
                     anyhow!(
                         "query column {} is not tracked by index columns {:?}",
@@ -187,26 +185,142 @@ impl TrackedIndexLayout {
     }
 }
 
+fn build_index_layout(
+    tracked_col_ids: &[i64],
+    field_layout: FtsFieldLayout,
+    index_def: Option<&FullTextIndexDef>,
+) -> Result<(Vec<i64>, Vec<FullTextIndexFieldOption>, IndexLayout)> {
+    let mut field_col_ids = Vec::new();
+    let mut field_options = Vec::new();
+    let mut fields = Vec::new();
+    match field_layout {
+        FtsFieldLayout::FtsFieldLayoutLegacyBody | FtsFieldLayout::FtsFieldLayoutUnspecified => {
+            field_col_ids.extend(tracked_col_ids.iter().copied().take(1));
+            fields.push(SingleFieldLayout::new_with_field(
+                Field::from_field_id(0),
+                "body",
+            ));
+        }
+        FtsFieldLayout::FtsFieldLayoutColIdString => {
+            if let Some(index_def) =
+                index_def.filter(|index_def| !index_def.index_fields.is_empty())
+            {
+                let schema_col_ids = fulltext_index_col_ids(index_def);
+                if tracked_col_ids != schema_col_ids {
+                    bail!(
+                        "tracked FTS field columns {:?} do not match index schema field columns {:?}",
+                        tracked_col_ids,
+                        schema_col_ids
+                    );
+                }
+                let mut bm25_col_ids = HashSet::new();
+                let mut non_bm25_fields = HashSet::new();
+                for index_field in index_def.get_index_fields() {
+                    let col_id = index_field.get_col_id();
+                    let option = index_field.get_index_field_option();
+                    let analyzer_type = option.get_analyzer_type();
+                    let field = Field::from_field_id(fields.len() as u32);
+                    field_col_ids.push(col_id);
+                    field_options.push(option.clone());
+                    if option.get_enable_bm25() {
+                        if !bm25_col_ids.insert(col_id) {
+                            bail!(
+                                "multiple BM25 fields for column {} require explicit query field routing",
+                                col_id
+                            );
+                        }
+                        fields.push(SingleFieldLayout::new_text_with_field(
+                            field,
+                            col_id.to_string(),
+                            true,
+                        ));
+                        continue;
+                    }
+
+                    let field_name = match analyzer_type {
+                        FullTextAnalyzerType::FtsAnalyzerExactValueV1 => {
+                            format!("{col_id}_exact_value_v1")
+                        }
+                        FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1 => {
+                            if option.get_path_hierarchy().get_delimiter().is_empty() {
+                                bail!(
+                                    "path hierarchy FTS field column {} requires a non-empty delimiter",
+                                    col_id
+                                );
+                            }
+                            format!("{col_id}_path_hierarchy_v1")
+                        }
+                        analyzer => {
+                            bail!(
+                                "non-BM25 FTS field column {} has unsupported analyzer {:?}",
+                                col_id,
+                                analyzer
+                            );
+                        }
+                    };
+                    if !non_bm25_fields.insert((col_id, analyzer_type as i32)) {
+                        bail!(
+                            "duplicate non-BM25 FTS field for column {} and analyzer {:?}",
+                            col_id,
+                            analyzer_type
+                        );
+                    }
+                    fields.push(SingleFieldLayout::new_bytes_with_field(field, field_name));
+                }
+                if !fields.iter().any(SingleFieldLayout::enable_bm25) {
+                    bail!("FTS index layout must contain at least one BM25 text field");
+                }
+            } else {
+                let mut unique_col_ids = HashSet::with_capacity(tracked_col_ids.len());
+                for col_id in tracked_col_ids {
+                    if !unique_col_ids.insert(*col_id) {
+                        bail!(
+                            "duplicate tracked FTS column {} requires index field metadata",
+                            col_id
+                        );
+                    }
+                    field_col_ids.push(*col_id);
+                    fields.push(SingleFieldLayout::new_with_field(
+                        Field::from_field_id(fields.len() as u32),
+                        col_id.to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok((field_col_ids, field_options, IndexLayout::new(fields)))
+}
+
 pub fn tracked_index_layout_from_tracked_meta(
     meta: &FtsTrackedIndexMeta,
 ) -> Result<TrackedIndexLayout> {
     validate_tracked_col_ids(meta, meta.get_field_layout())?;
-    match meta.get_field_layout() {
-        FtsFieldLayout::FtsFieldLayoutLegacyBody | FtsFieldLayout::FtsFieldLayoutUnspecified => {
-            Ok(TrackedIndexLayout {
-                col_ids: meta.get_col_ids().to_vec(),
-                field_layout: meta.get_field_layout(),
-                index_layout: IndexLayout::legacy_body(),
-            })
-        }
-        FtsFieldLayout::FtsFieldLayoutColIdString => Ok(TrackedIndexLayout {
-            col_ids: meta.get_col_ids().to_vec(),
-            field_layout: meta.get_field_layout(),
-            index_layout: IndexLayout::from_field_names(
-                meta.get_col_ids().iter().map(|col_id| col_id.to_string()),
-            ),
-        }),
-    }
+    let (field_col_ids, field_options, index_layout) =
+        build_index_layout(meta.get_col_ids(), meta.get_field_layout(), None)?;
+    Ok(TrackedIndexLayout {
+        col_ids: meta.get_col_ids().to_vec(),
+        field_layout: meta.get_field_layout(),
+        field_col_ids,
+        field_options,
+        index_layout,
+    })
+}
+
+pub fn tracked_index_layout_from_tracked_meta_and_index_def(
+    meta: &FtsTrackedIndexMeta,
+    index_def: &FullTextIndexDef,
+) -> Result<TrackedIndexLayout> {
+    validate_tracked_col_ids(meta, meta.get_field_layout())?;
+    let col_ids = tracked_index_col_ids_from_meta_or_index_def(meta, index_def);
+    let (field_col_ids, field_options, index_layout) =
+        build_index_layout(&col_ids, meta.get_field_layout(), Some(index_def))?;
+    Ok(TrackedIndexLayout {
+        col_ids,
+        field_layout: meta.get_field_layout(),
+        field_col_ids,
+        field_options,
+        index_layout,
+    })
 }
 
 /// Management structure for FTS files across all levels
@@ -749,5 +863,85 @@ mod tests {
         index_def.set_col_id(7);
 
         assert_eq!(fulltext_index_col_ids(&index_def), vec![7]);
+    }
+
+    #[test]
+    fn test_index_layout_preserves_field_options_in_physical_order() {
+        fn push_field(
+            index_def: &mut FullTextIndexDef,
+            col_id: i64,
+            analyzer: FullTextAnalyzerType,
+            enable_bm25: bool,
+            delimiter: Option<&str>,
+        ) {
+            let mut option = kvenginepb::fts::FullTextIndexFieldOption::new();
+            option.set_analyzer_type(analyzer);
+            option.set_enable_bm25(enable_bm25);
+            if let Some(delimiter) = delimiter {
+                let mut path = kvenginepb::fts::PathHierarchyOption::new();
+                path.set_delimiter(delimiter.to_string());
+                option.set_path_hierarchy(path);
+            }
+            let mut field = FullTextIndexFieldDef::new();
+            field.set_col_id(col_id);
+            field.set_index_field_option(option);
+            index_def.mut_index_fields().push(field);
+        }
+
+        let mut index_def = FullTextIndexDef::new();
+        index_def.set_index_id(8);
+        push_field(
+            &mut index_def,
+            101,
+            FullTextAnalyzerType::FtsAnalyzerMultilingualV1,
+            true,
+            None,
+        );
+        push_field(
+            &mut index_def,
+            202,
+            FullTextAnalyzerType::FtsAnalyzerExactValueV1,
+            false,
+            None,
+        );
+        push_field(
+            &mut index_def,
+            202,
+            FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1,
+            false,
+            Some("/"),
+        );
+
+        let meta = tracked_index_meta_from_index_def(
+            11,
+            &index_def,
+            FtsFieldLayout::FtsFieldLayoutColIdString,
+        );
+        assert_eq!(meta.get_col_ids(), &[101, 202, 202]);
+        let layout =
+            tracked_index_layout_from_tracked_meta_and_index_def(&meta, &index_def).unwrap();
+
+        assert_eq!(layout.field_col_ids, vec![101, 202, 202]);
+        assert_eq!(
+            layout.select_field_layout(101).unwrap().field().field_id(),
+            0
+        );
+        assert!(layout.index_layout.fields()[0].is_text());
+        assert!(layout.index_layout.fields()[0].enable_bm25());
+        assert!(layout.index_layout.fields()[1].is_bytes());
+        assert!(layout.index_layout.fields()[2].is_bytes());
+        assert_eq!(layout.field_options.len(), 3);
+        assert_eq!(
+            layout.field_options[1].get_analyzer_type(),
+            FullTextAnalyzerType::FtsAnalyzerExactValueV1
+        );
+        assert_eq!(
+            layout.field_options[2].get_analyzer_type(),
+            FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1
+        );
+        assert_eq!(
+            layout.field_options[2].get_path_hierarchy().get_delimiter(),
+            "/"
+        );
     }
 }

@@ -19,17 +19,26 @@ mod standard_v1;
 
 pub use multilingual_v1::*;
 pub use standard_v1::*;
-use tantivy::tokenizer::TokenizerManager;
+use tantivy::tokenizer::{RawTokenizer, TokenizerManager};
 
 lazy_static! {
     /// Shared for both indexed search and on-demand search.
     pub static ref TOKENIZERS: TokenizerManager = all_tokenizers();
+    /// Tantivy requires a tokenizer named `default` while initializing every
+    /// schema field, including pretokenized bytes fields that never use it.
+    pub static ref INDEX_TOKENIZERS: TokenizerManager = index_tokenizers();
 }
 
 fn all_tokenizers() -> TokenizerManager {
     let manager = TokenizerManager::new();
     manager.register("STANDARD_V1", standard_v1());
     manager.register("MULTILINGUAL_V1", multilingual_v1());
+    manager
+}
+
+fn index_tokenizers() -> TokenizerManager {
+    let manager = all_tokenizers();
+    manager.register("default", RawTokenizer::default());
     manager
 }
 
@@ -40,6 +49,14 @@ pub fn supports_tokenizer(tokenizer_name: &str) -> bool {
 #[cfg(test)]
 pub mod tests {
     use tantivy::tokenizer::TokenStream;
+
+    use super::{INDEX_TOKENIZERS, TOKENIZERS};
+
+    #[test]
+    fn test_default_tokenizer_is_writer_only() {
+        assert!(TOKENIZERS.get("default").is_none());
+        assert!(INDEX_TOKENIZERS.get("default").is_some());
+    }
 
     /// A helper function to debug tokenize API in tests. It turns "世界你好"
     /// into "世界/你好".

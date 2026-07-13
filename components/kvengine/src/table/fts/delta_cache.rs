@@ -11,7 +11,7 @@ use tikv_util::{
     sys::SysQuota,
 };
 
-use super::util::{build_stringify_fn, empty_stringify_fn};
+use super::util::{build_stringify_fn, empty_stringify_fn, for_each_pretokenized_value_term};
 use crate::table::{
     ChecksumType, SnapVersion,
     blobtable::blobtable::BlobTable,
@@ -332,13 +332,36 @@ async fn build_delta_index(
     let is_int_handle = !schema.is_common_handle();
     builder.start_lp(key.table_id, key.index_id, is_int_handle, &lp_key)?;
 
-    if schema.columns.len() != tracked_index_layout.index_layout.fields().len() {
+    let field_col_ids = if tracked_index_layout.field_col_ids.is_empty() {
+        schema
+            .columns
+            .iter()
+            .map(|col| col.get_column_id())
+            .collect::<Vec<_>>()
+    } else {
+        tracked_index_layout.field_col_ids.clone()
+    };
+    if field_col_ids.len() != tracked_index_layout.index_layout.fields().len() {
         bail!(
-            "delta index schema column count {} does not match tracked layout field count {}",
-            schema.columns.len(),
+            "delta index source column count {} does not match tracked layout field count {}",
+            field_col_ids.len(),
             tracked_index_layout.index_layout.fields().len()
         );
     }
+    let col_id_to_pos = schema
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(pos, col)| (col.get_column_id(), pos))
+        .collect::<HashMap<_, _>>();
+    let resolved_col_positions = field_col_ids
+        .iter()
+        .map(|col_id| {
+            col_id_to_pos.get(col_id).copied().ok_or_else(|| {
+                anyhow::anyhow!("delta index schema missing FTS field column {}", col_id)
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let stringifiers = schema
         .columns
         .iter()
@@ -397,32 +420,57 @@ async fn build_delta_index(
         }
         any_rows = true;
 
+        let mut text_fields =
+            Vec::with_capacity(tracked_index_layout.index_layout.text_fields().count());
+        let mut pretokenized_terms =
+            Vec::with_capacity(tracked_index_layout.index_layout.bytes_fields().count());
         for row in 0..rows {
             // Tantivy docs align with doc_id in the packed LP.
-            let mut doc_fields =
-                Vec::with_capacity(tracked_index_layout.index_layout.fields().len());
+            text_fields.clear();
+            pretokenized_terms.clear();
             for (field_i, field_layout) in tracked_index_layout
                 .index_layout
                 .fields()
                 .iter()
                 .enumerate()
             {
-                let Some(raw) = block.columns[field_i].get_value(row) else {
+                let col_pos = resolved_col_positions[field_i];
+                let Some(raw) = block.columns[col_pos].get_value(row) else {
                     continue;
                 };
-                let text = match (stringifiers[field_i])(raw) {
-                    Ok(text) if !text.is_empty() => text,
-                    _ => continue,
-                };
-                doc_fields.push((field_layout.field(), text));
+                if field_layout.is_text() {
+                    let text = match (stringifiers[col_pos])(raw) {
+                        Ok(text) if !text.is_empty() => text,
+                        _ => continue,
+                    };
+                    text_fields.push((field_layout.field(), text));
+                } else {
+                    let option =
+                        tracked_index_layout
+                            .field_options
+                            .get(field_i)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "FTS physical field {} is missing its index field option",
+                                    field_i
+                                )
+                            })?;
+                    let field = field_layout.field();
+                    for_each_pretokenized_value_term(option, raw, |term| {
+                        pretokenized_terms.push((field, term));
+                    });
+                }
             }
-            if doc_fields.is_empty() {
+            if text_fields.is_empty() {
                 index_writer.add_null()?;
             } else {
-                index_writer.add_document_fields(
-                    doc_fields
+                index_writer.add_document_with_terms(
+                    text_fields
                         .iter()
                         .map(|(field, text)| (*field, text.as_ref())),
+                    pretokenized_terms
+                        .iter()
+                        .map(|(field, term)| (*field, *term)),
                 )?;
             }
         }

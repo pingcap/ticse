@@ -88,6 +88,7 @@ use crate::{
             KeyRange as FtsKeyRange, PackedFile, PackedFileBuilderOptions, PackedFileMergeOpt,
             columnar_to_fts_l0, merge_fts_l0_l1, merge_fts_l2_files, new_legacy_tracked_index_meta,
             rewrite_dedicated_file, rewrite_packed_file, tracked_index_layout_from_tracked_meta,
+            tracked_index_layout_from_tracked_meta_and_index_def,
             tracked_index_meta_from_index_def,
         },
         get_local_dir,
@@ -216,7 +217,19 @@ fn tracked_index_layouts_from_request_or_legacy_schema(
                 table_id,
                 index_id,
             );
-            tracked_index_layout_from_tracked_meta(&pb_meta)
+            let layout = schema_file
+                .get_table(table_id)
+                .and_then(|schema| {
+                    schema
+                        .fulltext_indexes
+                        .iter()
+                        .find(|index_def| index_def.get_index_id() == index_id)
+                })
+                .map(|index_def| {
+                    tracked_index_layout_from_tracked_meta_and_index_def(&pb_meta, index_def)
+                })
+                .unwrap_or_else(|| tracked_index_layout_from_tracked_meta(&pb_meta));
+            layout
                 .map(|layout| ((table_id, index_id), layout))
                 .map_err(|e| Error::Other(e.to_string().into()))
         })

@@ -11,7 +11,9 @@ use clara_fts::{TantivyIndexWriter, TrackedDirectory};
 use cloud_encryption::EncryptionKey;
 use tantivy::directory::RamDirectory;
 
-use super::super::util::{build_stringify_fn, empty_stringify_fn};
+use super::super::util::{
+    build_stringify_fn, empty_stringify_fn, for_each_pretokenized_value_term,
+};
 use crate::table::{
     SnapVersion,
     columnar::{
@@ -148,14 +150,17 @@ pub async fn columnar_to_fts_l0(opts: ColumnarToFtsL0Opts<'_>) -> Result<Vec<Fts
                             table_id, idx.index_id
                         )
                     })?;
-                let meta = crate::table::fts::new_tracked_index_meta(
-                    table_id,
-                    idx.index_id,
-                    tracked_layout.col_ids.clone(),
-                    tracked_layout.field_layout,
-                );
-                let physical_col_ids = tracked_index_col_ids_from_meta_or_index_def(&meta, idx);
-                needed_col_ids.extend(physical_col_ids);
+                if tracked_layout.field_col_ids.is_empty() {
+                    let meta = crate::table::fts::new_tracked_index_meta(
+                        table_id,
+                        idx.index_id,
+                        tracked_layout.col_ids.clone(),
+                        tracked_layout.field_layout,
+                    );
+                    needed_col_ids.extend(tracked_index_col_ids_from_meta_or_index_def(&meta, idx));
+                } else {
+                    needed_col_ids.extend(tracked_layout.field_col_ids.iter().copied());
+                }
             }
             full_schema
                 .retain_columns(|col| needed_col_ids.contains(&col.get_column_id()))
@@ -181,13 +186,17 @@ pub async fn columnar_to_fts_l0(opts: ColumnarToFtsL0Opts<'_>) -> Result<Vec<Fts
                         table_id, idx.index_id
                     )
                 })?;
-            let meta = crate::table::fts::new_tracked_index_meta(
-                table_id,
-                idx.index_id,
-                tracked_layout.col_ids.clone(),
-                tracked_layout.field_layout,
-            );
-            let physical_col_ids = tracked_index_col_ids_from_meta_or_index_def(&meta, idx);
+            let physical_col_ids = if tracked_layout.field_col_ids.is_empty() {
+                let meta = crate::table::fts::new_tracked_index_meta(
+                    table_id,
+                    idx.index_id,
+                    tracked_layout.col_ids.clone(),
+                    tracked_layout.field_layout,
+                );
+                tracked_index_col_ids_from_meta_or_index_def(&meta, idx)
+            } else {
+                tracked_layout.field_col_ids.clone()
+            };
             let mut resolved_col_positions = Vec::with_capacity(physical_col_ids.len().max(1));
             let mut all_columns_resolved = true;
             for col_id in &physical_col_ids {
@@ -395,32 +404,55 @@ async fn build_fts_dirs_for_table(
             buf_versions.append(&block.versions, 0, rows_read);
         }
 
-        let mut doc_fields = vec![];
+        let mut text_fields = vec![];
+        let mut pretokenized_terms = vec![];
         for row_idx in 0..rows_read {
             // IMPORTANT: We utilized the feature that returned rows are ordered
             // by (handle, !version).
             // This becomes the doc_id of the Tantivy index.
             for (index_i, index) in ordered_indexes.iter().enumerate() {
-                doc_fields.truncate(0);
-                doc_fields.reserve(index.resolved_col_positions.len());
+                text_fields.truncate(0);
+                text_fields.reserve(index.resolved_col_positions.len());
+                pretokenized_terms.truncate(0);
                 for (field_i, &col_pos) in index.resolved_col_positions.iter().enumerate() {
                     let Some(value_ref) = block.columns[col_pos].get_value(row_idx) else {
                         continue;
                     };
-                    let text = match (stringifiers[index_i][field_i])(value_ref) {
-                        Ok(text) if !text.is_empty() => text,
-                        _ => continue,
-                    };
                     let field_layout = &index.tracked_layout.index_layout.fields()[field_i];
-                    doc_fields.push((field_layout.field(), text));
+                    if field_layout.is_text() {
+                        let text = match (stringifiers[index_i][field_i])(value_ref) {
+                            Ok(text) if !text.is_empty() => text,
+                            _ => continue,
+                        };
+                        text_fields.push((field_layout.field(), text));
+                    } else {
+                        let option =
+                            index
+                                .tracked_layout
+                                .field_options
+                                .get(field_i)
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "FTS physical field {} is missing its index field option",
+                                        field_i
+                                    )
+                                })?;
+                        let field = field_layout.field();
+                        for_each_pretokenized_value_term(option, value_ref, |term| {
+                            pretokenized_terms.push((field, term));
+                        });
+                    }
                 }
-                if doc_fields.is_empty() {
+                if text_fields.is_empty() {
                     indexers[index_i].add_null()?;
                 } else {
-                    indexers[index_i].add_document_fields(
-                        doc_fields
+                    indexers[index_i].add_document_with_terms(
+                        text_fields
                             .iter()
                             .map(|(field, text)| (*field, text.as_ref())),
+                        pretokenized_terms
+                            .iter()
+                            .map(|(field, term)| (*field, *term)),
                     )?;
                 }
             }

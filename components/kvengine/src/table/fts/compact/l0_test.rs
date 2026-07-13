@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use clara_fts::test_util::{PlainFtsQueryInfo, make_unscored_query};
-use kvenginepb::fts::{FtsFieldLayout, FullTextIndexDef, FullTextIndexFieldDef};
+use kvenginepb::fts::{
+    FtsFieldLayout, FullTextAnalyzerType, FullTextIndexDef, FullTextIndexFieldDef,
+};
 use tidb_query_datatype::FieldTypeTp;
 
 use super::{ColumnarToFtsL0Opts, columnar_to_fts_l0};
@@ -49,6 +51,27 @@ fn col_id_string_index_layouts(
             )
         })
         .collect()
+}
+
+fn push_index_field(
+    index_def: &mut FullTextIndexDef,
+    col_id: i64,
+    analyzer: FullTextAnalyzerType,
+    enable_bm25: bool,
+    delimiter: Option<&str>,
+) {
+    let mut option = kvenginepb::fts::FullTextIndexFieldOption::new();
+    option.set_analyzer_type(analyzer);
+    option.set_enable_bm25(enable_bm25);
+    if let Some(delimiter) = delimiter {
+        let mut path = kvenginepb::fts::PathHierarchyOption::new();
+        path.set_delimiter(delimiter.to_string());
+        option.set_path_hierarchy(path);
+    }
+    let mut field = FullTextIndexFieldDef::new();
+    field.set_col_id(col_id);
+    field.set_index_field_option(option);
+    index_def.mut_index_fields().push(field);
 }
 
 #[tokio::test]
@@ -244,6 +267,122 @@ async fn test_columnar_l0_to_fts_multi_column_layout_selects_requested_field() -
     reader.search(&query, &mut results)?;
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].doc_id, 0);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_columnar_l0_to_fts_exact_and_path_prefix_filters() -> Result<()> {
+    let table_id = 32;
+    let index_id = 3;
+    let mut index_def = FullTextIndexDef {
+        index_id,
+        col_id: 7,
+        parser_type: "STANDARD_V1".to_string(),
+        ..Default::default()
+    };
+    push_index_field(
+        &mut index_def,
+        7,
+        FullTextAnalyzerType::FtsAnalyzerStandardV1,
+        true,
+        None,
+    );
+    push_index_field(
+        &mut index_def,
+        8,
+        FullTextAnalyzerType::FtsAnalyzerExactValueV1,
+        false,
+        None,
+    );
+    push_index_field(
+        &mut index_def,
+        8,
+        FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1,
+        false,
+        Some("/"),
+    );
+
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(7, FieldTypeTp::String)
+        .column(8, FieldTypeTp::String)
+        .fts_index(index_def.clone())
+        .schema();
+    let schema_file = new_schema_file(&[&schema]);
+    let columnar_file = new_columnar(1, 0)
+        .table::<IntPk>(&schema, |row| {
+            row(0, 1000, false, |datum| {
+                datum("target");
+                datum("/src/pkg/main.go");
+            });
+            row(1, 990, false, |datum| {
+                datum("target");
+                datum("/test/main.go");
+            });
+            row(2, 980, false, |datum| {
+                datum("other");
+                datum("/src/lib.rs");
+            });
+        })
+        .finish_as_file();
+
+    let meta = crate::table::fts::tracked_index_meta_from_index_def(
+        table_id,
+        &index_def,
+        FtsFieldLayout::FtsFieldLayoutColIdString,
+    );
+    let layout =
+        crate::table::fts::tracked_index_layout_from_tracked_meta_and_index_def(&meta, &index_def)?;
+    let index_layouts = HashMap::from([((table_id, index_id), layout.clone())]);
+    let outputs = columnar_to_fts_l0(ColumnarToFtsL0Opts {
+        columnar_files: &[columnar_file],
+        schema_file,
+        index_pairs: &[(table_id, index_id)],
+        index_layouts: &index_layouts,
+        encryption_key: None,
+        snap_version: SnapVersion::zero(),
+        l0_file_max_size: 0,
+    })
+    .await?;
+
+    let packed_file = PackedFile::from_buffer(&outputs.into_iter().next().unwrap().data)?;
+    let lp = packed_file
+        .cached_get_lp(&lp_key(table_id, index_id))
+        .await?
+        .unwrap();
+    let reader = lp.as_int_lp().unwrap().cached_read_index()?;
+    let searcher = reader.tantivy_reader().searcher();
+
+    assert_eq!(
+        layout.field_options[1].get_analyzer_type(),
+        FullTextAnalyzerType::FtsAnalyzerExactValueV1
+    );
+    let exact_field = layout.index_layout.fields()[1].field();
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_bytes(
+            exact_field,
+            b"/src/pkg/main.go"
+        ))?,
+        1
+    );
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_bytes(exact_field, b"/src/"))?,
+        0
+    );
+
+    assert_eq!(
+        layout.field_options[2].get_analyzer_type(),
+        FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1
+    );
+    let prefix_field = layout.index_layout.fields()[2].field();
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_bytes(prefix_field, b"/src/"))?,
+        2
+    );
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_bytes(prefix_field, b"/src/pkg/"))?,
+        1
+    );
 
     Ok(())
 }
