@@ -1799,18 +1799,22 @@ fn parse_fulltext_indexes(
                 if idx_info.idx_cols.is_empty() {
                     continue;
                 }
-                let mut col_ids: Vec<i64> = idx_info
+                let col_ids: Vec<i64> = idx_info
                     .idx_cols
                     .iter()
                     .map(|idx_col| ti_cols[idx_col.offset as usize].id)
                     .collect();
-                // Keep the legacy single-column fallback stable.
-                col_ids.sort_unstable();
-                let index_fields = build_fulltext_index_fields(idx_info, fts_info, &col_ids)?;
+                let index_fields = if fts_info.index_fields.is_empty() {
+                    build_legacy_fulltext_index_fields(idx_info, fts_info, &col_ids)?
+                } else {
+                    build_fulltext_index_fields(idx_info, fts_info)?
+                };
+                let (legacy_col_id, legacy_parser_type) =
+                    fulltext_legacy_fields(fts_info, col_ids[0]);
                 let mut index_def = kvenginepb::fts::FullTextIndexDef {
                     index_id: idx_info.id,
-                    col_id: col_ids[0],
-                    parser_type: fulltext_legacy_parser_type(fts_info),
+                    col_id: legacy_col_id,
+                    parser_type: legacy_parser_type,
                     ..Default::default()
                 };
                 for index_field in index_fields {
@@ -1830,37 +1834,25 @@ struct FullTextNgramMetadata {
     lower_case: bool,
 }
 
-fn fulltext_legacy_parser_type(fts_info: &FullTextIndexInfo) -> String {
-    if !fts_info.parser_type.is_empty() {
-        return fts_info.parser_type.clone();
+fn fulltext_legacy_fields(fts_info: &FullTextIndexInfo, fallback_col_id: i64) -> (i64, String) {
+    if let Some(first_field) = fts_info.index_fields.first() {
+        return (
+            first_field.column_id,
+            first_field.index_field_option.analyzer_type.clone(),
+        );
     }
-    fts_info
-        .index_fields
-        .first()
-        .map(|field| field.index_field_option.analyzer_type.clone())
-        .unwrap_or_default()
+    (fallback_col_id, fts_info.parser_type.clone())
 }
 
 fn build_fulltext_index_fields(
     idx_info: &IndexInfo,
     fts_info: &FullTextIndexInfo,
-    col_ids: &[i64],
 ) -> Result<Vec<kvenginepb::fts::FullTextIndexFieldDef>> {
-    if fts_info.index_fields.is_empty() {
-        return build_legacy_fulltext_index_fields(idx_info, fts_info, col_ids);
-    }
-
-    let mut index_fields = Vec::with_capacity(fts_info.index_fields.len());
-    for index_field_info in &fts_info.index_fields {
-        if !col_ids.contains(&index_field_info.column_id) {
-            return Err(SchemaError(format!(
-                "fulltext index id={}, name={} has field metadata for non-index column id={}",
-                idx_info.id, idx_info.idx_name.o, index_field_info.column_id
-            )));
-        }
-        index_fields.push(build_fulltext_index_field_def(idx_info, index_field_info)?);
-    }
-    Ok(index_fields)
+    fts_info
+        .index_fields
+        .iter()
+        .map(|index_field_info| build_fulltext_index_field_def(idx_info, index_field_info))
+        .collect()
 }
 
 fn build_legacy_fulltext_index_fields(
@@ -2418,6 +2410,27 @@ mod tests {
     }
 
     #[test]
+    fn test_fulltext_legacy_fields_prefer_first_index_field() {
+        let fts_info = FullTextIndexInfo {
+            parser_type: FULLTEXT_NGRAM_ANALYZER_TYPE.to_string(),
+            index_fields: vec![FullTextIndexFieldInfo {
+                column_id: 2,
+                index_field_option: FullTextIndexFieldOption {
+                    analyzer_type: FULLTEXT_STANDARD_ANALYZER_TYPE.to_string(),
+                    enable_bm25: true,
+                    ngram: None,
+                    path_hierarchy: None,
+                },
+            }],
+        };
+
+        assert_eq!(
+            fulltext_legacy_fields(&fts_info, 1),
+            (2, FULLTEXT_STANDARD_ANALYZER_TYPE.to_string())
+        );
+    }
+
+    #[test]
     fn test_parse_fulltext_indexes_stores_index_fields() {
         let table_info = columnar_table_info(1);
         let mut idx_info = fulltext_index_info();
@@ -2498,7 +2511,7 @@ mod tests {
             ],
         };
 
-        let index_fields = build_fulltext_index_fields(&idx_info, &fts_info, &[1, 2]).unwrap();
+        let index_fields = build_fulltext_index_fields(&idx_info, &fts_info).unwrap();
 
         assert_eq!(
             index_fields
@@ -2546,7 +2559,7 @@ mod tests {
             ],
         };
 
-        let index_fields = build_fulltext_index_fields(&idx_info, &fts_info, &[1]).unwrap();
+        let index_fields = build_fulltext_index_fields(&idx_info, &fts_info).unwrap();
 
         assert_eq!(index_fields.len(), 2);
         assert!(index_fields.iter().all(|field| field.col_id == 1));
