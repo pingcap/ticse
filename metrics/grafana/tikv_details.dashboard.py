@@ -3,22 +3,6 @@ import sys
 
 sys.path.append(os.path.dirname(__file__))
 
-from grafanalib import formatunits as UNITS
-from grafanalib.core import (
-    GRAPH_TOOLTIP_MODE_SHARED_CROSSHAIR,
-    HIDE_VARIABLE,
-    NULL_AS_NULL,
-    SHOW,
-    Dashboard,
-    GraphThreshold,
-    Panel,
-    RowPanel,
-    SeriesOverride,
-    StatValueMappingItem,
-    StatValueMappings,
-    Templating,
-)
-
 from common import (
     DATASOURCE,
     DATASOURCE_INPUT,
@@ -51,6 +35,21 @@ from common import (
     template,
     yaxes,
     yaxis,
+)
+from grafanalib import formatunits as UNITS
+from grafanalib.core import (
+    GRAPH_TOOLTIP_MODE_SHARED_CROSSHAIR,
+    HIDE_VARIABLE,
+    NULL_AS_NULL,
+    SHOW,
+    Dashboard,
+    GraphThreshold,
+    Panel,
+    RowPanel,
+    SeriesOverride,
+    StatValueMappingItem,
+    StatValueMappings,
+    Templating,
 )
 
 #### Metrics Definition Start ####
@@ -4122,7 +4121,7 @@ def GC() -> RowPanel:
                             skip_default_instance=True,
                             use_shared_pool=True,
                         ),
-                        legend_format="{{instance}}",
+                        legend_format="{{instance}}-{{keyspace_name}}-{{stage}}",
                     ),
                 ],
             ),
@@ -4138,6 +4137,7 @@ def GC() -> RowPanel:
                         .skip_default_instance_selector()
                         .use_shared_pool_selector(),
                         additional_groupby=True,
+                        legend_format="{{keyspace_name}}-{{type}}",
                     ),
                 ],
             ),
@@ -4158,6 +4158,7 @@ def GC() -> RowPanel:
                         .skip_default_instance_selector()
                         .use_shared_pool_selector(),
                         additional_groupby=True,
+                        legend_format="{{keyspace_name}} {{type}} {{result}}",
                     ),
                 ],
             ),
@@ -4201,18 +4202,31 @@ def GC() -> RowPanel:
                 ],
             ),
             graph_panel(
-                title="TiKV Auto GC SafePoint",
-                description="SafePoint used for TiKV's Auto GC",
+                title="TiKV Side GC Safe Points",
+                description="The GC safe points that has been fetched by TiKV",
                 yaxes=yaxes(left_format=UNITS.DATE_TIME_ISO),
+                null_point_mode=NULL_AS_NULL,
                 targets=[
                     target(
                         expr=expr_max(
                             "tikv_gcworker_autogc_safe_point",
                             by_labels=["instance", "keyspace_name"],
                         )
-                        .extra("/ (2^18)")
+                        .extra("/ (2^18) != 0")
                         .skip_default_instance_selector()
                         .use_shared_pool_selector(),
+                        legend_format="{{instance}}-null_keyspace",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_max(
+                            "tikv_raftstore_keyspace_gc_safe_points",
+                            by_labels=["instance", "keyspace_name"],
+                        )
+                        .extra("/ (2^18) != 0")
+                        .skip_default_instance_selector()
+                        .use_shared_pool_selector(),
+                        legend_format="{{instance}}-{{keyspace_name}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -4221,10 +4235,10 @@ def GC() -> RowPanel:
     )
     layout.half_row(
         [
-            stat_panel(
+            graph_panel(
                 title="GC lifetime",
                 description="The lifetime of TiDB GC",
-                format=UNITS.SECONDS,
+                yaxes=yaxes(left_format=UNITS.SECONDS),
                 targets=[
                     target(
                         expr=expr_max(
@@ -4234,13 +4248,17 @@ def GC() -> RowPanel:
                         )
                         .skip_default_instance_selector()
                         .use_shared_pool_selector(),
+                        legend_format=r"{{keyspace_name}}",
                     ),
                 ],
+                legend=graph_legend(
+                    max=False, current=True, hide_zero=False, hide_empty=True
+                ),
             ),
-            stat_panel(
+            graph_panel(
                 title="GC interval",
                 description="The interval of TiDB GC",
-                format=UNITS.SECONDS,
+                yaxes=yaxes(left_format=UNITS.SECONDS),
                 targets=[
                     target(
                         expr=expr_max(
@@ -4250,8 +4268,12 @@ def GC() -> RowPanel:
                         )
                         .skip_default_instance_selector()
                         .use_shared_pool_selector(),
+                        legend_format=r"{{keyspace_name}}",
                     ),
                 ],
+                legend=graph_legend(
+                    max=False, current=True, hide_zero=False, hide_empty=True
+                ),
             ),
         ]
     )
