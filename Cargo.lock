@@ -5611,7 +5611,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/hongyunyan/kvproto.git?branch=codex%2Fcdc-scan-priority-protocol-cloud-engine-a15c#92f817a64b811d877326a9bd1a0b8c233f82dcf1"
+source = "git+https://github.com/hongyunyan/kvproto.git?rev=0194acb1187fca911c211a7aff4bde28385c6be6#0194acb1187fca911c211a7aff4bde28385c6be6"
 dependencies = [
  "bytes",
  "futures 0.3.28",
