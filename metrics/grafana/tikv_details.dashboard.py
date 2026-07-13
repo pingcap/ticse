@@ -6283,6 +6283,103 @@ def KvEngine() -> RowPanel:
     return layout.row_panel
 
 
+def KvEngineCompaction() -> RowPanel:
+    layout = Layout(title="Kv Engine - Compaction")
+    layout.row(
+        [
+            graph_panel(
+                title="Compaction Process Bytes Throughput",
+                description="Bytes processed by compaction (input KV / output compressed),"
+                " broken down by type, kind, and format",
+                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_compaction_process_bytes_total",
+                            by_labels=["type", "kind", "format"],
+                        ),
+                        legend_format="{{type}}-{{kind}}-{{format}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Compaction Process Rows Throughput",
+                description="Rows processed by compaction (input/output),"
+                " broken down by type, kind, and format",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_compaction_process_rows_total",
+                            by_labels=["type", "kind", "format"],
+                        ),
+                        legend_format="{{type}}-{{kind}}-{{format}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="Compaction Task Input Bytes Throughput",
+                description="Per-task compaction input throughput (bytes/sec), by type",
+                metric="kv_engine_compaction_task_handled_bytes_throughput",
+                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
+                by_labels=["type"],
+                hide_avg=True,
+                hide_count=True,
+            ),
+            graph_panel_histogram_quantiles(
+                title="Compaction Task Input Rows Throughput",
+                description="Per-task compaction input throughput (rows/sec), by type",
+                metric="kv_engine_compaction_task_handled_rows_throughput",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                by_labels=["type"],
+                hide_avg=True,
+                hide_count=True,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Compaction Result Rate",
+                description="Rate of compaction results (success/failure)",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_compaction_result_counter",
+                            by_labels=["result"],
+                        ),
+                        legend_format="{{result}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Compaction Trigger Rate",
+                description="Rate of compaction triggers, by type",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_compaction_trigger_counter",
+                            by_labels=["type"],
+                        ),
+                        legend_format="{{type}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    return layout.row_panel
+
+
 def RaftEngine() -> RowPanel:
     layout = Layout(title="Raft Engine")
     layout.row(
@@ -9702,6 +9799,7 @@ dashboard = Dashboard(
         # Engine
         RaftEngine(),
         KvEngine(),
+        KvEngineCompaction(),
         # Not supported.
         # InMemoryEngine(),
         CloudWorkerService(),

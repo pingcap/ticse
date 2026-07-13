@@ -877,6 +877,18 @@ impl ColumnarFile {
         self.core.estimated_kv_size
     }
 
+    /// Sum of handle column rows across all tables in this columnar file.
+    pub fn estimated_rows(&self) -> usize {
+        self.core
+            .tables
+            .keys()
+            .map(|id| {
+                let table = self.get_table(*id);
+                table.handle_column.rows()
+            })
+            .sum()
+    }
+
     pub fn to_columnar_create(&self, lvl: usize) -> ColumnarCreate {
         let mut columnar_create = ColumnarCreate::new();
         columnar_create.set_id(self.id());
