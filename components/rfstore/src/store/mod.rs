@@ -6,6 +6,7 @@ pub mod bootstrap;
 pub mod cmd_resp;
 pub mod config;
 pub mod config_manager;
+mod debug;
 pub mod engine;
 pub mod ingest;
 pub mod io_limiter;

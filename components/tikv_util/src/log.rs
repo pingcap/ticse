@@ -1,5 +1,8 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
+
+use slog::Drain;
+
 /// Logs a critical level message using the slog global logger.
 #[macro_export]
 macro_rules! crit( ($($args:tt)+) => {
@@ -82,3 +85,7 @@ macro_rules! debug(($($args:tt)+) => {
 macro_rules! trace(($($args:tt)+) => {
     ::slog_global::trace!($($args)+)
 };);
+
+pub fn is_debug_enabled() -> bool {
+    slog_global::borrow_global().is_debug_enabled()
+}

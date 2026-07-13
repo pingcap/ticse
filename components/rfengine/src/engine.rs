@@ -418,6 +418,7 @@ impl RfEngineCore {
                 require_snapshot: need_rotate,
             });
         }
+        tikv_util::debug!("{} rf.persist", self.get_engine_id(); "epoch_id" => epoch_id, "file_off" => writer.get_file_off());
         self.try_send_task(ServiceTask::Write { wb });
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         let write_size = if rotated {

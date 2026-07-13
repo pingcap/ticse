@@ -1376,6 +1376,7 @@ impl MergedEngine {
             if region_id == 0 {
                 continue;
             }
+            assert_eq!(peer_id, region_id);
             let tag = ShardTag::new(merged_store_id, IdVer::new(region_id, 0));
 
             let Some(region_state) = rfstore::store::load_last_peer_state(merged_raft, peer_id)

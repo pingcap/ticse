@@ -251,7 +251,7 @@ impl EventBuilder {
         event_row.set_type(cdcpb::EventLogType::Committed);
         self.rows.mut_entries().push(event_row);
 
-        trace!("{} add_row", self.tag();
+        debug!("{} add_row", self.tag();
             "key" => LogValue::key(entry_key),
             "version" => entry.version,
             "start_ts" => user_meta.start_ts,
@@ -328,7 +328,7 @@ impl EventBuilder {
         event_row.set_type(cdcpb::EventLogType::Committed);
         self.rows.mut_entries().push(event_row);
 
-        trace!("{} add_txn_file_row", self.tag();
+        debug!("{} add_txn_file_row", self.tag();
             "key" => LogValue::key(key),
             "commit_ts" => value.version,
             "start_ts" => start_ts,
