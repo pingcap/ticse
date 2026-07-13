@@ -138,7 +138,9 @@ pub struct FairGlobalCpuAdmissionController {
 }
 
 impl FairGlobalCpuAdmissionController {
-    fn new(manager: Arc<CpuThrottleManager>, read_limiter: ReadLimiter) -> Self {
+    /// Creates a fair-queue admission controller backed by the supplied global
+    /// CPU token manager.
+    pub fn new(manager: Arc<CpuThrottleManager>, read_limiter: ReadLimiter) -> Self {
         manager.register_fair_global_cpu_gate();
         let max_retry_interval = Duration::from_millis(manager.refill_interval_ms().max(1))
             .min(FAIR_GLOBAL_CPU_TOKEN_MAX_RETRY_INTERVAL);
