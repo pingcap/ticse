@@ -315,6 +315,7 @@ members = [
     "fuzz/fuzzer-honggfuzz",
     "fuzz/fuzzer-libfuzzer",
     "tests",
+    "tools/yatp-sim",
     "workspace-hack",
 ]
 default-members = ["cmd/tikv-server", "cmd/cse-ctl", "cmd/tikv-worker"]
