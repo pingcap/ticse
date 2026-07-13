@@ -17,7 +17,10 @@ use crate::table::{
     columnar::{
         Block, ColumnBuffer, ColumnarFile, ColumnarMergeReader, ColumnarReader, ColumnarTableReader,
     },
-    fts::packed_file::{PackedFileBuildSummary, PackedFileBuilder, PackedFileBuilderOptions},
+    fts::{
+        packed_file::{PackedFileBuildSummary, PackedFileBuilder, PackedFileBuilderOptions},
+        tracked_index_col_ids_from_meta_or_index_def,
+    },
     schema_file::{Schema, SchemaFile},
 };
 
@@ -33,6 +36,9 @@ pub struct ColumnarToFtsL0Opts<'a> {
     /// indexes will be processed, enabling proper separation between
     /// incremental updates (FTSCreateL0) and new index addition (FTSAddIndex)
     pub index_pairs: &'a [(i64, i64)],
+
+    /// Physical layout for each requested index.
+    pub index_layouts: &'a HashMap<(i64, i64), crate::table::fts::TrackedIndexLayout>,
 
     /// Encryption key (if any)
     pub encryption_key: Option<EncryptionKey>,
@@ -133,12 +139,23 @@ pub async fn columnar_to_fts_l0(opts: ColumnarToFtsL0Opts<'_>) -> Result<Vec<Fts
             let full_schema = opts.schema_file.get_table(table_id).unwrap();
             needed_col_ids.clear();
             for idx in index_def {
-                // try to keep compatible with legacy index def.
-                if idx.col_ids.is_empty() {
-                    needed_col_ids.insert(idx.col_id);
-                } else {
-                    needed_col_ids.extend(&idx.col_ids);
-                }
+                let tracked_layout = opts
+                    .index_layouts
+                    .get(&(table_id, idx.index_id))
+                    .with_context(|| {
+                        format!(
+                            "missing tracked layout for FTS index ({}, {})",
+                            table_id, idx.index_id
+                        )
+                    })?;
+                let meta = crate::table::fts::new_tracked_index_meta(
+                    table_id,
+                    idx.index_id,
+                    tracked_layout.col_ids.clone(),
+                    tracked_layout.field_layout,
+                );
+                let physical_col_ids = tracked_index_col_ids_from_meta_or_index_def(&meta, idx);
+                needed_col_ids.extend(physical_col_ids);
             }
             full_schema
                 .retain_columns(|col| needed_col_ids.contains(&col.get_column_id()))
@@ -154,13 +171,39 @@ pub async fn columnar_to_fts_l0(opts: ColumnarToFtsL0Opts<'_>) -> Result<Vec<Fts
         }
         ordered_indexes.clear();
         for idx in index_def {
-            let col_pos = col_id_to_pos.get(&idx.col_id).cloned();
+            let tracked_layout = opts
+                .index_layouts
+                .get(&(table_id, idx.index_id))
+                .cloned()
+                .with_context(|| {
+                    format!(
+                        "missing tracked layout for FTS index ({}, {})",
+                        table_id, idx.index_id
+                    )
+                })?;
+            let meta = crate::table::fts::new_tracked_index_meta(
+                table_id,
+                idx.index_id,
+                tracked_layout.col_ids.clone(),
+                tracked_layout.field_layout,
+            );
+            let physical_col_ids = tracked_index_col_ids_from_meta_or_index_def(&meta, idx);
+            let mut resolved_col_positions = Vec::with_capacity(physical_col_ids.len().max(1));
+            let mut all_columns_resolved = true;
+            for col_id in &physical_col_ids {
+                let Some(col_pos) = col_id_to_pos.get(col_id).cloned() else {
+                    all_columns_resolved = false;
+                    break;
+                };
+                resolved_col_positions.push(col_pos);
+            }
             // It is possible that schema's column and schema's fts index def is not
             // matching. In that case, the index will not be built.
-            if let Some(col_pos) = col_pos {
+            if all_columns_resolved {
                 ordered_indexes.push(FullTextIndexDefWithPos {
                     inner: (*idx).clone(),
-                    resolved_col_pos: col_pos,
+                    tracked_layout,
+                    resolved_col_positions,
                 });
             }
         }
@@ -299,7 +342,12 @@ async fn build_fts_dirs_for_table(
     // One Tantivy indexer for each index
     let mut indexers = ordered_indexes
         .iter()
-        .map(|index_def| TantivyIndexWriter::new_in_memory(&index_def.inner.parser_type))
+        .map(|index_def| {
+            TantivyIndexWriter::new_in_memory_with_layout(
+                &index_def.inner.parser_type,
+                &index_def.tracked_layout.index_layout,
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
 
     // Build stringify functions once per indexed column.
@@ -307,8 +355,14 @@ async fn build_fts_dirs_for_table(
     let stringifiers = ordered_indexes
         .iter()
         .map(|index| {
-            let col_info = &schema.columns[index.resolved_col_pos];
-            build_stringify_fn(col_info).unwrap_or_else(|_| empty_stringify_fn())
+            index
+                .resolved_col_positions
+                .iter()
+                .map(|&col_pos| {
+                    let col_info = &schema.columns[col_pos];
+                    build_stringify_fn(col_info).unwrap_or_else(|_| empty_stringify_fn())
+                })
+                .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
 
@@ -341,25 +395,34 @@ async fn build_fts_dirs_for_table(
             buf_versions.append(&block.versions, 0, rows_read);
         }
 
+        let mut doc_fields = vec![];
         for row_idx in 0..rows_read {
             // IMPORTANT: We utilized the feature that returned rows are ordered
             // by (handle, !version).
             // This becomes the doc_id of the Tantivy index.
             for (index_i, index) in ordered_indexes.iter().enumerate() {
-                let col_pos = index.resolved_col_pos;
-                let Some(value_ref) = block.columns[col_pos].get_value(row_idx) else {
-                    indexers[index_i].add_null()?;
-                    continue;
-                };
-                let text = match (stringifiers[index_i])(value_ref) {
-                    Ok(text) if !text.is_empty() => text,
-                    _ => {
-                        // Keep doc_id aligned with row index.
-                        indexers[index_i].add_null()?;
+                doc_fields.truncate(0);
+                doc_fields.reserve(index.resolved_col_positions.len());
+                for (field_i, &col_pos) in index.resolved_col_positions.iter().enumerate() {
+                    let Some(value_ref) = block.columns[col_pos].get_value(row_idx) else {
                         continue;
-                    }
-                };
-                indexers[index_i].add_document(text.as_ref())?;
+                    };
+                    let text = match (stringifiers[index_i][field_i])(value_ref) {
+                        Ok(text) if !text.is_empty() => text,
+                        _ => continue,
+                    };
+                    let field_layout = &index.tracked_layout.index_layout.fields()[field_i];
+                    doc_fields.push((field_layout.field(), text));
+                }
+                if doc_fields.is_empty() {
+                    indexers[index_i].add_null()?;
+                } else {
+                    indexers[index_i].add_document_fields(
+                        doc_fields
+                            .iter()
+                            .map(|(field, text)| (*field, text.as_ref())),
+                    )?;
+                }
             }
         }
     }
@@ -401,6 +464,9 @@ fn validate_non_empty_summary(summary: &PackedFileBuildSummary) -> Result<()> {
 struct FullTextIndexDefWithPos {
     /// The original FullTextIndexDef
     pub inner: kvenginepb::fts::FullTextIndexDef,
-    /// The resolved position of the column in the schema
-    pub resolved_col_pos: usize,
+    /// The physical tracked layout used by the writer.
+    pub tracked_layout: crate::table::fts::TrackedIndexLayout,
+    /// The resolved positions of indexed columns in schema order matching the
+    /// tracked Tantivy field order.
+    pub resolved_col_positions: Vec<usize>,
 }

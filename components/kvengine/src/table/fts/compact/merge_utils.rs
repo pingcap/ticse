@@ -432,7 +432,9 @@ mod tests {
     fn doc_texts(index: &tantivy::Index) -> Result<Vec<String>> {
         let reader = index.reader()?;
         let searcher = reader.searcher();
-        let field_body = index.schema().get_field("body")?;
+        let schema = index.schema();
+        clara_fts::validate_single_text_schema(&schema)?;
+        let field = schema.fields().next().unwrap().0;
         let segment_readers = searcher.segment_readers();
         if segment_readers.len() != 1 {
             bail!("expected 1 segment, got {}", segment_readers.len());
@@ -443,13 +445,13 @@ mod tests {
         //
         // Test convention here: each doc is a single unique token (e.g. "a0"),
         // so we can reconstruct "doc texts" by inverting term -> postings(doc_id).
-        let inv = segment_readers[0].inverted_index(field_body)?;
+        let inv = segment_readers[0].inverted_index(field)?;
         let mut out: Vec<Option<String>> = vec![None; searcher.num_docs() as usize];
         let mut term_stream = inv.terms().stream()?;
         while term_stream.advance() {
             let term_bytes = term_stream.key();
             let term_str = String::from_utf8_lossy(term_bytes).to_string();
-            let term = tantivy::Term::from_field_bytes(field_body, term_bytes);
+            let term = tantivy::Term::from_field_bytes(field, term_bytes);
             let Some(mut postings) =
                 inv.read_postings(&term, tantivy::schema::IndexRecordOption::Basic)?
             else {

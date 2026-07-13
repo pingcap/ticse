@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, io::Cursor, mem::size_of, sync::Arc};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use clara_fts::{IndexReader as ClaraIndexReader, TantivyIndexWriter};
 use quick_cache::{Weighter, sync::Cache};
@@ -273,6 +273,7 @@ impl FtsDeltaCache {
         spec: FtsDeltaBuildSpec,
         schema: Schema,
         parser_type: &str,
+        tracked_index_layout: &crate::table::fts::TrackedIndexLayout,
         blob_tables: Arc<HashMap<u64, BlobTable>>,
         encryption_key: Option<cloud_encryption::EncryptionKey>,
     ) -> Result<Option<Arc<FtsDeltaCacheEntry>>> {
@@ -289,6 +290,7 @@ impl FtsDeltaCache {
                 key,
                 schema,
                 parser_type,
+                tracked_index_layout,
                 blob_tables,
                 encryption_key,
             )
@@ -313,6 +315,7 @@ async fn build_delta_index(
     key: CacheKey,
     schema: Schema,
     parser_type: &str,
+    tracked_index_layout: &crate::table::fts::TrackedIndexLayout,
     blob_tables: Arc<HashMap<u64, BlobTable>>,
     encryption_key: Option<cloud_encryption::EncryptionKey>,
 ) -> Result<Option<FtsDeltaCacheEntry>> {
@@ -329,8 +332,22 @@ async fn build_delta_index(
     let is_int_handle = !schema.is_common_handle();
     builder.start_lp(key.table_id, key.index_id, is_int_handle, &lp_key)?;
 
-    let stringify = build_stringify_fn(&schema.columns[0]).unwrap_or_else(|_| empty_stringify_fn());
-    let mut index_writer = TantivyIndexWriter::new_in_memory(parser_type)?;
+    if schema.columns.len() != tracked_index_layout.index_layout.fields().len() {
+        bail!(
+            "delta index schema column count {} does not match tracked layout field count {}",
+            schema.columns.len(),
+            tracked_index_layout.index_layout.fields().len()
+        );
+    }
+    let stringifiers = schema
+        .columns
+        .iter()
+        .map(|col| build_stringify_fn(col).unwrap_or_else(|_| empty_stringify_fn()))
+        .collect::<Vec<_>>();
+    let mut index_writer = TantivyIndexWriter::new_in_memory_with_layout(
+        parser_type,
+        &tracked_index_layout.index_layout,
+    )?;
 
     let mut reader: Box<dyn ColumnarReader> = match input {
         FtsDeltaInput::Memtable { mem, .. } => {
@@ -382,19 +399,32 @@ async fn build_delta_index(
 
         for row in 0..rows {
             // Tantivy docs align with doc_id in the packed LP.
-            let text_col = &block.columns[0];
-            let Some(raw) = text_col.get_value(row) else {
-                index_writer.add_null()?;
-                continue;
-            };
-            let text = match stringify(raw) {
-                Ok(text) if !text.is_empty() => text,
-                _ => {
-                    index_writer.add_null()?;
+            let mut doc_fields =
+                Vec::with_capacity(tracked_index_layout.index_layout.fields().len());
+            for (field_i, field_layout) in tracked_index_layout
+                .index_layout
+                .fields()
+                .iter()
+                .enumerate()
+            {
+                let Some(raw) = block.columns[field_i].get_value(row) else {
                     continue;
-                }
-            };
-            index_writer.add_document(text.as_ref())?;
+                };
+                let text = match (stringifiers[field_i])(raw) {
+                    Ok(text) if !text.is_empty() => text,
+                    _ => continue,
+                };
+                doc_fields.push((field_layout.field(), text));
+            }
+            if doc_fields.is_empty() {
+                index_writer.add_null()?;
+            } else {
+                index_writer.add_document_fields(
+                    doc_fields
+                        .iter()
+                        .map(|(field, text)| (*field, text.as_ref())),
+                )?;
+            }
         }
 
         if is_int_handle {

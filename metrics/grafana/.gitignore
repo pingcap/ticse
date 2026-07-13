@@ -1,1 +1,3 @@
 .venv
+build/
+tikv_grafana_dashboards.egg-info/
