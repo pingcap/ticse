@@ -8808,7 +8808,10 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use kvenginepb::fts::{FtsFieldLayout, FullTextIndexDef, FullTextIndexFieldDef};
+    use kvenginepb::fts::{
+        FtsFieldLayout, FullTextAnalyzerType, FullTextIndexDef, FullTextIndexFieldDef,
+        FullTextIndexFieldOption,
+    };
     use tidb_query_datatype::FieldTypeTp;
 
     use super::*;
@@ -8818,8 +8821,12 @@ mod tests {
     };
 
     fn add_fulltext_index_field(index_def: &mut FullTextIndexDef, col_id: i64) {
+        let mut option = FullTextIndexFieldOption::new();
+        option.set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerMultilingualV1);
+        option.set_enable_bm25(true);
         let mut field = FullTextIndexFieldDef::new();
         field.set_col_id(col_id);
+        field.set_index_field_option(option);
         index_def.mut_index_fields().push(field);
     }
 
@@ -9361,7 +9368,7 @@ mod tests {
         let request_meta = TrackedFtsIndexMetaUpdate::from(new_tracked_index_meta(
             11,
             8,
-            vec![101, 202],
+            vec![202, 101],
             FtsFieldLayout::FtsFieldLayoutColIdString,
         ));
         let layouts = tracked_index_layouts_from_request_or_legacy_schema(
