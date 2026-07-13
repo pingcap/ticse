@@ -121,7 +121,7 @@ fn tracked_meta_from_schema_for_new_index(
                 .find(|index_def| index_def.get_index_id() == index_id)
         })
         .map(|index_def| {
-            let has_index_cols = !fulltext_index_col_ids(index_def).is_empty();
+            let has_index_cols = !index_def.index_fields.is_empty() || index_def.col_id != 0;
             let field_layout = if use_legacy_field_layout || !has_index_cols {
                 FtsFieldLayout::FtsFieldLayoutLegacyBody
             } else {
