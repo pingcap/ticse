@@ -188,50 +188,37 @@ pub struct FullTextIndexInfo {
     #[serde(default)]
     pub parser_type: String,
     #[serde(default)]
-    pub column_parsers: Vec<FullTextColumnParserInfo>,
+    pub index_fields: Vec<FullTextIndexFieldInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FullTextColumnParserInfo {
+pub struct FullTextIndexFieldInfo {
     pub column_id: i64,
+    pub index_field_option: FullTextIndexFieldOption,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FullTextIndexFieldOption {
+    pub analyzer_type: String,
     #[serde(default)]
-    pub parsers: Vec<FullTextParserInfo>,
+    pub enable_bm25: bool,
+    #[serde(default)]
+    pub ngram: Option<FullTextNgramOption>,
+    #[serde(default)]
+    pub path_hierarchy: Option<FullTextPathHierarchyOption>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "parser_type")]
-pub enum FullTextParserInfo {
-    #[serde(rename = "STANDARD_V1")]
-    Standard,
-    #[serde(rename = "MULTILINGUAL_V1")]
-    Multilingual,
-    #[serde(rename = "NGRAM_V1")]
-    Ngram { ngram: FullTextNgramParserInfo },
-}
-
-impl FullTextParserInfo {
-    pub fn parser_type(&self) -> &'static str {
-        match self {
-            Self::Standard => "STANDARD_V1",
-            Self::Multilingual => "MULTILINGUAL_V1",
-            Self::Ngram { .. } => "NGRAM_V1",
-        }
-    }
-
-    pub fn ngram(&self) -> Option<&FullTextNgramParserInfo> {
-        match self {
-            Self::Ngram { ngram } => Some(ngram),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FullTextNgramParserInfo {
+pub struct FullTextNgramOption {
     pub min_gram: u64,
     pub max_gram: u64,
     pub granularity: String,
     pub lower_case: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FullTextPathHierarchyOption {
+    pub delimiter: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1033,6 +1020,41 @@ fn parse_duration(input: &str, fsp: i8) -> tidb_query_datatype::codec::Result<Du
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_fulltext_index_info_deserializes_flattened_index_fields() {
+        let json = r#"{
+            "parser_type": "NGRAM_V1",
+            "index_fields": [{
+                "column_id": 1,
+                "index_field_option": {
+                    "analyzer_type": "NGRAM_V1",
+                    "enable_bm25": true,
+                    "ngram": {
+                        "min_gram": 2,
+                        "max_gram": 3,
+                        "granularity": "CHAR",
+                        "lower_case": false
+                    }
+                }
+            }]
+        }"#;
+
+        let info: FullTextIndexInfo = serde_json::from_str(json).unwrap();
+
+        assert_eq!(info.parser_type, "NGRAM_V1");
+        assert_eq!(info.index_fields.len(), 1);
+        let field = &info.index_fields[0];
+        assert_eq!(field.column_id, 1);
+        assert_eq!(field.index_field_option.analyzer_type, "NGRAM_V1");
+        assert!(field.index_field_option.enable_bm25);
+        let ngram = field.index_field_option.ngram.as_ref().unwrap();
+        assert_eq!(ngram.min_gram, 2);
+        assert_eq!(ngram.max_gram, 3);
+        assert_eq!(ngram.granularity, "CHAR");
+        assert!(!ngram.lower_case);
+        assert!(field.index_field_option.path_hierarchy.is_none());
+    }
 
     #[test]
     fn test_tiflash_replica() {

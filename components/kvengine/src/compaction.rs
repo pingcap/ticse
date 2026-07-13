@@ -8197,7 +8197,7 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use kvenginepb::fts::{FtsFieldLayout, FullTextColumnDef, FullTextIndexDef};
+    use kvenginepb::fts::{FtsFieldLayout, FullTextIndexDef, FullTextIndexFieldDef};
     use tidb_query_datatype::FieldTypeTp;
 
     use super::*;
@@ -8206,10 +8206,10 @@ mod tests {
         test_util::{SchemaBuilder, new_schema_file},
     };
 
-    fn add_fulltext_column(index_def: &mut FullTextIndexDef, col_id: i64) {
-        let mut column = FullTextColumnDef::new();
-        column.set_col_id(col_id);
-        index_def.mut_columns().push(column);
+    fn add_fulltext_index_field(index_def: &mut FullTextIndexDef, col_id: i64) {
+        let mut field = FullTextIndexFieldDef::new();
+        field.set_col_id(col_id);
+        index_def.mut_index_fields().push(field);
     }
 
     // The leftward expansion must stop once folding in the next same-level
@@ -8602,8 +8602,8 @@ mod tests {
         let mut multi_col_index = FullTextIndexDef::new();
         multi_col_index.set_index_id(8);
         multi_col_index.set_col_id(101);
-        add_fulltext_column(&mut multi_col_index, 202);
-        add_fulltext_column(&mut multi_col_index, 101);
+        add_fulltext_index_field(&mut multi_col_index, 202);
+        add_fulltext_index_field(&mut multi_col_index, 101);
 
         let multi_col_schema = SchemaBuilder::<IntPk>::new(11)
             .column(101, FieldTypeTp::String)
@@ -8622,7 +8622,7 @@ mod tests {
 
         let multi_col_meta =
             tracked_meta_from_schema_for_new_index(&multi_col_schema_file, 11, 8, false);
-        assert_eq!(multi_col_meta.get_col_ids(), &[101, 202]);
+        assert_eq!(multi_col_meta.get_col_ids(), &[202, 101]);
         assert_eq!(
             multi_col_meta.get_field_layout(),
             FtsFieldLayout::FtsFieldLayoutColIdString
@@ -8634,8 +8634,8 @@ mod tests {
         let mut index = FullTextIndexDef::new();
         index.set_index_id(8);
         index.set_col_id(101);
-        add_fulltext_column(&mut index, 202);
-        add_fulltext_column(&mut index, 101);
+        add_fulltext_index_field(&mut index, 202);
+        add_fulltext_index_field(&mut index, 101);
 
         let schema = SchemaBuilder::<IntPk>::new(11)
             .column(101, FieldTypeTp::String)

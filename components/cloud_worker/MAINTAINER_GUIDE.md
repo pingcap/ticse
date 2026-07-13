@@ -948,8 +948,10 @@ Steps:
 Key rationale:
 - Schema files are incremental but must remain self-contained.
 - Removing obsolete tables prevents stale metadata use.
-- Full-text index columns are sorted by column id and duplicate ids are rejected
-  before serialization, keeping legacy fallbacks and physical field layouts stable.
+- Full-text `index_fields` preserve TiDB metadata order because each array
+  position is the Tantivy field ID. The same column ID may appear more than
+  once when it is indexed with multiple analyzers. This keeps TiDB, CSE, and
+  Tantivy field IDs aligned.
 
 ### Upload and broadcast
 
