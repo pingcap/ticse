@@ -227,6 +227,8 @@ crossbeam-deque = { git = "https://github.com/crossbeam-rs/crossbeam", rev = "c4
 crossbeam-skiplist = { git = "https://github.com/crossbeam-rs/crossbeam", rev = "c4abd1b93149108dfa13c0cd42c878657c618bad" }
 sysinfo = { git = "https://github.com/tikv/sysinfo", branch = "0.26-fix-cpu" }
 
+# NOTE: LINDERA_CACHE is used in CI. If dictionary is updated, please update the cache in CI as well.
+# See https://github.com/pingyu/gha-runner-docker/blob/main/warm-lindera-cache.sh.
 lindera = { git = "https://github.com/breezewish/lindera", branch = "v0.43.1-tokio-1.24" }
 tantivy = { git = "https://github.com/breezewish/tikv-tantivy.git", branch = "patch-0.22.1" }
 
