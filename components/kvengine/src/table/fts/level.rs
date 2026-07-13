@@ -13,8 +13,13 @@ pub type TrackedFtsIndexMap =
     HashMap<i64 /* table_id */, HashMap<i64 /* index_id */, FtsTrackedIndexMeta>>;
 
 pub fn fulltext_index_col_ids(index_def: &FullTextIndexDef) -> Vec<i64> {
-    if !index_def.col_ids.is_empty() {
-        index_def.col_ids.clone()
+    if !index_def.index_fields.is_empty() {
+        // TODO: column id can duplicate in index_fields, should we need to deduplicate?
+        index_def
+            .index_fields
+            .iter()
+            .map(|field| field.col_id)
+            .collect()
     } else if index_def.col_id != 0 {
         vec![index_def.col_id]
     } else {
@@ -37,7 +42,7 @@ pub fn tracked_index_col_ids_for_layout(
     }
 }
 
-fn normalize_tracked_col_ids(col_ids: &mut Vec<i64>, field_layout: FtsFieldLayout) {
+fn normalize_tracked_col_ids(col_ids: &[i64], field_layout: FtsFieldLayout) {
     match field_layout {
         FtsFieldLayout::FtsFieldLayoutLegacyBody | FtsFieldLayout::FtsFieldLayoutUnspecified => {
             assert!(
@@ -51,9 +56,9 @@ fn normalize_tracked_col_ids(col_ids: &mut Vec<i64>, field_layout: FtsFieldLayou
                 !col_ids.is_empty(),
                 "col-id-string tracked index must contain at least one column"
             );
-            col_ids.sort_unstable();
+            let mut unique_col_ids = HashSet::with_capacity(col_ids.len());
             assert!(
-                col_ids.windows(2).all(|pair| pair[0] < pair[1]),
+                col_ids.iter().all(|col_id| unique_col_ids.insert(*col_id)),
                 "col-id-string tracked index must contain unique columns, got {:?}",
                 col_ids
             );
@@ -84,9 +89,14 @@ fn validate_tracked_col_ids(
                     meta.get_index_id(),
                 );
             }
-            if meta.get_col_ids().windows(2).any(|pair| pair[0] >= pair[1]) {
+            let mut unique_col_ids = HashSet::with_capacity(meta.get_col_ids().len());
+            if !meta
+                .get_col_ids()
+                .iter()
+                .all(|col_id| unique_col_ids.insert(*col_id))
+            {
                 bail!(
-                    "col-id-string tracked index ({}, {}) requires strictly increasing unique col_ids, got {:?}",
+                    "col-id-string tracked index ({}, {}) requires unique col_ids, got {:?}",
                     meta.get_table_id(),
                     meta.get_index_id(),
                     meta.get_col_ids()
@@ -103,12 +113,11 @@ pub fn new_tracked_index_meta(
     col_ids: Vec<i64>,
     mut field_layout: FtsFieldLayout,
 ) -> FtsTrackedIndexMeta {
-    let mut col_ids = col_ids;
     if field_layout == FtsFieldLayout::FtsFieldLayoutUnspecified {
         assert!(col_ids.len() <= 1);
         field_layout = FtsFieldLayout::FtsFieldLayoutLegacyBody;
     }
-    normalize_tracked_col_ids(&mut col_ids, field_layout);
+    normalize_tracked_col_ids(&col_ids, field_layout);
     let mut meta = FtsTrackedIndexMeta::new();
     meta.set_table_id(table_id);
     meta.set_index_id(index_id);
@@ -669,6 +678,8 @@ fn should_remove_l1(file: &PackedFile, tracked: &HashSet<(i64, i64)>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use kvenginepb::fts::FullTextIndexFieldDef;
+
     use super::*;
 
     #[test]
@@ -698,7 +709,7 @@ mod tests {
             vec![202, 101],
             FtsFieldLayout::FtsFieldLayoutColIdString,
         );
-        assert_eq!(multi_col_meta.get_col_ids(), &[101, 202]);
+        assert_eq!(multi_col_meta.get_col_ids(), &[202, 101]);
         let multi_col_layout = tracked_index_layout_from_tracked_meta(&multi_col_meta).unwrap();
         assert_eq!(
             multi_col_layout
@@ -713,8 +724,30 @@ mod tests {
                 .unwrap()
                 .field()
                 .field_id(),
-            1
+            0
         );
         multi_col_layout.select_field_layout(303).unwrap_err();
+    }
+
+    #[test]
+    fn test_fulltext_index_col_ids_uses_index_fields() {
+        let mut index_def = FullTextIndexDef::new();
+        index_def.set_col_id(7);
+        let mut first_field = FullTextIndexFieldDef::new();
+        first_field.set_col_id(11);
+        index_def.mut_index_fields().push(first_field);
+        let mut second_field = FullTextIndexFieldDef::new();
+        second_field.set_col_id(13);
+        index_def.mut_index_fields().push(second_field);
+
+        assert_eq!(fulltext_index_col_ids(&index_def), vec![11, 13]);
+    }
+
+    #[test]
+    fn test_fulltext_index_col_ids_falls_back_to_legacy_col_id() {
+        let mut index_def = FullTextIndexDef::new();
+        index_def.set_col_id(7);
+
+        assert_eq!(fulltext_index_col_ids(&index_def), vec![7]);
     }
 }

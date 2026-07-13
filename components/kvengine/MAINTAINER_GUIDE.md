@@ -1044,9 +1044,9 @@ Why:
   - New tracked indexes choose their field layout when tracked metadata is first
     built. `kvengine.fts-new-index-use-legacy-field-layout = true` (default)
     keeps the legacy single-field `"body"` layout for rolling-upgrade
-    compatibility. `false` records `FtsFieldLayoutColIdString` with sorted
-    `col_ids`. This switch is online configurable because it only affects
-    future tracked-index metadata.
+    compatibility. `false` records `FtsFieldLayoutColIdString` with `col_ids`
+    in `FullTextIndexDef.index_fields` order. This switch is online
+    configurable because it only affects future tracked-index metadata.
   - After tracked metadata is written, that recorded layout becomes the source
     of truth for both read and write paths. Changing the config later only
     affects future tracked indexes.
@@ -1054,9 +1054,10 @@ Why:
     metadata entirely. In that compatibility path, the worker must reconstruct
     legacy single-field `"body"` layout from schema definitions so old
     requests continue to build the same physical index format.
-  - For `FtsFieldLayoutColIdString`, tracked metadata stores indexed `col_ids`
-    in strictly increasing order. Tantivy field names are `col_id.to_string()`,
-    and Tantivy field ids are the positions in that sorted `col_ids` list.
+  - For `FtsFieldLayoutColIdString`, tracked metadata preserves the
+    `FullTextIndexDef.index_fields` order. Tantivy field names are
+    `col_id.to_string()`, and Tantivy field ids are the positions in that
+    `col_ids` list. This physical layout currently requires unique column IDs.
 - `l0_snap_version`: a monotonic watermark for "indexed columnar L0", only effective for tracked indexes.
   - Used in read path - know what data is indexed
   - Used in compact path - know what columnar L0 need to index incrementally.
