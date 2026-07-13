@@ -17,7 +17,7 @@ use fail::fail_point;
 use kvenginepb as pb;
 use kvenginepb::{
     SchemaMeta, TxnFileRef, VectorIndex,
-    fts::{FtsTrackedIndexMeta, TableIndexId},
+    fts::{FtsFieldLayout, FtsTrackedIndexMeta, TableIndexId},
     get_any_snap_from_changeset,
 };
 use protobuf::Message;
@@ -217,6 +217,11 @@ impl ShardMeta {
         let indexes = self.fts_index_metas.entry(table_id).or_default();
         match indexes.get_mut(&index_id) {
             Some(existing) => {
+                if existing.get_field_layout() == FtsFieldLayout::FtsFieldLayoutUnspecified
+                    || (existing.get_col_ids().is_empty() && !meta.get_col_ids().is_empty())
+                {
+                    existing.set_field_layout(meta.get_field_layout());
+                }
                 if existing.get_col_ids().is_empty() && !meta.get_col_ids().is_empty() {
                     existing.set_col_ids(meta.get_col_ids().to_vec());
                 } else if existing != &meta {
@@ -2621,6 +2626,30 @@ mod tests {
         assert_eq!(
             legacy_meta.get_field_layout(),
             pb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody
+        );
+    }
+
+    #[test]
+    fn test_insert_fts_index_meta_upgrades_placeholder_to_col_id_string_layout() {
+        let mut meta = ShardMeta::default();
+
+        meta.insert_fts_index_meta(new_legacy_tracked_index_meta(10, 3));
+        meta.insert_fts_index_meta(new_tracked_index_meta(
+            10,
+            3,
+            vec![1001, 1002],
+            pb::fts::FtsFieldLayout::FtsFieldLayoutColIdString,
+        ));
+
+        let tracked_meta = meta
+            .fts_index_metas
+            .get(&10)
+            .and_then(|indexes| indexes.get(&3))
+            .unwrap();
+        assert_eq!(tracked_meta.get_col_ids(), &[1001, 1002]);
+        assert_eq!(
+            tracked_meta.get_field_layout(),
+            pb::fts::FtsFieldLayout::FtsFieldLayoutColIdString
         );
     }
 
