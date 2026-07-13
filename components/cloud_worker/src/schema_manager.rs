@@ -1873,6 +1873,12 @@ fn build_legacy_fulltext_index_fields(
     fts_info: &FullTextIndexInfo,
     col_ids: &[i64],
 ) -> Result<Vec<kvenginepb::fts::FullTextIndexFieldDef>> {
+    if col_ids.len() != 1 {
+        return Err(SchemaError(format!(
+            "Legacy fulltext index id={}, name={} must have exactly one column, got {}",
+            idx_info.id, idx_info.idx_name.o, col_ids.len()
+        )));
+    }
     let option_info = match fts_info.parser_type.as_str() {
         FULLTEXT_EXACT_VALUE_ANALYZER_TYPE => {
             FullTextIndexFieldOptionInfo::ExactValueV1 { enable_bm25: true }
