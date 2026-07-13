@@ -57,7 +57,7 @@ use self::functions::*;
 use crate::{
     coprocessor::{
         Error, ReqContext, RequestHandler, Result, dag::TikvStorage,
-        metrics::COPR_DB9_STRING_OUTPUT_LIMIT_EXCEEDED, scan_limiter::ScanLimiterRef,
+        metrics::COPR_DB9_STRING_OUTPUT_LIMIT_EXCEEDED,
     },
     storage::{Snapshot, Statistics, Store, txn::CloudStore},
 };
@@ -1669,7 +1669,6 @@ where
     scan_prefix: Vec<u8>,
     max_resp_size: u64,
     extra_storage_accessor: Option<A>,
-    scan_limiter: Option<ScanLimiterRef>,
     scanner_snap: Option<S>,
     row_fetch_snap: Option<S>,
     req_ctx: ReqContext,
@@ -1688,13 +1687,11 @@ where
         req_ctx: &ReqContext,
         max_resp_size: u64,
         extra_storage_accessor: Option<A>,
-        scan_limiter: Option<ScanLimiterRef>,
     ) -> Result<Self> {
         Ok(Self {
             scan_prefix: expected_scan_prefix(&req)?,
             max_resp_size,
             extra_storage_accessor,
-            scan_limiter,
             req,
             scanner_snap: Some(snap.clone()),
             row_fetch_snap: Some(snap),
@@ -1917,16 +1914,6 @@ where
         .await
         .map_err(Error::from)?;
     fetch_row_from_store(&mut storage, table_row_key)
-}
-
-async fn apply_scan_limiter(
-    scan_limiter: Option<ScanLimiterRef>,
-    batch_bytes: usize,
-) -> Result<()> {
-    if let Some(limiter) = scan_limiter {
-        limiter.on_batch(batch_bytes).await.map_err(Error::from)?;
-    }
-    Ok(())
 }
 
 fn decode_stored_row(data: &[u8], max_row_bytes: u64) -> Result<StoredRow> {
@@ -5335,11 +5322,9 @@ where
                 break;
             };
             let kv_bytes = kv.key().len().saturating_add(kv.value().len());
-            let mut batch_bytes = kv_bytes;
             self.exec_stats.read_bytes = self.exec_stats.read_bytes.saturating_add(kv_bytes);
 
             if !scan_key_matches_prefix(&self.scan_prefix, kv.key()) {
-                apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
                 continue;
             }
 
@@ -5352,7 +5337,6 @@ where
                 let row_bytes = self.fetch_row_for_index_entry(kv.key(), kv.value()).await?;
                 let stats = out.mut_stats();
                 stats.set_scanned_rows(stats.get_scanned_rows() + 1);
-                batch_bytes = batch_bytes.saturating_add(row_bytes.len());
                 self.exec_stats.read_bytes =
                     self.exec_stats.read_bytes.saturating_add(row_bytes.len());
                 decode_stored_row(&row_bytes, self.max_stored_row_decode_bytes())?
@@ -5390,7 +5374,6 @@ where
                     &row,
                 )?
             {
-                apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
                 continue;
             }
 
@@ -5404,7 +5387,6 @@ where
             let stats = out.mut_stats();
             stats.set_returned_rows(stats.get_returned_rows() + 1);
             self.apply_exec_stats(&out);
-            apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
             let response_size = response_size_tracker.total_size(&out);
             ensure_db9_response_size_within_limit(response_size, self.max_resp_size)?;
         }

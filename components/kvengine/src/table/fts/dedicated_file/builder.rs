@@ -623,6 +623,12 @@ fn compute_term_aligned_sub_offsets(
     dir: &super::BytesDirRO,
     sub_size: usize,
 ) -> Result<(Vec<u64>, Vec<u64>)> {
+    #[derive(Clone, Copy)]
+    struct TermRange {
+        start: usize,
+        end: usize,
+    }
+
     // NOTE: Tantivy `.idx` (postings) starts with an 8-byte u64 header
     // `total_num_tokens`. `term_info.postings_range` is relative to the
     // postings body (see tantivy `InvertedIndexReader::new`), so we need to add
@@ -636,16 +642,6 @@ fn compute_term_aligned_sub_offsets(
 
     let index = tantivy::Index::open(dir.clone())?;
     let reader = index.reader()?;
-    let schema = index.schema();
-    if schema.num_fields() != 1 {
-        bail!(
-            "unexpected number of fields in tantivy index, expected 1, got {}",
-            schema.num_fields()
-        );
-    }
-    if schema.fields().next().unwrap().0.field_id() != clara_fts::FIELD_BODY.field_id() {
-        bail!("unexpected field in tantivy index schema, expected only 'body' field");
-    }
 
     let searcher = reader.searcher();
     let segment_readers = searcher.segment_readers();
@@ -655,7 +651,27 @@ fn compute_term_aligned_sub_offsets(
             segment_readers.len()
         );
     }
-    let inv = segment_readers[0].inverted_index(clara_fts::FIELD_BODY)?;
+    let mut idx_term_ranges = Vec::new();
+    let mut pos_term_ranges = Vec::new();
+    for (field, _) in index.schema().fields() {
+        let inv = segment_readers[0].inverted_index(field)?;
+        let mut stream = inv.terms().stream()?;
+        while stream.advance() {
+            let term_info = stream.value();
+            idx_term_ranges.push(TermRange {
+                start: TANTIVY_IDX_HEADER_LEN + term_info.postings_range.start,
+                end: TANTIVY_IDX_HEADER_LEN + term_info.postings_range.end,
+            });
+            if pos_len > 0 {
+                pos_term_ranges.push(TermRange {
+                    start: term_info.positions_range.start,
+                    end: term_info.positions_range.end,
+                });
+            }
+        }
+    }
+    idx_term_ranges.sort_unstable_by_key(|range| range.start);
+    pos_term_ranges.sort_unstable_by_key(|range| range.start);
 
     let mut idx_offsets = vec![0u64];
     let mut pos_offsets = if pos_len > 0 { vec![0u64] } else { Vec::new() };
@@ -664,12 +680,9 @@ fn compute_term_aligned_sub_offsets(
     let mut last_idx_term_end = TANTIVY_IDX_HEADER_LEN;
     let mut last_pos_term_end = 0usize;
 
-    let mut stream = inv.terms().stream()?;
-    while stream.advance() {
-        let term_info = stream.value();
-
-        let idx_term_start = TANTIVY_IDX_HEADER_LEN + term_info.postings_range.start;
-        let idx_term_end = TANTIVY_IDX_HEADER_LEN + term_info.postings_range.end;
+    for range in idx_term_ranges {
+        let idx_term_start = range.start;
+        let idx_term_end = range.end;
         if idx_term_start < last_idx_term_end
             || idx_term_end < idx_term_start
             || idx_term_start > idx_len
@@ -690,10 +703,12 @@ fn compute_term_aligned_sub_offsets(
             idx_sub_start = idx_term_start;
         }
         last_idx_term_end = idx_term_end;
+    }
 
-        if pos_len > 0 {
-            let pos_term_start = term_info.positions_range.start;
-            let pos_term_end = term_info.positions_range.end;
+    if pos_len > 0 {
+        for range in pos_term_ranges {
+            let pos_term_start = range.start;
+            let pos_term_end = range.end;
             if pos_term_start < last_pos_term_end
                 || pos_term_end < pos_term_start
                 || pos_term_start > pos_len

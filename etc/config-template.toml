@@ -1248,29 +1248,8 @@
 ## Interval for collecting resource statistics.
 # stats-interval = "1s"
 
-## Limiter timeout when waiting for tokens.
-# limiter-timeout = "2s"
-
 ## Interval for recording limiter statistics.
 # limiter-stats-interval = "1s"
-
-## Smoothing factor for read limiter adjustments (0.0 - 1.0).
-# smoothing-factor = 0.9
-
-## Ratio of active keyspace quota to total quota.
-# active-quota-ratio = 0.8
-
-## Minimum quota ratio for throttled keyspaces.
-# min-quota-ratio = 0.01
-
-## Severity-stressed factor for read limiting.
-# severity-stressed-factor = 1.0
-
-## Severity-critical factor for read limiting.
-# severity-critical-factor = 1.0
-
-## Severity-exhausted factor for read limiting.
-# severity-exhausted-factor = 1.0
 
 ## CPU usage threshold for stressed severity.
 # severity-threshold-stressed = 0.7
@@ -1290,14 +1269,8 @@
 ## Maximum CPU ratio for read operations.
 # max-read-cpu-ratio = 0.6
 
-## Factor for maximum read bytes per core per second.
-# max-read-bytes-factor = 1.0
-
 ## Maximum read bytes per core per second.
 # max-read-bytes-per-core-per-second = "64MB"
-
-## Maximum wait time for read limiter.
-# max-read-wait-time = "2s"
 
 ## Enable or disable transfer leader throttling.
 # transfer-leader-enabled = false
