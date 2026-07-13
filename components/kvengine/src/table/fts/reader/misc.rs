@@ -37,6 +37,12 @@ pub fn wrap_fts_pb(info: tipb::FtsQueryInfo) -> anyhow::Result<Query> {
     if info.get_columns().is_empty() {
         bail!("unexpected empty fts_query_info.columns");
     }
+    if info.get_columns().len() != 1 {
+        bail!(
+            "FTS read path only supports exactly 1 query column, got {}",
+            info.get_columns().len()
+        );
+    }
     if !info.has_index_id() {
         bail!("missing fts_query.index_id");
     }
