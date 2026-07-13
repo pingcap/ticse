@@ -7,7 +7,7 @@ use std::{
     result::Result::Ok,
     slice::{Iter, IterMut},
     sync::{Arc, mpsc::Receiver},
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 use collections::HashMap;
@@ -343,7 +343,7 @@ pub struct Recorder {
     pub detect_times: usize,
     pub peer: Peer,
     pub key_ranges: Vec<Vec<KeyRange>>,
-    pub create_time: SystemTime,
+    pub create_time: Instant,
     pub cpu_usage: CpuUsage,
     pub hottest_key_range: Option<KeyRange>,
 }
@@ -355,7 +355,7 @@ impl Recorder {
             detect_times: detect_times as usize,
             peer: Peer::default(),
             key_ranges: vec![],
-            create_time: SystemTime::now(),
+            create_time: Instant::now_coarse(),
             cpu_usage: CpuUsage(0.0),
             hottest_key_range: None,
         }
@@ -857,15 +857,12 @@ impl AutoSplitController {
 
     pub fn clear(&mut self) {
         // Recorders that haven't been updated for `detect_times * 2` seconds are
-        // considered stale and dropped. The unit is wall-clock seconds, not
+        // considered stale and dropped. The unit is elapsed seconds, not
         // check intervals, so the actual staleness threshold also depends on
         // `load_base_split_check_interval`.
         let interval = Duration::from_secs(self.cfg.detect_times * 2);
         self.recorders
-            .retain(|_, recorder| match recorder.create_time.elapsed() {
-                Ok(life_time) => life_time < interval,
-                Err(_) => true,
-            });
+            .retain(|_, recorder| recorder.create_time.saturating_elapsed() < interval);
     }
 
     pub fn refresh_and_check_cfg(&mut self) -> SplitConfigChange {
@@ -1286,6 +1283,23 @@ mod tests {
         assert!(recorder.is_ready());
         let key = recorder.collect(&config);
         assert_eq!(key.as_encoded(), b"b" as &[u8]);
+    }
+
+    #[test]
+    fn test_clear_removes_stale_recorders() {
+        let mut hub = AutoSplitController::default();
+        hub.cfg.detect_times = 1;
+
+        let mut stale = Recorder::new(hub.cfg.detect_times);
+        stale.create_time = Instant::now_coarse() - Duration::from_secs(3);
+        hub.recorders.insert(RegionId(1), stale);
+        hub.recorders
+            .insert(RegionId(2), Recorder::new(hub.cfg.detect_times));
+
+        hub.clear();
+
+        assert!(!hub.recorders.contains_key(&RegionId(1)));
+        assert!(hub.recorders.contains_key(&RegionId(2)));
     }
 
     #[test]
