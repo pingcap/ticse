@@ -1838,7 +1838,7 @@ fn fulltext_legacy_fields(fts_info: &FullTextIndexInfo, fallback_col_id: i64) ->
     if let Some(first_field) = fts_info.index_fields.first() {
         return (
             first_field.column_id,
-            first_field.index_field_option.analyzer_type.clone(),
+            first_field.index_field_option.analyzer_type().to_string(),
         );
     }
     (fallback_col_id, fts_info.parser_type.clone())
@@ -1873,11 +1873,34 @@ fn build_legacy_fulltext_index_fields(
     fts_info: &FullTextIndexInfo,
     col_ids: &[i64],
 ) -> Result<Vec<kvenginepb::fts::FullTextIndexFieldDef>> {
-    let option_info = FullTextIndexFieldOptionInfo {
-        analyzer_type: fts_info.parser_type.clone(),
-        enable_bm25: true,
-        ngram: None,
-        path_hierarchy: None,
+    let option_info = match fts_info.parser_type.as_str() {
+        FULLTEXT_EXACT_VALUE_ANALYZER_TYPE => {
+            FullTextIndexFieldOptionInfo::ExactValueV1 { enable_bm25: true }
+        }
+        FULLTEXT_STANDARD_ANALYZER_TYPE => {
+            FullTextIndexFieldOptionInfo::StandardV1 { enable_bm25: true }
+        }
+        FULLTEXT_MULTILINGUAL_ANALYZER_TYPE => {
+            FullTextIndexFieldOptionInfo::MultilingualV1 { enable_bm25: true }
+        }
+        FULLTEXT_NGRAM_ANALYZER_TYPE => {
+            return Err(SchemaError(format!(
+                "fulltext index id={}, name={}, analyzer_type={} must set ngram parameters",
+                idx_info.id, idx_info.idx_name.o, fts_info.parser_type
+            )));
+        }
+        FULLTEXT_PATH_HIERARCHY_ANALYZER_TYPE => {
+            return Err(SchemaError(format!(
+                "fulltext index id={}, name={}, analyzer_type={} must set path_hierarchy option",
+                idx_info.id, idx_info.idx_name.o, fts_info.parser_type
+            )));
+        }
+        analyzer_type => {
+            return Err(SchemaError(format!(
+                "fulltext index id={}, name={} has unsupported analyzer_type={}",
+                idx_info.id, idx_info.idx_name.o, analyzer_type
+            )));
+        }
     };
     col_ids
         .iter()
@@ -1912,38 +1935,28 @@ fn build_fulltext_index_field_option(
 ) -> Result<kvenginepb::fts::FullTextIndexFieldOption> {
     use kvenginepb::fts::FullTextAnalyzerType;
 
-    let analyzer_type = match option_info.analyzer_type.as_str() {
-        FULLTEXT_EXACT_VALUE_ANALYZER_TYPE => FullTextAnalyzerType::FtsAnalyzerExactValueV1,
-        FULLTEXT_STANDARD_ANALYZER_TYPE => FullTextAnalyzerType::FtsAnalyzerStandardV1,
-        FULLTEXT_MULTILINGUAL_ANALYZER_TYPE => FullTextAnalyzerType::FtsAnalyzerMultilingualV1,
-        FULLTEXT_NGRAM_ANALYZER_TYPE => FullTextAnalyzerType::FtsAnalyzerNgramV1,
-        FULLTEXT_PATH_HIERARCHY_ANALYZER_TYPE => FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1,
-        analyzer_type => {
-            return Err(SchemaError(format!(
-                "fulltext index id={}, name={} has unsupported analyzer_type={}",
-                idx_info.id, idx_info.idx_name.o, analyzer_type
-            )));
+    let analyzer_type = match option_info {
+        FullTextIndexFieldOptionInfo::ExactValueV1 { .. } => {
+            FullTextAnalyzerType::FtsAnalyzerExactValueV1
+        }
+        FullTextIndexFieldOptionInfo::StandardV1 { .. } => {
+            FullTextAnalyzerType::FtsAnalyzerStandardV1
+        }
+        FullTextIndexFieldOptionInfo::MultilingualV1 { .. } => {
+            FullTextAnalyzerType::FtsAnalyzerMultilingualV1
+        }
+        FullTextIndexFieldOptionInfo::NgramV1 { .. } => FullTextAnalyzerType::FtsAnalyzerNgramV1,
+        FullTextIndexFieldOptionInfo::PathHierarchyV1 { .. } => {
+            FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1
         }
     };
-    let index_desc = format!(
-        "fulltext index id={}, name={}, analyzer_type={}",
-        idx_info.id, idx_info.idx_name.o, option_info.analyzer_type
-    );
     let mut option_def = kvenginepb::fts::FullTextIndexFieldOption::new();
     option_def.set_analyzer_type(analyzer_type);
-    option_def.set_enable_bm25(option_info.enable_bm25);
-    match analyzer_type {
-        FullTextAnalyzerType::FtsAnalyzerNgramV1 => {
-            if option_info.path_hierarchy.is_some() {
-                return Err(SchemaError(format!(
-                    "{index_desc} must not set path_hierarchy option"
-                )));
-            }
-            let metadata = normalize_fulltext_ngram_option(
-                idx_info,
-                &option_info.analyzer_type,
-                option_info.ngram.as_ref(),
-            )?;
+    option_def.set_enable_bm25(option_info.enable_bm25());
+    match option_info {
+        FullTextIndexFieldOptionInfo::NgramV1 { ngram, .. } => {
+            let metadata =
+                normalize_fulltext_ngram_option(idx_info, option_info.analyzer_type(), ngram)?;
             let mut ngram_def = kvenginepb::fts::NgramOption::new();
             ngram_def.set_min_gram(metadata.min_gram);
             ngram_def.set_max_gram(metadata.max_gram);
@@ -1951,28 +1964,12 @@ fn build_fulltext_index_field_option(
             ngram_def.set_lower_case(metadata.lower_case);
             option_def.set_ngram(ngram_def);
         }
-        FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1 => {
-            if option_info.ngram.is_some() {
-                return Err(SchemaError(format!(
-                    "{index_desc} must not set ngram option"
-                )));
-            }
-            let Some(path_hierarchy) = &option_info.path_hierarchy else {
-                return Err(SchemaError(format!(
-                    "{index_desc} must set path_hierarchy option"
-                )));
-            };
+        FullTextIndexFieldOptionInfo::PathHierarchyV1 { path_hierarchy, .. } => {
             let mut path_hierarchy_def = kvenginepb::fts::PathHierarchyOption::new();
             path_hierarchy_def.set_delimiter(path_hierarchy.delimiter.clone());
             option_def.set_path_hierarchy(path_hierarchy_def);
         }
-        _ => {
-            if option_info.ngram.is_some() || option_info.path_hierarchy.is_some() {
-                return Err(SchemaError(format!(
-                    "{index_desc} must not set extra analyzer options"
-                )));
-            }
-        }
+        _ => {}
     }
     Ok(option_def)
 }
@@ -1980,18 +1977,12 @@ fn build_fulltext_index_field_option(
 fn normalize_fulltext_ngram_option(
     idx_info: &IndexInfo,
     analyzer_type: &str,
-    ngram: Option<&FullTextNgramOption>,
+    ngram: &FullTextNgramOption,
 ) -> Result<FullTextNgramMetadata> {
     let index_desc = format!(
         "fulltext index id={}, name={}, analyzer_type={}",
         idx_info.id, idx_info.idx_name.o, analyzer_type
     );
-    let Some(ngram) = ngram else {
-        return Err(SchemaError(format!(
-            "{index_desc} must set ngram parameters"
-        )));
-    };
-
     if ngram.min_gram < FULLTEXT_NGRAM_MIN_GRAM_LIMIT {
         return Err(SchemaError(format!(
             "{index_desc} has invalid min_gram={}; min_gram must be at least {FULLTEXT_NGRAM_MIN_GRAM_LIMIT}",
@@ -2326,8 +2317,8 @@ mod tests {
     };
     use schema::schema::{
         CiStr, ColumnInfo, FieldType, FullTextIndexFieldInfo, FullTextIndexFieldOption,
-        FullTextIndexInfo, FullTextNgramOption, IndexColumn, IndexInfo, STATE_PUBLIC,
-        StorageClassSpec, TableInfo, TiFlashReplica,
+        FullTextIndexInfo, FullTextNgramOption, FullTextPathHierarchyOption, IndexColumn,
+        IndexInfo, STATE_PUBLIC, StorageClassSpec, TableInfo, TiFlashReplica,
     };
     use tikv_util::info;
 
@@ -2428,12 +2419,7 @@ mod tests {
             parser_type: FULLTEXT_NGRAM_ANALYZER_TYPE.to_string(),
             index_fields: vec![FullTextIndexFieldInfo {
                 column_id: 2,
-                index_field_option: FullTextIndexFieldOption {
-                    analyzer_type: FULLTEXT_STANDARD_ANALYZER_TYPE.to_string(),
-                    enable_bm25: true,
-                    ngram: None,
-                    path_hierarchy: None,
-                },
+                index_field_option: FullTextIndexFieldOption::StandardV1 { enable_bm25: true },
             }],
         };
 
@@ -2459,16 +2445,14 @@ mod tests {
             parser_type: FULLTEXT_NGRAM_ANALYZER_TYPE.to_string(),
             index_fields: vec![FullTextIndexFieldInfo {
                 column_id: 1,
-                index_field_option: FullTextIndexFieldOption {
-                    analyzer_type: FULLTEXT_NGRAM_ANALYZER_TYPE.to_string(),
+                index_field_option: FullTextIndexFieldOption::NgramV1 {
                     enable_bm25: true,
-                    ngram: Some(FullTextNgramOption {
+                    ngram: FullTextNgramOption {
                         min_gram: 2,
                         max_gram: 3,
                         granularity: FULLTEXT_NGRAM_GRANULARITY_CHAR.to_string(),
                         lower_case: false,
-                    }),
-                    path_hierarchy: None,
+                    },
                 },
             }],
         });
@@ -2505,20 +2489,12 @@ mod tests {
             index_fields: vec![
                 FullTextIndexFieldInfo {
                     column_id: 1,
-                    index_field_option: FullTextIndexFieldOption {
-                        analyzer_type: FULLTEXT_STANDARD_ANALYZER_TYPE.to_string(),
-                        enable_bm25: true,
-                        ngram: None,
-                        path_hierarchy: None,
-                    },
+                    index_field_option: FullTextIndexFieldOption::StandardV1 { enable_bm25: true },
                 },
                 FullTextIndexFieldInfo {
                     column_id: 2,
-                    index_field_option: FullTextIndexFieldOption {
-                        analyzer_type: FULLTEXT_MULTILINGUAL_ANALYZER_TYPE.to_string(),
+                    index_field_option: FullTextIndexFieldOption::MultilingualV1 {
                         enable_bm25: false,
-                        ngram: None,
-                        path_hierarchy: None,
                     },
                 },
             ],
@@ -2550,12 +2526,7 @@ mod tests {
         let idx_info = fulltext_index_info();
         let field = |column_id| FullTextIndexFieldInfo {
             column_id,
-            index_field_option: FullTextIndexFieldOption {
-                analyzer_type: FULLTEXT_STANDARD_ANALYZER_TYPE.to_string(),
-                enable_bm25: true,
-                ngram: None,
-                path_hierarchy: None,
-            },
+            index_field_option: FullTextIndexFieldOption::StandardV1 { enable_bm25: true },
         };
         let fts_info = FullTextIndexInfo {
             parser_type: String::new(),
@@ -2579,20 +2550,12 @@ mod tests {
             index_fields: vec![
                 FullTextIndexFieldInfo {
                     column_id: 1,
-                    index_field_option: FullTextIndexFieldOption {
-                        analyzer_type: FULLTEXT_STANDARD_ANALYZER_TYPE.to_string(),
-                        enable_bm25: true,
-                        ngram: None,
-                        path_hierarchy: None,
-                    },
+                    index_field_option: FullTextIndexFieldOption::StandardV1 { enable_bm25: true },
                 },
                 FullTextIndexFieldInfo {
                     column_id: 1,
-                    index_field_option: FullTextIndexFieldOption {
-                        analyzer_type: FULLTEXT_MULTILINGUAL_ANALYZER_TYPE.to_string(),
+                    index_field_option: FullTextIndexFieldOption::MultilingualV1 {
                         enable_bm25: false,
-                        ngram: None,
-                        path_hierarchy: None,
                     },
                 },
             ],
@@ -2615,13 +2578,33 @@ mod tests {
         };
 
         let metadata =
-            normalize_fulltext_ngram_option(&idx_info, FULLTEXT_NGRAM_ANALYZER_TYPE, Some(&ngram))
+            normalize_fulltext_ngram_option(&idx_info, FULLTEXT_NGRAM_ANALYZER_TYPE, &ngram)
                 .unwrap();
 
         assert_eq!(metadata.min_gram, 2);
         assert_eq!(metadata.max_gram, 2);
         assert_eq!(metadata.granularity, FULLTEXT_NGRAM_GRANULARITY_WORD);
         assert!(!metadata.lower_case);
+    }
+
+    #[test]
+    fn test_build_fulltext_index_field_option_stores_path_hierarchy() {
+        let idx_info = fulltext_index_info();
+        let option_info = FullTextIndexFieldOption::PathHierarchyV1 {
+            enable_bm25: false,
+            path_hierarchy: FullTextPathHierarchyOption {
+                delimiter: "/".to_string(),
+            },
+        };
+
+        let option = build_fulltext_index_field_option(&idx_info, &option_info).unwrap();
+
+        assert_eq!(
+            option.analyzer_type,
+            kvenginepb::fts::FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1
+        );
+        assert!(!option.enable_bm25);
+        assert_eq!(option.get_path_hierarchy().delimiter, "/");
     }
 
     #[test]

@@ -197,15 +197,61 @@ pub struct FullTextIndexFieldInfo {
     pub index_field_option: FullTextIndexFieldOption,
 }
 
+/// Analyzer-specific options for one full-text index field.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FullTextIndexFieldOption {
-    pub analyzer_type: String,
-    #[serde(default)]
-    pub enable_bm25: bool,
-    #[serde(default)]
-    pub ngram: Option<FullTextNgramOption>,
-    #[serde(default)]
-    pub path_hierarchy: Option<FullTextPathHierarchyOption>,
+#[serde(tag = "analyzer_type", deny_unknown_fields)]
+pub enum FullTextIndexFieldOption {
+    #[serde(rename = "EXACT_VALUE_V1")]
+    ExactValueV1 {
+        #[serde(default)]
+        enable_bm25: bool,
+    },
+    #[serde(rename = "STANDARD_V1")]
+    StandardV1 {
+        #[serde(default)]
+        enable_bm25: bool,
+    },
+    #[serde(rename = "MULTILINGUAL_V1")]
+    MultilingualV1 {
+        #[serde(default)]
+        enable_bm25: bool,
+    },
+    #[serde(rename = "NGRAM_V1")]
+    NgramV1 {
+        #[serde(default)]
+        enable_bm25: bool,
+        ngram: FullTextNgramOption,
+    },
+    #[serde(rename = "PATH_HIERARCHY_V1")]
+    PathHierarchyV1 {
+        #[serde(default)]
+        enable_bm25: bool,
+        path_hierarchy: FullTextPathHierarchyOption,
+    },
+}
+
+impl FullTextIndexFieldOption {
+    /// Returns the analyzer type used in TiDB schema metadata.
+    pub const fn analyzer_type(&self) -> &'static str {
+        match self {
+            Self::ExactValueV1 { .. } => "EXACT_VALUE_V1",
+            Self::StandardV1 { .. } => "STANDARD_V1",
+            Self::MultilingualV1 { .. } => "MULTILINGUAL_V1",
+            Self::NgramV1 { .. } => "NGRAM_V1",
+            Self::PathHierarchyV1 { .. } => "PATH_HIERARCHY_V1",
+        }
+    }
+
+    /// Returns whether BM25 statistics are enabled for this field.
+    pub const fn enable_bm25(&self) -> bool {
+        match self {
+            Self::ExactValueV1 { enable_bm25 }
+            | Self::StandardV1 { enable_bm25 }
+            | Self::MultilingualV1 { enable_bm25 }
+            | Self::NgramV1 { enable_bm25, .. }
+            | Self::PathHierarchyV1 { enable_bm25, .. } => *enable_bm25,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1046,14 +1092,35 @@ mod tests {
         assert_eq!(info.index_fields.len(), 1);
         let field = &info.index_fields[0];
         assert_eq!(field.column_id, 1);
-        assert_eq!(field.index_field_option.analyzer_type, "NGRAM_V1");
-        assert!(field.index_field_option.enable_bm25);
-        let ngram = field.index_field_option.ngram.as_ref().unwrap();
+        assert_eq!(field.index_field_option.analyzer_type(), "NGRAM_V1");
+        assert!(field.index_field_option.enable_bm25());
+        let FullTextIndexFieldOption::NgramV1 { ngram, .. } = &field.index_field_option else {
+            panic!("expected NGRAM_V1 index field option");
+        };
         assert_eq!(ngram.min_gram, 2);
         assert_eq!(ngram.max_gram, 3);
         assert_eq!(ngram.granularity, "CHAR");
         assert!(!ngram.lower_case);
-        assert!(field.index_field_option.path_hierarchy.is_none());
+        assert_eq!(
+            serde_json::to_value(&info).unwrap(),
+            serde_json::from_str::<serde_json::Value>(json).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_fulltext_index_field_option_rejects_options_for_another_analyzer() {
+        let json = r#"{
+            "analyzer_type": "STANDARD_V1",
+            "enable_bm25": true,
+            "ngram": {
+                "min_gram": 2,
+                "max_gram": 3,
+                "granularity": "CHAR",
+                "lower_case": false
+            }
+        }"#;
+
+        serde_json::from_str::<FullTextIndexFieldOption>(json).unwrap_err();
     }
 
     #[test]
