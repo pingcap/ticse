@@ -228,7 +228,6 @@ fn setup_test_suite() -> (TestSuite, Store<RocksEngine>, Endpoint<RocksEngine>) 
         cm,
         None,
         test_suite.get_tag_factory(),
-        None,
         Arc::new(SecurityManager::default()),
     );
     (test_suite, store, endpoint)
