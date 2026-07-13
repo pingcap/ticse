@@ -1876,7 +1876,9 @@ fn build_legacy_fulltext_index_fields(
     if col_ids.len() != 1 {
         return Err(SchemaError(format!(
             "Legacy fulltext index id={}, name={} must have exactly one column, got {}",
-            idx_info.id, idx_info.idx_name.o, col_ids.len()
+            idx_info.id,
+            idx_info.idx_name.o,
+            col_ids.len()
         )));
     }
     let option_info = match fts_info.parser_type.as_str() {
