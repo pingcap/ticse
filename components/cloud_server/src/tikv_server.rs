@@ -1882,9 +1882,6 @@ impl TikvServer {
             },
             Box::new(read_subscriber.clone()),
         );
-        resource_controller
-            .register_subscriber(ResourceType::Read, Box::new(read_subscriber.clone()));
-
         // Total CPU subscriber
         let total_cpu_subscriber = TotalCpuSubscriber::new(
             resource_controller.total_cpu_monitor(),

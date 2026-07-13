@@ -9,20 +9,6 @@ use prometheus::*;
 lazy_static! {
     static ref KEYSPACE_LABEL_CACHE: DashMap<u32, Arc<str>> = DashMap::new();
 
-    pub static ref ACTIVE_KEYSPACE_READ_BYTES: IntGaugeVec = register_int_gauge_vec!(
-        "tikv_active_keyspace_read_bytes",
-        "Total bytes read by active keyspace",
-        &["keyspace_id"]
-    )
-    .unwrap();
-    pub static ref REQUEST_WAIT_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
-        "tikv_request_wait_duration_seconds",
-        "Bucketed histogram of request wait duration",
-        &["type"],
-        exponential_buckets(0.0001, 2.0, 15).unwrap()  // 100us ~ 3s
-    )
-    .unwrap();
-
     // CPU Throttle Metrics
     pub static ref CPU_THROTTLE_ALLOCATIONS: IntCounterVec = register_int_counter_vec!(
         "tikv_cpu_throttle_allocations_total",
@@ -180,13 +166,6 @@ lazy_static! {
             "tikv_cpu_throttle_low_priority_dag_wait_duration_seconds",
             "Histogram of total low-priority DAG wait duration inside the read pool",
             &["result"]
-        )
-        .unwrap();
-
-    pub static ref CPU_THROTTLE_LOW_PRIORITY_DAG_KEYSPACE_WAIT_DURATION_HISTOGRAM: Histogram =
-        register_histogram!(
-            "tikv_cpu_throttle_low_priority_dag_keyspace_wait_duration_seconds",
-            "Histogram of low-priority DAG keyspace wait duration"
         )
         .unwrap();
 
