@@ -443,6 +443,7 @@ impl<'a> PrewriteMutation<'a> {
                     start_ts: self.txn_props.start_ts,
                     key: self.key.to_raw()?,
                     pessimistic: true,
+                    is_txn_file: false,
                 }
                 .into());
             }

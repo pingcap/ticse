@@ -14,3 +14,29 @@ pub mod cleanup;
 pub mod commit;
 pub mod prewrite;
 pub mod tests;
+
+use txn_types::{Key, Lock, LockType};
+
+use crate::storage::{
+    metrics::TXN_FILE_LOCK_REJECT_IN_NORMAL_PATH_COUNTER,
+    mvcc::{ErrorInner, Result},
+};
+
+fn reject_txn_file_lock(lock: &Lock, key: &Key) -> Result<()> {
+    if lock.is_txn_file {
+        warn!(
+            "reject txn file lock in normal txn path";
+            "start_ts" => lock.ts,
+            "key" => ?key,
+        );
+        TXN_FILE_LOCK_REJECT_IN_NORMAL_PATH_COUNTER.inc();
+        return Err(ErrorInner::LockTypeNotMatch {
+            start_ts: lock.ts,
+            key: key.clone().into_raw().unwrap_or_default(),
+            pessimistic: lock.lock_type == LockType::Pessimistic,
+            is_txn_file: true,
+        }
+        .into());
+    }
+    Ok(())
+}
