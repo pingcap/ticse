@@ -134,6 +134,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
             enable_checkpoint: false,
             rg_config: None,
             checksum_type: ChecksumType::Crc32,
+            ..Default::default()
         }
     };
 
@@ -464,6 +465,7 @@ fn prepare_cluster(
         conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(1);
         conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(3);
         conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(5);
+        conf.raft_store.notify_capacity = 4096; // Small capacity to trigger more eviction.
 
         let mut lightweight_backup = true;
         if use_builtin_dfs {

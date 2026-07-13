@@ -346,12 +346,12 @@ impl Engine {
         // If the source and target shards are from different keyspaces, the
         // encryption properties will be removed in `commit_merge`.
         let inconsistent_encryption_key = if belongs_to_same_keyspace {
-            let encryption_key_mismatch = source_shard
-                .get_encryption_key()
+            let source_encryption_key = source_shard.try_get_encryption_key()?;
+            let target_encryption_key = target_shard.try_get_encryption_key()?;
+            let encryption_key_mismatch = source_encryption_key
                 .as_ref()
                 .map(|k| k.cipher_text.clone())
-                != target_shard
-                    .get_encryption_key()
+                != target_encryption_key
                     .as_ref()
                     .map(|k| k.cipher_text.clone());
             let source_meta = source_shard.get_property(ENCRYPTION_META_KEY);
@@ -640,10 +640,12 @@ impl Engine {
             let mut schema_file = old_data.schema_file.clone();
             // If the target shard has no schema file and the source has schema file, we
             // should merge the schema file to target.
-            if schema_file.is_none() && source.schema_file.is_some() {
-                schema_version = source.schema_file.as_ref().unwrap().get_version();
-                restore_version = source.schema_file.as_ref().unwrap().get_restore_version();
-                schema_file = source.schema_file.clone();
+            if schema_file.is_none() {
+                if let Some(source_schema_file) = source.schema_file.as_ref() {
+                    schema_version = source_schema_file.get_version();
+                    restore_version = source_schema_file.get_restore_version();
+                    schema_file = source.schema_file.clone();
+                }
             }
             let source_data_bound = DataBound::new(
                 InnerKey::from_outer_key(source_snap.get_outer_start()),
@@ -719,8 +721,11 @@ impl Engine {
     fn merge_fts(old_data: &ShardData, source: &ChangeSet) -> FtsLevels {
         let mut fts_levels = (*old_data.fts_levels).clone();
         let source_snap = source.get_snapshot();
+        for meta in source_snap.get_fts_index_metas() {
+            fts_levels.track_index_meta(meta.get_table_id(), meta.get_index_id(), meta.clone());
+        }
         for tbl_idx in source_snap.get_fts_indexes() {
-            fts_levels.track_index(tbl_idx.table_id, tbl_idx.index_id);
+            fts_levels.track_legacy_index(tbl_idx.table_id, tbl_idx.index_id);
         }
         if !source_snap.get_fts_l0_files().is_empty() {
             let mut new_files = vec![];
@@ -899,10 +904,10 @@ fn split_fts_levels(
     }
     let mut new_levels = FtsLevels::default();
     new_levels.l0_snap_version = old_levels.l0_snap_version;
-    for (table_id, index_ids) in old_levels.iter_tracked_indexes() {
+    for (table_id, index_metas) in old_levels.iter_tracked_indexes() {
         if columnar_table_ids.contains(table_id) {
-            for &index_id in index_ids {
-                new_levels.track_index(*table_id, index_id);
+            for (&index_id, meta) in index_metas {
+                new_levels.track_index_meta(*table_id, index_id, meta.clone());
             }
         }
     }

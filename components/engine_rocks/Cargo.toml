@@ -51,7 +51,6 @@ slog_derive = { workspace = true }
 tempfile = { workspace = true }
 tikv_alloc = { workspace = true }
 tikv_util = { workspace = true }
-time = { workspace = true }
 tracker = { workspace = true }
 txn_types = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }

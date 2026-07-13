@@ -69,22 +69,22 @@ impl FlushTask {
         self.range.inner_end()
     }
 
-    pub(crate) fn new_normal(shard: &Shard, mem_tbl: memtable::CfTable) -> Self {
-        Self::new(
+    pub(crate) fn new_normal(shard: &Shard, mem_tbl: memtable::CfTable) -> Result<Self> {
+        Ok(Self::new(
             shard,
             Some(mem_tbl),
             None,
-            shard.get_encryption_key().clone(),
-        )
+            shard.try_get_encryption_key()?,
+        ))
     }
 
-    pub(crate) fn new_initial(shard: &Shard, initial: InitialFlush) -> Self {
-        Self::new(
+    pub(crate) fn new_initial(shard: &Shard, initial: InitialFlush) -> Result<Self> {
+        Ok(Self::new(
             shard,
             None,
             Some(initial),
-            shard.get_encryption_key().clone(),
-        )
+            shard.try_get_encryption_key()?,
+        ))
     }
 
     pub(crate) fn table_double_overbound(
@@ -329,9 +329,9 @@ impl Engine {
                             .shard_data
                             .fts_levels
                             .iter_tracked_indexes()
-                            .flat_map(|(table_id, index_ids)| {
-                                index_ids
-                                    .iter()
+                            .flat_map(|(table_id, index_metas)| {
+                                index_metas
+                                    .keys()
                                     .map(|index_id| {
                                         let mut tbl_idx_id = kvenginepb::fts::TableIndexId::new();
                                         tbl_idx_id.set_table_id(*table_id);
@@ -340,6 +340,15 @@ impl Engine {
                                     })
                                     .collect::<Vec<_>>()
                             })
+                            .collect::<Vec<_>>()
+                            .into(),
+                    );
+                    initial_flush.set_fts_index_metas(
+                        flush
+                            .shard_data
+                            .fts_levels
+                            .iter_tracked_index_metas()
+                            .map(|(_, _, meta)| meta.clone())
                             .collect::<Vec<_>>()
                             .into(),
                     );

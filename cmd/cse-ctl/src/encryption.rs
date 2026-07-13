@@ -709,7 +709,7 @@ fn unix_secs_to_rfc3339(unix_secs: u64) -> Option<String> {
     }
     let unix_secs: i64 = unix_secs.try_into().ok()?;
     let dt = NaiveDateTime::from_timestamp_opt(unix_secs, 0)?;
-    Some(DateTime::<Utc>::from_utc(dt, Utc).to_rfc3339())
+    Some(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc).to_rfc3339())
 }
 
 fn build_status_output(status: PdKeyspaceEncryptionStatus) -> serde_json::Value {

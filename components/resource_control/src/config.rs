@@ -9,7 +9,7 @@ use tikv_util::{
     info,
 };
 
-use crate::{ResourceEvent, ResourcePublisher, SeverityThreshold, limiter::MAX_WAIT_TIME};
+use crate::{ResourceEvent, ResourcePublisher, SeverityThreshold};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
@@ -17,6 +17,8 @@ use crate::{ResourceEvent, ResourcePublisher, SeverityThreshold, limiter::MAX_WA
 pub struct CpuThrottleSettings {
     pub enabled: bool,
     pub keyspace_cpu_quotas: String,
+    pub tenant_max_cpu_ratio: f64,
+    pub tenant_cap_idle_ttl: ReadableDuration,
     pub estimated_cpu_per_request_us: u64,
     pub low_priority_dag_global_enabled: bool,
     pub low_priority_dag_global_ratio: f64,
@@ -50,6 +52,8 @@ impl Default for CpuThrottleSettings {
         CpuThrottleSettings {
             enabled: false,
             keyspace_cpu_quotas: String::new(),
+            tenant_max_cpu_ratio: 0.0,
+            tenant_cap_idle_ttl: ReadableDuration::minutes(10),
             estimated_cpu_per_request_us: 1000,
             low_priority_dag_global_enabled: false,
             low_priority_dag_global_ratio: 0.6,
@@ -89,28 +93,62 @@ pub struct Config {
     pub debug: bool,
     pub window_size: ReadableDuration,
     pub stats_interval: ReadableDuration,
+    // Deprecated QPS/bytes read-limiter settings. Keep them parse-only so old
+    // configs remain accepted during rolling upgrades.
+    #[online_config(skip)]
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
     pub limiter_timeout: ReadableDuration,
     pub limiter_stats_interval: ReadableDuration,
+    #[online_config(skip)]
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
     pub smoothing_factor: f64,
+    #[online_config(skip)]
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
     pub active_quota_ratio: f64,
+    #[online_config(skip)]
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
     pub min_quota_ratio: f64,
+    #[online_config(skip)]
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
     pub severity_stressed_factor: f64,
+    #[online_config(skip)]
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
     pub severity_critical_factor: f64,
+    #[online_config(skip)]
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
     pub severity_exhausted_factor: f64,
     pub severity_threshold_stressed: f64,
     pub severity_threshold_critical: f64,
     pub severity_threshold_exhausted: f64,
     pub whitelist_keyspace_ids: String,
     pub ignore_keyspace_ids: String,
-    // read
+    #[online_config(skip)]
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
     pub read_enabled: bool,
     pub max_read_cpu_ratio: f64,
+    #[online_config(skip)]
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
     pub max_read_bytes_factor: f64,
     pub max_read_bytes_per_core_per_second: ReadableSize,
+    #[online_config(skip)]
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
     pub max_read_wait_time: ReadableDuration,
     // transfer leader
     pub transfer_leader_enabled: bool,
     pub max_transfer_leader_per_second: u64,
+    #[online_config(skip)]
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
     pub enable_qps_bytes_limiter: bool,
     #[online_config(submodule)]
     pub cpu_throttle: CpuThrottleSettings,
@@ -142,7 +180,7 @@ impl Default for Config {
             max_read_cpu_ratio: 0.6,
             max_read_bytes_factor: 1.0,
             max_read_bytes_per_core_per_second: ReadableSize::mb(64),
-            max_read_wait_time: ReadableDuration::millis(MAX_WAIT_TIME.as_millis() as u64),
+            max_read_wait_time: ReadableDuration::millis(50),
             transfer_leader_enabled: false,
             max_transfer_leader_per_second: 64,
             enable_qps_bytes_limiter: true,
@@ -160,20 +198,8 @@ impl Config {
         if self.stats_interval.0 < Duration::from_millis(1) {
             return Err("stats-interval cannot be less than 1 milliseconds".into());
         }
-        if self.limiter_timeout.0 < Duration::from_millis(1) {
-            return Err("limiter-timeout cannot be less than 1 milliseconds".into());
-        }
         if self.limiter_stats_interval.0 < Duration::from_millis(1) {
             return Err("limiter-stats-interval cannot be less than 1 milliseconds".into());
-        }
-        if self.smoothing_factor <= 0.0 || self.smoothing_factor >= 1.0 {
-            return Err("smoothing-factor must be a float in the range (0.0, 1.0).".into());
-        }
-        if self.active_quota_ratio <= 0.0 || self.active_quota_ratio >= 1.0 {
-            return Err("active-quota-ratio must be a float in the range (0.0, 1.0).".into());
-        }
-        if self.min_quota_ratio <= 0.0 || self.min_quota_ratio >= 1.0 {
-            return Err("min-quota-ratio must be a float in the range (0.0, 1.0).".into());
         }
         if self.severity_threshold_stressed <= 0.0
             || self.severity_threshold_stressed >= self.severity_threshold_critical
@@ -195,9 +221,6 @@ impl Config {
         }
         if self.max_read_bytes_per_core_per_second.0 == 0 {
             return Err("max-read-bytes-per-core-per-second cannot be 0".into());
-        }
-        if self.max_read_wait_time.0 < Duration::from_millis(1) {
-            return Err("max-read-wait-time cannot be less than 1 milliseconds".into());
         }
         if self.max_transfer_leader_per_second == 0 {
             return Err("max-transfer-leader-per-second cannot be 0".into());
@@ -230,6 +253,70 @@ impl Config {
             }
             if self.cpu_throttle.estimated_cpu_per_request_us == 0 {
                 return Err("cpu-throttle.estimated-cpu-per-request-us cannot be 0".into());
+            }
+            if !(0.0..=1.0).contains(&self.cpu_throttle.tenant_max_cpu_ratio) {
+                return Err("cpu-throttle.tenant-max-cpu-ratio must be in range [0.0, 1.0]".into());
+            }
+            if self.cpu_throttle.tenant_cap_idle_ttl.0 < Duration::from_millis(1) {
+                return Err(
+                    "cpu-throttle.tenant-cap-idle-ttl cannot be less than 1 milliseconds".into(),
+                );
+            }
+            if self.cpu_throttle.tenant_max_cpu_ratio > 0.0 {
+                let tenant_cap_quota_us =
+                    crate::CpuThrottleConfig::compute_tenant_cap_quota_us_for(
+                        self.cpu_throttle.tenant_max_cpu_ratio,
+                        self.cpu_throttle.refill_interval.as_millis(),
+                    )
+                    .unwrap_or(0);
+                if tenant_cap_quota_us == 0 {
+                    return Err(
+                        "cpu-throttle.tenant-max-cpu-ratio is too small, resulting in a 0us quota"
+                            .into(),
+                    );
+                }
+                if !self.cpu_throttle.enforce_global_limit {
+                    return Err(
+                        "cpu-throttle.enforce-global-limit must be true when tenant-max-cpu-ratio is enabled"
+                            .into(),
+                    );
+                }
+                if !self.cpu_throttle.keyspace_cpu_quotas.is_empty() {
+                    return Err(
+                        "cpu-throttle.keyspace-cpu-quotas must be empty when tenant-max-cpu-ratio is enabled"
+                            .into(),
+                    );
+                }
+                if self.cpu_throttle.enable_pd_service_limit {
+                    return Err(
+                        "cpu-throttle.enable-pd-service-limit must be false when tenant-max-cpu-ratio is enabled"
+                            .into(),
+                    );
+                }
+                if self.cpu_throttle.enable_fair_allocation {
+                    return Err(
+                        "cpu-throttle.enable-fair-allocation must be false when tenant-max-cpu-ratio is enabled"
+                            .into(),
+                    );
+                }
+                if self.cpu_throttle.enable_dynamic_adjustment {
+                    return Err(
+                        "cpu-throttle.enable-dynamic-adjustment must be false when tenant-max-cpu-ratio is enabled"
+                            .into(),
+                    );
+                }
+                if self.cpu_throttle.enable_burst {
+                    return Err(
+                        "cpu-throttle.enable-burst must be false when tenant-max-cpu-ratio is enabled"
+                            .into(),
+                    );
+                }
+                if self.cpu_throttle.low_priority_dag_global_enabled {
+                    return Err(
+                        "cpu-throttle.low-priority-dag-global-enabled must be false when tenant-max-cpu-ratio is enabled"
+                            .into(),
+                    );
+                }
             }
             if !(0.0..=1.0).contains(&self.cpu_throttle.low_priority_dag_global_ratio) {
                 return Err(
@@ -269,10 +356,6 @@ impl Config {
         Ok(())
     }
 
-    pub fn get_read_enabled(&self) -> bool {
-        self.enabled && self.read_enabled
-    }
-
     pub fn get_transfer_leader_enabled(&self) -> bool {
         self.enabled && self.transfer_leader_enabled
     }
@@ -285,6 +368,8 @@ impl Config {
         crate::CpuThrottleConfig {
             enabled: self.get_cpu_throttle_enabled(),
             keyspace_cpu_quotas: self.cpu_throttle.keyspace_cpu_quotas.clone(),
+            tenant_max_cpu_ratio: self.cpu_throttle.tenant_max_cpu_ratio,
+            tenant_cap_idle_ttl_ms: self.cpu_throttle.tenant_cap_idle_ttl.as_millis(),
             estimated_cpu_per_request_us: self.cpu_throttle.estimated_cpu_per_request_us,
             low_priority_dag_global_enabled: self.cpu_throttle.low_priority_dag_global_enabled,
             low_priority_dag_global_ratio: self.cpu_throttle.low_priority_dag_global_ratio,
@@ -353,5 +438,63 @@ impl online_config::ConfigManager for ConfigManager {
             .publish(ResourceEvent::UpdateConfig(new_config.clone()));
         self.current_config = new_config;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_deprecated_read_limiter_config_is_parse_only() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "limiter-timeout": "3s",
+            "smoothing-factor": 0.8,
+            "active-quota-ratio": 0.7,
+            "min-quota-ratio": 0.05,
+            "severity-stressed-factor": 1.1,
+            "severity-critical-factor": 0.9,
+            "severity-exhausted-factor": 0.5,
+            "read-enabled": true,
+            "max-read-bytes-factor": 2.0,
+            "max-read-wait-time": "10ms",
+            "enable-qps-bytes-limiter": true
+        }))
+        .unwrap();
+        assert!(config.read_enabled);
+        assert!(config.enable_qps_bytes_limiter);
+
+        let serialized = serde_json::to_value(config).unwrap();
+        for key in [
+            "limiter-timeout",
+            "smoothing-factor",
+            "active-quota-ratio",
+            "min-quota-ratio",
+            "severity-stressed-factor",
+            "severity-critical-factor",
+            "severity-exhausted-factor",
+            "read-enabled",
+            "max-read-bytes-factor",
+            "max-read-wait-time",
+            "enable-qps-bytes-limiter",
+        ] {
+            assert!(
+                serialized.get(key).is_none(),
+                "{key} should not be serialized"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_rejects_tiny_positive_tenant_cap_ratio() {
+        let mut config = Config::default();
+        config.enabled = true;
+        config.cpu_throttle.enabled = true;
+        config.cpu_throttle.tenant_max_cpu_ratio = f64::MIN_POSITIVE;
+        config.cpu_throttle.enforce_global_limit = true;
+        config.cpu_throttle.enable_pd_service_limit = false;
+
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("0us quota"));
     }
 }

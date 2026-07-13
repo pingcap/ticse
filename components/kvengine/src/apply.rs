@@ -10,7 +10,7 @@ use std::{
 };
 
 use bytes::Buf;
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::EncryptionState;
 use kvenginepb as pb;
 use schema::schema::StorageClassSpec;
 use tikv_util::defer;
@@ -130,7 +130,7 @@ impl ChangeSet {
         vector_index_cache: Option<VectorIndexCache>, // For vector index file.
         columnar_file_cache: Option<ColumnarFileCache>,
         fts_cache: FtsCache,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
         columnar_meta_cache: ColumnarMetaCache,
         tiny_meta: TypedTinyMeta,
         meta_pack_scheduler: Option<&MetaPackScheduler>,
@@ -138,14 +138,14 @@ impl ChangeSet {
         match meta.file_type {
             FileType::Sst => {
                 if meta.level == 0 {
-                    let l0_table = L0Table::new(file, cache, false, encryption_key)?;
+                    let l0_table = L0Table::new(file, cache, false, encryption_state)?;
                     self.l0_tables.insert(id, l0_table.unwrap());
                 } else {
                     let mut ctx = NewSsTableCtx {
                         tiny_meta: tiny_meta.into_sst(),
                         ..Default::default()
                     };
-                    let ln_table = SsTable::new_with_ctx(file, cache, encryption_key, &mut ctx)?;
+                    let ln_table = SsTable::new_with_ctx(file, cache, encryption_state, &mut ctx)?;
 
                     try_pack_sstable_meta(&ln_table, meta_pack_scheduler, ctx);
                     self.ln_tables.insert(id, ln_table);
@@ -405,8 +405,11 @@ pub(crate) fn create_snapshot_tables(
                 None
             }
         }));
+        for meta in snap.get_fts_index_metas() {
+            fts_levels.track_index_meta(meta.get_table_id(), meta.get_index_id(), meta.clone());
+        }
         for tbl_idx_id in snap.get_fts_indexes() {
-            fts_levels.track_index(tbl_idx_id.table_id, tbl_idx_id.index_id);
+            fts_levels.track_legacy_index(tbl_idx_id.table_id, tbl_idx_id.index_id);
         }
         fts_levels.l0_snap_version = SnapVersion::from(snap.get_fts_l0_snap_version());
         fts_levels.mut_pending_columnar_l0_ids(|ids| {
@@ -1465,9 +1468,11 @@ impl EngineCore {
         for table_index_id in update.get_remove_tracked_indexes() {
             new_levels.untrack_index(table_index_id.table_id, table_index_id.index_id);
         }
-
+        for meta in update.get_add_tracked_index_metas() {
+            new_levels.track_index_meta(meta.get_table_id(), meta.get_index_id(), meta.clone());
+        }
         for table_index_id in update.get_add_tracked_indexes() {
-            new_levels.track_index(table_index_id.table_id, table_index_id.index_id);
+            new_levels.track_legacy_index(table_index_id.table_id, table_index_id.index_id);
         }
 
         // Apply remove files first to avoid overlapping with add files.

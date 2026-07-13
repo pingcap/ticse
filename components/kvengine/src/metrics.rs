@@ -37,9 +37,7 @@ pub fn flush_engine_properties(kv_engine: &Engine, _name: &str) {
         cf_level_files: cf_level_num_files,
         cf_level_sizes: cf_level_total_sizes,
         index_size,
-        in_mem_index_size: _, // Exported by PdRunner::handle_store_heartbeat
         filter_size,
-        in_mem_filter_size: _, // Exported by PdRunner::handle_store_heartbeat
         open_files,
         max_ts,
         entries,
@@ -497,6 +495,32 @@ lazy_static! {
             &["type"]
         )
         .unwrap();
+    pub static ref ENGINE_STORAGE_CLASS_TRANSITION_REGION_PENDING: IntGauge = register_int_gauge!(
+        "kv_engine_ia_transition_region_pending",
+        "Number of storage-class transition regions waiting for the per-store region permit",
+    )
+    .unwrap();
+    pub static ref ENGINE_STORAGE_CLASS_TRANSITION_REGION_INFLIGHT: IntGauge = register_int_gauge!(
+        "kv_engine_ia_transition_region_inflight",
+        "Number of storage-class transition regions currently inflight",
+    )
+    .unwrap();
+    pub static ref ENGINE_STORAGE_CLASS_TRANSITION_REGION_FINISHED: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_ia_transition_region_finished_total",
+        "Counter of storage-class transition regions finished by result",
+        &["result"],
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_TO_STANDARD_TRANSITION_REMOTE_READ_BYTES: IntCounter = register_int_counter!(
+        "kv_engine_ia_to_standard_transition_remote_read_bytes_total",
+        "Total remote read bytes admitted by the IA to Standard transition limiter. The value is based on DFS file size before the remote read starts.",
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_TO_STANDARD_TRANSITION_REMOTE_READ_THROTTLE_DURATION: Counter = register_counter!(
+        "kv_engine_ia_to_standard_transition_remote_read_throttle_duration_seconds",
+        "Total time spent throttling IA to Standard transition remote reads",
+    )
+    .unwrap();
     pub static ref ENGINE_IA_SYNC_READ_COUNTER: IntCounter = register_int_counter!(
         "kv_engine_ia_sync_read_counter",
         "Counter of sync read IA segments",
@@ -555,19 +579,9 @@ lazy_static! {
         "kv_engine_value_cache_hit",
         "Total number of value cache hit",
     ).unwrap();
-    pub static ref ENGINE_COMPACTION_TRIGGER_COUNTER: IntCounterVec = register_int_counter_vec!(
-        "kv_engine_compaction_trigger_counter",
-        "Total number of kvengine compaction with a label of compaction type triggered",
-        &["type"]
-    ).unwrap();
     pub static ref ENGINE_DUPLICATED_CHANGE_SET_COUNTER: IntCounter = register_int_counter!(
         "kv_engine_duplicated_changeset_counter",
         "Total number of kvengine duplicated change set",
-    ).unwrap();
-    pub static ref ENGINE_COMPACTION_RESULT_COUNTER: IntCounterVec = register_int_counter_vec!(
-        "kv_engine_compaction_result_counter",
-        "Total number of kvengine compaction with a label of compaction result",
-        &["result"]
     ).unwrap();
     pub static ref COLUMNAR_PREFETCH_HISTOGRAM: Histogram = register_histogram!(
         "kv_engine_columnar_prefetch_duration_seconds",
@@ -618,6 +632,88 @@ lazy_static! {
 
     pub static ref ENGINE_SST_CRYPT_DURATION_STATIC: SSTCryptDurationVec =
         auto_flush_from!(ENGINE_SST_CRYPT_DURATION_VEC, SSTCryptDurationVec);
+}
+
+// Keep compaction metrics in their own `lazy_static!` block to keep the
+// TT-muncher recursion depth within the default limit.
+lazy_static! {
+    pub static ref ENGINE_COMPACTION_TRIGGER_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_compaction_trigger_counter",
+        "Total number of kvengine compaction with a label of compaction type triggered",
+        &["type"]
+    ).unwrap();
+    pub static ref ENGINE_COMPACTION_RESULT_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_compaction_result_counter",
+        "Total number of kvengine compaction with a label of compaction result",
+        &["result"]
+    ).unwrap();
+    pub static ref ENGINE_COMPACTION_PROCESS_BYTES_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_compaction_process_bytes_total",
+            "Total bytes processed by compaction",
+            &["type", "kind", "format"]
+        )
+        .unwrap();
+    pub static ref ENGINE_COMPACTION_PROCESS_ROWS_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_compaction_process_rows_total",
+            "Total rows processed by compaction",
+            &["type", "kind", "format"]
+        )
+        .unwrap();
+    pub static ref ENGINE_COMPACTION_TASK_HANDLED_BYTES_THROUGHPUT: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_compaction_task_handled_bytes_throughput",
+            "Per-task compaction handled input kv size (uncompressed) throughput in bytes per second",
+            &["type"],
+            exponential_buckets(1024.0, 2.0, 22).unwrap()
+        )
+        .unwrap();
+    pub static ref ENGINE_COMPACTION_TASK_HANDLED_ROWS_THROUGHPUT: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_compaction_task_handled_rows_throughput",
+            "Per-task compaction handled input rows throughput in rows per second",
+            &["type"],
+            exponential_buckets(1024.0, 2.0, 22).unwrap()
+        )
+        .unwrap();
+}
+
+// Keep file-GC metrics in their own `lazy_static!` block. The macro is a
+// TT-muncher whose recursion depth grows with the item count, so folding these
+// back into the big block above pushes `opts!` past the default recursion
+// limit. A separate block avoids a crate-wide `#![recursion_limit]` bump.
+lazy_static! {
+    pub static ref ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_file_gc_compaction_trigger_skip_counter",
+        "Total number of file-level GC trigger checks that did not fire, by skip reason",
+        &["reason"]
+    ).unwrap();
+    pub static ref ENGINE_FILE_GC_COMPACTION_RATIO_HISTOGRAM: Histogram = register_histogram!(
+        "kv_engine_file_gc_compaction_ratio",
+        "Distribution of the file-level reclaimable-entries ratio at the moment a file-level GC compaction is triggered",
+        // Anchor at 0.0 to keep resolution if the ratio threshold is
+        // lowered.
+        linear_buckets(0.0, 0.05, 21).unwrap()
+    ).unwrap();
+    // File-GC obsolete-file distribution gauges, set by
+    // collect_store_usage_stats. Each bucket value is the number of WRITE_CF
+    // obsolete files whose attribute falls in that bucket.
+    pub static ref ENGINE_FILE_GC_OBSOLETE_SIZE: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_file_gc_obsolete_size",
+        "Number of WRITE_CF obsolete files bucketed by old-data-size; non-zero counts in the high buckets are few-but-large files holding large disk",
+        &["size_bucket"]
+    ).unwrap();
+    pub static ref ENGINE_FILE_GC_OBSOLETE_RATIO: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_file_gc_obsolete_ratio",
+        "Number of WRITE_CF obsolete files bucketed by obsolete ratio; read file_gc_compaction_ratio as a line, files left of it are stuck on the ratio gate",
+        &["ratio_bucket"]
+    ).unwrap();
+    pub static ref ENGINE_FILE_GC_OBSOLETE_OVERLAP: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_file_gc_obsolete_overlap",
+        "Number of WRITE_CF ratio-passing obsolete files bucketed by overlap ratio; read file_gc_compaction_max_overlap_ratio as a line, files right of it are stuck on the overlap gate",
+        &["overlap_bucket"]
+    ).unwrap();
 }
 
 pub(crate) fn elapsed_secs(t: Instant) -> f64 {

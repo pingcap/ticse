@@ -147,13 +147,6 @@ fn main() {
                 .help("report wru"),
         )
         .arg(
-            Arg::with_name("enable-load-data-check-point")
-                .long("enable-load-data-check-point")
-                .takes_value(true)
-                .value_name("Bool")
-                .help("enable load data check point"),
-        )
-        .arg(
             Arg::with_name("enable-load-data-multi-threads")
                 .long("enable-load-data-multi-threads")
                 .takes_value(true)
@@ -189,12 +182,13 @@ fn main() {
             let path = PathBuf::from(config_path);
             info!("config path:{:?}", config_path);
             config_file_path = Some(path.clone());
-            let result = std::fs::read(path);
-            if result.is_err() {
-                error!("failed to read config file {:?}", result.unwrap_err());
-                return;
-            }
-            let data = result.unwrap();
+            let data = match std::fs::read(path) {
+                Ok(data) => data,
+                Err(err) => {
+                    error!("failed to read config file {:?}", err);
+                    return;
+                }
+            };
             toml::from_slice(&data).unwrap()
         }
         None => Config::default(),
@@ -234,7 +228,10 @@ fn main() {
     let build_timestamp = option_env!("TIKV_BUILD_TIME");
     tikv::log_tikv_info("TiKV worker", build_timestamp);
 
-    info!("config is {:?}", &config);
+    info!(
+        "using config";
+        "config" => serde_json::to_string(&config).unwrap(),
+    );
     config.memory.init();
     cloud_worker::run_cloud_worker(config, config_file_path, pd);
     info!("TiKV worker exit");
@@ -316,11 +313,9 @@ fn override_from_args(config: &mut Config, matches: &ArgMatches<'_>) {
     }
 
     if let Some(report_wru) = matches.value_of("report-wru") {
-        config.report_wru = report_wru == "true";
-    }
-
-    if let Some(enable_check_point) = matches.value_of("enable-load-data-check-point") {
-        config.enable_load_data_check_point = enable_check_point == "true";
+        // Routes to the deprecated top-level field so the CLI overrides both the
+        // old and new (`[load-data] report-wru`) config locations.
+        config.report_wru = Some(report_wru == "true");
     }
 
     if let Some(push_metrics_addr) = matches.value_of("push-metrics-addr") {

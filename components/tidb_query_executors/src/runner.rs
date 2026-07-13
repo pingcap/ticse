@@ -19,18 +19,14 @@ use tidb_query_datatype::{
     codec::table::{CommonHandle, IntHandle},
     expr::{EvalConfig, EvalContext, EvalWarnings},
 };
-use tikv_util::{
-    deadline::Deadline,
-    metrics::{NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC, ThrottleType},
-    quota_limiter::QuotaLimiter,
-};
+use tikv_util::{cpu_observe::CpuObserveFuture, deadline::Deadline};
 use tipb::{
     self, Chunk, DagRequest, EncodeType, ExecType, ExecutorExecutionSummary, FieldType,
     SelectResponse, StreamResponse,
 };
 
 use super::{
-    interface::{BatchExecIsDrain, BatchExecutor, ExecuteStats, ScanLimiter},
+    interface::{BatchExecIsDrain, BatchExecutor, CoprRuntimeBudgetRef, ExecuteStats},
     *,
 };
 
@@ -174,12 +170,17 @@ pub struct BatchExecutorsRunner<SS> {
     /// current page.
     paging_size: Option<u64>,
 
+    /// Byte-budget counterpart of `paging_size`. It stops once the storage
+    /// scanned bytes reach the threshold.
+    paging_size_bytes: Option<u64>,
+
     /// The maximum size of the response. If the response size exceeds this
     /// value, the response will be returned early and the the client will
     /// send a new request with the unprocessed range.
     max_resp_size: u64,
 
-    quota_limiter: Arc<QuotaLimiter>,
+    /// Optional runtime CPU budget enforced at DAG batch boundaries.
+    copr_runtime_budget: Option<CoprRuntimeBudgetRef>,
 
     /// Information for intermediate output channels.
     /// For example, the `BatchIndexLookupExecutor` may output the index scan
@@ -339,6 +340,40 @@ fn is_executor_under_parent_tp<'a>(
     Ok(false)
 }
 
+/// Returns whether the executor tree can safely resume from only a scanned
+/// key range. TiDB sends DAG executors in leaf-to-root order, so the first
+/// descriptor is expected to be TableScan or IndexScan.
+fn can_resume_by_scanned_range_only(exec_descriptors: &[tipb::Executor]) -> bool {
+    let Some((scan, rest)) = exec_descriptors.split_first() else {
+        return false;
+    };
+    if !matches!(
+        scan.get_tp(),
+        ExecType::TypeTableScan | ExecType::TypeIndexScan
+    ) {
+        return false;
+    }
+    if scan.get_tp() == ExecType::TypeTableScan
+        && table_scan_uses_cse_columnar_features(scan.get_tbl_scan())
+    {
+        return false;
+    }
+    rest.iter().all(|ed| {
+        matches!(
+            ed.get_tp(),
+            ExecType::TypeSelection | ExecType::TypeProjection
+        )
+    })
+}
+
+fn table_scan_uses_cse_columnar_features(table_scan: &tipb::TableScan) -> bool {
+    // CSE reuses TiFlash TableScan fields for columnar-only execution. These
+    // paths cannot be resumed from only a row-store scanned range.
+    table_scan.has_deprecated_ann_query()
+        || !table_scan.get_used_columnar_indexes().is_empty()
+        || !table_scan.get_pushed_down_filter_conditions().is_empty()
+}
+
 #[allow(clippy::explicit_counter_loop)]
 pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     executor_descriptors: Vec<tipb::Executor>,
@@ -346,9 +381,9 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     storage: S,
     extra_storage_accessor: Option<impl RegionStorageAccessor<Storage = S> + 'static>,
     ranges: Vec<KeyRange>,
-    scan_limiter: Option<Arc<dyn ScanLimiter>>,
     config: Arc<EvalConfig>,
     snap: Option<kvengine::SnapAccess>,
+    allow_columnar_scanner: bool,
 ) -> Result<(
     Box<dyn BatchExecutor<StorageStats = S::Statistics>>,
     Vec<BatchExecType>,
@@ -380,7 +415,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     table_scan,
                     ranges,
                     snap,
-                    scan_limiter.clone(),
+                    allow_columnar_scanner,
                 )?
                 .collect_summary(summary_slot_index),
             )
@@ -414,7 +449,6 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     descriptor.get_desc(),
                     descriptor.get_unique(),
                     fill_extra_common_handles,
-                    scan_limiter.clone(),
                 )?
                 .collect_summary(summary_slot_index),
             )
@@ -662,7 +696,6 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     accessor: extra_storage_accessor.clone(),
                     intermediate_channel_index: channel_ids[0],
                     table_scan_child_index: summary_slot_index - 1,
-                    scan_limiter: scan_limiter.clone(),
                 };
 
                 if is_common_handle {
@@ -716,18 +749,27 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
     pub fn from_request<S: Storage<Statistics = SS> + 'static, F: KvFormat>(
         mut req: DagRequest,
         ranges: Vec<KeyRange>,
-        scan_limiter: Option<Arc<dyn ScanLimiter>>,
         storage: S,
         extra_storage_accessor: Option<impl RegionStorageAccessor<Storage = S> + 'static>,
         deadline: Deadline,
         stream_row_limit: usize,
         paging_size: Option<u64>,
+        paging_size_bytes: Option<u64>,
         max_resp_size: u64,
-        quota_limiter: Arc<QuotaLimiter>,
         snap: Option<kvengine::SnapAccess>,
     ) -> Result<Self> {
         let executors_len = req.get_executors().len();
         let collect_exec_summary = req.get_collect_execution_summaries();
+        let paging_size_bytes = if paging_size_bytes.is_some()
+            && !can_resume_by_scanned_range_only(req.get_executors())
+        {
+            // Byte-budget paging resumes only from the returned scanned range.
+            // Executors with cross-batch state cannot be reconstructed from
+            // that range alone without losing already buffered rows.
+            None
+        } else {
+            paging_size_bytes
+        };
         let mut config = EvalConfig::from_request(&req)?;
         config.paging_size = paging_size;
         let config = Arc::new(config);
@@ -738,9 +780,9 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             storage,
             extra_storage_accessor,
             ranges,
-            scan_limiter,
             config.clone(),
             snap,
+            paging_size_bytes.is_none(),
         )?;
 
         let req_encode_type = req.get_encode_type();
@@ -810,11 +852,26 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             stream_row_limit,
             encode_type,
             paging_size,
+            paging_size_bytes,
             max_resp_size,
-            quota_limiter,
+            copr_runtime_budget: None,
             intermediate_channels,
             reserved_intermediate_results: None,
             last_streaming_ru_stats: None,
+        })
+    }
+
+    pub fn set_copr_runtime_budget(&mut self, budget: Option<CoprRuntimeBudgetRef>) {
+        self.copr_runtime_budget = budget;
+    }
+
+    fn copr_runtime_batch(
+        &self,
+        cpu_time: std::time::Duration,
+    ) -> Option<(CoprRuntimeBudgetRef, u64)> {
+        self.copr_runtime_budget.as_ref().map(|budget| {
+            let cpu_delta_us = cpu_time.as_micros().min(u64::MAX as u128) as u64;
+            (budget.clone(), cpu_delta_us)
         })
     }
 
@@ -856,6 +913,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         let mut warnings = self.config.new_eval_warnings();
         let mut ctx = EvalContext::new(self.config.clone());
         let mut record_all = 0;
+        let mut scanned_bytes_all = 0;
         let mut chunks_size = 0u64;
         let mut intermediate_output_chunks = if self.intermediate_channels.is_empty() {
             vec![]
@@ -867,31 +925,29 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
 
         loop {
             let mut chunk = Chunk::default();
-            let mut sample = self.quota_limiter.new_sample(true);
-            let (drained, record_len, read_bytes_len) = {
-                let (cpu_time, res) = sample
-                    .observe_cpu_async(self.internal_handle_request(
+            let observe_cpu = self.copr_runtime_budget.is_some();
+            let (drained, record_len, _read_bytes_len) = {
+                let (cpu_time, res) = CpuObserveFuture::new_with_enabled(
+                    self.internal_handle_request(
                         false,
                         batch_size,
                         &mut chunk,
                         &mut intermediate_output_chunks,
                         &mut warnings,
                         &mut ctx,
-                    ))
-                    .await;
-                sample.add_cpu_time(cpu_time);
-                res?
+                    ),
+                    observe_cpu,
+                )
+                .await;
+                if let Some((budget, cpu_delta_us)) = self.copr_runtime_batch(cpu_time) {
+                    budget.on_batch(cpu_delta_us).await?;
+                }
+                let (drained, record_len, read_bytes_len) = res?;
+                (drained, record_len, read_bytes_len)
             };
 
-            if read_bytes_len > 0 {
-                sample.add_read_bytes(read_bytes_len);
-            }
-
-            let quota_delay = self.quota_limiter.consume_sample(sample, true).await;
-            if !quota_delay.is_zero() {
-                NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
-                    .get(ThrottleType::dag)
-                    .inc_by(quota_delay.as_micros() as u64);
+            if self.paging_size_bytes.is_some() {
+                scanned_bytes_all = self.out_most_executor.peek_scanned_bytes_sum();
             }
 
             if record_len > 0 {
@@ -904,15 +960,22 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                 }
             }
 
-            if drained.stop() || self.paging_size.is_some_and(|p| record_all >= p as usize) {
+            if drained.stop()
+                || self.paging_size.is_some_and(|p| record_all >= p as usize)
+                || self
+                    .paging_size_bytes
+                    .is_some_and(|p| scanned_bytes_all >= p as usize)
+            {
                 self.out_most_executor
                     .collect_exec_stats(&mut self.exec_stats);
                 let range = if drained == BatchExecIsDrain::Drain {
                     None
+                } else if self.paging_size.is_some() || self.paging_size_bytes.is_some() {
+                    // Return scanned range whenever this response is cut short
+                    // by a paging budget so the caller can resume.
+                    Some(self.out_most_executor.take_scanned_range())
                 } else {
-                    // It's not allowed to stop paging when BatchExecIsDrain::PagingDrain.
-                    self.paging_size
-                        .map(|_| self.out_most_executor.take_scanned_range())
+                    None
                 };
 
                 let mut sel_resp = SelectResponse::default();
@@ -980,16 +1043,29 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         while record_len < self.stream_row_limit && !is_drained {
             let mut current_chunk = Chunk::default();
             // TODO: Streaming coprocessor on TiKV is just not enabled in TiDB now.
-            let (drained, len, _) = self
-                .internal_handle_request(
-                    true,
-                    batch_size.min(self.stream_row_limit - record_len),
-                    &mut current_chunk,
-                    &mut [],
-                    &mut warnings,
-                    &mut ctx,
+            // Streaming only consumes cpu_time for the runtime budget; observe
+            // thread CPU only when a budget is installed, otherwise keep the
+            // zero-overhead default path.
+            let observe_cpu = self.copr_runtime_budget.is_some();
+            let (drained, len, _read_bytes_len) = {
+                let (cpu_time, res) = CpuObserveFuture::new_with_enabled(
+                    self.internal_handle_request(
+                        true,
+                        batch_size.min(self.stream_row_limit - record_len),
+                        &mut current_chunk,
+                        &mut [],
+                        &mut warnings,
+                        &mut ctx,
+                    ),
+                    observe_cpu,
                 )
-                .await?;
+                .await;
+                if let Some((budget, cpu_delta_us)) = self.copr_runtime_batch(cpu_time) {
+                    budget.on_batch(cpu_delta_us).await?;
+                }
+                let (drained, len, read_bytes_len) = res?;
+                (drained, len, read_bytes_len)
+            };
             chunk
                 .mut_rows_data()
                 .extend_from_slice(current_chunk.get_rows_data());
@@ -1232,12 +1308,20 @@ fn grow_batch_size(batch_size: &mut usize) {
 
 #[cfg(test)]
 mod tests {
-    use std::{any::type_name, time::Duration};
+    use std::{
+        any::type_name,
+        sync::{
+            Arc,
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
 
     use api_version::ApiV1;
+    use async_trait::async_trait;
     use futures::executor::block_on;
     use kvproto::metapb::Region;
-    use tidb_query_common::execute_stats::ExecSummaryCollectorEnabled;
+    use tidb_query_common::{Result, execute_stats::ExecSummaryCollectorEnabled};
     use tidb_query_datatype::{
         FieldTypeTp,
         codec::{
@@ -1256,7 +1340,7 @@ mod tests {
     use super::*;
     use crate::{
         index_lookup_executor::{AccessorTableTaskIterBuilder, IndexLayout, TableScanParams},
-        interface::WithSummaryCollector,
+        interface::{CoprRuntimeBudget, WithSummaryCollector},
         util::{
             mock_executor::{MockExecutor, MockRegionStorageAccessor, MockStorage},
             scan_executor::field_type_from_column_info,
@@ -1351,6 +1435,42 @@ mod tests {
         exec
     }
 
+    fn table_scan_with_deprecated_ann_query_descriptor() -> Executor {
+        let mut exec = table_scan_descriptor(1, vec![column_with_type(1, FieldTypeTp::Long)]);
+        exec.mut_tbl_scan()
+            .set_deprecated_ann_query(AnnQueryInfo::default());
+        exec
+    }
+
+    fn table_scan_with_pushed_down_filter_descriptor() -> Executor {
+        let mut exec = table_scan_descriptor(1, vec![column_with_type(1, FieldTypeTp::Long)]);
+        exec.mut_tbl_scan().set_pushed_down_filter_conditions(
+            vec![ExprDefBuilder::column_ref(0, FieldTypeTp::Long).build()].into(),
+        );
+        exec
+    }
+
+    fn table_scan_with_columnar_index_descriptor(index: ColumnarIndexInfo) -> Executor {
+        let mut exec = table_scan_descriptor(1, vec![column_with_type(1, FieldTypeTp::Long)]);
+        exec.mut_tbl_scan()
+            .set_used_columnar_indexes(vec![index].into());
+        exec
+    }
+
+    fn vector_index_info() -> ColumnarIndexInfo {
+        let mut index = ColumnarIndexInfo::default();
+        index.set_index_type(ColumnarIndexType::TypeVector);
+        index.set_ann_query_info(AnnQueryInfo::default());
+        index
+    }
+
+    fn fts_index_info() -> ColumnarIndexInfo {
+        let mut index = ColumnarIndexInfo::default();
+        index.set_index_type(ColumnarIndexType::TypeFulltext);
+        index.set_fts_query_info(FtsQueryInfo::default());
+        index
+    }
+
     type IndexLookupExecutor = BatchIndexLookUpExecutor<
         MockStorage,
         BoxedExecutor,
@@ -1400,6 +1520,20 @@ mod tests {
         exec
     }
 
+    fn aggregation_descriptor() -> Executor {
+        let mut exec = Executor::default();
+        exec.set_tp(ExecType::TypeAggregation);
+        exec.set_aggregation(Aggregation::default());
+        exec
+    }
+
+    fn top_n_descriptor() -> Executor {
+        let mut exec = Executor::default();
+        exec.set_tp(ExecType::TypeTopN);
+        exec.set_top_n(TopN::default());
+        exec
+    }
+
     fn column_with_type(col_id: i64, tp: FieldTypeTp) -> ColumnInfo {
         let mut col = ColumnInfo::default();
         col.set_column_id(col_id);
@@ -1420,17 +1554,23 @@ mod tests {
     }
 
     fn build_runner_for_test(req: DagRequest) -> Result<BatchExecutorsRunner<()>> {
+        build_runner_for_test_with_paging_size_bytes(req, None)
+    }
+
+    fn build_runner_for_test_with_paging_size_bytes(
+        req: DagRequest,
+        paging_size_bytes: Option<u64>,
+    ) -> Result<BatchExecutorsRunner<()>> {
         BatchExecutorsRunner::from_request::<_, ApiV1>(
             req,
             vec![],
-            None,
             MockStorage(Region::default(), vec![]),
             Some(MockRegionStorageAccessor::with_expect_mode()),
             Deadline::from_now(Duration::from_secs(300)),
             1024,
             None,
+            paging_size_bytes,
             u64::MAX,
-            Arc::new(QuotaLimiter::default()),
             None,
         )
     }
@@ -1447,6 +1587,91 @@ mod tests {
         dag.set_output_offsets(vec![0]);
         dag.set_encode_type(EncodeType::TypeChunk);
         build_runner_for_test(dag).unwrap()
+    }
+
+    #[test]
+    fn test_paging_size_bytes_range_only_resume_capability() {
+        let table_scan = table_scan_descriptor(1, vec![column_with_type(1, FieldTypeTp::Long)]);
+        let selection = selection_descriptor(vec![
+            ExprDefBuilder::column_ref(0, FieldTypeTp::Long).build(),
+        ]);
+        let projection = projection_descriptor(vec![
+            ExprDefBuilder::column_ref(0, FieldTypeTp::Long).build(),
+        ]);
+
+        assert!(can_resume_by_scanned_range_only(&[
+            table_scan.clone(),
+            selection,
+            projection,
+        ]));
+        assert!(can_resume_by_scanned_range_only(&[index_scan_descriptor(
+            1,
+            2,
+            vec![column_with_type(1, FieldTypeTp::Long)],
+        )]));
+        assert!(!can_resume_by_scanned_range_only(&[
+            table_scan_with_deprecated_ann_query_descriptor()
+        ]));
+        assert!(!can_resume_by_scanned_range_only(&[
+            table_scan_with_pushed_down_filter_descriptor()
+        ]));
+        assert!(!can_resume_by_scanned_range_only(&[
+            table_scan_with_columnar_index_descriptor(vector_index_info())
+        ]));
+        assert!(!can_resume_by_scanned_range_only(&[
+            table_scan_with_columnar_index_descriptor(fts_index_info())
+        ]));
+        assert!(!can_resume_by_scanned_range_only(&[]));
+        assert!(!can_resume_by_scanned_range_only(&[selection_descriptor(
+            vec![ExprDefBuilder::column_ref(0, FieldTypeTp::Long).build()],
+        )]));
+
+        for unsafe_executor in [
+            limit_descriptor(1),
+            aggregation_descriptor(),
+            top_n_descriptor(),
+            index_lookup_descriptor(vec![]),
+        ] {
+            assert!(!can_resume_by_scanned_range_only(&[
+                table_scan.clone(),
+                unsafe_executor,
+            ]));
+        }
+    }
+
+    #[test]
+    fn test_paging_size_bytes_is_dropped_for_unsafe_executor_tree() {
+        let mut dag = DagRequest::default();
+        dag.set_executors(
+            vec![
+                table_scan_descriptor(1, vec![column_with_type(1, FieldTypeTp::Long)]),
+                limit_descriptor(1),
+            ]
+            .into(),
+        );
+        dag.set_output_offsets(vec![0]);
+        dag.set_encode_type(EncodeType::TypeChunk);
+
+        let runner = build_runner_for_test_with_paging_size_bytes(dag, Some(100)).unwrap();
+        assert_eq!(runner.paging_size_bytes, None);
+    }
+
+    #[test]
+    fn test_paging_size_bytes_is_dropped_for_columnar_only_table_scan() {
+        for scan in [
+            table_scan_with_deprecated_ann_query_descriptor(),
+            table_scan_with_pushed_down_filter_descriptor(),
+            table_scan_with_columnar_index_descriptor(vector_index_info()),
+            table_scan_with_columnar_index_descriptor(fts_index_info()),
+        ] {
+            let mut dag = DagRequest::default();
+            dag.set_executors(vec![scan].into());
+            dag.set_output_offsets(vec![0]);
+            dag.set_encode_type(EncodeType::TypeChunk);
+
+            let runner = build_runner_for_test_with_paging_size_bytes(dag, Some(100)).unwrap();
+            assert_eq!(runner.paging_size_bytes, None);
+        }
     }
 
     fn build_simple_result_for_test(cols: Vec<VectorValue>) -> BatchExecuteResult {
@@ -1471,6 +1696,39 @@ mod tests {
 
     fn build_n_rows_int_result(base: i64, n: i64) -> BatchExecuteResult {
         build_int_result_for_test((0..n).map(|v| v + base).collect())
+    }
+
+    fn build_error_result_for_test() -> BatchExecuteResult {
+        let mut result = build_simple_result_for_test(vec![]);
+        result.is_drained = Err(other_err!("mock executor error"));
+        result
+    }
+
+    struct CountingRuntimeBudget {
+        calls: Arc<AtomicUsize>,
+        cpu_us: Arc<AtomicU64>,
+    }
+
+    #[async_trait]
+    impl CoprRuntimeBudget for CountingRuntimeBudget {
+        async fn on_batch(&self, cpu_delta_us: u64) -> Result<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.cpu_us.fetch_add(cpu_delta_us, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn counting_runtime_budget() -> (CoprRuntimeBudgetRef, Arc<AtomicUsize>, Arc<AtomicU64>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cpu_us = Arc::new(AtomicU64::new(0));
+        (
+            Arc::new(CountingRuntimeBudget {
+                calls: calls.clone(),
+                cpu_us: cpu_us.clone(),
+            }),
+            calls,
+            cpu_us,
+        )
     }
 
     #[test]
@@ -1560,9 +1818,9 @@ mod tests {
                 MockStorage(Region::default(), vec![]),
                 Some(MockRegionStorageAccessor::with_expect_mode()),
                 vec![],
-                None,
                 Arc::new(cfg.clone()),
                 None,
+                true,
             )?;
             Ok(executor)
         }
@@ -2160,6 +2418,73 @@ mod tests {
     }
 
     #[test]
+    fn test_copr_runtime_budget_called_per_unary_batch() {
+        let mut runner = build_simple_runner_for_test();
+        let (budget, calls, _cpu_us) = counting_runtime_budget();
+        runner.set_copr_runtime_budget(Some(budget));
+
+        let mut last = build_n_rows_int_result(10, 2);
+        last.is_drained = Ok(BatchExecIsDrain::Drain);
+        runner.out_most_executor = Box::new(MockExecutor::new(
+            vec![FieldTypeTp::Long.into()],
+            vec![build_n_rows_int_result(0, 3), last],
+        ));
+
+        block_on(runner.handle_request()).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_copr_runtime_budget_called_per_streaming_batch() {
+        let mut runner = build_simple_runner_for_test();
+        let (budget, calls, _cpu_us) = counting_runtime_budget();
+        runner.set_copr_runtime_budget(Some(budget));
+        runner.stream_row_limit = 4;
+
+        let mut last = build_n_rows_int_result(10, 2);
+        last.is_drained = Ok(BatchExecIsDrain::Drain);
+        let mut mock_executor = MockExecutor::new(
+            vec![FieldTypeTp::Long.into()],
+            vec![build_n_rows_int_result(0, 2), last],
+        );
+        mock_executor.scanned_range = Some((b"a".to_vec(), b"b".to_vec()).into());
+        runner.out_most_executor = Box::new(mock_executor);
+
+        let (resp, drained) = block_on(runner.handle_streaming_request()).unwrap();
+        assert!(resp.is_some());
+        assert!(drained);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_copr_runtime_budget_called_for_unary_error_batch() {
+        let mut runner = build_simple_runner_for_test();
+        let (budget, calls, _cpu_us) = counting_runtime_budget();
+        runner.set_copr_runtime_budget(Some(budget));
+        runner.out_most_executor = Box::new(MockExecutor::new(
+            vec![FieldTypeTp::Long.into()],
+            vec![build_error_result_for_test()],
+        ));
+
+        let _err = block_on(runner.handle_request()).unwrap_err();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_copr_runtime_budget_called_for_streaming_error_batch() {
+        let mut runner = build_simple_runner_for_test();
+        let (budget, calls, _cpu_us) = counting_runtime_budget();
+        runner.set_copr_runtime_budget(Some(budget));
+        runner.out_most_executor = Box::new(MockExecutor::new(
+            vec![FieldTypeTp::Long.into()],
+            vec![build_error_result_for_test()],
+        ));
+
+        let _err = block_on(runner.handle_streaming_request()).unwrap_err();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn test_handle_request() {
         let mut runner = build_simple_runner_for_test();
         let mut ctx = EvalContext {
@@ -2340,6 +2665,128 @@ mod tests {
     }
 
     #[test]
+    fn test_handle_request_with_paging_size_bytes() {
+        let mut runner = build_simple_runner_for_test();
+        let mut ctx = EvalContext {
+            cfg: runner.config.clone(),
+            ..Default::default()
+        };
+        let field_types = vec![FieldTypeTp::Long.into()];
+        runner.paging_size_bytes = Some(100);
+
+        let mut mock_executor = MockExecutor::new(
+            field_types.clone(),
+            vec![
+                build_n_rows_int_result(0, 1),
+                build_n_rows_int_result(10, 1),
+                build_n_rows_int_result(100, 1),
+            ],
+        );
+        mock_executor.set_scanned_bytes_per_batch(vec![30, 100, 150]);
+        let expected_range: IntervalRange = (b"a".to_vec(), b"c".to_vec()).into();
+        mock_executor.scanned_range = Some(expected_range.clone());
+        runner.out_most_executor = Box::new(mock_executor);
+
+        let (mut resp, range) = block_on(runner.handle_request()).unwrap();
+        assert_eq!(Some(expected_range), range);
+
+        let main_chunks = resp.take_chunks();
+        assert_eq!(2, main_chunks.len());
+        check_chunk(
+            &mut ctx,
+            vec![vec![Datum::I64(0)]],
+            main_chunks[0].clone(),
+            &field_types,
+            resp.get_encode_type(),
+        );
+        check_chunk(
+            &mut ctx,
+            vec![vec![Datum::I64(10)]],
+            main_chunks[1].clone(),
+            &field_types,
+            resp.get_encode_type(),
+        );
+    }
+
+    #[test]
+    fn test_paging_size_bytes_stop_conditions() {
+        // One matrix over the budget stop conditions of the handle_request loop:
+        // which budget (row, byte, or none) stops the scan first, and whether a
+        // resumable range is returned. The budgets are independent — whichever
+        // threshold is reached first wins.
+        fn run_case(
+            paging_size: Option<u64>,
+            paging_size_bytes: Option<u64>,
+            bytes_per_batch: Vec<usize>,
+            expected_chunks: usize,
+            expect_range: bool,
+            case: &str,
+        ) {
+            let mut runner = build_simple_runner_for_test();
+            runner.paging_size = paging_size;
+            runner.paging_size_bytes = paging_size_bytes;
+            let mut mock_executor = MockExecutor::new(
+                vec![FieldTypeTp::Long.into()],
+                vec![
+                    build_n_rows_int_result(0, 1),
+                    build_n_rows_int_result(10, 1),
+                    {
+                        let mut result = build_n_rows_int_result(100, 1);
+                        result.is_drained = Ok(BatchExecIsDrain::Drain);
+                        result
+                    },
+                ],
+            );
+            mock_executor.set_scanned_bytes_per_batch(bytes_per_batch);
+            mock_executor.scanned_range = Some((b"a".to_vec(), b"z".to_vec()).into());
+            runner.out_most_executor = Box::new(mock_executor);
+
+            let (resp, range) = block_on(runner.handle_request()).unwrap();
+            assert_eq!(expected_chunks, resp.get_chunks().len(), "{}", case);
+            assert_eq!(expect_range, range.is_some(), "{}", case);
+        }
+
+        // Both budgets set: 1000 + 1000 bytes >= 1500 stops the second batch
+        // while only 2 of the 100 budgeted rows are returned.
+        run_case(
+            Some(100),
+            Some(1500),
+            vec![1000, 1000, 1000],
+            2,
+            true,
+            "The byte budget should stop the scan first",
+        );
+        // Both budgets set: the first batch already returns 1 >= 1 rows while the
+        // byte budget is far away.
+        run_case(
+            Some(1),
+            Some(1_000_000),
+            vec![100, 100, 100],
+            1,
+            true,
+            "The row budget should stop the scan first",
+        );
+        // Byte budget present but not reached: natural drain returns no range.
+        run_case(
+            None,
+            Some(100_000),
+            vec![100, 100, 100],
+            3,
+            false,
+            "Natural drain before the byte budget must not return a range",
+        );
+        // Byte budget disabled: large increments must not stop the scan.
+        run_case(
+            None,
+            None,
+            vec![10_000, 10_000, 10_000],
+            3,
+            false,
+            "A disabled byte budget must not limit scanning",
+        );
+    }
+
+    #[test]
     fn test_is_executor_under_parent_tp() {
         fn new_executor(tp: ExecType, parent_idx: u32) -> Executor {
             let mut exec = Executor::default();
@@ -2348,7 +2795,7 @@ mod tests {
             exec
         }
 
-        let executors = vec![
+        let executors = [
             new_executor(ExecType::TypeIndexScan, 0),
             new_executor(ExecType::TypeSelection, 0),
             new_executor(ExecType::TypeLimit, 5),
@@ -2380,7 +2827,7 @@ mod tests {
         test_executor_with_index(6, false);
 
         // invalid case 1
-        let executors = vec![
+        let executors = [
             new_executor(ExecType::TypeIndexScan, 2),
             new_executor(ExecType::TypeSelection, 0),
         ];
@@ -2397,7 +2844,7 @@ mod tests {
         );
 
         // invalid case 2
-        let executors = vec![
+        let executors = [
             new_executor(ExecType::TypeIndexScan, 0),
             new_executor(ExecType::TypeSelection, 0),
             new_executor(ExecType::TypeLimit, 0),

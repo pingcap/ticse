@@ -4,9 +4,7 @@
 #![cfg_attr(test, feature(test))]
 #![feature(thread_id_value)]
 #![feature(box_patterns)]
-#![feature(vec_into_raw_parts)]
 #![feature(alloc_error_hook)]
-#![feature(let_chains)]
 #[cfg(test)]
 extern crate test;
 
@@ -47,6 +45,7 @@ pub mod branch_hint;
 pub mod buffer_vec;
 pub mod codec;
 pub mod config;
+pub mod cpu_observe;
 pub mod future;
 #[macro_use]
 pub mod macros;
@@ -54,6 +53,7 @@ pub mod backoff;
 pub mod callback;
 pub mod deadline;
 pub mod errors;
+pub mod fairness;
 pub mod http;
 pub mod keybuilder;
 pub mod logger;
@@ -63,7 +63,6 @@ pub mod memory;
 pub mod merge_range;
 pub mod metrics;
 pub mod mpsc;
-pub mod quota_limiter;
 pub mod retry;
 pub mod rolling_retriever;
 pub mod store;

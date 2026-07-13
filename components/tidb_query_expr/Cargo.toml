@@ -31,7 +31,6 @@ tidb_query_codegen = { workspace = true }
 tidb_query_common = { workspace = true }
 tidb_query_datatype = { workspace = true }
 tikv_util = { workspace = true }
-time = { workspace = true }
 tipb = { workspace = true }
 twoway = { workspace = true }
 uuid = { workspace = true }

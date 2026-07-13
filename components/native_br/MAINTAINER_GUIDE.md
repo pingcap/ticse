@@ -411,9 +411,14 @@ This is crucial and easy to get wrong:
 - A committed primary key without its secondary locks can be
   compacted away after restore, causing data loss.
 
-Lock resolution has two parts:
+Lock resolution has these paths:
 - **Normal locks** in LOCK CF are committed or rolled back.
 - **Txn file locks** are handled using `TxnFileRef` and custom logs.
+- **Shared-lock wrappers** in normal LOCK CF are deleted as lock cleanup.
+  native_br does not reconstruct lock-only `WriteType::Lock` records or
+  rollback metadata for shared-lock holders. This intentionally differs from
+  online commit/resolve behavior: shared locks carry no user value, and
+  native_br prioritizes restored user-visible data plus a clean LOCK CF.
 
 Transaction status checks are expensive and cached:
 - `TxnStatus` caches commit_ts per transaction using a DashMap.
@@ -422,7 +427,8 @@ Transaction status checks are expensive and cached:
 - It reads primary lock and writes using `CloudReader` on snapshots.
 - For async commit, it inspects secondary locks to compute commit_ts.
 
-Committed-lock materialization is a separate step from status lookup:
+Committed-lock materialization for ordinary `txn_types::Lock` values is a
+separate step from status lookup:
 - Once restore proves a lock is committed, it must still validate
   `commit_ts > start_ts` and `commit_ts >= min_commit_ts`.
 - Restore mirrors online commit semantics for the final write record.
@@ -621,9 +627,24 @@ It is intentionally separated from the main backup flow.
 
 The archive process:
 - Iterates daily backups in order.
+- Looks ahead to the next real backup when a day has no backup meta; the
+  legacy `skip-no-meta-days` setting is ignored.
 - Computes **deleted files** between consecutive days.
 - Writes deleted files and WAL/rlog into compact packages.
 - Emits an index describing object addresses.
+
+Empty archive input is a no-op, not an archive failure:
+- Missing archive indexes from the requested start date only means the
+  archiver should locate the first incremental backup.
+- If no incremental backup exists from that date, the archive command
+  succeeds without writing packages.
+- `BackupEmptyForKeyspace(0)` during full-range archiving means there is no
+  cluster data to archive for that backup date. The archiver keeps scanning
+  later dates instead of ending the whole archive window.
+  Other keyspace-empty errors remain restore errors.
+- An archive candidate is considered to have cluster data only when its
+  collected file map is non-empty. Empty candidates are kept as scan state
+  but never write archive packages or indexes.
 
 Why archive deleted files only?
 - Unchanged files remain referenced by newer backups.

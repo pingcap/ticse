@@ -32,6 +32,16 @@ use crate::{
 
 pub const HANDLE_COL_ID: i32 = -1;
 pub(crate) const VERSION_COL_ID: i32 = -1024;
+pub(crate) const PROP_KEY_PACK_MVCC_STATS: &[u8] = b"pack_mvcc_stats_v1";
+pub(crate) const PACK_HAS_DELETE: u8 = 1 << 0;
+pub(crate) const PACK_HAS_MULTI_VERSION: u8 = 1 << 1;
+const PACK_MVCC_STATS_VERSION: u8 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColumnBufferKind {
+    Materialized,
+    Const { len: usize, is_null: bool },
+}
 
 pub const COLUMNAR_MAGIC: u32 = 0xc01e32ae;
 
@@ -149,6 +159,8 @@ pub(crate) struct TableMeta {
     pub(crate) handle_column: Arc<ColumnMeta>,
     pub(crate) version_column: Arc<ColumnMeta>,
     pub(crate) columns: HashMap<i32, Arc<ColumnMeta>>,
+    pub(crate) max_version: Option<u64>,
+    pub(crate) pack_mvcc_stats: Option<PackMvccStats>,
 }
 
 impl TableMeta {
@@ -189,8 +201,21 @@ impl TableMeta {
         size -= compressed_handle_idx_buf.len();
         handle_index_buf.parse(&uncompressed_buf);
         let handle_index = HandleIndex::new(handle_index_buf);
-        let _table_props_len = buf.get_u32_le() as usize;
-        let _properties = &buf[.._table_props_len];
+        let table_props_len = buf.get_u32_le() as usize;
+        let properties = &buf[..table_props_len];
+        let mut prop_remain = properties;
+        let mut max_version = None;
+        let mut pack_mvcc_stats = None;
+        while !prop_remain.is_empty() {
+            let (key, val, remain) = parse_prop_data(prop_remain);
+            if key == PROP_KEY_MAX_VERSION {
+                let mut val = val;
+                max_version = Some(val.get_u64_le());
+            } else if key == PROP_KEY_PACK_MVCC_STATS {
+                pack_mvcc_stats = PackMvccStats::parse(val, handle_column.pack_offsets.num_packs());
+            }
+            prop_remain = remain;
+        }
         Self {
             table_id,
             size: size as u64,
@@ -198,6 +223,8 @@ impl TableMeta {
             handle_column: Arc::new(handle_column),
             version_column: Arc::new(version_column),
             columns,
+            max_version,
+            pack_mvcc_stats,
         }
     }
 
@@ -205,6 +232,71 @@ impl TableMeta {
         self.handle_index
             .buf
             .get_not_null_value(self.handle_index.buf.length() - 1)
+    }
+
+    pub(crate) fn pack_row_range(&self, pack_idx: usize) -> (usize, usize) {
+        let (_, row_start) = self.handle_column.pack_offsets.get(pack_idx);
+        let (_, row_end) = self.handle_column.pack_offsets.get(pack_idx + 1);
+        (row_start as usize, row_end as usize)
+    }
+
+    pub(crate) fn is_pack_clean_for_read(&self, pack_idx: usize) -> bool {
+        self.pack_mvcc_stats
+            .as_ref()
+            .map(|stats| stats.is_clean(pack_idx))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn has_pack_mvcc_stats(&self) -> bool {
+        self.pack_mvcc_stats.is_some()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PackMvccStats {
+    flags: Vec<u8>,
+}
+
+impl PackMvccStats {
+    pub(crate) fn new(flags: Vec<u8>) -> Self {
+        Self { flags }
+    }
+
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(1 + 4 + self.flags.len());
+        buf.put_u8(PACK_MVCC_STATS_VERSION);
+        buf.put_u32_le(self.flags.len() as u32);
+        buf.extend_from_slice(&self.flags);
+        buf
+    }
+
+    pub(crate) fn parse(mut buf: &[u8], expected_num_packs: usize) -> Option<Self> {
+        if buf.len() < 5 {
+            return None;
+        }
+        let version = buf.get_u8();
+        if version != PACK_MVCC_STATS_VERSION {
+            return None;
+        }
+        let num_packs = buf.get_u32_le() as usize;
+        if num_packs != expected_num_packs || buf.len() != num_packs {
+            return None;
+        }
+        Some(Self {
+            flags: buf.to_vec(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flags(&self) -> &[u8] {
+        &self.flags
+    }
+
+    pub(crate) fn is_clean(&self, pack_idx: usize) -> bool {
+        self.flags
+            .get(pack_idx)
+            .map(|flag| flag & (PACK_HAS_DELETE | PACK_HAS_MULTI_VERSION) == 0)
+            .unwrap_or(false)
     }
 }
 
@@ -863,6 +955,18 @@ impl ColumnarFile {
         self.core.estimated_kv_size
     }
 
+    /// Sum of handle column rows across all tables in this columnar file.
+    pub fn estimated_rows(&self) -> usize {
+        self.core
+            .tables
+            .keys()
+            .map(|id| {
+                let table = self.get_table(*id);
+                table.handle_column.rows()
+            })
+            .sum()
+    }
+
     pub fn to_columnar_create(&self, lvl: usize) -> ColumnarCreate {
         let mut columnar_create = ColumnarCreate::new();
         columnar_create.set_id(self.id());
@@ -903,6 +1007,7 @@ pub struct ColumnBuffer {
     pub(crate) data_buf: Vec<u8>,
     pub(crate) offsets: Vec<u32>,
     pub(crate) nulls: Vec<u8>,
+    kind: ColumnBufferKind,
 }
 
 impl ColumnBuffer {
@@ -915,6 +1020,7 @@ impl ColumnBuffer {
             data_buf: vec![],
             offsets,
             nulls: vec![],
+            kind: ColumnBufferKind::Materialized,
         }
     }
 
@@ -931,16 +1037,182 @@ impl ColumnBuffer {
         Self::new(col_id, fixed_size, nullable)
     }
 
-    pub fn length(&self) -> usize {
-        if self.fixed_size > 0 {
-            self.data_buf.len() / self.fixed_size
+    fn const_state(&self) -> Option<(usize, bool)> {
+        match self.kind {
+            ColumnBufferKind::Materialized => None,
+            ColumnBufferKind::Const { len, is_null } => Some((len, is_null)),
+        }
+    }
+
+    fn set_const_value(&mut self, data: &[u8], is_null: bool, len: usize) {
+        debug_assert!(len > 0);
+        if self.fixed_size > 0 && !data.is_empty() {
+            debug_assert_eq!(data.len(), self.fixed_size);
+        }
+        self.data_buf.truncate(0);
+        if self.fixed_size > 0 || !is_null {
+            self.data_buf.extend_from_slice(data);
+        }
+        if self.fixed_size == 0 {
+            self.offsets.truncate(1);
+            self.offsets[0] = 0;
         } else {
-            self.offsets.len() - 1
+            self.offsets.truncate(0);
+        }
+        self.nulls.truncate(0);
+        self.kind = ColumnBufferKind::Const { len, is_null };
+    }
+
+    fn append_const_data_bytes(
+        target: &mut Vec<u8>,
+        fixed_size: usize,
+        data: &[u8],
+        is_null: bool,
+        rows: usize,
+    ) {
+        if rows == 0 {
+            return;
+        }
+        if fixed_size > 0 {
+            if !data.is_empty() {
+                debug_assert_eq!(data.len(), fixed_size);
+            }
+            if data.iter().all(|byte| *byte == 0) {
+                target.resize(target.len() + rows * fixed_size, 0);
+            } else {
+                target.reserve(rows * fixed_size);
+                for _ in 0..rows {
+                    target.extend_from_slice(data);
+                }
+            }
+        } else if !is_null && !data.is_empty() {
+            target.reserve(rows * data.len());
+            for _ in 0..rows {
+                target.extend_from_slice(data);
+            }
+        }
+    }
+
+    fn append_materialized_const_value(&mut self, data: &[u8], is_null: bool, rows: usize) {
+        debug_assert!(matches!(self.kind, ColumnBufferKind::Materialized));
+        Self::append_const_data_bytes(&mut self.data_buf, self.fixed_size, data, is_null, rows);
+        if self.fixed_size == 0 {
+            let step = if is_null { 0 } else { data.len() as u32 };
+            let mut offset = self.offsets.last().copied().unwrap_or(0);
+            self.offsets.reserve(rows);
+            for _ in 0..rows {
+                offset += step;
+                self.offsets.push(offset);
+            }
+        }
+        if self.nullable {
+            self.nulls
+                .resize(self.nulls.len() + rows, if is_null { 1 } else { 0 });
+        }
+    }
+
+    fn ensure_materialized(&mut self) {
+        let Some((len, is_null)) = self.const_state() else {
+            return;
+        };
+        let data = self.data_buf.clone();
+        self.kind = ColumnBufferKind::Materialized;
+        if self.fixed_size == 0 {
+            self.offsets.truncate(1);
+            self.offsets[0] = 0;
+        } else {
+            self.offsets.truncate(0);
+        }
+        self.data_buf.truncate(0);
+        self.nulls.truncate(0);
+        self.append_materialized_const_value(&data, is_null, len);
+    }
+
+    fn row_is_null(&self, idx: usize) -> bool {
+        match self.kind {
+            ColumnBufferKind::Materialized => self.nullable && self.nulls[idx] == 1,
+            ColumnBufferKind::Const { is_null, .. } => self.nullable && is_null,
+        }
+    }
+
+    pub(crate) fn append_nulls_to(
+        &self,
+        target: &mut Vec<u8>,
+        row_offset: usize,
+        row_end_offset: usize,
+    ) {
+        if row_offset >= row_end_offset {
+            return;
+        }
+        let len = row_end_offset - row_offset;
+        match self.kind {
+            ColumnBufferKind::Materialized => {
+                if self.nullable {
+                    target.extend_from_slice(&self.nulls[row_offset..row_end_offset]);
+                } else {
+                    target.resize(target.len() + len, 0);
+                }
+            }
+            ColumnBufferKind::Const { is_null, .. } => {
+                target.resize(
+                    target.len() + len,
+                    if self.nullable && is_null { 1 } else { 0 },
+                );
+            }
+        }
+    }
+
+    pub(crate) fn has_null_in_range(&self, row_offset: usize, row_end_offset: usize) -> bool {
+        if !self.nullable || row_offset >= row_end_offset {
+            return false;
+        }
+        match self.kind {
+            ColumnBufferKind::Materialized => self.nulls[row_offset..row_end_offset].contains(&1),
+            ColumnBufferKind::Const { is_null, .. } => is_null,
+        }
+    }
+
+    pub(crate) fn set_null(&mut self, idx: usize, is_null: bool) {
+        debug_assert!(!is_null || self.nullable);
+        self.ensure_materialized();
+        if self.nullable {
+            self.nulls[idx] = is_null as u8;
+        }
+    }
+
+    pub fn length(&self) -> usize {
+        match self.kind {
+            ColumnBufferKind::Materialized => self
+                .data_buf
+                .len()
+                .checked_div(self.fixed_size)
+                .unwrap_or_else(|| self.offsets.len() - 1),
+            ColumnBufferKind::Const { len, .. } => len,
         }
     }
 
     pub fn data_size(&self) -> usize {
-        self.data_buf.len()
+        match self.kind {
+            ColumnBufferKind::Materialized => self.data_buf.len(),
+            ColumnBufferKind::Const { len, is_null } => {
+                if self.fixed_size > 0 {
+                    self.fixed_size * len
+                } else if is_null {
+                    0
+                } else {
+                    self.data_buf.len() * len
+                }
+            }
+        }
+    }
+
+    pub fn total_byte_size(&self) -> u64 {
+        let offsets_size = if self.fixed_size == 0 {
+            (self.offsets.len() * std::mem::size_of::<u32>()) as u64
+        } else {
+            0
+        };
+        self.data_buf.len() as u64 + offsets_size + self.nulls.len() as u64
     }
 
     // Used by proxy.
@@ -952,32 +1224,52 @@ impl ColumnBuffer {
         if self.fixed_size > 0 {
             return self.length();
         }
-        let start = self.offsets[from_idx] as usize;
-        let end = self.offsets.last().cloned().unwrap() as usize;
-        if end - start > size_limit {
-            for (i, &offset) in self.offsets[from_idx + 1..].iter().enumerate() {
-                if offset as usize - start > size_limit {
-                    return from_idx + 1 + i;
+        match self.kind {
+            ColumnBufferKind::Materialized => {
+                let start = self.offsets[from_idx] as usize;
+                let end = self.offsets.last().cloned().unwrap() as usize;
+                if end - start > size_limit {
+                    for (i, &offset) in self.offsets[from_idx + 1..].iter().enumerate() {
+                        if offset as usize - start > size_limit {
+                            return from_idx + 1 + i;
+                        }
+                    }
                 }
+                self.length()
+            }
+            ColumnBufferKind::Const { len, is_null } => {
+                let value_len = if is_null { 0 } else { self.data_buf.len() };
+                let Some(rows_fit) = size_limit.checked_div(value_len) else {
+                    return len;
+                };
+                let rows_fit = std::cmp::max(1, rows_fit);
+                std::cmp::min(len, from_idx + rows_fit)
             }
         }
-        self.length()
     }
 
     pub(crate) fn reset(&mut self) {
+        self.kind = ColumnBufferKind::Materialized;
         if self.fixed_size == 0 {
             self.offsets.truncate(1);
+            self.offsets[0] = 0;
+        } else {
+            self.offsets.truncate(0);
         }
         self.data_buf.truncate(0);
         self.nulls.truncate(0);
     }
 
     pub(crate) fn push_null(&mut self) {
+        self.ensure_materialized();
         self.push_zero();
-        self.nulls.push(1);
+        if self.nullable {
+            self.nulls.push(1);
+        }
     }
 
     pub(crate) fn push_zero(&mut self) {
+        self.ensure_materialized();
         if self.fixed_size > 0 {
             self.data_buf
                 .resize(self.data_buf.len() + self.fixed_size, 0);
@@ -991,11 +1283,15 @@ impl ColumnBuffer {
     #[allow(dead_code)]
     pub(crate) fn push_version(&mut self, version: u64, is_delete: bool) {
         debug_assert_eq!(self.col_id, VERSION_COL_ID);
+        self.ensure_materialized();
         self.data_buf.put_u64_le(version);
-        self.nulls.push(is_delete as u8);
+        if self.nullable {
+            self.nulls.push(is_delete as u8);
+        }
     }
 
     pub(crate) fn push_value(&mut self, data: &[u8]) {
+        self.ensure_materialized();
         self.data_buf.extend_from_slice(data);
         if self.fixed_size == 0 {
             self.offsets.push(self.data_buf.len() as u32);
@@ -1007,34 +1303,61 @@ impl ColumnBuffer {
         }
     }
 
+    pub(crate) fn append_const_value(&mut self, data: &[u8], is_null: bool, rows: usize) {
+        if rows == 0 {
+            return;
+        }
+
+        debug_assert!(
+            !is_null || self.nullable,
+            "column {} is not nullable",
+            self.col_id
+        );
+        if self.fixed_size > 0 && !is_null {
+            debug_assert_eq!(data.len(), self.fixed_size);
+        }
+        if let Some((len, current_is_null)) = self.const_state() {
+            if current_is_null == is_null && self.data_buf.as_slice() == data {
+                self.kind = ColumnBufferKind::Const {
+                    len: len + rows,
+                    is_null,
+                };
+                return;
+            }
+            self.ensure_materialized();
+            self.append_materialized_const_value(data, is_null, rows);
+            return;
+        }
+        if self.length() == 0 {
+            self.set_const_value(data, is_null, rows);
+        } else {
+            self.append_materialized_const_value(data, is_null, rows);
+        }
+    }
+
     #[inline]
     pub fn get_not_null_value(&self, idx: usize) -> &[u8] {
-        debug_assert!(
-            !self.nullable || self.nulls[idx] == 0,
-            "id: {}, nulls: {:?}, idx {}",
-            self.col_id,
-            self.nulls,
-            idx
-        );
-        if self.fixed_size == 0 {
-            let start = self.offsets[idx] as usize;
-            let end = self.offsets[idx + 1] as usize;
-            &self.data_buf[start..end]
-        } else {
-            let start = idx * self.fixed_size;
-            let end = (idx + 1) * self.fixed_size;
-            &self.data_buf[start..end]
+        debug_assert!(!self.row_is_null(idx), "id: {}, idx {}", self.col_id, idx);
+        match self.kind {
+            ColumnBufferKind::Const { is_null: false, .. } => &self.data_buf,
+            ColumnBufferKind::Const { is_null: true, .. } => unreachable!(),
+            ColumnBufferKind::Materialized => {
+                if self.fixed_size == 0 {
+                    let start = self.offsets[idx] as usize;
+                    let end = self.offsets[idx + 1] as usize;
+                    &self.data_buf[start..end]
+                } else {
+                    let start = idx * self.fixed_size;
+                    let end = (idx + 1) * self.fixed_size;
+                    &self.data_buf[start..end]
+                }
+            }
         }
     }
 
     pub fn mut_not_null_value(&mut self, idx: usize) -> &mut [u8] {
-        debug_assert!(
-            !self.nullable || self.nulls[idx] == 0,
-            "id: {}, nulls: {:?}, idx {}",
-            self.col_id,
-            self.nulls,
-            idx
-        );
+        self.ensure_materialized();
+        debug_assert!(!self.row_is_null(idx), "id: {}, idx {}", self.col_id, idx);
         if self.fixed_size == 0 {
             let start = self.offsets[idx] as usize;
             let end = self.offsets[idx + 1] as usize;
@@ -1047,28 +1370,38 @@ impl ColumnBuffer {
     }
 
     pub fn get_value(&self, idx: usize) -> Option<&[u8]> {
-        if self.nullable && self.nulls[idx] == 1 {
+        if self.row_is_null(idx) {
             return None;
         }
         Some(self.get_not_null_value(idx))
     }
 
+    fn get_raw_fixed_value(&self, idx: usize) -> &[u8] {
+        debug_assert!(self.fixed_size > 0);
+        match self.kind {
+            ColumnBufferKind::Const { .. } => &self.data_buf,
+            ColumnBufferKind::Materialized => {
+                let start = idx * self.fixed_size;
+                let end = (idx + 1) * self.fixed_size;
+                &self.data_buf[start..end]
+            }
+        }
+    }
+
     #[inline]
     pub fn get_int_handle_value(&self, idx: usize) -> i64 {
         debug_assert!(self.fixed_size == 8);
-        let start = idx * self.fixed_size;
-        let end = (idx + 1) * self.fixed_size;
-        (&self.data_buf[start..end]).get_i64_le()
+        self.get_raw_fixed_value(idx).get_i64_le()
     }
 
     pub fn get_version(&self, idx: usize) -> u64 {
         debug_assert!(self.col_id == VERSION_COL_ID);
-        (&self.data_buf[idx * 8..]).get_u64_le()
+        self.get_raw_fixed_value(idx).get_u64_le()
     }
 
     pub fn is_null(&self, idx: usize) -> bool {
         debug_assert!(self.nullable);
-        self.nulls[idx] == 1
+        self.row_is_null(idx)
     }
 
     pub fn is_nullable(&self) -> bool {
@@ -1085,6 +1418,14 @@ impl ColumnBuffer {
         row_offset: usize,
         row_end_offset: usize,
     ) {
+        if row_offset >= row_end_offset {
+            return;
+        }
+        if let Some((_, is_null)) = other.const_state() {
+            self.append_const_value(&other.data_buf, is_null, row_end_offset - row_offset);
+            return;
+        }
+        self.ensure_materialized();
         if self.fixed_size > 0 {
             let other_data_offset = row_offset * self.fixed_size;
             let other_data_end_offset = row_end_offset * self.fixed_size;
@@ -1127,6 +1468,17 @@ impl ColumnBuffer {
 
     pub(crate) fn truncate(&mut self, length: usize) {
         debug_assert!(self.length() >= length);
+        if let Some((_, is_null)) = self.const_state() {
+            if length == 0 {
+                self.reset();
+            } else {
+                self.kind = ColumnBufferKind::Const {
+                    len: length,
+                    is_null,
+                };
+            }
+            return;
+        }
         if self.fixed_size > 0 {
             self.data_buf.truncate(length * self.fixed_size);
         } else {
@@ -1147,7 +1499,25 @@ impl ColumnBuffer {
     where
         F: FnMut(usize) -> bool,
     {
-        if self.length() == 0 {
+        let length = self.length();
+        if length == 0 {
+            return;
+        }
+        if let Some((_, is_null)) = self.const_state() {
+            let mut retained = 0;
+            for idx in 0..length {
+                if f(idx) {
+                    retained += 1;
+                }
+            }
+            if retained == 0 {
+                self.reset();
+            } else {
+                self.kind = ColumnBufferKind::Const {
+                    len: retained,
+                    is_null,
+                };
+            }
             return;
         }
 
@@ -1224,6 +1594,7 @@ impl ColumnBuffer {
     }
 
     pub(crate) fn parse<'a>(&mut self, mut uncompressed_pack: &'a [u8]) -> &'a [u8] {
+        self.kind = ColumnBufferKind::Materialized;
         let _pack_format = uncompressed_pack.get_u16();
         let _encoding_type = uncompressed_pack.get_u16();
         let length = uncompressed_pack.get_u32_le() as usize;
@@ -1258,11 +1629,34 @@ impl ColumnBuffer {
         buf.put_u16_le(PACK_FORMAT);
         buf.put_u16_le(ENCODING_TYPE_NONE);
         buf.put_u32_le(self.length() as u32);
-        if self.fixed_size == 0 {
-            buf.extend_from_slice(bytemuck::cast_slice(&self.offsets));
+        match self.kind {
+            ColumnBufferKind::Materialized => {
+                if self.fixed_size == 0 {
+                    buf.extend_from_slice(bytemuck::cast_slice(&self.offsets));
+                }
+                buf.extend_from_slice(&self.data_buf);
+                buf.extend_from_slice(&self.nulls);
+            }
+            ColumnBufferKind::Const { len, is_null } => {
+                if self.fixed_size == 0 {
+                    let mut offset = 0_u32;
+                    let step = if is_null {
+                        0
+                    } else {
+                        self.data_buf.len() as u32
+                    };
+                    buf.reserve((len + 1) * 4);
+                    for _ in 0..=len {
+                        buf.put_u32_le(offset);
+                        offset += step;
+                    }
+                }
+                Self::append_const_data_bytes(buf, self.fixed_size, &self.data_buf, is_null, len);
+                if self.nullable {
+                    buf.resize(buf.len() + len, if is_null { 1 } else { 0 });
+                }
+            }
         }
-        buf.extend_from_slice(&self.data_buf);
-        buf.extend_from_slice(&self.nulls);
     }
 
     fn write_var_u64<B: BufMut>(buf: &mut B, mut value: u64) {
@@ -1297,7 +1691,7 @@ impl ColumnBuffer {
             | FieldTypeTp::TinyBlob
             | FieldTypeTp::MediumBlob
             | FieldTypeTp::LongBlob
-            | FieldTypeTp::Json => self.offsets.last().copied().unwrap() as usize + self.length() * 4 /* varint */,
+            | FieldTypeTp::Json => self.data_size() + self.length() * 4,
             FieldTypeTp::Tiny => self.length(),
             FieldTypeTp::Short => self.length() * 2,
             FieldTypeTp::Int24 | FieldTypeTp::Long => self.length() * 4,
@@ -1324,6 +1718,74 @@ impl ColumnBuffer {
         }
     }
 
+    fn append_fixed_width_serialized<const SRC_WIDTH: usize, const DST_WIDTH: usize, F>(
+        &self,
+        buf: &mut Vec<u8>,
+        mut encode: F,
+    ) where
+        F: FnMut([u8; SRC_WIDTH]) -> [u8; DST_WIDTH],
+    {
+        debug_assert!(
+            self.fixed_size == SRC_WIDTH || self.fixed_size == 0,
+            "unexpected fixed_size {} for src width {}",
+            self.fixed_size,
+            SRC_WIDTH
+        );
+        if let Some((len, is_null)) = self.const_state() {
+            let start = buf.len();
+            buf.resize(start + len * DST_WIDTH, 0);
+            if is_null {
+                return;
+            }
+            let src: [u8; SRC_WIDTH] = self.data_buf.as_slice().try_into().unwrap();
+            let encoded = encode(src);
+            for dst in buf[start..].chunks_exact_mut(DST_WIDTH) {
+                dst.copy_from_slice(&encoded);
+            }
+            return;
+        }
+        let start = buf.len();
+        buf.resize(start + self.length() * DST_WIDTH, 0);
+        let out = &mut buf[start..];
+        if self.nullable {
+            if self.fixed_size == SRC_WIDTH {
+                for ((src, dst), is_null) in self
+                    .data_buf
+                    .chunks_exact(SRC_WIDTH)
+                    .zip(out.chunks_exact_mut(DST_WIDTH))
+                    .zip(self.nulls.iter())
+                {
+                    if *is_null == 1 {
+                        continue;
+                    }
+                    let src: [u8; SRC_WIDTH] = src.try_into().unwrap();
+                    dst.copy_from_slice(&encode(src));
+                }
+            } else {
+                let mut data_offset = 0;
+                for (idx, dst) in out.chunks_exact_mut(DST_WIDTH).enumerate() {
+                    if self.nulls[idx] == 1 {
+                        continue;
+                    }
+                    let src: [u8; SRC_WIDTH] = self.data_buf[data_offset..data_offset + SRC_WIDTH]
+                        .try_into()
+                        .unwrap();
+                    dst.copy_from_slice(&encode(src));
+                    data_offset += SRC_WIDTH;
+                }
+                debug_assert_eq!(data_offset, self.data_buf.len());
+            }
+        } else {
+            for (src, dst) in self
+                .data_buf
+                .chunks_exact(SRC_WIDTH)
+                .zip(out.chunks_exact_mut(DST_WIDTH))
+            {
+                let src: [u8; SRC_WIDTH] = src.try_into().unwrap();
+                dst.copy_from_slice(&encode(src));
+            }
+        }
+    }
     // Used by proxy.
     pub fn serialize_for_tiflash(
         &self,
@@ -1337,28 +1799,16 @@ impl ColumnBuffer {
         let target_size = self.compute_size_for_tiflash(tp, column_len);
         buf.reserve(target_size);
         if self.is_nullable() {
-            buf.extend_from_slice(&self.nulls);
+            self.append_nulls_to(buf, 0, self.length());
         }
         match tp {
-            FieldTypeTp::NewDecimal => {
-                let null_bytes: &'static [u8] = match column_len {
-                    0..=9 => &[0; 4],
-                    10..=18 => &[0; 8],
-                    19..=38 => &[0; 16],
-                    39..=65 => &[0; 32],
-                    _ => panic!("unsupported precision: {}", column_len),
-                };
-                for idx in 0..self.length() {
-                    match self.get_value(idx) {
-                        Some(v) => {
-                            buf.extend_from_slice(v);
-                        }
-                        None => {
-                            buf.extend_from_slice(null_bytes);
-                        }
-                    }
-                }
-            }
+            FieldTypeTp::NewDecimal => match column_len {
+                0..=9 => self.append_fixed_width_serialized::<4, 4, _>(buf, |src| src),
+                10..=18 => self.append_fixed_width_serialized::<8, 8, _>(buf, |src| src),
+                19..=38 => self.append_fixed_width_serialized::<16, 16, _>(buf, |src| src),
+                39..=65 => self.append_fixed_width_serialized::<32, 32, _>(buf, |src| src),
+                _ => panic!("unsupported precision: {}", column_len),
+            },
             FieldTypeTp::String
             | FieldTypeTp::VarChar
             | FieldTypeTp::VarString
@@ -1382,57 +1832,36 @@ impl ColumnBuffer {
                 }
             }
             FieldTypeTp::Tiny => {
-                for idx in 0..self.length() {
-                    match self.get_value(idx) {
-                        Some(v) => {
-                            if is_unsigned {
-                                let i_val = u64::from_le_bytes(v.try_into().unwrap()) as u8;
-                                buf.extend_from_slice(&i_val.to_le_bytes());
-                            } else {
-                                let i_val = i64::from_le_bytes(v.try_into().unwrap()) as i8;
-                                buf.extend_from_slice(&i_val.to_le_bytes());
-                            }
-                        }
-                        None => {
-                            buf.push(0);
-                        }
-                    }
+                if is_unsigned {
+                    self.append_fixed_width_serialized::<8, 1, _>(buf, |src| {
+                        (u64::from_le_bytes(src) as u8).to_le_bytes()
+                    });
+                } else {
+                    self.append_fixed_width_serialized::<8, 1, _>(buf, |src| {
+                        (i64::from_le_bytes(src) as i8).to_le_bytes()
+                    });
                 }
             }
             FieldTypeTp::Short => {
-                for idx in 0..self.length() {
-                    match self.get_value(idx) {
-                        Some(v) => {
-                            if is_unsigned {
-                                let i_val = u64::from_le_bytes(v.try_into().unwrap()) as u16;
-                                buf.extend_from_slice(&i_val.to_le_bytes());
-                            } else {
-                                let i_val = i64::from_le_bytes(v.try_into().unwrap()) as i16;
-                                buf.extend_from_slice(&i_val.to_le_bytes());
-                            }
-                        }
-                        None => {
-                            buf.extend_from_slice(&[0; 2]);
-                        }
-                    }
+                if is_unsigned {
+                    self.append_fixed_width_serialized::<8, 2, _>(buf, |src| {
+                        (u64::from_le_bytes(src) as u16).to_le_bytes()
+                    });
+                } else {
+                    self.append_fixed_width_serialized::<8, 2, _>(buf, |src| {
+                        (i64::from_le_bytes(src) as i16).to_le_bytes()
+                    });
                 }
             }
             FieldTypeTp::Int24 | FieldTypeTp::Long => {
-                for idx in 0..self.length() {
-                    match self.get_value(idx) {
-                        Some(v) => {
-                            if is_unsigned {
-                                let i_val = u64::from_le_bytes(v.try_into().unwrap()) as u32;
-                                buf.extend_from_slice(&i_val.to_le_bytes());
-                            } else {
-                                let i_val = i64::from_le_bytes(v.try_into().unwrap()) as i32;
-                                buf.extend_from_slice(&i_val.to_le_bytes());
-                            }
-                        }
-                        None => {
-                            buf.extend_from_slice(&[0; 4]);
-                        }
-                    }
+                if is_unsigned {
+                    self.append_fixed_width_serialized::<8, 4, _>(buf, |src| {
+                        (u64::from_le_bytes(src) as u32).to_le_bytes()
+                    });
+                } else {
+                    self.append_fixed_width_serialized::<8, 4, _>(buf, |src| {
+                        (i64::from_le_bytes(src) as i32).to_le_bytes()
+                    });
                 }
             }
             FieldTypeTp::LongLong
@@ -1443,53 +1872,37 @@ impl ColumnBuffer {
             | FieldTypeTp::NewDate
             | FieldTypeTp::Bit
             | FieldTypeTp::Set
-            | FieldTypeTp::Duration => {
-                buf.extend_from_slice(&self.data_buf);
-            }
+            | FieldTypeTp::Duration => match self.kind {
+                ColumnBufferKind::Materialized => buf.extend_from_slice(&self.data_buf),
+                ColumnBufferKind::Const { len, is_null } => Self::append_const_data_bytes(
+                    buf,
+                    self.fixed_size,
+                    &self.data_buf,
+                    is_null,
+                    len,
+                ),
+            },
             FieldTypeTp::Enum => {
-                for idx in 0..self.length() {
-                    match self.get_value(idx) {
-                        Some(v) => {
-                            let i_val = u64::from_le_bytes(v.try_into().unwrap());
-                            // In TiFlash, enum16 is used to store enum values, so we need to
-                            // convert the value to u16. In TiDB, enum legally can be to u16::MAX.
-                            let enum_val: u16 = i_val.try_into().unwrap_or_else(|_| {
-                                panic!("enum value {} out of range for tiflash enum16", i_val)
-                            });
-                            buf.extend_from_slice(&enum_val.to_le_bytes());
-                        }
-                        None => {
-                            buf.extend_from_slice(&[0; 2]);
-                        }
-                    }
-                }
+                self.append_fixed_width_serialized::<8, 2, _>(buf, |src| {
+                    let i_val = u64::from_le_bytes(src);
+                    // In TiFlash, enum16 is used to store enum values, so we need to
+                    // convert the value to u16. In TiDB, enum legally can be to u16::MAX.
+                    let enum_val: u16 = i_val.try_into().unwrap_or_else(|_| {
+                        panic!("enum value {} out of range for tiflash enum16", i_val)
+                    });
+                    enum_val.to_le_bytes()
+                });
             }
 
             FieldTypeTp::Float => {
-                for idx in 0..self.length() {
-                    match self.get_value(idx) {
-                        Some(v) => {
-                            let f_val = f64::from_le_bytes(v.try_into().unwrap()) as f32;
-                            buf.extend_from_slice(&f_val.to_le_bytes());
-                        }
-                        None => {
-                            buf.extend_from_slice(&[0; 4]);
-                        }
-                    }
-                }
+                self.append_fixed_width_serialized::<8, 4, _>(buf, |src| {
+                    (f64::from_le_bytes(src) as f32).to_le_bytes()
+                });
             }
             FieldTypeTp::Year => {
-                for idx in 0..self.length() {
-                    match self.get_value(idx) {
-                        Some(v) => {
-                            let i_val = i64::from_le_bytes(v.try_into().unwrap()) as u16;
-                            buf.extend_from_slice(&i_val.to_le_bytes());
-                        }
-                        None => {
-                            buf.extend_from_slice(&[0; 2]);
-                        }
-                    }
-                }
+                self.append_fixed_width_serialized::<8, 2, _>(buf, |src| {
+                    (i64::from_le_bytes(src) as u16).to_le_bytes()
+                });
             }
             FieldTypeTp::Null => {
                 buf.resize(buf.len() + self.length(), 0);
@@ -1606,6 +2019,14 @@ impl Block {
         self.handles.length()
     }
 
+    pub fn total_byte_size(&self) -> u64 {
+        let mut size = self.handles.total_byte_size() + self.versions.total_byte_size();
+        for col in &self.columns {
+            size = size.saturating_add(col.total_byte_size());
+        }
+        size
+    }
+
     pub fn get_handle_buf(&self) -> &ColumnBuffer {
         &self.handles
     }
@@ -1634,9 +2055,14 @@ impl Block {
             lhs.col_id == rhs.col_id
                 && lhs.nullable == rhs.nullable
                 && lhs.fixed_size == rhs.fixed_size
-                && lhs.data_buf == rhs.data_buf
-                && lhs.offsets == rhs.offsets
-                && lhs.nulls == rhs.nulls
+                && lhs.length() == rhs.length()
+                && (0..lhs.length()).all(|idx| {
+                    lhs.is_nullable() == rhs.is_nullable()
+                        && lhs.get_value(idx) == rhs.get_value(idx)
+                        && (!lhs.is_nullable() || lhs.is_null(idx) == rhs.is_null(idx))
+                        && (lhs.col_id != VERSION_COL_ID
+                            || lhs.get_version(idx) == rhs.get_version(idx))
+                })
         }
 
         col_eq(&self.handles, &other.handles)
@@ -1660,9 +2086,13 @@ impl Block {
             lhs.col_id == rhs.col_id
                 && lhs.nullable == rhs.nullable
                 && lhs.fixed_size == rhs.fixed_size
-                && lhs.data_buf == rhs.data_buf
-                && lhs.offsets == rhs.offsets
-                && lhs.nulls == rhs.nulls
+                && lhs.length() == rhs.length()
+                && (0..lhs.length()).all(|idx| {
+                    lhs.get_value(idx) == rhs.get_value(idx)
+                        && (!lhs.is_nullable() || lhs.is_null(idx) == rhs.is_null(idx))
+                        && (lhs.col_id != VERSION_COL_ID
+                            || lhs.get_version(idx) == rhs.get_version(idx))
+                })
         }
 
         if self.length() != other.length() {
@@ -2171,7 +2601,100 @@ pub mod test_retain {
 mod test_serialize_for_tiflash {
     use tidb_query_datatype::FieldTypeTp;
 
-    use super::ColumnBuffer;
+    use super::{ColumnBuffer, ColumnBufferKind, HANDLE_COL_ID, VERSION_COL_ID};
+
+    #[test]
+    fn test_append_const_value_for_int_handle_zero() {
+        let mut col = ColumnBuffer::new(HANDLE_COL_ID, 8, false);
+        col.append_const_value(&0_i64.to_le_bytes(), false, 4);
+
+        assert_eq!(col.length(), 4);
+        assert_eq!(col.data_buf.len(), 8);
+        assert!(matches!(
+            col.kind,
+            ColumnBufferKind::Const {
+                len: 4,
+                is_null: false
+            }
+        ));
+        for i in 0..4 {
+            assert_eq!(col.get_int_handle_value(i), 0);
+        }
+    }
+
+    #[test]
+    fn test_append_const_value_for_common_handle_empty() {
+        let mut col = ColumnBuffer::new(HANDLE_COL_ID, 0, false);
+        col.append_const_value(&[], false, 3);
+
+        assert_eq!(col.length(), 3);
+        assert!(col.data_buf.is_empty());
+        assert_eq!(col.offsets, vec![0]);
+        assert!(matches!(
+            col.kind,
+            ColumnBufferKind::Const {
+                len: 3,
+                is_null: false
+            }
+        ));
+        for i in 0..3 {
+            assert_eq!(col.get_not_null_value(i), b"");
+        }
+    }
+
+    #[test]
+    fn test_append_const_value_for_version_column() {
+        let mut col = ColumnBuffer::new(VERSION_COL_ID, 8, true);
+        col.append_const_value(&0_u64.to_le_bytes(), false, 2);
+
+        assert_eq!(col.length(), 2);
+        assert_eq!(col.data_buf.len(), 8);
+        assert!(col.nulls.is_empty());
+        assert!(matches!(
+            col.kind,
+            ColumnBufferKind::Const {
+                len: 2,
+                is_null: false
+            }
+        ));
+        for i in 0..2 {
+            assert_eq!(col.get_version(i), 0);
+            assert!(!col.is_null(i));
+        }
+    }
+
+    #[test]
+    fn test_append_const_value_with_different_value_materializes() {
+        let mut col = ColumnBuffer::new(HANDLE_COL_ID, 8, false);
+        col.append_const_value(&1_i64.to_le_bytes(), false, 2);
+        col.append_const_value(&2_i64.to_le_bytes(), false, 1);
+
+        assert!(matches!(col.kind, ColumnBufferKind::Materialized));
+        assert_eq!(col.length(), 3);
+        assert_eq!(col.data_buf.len(), 24);
+        assert_eq!(col.get_int_handle_value(0), 1);
+        assert_eq!(col.get_int_handle_value(1), 1);
+        assert_eq!(col.get_int_handle_value(2), 2);
+    }
+
+    #[test]
+    fn test_append_const_value_with_same_value_stays_const() {
+        let mut col = ColumnBuffer::new(HANDLE_COL_ID, 8, false);
+        col.append_const_value(&7_i64.to_le_bytes(), false, 2);
+        col.append_const_value(&7_i64.to_le_bytes(), false, 3);
+
+        assert!(matches!(
+            col.kind,
+            ColumnBufferKind::Const {
+                len: 5,
+                is_null: false
+            }
+        ));
+        assert_eq!(col.data_buf.len(), 8);
+        for i in 0..5 {
+            assert_eq!(col.get_int_handle_value(i), 7);
+        }
+    }
 
     #[test]
     fn test_serialize_for_tiflash_enum_uses_enum16_layout() {
@@ -2188,5 +2711,46 @@ mod test_serialize_for_tiflash {
         expected.extend_from_slice(&0_i16.to_le_bytes());
         expected.extend_from_slice(&7_i16.to_le_bytes());
         assert_eq!(buf, expected);
+    }
+
+    #[test]
+    fn test_serialize_for_tiflash_tiny_preserves_null_map() {
+        let mut col = ColumnBuffer::new(1, 8, true);
+        col.push_value(&1_i64.to_le_bytes());
+        col.push_null();
+        col.push_value(&(-2_i64).to_le_bytes());
+
+        let mut buf = Vec::new();
+        col.serialize_for_tiflash(&mut buf, FieldTypeTp::Tiny as i32, false, 0);
+
+        assert_eq!(buf, vec![0, 1, 0, 1, 0, 254]);
+    }
+
+    #[test]
+    fn test_serialize_for_tiflash_decimal_preserves_null_map() {
+        let mut col = ColumnBuffer::new(1, 0, true);
+        col.push_value(&[1; 16]);
+        col.push_null();
+        col.push_value(&[2; 16]);
+
+        let mut buf = Vec::new();
+        col.serialize_for_tiflash(&mut buf, FieldTypeTp::NewDecimal as i32, false, 20);
+
+        let mut expected = vec![0, 1, 0];
+        expected.extend_from_slice(&[1; 16]);
+        expected.extend_from_slice(&[0; 16]);
+        expected.extend_from_slice(&[2; 16]);
+        assert_eq!(buf, expected);
+    }
+
+    #[test]
+    fn test_serialize_for_tiflash_const_tiny() {
+        let mut col = ColumnBuffer::new(1, 8, true);
+        col.append_const_value(&5_i64.to_le_bytes(), false, 3);
+
+        let mut buf = Vec::new();
+        col.serialize_for_tiflash(&mut buf, FieldTypeTp::Tiny as i32, false, 0);
+
+        assert_eq!(buf, vec![0, 0, 0, 5, 5, 5]);
     }
 }

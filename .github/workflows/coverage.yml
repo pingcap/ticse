@@ -17,6 +17,7 @@ jobs:
     env:
       COVERAGE_BUCKET: ${{ vars.MINIO_COVERAGE_BUCKET }}
       COVERAGE_OBJECT_PREFIX: cse
+      LINDERA_CACHE: /opt/lindera-cache
       RUSTFLAGS: "-Dwarnings -Clink-arg=-fuse-ld=lld"
       FAIL_POINT: "1"
       ROCKSDB_SYS_SSE: "1"

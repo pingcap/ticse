@@ -503,9 +503,17 @@ UNIT_TEST_PACKAGES := \
 	merged_engine replication_worker
 UNIT_TEST_PACKAGES_STR := $(foreach p,$(UNIT_TEST_PACKAGES),-p $(p))
 
+# UNIT_TEST_PACKAGES crates that declare a `failpoints` feature. Read the package
+# name from Cargo.toml because it isn't required to match the crate directory.
+FAILPOINT_CRATES := $(shell for f in $$(grep -rlE '^failpoints[[:space:]]*=' --include=Cargo.toml components cmd); do \
+	sed -n 's/^name[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$$f" | head -n 1; \
+	done)
+UNIT_TEST_FAILPOINT_FEATURES := $(foreach c,$(filter $(FAILPOINT_CRATES),$(UNIT_TEST_PACKAGES)),$(c)/failpoints)
+
 test-cloud-engine: pre-test
 	cargo nextest run -P ci \
 		$(UNIT_TEST_PACKAGES_STR) \
+		--features "$(UNIT_TEST_FAILPOINT_FEATURES)" \
 		--tests
 
 test-cloud-engine-integration: pre-test
@@ -527,6 +535,7 @@ test-with-coverage: pre-test collect-unit-coverage-data collect-integration-cove
 collect-unit-coverage-data:
 	cargo llvm-cov nextest -P coverage \
 		$(UNIT_TEST_PACKAGES_STR) \
+		--features "$(UNIT_TEST_FAILPOINT_FEATURES)" \
 		--tests \
 		--no-report
 

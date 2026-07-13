@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use chrono::Utc;
 use dashmap::DashMap;
 use futures::executor::block_on;
 use grpcio::EnvBuilder;
@@ -22,12 +23,21 @@ use pd_client::{
 };
 use security::{RestfulClient, SecurityConfig, SecurityManager};
 use serde_derive::{Deserialize, Serialize};
+use sqlx::ConnectOptions;
 use tempfile::TempDir;
-use tikv_util::{box_err, config::ReadableDuration, info, time::Instant, warn};
+use tikv_util::{
+    box_err,
+    config::ReadableDuration,
+    info,
+    sys::process::{ChildSupervisorHandle, ProcessSpawnSpec, StopReason, spawn_supervisor},
+    time::Instant,
+    warn,
+};
 
 use crate::{
     tiflash::{TiFlashRole, TiFlashServers},
     try_wait, try_wait_result_async,
+    util::unused_local_port,
 };
 
 // Set small update_interval to speed up recover new tso from legacy tso.
@@ -107,7 +117,7 @@ impl PdServers {
         let config_file = self.data_path.join(format!("pd-{idx}.toml"));
         let config = PdConfig {
             keyspace: PdKeyspaceConfig {
-                pre_alloc: (1..=self.pre_alloc_keyspaces)
+                pre_alloc: (0..=self.pre_alloc_keyspaces)
                     .map(|i| keyspace_name_by_idx(i))
                     .collect(),
                 enable_global_safe_point_v2: true,
@@ -419,11 +429,9 @@ impl TidbServers {
         };
         let mut config = TidbConfig {
             keyspace_name: keyspace_name_by_idx(idx),
-            enable_safe_point_v2: true,
             force_enable_fulltext_index: true,
             cse: CseConfig {
                 columnar_store_type,
-                enable_region_client: false,
             },
             ..Default::default()
         };
@@ -650,6 +658,13 @@ impl TidbClusterCore {
     ) {
         let start_time = Instant::now_coarse();
         let pd_endpoints = self.pd.endpoints();
+        if self.tidb.next_gen {
+            // Next-gen TiDB requires a SYSTEM-keyspace instance to bootstrap
+            // shared metadata before per-keyspace workloads start.
+            self.tidb
+                .start(0, &pd_endpoints, log_level, options.clone());
+            self.tidb.must_healthy(0, timeout).await;
+        }
         // Start from 1 as keyspace 0 is reserved.
         for idx in 1..=count {
             self.tidb
@@ -742,6 +757,140 @@ impl ConnParams {
     }
 }
 
+/// Local unistore TiDB process used by tests that need a standalone MySQL sink.
+pub struct LocalTidb {
+    port: u16,
+    status_port: u16,
+    handle: ChildSupervisorHandle,
+}
+
+impl LocalTidb {
+    /// Starts a local TiDB from the specified binary path.
+    pub fn start(
+        bin_path: PathBuf,
+        data_dir: PathBuf,
+        artifact_dir: PathBuf,
+        log_level: String,
+    ) -> Self {
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&artifact_dir).unwrap();
+        let port = unused_local_port();
+        let status_port = unused_local_port();
+        let bin_path = bin_path.to_string_lossy().into_owned();
+        let config_file = artifact_dir.join("local-tidb.toml");
+        fs::write(
+            &config_file,
+            toml::to_string(&LocalTidbConfig::default()).unwrap(),
+        )
+        .unwrap();
+        let log_file = artifact_dir.join("local-tidb.log");
+        let slow_log_file = artifact_dir.join("local-tidb-slow.log");
+        let spec = ProcessSpawnSpec::new(
+            "local tidb",
+            "local-tidb",
+            "local-tidb-proc",
+            bin_path,
+            vec![
+                "--store=unistore".to_string(),
+                format!("--path={}", data_dir.join("data").display()),
+                format!("-P={port}"),
+                format!("--status={status_port}"),
+                format!("--log-file={}", log_file.display()),
+                format!("--log-slow-query={}", slow_log_file.display()),
+                format!("-L={log_level}"),
+                format!("--config={}", config_file.display()),
+            ],
+            log_file,
+        );
+        let handle =
+            spawn_supervisor(spec).unwrap_or_else(|e| panic!("start local TiDB failed: {}", e));
+        Self {
+            port,
+            status_port,
+            handle,
+        }
+    }
+
+    /// Returns MySQL connection parameters for the local TiDB.
+    pub fn conn_params(&self) -> ConnParams {
+        ConnParams {
+            host: "127.0.0.1".into(),
+            port: self.port,
+            user: "root".into(),
+            password: "".into(),
+        }
+    }
+
+    /// Waits until the local TiDB health endpoint reports healthy.
+    pub async fn wait_healthy(&self, timeout: Duration) {
+        let client = hyper::Client::new();
+        let url = format!("http://127.0.0.1:{}/health", self.status_port);
+        try_wait_result_async(
+            || {
+                let client = client.clone();
+                let url = url.clone();
+                Box::pin(async move {
+                    let req = hyper::Request::get(&url)
+                        .body(hyper::Body::empty())
+                        .unwrap();
+                    let resp = client.request(req).await.map_err(|e| e.to_string())?;
+                    if resp.status().is_success() {
+                        Ok(())
+                    } else {
+                        Err(format!("local TiDB unhealthy: {}", resp.status()))
+                    }
+                })
+            },
+            timeout.as_secs() as usize,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("wait local TiDB healthy failed: {}", e));
+    }
+
+    /// Initializes the GC safe point so TiCDC can create downstream metadata.
+    pub async fn init_gc_safe_point(&self) {
+        let opts = sqlx::mysql::MySqlConnectOptions::new()
+            .host("127.0.0.1")
+            .port(self.port)
+            .username("root")
+            .database("test")
+            .log_statements(log::LevelFilter::Info);
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(4)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        let sql = format!(
+            "REPLACE INTO mysql.tidb values ('tikv_gc_safe_point', '{} +0000', '')",
+            Utc::now().format("%Y%m%d-%H:%M:%S")
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    /// Stops the local TiDB process.
+    pub fn stop(self) {
+        self.handle
+            .stop_and_join(StopReason::Destroy)
+            .unwrap_or_else(|e| panic!("stop local TiDB failed: {}", e));
+    }
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct LocalTidbConfig {
+    split_table: bool,
+    security: LocalTidbSecurityConfig,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct LocalTidbSecurityConfig {
+    enable_sem: bool,
+}
+
 #[derive(Default, Serialize)]
 #[serde(rename_all = "kebab-case")]
 struct PdConfig {
@@ -804,8 +953,7 @@ struct TsoSvcStatus {
 #[serde(rename_all = "kebab-case")]
 struct TidbConfig {
     keyspace_name: String,
-    split_table: bool,          // Set to false.
-    enable_safe_point_v2: bool, // Deprecated since v7.5
+    split_table: bool, // Set to false.
     disaggregated_tiflash: bool,
     force_enable_fulltext_index: bool,
     use_autoscaler: bool,
@@ -825,7 +973,6 @@ struct TidbConfigSecurity {
 #[serde(rename_all = "kebab-case")]
 struct CseConfig {
     columnar_store_type: String,
-    enable_region_client: bool,
 }
 
 #[derive(Serialize)]
@@ -917,11 +1064,14 @@ impl TidbControl {
     async fn query_status(&self) -> Result<()> {
         let resp = self.client.get::<TidbStatus>(TIDB_STATUS_PATH).await;
         match resp {
-            Ok(status) if status.status.init_stats_percentage >= 90.0 => {
+            // TODO: If TiDB starts with lite-init-stats (default), the init_stats_percentage keeps
+            // 0.0 unchanged. Just sleep for a few seconds for simplicity.
+            // https://github.com/pingcap/tidb/blob/d6e91f7689a753ef0a82453418f76fe843ce0293/pkg/statistics/handle/initstats/load_stats_page.go#L29
+            Ok(status) => {
                 info!("tidb-ctl: status: {:?}", status);
+                tokio::time::sleep(Duration::from_secs(5)).await;
                 Ok(())
             }
-            Ok(status) => Err(box_err!("tidb-ctl: not ready: {:?}", status)),
             Err(e) => Err(box_err!("tidb-ctl: check status failed: {:?}", e)),
         }
     }
@@ -931,14 +1081,25 @@ impl TidbControl {
 /// So we need the conversion between keyspace id & name, to locate TiDB in
 /// TidbCluster.
 const KEYSPACE_NAME_PREFIX: &str = "ks";
+const SYSTEM_KEYSPACE_NAME: &str = "SYSTEM";
 
 fn keyspace_name_by_idx(idx: u16) -> String {
-    format!("{KEYSPACE_NAME_PREFIX}{idx}")
+    if idx == 0 {
+        SYSTEM_KEYSPACE_NAME.to_string()
+    } else {
+        format!("{KEYSPACE_NAME_PREFIX}{idx}")
+    }
 }
 
 fn get_idx_from_keyspace_name(name: &str) -> u16 {
-    assert_eq!(&name[..KEYSPACE_NAME_PREFIX.len()], KEYSPACE_NAME_PREFIX);
-    name[KEYSPACE_NAME_PREFIX.len()..].parse().unwrap()
+    if name == SYSTEM_KEYSPACE_NAME {
+        0
+    } else {
+        name.strip_prefix(KEYSPACE_NAME_PREFIX)
+            .unwrap_or_else(|| panic!("invalid keyspace name: {}", name))
+            .parse()
+            .unwrap()
+    }
 }
 
 /// Check binaries by running with "-V".
@@ -970,4 +1131,17 @@ pub(crate) fn send_signal_to_child(child: &Child, signal: Signal) -> nix::Result
 
     let pid = Pid::from_raw(child.id() as pid_t);
     kill(pid, signal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SYSTEM_KEYSPACE_NAME, get_idx_from_keyspace_name, keyspace_name_by_idx};
+
+    #[test]
+    fn test_keyspace_name_mapping() {
+        assert_eq!(keyspace_name_by_idx(0), SYSTEM_KEYSPACE_NAME);
+        assert_eq!(keyspace_name_by_idx(1), "ks1");
+        assert_eq!(get_idx_from_keyspace_name(SYSTEM_KEYSPACE_NAME), 0);
+        assert_eq!(get_idx_from_keyspace_name("ks42"), 42);
+    }
 }

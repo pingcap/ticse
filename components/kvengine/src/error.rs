@@ -54,6 +54,8 @@ pub enum Error {
     CompactionNotRetryable(String),
     #[error("remote read error {0}")]
     RemoteRead(String),
+    #[error("encryption key unavailable {0}")]
+    EncryptionKeyUnavailable(String),
     #[error("memory limit exceeded for {0} bytes")]
     MemoryLimitExceeded(u64 /* exceeded size */),
     #[error("Other error {0}")]
@@ -68,12 +70,26 @@ impl From<table::Error> for Error {
 
 impl From<dfs::Error> for Error {
     fn from(e: dfs::Error) -> Self {
-        Error::DfsError(e)
+        // Preserve memory-pressure semantics: the cop-worker DAG path surfaces
+        // `MemoryLimitExceeded` as HTTP 503 (TiKV retries), while a generic
+        // `DfsError` becomes a 500 that TiKV does not reliably retry.
+        match e {
+            dfs::Error::MemoryQuotaWaitTimeout { requested_size, .. } => {
+                Error::MemoryLimitExceeded(requested_size)
+            }
+            other => Error::DfsError(other),
+        }
     }
 }
 
 impl From<hyper::Error> for Error {
     fn from(e: hyper::Error) -> Self {
+        Error::RemoteCompaction(e.to_string())
+    }
+}
+
+impl From<security::HttpClientError> for Error {
+    fn from(e: security::HttpClientError) -> Self {
         Error::RemoteCompaction(e.to_string())
     }
 }
