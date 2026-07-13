@@ -7295,7 +7295,7 @@ def CloudWorkerService() -> RowPanel:
         [
             graph_panel(
                 title="Remote Copr Request Operations",
-                description="The QPS of received remote coprocessor requests by workload type",
+                description="The QPS of received remote coprocessor requests by top-level request type",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
                     target(

@@ -322,35 +322,12 @@ fn db9_req_tag_from_scan_kind(scan_kind: kvproto::db9_coprocessor::Db9ScanKind) 
     }
 }
 
-/// Returns the fixed, low-cardinality workload type of a remote coprocessor
-/// request. Invalid or unsupported payloads are classified as `unknown`.
+/// Returns the fixed, low-cardinality top-level type of a remote coprocessor
+/// request without decoding its nested payload.
 pub fn remote_cop_request_type(req: &coppb::Request) -> &'static str {
     match req.get_tp() {
-        REQ_TYPE_DAG => {
-            let mut dag = DagRequest::default();
-            if dag.merge_from_bytes(req.get_data()).is_err() {
-                return "unknown";
-            }
-            match dag.get_executors().first().map(|exec| exec.get_tp()) {
-                Some(ExecType::TypeTableScan) => "table_scan",
-                Some(_) => "index_scan",
-                None => "unknown",
-            }
-        }
-        REQ_TYPE_DB9_DAG => {
-            let mut dag = kvproto::db9_coprocessor::Db9DagRequest::default();
-            if dag.merge_from_bytes(req.get_data()).is_err() {
-                return "unknown";
-            }
-            if matches!(
-                db9_req_tag_from_scan_kind(dag.get_scan().get_kind()),
-                ReqTag::db9_index
-            ) {
-                "index_scan"
-            } else {
-                "table_scan"
-            }
-        }
+        REQ_TYPE_DAG => "dag",
+        REQ_TYPE_DB9_DAG => "db9",
         REQ_TYPE_ANALYZE => "analyze",
         REQ_TYPE_CHECKSUM => "checksum",
         _ => "unknown",
@@ -6220,20 +6197,19 @@ mod tests {
     }
 
     #[test]
-    fn test_remote_cop_request_type_for_dag_scans() {
+    fn test_remote_cop_request_type() {
         let mut req = coppb::Request::default();
-        req.set_tp(REQ_TYPE_DAG);
 
-        let mut dag = DagRequest::default();
-        let mut executor = Executor::default();
-        executor.set_tp(ExecType::TypeTableScan);
-        dag.mut_executors().push(executor);
-        req.set_data(dag.write_to_bytes().unwrap());
-        assert_eq!(remote_cop_request_type(&req), "table_scan");
-
-        dag.mut_executors()[0].set_tp(ExecType::TypeIndexScan);
-        req.set_data(dag.write_to_bytes().unwrap());
-        assert_eq!(remote_cop_request_type(&req), "index_scan");
+        for (tp, expected) in [
+            (REQ_TYPE_DAG, "dag"),
+            (REQ_TYPE_DB9_DAG, "db9"),
+            (REQ_TYPE_ANALYZE, "analyze"),
+            (REQ_TYPE_CHECKSUM, "checksum"),
+            (0, "unknown"),
+        ] {
+            req.set_tp(tp);
+            assert_eq!(remote_cop_request_type(&req), expected);
+        }
     }
 
     #[test]

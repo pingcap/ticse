@@ -5,7 +5,12 @@ use prometheus::*;
 use prometheus_static_metric::*;
 
 make_static_metric! {
-    pub label_enum ServiceFailureType {
+    pub label_enum RemoteCompactFailureType {
+        queue_full,
+        wait_timeout,
+    }
+
+    pub label_enum RemoteCopFailureType {
         queue_full,
         wait_timeout,
         black_list,
@@ -22,11 +27,11 @@ make_static_metric! {
     }
 
     pub struct RemoteCompactFailedRequestsCounterVec: IntCounter {
-        "type" => ServiceFailureType,
+        "type" => RemoteCompactFailureType,
     }
 
     pub struct RemoteCopFailedRequestsCounterVec: IntCounter {
-        "type" => ServiceFailureType,
+        "type" => RemoteCopFailureType,
     }
 }
 
@@ -221,4 +226,36 @@ lazy_static! {
         "The running tasks of v1x API",
         &["type"]
     ).unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use prometheus::core::Collector;
+
+    use super::*;
+
+    #[test]
+    fn test_remote_compact_failure_metric_has_only_compaction_labels() {
+        let vector = IntCounterVec::new(
+            Opts::new(
+                "test_remote_compact_failed_requests_total",
+                "Remote compaction failures for this test",
+            ),
+            &["type"],
+        )
+        .unwrap();
+        let _static_metrics = RemoteCompactFailedRequestsCounterVec::from(&vector);
+
+        let mut failure_types = vector
+            .collect()
+            .into_iter()
+            .flat_map(|family| family.get_metric().to_vec())
+            .flat_map(|metric| metric.get_label().to_vec())
+            .filter(|label| label.get_name() == "type")
+            .map(|label| label.get_value().to_owned())
+            .collect::<Vec<_>>();
+        failure_types.sort();
+
+        assert_eq!(failure_types, ["queue_full", "wait_timeout"]);
+    }
 }

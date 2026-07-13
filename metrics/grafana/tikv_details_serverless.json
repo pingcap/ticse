@@ -42767,7 +42767,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "The QPS of received remote coprocessor requests by workload type",
+          "description": "The QPS of received remote coprocessor requests by top-level request type",
           "editable": true,
           "error": false,
           "fieldConfig": {
