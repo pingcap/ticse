@@ -1848,6 +1848,19 @@ fn build_fulltext_index_fields(
     idx_info: &IndexInfo,
     fts_info: &FullTextIndexInfo,
 ) -> Result<Vec<kvenginepb::fts::FullTextIndexFieldDef>> {
+    // TiDB must sort index_fields by non-decreasing column_id before sending
+    // the metadata. Do not reorder here because each array position is a
+    // Tantivy field ID. Repeated column IDs are allowed for multiple analyzers.
+    if let Some(fields) = fts_info
+        .index_fields
+        .windows(2)
+        .find(|fields| fields[0].column_id > fields[1].column_id)
+    {
+        return Err(SchemaError(format!(
+            "fulltext index id={}, name={} index_fields must be sorted by non-decreasing column_id, got {} before {}",
+            idx_info.id, idx_info.idx_name.o, fields[0].column_id, fields[1].column_id
+        )));
+    }
     fts_info
         .index_fields
         .iter()
@@ -2485,13 +2498,13 @@ mod tests {
     }
 
     #[test]
-    fn test_build_fulltext_index_fields_preserves_metadata_order() {
+    fn test_build_fulltext_index_fields_preserves_sorted_metadata_order() {
         let idx_info = fulltext_index_info();
         let fts_info = FullTextIndexInfo {
             parser_type: String::new(),
             index_fields: vec![
                 FullTextIndexFieldInfo {
-                    column_id: 2,
+                    column_id: 1,
                     index_field_option: FullTextIndexFieldOption {
                         analyzer_type: FULLTEXT_STANDARD_ANALYZER_TYPE.to_string(),
                         enable_bm25: true,
@@ -2500,7 +2513,7 @@ mod tests {
                     },
                 },
                 FullTextIndexFieldInfo {
-                    column_id: 1,
+                    column_id: 2,
                     index_field_option: FullTextIndexFieldOption {
                         analyzer_type: FULLTEXT_MULTILINGUAL_ANALYZER_TYPE.to_string(),
                         enable_bm25: false,
@@ -2518,7 +2531,7 @@ mod tests {
                 .iter()
                 .map(|field| field.col_id)
                 .collect::<Vec<_>>(),
-            vec![2, 1]
+            vec![1, 2]
         );
         assert_eq!(
             index_fields[0].get_index_field_option().analyzer_type,
@@ -2530,6 +2543,32 @@ mod tests {
         );
         assert!(index_fields[0].get_index_field_option().enable_bm25);
         assert!(!index_fields[1].get_index_field_option().enable_bm25);
+    }
+
+    #[test]
+    fn test_build_fulltext_index_fields_rejects_decreasing_column_ids() {
+        let idx_info = fulltext_index_info();
+        let field = |column_id| FullTextIndexFieldInfo {
+            column_id,
+            index_field_option: FullTextIndexFieldOption {
+                analyzer_type: FULLTEXT_STANDARD_ANALYZER_TYPE.to_string(),
+                enable_bm25: true,
+                ngram: None,
+                path_hierarchy: None,
+            },
+        };
+        let fts_info = FullTextIndexInfo {
+            parser_type: String::new(),
+            index_fields: vec![field(2), field(1)],
+        };
+
+        let err = build_fulltext_index_fields(&idx_info, &fts_info).unwrap_err();
+
+        assert!(
+            err.to_string().contains(
+                "index_fields must be sorted by non-decreasing column_id, got 2 before 1"
+            )
+        );
     }
 
     #[test]

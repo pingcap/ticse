@@ -21,8 +21,9 @@ message FullTextIndexDef {
 
   string parser_type = 10;  // Legacy
 
-  // The metadata of the index schema in CSE, Tantivy and TiDB must maintain the identical order.
-  // Use array subscripts as field IDs (consistent with Tantivy).
+  // TiDB must sort index_fields by non-decreasing col_id. Equal col_id values
+  // are allowed and keep their relative analyzer order. CSE and Tantivy must
+  // preserve this order because array positions are Tantivy field IDs.
   repeated FullTextIndexFieldDef index_fields = 20;
 }
 
