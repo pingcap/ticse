@@ -102,6 +102,7 @@ enum FtsFieldLayout {
 message FtsTrackedIndexMeta {
   int64 table_id = 1;
   int64 index_id = 2;
+  // Index column ids sorted by numeric order.
   repeated int64 col_ids = 3;
   FtsFieldLayout field_layout = 4;
 }

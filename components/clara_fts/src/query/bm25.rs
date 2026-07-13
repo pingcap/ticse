@@ -7,7 +7,7 @@ use tantivy::{
     schema::Field,
 };
 
-use crate::{FIELD_BODY, Query};
+use crate::Query;
 
 /// Accumulates BM25 statistics across multiple Tantivy indexes for a query.
 ///
@@ -23,7 +23,8 @@ use crate::{FIELD_BODY, Query};
 pub struct Bm25Stats {
     /// Total number of documents (`max_doc` in Tantivy BM25 convention).
     pub total_docs: u64,
-    /// Total number of tokens in `FIELD_BODY` across all documents.
+    /// Total number of tokens in the query's single indexed field across all
+    /// documents.
     pub total_tokens: u64,
     /// Document frequencies aligned to `Query::query_tokens()`'s `token_index`.
     pub doc_freqs_by_token_idx: Vec<u64>,
@@ -77,8 +78,8 @@ impl PreparedBm25Stats {
 
         // Tantivy's BM25 assumes `total_docs > 0` and `avgdl > 0`. In practice,
         // we can observe edge cases like an empty index (0 docs) or a corpus
-        // where `FIELD_BODY` has no tokens at all (`total_tokens == 0`). These
-        // cases are normal and should not fail BM25 preparation.
+        // where the single indexed field has no tokens at all (`total_tokens == 0`).
+        // These cases are normal and should not fail BM25 preparation.
         //
         // We sanitize the totals to keep the BM25 math numerically stable, and
         // then compute weights based on the sanitized values.
@@ -129,9 +130,9 @@ impl PreparedBm25Stats {
 
 impl Bm25StatisticsProvider for crate::Query {
     fn total_num_tokens(&self, field: Field) -> tantivy::Result<u64> {
-        if field != FIELD_BODY {
+        if field != self.field() {
             return Err(TantivyError::InvalidArgument(
-                "clara_fts only supports BM25 on FIELD_BODY".to_string(),
+                "clara_fts only supports BM25 on the query field".to_string(),
             ));
         }
         let prepared = self.prepared_bm25().ok_or_else(|| {
@@ -151,7 +152,7 @@ impl Bm25StatisticsProvider for crate::Query {
         let prepared = self.prepared_bm25().ok_or_else(|| {
             TantivyError::InvalidArgument("BM25 statistics are not prepared".to_string())
         })?;
-        if term.field() != FIELD_BODY {
+        if term.field() != self.field() {
             return Ok(0);
         }
         let query_terms = self.query_terms_by_token_idx();
@@ -192,7 +193,7 @@ mod tests {
 
         let total_docs = Bm25StatisticsProvider::total_num_docs(&query)?;
         assert!(total_docs >= 1);
-        let total_tokens = Bm25StatisticsProvider::total_num_tokens(&query, FIELD_BODY)?;
+        let total_tokens = Bm25StatisticsProvider::total_num_tokens(&query, query.field())?;
         assert!(total_tokens >= total_docs);
 
         let mut brute = crate::BruteScoredSearcher::new(&query)?;
@@ -215,10 +216,10 @@ mod tests {
 
         let total_docs = Bm25StatisticsProvider::total_num_docs(&query)?;
         assert!(total_docs >= 1);
-        let total_tokens = Bm25StatisticsProvider::total_num_tokens(&query, FIELD_BODY)?;
+        let total_tokens = Bm25StatisticsProvider::total_num_tokens(&query, query.field())?;
         assert!(total_tokens >= total_docs);
 
-        let term = Term::from_field_text(FIELD_BODY, "rust");
+        let term = Term::from_field_text(query.field(), "rust");
         assert_eq!(Bm25StatisticsProvider::doc_freq(&query, &term)?, 0);
 
         let mut brute = crate::BruteScoredSearcher::new(&query)?;
