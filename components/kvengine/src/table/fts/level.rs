@@ -14,6 +14,7 @@ pub type TrackedFtsIndexMap =
 
 pub fn fulltext_index_col_ids(index_def: &FullTextIndexDef) -> Vec<i64> {
     if !index_def.index_fields.is_empty() {
+        // TODO: column id can duplicate in index_fields, should we need to deduplicate?
         index_def
             .index_fields
             .iter()
