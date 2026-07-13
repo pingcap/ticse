@@ -113,6 +113,7 @@ impl BenchPool {
             )
             .unwrap(),
             max_tasks: Arc::new(AtomicUsize::new(usize::MAX)),
+            keyspace_task_limiter: None,
             pool_size: Arc::new(AtomicUsize::new(config.workers)),
         };
         let handle = read_pool.handle();

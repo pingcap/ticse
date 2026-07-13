@@ -1433,6 +1433,7 @@ pub struct FairnessConfig {
     /// back that global watermark.
     pub slice_precharge_us: u64,
     pub use_wall_time: bool,
+    pub max_tasks_per_keyspace: usize,
 }
 
 impl Default for FairnessConfig {
@@ -1441,11 +1442,13 @@ impl Default for FairnessConfig {
             enabled: false,
             slice_precharge_us: 0,
             use_wall_time: true,
+            max_tasks_per_keyspace: DEFAULT_KEYSPACE_FAIRNESS_MAX_TASKS_PER_KEYSPACE,
         }
     }
 }
 
 const MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US: u64 = 1_000_000;
+const DEFAULT_KEYSPACE_FAIRNESS_MAX_TASKS_PER_KEYSPACE: usize = 2048;
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
@@ -1508,6 +1511,11 @@ impl UnifiedReadPoolConfig {
                 MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US
             )
             .into());
+        }
+        if self.keyspace_fairness.max_tasks_per_keyspace <= 1 {
+            return Err(
+                "readpool.unified.keyspace-fairness.max-tasks-per-keyspace should be > 1".into(),
+            );
         }
         Ok(())
     }
@@ -1627,6 +1635,15 @@ mod unified_read_pool_tests {
         let invalid_cfg = UnifiedReadPoolConfig {
             keyspace_fairness: FairnessConfig {
                 slice_precharge_us: MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US + 1,
+                ..cfg.keyspace_fairness
+            },
+            ..cfg
+        };
+        invalid_cfg.validate().unwrap_err();
+
+        let invalid_cfg = UnifiedReadPoolConfig {
+            keyspace_fairness: FairnessConfig {
+                max_tasks_per_keyspace: 1,
                 ..cfg.keyspace_fairness
             },
             ..cfg
