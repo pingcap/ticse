@@ -3,22 +3,6 @@ import sys
 
 sys.path.append(os.path.dirname(__file__))
 
-from grafanalib import formatunits as UNITS
-from grafanalib.core import (
-    GRAPH_TOOLTIP_MODE_SHARED_CROSSHAIR,
-    HIDE_VARIABLE,
-    NULL_AS_NULL,
-    SHOW,
-    Dashboard,
-    GraphThreshold,
-    Panel,
-    RowPanel,
-    SeriesOverride,
-    StatValueMappingItem,
-    StatValueMappings,
-    Templating,
-)
-
 from common import (
     DATASOURCE,
     DATASOURCE_INPUT,
@@ -51,6 +35,21 @@ from common import (
     template,
     yaxes,
     yaxis,
+)
+from grafanalib import formatunits as UNITS
+from grafanalib.core import (
+    GRAPH_TOOLTIP_MODE_SHARED_CROSSHAIR,
+    HIDE_VARIABLE,
+    NULL_AS_NULL,
+    SHOW,
+    Dashboard,
+    GraphThreshold,
+    Panel,
+    RowPanel,
+    SeriesOverride,
+    StatValueMappingItem,
+    StatValueMappings,
+    Templating,
 )
 
 #### Metrics Definition Start ####
@@ -4122,7 +4121,7 @@ def GC() -> RowPanel:
                             skip_default_instance=True,
                             use_shared_pool=True,
                         ),
-                        legend_format="{{instance}}",
+                        legend_format="{{instance}}-{{keyspace_name}}-{{stage}}",
                     ),
                 ],
             ),
@@ -4138,6 +4137,7 @@ def GC() -> RowPanel:
                         .skip_default_instance_selector()
                         .use_shared_pool_selector(),
                         additional_groupby=True,
+                        legend_format="{{keyspace_name}}-{{type}}",
                     ),
                 ],
             ),
@@ -4158,6 +4158,7 @@ def GC() -> RowPanel:
                         .skip_default_instance_selector()
                         .use_shared_pool_selector(),
                         additional_groupby=True,
+                        legend_format="{{keyspace_name}} {{type}} {{result}}",
                     ),
                 ],
             ),
@@ -4201,18 +4202,31 @@ def GC() -> RowPanel:
                 ],
             ),
             graph_panel(
-                title="TiKV Auto GC SafePoint",
-                description="SafePoint used for TiKV's Auto GC",
+                title="TiKV Side GC Safe Points",
+                description="The GC safe points that has been fetched by TiKV",
                 yaxes=yaxes(left_format=UNITS.DATE_TIME_ISO),
+                null_point_mode=NULL_AS_NULL,
                 targets=[
                     target(
                         expr=expr_max(
                             "tikv_gcworker_autogc_safe_point",
                             by_labels=["instance", "keyspace_name"],
                         )
-                        .extra("/ (2^18)")
+                        .extra("/ (2^18) != 0")
                         .skip_default_instance_selector()
                         .use_shared_pool_selector(),
+                        legend_format="{{instance}}-null_keyspace",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_max(
+                            "tikv_raftstore_keyspace_gc_safe_points",
+                            by_labels=["instance", "keyspace_name"],
+                        )
+                        .extra("/ (2^18) != 0")
+                        .skip_default_instance_selector()
+                        .use_shared_pool_selector(),
+                        legend_format="{{instance}}-{{keyspace_name}}",
                         additional_groupby=True,
                     ),
                 ],
@@ -4221,10 +4235,10 @@ def GC() -> RowPanel:
     )
     layout.half_row(
         [
-            stat_panel(
+            graph_panel(
                 title="GC lifetime",
                 description="The lifetime of TiDB GC",
-                format=UNITS.SECONDS,
+                yaxes=yaxes(left_format=UNITS.SECONDS),
                 targets=[
                     target(
                         expr=expr_max(
@@ -4234,13 +4248,17 @@ def GC() -> RowPanel:
                         )
                         .skip_default_instance_selector()
                         .use_shared_pool_selector(),
+                        legend_format=r"{{keyspace_name}}",
                     ),
                 ],
+                legend=graph_legend(
+                    max=False, current=True, hide_zero=False, hide_empty=True
+                ),
             ),
-            stat_panel(
+            graph_panel(
                 title="GC interval",
                 description="The interval of TiDB GC",
-                format=UNITS.SECONDS,
+                yaxes=yaxes(left_format=UNITS.SECONDS),
                 targets=[
                     target(
                         expr=expr_max(
@@ -4250,8 +4268,12 @@ def GC() -> RowPanel:
                         )
                         .skip_default_instance_selector()
                         .use_shared_pool_selector(),
+                        legend_format=r"{{keyspace_name}}",
                     ),
                 ],
+                legend=graph_legend(
+                    max=False, current=True, hide_zero=False, hide_empty=True
+                ),
             ),
         ]
     )
@@ -6474,6 +6496,103 @@ def KvEngine() -> RowPanel:
                 ],
             ),
         ],
+    )
+    return layout.row_panel
+
+
+def KvEngineCompaction() -> RowPanel:
+    layout = Layout(title="Kv Engine - Compaction")
+    layout.row(
+        [
+            graph_panel(
+                title="Compaction Process Bytes Throughput",
+                description="Bytes processed by compaction (input KV / output compressed),"
+                " broken down by type, kind, and format",
+                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_compaction_process_bytes_total",
+                            by_labels=["type", "kind", "format"],
+                        ),
+                        legend_format="{{type}}-{{kind}}-{{format}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Compaction Process Rows Throughput",
+                description="Rows processed by compaction (input/output),"
+                " broken down by type, kind, and format",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_compaction_process_rows_total",
+                            by_labels=["type", "kind", "format"],
+                        ),
+                        legend_format="{{type}}-{{kind}}-{{format}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="Compaction Task Input Bytes Throughput",
+                description="Per-task compaction input throughput (bytes/sec), by type",
+                metric="kv_engine_compaction_task_handled_bytes_throughput",
+                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
+                by_labels=["type"],
+                hide_avg=True,
+                hide_count=True,
+            ),
+            graph_panel_histogram_quantiles(
+                title="Compaction Task Input Rows Throughput",
+                description="Per-task compaction input throughput (rows/sec), by type",
+                metric="kv_engine_compaction_task_handled_rows_throughput",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                by_labels=["type"],
+                hide_avg=True,
+                hide_count=True,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Compaction Result Rate",
+                description="Rate of compaction results (success/failure)",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_compaction_result_counter",
+                            by_labels=["result"],
+                        ),
+                        legend_format="{{result}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Compaction Trigger Rate",
+                description="Rate of compaction triggers, by type",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_compaction_trigger_counter",
+                            by_labels=["type"],
+                        ),
+                        legend_format="{{type}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
     )
     return layout.row_panel
 
@@ -10038,6 +10157,7 @@ dashboard = Dashboard(
         # Engine
         RaftEngine(),
         KvEngine(),
+        KvEngineCompaction(),
         # Not supported.
         # InMemoryEngine(),
         CloudWorkerService(),
