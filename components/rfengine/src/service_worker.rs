@@ -187,6 +187,7 @@ impl ServiceWorker {
         let rlog_cache = Arc::new(RwLock::from(
             lightweight_backup
                 .as_ref()
+                .filter(|(config, ..)| config.rlog_cache_size_threshold > 0)
                 .map(|(config, ..)| {
                     RlogCache::new_with_runtime_enabled(
                         config.rlog_cache_capacity,

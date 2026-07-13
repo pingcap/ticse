@@ -202,9 +202,9 @@ impl RfEngineCore {
                 "invalid config: compaction_batch_size must be non-zero".to_owned(),
             ));
         }
-        if (cfg.lightweight_backup || dfs.is_some()) && cfg.rlog_cache_size_threshold.0 == 0 {
+        if cfg.lightweight_backup && cfg.rlog_cache_size_threshold.0 == 0 {
             return Err(Error::Other(
-                "invalid config: rlog_cache_size_threshold must be non-zero when lightweight backup is available"
+                "invalid config: rlog_cache_size_threshold must be non-zero when lightweight backup is enabled"
                     .to_owned(),
             ));
         }
@@ -1480,38 +1480,33 @@ mod tests {
     }
 
     #[test]
-    fn test_open_rejects_zero_rlog_cache_size_threshold_when_lightweight_backup_available() {
+    fn test_open_rejects_zero_rlog_cache_size_threshold_when_lightweight_backup_enabled() {
         init_logger();
-        let cases: Vec<(&str, bool, Option<Arc<dyn Dfs>>)> = vec![
-            ("initially enabled", true, None),
-            (
-                "runtime enable available",
-                false,
-                Some(Arc::new(InMemFs::new())),
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(128 * 1024_usize);
+        cfg.lightweight_backup = true;
+        cfg.rlog_cache_size_threshold = ReadableSize(0);
+
+        match RfEngine::open(tmp_dir.path(), &cfg, None, None) {
+            Err(Error::Other(msg)) => assert_eq!(
+                msg,
+                "invalid config: rlog_cache_size_threshold must be non-zero when lightweight backup is enabled"
             ),
-        ];
-
-        for (name, lightweight_backup, dfs) in cases {
-            let tmp_dir = tempfile::tempdir().unwrap();
-            let mut cfg = Config::new(128 * 1024_usize);
-            cfg.lightweight_backup = lightweight_backup;
-            cfg.rlog_cache_size_threshold = ReadableSize(0);
-
-            match RfEngine::open(tmp_dir.path(), &cfg, None, dfs) {
-                Err(Error::Other(msg)) => assert_eq!(
-                    msg,
-                    "invalid config: rlog_cache_size_threshold must be non-zero when lightweight backup is available",
-                    "{name}"
-                ),
-                Ok(_) => {
-                    panic!(
-                        "expected open to reject zero rlog_cache_size_threshold: {}",
-                        name
-                    )
-                }
-                Err(err) => panic!("unexpected error for {name}: {:?}", err),
-            }
+            Ok(_) => panic!("expected open to reject zero rlog_cache_size_threshold"),
+            Err(err) => panic!("unexpected error: {:?}", err),
         }
+    }
+
+    #[test]
+    fn test_open_allows_zero_rlog_cache_size_threshold_when_lightweight_backup_disabled() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(128 * 1024_usize);
+        cfg.rlog_cache_size_threshold = ReadableSize(0);
+
+        let engine =
+            RfEngine::open(tmp_dir.path(), &cfg, None, Some(Arc::new(InMemFs::new()))).unwrap();
+        engine.stop_worker(true);
     }
 
     #[test]

@@ -3003,7 +3003,6 @@ pub mod v1x {
             {
                 *slot = status;
             }
-            statuses.sort_by_key(|status| status.store_id);
             report_store_progress(cx, task_id, step, &statuses, |status| {
                 if enabled {
                     dfs_worker_ready(status)
@@ -3075,9 +3074,10 @@ pub mod v1x {
 
         let backup_config = cfg.to_backup_config();
         let pd_client = cx.pd_client.clone();
-        let (backup_path, backup_meta) = tokio::task::spawn_blocking(move || {
+        let ((backup_path, backup_meta), backup_ts) = tokio::task::spawn_blocking(move || {
+            backup::pin_service_safe_point(pd_client.as_ref())?;
             let backup_ts = backup::get_backup_ts(pd_client.as_ref())?;
-            backup::backup_cluster_with_ts_and_store_progress(
+            let backup = backup::backup_cluster_with_ts_and_store_progress(
                 backup_config,
                 BackupType::Lightweight,
                 String::new(),
@@ -3085,11 +3085,18 @@ pub mod v1x {
                 backup_ts,
                 None,
                 Some(reporter),
-            )
+            )?;
+            Ok::<_, native_br::error::Error>((backup, backup_ts))
         })
         .await
-        .unwrap()?;
+        .map_err(|err| Error::Other(box_err!("slow backup task join failed: {:?}", err)))??;
         flush_all_wal(&cx.pd_client).await?;
+        let pd_client = cx.pd_client.clone();
+        tokio::task::spawn_blocking(move || {
+            backup::update_service_safe_point(pd_client.as_ref(), backup_ts)
+        })
+        .await
+        .map_err(|err| Error::Other(box_err!("slow backup safepoint task failed: {:?}", err)))??;
         let completed_store_ids = backup_meta
             .get_stores()
             .iter()

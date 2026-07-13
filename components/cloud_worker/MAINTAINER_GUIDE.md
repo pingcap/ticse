@@ -720,6 +720,8 @@ It runs inside the worker process and handles:
   lightweight backup when needed, takes a lightweight backup, then restores
   the original per-store enable states. Slow backup tasks are serialized within
   one worker so one task cannot disable DFS workers while another task runs.
+  The task pins the native-BR GC safepoint before capture and advances it after
+  the backup metadata is written successfully.
 
 The actual parameters are in code and may evolve.
 The key correctness points are in the restore state machine.

@@ -43,6 +43,7 @@ pub const BACKUP_TS_TTL_DEFAULT: ReadableDuration = ReadableDuration::secs(60);
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub type SharedResult<T> = std::result::Result<T, SharedError>;
+/// Reports whether a store backup attempt completed successfully.
 pub type StoreBackupProgressReporter =
     Arc<dyn Fn(u64 /* store_id */, bool /* succeed */) + Send + Sync>;
 
@@ -207,6 +208,27 @@ pub fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Re
     Ok(())
 }
 
+/// Installs the native-BR service safepoint at the current GC safepoint.
+///
+/// If another native-BR operation already installed a newer safepoint, this
+/// returns that safepoint instead of moving it backwards.
+pub fn pin_service_safe_point(pd_client: &dyn PdClient) -> Result<u64> {
+    let gc_safe_point = block_on(pd_client.get_gc_safe_point())?;
+    match update_service_safe_point(pd_client, gc_safe_point) {
+        Ok(()) => Ok(gc_safe_point),
+        Err(Error::PdError(pd_client::Error::UnsafeServiceGcSafePoint {
+            requested,
+            current_minimal,
+        })) => {
+            debug_assert_eq!(requested, gc_safe_point.into());
+            info!("backup service safe point has already been set";
+                "current" => ?current_minimal);
+            Ok(current_minimal.into_inner())
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
     match block_on(pd_client.get_min_tso()) {
         Ok(ts) => Ok(ts.into_inner()),
@@ -265,6 +287,10 @@ pub fn backup_cluster_with_ts(
     )
 }
 
+/// Creates a backup at `backup_ts` and reports each store attempt.
+///
+/// This low-level function does not manage the native-BR service safepoint.
+/// Callers must pin it before capture and advance it after a successful backup.
 pub fn backup_cluster_with_ts_and_store_progress(
     config: BackupConfig,
     backup_type: BackupType,
