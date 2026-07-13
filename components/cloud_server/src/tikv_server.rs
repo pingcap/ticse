@@ -132,7 +132,7 @@ use crate::{
 
 const RESERVED_OPEN_FDS: u64 = 1000;
 
-const DEFAULT_METRICS_FLUSH_INTERVAL: Duration = Duration::from_millis(10_000);
+const DEFAULT_METRICS_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 const DEFAULT_CGROUP_MONITOR_INTERVAL: Duration = Duration::from_secs(10);
 
 const ZSTD_COMPRESSION_LEVEL_FOR_LOCAL: &str = "3";

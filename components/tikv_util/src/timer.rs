@@ -4,11 +4,13 @@
 use std::{
     cmp::{Ord, Ordering, Reverse},
     collections::BinaryHeap,
+    future::Future,
     sync::{Arc, mpsc},
     thread::Builder,
     time::Duration,
 };
 
+use futures::compat::Future01CompatExt;
 use lazy_static::lazy_static;
 use tokio_executor::park::ParkThread;
 use tokio_timer::{
@@ -112,6 +114,13 @@ pub fn start_global_timer(name: &str) -> Handle {
         })
         .unwrap();
     rx.recv().unwrap()
+}
+
+/// Creates a delay future that will be notified after the given duration.
+pub fn delay(interval: Duration) -> impl Future<Output = Result<(), tokio_timer::Error>> {
+    GLOBAL_TIMER_HANDLE
+        .delay(std::time::Instant::now() + interval)
+        .compat()
 }
 
 /// A struct that marks the *zero* time.

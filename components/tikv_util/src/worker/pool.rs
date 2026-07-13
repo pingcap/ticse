@@ -9,12 +9,12 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use futures::{
     channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
-    compat::{Future01CompatExt, Stream01CompatExt},
+    compat::Stream01CompatExt,
     executor::block_on,
     future::{self, FutureExt},
     stream::StreamExt,
@@ -25,7 +25,7 @@ use yatp::Remote;
 use super::metrics::*;
 use crate::{
     future::poll_future_notify,
-    timer::GLOBAL_TIMER_HANDLE,
+    timer::{GLOBAL_TIMER_HANDLE, delay},
     yatp_pool::{DefaultTicker, FuturePool, YatpPoolBuilder},
 };
 
@@ -283,8 +283,7 @@ impl<T: Display + Send> ReceiverWrapper<T> {
         &mut self,
         timeout: Duration,
     ) -> Result<Option<T>, std::sync::mpsc::RecvTimeoutError> {
-        let deadline = Instant::now() + timeout;
-        let delay = GLOBAL_TIMER_HANDLE.delay(deadline).compat();
+        let delay = delay(timeout);
         let ret = future::select(self.inner.next(), delay);
         match block_on(ret) {
             future::Either::Left((msg, _)) => {
@@ -421,17 +420,17 @@ impl Worker {
         )
     }
 
+    /// Spawns a task that executes periodically at the given [`interval`].
+    /// Each execution waits at least [`interval`] after the previous one
+    /// finishes.
     pub fn spawn_interval_task<F>(&self, interval: Duration, mut func: F)
     where
         F: FnMut() + Send + 'static,
     {
-        let mut interval = GLOBAL_TIMER_HANDLE
-            .interval(std::time::Instant::now(), interval)
-            .compat();
         let stop = self.stop.clone();
         let _ = self.pool.spawn(async move {
             while !stop.load(Ordering::Relaxed) {
-                if !matches!(interval.next().await, Some(Ok(_))) {
+                if !delay(interval).await.is_ok() {
                     break;
                 }
                 func();
@@ -439,21 +438,22 @@ impl Worker {
         });
     }
 
+    /// Spawns a task that executes periodically at the given [`interval`].
+    /// Each execution waits at least [`interval`] after the previous one
+    /// finishes. The first execution will be delayed by [`delay_duration`].
     pub fn spawn_interval_task_with_delay<F>(
         &self,
-        delay: Duration,
+        delay_duration: Duration,
         interval: Duration,
         mut func: F,
     ) where
         F: FnMut() + Send + 'static,
     {
-        let mut interval = GLOBAL_TIMER_HANDLE
-            .interval(std::time::Instant::now() + delay, interval)
-            .compat();
         let stop = self.stop.clone();
         let _ = self.pool.spawn(async move {
+            let _ = delay(delay_duration).await;
             while !stop.load(Ordering::Relaxed) {
-                if !matches!(interval.next().await, Some(Ok(_))) {
+                if !delay(interval).await.is_ok() {
                     break;
                 }
                 func();
@@ -495,13 +495,9 @@ impl Worker {
         let Some(tx) = tx else {
             return;
         };
-        let now = Instant::now();
-        let f = GLOBAL_TIMER_HANDLE
-            .delay(now + timeout)
-            .compat()
-            .map(move |_| {
-                let _ = tx.unbounded_send(Msg::<T>::Timeout);
-            });
+        let f = delay(timeout).map(move |_| {
+            let _ = tx.unbounded_send(Msg::<T>::Timeout);
+        });
         poll_future_notify(f);
     }
 
