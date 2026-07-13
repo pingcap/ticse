@@ -7294,26 +7294,6 @@ def CloudWorkerService() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Remote Copr Request Results",
-                description="Terminal success/failure QPS of remote coprocessor requests by workload type",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_worker_remote_cop_requests_total",
-                            label_selectors=[
-                                'instance=~"$worker_instance"',
-                                'outcome=~"success|failure"',
-                            ],
-                            by_labels=["outcome", "request_type"],
-                            skip_default_instance=True,
-                        ),
-                        legend_format="{{outcome}}-{{request_type}}",
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-            graph_panel(
                 title="Remote Copr Request Operations",
                 description="The QPS of received remote coprocessor requests by workload type",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
@@ -7404,36 +7384,6 @@ def CloudWorkerService() -> RowPanel:
                         additional_groupby=True,
                     ),
                 ],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel(
-                title="Remote Copr Scan Keys",
-                description="Processed and total keys scanned by completed remote coprocessor requests",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_worker_remote_cop_scan_keys_total",
-                            label_selectors=['instance=~"$worker_instance"'],
-                            by_labels=["kind"],
-                            skip_default_instance=True,
-                        ),
-                        legend_format="{{kind}}",
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-            graph_panel_histogram_quantiles(
-                title="Remote Copr Range Count",
-                description="Number of key ranges carried by each remote coprocessor request",
-                metric="tikv_worker_remote_cop_request_ranges",
-                yaxes=yaxes(left_format=UNITS.SHORT),
-                label_selectors=['instance=~"$worker_instance"'],
-                hide_count=True,
-                skip_default_instance=True,
             ),
         ]
     )
