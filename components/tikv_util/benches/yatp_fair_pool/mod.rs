@@ -90,7 +90,7 @@ impl BenchPool {
             .after_start(move || register_thread_cpu.register_current_thread());
 
         let (pool, keyspace_fair_queue) = if config.fairness {
-            let (pool, keyspace_fair_queue) = builder.build_keyspace_fair_pool();
+            let (pool, keyspace_fair_queue) = builder.build_keyspace_fair_pool(None);
             (pool, Some(keyspace_fair_queue))
         } else {
             (builder.build_multi_level_pool(), None)
@@ -98,6 +98,7 @@ impl BenchPool {
         let read_pool = ReadPool::Yatp {
             pool,
             keyspace_fair_queue,
+            fair_global_cpu_admission_controller: None,
             fairness_use_wall_time: Arc::new(AtomicBool::new(true)),
             fairness_slice_precharge_us: Arc::new(AtomicU64::new(0)),
             keyspace_metrics,
@@ -112,6 +113,7 @@ impl BenchPool {
             )
             .unwrap(),
             max_tasks: Arc::new(AtomicUsize::new(usize::MAX)),
+            keyspace_task_limiter: None,
             pool_size: Arc::new(AtomicUsize::new(config.workers)),
         };
         let handle = read_pool.handle();

@@ -18,7 +18,7 @@ The goal is to make it safe to change, debug, and extend this component.
 - Startup lifecycle (prepare -> setup -> run)
 - Identity, StoreIdent, and bootstrap
 - Engine initialization and DFS integration
-- Flow control, quotas, and resource control
+- Flow control and resource control
 - RaftKv engine wrapper
 - Custom raft log encoding and txn semantics
 - Async write and snapshot flows
@@ -186,7 +186,6 @@ Worker loops and schedulers.
 - PD worker (for PD tasks from rfstore).
 - Address resolver worker (resolve store address via PD).
 - Resource metering workers (recorder, reporter, single target).
-- Overload protector worker.
 
 Read pool selection.
 - Unified read pool can run on tokio or yatp based on config.
@@ -247,7 +246,6 @@ Key steps.
 - Create background workers (worker pool, resolver worker).
 - Initialize concurrency manager using PD TSO.
 - Initialize resource controller.
-- Start overload protector worker in a background thread.
 - Lock in storage-size metric label schemas via `init_store_size_metric` and
   `init_keyspace_size_metric` before any emit.
 
@@ -289,7 +287,7 @@ Key shutdown steps.
 - Stop rfstore node and region info accessor.
 - Stop lock manager, background workers, and status server.
 - Close rfengine writer and stop its worker.
-- Stop overload protector and resource controller.
+- Stop resource controller.
 - Release lock files (best effort).
 
 Important invariant.
@@ -301,7 +299,6 @@ It is created during init_config and passed to status server and modules.
 
 Registration highlights.
 - Resource metering config manager updates recorder and reporter behavior.
-- Overload protector config manager updates overload thresholds.
 - Resource control config manager updates resource controller policy.
 - Backup endpoint config manager allows runtime tuning of backup settings.
 
@@ -358,7 +355,7 @@ Key wiring steps.
 - Build unified read pool (tokio or yatp).
 - Create debug thread pool shared by diagnostics service.
 - Initialize resource metering recorder, reporter, and sink workers.
-- Register ConfigController modules for resource metering and overload.
+- Register ConfigController modules for resource metering.
 - Create Storage backed by RaftKv and ConcurrencyManager.
 - Register ReplicaReadLockChecker in CoprocessorHost.
 - Create coprocessor Endpoint and configure remote execution settings.
@@ -463,7 +460,7 @@ Design rationale.
 - Escalation to table and keyspace avoids many individual region entries.
 - The logic is data driven and resilient to partial data loss.
 
-## Flow control, quotas, and resource control
+## Flow control and resource control
 Several subsystems regulate workload and resource usage.
 These are initialized in `setup` and registered in config controller.
 
@@ -483,14 +480,6 @@ It registers subscribers for read and transfer leader tasks.
 Where it matters.
 - The unified read pool uses read limiter subscriptions.
 - Transfer leader operations are throttled to avoid cluster churn.
-
-### Overload protector
-`OverloadProtector` is started in a background thread.
-It uses config driven thresholds to protect the server under load.
-It is also configured for the coprocessor endpoint.
-
-Design note.
-- Overload signals are consumed by request scheduling and admission.
 
 ### Concurrency manager and lock tracking
 ConcurrencyManager is initialized using PD TSO.
