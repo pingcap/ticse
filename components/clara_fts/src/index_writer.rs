@@ -15,7 +15,7 @@
 use anyhow::{Result, bail};
 use tantivy::{
     directory::{Directory, RamDirectory},
-    schema::Schema,
+    schema::{Schema, document::TantivyDocument},
 };
 
 use crate::TrackedDirectory;
@@ -23,39 +23,62 @@ use crate::TrackedDirectory;
 pub struct TantivyIndexWriter<D: Directory> {
     index_writer: tantivy::SingleSegmentIndexWriter,
     dir: D,
+    default_field: tantivy::schema::Field,
 }
 
 impl<D: Directory> TantivyIndexWriter<D> {
-    pub fn build_schema(tokenizer_name: &str) -> Result<Schema> {
+    pub fn build_schema(tokenizer_name: &str, layout: &crate::IndexLayout) -> Result<Schema> {
         let mut schema_builder = Schema::builder();
-        let field_body = schema_builder.add_text_field(
-            "body",
-            // Intentionally not stored: callers only need doc ids / scores.
-            tantivy::schema::TextOptions::default().set_indexing_options(
-                tantivy::schema::TextFieldIndexing::default()
-                    .set_tokenizer(tokenizer_name)
-                    .set_fieldnorms(true)
-                    .set_index_option(tantivy::schema::IndexRecordOption::WithFreqsAndPositions),
-            ),
-        );
-        if field_body.field_id() != crate::FIELD_BODY.field_id() {
-            bail!("Unexpected field id for body");
+        for field_layout in layout.fields() {
+            let field = schema_builder.add_text_field(
+                field_layout.field_name(),
+                // Intentionally not stored: callers only need doc ids / scores.
+                tantivy::schema::TextOptions::default().set_indexing_options(
+                    tantivy::schema::TextFieldIndexing::default()
+                        .set_tokenizer(tokenizer_name)
+                        .set_fieldnorms(true)
+                        .set_index_option(
+                            tantivy::schema::IndexRecordOption::WithFreqsAndPositions,
+                        ),
+                ),
+            );
+            if field != field_layout.field() {
+                bail!(
+                    "unexpected field id for index layout {:?}",
+                    field_layout.field_name()
+                );
+            }
         }
         Ok(schema_builder.build())
     }
 
-    fn new(tokenizer_name: &str, dir: D) -> Result<Self> {
-        let schema = Self::build_schema(tokenizer_name)?;
+    fn new(tokenizer_name: &str, dir: D, layout: &crate::IndexLayout) -> Result<Self> {
+        let schema = Self::build_schema(tokenizer_name, layout)?;
         let index_writer = tantivy::IndexBuilder::new()
             .tokenizers(crate::tokenizer::TOKENIZERS.clone())
             .schema(schema)
             .single_segment_index_writer(dir.box_clone(), 32_000_000_000)?;
-        Ok(Self { index_writer, dir })
+        Ok(Self {
+            index_writer,
+            dir,
+            default_field: layout.first_field().field(),
+        })
     }
 
     pub fn add_document(&mut self, body: &str) -> Result<()> {
-        self.index_writer
-            .add_document(tantivy::doc!(crate::FIELD_BODY => body))?;
+        self.add_document_fields(std::iter::once((self.default_field, body)))?;
+        Ok(())
+    }
+
+    pub fn add_document_fields<'a, I>(&mut self, fields: I) -> Result<()>
+    where
+        I: IntoIterator<Item = (tantivy::schema::Field, &'a str)>,
+    {
+        let mut doc = TantivyDocument::new();
+        for (field, text) in fields {
+            doc.add_text(field, text);
+        }
+        self.index_writer.add_document(doc)?;
         Ok(())
     }
 
@@ -76,8 +99,15 @@ impl<D: Directory> TantivyIndexWriter<D> {
 
 impl TantivyIndexWriter<TrackedDirectory<RamDirectory>> {
     pub fn new_in_memory(tokenizer_name: &str) -> Result<Self> {
+        Self::new_in_memory_with_layout(tokenizer_name, &crate::IndexLayout::legacy_body())
+    }
+
+    pub fn new_in_memory_with_layout(
+        tokenizer_name: &str,
+        layout: &crate::IndexLayout,
+    ) -> Result<Self> {
         let dir = TrackedDirectory::wrap(RamDirectory::default());
-        TantivyIndexWriter::new(tokenizer_name, dir)
+        TantivyIndexWriter::new(tokenizer_name, dir, layout)
     }
 }
 
