@@ -202,89 +202,74 @@ fn build_index_layout(
             ));
         }
         FtsFieldLayout::FtsFieldLayoutColIdString => {
-            if let Some(index_def) =
-                index_def.filter(|index_def| !index_def.index_fields.is_empty())
-            {
-                let schema_col_ids = fulltext_index_col_ids(index_def);
-                if tracked_col_ids != schema_col_ids {
-                    bail!(
-                        "tracked FTS field columns {:?} do not match index schema field columns {:?}",
-                        tracked_col_ids,
-                        schema_col_ids
-                    );
-                }
-                let mut bm25_col_ids = HashSet::new();
-                let mut non_bm25_fields = HashSet::new();
-                for index_field in index_def.get_index_fields() {
-                    let col_id = index_field.get_col_id();
-                    let option = index_field.get_index_field_option();
-                    let analyzer_type = option.get_analyzer_type();
-                    let field = Field::from_field_id(fields.len() as u32);
-                    field_col_ids.push(col_id);
-                    field_options.push(option.clone());
-                    if option.get_enable_bm25() {
-                        if !bm25_col_ids.insert(col_id) {
-                            bail!(
-                                "multiple BM25 fields for column {} require explicit query field routing",
-                                col_id
-                            );
-                        }
-                        fields.push(SingleFieldLayout::new_text_with_field(
-                            field,
-                            col_id.to_string(),
-                            true,
-                        ));
-                        continue;
-                    }
-
-                    let field_name = match analyzer_type {
-                        FullTextAnalyzerType::FtsAnalyzerExactValueV1 => {
-                            format!("{col_id}_exact_value_v1")
-                        }
-                        FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1 => {
-                            if option.get_path_hierarchy().get_delimiter().is_empty() {
-                                bail!(
-                                    "path hierarchy FTS field column {} requires a non-empty delimiter",
-                                    col_id
-                                );
-                            }
-                            format!("{col_id}_path_hierarchy_v1")
-                        }
-                        analyzer => {
-                            bail!(
-                                "non-BM25 FTS field column {} has unsupported analyzer {:?}",
-                                col_id,
-                                analyzer
-                            );
-                        }
-                    };
-                    if !non_bm25_fields.insert((col_id, analyzer_type as i32)) {
+            let Some(index_def) = index_def.filter(|index_def| !index_def.index_fields.is_empty())
+            else {
+                bail!("col-id-string FTS layout requires non-empty index_fields");
+            };
+            let schema_col_ids = fulltext_index_col_ids(index_def);
+            if tracked_col_ids != schema_col_ids {
+                bail!(
+                    "tracked FTS field columns {:?} do not match index schema field columns {:?}",
+                    tracked_col_ids,
+                    schema_col_ids
+                );
+            }
+            let mut bm25_col_ids = HashSet::new();
+            let mut non_bm25_fields = HashSet::new();
+            for index_field in index_def.get_index_fields() {
+                let col_id = index_field.get_col_id();
+                let option = index_field.get_index_field_option();
+                let analyzer_type = option.get_analyzer_type();
+                let field = Field::from_field_id(fields.len() as u32);
+                field_col_ids.push(col_id);
+                field_options.push(option.clone());
+                if option.get_enable_bm25() {
+                    if !bm25_col_ids.insert(col_id) {
                         bail!(
-                            "duplicate non-BM25 FTS field for column {} and analyzer {:?}",
-                            col_id,
-                            analyzer_type
-                        );
-                    }
-                    fields.push(SingleFieldLayout::new_bytes_with_field(field, field_name));
-                }
-                if !fields.iter().any(SingleFieldLayout::enable_bm25) {
-                    bail!("FTS index layout must contain at least one BM25 text field");
-                }
-            } else {
-                let mut unique_col_ids = HashSet::with_capacity(tracked_col_ids.len());
-                for col_id in tracked_col_ids {
-                    if !unique_col_ids.insert(*col_id) {
-                        bail!(
-                            "duplicate tracked FTS column {} requires index field metadata",
+                            "multiple BM25 fields for column {} require explicit query field routing",
                             col_id
                         );
                     }
-                    field_col_ids.push(*col_id);
-                    fields.push(SingleFieldLayout::new_with_field(
-                        Field::from_field_id(fields.len() as u32),
+                    fields.push(SingleFieldLayout::new_text_with_field(
+                        field,
                         col_id.to_string(),
+                        true,
                     ));
+                    continue;
                 }
+
+                let field_name = match analyzer_type {
+                    FullTextAnalyzerType::FtsAnalyzerExactValueV1 => {
+                        format!("{col_id}_exact_value_v1")
+                    }
+                    FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1 => {
+                        if option.get_path_hierarchy().get_delimiter().is_empty() {
+                            bail!(
+                                "path hierarchy FTS field column {} requires a non-empty delimiter",
+                                col_id
+                            );
+                        }
+                        format!("{col_id}_path_hierarchy_v1")
+                    }
+                    analyzer => {
+                        bail!(
+                            "non-BM25 FTS field column {} has unsupported analyzer {:?}",
+                            col_id,
+                            analyzer
+                        );
+                    }
+                };
+                if !non_bm25_fields.insert((col_id, analyzer_type as i32)) {
+                    bail!(
+                        "duplicate non-BM25 FTS field for column {} and analyzer {:?}",
+                        col_id,
+                        analyzer_type
+                    );
+                }
+                fields.push(SingleFieldLayout::new_bytes_with_field(field, field_name));
+            }
+            if !fields.iter().any(SingleFieldLayout::enable_bm25) {
+                bail!("FTS index layout must contain at least one BM25 text field");
             }
         }
     }
@@ -797,7 +782,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_tracked_index_layout_from_tracked_meta_accepts_legacy_and_col_id_string() {
+    fn test_tracked_index_layout_from_tracked_meta_accepts_only_legacy_layout() {
         let legacy_meta = new_legacy_tracked_index_meta(11, 7);
         let legacy_layout = tracked_index_layout_from_tracked_meta(&legacy_meta).unwrap();
         assert_eq!(
@@ -811,36 +796,21 @@ mod tests {
 
         let col_id_string_meta =
             new_tracked_index_meta(11, 8, vec![101], FtsFieldLayout::FtsFieldLayoutColIdString);
-        let col_id_layout = tracked_index_layout_from_tracked_meta(&col_id_string_meta).unwrap();
-        assert_eq!(
-            col_id_layout.select_field_layout(101).unwrap().field_name(),
-            "101"
+        let err = tracked_index_layout_from_tracked_meta(&col_id_string_meta).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("col-id-string FTS layout requires non-empty index_fields")
         );
 
-        let multi_col_meta = new_tracked_index_meta(
-            11,
-            9,
-            vec![202, 101],
-            FtsFieldLayout::FtsFieldLayoutColIdString,
+        let err = tracked_index_layout_from_tracked_meta_and_index_def(
+            &col_id_string_meta,
+            &FullTextIndexDef::new(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("col-id-string FTS layout requires non-empty index_fields")
         );
-        assert_eq!(multi_col_meta.get_col_ids(), &[202, 101]);
-        let multi_col_layout = tracked_index_layout_from_tracked_meta(&multi_col_meta).unwrap();
-        assert_eq!(
-            multi_col_layout
-                .select_field_layout(202)
-                .unwrap()
-                .field_name(),
-            "202"
-        );
-        assert_eq!(
-            multi_col_layout
-                .select_field_layout(202)
-                .unwrap()
-                .field()
-                .field_id(),
-            0
-        );
-        multi_col_layout.select_field_layout(303).unwrap_err();
     }
 
     #[test]

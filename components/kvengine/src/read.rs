@@ -2073,9 +2073,34 @@ impl SnapAccessCore {
                     .into(),
                 )
             })?;
-        let tracked_index_layout =
-            crate::table::fts::tracked_index_layout_from_tracked_meta(tracked_meta)
-                .map_err(|e| Error::Other(e.to_string().into()))?;
+        let tracked_index_layout = match tracked_meta.get_field_layout() {
+            pb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody
+            | pb::fts::FtsFieldLayout::FtsFieldLayoutUnspecified => {
+                crate::table::fts::tracked_index_layout_from_tracked_meta(tracked_meta)
+            }
+            pb::fts::FtsFieldLayout::FtsFieldLayoutColIdString => {
+                let Some(table_schema) = self
+                    .data
+                    .schema_file
+                    .as_ref()
+                    .and_then(|schema_file| schema_file.get_table(table_id))
+                else {
+                    return Ok(None);
+                };
+                let Some(index_def) = table_schema
+                    .fulltext_indexes
+                    .iter()
+                    .find(|index_def| index_def.get_index_id() == query.info().get_index_id())
+                else {
+                    return Ok(None);
+                };
+                crate::table::fts::tracked_index_layout_from_tracked_meta_and_index_def(
+                    tracked_meta,
+                    index_def,
+                )
+            }
+        }
+        .map_err(|e| Error::Other(e.to_string().into()))?;
         let selected_field_layout = match tracked_index_layout
             .select_field_layout(query.info().get_columns()[0].get_column_id())
         {

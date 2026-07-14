@@ -33,26 +33,6 @@ fn legacy_index_layouts(
         .collect()
 }
 
-fn col_id_string_index_layouts(
-    entries: &[((i64, i64), Vec<i64>)],
-) -> HashMap<(i64, i64), crate::table::fts::TrackedIndexLayout> {
-    entries
-        .iter()
-        .map(|&((table_id, index_id), ref col_ids)| {
-            let meta = crate::table::fts::new_tracked_index_meta(
-                table_id,
-                index_id,
-                col_ids.clone(),
-                FtsFieldLayout::FtsFieldLayoutColIdString,
-            );
-            (
-                (table_id, index_id),
-                crate::table::fts::tracked_index_layout_from_tracked_meta(&meta).unwrap(),
-            )
-        })
-        .collect()
-}
-
 fn push_index_field(
     index_def: &mut FullTextIndexDef,
     col_id: i64,
@@ -204,16 +184,25 @@ async fn test_columnar_l0_to_fts_multi_column_layout_selects_requested_field() -
         parser_type: "STANDARD_V1".to_string(),
         ..Default::default()
     };
-    for col_id in [8, 7] {
-        let mut field = FullTextIndexFieldDef::new();
-        field.set_col_id(col_id);
-        index_def.mut_index_fields().push(field);
-    }
+    push_index_field(
+        &mut index_def,
+        7,
+        FullTextAnalyzerType::FtsAnalyzerStandardV1,
+        true,
+        None,
+    );
+    push_index_field(
+        &mut index_def,
+        8,
+        FullTextAnalyzerType::FtsAnalyzerStandardV1,
+        true,
+        None,
+    );
 
     let schema = SchemaBuilder::<IntPk>::new(table_id)
         .column(7, FieldTypeTp::String)
         .column(8, FieldTypeTp::String)
-        .fts_index(index_def)
+        .fts_index(index_def.clone())
         .schema();
     let schema_file = new_schema_file(&[&schema]);
 
@@ -231,7 +220,14 @@ async fn test_columnar_l0_to_fts_multi_column_layout_selects_requested_field() -
         .finish_as_file();
 
     let index_pairs = &[(table_id, 2)];
-    let index_layouts = col_id_string_index_layouts(&[((table_id, 2), vec![8, 7])]);
+    let meta = crate::table::fts::tracked_index_meta_from_index_def(
+        table_id,
+        &index_def,
+        FtsFieldLayout::FtsFieldLayoutColIdString,
+    );
+    let layout =
+        crate::table::fts::tracked_index_layout_from_tracked_meta_and_index_def(&meta, &index_def)?;
+    let index_layouts = HashMap::from([((table_id, 2), layout)]);
     let outputs = columnar_to_fts_l0(ColumnarToFtsL0Opts {
         columnar_files: &[columnar_file],
         schema_file,
