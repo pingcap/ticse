@@ -1470,26 +1470,28 @@ pub struct UnifiedReadPoolConfig {
 }
 
 impl UnifiedReadPoolConfig {
-    fn validate(&self) -> Result<(), Box<dyn Error>> {
+    fn validate(&mut self) -> Result<(), Box<dyn Error>> {
         if self.min_thread_count == 0 {
             return Err("readpool.unified.min-thread-count should be > 0".into());
-        }
-        if self.max_thread_count < self.min_thread_count {
-            return Err(
-                "readpool.unified.max-thread-count should be >= readpool.unified.min-thread-count"
-                    .into(),
-            );
         }
         let limit = cmp::max(
             UNIFIED_READPOOL_MIN_CONCURRENCY,
             SysQuota::cpu_cores_quota() as usize,
         );
         if self.max_thread_count > limit {
-            return Err(format!(
-                "readpool.unified.max-thread-count should be smaller than {}",
-                limit
-            )
-            .into());
+            warn!(
+                "configured thread pool size exceeds its limit, adjusting to the limit";
+                "config" => "readpool.unified.max-thread-count",
+                "configured" => self.max_thread_count,
+                "limit" => limit,
+            );
+            self.max_thread_count = limit;
+        }
+        if self.max_thread_count < self.min_thread_count {
+            return Err(
+                "readpool.unified.max-thread-count should be >= readpool.unified.min-thread-count"
+                    .into(),
+            );
         }
         if self.stack_size.0 < ReadableSize::mb(2).0 {
             return Err("readpool.unified.stack-size should be >= 2mb".into());
@@ -1547,7 +1549,11 @@ mod unified_read_pool_tests {
 
     #[test]
     fn test_validate() {
-        let cfg = UnifiedReadPoolConfig {
+        let limit = cmp::max(
+            UNIFIED_READPOOL_MIN_CONCURRENCY,
+            SysQuota::cpu_cores_quota() as usize,
+        );
+        let mut cfg = UnifiedReadPoolConfig {
             min_thread_count: 1,
             max_thread_count: 2,
             stack_size: ReadableSize::mb(2),
@@ -1558,51 +1564,54 @@ mod unified_read_pool_tests {
             keyspace_fairness: FairnessConfig::default(),
         };
         cfg.validate().unwrap();
-        let cfg = UnifiedReadPoolConfig {
+        let mut cfg = UnifiedReadPoolConfig {
             min_thread_count: 1,
-            max_thread_count: cmp::max(
-                UNIFIED_READPOOL_MIN_CONCURRENCY,
-                SysQuota::cpu_cores_quota() as usize,
-            ),
+            max_thread_count: limit,
             ..cfg
         };
         cfg.validate().unwrap();
 
-        let invalid_cfg = UnifiedReadPoolConfig {
+        let mut invalid_cfg = UnifiedReadPoolConfig {
             min_thread_count: 0,
             ..cfg
         };
         invalid_cfg.validate().unwrap_err();
 
-        let invalid_cfg = UnifiedReadPoolConfig {
+        let mut invalid_cfg = UnifiedReadPoolConfig {
             min_thread_count: 2,
             max_thread_count: 1,
             ..cfg
         };
         invalid_cfg.validate().unwrap_err();
 
-        let invalid_cfg = UnifiedReadPoolConfig {
+        let mut invalid_cfg = UnifiedReadPoolConfig {
             stack_size: ReadableSize::mb(1),
             ..cfg
         };
         invalid_cfg.validate().unwrap_err();
 
-        let invalid_cfg = UnifiedReadPoolConfig {
+        let mut invalid_cfg = UnifiedReadPoolConfig {
             max_tasks_per_worker: 1,
             ..cfg
         };
         invalid_cfg.validate().unwrap_err();
-        let invalid_cfg = UnifiedReadPoolConfig {
+
+        let mut oversized_cfg = UnifiedReadPoolConfig {
             min_thread_count: 1,
-            max_thread_count: cmp::max(
-                UNIFIED_READPOOL_MIN_CONCURRENCY,
-                SysQuota::cpu_cores_quota() as usize,
-            ) + 1,
+            max_thread_count: limit + 1,
+            ..cfg
+        };
+        oversized_cfg.validate().unwrap();
+        assert_eq!(oversized_cfg.max_thread_count, limit);
+
+        let mut invalid_cfg = UnifiedReadPoolConfig {
+            min_thread_count: limit + 1,
+            max_thread_count: limit + 2,
             ..cfg
         };
         invalid_cfg.validate().unwrap_err();
 
-        let invalid_cfg = UnifiedReadPoolConfig {
+        let mut invalid_cfg = UnifiedReadPoolConfig {
             use_tokio: true,
             keyspace_fairness: FairnessConfig {
                 enabled: true,
@@ -1612,7 +1621,7 @@ mod unified_read_pool_tests {
         };
         invalid_cfg.validate().unwrap_err();
 
-        let cfg = UnifiedReadPoolConfig {
+        let mut cfg = UnifiedReadPoolConfig {
             use_tokio: false,
             keyspace_fairness: FairnessConfig {
                 enabled: true,
@@ -1622,7 +1631,7 @@ mod unified_read_pool_tests {
         };
         cfg.validate().unwrap();
 
-        let cfg = UnifiedReadPoolConfig {
+        let mut cfg = UnifiedReadPoolConfig {
             keyspace_fairness: FairnessConfig {
                 slice_precharge_us: MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US,
                 ..cfg.keyspace_fairness
@@ -1631,7 +1640,7 @@ mod unified_read_pool_tests {
         };
         cfg.validate().unwrap();
 
-        let invalid_cfg = UnifiedReadPoolConfig {
+        let mut invalid_cfg = UnifiedReadPoolConfig {
             keyspace_fairness: FairnessConfig {
                 slice_precharge_us: MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US + 1,
                 ..cfg.keyspace_fairness
@@ -1640,7 +1649,7 @@ mod unified_read_pool_tests {
         };
         invalid_cfg.validate().unwrap_err();
 
-        let invalid_cfg = UnifiedReadPoolConfig {
+        let mut invalid_cfg = UnifiedReadPoolConfig {
             keyspace_fairness: FairnessConfig {
                 max_tasks_per_keyspace: 1,
                 ..cfg.keyspace_fairness
@@ -1924,7 +1933,7 @@ impl ReadPoolConfig {
         self.coprocessor.adjust_use_unified_pool();
     }
 
-    pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+    pub fn validate(&mut self) -> Result<(), Box<dyn Error>> {
         self.unified.validate()?;
         self.storage.validate()?;
         self.coprocessor.validate()?;
@@ -1940,7 +1949,7 @@ mod readpool_tests {
     fn test_unified_disabled() {
         // The cloud_server binary always builds the unified read pool, so the
         // unified config must be valid even when legacy gates are disabled.
-        let unified = UnifiedReadPoolConfig {
+        let mut unified = UnifiedReadPoolConfig {
             min_thread_count: 0,
             max_thread_count: 0,
             stack_size: ReadableSize::mb(0),
@@ -1961,7 +1970,7 @@ mod readpool_tests {
             ..Default::default()
         };
         coprocessor.validate().unwrap();
-        let cfg = ReadPoolConfig {
+        let mut cfg = ReadPoolConfig {
             unified,
             storage,
             coprocessor,
@@ -1970,7 +1979,7 @@ mod readpool_tests {
         cfg.validate().unwrap_err();
 
         // Storage and coprocessor config must be valid when yatp is not used.
-        let unified = UnifiedReadPoolConfig::default();
+        let mut unified = UnifiedReadPoolConfig::default();
         unified.validate().unwrap();
         let storage = StorageReadPoolConfig {
             use_unified_pool: Some(false),
@@ -1982,7 +1991,7 @@ mod readpool_tests {
             use_unified_pool: Some(false),
             ..Default::default()
         };
-        let invalid_cfg = ReadPoolConfig {
+        let mut invalid_cfg = ReadPoolConfig {
             unified,
             storage,
             coprocessor,
@@ -1993,7 +2002,7 @@ mod readpool_tests {
 
     #[test]
     fn test_keyspace_fairness_validated_when_unified_gate_is_disabled() {
-        let cfg = ReadPoolConfig {
+        let mut cfg = ReadPoolConfig {
             unified: UnifiedReadPoolConfig {
                 use_tokio: false,
                 keyspace_fairness: FairnessConfig {
@@ -2021,7 +2030,7 @@ mod readpool_tests {
     #[test]
     fn test_unified_enabled() {
         // Yatp config must be valid when yatp is used.
-        let unified = UnifiedReadPoolConfig {
+        let mut unified = UnifiedReadPoolConfig {
             min_thread_count: 0,
             max_thread_count: 0,
             ..Default::default()
@@ -4736,6 +4745,41 @@ mod tests {
             cfg.validate().unwrap();
             assert_eq!(c, cfg);
         }
+    }
+
+    #[test]
+    fn test_validate_clamps_cpu_limited_pool_sizes() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        let cpu_quota = SysQuota::cpu_cores_quota();
+        let read_pool_limit = cmp::max(UNIFIED_READPOOL_MIN_CONCURRENCY, cpu_quota as usize);
+        let scheduler_pool_limit = cmp::max(
+            crate::storage::config::SCHED_MIN_WORKER_POOL_SIZE,
+            cpu_quota as usize,
+        );
+        let rfstore_pool_limit = cmp::max((cpu_quota.ceil() as usize).div_ceil(2), 2);
+
+        cfg.readpool.unified.max_thread_count = read_pool_limit + 1;
+        cfg.storage.scheduler_worker_pool_size = scheduler_pool_limit + 1;
+        cfg.storage.scheduler_background_worker_pool_size = scheduler_pool_limit + 1;
+        cfg.raft_store.apply_batch_system.pool_size = rfstore_pool_limit + 1;
+        cfg.raft_store.store_batch_system.pool_size = rfstore_pool_limit + 1;
+
+        cfg.validate().unwrap();
+
+        assert_eq!(cfg.readpool.unified.max_thread_count, read_pool_limit);
+        assert_eq!(cfg.storage.scheduler_worker_pool_size, scheduler_pool_limit);
+        assert_eq!(
+            cfg.storage.scheduler_background_worker_pool_size,
+            scheduler_pool_limit
+        );
+        assert_eq!(
+            cfg.raft_store.apply_batch_system.pool_size,
+            rfstore_pool_limit
+        );
+        assert_eq!(
+            cfg.raft_store.store_batch_system.pool_size,
+            rfstore_pool_limit
+        );
     }
 
     #[test]

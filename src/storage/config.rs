@@ -181,13 +181,22 @@ impl Config {
             SCHED_MIN_WORKER_POOL_SIZE,
             SysQuota::cpu_cores_quota() as usize,
         );
-        if self.scheduler_worker_pool_size == 0 || self.scheduler_worker_pool_size > max_pool_size {
+        if self.scheduler_worker_pool_size == 0 {
             return Err(
                 format!(
                     "storage.scheduler_worker_pool_size should be greater than 0 and less than or equal to {}",
                     max_pool_size
                 ).into()
             );
+        }
+        if self.scheduler_worker_pool_size > max_pool_size {
+            warn!(
+                "configured thread pool size exceeds its limit, adjusting to the limit";
+                "config" => "storage.scheduler-worker-pool-size",
+                "configured" => self.scheduler_worker_pool_size,
+                "limit" => max_pool_size,
+            );
+            self.scheduler_worker_pool_size = max_pool_size;
         }
         if self.scheduler_low_priority_worker_pool_size.is_none() {
             let pool_size = std::cmp::max(1, self.scheduler_worker_pool_size / 4);
@@ -196,15 +205,22 @@ impl Config {
         self.flow_control.validate()?;
         self.io_rate_limit.validate()?;
 
-        if self.scheduler_background_worker_pool_size == 0
-            || self.scheduler_background_worker_pool_size > max_pool_size
-        {
+        if self.scheduler_background_worker_pool_size == 0 {
             return Err(
                 format!(
                     "storage.scheduler_background_worker_pool_size should be greater than 0 and less than or equal to {}",
                     max_pool_size
                 ).into()
             );
+        }
+        if self.scheduler_background_worker_pool_size > max_pool_size {
+            warn!(
+                "configured thread pool size exceeds its limit, adjusting to the limit";
+                "config" => "storage.scheduler-background-worker-pool-size",
+                "configured" => self.scheduler_background_worker_pool_size,
+                "limit" => max_pool_size,
+            );
+            self.scheduler_background_worker_pool_size = max_pool_size;
         }
         self.max_ts.validate()?;
 
@@ -588,8 +604,25 @@ mod tests {
         cfg.scheduler_worker_pool_size = 0;
         cfg.validate().unwrap_err();
 
-        cfg.scheduler_worker_pool_size = max_pool_size + 1;
+        let mut cfg = Config {
+            scheduler_worker_pool_size: max_pool_size + 1,
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+        assert_eq!(cfg.scheduler_worker_pool_size, max_pool_size);
+
+        let mut cfg = Config {
+            scheduler_background_worker_pool_size: 0,
+            ..Default::default()
+        };
         cfg.validate().unwrap_err();
+
+        let mut cfg = Config {
+            scheduler_background_worker_pool_size: max_pool_size + 1,
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+        assert_eq!(cfg.scheduler_background_worker_pool_size, max_pool_size);
     }
 
     #[test]

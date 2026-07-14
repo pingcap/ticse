@@ -897,13 +897,22 @@ impl Config {
         // As the nextgen apply thread does not involve IO anymore, we set the pool size
         // limit to MAX(2, CPU_CORES/2) to avoid creating useless threads.
         let limit = get_max_apply_pool_size();
-        if self.apply_batch_system.pool_size == 0 || self.apply_batch_system.pool_size > limit {
+        if self.apply_batch_system.pool_size == 0 {
             return Err(box_err!(
                 "total apply pool size (apply-pool-size) should be greater than \
                 0 and less than or equal to: {}, current values: apply-pool-size={}",
                 limit,
                 self.apply_batch_system.pool_size
             ));
+        }
+        if self.apply_batch_system.pool_size > limit {
+            warn!(
+                "configured thread pool size exceeds its limit, adjusting to the limit";
+                "config" => "raftstore.apply-pool-size",
+                "configured" => self.apply_batch_system.pool_size,
+                "limit" => limit,
+            );
+            self.apply_batch_system.pool_size = limit;
         }
 
         if let Some(size) = self.apply_batch_system.max_batch_size {
@@ -916,11 +925,20 @@ impl Config {
         } else {
             self.apply_batch_system.max_batch_size = Some(256);
         }
-        if self.store_batch_system.pool_size == 0 || self.store_batch_system.pool_size > limit {
+        if self.store_batch_system.pool_size == 0 {
             return Err(box_err!(
                 "store-pool-size should be greater than 0 and less than or equal to: {}",
                 limit
             ));
+        }
+        if self.store_batch_system.pool_size > limit {
+            warn!(
+                "configured thread pool size exceeds its limit, adjusting to the limit";
+                "config" => "raftstore.store-pool-size",
+                "configured" => self.store_batch_system.pool_size,
+                "limit" => limit,
+            );
+            self.store_batch_system.pool_size = limit;
         }
         if let Some(size) = self.store_batch_system.max_batch_size {
             if size == 0 || size > MAX_BATCH_SIZE_PER_TICK {
@@ -1205,6 +1223,34 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.apply_batch_system.pool_size, 1);
         assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 2048);
+    }
+
+    #[test]
+    fn test_validate_pool_size_limits() {
+        let limit = get_max_apply_pool_size();
+        let validate = |cfg: &mut Config| {
+            cfg.validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+        };
+
+        let mut cfg = Config::new();
+        cfg.apply_batch_system.pool_size = limit + 1;
+        cfg.store_batch_system.pool_size = limit + 1;
+        validate(&mut cfg).unwrap();
+        assert_eq!(cfg.apply_batch_system.pool_size, limit);
+        assert_eq!(cfg.store_batch_system.pool_size, limit);
+
+        let mut cfg = Config::new();
+        cfg.apply_batch_system.pool_size = 0;
+        validate(&mut cfg).unwrap_err();
+
+        let mut cfg = Config::new();
+        cfg.store_batch_system.pool_size = 0;
+        validate(&mut cfg).unwrap_err();
     }
 
     #[test]
