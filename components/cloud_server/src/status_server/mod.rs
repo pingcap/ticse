@@ -9,7 +9,7 @@ mod profile;
 
 use std::{
     borrow::Cow,
-    convert::TryInto,
+    convert::{Infallible, TryInto},
     env::args,
     error::Error as StdError,
     net::SocketAddr,
@@ -23,7 +23,7 @@ use std::{
 use api_version::{api_v2::TXN_KEY_PREFIX, ApiV2};
 use async_stream::stream;
 use builtin_dfs::BuiltinDfsFileMeta;
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use collections::{HashMap, HashSet};
 use concurrency_manager::ConcurrencyManager;
 use encryption_conf_change::{
@@ -103,7 +103,7 @@ use tokio::{
     runtime::{Builder, Runtime},
     sync::{
         oneshot::{self, Receiver, Sender},
-        Semaphore,
+        OwnedSemaphorePermit, Semaphore,
     },
 };
 use tokio_openssl::SslStream;
@@ -1642,6 +1642,52 @@ impl StatusServer {
     }
 
     const DFS_FILE_READ_CONCURRENCY: usize = 128;
+    const DFS_FILE_READ_CHUNK_SIZE: usize = 1024 * 1024;
+
+    fn spawn_blocking_with_dfs_read_permit<T, F>(
+        handle: &tokio::runtime::Handle,
+        permit: OwnedSemaphorePermit,
+        task: F,
+    ) -> tokio::task::JoinHandle<(T, OwnedSemaphorePermit)>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        // Dropping a JoinHandle detaches its blocking task. Keep the permit in
+        // the task so request cancellation cannot admit another full-file read
+        // while this one is still running.
+        handle.spawn_blocking(move || (task(), permit))
+    }
+
+    fn make_dfs_file_read_response(data: Bytes, permit: OwnedSemaphorePermit) -> Response<Body> {
+        let content_length = data.len();
+        // A wrapped body bypasses Hyper's HTTP/1 whole-body fast path. The stream
+        // owns the permit for as long as it owns the complete source buffer.
+        let stream =
+            futures::stream::unfold((data, 0, permit), |(data, start_off, permit)| async move {
+                if start_off >= data.len() {
+                    return None;
+                }
+                let end_off = start_off
+                    .saturating_add(Self::DFS_FILE_READ_CHUNK_SIZE)
+                    .min(data.len());
+                // Hyper can drop the body after queueing Content-Length bytes,
+                // before the transport flushes its final chunk. Detach a final
+                // slice from a larger source so it cannot retain the complete
+                // file after the stream and its permit are dropped.
+                let chunk = if end_off == data.len() && start_off > 0 {
+                    Bytes::copy_from_slice(&data[start_off..end_off])
+                } else {
+                    data.slice(start_off..end_off)
+                };
+                Some((Ok::<_, Infallible>(chunk), (data, end_off, permit)))
+            });
+        Response::builder()
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CONTENT_LENGTH, content_length.to_string())
+            .body(Body::wrap_stream(stream))
+            .unwrap()
+    }
 
     async fn handle_dfs_file_read(
         req: Request<Body>,
@@ -1666,7 +1712,7 @@ impl StatusServer {
                 "failed to get tokio runtime handle",
             ));
         }
-        let _permit = match ctx.dfs_file_read_semaphore.try_acquire() {
+        let permit = match ctx.dfs_file_read_semaphore.clone().try_acquire_owned() {
             Err(_) => {
                 warn!("too many concurrent DFS file read requests");
                 return Ok(make_response(
@@ -1679,8 +1725,8 @@ impl StatusServer {
         let start = Instant::now();
         let handle = handle_res.unwrap();
         let engine = ctx.kvengine.clone();
-        let spawn_res = handle
-            .spawn_blocking(move || match file_type {
+        let spawn_res =
+            Self::spawn_blocking_with_dfs_read_permit(&handle, permit, move || match file_type {
                 FileType::TxnChunk => {
                     debug_assert_eq!(start_off, 0);
                     engine.get_txn_chunk_manager().read_local_chunk(id)
@@ -1695,7 +1741,7 @@ impl StatusServer {
                 "failed to execute blocking task",
             ));
         }
-        let read_res = spawn_res.unwrap();
+        let (read_res, permit) = spawn_res.unwrap();
         if let Err(read_err) = read_res {
             error!("Failed to read file: {:?}", read_err);
             return Ok(make_response(
@@ -1705,10 +1751,7 @@ impl StatusServer {
         }
         info!("read local dfs file {} takes {:?}", id, start.elapsed());
         let data = read_res.unwrap();
-        Ok(Response::builder()
-            .header(header::CONTENT_TYPE, "application/octet-stream")
-            .body(Body::from(data))
-            .unwrap())
+        Ok(Self::make_dfs_file_read_response(data, permit))
     }
 
     async fn handle_dfs_file_create(
@@ -2733,7 +2776,7 @@ impl StatusServer {
             kvengine: self.kvengine.clone(),
             rfengine: self.rfengine.clone(),
             concurrency_manager: self.concurrency_manager.clone(),
-            dfs_file_read_semaphore: Semaphore::new(Self::DFS_FILE_READ_CONCURRENCY),
+            dfs_file_read_semaphore: Arc::new(Semaphore::new(Self::DFS_FILE_READ_CONCURRENCY)),
             pd_client: self.pd_client.clone(),
             encryption_conf_change_mgr,
         });
@@ -3015,7 +3058,7 @@ struct StatusContext {
     kvengine: kvengine::Engine,
     rfengine: RfEngine,
     concurrency_manager: ConcurrencyManager,
-    dfs_file_read_semaphore: Semaphore,
+    dfs_file_read_semaphore: Arc<Semaphore>,
     pd_client: Arc<dyn PdClient>,
     encryption_conf_change_mgr: EncryptionConfChangeManager,
 }
@@ -3442,20 +3485,29 @@ fn get_first_path_segment(path: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use std::{
+        convert::Infallible,
         future::Future,
         io::{Read, Write},
-        net::TcpStream,
+        net::{TcpListener, TcpStream},
         path::PathBuf,
         pin::Pin,
         sync::{
             atomic::{AtomicU64, Ordering},
-            Arc,
+            mpsc, Arc,
         },
+        time::Duration,
     };
 
+    use bytes::Bytes;
     use cloud_encryption::MasterKey;
     use concurrency_manager::ConcurrencyManager;
     use file_system::IoRateLimiter;
+    use hyper::{
+        body::HttpBody,
+        header::{CONTENT_LENGTH, TRANSFER_ENCODING},
+        service::{make_service_fn, service_fn},
+        Client, Server,
+    };
     use kvengine::limiter::StoreLimiter;
     use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
     use rfengine::RfEngineConfig;
@@ -3468,6 +3520,7 @@ mod tests {
     };
     use security::{SecurityConfig, SecurityManager};
     use tikv::config::ConfigController;
+    use tokio::sync::Semaphore;
 
     use super::*;
 
@@ -3662,5 +3715,157 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(super::get_first_path_segment(input), expected);
         }
+    }
+    #[tokio::test]
+    async fn test_dfs_file_read_response_streams_all_chunks() {
+        let final_chunk_size = 37;
+        let data_len = StatusServer::DFS_FILE_READ_CHUNK_SIZE * 2 + final_chunk_size;
+        let expected = Bytes::from(
+            (0..data_len)
+                .map(|i| (i % u8::MAX as usize) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = semaphore.clone().try_acquire_owned().unwrap();
+        let response = StatusServer::make_dfs_file_read_response(expected.clone(), permit);
+
+        assert_eq!(
+            response.headers().get(CONTENT_LENGTH).unwrap(),
+            expected.len().to_string().as_str()
+        );
+        assert_eq!(semaphore.available_permits(), 0);
+
+        let mut body = response.into_body();
+        let mut actual = Vec::with_capacity(expected.len());
+        let mut chunk_sizes = Vec::new();
+        let mut chunk_uniqueness = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            chunk_sizes.push(chunk.len());
+            chunk_uniqueness.push(chunk.is_unique());
+            actual.extend_from_slice(&chunk);
+        }
+
+        assert_eq!(
+            chunk_sizes,
+            vec![
+                StatusServer::DFS_FILE_READ_CHUNK_SIZE,
+                StatusServer::DFS_FILE_READ_CHUNK_SIZE,
+                final_chunk_size,
+            ]
+        );
+        assert_eq!(chunk_uniqueness, vec![false, false, true]);
+        assert_eq!(actual, expected);
+        assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_dfs_file_read_permit_outlives_detached_blocking_task() {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = semaphore.clone().try_acquire_owned().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (unblock_tx, unblock_rx) = mpsc::channel();
+
+        let join_handle = StatusServer::spawn_blocking_with_dfs_read_permit(
+            &tokio::runtime::Handle::current(),
+            permit,
+            move || {
+                started_tx.send(()).unwrap();
+                unblock_rx.recv().unwrap();
+            },
+        );
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Dropping the request-side handle detaches the blocking task, but the
+        // task must retain the only permit until the read itself finishes.
+        drop(join_handle);
+        semaphore.clone().try_acquire_owned().unwrap_err();
+
+        unblock_tx.send(()).unwrap();
+        let permit =
+            tokio::time::timeout(Duration::from_secs(5), semaphore.clone().acquire_owned())
+                .await
+                .unwrap()
+                .unwrap();
+        drop(permit);
+    }
+
+    #[tokio::test]
+    async fn test_dfs_file_read_response_releases_permit_on_completion_and_drop() {
+        let semaphore = Arc::new(Semaphore::new(1));
+
+        let permit = semaphore.clone().try_acquire_owned().unwrap();
+        let response = StatusServer::make_dfs_file_read_response(Bytes::new(), permit);
+        semaphore.clone().try_acquire_owned().unwrap_err();
+        assert!(
+            hyper::body::to_bytes(response.into_body())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        drop(semaphore.clone().try_acquire_owned().unwrap());
+
+        let data = Bytes::from(vec![42; StatusServer::DFS_FILE_READ_CHUNK_SIZE + 1]);
+        let permit = semaphore.clone().try_acquire_owned().unwrap();
+        let response = StatusServer::make_dfs_file_read_response(data, permit);
+        let mut body = response.into_body();
+        assert_eq!(
+            body.data().await.unwrap().unwrap().len(),
+            StatusServer::DFS_FILE_READ_CHUNK_SIZE
+        );
+        semaphore.clone().try_acquire_owned().unwrap_err();
+
+        drop(body);
+        drop(semaphore.clone().try_acquire_owned().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_dfs_file_read_response_is_compatible_with_hyper_client() {
+        let expected = Bytes::from(vec![7; StatusServer::DFS_FILE_READ_CHUNK_SIZE + 17]);
+        let semaphore = Arc::new(Semaphore::new(1));
+        let response_data = expected.clone();
+        let response_semaphore = semaphore.clone();
+        let make_service = make_service_fn(move |_| {
+            let data = response_data.clone();
+            let semaphore = response_semaphore.clone();
+            async move {
+                Ok::<_, Infallible>(service_fn(move |_| {
+                    let data = data.clone();
+                    let permit = semaphore.clone().try_acquire_owned().unwrap();
+                    async move {
+                        Ok::<_, Infallible>(StatusServer::make_dfs_file_read_response(data, permit))
+                    }
+                }))
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let server = Server::from_tcp(listener)
+            .unwrap()
+            .serve(make_service)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            });
+        let server_task = tokio::spawn(server);
+
+        let client = Client::new();
+        let response = client
+            .get(format!("http://{addr}/dfs/1").parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), hyper::StatusCode::OK);
+        assert_eq!(
+            response.headers().get(CONTENT_LENGTH).unwrap(),
+            expected.len().to_string().as_str()
+        );
+        assert!(response.headers().get(TRANSFER_ENCODING).is_none());
+        let actual = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(semaphore.available_permits(), 1);
+
+        drop(client);
+        let _ = shutdown_tx.send(());
+        server_task.await.unwrap().unwrap();
     }
 }
