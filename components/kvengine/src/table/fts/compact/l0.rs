@@ -352,8 +352,11 @@ async fn build_fts_dirs_for_table(
     let mut indexers = ordered_indexes
         .iter()
         .map(|index_def| {
+            let tokenizer_name = index_def
+                .tracked_layout
+                .writer_tokenizer(&index_def.inner.parser_type)?;
             TantivyIndexWriter::new_in_memory_with_layout(
-                &index_def.inner.parser_type,
+                tokenizer_name,
                 &index_def.tracked_layout.index_layout,
             )
         })

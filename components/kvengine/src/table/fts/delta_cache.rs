@@ -272,7 +272,7 @@ impl FtsDeltaCache {
         &self,
         spec: FtsDeltaBuildSpec,
         schema: Schema,
-        parser_type: &str,
+        legacy_parser_type: &str,
         tracked_index_layout: &crate::table::fts::TrackedIndexLayout,
         blob_tables: Arc<HashMap<u64, BlobTable>>,
         encryption_key: Option<cloud_encryption::EncryptionKey>,
@@ -289,7 +289,7 @@ impl FtsDeltaCache {
                 &spec.input,
                 key,
                 schema,
-                parser_type,
+                legacy_parser_type,
                 tracked_index_layout,
                 blob_tables,
                 encryption_key,
@@ -314,7 +314,7 @@ async fn build_delta_index(
     input: &FtsDeltaInput,
     key: CacheKey,
     schema: Schema,
-    parser_type: &str,
+    legacy_parser_type: &str,
     tracked_index_layout: &crate::table::fts::TrackedIndexLayout,
     blob_tables: Arc<HashMap<u64, BlobTable>>,
     encryption_key: Option<cloud_encryption::EncryptionKey>,
@@ -367,8 +367,9 @@ async fn build_delta_index(
         .iter()
         .map(|col| build_stringify_fn(col).unwrap_or_else(|_| empty_stringify_fn()))
         .collect::<Vec<_>>();
+    let tokenizer_name = tracked_index_layout.writer_tokenizer(legacy_parser_type)?;
     let mut index_writer = TantivyIndexWriter::new_in_memory_with_layout(
-        parser_type,
+        tokenizer_name,
         &tracked_index_layout.index_layout,
     )?;
 

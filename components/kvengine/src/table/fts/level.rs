@@ -157,6 +157,16 @@ pub struct TrackedIndexLayout {
 }
 
 impl TrackedIndexLayout {
+    pub fn writer_tokenizer<'a>(&self, legacy_parser_type: &'a str) -> Result<&'a str> {
+        match self.field_layout {
+            FtsFieldLayout::FtsFieldLayoutLegacyBody
+            | FtsFieldLayout::FtsFieldLayoutUnspecified => Ok(legacy_parser_type),
+            FtsFieldLayout::FtsFieldLayoutColIdString => Ok(analyzer_type_name(
+                bm25_analyzer_type(&self.field_options)?,
+            )?),
+        }
+    }
+
     pub fn select_field_layout(&self, query_col_id: i64) -> Result<SingleFieldLayout> {
         match self.field_layout {
             FtsFieldLayout::FtsFieldLayoutLegacyBody
@@ -181,6 +191,41 @@ impl TrackedIndexLayout {
                         self.col_ids
                     )
                 }),
+        }
+    }
+}
+
+fn bm25_analyzer_type(field_options: &[FullTextIndexFieldOption]) -> Result<FullTextAnalyzerType> {
+    let mut bm25_analyzer = None;
+    for option in field_options {
+        if !option.get_enable_bm25() {
+            continue;
+        }
+        let analyzer = option.get_analyzer_type();
+        if let Some(existing) = bm25_analyzer {
+            if existing != analyzer {
+                bail!(
+                    "inconsistent BM25 analyzers {:?} and {:?}; per-field text analyzers are not supported",
+                    existing,
+                    analyzer
+                );
+            }
+        } else {
+            bm25_analyzer = Some(analyzer);
+        }
+    }
+    bm25_analyzer.ok_or_else(|| anyhow!("FTS index layout must contain at least one BM25 field"))
+}
+
+fn analyzer_type_name(analyzer: FullTextAnalyzerType) -> Result<&'static str> {
+    match analyzer {
+        FullTextAnalyzerType::FtsAnalyzerExactValueV1 => Ok("EXACT_VALUE_V1"),
+        FullTextAnalyzerType::FtsAnalyzerStandardV1 => Ok("STANDARD_V1"),
+        FullTextAnalyzerType::FtsAnalyzerMultilingualV1 => Ok("MULTILINGUAL_V1"),
+        FullTextAnalyzerType::FtsAnalyzerNgramV1 => Ok("NGRAM_V1"),
+        FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1 => Ok("PATH_HIERARCHY_V1"),
+        FullTextAnalyzerType::FtsAnalyzerUnspecified => {
+            bail!("BM25 field requires a specified analyzer")
         }
     }
 }
@@ -258,9 +303,7 @@ fn build_index_layout(
                 }
                 fields.push(SingleFieldLayout::new_bytes_with_field(field, field_name));
             }
-            if !fields.iter().any(SingleFieldLayout::enable_bm25) {
-                bail!("FTS index layout must contain at least one BM25 text field");
-            }
+            bm25_analyzer_type(&field_options)?;
         }
     }
     Ok((field_col_ids, field_options, IndexLayout::new(fields)))
@@ -776,6 +819,27 @@ mod tests {
 
     use super::*;
 
+    fn push_field(
+        index_def: &mut FullTextIndexDef,
+        col_id: i64,
+        analyzer: FullTextAnalyzerType,
+        enable_bm25: bool,
+        delimiter: Option<&str>,
+    ) {
+        let mut option = kvenginepb::fts::FullTextIndexFieldOption::new();
+        option.set_analyzer_type(analyzer);
+        option.set_enable_bm25(enable_bm25);
+        if let Some(delimiter) = delimiter {
+            let mut path = kvenginepb::fts::PathHierarchyOption::new();
+            path.set_delimiter(delimiter.to_string());
+            option.set_path_hierarchy(path);
+        }
+        let mut field = FullTextIndexFieldDef::new();
+        field.set_col_id(col_id);
+        field.set_index_field_option(option);
+        index_def.mut_index_fields().push(field);
+    }
+
     #[test]
     fn test_tracked_index_layout_from_tracked_meta_accepts_only_legacy_layout() {
         let legacy_meta = new_legacy_tracked_index_meta(11, 7);
@@ -832,27 +896,6 @@ mod tests {
 
     #[test]
     fn test_index_layout_uses_index_fields_as_physical_schema() {
-        fn push_field(
-            index_def: &mut FullTextIndexDef,
-            col_id: i64,
-            analyzer: FullTextAnalyzerType,
-            enable_bm25: bool,
-            delimiter: Option<&str>,
-        ) {
-            let mut option = kvenginepb::fts::FullTextIndexFieldOption::new();
-            option.set_analyzer_type(analyzer);
-            option.set_enable_bm25(enable_bm25);
-            if let Some(delimiter) = delimiter {
-                let mut path = kvenginepb::fts::PathHierarchyOption::new();
-                path.set_delimiter(delimiter.to_string());
-                option.set_path_hierarchy(path);
-            }
-            let mut field = FullTextIndexFieldDef::new();
-            field.set_col_id(col_id);
-            field.set_index_field_option(option);
-            index_def.mut_index_fields().push(field);
-        }
-
         let mut index_def = FullTextIndexDef::new();
         index_def.set_index_id(8);
         push_field(
@@ -909,6 +952,85 @@ mod tests {
         assert_eq!(
             layout.field_options[2].get_path_hierarchy().get_delimiter(),
             "/"
+        );
+    }
+
+    #[test]
+    fn test_new_layout_writer_tokenizer_comes_from_bm25_field() {
+        let mut index_def = FullTextIndexDef::new();
+        index_def.set_index_id(8);
+        index_def.set_parser_type("EXACT_VALUE_V1".to_string());
+        push_field(
+            &mut index_def,
+            101,
+            FullTextAnalyzerType::FtsAnalyzerExactValueV1,
+            false,
+            None,
+        );
+        push_field(
+            &mut index_def,
+            202,
+            FullTextAnalyzerType::FtsAnalyzerMultilingualV1,
+            true,
+            None,
+        );
+        let meta = new_tracked_index_meta(
+            11,
+            index_def.get_index_id(),
+            vec![101, 202],
+            FtsFieldLayout::FtsFieldLayoutColIdString,
+        );
+
+        let layout =
+            tracked_index_layout_from_tracked_meta_and_index_def(&meta, &index_def).unwrap();
+
+        assert_eq!(
+            layout
+                .writer_tokenizer(index_def.get_parser_type())
+                .unwrap(),
+            "MULTILINGUAL_V1"
+        );
+    }
+
+    #[test]
+    fn test_new_layout_rejects_inconsistent_bm25_analyzers() {
+        let mut index_def = FullTextIndexDef::new();
+        index_def.set_index_id(8);
+        push_field(
+            &mut index_def,
+            101,
+            FullTextAnalyzerType::FtsAnalyzerStandardV1,
+            true,
+            None,
+        );
+        push_field(
+            &mut index_def,
+            202,
+            FullTextAnalyzerType::FtsAnalyzerMultilingualV1,
+            true,
+            None,
+        );
+        let meta = new_tracked_index_meta(
+            11,
+            index_def.get_index_id(),
+            vec![101, 202],
+            FtsFieldLayout::FtsFieldLayoutColIdString,
+        );
+
+        let err =
+            tracked_index_layout_from_tracked_meta_and_index_def(&meta, &index_def).unwrap_err();
+
+        assert!(err.to_string().contains("inconsistent BM25 analyzers"));
+    }
+
+    #[test]
+    fn test_legacy_layout_writer_tokenizer_uses_parser_type() {
+        let layout =
+            tracked_index_layout_from_tracked_meta(&new_legacy_tracked_index_meta(11, 8)).unwrap();
+
+        assert_eq!(
+            layout.writer_tokenizer("STANDARD_V1").unwrap(),
+            "STANDARD_V1"
         );
     }
 }
