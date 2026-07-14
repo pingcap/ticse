@@ -76,6 +76,14 @@ impl Config {
             )
             .into());
         }
+        if self.conn_options.max_retry_count > 0
+            && self.conn_options.retry_sleep_interval.0 == Duration::ZERO
+        {
+            return Err(
+                "dfs retry-sleep-interval must be greater than zero when retries are enabled"
+                    .into(),
+            );
+        }
         if self.conn_options.retry_sleep_interval.0 > MAX_RETRY_BACKOFF_DURATION {
             return Err(format!(
                 "dfs retry-sleep-interval {:?} is invalid, it must be at most {:?}",
@@ -205,5 +213,13 @@ mod tests {
             ReadableDuration(MAX_RETRY_BACKOFF_DURATION + Duration::from_nanos(1));
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("retry-sleep-interval"));
+
+        let mut config = Config::default();
+        config.conn_options.retry_sleep_interval = ReadableDuration(Duration::ZERO);
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("greater than zero"));
+
+        config.conn_options.max_retry_count = 0;
+        config.validate().unwrap();
     }
 }
