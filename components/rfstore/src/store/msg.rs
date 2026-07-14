@@ -4,7 +4,10 @@ use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Debug, sync::Arc, time::
 
 use cloud_encryption::EncryptionKey;
 use health_controller::{InspectFactor, LatencyInspector};
-use kvengine::{FilePrepareType, table::schema_file::SchemaFile};
+use kvengine::{
+    FilePrepareType,
+    table::{TxnFile, schema_file::SchemaFile},
+};
 use kvenginepb::TxnFileRef;
 use kvproto::{
     kvrpcpb::ExtraOp as TxnExtraOp,
@@ -54,6 +57,8 @@ pub enum PeerMsg {
     PrepareTxnFileResult {
         entry_index: u64,
         peer_id: u64,
+        apply_generation: u64,
+        txn_file: TxnFile,
     },
     Persisted(PersistReady),
     RaftlogFetched(crate::store::worker::FetchedLogs),
@@ -175,7 +180,11 @@ pub(crate) enum ApplyMsg {
         commit_index: u64,
         encryption_key: Option<EncryptionKey>,
     },
-    ResumeTxnFile(u64 /* commit index */),
+    ResumeTxnFile {
+        commit_index: u64,
+        apply_generation: u64,
+        txn_file: TxnFile,
+    },
     TriggerRefreshShardStates,
     Change {
         cmd: ChangeObserver,
@@ -395,6 +404,7 @@ pub struct MsgApplyResult {
 pub struct MsgRegistration {
     pub(crate) peer: metapb::Peer,
     pub(crate) term: u64,
+    pub(crate) apply_generation: u64,
     pub(crate) apply_state: RaftApplyState,
     pub(crate) region: metapb::Region,
     #[derivative(Debug = "ignore")]
@@ -406,6 +416,7 @@ impl MsgRegistration {
         Self {
             peer: peer.peer.clone(),
             term: peer.term(),
+            apply_generation: peer.apply_generation,
             apply_state: peer.get_store().apply_state(),
             region: peer.get_store().region().clone(),
             encryption_key: peer.encryption_key.clone(),

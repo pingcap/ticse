@@ -22,7 +22,7 @@ use kvengine::{
     PendingFileType, PrepareOpts, STORAGE_CLASS_KEY, SnapAccess, TRIM_OVER_BOUND,
     TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch,
     encode_extra_txn_status_key, encryption_key_from_shard_properties, mvcc,
-    table::{InnerKey, memtable::WriteBatchEntry},
+    table::{InnerKey, TxnFile, memtable::WriteBatchEntry},
     util::PropertiesHelper,
 };
 use kvenginepb::{TxnFileRef, TxnFileRefs};
@@ -281,6 +281,8 @@ impl ApplyMsgs {
 pub struct Applier {
     pub(crate) peer: metapb::Peer,
     pub(crate) term: u64,
+    /// Runtime-only token identifying the current in-memory applier lifetime.
+    pub(crate) apply_generation: u64,
     pub(crate) region: metapb::Region,
 
     /// If the applier should be stopped from polling.
@@ -315,6 +317,7 @@ pub struct Applier {
     pub(crate) scheduled_change_sets: VecDeque<ScheduledChangeSet>,
 
     pub(crate) prepared_change_sets: HashMap<u64, kvengine::ChangeSet>,
+    prepared_txn_files: PreparedTxnFileQueue,
 
     pub(crate) role: raft::StateRole,
 
@@ -422,6 +425,7 @@ impl Applier {
         let mut applier = Self::default(reg.peer, reg.region, reg.apply_state);
         applier.encryption_key = reg.encryption_key;
         applier.term = reg.term;
+        applier.apply_generation = reg.apply_generation;
         applier
     }
 
@@ -431,6 +435,7 @@ impl Applier {
         Self {
             peer: metapb::Peer::default(),
             term: 1,
+            apply_generation: 0,
             region,
             apply_state: RaftApplyState {
                 applied_index: 5,
@@ -453,6 +458,7 @@ impl Applier {
             paused_apply_queue: PausedApplyQueue::default(),
             scheduled_change_sets: VecDeque::new(),
             prepared_change_sets: HashMap::new(),
+            prepared_txn_files: PreparedTxnFileQueue::default(),
             role: raft::StateRole::Follower,
             mem_table_state: None,
             last_property_term: 0,
@@ -511,6 +517,7 @@ impl Applier {
         let mut applier = Self::default(peer, region, apply_state);
         applier.encryption_key = encryption_key;
         applier.term = apply_state.applied_index_term;
+        applier.apply_generation = 0;
         applier
     }
 
@@ -518,6 +525,7 @@ impl Applier {
         Self {
             peer,
             term: 0,
+            apply_generation: 0,
             region,
             apply_state,
             snap: None,
@@ -537,6 +545,7 @@ impl Applier {
             paused_apply_queue: PausedApplyQueue::default(),
             scheduled_change_sets: VecDeque::new(),
             prepared_change_sets: HashMap::new(),
+            prepared_txn_files: PreparedTxnFileQueue::default(),
             role: raft::StateRole::Follower,
             mem_table_state: None,
             last_property_term: 0,
@@ -549,6 +558,15 @@ impl Applier {
         self.snap.take();
         self.lock_cache = HashMap::new();
         self.mem_table_state.take();
+    }
+
+    fn discard_prepared_txn_files_le(&mut self, watermark: u64) {
+        self.prepared_txn_files.discard_le(watermark);
+    }
+
+    fn take_prepared_txn_file(&mut self, log_index: u64) -> Option<TxnFile> {
+        self.discard_prepared_txn_files_le(log_index.saturating_sub(1));
+        self.prepared_txn_files.take(log_index)
     }
 
     fn update_lock_cache_metrics(&mut self) {
@@ -840,6 +858,7 @@ impl Applier {
         engine: &Engine,
         wb: &mut kvengine::WriteBatch,
         txn_file_ref: TxnFileRef,
+        prepared_txn_file: Option<TxnFile>,
     ) {
         debug!("{} apply txn file ref {:?}", self.tag(), txn_file_ref);
         if !txn_file_ref.user_meta.is_empty() {
@@ -907,6 +926,9 @@ impl Applier {
         }
         let mut txn_file_refs = TxnFileRefs::new();
         txn_file_refs.mut_txn_file_refs().push(txn_file_ref);
+        if let Some(txn_file) = prepared_txn_file {
+            wb.set_prepared_txn_file(txn_file);
+        }
         wb.set_property(TXN_FILE_REF, &txn_file_refs.write_to_bytes().unwrap());
     }
 
@@ -1088,7 +1110,8 @@ impl Applier {
             }
             CustomRaftLogType::TxnFileRef => {
                 let txn_file_ref = cl.get_txn_file_ref().unwrap();
-                self.exec_txn_file_ref(engine, wb, txn_file_ref);
+                let prepared_txn_file = self.take_prepared_txn_file(log_index);
+                self.exec_txn_file_ref(engine, wb, txn_file_ref, prepared_txn_file);
             }
             CustomRaftLogType::SharedLockWritePut
             | CustomRaftLogType::SharedLockLockPut
@@ -1814,6 +1837,7 @@ impl Applier {
                 // clear_caches to avoid memory leak.
                 self.clear_caches();
                 self.apply_state = RaftApplyState::from_snapshot(cs.get_snapshot());
+                self.discard_prepared_txn_files_le(self.apply_state.applied_index);
                 ctx.engine.ingest(cs, false)
             } else {
                 PEER_WRITE_CMD_COUNTER.change_set.inc();
@@ -1974,6 +1998,7 @@ impl Applier {
 
         self.pending_cmds.normals.clear();
         self.pending_cmds.normals.shrink_to_fit();
+        self.prepared_txn_files.clear();
         let mut event = TraceEvent::default();
         if let Some(e) = self.trace.reset(ApplyMemoryTrace::default()) {
             event = event + e;
@@ -2209,28 +2234,30 @@ impl Applier {
         let tag = self.tag();
         self.paused_apply_queue
             .pause(entry_index, &format!("{} txn file", tag));
+        // Record GC protection before dispatching async preparation so
+        // re-registration and destroy cleanup can always observe it.
+        ctx.engine.track_unapplied_pending_files_txn_file(
+            self.region_id(),
+            entry_index,
+            PendingFileType::TxnFile,
+            txn_file_ref.get_chunk_ids().to_vec(),
+        );
         let txn_chunk_manager = ctx.engine.get_txn_chunk_manager();
         let router = ctx.router.clone().unwrap();
         let region_id = self.region_id();
         let peer_id = self.id();
+        let apply_generation = self.apply_generation;
         let worker_pool = txn_chunk_manager.worker_pool().clone();
-        let engine = ctx.engine.clone();
         let start = Instant::now();
         worker_pool.spawn_blocking(move || {
             tikv_util::set_current_region(region_id);
             PREPARE_TASK_WAIT_TIME_HISTOGRAM
                 .with_label_values(&["txn"])
                 .observe(duration_to_sec(start.saturating_elapsed()));
-            // Track pending txn files to avoid GC mistakenly deleting them before they are
-            // applied to KvEngine. Will be untracked in KvEngine::Write().
-            engine.track_unapplied_pending_files_txn_file(
-                region_id,
-                entry_index,
-                PendingFileType::TxnFile,
-                txn_file_ref.get_chunk_ids().to_vec(),
-            );
-            if let Err(err) =
-                txn_chunk_manager.prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), encryption_key)
+            fail_point!("before_prepare_txn_file_worker", |_| {});
+            let prepare_encryption_key = encryption_key.clone();
+            if let Err(err) = txn_chunk_manager
+                .prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), prepare_encryption_key)
             {
                 // We can't handle the error here, just panic.
                 panic!(
@@ -2238,18 +2265,53 @@ impl Applier {
                     tag, err, txn_file_ref, entry_index
                 );
             }
+            let txn_file = txn_chunk_manager
+                .load_txn_file_from_ref(
+                    region_id,
+                    txn_file_ref.shard_ver,
+                    &txn_file_ref,
+                    true,
+                    encryption_key,
+                )
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "{} failed to load txn file from ref, err {:?}, txn_file_ref {:?}, entry_index {}",
+                        tag, err, txn_file_ref, entry_index
+                    )
+                });
             fail_point!("after_load_local_txn_files");
             router.send(
                 region_id,
                 PeerMsg::PrepareTxnFileResult {
                     entry_index,
                     peer_id,
+                    apply_generation,
+                    txn_file,
                 },
             );
         });
     }
 
-    fn handle_resume_txn_file(&mut self, ctx: &mut ApplyContext, commit_index: u64) {
+    fn handle_resume_txn_file(
+        &mut self,
+        ctx: &mut ApplyContext,
+        commit_index: u64,
+        apply_generation: u64,
+        txn_file: TxnFile,
+    ) {
+        if apply_generation != self.apply_generation {
+            info!(
+                "ignore stale resume txn file from old applier generation";
+                "tag" => %self.tag(),
+                "region_id" => self.region_id(),
+                "peer_id" => self.id(),
+                "commit_index" => commit_index,
+                "result_generation" => apply_generation,
+                "current_generation" => self.apply_generation,
+            );
+            return;
+        }
+
         // Resume txn file would be stale after restore snapshot.
         if self.apply_state.applied_index >= commit_index {
             info!(
@@ -2258,9 +2320,11 @@ impl Applier {
                 self.apply_state.applied_index,
                 commit_index
             );
+            self.discard_prepared_txn_files_le(commit_index);
             return;
         }
 
+        self.prepared_txn_files.insert(commit_index, txn_file);
         if !self
             .paused_apply_queue
             .pick_unpause(commit_index, &format!("{} txn file", self.tag()))
@@ -2422,8 +2486,12 @@ impl Applier {
             } => {
                 self.handle_prepare_txn_file(ctx, txn_file_ref, commit_index, encryption_key);
             }
-            ApplyMsg::ResumeTxnFile(commit_index) => {
-                self.handle_resume_txn_file(ctx, commit_index);
+            ApplyMsg::ResumeTxnFile {
+                commit_index,
+                apply_generation,
+                txn_file,
+            } => {
+                self.handle_resume_txn_file(ctx, commit_index, apply_generation, txn_file);
             }
             ApplyMsg::TriggerRefreshShardStates => {
                 self.trigger_refresh_shard_states(ctx);
@@ -3454,11 +3522,165 @@ pub(crate) fn is_index_key(key: &[u8]) -> bool {
     trimmed_key.starts_with(TABLE_PREFIX) && trimmed_key.ends_with(INDEX_PREFIX_SEP)
 }
 
+#[derive(Default)]
+struct PreparedTxnFileQueue {
+    entries: VecDeque<(u64, TxnFile)>,
+}
+
+impl PreparedTxnFileQueue {
+    fn insert(&mut self, commit_index: u64, txn_file: TxnFile) {
+        match self
+            .entries
+            .iter()
+            .position(|(idx, _)| *idx >= commit_index)
+        {
+            Some(pos) if self.entries[pos].0 == commit_index => {
+                self.entries[pos] = (commit_index, txn_file);
+            }
+            Some(pos) => self.entries.insert(pos, (commit_index, txn_file)),
+            None => self.entries.push_back((commit_index, txn_file)),
+        }
+    }
+
+    fn discard_le(&mut self, watermark: u64) {
+        while self
+            .entries
+            .front()
+            .is_some_and(|(idx, _)| *idx <= watermark)
+        {
+            self.entries.pop_front();
+        }
+    }
+
+    fn take(&mut self, log_index: u64) -> Option<TxnFile> {
+        if self
+            .entries
+            .front()
+            .is_some_and(|(idx, _)| *idx == log_index)
+        {
+            return self.entries.pop_front().map(|(_, txn_file)| txn_file);
+        }
+        None
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> vec_deque::Iter<'_, (u64, TxnFile)> {
+        self.entries.iter()
+    }
+}
+
+#[cfg(any(test, feature = "testexport"))]
+pub mod test_util {
+    use super::*;
+
+    pub(crate) fn new_test_txn_file_ref(chunk_ids: Vec<u64>) -> TxnFileRef {
+        let mut txn_file_ref = TxnFileRef::default();
+        txn_file_ref.set_start_ts(123);
+        txn_file_ref.set_shard_ver(1);
+        txn_file_ref.set_chunk_ids(chunk_ids);
+        txn_file_ref
+    }
+
+    pub(crate) fn new_test_apply_ctx(engine: Engine) -> ApplyContext {
+        let (peer_sender, _) = tikv_util::mpsc::unbounded();
+        let (store_sender, _) = tikv_util::mpsc::unbounded();
+        ApplyContext::new(
+            engine,
+            Some(RaftRouter::new(peer_sender, store_sender)),
+            None,
+            None,
+        )
+    }
+
+    fn new_test_txn_file(start_ts: u64) -> TxnFile {
+        TxnFile::new(
+            kvengine::table::TxnFileId::new(1, 1, start_ts),
+            vec![],
+            kvengine::table::TxnCtx::new(
+                vec![].into(),
+                vec![].into(),
+                start_ts,
+                InnerKey::from_inner_buf(b"a"),
+                InnerKey::from_inner_buf(b"z"),
+            ),
+        )
+        .unwrap()
+    }
+
+    struct ScopedFailPoint(&'static str);
+
+    impl ScopedFailPoint {
+        fn new(name: &'static str, actions: &str) -> Self {
+            fail::cfg(name, actions).unwrap();
+            Self(name)
+        }
+    }
+
+    impl Drop for ScopedFailPoint {
+        fn drop(&mut self) {
+            fail::remove(self.0);
+        }
+    }
+
+    /// Test helper that verifies a stale txn-file result from the old
+    /// applier generation is ignored after re-registration and does not touch
+    /// the new generation's paused state or pending-file tracking.
+    pub fn assert_stale_prepare_txn_file_result_is_ignored_after_registration() {
+        let _guard = ScopedFailPoint::new("before_prepare_txn_file_worker", "return");
+
+        let (test_engine, _applier_tx) = kvengine::test_engine::new_test_engine();
+        let engine = test_engine.engine.clone();
+        let mut ctx = new_test_apply_ctx(engine.clone());
+        let mut applier = Applier::new_for_test();
+
+        applier.handle_prepare_txn_file(&mut ctx, new_test_txn_file_ref(vec![11, 12]), 9, None);
+        let old_generation = applier.apply_generation;
+
+        let reg = MsgRegistration {
+            peer: applier.peer.clone(),
+            term: applier.term + 1,
+            apply_generation: old_generation + 1,
+            apply_state: applier.apply_state,
+            region: applier.region.clone(),
+            encryption_key: None,
+        };
+        applier.handle_registration(reg);
+
+        applier.handle_prepare_txn_file(&mut ctx, new_test_txn_file_ref(vec![21, 22]), 12, None);
+        applier.handle_resume_txn_file(&mut ctx, 9, old_generation, new_test_txn_file(9));
+
+        assert!(applier.prepared_txn_files.entries.is_empty());
+        assert_eq!(applier.paused_apply_queue.paused_sequences, vec![12]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
+    use kvengine::table::{InnerKey, TxnCtx, TxnFile, TxnFileId};
     use raft_proto::eraftpb::Entry;
 
     use super::*;
+
+    fn new_test_txn_file(start_ts: u64) -> TxnFile {
+        TxnFile::new(
+            TxnFileId::new(1, 1, start_ts),
+            vec![],
+            TxnCtx::new(
+                vec![].into(),
+                vec![].into(),
+                start_ts,
+                InnerKey::from_inner_buf(b"a"),
+                InnerKey::from_inner_buf(b"z"),
+            ),
+        )
+        .unwrap()
+    }
 
     #[test]
     fn test_change_set_type_compaction_includes_fts_and_vector_index_update() {
@@ -3726,6 +3948,64 @@ mod tests {
         assert!(queue.pick_unpause(2, ""));
         assert!(!queue.pick_unpause(2, ""));
         assert!(queue.must_not_paused());
+    }
+
+    #[test]
+    fn test_prepared_txn_file_queue_orders_and_consumes_by_log_index() {
+        let mut queue = PreparedTxnFileQueue::default();
+        queue.insert(9, new_test_txn_file(9));
+        queue.insert(7, new_test_txn_file(7));
+        queue.insert(11, new_test_txn_file(11));
+        queue.insert(9, new_test_txn_file(90));
+
+        let indexes = queue.iter().map(|(idx, _)| *idx).collect::<Vec<_>>();
+        assert_eq!(indexes, vec![7, 9, 11]);
+
+        queue.discard_le(8);
+        let indexes = queue.iter().map(|(idx, _)| *idx).collect::<Vec<_>>();
+        assert_eq!(indexes, vec![9, 11]);
+
+        let txn_file = queue.take(9).unwrap();
+        assert_eq!(txn_file.start_ts(), 90);
+        let indexes = queue.iter().map(|(idx, _)| *idx).collect::<Vec<_>>();
+        assert_eq!(indexes, vec![11]);
+    }
+
+    #[test]
+    fn test_handle_resume_txn_file_discards_stale_generation_by_exact_sequence() {
+        let (test_engine, _applier_tx) = kvengine::test_engine::new_test_engine();
+        let engine = test_engine.engine.clone();
+        let mut ctx = test_util::new_test_apply_ctx(engine.clone());
+        let mut applier = Applier::new_for_test();
+        applier.apply_generation = 2;
+        applier.paused_apply_queue.pause(12, "current txn file");
+        applier.prepared_txn_files.insert(15, new_test_txn_file(15));
+
+        let expected_remaining = HashSet::from([11, 12, 21, 22]);
+        engine.track_unapplied_pending_files_txn_file(
+            applier.region_id(),
+            9,
+            PendingFileType::TxnFile,
+            vec![11, 12],
+        );
+        engine.track_unapplied_pending_files_txn_file(
+            applier.region_id(),
+            12,
+            PendingFileType::TxnFile,
+            vec![21, 22],
+        );
+
+        applier.handle_resume_txn_file(&mut ctx, 9, 1, new_test_txn_file(9));
+
+        assert_eq!(applier.paused_apply_queue.paused_sequences, vec![12]);
+        let prepared_indexes = applier
+            .prepared_txn_files
+            .iter()
+            .map(|(idx, _)| *idx)
+            .collect::<Vec<_>>();
+        assert_eq!(prepared_indexes, vec![15]);
+        let shard = engine.get_shard(applier.region_id()).unwrap();
+        assert_eq!(shard.get_unapplied_pending_files(), expected_remaining);
     }
 
     #[test]
