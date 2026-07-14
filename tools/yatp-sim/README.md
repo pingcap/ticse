@@ -34,6 +34,23 @@ cargo run -p yatp-sim --release -- \
   --config configs/fairness-off.toml
 ```
 
+Run the complete symmetric fair/legacy matrix from one base workload:
+
+```bash
+cargo run -p yatp-sim --release -- \
+  --config configs/fairness-on.toml \
+  --paired-matrix
+```
+
+The matrix runner creates both `fair-global` and `legacy-global` configurations
+from each shared scenario. A unit test normalizes the two mode-specific fields
+and fails if any other parameter differs. Individual reports plus
+`paired-index.json` and a side-by-side `paired-report.html` are written under
+`target/yatp-sim/matrix/`. The paired summary includes victim and offender QPS,
+P95/P99, combined QPS, task CPU, QPS/core, CPU-cap ratio, lifecycle counts,
+token retry/wait totals, request timeouts, and fair-queue wait. Each mode is
+also compared with its own 100 ms refill baseline.
+
 The two example workloads are identical except for the fairness switch and
 their output file names:
 
@@ -48,6 +65,13 @@ work, and debug-build overhead can distort workloads with short slices.
 To create another workload, copy either example, change the keyspace groups and
 task fields, and keep all non-fairness fields identical when comparing the two
 queue modes.
+
+The built-in matrix covers max CPU `3.6/2.8/2.0/1.6`, refill interval
+`100/50/20/10/5/1ms`, admission/runtime allocation interval
+`1000/250/50/1us`, burst window `20/50/100/200ms`, and `2/32/128` keyspaces.
+It also contains enforcement and dry-run pairs. Refill sweeps keep the burst
+window at `100ms`; burst sweeps retain a refill interval no larger than the
+smallest burst window.
 
 Each run prints one interval summary per `stats-print-interval`, followed by an
 aggregate run summary after the workload finishes, and writes:
@@ -113,16 +137,18 @@ summary-path = "target/yatp-sim/summary.json"
 
 [read-pool]
 workers = 4
+cpu-admission-mode = "fair-global"
 
 [read-pool.keyspace-fairness]
 enabled = true
 use-wall-time = false
 slice-precharge-us = 1000
 
-[read-pool.fair-global-cpu-admission]
-enabled = false
+[read-pool.global-cpu-admission]
+dry-run = false
 max-cpu-cores = 4.0
 refill-interval = "100ms"
+burst-window = "100ms"
 admit-interval-us = 1000
 request-timeout = "1h"
 
@@ -176,19 +202,21 @@ Fields that are omitted from the second task use the defaults below.
 | Field | Default | Description |
 | --- | --- | --- |
 | `workers` | `4` | Fixed YATP worker count. The simulator does not use worker auto-scaling. |
+| `cpu-admission-mode` | `disabled` | Admission implementation: `disabled`, `fair-global`, or `legacy-global`. Fair mode requires keyspace fairness; legacy mode requires the regular multilevel queue. |
 | `keyspace-fairness.enabled` | `false` | Uses the keyspace-fair queue when true and the regular multilevel queue when false. |
 | `keyspace-fairness.use-wall-time` | `true` | Charges time spent inside each `Future::poll()` when true; otherwise charges thread CPU time. |
 | `keyspace-fairness.slice-precharge-us` | `0` | Virtual time charged at poll start and reconciled after the poll. Maximum: `1_000_000`. |
-| `fair-global-cpu-admission.enabled` | `false` | Enables the production fair-queue global CPU admission controller. Requires `keyspace-fairness.enabled = true`. |
-| `fair-global-cpu-admission.max-cpu-cores` | `4.0` | Maximum aggregate task CPU. The token capacity is this value multiplied by `refill-interval`. |
-| `fair-global-cpu-admission.refill-interval` | `100ms` | Global CPU token-bucket refill interval. Minimum: `1ms`. |
-| `fair-global-cpu-admission.admit-interval-us` | `1000` | CPU consumed inside a configured task slice between fair CPU checkpoints. Must be greater than zero. |
-| `fair-global-cpu-admission.request-timeout` | `1h` | Time after task submission when admission changes to `Bypassed` for that task. Must be greater than zero. |
+| `global-cpu-admission.max-cpu-cores` | `4.0` | Maximum aggregate task CPU. This determines refill rate; burst capacity is independently controlled by `burst-window`. |
+| `global-cpu-admission.dry-run` | `false` | Charges and reports tokens without blocking fair dispatch or legacy initial admission. |
+| `global-cpu-admission.refill-interval` | `100ms` | Token refill and retry cadence. Minimum: `1ms`; it must not exceed `burst-window`. |
+| `global-cpu-admission.burst-window` | `100ms` | Maximum CPU time represented by a full bucket, independent of refill cadence. |
+| `global-cpu-admission.admit-interval-us` | `1000` | Fair checkpoint interval or legacy runtime allocation granularity, depending on mode. |
+| `global-cpu-admission.request-timeout` | `1h` | Absolute admission/runtime token deadline for a task. |
 
 `use-wall-time` only includes synchronous time inside a poll. It does not include
 time while a future is pending and not being polled.
 
-When fair global CPU admission is enabled, the simulator constructs the real
+In `fair-global` mode, the simulator constructs the real
 `CpuThrottleManager`, `ReadLimiter`, and `FairGlobalCpuAdmissionController`.
 Before the fair queue pops a task, the controller waits until the global bucket
 has positive tokens. A popped task receives a permit unless its
@@ -200,6 +228,13 @@ queue admission again. Consequently, admission can split one configured
 `slice-cpu-us` into multiple YATP polls. A bypassed task has no permit, so its
 checkpoints continue without throttling. Synchronous `blocking-wall-us` is not
 charged to the global CPU bucket.
+
+In `legacy-global` mode, the regular multilevel queue is retained. Each
+simulated task uses production legacy initial allocation, waits on the failed
+bucket's exact refill deadline, obtains runtime tokens through
+`CpuTokenHandle::allocate_more_with_wait`, records actual CPU usage, and lets
+the handle settle unused tokens on drop. This makes fair and legacy runs
+directly comparable while keeping workload parameters identical.
 
 The simulator creates unregistered Prometheus collectors and uses them to build
 the real `KeyspaceMetrics` object. The same object is connected to the pool
@@ -386,6 +421,8 @@ provide:
 | fair-queue task-slice wait duration | `KeyspaceMetrics` | keyspace | unavailable |
 | offered, submitted, suppressed, completed, cancelled | simulator controller | keyspace and task class | available |
 | whole-task latency | simulator completion path | keyspace and task class | available |
+| initial token retry count and wait | production legacy admission plus simulator timing | run | available |
+| runtime token allocation count and wait | production `CpuTokenHandle` plus simulator timing | run | available |
 
 The fair-queue metrics are serialized as `null` and displayed as `N/A` when
 fairness is disabled. They are not reported as zero, because the regular
@@ -534,7 +571,8 @@ than as one run-wide aggregate.
   fairness.
 - Priority affects ordering within a selected keyspace. It does not bypass
   cross-keyspace virtual-time ordering in fair mode.
-- Resource-control token admission is not part of this simulator.
+- `fair-global` and `legacy-global` use the production resource-control
+  admission paths; `disabled` is the only mode without token admission.
 
 ## Relevant implementation
 

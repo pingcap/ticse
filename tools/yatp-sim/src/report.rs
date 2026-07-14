@@ -218,6 +218,7 @@ slice-cpu-us = 5
                     metrics: measurement,
                 }],
             },
+            cpu_admission: Default::default(),
         }
     }
 

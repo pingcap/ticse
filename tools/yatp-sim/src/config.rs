@@ -17,6 +17,10 @@ const YATP_SIM_ROOT: &str = env!("CARGO_MANIFEST_DIR");
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SimulatorConfig {
+    #[serde(default)]
+    pub scenario_id: Option<String>,
+    #[serde(default)]
+    pub paired_mode: Option<CpuAdmissionMode>,
     #[serde(default = "default_simulation_duration")]
     pub duration: ReadableDuration,
     #[serde(default = "zero_duration")]
@@ -46,7 +50,9 @@ pub struct ReadPoolConfig {
     #[serde(default)]
     pub keyspace_fairness: KeyspaceFairnessConfig,
     #[serde(default)]
-    pub fair_global_cpu_admission: FairGlobalCpuAdmissionConfig,
+    pub cpu_admission_mode: CpuAdmissionMode,
+    #[serde(default)]
+    pub global_cpu_admission: GlobalCpuAdmissionConfig,
 }
 
 impl Default for ReadPoolConfig {
@@ -54,7 +60,8 @@ impl Default for ReadPoolConfig {
         Self {
             workers: default_workers(),
             keyspace_fairness: KeyspaceFairnessConfig::default(),
-            fair_global_cpu_admission: FairGlobalCpuAdmissionConfig::default(),
+            cpu_admission_mode: CpuAdmissionMode::Disabled,
+            global_cpu_admission: GlobalCpuAdmissionConfig::default(),
         }
     }
 }
@@ -82,47 +89,59 @@ impl Default for KeyspaceFairnessConfig {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct FairGlobalCpuAdmissionConfig {
+pub struct GlobalCpuAdmissionConfig {
     #[serde(default)]
-    pub enabled: bool,
+    pub dry_run: bool,
     #[serde(default = "default_max_cpu_cores")]
     pub max_cpu_cores: f64,
     #[serde(default = "default_cpu_refill_interval")]
     pub refill_interval: ReadableDuration,
+    #[serde(default = "default_cpu_burst_window")]
+    pub burst_window: ReadableDuration,
     #[serde(default = "default_admit_interval_us")]
     pub admit_interval_us: u64,
     #[serde(default = "default_admission_request_timeout")]
     pub request_timeout: ReadableDuration,
 }
 
-impl Default for FairGlobalCpuAdmissionConfig {
+impl Default for GlobalCpuAdmissionConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            dry_run: false,
             max_cpu_cores: default_max_cpu_cores(),
             refill_interval: default_cpu_refill_interval(),
+            burst_window: default_cpu_burst_window(),
             admit_interval_us: default_admit_interval_us(),
             request_timeout: default_admission_request_timeout(),
         }
     }
 }
 
-impl FairGlobalCpuAdmissionConfig {
-    /// Returns the global CPU token capacity for one refill interval.
-    pub fn global_cpu_quota_us(&self) -> Result<u64> {
+impl GlobalCpuAdmissionConfig {
+    /// Returns the global CPU tokens refilled in one interval.
+    pub fn global_cpu_refill_rate_us(&self) -> Result<u64> {
         ensure!(
             self.max_cpu_cores.is_finite() && self.max_cpu_cores > 0.0,
-            "read-pool.fair-global-cpu-admission.max-cpu-cores must be finite and greater than zero"
+            "read-pool.global-cpu-admission.max-cpu-cores must be finite and greater than zero"
         );
         let refill_us = u64::try_from(self.refill_interval.0.as_micros())
-            .context("read-pool.fair-global-cpu-admission.refill-interval is too large")?;
+            .context("read-pool.global-cpu-admission.refill-interval is too large")?;
         let quota_us = self.max_cpu_cores * refill_us as f64;
         ensure!(
             quota_us.is_finite() && quota_us >= 1.0 && quota_us <= u64::MAX as f64,
-            "read-pool.fair-global-cpu-admission max CPU produces an invalid token quota"
+            "read-pool.global-cpu-admission max CPU produces an invalid refill rate"
         );
         Ok(quota_us as u64)
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CpuAdmissionMode {
+    #[default]
+    Disabled,
+    FairGlobal,
+    LegacyGlobal,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -178,6 +197,10 @@ pub enum Priority {
 }
 
 impl SimulatorConfig {
+    pub fn keyspace_count(&self) -> usize {
+        self.keyspace_groups.iter().map(|group| group.count).sum()
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let path = resolve_config_path(path);
         let source = fs::read_to_string(&path)
@@ -228,25 +251,34 @@ impl SimulatorConfig {
             self.read_pool.keyspace_fairness.slice_precharge_us <= MAX_SLICE_PRECHARGE_US,
             "read-pool.keyspace-fairness.slice-precharge-us must not exceed {MAX_SLICE_PRECHARGE_US}"
         );
-        let admission = &self.read_pool.fair_global_cpu_admission;
+        let admission = &self.read_pool.global_cpu_admission;
         ensure!(
             admission.refill_interval.0 >= Duration::from_millis(1),
-            "read-pool.fair-global-cpu-admission.refill-interval must be at least 1ms"
+            "read-pool.global-cpu-admission.refill-interval must be at least 1ms"
+        );
+        ensure!(
+            admission.refill_interval.0 <= admission.burst_window.0,
+            "read-pool.global-cpu-admission.refill-interval must not exceed burst-window"
         );
         ensure!(
             admission.admit_interval_us > 0,
-            "read-pool.fair-global-cpu-admission.admit-interval-us must be greater than zero"
+            "read-pool.global-cpu-admission.admit-interval-us must be greater than zero"
         );
         ensure!(
             admission.request_timeout.0 > Duration::ZERO,
-            "read-pool.fair-global-cpu-admission.request-timeout must be greater than zero"
+            "read-pool.global-cpu-admission.request-timeout must be greater than zero"
         );
-        admission.global_cpu_quota_us()?;
-        if admission.enabled {
-            ensure!(
+        admission.global_cpu_refill_rate_us()?;
+        match self.read_pool.cpu_admission_mode {
+            CpuAdmissionMode::FairGlobal => ensure!(
                 self.read_pool.keyspace_fairness.enabled,
-                "read-pool.fair-global-cpu-admission requires keyspace fairness"
-            );
+                "fair-global CPU admission requires keyspace fairness"
+            ),
+            CpuAdmissionMode::LegacyGlobal => ensure!(
+                !self.read_pool.keyspace_fairness.enabled,
+                "legacy-global CPU admission requires keyspace fairness to be disabled"
+            ),
+            CpuAdmissionMode::Disabled => {}
         }
         ensure!(
             !self.keyspace_groups.is_empty(),
@@ -451,6 +483,10 @@ fn default_cpu_refill_interval() -> ReadableDuration {
     ReadableDuration::millis(100)
 }
 
+fn default_cpu_burst_window() -> ReadableDuration {
+    ReadableDuration::millis(100)
+}
+
 fn default_admit_interval_us() -> u64 {
     1_000
 }
@@ -507,13 +543,18 @@ slice-cpu-us = 10
         assert_eq!(config.read_pool.workers, 4);
         assert!(!config.read_pool.keyspace_fairness.enabled);
         assert!(config.read_pool.keyspace_fairness.use_wall_time);
-        let admission = &config.read_pool.fair_global_cpu_admission;
-        assert!(!admission.enabled);
+        assert_eq!(
+            config.read_pool.cpu_admission_mode,
+            CpuAdmissionMode::Disabled
+        );
+        let admission = &config.read_pool.global_cpu_admission;
+        assert!(!admission.dry_run);
         assert_eq!(admission.max_cpu_cores, 4.0);
         assert_eq!(admission.refill_interval, ReadableDuration::millis(100));
+        assert_eq!(admission.burst_window, ReadableDuration::millis(100));
         assert_eq!(admission.admit_interval_us, 1_000);
         assert_eq!(admission.request_timeout, ReadableDuration::hours(1));
-        assert_eq!(admission.global_cpu_quota_us().unwrap(), 400_000);
+        assert_eq!(admission.global_cpu_refill_rate_us().unwrap(), 400_000);
 
         let task = &config.keyspace_groups[0].tasks[0];
         assert_eq!(task.task_cpu_jitter_us, 0);
@@ -561,9 +602,8 @@ slice-cpu-us = 10
 
     #[test]
     fn test_fair_global_cpu_admission_requires_keyspace_fairness() {
-        let source = format!(
-            "[read-pool.fair-global-cpu-admission]\nenabled = true\n\n{MINIMAL_CLOSED_LOOP}"
-        );
+        let source =
+            format!("[read-pool]\ncpu-admission-mode = \"fair-global\"\n\n{MINIMAL_CLOSED_LOOP}");
         let error = SimulatorConfig::parse(&source).unwrap_err().to_string();
         assert!(error.contains("requires keyspace fairness"), "{error}");
     }
@@ -571,12 +611,15 @@ slice-cpu-us = 10
     #[test]
     fn test_fair_global_cpu_admission_computes_global_quota() {
         let source = format!(
-            "[read-pool.keyspace-fairness]\nenabled = true\n\n[read-pool.fair-global-cpu-admission]\nenabled = true\nmax-cpu-cores = 2.5\nrefill-interval = \"20ms\"\nadmit-interval-us = 250\nrequest-timeout = \"5s\"\n\n{MINIMAL_CLOSED_LOOP}"
+            "[read-pool]\ncpu-admission-mode = \"fair-global\"\n\n[read-pool.keyspace-fairness]\nenabled = true\n\n[read-pool.global-cpu-admission]\nmax-cpu-cores = 2.5\nrefill-interval = \"20ms\"\nburst-window = \"100ms\"\nadmit-interval-us = 250\nrequest-timeout = \"5s\"\n\n{MINIMAL_CLOSED_LOOP}"
         );
         let config = SimulatorConfig::parse(&source).unwrap();
-        let admission = &config.read_pool.fair_global_cpu_admission;
-        assert!(admission.enabled);
-        assert_eq!(admission.global_cpu_quota_us().unwrap(), 50_000);
+        let admission = &config.read_pool.global_cpu_admission;
+        assert_eq!(
+            config.read_pool.cpu_admission_mode,
+            CpuAdmissionMode::FairGlobal
+        );
+        assert_eq!(admission.global_cpu_refill_rate_us().unwrap(), 50_000);
         assert_eq!(admission.admit_interval_us, 250);
         assert_eq!(admission.request_timeout, ReadableDuration::secs(5));
     }
@@ -586,11 +629,12 @@ slice-cpu-us = 10
         for field in [
             "max-cpu-cores = 0",
             "refill-interval = \"0us\"",
+            "refill-interval = \"101ms\"\nburst-window = \"100ms\"",
             "admit-interval-us = 0",
             "request-timeout = \"0s\"",
         ] {
             let source =
-                format!("[read-pool.fair-global-cpu-admission]\n{field}\n\n{MINIMAL_CLOSED_LOOP}");
+                format!("[read-pool.global-cpu-admission]\n{field}\n\n{MINIMAL_CLOSED_LOOP}");
             assert!(SimulatorConfig::parse(&source).is_err(), "accepted {field}");
         }
     }

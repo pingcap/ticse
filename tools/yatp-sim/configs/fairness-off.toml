@@ -9,11 +9,19 @@ summary-path = "target/yatp-sim/fairness-off.json"
 
 [read-pool]
 workers = 4
+cpu-admission-mode = "legacy-global"
 
 [read-pool.keyspace-fairness]
 enabled = false
 use-wall-time = false
 slice-precharge-us = 1000
+
+[read-pool.global-cpu-admission]
+max-cpu-cores = 2.8
+refill-interval = "1ms"
+burst-window = "100ms"
+admit-interval-us = 1000
+request-timeout = "1h"
 
 [[keyspace-groups]]
 name = "noisy"

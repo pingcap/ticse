@@ -5,7 +5,7 @@ use std::{
     collections::BinaryHeap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
     },
     thread,
@@ -17,13 +17,15 @@ use cpu_time::ThreadTime;
 use kvproto::kvrpcpb::CommandPri;
 use prometheus::Counter;
 use rand::{Rng, SeedableRng, rngs::StdRng};
+use resource_control::{CpuTokenHandle, ReadLimiter};
 use tikv::read_pool::{ReadPoolHandle, ReadPoolTaskPollCpuRecorder};
 use tikv_util::yatp_pool::{FairCpuBudgetAction, fair_cpu_checkpoint};
 
 use crate::{
-    config::{ArrivalMode, Priority, SimulatorConfig, TaskConfig},
+    config::{ArrivalMode, CpuAdmissionMode, Priority, SimulatorConfig, TaskConfig},
     metrics::{
-        KeyspaceDescriptor, KeyspaceMetricStore, MetricsRecorder, ReportData, TaskDescriptor,
+        CpuAdmissionMetricsReport, KeyspaceDescriptor, KeyspaceMetricStore, MetricsRecorder,
+        ReportData, TaskDescriptor,
     },
 };
 
@@ -173,6 +175,7 @@ impl TaskRuntime {
 struct WorkloadRunner<'a> {
     config: &'a SimulatorConfig,
     handle: &'a ReadPoolHandle,
+    legacy_read_limiter: Option<ReadLimiter>,
     runtimes: Vec<TaskRuntime>,
     events: BinaryHeap<Reverse<GeneratorEvent>>,
     completion_tx: Sender<Completion>,
@@ -181,25 +184,61 @@ struct WorkloadRunner<'a> {
     cancelled: Arc<AtomicBool>,
     next_task_id: u64,
     metrics: MetricsRecorder,
+    cpu_admission_metrics: Arc<CpuAdmissionMetrics>,
+}
+
+#[derive(Default)]
+struct CpuAdmissionMetrics {
+    initial_retry_count: AtomicU64,
+    initial_wait_nanos: AtomicU64,
+    runtime_allocation_count: AtomicU64,
+    runtime_wait_nanos: AtomicU64,
+    request_timeout_count: AtomicU64,
+}
+
+impl CpuAdmissionMetrics {
+    fn report(&self) -> CpuAdmissionMetricsReport {
+        CpuAdmissionMetricsReport {
+            initial_retry_count: self.initial_retry_count.load(Ordering::Relaxed),
+            initial_wait_seconds: Duration::from_nanos(
+                self.initial_wait_nanos.load(Ordering::Relaxed),
+            )
+            .as_secs_f64(),
+            runtime_allocation_count: self.runtime_allocation_count.load(Ordering::Relaxed),
+            runtime_wait_seconds: Duration::from_nanos(
+                self.runtime_wait_nanos.load(Ordering::Relaxed),
+            )
+            .as_secs_f64(),
+            request_timeout_count: self.request_timeout_count.load(Ordering::Relaxed),
+        }
+    }
+
+    fn add_wait(target: &AtomicU64, elapsed: Duration) {
+        let nanos = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        target.fetch_add(nanos, Ordering::Relaxed);
+    }
 }
 
 pub fn run(
     config: &SimulatorConfig,
     handle: &ReadPoolHandle,
+    legacy_read_limiter: Option<ReadLimiter>,
     metric_store: KeyspaceMetricStore,
 ) -> Result<ReportData> {
-    WorkloadRunner::new(config, handle, metric_store)?.run()
+    WorkloadRunner::new(config, handle, legacy_read_limiter, metric_store)?.run()
 }
 
 impl<'a> WorkloadRunner<'a> {
     fn new(
         config: &'a SimulatorConfig,
         handle: &'a ReadPoolHandle,
+        legacy_read_limiter: Option<ReadLimiter>,
         metric_store: KeyspaceMetricStore,
     ) -> Result<Self> {
         let (completion_tx, completion_rx) = mpsc::channel();
         let plan = build_workload_plan(config)?;
         let metrics = MetricsRecorder::new(config, plan.keyspaces, plan.tasks, metric_store)?;
+        let cpu_admission_metrics = Arc::new(CpuAdmissionMetrics::default());
         let runtimes = plan.runtimes;
         let events = runtimes
             .iter()
@@ -213,6 +252,7 @@ impl<'a> WorkloadRunner<'a> {
         Ok(Self {
             config,
             handle,
+            legacy_read_limiter,
             runtimes,
             events,
             completion_tx,
@@ -221,6 +261,7 @@ impl<'a> WorkloadRunner<'a> {
             cancelled: Arc::new(AtomicBool::new(false)),
             next_task_id: 0,
             metrics,
+            cpu_admission_metrics,
         })
     }
 
@@ -299,7 +340,9 @@ impl<'a> WorkloadRunner<'a> {
         } else {
             generation_end_elapsed
         };
-        self.metrics.finish(finished_at)
+        let mut report = self.metrics.finish(finished_at)?;
+        report.cpu_admission = self.cpu_admission_metrics.report();
+        Ok(report)
     }
 
     fn process_ready_completions(
@@ -493,16 +536,28 @@ impl<'a> WorkloadRunner<'a> {
         let completion_tx = self.completion_tx.clone();
         let cancelled = self.cancelled.clone();
         let submitted_at = Instant::now();
-        let admission = &self.config.read_pool.fair_global_cpu_admission;
-        let fair_global_cpu_request_deadline = admission
-            .enabled
+        let admission = &self.config.read_pool.global_cpu_admission;
+        let fair_global_cpu_request_deadline = (self.config.read_pool.cpu_admission_mode
+            == CpuAdmissionMode::FairGlobal)
             .then(|| {
                 submitted_at
                     .checked_add(admission.request_timeout.0)
                     .context("fair global CPU admission request deadline overflow")
             })
             .transpose()?;
-        let admit_interval_us = admission.enabled.then_some(admission.admit_interval_us);
+        let admit_interval_us = (self.config.read_pool.cpu_admission_mode
+            == CpuAdmissionMode::FairGlobal)
+            .then_some(admission.admit_interval_us);
+        let legacy_admission =
+            self.legacy_read_limiter
+                .clone()
+                .map(|read_limiter| LegacyAdmission {
+                    read_limiter,
+                    keyspace_id,
+                    allocation_us: admission.admit_interval_us,
+                    request_timeout: admission.request_timeout.0,
+                    metrics: self.cpu_admission_metrics.clone(),
+                });
         let completion_observer = Arc::new(TaskCompletionObserver::new(
             runtime_id,
             submitted_at,
@@ -519,8 +574,14 @@ impl<'a> WorkloadRunner<'a> {
         self.handle
             .spawn_with_poll_cpu_recorder(
                 async move {
-                    let completed =
-                        run_task(task_config, identity, cancelled, admit_interval_us).await;
+                    let completed = run_task(
+                        task_config,
+                        identity,
+                        cancelled,
+                        admit_interval_us,
+                        legacy_admission,
+                    )
+                    .await;
                     future_completion_observer.record_task_result(completed);
                 },
                 priority,
@@ -684,11 +745,21 @@ enum SampleKind {
     BlockingWall = 0xc4e8_6913_2dab_705f,
 }
 
+#[derive(Clone)]
+struct LegacyAdmission {
+    read_limiter: ReadLimiter,
+    keyspace_id: u32,
+    allocation_us: u64,
+    request_timeout: Duration,
+    metrics: Arc<CpuAdmissionMetrics>,
+}
+
 async fn run_task(
     config: Arc<TaskConfig>,
     identity: TaskIdentity,
     cancelled: Arc<AtomicBool>,
     admit_interval_us: Option<u64>,
+    legacy_admission: Option<LegacyAdmission>,
 ) -> bool {
     let mut remaining_cpu_us = sample_duration_us(
         config.task_cpu_us,
@@ -698,6 +769,14 @@ async fn run_task(
         0,
         SampleKind::TaskCpu,
     );
+    let legacy_handle = match legacy_admission.as_ref() {
+        Some(admission) => match allocate_legacy_initial(admission, remaining_cpu_us).await {
+            Ok(handle) => handle,
+            Err(()) => return false,
+        },
+        None => None,
+    };
+    let mut actual_cpu_us = 0u64;
     let mut slice_index = 0u64;
     while remaining_cpu_us > 0 && !cancelled.load(Ordering::Acquire) {
         let slice_cpu_us = sample_duration_us(
@@ -709,7 +788,29 @@ async fn run_task(
             SampleKind::SliceCpu,
         )
         .min(remaining_cpu_us);
+        if let Some(ref handle) = legacy_handle {
+            let required = actual_cpu_us.saturating_add(slice_cpu_us);
+            if required > handle.allocated() {
+                admission_runtime_allocation_started(legacy_admission.as_ref().unwrap());
+                let started_at = Instant::now();
+                let result = handle
+                    .allocate_more_with_wait(required - handle.allocated())
+                    .await;
+                admission_runtime_allocation_finished(
+                    legacy_admission.as_ref().unwrap(),
+                    started_at.elapsed(),
+                );
+                if result.is_err() {
+                    handle.record_actual_usage(actual_cpu_us);
+                    return false;
+                }
+            }
+        }
         consume_cpu_with_admission(slice_cpu_us, admit_interval_us).await;
+        actual_cpu_us = actual_cpu_us.saturating_add(slice_cpu_us);
+        if let Some(ref handle) = legacy_handle {
+            handle.record_actual_usage(actual_cpu_us);
+        }
 
         let blocking_wall_us = sample_duration_us(
             config.blocking_wall_us,
@@ -730,6 +831,61 @@ async fn run_task(
         }
     }
     remaining_cpu_us == 0
+}
+
+async fn allocate_legacy_initial(
+    admission: &LegacyAdmission,
+    total_cpu_us: u64,
+) -> Result<Option<CpuTokenHandle>, ()> {
+    let request_deadline = Instant::now()
+        .checked_add(admission.request_timeout)
+        .ok_or(())?;
+    let initial_us = total_cpu_us.min(admission.allocation_us).max(1);
+    loop {
+        match admission.read_limiter.try_allocate_cpu(
+            admission.keyspace_id,
+            initial_us,
+            request_deadline,
+        ) {
+            Ok(handle) => return Ok(Some(handle)),
+            Err(error) => {
+                if admission.read_limiter.is_dry_run() {
+                    return Ok(None);
+                }
+                let now = Instant::now();
+                if now >= request_deadline {
+                    admission
+                        .metrics
+                        .request_timeout_count
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(());
+                }
+                let retry_at = admission
+                    .read_limiter
+                    .cpu_throttle_allocation_retry_at(admission.keyspace_id, &error)
+                    .ok_or(())?
+                    .min(request_deadline);
+                let wait = retry_at.saturating_duration_since(now);
+                admission
+                    .metrics
+                    .initial_retry_count
+                    .fetch_add(1, Ordering::Relaxed);
+                CpuAdmissionMetrics::add_wait(&admission.metrics.initial_wait_nanos, wait);
+                tikv_util::retry::sleep_async(wait).await;
+            }
+        }
+    }
+}
+
+fn admission_runtime_allocation_started(admission: &LegacyAdmission) {
+    admission
+        .metrics
+        .runtime_allocation_count
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+fn admission_runtime_allocation_finished(admission: &LegacyAdmission, elapsed: Duration) {
+    CpuAdmissionMetrics::add_wait(&admission.metrics.runtime_wait_nanos, elapsed);
 }
 
 async fn consume_cpu_with_admission(total_cpu_us: u64, admit_interval_us: Option<u64>) {

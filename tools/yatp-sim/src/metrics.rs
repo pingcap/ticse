@@ -296,6 +296,16 @@ pub struct ReportData {
     pub task_runtimes: Vec<TaskDescriptor>,
     pub windows: Vec<MetricsWindow>,
     pub summary: RunSummary,
+    pub cpu_admission: CpuAdmissionMetricsReport,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CpuAdmissionMetricsReport {
+    pub initial_retry_count: u64,
+    pub initial_wait_seconds: f64,
+    pub runtime_allocation_count: u64,
+    pub runtime_wait_seconds: f64,
+    pub request_timeout_count: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -782,6 +792,7 @@ impl MetricsRecorder {
                 total,
                 workload_phases,
             },
+            cpu_admission: CpuAdmissionMetricsReport::default(),
         })
     }
 
