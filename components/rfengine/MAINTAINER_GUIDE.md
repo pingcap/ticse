@@ -936,8 +936,15 @@ durability and retention implications.
 - Only used when lightweight backup and snapshot rlog multipart upload are
   enabled.
 - The default is 64 MiB.
+- Configuration validation rejects values that do not fit in `usize` or
+  exceed the 1 GiB local-buffer limit. This is below S3's 5 GiB per-part
+  protocol limit and prevents an invalid setting from reaching an infallible
+  capacity constructor.
 - Smaller values create more parts and increase request count; larger values
   increase per-part retry cost and memory held by each in-flight upload.
+- The uploader performs a fallible local buffer reservation before creating
+  the remote multipart upload, so a capacity error does not leave an orphaned
+  upload behind.
 - Test configs may lower this value together with the multipart threshold to
   exercise multi-part and concurrent uploads on small random-test snapshots.
 

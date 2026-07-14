@@ -58,6 +58,21 @@ use crate::{
     },
 };
 
+/// The largest retry count accepted by the DFS configuration.
+pub(crate) const MAX_RETRY_COUNT: u32 = 31;
+
+/// Cap exponential retry sleeps so malformed settings cannot overflow a
+/// `Duration` or make a retry unreasonably long.
+pub(crate) const MAX_RETRY_SLEEP_DURATION: Duration = Duration::from_secs(600);
+
+pub(crate) fn retry_sleep_duration(retry_count: u32, interval: Duration) -> Duration {
+    let multiplier = 1u32.checked_shl(retry_count).unwrap_or(u32::MAX);
+    interval
+        .checked_mul(multiplier)
+        .unwrap_or(MAX_RETRY_SLEEP_DURATION)
+        .min(MAX_RETRY_SLEEP_DURATION)
+}
+
 /// Metadata for one successfully uploaded multipart upload part.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MultipartUploadPart {
@@ -965,10 +980,34 @@ pub fn try_parse_other_file_id(key: &str) -> Option<(u64, FileType)> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::MetadataExt;
+    use std::{os::unix::fs::MetadataExt, time::Duration};
 
     use super::*;
     use crate::dfs::LocalFs;
+
+    #[test]
+    fn test_retry_sleep_duration_is_checked_and_bounded() {
+        assert_eq!(
+            retry_sleep_duration(0, Duration::from_millis(500)),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            retry_sleep_duration(1, Duration::from_millis(500)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            retry_sleep_duration(31, Duration::from_nanos(1)),
+            Duration::from_nanos(1 << 31)
+        );
+        assert_eq!(
+            retry_sleep_duration(u32::MAX, Duration::MAX),
+            MAX_RETRY_SLEEP_DURATION
+        );
+        assert_eq!(
+            retry_sleep_duration(31, Duration::from_secs(600)),
+            MAX_RETRY_SLEEP_DURATION
+        );
+    }
 
     #[test]
     fn test_local_fs() {

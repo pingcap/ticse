@@ -5,6 +5,8 @@ use std::{env, error::Error, time::Duration};
 
 use tikv_util::config::{ReadableDuration, ReadableSize};
 
+use super::{MAX_RETRY_COUNT, MAX_RETRY_SLEEP_DURATION};
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -66,9 +68,21 @@ impl Default for Config {
 }
 
 impl Config {
-    #[allow(dead_code)]
-    fn validate(&self) -> Result<(), Box<dyn Error>> {
-        // TODO(x) validate dfs config
+    pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        if self.conn_options.max_retry_count > MAX_RETRY_COUNT {
+            return Err(format!(
+                "dfs max-retry-count {} is invalid, it must be at most {}",
+                self.conn_options.max_retry_count, MAX_RETRY_COUNT
+            )
+            .into());
+        }
+        if self.conn_options.retry_sleep_interval.0 > MAX_RETRY_SLEEP_DURATION {
+            return Err(format!(
+                "dfs retry-sleep-interval {:?} is invalid, it must be at most {:?}",
+                self.conn_options.retry_sleep_interval.0, MAX_RETRY_SLEEP_DURATION
+            )
+            .into());
+        }
         Ok(())
     }
 
@@ -134,7 +148,7 @@ impl AzureConfig {
     }
 }
 
-const MAX_RETRY_COUNT: u32 = 9;
+const DEFAULT_MAX_RETRY_COUNT: u32 = 9;
 const RETRY_SLEEP_INTERVAL: Duration = Duration::from_millis(500);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 const DISPATCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -160,7 +174,7 @@ pub struct ConnOptions {
 impl Default for ConnOptions {
     fn default() -> Self {
         Self {
-            max_retry_count: MAX_RETRY_COUNT,
+            max_retry_count: DEFAULT_MAX_RETRY_COUNT,
             retry_sleep_interval: ReadableDuration(RETRY_SLEEP_INTERVAL),
             conn_timeout: ReadableDuration(CONNECTION_TIMEOUT),
             dispatch_timeout: ReadableDuration(DISPATCH_TIMEOUT),
@@ -169,5 +183,27 @@ impl Default for ConnOptions {
             keep_alive_duration: ReadableDuration(KEEP_ALIVE_INTERVAL),
             pool_idle_timeout: ReadableDuration(POOL_IDLE_TIMEOUT),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_retry_options() {
+        let config = Config::default();
+        config.validate().unwrap();
+
+        let mut config = Config::default();
+        config.conn_options.max_retry_count = MAX_RETRY_COUNT + 1;
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("max-retry-count"));
+
+        let mut config = Config::default();
+        config.conn_options.retry_sleep_interval =
+            ReadableDuration(MAX_RETRY_SLEEP_DURATION + Duration::from_nanos(1));
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("retry-sleep-interval"));
     }
 }

@@ -60,6 +60,12 @@ pub const RFENGINE_DFS_WORKER_UNHEALTHY_ERR_MSG: &str = "DFS worker unhealthy";
 /// The value stays below S3's 5 GiB single PUT object limit.
 pub const DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_THRESHOLD: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 
+/// Maximum part size accepted for snapshot rlog multipart uploads.
+///
+/// This bounds the local part buffer while remaining below S3's 5 GiB
+/// per-part limit.
+pub const MAX_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE: u64 = 1024 * 1024 * 1024; // 1 GiB
+
 /// Default maximum snapshot rlog object size allowed before backup fails.
 pub const MAX_SNAPSHOT_RLOG_OBJECT_SIZE: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB
 

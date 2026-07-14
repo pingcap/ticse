@@ -1,6 +1,6 @@
 // Copyright 2022 PingCAP, Inc.
 
-use std::path::Path;
+use std::{convert::TryFrom, path::Path};
 
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
@@ -10,7 +10,8 @@ use tikv_util::{
 use crate::{
     DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE,
     DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_THRESHOLD, MAX_EPOCH_ROTATE_LEN,
-    MAX_SNAPSHOT_RLOG_OBJECT_SIZE, MIN_EPOCH_ROTATE_LEN,
+    MAX_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE, MAX_SNAPSHOT_RLOG_OBJECT_SIZE,
+    MIN_EPOCH_ROTATE_LEN,
 };
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -242,8 +243,25 @@ impl Config {
             if self.snapshot_rlog_multipart_upload_part_size.0 == 0 {
                 return Err(
                     "rfengine snapshot_rlog_multipart_upload_part_size is invalid, it must be non-zero when snapshot_rlog_multipart_upload_threshold is non-zero"
+                    .to_owned(),
+                );
+            }
+            if usize::try_from(self.snapshot_rlog_multipart_upload_part_size.0).is_err()
+                || self.snapshot_rlog_multipart_upload_part_size.0 > isize::MAX as u64
+            {
+                return Err(
+                    "rfengine snapshot_rlog_multipart_upload_part_size is invalid, it must fit in a usize and be at most isize::MAX"
                         .to_owned(),
                 );
+            }
+            if self.snapshot_rlog_multipart_upload_part_size.0
+                > MAX_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE
+            {
+                return Err(format!(
+                    "rfengine snapshot_rlog_multipart_upload_part_size {} is invalid, it must be at most {} bytes",
+                    self.snapshot_rlog_multipart_upload_part_size.0,
+                    MAX_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE
+                ));
             }
             if self.snapshot_rlog_multipart_upload_concurrency == 0 {
                 return Err(
@@ -386,6 +404,12 @@ mod tests {
         // Invalid snapshot rlog multipart part size - zero when multipart is enabled
         let mut cfg = Config::default();
         cfg.snapshot_rlog_multipart_upload_part_size = ReadableSize(0);
+        assert!(cfg.validate(base_path.to_str().unwrap()).is_err());
+
+        // Invalid snapshot rlog multipart part size - above the local buffer limit
+        let mut cfg = Config::default();
+        cfg.snapshot_rlog_multipart_upload_part_size =
+            ReadableSize(MAX_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE + 1);
         assert!(cfg.validate(base_path.to_str().unwrap()).is_err());
 
         // Test 6: Existing WAL files - should adjust epoch_rotate_len
