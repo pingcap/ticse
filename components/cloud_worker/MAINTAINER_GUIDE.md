@@ -264,7 +264,8 @@ Design rationale:
 - Per-keyspace semaphores prevent a single keyspace from monopolizing
   worker capacity.
 - Vector-index compaction has its own semaphore and is fail-fast.
-- `GET /status/worker` exposes one autoscaling signal per limiter:
+- The `tikv_worker_limiter_load_saturation` Prometheus metric exposes one
+  autoscaling signal per limiter:
   `load_saturation = (running_tasks + pending_tasks) / max_running_tasks`.
 
 Design rationale:

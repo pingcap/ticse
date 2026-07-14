@@ -34,15 +34,7 @@ pub(crate) fn make_json_response<T>(status_code: StatusCode, resp: &T) -> Respon
 where
     T: ?Sized + serde::Serialize,
 {
-    let json = match serde_json::to_string(resp) {
-        Ok(json) => json,
-        Err(_) => {
-            return make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "failed to serialize response",
-            );
-        }
-    };
+    let json = serde_json::to_string(resp).unwrap();
     Response::builder()
         .status(status_code)
         .header(header::CONTENT_TYPE, "application/json")

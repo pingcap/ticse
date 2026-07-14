@@ -14,7 +14,8 @@ use tikv_util::{config::ReadableDuration, defer, sys::SysQuota, time::Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 use crate::metrics::{
-    WORKER_LIMITER_REQUEST_WAIT_HISTOGRAM, WORKER_LIMITER_WAITING_REQUESTS_COUNTER_VEC,
+    WORKER_LIMITER_LOAD_SATURATION_GAUGE_VEC, WORKER_LIMITER_REQUEST_WAIT_HISTOGRAM,
+    WORKER_LIMITER_WAITING_REQUESTS_COUNTER_VEC,
 };
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -149,14 +150,43 @@ impl WorkerType {
 }
 
 pub struct Permit {
-    _global_permit: OwnedSemaphorePermit,
+    global_permit: Option<OwnedSemaphorePermit>,
     _keyspace_permit: OwnedSemaphorePermit,
+    load_saturation: LoadSaturation,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug)]
-pub(crate) struct WorkerLimiterStatusSnapshot {
-    /// `(running_tasks + pending_tasks) / max_running_tasks`.
-    pub load_saturation: f64,
+impl Drop for Permit {
+    fn drop(&mut self) {
+        drop(self.global_permit.take());
+        self.load_saturation.update_metric();
+    }
+}
+
+#[derive(Clone)]
+struct LoadSaturation {
+    worker_type: WorkerType,
+    global_concurrency_limit: usize,
+    global_semaphore: Arc<Semaphore>,
+    waiting_count: Arc<AtomicI64>,
+}
+
+impl LoadSaturation {
+    fn value(&self) -> f64 {
+        let available_global_permits = self.global_semaphore.available_permits() as i64;
+        let max_running_tasks = self.global_concurrency_limit as i64;
+        // `global_semaphore` is created with exactly `global_concurrency_limit` permits
+        // and we do not add permits dynamically.
+        debug_assert!(available_global_permits <= max_running_tasks);
+        let waiting_tasks = self.waiting_count.load(Ordering::Relaxed).max(0);
+        let running_tasks = (max_running_tasks - available_global_permits).max(0);
+        running_tasks.saturating_add(waiting_tasks) as f64 / max_running_tasks as f64
+    }
+
+    fn update_metric(&self) {
+        WORKER_LIMITER_LOAD_SATURATION_GAUGE_VEC
+            .with_label_values(&[self.worker_type.as_str()])
+            .set(self.value());
+    }
 }
 
 #[derive(Clone)]
@@ -164,13 +194,13 @@ pub(crate) struct WorkerLimiter {
     keyspace_concurrency_factor: f64,
     wait_timeout: Duration,
     max_queue_size: u64,
-    global_concurrency_limit: usize,
 
     global_semaphore: Arc<Semaphore>,
     keyspace_semaphores: Arc<DashMap<u32, Arc<Semaphore>>>,
     vector_index_semaphore: Arc<Semaphore>,
     worker_type: WorkerType,
     waiting_count: Arc<AtomicI64>,
+    load_saturation: LoadSaturation,
 }
 
 const MIN_CONCURRENCY: usize = 2;
@@ -188,19 +218,27 @@ impl WorkerLimiter {
         let global_concurrency =
             MIN_CONCURRENCY.max((cpu_cores * global_concurrency_factor) as usize);
         let global_semaphore = Arc::new(Semaphore::new(global_concurrency));
+        let waiting_count = Arc::new(AtomicI64::new(0));
         let vector_index_concurrency =
             MIN_CONCURRENCY.max((cpu_cores * vector_index_concurrency_factor) as usize);
         let vector_index_semaphore = Arc::new(Semaphore::new(vector_index_concurrency));
+        let load_saturation = LoadSaturation {
+            worker_type,
+            global_concurrency_limit: global_concurrency,
+            global_semaphore: global_semaphore.clone(),
+            waiting_count: waiting_count.clone(),
+        };
+        load_saturation.update_metric();
         Self {
             keyspace_concurrency_factor,
             wait_timeout,
             max_queue_size,
-            global_concurrency_limit: global_concurrency,
             global_semaphore,
             keyspace_semaphores: Arc::new(DashMap::new()),
             vector_index_semaphore,
             worker_type,
-            waiting_count: Arc::new(AtomicI64::new(0)),
+            waiting_count,
+            load_saturation,
         }
     }
 }
@@ -227,9 +265,11 @@ impl WorkerLimiter {
         {
             return None;
         }
+        self.load_saturation.update_metric();
 
         defer!({
             self.waiting_count.fetch_sub(1, Ordering::SeqCst);
+            self.load_saturation.update_metric();
         });
 
         // Update metrics
@@ -253,14 +293,15 @@ impl WorkerLimiter {
             .clone();
         let _keyspace_permit = semaphore.acquire_owned().await.unwrap();
         let global_semaphore = self.global_semaphore.clone();
-        let _global_permit = global_semaphore.acquire_owned().await.unwrap();
+        let global_permit = global_semaphore.acquire_owned().await.unwrap();
         let wait_duration = wait_start.saturating_elapsed();
         WORKER_LIMITER_REQUEST_WAIT_HISTOGRAM
             .with_label_values(&[self.worker_type.as_str()])
             .observe(wait_duration.as_secs_f64());
         Some(Permit {
-            _global_permit,
+            global_permit: Some(global_permit),
             _keyspace_permit,
+            load_saturation: self.load_saturation.clone(),
         })
     }
 
@@ -268,17 +309,14 @@ impl WorkerLimiter {
         self.wait_timeout
     }
 
-    pub(crate) fn status_snapshot(&self) -> WorkerLimiterStatusSnapshot {
-        let available_global_permits = self.global_semaphore.available_permits() as i64;
-        let max_running_tasks = self.global_concurrency_limit as i64;
-        // `global_semaphore` is created with exactly `global_concurrency_limit` permits
-        // and we do not add permits dynamically.
-        debug_assert!(available_global_permits <= max_running_tasks);
-        let pending_tasks = self.waiting_count.load(Ordering::Relaxed).max(0);
-        let running_tasks = (max_running_tasks - available_global_permits).max(0);
-        let load_saturation =
-            running_tasks.saturating_add(pending_tasks) as f64 / max_running_tasks as f64;
-        WorkerLimiterStatusSnapshot { load_saturation }
+    #[cfg(test)]
+    fn global_concurrency_limit(&self) -> usize {
+        self.load_saturation.global_concurrency_limit
+    }
+
+    #[cfg(test)]
+    fn load_saturation(&self) -> f64 {
+        self.load_saturation.value()
     }
 
     pub(crate) fn try_acquire_vector_index_permit(
@@ -377,7 +415,7 @@ mod tests {
     }
 
     #[test]
-    fn test_coprocessor_limiter_status_snapshot() {
+    fn test_coprocessor_limiter_load_saturation() {
         let limiter = WorkerLimiter::new(
             6.0,
             2.0,
@@ -392,28 +430,26 @@ mod tests {
             .build()
             .unwrap();
 
-        let initial = limiter.status_snapshot();
-        assert_eq!(initial.load_saturation, 0.0);
+        assert_eq!(limiter.load_saturation(), 0.0);
 
         let single_permit = runtime.block_on(limiter.acquire_permit(7)).unwrap();
-        let expected_single_load = 1.0 / limiter.global_concurrency_limit as f64;
-        let in_flight = limiter.status_snapshot();
+        let expected_single_load = 1.0 / limiter.global_concurrency_limit() as f64;
+        let in_flight = limiter.load_saturation();
         assert!(
-            (in_flight.load_saturation - expected_single_load).abs() < f64::EPSILON,
+            (in_flight - expected_single_load).abs() < f64::EPSILON,
             "unexpected load saturation with one running task: {}",
-            in_flight.load_saturation
+            in_flight
         );
         drop(single_permit);
 
         let mut permits = runtime.block_on(async {
-            let mut permits = Vec::with_capacity(limiter.global_concurrency_limit);
-            for keyspace_id in 0..limiter.global_concurrency_limit {
+            let mut permits = Vec::with_capacity(limiter.global_concurrency_limit());
+            for keyspace_id in 0..limiter.global_concurrency_limit() {
                 permits.push(limiter.acquire_permit(keyspace_id as u32).await.unwrap());
             }
             permits
         });
-        let saturated = limiter.status_snapshot();
-        assert_eq!(saturated.load_saturation, 1.0);
+        assert_eq!(limiter.load_saturation(), 1.0);
 
         let queued_limiter = limiter.clone();
         let queued_handle = runtime.spawn(async move {
@@ -425,7 +461,7 @@ mod tests {
         runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(1), async {
                 loop {
-                    if limiter.status_snapshot().load_saturation > 1.0 {
+                    if limiter.load_saturation() > 1.0 {
                         break;
                     }
                     tokio::task::yield_now().await;
@@ -435,16 +471,14 @@ mod tests {
             .expect("queued request did not increase load saturation in time");
         });
 
-        let queued = limiter.status_snapshot();
-        assert!(queued.load_saturation > 1.0);
+        assert!(limiter.load_saturation() > 1.0);
 
         drop(permits.pop());
         let queued_permit = runtime.block_on(queued_handle).unwrap();
         drop(queued_permit);
         drop(permits);
 
-        let drained = limiter.status_snapshot();
-        assert_eq!(drained.load_saturation, 0.0);
+        assert_eq!(limiter.load_saturation(), 0.0);
     }
 
     fn test_limiter_concurrency(worker_limiter: &WorkerLimiter, runtime: &tokio::runtime::Runtime) {

@@ -67,25 +67,15 @@ use tracker::{
 
 use crate::{
     Config,
-    common::make_json_response,
     load_data::{self, LoadDataManager},
     metrics::*,
     native_br::{self, NativeBrManager},
     txn_chunk,
     txn_chunk::TxnChunkHandler,
-    worker_limiter::{WorkerLimiter, WorkerLimiterStatusSnapshot},
+    worker_limiter::WorkerLimiter,
     write_sst,
     write_sst::WriteSstManager,
 };
-
-const WORKER_STATUS_PATH: &str = "/status/worker";
-
-#[derive(Serialize)]
-struct WorkerStatusResponse {
-    coprocessor: WorkerLimiterStatusSnapshot,
-    compaction: WorkerLimiterStatusSnapshot,
-    write_sst: WorkerLimiterStatusSnapshot,
-}
 
 pub(crate) struct Context {
     pub config: Config,
@@ -199,7 +189,6 @@ where
                         "/coprocessor" => handle_coprocessor(ctx, req).await,
                         "/load_data" => handle_load_data(ctx, req).await,
                         "/metrics" => handle_get_metrics(req).await,
-                        WORKER_STATUS_PATH => handle_worker_status(ctx, req).await,
                         "/debug/pprof/profile" => {
                             StatusServer::<u8, u8>::dump_cpu_prof_to_resp(req).await
                         }
@@ -820,24 +809,6 @@ async fn handle_get_metrics(req: Request<Body>) -> hyper::Result<Response<Body>>
             .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
     }
     Ok(resp)
-}
-
-async fn handle_worker_status(
-    ctx: Arc<Context>,
-    req: Request<Body>,
-) -> hyper::Result<Response<Body>> {
-    if req.method() != Method::GET {
-        return http_response!(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
-    }
-
-    // Operational endpoint intended for internal control-plane use (similar to
-    // `/metrics`). Do not expose it publicly.
-    let response = WorkerStatusResponse {
-        coprocessor: ctx.coprocessor_limiter.status_snapshot(),
-        compaction: ctx.compaction_limiter.status_snapshot(),
-        write_sst: ctx.write_sst_manager.limiter.status_snapshot(),
-    };
-    Ok(make_json_response(StatusCode::OK, &response))
 }
 
 // check if the client allow return response with gzip compression

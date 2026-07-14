@@ -141,6 +141,13 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref WORKER_LIMITER_LOAD_SATURATION_GAUGE_VEC: GaugeVec = register_gauge_vec!(
+        "tikv_worker_limiter_load_saturation",
+        "Worker limiter load saturation, calculated as (running requests + waiting requests) / global concurrency limit",
+        &["type"]
+    )
+    .unwrap();
+
     pub static ref REMOTE_COMPACT_FAILED_REQUESTS_COUNTER_VEC: RemoteCompactFailedRequestsCounterVec = register_static_int_counter_vec!(
         RemoteCompactFailedRequestsCounterVec,
         "tikv_worker_remote_compact_failed_requests_counter",
