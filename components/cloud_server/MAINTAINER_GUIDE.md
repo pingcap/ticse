@@ -736,6 +736,9 @@ Failure handling.
 - Resolve failure clears pending messages and increments metrics.
 - Tombstone errors remove the connection and mark store as tombstoned.
 - Connection timeouts broadcast unreachable to rfstore.
+- A successfully re-established connection reports the store reachable to
+  rfstore, invalidating cold down-store recovery work created by the earlier
+  transport failure.
 - Disconnection triggers backoff and stream rebuild.
 
 Why fallback exists.

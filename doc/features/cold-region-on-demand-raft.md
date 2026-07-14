@@ -62,14 +62,34 @@ Necessary conditions for entering `Cold`:
 - The region belongs to a single keyspace and covers a whole tenant or whole
   keyspace, or the region is an empty region without user data.
 - The peer is initialized.
-- A peer entering `Cold` from active state has `applied_index == last_index`.
-  A peer already in `Cold` may remain `Cold` across short Raft-only unapplied
-  gaps, such as election no-op entries.
+- A peer has `applied_index == last_index`. It enters `TempRegular` for any
+  unapplied gap, including an election no-op, and returns to `Cold` only after
+  apply catches up.
+- Pending merge state, encryption apply pause, and outstanding snapshot
+  acknowled keep the peer in `TempRegular` until their tick-driven progress
+  ends.
+- A cold leader with pending read-index work enters `TempRegular` until the read
+  queue drains, so quorum heartbeats and check-quorum continue to advance.
+- Before entering `Cold`, every peer saturates `election_elapsed` at the base
+  election timeout without allowing raft-rs to generate an automatic campaign.
 - Shard state has been refreshed, so `max_ts` is not read from a stale cache.
 
 Empty regions are handled as a special case. As long as the peer confirms that
 there is no user data, the memtable is empty, and no local initialization state
 is unfinished, it does not depend on keyspace data timestamps.
+
+Runtime active-to-`Cold` checks reuse the existing split-check tick, which has
+already loaded the shard. The check first accepts only an empty shard or a
+whole-keyspace shard whose `max_ts` is older than the configured threshold.
+Only those candidates run the remaining in-memory and Raft safety checks. This
+keeps continuously active or partial-keyspace shards on the cheap path, while a
+peer that temporarily needs regular ticks can return to `Cold` by the next
+split-check tick (three seconds by default) after its vote-lease clock is
+saturated. Since election elapsed is runtime-only, startup force-saturates it
+for peers that already pass the persisted cold-candidate checks. A peer without
+outstanding progress therefore enters `Cold` immediately instead of generating
+a large wave of temporary regular ticks. Ineligible peers keep their original
+election clock.
 
 `max_ts` represents hotness not because user reads update it, but because of an
 important business premise: active keyspaces periodically write `gc_safe_point`,
@@ -79,9 +99,20 @@ introduced again.
 
 ## State Machine
 
-Only one stable state is introduced:
+The peer has three runtime-only cold-region states:
 
 ```text
+Regular
+  Runs complete regular tick behavior.
+  Used when shard data is not cold-eligible, including unpersisted data.
+
+TempRegular
+  Shard data is still a cold candidate.
+  Runs regular scheduling for outstanding progress or vote-lease draining.
+  Leaders run RawNode::tick() only while outstanding progress requires it.
+  Quiescing leaders skip RawNode::tick().
+  Followers and candidates skip RawNode::tick().
+
 Cold
   Enter directly after all cold conditions are met.
   Does not run periodic Raft ticks.
@@ -90,36 +121,57 @@ Cold
   Reports region heartbeat every five minutes.
 ```
 
-Entering `Cold` must be deterministic. At the end of a tick or message
-processing round, if all cold conditions and required guards are satisfied, the
-peer directly marks itself as `Cold`.
+For `TempRegular` followers and candidates, the surrounding base-tick and
+maintenance work still runs, but the raft-rs tick is replaced by a bounded
+advance of `election_elapsed`. A `TempRegular` leader does the same once it has
+no progress that requires heartbeat, replication, or check-quorum work. This
+drains the vote lease without generating a timeout-driven `MsgHup` or another
+heartbeat. A leader with outstanding progress continues using the complete
+raft-rs tick until that work clears.
+
+Entering `Cold` must be deterministic. At startup or on a split-check tick, if
+all cold conditions and required guards are satisfied and `election_elapsed`
+has reached the base timeout, the peer directly marks itself as `Cold`. Reaching
+the timeout alone only saturates the counter; the state remains `TempRegular`
+until the next split-check revalidates the shard. Startup is the exception: it
+force-saturates an already-qualified cold candidate and completes the same
+state evaluation immediately. If cold data still has outstanding progress, the
+state is `TempRegular`; if the data is no longer cold, the state is `Regular`.
+Cold-specific messages only refresh an existing cold peer; they do not move a
+regularly scheduled peer back to `Cold`.
 
 Leaving `Cold` stays simple: the peer leaves only when cold eligibility is no
 longer true.
 
 - If a write request advances `max_ts` or makes the memtable non-empty, the next
-  eligibility check naturally leaves `Cold`.
-- Triggering a cold campaign does not leave `Cold`. Raft messages produced by
-  the campaign are handled by the normal ready path, while follow-up campaign
-  attempts are driven by the bounded cold campaign retry queue.
+  eligibility check naturally selects `Regular`; write proposals leave
+  `TempRegular` or `Cold` immediately.
+- Triggering a cold campaign is allowed while the peer is `Cold`. If the
+  campaign appends an election no-op, the resulting applied-index gap moves the
+  peer to `TempRegular` until apply catches up.
 
 ## Read Path
 
 ### Follower Receives A Read Request
 
-Under the target workload, a follower read for a cold tenant is rare. If the
-follower still knows a leader, it follows the normal read-index path through
-that leader while staying `Cold`. If the follower does not know any leader, it
-does not enqueue the read into `pending_reads`; it immediately starts a
+Under the target workload, a follower read for a cold tenant is rare. An
+explicit ReadIndex or replica-read request follows the normal read-index path
+through a cached leader while staying `Cold`. An ordinary Get/Snap sent to a
+follower with a cached leader keeps the normal behavior and returns a
+`NotLeader` response with that hint. If the follower does not know any leader,
+a valid ReadIndex, replica-read, Get, or Snap request immediately starts a
 request-driven campaign and returns a retryable `NotLeader` without a leader
-hint.
+hint. Ordinary Get/Snap requests are allowed to trigger the campaign only after
+store, peer, initialization, snapshot, term, and epoch validation succeeds.
 
 ```text
-if the follower knows a leader:
+if the follower knows a leader and the request supports follower read-index:
     send a normal read-index request through raft-rs
     if the read-index timeout has elapsed:
         start request-driven pre-vote / campaign while staying in Cold
         return a retryable error for the timed-out request if role change clears it
+else if the follower knows a leader:
+    return NotLeader with the cached leader hint
 else:
     start request-driven pre-vote / campaign while staying in Cold
     return retryable NotLeader(region, None)
@@ -220,6 +272,7 @@ filter regions whose cached leader is on S
 if the local peer is the deterministic candidate among non-suspected voters,
     campaign while staying in Cold
 finish scanning local affected cold followers within the configured duration
+if a TempRegular peer enters Cold after the pass, check only that peer
 the new leader reports region heartbeat
 ```
 
@@ -231,18 +284,23 @@ TiDB path:
 TiKV path:
   TiKV scans affected cold regions on store tick according to local unreachable
   observations and the grace period
+  TempRegular peers that enter Cold after the pass request one focused recheck
 ```
 
 This implementation intentionally does not add an HTTP admin wake path. Cold
 regions remain in the main worker and campaign only through foreground requests
-or the local down-store recovery scan.
+or the local down-store recovery machinery.
 
 Implementation note: rfstore does not currently feed PD's transient "down"
 store status into the store FSM. The first implementation records
-`StoreUnreachable`, waits `cold-region.store-down-grace-period`, and clears the
-suspected state when raft messages from that store are observed or after one
-bounded recovery window. A future revision should replace this approximation
-with an explicit PD down-store signal.
+`StoreUnreachable` in a shared local reachability tracker and waits
+`cold-region.store-down-grace-period`. A successful outbound transport
+connection to that store clears the observation. Inbound Raft messages do not
+clear it because they prove only the opposite communication direction and may
+have been in flight before the outbound failure. Recovery messages and retries
+carry the reachability epoch they were created from and are ignored after the
+observed store set changes. A future revision should replace this local
+approximation with an explicit PD down-store signal.
 
 ### Local TiKV Activation Rules
 
@@ -255,9 +313,16 @@ For each cold region:
     current suspected-down set.
   - Follow-up campaign attempts stay on the bounded cold campaign retry queue
     and stop after the recovery target window, after a new leader is observed,
-    when this peer becomes leader, or when the peer is no longer cold.
+    when reachability changes, when this peer becomes leader, or when the peer
+    is no longer cold.
   - If the local peer is not the candidate, it remains `Cold` but responds to
     votes and pre-votes.
+  - A `TempRegular -> Cold` transition emits one lightweight store event when
+    the local tracker has an unreachable store. If the one-pass scan already
+    skipped that peer, StoreFsm checks only that region against the mature
+    suspected-store set and current reachability epoch; it does not restart the
+    full scan. With no suspected store, the transition performs only an atomic
+    flag load.
 - If the cached leader store is offline but still reachable:
   - This is planned decommissioning and does not trigger cold recovery.
 - If the leader is on an available store:
@@ -266,6 +331,15 @@ For each cold region:
   - TiKV enters a grace period and does not immediately campaign a large number
     of cold regions. If the store communicates again during the grace period,
     TiKV clears the suspected unreachable state.
+  - If communication resumes after scanning started, queued recovery work is
+    canceled. When no other store remains a recovery target, scanning stops
+    immediately instead of finishing the old full pass.
+
+The recovery target window controls scan pacing; it is not a wall-clock expiry.
+An interrupted or delayed scan remains resumable until it reaches the end of
+the local region map. After one complete pass it stops scanning persistent-down
+stores. If another store remains down when the suspected-store set changes, the
+cursor restarts because deterministic candidate selection may have changed.
 
 Candidate selection example:
 
@@ -359,12 +433,21 @@ Add metrics for:
 
 Experimental configuration:
 
+All `cold-region` settings are startup-only and require a TiKV restart. In
+particular, changing `enabled` also changes raft-worker topology, so it cannot
+be applied through online configuration.
+
 - `cold-region.enabled`
 - `cold-region.max-ts-threshold`
 - `cold-region.read-index-timeout`
 - `cold-region.store-down-grace-period`
 - `cold-region.down-store-recovery-target-duration`
 - `cold-region.region-heartbeat-interval`; default five minutes
+
+`split-region-check-tick-interval` is not a cold-region setting, but cold mode
+requires it to be nonzero because it drives runtime active-to-`Cold` checks. It
+also bounds the normal recovery time for a temporarily active peer; the default
+is three seconds.
 
 After replacing idle, `peer_idle_duration`, `idle_worker_tick_slow`, and similar
 idle-worker configuration are deprecated or kept only as compatibility

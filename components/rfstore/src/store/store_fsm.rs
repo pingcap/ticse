@@ -1608,8 +1608,43 @@ pub(crate) struct StoreFsm {
 
 #[derive(Default)]
 struct ColdDownStoreRecovery {
-    suspected_down_stores: HashMap<u64, Instant>,
+    reachability_epoch: u64,
+    suspected_down_stores: HashMap<u64, SuspectedDownStore>,
+    scan_target_store_ids: Vec<u64>,
     cursor_end_key: Vec<u8>,
+    scan_completed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SuspectedDownStore {
+    generation: u64,
+    first_seen: Instant,
+}
+
+fn next_cold_recovery_region_batch(
+    ranges: &BTreeMap<Vec<u8>, u64>,
+    cursor_end_key: &mut Vec<u8>,
+    limit: usize,
+) -> (Vec<u64>, bool) {
+    if limit == 0 {
+        return (Vec::new(), false);
+    }
+    if ranges.is_empty() {
+        cursor_end_key.clear();
+        return (Vec::new(), true);
+    }
+
+    let limit = limit.min(ranges.len());
+    let mut region_ids = Vec::with_capacity(limit);
+    let mut entries = ranges.range((Excluded(cursor_end_key.clone()), Unbounded));
+    for _ in 0..limit {
+        let Some((end_key, region_id)) = entries.next() else {
+            break;
+        };
+        region_ids.push(*region_id);
+        cursor_end_key.clone_from(end_key);
+    }
+    (region_ids, entries.next().is_none())
 }
 
 impl StoreFsm {
@@ -1703,6 +1738,10 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::ApplyResult { region_id, peer_id } => {
                 tikv_util::set_current_region_thread_local(region_id);
                 apply_region = self.on_apply_result(region_id, peer_id);
+            }
+            StoreMsg::ColdPeerEntered(region_id) => {
+                tikv_util::set_current_region_thread_local(region_id);
+                self.on_cold_peer_entered(region_id);
             }
             StoreMsg::PeerStartupActivated(region_id) => {
                 tikv_util::set_current_region_thread_local(region_id);
@@ -1812,30 +1851,20 @@ impl<'a> StoreMsgHandler<'a> {
         if !self.ctx.cfg.cold_region.enabled {
             return;
         }
-        let grace_period = self.ctx.cfg.cold_region.store_down_grace_period.0;
         let now = Instant::now();
-        let expire_after = grace_period
-            + self
-                .ctx
-                .cfg
-                .cold_region
-                .down_store_recovery_target_duration
-                .0;
-        self.store
-            .cold_down_store_recovery
-            .suspected_down_stores
-            .retain(|_, first_seen| now.saturating_duration_since(*first_seen) <= expire_after);
-        let mut suspected_down_stores = self
-            .store
-            .cold_down_store_recovery
-            .suspected_down_stores
-            .iter()
-            .filter_map(|(&store_id, &first_seen)| {
-                (now.saturating_duration_since(first_seen) >= grace_period).then_some(store_id)
-            })
-            .collect::<Vec<_>>();
-        suspected_down_stores.sort_unstable();
-        if suspected_down_stores.is_empty() {
+        let (reachability_epoch, suspected_store_ids, recovery_target_store_ids) =
+            self.cold_store_recovery_snapshot(now);
+
+        let recovery = &mut self.store.cold_down_store_recovery;
+        if recovery.reachability_epoch != reachability_epoch
+            || recovery.scan_target_store_ids != recovery_target_store_ids
+        {
+            recovery.reachability_epoch = reachability_epoch;
+            recovery.scan_target_store_ids = recovery_target_store_ids.clone();
+            recovery.cursor_end_key.clear();
+            recovery.scan_completed = false;
+        }
+        if recovery_target_store_ids.is_empty() || recovery.scan_completed {
             return;
         }
 
@@ -1848,7 +1877,7 @@ impl<'a> StoreMsgHandler<'a> {
             .region_ranges
             .len();
         if local_region_count == 0 {
-            self.store.cold_down_store_recovery.cursor_end_key.clear();
+            self.store.cold_down_store_recovery.scan_completed = true;
             return;
         }
         let target_ticks = self
@@ -1860,77 +1889,132 @@ impl<'a> StoreMsgHandler<'a> {
             .div_ceil(self.ctx.cfg.raft_base_tick_interval.as_millis())
             .max(1);
         let batch_size = (local_region_count as u64).div_ceil(target_ticks) as usize;
-        let region_ids = self.next_cold_recovery_region_batch(batch_size);
+        let (region_ids, completed) = self.next_cold_recovery_region_batch(batch_size);
+        self.store.cold_down_store_recovery.scan_completed = completed;
 
         for region_id in region_ids {
-            let Some(peer_state) = self.ctx.try_get_peer(region_id) else {
-                continue;
-            };
-            let down_store_id = {
-                let peer_fsm = peer_state.peer_fsm.lock().unwrap();
-                let Some(leader_store_id) = peer_fsm.cold_cached_leader_store_id() else {
-                    continue;
-                };
-                if suspected_down_stores
-                    .binary_search(&leader_store_id)
-                    .is_err()
-                    || !peer_fsm.is_cold_down_store_recovery_candidate(&suspected_down_stores)
-                {
-                    continue;
-                }
-                leader_store_id
-            };
-            self.ctx.global.router.significant_send(
+            self.maybe_schedule_cold_peer_recovery(
                 region_id,
-                SignificantMsg::ColdLeaderStoreDown {
-                    store_id: down_store_id,
-                    suspected_store_ids: suspected_down_stores.clone(),
-                },
+                &recovery_target_store_ids,
+                &suspected_store_ids,
+                reachability_epoch,
             );
         }
     }
 
-    fn next_cold_recovery_region_batch(&mut self, limit: usize) -> Vec<u64> {
-        if limit == 0 {
-            return Vec::new();
+    fn on_cold_peer_entered(&mut self, region_id: u64) {
+        if !self.ctx.cfg.cold_region.enabled {
+            return;
         }
-        let meta = self.ctx.store_meta.lock().unwrap();
-        let ranges = &meta.region_map.region_ranges;
-        if ranges.is_empty() {
-            self.store.cold_down_store_recovery.cursor_end_key.clear();
-            return Vec::new();
-        }
+        let now = Instant::now();
+        let (reachability_epoch, suspected_store_ids, recovery_target_store_ids) =
+            self.cold_store_recovery_snapshot(now);
+        self.maybe_schedule_cold_peer_recovery(
+            region_id,
+            &recovery_target_store_ids,
+            &suspected_store_ids,
+            reachability_epoch,
+        );
+    }
 
-        let limit = limit.min(ranges.len());
-        let mut region_ids = Vec::with_capacity(limit);
-        let mut cursor = self.store.cold_down_store_recovery.cursor_end_key.clone();
-        let mut wrapped = false;
-        while region_ids.len() < limit {
-            let mut progressed = false;
-            for (end_key, region_id) in ranges.range((Excluded(cursor.clone()), Unbounded)) {
-                region_ids.push(*region_id);
-                cursor = end_key.clone();
-                progressed = true;
-                if region_ids.len() == limit {
-                    break;
-                }
-            }
-            if region_ids.len() == limit || wrapped {
-                break;
-            }
-            wrapped = true;
-            cursor.clear();
-            if !progressed
-                && ranges
-                    .range((Excluded(cursor.clone()), Unbounded))
-                    .next()
-                    .is_none()
+    fn cold_store_recovery_snapshot(&mut self, now: Instant) -> (u64, Vec<u64>, Vec<u64>) {
+        let grace_period = self.ctx.cfg.cold_region.store_down_grace_period.0;
+        let (reachability_epoch, suspected_store_ids) = self.sync_cold_store_reachability(now);
+        let mut recovery_target_store_ids = self
+            .store
+            .cold_down_store_recovery
+            .suspected_down_stores
+            .iter()
+            .filter_map(|(&store_id, observation)| {
+                (now.saturating_duration_since(observation.first_seen) >= grace_period)
+                    .then_some(store_id)
+            })
+            .collect::<Vec<_>>();
+        recovery_target_store_ids.sort_unstable();
+        (
+            reachability_epoch,
+            suspected_store_ids,
+            recovery_target_store_ids,
+        )
+    }
+
+    fn maybe_schedule_cold_peer_recovery(
+        &self,
+        region_id: u64,
+        recovery_target_store_ids: &[u64],
+        suspected_store_ids: &[u64],
+        reachability_epoch: u64,
+    ) {
+        let Some(peer_state) = self.ctx.try_get_peer(region_id) else {
+            return;
+        };
+        let down_store_id = {
+            let peer_fsm = peer_state.peer_fsm.lock().unwrap();
+            let Some(leader_store_id) = peer_fsm.cold_cached_leader_store_id() else {
+                return;
+            };
+            if recovery_target_store_ids
+                .binary_search(&leader_store_id)
+                .is_err()
+                || !peer_fsm.is_cold_down_store_recovery_candidate(suspected_store_ids)
             {
-                break;
+                return;
+            }
+            leader_store_id
+        };
+        self.ctx.global.router.significant_send(
+            region_id,
+            SignificantMsg::ColdLeaderStoreDown {
+                store_id: down_store_id,
+                suspected_store_ids: suspected_store_ids.to_vec(),
+                reachability_epoch,
+            },
+        );
+    }
+
+    fn sync_cold_store_reachability(&mut self, now: Instant) -> (u64, Vec<u64>) {
+        let (epoch, mut unreachable_stores) = self.ctx.global.router.store_reachability_snapshot();
+        unreachable_stores.retain(|&(store_id, _)| store_id != self.ctx.store_id());
+        let recovery = &mut self.store.cold_down_store_recovery;
+        recovery
+            .suspected_down_stores
+            .retain(|store_id, observation| {
+                unreachable_stores
+                    .binary_search_by_key(store_id, |&(store_id, _)| store_id)
+                    .is_ok_and(|index| unreachable_stores[index].1 == observation.generation)
+            });
+        for &(store_id, generation) in &unreachable_stores {
+            let observation =
+                recovery
+                    .suspected_down_stores
+                    .entry(store_id)
+                    .or_insert(SuspectedDownStore {
+                        generation,
+                        first_seen: now,
+                    });
+            if observation.generation != generation {
+                *observation = SuspectedDownStore {
+                    generation,
+                    first_seen: now,
+                };
             }
         }
-        self.store.cold_down_store_recovery.cursor_end_key = cursor;
-        region_ids
+        (
+            epoch,
+            unreachable_stores
+                .into_iter()
+                .map(|(store_id, _)| store_id)
+                .collect(),
+        )
+    }
+
+    fn next_cold_recovery_region_batch(&mut self, limit: usize) -> (Vec<u64>, bool) {
+        let meta = self.ctx.store_meta.lock().unwrap();
+        next_cold_recovery_region_batch(
+            &meta.region_map.region_ranges,
+            &mut self.store.cold_down_store_recovery.cursor_end_key,
+            limit,
+        )
     }
 
     fn update_startup_batch_metrics(&self) {
@@ -2400,11 +2484,7 @@ impl<'a> StoreMsgHandler<'a> {
     fn on_store_unreachable(&mut self, store_id: u64) {
         let now = Instant::now();
         if self.ctx.cfg.cold_region.enabled && store_id != self.ctx.store_id() {
-            self.store
-                .cold_down_store_recovery
-                .suspected_down_stores
-                .entry(store_id)
-                .or_insert(now);
+            self.sync_cold_store_reachability(now);
         }
         if self
             .store
@@ -2618,11 +2698,6 @@ impl<'a> StoreMsgHandler<'a> {
             );
             return;
         }
-        self.store
-            .cold_down_store_recovery
-            .suspected_down_stores
-            .remove(&msg.get_from_peer().get_store_id());
-
         if !msg.has_region_epoch() {
             error!(
                 "missing epoch in raft message, ignore it";
@@ -3726,6 +3801,25 @@ impl<'a> StoreMsgHandler<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_cold_recovery_scan_completes_without_wrapping() {
+        let ranges = BTreeMap::from([(vec![b'a'], 1), (vec![b'b'], 2), (vec![b'c'], 3)]);
+        let mut cursor = Vec::new();
+
+        assert_eq!(
+            next_cold_recovery_region_batch(&ranges, &mut cursor, 2),
+            (vec![1, 2], false)
+        );
+        assert_eq!(
+            next_cold_recovery_region_batch(&ranges, &mut cursor, 2),
+            (vec![3], true)
+        );
+        assert_eq!(
+            next_cold_recovery_region_batch(&ranges, &mut cursor, 2),
+            (Vec::new(), true)
+        );
+    }
 
     #[test]
     fn test_current_region_is_newer() {

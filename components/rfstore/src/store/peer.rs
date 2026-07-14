@@ -111,6 +111,19 @@ pub(crate) enum StaleState {
     LeaderMissing,
 }
 
+/// Runtime scheduling state of a peer managed by the cold-region feature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColdPeerState {
+    /// Run the complete regular peer tick behavior.
+    Regular,
+    /// The shard is still a cold-data candidate, but the peer temporarily
+    /// needs regular scheduling to finish outstanding progress or expire its
+    /// Raft vote lease without starting an election.
+    TempRegular,
+    /// Skip regular peer ticks and use only cold-specific scheduling.
+    Cold,
+}
+
 pub(crate) fn notify_stale_req(term: u64, cb: Callback, reason: &str) {
     info!("notify stale req reason: {}", reason);
     let resp = cmd_resp::err_resp(Error::StaleCommand, term);
@@ -576,12 +589,9 @@ pub(crate) struct Peer {
     reported_leader_id: u64,
     leader_missing_time: Option<Instant>,
     leader_lease: Lease,
-    /// Runtime-only state indicating that this peer is cold and should avoid
-    /// periodic Raft background work.
-    cold: bool,
-    /// Last low-frequency region heartbeat sent while this peer is a cold
-    /// leader.
-    cold_last_region_heartbeat: Option<Instant>,
+    /// Runtime-only state used by the cold-region scheduling policy.
+    cold_state: ColdPeerState,
+    /// Outstanding leader-discovery probe for a cold follower.
     cold_leader_probe: Option<ColdLeaderProbe>,
 
     pub(crate) peer_stat: PeerStat,
@@ -734,8 +744,7 @@ impl Peer {
             delay_destroy_merged_target: None,
             reported_leader_id: 0,
             leader_missing_time: Some(Instant::now()),
-            cold: false,
-            cold_last_region_heartbeat: None,
+            cold_state: ColdPeerState::Regular,
             cold_leader_probe: None,
             max_apply_unpersisted_log_limit: cfg.max_apply_unpersisted_log_limit,
             enable_apply_unpersisted_log_state: false,
@@ -1046,25 +1055,60 @@ impl Peer {
 
     #[inline]
     pub(crate) fn is_cold(&self) -> bool {
-        self.cold
+        self.cold_state == ColdPeerState::Cold
     }
 
-    pub(crate) fn set_cold(&mut self, cold: bool, reason: &'static str) {
-        if self.cold == cold {
+    #[inline]
+    pub(crate) fn cold_state(&self) -> ColdPeerState {
+        self.cold_state
+    }
+
+    #[inline]
+    pub(crate) fn is_temp_regular(&self) -> bool {
+        self.cold_state == ColdPeerState::TempRegular
+    }
+
+    pub(crate) fn set_cold_state(&mut self, state: ColdPeerState, reason: &'static str) {
+        debug_assert!(state != ColdPeerState::Cold || self.is_election_elapsed_saturated());
+        if self.cold_state == state {
             return;
         }
-        self.cold = cold;
-        if !cold {
-            self.cold_last_region_heartbeat = None;
+        self.cold_state = state;
+        if state != ColdPeerState::Cold {
             self.cold_leader_probe = None;
         }
         info!(
             "update cold peer state";
             "tag" => self.tag(),
             "peer_id" => self.peer_id(),
-            "cold" => cold,
+            "state" => ?state,
             "reason" => reason,
         );
+    }
+
+    #[inline]
+    pub(crate) fn is_election_elapsed_saturated(&self) -> bool {
+        let raft = &self.raft_group.raft;
+        raft.election_elapsed >= raft.election_timeout()
+    }
+
+    /// Advances the Raft vote-lease clock without running `RawNode::tick()`.
+    /// This suppresses heartbeats for a quiescing leader and timeout-driven
+    /// campaigns for non-leaders.
+    pub(crate) fn advance_election_elapsed_without_raft_tick(&mut self) {
+        debug_assert!(self.is_temp_regular());
+        let raft = &mut self.raft_group.raft;
+        let election_timeout = raft.election_timeout();
+        if raft.election_elapsed < election_timeout {
+            raft.election_elapsed += 1;
+        }
+    }
+
+    /// Forces the Raft vote-lease clock to the base election timeout without
+    /// generating a timeout campaign.
+    pub(crate) fn saturate_election_elapsed(&mut self) {
+        let raft = &mut self.raft_group.raft;
+        raft.election_elapsed = cmp::max(raft.election_elapsed, raft.election_timeout());
     }
 
     #[inline]
@@ -1077,16 +1121,32 @@ impl Peer {
             .next_unresolved_timeout_after(monotonic_raw_now(), timeout)
     }
 
-    pub(crate) fn cold_region_heartbeat_due(&self, interval: Duration) -> bool {
-        self.is_cold()
-            && self.is_leader()
-            && self
-                .cold_last_region_heartbeat
-                .is_none_or(|last| last.saturating_elapsed() >= interval)
+    pub(crate) fn cold_campaign_allowed(&self) -> bool {
+        self.raft_group.raft.promotable() && !self.peer.get_is_witness()
     }
 
-    pub(crate) fn mark_cold_region_heartbeat_sent(&mut self) {
-        self.cold_last_region_heartbeat = Some(Instant::now_coarse());
+    pub(crate) fn has_cold_tick_obligation(&self) -> bool {
+        self.pending_merge_state.is_some()
+            || self.encryption_paused_index.is_some()
+            || !self.pending_snapshot_acks.is_empty()
+            || (self.is_leader() && self.has_pending_reads())
+    }
+
+    /// Starts a campaign for a cold peer. `None` means the local peer is not a
+    /// promotable non-witness voter and must not campaign.
+    pub(crate) fn cold_campaign(&mut self) -> Option<raft::Result<()>> {
+        if !self.is_cold() || !self.cold_campaign_allowed() {
+            return None;
+        }
+        // A delayed discovery response must not restore a leader after the peer
+        // has moved into a campaign state.
+        self.cold_leader_probe = None;
+        let result = self.raft_group.campaign();
+        // A real campaign resets election_elapsed when pre-vote is disabled.
+        // The peer was already Cold with an expired vote lease, so preserve
+        // that invariant without generating another timeout campaign.
+        self.saturate_election_elapsed();
+        Some(result)
     }
 
     pub(crate) fn cold_leader_probe_deadline(&mut self) -> Option<StdInstant> {
@@ -1177,11 +1237,17 @@ impl Peer {
         &mut self,
         probe_id: Uuid,
         leader_id: u64,
+        response_term: u64,
     ) -> bool {
         let Some(probe) = self.cold_leader_probe.as_ref() else {
             return false;
         };
-        if probe.id != probe_id || leader_id == raft::INVALID_ID {
+        if probe.id != probe_id
+            || leader_id == raft::INVALID_ID
+            || !self.is_cold()
+            || self.get_role() != raft::StateRole::Follower
+            || response_term != self.term()
+        {
             return false;
         }
         self.cold_leader_probe = None;
@@ -4340,7 +4406,7 @@ impl Peer {
                     "tag" => self.tag(),
                     "peer_id" => self.peer_id(),
                 );
-                if let Err(err) = self.raft_group.campaign() {
+                if let Some(Err(err)) = self.cold_campaign() {
                     warn!(
                         "cold follower request-driven campaign failed";
                         "tag" => self.tag(),

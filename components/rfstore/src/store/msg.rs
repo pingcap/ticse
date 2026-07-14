@@ -90,6 +90,7 @@ pub(crate) enum ColdCampaignReason {
     LeaderStoreDown {
         store_id: u64,
         suspected_store_ids: Vec<u64>,
+        reachability_epoch: u64,
     },
 }
 
@@ -301,6 +302,9 @@ pub enum StoreMsg {
         region_id: u64,
         peer_id: u64,
     },
+    /// A `TempRegular` peer entered `Cold`; check whether a completed
+    /// down-store recovery scan previously skipped it.
+    ColdPeerEntered(u64 /* region id */),
     PeerStartupActivated(u64 /* region id */),
     PeerStartupConnected(u64 /* region id */),
     DependentsEmpty(u64 /* region id */),
@@ -665,6 +669,7 @@ pub enum SignificantMsg {
     ColdLeaderStoreDown {
         store_id: u64,
         suspected_store_ids: Vec<u64>,
+        reachability_epoch: u64,
     },
     /// Capture changes of a region.
     CaptureChange {

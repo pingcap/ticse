@@ -1,7 +1,13 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2023 PingCAP, Inc.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use crossbeam::channel::TrySendError;
 use kvproto::{
@@ -74,6 +80,9 @@ pub trait RaftStoreRouter: StoreRouter + ProposalRouter + CasualRouter + Send + 
     fn broadcast_unreachable(&self, store_id: u64) {
         self.send_store_msg(StoreMsg::StoreUnreachable { store_id });
     }
+
+    /// Records that transport to the store is reachable again.
+    fn broadcast_reachable(&self, _store_id: u64) {}
 }
 
 pub trait LocalReadRouter: Send + Clone {
@@ -113,6 +122,14 @@ impl RaftStoreRouter for LocalReader {
     /// be dropped.
     fn significant_send(&self, region_id: u64, msg: SignificantMsg) {
         RaftStoreRouter::significant_send(&self.router, region_id, msg)
+    }
+
+    fn broadcast_unreachable(&self, store_id: u64) {
+        RaftStoreRouter::broadcast_unreachable(&self.router, store_id)
+    }
+
+    fn broadcast_reachable(&self, store_id: u64) {
+        RaftStoreRouter::broadcast_reachable(&self.router, store_id)
     }
 }
 
@@ -155,6 +172,65 @@ pub fn raft_router_peer_channel(cap: usize) -> (RaftRouterSender, RaftRouterRece
 pub struct RaftRouter {
     pub(crate) store_sender: Sender<StoreMsg>,
     pub(crate) peer_sender: RaftRouterSender,
+    store_reachability: Arc<StoreReachability>,
+}
+
+#[derive(Default)]
+struct StoreReachability {
+    has_unreachable: AtomicBool,
+    state: Mutex<StoreReachabilityState>,
+}
+
+#[derive(Default)]
+struct StoreReachabilityState {
+    epoch: u64,
+    unreachable: HashMap<u64, u64>,
+}
+
+impl StoreReachability {
+    fn mark_unreachable(&self, store_id: u64) {
+        // Publish before taking the lock so a concurrent reachable event cannot
+        // miss a transition that is waiting to update the map. Publish again
+        // after insertion in case another removal cleared the fast-path flag.
+        self.has_unreachable.store(true, Ordering::Release);
+        let mut state = self.state.lock().unwrap();
+        if state.unreachable.contains_key(&store_id) {
+            return;
+        }
+        state.epoch = state.epoch.wrapping_add(1);
+        let generation = state.epoch;
+        state.unreachable.insert(store_id, generation);
+        self.has_unreachable.store(true, Ordering::Release);
+    }
+
+    fn mark_reachable(&self, store_id: u64) {
+        if !self.has_unreachable.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.unreachable.remove(&store_id).is_none() {
+            return;
+        }
+        state.epoch = state.epoch.wrapping_add(1);
+        if state.unreachable.is_empty() {
+            self.has_unreachable.store(false, Ordering::Release);
+        }
+    }
+
+    fn snapshot(&self) -> (u64, Vec<(u64, u64)>) {
+        let state = self.state.lock().unwrap();
+        let mut unreachable = state
+            .unreachable
+            .iter()
+            .map(|(&store_id, &generation)| (store_id, generation))
+            .collect::<Vec<_>>();
+        unreachable.sort_unstable();
+        (state.epoch, unreachable)
+    }
+
+    fn is_epoch_current(&self, epoch: u64) -> bool {
+        self.state.lock().unwrap().epoch == epoch
+    }
 }
 
 impl RaftRouter {
@@ -162,7 +238,22 @@ impl RaftRouter {
         Self {
             store_sender,
             peer_sender,
+            store_reachability: Arc::default(),
         }
+    }
+
+    pub(crate) fn store_reachability_snapshot(&self) -> (u64, Vec<(u64, u64)>) {
+        self.store_reachability.snapshot()
+    }
+
+    pub(crate) fn has_unreachable_stores(&self) -> bool {
+        self.store_reachability
+            .has_unreachable
+            .load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_store_reachability_epoch_current(&self, epoch: u64) -> bool {
+        self.store_reachability.is_epoch_current(epoch)
     }
 
     pub(crate) fn try_send(&self, id: u64, msg: PeerMsg) -> bool {
@@ -270,6 +361,15 @@ impl RaftStoreRouter for RaftRouter {
     fn significant_send(&self, region_id: u64, msg: SignificantMsg) {
         let msg = PeerMsg::SignificantMsg(msg);
         self.send(region_id, msg);
+    }
+
+    fn broadcast_unreachable(&self, store_id: u64) {
+        self.store_reachability.mark_unreachable(store_id);
+        self.send_store_msg(StoreMsg::StoreUnreachable { store_id });
+    }
+
+    fn broadcast_reachable(&self, store_id: u64) {
+        self.store_reachability.mark_reachable(store_id);
     }
 }
 
@@ -429,5 +529,36 @@ mod tests {
             }
         }
         panic!("forced tick message should bypass the raft message bound");
+    }
+
+    #[test]
+    fn test_store_reachability_tracks_failure_generations() {
+        let (peer_sender, _peer_receiver) = raft_router_peer_channel(0);
+        let (store_sender, _store_receiver) = tikv_util::mpsc::unbounded();
+        let router = RaftRouter::new(peer_sender, store_sender);
+
+        router.broadcast_unreachable(2);
+        let (first_epoch, first_snapshot) = router.store_reachability_snapshot();
+        assert_eq!(first_snapshot, vec![(2, first_epoch)]);
+
+        router.broadcast_unreachable(2);
+        assert_eq!(router.store_reachability_snapshot().0, first_epoch);
+
+        let mut message = new_raft_message(1, 0);
+        message.mut_from_peer().set_store_id(2);
+        router.send_raft_msg(message);
+        assert_eq!(
+            router.store_reachability_snapshot(),
+            (first_epoch, vec![(2, first_epoch)])
+        );
+
+        router.broadcast_reachable(2);
+        assert!(router.store_reachability_snapshot().1.is_empty());
+        assert!(!router.is_store_reachability_epoch_current(first_epoch));
+
+        router.broadcast_unreachable(2);
+        let (second_epoch, second_snapshot) = router.store_reachability_snapshot();
+        assert!(second_epoch > first_epoch);
+        assert_eq!(second_snapshot, vec![(2, second_epoch)]);
     }
 }

@@ -868,6 +868,12 @@ impl Config {
             ));
         }
         if self.cold_region.enabled {
+            if self.split_region_check_tick_interval.as_millis() == 0 {
+                return Err(box_err!(
+                    "raftstore.split-region-check-tick-interval should be greater than 0 when \
+                     cold-region is enabled"
+                ));
+            }
             if self.cold_region.max_ts_threshold.as_millis() == 0 {
                 return Err(box_err!(
                     "raftstore.cold-region.max-ts-threshold should be greater than 0"
@@ -876,6 +882,11 @@ impl Config {
             if self.cold_region.read_index_timeout.as_millis() == 0 {
                 return Err(box_err!(
                     "raftstore.cold-region.read-index-timeout should be greater than 0"
+                ));
+            }
+            if self.cold_region.store_down_grace_period.as_millis() == 0 {
+                return Err(box_err!(
+                    "raftstore.cold-region.store-down-grace-period should be greater than 0"
                 ));
             }
             if self
@@ -1500,6 +1511,54 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("cold-region.down-store-recovery-target-duration should be greater than"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_zero_cold_store_down_grace_period() {
+        let mut cfg = Config::new();
+        cfg.cold_region.enabled = true;
+        cfg.cold_region.store_down_grace_period = ReadableDuration::secs(0);
+
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("cold-region.store-down-grace-period should be greater than 0"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_disabled_split_check_in_cold_mode() {
+        let mut cfg = Config::new();
+        cfg.cold_region.enabled = true;
+        cfg.split_region_check_tick_interval = ReadableDuration::secs(0);
+
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+
+        assert!(
+            err.to_string().contains(
+                "split-region-check-tick-interval should be greater than 0 when cold-region is \
+                 enabled"
+            ),
             "unexpected error: {}",
             err
         );

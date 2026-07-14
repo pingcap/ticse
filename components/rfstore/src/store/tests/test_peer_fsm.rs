@@ -26,7 +26,7 @@ use kvproto::{
     raft_serverpb::{PeerState, RaftMessage, RegionLocalState},
 };
 use protobuf::Message;
-use raft::StateRole::{Follower, Leader};
+use raft::StateRole::{Candidate, Follower, Leader, PreCandidate};
 use raft_proto::eraftpb::{Entry, EntryType, MessageType};
 use raftstore::{coprocessor::ObserveHandle, store::fsm::ChangeObserver};
 use tikv_util::{
@@ -39,7 +39,7 @@ use txn_types::{Lock, LockType, TimeStamp};
 
 use super::*;
 use crate::{
-    Error, RaftRouter,
+    Error, RaftRouter, RaftStoreRouter,
     store::{initial_region, *},
 };
 
@@ -189,6 +189,442 @@ fn start_peer(fsm: &mut PeerFsm, raft_ctx: &mut RaftContext) {
 
 fn tick_peer(fsm: &mut PeerFsm, raft_ctx: &mut RaftContext) {
     handle_peer_msgs(fsm, raft_ctx, vec![PeerMsg::Tick]);
+}
+
+fn new_valid_read_request(fsm: &PeerFsm, cmd_type: CmdType) -> RaftCmdRequest {
+    let mut req = RaftCmdRequest::default();
+    req.mut_header().set_peer(fsm.peer.peer.clone());
+    req.mut_header().set_term(fsm.peer.term());
+    req.mut_header()
+        .set_region_epoch(fsm.peer.region().get_region_epoch().clone());
+    let mut request = Request::default();
+    request.set_cmd_type(cmd_type);
+    req.mut_requests().push(request);
+    req
+}
+
+#[test]
+fn test_cold_peer_state_tick_membership() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, _raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+
+    assert_eq!(fsm.peer.cold_state(), ColdPeerState::Regular);
+    assert!(fsm.regular_tick_active());
+    assert!(!fsm.cold_region_tick_active());
+
+    fsm.peer.set_cold_state(ColdPeerState::TempRegular, "test");
+    assert!(fsm.regular_tick_active());
+    assert!(!fsm.cold_region_tick_active());
+
+    let election_timeout = fsm.peer.raft_group.raft.election_timeout();
+    fsm.peer.raft_group.raft.election_elapsed = election_timeout;
+    fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
+    assert!(!fsm.regular_tick_active());
+    assert!(fsm.cold_region_tick_active());
+    mark_shutdown();
+}
+
+#[test]
+fn test_initialize_cold_state_saturates_and_enters_cold() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    raft_ctx.cfg.cold_region.enabled = true;
+    assert_eq!(fsm.peer.raft_group.raft.election_elapsed, 0);
+    let (peer_sender, _peer_rx) = crate::raft_router_peer_channel(0);
+    let (store_sender, store_rx) = tikv_util::mpsc::unbounded();
+    raft_ctx.global.router = RaftRouter::new(peer_sender, store_sender);
+
+    start_peer(&mut fsm, &mut raft_ctx);
+
+    assert_eq!(fsm.peer.cold_state(), ColdPeerState::Cold);
+    assert!(fsm.peer.is_election_elapsed_saturated());
+    while let Ok(msg) = store_rx.try_recv() {
+        assert!(!matches!(msg, StoreMsg::ColdPeerEntered(_)));
+    }
+    mark_shutdown();
+}
+
+#[test]
+fn test_initialize_cold_state_keeps_progress_in_temp_regular() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    raft_ctx.cfg.cold_region.enabled = true;
+    fsm.peer.pending_merge_state = Some(Default::default());
+
+    start_peer(&mut fsm, &mut raft_ctx);
+
+    assert_eq!(fsm.peer.cold_state(), ColdPeerState::TempRegular);
+    assert!(fsm.peer.is_election_elapsed_saturated());
+    mark_shutdown();
+}
+
+#[test]
+fn test_initialize_cold_state_does_not_saturate_ineligible_peer() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    raft_ctx.cfg.cold_region.enabled = true;
+    fsm.peer.pending_remove = true;
+
+    start_peer(&mut fsm, &mut raft_ctx);
+
+    assert_eq!(fsm.peer.cold_state(), ColdPeerState::Regular);
+    assert_eq!(fsm.peer.raft_group.raft.election_elapsed, 0);
+    mark_shutdown();
+}
+
+#[test]
+fn test_cold_leaderless_get_and_snap_start_request_driven_campaign() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+
+    for cmd_type in [CmdType::Get, CmdType::Snap] {
+        let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+        let req = new_valid_read_request(&fsm, cmd_type);
+        fsm.peer.saturate_election_elapsed();
+        fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
+
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        assert!(matches!(
+            handler.pre_propose_raft_command(&req).unwrap_err(),
+            Error::NotLeader(1, None)
+        ));
+        assert!(matches!(
+            handler.fsm.peer.raft_group.raft.state,
+            PreCandidate | Candidate
+        ));
+    }
+    mark_shutdown();
+}
+
+#[test]
+fn test_invalid_cold_leaderless_get_does_not_start_campaign() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let current_term = fsm.peer.term();
+    let current_epoch_version = fsm.peer.region().get_region_epoch().get_version();
+    fsm.peer.saturate_election_elapsed();
+    fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
+
+    let mut stale_term_req = new_valid_read_request(&fsm, CmdType::Get);
+    stale_term_req.mut_header().set_term(current_term - 2);
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    assert!(matches!(
+        handler
+            .pre_propose_raft_command(&stale_term_req)
+            .unwrap_err(),
+        Error::StaleCommand
+    ));
+    assert_eq!(handler.fsm.peer.raft_group.raft.state, Follower);
+
+    let mut stale_epoch_req = new_valid_read_request(handler.fsm, CmdType::Get);
+    stale_epoch_req
+        .mut_header()
+        .mut_region_epoch()
+        .set_version(current_epoch_version + 1);
+    assert!(matches!(
+        handler
+            .pre_propose_raft_command(&stale_epoch_req)
+            .unwrap_err(),
+        Error::EpochNotMatch(_, _)
+    ));
+    assert_eq!(handler.fsm.peer.raft_group.raft.state, Follower);
+
+    let mut wrong_peer_req = new_valid_read_request(handler.fsm, CmdType::Get);
+    wrong_peer_req.mut_header().mut_peer().set_id(999);
+    assert!(
+        handler
+            .pre_propose_raft_command(&wrong_peer_req)
+            .unwrap_err()
+            .to_string()
+            .contains("mismatch peer id")
+    );
+    assert_eq!(handler.fsm.peer.raft_group.raft.state, Follower);
+    mark_shutdown();
+}
+
+#[test]
+fn test_cold_get_with_cached_leader_does_not_start_campaign() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let req = new_valid_read_request(&fsm, CmdType::Get);
+    fsm.peer.insert_peer_cache(new_peer(2, 2));
+    fsm.peer.raft_group.raft.leader_id = 2;
+    fsm.peer.saturate_election_elapsed();
+    fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
+
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    assert!(matches!(
+        handler.pre_propose_raft_command(&req).unwrap_err(),
+        Error::NotLeader(1, Some(_))
+    ));
+    assert_eq!(handler.fsm.peer.raft_group.raft.state, Follower);
+    mark_shutdown();
+}
+
+#[test]
+fn test_cold_witness_get_does_not_start_campaign() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let req = new_valid_read_request(&fsm, CmdType::Get);
+    fsm.peer.peer.set_is_witness(true);
+    fsm.peer.saturate_election_elapsed();
+    fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
+
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    assert!(matches!(
+        handler.pre_propose_raft_command(&req).unwrap_err(),
+        Error::NotLeader(1, None)
+    ));
+    assert_eq!(handler.fsm.peer.raft_group.raft.state, Follower);
+    mark_shutdown();
+}
+
+#[test]
+fn test_cold_down_store_work_cancels_after_reachability_change() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    raft_ctx.cfg.cold_region.enabled = true;
+    fsm.peer.insert_peer_cache(new_peer(2, 2));
+    fsm.peer.raft_group.raft.leader_id = 2;
+    fsm.peer.saturate_election_elapsed();
+    fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
+
+    raft_ctx.global.router.broadcast_unreachable(2);
+    raft_ctx.global.router.broadcast_unreachable(3);
+    let reachability_epoch = raft_ctx.global.router.store_reachability_snapshot().0;
+    let reason = ColdCampaignReason::LeaderStoreDown {
+        store_id: 2,
+        suspected_store_ids: vec![2, 3],
+        reachability_epoch,
+    };
+    fsm.schedule_cold_campaign_retry(&raft_ctx.cfg, reason, Duration::from_secs(10));
+    assert!(fsm.cold_campaign_retry(&raft_ctx.global.router).is_some());
+
+    raft_ctx.global.router.broadcast_reachable(2);
+    assert!(fsm.cold_campaign_retry(&raft_ctx.global.router).is_none());
+    handle_peer_msgs(
+        &mut fsm,
+        &mut raft_ctx,
+        vec![PeerMsg::SignificantMsg(
+            SignificantMsg::ColdLeaderStoreDown {
+                store_id: 2,
+                suspected_store_ids: vec![2, 3],
+                reachability_epoch,
+            },
+        )],
+    );
+    assert_eq!(fsm.peer.raft_group.raft.state, Follower);
+    mark_shutdown();
+}
+
+#[test]
+fn test_cold_peer_state_split_check_moves_temp_regular_back_to_cold() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    raft_ctx.cfg.cold_region.enabled = true;
+    raft_ctx.cfg.split_region_check_tick_interval = ReadableDuration::secs(1);
+    fsm.ticker.update_peer_ticker(&raft_ctx.cfg);
+
+    let shard = raft_ctx
+        .global
+        .engines
+        .kv
+        .get_shard(fsm.region_id())
+        .unwrap();
+    assert!(shard.data_all_persisted());
+    fsm.peer.pending_merge_state = Some(Default::default());
+
+    fsm.ticker.schedule(PEER_TICK_SPLIT_CHECK);
+    tick_peer(&mut fsm, &mut raft_ctx);
+    assert_eq!(fsm.peer.cold_state(), ColdPeerState::TempRegular);
+
+    fsm.peer.pending_merge_state = None;
+    tick_peer(&mut fsm, &mut raft_ctx);
+    assert_eq!(fsm.peer.cold_state(), ColdPeerState::TempRegular);
+
+    let (peer_sender, _peer_rx) = crate::raft_router_peer_channel(0);
+    let (store_sender, store_rx) = tikv_util::mpsc::unbounded();
+    raft_ctx.global.router = RaftRouter::new(peer_sender, store_sender);
+    raft_ctx.global.router.broadcast_unreachable(2);
+    assert!(matches!(
+        store_rx.try_recv(),
+        Ok(StoreMsg::StoreUnreachable { store_id: 2 })
+    ));
+    let election_timeout = fsm.peer.raft_group.raft.election_timeout();
+    fsm.peer.raft_group.raft.election_elapsed = election_timeout;
+    tick_peer(&mut fsm, &mut raft_ctx);
+    assert_eq!(fsm.peer.cold_state(), ColdPeerState::Cold);
+    assert!(matches!(
+        store_rx.try_recv(),
+        Ok(StoreMsg::ColdPeerEntered(1))
+    ));
+    store_rx.try_recv().unwrap_err();
+
+    raft_ctx.global.router.broadcast_reachable(2);
+    fsm.peer.set_cold_state(ColdPeerState::TempRegular, "test");
+    fsm.ticker.schedule(PEER_TICK_SPLIT_CHECK);
+    tick_peer(&mut fsm, &mut raft_ctx);
+    assert_eq!(fsm.peer.cold_state(), ColdPeerState::Cold);
+    store_rx.try_recv().unwrap_err();
+    mark_shutdown();
+}
+
+#[test]
+fn test_cold_peer_entered_event_rechecks_mature_store_failure() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    raft_ctx.cfg.cold_region.enabled = true;
+    raft_ctx.cfg.cold_region.store_down_grace_period = ReadableDuration::millis(1);
+    raft_ctx.global.store.set_id(1);
+    fsm.peer.insert_peer_cache(new_peer(2, 2));
+    fsm.peer.raft_group.raft.leader_id = 2;
+    fsm.peer.saturate_election_elapsed();
+    fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
+
+    let (peer_sender, peer_receiver) = crate::raft_router_peer_channel(0);
+    let (store_sender, _store_receiver) = tikv_util::mpsc::unbounded();
+    raft_ctx.global.router = RaftRouter::new(peer_sender, store_sender);
+    raft_ctx.global.router.broadcast_unreachable(2);
+    raft_ctx.global.router.broadcast_unreachable(3);
+
+    let applier = Applier::new_from_peer(&fsm);
+    let store_meta = Arc::new(Mutex::new(StoreMeta::new(PENDING_MSG_CAP)));
+    let mut store_ctx = StoreContext::new(raft_ctx, store_meta, StartupBatchState::default());
+    store_ctx.insert_peer(1, PeerStates::new(applier, fsm));
+    let (_store_sender, store_receiver) = tikv_util::mpsc::unbounded();
+    let mut store_fsm = StoreFsm::new(store_receiver, &store_ctx.cfg);
+    let mut handler = StoreMsgHandler::new(&mut store_fsm, &mut store_ctx);
+
+    handler.handle_msg(StoreMsg::StoreUnreachable { store_id: 2 });
+    handler.handle_msg(StoreMsg::StoreUnreachable { store_id: 3 });
+    while peer_receiver.try_recv().is_ok() {}
+    thread::sleep(Duration::from_millis(5));
+    handler.handle_msg(StoreMsg::ColdPeerEntered(1));
+
+    let (region_id, msg) = peer_receiver
+        .try_recv()
+        .expect("expected cold leader store-down recovery");
+    assert_eq!(region_id, 1);
+    assert!(matches!(
+        *msg,
+        PeerMsg::SignificantMsg(SignificantMsg::ColdLeaderStoreDown { store_id: 2, .. })
+    ));
+    mark_shutdown();
+}
+
+#[test]
+fn test_cold_peer_with_unsaturated_election_elapsed_becomes_temp_regular() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    raft_ctx.cfg.cold_region.enabled = true;
+    let election_timeout = fsm.peer.raft_group.raft.election_timeout();
+    fsm.peer.raft_group.raft.election_elapsed = election_timeout;
+    fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
+    fsm.peer.raft_group.raft.election_elapsed = 0;
+
+    fsm.refresh_cold_state(&raft_ctx);
+
+    assert_eq!(fsm.peer.cold_state(), ColdPeerState::TempRegular);
+    mark_shutdown();
+}
+
+#[test]
+fn test_cold_campaign_preserves_saturated_election_elapsed() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    raft_ctx.cfg.cold_region.enabled = true;
+    let election_timeout = fsm.peer.raft_group.raft.election_timeout();
+    fsm.peer.raft_group.raft.pre_vote = false;
+    fsm.peer.raft_group.raft.election_elapsed = election_timeout;
+    fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
+
+    fsm.peer.cold_campaign().unwrap().unwrap();
+
+    assert_eq!(fsm.peer.raft_group.raft.state, Candidate);
+    assert_eq!(fsm.peer.raft_group.raft.election_elapsed, election_timeout);
+    fsm.refresh_cold_state(&raft_ctx);
+    assert_eq!(fsm.peer.cold_state(), ColdPeerState::Cold);
+    mark_shutdown();
+}
+
+#[test]
+fn test_temp_regular_follower_tick_does_not_campaign() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    assert_eq!(fsm.peer.raft_group.raft.state, Follower);
+    fsm.peer.set_cold_state(ColdPeerState::TempRegular, "test");
+
+    let raft = &mut fsm.peer.raft_group.raft;
+    let election_timeout = raft.election_timeout();
+    raft.set_randomized_election_timeout(election_timeout);
+    raft.election_elapsed = election_timeout - 1;
+    let term = raft.term;
+
+    fsm.ticker.schedule(PEER_TICK_RAFT);
+    tick_peer(&mut fsm, &mut raft_ctx);
+
+    let raft = &fsm.peer.raft_group.raft;
+    assert_eq!(raft.state, Follower);
+    assert_eq!(raft.term, term);
+    assert_eq!(raft.election_elapsed, election_timeout);
+    assert_eq!(fsm.peer.cold_state(), ColdPeerState::TempRegular);
+    mark_shutdown();
+}
+
+#[test]
+fn test_temp_regular_quiescing_leader_skips_raft_tick() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.become_candidate();
+    fsm.peer.raft_group.raft.become_leader();
+    fsm.peer.raft_group.raft.tick();
+    assert_eq!(fsm.peer.raft_group.raft.heartbeat_elapsed(), 1);
+    let election_timeout = fsm.peer.raft_group.raft.election_timeout();
+    fsm.peer.raft_group.raft.election_elapsed = election_timeout - 1;
+    fsm.peer.set_cold_state(ColdPeerState::TempRegular, "test");
+
+    fsm.ticker.schedule(PEER_TICK_RAFT);
+    tick_peer(&mut fsm, &mut raft_ctx);
+
+    assert_eq!(fsm.peer.raft_group.raft.state, Leader);
+    assert_eq!(fsm.peer.raft_group.raft.election_elapsed, election_timeout);
+    assert_eq!(fsm.peer.raft_group.raft.heartbeat_elapsed(), 1);
+    assert_eq!(fsm.peer.cold_state(), ColdPeerState::TempRegular);
+    mark_shutdown();
+}
+
+#[test]
+fn test_temp_regular_leader_with_progress_runs_normal_raft_tick() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.become_candidate();
+    fsm.peer.raft_group.raft.become_leader();
+    fsm.peer.raft_group.raft.tick();
+    assert_eq!(fsm.peer.raft_group.raft.heartbeat_elapsed(), 1);
+    fsm.peer.pending_merge_state = Some(Default::default());
+    fsm.peer.set_cold_state(ColdPeerState::TempRegular, "test");
+
+    fsm.ticker.schedule(PEER_TICK_RAFT);
+    tick_peer(&mut fsm, &mut raft_ctx);
+
+    assert_eq!(fsm.peer.raft_group.raft.state, Leader);
+    assert_eq!(fsm.peer.raft_group.raft.heartbeat_elapsed(), 0);
+    mark_shutdown();
 }
 
 #[test]

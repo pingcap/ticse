@@ -60,7 +60,8 @@ use super::{
     ResolveTxnFileLocksTask, SchemaTask, StartupPeerState, WorkerType,
 };
 use crate::{
-    DiscardReason, Error, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG, RaftStoreRouter, Result,
+    DiscardReason, Error, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG, RaftRouter, RaftStoreRouter,
+    Result,
     store::{
         ApplyMetrics, ApplyMsg, CasualMessage, ColdCampaignReason, ColdCampaignRetry, Config,
         CustomBuilder, CustomRaftLogType, Engines, MsgApplyResult, PEER_TICK_CHECK_LONG,
@@ -79,7 +80,7 @@ use crate::{
         },
         msg::Callback,
         notify_req_region_removed,
-        peer::{Peer, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX},
+        peer::{ColdPeerState, Peer, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX},
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util::{self as _util, KeysInfoFormatter},
@@ -162,6 +163,34 @@ fn is_read_only_raft_command(msg: &RaftCmdRequest) -> bool {
                 CmdType::Get | CmdType::Snap | CmdType::ReadIndex
             )
         })
+}
+
+// Cheap data-only filter run before the remaining cold safety checks.
+fn is_cold_data_candidate(
+    region: &Region,
+    max_ts: u64,
+    estimated_size: u64,
+    max_ts_threshold_ms: u64,
+    now_physical_ms: u64,
+) -> bool {
+    if max_ts == 0 && estimated_size == 0 {
+        return true;
+    }
+    if !is_whole_keyspace_range(region.get_start_key(), region.get_end_key()) {
+        return false;
+    }
+    TimeStamp::new(max_ts)
+        .physical()
+        .saturating_add(max_ts_threshold_ms)
+        < now_physical_ms
+}
+
+fn cold_state_reason(state: ColdPeerState) -> &'static str {
+    match state {
+        ColdPeerState::Regular => "ineligible",
+        ColdPeerState::TempRegular => "temporary",
+        ColdPeerState::Cold => "eligible",
+    }
 }
 
 fn is_cold_recovery_candidate(
@@ -314,24 +343,58 @@ impl PeerFsm {
     }
 
     pub(crate) fn refresh_cold_state(&mut self, ctx: &RaftContext) {
-        if !ctx.cfg.cold_region.enabled {
-            self.set_cold(false, "disabled");
+        if !self.peer.is_cold() {
             return;
         }
-
-        let eligible = self.is_cold_eligible(ctx);
-        self.set_cold(eligible, if eligible { "eligible" } else { "ineligible" });
+        let state = self.evaluate_cold_state(ctx);
+        self.set_cold_state(state, cold_state_reason(state));
     }
 
-    fn set_cold(&mut self, cold: bool, reason: &'static str) {
-        let was_cold = self.peer.is_cold();
-        self.peer.set_cold(cold, reason);
-        if !cold {
+    fn initialize_cold_state(&mut self, ctx: &RaftContext) {
+        let state = if !ctx.cfg.cold_region.enabled {
+            ColdPeerState::Regular
+        } else if let Some(shard) = ctx.global.engines.kv.get_shard(self.region_id()) {
+            let estimated_size = shard.get_estimated_size();
+            if self.is_cold_candidate_with_shard(ctx, shard.as_ref(), estimated_size) {
+                // Avoid activating every restored cold peer for one election
+                // timeout. Startup intentionally expires this runtime-only
+                // vote lease before the normal progress checks below.
+                self.peer.saturate_election_elapsed();
+            }
+            self.evaluate_cold_state_with_shard(ctx, shard.as_ref(), estimated_size)
+        } else {
+            ColdPeerState::Regular
+        };
+        self.set_cold_state(state, cold_state_reason(state));
+    }
+
+    fn update_cold_state_with_shard(
+        &mut self,
+        ctx: &RaftContext,
+        shard: &Shard,
+        estimated_size: u64,
+    ) -> bool {
+        let state = self.evaluate_cold_state_with_shard(ctx, shard, estimated_size);
+        if self.set_cold_state(state, cold_state_reason(state))
+            && ctx.global.router.has_unreachable_stores()
+        {
+            ctx.global
+                .router
+                .send_store(StoreMsg::ColdPeerEntered(self.region_id()));
+        }
+        state == ColdPeerState::Cold
+    }
+
+    fn set_cold_state(&mut self, state: ColdPeerState, reason: &'static str) -> bool {
+        let previous_state = self.peer.cold_state();
+        self.peer.set_cold_state(state, reason);
+        if state != ColdPeerState::Cold {
             self.cold_campaign_retry = None;
         }
-        if was_cold && !cold {
+        if previous_state == ColdPeerState::Cold && state != ColdPeerState::Cold {
             self.ticker.reschedule_elapsed_peer_ticks();
         }
+        previous_state == ColdPeerState::TempRegular && state == ColdPeerState::Cold
     }
 
     pub(crate) fn regular_tick_active(&self) -> bool {
@@ -386,10 +449,10 @@ impl PeerFsm {
         });
     }
 
-    pub(crate) fn cold_campaign_retry(&mut self) -> Option<ColdCampaignRetry> {
+    pub(crate) fn cold_campaign_retry(&mut self, router: &RaftRouter) -> Option<ColdCampaignRetry> {
         let retry = self.cold_campaign_retry.clone()?;
         if retry.retry_until > StdInstant::now()
-            && self.is_cold_campaign_retry_active(&retry.reason)
+            && self.is_cold_campaign_retry_active(&retry.reason, router)
         {
             return Some(retry);
         }
@@ -397,7 +460,11 @@ impl PeerFsm {
         None
     }
 
-    fn is_cold_campaign_retry_active(&self, reason: &ColdCampaignReason) -> bool {
+    fn is_cold_campaign_retry_active(
+        &self,
+        reason: &ColdCampaignReason,
+        router: &RaftRouter,
+    ) -> bool {
         if !self.peer.is_cold() || self.peer.is_leader() {
             return false;
         }
@@ -410,8 +477,11 @@ impl PeerFsm {
             ColdCampaignReason::LeaderStoreDown {
                 store_id,
                 suspected_store_ids,
+                reachability_epoch,
             } => {
-                self.cold_cached_leader_store_id() == Some(*store_id)
+                router.is_store_reachability_epoch_current(*reachability_epoch)
+                    && (self.peer.leader_id() == raft::INVALID_ID
+                        || self.cold_cached_leader_store_id() == Some(*store_id))
                     && self.is_cold_down_store_recovery_candidate(suspected_store_ids)
             }
         }
@@ -423,48 +493,65 @@ impl PeerFsm {
         })
     }
 
-    pub(crate) fn is_cold_eligible(&self, ctx: &RaftContext) -> bool {
-        if !ctx.cfg.cold_region.enabled
-            || self.stopped
-            || self.startup_state.is_inactive()
-            || self.peer.pending_remove
-            || self.peer.need_campaign
-            || !self.peer.is_initialized()
+    fn evaluate_cold_state(&self, ctx: &RaftContext) -> ColdPeerState {
+        if !ctx.cfg.cold_region.enabled {
+            return ColdPeerState::Regular;
+        }
+        let Some(shard) = ctx.global.engines.kv.get_shard(self.region_id()) else {
+            return ColdPeerState::Regular;
+        };
+        let estimated_size = shard.get_estimated_size();
+        self.evaluate_cold_state_with_shard(ctx, shard.as_ref(), estimated_size)
+    }
+
+    fn has_cold_progress_obligation(&self) -> bool {
+        let store = self.peer.get_store();
+        self.peer.need_campaign
             || self.peer.is_applying_snapshot()
             || self.peer.has_pending_snapshot()
-        {
-            return false;
+            || self.peer.has_cold_tick_obligation()
+            || store.snap_state != SnapState::Relax
+            || store.applied_index() != store.last_index()
+    }
+
+    fn is_cold_candidate_with_shard(
+        &self,
+        ctx: &RaftContext,
+        shard: &Shard,
+        estimated_size: u64,
+    ) -> bool {
+        ctx.cfg.cold_region.enabled
+            && is_cold_data_candidate(
+                self.peer.region(),
+                shard.get_max_ts(),
+                estimated_size,
+                ctx.cfg.cold_region.max_ts_threshold.as_millis(),
+                TimeStamp::physical_now(),
+            )
+            && !self.stopped
+            && !self.startup_state.is_inactive()
+            && !self.peer.pending_remove
+            && self.peer.is_initialized()
+            && shard.data_all_persisted()
+    }
+
+    fn evaluate_cold_state_with_shard(
+        &self,
+        ctx: &RaftContext,
+        shard: &Shard,
+        estimated_size: u64,
+    ) -> ColdPeerState {
+        if !self.is_cold_candidate_with_shard(ctx, shard, estimated_size) {
+            return ColdPeerState::Regular;
         }
 
-        let store = self.peer.get_store();
-        if store.snap_state != SnapState::Relax {
-            return false;
+        if self.has_cold_progress_obligation() {
+            return ColdPeerState::TempRegular;
         }
-        if !self.peer.is_cold() && store.applied_index() != store.last_index() {
-            return false;
+        if !self.peer.is_election_elapsed_saturated() {
+            return ColdPeerState::TempRegular;
         }
-
-        let Some(shard) = ctx.global.engines.kv.get_shard(self.region_id()) else {
-            return false;
-        };
-        if !shard.data_all_persisted() {
-            return false;
-        }
-
-        let max_ts = shard.get_max_ts();
-        let empty_region = max_ts == 0 && shard.get_estimated_size() == 0;
-        if empty_region {
-            return true;
-        }
-
-        let region = self.peer.region();
-        if !is_whole_keyspace_range(region.get_start_key(), region.get_end_key()) {
-            return false;
-        }
-
-        let max_ts_physical = TimeStamp::new(max_ts).physical();
-        let threshold_ms = ctx.cfg.cold_region.max_ts_threshold.as_millis();
-        max_ts_physical.saturating_add(threshold_ms) < TimeStamp::physical_now()
+        ColdPeerState::Cold
     }
 
     pub(crate) fn cold_cached_leader_store_id(&self) -> Option<u64> {
@@ -672,12 +759,6 @@ impl<'a> PeerMsgHandler<'a> {
                 return;
             }
         }
-        if self.ticker.is_on_tick(PEER_TICK_MAINTENANCE) {
-            self.fsm.refresh_cold_state(self.ctx);
-            if self.fsm.peer.is_cold() {
-                return;
-            }
-        }
         if self.ticker.is_on_tick(PEER_TICK_RAFT) {
             self.on_raft_base_tick();
         }
@@ -686,6 +767,9 @@ impl<'a> PeerMsgHandler<'a> {
         }
         if self.ticker.is_on_tick(PEER_TICK_SPLIT_CHECK) {
             self.on_split_region_check_tick();
+            if self.fsm.peer.is_cold() {
+                return;
+            }
         }
         if self.ticker.is_on_tick(PEER_TICK_MAINTENANCE) {
             self.on_maintenance_tick();
@@ -710,18 +794,9 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         if self.fsm.peer.is_leader() {
-            if !self
-                .fsm
-                .peer
-                .cold_region_heartbeat_due(self.ctx.cfg.cold_region.region_heartbeat_interval.0)
-            {
-                return;
-            }
-
             self.fsm.peer.check_peers();
             self.update_max_lag_metrics();
             self.fsm.peer.heartbeat_pd(self.ctx, true);
-            self.fsm.peer.mark_cold_region_heartbeat_sent();
             return;
         }
         if self.fsm.peer.leader_id() == raft::INVALID_ID
@@ -757,7 +832,10 @@ impl<'a> PeerMsgHandler<'a> {
             "leader_id" => self.fsm.peer.leader_id(),
         );
         let leader_id = self.fsm.peer.leader_id();
-        if let Err(err) = self.fsm.peer.raft_group.campaign() {
+        let Some(campaign_result) = self.fsm.peer.cold_campaign() else {
+            return;
+        };
+        if let Err(err) = campaign_result {
             warn!(
                 "cold follower request-driven campaign failed";
                 "tag" => self.fsm.peer.tag(),
@@ -774,7 +852,7 @@ impl<'a> PeerMsgHandler<'a> {
 
     fn on_cold_campaign_retry(&mut self) {
         self.fsm.refresh_cold_state(self.ctx);
-        let Some(retry) = self.fsm.cold_campaign_retry() else {
+        let Some(retry) = self.fsm.cold_campaign_retry(&self.ctx.global.router) else {
             return;
         };
         let reason = retry.reason;
@@ -804,7 +882,10 @@ impl<'a> PeerMsgHandler<'a> {
             }
         }
 
-        if let Err(err) = self.fsm.peer.raft_group.campaign() {
+        let Some(campaign_result) = self.fsm.peer.cold_campaign() else {
+            return;
+        };
+        if let Err(err) = campaign_result {
             warn!(
                 "cold campaign retry failed";
                 "tag" => self.fsm.peer.tag(),
@@ -838,7 +919,10 @@ impl<'a> PeerMsgHandler<'a> {
             "tag" => self.fsm.peer.tag(),
             "leader_id" => self.fsm.peer.leader_id(),
         );
-        if let Err(err) = self.fsm.peer.raft_group.campaign() {
+        let Some(campaign_result) = self.fsm.peer.cold_campaign() else {
+            return;
+        };
+        if let Err(err) = campaign_result {
             warn!(
                 "cold follower leader-discovery campaign failed";
                 "tag" => self.fsm.peer.tag(),
@@ -861,7 +945,11 @@ impl<'a> PeerMsgHandler<'a> {
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
         self.ticker.schedule(PEER_TICK_CHECK_LONG);
         self.ticker.schedule(PEER_TICK_FILE_GC_COMPACTION_CHECK);
-        self.fsm.refresh_cold_state(self.ctx);
+        // Cold candidates force-expire the runtime-only vote lease at startup
+        // so a restart does not activate every restored cold peer for one
+        // election timeout. Runtime transitions into Cold remain
+        // split-check-only.
+        self.fsm.initialize_cold_state(self.ctx);
         if GLOBAL_SERVER_READINESS
             .startup_peer_activation_completed
             .load(Ordering::Relaxed)
@@ -956,8 +1044,9 @@ impl<'a> PeerMsgHandler<'a> {
             SignificantMsg::ColdLeaderStoreDown {
                 store_id,
                 suspected_store_ids,
+                reachability_epoch,
             } => {
-                self.on_cold_leader_store_down(store_id, &suspected_store_ids);
+                self.on_cold_leader_store_down(store_id, &suspected_store_ids, reachability_epoch);
             }
             SignificantMsg::CaptureChange {
                 cmd,
@@ -971,9 +1060,19 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    fn on_cold_leader_store_down(&mut self, down_store_id: u64, suspected_store_ids: &[u64]) {
+    fn on_cold_leader_store_down(
+        &mut self,
+        down_store_id: u64,
+        suspected_store_ids: &[u64],
+        reachability_epoch: u64,
+    ) {
         self.fsm.refresh_cold_state(self.ctx);
-        if self.fsm.cold_cached_leader_store_id() != Some(down_store_id)
+        if !self
+            .ctx
+            .global
+            .router
+            .is_store_reachability_epoch_current(reachability_epoch)
+            || self.fsm.cold_cached_leader_store_id() != Some(down_store_id)
             || !self
                 .fsm
                 .is_cold_down_store_recovery_candidate(suspected_store_ids)
@@ -986,7 +1085,10 @@ impl<'a> PeerMsgHandler<'a> {
             "down_store_id" => down_store_id,
             "leader_id" => self.fsm.peer.leader_id(),
         );
-        if let Err(err) = self.fsm.peer.raft_group.campaign() {
+        let Some(campaign_result) = self.fsm.peer.cold_campaign() else {
+            return;
+        };
+        if let Err(err) = campaign_result {
             warn!(
                 "cold region down-store recovery campaign failed";
                 "tag" => self.fsm.peer.tag(),
@@ -999,6 +1101,7 @@ impl<'a> PeerMsgHandler<'a> {
             ColdCampaignReason::LeaderStoreDown {
                 store_id: down_store_id,
                 suspected_store_ids: suspected_store_ids.to_vec(),
+                reachability_epoch,
             },
             cmp::max(
                 self.ctx
@@ -1041,6 +1144,9 @@ impl<'a> PeerMsgHandler<'a> {
         self.try_to_fetch_committed_index();
 
         self.ticker.schedule(PEER_TICK_RAFT);
+        let temp_regular_leader_needs_raft_tick = self.fsm.peer.is_temp_regular()
+            && self.fsm.peer.is_leader()
+            && self.fsm.has_cold_progress_obligation();
         let peer = &mut self.fsm.peer;
         // When having pending snapshot, if election timeout is met, it can't pass
         // the pending conf change check because first index has been updated to
@@ -1072,14 +1178,20 @@ impl<'a> PeerMsgHandler<'a> {
         }
         let raft_election_timeout_ticks = self.ctx.cfg.raft_election_timeout_ticks;
         peer.retry_pending_reads(raft_election_timeout_ticks);
-        peer.raft_group.tick();
-        if self.ctx.cfg.idle_worker_tick_slow
-            && self.ctx.worker_type == WorkerType::Idle
-            && !peer.is_leader()
-        {
-            // We increase the tick interval by 2 for Idle worker but want the election
-            // timeout to be the same. So we tick the follower raft group again.
+        if peer.is_temp_regular() && (!peer.is_leader() || !temp_regular_leader_needs_raft_tick) {
+            // Keep outer progress work running while quiescing Raft. The
+            // saturated state remains TempRegular until the next split check.
+            peer.advance_election_elapsed_without_raft_tick();
+        } else {
             peer.raft_group.tick();
+            if self.ctx.cfg.idle_worker_tick_slow
+                && self.ctx.worker_type == WorkerType::Idle
+                && !peer.is_leader()
+            {
+                // We increase the tick interval by 2 for Idle worker but want the election
+                // timeout to be the same. So we tick the follower raft group again.
+                peer.raft_group.tick();
+            }
         }
         peer.mut_store().flush_cache_metrics();
         if peer.need_campaign {
@@ -1428,7 +1540,7 @@ impl<'a> PeerMsgHandler<'a> {
                 .get_entries()
                 .first()
                 .and_then(|entry| ReadIndexContext::parse(entry.get_data()).ok())
-                .map(|ctx| ctx.id)
+                .map(|ctx| (ctx.id, msg.get_message().get_term()))
         } else {
             None
         };
@@ -1452,10 +1564,12 @@ impl<'a> PeerMsgHandler<'a> {
         };
 
         if result.is_ok()
-            && cold_leader_probe_response.is_some_and(|probe_id| {
-                self.fsm
-                    .peer
-                    .observe_cold_leader_probe_response(probe_id, from_peer_id)
+            && cold_leader_probe_response.is_some_and(|(probe_id, response_term)| {
+                self.fsm.peer.observe_cold_leader_probe_response(
+                    probe_id,
+                    from_peer_id,
+                    response_term,
+                )
             })
         {
             info!(
@@ -1910,11 +2024,18 @@ impl<'a> PeerMsgHandler<'a> {
         let allow_replica_read = read_only && msg.get_header().get_replica_read();
         let flags = WriteBatchFlags::from_bits_check(msg.get_header().get_flags());
         let allow_stale_read = read_only && flags.contains(WriteBatchFlags::STALE_READ);
-        if !self.fsm.peer.is_leader()
+        let reject_not_leader = !self.fsm.peer.is_leader()
             && !is_read_index_request
             && !allow_replica_read
-            && !allow_stale_read
-        {
+            && !allow_stale_read;
+        let defer_cold_leaderless_read = reject_not_leader
+            && self.fsm.peer.is_cold()
+            && leader_id == raft::INVALID_ID
+            && !request.is_empty()
+            && request
+                .iter()
+                .all(|req| matches!(req.get_cmd_type(), CmdType::Get | CmdType::Snap));
+        if reject_not_leader && !defer_cold_leaderless_read {
             self.ctx.raft_metrics.invalid_proposal.not_leader.inc();
             let leader = self.fsm.peer.get_peer_from_cache(leader_id);
             return Err(Error::NotLeader(region_id, leader));
@@ -1985,6 +2106,25 @@ impl<'a> PeerMsgHandler<'a> {
                 Err(Error::EpochNotMatch(m, new_regions))
             }
             Err(e) => Err(e),
+            Ok(()) if defer_cold_leaderless_read => {
+                self.ctx.raft_metrics.invalid_proposal.not_leader.inc();
+                if let Some(campaign_result) = self.fsm.peer.cold_campaign() {
+                    info!(
+                        "cold follower starts request-driven campaign for leaderless read";
+                        "tag" => self.fsm.peer.tag(),
+                        "peer_id" => self.fsm.peer_id(),
+                    );
+                    if let Err(err) = campaign_result {
+                        warn!(
+                            "cold follower request-driven campaign failed";
+                            "tag" => self.fsm.peer.tag(),
+                            "peer_id" => self.fsm.peer_id(),
+                            "err" => ?err,
+                        );
+                    }
+                }
+                Err(Error::NotLeader(region_id, None))
+            }
             Ok(()) => Ok(None),
         }
     }
@@ -2000,8 +2140,9 @@ impl<'a> PeerMsgHandler<'a> {
             notify_req_region_removed(self.region_id(), cb);
             return;
         }
-        if self.fsm.peer.is_cold() && !is_read_only_raft_command(&msg) {
-            self.fsm.set_cold(false, "proposal");
+        if self.fsm.peer.cold_state() != ColdPeerState::Regular && !is_read_only_raft_command(&msg)
+        {
+            self.fsm.set_cold_state(ColdPeerState::Regular, "proposal");
         }
         self.peer.last_active_time = tikv_util::time::Instant::now_coarse();
 
@@ -2203,6 +2344,13 @@ impl<'a> PeerMsgHandler<'a> {
             self.peer.peer_stat.approximate_columnar_kv_size = estimated_columnar_kv_size;
 
             self.adjust_peer_stat_for_storage_class(shard.as_ref());
+
+            if self
+                .fsm
+                .update_cold_state_with_shard(self.ctx, shard.as_ref(), estimated_size)
+            {
+                return false;
+            }
 
             if !shard.get_initial_flushed() {
                 return false;
@@ -4500,6 +4648,49 @@ mod tests {
         for store_id in suspected_store_ids {
             assert!(!is_cold_recovery_candidate(&region, store_id, &[2, 4]));
         }
+    }
+
+    #[test]
+    fn test_cold_data_candidate_prefilters_active_regions() {
+        let mut whole_keyspace = Region::default();
+        whole_keyspace.set_start_key(vec![b'x', 0, 0, 10]);
+        whole_keyspace.set_end_key(vec![b'x', 0, 0, 11]);
+        let mut partial_keyspace = whole_keyspace.clone();
+        partial_keyspace.set_start_key(vec![b'x', 0, 0, 10, b'a']);
+
+        let now_physical_ms = 10_000;
+        let threshold_ms = 1_000;
+        let old_max_ts = TimeStamp::compose(8_999, 0).into_inner();
+        let recent_max_ts = TimeStamp::compose(9_000, 0).into_inner();
+
+        assert!(is_cold_data_candidate(
+            &partial_keyspace,
+            0,
+            0,
+            threshold_ms,
+            now_physical_ms,
+        ));
+        assert!(!is_cold_data_candidate(
+            &partial_keyspace,
+            old_max_ts,
+            1,
+            threshold_ms,
+            now_physical_ms,
+        ));
+        assert!(!is_cold_data_candidate(
+            &whole_keyspace,
+            recent_max_ts,
+            1,
+            threshold_ms,
+            now_physical_ms,
+        ));
+        assert!(is_cold_data_candidate(
+            &whole_keyspace,
+            old_max_ts,
+            1,
+            threshold_ms,
+            now_physical_ms,
+        ));
     }
 
     // Across the whole window each shard refreshes exactly once, on the tick

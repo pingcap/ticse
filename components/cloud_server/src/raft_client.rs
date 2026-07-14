@@ -733,6 +733,10 @@ async fn start<S, R>(
             continue;
         } else {
             debug!("connection established"; "store_id" => back_end.store_id, "addr" => %addr);
+            back_end
+                .builder
+                .router
+                .broadcast_reachable(back_end.store_id);
         }
 
         let client = TikvClient::new(channel);
