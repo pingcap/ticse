@@ -653,10 +653,7 @@ async fn handle_remote_coprocessor_internal(
         return http_response!(status_code, format!("{:?}", err));
     }
     if handle_start.saturating_elapsed() > timeout {
-        info!("construct snapshot timeout";
-            "tag" => tag,
-            "query_digest" => &query_digest,
-        );
+        info!("construct snapshot timeout"; "tag" => tag);
         return http_response!(
             http::StatusCode::SERVICE_UNAVAILABLE,
             "construct snapshot timeout"
@@ -721,10 +718,7 @@ async fn handle_remote_coprocessor_internal(
         let remaining_duration = match timeout.checked_sub(before_duration) {
             Some(dur) => dur,
             None => {
-                info!("before process timeout";
-                    "tag" => tag,
-                    "query_digest" => &query_digest,
-                );
+                info!("before process timeout"; "tag" => tag);
                 let body = hyper::Body::from("before process timeout");
                 return Ok(hyper::Response::builder()
                     .status(StatusCode::SERVICE_UNAVAILABLE)
