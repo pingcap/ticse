@@ -478,6 +478,10 @@ It registers subscribers for read and transfer leader tasks.
 Where it matters.
 - The unified read pool uses read limiter subscriptions.
 - Transfer leader operations are throttled to avoid cluster churn.
+- CPU throttling separates burst capacity (`burst-window`) from refill cadence
+  (`refill-interval`). Both settings are restart-only. Fair-queue dispatch,
+  legacy request admission, and runtime token allocation retry at the exact
+  absolute deadline of the bucket that blocked them.
 
 ### Concurrency manager and lock tracking
 ConcurrencyManager is initialized using PD TSO.
