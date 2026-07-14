@@ -88,12 +88,10 @@ impl<D: Directory> TantivyIndexWriter<D> {
     where
         I: IntoIterator<Item = (tantivy::schema::Field, &'a str)>,
     {
-        let mut doc = TantivyDocument::new();
-        for (field, text) in fields {
-            doc.add_text(field, text);
-        }
-        self.index_writer.add_document(doc)?;
-        Ok(())
+        self.add_document_with_terms(
+            fields,
+            std::iter::empty::<(tantivy::schema::Field, &'a [u8])>(),
+        )
     }
 
     pub fn add_document_with_terms<'a, I, J>(

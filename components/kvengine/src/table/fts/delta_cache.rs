@@ -332,15 +332,7 @@ async fn build_delta_index(
     let is_int_handle = !schema.is_common_handle();
     builder.start_lp(key.table_id, key.index_id, is_int_handle, &lp_key)?;
 
-    let field_col_ids = if tracked_index_layout.field_col_ids.is_empty() {
-        schema
-            .columns
-            .iter()
-            .map(|col| col.get_column_id())
-            .collect::<Vec<_>>()
-    } else {
-        tracked_index_layout.field_col_ids.clone()
-    };
+    let field_col_ids = tracked_index_layout.physical_col_ids();
     if field_col_ids.len() != tracked_index_layout.index_layout.fields().len() {
         bail!(
             "delta index source column count {} does not match tracked layout field count {}",
@@ -446,16 +438,7 @@ async fn build_delta_index(
                     };
                     text_fields.push((field_layout.field(), text));
                 } else {
-                    let option =
-                        tracked_index_layout
-                            .field_options
-                            .get(field_i)
-                            .ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "FTS physical field {} is missing its index field option",
-                                    field_i
-                                )
-                            })?;
+                    let option = tracked_index_layout.field_option(field_i)?;
                     let field = field_layout.field();
                     for_each_pretokenized_value_term(option, raw, |term| {
                         pretokenized_terms.push((field, term));

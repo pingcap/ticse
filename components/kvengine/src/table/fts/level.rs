@@ -1,6 +1,9 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap, HashSet},
+};
 
 use anyhow::{Result, anyhow, bail};
 use clara_fts::{IndexLayout, SingleFieldLayout};
@@ -145,7 +148,7 @@ pub fn tracked_index_col_ids_from_meta_or_index_def(
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrackedIndexLayout {
-    /// Source SQL column ids in physical Tantivy field order.
+    /// Tracked column ids retained for legacy metadata compatibility.
     pub col_ids: Vec<i64>,
     pub field_layout: FtsFieldLayout,
     /// Source SQL column id for each physical Tantivy field.
@@ -157,13 +160,42 @@ pub struct TrackedIndexLayout {
 }
 
 impl TrackedIndexLayout {
+    pub fn physical_col_ids(&self) -> &[i64] {
+        match self.field_layout {
+            FtsFieldLayout::FtsFieldLayoutLegacyBody
+            | FtsFieldLayout::FtsFieldLayoutUnspecified => &self.col_ids,
+            FtsFieldLayout::FtsFieldLayoutColIdString => &self.field_col_ids,
+        }
+    }
+
+    pub fn resolve_physical_col_ids<'a>(&'a self, index_def: &FullTextIndexDef) -> Cow<'a, [i64]> {
+        let col_ids = self.physical_col_ids();
+        if col_ids.is_empty() {
+            Cow::Owned(tracked_index_col_ids_for_layout(
+                index_def,
+                self.field_layout,
+            ))
+        } else {
+            Cow::Borrowed(col_ids)
+        }
+    }
+
+    pub fn field_option(&self, field_idx: usize) -> Result<&FullTextIndexFieldOption> {
+        self.field_options.get(field_idx).ok_or_else(|| {
+            anyhow!(
+                "FTS physical field {} is missing its index field option",
+                field_idx
+            )
+        })
+    }
+
     pub fn writer_tokenizer<'a>(&self, legacy_parser_type: &'a str) -> Result<&'a str> {
         match self.field_layout {
             FtsFieldLayout::FtsFieldLayoutLegacyBody
             | FtsFieldLayout::FtsFieldLayoutUnspecified => Ok(legacy_parser_type),
-            FtsFieldLayout::FtsFieldLayoutColIdString => Ok(analyzer_type_name(
-                bm25_analyzer_type(&self.field_options)?,
-            )?),
+            FtsFieldLayout::FtsFieldLayoutColIdString => {
+                analyzer_type_name(bm25_analyzer_type(&self.field_options)?)
+            }
         }
     }
 
@@ -932,6 +964,7 @@ mod tests {
 
         assert_eq!(layout.col_ids, vec![101, 202, 202]);
         assert_eq!(layout.field_col_ids, vec![101, 202, 202]);
+        assert_eq!(layout.physical_col_ids(), &[101, 202, 202]);
         assert_eq!(
             layout.select_field_layout(101).unwrap().field().field_id(),
             0
@@ -1027,10 +1060,13 @@ mod tests {
     fn test_legacy_layout_writer_tokenizer_uses_parser_type() {
         let layout =
             tracked_index_layout_from_tracked_meta(&new_legacy_tracked_index_meta(11, 8)).unwrap();
+        let mut index_def = FullTextIndexDef::new();
+        index_def.set_col_id(101);
 
         assert_eq!(
             layout.writer_tokenizer("STANDARD_V1").unwrap(),
             "STANDARD_V1"
         );
+        assert_eq!(layout.resolve_physical_col_ids(&index_def).as_ref(), &[101]);
     }
 }

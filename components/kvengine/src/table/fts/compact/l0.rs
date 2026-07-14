@@ -19,10 +19,7 @@ use crate::table::{
     columnar::{
         Block, ColumnBuffer, ColumnarFile, ColumnarMergeReader, ColumnarReader, ColumnarTableReader,
     },
-    fts::{
-        packed_file::{PackedFileBuildSummary, PackedFileBuilder, PackedFileBuilderOptions},
-        tracked_index_col_ids_from_meta_or_index_def,
-    },
+    fts::packed_file::{PackedFileBuildSummary, PackedFileBuilder, PackedFileBuilderOptions},
     schema_file::{Schema, SchemaFile},
 };
 
@@ -150,17 +147,7 @@ pub async fn columnar_to_fts_l0(opts: ColumnarToFtsL0Opts<'_>) -> Result<Vec<Fts
                             table_id, idx.index_id
                         )
                     })?;
-                if tracked_layout.field_col_ids.is_empty() {
-                    let meta = crate::table::fts::new_tracked_index_meta(
-                        table_id,
-                        idx.index_id,
-                        tracked_layout.col_ids.clone(),
-                        tracked_layout.field_layout,
-                    );
-                    needed_col_ids.extend(tracked_index_col_ids_from_meta_or_index_def(&meta, idx));
-                } else {
-                    needed_col_ids.extend(tracked_layout.field_col_ids.iter().copied());
-                }
+                needed_col_ids.extend(tracked_layout.resolve_physical_col_ids(idx).iter().copied());
             }
             full_schema
                 .retain_columns(|col| needed_col_ids.contains(&col.get_column_id()))
@@ -186,20 +173,10 @@ pub async fn columnar_to_fts_l0(opts: ColumnarToFtsL0Opts<'_>) -> Result<Vec<Fts
                         table_id, idx.index_id
                     )
                 })?;
-            let physical_col_ids = if tracked_layout.field_col_ids.is_empty() {
-                let meta = crate::table::fts::new_tracked_index_meta(
-                    table_id,
-                    idx.index_id,
-                    tracked_layout.col_ids.clone(),
-                    tracked_layout.field_layout,
-                );
-                tracked_index_col_ids_from_meta_or_index_def(&meta, idx)
-            } else {
-                tracked_layout.field_col_ids.clone()
-            };
+            let physical_col_ids = tracked_layout.resolve_physical_col_ids(idx);
             let mut resolved_col_positions = Vec::with_capacity(physical_col_ids.len().max(1));
             let mut all_columns_resolved = true;
-            for col_id in &physical_col_ids {
+            for col_id in physical_col_ids.iter() {
                 let Some(col_pos) = col_id_to_pos.get(col_id).cloned() else {
                     all_columns_resolved = false;
                     break;
@@ -429,17 +406,7 @@ async fn build_fts_dirs_for_table(
                         };
                         text_fields.push((field_layout.field(), text));
                     } else {
-                        let option =
-                            index
-                                .tracked_layout
-                                .field_options
-                                .get(field_i)
-                                .ok_or_else(|| {
-                                    anyhow::anyhow!(
-                                        "FTS physical field {} is missing its index field option",
-                                        field_i
-                                    )
-                                })?;
+                        let option = index.tracked_layout.field_option(field_i)?;
                         let field = field_layout.field();
                         for_each_pretokenized_value_term(option, value_ref, |term| {
                             pretokenized_terms.push((field, term));

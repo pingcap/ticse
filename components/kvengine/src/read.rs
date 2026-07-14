@@ -1938,7 +1938,6 @@ impl SnapAccessCore {
     fn new_fts_delta_index_schema(
         &self,
         table_id: i64,
-        index_id: i64,
         tracked_index_layout: &crate::table::fts::TrackedIndexLayout,
     ) -> Result<Option<Schema>> {
         let Some(schema_file) = self.data.schema_file.as_ref() else {
@@ -1947,28 +1946,13 @@ impl SnapAccessCore {
         let Some(table_schema) = schema_file.get_table(table_id) else {
             return Ok(None);
         };
-        let Some(index_def) = table_schema
-            .fulltext_indexes
-            .iter()
-            .find(|index_def| index_def.get_index_id() == index_id)
-        else {
-            return Ok(None);
-        };
-
-        let physical_col_ids = if tracked_index_layout.col_ids.is_empty() {
-            crate::table::fts::tracked_index_col_ids_for_layout(
-                index_def,
-                tracked_index_layout.field_layout,
-            )
-        } else {
-            tracked_index_layout.col_ids.clone()
-        };
+        let physical_col_ids = tracked_index_layout.physical_col_ids();
         if physical_col_ids.len() != tracked_index_layout.index_layout.fields().len() {
             return Ok(None);
         }
 
         let mut columns = Vec::with_capacity(physical_col_ids.len());
-        for col_id in physical_col_ids {
+        for &col_id in physical_col_ids {
             let Some(col) = table_schema.find_column_by_id(col_id) else {
                 return Ok(None);
             };
@@ -2073,34 +2057,27 @@ impl SnapAccessCore {
                     .into(),
                 )
             })?;
-        let tracked_index_layout = match tracked_meta.get_field_layout() {
-            pb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody
-            | pb::fts::FtsFieldLayout::FtsFieldLayoutUnspecified => {
-                crate::table::fts::tracked_index_layout_from_tracked_meta(tracked_meta)
-            }
-            pb::fts::FtsFieldLayout::FtsFieldLayoutColIdString => {
-                let Some(table_schema) = self
-                    .data
-                    .schema_file
-                    .as_ref()
-                    .and_then(|schema_file| schema_file.get_table(table_id))
-                else {
-                    return Ok(None);
-                };
-                let Some(index_def) = table_schema
-                    .fulltext_indexes
-                    .iter()
-                    .find(|index_def| index_def.get_index_id() == query.info().get_index_id())
-                else {
-                    return Ok(None);
-                };
-                crate::table::fts::tracked_index_layout_from_tracked_meta_and_index_def(
-                    tracked_meta,
-                    index_def,
-                )
-            }
-        }
-        .map_err(|e| Error::Other(e.to_string().into()))?;
+        let Some(table_schema) = self
+            .data
+            .schema_file
+            .as_ref()
+            .and_then(|schema_file| schema_file.get_table(table_id))
+        else {
+            return Ok(None);
+        };
+        let Some(index_def) = table_schema
+            .fulltext_indexes
+            .iter()
+            .find(|index_def| index_def.get_index_id() == query.info().get_index_id())
+        else {
+            return Ok(None);
+        };
+        let tracked_index_layout =
+            crate::table::fts::tracked_index_layout_from_tracked_meta_and_index_def(
+                tracked_meta,
+                index_def,
+            )
+            .map_err(|e| Error::Other(e.to_string().into()))?;
         let selected_field_layout = match tracked_index_layout
             .select_field_layout(query.info().get_columns()[0].get_column_id())
         {
@@ -2112,11 +2089,8 @@ impl SnapAccessCore {
             &selected_field_layout,
         )
         .map_err(|e| Error::Other(e.to_string().into()))?;
-        let Some(delta_index_schema) = self.new_fts_delta_index_schema(
-            table_id,
-            query.info().get_index_id(),
-            &tracked_index_layout,
-        )?
+        let Some(delta_index_schema) =
+            self.new_fts_delta_index_schema(table_id, &tracked_index_layout)?
         else {
             return Ok(None);
         };

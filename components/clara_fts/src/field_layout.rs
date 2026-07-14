@@ -20,8 +20,6 @@ pub struct SingleFieldLayout {
     physical_type: PhysicalFieldType,
 }
 
-pub type FieldLayout = SingleFieldLayout;
-
 impl Default for SingleFieldLayout {
     fn default() -> Self {
         Self::legacy_body()
@@ -218,13 +216,6 @@ impl IndexLayout {
         self.fields
             .iter()
             .find(|field| field.field_name() == field_name)
-            .cloned()
-    }
-
-    pub fn text_field_by_name(&self, field_name: &str) -> Option<SingleFieldLayout> {
-        self.fields
-            .iter()
-            .find(|field| field.field_name() == field_name && field.is_text())
             .cloned()
     }
 
