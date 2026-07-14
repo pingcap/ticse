@@ -1,13 +1,13 @@
 ARG TIDB_VERSION=v8.5.3
 ARG PD_VERSION=v8.5.0
-ARG TIFLASH_VERSION=v8.5.0-cse-78bece1c5e84a03453480cb550e6493f55efd53c
+ARG TIFLASH_VERSION=v8.5.0
 ARG TICDC_VERSION=v8.5
 ARG REP_COMPONENT_VERSION=v8.5.3
 ARG NEXTGEN_VERSION=master-nextgen
 
 FROM hub.pingcap.net/keyspace/tidb:${TIDB_VERSION} as tidb
 FROM hub.pingcap.net/keyspace/pd:${PD_VERSION} as pd
-FROM hub.pingcap.net/sunxiaoguang/serverless/tiflash:${TIFLASH_VERSION} as tiflash
+FROM hub.pingcap.net/keyspace/tiflash:${TIFLASH_VERSION} as tiflash
 
 FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/tidb/images/tidb-server:${NEXTGEN_VERSION} as tidb-next-gen
 FROM hub-zot.pingcap.net/mirrors/tidbx/tikv/pd/image:${NEXTGEN_VERSION} as pd-next-gen
