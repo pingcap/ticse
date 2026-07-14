@@ -539,6 +539,14 @@ pub struct Config {
     #[serde(alias = "skip-store-size-metrics-threshold")]
     pub skip_storage_size_metrics_threshold: ReadableSize,
 
+    /// Witness storage backend: `"etcd"` (default) or `"s3"`.
+    ///
+    /// When `"s3"`, the witness state is stored as objects in the S3 bucket
+    /// configured by `[dfs]`, using a `witness/` prefix. CAS is implemented
+    /// via S3 conditional PUT (`If-Match` / `If-None-Match`).
+    #[online_config(skip)]
+    pub witness_storage_backend: String,
+
     #[online_config(submodule)]
     pub txn_file_lock_active_resolve: TxnFileLockActiveResolveConfig,
 }
@@ -704,6 +712,7 @@ impl Default for Config {
             enable_kv_engine_meta_diff: true,
             kv_engine_meta_diff_rewrite_percent: 20,
             skip_storage_size_metrics_threshold: ReadableSize::mb(50),
+            witness_storage_backend: "etcd".to_string(),
         }
     }
 }

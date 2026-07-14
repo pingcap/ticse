@@ -213,8 +213,9 @@ func runWorkloads(cluster *Cluster, workloadFlag, nemesisFlag, killTargetFlag st
 		cancel()
 	}()
 
-	// Start nemesis ticker (one injection every ~10s).
+		// Start nemesis ticker (one injection every ~10s).
 	nemCtx, nemCancel := context.WithCancel(ctx)
+	cluster.Ctx = nemCtx // propagate cancellation to cluster operations
 	var nemWg sync.WaitGroup
 	if len(nemeses) > 0 {
 		nemWg.Add(1)
@@ -259,17 +260,26 @@ func runWorkloads(cluster *Cluster, workloadFlag, nemesisFlag, killTargetFlag st
 		}(wl)
 	}
 
-	// Wait for workloads or context expiry, whichever comes first.
-	waitDone := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(waitDone)
-	}()
-	select {
-	case <-waitDone:
-		// Workloads finished naturally.
-	case <-ctx.Done():
-		fmt.Println("\n[timeout] Time limit reached — waiting for in-flight ops to drain ...")
+		// Wait for workloads or context expiry, whichever comes first.
+	if len(workloads) > 0 {
+		waitDone := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(waitDone)
+		}()
+		select {
+		case <-waitDone:
+			// Workloads finished naturally.
+		case <-ctx.Done():
+			fmt.Println("\n[timeout] Time limit reached — waiting for in-flight ops to drain ...")
+		}
+	} else {
+		// No workloads — nemesis-only mode, wait for timeout.
+		// Useful when running external workloads (e.g. sysbench) alongside
+		// this tool's fault injection.
+		fmt.Println("[nemesis-only] No internal workloads — waiting for time limit ...")
+		<-ctx.Done()
+		fmt.Println("\n[timeout] Time limit reached.")
 	}
 	cancel() // cancel again to be safe (ctx from WithTimeout may already be done)
 

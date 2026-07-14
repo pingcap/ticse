@@ -818,6 +818,20 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
     ctx.global.engines.raft.apply(&raft_wb);
     let raft_wb_entry_trackers = mem::take(&mut ctx.raft_wb_entry_trackers);
     let readies = mem::take(&mut ctx.persist_readies);
+
+    // Diagnostic: log which regions' readies are being sent to the IO worker.
+    if !readies.is_empty() {
+        let ready_summary: Vec<(u64, u64, u64)> = readies
+            .iter()
+            .map(|r| (r.region_id, r.ready_number, r.peer_id))
+            .collect();
+        info!(
+            "persist_states: sending to IO worker";
+            "readies" => ?ready_summary,
+            "raft_wb_size" => raft_wb.len(),
+        );
+    }
+
     let io_task = IoTask {
         raft_wb,
         readies,
@@ -1046,6 +1060,23 @@ impl IoWorker {
 
         // Waterfall metrics: record the timestamp when raft entries are persisted.
         let now = StdInstant::now();
+
+        // Diagnostic: log which regions' readies are being sent back as Persisted.
+        let persisted_summary: Vec<(u64, u64, u64)> = tasks
+            .iter()
+            .flat_map(|t| {
+                t.readies
+                    .iter()
+                    .map(|r| (r.region_id, r.ready_number, r.peer_id))
+            })
+            .collect();
+        if !persisted_summary.is_empty() {
+            info!(
+                "io worker: persist done, sending Persisted";
+                "readies" => ?persisted_summary,
+            );
+        }
+
         for mut task in tasks {
             observe_write_end(&mut task.raft_wb_entry_trackers, &self.metrics, now);
 

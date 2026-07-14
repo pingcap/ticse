@@ -103,7 +103,6 @@ fn test_witness_crash_consistency() {
     // Restart all nodes. The witness storage is re-injected by run_node(),
     // so the witness reloads its persisted hard state — no double-voting.
     cluster.stop_node(leader_store);
-    cluster.stop_node(killed_voter);
     cluster.stop_node(3);
     cluster.start().unwrap();
     sleep_ms(500);

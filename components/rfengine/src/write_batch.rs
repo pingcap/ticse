@@ -307,7 +307,7 @@ impl PeerBatch {
         }
     }
 
-    pub(crate) fn decode(mut buf: &[u8]) -> Self {
+    pub(crate) fn decode(mut buf: &[u8], has_subterm: bool) -> Self {
         let mut batch = PeerBatch::new(0, 0, 0);
         batch.peer_id = buf.get_u64_le();
         batch.region_id = buf.get_u64_le();
@@ -331,7 +331,11 @@ impl PeerBatch {
         let mut start_index = 0;
         for _ in 0..num_logs {
             let end_index = log_index_buf.get_u32_le() as usize;
-            let log_op = RaftLogOp::decode(&buf[start_index..end_index]);
+            let log_op = if has_subterm {
+                RaftLogOp::decode(&buf[start_index..end_index])
+            } else {
+                RaftLogOp::decode_legacy(&buf[start_index..end_index])
+            };
             start_index = end_index;
             batch.raft_logs_encoded_len += log_op.encoded_len();
             batch.raft_logs.push_back(log_op);
@@ -377,7 +381,7 @@ mod tests {
         let mut buf = vec![];
         region_batch.encode_to(&mut buf);
         assert_eq!(buf.len(), region_batch.encoded_len());
-        let decoded = PeerBatch::decode(&buf);
+        let decoded = PeerBatch::decode(&buf, true);
         assert_eq!(decoded.region_id, region_batch.region_id);
         assert_eq!(decoded.states, region_batch.states);
         assert_eq!(decoded.raft_logs, region_batch.raft_logs);

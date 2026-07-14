@@ -176,12 +176,15 @@ const WAL_MAGIC_NUMBER: u64 = 0xf126b8135c90588e;
 #[repr(u64)]
 pub(crate) enum Version {
     V2 = 2,
+    // V3 adds the `subterm` field to the `RaftLogOp` on-disk layout.
+    V3 = 3,
 }
 
 impl Version {
     fn from(version: u64) -> Result<Version> {
         match version {
             2 => Ok(Version::V2),
+            3 => Ok(Version::V3),
             _ => Err(Error::Corruption {
                 msg: format!("WAL version mismatch: version {:x}", version),
                 epoch_id: 0,
@@ -189,6 +192,11 @@ impl Version {
                 data: vec![],
             }),
         }
+    }
+
+    /// Returns true if this version's `RaftLogOp` layout stores `subterm`.
+    pub(crate) fn has_subterm(self) -> bool {
+        matches!(self, Version::V3)
     }
 }
 
@@ -311,7 +319,7 @@ impl WalWriter {
         compacted_epoch: Arc<AtomicU32>,
         writer_type: WriterType,
     ) -> Self {
-        let version = Version::V2;
+        let version = Version::V3;
         let mut buf = DmaBuffer::new(INITIAL_BUF_SIZE);
         buf.ensure_space(BATCH_HEADER_SIZE);
         // Safety: ensured enough space and `flush` will init the header.

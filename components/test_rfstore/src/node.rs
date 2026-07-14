@@ -204,6 +204,9 @@ impl Simulator for NodeCluster {
     }
 
     fn stop_node(&mut self, node_id: u64) {
+        // TEMP: debug trace
+        let bt = std::backtrace::Backtrace::force_capture();
+        eprintln!("DEBUG stop_node({node_id}) called from:\n{bt}");
         if let Some(mut node) = self.nodes.remove(&node_id) {
             node.stop();
         }

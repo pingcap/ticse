@@ -334,6 +334,15 @@ const RLOG_MAGIC_NUMBER: u64 = 0x50ed2c1e89d6aa91;
 #[repr(u64)]
 enum RlogVersion {
     V1 = 1,
+    // V2 adds the `subterm` field to the `RaftLogOp` on-disk layout.
+    V2 = 2,
+}
+
+impl RlogVersion {
+    /// Returns true if this version's `RaftLogOp` layout stores `subterm`.
+    fn has_subterm(self) -> bool {
+        matches!(self, RlogVersion::V2)
+    }
 }
 
 pub(crate) struct RlogHeader {
@@ -344,9 +353,14 @@ pub(crate) struct RlogHeader {
 impl RlogHeader {
     pub(crate) fn new(count: u32) -> Self {
         Self {
-            version: RlogVersion::V1,
+            version: RlogVersion::V2,
             count,
         }
+    }
+
+    /// Returns true if entries in this file store `subterm` (V2 layout).
+    pub(crate) fn has_subterm(&self) -> bool {
+        self.version.has_subterm()
     }
 
     pub(crate) const fn len() -> usize {
@@ -381,19 +395,20 @@ impl RlogHeader {
             });
         }
         let version = buf.get_u64_le();
-        if version != RlogVersion::V1 as u64 {
-            return Err(crate::Error::Corruption {
-                msg: format!("rlog version mismatch: version {}", version),
-                epoch_id: 0,
-                offset: 0,
-                data: buf.to_vec(),
-            });
-        }
+        let version = match version {
+            v if v == RlogVersion::V1 as u64 => RlogVersion::V1,
+            v if v == RlogVersion::V2 as u64 => RlogVersion::V2,
+            _ => {
+                return Err(crate::Error::Corruption {
+                    msg: format!("rlog version mismatch: version {}", version),
+                    epoch_id: 0,
+                    offset: 0,
+                    data: buf.to_vec(),
+                });
+            }
+        };
         let count = buf.get_u32_le();
-        Ok(Self {
-            version: RlogVersion::V1,
-            count,
-        })
+        Ok(Self { version, count })
     }
 }
 

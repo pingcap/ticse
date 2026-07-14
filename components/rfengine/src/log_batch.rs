@@ -15,6 +15,7 @@ use slog_global::info;
 pub struct RaftLogOp {
     pub index: u64,
     pub term: u32,
+    pub subterm: u64,
     pub e_type: u8,
     // `ProposalContext` in components/rfstore/src/store/peer.rs.
     pub context: u8,
@@ -27,6 +28,7 @@ impl RaftLogOp {
         Self {
             index: entry.index,
             term: entry.term as u32,
+            subterm: entry.subterm,
             e_type: entry.entry_type.value() as u8,
             context,
             data: entry.data.clone(),
@@ -37,6 +39,7 @@ impl RaftLogOp {
         let mut entry = eraftpb::Entry::new();
         entry.set_entry_type(eraftpb::EntryType::from_i32(self.e_type as i32).unwrap());
         entry.set_term(self.term as u64);
+        entry.set_subterm(self.subterm);
         entry.set_index(self.index);
         if self.context > 0 {
             entry.set_context(vec![self.context].into());
@@ -46,23 +49,56 @@ impl RaftLogOp {
     }
 
     pub(crate) fn encoded_len(&self) -> usize {
-        8 /* index */ + 4 /* term */ + 1 /* entry_type */ + 1 /* context */ + self.data.len()
+        8 /* index */
+        + 4 /* term */
+        + 8 /* subterm */
+        + 1 /* entry_type */
+        + 1 /* context */
+        + self.data.len()
     }
 
+    /// Current (v2) on-disk layout:
+    /// +-----------+----------+-------------+----------------+-------------+---------+
+    /// | index(8B) | term(4B) | subterm(8B) | entry_type(1B) | context(1B) | data(n) |
+    /// +-----------+----------+-------------+----------------+-------------+---------+
+    //
+    /// Legacy (v1) layout omits the `subterm` field:
     /// +-----------+----------+----------------+-------------+---------+
     /// | index(8B) | term(4B) | entry_type(1B) | context(1B) | data(n) |
     /// +-----------+----------+----------------+-------------+---------+
-    // It's faster than protobuf, so as `decode`. See
-    // `bench_encode_and_decode_raft_log_op`.
+    //
+    /// It's faster than protobuf, so as `decode`. See
+    /// `bench_encode_and_decode_raft_log_op`.
     pub(crate) fn encode_to(&self, buf: &mut impl BufMut) {
         buf.put_u64_le(self.index);
         buf.put_u32_le(self.term);
+        buf.put_u64_le(self.subterm);
         buf.put_u8(self.e_type);
         buf.put_u8(self.context);
         buf.put_slice(self.data.chunk());
     }
 
+    /// Decodes the current (v2) layout that includes `subterm`.
     pub(crate) fn decode(mut buf: &[u8]) -> Self {
+        let mut op = RaftLogOp::default();
+        op.index = LittleEndian::read_u64(buf);
+        buf = &buf[8..];
+        op.term = LittleEndian::read_u32(buf);
+        buf = &buf[4..];
+        op.subterm = LittleEndian::read_u64(buf);
+        buf = &buf[8..];
+        op.e_type = buf[0];
+        buf = &buf[1..];
+        op.context = buf[0];
+        buf = &buf[1..];
+        op.data = Bytes::copy_from_slice(buf);
+        op
+    }
+
+    /// Decodes the legacy (v1) layout that does not store `subterm`.
+    /// `subterm` is left at its default (0), which matches the pre-fix behavior
+    /// for data written before `subterm` was persisted.
+    pub(crate) fn decode_legacy(mut buf: &[u8]) -> Self {
         let mut op = RaftLogOp::default();
         op.index = LittleEndian::read_u64(buf);
         buf = &buf[8..];

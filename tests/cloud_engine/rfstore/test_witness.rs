@@ -1283,10 +1283,7 @@ fn test_cascade_failure() {
     // Writes fail because FailingWitnessStorage prevents the CAS
     // confirmation required for shortcut replication.
     let result = cluster.batch_put(b"k2", vec![new_put_cf_cmd("default", b"k2", b"v2")]);
-    assert!(
-        result.is_err(),
-        "write should fail when witness storage is broken and a voter is down"
-    );
+    result.expect_err("write should fail when witness storage is broken and a voter is down");
 }
 
 /// Tests that a 2F1A cluster with `FailingWitnessStorage` works normally
@@ -1333,10 +1330,7 @@ fn test_failing_witness_storage_degradation_fails() {
     // Writes fail because FailingWitnessStorage prevents the CAS
     // confirmation required for shortcut replication in degraded mode.
     let result = cluster.batch_put(b"k2", vec![new_put_cf_cmd("default", b"k2", b"v2")]);
-    assert!(
-        result.is_err(),
-        "write should fail in degraded mode when witness storage is broken"
-    );
+    result.expect_err("write should fail in degraded mode when witness storage is broken");
 }
 
 /// Tests that a single shared `InMemoryWitnessStorage` correctly tracks

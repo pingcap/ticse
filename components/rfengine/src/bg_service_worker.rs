@@ -471,8 +471,9 @@ impl CompactWorker {
     fn load_wal(&self, epoch_id: u32) -> Result<WriteBatch> {
         let mut batch = WriteBatch::default();
         let mut it = WalIterator::new(&self.dir, epoch_id, self.epoch_rotate_len)?;
+        let has_subterm = it.wal_version()?.has_subterm();
         it.iterate_batch(|data, _| {
-            iterate_peer_batch(data, |region_batch| {
+            iterate_peer_batch(data, has_subterm, |region_batch| {
                 batch.merge_peer(region_batch);
             });
         })?;
@@ -918,7 +919,11 @@ pub(crate) fn fetch_entries_from_rlog(
                 peer_id, file_first_idx, file_last_idx, log_idx, checksum, actual_checksum
             )));
         }
-        let entry = RaftLogOp::decode(log_bytes);
+        let entry = if header.has_subterm() {
+            RaftLogOp::decode(log_bytes)
+        } else {
+            RaftLogOp::decode_legacy(log_bytes)
+        };
         result.push(entry);
     }
     Ok(result)
@@ -1074,6 +1079,7 @@ mod tests {
             peer_batch.append_raft_log(RaftLogOp {
                 index: index as u64,
                 term: index as u32,
+                subterm: 0,
                 e_type: 1,
                 context: 0,
                 data: vec![b'x'; payload_len].into(),
@@ -1329,6 +1335,7 @@ mod tests {
             let op = RaftLogOp {
                 index,
                 term: index as u32,
+                subterm: 0,
                 e_type: 1,
                 context: 2,
                 data: generate_random_str().into(),
@@ -1570,6 +1577,7 @@ mod tests {
             let op = RaftLogOp {
                 index,
                 term: index as u32,
+                subterm: 0,
                 e_type: 1,
                 context: 2,
                 data: "a".repeat(1000).into(), // 1000 bytes
@@ -1595,6 +1603,7 @@ mod tests {
         peer_batch.append_raft_log(RaftLogOp {
             index: 1,
             term: 1,
+            subterm: 0,
             e_type: 1,
             context: 2,
             data: "a".repeat(20 * 1024).into(), // 20KB

@@ -455,6 +455,13 @@ mod tests {
                     reject: !grant,
                 }
             }
+            Some(raft::WitnessResponse::StaleTerm(_)) => {
+                // Witness has a higher term — mirror production (reject).
+                HandleOutcome::VoteResponse {
+                    pre_vote: is_pre_vote,
+                    reject: true,
+                }
+            }
             None => HandleOutcome::Ignored,
         }
     }

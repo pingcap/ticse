@@ -256,6 +256,8 @@
 # end-point-slow-log-threshold = "1s"
 
 [storage]
+enable-ttl = true
+api-version = 2
 ## The path to RocksDB directory.
 # data-dir = "./"
 

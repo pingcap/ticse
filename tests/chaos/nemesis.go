@@ -494,9 +494,9 @@ func (n *CascadeNemesis) Inject(cluster *Cluster, reporter CheckReporter) error 
 			failRate = float64(s.TotalFailures) / float64(s.TotalAttempts)
 		}
 		if s.TotalAttempts == 0 {
-			fmt.Printf("  [nemesis] ✓ Cluster unavailable (no writes completed)\n")
+	fmt.Printf("  [nemesis] ✓ Cluster unavailable (no writes completed)\n")
 		} else if failRate >= 0.8 {
-			fmt.Printf("  [nemesis] ✓ Cluster effectively unavailable: %d/%d failures (%.0f%%)\n",
+	fmt.Printf("  [nemesis] ✓ Cluster effectively unavailable: %d/%d failures (%.0f%%)\n",
 				s.TotalFailures, s.TotalAttempts, failRate*100)
 		} else {
 			fmt.Printf("  [nemesis] ⚠ Cluster partially reachable: %d/%d failures (%.0f%%) — unexpected\n",
@@ -589,6 +589,18 @@ func (n *PartitionNemesis) Inject(cluster *Cluster, reporter CheckReporter) erro
 	// Build a unique cgroup path for this injection.
 	cgroupPath := fmt.Sprintf("%s/tikv_chaos_%d", cgroupBasePath, time.Now().UnixNano())
 
+	// ── Start write probe BEFORE partition (so CREATE TABLE succeeds) ──
+	probeCtx, probeCancel := context.WithCancel(context.Background())
+	probe := NewWriteProbe(cluster.DSN())
+	if err := probe.Start(probeCtx); err != nil {
+		fmt.Printf("  [nemesis] Write probe failed to start: %v\n", err)
+	}
+	partitionStart := time.Now()
+	defer func() {
+		probeCancel()
+		probe.Stop()
+	}()
+
 	fmt.Printf("  [nemesis] Partitioning TiKV↔TiKV (cgroup: %s, %d TiKV PIDs, %d ports) ...\n",
 		cgroupPath, len(tikvPIDs), len(tikvPorts))
 
@@ -625,27 +637,28 @@ func (n *PartitionNemesis) Inject(cluster *Cluster, reporter CheckReporter) erro
 		addedRules = append(addedRules, port)
 	}
 
-	// Setup cleanup on function exit.
+	// Setup cleanup on function exit (safety net for early error returns).
+		var partitionCleanedUp bool
 	defer func() {
-		cleanupPartitionRules(addedRules)
-		movePIDsToRootCgroup(tikvPIDs)
-		os.Remove(cgroupPath)
-		fmt.Printf("  [nemesis] Partition removed (cgroup %s deleted)\n", cgroupPath)
+		if !partitionCleanedUp {
+			// Best-effort: send RST to force-close classid=0x10001 connections.
+			movePIDsToRootCgroup(tikvPIDs)
+			exec.Command("iptables", "-I", "OUTPUT", "1",
+				"-m", "cgroup", "--cgroup", cgroupClassID,
+				"-p", "tcp",
+				"-j", "REJECT", "--reject-with", "tcp-reset").Run()
+			time.Sleep(200 * time.Millisecond)
+			exec.Command("iptables", "-D", "OUTPUT",
+				"-m", "cgroup", "--cgroup", cgroupClassID,
+				"-p", "tcp",
+				"-j", "REJECT", "--reject-with", "tcp-reset").Run()
+			cleanupPartitionRules(addedRules)
+			os.Remove(cgroupPath)
+			fmt.Printf("  [nemesis] Partition removed (cgroup %s deleted)\n", cgroupPath)
+		}
 	}()
 
 	fmt.Printf("  [nemesis] ✓ %d iptables rules added, %d TiKV processes isolated\n", len(addedRules), len(tikvPIDs))
-
-	// ── Start write probe ──
-	probeCtx, probeCancel := context.WithCancel(context.Background())
-	probe := NewWriteProbe(cluster.DSN())
-	if err := probe.Start(probeCtx); err != nil {
-		fmt.Printf("  [nemesis] Write probe failed to start: %v\n", err)
-	}
-	partitionStart := time.Now()
-	defer func() {
-		probeCancel()
-		probe.Stop()
-	}()
 
 	// ── Random sleep ──
 	sleepSec := rand.ExpFloat64() * 10 // mean 10s
@@ -678,10 +691,40 @@ func (n *PartitionNemesis) Inject(cluster *Cluster, reporter CheckReporter) erro
 			time.Since(partitionStart).Round(time.Second), storeSummary)
 	}
 
-	// ── Recovery ──
-	// Quick recovery: iptables rules already removed by defer, so TiKV↔TiKV
-	// traffic resumes instantly. Just wait for Raft to re-establish.
-	fmt.Println("  [nemesis] Waiting for all stores to become Up ...")
+		// ── Remove partition (network restored), then recover ──
+	// Order matters:
+	//   1. Move PIDs to root cgroup → new sockets get classid=0
+	//   2. Send TCP RST to all existing classid=0x10001 connections
+	//      (inserts REJECT rule BEFORE DROP rules so RST packets pass)
+	//   3. Wait for RST to propagate → gRPC tears down old connections
+	//   4. Remove REJECT rule
+	//   5. Remove DROP rules (with retry)
+	//   6. Remove cgroup directory
+	//
+	// This ensures old sockets (classid=0x10001) are closed and gRPC
+	// reconnects with fresh sockets (classid=0), which don't match even
+	// if DROP rules somehow remain.
+
+	movePIDsToRootCgroup(tikvPIDs)
+
+	// Insert REJECT rule BEFORE any DROP rules so RST packets reach peer.
+	exec.Command("iptables", "-I", "OUTPUT", "1",
+		"-m", "cgroup", "--cgroup", cgroupClassID,
+		"-p", "tcp",
+		"-j", "REJECT", "--reject-with", "tcp-reset").Run()
+	time.Sleep(500 * time.Millisecond)
+
+	// Remove the REJECT and DROP rules.
+	exec.Command("iptables", "-D", "OUTPUT",
+		"-m", "cgroup", "--cgroup", cgroupClassID,
+		"-p", "tcp",
+		"-j", "REJECT", "--reject-with", "tcp-reset").Run()
+	cleanupPartitionRules(addedRules)
+	os.Remove(cgroupPath)
+	fmt.Printf("  [nemesis] Partition removed (cgroup %s deleted)\n", cgroupPath)
+	partitionCleanedUp = true
+
+		fmt.Println("  [nemesis] Waiting for all stores to become Up ...")
 	storeUpStart := time.Now()
 	if err := cluster.WaitForAllStoresUp(15 * time.Second); err != nil {
 		return fmt.Errorf("wait for stores up: %w", err)
@@ -695,8 +738,47 @@ func (n *PartitionNemesis) Inject(cluster *Cluster, reporter CheckReporter) erro
 	}
 	regionMs := time.Since(regionStart).Milliseconds()
 
+		// ── Verify cluster can actually serve writes ──
+	// PD checks only verify metadata; a write failure means inter-store
+	// Raft connectivity is still broken (e.g. iptables rules persisted).
+	fmt.Println("  [nemesis] Verifying write availability ...")
+	writeOK := false
+	writeDeadline := time.Now().Add(30 * time.Second)
+	parentCtx := cluster.Ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	for time.Now().Before(writeDeadline) {
+		// Check if the overall test has been cancelled.
+		select {
+		case <-parentCtx.Done():
+			fmt.Println("  [nemesis]   context cancelled, aborting write check")
+			return fmt.Errorf("write check aborted: %w", parentCtx.Err())
+		default:
+		}
+
+		if err := cluster.CheckWriteAvailability(cluster.DSN()); err == nil {
+			writeOK = true
+			break
+		} else {
+			fmt.Printf("  [nemesis]   write check failed (%.0fs left): %v\n",
+				time.Until(writeDeadline).Seconds(), err)
+		}
+
+		// Context-aware sleep: wake up early if cancelled.
+		sleepCtx, sleepCancel := context.WithTimeout(parentCtx, 1*time.Second)
+		<-sleepCtx.Done()
+		sleepCancel()
+	}
+	if !writeOK {
+		// Cleanup may have been partial; try to force-remove any lingering rules.
+		cleanupPartitionRules(addedRules)
+		movePIDsToRootCgroup(tikvPIDs)
+		os.Remove(cgroupPath)
+		return fmt.Errorf("cluster cannot serve writes after partition cleanup")
+	}
+
 	// Stop probe and collect metrics.
-	time.Sleep(2 * time.Second)
 	probeCancel()
 	probe.Stop()
 
@@ -714,11 +796,17 @@ func (n *PartitionNemesis) Inject(cluster *Cluster, reporter CheckReporter) erro
 }
 
 // cleanupPartitionRules removes iptables OUTPUT rules added for partition.
+// Retries up to 3 times on failure.
 func cleanupPartitionRules(ports []string) {
 	for _, port := range ports {
 		args := []string{"-D", "OUTPUT", "-m", "cgroup", "--cgroup", cgroupClassID,
 			"-p", "tcp", "--dport", port, "-j", "DROP"}
-		exec.Command("iptables", args...).Run() // best-effort cleanup
+		for retry := 0; retry < 3; retry++ {
+			if err := exec.Command("iptables", args...).Run(); err == nil {
+				break
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
 	}
 }
 

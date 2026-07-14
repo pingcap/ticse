@@ -2097,6 +2097,29 @@ impl Peer {
         }
         let mut ready = self.raft_group.ready();
         let ready_stats = ReadyStats::new(&ready);
+
+        // Diagnostic: log when a ready has entries, committed entries, or
+        // state changes — these are the readies that drive the commit chain.
+        if ready_stats.entries > 0
+            || ready_stats.committed_entries > 0
+            || ready_stats.has_ss
+            || ready_stats.has_hs
+        {
+            info!(
+                "handle_raft_ready";
+                "tag" => self.tag(),
+                "region_id" => self.region_id,
+                "peer_id" => self.peer.get_id(),
+                "ready_number" => ready.number(),
+                "role" => ?self.get_role(),
+                "entries" => ready_stats.entries,
+                "committed_entries" => ready_stats.committed_entries,
+                "has_ss" => ready_stats.has_ss,
+                "has_hs" => ready_stats.has_hs,
+                "persisted_messages" => ready.persisted_messages().len(),
+            );
+        }
+
         self.on_role_changed(ctx, &ready);
         self.add_ready_metric(&ready, &mut ctx.raft_metrics);
 
@@ -2238,6 +2261,21 @@ impl Peer {
             let pre_persist_index = self.raft_group.raft.raft_log.persisted;
             let pre_commit_index = self.raft_group.raft.raft_log.committed;
             self.raft_group.on_persist_ready(ready_number);
+            let post_persist_index = self.raft_group.raft.raft_log.persisted;
+            let post_commit_index = self.raft_group.raft.raft_log.committed;
+
+            info!(
+                "on_persist_ready";
+                "tag" => self.tag(),
+                "region_id" => self.region_id,
+                "peer_id" => self.peer.get_id(),
+                "ready_number" => ready_number,
+                "pre_persist" => pre_persist_index,
+                "post_persist" => post_persist_index,
+                "pre_commit" => pre_commit_index,
+                "post_commit" => post_commit_index,
+            );
+
             self.report_persist_log_duration(pre_persist_index, &ctx.raft_metrics);
             self.report_commit_log_duration(pre_commit_index, &ctx.raft_metrics);
         }
@@ -5890,6 +5928,23 @@ fn process_witness_message(
             resp.to = msg.from;
             resp.term = witness.term;
             resp.reject = !grant;
+            Some(WitnessTaskResult::VoteResponse(resp))
+        }
+        Some(WitnessResponse::StaleTerm(term)) => {
+            // Witness has a higher term than the message sender.
+            // Construct a vote rejection with the witness's higher term so
+            // the leader/candidate steps down when it calls step() — this
+            // prevents zombie leaders that never learn their term is stale.
+            let mut resp = eraftpb::Message::default();
+            if is_pre_vote {
+                resp.set_msg_type(MessageType::MsgRequestPreVoteResponse);
+            } else {
+                resp.set_msg_type(MessageType::MsgRequestVoteResponse);
+            }
+            resp.from = msg.to;
+            resp.to = msg.from;
+            resp.term = term;
+            resp.reject = true;
             Some(WitnessTaskResult::VoteResponse(resp))
         }
         None => {

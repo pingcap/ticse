@@ -24,6 +24,9 @@ pub struct WalIterator<R: Read> {
     buf: BytesMut,
     pub(crate) offset: u64,
     reader: R,
+    // WAL format version, populated once the header is read. Defaults to V2
+    // (the legacy layout without `subterm`) until `check_wal_header` runs.
+    version: crate::writer::Version,
 }
 
 pub(crate) const MAX_BATCH_SIZE: usize = 256 * 1024 * 1024;
@@ -49,7 +52,27 @@ impl<R: Read> WalIterator<R> {
             buf: BytesMut::new(),
             offset,
             reader,
+            version: crate::writer::Version::V2,
         }
+    }
+
+    /// Ensures the WAL header has been read and returns the format version,
+    /// so callers that decode raft entries can pick the right layout
+    /// (`RaftLogOp::decode` for V3+, `decode_legacy` otherwise).
+    ///
+    /// Reading the header advances `offset`, so a subsequent `iterate_batch`
+    /// will skip its own header check.
+    pub(crate) fn wal_version(&mut self) -> Result<crate::writer::Version> {
+        if self.offset == 0 {
+            match self.check_wal_header() {
+                Ok(()) => {}
+                // An empty/uninitialized WAL has no entries to decode; the
+                // returned version is irrelevant.
+                Err(Error::Eof) => return Ok(self.version),
+                Err(e) => return Err(e),
+            };
+        }
+        Ok(self.version)
     }
 
     pub(crate) fn iterate_batch<F>(&mut self, mut f: F) -> Result<()>
@@ -87,9 +110,10 @@ impl<R: Read> WalIterator<R> {
     where
         F: FnMut(WriteBatch),
     {
-        self.iterate_batch(|data, _| {
+        let has_subterm = self.wal_version()?.has_subterm();
+        self.iterate_batch(move |data, _| {
             let mut wb = WriteBatch::new();
-            iterate_peer_batch(data, |peer_batch| {
+            iterate_peer_batch(data, has_subterm, |peer_batch| {
                 wb.peers.insert(peer_batch.peer_id, peer_batch);
             });
             f(wb);
@@ -171,6 +195,7 @@ impl<R: Read> WalIterator<R> {
                         data: buf.to_vec(),
                     });
                 }
+                self.version = header.version;
                 Ok(())
             }
             Err(err) => {
@@ -260,10 +285,10 @@ impl<R: Read> WalIterator<R> {
     }
 }
 
-pub(crate) fn iterate_peer_batch(data: Bytes, mut f: impl FnMut(PeerBatch)) {
+pub(crate) fn iterate_peer_batch(data: Bytes, has_subterm: bool, mut f: impl FnMut(PeerBatch)) {
     let mut batch = data.chunk();
     while !batch.is_empty() {
-        let peer_data = PeerBatch::decode(batch);
+        let peer_data = PeerBatch::decode(batch, has_subterm);
         batch = &batch[peer_data.encoded_len()..];
         f(peer_data);
     }

@@ -120,6 +120,7 @@ impl RfEngineCore {
         }
         let mut sync_batch_idx = 0;
         let mut it = WalIterator::new(self.wal_dir(), epoch_id, self.epoch_rotate_len)?;
+        let has_subterm = it.wal_version()?.has_subterm();
         it.iterate_batch_with_corruption_truncation(
             self.wal_dir(),
             self.epoch_rotate_len,
@@ -133,7 +134,7 @@ impl RfEngineCore {
                 } else {
                     None
                 };
-                iterate_peer_batch(data, |peer_batch| {
+                iterate_peer_batch(data, has_subterm, |peer_batch| {
                     let guard = self.peers.peers.guard();
                     let peer_ref = self.get_or_init_peer_data(
                         peer_batch.peer_id,
@@ -172,13 +173,14 @@ impl RfEngineCore {
         full_restore: bool,
     ) -> Result<()> {
         let mut it = WalIterator::new_from_reader(reader, epoch_id, 0);
+        let has_subterm = it.wal_version()?.has_subterm();
         it.iterate_batch(|data, offset| {
             // `offset` is the data read position after `data` be read.
             if offset > end_offset {
                 return;
             }
             let mut wb = WriteBatch::new();
-            iterate_peer_batch(data, |peer_batch| {
+            iterate_peer_batch(data, has_subterm, |peer_batch| {
                 wb.peers.insert(peer_batch.peer_id, peer_batch);
             });
             if full_restore {

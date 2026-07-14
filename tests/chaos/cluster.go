@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -37,6 +39,7 @@ type Cluster struct {
 	PDAddr   string
 	TiDBAddr string
 	TikvBin  string
+	Ctx      context.Context // for cancellation (set by caller, e.g. nemesis timeout)
 }
 
 // DSN returns the TiDB connection string using the configured TiDB address.
@@ -60,7 +63,8 @@ func (c *Cluster) pdURL(path string) string {
 
 // pdGet performs a GET request to the PD API and decodes the JSON response.
 func (c *Cluster) pdGet(path string, dst interface{}) error {
-	resp, err := http.Get(c.pdURL(path))
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Get(c.pdURL(path))
 	if err != nil {
 		return fmt.Errorf("PD GET %s: %w", path, err)
 	}
@@ -302,6 +306,31 @@ func (c *Cluster) CheckPDHealthy() error {
 		if !m.Health {
 			return fmt.Errorf("PD member %s is unhealthy", m.Name)
 		}
+	}
+	return nil
+}
+
+// CheckWriteAvailability verifies the cluster can serve writes by performing
+// a simple INSERT into the probe table (pre-created by WriteProbe during
+// nemesis setup). Returns nil on success.
+func (c *Cluster) CheckWriteAvailability(dsn string) error {
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return fmt.Errorf("open: %w", err)
+	}
+	defer db.Close()
+	db.SetConnMaxLifetime(30 * time.Second)
+	parent := c.Ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	// Reuse the probe table; no DDL here — DDL during post-partition
+	// recovery is fragile and far slower than a plain INSERT.
+	_, err = db.ExecContext(ctx, "INSERT INTO chaos_probe (ts) VALUES (NOW(3))")
+	if err != nil {
+		return fmt.Errorf("write: %w", err)
 	}
 	return nil
 }
