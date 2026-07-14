@@ -3018,7 +3018,7 @@ mod tests {
         };
 
         let engine = TestEngineBuilder::new().build().unwrap();
-        let pool = build_yatp_read_pool(&config, DummyReporter, engine);
+        let pool = build_yatp_read_pool(&config, DummyReporter, engine, None);
         let handle = pool.handle();
 
         let (tx, rx) = sync_channel(10);

@@ -617,23 +617,41 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 record_network_in_bytes(tracker.metrics.grpc_req_size);
             });
 
-            Self::check_api_version(api_version, ctx.api_version, CMD, [key.as_encoded()])?;
+            let snapshot_result = async {
+                Self::check_api_version(api_version, ctx.api_version, CMD, [key.as_encoded()])?;
 
-            let command_duration = Instant::now();
+                let command_duration = Instant::now();
 
-            // The bypass_locks and access_locks set will be checked at most once.
-            // `TsSet::vec` is more efficient here.
-            let bypass_locks = TsSet::vec_from_u64s(ctx.take_resolved_locks());
+                // The bypass_locks and access_locks set will be checked at most once.
+                // `TsSet::vec` is more efficient here.
+                let bypass_locks = TsSet::vec_from_u64s(ctx.take_resolved_locks());
 
-            let snap_ctx = prepare_snap_ctx(
-                &ctx,
-                iter::once(&key),
-                start_ts,
-                &bypass_locks,
-                &concurrency_manager,
-                CMD,
-            )?;
-            let snapshot = Self::snapshot(&mut engine, snap_ctx).await?;
+                let snap_ctx = prepare_snap_ctx(
+                    &ctx,
+                    iter::once(&key),
+                    start_ts,
+                    &bypass_locks,
+                    &concurrency_manager,
+                    CMD,
+                )?;
+                let snapshot = Self::snapshot(&mut engine, snap_ctx).await?;
+                Ok::<_, Error>((snapshot, bypass_locks, command_duration))
+            }
+            .await;
+            let (snapshot, bypass_locks, command_duration) = match snapshot_result {
+                Ok(result) => result,
+                Err(err) => {
+                    tls_collect_query(
+                        ctx.get_region_id(),
+                        ctx.get_peer(),
+                        key.as_encoded(),
+                        key.as_encoded(),
+                        false,
+                        QueryKind::Get,
+                    );
+                    return Err(err);
+                }
+            };
             let is_sync = snapshot.is_sync();
             let stage_snap_recv_ts = Instant::now();
             let task = move |stage_scheduled_ts| async move {
@@ -2500,6 +2518,19 @@ mod tests {
         },
     };
 
+    #[derive(Clone, Default)]
+    struct ReadStatsRecorder {
+        read_stats: Arc<Mutex<Vec<ReadStats>>>,
+    }
+
+    impl FlowStatsReporter for ReadStatsRecorder {
+        fn report_read_stats(&self, read_stats: ReadStats) {
+            self.read_stats.lock().push(read_stats);
+        }
+
+        fn report_write_stats(&self, _write_stats: WriteStats) {}
+    }
+
     #[test]
     fn test_prewrite_blocks_read() {
         use kvproto::kvrpcpb::ExtraOp;
@@ -2595,6 +2626,44 @@ mod tests {
                 .unwrap()
                 .0,
         );
+    }
+
+    #[test]
+    fn test_get_api_version_error_collects_query_stats() {
+        metrics::tls_flush(&DummyReporter);
+
+        let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .build()
+            .unwrap();
+        let mut peer = kvproto::metapb::Peer::default();
+        peer.set_id(7);
+        peer.set_store_id(8);
+        let mut ctx = Context::default();
+        ctx.set_api_version(ApiVersion::V2);
+        ctx.set_region_id(42);
+        ctx.set_peer(peer.clone());
+        let key = Key::from_raw(b"key");
+        let encoded_key = key.as_encoded().to_vec();
+
+        let err = block_on(storage.get(ctx, key, 10.into())).unwrap_err();
+        assert_eq!(
+            err.error_code(),
+            error_code::storage::API_VERSION_NOT_MATCHED
+        );
+
+        let reporter = ReadStatsRecorder::default();
+        metrics::tls_flush(&reporter);
+        let read_stats = reporter.read_stats.lock();
+        assert_eq!(read_stats.len(), 1);
+        let region_info = &read_stats[0].region_infos[&42];
+        assert_eq!(region_info.query_stats.get_read_query_num(), 1);
+        assert_eq!(region_info.peer, peer);
+        assert_eq!(
+            region_info.key_ranges,
+            vec![build_key_range(&encoded_key, &encoded_key, false)]
+        );
+        assert_eq!(region_info.flow.read_keys, 0);
+        assert_eq!(region_info.flow.read_bytes, 0);
     }
 
     #[test]
