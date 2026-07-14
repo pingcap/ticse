@@ -1,6 +1,6 @@
 // Copyright 2022 PingCAP, Inc.
 
-use std::{convert::TryFrom, path::Path};
+use std::path::Path;
 
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
@@ -244,14 +244,6 @@ impl Config {
                 return Err(
                     "rfengine snapshot_rlog_multipart_upload_part_size is invalid, it must be non-zero when snapshot_rlog_multipart_upload_threshold is non-zero"
                     .to_owned(),
-                );
-            }
-            if usize::try_from(self.snapshot_rlog_multipart_upload_part_size.0).is_err()
-                || self.snapshot_rlog_multipart_upload_part_size.0 > isize::MAX as u64
-            {
-                return Err(
-                    "rfengine snapshot_rlog_multipart_upload_part_size is invalid, it must fit in a usize and be at most isize::MAX"
-                        .to_owned(),
                 );
             }
             if self.snapshot_rlog_multipart_upload_part_size.0
