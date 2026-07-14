@@ -1263,7 +1263,7 @@ pub(crate) fn normalized_switches() -> Switches {
             );
             switches.global_use_txn_file = false;
         }
-        if switches.ia_table_ratio != 0.0 {
+        if switches.ia_table_enabled() {
             warn!(
                 "normalize switch";
                 "switch" => "ia_table_ratio",
