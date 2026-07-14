@@ -4,9 +4,12 @@ set -eu
 
 # Run from the Makefile environment
 SELF=$(realpath -s "$0")
+SCRIPT_DIR=$(dirname "$SELF")
+PROJECT_DIR=$(realpath -s "$SCRIPT_DIR/../..")
 MAKEFILE_RUN=${MAKEFILE_RUN:-""}
 if [[ -z $MAKEFILE_RUN ]]; then
-	COMMAND="$SELF $*" exec make -f "$(dirname "$0")/../../Makefile" run
+	cd "$PROJECT_DIR"
+	COMMAND="$SELF $*" exec make -f Makefile run
 fi
 
 show_help() {
@@ -58,9 +61,8 @@ BUILD_FLAG=(
 	"$TIKV_ENABLE_FEATURES"
 )
 
-PWD=$(pwd)
-TARGET_BIN="$PWD"/random-bin
-BUILD_LOG="$PWD"/build.log
+TARGET_BIN="$SCRIPT_DIR"/random-bin
+BUILD_LOG="$SCRIPT_DIR"/build.log
 
 TARGET_PATH="target/debug/deps"
 if [ "$RELEASE" -eq 1 ]; then
@@ -68,7 +70,7 @@ if [ "$RELEASE" -eq 1 ]; then
 	TARGET_PATH="target/random-test/deps"
 fi
 
-cd ../..
+cd "$PROJECT_DIR"
 
 # "-p tikv" must be added, otherwise building will fail as some features are not contained in any package.
 EXECUTABLE=$(cargo test "${BUILD_FLAG[@]}" -p tests -p tikv --test random --no-run --message-format=json | tee "$BUILD_LOG" | grep -E -o "$TARGET_PATH"'/random-[a-z0-9]+' | tail -1)

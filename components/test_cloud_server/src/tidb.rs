@@ -117,7 +117,7 @@ impl PdServers {
         let config_file = self.data_path.join(format!("pd-{idx}.toml"));
         let config = PdConfig {
             keyspace: PdKeyspaceConfig {
-                pre_alloc: (0..=self.pre_alloc_keyspaces)
+                pre_alloc: (1..=self.pre_alloc_keyspaces)
                     .map(|i| keyspace_name_by_idx(i))
                     .collect(),
                 enable_global_safe_point_v2: true,
