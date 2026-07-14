@@ -74,7 +74,7 @@ impl FtsIndexColumnarReader {
             output_schema,
             query,
             crate::table::fts::TrackedIndexLayout {
-                col_ids: Vec::new(),
+                index_fields: Vec::new(),
                 field_layout: kvenginepb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody,
                 index_layout: clara_fts::IndexLayout::legacy_body(),
             },
@@ -154,15 +154,6 @@ impl FtsIndexColumnarReader {
         // Lazily build delta indexes for immutable unindexed sources so the
         // first query pays the build cost only once (singleflight).
         if !self.delta_build_specs.is_empty() {
-            let parser_type: String = self
-                .output_schema
-                .fulltext_indexes
-                .iter()
-                .find(|idx| idx.index_id == self.query.info().get_index_id())
-                .map(|idx| idx.parser_type.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| self.query.info().get_query_tokenizer())
-                .to_string();
             let schema = self.delta_index_schema.clone();
             let blob_tables = Arc::clone(&self.blob_tables);
             let encryption_key = self.encryption_key.clone();
@@ -174,7 +165,6 @@ impl FtsIndexColumnarReader {
             let mut built: Vec<FtsDeltaSource> = stream::iter(specs)
                 .map(|spec| {
                     let schema = schema.clone();
-                    let parser_type = parser_type.clone();
                     let blob_tables = Arc::clone(&blob_tables);
                     let encryption_key = encryption_key.clone();
                     let cache = cache.clone();
@@ -185,7 +175,6 @@ impl FtsIndexColumnarReader {
                             .get_or_build(
                                 spec,
                                 schema,
-                                &parser_type,
                                 &tracked_index_layout,
                                 blob_tables,
                                 encryption_key,

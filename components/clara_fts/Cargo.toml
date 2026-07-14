@@ -9,6 +9,7 @@ publish = false
 anyhow = { workspace = true }
 charabia = { workspace = true }
 fastrand = { workspace = true }
+kvenginepb = { workspace = true }
 lazy_static = { workspace = true }
 memmap2 = { workspace = true }
 once_cell = { workspace = true }
