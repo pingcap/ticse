@@ -332,11 +332,11 @@ async fn build_delta_index(
     let is_int_handle = !schema.is_common_handle();
     builder.start_lp(key.table_id, key.index_id, is_int_handle, &lp_key)?;
 
-    let field_col_ids = tracked_index_layout.physical_col_ids();
-    if field_col_ids.len() != tracked_index_layout.index_layout.fields().len() {
+    let col_ids = &tracked_index_layout.col_ids;
+    if col_ids.len() != tracked_index_layout.index_layout.fields().len() {
         bail!(
             "delta index source column count {} does not match tracked layout field count {}",
-            field_col_ids.len(),
+            col_ids.len(),
             tracked_index_layout.index_layout.fields().len()
         );
     }
@@ -346,7 +346,7 @@ async fn build_delta_index(
         .enumerate()
         .map(|(pos, col)| (col.get_column_id(), pos))
         .collect::<HashMap<_, _>>();
-    let resolved_col_positions = field_col_ids
+    let resolved_col_positions = col_ids
         .iter()
         .map(|col_id| {
             col_id_to_pos.get(col_id).copied().ok_or_else(|| {

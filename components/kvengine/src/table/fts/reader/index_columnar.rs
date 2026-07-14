@@ -76,7 +76,6 @@ impl FtsIndexColumnarReader {
             crate::table::fts::TrackedIndexLayout {
                 col_ids: Vec::new(),
                 field_layout: kvenginepb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody,
-                field_col_ids: Vec::new(),
                 field_options: Vec::new(),
                 index_layout: clara_fts::IndexLayout::legacy_body(),
             },

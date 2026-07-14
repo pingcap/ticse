@@ -148,11 +148,10 @@ pub fn tracked_index_col_ids_from_meta_or_index_def(
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrackedIndexLayout {
-    /// Tracked column ids retained for legacy metadata compatibility.
+    /// Source SQL column id for each physical Tantivy field. Legacy metadata
+    /// may leave this empty until an index definition is available.
     pub col_ids: Vec<i64>,
     pub field_layout: FtsFieldLayout,
-    /// Source SQL column id for each physical Tantivy field.
-    pub field_col_ids: Vec<i64>,
     /// Proto field options in physical Tantivy field order. Legacy layouts
     /// leave this empty.
     pub field_options: Vec<FullTextIndexFieldOption>,
@@ -160,23 +159,14 @@ pub struct TrackedIndexLayout {
 }
 
 impl TrackedIndexLayout {
-    pub fn physical_col_ids(&self) -> &[i64] {
-        match self.field_layout {
-            FtsFieldLayout::FtsFieldLayoutLegacyBody
-            | FtsFieldLayout::FtsFieldLayoutUnspecified => &self.col_ids,
-            FtsFieldLayout::FtsFieldLayoutColIdString => &self.field_col_ids,
-        }
-    }
-
     pub fn resolve_physical_col_ids<'a>(&'a self, index_def: &FullTextIndexDef) -> Cow<'a, [i64]> {
-        let col_ids = self.physical_col_ids();
-        if col_ids.is_empty() {
+        if self.col_ids.is_empty() {
             Cow::Owned(tracked_index_col_ids_for_layout(
                 index_def,
                 self.field_layout,
             ))
         } else {
-            Cow::Borrowed(col_ids)
+            Cow::Borrowed(&self.col_ids)
         }
     }
 
@@ -213,7 +203,7 @@ impl TrackedIndexLayout {
                 .iter()
                 .enumerate()
                 .find(|(field_idx, field)| {
-                    field.is_text() && self.field_col_ids.get(*field_idx) == Some(&query_col_id)
+                    field.is_text() && self.col_ids.get(*field_idx) == Some(&query_col_id)
                 })
                 .map(|(_, field)| field.clone())
                 .ok_or_else(|| {
@@ -266,7 +256,7 @@ fn build_index_layout(
     field_layout: FtsFieldLayout,
     index_def: Option<&FullTextIndexDef>,
 ) -> Result<(Vec<i64>, Vec<FullTextIndexFieldOption>, IndexLayout)> {
-    let mut field_col_ids = Vec::new();
+    let mut col_ids = Vec::new();
     let mut field_options = Vec::new();
     let mut fields = Vec::new();
     match field_layout {
@@ -288,7 +278,7 @@ fn build_index_layout(
                 let option = index_field.get_index_field_option();
                 let analyzer_type = option.get_analyzer_type();
                 let field = Field::from_field_id(fields.len() as u32);
-                field_col_ids.push(col_id);
+                col_ids.push(col_id);
                 field_options.push(option.clone());
                 if option.get_enable_bm25() {
                     if !bm25_col_ids.insert(col_id) {
@@ -338,19 +328,17 @@ fn build_index_layout(
             bm25_analyzer_type(&field_options)?;
         }
     }
-    Ok((field_col_ids, field_options, IndexLayout::new(fields)))
+    Ok((col_ids, field_options, IndexLayout::new(fields)))
 }
 
 pub fn tracked_index_layout_from_tracked_meta(
     meta: &FtsTrackedIndexMeta,
 ) -> Result<TrackedIndexLayout> {
     validate_tracked_col_ids(meta, meta.get_field_layout())?;
-    let (field_col_ids, field_options, index_layout) =
-        build_index_layout(meta.get_field_layout(), None)?;
+    let (_, field_options, index_layout) = build_index_layout(meta.get_field_layout(), None)?;
     Ok(TrackedIndexLayout {
         col_ids: meta.get_col_ids().to_vec(),
         field_layout: meta.get_field_layout(),
-        field_col_ids,
         field_options,
         index_layout,
     })
@@ -360,19 +348,18 @@ pub fn tracked_index_layout_from_tracked_meta_and_index_def(
     meta: &FtsTrackedIndexMeta,
     index_def: &FullTextIndexDef,
 ) -> Result<TrackedIndexLayout> {
+    let (index_col_ids, field_options, index_layout) =
+        build_index_layout(meta.get_field_layout(), Some(index_def))?;
     let col_ids = match meta.get_field_layout() {
         FtsFieldLayout::FtsFieldLayoutLegacyBody | FtsFieldLayout::FtsFieldLayoutUnspecified => {
             validate_tracked_col_ids(meta, meta.get_field_layout())?;
             tracked_index_col_ids_from_meta_or_index_def(meta, index_def)
         }
-        FtsFieldLayout::FtsFieldLayoutColIdString => fulltext_index_col_ids(index_def),
+        FtsFieldLayout::FtsFieldLayoutColIdString => index_col_ids,
     };
-    let (field_col_ids, field_options, index_layout) =
-        build_index_layout(meta.get_field_layout(), Some(index_def))?;
     Ok(TrackedIndexLayout {
         col_ids,
         field_layout: meta.get_field_layout(),
-        field_col_ids,
         field_options,
         index_layout,
     })
@@ -963,8 +950,6 @@ mod tests {
             tracked_index_layout_from_tracked_meta_and_index_def(&meta, &index_def).unwrap();
 
         assert_eq!(layout.col_ids, vec![101, 202, 202]);
-        assert_eq!(layout.field_col_ids, vec![101, 202, 202]);
-        assert_eq!(layout.physical_col_ids(), &[101, 202, 202]);
         assert_eq!(
             layout.select_field_layout(101).unwrap().field().field_id(),
             0

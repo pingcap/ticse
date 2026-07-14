@@ -1946,7 +1946,7 @@ impl SnapAccessCore {
         let Some(table_schema) = schema_file.get_table(table_id) else {
             return Ok(None);
         };
-        let physical_col_ids = tracked_index_layout.physical_col_ids();
+        let physical_col_ids = &tracked_index_layout.col_ids;
         if physical_col_ids.len() != tracked_index_layout.index_layout.fields().len() {
             return Ok(None);
         }
