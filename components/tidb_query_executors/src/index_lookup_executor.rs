@@ -37,6 +37,7 @@ use crate::{
     BatchTableScanExecutor,
     interface::{
         BatchExecIsDrain, BatchExecuteResult, BatchExecutor, ScanLimiter, WithSummaryCollector,
+        check_fair_cpu_budget,
     },
     util::scan_executor::field_type_from_column_info,
 };
@@ -464,6 +465,9 @@ where
         };
 
         let mut result = executor.next_batch(scan_rows).await;
+        // This table scan is stored as a concrete executor rather than the
+        // boxed child used by the regular executor tree.
+        check_fair_cpu_budget().await;
         if let Ok(is_drained) = result.is_drained {
             if is_drained.stop() {
                 state

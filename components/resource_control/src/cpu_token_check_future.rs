@@ -200,17 +200,18 @@ impl<F: Future> Future for CpuTokenCheckFuture<F> {
                                 if this.token_handle.config.as_ref().is_some_and(|c| c.debug) {
                                     true
                                 } else {
-                                    let mut last_log = this
-                                        .token_handle
+                                    this.token_handle
                                         .last_periodic_allocation_log
-                                        .write()
-                                        .unwrap();
-                                    if last_log.elapsed() >= Duration::from_secs(5) {
-                                        *last_log = Instant::now();
-                                        true
-                                    } else {
-                                        false
-                                    }
+                                        .as_ref()
+                                        .is_some_and(|last_log| {
+                                            let mut last_log = last_log.write().unwrap();
+                                            if last_log.elapsed() >= Duration::from_secs(5) {
+                                                *last_log = Instant::now();
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        })
                                 };
 
                             if should_log {
@@ -328,8 +329,8 @@ mod tests {
             adaptive_estimator: None,
             burst_usage_token: None,
             burst_usage_tracker: None,
-            last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
-            last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
+            last_dynamic_burst_log: Some(Arc::new(RwLock::new(Instant::now()))),
+            last_periodic_allocation_log: Some(Arc::new(RwLock::new(Instant::now()))),
         });
 
         let check_future = CpuTokenCheckFuture::new(
@@ -390,8 +391,8 @@ mod tests {
             adaptive_estimator: None,
             burst_usage_token: None,
             burst_usage_tracker: None,
-            last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
-            last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
+            last_dynamic_burst_log: Some(Arc::new(RwLock::new(Instant::now()))),
+            last_periodic_allocation_log: Some(Arc::new(RwLock::new(Instant::now()))),
         });
 
         let check_future = CpuTokenCheckFuture::new(

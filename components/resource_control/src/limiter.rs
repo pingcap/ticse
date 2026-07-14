@@ -37,6 +37,7 @@ pub struct ReadLimiter {
 
 pub struct ReadLimiterCore {
     pub(crate) enabled: AtomicBool,
+    pub(crate) dry_run: AtomicBool,
     pub(crate) timeout: AtomicDuration,
     pub(crate) stats_interval: AtomicDuration,
     pub(crate) max_wait_time: AtomicDuration,
@@ -59,6 +60,7 @@ impl ReadLimiterCore {
         let stats_interval = config.limiter_stats_interval.0;
         Self {
             enabled: AtomicBool::from(config.get_read_enabled()),
+            dry_run: AtomicBool::from(config.dry_run),
             timeout: AtomicDuration::new(timeout, TimeUnit::Millisecond),
             stats_interval: AtomicDuration::new(stats_interval, TimeUnit::Millisecond),
             max_wait_time: AtomicDuration::new(MAX_WAIT_TIME, TimeUnit::Millisecond),
@@ -85,6 +87,15 @@ impl ReadLimiter {
 
     pub(crate) fn get_enabled(&self) -> bool {
         self.enabled.load(Relaxed)
+    }
+
+    pub(crate) fn update_dry_run(&self, dry_run: bool) {
+        self.dry_run.store(dry_run, Relaxed);
+    }
+
+    /// Returns whether resource control is running without enforcement.
+    pub fn is_dry_run(&self) -> bool {
+        self.dry_run.load(Relaxed)
     }
 
     pub(crate) fn update_timeout(&self, timeout: Duration) {
@@ -213,8 +224,8 @@ impl ReadLimiter {
                 adaptive_estimator: None,
                 burst_usage_token: None,
                 burst_usage_tracker: None,
-                last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
-                last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
+                last_dynamic_burst_log: Some(Arc::new(RwLock::new(Instant::now()))),
+                last_periodic_allocation_log: Some(Arc::new(RwLock::new(Instant::now()))),
             })
         }
     }

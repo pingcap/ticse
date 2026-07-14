@@ -49,6 +49,15 @@ pub trait CoprRuntimeBudget: Send + Sync {
 /// Shared coprocessor runtime budget handle.
 pub type CoprRuntimeBudgetRef = Arc<dyn CoprRuntimeBudget>;
 
+pub(crate) async fn check_fair_cpu_budget() {
+    if matches!(
+        tikv_util::yatp_pool::fair_cpu_checkpoint(),
+        tikv_util::yatp_pool::FairCpuBudgetAction::YieldToScheduler
+    ) {
+        yatp::task::future::yield_to_scheduler().await;
+    }
+}
+
 /// The interface for pull-based executors. It is similar to the Volcano
 /// Iterator model, but pulls data in batch and stores data by column.
 #[async_trait]
@@ -137,7 +146,11 @@ impl<T: BatchExecutor + ?Sized> BatchExecutor for Box<T> {
     }
 
     async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
-        (**self).next_batch(scan_rows).await
+        let result = (**self).next_batch(scan_rows).await;
+        // Production executor trees connect every parent and child through a
+        // boxed executor, making this the common post-next_batch checkpoint.
+        check_fair_cpu_budget().await;
+        result
     }
 
     fn collect_exec_stats(&mut self, dest: &mut ExecuteStats) {
