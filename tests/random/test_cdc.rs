@@ -305,7 +305,7 @@ fn build_keyspace_cases(
 }
 
 fn normalized_cdc_switches() -> Switches {
-    let mut switches = Switches::from_env();
+    let mut switches = normalized_switches();
     switches.enable_tikv_cdc = true;
     assert!(
         switches.rep_cdc_newarch,
