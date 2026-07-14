@@ -309,6 +309,11 @@ async fn handle_compaction_internal(
     resp
 }
 
+/// Execute a remote compaction request submitted by a tikv node.
+///
+/// Performs three layers of admission control before building a
+/// `CompactionCtx` and delegating to `kvengine::local_compact` on a
+/// thread-pool worker.
 async fn execute_remote_compaction(
     ctx: Arc<Context>,
     comp_req: CompactionRequest,
@@ -337,6 +342,9 @@ async fn execute_remote_compaction(
         // TODO: `debug_assert!(false)`.
     }
 
+    // Vector-index throttle (only for `CompactionType::VectorIndex`): tries a
+    // non-blocking permit acquire; returns HTTP 503 immediately on failure so
+    // the tikv node can retry another worker instance.
     let _vector_index_permit =
         if let CompactionType::VectorIndex(vec_idx_update) = &comp_req.compaction_tp {
             // Try acquire permit without waiting. If failed, return ASAP to make the client
@@ -357,8 +365,9 @@ async fn execute_remote_compaction(
             None
         };
 
+    // Memory limit: acquires `input_size * 2` from the worker-wide `memory_limiter`
+    // for both reading and writing. If the limit is exceeded, returns HTTP 503.
     let memory_limiter = ctx.memory_limiter.clone();
-    // The memory usage is 2x input size for both reading and writing.
     let request_size = comp_req.input_size * 2;
     let mem_limiter_guard = match memory_limiter.acquire(request_size) {
         Ok(guard) => guard,
@@ -424,6 +433,7 @@ async fn execute_remote_compaction(
         columnar_meta_cache: ctx.columnar_meta_cache.clone(),
     };
 
+    // The actual compaction runs asynchronously on the thread pool.
     let task = thread_pool.spawn(tikv_util::init_task_local(async move {
         tikv_util::set_current_region(comp_ctx.req.shard_id);
         let _guard = mem_limiter_guard;
@@ -432,6 +442,7 @@ async fn execute_remote_compaction(
 
     match task.await {
         Ok(Ok(cs)) => {
+            // serialized as `pb::ChangeSet` in the HTTP response body.
             let data = cs.write_to_bytes().unwrap();
             Ok(hyper::Response::builder()
                 .status(StatusCode::OK)

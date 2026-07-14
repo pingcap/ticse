@@ -1154,15 +1154,19 @@ impl SnapAccessCore {
         }
         let vector_indexes_count = vector_indexes.iter().map(|v| v.files.len()).sum::<usize>();
 
-        let fts_tracked_indexes = snap.mut_fts_indexes();
-        for (table_id, index_ids) in self.data.fts_levels.iter_tracked_indexes() {
-            for index_id in index_ids {
+        let mut fts_tracked_indexes = Vec::new();
+        let mut fts_index_metas = Vec::new();
+        for (table_id, index_metas) in self.data.fts_levels.iter_tracked_indexes() {
+            for (index_id, meta) in index_metas {
                 let mut tbl_idx_id = pb::fts::TableIndexId::new();
                 tbl_idx_id.set_table_id(*table_id);
                 tbl_idx_id.set_index_id(*index_id);
                 fts_tracked_indexes.push(tbl_idx_id);
+                fts_index_metas.push(meta.clone());
             }
         }
+        snap.set_fts_indexes(fts_tracked_indexes.into());
+        snap.set_fts_index_metas(fts_index_metas.into());
 
         let fts_l0_files = snap.mut_fts_l0_files();
         for file in self.data.fts_levels.l0() {
@@ -1931,6 +1935,60 @@ impl SnapAccessCore {
         Ok(vec![Box::new(row_reader)])
     }
 
+    fn new_fts_delta_index_schema(
+        &self,
+        table_id: i64,
+        index_id: i64,
+        tracked_index_layout: &crate::table::fts::TrackedIndexLayout,
+    ) -> Result<Option<Schema>> {
+        let Some(schema_file) = self.data.schema_file.as_ref() else {
+            return Ok(None);
+        };
+        let Some(table_schema) = schema_file.get_table(table_id) else {
+            return Ok(None);
+        };
+        let Some(index_def) = table_schema
+            .fulltext_indexes
+            .iter()
+            .find(|index_def| index_def.get_index_id() == index_id)
+        else {
+            return Ok(None);
+        };
+
+        let physical_col_ids = if tracked_index_layout.col_ids.is_empty() {
+            crate::table::fts::tracked_index_col_ids_for_layout(
+                index_def,
+                tracked_index_layout.field_layout,
+            )
+        } else {
+            tracked_index_layout.col_ids.clone()
+        };
+        if physical_col_ids.len() != tracked_index_layout.index_layout.fields().len() {
+            return Ok(None);
+        }
+
+        let mut columns = Vec::with_capacity(physical_col_ids.len());
+        for col_id in physical_col_ids {
+            let Some(col) = table_schema.find_column_by_id(col_id) else {
+                return Ok(None);
+            };
+            columns.push(col.clone());
+        }
+
+        Ok(Some(Schema::new(SchemaBuf::new(
+            table_id,
+            table_schema.handle_column.clone(),
+            table_schema.version_column.clone(),
+            columns,
+            table_schema.pk_col_ids.clone(),
+            table_schema.max_col_id,
+            table_schema.vector_indexes.clone(),
+            table_schema.fulltext_indexes.clone(),
+            table_schema.get_storage_class_spec().clone(),
+            table_schema.partitions.clone(),
+        ))))
+    }
+
     /// Construct a FTS reader for fallback purpose: It will always fulfill the
     /// FTS query request but the performance is not optimal. This function
     /// is used when:
@@ -2001,7 +2059,43 @@ impl SnapAccessCore {
         {
             return Ok(None);
         }
-        validate_schema(&output_schema, &query).map_err(|e| Error::Other(e.into()))?;
+        let tracked_meta = self
+            .data
+            .fts_levels
+            .tracked_index_meta(table_id, query.info().get_index_id())
+            .ok_or_else(|| {
+                Error::Other(
+                    format!(
+                        "missing tracked FTS metadata for table_id {}, index_id {}",
+                        table_id,
+                        query.info().get_index_id()
+                    )
+                    .into(),
+                )
+            })?;
+        let tracked_index_layout =
+            crate::table::fts::tracked_index_layout_from_tracked_meta(tracked_meta)
+                .map_err(|e| Error::Other(e.to_string().into()))?;
+        let selected_field_layout = match tracked_index_layout
+            .select_field_layout(query.info().get_columns()[0].get_column_id())
+        {
+            Ok(layout) => layout,
+            Err(_) => return Ok(None),
+        };
+        let query = clara_fts::Query::new_with_single_field_layout(
+            query.info().clone(),
+            &selected_field_layout,
+        )
+        .map_err(|e| Error::Other(e.to_string().into()))?;
+        let Some(delta_index_schema) = self.new_fts_delta_index_schema(
+            table_id,
+            query.info().get_index_id(),
+            &tracked_index_layout,
+        )?
+        else {
+            return Ok(None);
+        };
+        validate_schema(&output_schema, &query).map_err(|e| Error::Other(e.to_string().into()))?;
 
         // FTS reader chain overview (handles are int/common depending on schema):
         //
@@ -2031,6 +2125,8 @@ impl SnapAccessCore {
             &self.tag,
             table_id,
             &query,
+            tracked_index_layout,
+            delta_index_schema,
             read_row_schema.clone(),
             read_ts,
             Arc::clone(&self.data.fts_levels),
@@ -2175,7 +2271,7 @@ impl SnapAccessCore {
                 .map(|r| {
                     VectorDistanceProjector::new(r, schema.clone(), ann_query.clone())
                         .map(|vr| Box::new(vr) as Box<dyn ColumnarReader>)
-                        .map_err(|e| Error::Other(e.into()))
+                        .map_err(|e| Error::Other(e.to_string().into()))
                 })
                 .collect::<Result<Vec<_>>>()?;
         }
@@ -2886,9 +2982,7 @@ impl CloudColumnarReaders {
         let fts_query = fts_query_info
             .map(crate::table::fts::wrap_fts_pb)
             .transpose()
-            .map_err(|e| {
-                crate::Error::Other(format!("wrap_fts_pb failed: {e}").to_string().into())
-            })?;
+            .map_err(|e| crate::Error::Other(format!("wrap_fts_pb failed: {e}").into()))?;
 
         Ok(Self {
             runtime,
@@ -3458,9 +3552,8 @@ impl CloudColumnarReader {
                 .ok_or(crate::Error::Other(
                     "construct schema from columns failed".to_string().into(),
                 ))?;
-            validate_schema(&schema, &query).map_err(|e| {
-                crate::Error::Other(format!("validate_schema failed: {e}").to_string().into())
-            })?;
+            validate_schema(&schema, &query)
+                .map_err(|e| crate::Error::Other(format!("validate_schema failed: {e}").into()))?;
 
             // Optional bounds for pruning the FTS index search.
             //
