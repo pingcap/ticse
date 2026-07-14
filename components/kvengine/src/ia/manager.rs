@@ -464,7 +464,7 @@ impl IaManagerCore {
             return Ok(());
         }
 
-        let data = {
+        let segment_data = {
             let _loading_guard = self.loading_segments.get_locked(ident).await;
 
             // Check cache again. Another thread may have filled the cache.
@@ -475,22 +475,22 @@ impl IaManagerCore {
                 return Ok(());
             }
 
-            let (data, memory_permit) = self
+            let segment_data = self
                 .read_segment_from_remote(ident, ftype, keyspace_id, deadline, dfs)
                 .await?;
-            self.segments.set_segment_data(
-                ident,
-                FileSegmentData::in_memory(data.clone(), memory_permit),
-            );
+            self.segments.set_segment_data(ident, segment_data.clone());
 
             self.loading_segments.remove(&ident);
 
-            data
+            segment_data
         };
 
         self.fifo.read(ident, false)?;
 
-        read_at.read_from_segment_bytes(ident, &data);
+        match segment_data {
+            FileSegmentData::InMem(data) => read_at.read_from_segment_bytes(ident, &data),
+            FileSegmentData::InStore => unreachable!("remote reads always return in-memory data"),
+        }
         collect_ia_remote_read_stats.miss();
         Ok(())
     }
@@ -502,7 +502,7 @@ impl IaManagerCore {
         keyspace_id: Option<u32>,
         deadline: Option<Deadline>,
         dfs: Option<&dyn Dfs>,
-    ) -> Result<(Bytes, OwnedSemaphorePermit)> {
+    ) -> Result<FileSegmentData> {
         let _permit = self.acquire_concurrency_permit(keyspace_id).await;
         if deadline.is_some_and(|d| d.check().is_err()) {
             return Err(Error::DeadlineExceeded(format!(
@@ -546,7 +546,7 @@ impl IaManagerCore {
                 .map_err(|err| Error::Other(err.to_string()))??
         };
         remote_read_charge.commit();
-        Ok((data, memory_permit))
+        Ok(FileSegmentData::in_memory(data, memory_permit))
     }
 
     async fn acquire_remote_read_memory(
@@ -603,7 +603,7 @@ impl IaManagerCore {
         let segment_data = try_some!(self.segments.get_segment(ident));
         let res = match &segment_data {
             FileSegmentData::InMem(data) => {
-                read_at.read_from_segment_bytes(ident, data.bytes());
+                read_at.read_from_segment_bytes(ident, data);
                 Some(())
             }
             FileSegmentData::InStore => self.read_segment_from_local_store(ident, read_at)?,

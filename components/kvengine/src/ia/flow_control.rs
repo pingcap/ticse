@@ -232,25 +232,26 @@ mod tests {
             .commit();
         limiter.throttle_local_write(bytes).commit();
 
-        assert_eq!(
-            ENGINE_IA_IO_THROUGHPUT_BYTES.remote_read.get(),
-            remote_read_bytes + bytes
-        );
-        assert_eq!(
-            ENGINE_IA_IO_THROUGHPUT_BYTES.local_write.get(),
-            local_write_bytes + bytes
-        );
-        assert_eq!(
+        // These totals belong to the limiter instance under test and stay
+        // deterministic even when other IA tests run in parallel.
+        assert_eq!(limiter.remote_read_total_bytes_consumed(), bytes as usize);
+        assert_eq!(limiter.local_write_total_bytes_consumed(), bytes as usize);
+
+        // The Prometheus counters are process-wide, so concurrent IA tests may
+        // add more bytes or samples while this test is running.
+        assert!(ENGINE_IA_IO_THROUGHPUT_BYTES.remote_read.get() >= remote_read_bytes + bytes);
+        assert!(ENGINE_IA_IO_THROUGHPUT_BYTES.local_write.get() >= local_write_bytes + bytes);
+        assert!(
             ENGINE_IA_IO_THROTTLE_DURATION
                 .remote_read
-                .get_sample_count(),
-            remote_read_throttle_count + 1
+                .get_sample_count()
+                > remote_read_throttle_count
         );
-        assert_eq!(
+        assert!(
             ENGINE_IA_IO_THROTTLE_DURATION
                 .local_write
-                .get_sample_count(),
-            local_write_throttle_count + 1
+                .get_sample_count()
+                > local_write_throttle_count
         );
 
         limiter.update_remote_read(ReadableSize::mb(512));

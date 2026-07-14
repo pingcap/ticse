@@ -311,7 +311,7 @@ impl S3Fifo {
         let segment_data = self.segment_data_ctx.get_segment_data(ident);
         match &segment_data {
             Some(FileSegmentData::InMem(data)) => {
-                self.spawn_save_to_main_store(ident, data.bytes().clone());
+                self.spawn_save_to_main_store(ident, data.clone());
             }
             Some(FileSegmentData::InStore) => {
                 debug!("move item: skip, already in main store"; "ident" => %ident);
