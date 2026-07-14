@@ -53,6 +53,9 @@ pub struct CpuThrottleConfig {
     /// Token refill interval in milliseconds
     pub refill_interval_ms: u64,
 
+    /// Maximum duration of CPU tokens retained by a bucket, in milliseconds.
+    pub burst_window_ms: u64,
+
     /// Enable dynamic refill rate adjustment based on CPU watermarks
     pub enable_dynamic_adjustment: bool,
 
@@ -370,6 +373,9 @@ impl CpuThrottleConfig {
         if self.refill_interval_ms == 0 {
             return Err("refill_interval_ms must be greater than 0".to_string());
         }
+        if self.burst_window_ms < self.refill_interval_ms {
+            return Err("burst_window_ms must not be less than refill_interval_ms".to_string());
+        }
 
         if !(0.0..=1.0).contains(&self.tenant_max_cpu_ratio) {
             return Err(format!(
@@ -570,6 +576,10 @@ mod tests {
         assert!(config.validate().is_err());
 
         config = CpuThrottleConfig::default();
+        config.refill_interval_ms = 101;
+        assert!(config.validate().is_err());
+
+        config = CpuThrottleConfig::default();
         config.tenant_cap_idle_ttl_ms = 0;
         assert!(config.validate().is_err());
     }
@@ -586,6 +596,7 @@ mod tests {
         assert!(config.enable_adaptive_estimated_cpu_per_request_us);
         assert_eq!(config.stats_interval_ms, 1000);
         assert_eq!(config.refill_interval_ms, 100);
+        assert_eq!(config.burst_window_ms, 100);
         assert!(!config.enable_dynamic_adjustment);
         assert_eq!(config.high_watermark, 0.8);
         assert_eq!(config.low_watermark, 0.5);

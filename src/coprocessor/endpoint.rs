@@ -625,14 +625,6 @@ impl<E: Engine> Endpoint<E> {
         let allocation_start = std::time::Instant::now();
         let mut retry_count = 0u64;
 
-        const CPU_TOKEN_RETRY_INTERVAL: Duration = Duration::from_millis(10);
-        const CPU_TOKEN_MAX_RETRY_INTERVAL: Duration = Duration::from_millis(100);
-        let max_retry_interval = read_limiter
-            .cpu_throttle_refill_interval()
-            .unwrap_or(CPU_TOKEN_MAX_RETRY_INTERVAL)
-            .min(CPU_TOKEN_MAX_RETRY_INTERVAL);
-        let mut retry_interval = CPU_TOKEN_RETRY_INTERVAL.min(max_retry_interval);
-
         loop {
             let allocation_result = if is_low_priority_dag {
                 read_limiter.try_allocate_low_priority_dag_cpu(
@@ -762,8 +754,11 @@ impl<E: Engine> Endpoint<E> {
                         return Err(Error::CpuThrottled(err_msg));
                     }
 
-                    let wait_duration =
-                        retry_interval.min(request_deadline.saturating_duration_since(now));
+                    let retry_at = read_limiter
+                        .cpu_throttle_allocation_retry_at(keyspace_id, &err)
+                        .unwrap_or(request_deadline)
+                        .min(request_deadline);
+                    let wait_duration = retry_at.saturating_duration_since(now);
                     if resource_debug {
                         info!(
                             "[CPU throttle] Token allocation failed for keyspace {}, waiting {:?} before retry: {:?}",
@@ -772,10 +767,6 @@ impl<E: Engine> Endpoint<E> {
                     }
                     retry_count += 1;
                     tikv_util::retry::sleep_async(wait_duration).await;
-                    retry_interval = retry_interval
-                        .checked_mul(2)
-                        .unwrap_or(max_retry_interval)
-                        .min(max_retry_interval);
                 }
             }
         }

@@ -156,6 +156,19 @@ impl ReadLimiter {
             .map(|manager| Duration::from_millis(manager.refill_interval_ms().max(1)))
     }
 
+    /// Returns the exact refill deadline relevant to a failed CPU allocation.
+    pub fn cpu_throttle_allocation_retry_at(
+        &self,
+        keyspace_id: u32,
+        error: &ThrottleError,
+    ) -> Option<Instant> {
+        self.cpu_throttle_manager
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|manager| manager.allocation_retry_at(keyspace_id, error))
+    }
+
     pub fn set_service_limit_fetcher(&self, fetcher: Arc<ServiceLimitFetcher>) {
         let mut guard = self.service_limit_fetcher.write().unwrap();
         *guard = Some(fetcher);

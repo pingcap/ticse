@@ -198,6 +198,13 @@ impl ReadSubscriberData {
                     "new" => ?new_cpu.refill_interval,
                 );
             }
+            if old_cpu.burst_window != new_cpu.burst_window {
+                warn!(
+                    "[CPU throttle] burst-window change requires restart to take effect";
+                    "old" => ?old_cpu.burst_window,
+                    "new" => ?new_cpu.burst_window,
+                );
+            }
         }
         self.config = new_config.clone()
     }

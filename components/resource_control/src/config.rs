@@ -25,6 +25,7 @@ pub struct CpuThrottleSettings {
     pub keyspace_estimated_cpu_per_request_us: String,
     pub enable_adaptive_estimated_cpu_per_request_us: bool,
     pub refill_interval: ReadableDuration,
+    pub burst_window: ReadableDuration,
     pub enable_dynamic_adjustment: bool,
     pub high_watermark: f64,
     pub low_watermark: f64,
@@ -60,6 +61,7 @@ impl Default for CpuThrottleSettings {
             keyspace_estimated_cpu_per_request_us: String::new(),
             enable_adaptive_estimated_cpu_per_request_us: true,
             refill_interval: ReadableDuration::millis(100),
+            burst_window: ReadableDuration::millis(100),
             enable_dynamic_adjustment: false,
             high_watermark: 0.8,
             low_watermark: 0.5,
@@ -211,6 +213,11 @@ impl Config {
             if self.cpu_throttle.refill_interval.0 < Duration::from_millis(1) {
                 return Err(
                     "cpu-throttle.refill-interval cannot be less than 1 milliseconds".into(),
+                );
+            }
+            if self.cpu_throttle.burst_window.0 < self.cpu_throttle.refill_interval.0 {
+                return Err(
+                    "cpu-throttle.burst-window cannot be shorter than refill-interval".into(),
                 );
             }
             if self.cpu_throttle.high_watermark <= self.cpu_throttle.low_watermark {
@@ -367,6 +374,7 @@ impl Config {
                 .enable_adaptive_estimated_cpu_per_request_us,
             stats_interval_ms: self.stats_interval.as_millis(),
             refill_interval_ms: self.cpu_throttle.refill_interval.as_millis(),
+            burst_window_ms: self.cpu_throttle.burst_window.as_millis(),
             enable_dynamic_adjustment: self.cpu_throttle.enable_dynamic_adjustment,
             high_watermark: self.cpu_throttle.high_watermark,
             low_watermark: self.cpu_throttle.low_watermark,
