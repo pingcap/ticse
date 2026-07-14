@@ -463,11 +463,6 @@ impl EncryptionState {
         }
         Ok(key)
     }
-
-    /// Returns true if two states refer to the same keyspace/data-key identity.
-    pub fn matches_key_identity(&self, other: &Self) -> bool {
-        self.keyspace_id() == other.keyspace_id() && self.data_key_id() == other.data_key_id()
-    }
 }
 
 impl std::fmt::Debug for EncryptionKey {
