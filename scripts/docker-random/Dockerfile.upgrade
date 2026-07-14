@@ -1,12 +1,12 @@
 ARG TIDB_VERSION=v8.5.3
 ARG PD_VERSION=v8.5.0
 ARG TIKV_VERSION
-ARG TIFLASH_VERSION=v8.5.0
+ARG TIFLASH_VERSION=v8.5.0-cse-78bece1c5e84a03453480cb550e6493f55efd53c
 
 FROM hub.pingcap.net/keyspace/tidb:${TIDB_VERSION} as tidb
 FROM hub.pingcap.net/keyspace/pd:${PD_VERSION} as pd
 FROM hub.pingcap.net/keyspace/tikv-cse:${TIKV_VERSION} as tikv-server
-FROM hub.pingcap.net/keyspace/tiflash:${TIFLASH_VERSION} as tiflash
+FROM hub.pingcap.net/sunxiaoguang/serverless/tiflash:${TIFLASH_VERSION} as tiflash
 FROM hub.pingcap.net/kvaas/go-tpc:small-size as go-tpc
 FROM hub.pingcap.net/kvaas/minio:latest as minio
 FROM hub.pingcap.net/kvaas/mc:latest as mc

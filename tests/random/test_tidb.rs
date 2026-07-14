@@ -79,6 +79,7 @@ pub(crate) const TIKV_WORKERS_COUNT: usize = 5;
 
 const PD_COUNT: usize = 1;
 const PD_BIN_ENV_KEY: &str = "PD_BIN";
+const PD_NEXT_GEN_BIN_ENV_KEY: &str = "PD_NEXT_GEN_BIN";
 const PD_PORT_ENV_KEY: &str = "PD_PORT";
 const PD_PORT_DEFAULT: u16 = 2379;
 const PD_HEALTHY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -149,7 +150,7 @@ fn test_random_with_tidb() {
 
     let test_duration = Duration::from_secs(env_param("TEST_DURATION", TEST_DURATION));
 
-    let switches = Switches::from_env();
+    let switches = normalized_switches();
     info!("switches: {:?}", switches);
 
     // Prepare.
@@ -243,7 +244,12 @@ pub(crate) fn prepare_tidb_cluster(
     switches: &Switches,
     initial_keyspace_count: usize,
 ) -> TidbCluster {
-    let pd_bin = std::env::var(PD_BIN_ENV_KEY).expect("env PD_BIN is not set");
+    let pd_bin_env = if !switches.tidb_next_gen {
+        PD_BIN_ENV_KEY
+    } else {
+        PD_NEXT_GEN_BIN_ENV_KEY
+    };
+    let pd_bin = std::env::var(pd_bin_env).expect("env PD_BIN is not set");
     let pd_port_base = std::env::var(PD_PORT_ENV_KEY)
         .map(|s| s.parse().unwrap())
         .unwrap_or(PD_PORT_DEFAULT);
@@ -334,7 +340,7 @@ pub(crate) fn prepare_cluster(
             ..Default::default()
         },
     );
-    if switches.columnar_switch_on || switches.ia_table_ratio > 0.0 {
+    if switches.columnar_switch_on || switches.ia_table_enabled() {
         cluster.start_schema_manager(alloc_node_id());
     }
     cluster.wait_region_replicated(&[], 3);
@@ -669,9 +675,6 @@ pub(crate) async fn collect_tables(
     keyspace_manager: &KeyspaceManager,
     switches: &Switches,
 ) -> Vec<Arc<TableMeta>> {
-    if switches.ia_table_ratio <= 0.0 {
-        return vec![];
-    }
     let first_keyspace_id = keyspace_manager
         .get_first_keyspace()
         .expect("no workload keyspace");
@@ -799,7 +802,7 @@ pub(crate) fn start_workloads(
             switches.clone(),
         )));
     }
-    if switches.ia_table_ratio > 0.0 && !tables.is_empty() {
+    if switches.ia_table_enabled() && !tables.is_empty() {
         async_handles.push(runtime.spawn(spawn_alter_storage_class(
             tc.clone(),
             keyspace_manager.clone(),
@@ -911,7 +914,7 @@ pub(crate) async fn verify_cluster(
     switches: &Switches,
     tables: &[Arc<TableMeta>],
 ) {
-    if switches.ia_table_ratio > 0.0 {
+    if switches.ia_table_enabled() {
         check_storage_class(cluster, tables, Duration::from_secs(240));
     }
     assert_eq!(
@@ -1242,6 +1245,35 @@ impl Switches {
             cdc_keyspace_count,
         }
     }
+
+    pub fn ia_table_enabled(&self) -> bool {
+        self.ia_table_ratio > 0.0
+    }
+}
+
+pub(crate) fn normalized_switches() -> Switches {
+    let mut switches = Switches::from_env();
+    if switches.tidb_next_gen {
+        if switches.global_use_txn_file {
+            warn!(
+                "normalize switch";
+                "switch" => "global_use_txn_file",
+                "old" => true,
+                "new" => false,
+            );
+            switches.global_use_txn_file = false;
+        }
+        if switches.ia_table_ratio != 0.0 {
+            warn!(
+                "normalize switch";
+                "switch" => "ia_table_ratio",
+                "old" => switches.ia_table_ratio,
+                "new" => 0.0,
+            );
+            switches.ia_table_ratio = 0.0;
+        }
+    }
+    switches
 }
 
 #[allow(dead_code)]

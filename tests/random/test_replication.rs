@@ -64,7 +64,7 @@ fn test_random_replication() {
 
     let mut rng = thread_rng();
 
-    let mut switches = Switches::from_env();
+    let mut switches = normalized_switches();
     // Set GC lifetime to 10m. Small GC lifetime will break the sync_diff_inspector
     // if the snapshot is earlier than GC safe point.
     switches.tidb_gc_lifetime = "600s".into();
