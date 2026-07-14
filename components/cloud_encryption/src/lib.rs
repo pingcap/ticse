@@ -1643,14 +1643,15 @@ impl EncryptionKeyManager {
                             keyspace_id
                         ))
                     })?;
-                let use_cached_meta = encryption_meta.is_none_or(|encryption_meta| {
+                if let Some(encryption_meta) = encryption_meta {
                     let cached_meta = entry.encryption_meta();
-                    Arc::ptr_eq(encryption_meta, &cached_meta)
-                });
-                if use_cached_meta {
-                    entry.get_data_key(data_key_id)
+                    if Arc::ptr_eq(encryption_meta, &cached_meta) {
+                        entry.get_data_key(data_key_id)
+                    } else {
+                        entry.resolve_data_key_from_meta(encryption_meta, data_key_id, false)
+                    }
                 } else {
-                    entry.resolve_data_key_from_meta(encryption_meta.unwrap(), data_key_id, false)
+                    entry.get_data_key(data_key_id)
                 }
             }
             _ => Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
