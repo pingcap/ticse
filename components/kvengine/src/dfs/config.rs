@@ -5,7 +5,7 @@ use std::{env, error::Error, time::Duration};
 
 use tikv_util::config::{ReadableDuration, ReadableSize};
 
-use super::{MAX_RETRY_COUNT, MAX_RETRY_SLEEP_DURATION};
+use super::{MAX_RETRY_BACKOFF_DURATION, MAX_RETRY_COUNT};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -76,10 +76,10 @@ impl Config {
             )
             .into());
         }
-        if self.conn_options.retry_sleep_interval.0 > MAX_RETRY_SLEEP_DURATION {
+        if self.conn_options.retry_sleep_interval.0 > MAX_RETRY_BACKOFF_DURATION {
             return Err(format!(
                 "dfs retry-sleep-interval {:?} is invalid, it must be at most {:?}",
-                self.conn_options.retry_sleep_interval.0, MAX_RETRY_SLEEP_DURATION
+                self.conn_options.retry_sleep_interval.0, MAX_RETRY_BACKOFF_DURATION
             )
             .into());
         }
@@ -202,7 +202,7 @@ mod tests {
 
         let mut config = Config::default();
         config.conn_options.retry_sleep_interval =
-            ReadableDuration(MAX_RETRY_SLEEP_DURATION + Duration::from_nanos(1));
+            ReadableDuration(MAX_RETRY_BACKOFF_DURATION + Duration::from_nanos(1));
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("retry-sleep-interval"));
     }
