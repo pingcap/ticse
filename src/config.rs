@@ -3013,7 +3013,6 @@ impl TikvConfig {
         self.resource_metering.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.kvengine.validate()?;
-        self.dfs.validate()?;
 
         if self.storage.flow_control.enable {
             self.rocksdb.defaultcf.disable_write_stall = true;

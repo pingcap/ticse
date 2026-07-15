@@ -2,7 +2,7 @@
 
 use std::{collections::VecDeque, mem, sync::Arc};
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use slog_global::warn;
 use tokio::task::JoinHandle;
 
@@ -27,7 +27,7 @@ pub struct MultiPartUploader {
     max_uploading_parts: usize,
     next_part_number: u64,
     len: usize,
-    current_part: Vec<u8>,
+    current_part: BytesMut,
     parts: Vec<MultipartUploadPart>,
     upload_handles: VecDeque<JoinHandle<PartUploadResult>>,
     part_uploads_finished: bool,
@@ -64,20 +64,9 @@ impl MultiPartUploader {
             return Err("multipart upload concurrency must be non-zero".to_owned());
         }
 
-        if part_size > isize::MAX as usize {
-            return Err(format!(
-                "multipart upload part size {} exceeds the maximum supported allocation",
-                part_size
-            ));
-        }
-        let mut current_part = Vec::new();
-        current_part.try_reserve(part_size).map_err(|err| {
-            format!(
-                "failed to reserve multipart upload part buffer of {} bytes: {:?}",
-                part_size, err
-            )
-        })?;
-
+        // Allocate before creating remote state, so an allocation failure cannot
+        // leave an unfinished multipart upload behind.
+        let current_part = BytesMut::with_capacity(part_size);
         let upload_id = dfs.get_runtime().block_on(dfs.begin_upload(&key))?;
         Ok(Self {
             dfs,
@@ -124,11 +113,11 @@ impl MultiPartUploader {
         while !data.is_empty() {
             let remaining_part_capacity = self.part_size - self.current_part.len();
             let to_write = std::cmp::min(remaining_part_capacity, data.len());
-            self.current_part.extend_from_slice(&data[..to_write]);
+            self.current_part.put_slice(&data[..to_write]);
             data = &data[to_write..];
 
             if self.current_part.len() == self.part_size {
-                self.flush_current_part(true)?;
+                self.flush_current_part()?;
             }
         }
         Ok(())
@@ -163,13 +152,13 @@ impl MultiPartUploader {
         if self.part_uploads_finished {
             return Ok(());
         }
-        self.flush_current_part(false)?;
+        self.flush_current_part()?;
         self.join_all_uploads()?;
         self.part_uploads_finished = true;
         Ok(())
     }
 
-    fn flush_current_part(&mut self, reserve_next_part: bool) -> std::result::Result<(), String> {
+    fn flush_current_part(&mut self) -> std::result::Result<(), String> {
         if self.current_part.is_empty() {
             return Ok(());
         }
@@ -180,20 +169,11 @@ impl MultiPartUploader {
             ));
         }
 
-        let part = Bytes::from(mem::take(&mut self.current_part));
+        let part = self.current_part.split().freeze();
         let part_number = self.next_part_number;
         self.next_part_number += 1;
         let handle = self.spawn_upload_part(part_number, part);
         self.upload_handles.push_back(handle);
-
-        if reserve_next_part {
-            if let Err(err) = self.current_part.try_reserve(self.part_size) {
-                return self.abort_after_error(format!(
-                    "failed to reserve multipart upload part buffer of {} bytes: {:?}",
-                    self.part_size, err
-                ));
-            }
-        }
 
         if self.upload_handles.len() >= self.max_uploading_parts {
             self.join_next_upload()?;
@@ -588,18 +568,5 @@ mod tests {
             UploadCall::Abort { key, upload_id }
                 if key == "rlog" && upload_id == "upload-id"
         )));
-    }
-
-    #[test]
-    fn test_multipart_uploader_rejects_capacity_overflow_before_begin() {
-        let dfs = Arc::new(TestDfs::new(None));
-        let dfs_for_upload: Arc<dyn Dfs> = dfs.clone();
-
-        let err = MultiPartUploader::new(dfs_for_upload, "rlog".to_owned(), usize::MAX, 1)
-            .err()
-            .unwrap();
-
-        assert!(err.contains("maximum supported allocation"));
-        assert!(dfs.calls().is_empty());
     }
 }

@@ -941,9 +941,8 @@ durability and retention implications.
   per-part allocation bounded.
 - Smaller values create more parts and increase request count; larger values
   increase per-part retry cost and memory held by each in-flight upload.
-- The uploader performs a fallible local buffer reservation before creating
-  the remote multipart upload, so a capacity error does not leave an orphaned
-  upload behind.
+- The uploader allocates its initial bounded part buffer before creating the
+  remote multipart upload, avoiding an initial orphan-upload window.
 - Test configs may lower this value together with the multipart threshold to
   exercise multi-part and concurrent uploads on small random-test snapshots.
 

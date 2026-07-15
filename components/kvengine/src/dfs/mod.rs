@@ -58,26 +58,13 @@ use crate::{
     },
 };
 
-/// The largest retry count accepted by the DFS configuration.
-pub(crate) const MAX_RETRY_COUNT: u32 = 31;
-
-/// Cap exponential retry backoff so malformed settings cannot overflow a
-/// `Duration` or make a retry unreasonably long.
-///
-/// With the former default settings (`max_retry_count = 9` and
-/// `retry_sleep_interval = 500ms`), one retry sleep was at most 256 seconds
-/// and all nine retry sleeps totaled 511 seconds. The configuration did not
-/// previously bound these values, however, so larger settings could overflow
-/// the exponential multiplier or the `Duration` multiplication and panic on a
-/// retry path. This ten-minute cap is a new safety bound and does not change
-/// the former default behavior.
+/// The largest interval between DFS retry attempts.
 pub(crate) const MAX_RETRY_BACKOFF_DURATION: Duration = Duration::from_secs(600);
 
 pub(crate) fn retry_sleep_duration(retry_count: u32, interval: Duration) -> Duration {
     let multiplier = 1u32.checked_shl(retry_count).unwrap_or(u32::MAX);
     interval
-        .checked_mul(multiplier)
-        .unwrap_or(MAX_RETRY_BACKOFF_DURATION)
+        .saturating_mul(multiplier)
         .min(MAX_RETRY_BACKOFF_DURATION)
 }
 

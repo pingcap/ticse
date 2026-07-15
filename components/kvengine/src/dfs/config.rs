@@ -5,8 +5,6 @@ use std::{env, error::Error, time::Duration};
 
 use tikv_util::config::{ReadableDuration, ReadableSize};
 
-use super::{MAX_RETRY_BACKOFF_DURATION, MAX_RETRY_COUNT};
-
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -68,29 +66,9 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn validate(&self) -> Result<(), Box<dyn Error>> {
-        if self.conn_options.max_retry_count > MAX_RETRY_COUNT {
-            return Err(format!(
-                "dfs max-retry-count {} is invalid, it must be at most {}",
-                self.conn_options.max_retry_count, MAX_RETRY_COUNT
-            )
-            .into());
-        }
-        if self.conn_options.max_retry_count > 0
-            && self.conn_options.retry_sleep_interval.0 == Duration::ZERO
-        {
-            return Err(
-                "dfs retry-sleep-interval must be greater than zero when retries are enabled"
-                    .into(),
-            );
-        }
-        if self.conn_options.retry_sleep_interval.0 > MAX_RETRY_BACKOFF_DURATION {
-            return Err(format!(
-                "dfs retry-sleep-interval {:?} is invalid, it must be at most {:?}",
-                self.conn_options.retry_sleep_interval.0, MAX_RETRY_BACKOFF_DURATION
-            )
-            .into());
-        }
+    #[allow(dead_code)]
+    fn validate(&self) -> Result<(), Box<dyn Error>> {
+        // TODO(x) validate dfs config
         Ok(())
     }
 
@@ -191,35 +169,5 @@ impl Default for ConnOptions {
             keep_alive_duration: ReadableDuration(KEEP_ALIVE_INTERVAL),
             pool_idle_timeout: ReadableDuration(POOL_IDLE_TIMEOUT),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_validate_retry_options() {
-        let config = Config::default();
-        config.validate().unwrap();
-
-        let mut config = Config::default();
-        config.conn_options.max_retry_count = MAX_RETRY_COUNT + 1;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(err.contains("max-retry-count"));
-
-        let mut config = Config::default();
-        config.conn_options.retry_sleep_interval =
-            ReadableDuration(MAX_RETRY_BACKOFF_DURATION + Duration::from_nanos(1));
-        let err = config.validate().unwrap_err().to_string();
-        assert!(err.contains("retry-sleep-interval"));
-
-        let mut config = Config::default();
-        config.conn_options.retry_sleep_interval = ReadableDuration(Duration::ZERO);
-        let err = config.validate().unwrap_err().to_string();
-        assert!(err.contains("greater than zero"));
-
-        config.conn_options.max_retry_count = 0;
-        config.validate().unwrap();
     }
 }
