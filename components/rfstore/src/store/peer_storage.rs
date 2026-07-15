@@ -10,10 +10,10 @@ use std::{
 use api_version::ApiV2;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::EncryptionState;
 use collections::HashSet;
 use fail::fail_point;
-use kvengine::{ShardMeta, encryption_key_from_shard_properties};
+use kvengine::{ShardMeta, encryption_state_from_shard_properties};
 use kvproto::{
     raft_serverpb::{MergeState, PeerState, RaftMessage},
     *,
@@ -877,12 +877,15 @@ impl PeerStorage {
             .unwrap_or(true)
     }
 
-    pub(crate) fn get_encryption_key(&self) -> Option<EncryptionKey> {
-        let meta = self.shard_meta.as_ref()?;
-        encryption_key_from_shard_properties(
+    pub(crate) fn get_encryption_state(&self) -> EncryptionState {
+        let Some(meta) = self.shard_meta.as_ref() else {
+            return EncryptionState::Disabled;
+        };
+        encryption_state_from_shard_properties(
             &meta.get_properties_pb(),
             self.engines.kv.get_encryption_key_manager(),
             &self.engines.kv.get_master_key(),
+            Some(meta.range.keyspace_id),
         )
     }
 
@@ -1222,13 +1225,13 @@ fn get_engine_meta_diffs_from_wb(
         kvenginepb::ChangeSets::default()
     };
 
-    if let Some(snap_diff) = wb.get_state(peer_id, KV_ENGINE_META_SNAP_DIFF_KEY)
-        && !snap_diff.is_empty()
-    {
-        let mut cs = kvenginepb::ChangeSet::default();
-        cs.merge_from_bytes(snap_diff).unwrap();
-        if cs.get_sequence() >= last_seq {
-            merged_diffs.change_sets.push(cs);
+    if let Some(snap_diff) = wb.get_state(peer_id, KV_ENGINE_META_SNAP_DIFF_KEY) {
+        if !snap_diff.is_empty() {
+            let mut cs = kvenginepb::ChangeSet::default();
+            cs.merge_from_bytes(snap_diff).unwrap();
+            if cs.get_sequence() >= last_seq {
+                merged_diffs.change_sets.push(cs);
+            }
         }
     }
 

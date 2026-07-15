@@ -1,9 +1,7 @@
 # Background
 
-The current resource control mechanisms of nextgen tikv are as follows:
+The current resource control mechanisms of Cloud Storage Engine are as follows:
 
-- **QuotaLimiter**: Limit the bytes/CPU time for foreground and background tasks
-    
 - **IoRateLimiter**: Limit the IO (WriteOnly/ReadOnly/All_IO) rate and perform traffic control based on priority (High/Medium/Low)
     
 - **WriteRateLimiter**: Limit the write rate to prevent the storage layer from being overloaded
@@ -32,17 +30,17 @@ However, this resource control mechanism remains coarse-grained and cannot compl
 
   
 
-When a hot region receives multiple read requests, or when heavy queries execute, these read operations can consume most CPU resources, potentially overloading the TiKV node.
+When a hot region receives multiple read requests, or when heavy queries execute, these read operations can consume most CPU resources, potentially overloading a CSE node.
 
-We have collected some real-world cases from our customers related to resource control. Plaid, Gusto, CTW, and HangZhou Bank have all encountered cases where Resource Control fails to effectively limit resource usage, resulting in certain TiKV nodes being overloaded and subsequently affecting the performance of the entire cluster ([Preventing TiKV Single-Node Overload with Resource Control](https://pingcap.feishu.cn/wiki/DvTgwShWbipVLoke64ScTZF3nLd)).
+We have collected some real-world cases from our customers related to resource control. Plaid, Gusto, CTW, and HangZhou Bank have all encountered cases where Resource Control fails to effectively limit resource usage, resulting in certain CSE nodes being overloaded and subsequently affecting the performance of the entire cluster ([Preventing TiKV Single-Node Overload with Resource Control](https://pingcap.feishu.cn/wiki/DvTgwShWbipVLoke64ScTZF3nLd)).
 
   
 
 Overall, current mechanisms have critical limitations:
 
-1. **Node Overloaded Risk**: The tikv node may be overloaded
+1. **Node Overloaded Risk**: A CSE node may be overloaded
     
-2. **Resource Monopolization**: A single keyspace may monopolize a tikv node's resources
+2. **Resource Monopolization**: A single keyspace may monopolize a CSE node's resources
     
 3. **Lack of CPU-based Resource Control**:
     
@@ -52,12 +50,12 @@ Overall, current mechanisms have critical limitations:
         
     3. **No Keyspace-Level CPU Isolation**: Unlike remote coprocessor (which uses WorkerLimiter), local read operations lack keyspace-level CPU protection
         
-4. **Quota Proportionality Violation**: When tikv node runs under high-load (eg. 70%), actual resource allocation diverges from configured quotas.
+4. **Quota Proportionality Violation**: When a CSE node runs under high load (eg. 70%), actual resource allocation diverges from configured quotas.
     
 
 # Design Goals
 
-1. **Prevent** **TiKV** **Node Overload**: Protect TiKV node from being overloaded by read requests
+1. **Prevent Node Overload**: Protect a CSE node from being overloaded by read requests
     
 2. **CPU-based Resource Control**:
     
@@ -65,7 +63,7 @@ Overall, current mechanisms have critical limitations:
         
     2. **CPU-Based Throttling**: Throttle read requests when:
         
-        1. **Global threshold**: Total TiKV CPU usage is high (e.g., > 80%)
+        1. **Global threshold**: Total node CPU usage is high (e.g., > 80%)
             
         2. **Keyspace** **threshold**: Single keyspace's CPU usage reaches a high level (eg. 60-70%) of total CPU resources
             
@@ -123,7 +121,7 @@ These ratios are pushed into `CpuThrottleManager` and exported as:
 
 **PD service_limit (implemented)**
 
-- TiKV periodically fetches each keyspace's `service_limit` (RU/s) from PD.
+- The server periodically fetches each keyspace's `service_limit` (RU/s) from PD.
 - `service_limit = 0` means unlimited: it does **not** participate in proportional allocation.
   The per-keyspace quota is removed unless `pd-override-config = false` and the
   keyspace has a static config quota.
@@ -539,7 +537,7 @@ Key CPU throttle metrics:
 
 ## High CPU Usage - Global Threshold
 
-When total TiKV CPU usage exceeds global threshold (e.g., > 80%, configurable):
+When total node CPU usage exceeds the global threshold (e.g., > 80%, configurable):
 
 - **Global token refill rate reduced**: Fewer tokens available globally
     
@@ -547,7 +545,7 @@ When total TiKV CPU usage exceeds global threshold (e.g., > 80%, configurable):
     
 - **Adaptive adjustment**: Refill rate decreases proportionally to CPU usage
     
-- **Protects** **TiKV** **node**: Prevents total system overload
+- **Protects the node**: Prevents total system overload
     
       
     
@@ -717,7 +715,7 @@ keyspace_cpu < keyspace_threshold     // Keyspace not excessive (< 65%)
     
 3. **Keyspace-Aware Thread Pool Management**: Distribute threads to keyspaces based on resource quota
     
-4. **Cross-Node Coordination**: Coordinate limits across TiKV nodes
+4. **Cross-Node Coordination**: Coordinate limits across CSE nodes
     
 5. **Query Classification**: Different CPU quotas for different query types (OLTP vs OLAP)
     

@@ -5,7 +5,7 @@ edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
-testexport = ["rfengine/testexport"]
+testexport = ["cloud_server/testexport", "rfengine/testexport"]
 debug-trace-txn-tasks = ["tikv/debug-trace-txn-tasks"]
 
 [dependencies]
@@ -40,6 +40,7 @@ kvproto = { workspace = true }
 lazy_static = { workspace = true }
 libc = { workspace = true }
 load_data = { workspace = true }
+log = { workspace = true }
 log_wrappers = { workspace = true }
 native_br = { workspace = true }
 nix = { workspace = true }
@@ -85,4 +86,5 @@ zipf = { workspace = true }
 
 [dev-dependencies]
 collections = { workspace = true }
+matches = { workspace = true }
 rfengine = { workspace = true, features = ["testexport"] }

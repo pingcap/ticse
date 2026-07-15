@@ -54,28 +54,6 @@
 ## Minimum interval between two auto dumps.
 # min-dump-interval = "10m"
 
-[quota]
-## Quota is use to add some limitation for the read write flow and then
-## gain predictable stable performance.
-## CPU quota for these front requests can use, default value is 0, it means unlimited.
-## The unit is millicpu but for now this config is approximate and soft limit.
-# foreground-cpu-time = 0
-## Write bandwidth limitation for this TiKV instance, default value is 0 which means unlimited.
-# foreground-write-bandwidth = "0B"
-## Read bandwidth limitation for this TiKV instance, default value is 0 which means unlimited.
-# foreground-read-bandwidth = "0B"
-## CPU quota for these background requests can use, default value is 0, it means unlimited.
-## The unit is millicpu but for now this config is approximate and soft limit.
-# background-cpu-time = 0
-## Write bandwidth limitation for backgroud request for this TiKV instance, default value is 0 which means unlimited.
-# background-write-bandwidth = "0B"
-## Read bandwidth limitation for background request for this TiKV instance, default value is 0 which means unlimited.
-# background-read-bandwidth = "0B"
-## Limitation of max delay duration, default value is 0 which means unlimited.
-# max-delay-duration = "500ms"
-## Whether to enable quota auto tune
-# enable-auto-tune = false
-
 [log]
 ## Log levels: debug, info, warn, error, fatal.
 ## Note that `debug` is only available in development builds.
@@ -124,7 +102,29 @@
 # stack-size = "10MB"
 
 ## Max running tasks of each worker, reject if exceeded.
+## Ignored when `readpool.unified.keyspace-fairness.enabled` is true.
 # max-tasks-per-worker = 2000
+
+## Whether to enable keyspace-level metrics for the YATP read pool.
+# enable-yatp-keyspace-metrics = false
+
+[readpool.unified.keyspace-fairness]
+## Whether to enable keyspace fairness scheduling in the unified read pool.
+# enabled = false
+
+## Virtual time charged before polling a task.
+## It is recommended to keep this much smaller than the YATP keyspace fair queue's
+## max virtual-time lag. Multiple read-pool workers can precharge the same
+## keyspace concurrently; a small value keeps the temporary global max
+## virtual-time advance bounded because later correction does not roll back that
+## global watermark.
+# slice-precharge-us = 0
+
+## Whether to use wall time instead of CPU time to calculate virtual time.
+# use-wall-time = true
+
+## Max admitted read-pool tasks per keyspace when keyspace fairness is enabled.
+# max-tasks-per-keyspace = 2048
 
 [readpool.storage]
 ## Whether to use the unified read pool to handle storage requests.
@@ -278,6 +278,12 @@
 ## latency jittering when apply duration is not stable.
 # enable-async-apply-prewrite = false
 
+## Interval to batch async region-level resolve-lock requests.
+##
+## Set it to 0 to disable the async resolve-lock path. Requests marked with `is_async` will use the
+## ordinary region-level resolve path instead.
+# scheduler-async-resolve-lock-batch-interval = "500ms"
+
 ## Maximum number of live txn-file locks allowed in a region.
 ## New txn-file prewrites that would create a new region lock above this limit return `ServerIsBusy`.
 ## Set to 0 to reject all new txn-file prewrites while still allowing cleanup commands for
@@ -390,6 +396,10 @@
 ## Set to 0 to disable retry.
 ## Default is -1, meaning isize::MAX times.
 # retry-max-count = -1
+
+## Emit storage-size metrics with `keyspace_name` instead of `keyspace_id`.
+## Startup-only; set to true only for Premium deployments.
+# report-store-size-with-keyspace-name = false
 
 [raftstore]
 ## Whether to enable Raft prevote.
@@ -1242,29 +1252,8 @@
 ## Interval for collecting resource statistics.
 # stats-interval = "1s"
 
-## Limiter timeout when waiting for tokens.
-# limiter-timeout = "2s"
-
 ## Interval for recording limiter statistics.
 # limiter-stats-interval = "1s"
-
-## Smoothing factor for read limiter adjustments (0.0 - 1.0).
-# smoothing-factor = 0.9
-
-## Ratio of active keyspace quota to total quota.
-# active-quota-ratio = 0.8
-
-## Minimum quota ratio for throttled keyspaces.
-# min-quota-ratio = 0.01
-
-## Severity-stressed factor for read limiting.
-# severity-stressed-factor = 1.0
-
-## Severity-critical factor for read limiting.
-# severity-critical-factor = 1.0
-
-## Severity-exhausted factor for read limiting.
-# severity-exhausted-factor = 1.0
 
 ## CPU usage threshold for stressed severity.
 # severity-threshold-stressed = 0.7
@@ -1284,14 +1273,8 @@
 ## Maximum CPU ratio for read operations.
 # max-read-cpu-ratio = 0.6
 
-## Factor for maximum read bytes per core per second.
-# max-read-bytes-factor = 1.0
-
 ## Maximum read bytes per core per second.
 # max-read-bytes-per-core-per-second = "64MB"
-
-## Maximum wait time for read limiter.
-# max-read-wait-time = "2s"
 
 ## Enable or disable transfer leader throttling.
 # transfer-leader-enabled = false
@@ -1315,6 +1298,19 @@
 ## Suggested for testing only. In production, prefer PD RU-based allocation.
 ## Hot update supported.
 # keyspace-cpu-quotas = ""
+
+## Uniform per-tenant CPU cap ratio for Essential mode.
+## 0 disables the mode. When > 0, unknown keyspaces auto-create per-tenant
+## buckets with the same cap, calculated from node logical CPU cores.
+## Requires enforce-global-limit = true and disables per-keyspace quotas,
+## PD service_limit, burst, fair allocation, dynamic adjustment, and the
+## low-priority DAG global bucket.
+## Hot update supported.
+# tenant-max-cpu-ratio = 0.0
+
+## Idle TTL for auto-created tenant-cap buckets.
+## Hot update supported.
+# tenant-cap-idle-ttl = "10m"
 
 ## Enable periodic fetching of keyspace service_limit from PD.
 # enable-pd-service-limit = true
@@ -1499,7 +1495,7 @@
 ## Enable in-memory pessimistic lock, only effect when processing perssimistic transactions.
 ## Enabling this will improve performance, but slightly increase the transaction failure rate.
 ## It only takes effect when `pessimistic-txn.pipelined` is also set to true.
-# in-memory = true
+# in-memory = false
 
 [gc]
 ## The number of keys to GC in one batch.

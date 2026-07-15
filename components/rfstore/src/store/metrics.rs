@@ -42,6 +42,24 @@ make_static_metric! {
             applystore_busy,
         },
     }
+
+    pub struct StoreCpuPoolGaugeVec: IntGauge {
+        "pool" => {
+            unified_read,
+            scheduler,
+        },
+        "source" => {
+            store_level,
+            region_sum,
+        },
+    }
+
+    pub struct RaftRouterDroppedCounterVec: IntCounter {
+        "type" => {
+            full,
+            disconnected,
+        },
+    }
 }
 
 lazy_static! {
@@ -191,6 +209,13 @@ lazy_static! {
             &["type"]
         ).unwrap();
 
+    pub static ref STORE_CPU_POOL_GAUGE_VEC: StoreCpuPoolGaugeVec = register_static_int_gauge_vec!(
+        StoreCpuPoolGaugeVec,
+        "tikv_rfstore_cpu_pool_usage",
+        "CPU usage comparison between store-level thread stats and region-level resource metering per thread pool.",
+        &["pool", "source"]
+    ).unwrap();
+
     pub static ref STORE_RAFT_APPLY_AHEAD_PERSIST_HISTOGRAM: Histogram = register_histogram!(
         "tikv_raft_apply_ahead_of_persist",
         "Histogram of the raft log lag between persisted index and applied index",
@@ -200,6 +225,11 @@ lazy_static! {
     pub static ref STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE: IntGauge = register_int_gauge!(
         "tikv_raft_enable_unpersisted_apply_regions",
         "The number of regions that enable apply unpersisted raft log."
+    ).unwrap();
+
+    pub static ref ENCRYPTION_APPLY_PAUSED_PEERS: IntGauge = register_int_gauge!(
+        "tikv_rfstore_encryption_apply_paused_peers",
+        "Current number of peers paused because an encrypted raft entry cannot be decrypted."
     ).unwrap();
 
     pub static ref APPLY_HANDLE_BATCH_COUNT_HISTOGRAM: Histogram =
@@ -289,6 +319,15 @@ lazy_static! {
             &["phase"]
         )
         .unwrap();
+
+    pub static ref RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL: RaftRouterDroppedCounterVec =
+        register_static_int_counter_vec!(
+            RaftRouterDroppedCounterVec,
+            "tikv_rfstore_router_raft_message_dropped_total",
+            "Total raft messages dropped by the bounded raft router peer channel",
+            &["type"]
+        ).unwrap();
+
 }
 
 #[inline]

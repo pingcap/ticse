@@ -2,8 +2,9 @@
 
 use lazy_static::lazy_static;
 use prometheus::{
-    HistogramVec, IntCounterVec, exponential_buckets, register_histogram_vec,
-    register_int_counter_vec,
+    Histogram, HistogramVec, IntCounter, IntCounterVec, IntGauge, exponential_buckets,
+    register_histogram, register_histogram_vec, register_int_counter, register_int_counter_vec,
+    register_int_gauge,
 };
 use prometheus_static_metric::{auto_flush_from, make_auto_flush_static_metric};
 
@@ -22,6 +23,10 @@ make_auto_flush_static_metric! {
         head,
         copy,
         get_tagging,
+        begin_multipart_upload,
+        upload_part,
+        complete_multipart_upload,
+        abort_multipart_upload,
     }
 
     pub label_enum MetricsFileType {
@@ -125,6 +130,30 @@ lazy_static! {
         "kv_engine_cachefs_req_count",
         "Count of kvengine cachefs requests hit/miss",
         &["type"]
+    )
+    .unwrap();
+    pub static ref STRICT_FILE_MEMORY_QUOTA_WAIT_TIMEOUT: IntCounter = register_int_counter!(
+        "kv_engine_strict_file_memory_quota_wait_timeout",
+        "Strict file memory quota reservations that exhausted the wait budget and failed",
+    )
+    .unwrap();
+    pub static ref STRICT_FILE_MEMORY_QUOTA_WAIT_SECONDS: Histogram = register_histogram!(
+        "kv_engine_strict_file_memory_quota_wait_seconds",
+        "Time spent waiting for strict file memory quota to free on reserve",
+        exponential_buckets(0.001, 2.0, 14).unwrap()
+    )
+    .unwrap();
+    pub static ref STRICT_FILE_MEMORY_QUOTA_NOHINT_FALLBACK: IntCounter = register_int_counter!(
+        "kv_engine_strict_file_memory_quota_nohint_fallback_total",
+        "cop-worker IA-disabled reads that bypassed the strict file memory quota \
+         because the caller did not provide a size hint (Schema / TxnChunk / Fts). \
+         Expected to stay low-volume; sustained growth means those file types \
+         now contribute meaningful bytes and should be covered by the quota.",
+    )
+    .unwrap();
+    pub static ref KVENGINE_DFS_MULTIPART_RUNNING_UPLOADS: IntGauge = register_int_gauge!(
+        "kv_engine_dfs_multipart_running_uploads",
+        "Number of running DFS multipart upload part requests",
     )
     .unwrap();
 }

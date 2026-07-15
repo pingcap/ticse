@@ -15,8 +15,9 @@ use std::{
     },
 };
 
+use api_version::ApiV2;
 use bytes::{Buf, Bytes};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::EncryptionState;
 use dashmap::mapref::entry::Entry;
 use fail::fail_point;
 use file_system::IoType;
@@ -59,8 +60,8 @@ pub struct PrepareOpts<'a> {
     // The snap contains the current files that need to be reloaded.
     pub reload_snap: Option<kvenginepb::Snapshot>,
     pub table_filter: Option<LoadTableFilterFn>,
-    // encryption_key will be ignored if cs is snapshot or restore_shard.
-    pub encryption_key: Option<EncryptionKey>,
+    // encryption_state will be ignored if cs is snapshot or restore_shard.
+    pub encryption_state: EncryptionState,
     pub meta_pack_reader: Option<&'a MetaPackReader>,
 }
 
@@ -127,6 +128,7 @@ impl EngineCore {
         let fs_clone_2 = fs.clone();
         let cache_clone = cache.clone();
         let txn_file_worker_pool_size = opts.txn_file_worker_pool_size;
+        let ia_ctx = IaCtx::disabled(&opts.ia);
 
         let comp_client = CompactionClient::new(
             fs_clone_1,
@@ -179,7 +181,7 @@ impl EngineCore {
                 txn_chunk_manager::with_pool_size(txn_file_worker_pool_size),
                 txn_chunk_manager::TxnChunkManagerConfig::default(),
             ),
-            ia_ctx: IaCtx::Disabled,
+            ia_ctx,
             files_in_blacklist: Arc::new(HashSet::default()),
             schema_files: Arc::new(DashMap::new()),
             dfs_load_limiter,
@@ -190,6 +192,7 @@ impl EngineCore {
             meta_pack_scheduler: None,
             available_space_bytes: AtomicU64::new(0),
             worker_handles: Default::default(),
+            file_gc_compaction_trigger_limiter: FileGcCompactionTriggerLimiter::new(),
         }
     }
 
@@ -203,7 +206,7 @@ impl EngineCore {
             prepare_type,
             reload_snap,
             table_filter,
-            encryption_key,
+            mut encryption_state,
             meta_pack_reader,
         } = opts;
 
@@ -328,15 +331,15 @@ impl EngineCore {
         for file in cs.get_fts_update().get_l2_add_files() {
             ids.insert(file.get_id(), FileMeta::from_fts_l2_file(file));
         }
-        let mut encryption_key = encryption_key;
         let mut prepare_type = prepare_type;
         if let Some(snap) = snap {
             self.collect_snap_ids(snap, &mut ids);
             lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(snap));
-            encryption_key = encryption_key_from_shard_properties(
+            encryption_state = encryption_state_from_shard_properties(
                 snap.get_properties(),
                 self.encryption_key_manager.clone(),
                 &self.master_key,
+                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
             );
             prepare_type = FilePrepareType::from_snapshot(snap);
             if snap.has_schema_meta() {
@@ -387,7 +390,7 @@ impl EngineCore {
         info!(
             "{} is preparing change set, loading file by ids", tag;
             "ids" => ?ids.keys(),
-            "encryption_key" => ?encryption_key,
+            "encryption_state" => ?encryption_state,
             "prepare_type" => ?prepare_type,
         );
         self.load_tables_by_ids(
@@ -398,7 +401,7 @@ impl EngineCore {
             &mut cs,
             use_direct_io,
             prepare_type,
-            encryption_key.clone(),
+            encryption_state.clone(),
             meta_pack_reader,
         )?;
 
@@ -407,12 +410,12 @@ impl EngineCore {
                 cs.shard_id,
                 cs.shard_ver,
                 &lock_txn_file_refs,
-                encryption_key.clone(),
+                encryption_state.clone(),
             )?;
             info!(
                 "{} is preparing change set, load lock txn files", tag;
                 "lock_txn_files" => ?cs.lock_txn_files,
-                "encryption_key" => ?encryption_key,
+                "encryption_state" => ?encryption_state,
             );
         }
 
@@ -464,14 +467,14 @@ impl EngineCore {
         cs: &mut ChangeSet,
         use_direct_io: bool,
         shard_prepare_type: FilePrepareType,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
         meta_pack_reader: Option<&MetaPackReader>,
     ) -> Result<()> {
         let start_time = Instant::now_coarse();
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(ids.len());
         let runtime = self.fs.get_runtime().handle();
         let opts = dfs::Options::default().with_shard(shard_id, shard_ver);
-        let current_ts: Option<u64> = matches!(shard_prepare_type, FilePrepareType::AutoIa(_))
+        let current_ts: Option<u64> = matches!(&shard_prepare_type, FilePrepareType::AutoIa(_))
             .then(|| TimeStamp::now().into_inner());
         let available_permits = self.dfs_load_limiter.available_permits();
         let mut join_set = tokio::task::JoinSet::new();
@@ -481,7 +484,9 @@ impl EngineCore {
             let prepare_type = if self.ia_ctx.is_enabled() {
                 shard_prepare_type.convert_for_prepare_table(fm, self.opts.ia.force_ia)
             } else {
-                FilePrepareType::Local
+                FilePrepareType::Local {
+                    transit_from_ia: shard_prepare_type.transit_from_ia(),
+                }
             };
 
             let tiny_meta = meta_pack_reader
@@ -496,7 +501,7 @@ impl EngineCore {
             // Try open local file first.
             let mut table_meta_file = None;
             let file: Option<Arc<dyn File>> = match &prepare_type {
-                FilePrepareType::Local => {
+                FilePrepareType::Local { .. } => {
                     // TODO: support tiny meta.
                     self.open_local_file(id, fm.file_type, None).ok().map(|f| {
                         PREPARE_COUNTER_VEC.local_files.inc();
@@ -535,7 +540,7 @@ impl EngineCore {
                     None,
                     None,
                     FtsCache::disabled(),
-                    encryption_key.clone(),
+                    encryption_state.clone(),
                     self.columnar_meta_cache.clone(),
                     tiny_meta,
                     self.meta_pack_scheduler.as_ref(),
@@ -574,6 +579,7 @@ impl EngineCore {
                     tag,
                     table_meta_file,
                     current_ts,
+                    self.transition_limiter(),
                     tx,
                 ),
                 runtime,
@@ -581,11 +587,11 @@ impl EngineCore {
             if msg_count < self.opts.dfs_load_concurrency_per_request {
                 msg_count += 1;
             } else {
-                self.recv_file_data(cs, use_direct_io, &result_rx, encryption_key.clone())?;
+                self.recv_file_data(cs, use_direct_io, &result_rx, encryption_state.clone())?;
             }
         }
         for _ in 0..msg_count {
-            self.recv_file_data(cs, use_direct_io, &result_rx, encryption_key.clone())?;
+            self.recv_file_data(cs, use_direct_io, &result_rx, encryption_state.clone())?;
         }
         PREPARE_COUNTER_VEC.total_files.inc_by(ids.len() as u64);
         info!("{} load tables by ids", tag; "ids" => ids.len(),
@@ -603,16 +609,16 @@ impl EngineCore {
         tag: ShardTag,
         table_meta_file: Option<Arc<dyn File>>,
         current_ts: Option<u64>,
+        transition_limiter: crate::ia::transition::TransitionLimiter,
         tx: tikv_util::mpsc::Sender<Result<LoadRemoteResult>>,
     ) {
-        let task = async {
-            let permit = dfs_load_limiter.acquire_permit().await;
-            let memory_guard = if matches!(&prepare_type, FilePrepareType::Local) {
+        let res = async {
+            let transition_file_size = if prepare_type.transit_from_ia() {
                 match fs.size(id, opts.with_type(fm.file_type)).await {
-                    Ok(total) => Some(dfs_load_limiter.acquire_memory_blocking(total).await),
+                    Ok(total) => Some(total),
                     Err(err) => {
                         warn!(
-                            "failed to get dfs file size, fallback to unbounded loading";
+                            "failed to get dfs file size for IA to Standard transition, fallback to unbounded loading";
                             "file_id" => id,
                             "err" => ?err
                         );
@@ -622,8 +628,35 @@ impl EngineCore {
             } else {
                 None
             };
+            let transition_remote_read_charge = match transition_file_size {
+                Some(total) => Some(transition_limiter.throttle_remote_read(total).await),
+                None => None,
+            };
+            let permit = dfs_load_limiter.acquire_permit().await;
+            let memory_guard = if prepare_type.is_local() {
+                let total = match transition_file_size {
+                    Some(total) => Some(total),
+                    None => match fs.size(id, opts.with_type(fm.file_type)).await {
+                        Ok(total) => Some(total),
+                        Err(err) => {
+                            warn!(
+                                "failed to get dfs file size, fallback to unbounded loading";
+                                "file_id" => id,
+                                "err" => ?err
+                            );
+                            None
+                        }
+                    },
+                };
+                match total {
+                    Some(total) => Some(dfs_load_limiter.acquire_memory_blocking(total).await),
+                    None => None,
+                }
+            } else {
+                None
+            };
             let res = match prepare_type {
-                FilePrepareType::Local => {
+                FilePrepareType::Local { .. } => {
                     Self::load_remote_table(id, fm.file_type, opts, fs.as_ref())
                         .await
                         .map(|local_data| PreparedFileResult::Local { local_data })
@@ -647,17 +680,19 @@ impl EngineCore {
                     .await
                 }
             };
-            (res, permit, memory_guard)
-        };
-
-        let (res, permit, memory_guard) = task.await;
-        let _ = tx.send(res.map(|prepared| LoadRemoteResult {
-            id,
-            fm,
-            prepared,
-            permit,
-            memory_guard,
-        }));
+            if let (true, Some(charge)) = (res.is_ok(), transition_remote_read_charge) {
+                charge.commit();
+            }
+            res.map(|prepared| LoadRemoteResult {
+                id,
+                fm,
+                prepared,
+                permit,
+                memory_guard,
+            })
+        }
+        .await;
+        let _ = tx.send(res);
         // memory_guard will be passed to recv_file_data and released
         // after file processing
     }
@@ -667,7 +702,7 @@ impl EngineCore {
         cs: &mut ChangeSet,
         use_direct_io: bool,
         result_rx: &Receiver<Result<LoadRemoteResult>>,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<()> {
         let LoadRemoteResult {
             id,
@@ -710,7 +745,7 @@ impl EngineCore {
             None,
             None,
             FtsCache::disabled(),
-            encryption_key,
+            encryption_state,
             self.columnar_meta_cache.clone(),
             TypedTinyMeta::None,
             self.meta_pack_scheduler.as_ref(),
@@ -747,8 +782,10 @@ impl EngineCore {
             &load_tables,
             &mut cs,
             use_direct_io,
-            FilePrepareType::Local,
-            shard.get_encryption_key(),
+            FilePrepareType::Local {
+                transit_from_ia: false,
+            },
+            shard.get_encryption_state(),
             None,
         )?;
 
@@ -1008,28 +1045,28 @@ impl EngineCore {
             meta_file_path.clone(),
             tiny_meta.meta_size(),
         );
-        if table_meta_file.is_err()
-            && let Ok(local_file) = self.open_local_file(id, fm.file_type, tiny_meta.file_size())
-        {
-            let table_meta_off = fm.table_meta_off as u64;
-            // Read table meta from local sst file.
-            if let Ok(data) = local_file
-                .read(
-                    table_meta_off,
-                    local_file.size() as usize - table_meta_off as usize,
-                )
-                .map_err(Into::into)
-                .and_then(|data| validate_table_meta_off(tag, id, fm, data))
-            {
-                let data_len = data.len() as u64;
-                self.write_local_file_with_file_path(id, data, use_direct_io, &meta_file_path)?;
-                table_meta_file = self.open_local_file_with_file_path(
-                    id,
-                    ia_mgr.get_meta_fd_cache(),
-                    meta_file_path,
-                    Some(data_len),
-                );
-            };
+        if table_meta_file.is_err() {
+            if let Ok(local_file) = self.open_local_file(id, fm.file_type, tiny_meta.file_size()) {
+                let table_meta_off = fm.table_meta_off as u64;
+                // Read table meta from local sst file.
+                if let Ok(data) = local_file
+                    .read(
+                        table_meta_off,
+                        local_file.size() as usize - table_meta_off as usize,
+                    )
+                    .map_err(Into::into)
+                    .and_then(|data| validate_table_meta_off(tag, id, fm, data))
+                {
+                    let data_len = data.len() as u64;
+                    self.write_local_file_with_file_path(id, data, use_direct_io, &meta_file_path)?;
+                    table_meta_file = self.open_local_file_with_file_path(
+                        id,
+                        ia_mgr.get_meta_fd_cache(),
+                        meta_file_path,
+                        Some(data_len),
+                    );
+                };
+            }
         }
         if let Ok(table_meta_file) = table_meta_file {
             if let Ok(ia_file) =
@@ -1411,12 +1448,19 @@ fn remove_corrupted_local_file(path: &std::path::Path, file_id: u64, err: &str) 
     );
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub enum FilePrepareType {
-    #[default]
-    Local,
+    Local { transit_from_ia: bool },
     Ia,
     AutoIa(StorageClassSpec),
+}
+
+impl Default for FilePrepareType {
+    fn default() -> Self {
+        Self::Local {
+            transit_from_ia: false,
+        }
+    }
 }
 
 impl FilePrepareType {
@@ -1426,7 +1470,9 @@ impl FilePrepareType {
         } else if sc_spec.can_be_ia() {
             Self::AutoIa(sc_spec)
         } else {
-            Self::Local
+            Self::Local {
+                transit_from_ia: false,
+            }
         }
     }
 
@@ -1441,7 +1487,20 @@ impl FilePrepareType {
     }
 
     pub fn not_local(&self) -> bool {
-        !matches!(self, Self::Local)
+        !self.is_local()
+    }
+
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Local { .. })
+    }
+
+    pub fn transit_from_ia(&self) -> bool {
+        matches!(
+            self,
+            Self::Local {
+                transit_from_ia: true
+            }
+        )
     }
 
     pub fn convert_for_prepare_table(&self, fm: &FileMeta, force_ia: bool) -> Self {
@@ -1457,7 +1516,9 @@ impl FilePrepareType {
             FileType::VectorIndex => Self::Ia,
             FileType::FtsPackedFile => Self::Ia,
             FileType::FtsDedicatedFile => Self::Ia,
-            _ => Self::Local,
+            _ => Self::Local {
+                transit_from_ia: self.transit_from_ia(),
+            },
         }
     }
 }
@@ -1594,8 +1655,10 @@ mod tests {
                             &file_ids,
                             &mut cs,
                             false, // use_direct_io
-                            FilePrepareType::Local,
-                            None, // encryption_key
+                            FilePrepareType::Local {
+                                transit_from_ia: false,
+                            },
+                            EncryptionState::Disabled,
                             None, // meta_pack_reader
                         )
                     })

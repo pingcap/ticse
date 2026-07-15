@@ -25,6 +25,7 @@ lazy_static = { workspace = true }
 pd_client = { workspace = true }
 prometheus = { workspace = true }
 security = { workspace = true }
+serde_json = { workspace = true }
 slog = { workspace = true }
 slog-global = { workspace = true }
 slog-term = { workspace = true }
@@ -36,4 +37,4 @@ toml = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [build-dependencies]
-time = { workspace = true }
+chrono = { workspace = true }

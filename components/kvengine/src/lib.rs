@@ -3,8 +3,6 @@
 
 #![feature(core_intrinsics)]
 #![feature(assert_matches)]
-#![feature(cell_update)]
-#![feature(let_chains)]
 #![feature(async_fn_track_caller)]
 #![feature(debug_closure_helpers)]
 #![feature(unboxed_closures)]
@@ -20,6 +18,7 @@ pub mod codecutil;
 pub mod compaction;
 mod concat_iterator;
 pub mod config;
+pub mod config_manager;
 pub use config::{
     Config as KvEngineConfig, MEM_TABLE_MAX_SIZE as KV_ENGINE_MEM_TABLE_MAX_SIZE,
     PerKeyspaceConfig as KvEnginePerKeyspaceConfig,
@@ -66,6 +65,7 @@ pub mod debug;
 mod value_cache;
 
 pub use apply::*;
+pub use cloud_encryption::{EncryptionState, ToEncryptionState};
 pub use compaction::*;
 use concat_iterator::ConcatIterator;
 #[cfg(test)]

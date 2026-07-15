@@ -134,6 +134,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
             enable_checkpoint: false,
             rg_config: None,
             checksum_type: ChecksumType::Crc32,
+            ..Default::default()
         }
     };
 
@@ -446,7 +447,7 @@ fn prepare_cluster(
     );
 
     let dfs = dfs_config.clone();
-    let enable_ia = switches.ia_table_ratio > 0.0;
+    let enable_ia = switches.ia_table_enabled();
     let update_conf_fn = move |_, conf: &mut TikvConfig| {
         let mut rng = rand::thread_rng();
         if switches.for_serverless {
@@ -464,6 +465,7 @@ fn prepare_cluster(
         conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(1);
         conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(3);
         conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(5);
+        conf.raft_store.notify_capacity = 4096; // Small capacity to trigger more eviction.
 
         let mut lightweight_backup = true;
         if use_builtin_dfs {
@@ -752,6 +754,10 @@ impl Switches {
             restore_lower_memory: lower_memory,
             txn_file_pessimistic,
         }
+    }
+
+    pub fn ia_table_enabled(&self) -> bool {
+        self.ia_table_ratio > 0.0
     }
 }
 

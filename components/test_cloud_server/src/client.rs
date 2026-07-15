@@ -1383,20 +1383,16 @@ impl ClusterClient {
             req.set_resolving_pessimistic_lock(resolving_pessimistic_lock);
             req.set_is_txn_file(is_txn_file);
             req.set_verify_is_primary(true);
-            let result = client.kv_check_txn_status(&req);
-            if result.is_err() {
-                last_err = Some(box_err!(
-                    "{} kv_check_txn_status error: {:?}",
-                    tag,
-                    result.unwrap_err()
-                ));
-                warn!("{:?}", last_err);
-                sleep(Duration::from_millis(100));
-                self.update_cache_by_id(region_id, None);
-                continue;
-            }
-
-            let resp = result.unwrap();
+            let resp = match client.kv_check_txn_status(&req) {
+                Ok(resp) => resp,
+                Err(err) => {
+                    last_err = Some(box_err!("{} kv_check_txn_status error: {:?}", tag, err));
+                    warn!("{:?}", last_err);
+                    sleep(Duration::from_millis(100));
+                    self.update_cache_by_id(region_id, None);
+                    continue;
+                }
+            };
             if resp.has_region_error() {
                 let region_err = resp.get_region_error();
                 last_err = Some(box_err!(
@@ -1452,20 +1448,16 @@ impl ClusterClient {
             let client = self.get_kv_client(ctx.get_peer().get_store_id());
             req.set_context(ctx);
             debug!("{} kv_resolve_lock", tag; "req" => ?req);
-            let result = client.kv_resolve_lock(&req);
-            if result.is_err() {
-                last_err = Some(box_err!(
-                    "{} kv_resolve_lock error: {:?}",
-                    tag,
-                    result.unwrap_err()
-                ));
-                warn!("{:?}", last_err);
-                sleep(Duration::from_millis(100));
-                self.update_cache_by_id(region.id, None);
-                continue;
-            }
-
-            let mut resp = result.unwrap();
+            let mut resp = match client.kv_resolve_lock(&req) {
+                Ok(resp) => resp,
+                Err(err) => {
+                    last_err = Some(box_err!("{} kv_resolve_lock error: {:?}", tag, err));
+                    warn!("{:?}", last_err);
+                    sleep(Duration::from_millis(100));
+                    self.update_cache_by_id(region.id, None);
+                    continue;
+                }
+            };
             if resp.has_region_error() {
                 let region_err = resp.take_region_error();
                 last_err = Some(box_err!(
@@ -1532,20 +1524,16 @@ impl ClusterClient {
             let client = self.get_kv_client(ctx.get_peer().get_store_id());
             req.set_context(ctx);
             debug!("{} kv_resolve_lock_batch", tag; "req" => ?req);
-            let result = client.kv_resolve_lock(&req);
-            if result.is_err() {
-                last_err = Some(box_err!(
-                    "{} kv_resolve_lock_batch error: {:?}",
-                    tag,
-                    result.unwrap_err()
-                ));
-                warn!("{:?}", last_err);
-                sleep(Duration::from_millis(100));
-                self.update_cache_by_id(region.id, None);
-                continue;
-            }
-
-            let mut resp = result.unwrap();
+            let mut resp = match client.kv_resolve_lock(&req) {
+                Ok(resp) => resp,
+                Err(err) => {
+                    last_err = Some(box_err!("{} kv_resolve_lock_batch error: {:?}", tag, err));
+                    warn!("{:?}", last_err);
+                    sleep(Duration::from_millis(100));
+                    self.update_cache_by_id(region.id, None);
+                    continue;
+                }
+            };
             if resp.has_region_error() {
                 let region_err = resp.take_region_error();
                 last_err = Some(box_err!(
@@ -1640,6 +1628,18 @@ impl ClusterClient {
         let region: RawRegion = self
             .pd_client
             .get_region(&encode_bytes(key))
+            .unwrap()
+            .into();
+        self.update_cache_by_id(region.id, Some(region.clone()));
+        region
+    }
+
+    pub fn get_region_by_id(&mut self, id: u64) -> RawRegion {
+        if let Some(region) = self.regions.get(&id).cloned() {
+            return region;
+        }
+        let region: RawRegion = block_on(self.pd_client.get_region_by_id(id))
+            .unwrap()
             .unwrap()
             .into();
         self.update_cache_by_id(region.id, Some(region.clone()));
@@ -2281,15 +2281,14 @@ impl ClusterClient {
 
             req.set_context(ctx.clone());
 
-            let result = client.delegate_coprocessor(&req);
-
-            if result.is_err() {
-                store_id_errors.push((store_id, format!("{:?}", result.unwrap_err())));
-                sleep(Duration::from_millis(100));
-                continue;
-            }
-
-            let mut resp = result.unwrap();
+            let mut resp = match client.delegate_coprocessor(&req) {
+                Ok(resp) => resp,
+                Err(err) => {
+                    store_id_errors.push((store_id, format!("{:?}", err)));
+                    sleep(Duration::from_millis(100));
+                    continue;
+                }
+            };
 
             if resp.has_locked() {
                 sleep(Duration::from_millis(100));
@@ -2354,14 +2353,15 @@ impl ClusterClient {
             get_req.set_context(ctx.clone());
             get_req.set_key(key.to_vec());
             get_req.set_version(version);
-            let result = client.kv_get(&get_req);
-            if result.is_err() {
-                store_id_errors.push((store_id, format!("{:?}", result.unwrap_err())));
-                sleep(Duration::from_millis(100));
-                self.update_cache_by_id(region_id, None);
-                continue;
-            }
-            let mut resp = result.unwrap();
+            let mut resp = match client.kv_get(&get_req) {
+                Ok(resp) => resp,
+                Err(err) => {
+                    store_id_errors.push((store_id, format!("{:?}", err)));
+                    sleep(Duration::from_millis(100));
+                    self.update_cache_by_id(region_id, None);
+                    continue;
+                }
+            };
             if resp.has_region_error() {
                 let region_err = resp.get_region_error();
                 store_id_errors.push((store_id, format!("{:?}", region_err)));
@@ -2523,15 +2523,15 @@ impl ClusterClient {
             req.set_context(ctx.clone());
             req.set_key(key.to_vec());
 
-            let result = client.mvcc_get_by_key(&req);
-            if result.is_err() {
-                store_id_errors.push((store_id, format!("{:?}", result.unwrap_err())));
-                sleep(Duration::from_millis(100));
-                self.update_cache_by_id(region_id, None);
-                continue;
-            }
-
-            let mut resp = result.unwrap();
+            let mut resp = match client.mvcc_get_by_key(&req) {
+                Ok(resp) => resp,
+                Err(err) => {
+                    store_id_errors.push((store_id, format!("{:?}", err)));
+                    sleep(Duration::from_millis(100));
+                    self.update_cache_by_id(region_id, None);
+                    continue;
+                }
+            };
             if resp.has_region_error() {
                 let region_err = resp.get_region_error();
                 store_id_errors.push((store_id, format!("{:?}", region_err)));
@@ -2897,6 +2897,156 @@ impl ClusterClient {
         );
         lock_info
     }
+
+    /// Scan locks in a key range with max_ts filter.
+    ///
+    /// Returns locks where lock.ts <= max_ts. This includes both storage locks
+    /// and in-memory pessimistic locks.
+    pub fn kv_scan_lock(
+        &mut self,
+        start_key: &[u8],
+        end_key: &[u8],
+        max_ts: TimeStamp,
+        limit: u32,
+    ) -> Result<Vec<kvrpcpb::LockInfo>> {
+        let start_time = Instant::now();
+        let timeout = Duration::from_secs(15);
+        let mut tag = ShardTag::default();
+        let mut store_id_errors = vec![];
+
+        while start_time.saturating_elapsed() < timeout {
+            let region_id = self.get_region_id(start_key);
+            let ctx = self.new_rpc_ctx(region_id, start_key);
+            if ctx.is_none() {
+                sleep(Duration::from_millis(100));
+                continue;
+            }
+            let ctx = ctx.unwrap();
+            tag = Self::tag_from_ctx(&ctx);
+            let store_id = ctx.get_peer().get_store_id();
+            let client = self.get_kv_client(store_id);
+
+            let mut req = kvrpcpb::ScanLockRequest::default();
+            req.set_context(ctx);
+            req.set_start_key(start_key.to_vec());
+            req.set_end_key(end_key.to_vec());
+            req.set_max_version(max_ts.into_inner());
+            req.set_limit(limit);
+
+            let mut resp = match client.kv_scan_lock(&req) {
+                Ok(resp) => resp,
+                Err(err) => {
+                    store_id_errors.push((store_id, format!("{:?}", err)));
+                    sleep(Duration::from_millis(100));
+                    self.update_cache_by_id(region_id, None);
+                    continue;
+                }
+            };
+            if resp.has_region_error() {
+                let region_err = resp.get_region_error();
+                store_id_errors.push((store_id, format!("{:?}", region_err)));
+                if self.handle_retryable_error(&tag, region_err) {
+                    continue;
+                }
+                if self.handle_region_epoch_not_match_or_not_found(region_err) {
+                    continue;
+                }
+                if region_err
+                    .get_message()
+                    .contains("peer is applying snapshot")
+                {
+                    continue;
+                }
+                return Err(box_err!("{} unexpected error {:?}", tag, region_err));
+            }
+
+            if resp.has_error() {
+                let key_err = resp.take_error();
+                return Err(Error::KeyError(key_err));
+            }
+
+            return Ok(resp.take_locks().into());
+        }
+
+        Err(box_err!(
+            "{} failed to scan locks in range [{}, {}), errors {:?}",
+            tag,
+            log_wrappers::hex_encode_upper(start_key),
+            log_wrappers::hex_encode_upper(end_key),
+            store_id_errors
+        ))
+    }
+
+    /// Rollback pessimistic locks for the given keys.
+    ///
+    /// This removes in-memory pessimistic locks without going through the full
+    /// rollback process. Used when a pessimistic transaction decides to abort.
+    pub fn kv_pessimistic_rollback(
+        &mut self,
+        keys: Vec<Vec<u8>>,
+        start_ts: TimeStamp,
+        for_update_ts: TimeStamp,
+    ) -> Result<Vec<kvrpcpb::KeyError>> {
+        if keys.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let start_time = Instant::now();
+        let timeout = Duration::from_secs(15);
+        let mut tag = ShardTag::default();
+        let mut store_id_errors = vec![];
+
+        // Use the first key to find the region
+        let key = &keys[0];
+
+        while start_time.saturating_elapsed() < timeout {
+            let region_id = self.get_region_id(key);
+            let ctx = self.new_rpc_ctx(region_id, key);
+            if ctx.is_none() {
+                sleep(Duration::from_millis(100));
+                continue;
+            }
+            let ctx = ctx.unwrap();
+            tag = Self::tag_from_ctx(&ctx);
+            let store_id = ctx.get_peer().get_store_id();
+            let client = self.get_kv_client(store_id);
+
+            let mut req = kvrpcpb::PessimisticRollbackRequest::default();
+            req.set_context(ctx);
+            req.set_start_version(start_ts.into_inner());
+            req.set_for_update_ts(for_update_ts.into_inner());
+            req.set_keys(keys.clone().into());
+
+            let mut resp = match client.kv_pessimistic_rollback(&req) {
+                Ok(resp) => resp,
+                Err(err) => {
+                    store_id_errors.push((store_id, format!("{:?}", err)));
+                    sleep(Duration::from_millis(100));
+                    self.update_cache_by_id(region_id, None);
+                    continue;
+                }
+            };
+            if resp.has_region_error() {
+                let region_err = resp.get_region_error();
+                store_id_errors.push((store_id, format!("{:?}", region_err)));
+                if self.handle_retryable_error(&tag, region_err) {
+                    continue;
+                }
+                if self.handle_region_epoch_not_match_or_not_found(region_err) {
+                    continue;
+                }
+                return Err(box_err!("{} unexpected error {:?}", tag, region_err));
+            }
+
+            return Ok(resp.take_errors().into());
+        }
+
+        Err(box_err!(
+            "{} failed to pessimistic rollback, errors {:?}",
+            tag,
+            store_id_errors
+        ))
+    }
 }
 
 const MIN_TXN_KEY: &[u8] = &[TXN_KEY_PREFIX];
@@ -3080,7 +3230,7 @@ impl ClusterTxnClient {
             .await
             {
                 Ok(Ok(kvs)) => return Ok(kvs),
-                Ok(Err(err)) if Self::is_kv_error_retryable(&tag, &err) => {
+                Ok(Err(err)) if Self::is_kv_error_retryable(&tag, &err, false) => {
                     self.log_kv_error(&tag, &err);
                     last_error = Some(err);
                     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -3115,7 +3265,12 @@ impl ClusterTxnClient {
         Ok(())
     }
 
-    pub async fn kv_mutate(&self, muts: Vec<Mutation>, timeout: Duration) -> Result<()> {
+    pub async fn kv_mutate(
+        &self,
+        muts: Vec<Mutation>,
+        timeout: Duration,
+        opts: KvMutateOptions,
+    ) -> Result<()> {
         assert!(!muts.is_empty());
         let tag = self.tag_from_key("kv_mutate", muts[0].get_key());
         let muts: Vec<TxnMutation> = muts
@@ -3142,7 +3297,9 @@ impl ClusterTxnClient {
                 .await
             {
                 Ok(_) => return Ok(()),
-                Err(err) if Self::is_kv_error_retryable(&tag, &err) => {
+                Err(err)
+                    if Self::is_kv_error_retryable(&tag, &err, opts.retry_undetermined_error) =>
+                {
                     self.log_kv_error(&tag, &err);
                     last_error = Some(err);
                     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -3167,7 +3324,7 @@ impl ClusterTxnClient {
         let is_error_retryable = |err: &tikv_client::Error| {
             // Will get `MultipleKeyErrors` when region version not match.
             matches!(err, tikv_client::Error::MultipleKeyErrors(_))
-                || Self::is_kv_error_retryable(&tag, err)
+                || Self::is_kv_error_retryable(&tag, err, false)
         };
 
         let start_time = Instant::now();
@@ -3194,20 +3351,26 @@ impl ClusterTxnClient {
         Err(last_error.unwrap().into())
     }
 
-    pub(crate) fn is_kv_error_retryable(tag: &str, err: &tikv_client::Error) -> bool {
+    // `retry_undetermined_error` is only meaningful for transactional writes.
+    pub(crate) fn is_kv_error_retryable(
+        tag: &str,
+        err: &tikv_client::Error,
+        retry_undetermined_error: bool,
+    ) -> bool {
         match err {
             tikv_client::Error::Grpc(_)
             | tikv_client::Error::GrpcAPI(_)
             | tikv_client::Error::Channel(_) => true,
             tikv_client::Error::RegionError(_) => true,
             tikv_client::Error::PessimisticLockError { inner, .. } => {
-                Self::is_kv_error_retryable(tag, inner)
+                Self::is_kv_error_retryable(tag, inner, retry_undetermined_error)
             }
             tikv_client::Error::MultipleKeyErrors(key_errors) => key_errors
                 .iter()
-                .all(|err| Self::is_kv_error_retryable(tag, err)),
+                .all(|err| Self::is_kv_error_retryable(tag, err, retry_undetermined_error)),
             tikv_client::Error::KeyError(_) => Self::is_key_error_retryable(tag, err),
             tikv_client::Error::ResolveLockError(_) => true,
+            tikv_client::Error::UndeterminedError(_) => retry_undetermined_error,
             _ => false,
         }
     }
@@ -3283,6 +3446,20 @@ impl ClusterTxnClient {
             region.get_id(),
             region.get_region_epoch().get_version()
         )
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct KvMutateOptions {
+    // Set to true when the mutation is idempotent.
+    pub retry_undetermined_error: bool,
+}
+
+impl KvMutateOptions {
+    pub fn idempotent() -> Self {
+        Self {
+            retry_undetermined_error: true,
+        }
     }
 }
 

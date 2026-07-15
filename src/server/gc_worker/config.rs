@@ -53,6 +53,7 @@ impl GcConfig {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Default)]
 pub struct GcWorkerConfigManager(pub Arc<VersionTrack<GcConfig>>);
 

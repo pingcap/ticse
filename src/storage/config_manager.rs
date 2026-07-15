@@ -2,7 +2,10 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 //! Storage online config manager.
 
-use std::{convert::TryInto, sync::Arc};
+use std::{
+    convert::TryInto,
+    sync::{Arc, Mutex},
+};
 
 use concurrency_manager::ConcurrencyManager;
 use file_system::{IoPriority, IoRateLimiter, IoType};
@@ -11,41 +14,56 @@ use strum::IntoEnumIterator;
 use tikv_kv::Engine;
 use tikv_util::config::{ReadableDuration, ReadableSize};
 
-use crate::storage::{TxnScheduler, lock_manager::LockManager};
+use crate::storage::{TxnScheduler, config::BlockCacheConfig, lock_manager::LockManager};
 
-pub struct StorageConfigManger<E: Engine, L: LockManager> {
+pub struct StorageConfigManager<E: Engine, L: LockManager> {
+    engine: Mutex<E>,
     concurrency_manager: ConcurrencyManager,
     io_rate_limiter: Arc<IoRateLimiter>,
-    scheduler: TxnScheduler<E, L>,
+    scheduler: Mutex<TxnScheduler<E, L>>,
     // whether scheduler worker pool shares unified read pool.
     use_separated_scheduler_pool: bool,
 }
 
-impl<E: Engine, L: LockManager> StorageConfigManger<E, L> {
+impl<E: Engine, L: LockManager> StorageConfigManager<E, L> {
     pub fn new(
+        engine: E,
         concurrency_manager: ConcurrencyManager,
         io_rate_limiter: Arc<IoRateLimiter>,
         scheduler: TxnScheduler<E, L>,
         use_separated_scheduler_pool: bool,
     ) -> Self {
-        StorageConfigManger {
+        StorageConfigManager {
+            engine: Mutex::new(engine),
             concurrency_manager,
             io_rate_limiter,
-            scheduler,
+            scheduler: Mutex::new(scheduler),
             use_separated_scheduler_pool,
         }
     }
+
+    fn set_block_cache_capacity(&self, capacity: ConfigValue) -> CfgResult<()> {
+        let capacity = match capacity {
+            ConfigValue::None => BlockCacheConfig::default_capacity(),
+            capacity => capacity.into(),
+        };
+        let kvengine = self
+            .engine
+            .lock()
+            .unwrap()
+            .get_kvengine()
+            .ok_or("storage engine does not expose kvengine block cache")?;
+        kvengine.set_block_cache_capacity(capacity.0)?;
+        Ok(())
+    }
 }
 
-// Safety: We only access the `SchedulerPool` in TxnScheduler, so it's thread
-// safe here.
-unsafe impl<E: Engine, L: LockManager> Send for StorageConfigManger<E, L> {}
-unsafe impl<E: Engine, L: LockManager> Sync for StorageConfigManger<E, L> {}
-
-impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManger<E, L> {
+impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
     fn dispatch(&mut self, mut change: ConfigChange) -> CfgResult<()> {
-        if let Some(ConfigValue::Module(mut _block_cache)) = change.remove("block_cache") {
-            // TODO: do not support change block-cache.capacity currently.
+        if let Some(ConfigValue::Module(mut block_cache)) = change.remove("block_cache") {
+            if let Some(capacity) = block_cache.remove("capacity") {
+                self.set_block_cache_capacity(capacity)?;
+            }
         } else if let Some(ConfigValue::Module(_flow_control)) = change.remove("flow_control") {
             // TODO: support OnlineConfig for kvengine's flow_control
         }
@@ -66,7 +84,7 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManger<E, L> {
         if let Some(v) = change.get("scheduler_worker_pool_size") {
             if self.use_separated_scheduler_pool {
                 let pool_size: usize = v.into();
-                self.scheduler.scale_pool_size(pool_size);
+                self.scheduler.lock().unwrap().scale_pool_size(pool_size);
             } else {
                 warn!(
                     "cannot scale scheduler worker pool when config 'use_separated_scheduler_pool' is false."
@@ -75,7 +93,17 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManger<E, L> {
         }
         if let Some(v) = change.remove("max_txn_file_locks_per_region") {
             let limit: usize = v.into();
-            self.scheduler.set_max_txn_file_locks_per_region(limit);
+            self.scheduler
+                .lock()
+                .unwrap()
+                .set_max_txn_file_locks_per_region(limit);
+        }
+        if let Some(v) = change.remove("scheduler_async_resolve_lock_batch_interval") {
+            let interval: ReadableDuration = v.into();
+            self.scheduler
+                .lock()
+                .unwrap()
+                .set_async_resolve_lock_batch_interval(interval.0);
         }
         if let Some(ConfigValue::Module(mut max_ts)) = change.remove("max_ts") {
             if let Some(v) = max_ts.remove("action_on_invalid_update") {
@@ -91,5 +119,58 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManger<E, L> {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::{ConfigController, Module, TikvConfig},
+        storage::{TestEngineBuilder, TestStorageBuilderApiV1, lock_manager::MockLockManager},
+    };
+
+    #[test]
+    fn test_storage_cfg_update_block_cache_capacity() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.storage.block_cache.capacity = Some(ReadableSize::kb(1024));
+        cfg.validate().unwrap();
+        let use_separated_scheduler_pool = cfg.storage.use_separated_scheduler_pool;
+
+        let storage = TestStorageBuilderApiV1::from_engine_and_lock_mgr(
+            TestEngineBuilder::new().build().unwrap(),
+            MockLockManager::new(),
+        )
+        .config(cfg.storage.clone())
+        .build()
+        .unwrap();
+        let scheduler = storage.get_scheduler();
+
+        let cfg_controller = ConfigController::new(cfg);
+        cfg_controller.register(
+            Module::Storage,
+            Box::new(StorageConfigManager::new(
+                storage.get_engine(),
+                storage.get_concurrency_manager(),
+                Arc::new(IoRateLimiter::new_for_test()),
+                scheduler.clone(),
+                use_separated_scheduler_pool,
+            )),
+        );
+
+        if let Some(kvengine) = storage.get_engine().get_kvengine() {
+            assert_eq!(kvengine.block_cache_capacity(), Some(1024 * 1024));
+            cfg_controller
+                .update_config("storage.block-cache.capacity", "2MB")
+                .unwrap();
+            assert_eq!(kvengine.block_cache_capacity(), Some(2 * 1024 * 1024));
+        } else {
+            // Verify that updating capacity on unsupported engines returns an error.
+            assert!(
+                cfg_controller
+                    .update_config("storage.block-cache.capacity", "2MB")
+                    .is_err()
+            );
+        }
     }
 }

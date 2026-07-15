@@ -1,12 +1,15 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
+mod encryption_meta;
+mod encryption_meta_sync;
 use std::{
     borrow::Cow,
     convert::TryInto,
     env::args,
     error::Error as StdError,
     net::SocketAddr,
+    ops,
     str::{self, FromStr},
     sync::Arc,
     time::Duration,
@@ -17,6 +20,10 @@ use builtin_dfs::BuiltinDfsFileMeta;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use collections::{HashMap, HashMapExt, HashSet};
 use concurrency_manager::ConcurrencyManager;
+use encryption_conf_change::{
+    CancelRolloutJobRequest, EncryptionConfChangeError, EncryptionConfChangeManager,
+    OwnerCheckMode, StartRolloutJobRequest,
+};
 use flate2::{Compression, write::GzEncoder};
 use futures::{compat::Compat01As03, future::ok, prelude::*};
 use hyper::{
@@ -29,7 +36,6 @@ use hyper::{
     },
     service::{make_service_fn, service_fn},
 };
-use hyper_rustls::acceptor::TlsStream;
 use keys::next_key;
 use kvengine::{
     ENCRYPTION_KEY, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, IdVer, Shard, ShardStats, ShardTag,
@@ -65,7 +71,7 @@ use rfstore::{
         write_engine_meta_bytes, write_peer_state,
     },
 };
-use security::{self, SecurityConfig};
+use security::{self, SecurityConfig, TlsStream};
 use serde_json::{Value, json};
 use tidb_query_datatype::codec::table::encode_row_key_prefix;
 use tikv::{
@@ -185,6 +191,26 @@ struct SyncRegionByIdRequest {
     pub region_id: u64,
     #[serde(default)]
     pub debug: bool,
+}
+
+use encryption_meta::{DeriveResult, EncryptionMetaGenMode, parse_existing_meta};
+pub use encryption_meta::{EncryptionMetaGenRequest, EncryptionMetaGenResponse};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EncryptionMetaSyncLatestRequest {
+    pub keyspace_id: u32,
+    pub region_id: u64,
+    pub current_file_id: u64,
+    pub next_file_id: u64,
+    pub expected_region_version: u64,
+    pub expected_region_conf_ver: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EncryptionMetaSyncLatestResponse {
+    pub file_id: u64,
+    pub data_key_id: u32,
+    pub synced: bool,
 }
 
 pub struct StatusServer {
@@ -701,7 +727,7 @@ impl StatusServer {
     /// indexes in the keyspace
     async fn collect_columnar_index_stats(
         req: Request<Body>,
-        ctx: &StatusContext,
+        ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
@@ -760,8 +786,7 @@ impl StatusServer {
     // for rolling upgrade compatibility.
     async fn dump_kvengine_snapshot(
         req: Request<Body>,
-        engine: &kvengine::Engine,
-        router: &RaftRouter,
+        ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let path = req.uri().path();
         let last = get_last_path_segment(path);
@@ -808,7 +833,7 @@ impl StatusServer {
         let callback = Callback::read(Box::new(move |res| {
             cb(res);
         }));
-        router.send_casual_msg(
+        ctx.router.send_casual_msg(
             shard_id,
             CasualMessage::CheckLeader {
                 shard_ver,
@@ -820,7 +845,7 @@ impl StatusServer {
             Err(e) => {
                 let err_msg = format!(
                     "{}:{}:{} check leader channel error: {:?}",
-                    engine.get_engine_id(),
+                    ctx.kvengine.get_engine_id(),
                     shard_id,
                     shard_ver,
                     e
@@ -856,7 +881,7 @@ impl StatusServer {
             let body = delegate_resp.write_to_bytes().unwrap();
             return Ok(make_ok_response(body));
         }
-        Ok(match engine.get_shard_with_ver(shard_id, shard_ver) {
+        Ok(match ctx.kvengine.get_shard_with_ver(shard_id, shard_ver) {
             Ok(shard) => {
                 if !for_new_snapshot_cache {
                     if let Some((client_meta_seq, client_write_seq)) = client_cache_validation {
@@ -879,7 +904,15 @@ impl StatusServer {
                     }
                 }
                 let start = Instant::now_coarse();
-                let snap_access = shard.new_snap_access();
+                let snap_access = match shard.try_new_snap_access() {
+                    Ok(snap_access) => snap_access,
+                    Err(err) => {
+                        return Ok(make_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            err.to_string(),
+                        ));
+                    }
+                };
                 let outer_start = if query_pairs.contains_key("start_key") {
                     match hex::decode(query_pairs.get("start_key").unwrap().to_string()) {
                         Ok(v) => std::cmp::max(v.into(), shard.outer_start.clone()),
@@ -983,21 +1016,29 @@ impl StatusServer {
     ) -> hyper::Result<Response<Body>> {
         let path = req.uri().path();
         let last = get_last_path_segment(path);
-        let meta_bin = u64::from_str(last)
-            .map(|id| {
-                engine
-                    .get_shard(id)
-                    .map(|shard| {
-                        let (_, meta_bin) = shard.new_snap_access().marshal(
-                            &[(shard.outer_start.clone(), shard.outer_end.clone())],
-                            false,
-                            false,
-                        );
-                        meta_bin
-                    })
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
+        let meta_bin = match u64::from_str(last) {
+            Ok(id) => match engine.get_shard(id) {
+                Some(shard) => {
+                    let snap_access = match shard.try_new_snap_access() {
+                        Ok(snap_access) => snap_access,
+                        Err(err) => {
+                            return Ok(make_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                err.to_string(),
+                            ));
+                        }
+                    };
+                    let (_, meta_bin) = snap_access.marshal(
+                        &[(shard.outer_start.clone(), shard.outer_end.clone())],
+                        false,
+                        false,
+                    );
+                    meta_bin
+                }
+                None => Vec::new(),
+            },
+            Err(_) => Vec::new(),
+        };
         Ok(Response::builder().body(Body::from(meta_bin)).unwrap())
     }
 
@@ -1078,7 +1119,7 @@ impl StatusServer {
 
     /// Request: /kvengine/files_with_type?filter=sst,sst_ia,txn,col
     /// Response: { "sst": [file_id1, file_id2], "blob": [file_id3], ... }
-    /// Note: currently support "sst" only.
+    /// Note: currently support "sst" and "sst_ia" only.
     fn dump_kvengine_files_with_type(
         req: Request<Body>,
         engine: &kvengine::Engine,
@@ -1091,16 +1132,28 @@ impl StatusServer {
         let filter_types: HashSet<&str> = filter_str.split(',').collect();
         let mut files_with_type: HashMap<String, HashSet<u64>> =
             HashMap::with_capacity(filter_types.len());
+        let need_sst = filter_types.contains("sst");
+        let need_sst_ia = filter_types.contains("sst_ia");
+        if !need_sst && !need_sst_ia {
+            return files_with_type;
+        }
+
         engine.get_all_shard_id_vers().iter().for_each(|id_ver| {
             let Some(shard) = engine.get_shard(id_ver.id) else {
                 return;
             };
-            if filter_types.contains("sst") {
-                let (local_files, _) = shard.get_local_sst_files();
+            let (local_files, ia_files) = shard.get_local_sst_files();
+            if need_sst {
                 files_with_type
                     .entry("sst".to_string())
                     .or_default()
                     .extend(local_files);
+            }
+            if need_sst_ia {
+                files_with_type
+                    .entry("sst_ia".to_string())
+                    .or_default()
+                    .extend(ia_files);
             }
         });
         files_with_type
@@ -1149,7 +1202,7 @@ impl StatusServer {
 
     async fn handle_ingest_request(
         cs: kvenginepb::ChangeSet,
-        ctx: &StatusContext,
+        ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let tag = tag_from_cs(&ctx.kvengine, &cs);
         info!("[{}] receive ingest_files request: {:?}", tag, cs);
@@ -1161,7 +1214,9 @@ impl StatusServer {
                 errpb.write_to_bytes().unwrap(),
             ));
         }
-        if let Err(errpb) = check_follower_available_space(ctx, cs.shard_id, cs.shard_ver).await {
+        if let Err(errpb) =
+            check_follower_available_space(ctx.clone(), cs.shard_id, cs.shard_ver).await
+        {
             warn!("[{}] reject ingest files, follower low space", tag; "err" => ?errpb);
             return Ok(make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1211,15 +1266,12 @@ impl StatusServer {
         }
     }
 
-    async fn ingest_files(
-        req: Request<Body>,
-        ctx: &StatusContext,
-    ) -> hyper::Result<Response<Body>> {
+    async fn ingest_files(req: Request<Body>, ctx: StatusContext) -> hyper::Result<Response<Body>> {
         let cs = Self::get_change_set_request(req).await?;
         Self::handle_ingest_request(cs, ctx).await
     }
 
-    async fn ingest_s3(req: Request<Body>, ctx: &StatusContext) -> hyper::Result<Response<Body>> {
+    async fn ingest_s3(req: Request<Body>, ctx: StatusContext) -> hyper::Result<Response<Body>> {
         let query = req.uri().query().unwrap_or("");
         let params: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes())
             .into_owned()
@@ -1651,8 +1703,7 @@ impl StatusServer {
     // Note: return 404 when no match region is found.
     async fn major_compact(
         req: Request<Body>,
-        router: &RaftRouter,
-        kvengine: &kvengine::Engine,
+        ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
         info!("major compact request: {:?}", req);
         let bad_request_resp = |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned());
@@ -1684,7 +1735,7 @@ impl StatusServer {
                 Ok(region_id) => region_id,
                 Err(err) => return Ok(bad_request_resp(err.to_string().as_str())),
             };
-            if kvengine.get_shard(region_id).is_none() {
+            if ctx.kvengine.get_shard(region_id).is_none() {
                 return Ok(not_found_resp(
                     format!("region {} not exists", region_id).as_str(),
                 ));
@@ -1695,7 +1746,7 @@ impl StatusServer {
                 Ok(keyspace_id) => keyspace_id,
                 Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
             };
-            let Some(keyspace_shards) = kvengine.get_keyspace_shards(keyspace_id) else {
+            let Some(keyspace_shards) = ctx.kvengine.get_keyspace_shards(keyspace_id) else {
                 return Ok(not_found_resp(
                     format!("keyspace {} not exists", keyspace_id).as_str(),
                 ));
@@ -1719,7 +1770,7 @@ impl StatusServer {
                 keyspace_shards
                     .iter()
                     .map(|r| *r)
-                    .filter_map(|shard_id| kvengine.get_shard(shard_id))
+                    .filter_map(|shard_id| ctx.kvengine.get_shard(shard_id))
                     .filter(|shard| table_data_bound.overlap_bound(shard.data_bound()))
                     .map(|shard| shard.id)
                     .collect::<Vec<_>>()
@@ -1744,7 +1795,7 @@ impl StatusServer {
                 cb(());
             }));
             region_futures.push(fu);
-            router.send_casual_msg(
+            ctx.router.send_casual_msg(
                 *region_id,
                 CasualMessage::MajorCompact {
                     major_compact,
@@ -1767,11 +1818,7 @@ impl StatusServer {
     // Flush all regions of the specified table(s) for regions whose leader is the
     // current TiKV, and wait until flush finished. Maximum wait time is 60s.
     // table_id can be a single table ID or comma-separated list of table IDs.
-    async fn flush(
-        req: Request<Body>,
-        router: &RaftRouter,
-        kvengine: &kvengine::Engine,
-    ) -> hyper::Result<Response<Body>> {
+    async fn flush(req: Request<Body>, ctx: StatusContext) -> hyper::Result<Response<Body>> {
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
         if !query_pairs.contains_key("keyspace_id") || !query_pairs.contains_key("table_id") {
@@ -1820,7 +1867,7 @@ impl StatusServer {
         // We will skip regions that are not leader on this TiKV, because this manual
         // flush is supposed to be run locally.
         let mut target_regions = Vec::new();
-        let Some(ks_shards) = kvengine.get_keyspace_shards(keyspace_id) else {
+        let Some(ks_shards) = ctx.kvengine.get_keyspace_shards(keyspace_id) else {
             info!("ManualFlush: Keyspace {} not found", keyspace_id);
             return Ok(make_response(
                 StatusCode::NOT_FOUND,
@@ -1829,7 +1876,7 @@ impl StatusServer {
         };
         let mut table_key = Vec::new();
         for shard_id in ks_shards.iter().map(|r| *r) {
-            let Some(shard) = kvengine.get_shard(shard_id) else {
+            let Some(shard) = ctx.kvengine.get_shard(shard_id) else {
                 continue;
             };
             if !shard.is_active() {
@@ -1885,7 +1932,7 @@ impl StatusServer {
         let mut wait_versions_by_regions = HashMap::default();
         let mut writable_memtables = HashMap::default();
         target_regions.retain(|region_id| {
-            let Some(shard) = kvengine.get_shard(*region_id) else {
+            let Some(shard) = ctx.kvengine.get_shard(*region_id) else {
                 // Region changed
                 return false;
             };
@@ -1925,7 +1972,7 @@ impl StatusServer {
                     cb(());
                 }));
                 region_futures.push(fu);
-                router.send_casual_msg(
+                ctx.router.send_casual_msg(
                     region_id,
                     CasualMessage::ForceSwitchMemTable {
                         current_size: memtable.size(),
@@ -1997,7 +2044,7 @@ impl StatusServer {
             };
             let _ = end.await;
             wait_versions_by_regions.retain(|region_id, version| {
-                let Some(shard) = kvengine.get_shard(*region_id) else {
+                let Some(shard) = ctx.kvengine.get_shard(*region_id) else {
                     return false;
                 };
                 if !shard.is_active() {
@@ -2029,7 +2076,7 @@ impl StatusServer {
     async fn handle_meta(
         id: u64,
         file_type: FileType,
-        ctx: &StatusContext,
+        ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let (callback, future) = paired_future_callback();
         let kvengine = ctx.kvengine.clone();
@@ -2113,7 +2160,7 @@ impl StatusServer {
 
     async fn handle_dfs_file_read(
         req: Request<Body>,
-        ctx: &StatusContext,
+        ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let id_opt = Self::get_dfs_file_id(&req);
         if id_opt.is_none() {
@@ -2241,9 +2288,145 @@ impl StatusServer {
         }
     }
 
+    async fn generate_encryption_meta(
+        req: Request<Body>,
+        engine: kvengine::Engine,
+        pd_client: Arc<dyn PdClient>,
+    ) -> hyper::Result<Response<Body>> {
+        let body = hyper::body::to_bytes(req.into_body()).await?;
+
+        let request: EncryptionMetaGenRequest = match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid request body: {}", e),
+                ));
+            }
+        };
+
+        let shard = match engine.get_shard(request.region_id) {
+            Some(s) => s,
+            None => {
+                return Ok(make_response(
+                    StatusCode::NOT_FOUND,
+                    format!("shard {} not found", request.region_id),
+                ));
+            }
+        };
+
+        // Validate that region_id belongs to the specified keyspace_id
+        if shard.range.keyspace_id != request.keyspace_id {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "region {} belongs to keyspace {}, not keyspace {}",
+                    request.region_id, shard.range.keyspace_id, request.keyspace_id
+                ),
+            ));
+        }
+
+        let existing_meta_bytes = shard.get_property(ENCRYPTION_META_KEY);
+
+        let existing_meta = match parse_existing_meta(existing_meta_bytes) {
+            Ok(meta) => meta,
+            Err(e) => {
+                return Ok(make_response(e.status_code(), e.to_string()));
+            }
+        };
+
+        let encryption_key_manager = engine.get_encryption_key_manager();
+        let result = match request.mode {
+            EncryptionMetaGenMode::RotateDataKey { max_data_key_age } => {
+                encryption_meta::derive_rotate_data_key(
+                    existing_meta,
+                    request.keyspace_id,
+                    max_data_key_age,
+                    encryption_key_manager.as_ref(),
+                    &pd_client,
+                )
+                .await
+            }
+            EncryptionMetaGenMode::EnableCmek {
+                cmek_id,
+                vendor,
+                region,
+                endpoint,
+                encryption_context,
+            } => {
+                encryption_meta::derive_enable_cmek(
+                    existing_meta,
+                    request.keyspace_id,
+                    cmek_id,
+                    vendor,
+                    region,
+                    endpoint,
+                    encryption_context,
+                    encryption_key_manager.as_ref(),
+                    &pd_client,
+                )
+                .await
+            }
+        };
+
+        // Handle derive result
+        let result = match result {
+            Ok(r) => r,
+            Err(e) => {
+                return Ok(make_response(e.status_code(), e.to_string()));
+            }
+        };
+
+        match result {
+            DeriveResult::NewMeta {
+                meta,
+                file_id,
+                data_key_id,
+                new_data_key_generated,
+            } => {
+                let mut opts = kvengine::dfs::Options::default();
+                opts.file_type = kvengine::dfs::FileType::EncryptionDict;
+                let content = meta.write_to_bytes().unwrap();
+
+                if let Err(e) = engine.core.fs.create(file_id, content.into(), opts).await {
+                    return Ok(make_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("failed to upload to S3: {}", e),
+                    ));
+                }
+
+                let response = EncryptionMetaGenResponse {
+                    file_id,
+                    data_key_id,
+                    new_data_key_generated,
+                };
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&response).unwrap()))
+                    .unwrap())
+            }
+            DeriveResult::Skipped {
+                file_id,
+                data_key_id,
+            } => {
+                let response = EncryptionMetaGenResponse {
+                    file_id,
+                    data_key_id,
+                    new_data_key_generated: Some(false),
+                };
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&response).unwrap()))
+                    .unwrap())
+            }
+        }
+    }
+
     async fn backup_rfengine(
         req: Request<Body>,
-        ctx: &StatusContext,
+        ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let body = hyper::body::to_bytes(req.into_body()).await?;
         let backup_config: serde_json::Result<rfengine::BackupConfig> =
@@ -2432,7 +2615,7 @@ impl StatusServer {
 
     async fn restore_shard(
         req: Request<Body>,
-        ctx: &StatusContext,
+        ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let accept_pb = req.headers().is_accept_protobuf();
         let req = Self::get_restore_shard_request(req).await?;
@@ -2448,7 +2631,9 @@ impl StatusServer {
                 accept_pb,
             ));
         }
-        if let Err(errpb) = check_follower_available_space(ctx, shard_id, req.cs.shard_ver).await {
+        if let Err(errpb) =
+            check_follower_available_space(ctx.clone(), shard_id, req.cs.shard_ver).await
+        {
             warn!("[{}] reject restore shard, follower low space", tag; "err" => ?errpb);
             return Ok(make_errpb_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2504,8 +2689,7 @@ impl StatusServer {
 
     async fn handle_schema_file(
         req: Request<Body>,
-        router: &RaftRouter,
-        engine: &kvengine::Engine,
+        ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let bad_request_resp = |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned());
         let query = req.uri().query().unwrap_or("");
@@ -2522,7 +2706,7 @@ impl StatusServer {
                 return Ok(bad_request_resp("file_id not found"));
             }
         };
-        let schema_file = match engine.load_schema_file(file_id).await {
+        let schema_file = match ctx.kvengine.load_schema_file(file_id).await {
             Ok(file) => file,
             Err(e) => {
                 let msg = format!("failed to load schema file {:?}", e);
@@ -2531,7 +2715,7 @@ impl StatusServer {
         };
         let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id as u32);
         let (callback, future) = paired_future_callback();
-        router.send_store_msg(StoreMsg::GetRegionsInRange {
+        ctx.router.send_store_msg(StoreMsg::GetRegionsInRange {
             start,
             end,
             callback,
@@ -2545,7 +2729,7 @@ impl StatusServer {
         }
         let region_id_vers = res.unwrap();
         for region_id_ver in region_id_vers {
-            router.send_casual_msg(
+            ctx.router.send_casual_msg(
                 region_id_ver.id(),
                 CasualMessage::UpdateSchemaFile(schema_file.clone()),
             );
@@ -2560,7 +2744,7 @@ impl StatusServer {
     /// [&keyspace_id=xxx][&shard_id=1][&confirm_all=true|false]
     async fn handle_clear_columnar(
         req: Request<Body>,
-        router: &RaftRouter,
+        ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let bad_request_resp = |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned());
         let query = req.uri().query().unwrap_or("");
@@ -2599,7 +2783,7 @@ impl StatusServer {
                 ApiV2::get_txn_keyspace_range(keyspace_id as u32)
             };
             let (callback, future) = paired_future_callback();
-            router.send_store_msg(StoreMsg::GetRegionsInRange {
+            ctx.router.send_store_msg(StoreMsg::GetRegionsInRange {
                 start,
                 end,
                 callback,
@@ -2614,7 +2798,7 @@ impl StatusServer {
             let region_id_vers = res.unwrap();
             for region_id_ver in region_id_vers {
                 shard_ids.push(region_id_ver.id());
-                router.send_casual_msg(
+                ctx.router.send_casual_msg(
                     region_id_ver.id(),
                     CasualMessage::ClearColumnar { restore_version },
                 );
@@ -2627,7 +2811,8 @@ impl StatusServer {
                 }
             };
             shard_ids.push(shard_id);
-            router.send_casual_msg(shard_id, CasualMessage::ClearColumnar { restore_version });
+            ctx.router
+                .send_casual_msg(shard_id, CasualMessage::ClearColumnar { restore_version });
         }
 
         Ok(Response::new(Body::from(format!(
@@ -2667,7 +2852,7 @@ impl StatusServer {
     /// [&keyspace_id=xxx][&shard_id=1][&confirm_all=true|false]
     async fn handle_clear_fts_index(
         req: Request<Body>,
-        router: &RaftRouter,
+        ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let bad_request_resp = |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned());
         let query = req.uri().query().unwrap_or("");
@@ -2704,7 +2889,7 @@ impl StatusServer {
                 ApiV2::get_txn_keyspace_range(keyspace_id as u32)
             };
             let (callback, future) = paired_future_callback();
-            router.send_store_msg(StoreMsg::GetRegionsInRange {
+            ctx.router.send_store_msg(StoreMsg::GetRegionsInRange {
                 start,
                 end,
                 callback,
@@ -2719,7 +2904,8 @@ impl StatusServer {
             let region_id_vers = res.unwrap();
             for region_id_ver in region_id_vers {
                 shard_ids.push(region_id_ver.id());
-                router.send_casual_msg(region_id_ver.id(), CasualMessage::ClearFtsIndex);
+                ctx.router
+                    .send_casual_msg(region_id_ver.id(), CasualMessage::ClearFtsIndex);
             }
         } else {
             let shard_id = match get_uint_param(&query_pairs, "shard_id") {
@@ -2729,7 +2915,8 @@ impl StatusServer {
                 }
             };
             shard_ids.push(shard_id);
-            router.send_casual_msg(shard_id, CasualMessage::ClearFtsIndex);
+            ctx.router
+                .send_casual_msg(shard_id, CasualMessage::ClearFtsIndex);
         }
 
         Ok(Response::new(Body::from(format!(
@@ -2759,6 +2946,231 @@ impl StatusServer {
                 StatusCode::BAD_REQUEST,
                 "param switch not found",
             ))
+        }
+    }
+
+    /// Get `EncryptionMeta` for the given keyspace_id or region id.
+    ///
+    /// This endpoint is intended for other components (e.g. CDC) to fetch
+    /// encryption meta from TiKV for encrypting or decrypting external data.
+    ///
+    /// For keyspace requests, `latest_unstable` defaults to `false`, which
+    /// returns the old stable encryption config if a rollout is still in
+    /// progress. When `latest_unstable=true`, the latest pending-rollout meta
+    /// is returned even if it has not been rolled out to all regions in the
+    /// keyspace yet. For external components, sticking to the default is
+    /// usually the right choice.
+    ///
+    /// Response:
+    /// - Default: protobuf (`application/protobuf`)
+    /// - If there is no encryption for the target: `204 No Content`
+    ///
+    /// GET /encryption/get-meta?keyspace_id=xxx
+    /// GET /encryption/get-meta?keyspace_id=xxx&latest_unstable=true
+    /// GET /encryption/get-meta?region_id=xxx
+    async fn handle_get_encryption_meta(
+        req: Request<Body>,
+        engine: &kvengine::Engine,
+        pd_client: Arc<dyn PdClient>,
+    ) -> hyper::Result<Response<Body>> {
+        let bad_request_resp = |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned());
+
+        let query = req.uri().query().unwrap_or("");
+        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+
+        let has_keyspace_id = query_pairs.contains_key("keyspace_id");
+        let has_region_id = query_pairs.contains_key("region_id");
+        if !has_keyspace_id && !has_region_id {
+            return Ok(bad_request_resp("keyspace_id or region_id not found"));
+        }
+        if has_keyspace_id && has_region_id {
+            return Ok(bad_request_resp(
+                "please specify either keyspace_id or region_id",
+            ));
+        }
+
+        if has_region_id {
+            let region_id = match get_uint_param(&query_pairs, "region_id") {
+                Some(region_id) => region_id,
+                None => return Ok(bad_request_resp("region_id not found")),
+            };
+
+            let shard = match engine.get_shard(region_id) {
+                Some(s) => s,
+                None => {
+                    return Ok(make_response(
+                        StatusCode::NOT_FOUND,
+                        format!("region {region_id} not found"),
+                    ));
+                }
+            };
+
+            let meta_bytes = match shard.get_property(ENCRYPTION_META_KEY) {
+                Some(b) => b,
+                None => {
+                    // No encryption for this region.
+                    return Ok(Response::builder()
+                        .status(StatusCode::NO_CONTENT)
+                        .body(Body::empty())
+                        .unwrap());
+                }
+            };
+
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+                .body(meta_bytes.into())
+                .unwrap());
+        }
+
+        let keyspace_id = {
+            let keyspace_id = match get_uint_param(&query_pairs, "keyspace_id") {
+                Some(keyspace_id) => keyspace_id,
+                None => return Ok(bad_request_resp("keyspace_id not found")),
+            };
+            let Ok(keyspace_id) = keyspace_id.try_into() else {
+                return Ok(bad_request_resp("keyspace_id is too large"));
+            };
+            keyspace_id
+        };
+
+        let latest_unstable = if query_pairs.contains_key("latest_unstable") {
+            match get_bool_param(&query_pairs, "latest_unstable") {
+                Some(v) => v,
+                None => return Ok(bad_request_resp("invalid latest_unstable")),
+            }
+        } else {
+            false
+        };
+
+        let cached_keyspace_meta = engine
+            .get_encryption_key_manager()
+            .encryption_meta_by_keyspace(keyspace_id);
+
+        let keyspace_id_for_pd = keyspace_id;
+        let pd_status_task = tokio::task::spawn_blocking(move || {
+            let mgr = encryption_conf_change::EncryptionConfChangeManager::new(
+                pd_client,
+                OwnerCheckMode::Disabled,
+            );
+            mgr.load_keyspace_encryption_status_from_pd(keyspace_id_for_pd)
+        });
+
+        let pd_status = match pd_status_task.await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) if e.is_keyspace_not_found() => {
+                return Ok(make_response(
+                    StatusCode::NOT_FOUND,
+                    format!("keyspace_id {keyspace_id} not found in PD"),
+                ));
+            }
+            Ok(Err(e)) => {
+                return Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to load keyspace config from PD: {e}"),
+                ));
+            }
+            Err(e) => {
+                return Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to load keyspace config from PD: {e}"),
+                ));
+            }
+        };
+
+        let selection = pd_status.select_meta_id(latest_unstable);
+
+        use encryption_conf_change::KeyspaceEncryptionMetaId;
+
+        match selection {
+            KeyspaceEncryptionMetaId::Unencrypted => Ok(Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .body(Body::empty())
+                .unwrap()),
+            KeyspaceEncryptionMetaId::UnavailableInPd => {
+                let Some(meta) = cached_keyspace_meta else {
+                    return Ok(make_response(
+                        StatusCode::NOT_FOUND,
+                        format!(
+                            "keyspace_id {keyspace_id} encryption is enabled but unavailable in PD and no cached encryption meta found on this node"
+                        ),
+                    ));
+                };
+                let body = match meta.write_to_bytes() {
+                    Ok(body) => body,
+                    Err(e) => {
+                        let msg = format!(
+                            "failed to serialize encryption meta for keyspace {keyspace_id}: {e}"
+                        );
+                        error!("{}", msg);
+                        return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, msg));
+                    }
+                };
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+                    .body(body.into())
+                    .unwrap())
+            }
+            KeyspaceEncryptionMetaId::MetaFileId(file_id) => {
+                let meta = if let Some(meta) = cached_keyspace_meta
+                    .as_ref()
+                    .filter(|meta| meta.get_current().get_file_id() == file_id)
+                {
+                    meta.clone()
+                } else {
+                    match encryption_conf_change::load_encryption_meta_from_dfs(
+                        engine.fs.clone(),
+                        file_id,
+                    )
+                    .await
+                    {
+                        Ok(meta) => meta,
+                        Err(encryption_conf_change::EncryptionMetaLoadError::Dfs(
+                            kvengine::dfs::Error::NotExists(_),
+                        )) => {
+                            return Ok(make_response(
+                                StatusCode::NOT_FOUND,
+                                format!("encryption meta file_id {file_id} not found in DFS"),
+                            ));
+                        }
+                        Err(encryption_conf_change::EncryptionMetaLoadError::Dfs(e)) => {
+                            return Ok(make_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!(
+                                    "failed to read encryption meta file_id {file_id} from DFS: {e}"
+                                ),
+                            ));
+                        }
+                        Err(encryption_conf_change::EncryptionMetaLoadError::Decode {
+                            source,
+                            ..
+                        }) => {
+                            return Ok(make_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!(
+                                    "failed to parse encryption meta file_id {file_id}: {source}"
+                                ),
+                            ));
+                        }
+                    }
+                };
+
+                let body = match meta.write_to_bytes() {
+                    Ok(body) => body,
+                    Err(e) => {
+                        let msg =
+                            format!("failed to serialize encryption meta file_id {file_id}: {e}");
+                        error!("{}", msg);
+                        return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, msg));
+                    }
+                };
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+                    .body(body.into())
+                    .unwrap())
+            }
         }
     }
 
@@ -2809,7 +3221,7 @@ fn get_bool_param(query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>, key: &str) 
 impl StatusServer {
     pub async fn dump_region_meta(
         _req: Request<Body>,
-        _router: &RaftRouter,
+        _router: RaftRouter,
     ) -> hyper::Result<Response<Body>> {
         // TODO(x)
         Ok(hyper::Response::new(Body::empty()))
@@ -2817,7 +3229,7 @@ impl StatusServer {
 
     async fn handle_sync_region_by_id(
         req: Request<Body>,
-        ctx: &StatusContext,
+        ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let mut body = Vec::new();
         req.into_body()
@@ -2854,7 +3266,7 @@ impl StatusServer {
 
     async fn handle_sync_region(
         req: Request<Body>,
-        ctx: &StatusContext,
+        ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let mut body = Vec::new();
         req.into_body()
@@ -3007,10 +3419,25 @@ impl StatusServer {
         I::Conn: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         C: ServerConnection,
     {
-        let ctx = Arc::new(StatusContext {
+        let owner_check = match load_store_ident(&self.rfengine) {
+            Some(ident) if ident.store_id != 0 => OwnerCheckMode::Enforced {
+                owner_store_id: ident.store_id,
+            },
+            Some(_) => {
+                warn!("encryption conf-change owner check disabled: store_id is 0");
+                OwnerCheckMode::Disabled
+            }
+            None => {
+                warn!("encryption conf-change owner check disabled: store ident not found");
+                OwnerCheckMode::Disabled
+            }
+        };
+        let encryption_conf_change_mgr =
+            EncryptionConfChangeManager::new(self.pd_client.clone(), owner_check);
+
+        let ctx_inner = StatusContextInner {
             security_config: self.security_config.clone(),
             cfg_controller: self.cfg_controller.clone(),
-            router: self.router.clone(),
             kvengine: self.kvengine.clone(),
             rfengine: self.rfengine.clone(),
             concurrency_manager: self.concurrency_manager.clone(),
@@ -3018,7 +3445,13 @@ impl StatusServer {
             stores_info: Arc::new(StoresInfo::new(self.pd_client.clone())),
             thread_pool: self.thread_pool.handle().clone(),
             region_info_accessor: self.region_info_accessor.clone(),
-        });
+            pd_client: self.pd_client.clone(),
+            encryption_conf_change_mgr,
+        };
+        let ctx = StatusContext {
+            inner: Arc::new(ctx_inner),
+            router: self.router.clone(),
+        };
         // Start to serve.
         let server = builder.serve(make_service_fn(move |conn: &C| {
             let x509 = conn.get_x509();
@@ -3112,24 +3545,24 @@ impl StatusServer {
                             #[cfg(debug_assertions)]
                             (Method::GET, "/debug/sleep") => Self::handle_debug_sleep().await,
                             (Method::GET, path) if path.starts_with("/region") => {
-                                Self::dump_region_meta(req, &ctx.router).await
+                                Self::dump_region_meta(req, ctx.router).await
                             }
                             (Method::GET, path) if path.starts_with("/sync_region_by_id") => {
-                                Self::handle_sync_region_by_id(req, ctx.as_ref()).await
+                                Self::handle_sync_region_by_id(req, ctx).await
                             }
                             (Method::GET, path) if path.starts_with("/sync_region") => {
-                                Self::handle_sync_region(req, ctx.as_ref()).await
+                                Self::handle_sync_region(req, ctx).await
                             }
                             (Method::PUT, path) if path.starts_with("/log-level") => {
                                 Self::change_log_level(req).await
                             }
                             (Method::GET, path) if path.starts_with("/kvengine") => {
                                 if path.starts_with("/kvengine/snapshot/") {
-                                    Self::dump_kvengine_snapshot(req, &ctx.kvengine, &ctx.router).await
+                                    Self::dump_kvengine_snapshot(req, ctx).await
                                 } else if path.starts_with("/kvengine/columnar_status") {
                                     Self::collect_columnar_status(req, &ctx)
                                 } else if path.starts_with("/kvengine/columnar_index_stats") {
-                                    Self::collect_columnar_index_stats(req, &ctx).await
+                                    Self::collect_columnar_index_stats(req, ctx).await
                                 } else if path.starts_with("/kvengine/meta/") {
                                     Self::dump_kvengine_meta(req, &ctx.kvengine).await
                                 } else {
@@ -3144,7 +3577,7 @@ impl StatusServer {
                                 }
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/backup") => {
-                                Self::backup_rfengine(req, &ctx).await
+                                Self::backup_rfengine(req, ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/track_wal_progress") => {
                                 Self::rfengine_track_wal_progress(req, &ctx.rfengine).await
@@ -3153,51 +3586,79 @@ impl StatusServer {
                                 Self::flush_rfengine_wal(&ctx.rfengine).await
                             }
                             (Method::POST, path) if path.starts_with("/restore-shard") => {
-                                Self::restore_shard(req, &ctx).await
+                                Self::restore_shard(req, ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/kvengine/compactor") => {
                                 Self::add_remote_compactor(req, &ctx.kvengine.comp_client).await
                             }
                             (Method::POST, path) if path.starts_with("/ingest_files") => {
-                                Self::ingest_files(req, &ctx).await
+                                Self::ingest_files(req, ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/ingest_s3") => {
-                                Self::ingest_s3(req, &ctx).await
+                                Self::ingest_s3(req, ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/unsafe_recover") => {
                                 Self::unsafe_recover(req, &ctx.rfengine, &ctx.kvengine).await
                             }
                             (Method::POST, path) if path.starts_with("/major-compact") => {
-                                Self::major_compact(req, &ctx.router, &ctx.kvengine).await
+                                Self::major_compact(req, ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/flush") => {
-                                Self::flush(req, &ctx.router, &ctx.kvengine).await
+                                Self::flush(req, ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/schema_file") => {
-                                Self::handle_schema_file(req, &ctx.router, &ctx.kvengine).await
+                                Self::handle_schema_file(req, ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/clear_columnar") => {
-                                Self::handle_clear_columnar(req, &ctx.router).await
+                                Self::handle_clear_columnar(req, ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/build_columnar") => {
                                 Self::handle_build_columnar(req, &ctx.kvengine).await
                             }
                             (Method::POST, path) if path.starts_with("/clear_fts_index") => {
-                                Self::handle_clear_fts_index(req, &ctx.router).await
+                                Self::handle_clear_fts_index(req, ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/build_fts_index") => {
                                 Self::handle_build_fts_index(req, &ctx.kvengine).await
                             }
                             (Method::GET, path) if path.starts_with("/dfs/") => {
-                                Self::handle_dfs_file_read(req, &ctx).await
+                                Self::handle_dfs_file_read(req, ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/dfs/") => {
                                 Self::handle_dfs_file_create(req, ctx.kvengine.clone()).await
                             }
                             (Method::GET | Method::POST, path) if path.starts_with("/recovery/") => {
                                 let data_dir = &ctx.cfg_controller.get_current().storage.data_dir;
-                                Self::handle_recovery(req, &ctx.kvengine, data_dir).await
+                                Self::handle_recovery(req, &ctx.kvengine.clone(), data_dir).await
+                            },
+                            (Method::POST, "/encryption/start_rollout_job") => {
+                                handle_encryption_start_rollout_job(
+                                    &ctx.encryption_conf_change_mgr,
+                                    req,
+                                )
+                                .await
                             }
+                            (Method::POST, "/encryption/cancel_rollout_job") => {
+                                handle_encryption_cancel_rollout_job(
+                                    &ctx.encryption_conf_change_mgr,
+                                    req,
+                                )
+                                .await
+                            }
+                            (Method::POST, path) if path.starts_with("/encryption/gen-meta") => {
+                                Self::generate_encryption_meta(req, ctx.kvengine.clone(), ctx.pd_client.clone()).await
+                            },
+                            (Method::GET, path) if path.starts_with("/encryption/get-meta") => {
+                                Self::handle_get_encryption_meta(
+                                    req,
+                                    &ctx.kvengine,
+                                    ctx.pd_client.clone(),
+                                )
+                                .await
+                            },
+                            (Method::POST, path) if path.starts_with("/encryption/sync-latest") => {
+                                Self::sync_latest_encryption_meta(req, ctx).await
+                            },
                             _ => {
                                 is_unknown_path = true;
                                 Ok(make_response(StatusCode::NOT_FOUND, "path not found"))
@@ -3271,10 +3732,9 @@ impl StatusServer {
     }
 }
 
-struct StatusContext {
+struct StatusContextInner {
     security_config: Arc<SecurityConfig>,
     cfg_controller: ConfigController,
-    router: RaftRouter,
     kvengine: kvengine::Engine,
     rfengine: RfEngine,
     concurrency_manager: ConcurrencyManager,
@@ -3282,6 +3742,22 @@ struct StatusContext {
     stores_info: Arc<StoresInfo>,
     thread_pool: tokio::runtime::Handle,
     region_info_accessor: RegionInfoAccessor,
+    pd_client: Arc<dyn PdClient>,
+    encryption_conf_change_mgr: EncryptionConfChangeManager,
+}
+
+#[derive(Clone)]
+struct StatusContext {
+    inner: Arc<StatusContextInner>,
+    router: RaftRouter,
+}
+
+impl ops::Deref for StatusContext {
+    type Target = StatusContextInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
 // To unify TLS/Plain connection usage in start_serve function
@@ -3453,6 +3929,96 @@ where
         .unwrap()
 }
 
+#[derive(Debug, serde::Serialize)]
+struct EncryptionConfChangeErrorResponse {
+    error: String,
+    message: String,
+}
+
+fn json_response<T: serde::Serialize>(status_code: StatusCode, value: &T) -> Response<Body> {
+    let body = match serde_json::to_vec(value) {
+        Ok(body) => body,
+        Err(e) => {
+            return Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body(Body::from(format!(
+                    "failed to serialize json response: {}",
+                    e
+                )))
+                .unwrap();
+        }
+    };
+
+    Response::builder()
+        .status(status_code)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+async fn handle_encryption_start_rollout_job(
+    mgr: &EncryptionConfChangeManager,
+    req: Request<Body>,
+) -> hyper::Result<Response<Body>> {
+    let body = hyper::body::to_bytes(req.into_body()).await?;
+    let start_req: StartRolloutJobRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return Ok(json_response(
+                StatusCode::BAD_REQUEST,
+                &EncryptionConfChangeErrorResponse {
+                    error: "invalid_json".to_owned(),
+                    message: e.to_string(),
+                },
+            ));
+        }
+    };
+
+    match mgr.handle_start_rollout_job(start_req).await {
+        Ok(result) => Ok(json_response(StatusCode::OK, &result.response)),
+        Err(e) => Ok(conf_change_error_to_response(e)),
+    }
+}
+
+async fn handle_encryption_cancel_rollout_job(
+    mgr: &EncryptionConfChangeManager,
+    req: Request<Body>,
+) -> hyper::Result<Response<Body>> {
+    let body = hyper::body::to_bytes(req.into_body()).await?;
+    let cancel_req: CancelRolloutJobRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return Ok(json_response(
+                StatusCode::BAD_REQUEST,
+                &EncryptionConfChangeErrorResponse {
+                    error: "invalid_json".to_owned(),
+                    message: e.to_string(),
+                },
+            ));
+        }
+    };
+
+    match mgr.handle_cancel_rollout_job(cancel_req).await {
+        Ok(resp) => Ok(json_response(StatusCode::OK, &resp)),
+        Err(e) => Ok(conf_change_error_to_response(e)),
+    }
+}
+
+fn conf_change_error_to_response(e: EncryptionConfChangeError) -> Response<Body> {
+    let (status_code, error) = match &e {
+        EncryptionConfChangeError::WrongOwner { .. } => (StatusCode::CONFLICT, "wrong_owner"),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    };
+    json_response(
+        status_code,
+        &EncryptionConfChangeErrorResponse {
+            error: error.to_owned(),
+            message: e.to_string(),
+        },
+    )
+}
+
 /// Create a meta response with file metadata in JSON format.
 ///
 /// Returns a JSON response containing file metadata like size.
@@ -3513,7 +4079,7 @@ fn check_available_space(
 }
 
 async fn check_follower_available_space(
-    ctx: &StatusContext,
+    ctx: StatusContext,
     region_id: u64,
     region_ver: u64,
 ) -> std::result::Result<(), errorpb::Error> {
@@ -3856,3 +4422,5 @@ mod tests {
         );
     }
 }
+#[cfg(test)]
+mod encryption_meta_gen_tests;

@@ -50,7 +50,6 @@ use tikv_util::{
     deadline::Deadline,
     info,
     memory::MemoryLimiter,
-    quota_limiter::QuotaLimiter,
 };
 use tipb::{Chunk, Executor, Expr, ExprType, ScalarFuncSig};
 use tracker::{GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, set_tls_tracker_token};
@@ -172,9 +171,8 @@ fn test_analyze(#[case] enable_ia: bool) {
     req.set_data(analyze_req.write_to_bytes().unwrap());
 
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges);
-    let quota_limiter = Arc::new(QuotaLimiter::default());
 
-    match dag_test.execute(snapshot, quota_limiter, req) {
+    match dag_test.execute(snapshot, req) {
         Ok(_) => info!("Analyze Ok."),
         Err(e) => panic!("Analyze failed: {:?}!", e),
     }
@@ -206,9 +204,8 @@ fn test_checksum(#[case] enable_ia: bool) {
     req.set_data(checksum.write_to_bytes().unwrap());
 
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges);
-    let quota_limiter = Arc::new(QuotaLimiter::default());
 
-    match dag_test.execute(snapshot, quota_limiter, req) {
+    match dag_test.execute(snapshot, req) {
         Ok(_) => info!("Checksum Ok."),
         Err(e) => panic!("Checksum failed: {:?}!", e),
     }
@@ -251,8 +248,7 @@ fn test_stack_guard(#[case] enable_ia: bool) {
 
     let select_key_range = dag_test.get_key_range_all();
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), vec![select_key_range]);
-    let quota_limiter = Arc::new(QuotaLimiter::default());
-    match dag_test.execute(snapshot, quota_limiter, req) {
+    match dag_test.execute(snapshot, req) {
         Ok(_) => panic!("Should fail"),
         Err(e) => info!("E: {}", e),
     }
@@ -306,10 +302,7 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
             .build()
     };
 
-    let quota_limiter = Arc::new(QuotaLimiter::default());
-    quota_limiter.set_read_bandwidth_limit(ReadableSize::mb(1), true);
-
-    let cop_resp = match dag_test.execute(snapshot, quota_limiter.clone(), req) {
+    let cop_resp = match dag_test.execute(snapshot, req) {
         Ok(resp) => resp,
         Err(e) => panic!("{}", e),
     };
@@ -337,11 +330,6 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
     let mut resp = tipb::SelectResponse::default();
     resp.merge_from_bytes(cop_resp.get_data()).unwrap();
 
-    let mut total_chunk_size = 0;
-    for chunk in resp.get_chunks() {
-        total_chunk_size += chunk.get_rows_data().len();
-    }
-
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
     for (row, (id, name, cnt)) in spliter.zip(rows) {
         let name_datum = name.map(|s| s.into_bytes()).into();
@@ -353,10 +341,6 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
         let result_encoded = datum::encode_value(&mut EvalContext::default(), &row).unwrap();
         assert_eq!(result_encoded, &*expected_encoded);
     }
-    assert_eq!(
-        quota_limiter.total_read_bytes_consumed(true),
-        total_chunk_size
-    ); // the consume_sample is called due to read bytes quota
     dag_test.check_ia();
 }
 
@@ -1982,7 +1966,6 @@ fn test_memory_limiter() {
     req.set_data(analyze_req.write_to_bytes().unwrap());
 
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges);
-    let quota_limiter = Arc::new(QuotaLimiter::default());
 
     // The snapshot size is sensitive to compaction and can vary across different
     // environments. Derive the required limiter capacity from a baseline
@@ -2009,13 +1992,11 @@ fn test_memory_limiter() {
     assert!(required_cap > 0);
 
     dag_test.set_memory_limiter_cap(required_cap - 1);
-    let err = dag_test
-        .execute(snapshot.clone(), quota_limiter.clone(), req.clone())
-        .unwrap_err();
+    let err = dag_test.execute(snapshot.clone(), req.clone()).unwrap_err();
     assert!(err.to_string().contains("memory limit exceeded"));
 
     dag_test.set_memory_limiter_cap(required_cap);
-    dag_test.execute(snapshot, quota_limiter, req).unwrap();
+    dag_test.execute(snapshot, req).unwrap();
 }
 
 #[test]
@@ -2038,17 +2019,14 @@ fn test_deadline() {
     // mechanism.
     req.mut_context().set_max_execution_duration_ms(60 * 1000);
 
-    let quota_limiter = Arc::new(QuotaLimiter::default());
-    quota_limiter.set_read_bandwidth_limit(ReadableSize::mb(1), true);
-
     dag_test.max_handle_duration = Duration::from_millis(1);
-    match dag_test.execute(snapshot.clone(), quota_limiter.clone(), req.clone()) {
+    match dag_test.execute(snapshot.clone(), req.clone()) {
         Err(CopError::DeadlineExceeded) => info!("got expected deadline exceeded error"),
         Ok(_) | Err(_) => panic!("expected to fail due to deadline exceeded"),
     }
 
     dag_test.max_handle_duration = Duration::from_secs(1);
-    match dag_test.execute(snapshot, quota_limiter, req) {
+    match dag_test.execute(snapshot, req) {
         Ok(_) => {}
         Err(e) => panic!("unexpected error: {:?}", e),
     }
@@ -2491,12 +2469,14 @@ impl<'a> DagTest<'a> {
             fts_delta_cache: FtsDeltaCache::disabled(),
             schema_files: None,
             txn_chunk_manager,
-            ia_ctx: IaCtx::Disabled,
+            ia_ctx: IaCtx::Disabled(cluster.get_kvengine(node_id).transition_limiter()),
             prepare_type: PrepareType::All,
             read_columnar: true,
             meta_file_cache: new_meta_file_cache(1024 * 1024),
             columnar_meta_cache: ColumnarMetaCache::default(),
             encryption_key_manager: cluster.get_kvengine(node_id).get_encryption_key_manager(),
+            strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+            strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
         };
         let mem_limiter = MemoryLimiter::new(u64::MAX, None);
 
@@ -2578,8 +2558,7 @@ impl<'a> DagTest<'a> {
             self.get_key_range(start, end)
         };
         let snapshot = self.fetch_snapshot(self.get_ts().into_inner(), vec![select_key_range]);
-        let quota_limiter = Arc::new(QuotaLimiter::default());
-        match self.execute(snapshot, quota_limiter, req) {
+        match self.execute(snapshot, req) {
             Ok(resp) => resp,
             Err(e) => panic!("{}", e),
         }
@@ -2670,8 +2649,7 @@ impl<'a> DagTest<'a> {
             self.get_key_range_all()
         };
         let snapshot = self.fetch_snapshot(self.get_ts().into_inner(), vec![select_key_range]);
-        let quota_limiter = Arc::new(QuotaLimiter::default());
-        match self.execute(snapshot, quota_limiter, req) {
+        match self.execute(snapshot, req) {
             Ok(resp) => resp,
             Err(e) => panic!("{}", e),
         }
@@ -2691,7 +2669,6 @@ impl<'a> DagTest<'a> {
     pub fn execute(
         &self,
         snapshot: DagTestSnapshot,
-        quota_limiter: Arc<QuotaLimiter>,
         mut req: Request,
     ) -> Result<coppb::Response, CopError> {
         req.mut_context().set_api_version(ApiVersion::V2);
@@ -2703,44 +2680,42 @@ impl<'a> DagTest<'a> {
                 req.start_ts,
             )));
             set_tls_tracker_token(tracker);
-            let res = TrackedFuture::new(async move {
-                let (snap_access, mem_limiter_guard) = SnapAccess::construct_snapshot(
-                    &tag,
-                    &self.snap_ctx,
-                    &snapshot.memtable_rows,
-                    &snapshot.cs,
-                    self.mem_limiter.clone(),
-                )
-                .await
-                .map_err(|e| CopError::Other(format!("Failed to construct snapshot: {}", e)))?;
-
-                if self.snap_ctx.ia_ctx.is_enabled() {
-                    tikv::coprocessor::prefetch_ia_remote_segments(
+            let res =
+                TrackedFuture::new(async move {
+                    let (snap_access, mem_limiter_guard) = SnapAccess::construct_snapshot(
                         &tag,
                         &self.snap_ctx,
-                        &snap_access,
-                        req.get_ranges(),
-                        Deadline::from_now(Duration::from_secs(60)),
+                        &snapshot.memtable_rows,
+                        &snapshot.cs,
+                        self.mem_limiter.clone(),
                     )
                     .await
-                    .unwrap();
-                }
+                    .map_err(|e| CopError::Other(format!("Failed to construct snapshot: {}", e)))?;
 
-                let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
+                    if self.snap_ctx.ia_ctx.is_enabled() {
+                        tikv::coprocessor::prefetch_ia_remote_segments(
+                            &tag,
+                            &self.snap_ctx,
+                            &snap_access,
+                            req.get_ranges(),
+                            Deadline::from_now(Duration::from_secs(60)),
+                        )
+                        .await
+                        .unwrap();
+                    }
 
-                let res = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
-                    req,
-                    None,
-                    self.max_handle_duration,
-                    u64::MAX,
-                    quota_limiter,
-                    snap,
-                )
+                    let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
+
+                    let res = tikv::coprocessor::parse_request_and_handle_remote_cop::<
+                        RegionSnapshot,
+                    >(
+                        req, None, self.max_handle_duration, u64::MAX, snap
+                    )
+                    .await;
+                    drop(mem_limiter_guard);
+                    res.map(|mut data| data.consume())
+                })
                 .await;
-                drop(mem_limiter_guard);
-                res.map(|mut data| data.consume())
-            })
-            .await;
             GLOBAL_TRACKERS.remove(tracker);
             res
         });
@@ -2792,7 +2767,7 @@ impl<'a> DagTest<'a> {
             std::fs::create_dir_all(&meta_path).unwrap();
             IaCtx::Enabled(ia_mgr, Arc::new(vec![meta_path]))
         } else {
-            IaCtx::Disabled
+            IaCtx::Disabled(self.snap_ctx.ia_ctx.transition_limiter())
         };
         self.snap_ctx.ia_ctx = ia_ctx;
     }

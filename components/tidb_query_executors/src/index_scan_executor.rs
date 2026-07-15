@@ -54,7 +54,6 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
         is_backward: bool,
         unique: bool,
         is_fill_extra_common_handle_key: bool,
-        scan_limiter: Option<Arc<dyn ScanLimiter>>,
     ) -> Result<Self> {
         // Note 1: `unique = true` doesn't completely mean that it is a unique index
         // scan. Instead it just means that we can use point-get for this index.
@@ -159,7 +158,6 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
                 is_backward,
                 is_key_only: false,
                 accept_prefix_next_point: unique,
-                scan_limiter,
             },
             None,
         )?;
@@ -197,6 +195,11 @@ impl<S: Storage, F: KvFormat> BatchExecutor for BatchIndexScanExecutor<S, F> {
     #[inline]
     fn collect_exec_stats(&mut self, dest: &mut ExecuteStats) {
         self.0.collect_exec_stats(dest);
+    }
+
+    #[inline]
+    fn peek_scanned_bytes_sum(&self) -> usize {
+        self.0.peek_scanned_bytes_sum()
     }
 
     #[inline]
@@ -1103,14 +1106,14 @@ mod tests {
         // Index schema: (INT, FLOAT)
 
         // the elements in data are: [int index, float index, handle id].
-        let data = vec![
+        let data = [
             [Datum::I64(-5), Datum::F64(0.3), Datum::I64(10)],
             [Datum::I64(5), Datum::F64(5.1), Datum::I64(5)],
             [Datum::I64(5), Datum::F64(10.5), Datum::I64(2)],
         ];
 
         // The column info for each column in `data`. Used to build the executor.
-        let columns_info = vec![
+        let columns_info = [
             {
                 let mut ci = ColumnInfo::default();
                 ci.as_mut_accessor().set_tp(FieldTypeTp::LongLong);
@@ -1136,7 +1139,7 @@ mod tests {
         ];
 
         // The schema of these columns. Used to check executor output.
-        let schema = vec![
+        let schema = [
             FieldTypeTp::LongLong.into(),
             FieldTypeTp::Double.into(),
             FieldTypeTp::LongLong.into(),
@@ -1185,7 +1188,6 @@ mod tests {
                 true,
                 false,
                 false,
-                None,
             )
             .unwrap();
 
@@ -1243,7 +1245,6 @@ mod tests {
                 true,
                 false,
                 false,
-                None,
             )
             .unwrap();
 
@@ -1304,7 +1305,6 @@ mod tests {
                 true,
                 false,
                 false,
-                None,
             )
             .unwrap();
 
@@ -1350,7 +1350,6 @@ mod tests {
                 true,
                 false,
                 false,
-                None,
             )
             .unwrap();
 
@@ -1403,7 +1402,6 @@ mod tests {
                 false,
                 false,
                 false,
-                None,
             )
             .unwrap();
 
@@ -1481,7 +1479,6 @@ mod tests {
                 false,
                 false,
                 false,
-                None,
             )
             .unwrap();
 
@@ -1539,7 +1536,6 @@ mod tests {
                 false,
                 true,
                 false,
-                None,
             )
             .unwrap();
 
@@ -1650,7 +1646,6 @@ mod tests {
             false,
             true,
             true,
-            None,
         )
         .unwrap();
 
@@ -1696,7 +1691,6 @@ mod tests {
             false,
             true,
             false,
-            None,
         )
         .unwrap();
 
@@ -1793,7 +1787,6 @@ mod tests {
             false,
             false,
             true,
-            None,
         )
         .unwrap();
 
@@ -1896,7 +1889,6 @@ mod tests {
             false,
             true,
             false,
-            None,
         )
         .unwrap();
 
@@ -1991,7 +1983,6 @@ mod tests {
             false,
             true,
             false,
-            None,
         )
         .unwrap();
 
@@ -2085,7 +2076,6 @@ mod tests {
             false,
             true,
             true,
-            None,
         )
         .unwrap();
 
@@ -2219,7 +2209,6 @@ mod tests {
             false,
             true,
             true,
-            None,
         )
         .unwrap();
 
@@ -3994,7 +3983,6 @@ mod tests {
                                     false,
                                     false,
                                     false,
-                                    None,
                                 )
                                 .unwrap();
 
@@ -4191,7 +4179,6 @@ mod tests {
                 false,
                 false,
                 false,
-                None,
             )
             .unwrap();
 

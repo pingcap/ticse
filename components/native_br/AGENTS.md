@@ -4,7 +4,7 @@ Scope: `components/native_br/**`
 
 ## Purpose
 
-`native_br` provides TiKV “native” backup/restore logic used by the cloud storage engine, including backup workers, restore (incl. keyspace restore), and supporting utilities like WAL, rate limiting, and metrics.
+`native_br` provides native backup/restore logic for Cloud Storage Engine, including backup workers, restore (incl. keyspace restore), and supporting utilities like WAL, rate limiting, and metrics.
 
 ## Key Modules
 
