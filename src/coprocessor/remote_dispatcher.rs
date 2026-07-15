@@ -661,6 +661,7 @@ fn build_remote_dag_request(
     cop_req.data = dag.write_to_bytes().unwrap();
     cop_req.ranges = req_ctx.ranges.clone().into();
     cop_req.paging_size = u32::MAX as u64;
+    cop_req.is_cache_enabled = req_ctx.cache_match_version.is_some();
     cop_req
 }
 
@@ -2173,6 +2174,25 @@ mod tests {
         assert_eq!(req.get_data(), dag.write_to_bytes().unwrap().as_slice());
         assert_eq!(req.get_paging_size(), u32::MAX as u64);
         assert_eq!(req.get_paging_size_bytes(), 0);
+    }
+
+    #[test]
+    fn test_build_remote_dag_request_preserves_cache_enablement() {
+        let req_ctx = ReqContext::new(
+            Default::default(),
+            Vec::new(),
+            Duration::from_secs(100),
+            None,
+            None,
+            TimeStamp::max(),
+            Some(42),
+            None,
+        );
+        let dag = DagRequest::default();
+        let req = build_remote_dag_request(&dag, &req_ctx);
+
+        assert!(req.get_is_cache_enabled());
+        assert_eq!(req.get_cache_if_match_version(), 0);
     }
 
     #[test]

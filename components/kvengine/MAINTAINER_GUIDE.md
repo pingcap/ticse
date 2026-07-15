@@ -422,12 +422,19 @@ Why:
 - Remote reads can build a snapshot from ChangeSet bytes + memtable data.
 - Memtable data supports multiple formats (V1/V2) for compatibility.
 - V2 encodes skiplist data + txn file refs for lock visibility.
+- Marshaled remote snapshots must carry the captured `base_version` and
+  `write_sequence` as `Snapshot.base_version` and `Snapshot.data_sequence`.
+  Worker-reconstructed snapshots expose `data_sequence` as the snapshot data
+  version used by coprocessor cache validation, so this must reflect the
+  `SnapAccess` capture point rather than a later live shard sequence.
 - Acquire a MemoryLimiter guard before loading tables to avoid OOM.
 - With IA enabled, relax table size estimation to avoid double-counting.
 
 Why:
 
 - Remote coprocessor requests must be self-contained;
+- Coprocessor cache responses produced by a remote worker must return the same
+  data version that TiKV will compare on the next request;
 - Memory limits prevent a single remote read from exhausting the process.
 
 ## 9. Iterators And Multi-Source Merging

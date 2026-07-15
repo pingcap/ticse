@@ -1,0 +1,308 @@
+# Coprocessor Cache In Cloud Storage Engine
+
+This note explains how TiDB coprocessor cache works when the TiKV side is
+Cloud Storage Engine (CSE). It focuses on the TiKV/CSE implementation, including
+remote coprocessor execution, snapshot data-version propagation, cache
+admission, and common debugging checks.
+
+## Goal
+
+The coprocessor cache lets TiDB reuse the result of an identical coprocessor
+request without making TiKV execute the DAG again. The protocol is similar to
+HTTP cache validation:
+
+- TiDB sends a coprocessor request to TiKV.
+- TiKV executes the request and returns a normal response with the current data
+  version.
+- TiDB stores the request, response, and data version in its local cache.
+- On the next identical request, TiDB sends the cached data version back to
+  TiKV.
+- TiKV compares TiDB's version with the latest snapshot data version.
+- If the version matches, TiKV returns a small cache-hit response and TiDB fills
+  the real response from its local cache.
+- If the version does not match, TiKV executes the request normally and returns
+  a fresh response with the latest data version.
+
+This avoids repeated scan and aggregation work for stable regions while keeping
+TiKV as the authority that validates whether cached data is still current.
+
+## Wire Fields
+
+The protocol uses fields in `kvproto::coprocessor::{Request, Response}`.
+
+Request-side fields:
+
+- `Request.is_cache_enabled`: TiDB sets this when the request participates in
+  coprocessor cache validation.
+- `Request.cache_if_match_version`: TiDB's cached data version for the same
+  request. This is meaningful only when `is_cache_enabled` is true.
+
+Response-side fields:
+
+- `Response.can_be_cached`: TiKV sets this on a normal response when the result
+  is safe for TiDB to admit into its local cache.
+- `Response.cache_last_version`: TiKV's data version for the snapshot used by
+  this response.
+- `Response.is_cache_hit`: TiKV sets this when it did not execute the request
+  because TiDB's cached response is still valid.
+
+The cache-hit response intentionally does not carry the full DAG result. TiDB is
+expected to read the cached result locally when `is_cache_hit` is true.
+
+## Data Version Source
+
+The TiKV-side validation point is `tikv_kv::SnapshotExt::get_data_version()`.
+Engines that do not support a data version return `None`, and those snapshots
+cannot produce a cache hit.
+
+For CSE's rfstore path, the data version is the region snapshot's applied Raft
+index:
+
+- `components/tikv_kv/src/rfstore_impls.rs` implements
+  `SnapshotExt::get_data_version()` by returning
+  `RegionSnapshot::get_applied_index()`.
+- This value changes when the region applies new data, so it is a conservative
+  invalidation token for cached coprocessor results.
+
+CSE remote coprocessor execution needs extra care because the worker does not
+always execute directly on the original TiKV snapshot. TiKV serializes a
+`kvengine::SnapAccess` into ChangeSet bytes plus memtable data, and the worker
+reconstructs a new snapshot before running the DAG. The serialized snapshot must
+therefore preserve the original snapshot data version:
+
+- `components/kvengine/src/read.rs` copies `SnapAccess.base_version` into
+  `Snapshot.base_version`.
+- `components/kvengine/src/read.rs` copies `SnapAccess.write_sequence` into
+  `Snapshot.data_sequence`.
+- `components/kvengine/src/shard.rs` installs `Snapshot.data_sequence` as the
+  reconstructed shard's `write_sequence`.
+
+That makes the reconstructed worker snapshot expose the same data version that
+the TiKV-side validator uses for later requests. If the worker returned
+`cache_last_version = 0` or another stale value, TiDB would send that stale
+version on the next request and every validation would miss.
+
+## Local TiKV Path
+
+For a normal TiDB to TiKV coprocessor request, the cache flow is:
+
+1. `src/coprocessor/endpoint.rs` parses `Request.is_cache_enabled` and
+   `Request.cache_if_match_version` into `ReqContext.cache_match_version`.
+2. TiKV retrieves the storage snapshot for the request.
+3. After the snapshot is available, TiKV compares
+   `ReqContext.cache_match_version` with `snapshot.ext().get_data_version()`.
+4. If they match, TiKV uses `CachedRequestHandler` instead of building the DAG
+   executor tree.
+5. `src/coprocessor/cache.rs` returns `Response.is_cache_hit = true` and, when
+   available, the current `cache_last_version`.
+6. If they do not match, TiKV builds the normal DAG handler.
+7. Normal DAG responses set `Response.is_cache_hit = false`,
+   `Response.can_be_cached`, and `Response.cache_last_version` in
+   `src/coprocessor/dag/mod.rs`.
+
+The key property is that the cache-hit decision happens after snapshot
+acquisition. This avoids comparing TiDB's cached version with a moving live
+store value that might not match the actual read snapshot.
+
+Both unary and streaming endpoint paths run this check before invoking the
+normal request handler builder. This is important for CSE because the DAG
+handler builder is also where remote-coprocessor dispatch is selected. If a
+request can be answered by `CachedRequestHandler`, the endpoint must return that
+handler before constructing any remote handler.
+
+## Remote Coprocessor Paths
+
+CSE supports two remote coprocessor shapes, both documented in
+`doc/features/remote_coprocessor.md`.
+
+### Direct Remote Coprocessor
+
+The direct path is:
+
+```text
+TiDB -> tikv-worker -> TiKV -> tikv-worker -> TiDB
+```
+
+The worker receives the TiDB coprocessor request and delegates snapshot
+construction to TiKV. TiKV returns the ChangeSet and memtable data. The worker
+reconstructs a snapshot and calls `parse_request_and_handle_remote_cop`.
+
+The direct remote-coprocessor route does not use the generic
+`CachedRequestHandler` fast path. It executes the request normally on the worker
+snapshot. If the request is cache-enabled, the normal response can still carry
+`can_be_cached` and `cache_last_version`.
+
+### TiKV Offload To Remote Worker
+
+The production-oriented offload path is:
+
+```text
+TiDB -> TiKV -> copr-worker -> TiKV -> TiDB
+```
+
+TiKV first receives the TiDB request, parses it, and decides whether to offload
+the request based on remote-coprocessor policy. The offload dispatcher rebuilds
+a new `kvproto::coprocessor::Request` for the worker in
+`src/coprocessor/remote_dispatcher.rs`.
+
+The local TiKV endpoint checks `CachedRequestHandler` eligibility before it
+asks the offload dispatcher to create a remote handler. A cache-valid request
+should therefore never be sent to `copr-worker`; it returns a local cache-hit
+response immediately after snapshot validation.
+
+The rebuilt offload request still preserves cache enablement, but not the match
+version. Preserving `Request.is_cache_enabled` lets the normal worker-side DAG
+execution run newer-timestamp checks and return `can_be_cached` with the
+snapshot `cache_last_version`. The worker does not compare
+`cache_if_match_version` and does not return `CachedRequestHandler`.
+
+DB9 DAG requests still do not participate in this generic DAG cache metadata
+path.
+
+## Cache Admission And MVCC Correctness
+
+TiKV should not ask TiDB to cache every normal response. A response is admitted
+only when `Response.can_be_cached` is true.
+
+The central correctness issue is that TiDB's coprocessor cache key does not
+include the request timestamp. A response read at timestamp `t1` can be reused
+for a later timestamp `t2` only if the scanned data range had no MVCC write or
+lock newer than `t1`. Otherwise the same request at `t2` might legitimately see
+different data even if the region apply index did not change after the first
+response was cached.
+
+CSE handles this through the query executor storage layer:
+
+- `src/storage/txn/store.rs` defines
+  `Store::is_check_has_newer_ts_data()` and requires stores to report whether
+  reads skipped newer MVCC state when the check is enabled.
+- `src/storage/txn/cloud_store.rs` returns true for
+  `is_check_has_newer_ts_data()`.
+- `src/coprocessor/dag/mod.rs` passes that setting into
+  `TikvStorage::new(...)`.
+- `src/coprocessor/dag/storage_impl.rs` initializes
+  `NewerTsCheckState::NotMetYet` when checking is enabled.
+- Scans and incremental point gets update that state when they observe newer
+  writes or locks.
+- The executor chain exposes this as `BatchExecutor::can_be_cached()`.
+- `handle_qe_response` copies the final value to `Response.can_be_cached`.
+
+The range scan check in `CloudStore` uses a delta write iterator so newer delete
+markers are also detected. This is important because a normal read iterator can
+hide a newer delete from the visible result while the newer delete still makes
+the old response unsafe to reuse at a later timestamp.
+
+## End-To-End Timeline
+
+Initial request:
+
+```text
+TiDB cache lookup misses
+TiDB -> TiKV: is_cache_enabled may be true, no useful match version
+TiKV gets snapshot data_version = 11616
+TiKV executes DAG
+TiKV -> TiDB: is_cache_hit = false,
+              can_be_cached = true,
+              cache_last_version = 11616,
+              data = full result
+TiDB stores request -> response at version 11616
+```
+
+Repeated request with unchanged data:
+
+```text
+TiDB cache lookup finds request at version 11616
+TiDB -> TiKV: is_cache_enabled = true,
+              cache_if_match_version = 11616
+TiKV gets snapshot data_version = 11616
+TiKV -> TiDB: is_cache_hit = true,
+              cache_last_version = 11616,
+              data = empty
+TiDB fills the result from its local cache
+```
+
+Repeated request after region data changed:
+
+```text
+TiDB cache lookup finds request at version 11616
+TiDB -> TiKV: is_cache_enabled = true,
+              cache_if_match_version = 11616
+TiKV gets snapshot data_version = 11640
+TiKV executes DAG
+TiKV -> TiDB: is_cache_hit = false,
+              can_be_cached = true or false,
+              cache_last_version = 11640,
+              data = fresh result
+TiDB replaces or skips the local cache entry based on can_be_cached
+```
+
+## Observability
+
+The most direct user-visible signal is TiDB's `EXPLAIN ANALYZE` output:
+
+```sql
+explain analyze select count(1) from sbtest1 where id > 1000;
+```
+
+Expected shape for a stable repeated request:
+
+- First run: `copr_cache_hit_ratio: 0.00`, normal `proc_keys`.
+- Second run: `copr_cache_hit_ratio: 1.00`, usually `proc_keys: 0`, and much
+  lower `fetch_resp_duration`.
+
+When debugging a miss, inspect these layers in order:
+
+1. TiDB must send `Request.is_cache_enabled = true` with the previous
+   `cache_if_match_version`.
+2. TiKV must preserve that value in `ReqContext.cache_match_version`.
+3. If the request is offloaded, `build_remote_dag_request` must preserve cache
+   enablement for normal response admission.
+4. The snapshot used by the worker must expose the same data version that TiKV
+   returns as `cache_last_version`.
+5. The local endpoint must choose `CachedRequestHandler` before constructing a
+   remote handler when the versions match.
+6. Normal responses must set both `can_be_cached = true` and
+   `cache_last_version`.
+7. `CloudStore` must mark responses uncacheable when newer MVCC state is seen.
+
+## Tests
+
+The focused tests for this behavior are:
+
+- `test_build_remote_dag_request_preserves_cache_enablement` in
+  `src/coprocessor/remote_dispatcher.rs`
+- `test_cache_hit_skips_remote_coprocessor_dispatch` in
+  `src/coprocessor/endpoint.rs`
+- `test_stream_cache_hit_skips_remote_coprocessor_dispatch` in
+  `src/coprocessor/endpoint.rs`
+- `test_cloud_store_enables_newer_ts_cacheability_check` in
+  `src/storage/txn/cloud_store.rs`
+- `test_marshal_preserves_snapshot_data_version` in
+  `components/kvengine/src/read.rs`
+
+Useful targeted commands:
+
+```bash
+cargo test -p tikv test_build_remote_dag_request_preserves_cache_enablement
+cargo test -p tikv test_cache_hit_skips_remote_coprocessor_dispatch
+cargo test -p tikv test_stream_cache_hit_skips_remote_coprocessor_dispatch
+cargo test -p tikv test_cloud_store_enables_newer_ts_cacheability_check
+cargo test -p kvengine test_marshal_preserves_snapshot_data_version
+```
+
+For a live local NextGen stack, the practical validation is two identical
+`EXPLAIN ANALYZE` executions through `tidb-normal`. The first execution should
+populate TiDB's cache; the second should report `copr_cache_hit_ratio: 1.00`
+when no relevant data changed between the two runs.
+
+## Current Boundaries
+
+- The cache validation token is region-snapshot level. Writes in the same
+  region can invalidate a cached response even when they do not affect the
+  specific SQL result. This is conservative and correct.
+- Engines that return `None` from `SnapshotExt::get_data_version()` cannot
+  produce a cache hit.
+- DB9 DAG requests are not handled by the generic worker cache-hit fast path.
+- Cache admission depends on MVCC newer-version tracking. Disabling or
+  bypassing that tracking can create timestamp-related stale-read risk, because
+  TiDB's cache key omits the request timestamp.

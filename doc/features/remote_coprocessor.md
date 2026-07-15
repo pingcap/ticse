@@ -67,6 +67,57 @@ The tikv-worker using `/coprocessor` endpoint to handle the offload request.
 - Reads the SST files in the cachefs.
 - Handle the request via `parse_request_and_handle_remote_cop`.
 
+### Coprocessor cache data version
+
+For the full protocol and CSE implementation details, see
+[Coprocessor Cache In Cloud Storage Engine](coprocessor_cache.md).
+
+TiDB's coprocessor cache follows the same validation shape as HTTP cache:
+
+- TiDB sends a cache-enabled coprocessor request.
+- TiKV returns a normal response with `cache_last_version`.
+- TiDB stores the request, response, and `cache_last_version`.
+- On the next identical request, TiDB sends `cache_if_match_version`.
+- TiKV compares that version with `SnapshotExt::get_data_version()`.
+- If the version is unchanged, TiKV returns an empty response with `is_cache_hit`
+  set, and TiDB fills the result from its local cache.
+
+For rfstore, `SnapshotExt::get_data_version()` is backed by the kvengine
+snapshot's captured `write_sequence`, which represents the applied Raft index of
+the data snapshot. Local coprocessor execution uses the store snapshot directly,
+so the version is naturally preserved.
+
+Remote coprocessor execution is different because TiKV serializes a `SnapAccess`
+into ChangeSet bytes plus memtable data, and the worker reconstructs a new
+snapshot before executing the DAG. The serialized ChangeSet must therefore carry
+the same snapshot data version:
+
+- `Snapshot.base_version` is copied from the source `SnapAccess`.
+- `Snapshot.data_sequence` is copied from the source `SnapAccess.write_sequence`.
+- `Shard::new_for_ingest` installs `Snapshot.data_sequence` as the reconstructed
+  shard's `write_sequence`.
+
+Without this propagation, the remote worker can return `cache_last_version = 0`
+or another stale value even though TiKV validates the next request against the
+live store snapshot's actual apply index. That mismatch makes every repeated
+request miss the coprocessor cache.
+
+Remote workers do not perform the cache-hit fast path. In the TiKV offload
+route, the TiKV endpoint checks `CachedRequestHandler` eligibility after
+snapshot acquisition and before constructing any remote handler, so a
+cache-valid request never reaches `copr-worker`. The rebuilt offload request
+only preserves `Request.is_cache_enabled`; this lets a normal remote DAG
+response run newer-timestamp checks and return `can_be_cached` with
+`cache_last_version`.
+
+Normal responses are admitted to TiDB's cache only when TiKV sets
+`can_be_cached`. CloudStore therefore opts into newer-timestamp checking for DAG
+execution. Scans and incremental gets keep reporting uncacheable results when
+they observe a write or lock newer than the request timestamp, because TiDB's
+coprocessor cache key does not include the timestamp. If no newer data is
+observed, the response can carry `can_be_cached = true` together with the
+snapshot `cache_last_version`.
+
 ### cop-limiter
 
 The cop-limit is configured on the tikv-worker to throttle the coprocessor requests when the memory

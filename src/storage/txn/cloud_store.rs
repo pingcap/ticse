@@ -227,7 +227,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
 
     #[inline]
     fn is_check_has_newer_ts_data(&self) -> bool {
-        false
+        true
     }
 }
 
@@ -1283,6 +1283,13 @@ mod tests {
             check_has_newer_ts_data,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_cloud_store_enables_newer_ts_cacheability_check() {
+        let (engine, _) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let store = cloud_store(&engine, 200);
+        assert!(store.is_check_has_newer_ts_data());
     }
 
     #[test]

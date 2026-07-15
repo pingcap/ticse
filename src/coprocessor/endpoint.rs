@@ -321,6 +321,12 @@ fn db9_req_tag_from_scan_kind(scan_kind: kvproto::db9_coprocessor::Db9ScanKind) 
 }
 
 #[inline]
+fn can_handle_by_cached_request<S: Snapshot>(snap: &S, req_ctx: &ReqContext) -> bool {
+    req_ctx.cache_match_version.is_some()
+        && req_ctx.cache_match_version == snap.ext().get_data_version()
+}
+
+#[inline]
 fn is_low_priority_dag_request(
     read_limiter: &ReadLimiter,
     request_type: RequestType,
@@ -963,6 +969,9 @@ impl<E: Engine> Endpoint<E> {
                         })
                         .unwrap_or_default();
                 builder = Box::new(move |snap, req_ctx| {
+                    if can_handle_by_cached_request(&snap, req_ctx) {
+                        return Ok(CachedRequestHandler::new(snap).into_boxed());
+                    }
                     let remote_handler = try_remote_dag_handler(
                         snap.get_kvengine_snap(),
                         &dag,
@@ -1391,9 +1400,7 @@ impl<E: Engine> Endpoint<E> {
         tracker.buckets = latest_buckets;
         let buckets_version = tracker.buckets.as_ref().map_or(0, |b| b.version);
 
-        let mut handler = if tracker.req_ctx.cache_match_version.is_some()
-            && tracker.req_ctx.cache_match_version == snapshot.ext().get_data_version()
-        {
+        let mut handler = if can_handle_by_cached_request(&snapshot, &tracker.req_ctx) {
             // Build a cached request handler instead if cache version is matching.
             CachedRequestHandler::builder()(snapshot, &tracker.req_ctx)?
         } else {
@@ -1912,7 +1919,12 @@ impl<E: Engine> Endpoint<E> {
             tracker.on_snapshot_finished();
             tracker.req_ctx.deadline.check()?;
 
-            let mut handler = handler_builder(snapshot, &tracker.req_ctx)?;
+            let mut handler = if can_handle_by_cached_request(&snapshot, &tracker.req_ctx) {
+                // Build a cached request handler instead if cache version is matching.
+                CachedRequestHandler::builder()(snapshot, &tracker.req_ctx)?
+            } else {
+                handler_builder(snapshot, &tracker.req_ctx)?
+            };
             Self::refund_remote_dispatch_precharge_if_local(
                 &request_memory_quota_guard,
                 remote_dispatch_precharge_bytes,
@@ -2251,13 +2263,11 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
         req.take_ranges().to_vec(),
         req.get_start_ts(),
     );
-    let cache_match_version = if req.get_is_cache_enabled() {
-        Some(req.get_cache_if_match_version())
-    } else {
-        None
-    };
+    let is_cache_enabled = req.get_is_cache_enabled();
+    let data_version = snap.ext().get_data_version();
+    let request_type = req.get_tp();
     let req_ctx: ReqContext;
-    let mut handler = match req.get_tp() {
+    let mut handler = match request_type {
         REQ_TYPE_DAG => {
             let mut dag = DagRequest::default();
             box_try!(dag.merge_from_bytes(&data));
@@ -2282,7 +2292,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                     peer,
                     Some(is_desc_scan),
                     start_ts.into(),
-                    cache_match_version,
+                    None,
                     None,
                 );
                 // FIXME: Fix the `Locked` error of async commit.
@@ -2294,7 +2304,6 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 tracker.req_info.start_ts = start_ts;
             });
 
-            let data_version = snap.ext().get_data_version();
             let store = CloudStore::new(
                 snap,
                 start_ts,
@@ -2316,7 +2325,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 tidb_query_common::storage::StubAccessor::none(),
                 req_ctx.deadline,
                 64,
-                req.get_is_cache_enabled(),
+                is_cache_enabled,
                 paging_size,
                 paging_size_bytes,
                 max_resp_size,
@@ -2395,7 +2404,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 peer,
                 None,
                 start_ts.into(),
-                cache_match_version,
+                None,
                 None,
             );
             with_tls_tracker(|tracker| {
@@ -2433,7 +2442,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 peer,
                 None,
                 start_ts.into(),
-                cache_match_version,
+                None,
                 None,
             );
             with_tls_tracker(|tracker| {
@@ -3537,6 +3546,42 @@ mod tests {
         make_db9_unary_request_with_ranges(dag, vec![(start, end)])
     }
 
+    fn make_remote_cache_test_dag_request(
+        engine: &TestKvEngine,
+        cache_version: u64,
+    ) -> coppb::Request {
+        let mut scan = Executor::default();
+        scan.set_tp(ExecType::TypeTableScan);
+        scan.mut_tbl_scan().set_table_id(1);
+        let mut col = tipb::ColumnInfo::new();
+        col.set_column_id(1);
+        scan.mut_tbl_scan().mut_columns().push(col);
+
+        let mut dag = DagRequest::default();
+        dag.mut_executors().push(scan);
+
+        let (start, end) = db9_test_snapshot_range(engine);
+        let mut req = coppb::Request::default();
+        req.set_tp(REQ_TYPE_DAG);
+        req.set_start_ts(u64::MAX);
+        req.set_is_cache_enabled(true);
+        req.set_cache_if_match_version(cache_version);
+        req.mut_context().set_isolation_level(IsolationLevel::Si);
+        req.mut_context().set_region_id(DB9_TEST_REGION_ID);
+        req.mut_context().set_peer(metapb::Peer {
+            id: DB9_TEST_PEER_ID,
+            store_id: DB9_TEST_STORE_ID,
+            ..Default::default()
+        });
+
+        let mut key_range = coppb::KeyRange::default();
+        key_range.set_start(start);
+        key_range.set_end(end);
+        req.mut_ranges().push(key_range);
+        req.set_data(dag.write_to_bytes().unwrap());
+        req
+    }
+
     fn make_db9_row_fetch_request(
         engine: &mut TestKvEngine,
         db_id: u64,
@@ -3590,7 +3635,7 @@ mod tests {
         (dag, index_key)
     }
 
-    fn run_db9_remote_request(
+    fn run_remote_cop_request(
         req: coppb::Request,
         snap: <TestKvEngine as crate::storage::Engine>::Snap,
     ) -> Result<MemoryTraceGuard<coppb::Response>> {
@@ -3610,6 +3655,90 @@ mod tests {
         clear_tls_tracker_token();
         GLOBAL_TRACKERS.remove(tracker_token);
         result
+    }
+
+    fn run_db9_remote_request(
+        req: coppb::Request,
+        snap: <TestKvEngine as crate::storage::Engine>::Snap,
+    ) -> Result<MemoryTraceGuard<coppb::Response>> {
+        run_remote_cop_request(req, snap)
+    }
+
+    #[test]
+    fn test_cache_hit_skips_remote_coprocessor_dispatch() {
+        let mut engine = TestKvEngine::new().unwrap();
+        let snap = block_on(crate::storage::Engine::async_snapshot(
+            &mut engine,
+            Default::default(),
+        ))
+        .unwrap();
+        let data_version = snap.ext().get_data_version().unwrap();
+        let mut copr = build_db9_test_endpoint(engine.clone());
+        copr.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
+            remote_coprocessor_addr: "%%%invalid-dag-remote-uri%%%".to_owned(),
+            remote_coprocessor_min_blocks_size: 0,
+            remote_coprocessor_num_ranges: 1,
+            remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
+            ..KvEngineConfig::default()
+        })));
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_remote_cache_test_dag_request(&engine, data_version),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "cache hit should not reach invalid remote URL: {}",
+            resp.get_other_error()
+        );
+        assert!(resp.get_is_cache_hit());
+        assert_eq!(resp.get_cache_last_version(), data_version);
+        assert!(resp.get_data().is_empty());
+
+        let remote_resp = block_on(copr.parse_and_handle_unary_request(
+            make_remote_cache_test_dag_request(&engine, data_version.saturating_add(1)),
+            None,
+        ));
+        assert!(!remote_resp.get_is_cache_hit());
+        assert!(
+            remote_resp.get_other_error().contains("invalid"),
+            "mismatched cache version should still exercise the remote path, got: {}",
+            remote_resp.get_other_error()
+        );
+    }
+
+    #[test]
+    fn test_stream_cache_hit_skips_remote_coprocessor_dispatch() {
+        let mut engine = TestKvEngine::new().unwrap();
+        let snap = block_on(crate::storage::Engine::async_snapshot(
+            &mut engine,
+            Default::default(),
+        ))
+        .unwrap();
+        let data_version = snap.ext().get_data_version().unwrap();
+        let mut copr = build_db9_test_endpoint(engine.clone());
+        copr.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
+            remote_coprocessor_addr: "%%%invalid-dag-remote-uri%%%".to_owned(),
+            remote_coprocessor_min_blocks_size: 0,
+            remote_coprocessor_num_ranges: 1,
+            remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
+            ..KvEngineConfig::default()
+        })));
+
+        let responses = block_on_stream(copr.parse_and_handle_stream_request(
+            make_remote_cache_test_dag_request(&engine, data_version),
+            None,
+        ))
+        .collect::<Vec<_>>();
+        assert_eq!(responses.len(), 1);
+        assert!(
+            responses[0].get_other_error().is_empty(),
+            "stream cache hit should not reach invalid remote URL: {}",
+            responses[0].get_other_error()
+        );
+        assert!(responses[0].get_is_cache_hit());
+        assert_eq!(responses[0].get_cache_last_version(), data_version);
+        assert!(responses[0].get_data().is_empty());
     }
 
     fn put_db9_committed_row<E: crate::storage::Engine>(

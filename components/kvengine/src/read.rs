@@ -1034,8 +1034,6 @@ impl SnapAccessCore {
         false
     }
 
-    /// NOTE: `ChangeSet.snapshot.data_sequence` is not set, as it's not able to
-    /// get the accurate data sequence of ShardMeta from Shard.
     fn to_change_set(&self, outer_ranges: &[(Bytes, Bytes)], write_cf_only: bool) -> pb::ChangeSet {
         let mut cs = new_change_set(self.get_tag().id_ver.id, self.get_tag().id_ver.ver);
         cs.set_sequence(self.meta_seq);
@@ -1057,6 +1055,8 @@ impl SnapAccessCore {
         snap.set_outer_start(self.get_start_key().to_vec());
         snap.set_outer_end(self.get_end_key().to_vec());
         snap.set_inner_key_off(self.data.inner_key_off as u32);
+        snap.set_base_version(self.base_version);
+        snap.set_data_sequence(self.write_sequence);
         snap.set_properties(properties);
         let mut count = 0;
         let mut overlapped_count = 0;
@@ -4242,6 +4242,47 @@ mod tests {
         ]);
         // each range on each level access one block.
         assert_eq!(blocks_size, 44548);
+    }
+
+    #[test]
+    fn test_marshal_preserves_snapshot_data_version() {
+        let mut properties = kvenginepb::Properties::new();
+        properties.shard_id = 1;
+        let range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
+        let opt = Arc::new(crate::options::Options::default());
+        let master_key = MasterKey::new(&[1u8; 32]);
+        let shard = Shard::new(
+            1,
+            &properties,
+            1,
+            range,
+            0,
+            opt,
+            &master_key,
+            Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+        );
+        shard.set_base_version(13);
+        shard
+            .meta_seq
+            .store(57, std::sync::atomic::Ordering::Release);
+        shard
+            .write_sequence
+            .store(89, std::sync::atomic::Ordering::Release);
+
+        let snap_access = shard.new_snap_access();
+        shard
+            .write_sequence
+            .store(144, std::sync::atomic::Ordering::Release);
+
+        let ranges = [(Bytes::new(), Bytes::from_static(GLOBAL_SHARD_END_KEY))];
+        let (_, snapshot_bytes) = snap_access.marshal(&ranges, true, false);
+        let mut change_set = kvenginepb::ChangeSet::default();
+        change_set.merge_from_bytes(&snapshot_bytes).unwrap();
+        let snapshot = change_set.get_snapshot();
+
+        assert_eq!(change_set.get_sequence(), 57);
+        assert_eq!(snapshot.get_base_version(), 13);
+        assert_eq!(snapshot.get_data_sequence(), 89);
     }
 
     const MAX_I: usize = 100;
