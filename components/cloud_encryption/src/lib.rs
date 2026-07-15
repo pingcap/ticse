@@ -1187,7 +1187,7 @@ pub fn current_data_key_from_encryption_meta_bytes(
 ) -> Result<EncryptionKey> {
     let (entry, incoming, data_key_id) =
         m.register_encryption_meta_if_needed(encryption_meta_bytes, keyspace_id)?;
-    let result = entry.resolve_data_key_from_meta(incoming.as_ref(), data_key_id, true);
+    let result = entry.get_data_key_from_meta(&incoming, data_key_id);
     EncryptionKey::observe_key_result(&result);
     result.map(|key| key.with_key_manager(m))
 }
@@ -1639,12 +1639,7 @@ impl EncryptionKeyManager {
                         ))
                     })?;
                 if let Some(encryption_meta) = encryption_meta {
-                    let cached_meta = entry.encryption_meta();
-                    if Arc::ptr_eq(encryption_meta, &cached_meta) {
-                        entry.get_data_key(data_key_id)
-                    } else {
-                        entry.resolve_data_key_from_meta(encryption_meta, data_key_id, false)
-                    }
+                    entry.get_data_key_from_meta(encryption_meta, data_key_id)
                 } else {
                     entry.get_data_key(data_key_id)
                 }
@@ -1802,7 +1797,7 @@ struct KeyspaceEncryptionEntry {
     // meta is read-often, updated on rotation
     meta: RwLock<Arc<EncryptionMeta>>,
 
-    // data_key_id -> key (fast reads)
+    // data_key_id -> key resolved from the current cached metadata
     data_key_cache: DashMap<u32, EncryptionKey>,
 
     // master key config -> decrypted master key, or a decrypt failure.
@@ -1869,6 +1864,7 @@ impl KeyspaceEncryptionEntry {
                 master_key_changed,
             );
             *g = Arc::new(incoming.clone());
+            self.data_key_cache.clear();
             if master_key_changed {
                 self.clear_master_key_cache();
             }
@@ -1913,14 +1909,43 @@ impl KeyspaceEncryptionEntry {
     /// Retrieves or decrypts the data key from the cached keyspace metadata and
     /// caches it.
     fn get_data_key(&self, data_key_id: u32) -> Result<EncryptionKey> {
-        if let Some(key) = self.data_key_cache.get(&data_key_id) {
-            return Ok(key.value().clone());
-        }
-        let m = self
+        let cached_meta = self
             .meta
             .read()
             .expect("RwLock on encryption meta is poisoned");
-        self.resolve_data_key_from_meta(m.as_ref(), data_key_id, true)
+        if let Some(key) = self.data_key_cache.get(&data_key_id) {
+            return Ok(key.value().clone());
+        }
+        let encryption_meta = cached_meta.clone();
+        drop(cached_meta);
+        self.resolve_data_key_from_meta(
+            encryption_meta.as_ref(),
+            data_key_id,
+            Some(&encryption_meta),
+        )
+    }
+
+    /// Retrieves or decrypts the data key from the given metadata.
+    fn get_data_key_from_meta(
+        &self,
+        encryption_meta: &Arc<EncryptionMeta>,
+        data_key_id: u32,
+    ) -> Result<EncryptionKey> {
+        let cached_meta = self
+            .meta
+            .read()
+            .expect("RwLock on encryption meta is poisoned");
+        if Arc::ptr_eq(encryption_meta, &cached_meta) {
+            if let Some(key) = self.data_key_cache.get(&data_key_id) {
+                return Ok(key.value().clone());
+            }
+        }
+        drop(cached_meta);
+        self.resolve_data_key_from_meta(
+            encryption_meta.as_ref(),
+            data_key_id,
+            Some(encryption_meta),
+        )
     }
 
     /// Resolves the requested data key from the provided metadata.
@@ -1928,7 +1953,7 @@ impl KeyspaceEncryptionEntry {
         &self,
         m: &EncryptionMeta,
         data_key_id: u32,
-        cache_data_key: bool,
+        cache_meta: Option<&Arc<EncryptionMeta>>,
     ) -> Result<EncryptionKey> {
         let start = Instant::now_coarse();
         defer!({
@@ -1953,13 +1978,25 @@ impl KeyspaceEncryptionEntry {
                 key.with_key_id(data_key_id)
             })?
             .with_keyspace_id(self.keyspace_id);
-        if cache_data_key {
-            self.cache_data_key(data_key_id, key.clone());
+        if let Some(cache_meta) = cache_meta {
+            self.cache_data_key_if_current(cache_meta, data_key_id, key.clone());
         }
         Ok(key)
     }
 
-    fn cache_data_key(&self, data_key_id: u32, key: EncryptionKey) {
+    fn cache_data_key_if_current(
+        &self,
+        encryption_meta: &Arc<EncryptionMeta>,
+        data_key_id: u32,
+        key: EncryptionKey,
+    ) {
+        let cached_meta = self
+            .meta
+            .read()
+            .expect("RwLock on encryption meta is poisoned");
+        if !Arc::ptr_eq(encryption_meta, &cached_meta) {
+            return;
+        }
         if let Entry::Vacant(slot) = self.data_key_cache.entry(data_key_id) {
             slot.insert(key);
         }
@@ -2624,14 +2661,27 @@ mod tests {
 
         let (mut target_meta, target_current_key) = build_test_encryption_meta(target_keyspace_id);
         target_meta.mut_current().set_file_id(200);
+        let shared_data_key_id = target_current_key.get_key_id().unwrap();
 
-        let (mut incoming_meta, incoming_current_key) = loop {
-            let (meta, key) = build_test_encryption_meta(source_keyspace_id);
-            if key.get_key_id().unwrap() != target_current_key.get_key_id().unwrap() {
-                break (meta, key);
-            }
-        };
+        let (mut incoming_meta, incoming_current_key) =
+            build_test_encryption_meta(source_keyspace_id);
         incoming_meta.mut_current().set_file_id(100);
+        let incoming_current_key = incoming_current_key
+            .with_key_id(shared_data_key_id)
+            .unwrap();
+        incoming_meta
+            .mut_current()
+            .set_data_key_id(shared_data_key_id);
+        incoming_meta.mut_data_keys().clear();
+        let mut incoming_data_key = kvenginepb::DataKey::new();
+        incoming_data_key.set_ciphertext(incoming_current_key.export());
+        incoming_meta
+            .mut_data_keys()
+            .insert(shared_data_key_id, incoming_data_key);
+        assert_ne!(
+            target_current_key.core.plain_text,
+            incoming_current_key.core.plain_text
+        );
 
         let mgr = Arc::new(EncryptionKeyManager::new_for_test());
         let mut target_pending_key = encryption_state_from_meta_bytes(
@@ -2648,10 +2698,38 @@ mod tests {
             "registering initial metadata should not eagerly resolve its data key"
         );
 
+        let initial_cached_key = current_data_key_from_encryption_meta_bytes(
+            mgr.clone(),
+            &target_meta.write_to_bytes().unwrap(),
+            None,
+        )
+        .expect("failed to resolve initial target key");
+        assert_eq!(
+            initial_cached_key.core.plain_text,
+            target_current_key.core.plain_text
+        );
+        assert_eq!(
+            mgr.keyspace_to_encryption_entry
+                .get(&target_keyspace_id)
+                .unwrap()
+                .data_key_cache
+                .len(),
+            1,
+            "initial current metadata should populate the manager data-key cache"
+        );
+
         let restored_pending_key = encryption_state_from_meta_bytes(
             mgr.clone(),
             &incoming_meta.write_to_bytes().unwrap(),
             Some(target_keyspace_id),
+        );
+        assert!(
+            mgr.keyspace_to_encryption_entry
+                .get(&target_keyspace_id)
+                .unwrap()
+                .data_key_cache
+                .is_empty(),
+            "replacing cached metadata must drop data keys from the old metadata"
         );
 
         let restored_key = restored_pending_key
