@@ -272,7 +272,6 @@ impl FtsDeltaCache {
         &self,
         spec: FtsDeltaBuildSpec,
         schema: Schema,
-        legacy_parser_type: &str,
         tracked_index_layout: &crate::table::fts::TrackedIndexLayout,
         blob_tables: Arc<HashMap<u64, BlobTable>>,
         encryption_key: Option<cloud_encryption::EncryptionKey>,
@@ -289,7 +288,6 @@ impl FtsDeltaCache {
                 &spec.input,
                 key,
                 schema,
-                legacy_parser_type,
                 tracked_index_layout,
                 blob_tables,
                 encryption_key,
@@ -314,7 +312,6 @@ async fn build_delta_index(
     input: &FtsDeltaInput,
     key: CacheKey,
     schema: Schema,
-    legacy_parser_type: &str,
     tracked_index_layout: &crate::table::fts::TrackedIndexLayout,
     blob_tables: Arc<HashMap<u64, BlobTable>>,
     encryption_key: Option<cloud_encryption::EncryptionKey>,
@@ -332,11 +329,25 @@ async fn build_delta_index(
     let is_int_handle = !schema.is_common_handle();
     builder.start_lp(key.table_id, key.index_id, is_int_handle, &lp_key)?;
 
-    let col_ids = &tracked_index_layout.col_ids;
-    if col_ids.len() != tracked_index_layout.index_layout.fields().len() {
+    let index_def = schema
+        .fulltext_indexes
+        .iter()
+        .find(|index_def| index_def.get_index_id() == key.index_id)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing fulltext index definition for table_id {}, index_id {}",
+                key.table_id,
+                key.index_id
+            )
+        })?;
+    let tracked_index_fields = crate::table::fts::tracked_index_fields_from_layout_or_index_def(
+        tracked_index_layout,
+        index_def,
+    )?;
+    if tracked_index_fields.len() != tracked_index_layout.index_layout.fields().len() {
         bail!(
-            "delta index source column count {} does not match tracked layout field count {}",
-            col_ids.len(),
+            "delta tracked field count {} does not match layout field count {}",
+            tracked_index_fields.len(),
             tracked_index_layout.index_layout.fields().len()
         );
     }
@@ -344,13 +355,19 @@ async fn build_delta_index(
         .columns
         .iter()
         .enumerate()
-        .map(|(pos, col)| (col.get_column_id(), pos))
+        .map(|(idx, col)| (col.get_column_id(), idx))
         .collect::<HashMap<_, _>>();
-    let resolved_col_positions = col_ids
+    let resolved_col_positions = tracked_index_fields
         .iter()
-        .map(|col_id| {
-            col_id_to_pos.get(col_id).copied().ok_or_else(|| {
-                anyhow::anyhow!("delta index schema missing FTS field column {}", col_id)
+        .map(|field| {
+            let col_id = field.get_col_id();
+            col_id_to_pos.get(&col_id).copied().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "delta index schema is missing tracked column {} for table_id {}, index_id {}",
+                    col_id,
+                    key.table_id,
+                    key.index_id
+                )
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -359,9 +376,8 @@ async fn build_delta_index(
         .iter()
         .map(|col| build_stringify_fn(col).unwrap_or_else(|_| empty_stringify_fn()))
         .collect::<Vec<_>>();
-    let tokenizer_name = tracked_index_layout.writer_tokenizer(legacy_parser_type)?;
-    let mut index_writer = TantivyIndexWriter::new_in_memory_with_layout(
-        tokenizer_name,
+    let mut index_writer = TantivyIndexWriter::new_in_memory_with_index_fields(
+        &tracked_index_fields,
         &tracked_index_layout.index_layout,
     )?;
 
@@ -413,21 +429,19 @@ async fn build_delta_index(
         }
         any_rows = true;
 
+        // Tantivy docs align with doc_id in the packed LP.
         let mut text_fields =
             Vec::with_capacity(tracked_index_layout.index_layout.text_fields().count());
         let mut pretokenized_terms =
             Vec::with_capacity(tracked_index_layout.index_layout.bytes_fields().count());
         for row in 0..rows {
-            // Tantivy docs align with doc_id in the packed LP.
             text_fields.clear();
             pretokenized_terms.clear();
-            for (field_i, field_layout) in tracked_index_layout
-                .index_layout
-                .fields()
+            for (field_idx, (&col_pos, field_layout)) in resolved_col_positions
                 .iter()
+                .zip(tracked_index_layout.index_layout.fields().iter())
                 .enumerate()
             {
-                let col_pos = resolved_col_positions[field_i];
                 let Some(raw) = block.columns[col_pos].get_value(row) else {
                     continue;
                 };
@@ -438,14 +452,14 @@ async fn build_delta_index(
                     };
                     text_fields.push((field_layout.field(), text));
                 } else {
-                    let option = tracked_index_layout.field_option(field_i)?;
+                    let option = tracked_index_layout.field_option(field_idx)?;
                     let field = field_layout.field();
                     for_each_pretokenized_value_term(option, raw, |term| {
                         pretokenized_terms.push((field, term));
                     });
                 }
             }
-            if text_fields.is_empty() {
+            if text_fields.is_empty() && pretokenized_terms.is_empty() {
                 index_writer.add_null()?;
             } else {
                 index_writer.add_document_with_terms(

@@ -948,10 +948,9 @@ Steps:
 Key rationale:
 - Schema files are incremental but must remain self-contained.
 - Removing obsolete tables prevents stale metadata use.
-- TiDB must produce full-text `index_fields` in non-decreasing `column_id`
-  order. Equal column IDs are allowed for multiple analyzers and retain their
-  relative order. CSE validates but does not reorder the fields because each
-  array position is the Tantivy field ID.
+- CSE preserves TiDB's full-text `index_fields` order because each array
+  position is the Tantivy field ID. The `column_id` values do not need to be
+  sorted, and multiple fields may reference the same column.
 
 ### Upload and broadcast
 
