@@ -937,8 +937,8 @@ def graph_panel(
     tooltip=Tooltip(shared=True, valueType="individual"),
     lines=True,
     line_width=1,
-    fill=1,
-    fill_gradient=1,
+    fill=0,
+    fill_gradient=0,
     stack=False,
     thresholds: list[GraphThreshold] = [],
     series_overrides: list[SeriesOverride] = [],
@@ -954,6 +954,8 @@ def graph_panel(
         # fillGradient is not set correctly in grafanalib(0.7.0), so we need to
         # set it manually.
         # TODO: remove it when grafanalib fix this.
+        extraJson["fillGradient"] = 1
+    elif fill != 0:
         extraJson["fillGradient"] = 1
     for target in targets:
         # Make sure target is in time_series format.
