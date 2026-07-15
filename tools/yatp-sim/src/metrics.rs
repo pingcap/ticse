@@ -25,12 +25,12 @@ const WAIT_BUCKET_FACTOR: f64 = 4.0;
 const WAIT_BUCKET_COUNT: usize = 12;
 // Whole-task latency needs finer buckets around the expected millisecond range
 // than internal queue-wait metrics. In particular, keep 5 ms steps from 10 ms
-// through 50 ms so a small tail does not jump directly from 10.24 ms to
-// 40.96 ms, while retaining coarse coverage for unusually long tasks.
+// through 50 ms and 25 ms steps from 250 ms through 500 ms, while retaining
+// coarse coverage for unusually long tasks.
 const TASK_LATENCY_BUCKETS_SECONDS: &[f64] = &[
     0.000_01, 0.000_04, 0.000_16, 0.000_64, 0.002_56, 0.005, 0.010, 0.015, 0.020, 0.025, 0.030,
-    0.035, 0.040, 0.045, 0.050, 0.075, 0.100, 0.160, 0.250, 0.500, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
-    120.0, 300.0, 600.0,
+    0.035, 0.040, 0.045, 0.050, 0.075, 0.100, 0.160, 0.250, 0.275, 0.300, 0.325, 0.350, 0.375,
+    0.400, 0.425, 0.450, 0.475, 0.500, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0,
 ];
 
 /// Simulator-owned Prometheus collectors used by the production
@@ -1506,6 +1506,21 @@ slice-cpu-us = 5
         let p99 = report.p99.unwrap();
         assert_eq!(p99, 0.015);
         assert_eq!(report.buckets.last().unwrap().upper_bound, 600.0);
+    }
+
+    #[test]
+    fn test_task_latency_tail_uses_fine_grained_buckets() {
+        let state = TaskMetricState::new(42).unwrap();
+        for _ in 0..94 {
+            state.latency.observe(0.005);
+        }
+        for _ in 0..6 {
+            state.latency.observe(0.263);
+        }
+
+        let report = state.snapshot().latency.report();
+        assert_eq!(report.p95, Some(0.275));
+        assert_eq!(report.p99, Some(0.275));
     }
 
     #[test]

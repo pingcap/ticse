@@ -8,7 +8,7 @@ use tikv_util::config::ReadableDuration;
 
 use crate::{
     config::{CpuAdmissionMode, SimulatorConfig},
-    metrics::{MetricsWindow, ReportData},
+    metrics::{MetricsWindow, ReportData, TaskDescriptor},
 };
 
 const PAIRED_INDEX_PATH: &str = "target/yatp-sim/matrix/paired-index.json";
@@ -42,6 +42,7 @@ struct ModeSummary {
     cancelled: u64,
     victim: WorkloadSummary,
     offender: WorkloadSummary,
+    offender_burst_victim: Option<WorkloadSummary>,
     qps_per_cpu_core: Option<f64>,
     cpu_cap_ratio: Option<f64>,
     token_retry_count: u64,
@@ -299,6 +300,8 @@ impl ModeSummary {
             cancelled: measurement.tasks.iter().map(|task| task.cancelled).sum(),
             victim: summarize_group(measurement, "victim"),
             offender: summarize_group(measurement, "noisy"),
+            offender_burst_victim: offender_burst_phase(report)
+                .map(|phase| summarize_group(phase, "victim")),
             qps_per_cpu_core: ratio(combined_qps, task_cpu_cores),
             cpu_cap_ratio: ratio(
                 task_cpu_cores,
@@ -346,6 +349,29 @@ impl ModeSummary {
     }
 }
 
+fn offender_burst_phase(report: &ReportData) -> Option<&MetricsWindow> {
+    report
+        .summary
+        .workload_phases
+        .iter()
+        .find(|phase| is_offender_burst_phase(&report.task_runtimes, &phase.active_runtime_ids))
+        .map(|phase| &phase.metrics)
+}
+
+fn is_offender_burst_phase(task_runtimes: &[TaskDescriptor], active_runtime_ids: &[usize]) -> bool {
+    let mut found_burst = false;
+    for task in task_runtimes
+        .iter()
+        .filter(|task| task.group_name == "noisy" && task.task_name == "burst")
+    {
+        found_burst = true;
+        if !active_runtime_ids.contains(&task.runtime_id) {
+            return false;
+        }
+    }
+    found_burst
+}
+
 fn summarize_group(measurement: &MetricsWindow, group_name: &str) -> WorkloadSummary {
     let tasks = measurement
         .tasks
@@ -389,7 +415,9 @@ fn render_paired_html(report: &PairedReport) -> Result<String> {
          <th>Scenario</th><th>Fair QPS</th><th>Legacy QPS</th><th>Fair QPS / 100ms</th>\
          <th>Legacy QPS / 100ms</th><th>Fair CPU</th><th>Legacy CPU</th>\
          <th>Fair victim P99</th><th>Legacy victim P99</th><th>Fair offender P99</th>\
-         <th>Legacy offender P99</th><th>Fair QPS/core</th><th>Legacy QPS/core</th>\
+         <th>Legacy offender P99</th><th>Fair burst victim P95</th>\
+         <th>Legacy burst victim P95</th><th>Fair burst victim P99</th>\
+         <th>Legacy burst victim P99</th><th>Fair QPS/core</th><th>Legacy QPS/core</th>\
          <th>Fair token retries</th><th>Legacy token retries</th><th>Fair token wait</th>\
          <th>Legacy token wait</th><th>Fair queue wait P99</th>\
          </tr></thead><tbody>",
@@ -399,7 +427,8 @@ fn render_paired_html(report: &PairedReport) -> Result<String> {
             html,
             "<tr><td>{}</td><td>{:.2}</td><td>{:.2}</td><td>{}</td><td>{}</td>\
              <td>{:.3}</td><td>{:.3}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
-             <td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+             <td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
+             <td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             scenario.scenario_id,
             scenario.fairness_enabled.combined_qps,
             scenario.fairness_disabled.combined_qps,
@@ -411,6 +440,34 @@ fn render_paired_html(report: &PairedReport) -> Result<String> {
             display_optional(scenario.fairness_disabled.victim.p99_seconds),
             display_optional(scenario.fairness_enabled.offender.p99_seconds),
             display_optional(scenario.fairness_disabled.offender.p99_seconds),
+            display_optional(
+                scenario
+                    .fairness_enabled
+                    .offender_burst_victim
+                    .as_ref()
+                    .and_then(|summary| summary.p95_seconds),
+            ),
+            display_optional(
+                scenario
+                    .fairness_disabled
+                    .offender_burst_victim
+                    .as_ref()
+                    .and_then(|summary| summary.p95_seconds),
+            ),
+            display_optional(
+                scenario
+                    .fairness_enabled
+                    .offender_burst_victim
+                    .as_ref()
+                    .and_then(|summary| summary.p99_seconds),
+            ),
+            display_optional(
+                scenario
+                    .fairness_disabled
+                    .offender_burst_victim
+                    .as_ref()
+                    .and_then(|summary| summary.p99_seconds),
+            ),
             display_optional(scenario.fairness_enabled.qps_per_cpu_core),
             display_optional(scenario.fairness_disabled.qps_per_cpu_core),
             scenario.fairness_enabled.token_retry_count,
@@ -502,5 +559,27 @@ mod tests {
                 "paired scenario parameters drifted"
             );
         }
+    }
+
+    #[test]
+    fn identifies_phase_with_all_offender_burst_runtimes() {
+        let task = |runtime_id, group_name: &str, task_name: &str| TaskDescriptor {
+            runtime_id,
+            keyspace_id: runtime_id as u32,
+            keyspace_name: format!("keyspace-{runtime_id}"),
+            group_name: group_name.to_owned(),
+            group_instance: 1,
+            task_name: task_name.to_owned(),
+        };
+        let tasks = vec![
+            task(0, "noisy", "normal"),
+            task(1, "noisy", "burst"),
+            task(2, "noisy", "burst"),
+            task(3, "victim", "normal"),
+        ];
+
+        assert!(!is_offender_burst_phase(&tasks, &[0, 1, 3]));
+        assert!(is_offender_burst_phase(&tasks, &[0, 1, 2, 3]));
+        assert!(!is_offender_burst_phase(&tasks[..1], &[0]));
     }
 }

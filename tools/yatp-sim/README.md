@@ -48,8 +48,11 @@ and fails if any other parameter differs. Individual reports plus
 `paired-index.json` and a side-by-side `paired-report.html` are written under
 `target/yatp-sim/matrix/`. The paired summary includes victim and offender QPS,
 P95/P99, combined QPS, task CPU, QPS/core, CPU-cap ratio, lifecycle counts,
-token retry/wait totals, request timeouts, and fair-queue wait. Each mode is
-also compared with its own 100 ms refill baseline.
+token retry/wait totals, request timeouts, and fair-queue wait. It also reports
+victim P95/P99 from the workload phase in which the configured `noisy/burst`
+runtimes are active, so quiet portions of the full measurement do not hide
+burst-time tail latency. Each mode is also compared with its own 100 ms refill
+baseline.
 
 The two example workloads are identical except for the fairness switch and
 their output file names:
@@ -459,8 +462,10 @@ Histogram percentiles are bucket upper-bound approximations, not exact sample
 percentiles. JSON distributions include the raw cumulative buckets and an
 `overflow_count` so another tool can reinterpret them. If a percentile rank
 falls above the largest finite bucket, that percentile is `null`/`N/A` instead
-of being understated. A task that spans a window boundary is counted in the
-window where its completion is observed; therefore a window can have more
+of being understated. Whole-task latency uses 25 ms buckets between 250 ms and
+500 ms to retain useful resolution for legacy-queue tail latency. A task that
+spans a window boundary is counted in the window where its completion is
+observed; therefore a window can have more
 completions than submissions because of tasks carried in from the previous
 window. Snapshots are not a stop-the-world operation: workers continue updating
 `KeyspaceMetrics` while the controller reads keyspaces one by one. The final
