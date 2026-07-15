@@ -13011,6 +13011,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "yatp-sim"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap 3.2.22",
+ "cpu-time",
+ "kvproto",
+ "prometheus",
+ "rand 0.8.5",
+ "resource_control",
+ "serde",
+ "serde_json",
+ "tikv",
+ "tikv_util",
+ "toml",
+ "workspace-hack",
+ "yatp",
+]
+
+[[package]]
 name = "yoke"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
