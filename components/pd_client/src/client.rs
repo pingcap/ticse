@@ -93,6 +93,23 @@ fn should_use_default_keyspace_encryption(err: &Error) -> bool {
     err.is_keyspace_not_found()
 }
 
+fn load_keyspace_for_encryption<LoadReady, LoadPersisted>(
+    keyspace_id: u32,
+    load_ready: LoadReady,
+    load_persisted: LoadPersisted,
+) -> Result<kvproto::keyspacepb::KeyspaceMeta>
+where
+    LoadReady: FnOnce(u32) -> Result<kvproto::keyspacepb::KeyspaceMeta>,
+    LoadPersisted: FnOnce(u32) -> Result<kvproto::keyspacepb::KeyspaceMeta>,
+{
+    match load_ready(keyspace_id) {
+        // LoadKeyspaceByID hides persisted keyspaces until their initial region
+        // split, but TiKV needs the encryption config to perform that split.
+        Err(e) if e.is_keyspace_not_found() => load_persisted(keyspace_id),
+        result => result,
+    }
+}
+
 fn keyspace_not_found(keyspace_id: u32) -> Error {
     Error::KeyspaceNotFound(keyspace_id)
 }
@@ -1663,7 +1680,11 @@ impl PdClient for RpcClient {
         let _timer = PD_REQUEST_HISTOGRAM_VEC
             .with_label_values(&["get_keyspace_encryption"])
             .start_coarse_timer();
-        let keyspace_meta = match self.load_keyspace_by_id(keyspace_id) {
+        let keyspace_meta = match load_keyspace_for_encryption(
+            keyspace_id,
+            |id| self.load_keyspace_by_id(id),
+            |id| self.load_keyspace_by_id_from_all_keyspaces(id),
+        ) {
             Ok(meta) => meta,
             Err(e) if should_use_default_keyspace_encryption(&e) => {
                 debug!(
@@ -1935,6 +1956,26 @@ mod tests {
         let err = Error::KeyspaceNotFound(7);
         assert!(!should_fallback_to_get_all_keyspaces(&err));
         assert!(should_use_default_keyspace_encryption(&err));
+    }
+
+    #[test]
+    fn test_keyspace_encryption_loads_persisted_meta_when_ready_meta_is_missing() {
+        let keyspace_id = 7;
+        let mut persisted_meta = kvproto::keyspacepb::KeyspaceMeta::default();
+        persisted_meta.set_id(keyspace_id);
+        persisted_meta
+            .mut_config()
+            .insert("encryption".to_owned(), "configured".to_owned());
+
+        let meta = load_keyspace_for_encryption(
+            keyspace_id,
+            |_| Err(Error::KeyspaceNotFound(keyspace_id)),
+            |_| Ok(persisted_meta),
+        )
+        .unwrap();
+
+        assert_eq!(meta.get_id(), keyspace_id);
+        assert_eq!(meta.get_config().get("encryption").unwrap(), "configured");
     }
 
     #[test]
