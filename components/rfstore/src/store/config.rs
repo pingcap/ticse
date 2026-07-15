@@ -34,18 +34,21 @@ const MAX_BATCH_SIZE_PER_TICK: usize = 256 * 4096;
 /// For an average Raft message size of 1KB, 262,144 messages will use 256MB of
 /// memory.
 const NOTIFY_CAPACITY_DEF: usize = 262144;
+// For example, a 16-core TiDB X machine reserves one core for sidecars,
+// leaving a 15-core quota for TiKV.
+const RESERVED_CPU_CORES: f64 = 1.0;
 
 fn default_aux_worker_count(cpu_quota: f64) -> usize {
-    (cpu_quota / 8.0).ceil() as usize
+    ((cpu_quota + RESERVED_CPU_CORES) / 8.0).floor() as usize
 }
 
 fn default_schema_worker_count(cpu_quota: f64) -> usize {
-    ((cpu_quota / 16.0).ceil() as usize).max(1)
+    (((cpu_quota + RESERVED_CPU_CORES) / 16.0).floor() as usize).max(1)
 }
 
 fn default_apply_batch_system(cpu_quota: f64) -> BatchSystemConfig {
     BatchSystemConfig {
-        pool_size: max_apply_pool_size(cpu_quota),
+        pool_size: (((cpu_quota + RESERVED_CPU_CORES) / 2.0).floor() as usize).max(2),
         ..Default::default()
     }
 }
@@ -70,14 +73,22 @@ struct BatchSystemConfigOverrides {
 
 impl BatchSystemConfigOverrides {
     fn apply_to(self, mut config: BatchSystemConfig) -> BatchSystemConfig {
-        if let Some(max_batch_size) = self.max_batch_size {
-            config.max_batch_size = Some(max_batch_size);
+        // Keep this pattern exhaustive so adding a batch-system field requires
+        // handling its override here as well.
+        let BatchSystemConfig {
+            max_batch_size,
+            pool_size,
+            reschedule_duration,
+        } = &mut config;
+
+        if let Some(value) = self.max_batch_size {
+            *max_batch_size = Some(value);
         }
-        if let Some(pool_size) = self.pool_size {
-            config.pool_size = pool_size;
+        if let Some(value) = self.pool_size {
+            *pool_size = value;
         }
-        if let Some(reschedule_duration) = self.reschedule_duration {
-            config.reschedule_duration = reschedule_duration;
+        if let Some(value) = self.reschedule_duration {
+            *reschedule_duration = value;
         }
         config
     }
@@ -1254,9 +1265,9 @@ mod tests {
 
     #[test]
     fn test_reserved_cpu_does_not_lower_worker_defaults() {
-        assert_eq!(max_apply_pool_size(7.0), 4);
-        assert_eq!(max_apply_pool_size(15.0), 8);
-        assert_eq!(max_apply_pool_size(31.0), 16);
+        assert_eq!(default_apply_batch_system(7.0).pool_size, 4);
+        assert_eq!(default_apply_batch_system(15.0).pool_size, 8);
+        assert_eq!(default_apply_batch_system(31.0).pool_size, 16);
 
         assert_eq!(default_aux_worker_count(7.0), 1);
         assert_eq!(default_aux_worker_count(15.0), 2);
@@ -1265,6 +1276,13 @@ mod tests {
         assert_eq!(default_schema_worker_count(7.0), 1);
         assert_eq!(default_schema_worker_count(15.0), 1);
         assert_eq!(default_schema_worker_count(31.0), 2);
+    }
+
+    #[test]
+    fn test_fractional_cpu_does_not_advance_worker_tiers() {
+        assert_eq!(default_apply_batch_system(8.1).pool_size, 4);
+        assert_eq!(default_aux_worker_count(8.1), 1);
+        assert_eq!(default_schema_worker_count(16.1), 1);
     }
 
     #[test]

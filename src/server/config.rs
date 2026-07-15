@@ -1,12 +1,7 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{
-    cmp,
-    ops::{Div, Mul},
-    sync::Arc,
-    time::Duration,
-};
+use std::{cmp, ops::Mul, sync::Arc, time::Duration};
 
 use collections::HashMap;
 use grpcio::{CompressionAlgorithms, ResourceQuota};
@@ -31,10 +26,13 @@ const DEFAULT_STATUS_ADDR: &str = "127.0.0.1:20180";
 fn calculate_cpu_quota_base_num(cpu_quota: f64) -> usize {
     // Use 8c as the default quota unit for the limit calculations
     const DEFAULT_CPU_QUOTA_UNIT: f64 = 8.0;
+    // For example, a 16-core TiDB X machine reserves one core for sidecars,
+    // leaving a 15-core quota for TiKV.
+    const RESERVED_CPU_CORES: f64 = 1.0;
 
-    // Deployments commonly reserve part of a machine core for sidecars. Round up so
-    // that reservation does not move TiKV into the previous machine-size tier.
-    cpu_quota.div(DEFAULT_CPU_QUOTA_UNIT).ceil() as usize
+    // TiDB X reserves one machine core for sidecars. Add it back before applying
+    // the original floor-based tier calculation.
+    ((cpu_quota + RESERVED_CPU_CORES) / DEFAULT_CPU_QUOTA_UNIT).floor() as usize
 }
 
 fn calculate_grpc_concurrency() -> usize {
@@ -681,6 +679,7 @@ mod tests {
         assert_eq!(calculate_cpu_quota_base_num(7.0), 1);
         assert_eq!(calculate_cpu_quota_base_num(15.0), 2);
         assert_eq!(calculate_cpu_quota_base_num(31.0), 4);
+        assert_eq!(calculate_cpu_quota_base_num(8.1), 1);
     }
 
     #[test]

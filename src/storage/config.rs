@@ -55,10 +55,13 @@ const DEFAULT_MAX_TXN_FILE_LOCKS_PER_REGION: usize = 32;
 const DEFAULT_ACTION_ON_INVALID_MAX_TS_UPDATE: &str = "panic";
 
 fn default_scheduler_worker_pool_size(cpu_quota: f64) -> usize {
-    // Preserve the nominal machine-size tier when a deployment reserves part of a
-    // core for sidecars.
-    let cpu_count = cpu_quota.ceil() as usize;
-    cpu_count.div_ceil(2).clamp(1, 8)
+    // For example, a 16-core TiDB X machine reserves one core for sidecars,
+    // leaving a 15-core quota for TiKV.
+    const RESERVED_CPU_CORES: f64 = 1.0;
+
+    // TiDB X reserves one machine core for sidecars. Add it back before applying
+    // the original floor-based worker calculation.
+    (((cpu_quota + RESERVED_CPU_CORES) / 2.0).floor() as usize).clamp(1, 8)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
@@ -648,6 +651,7 @@ mod tests {
         assert_eq!(default_scheduler_worker_pool_size(7.0), 4);
         assert_eq!(default_scheduler_worker_pool_size(15.0), 8);
         assert_eq!(default_scheduler_worker_pool_size(31.0), 8);
+        assert_eq!(default_scheduler_worker_pool_size(8.1), 4);
     }
 
     #[test]
