@@ -19,7 +19,7 @@ use crate::table::{
     },
     fts::{
         packed_file::{PackedFileBuildSummary, PackedFileBuilder, PackedFileBuilderOptions},
-        tracked_index_col_ids_from_meta_or_index_def,
+        tracked_index_fields_from_layout_or_index_def,
     },
     schema_file::{Schema, SchemaFile},
 };
@@ -148,14 +148,9 @@ pub async fn columnar_to_fts_l0(opts: ColumnarToFtsL0Opts<'_>) -> Result<Vec<Fts
                             table_id, idx.index_id
                         )
                     })?;
-                let meta = crate::table::fts::new_tracked_index_meta(
-                    table_id,
-                    idx.index_id,
-                    tracked_layout.col_ids.clone(),
-                    tracked_layout.field_layout,
-                );
-                let physical_col_ids = tracked_index_col_ids_from_meta_or_index_def(&meta, idx);
-                needed_col_ids.extend(physical_col_ids);
+                let tracked_index_fields =
+                    tracked_index_fields_from_layout_or_index_def(tracked_layout, idx)?;
+                needed_col_ids.extend(tracked_index_fields.iter().map(|field| field.get_col_id()));
             }
             full_schema
                 .retain_columns(|col| needed_col_ids.contains(&col.get_column_id()))
@@ -181,17 +176,13 @@ pub async fn columnar_to_fts_l0(opts: ColumnarToFtsL0Opts<'_>) -> Result<Vec<Fts
                         table_id, idx.index_id
                     )
                 })?;
-            let meta = crate::table::fts::new_tracked_index_meta(
-                table_id,
-                idx.index_id,
-                tracked_layout.col_ids.clone(),
-                tracked_layout.field_layout,
-            );
-            let physical_col_ids = tracked_index_col_ids_from_meta_or_index_def(&meta, idx);
-            let mut resolved_col_positions = Vec::with_capacity(physical_col_ids.len().max(1));
+            let tracked_index_fields =
+                tracked_index_fields_from_layout_or_index_def(&tracked_layout, idx)?;
+            let mut resolved_col_positions = Vec::with_capacity(tracked_index_fields.len().max(1));
             let mut all_columns_resolved = true;
-            for col_id in &physical_col_ids {
-                let Some(col_pos) = col_id_to_pos.get(col_id).cloned() else {
+            for tracked_index_field in &tracked_index_fields {
+                let col_id = tracked_index_field.get_col_id();
+                let Some(col_pos) = col_id_to_pos.get(&col_id).cloned() else {
                     all_columns_resolved = false;
                     break;
                 };
@@ -343,8 +334,12 @@ async fn build_fts_dirs_for_table(
     let mut indexers = ordered_indexes
         .iter()
         .map(|index_def| {
-            TantivyIndexWriter::new_in_memory_with_layout(
-                &index_def.inner.parser_type,
+            let tracked_index_fields = tracked_index_fields_from_layout_or_index_def(
+                &index_def.tracked_layout,
+                &index_def.inner,
+            )?;
+            TantivyIndexWriter::new_in_memory_with_index_fields(
+                &tracked_index_fields,
                 &index_def.tracked_layout.index_layout,
             )
         })

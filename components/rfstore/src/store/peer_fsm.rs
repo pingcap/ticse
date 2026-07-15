@@ -3988,9 +3988,15 @@ fn should_refresh_file_gc_hint(
 #[cfg(test)]
 mod tests {
     use kvengine::table::fts::new_tracked_index_meta;
-    use kvenginepb::fts::FtsFieldLayout;
+    use kvenginepb::fts::{FtsFieldLayout, FullTextIndexFieldDef};
 
     use super::*;
+
+    fn tracked_field(col_id: i64) -> FullTextIndexFieldDef {
+        let mut field = FullTextIndexFieldDef::new();
+        field.set_col_id(col_id);
+        field
+    }
 
     // Across the whole window each shard refreshes exactly once, on the tick
     // selected by `shard_id % WINDOW`. That selection is the stagger: which
@@ -4058,7 +4064,12 @@ mod tests {
         shard_meta.fts_indexes.insert((7, 9));
         shard_meta.fts_index_metas.entry(7).or_default().insert(
             9,
-            new_tracked_index_meta(7, 9, vec![101], FtsFieldLayout::FtsFieldLayoutColIdString),
+            new_tracked_index_meta(
+                7,
+                9,
+                vec![tracked_field(101)],
+                FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+            ),
         );
 
         let tracked_indexes = tracked_fts_indexes_from_shard_meta(&shard_meta);
@@ -4066,10 +4077,10 @@ mod tests {
             .get(&7)
             .and_then(|indexes| indexes.get(&9))
             .unwrap();
-        assert_eq!(tracked_meta.get_col_ids(), &[101]);
+        assert_eq!(tracked_meta.get_index_fields()[0].get_col_id(), 101);
         assert_eq!(
             tracked_meta.get_field_layout(),
-            FtsFieldLayout::FtsFieldLayoutColIdString
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
         );
     }
 
@@ -4083,7 +4094,7 @@ mod tests {
             .get(&7)
             .and_then(|indexes| indexes.get(&9))
             .unwrap();
-        assert!(tracked_meta.get_col_ids().is_empty());
+        assert!(tracked_meta.get_index_fields().is_empty());
         assert_eq!(
             tracked_meta.get_field_layout(),
             FtsFieldLayout::FtsFieldLayoutLegacyBody
