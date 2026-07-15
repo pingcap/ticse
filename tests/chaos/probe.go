@@ -76,7 +76,6 @@ func (p *WriteProbe) run(ctx context.Context) {
 		latency := time.Since(start)
 
 		p.mu.Lock()
-		defer p.mu.Unlock()
 
 		if latency > p.maxLatency {
 			p.maxLatency = latency
@@ -84,6 +83,7 @@ func (p *WriteProbe) run(ctx context.Context) {
 
 		if err != nil {
 			if ctx.Err() != nil {
+				p.mu.Unlock()
 				return
 			}
 			p.totalFailures++
@@ -98,6 +98,7 @@ func (p *WriteProbe) run(ctx context.Context) {
 				failStreak = false
 			}
 		}
+		p.mu.Unlock()
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"math/rand"
 	"os"
 	"os/signal"
 	"strings"
@@ -213,7 +214,10 @@ func runWorkloads(cluster *Cluster, workloadFlag, nemesisFlag, killTargetFlag st
 		cancel()
 	}()
 
-		// Start nemesis ticker (one injection every ~10s).
+	// Start nemesis loop with random 30-60s interval between injections.
+	// The randomization prevents alignment with periodic cluster behavior
+	// and ensures the cluster has enough time to fully recover between
+	// injections (store restart takes ~10-30s + raft catch-up time).
 	nemCtx, nemCancel := context.WithCancel(ctx)
 	cluster.Ctx = nemCtx // propagate cancellation to cluster operations
 	var nemWg sync.WaitGroup
@@ -221,15 +225,14 @@ func runWorkloads(cluster *Cluster, workloadFlag, nemesisFlag, killTargetFlag st
 		nemWg.Add(1)
 		go func() {
 			defer nemWg.Done()
-			ticker := time.NewTicker(10 * time.Second)
-			defer ticker.Stop()
 			for {
+				interval := time.Duration(30+rand.Intn(31)) * time.Second
 				select {
 				case <-nemCtx.Done():
 					return
-				case <-ticker.C:
+				case <-time.After(interval):
 					for _, nem := range nemeses {
-						fmt.Printf("[nemesis] Injecting %s ...\n", nem.Name())
+						fmt.Printf("[nemesis] Injecting %s (interval=%ds) ...\n", nem.Name(), int(interval.Seconds()))
 						if err := nem.Inject(cluster, reporter); err != nil {
 							reporter.RecordCheck("nemesis_"+nem.Name(), false,
 								"Injection failed: "+err.Error())
@@ -260,7 +263,7 @@ func runWorkloads(cluster *Cluster, workloadFlag, nemesisFlag, killTargetFlag st
 		}(wl)
 	}
 
-		// Wait for workloads or context expiry, whichever comes first.
+	// Wait for workloads or context expiry, whichever comes first.
 	if len(workloads) > 0 {
 		waitDone := make(chan struct{})
 		go func() {

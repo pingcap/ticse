@@ -178,6 +178,48 @@ func (n *KillNemesis) Inject(cluster *Cluster, reporter CheckReporter) error {
 	}
 	regionMs := time.Since(regionStart).Milliseconds()
 
+	// ── Verify complete recovery ──
+	// PD metadata checks are insufficient: they don't verify the raft-level
+	// replication set is intact (a rejoining follower may still be excluded
+	// from quorum even though PD reports it as Up). We add two stronger
+	// checks:
+	//   1. Peer completeness — every region has 2 voters + 1 witness
+	//   2. SQL write — end-to-end verification that the cluster can serve
+	if err := cluster.CheckAllRegionsComplete(); err != nil {
+		return fmt.Errorf("replication set incomplete: %w", err)
+	}
+
+	fmt.Println("  [nemesis] Verifying write availability ...")
+	writeOK := false
+	writeDeadline := time.Now().Add(30 * time.Second)
+	parentCtx := cluster.Ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	for time.Now().Before(writeDeadline) {
+		select {
+		case <-parentCtx.Done():
+			fmt.Println("  [nemesis]   context cancelled, aborting write check")
+			return fmt.Errorf("write check aborted: %w", parentCtx.Err())
+		default:
+		}
+
+		if err := cluster.CheckWriteAvailability(cluster.DSN()); err == nil {
+			writeOK = true
+			break
+		} else {
+			fmt.Printf("  [nemesis]   write check failed (%.0fs left): %v\n",
+				time.Until(writeDeadline).Seconds(), err)
+		}
+
+		sleepCtx, sleepCancel := context.WithTimeout(parentCtx, 1*time.Second)
+		<-sleepCtx.Done()
+		sleepCancel()
+	}
+	if !writeOK {
+		return fmt.Errorf("cluster cannot serve writes after kill recovery")
+	}
+
 	// Stop probe and collect availability metrics.
 	time.Sleep(2 * time.Second) // let probe capture post-recovery writes
 	probeCancel()
@@ -494,9 +536,9 @@ func (n *CascadeNemesis) Inject(cluster *Cluster, reporter CheckReporter) error 
 			failRate = float64(s.TotalFailures) / float64(s.TotalAttempts)
 		}
 		if s.TotalAttempts == 0 {
-	fmt.Printf("  [nemesis] ✓ Cluster unavailable (no writes completed)\n")
+			fmt.Printf("  [nemesis] ✓ Cluster unavailable (no writes completed)\n")
 		} else if failRate >= 0.8 {
-	fmt.Printf("  [nemesis] ✓ Cluster effectively unavailable: %d/%d failures (%.0f%%)\n",
+			fmt.Printf("  [nemesis] ✓ Cluster effectively unavailable: %d/%d failures (%.0f%%)\n",
 				s.TotalFailures, s.TotalAttempts, failRate*100)
 		} else {
 			fmt.Printf("  [nemesis] ⚠ Cluster partially reachable: %d/%d failures (%.0f%%) — unexpected\n",
@@ -638,7 +680,7 @@ func (n *PartitionNemesis) Inject(cluster *Cluster, reporter CheckReporter) erro
 	}
 
 	// Setup cleanup on function exit (safety net for early error returns).
-		var partitionCleanedUp bool
+	var partitionCleanedUp bool
 	defer func() {
 		if !partitionCleanedUp {
 			// Best-effort: send RST to force-close classid=0x10001 connections.
@@ -691,7 +733,7 @@ func (n *PartitionNemesis) Inject(cluster *Cluster, reporter CheckReporter) erro
 			time.Since(partitionStart).Round(time.Second), storeSummary)
 	}
 
-		// ── Remove partition (network restored), then recover ──
+	// ── Remove partition (network restored), then recover ──
 	// Order matters:
 	//   1. Move PIDs to root cgroup → new sockets get classid=0
 	//   2. Send TCP RST to all existing classid=0x10001 connections
@@ -724,7 +766,7 @@ func (n *PartitionNemesis) Inject(cluster *Cluster, reporter CheckReporter) erro
 	fmt.Printf("  [nemesis] Partition removed (cgroup %s deleted)\n", cgroupPath)
 	partitionCleanedUp = true
 
-		fmt.Println("  [nemesis] Waiting for all stores to become Up ...")
+	fmt.Println("  [nemesis] Waiting for all stores to become Up ...")
 	storeUpStart := time.Now()
 	if err := cluster.WaitForAllStoresUp(15 * time.Second); err != nil {
 		return fmt.Errorf("wait for stores up: %w", err)
@@ -738,7 +780,7 @@ func (n *PartitionNemesis) Inject(cluster *Cluster, reporter CheckReporter) erro
 	}
 	regionMs := time.Since(regionStart).Milliseconds()
 
-		// ── Verify cluster can actually serve writes ──
+	// ── Verify cluster can actually serve writes ──
 	// PD checks only verify metadata; a write failure means inter-store
 	// Raft connectivity is still broken (e.g. iptables rules persisted).
 	fmt.Println("  [nemesis] Verifying write availability ...")

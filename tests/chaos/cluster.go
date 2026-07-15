@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -333,4 +334,95 @@ func (c *Cluster) CheckWriteAvailability(dsn string) error {
 		return fmt.Errorf("write: %w", err)
 	}
 	return nil
+}
+
+// CheckAllRegionsComplete verifies that every region has the expected voter
+// peer layout through PD's HTTP API.
+//
+// IMPORTANT: PD's HTTP API explicitly filters out witness peers
+// (see PD's InitRegion → FilterWitnessPeers), so we cannot verify witness
+// presence here. The verification is limited to:
+//   - Voter count matches placement rules
+//   - All voters are on known store IDs
+//
+// For 2F1A clusters, this checks only the voter side (2 voters). The
+// definitive end-to-end check that implicitly validates the full raft
+// replication set (including witnesses) is CheckWriteAvailability.
+func (c *Cluster) CheckAllRegionsComplete() error {
+	// Determine expected voter count from PD placement rules.
+	wantVoters, err := c.getExpectedVoterCount()
+	if err != nil {
+		return fmt.Errorf("get expected voter count: %w", err)
+	}
+
+	regions, err := c.getAllRegions()
+	if err != nil {
+		return fmt.Errorf("get regions: %w", err)
+	}
+	if len(regions) == 0 {
+		return fmt.Errorf("no regions found")
+	}
+
+	knownStores, err := c.GetStoreInfo()
+	if err != nil {
+		return fmt.Errorf("get store info: %w", err)
+	}
+	storeIDs := make(map[uint64]bool)
+	for _, s := range knownStores {
+		storeIDs[s.ID] = true
+	}
+
+	var incomplete []string
+	for _, r := range regions {
+		if len(r.Peers) == 0 {
+			incomplete = append(incomplete, fmt.Sprintf("region %d: 0 peers", r.ID))
+			continue
+		}
+
+		voters := 0
+		for _, p := range r.Peers {
+			if !storeIDs[p.StoreID] {
+				incomplete = append(incomplete,
+					fmt.Sprintf("region %d: voter peer %d on unknown store %d", r.ID, p.ID, p.StoreID))
+			}
+			voters++
+		}
+
+		if voters < wantVoters {
+			incomplete = append(incomplete,
+				fmt.Sprintf("region %d: %d voters (want %d)", r.ID, voters, wantVoters))
+		}
+	}
+
+	if len(incomplete) > 0 {
+		// Limit output to first 10 issues.
+		if len(incomplete) > 10 {
+			incomplete = append(incomplete[:10], fmt.Sprintf("... and %d more", len(incomplete)-10))
+		}
+		return fmt.Errorf("incomplete regions: %s", strings.Join(incomplete, "; "))
+	}
+	return nil
+}
+
+// getExpectedVoterCount reads PD placement rules to determine the expected
+// number of voter peers per region. It returns the voter count from the
+// default placement rule (typically 2).
+func (c *Cluster) getExpectedVoterCount() (int, error) {
+	var rules []struct {
+		GroupID   string `json:"group_id"`
+		ID        string `json:"id"`
+		Role      string `json:"role"`
+		Count     int    `json:"count"`
+		IsWitness bool   `json:"is_witness"`
+	}
+	if err := c.pdGet("/pd/api/v1/config/rules", &rules); err != nil {
+		return 0, err
+	}
+	for _, r := range rules {
+		if r.GroupID == "pd" && r.ID == "default" {
+			return r.Count, nil
+		}
+	}
+	// Fallback: 2 voters is the standard.
+	return 2, nil
 }
