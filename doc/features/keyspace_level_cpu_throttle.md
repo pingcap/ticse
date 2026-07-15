@@ -466,7 +466,8 @@ pd-override-config = true
 estimated-cpu-per-request-us = 1000
 keyspace-estimated-cpu-per-request-us = "1:1500,2:5000"
 enable-adaptive-estimated-cpu-per-request-us = true
-refill-interval = "100ms"
+refill-interval = "10ms"
+burst-window = "100ms"
 enable-dynamic-adjustment = true
 high-watermark = 0.8
 low-watermark = 0.5
@@ -483,12 +484,12 @@ additional-allocation-threshold = 0.5
 per-allocation-us = 4000
 ```
 
-Global bucket capacity is derived as:
-`cpu_cores * max_read_cpu_ratio * refill_interval_ms * 1000`.
-Per-keyspace quotas are configured in millicores and converted to microseconds
-per refill interval.
-Burst allocations from the global bucket are capped per refill interval to
-`burst-threshold * global_capacity`.
+Global bucket capacity is derived from the CPU rate and `burst-window`, while
+each refill adds CPU rate times `refill-interval`. Per-keyspace quotas are
+configured in millicores and converted to microseconds per refill interval.
+Burst allocations from the global bucket remain capped by the per-interval
+refill budget, so a larger burst capacity does not increase the long-term CPU
+rate.
 
 # Metrics
 

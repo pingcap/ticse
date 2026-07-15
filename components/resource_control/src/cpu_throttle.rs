@@ -3500,8 +3500,17 @@ mod tests {
 
     const REFILL_INTERVAL_MATRIX_MS: [u64; 6] = [100, 50, 20, 10, 5, 1];
 
-    fn manager_for_refill_interval(refill_interval_ms: u64) -> CpuThrottleManager {
+    /// Preserve the explicit 100ms interval used by the fixed microsecond
+    /// quotas in legacy behavior tests. Production defaults are asserted in
+    /// `cpu_config::tests::test_config_default`.
+    fn test_cpu_throttle_config() -> CpuThrottleConfig {
         let mut config = CpuThrottleConfig::default();
+        config.refill_interval_ms = 100;
+        config
+    }
+
+    fn manager_for_refill_interval(refill_interval_ms: u64) -> CpuThrottleManager {
+        let mut config = test_cpu_throttle_config();
         config.refill_interval_ms = refill_interval_ms;
         config.burst_window_ms = 100;
         config.enforce_global_limit = true;
@@ -3745,7 +3754,7 @@ mod tests {
         assert!(keyspace_bucket.try_allocate(3000));
 
         {
-            let mut config = CpuThrottleConfig::default();
+            let mut config = test_cpu_throttle_config();
             config.enforce_global_limit = true; // Use legacy mode for this test
             let _handle = CpuTokenHandle {
                 keyspace_id: 1,
@@ -3806,7 +3815,7 @@ mod tests {
         assert!(keyspace_bucket.try_allocate(3000));
 
         {
-            let mut config = CpuThrottleConfig::default();
+            let mut config = test_cpu_throttle_config();
             config.enable_burst = true;
             config.burst_threshold = 0.9;
 
@@ -3853,7 +3862,7 @@ mod tests {
 
     #[test]
     fn test_throttle_manager_basic() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enforce_global_limit = true; // Use legacy mode for this test
         let mut keyspace_quotas = std::collections::HashMap::new();
         keyspace_quotas.insert(1, 50000); // 50ms per interval
@@ -3874,7 +3883,7 @@ mod tests {
 
     #[test]
     fn test_global_only_allocation_ignores_keyspace_bucket() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enforce_global_limit = true;
         let mut keyspace_quotas = std::collections::HashMap::new();
         keyspace_quotas.insert(1, 100);
@@ -3891,7 +3900,7 @@ mod tests {
 
     #[test]
     fn test_global_only_allocation_refunds_unused_tokens_on_drop() {
-        let config = CpuThrottleConfig::default();
+        let config = test_cpu_throttle_config();
         let manager = CpuThrottleManager::new(config, 1_000, std::collections::HashMap::new());
         let deadline = Instant::now() + Duration::from_secs(5);
 
@@ -3906,7 +3915,7 @@ mod tests {
 
     #[test]
     fn test_global_only_runtime_allocation_uses_global_bucket_only() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enforce_global_limit = true;
         let mut keyspace_quotas = std::collections::HashMap::new();
         keyspace_quotas.insert(1, 100);
@@ -3921,7 +3930,7 @@ mod tests {
 
     #[test]
     fn test_consume_fair_global_cpu_positive_balance_continues() {
-        let config = CpuThrottleConfig::default();
+        let config = test_cpu_throttle_config();
         let manager = CpuThrottleManager::new(config, 1_000, std::collections::HashMap::new());
 
         assert!(!manager.consume_fair_global_cpu(400));
@@ -3935,7 +3944,7 @@ mod tests {
 
     #[test]
     fn test_consume_fair_global_cpu_debt_yields() {
-        let config = CpuThrottleConfig::default();
+        let config = test_cpu_throttle_config();
         let manager = CpuThrottleManager::new(config, 100, std::collections::HashMap::new());
 
         assert!(manager.consume_fair_global_cpu(150));
@@ -3945,7 +3954,7 @@ mod tests {
 
     #[test]
     fn test_consume_fair_global_cpu_refill_recovers() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.refill_interval_ms = 1;
         config.burst_window_ms = 1;
         let manager = CpuThrottleManager::new(config, 100, std::collections::HashMap::new());
@@ -3977,7 +3986,7 @@ mod tests {
 
     #[test]
     fn test_dry_run_reset_requires_registered_fair_global_cpu_gate() {
-        let config = CpuThrottleConfig::default();
+        let config = test_cpu_throttle_config();
         let manager = CpuThrottleManager::new(config, 100, std::collections::HashMap::new());
 
         assert!(manager.consume_fair_global_cpu(150));
@@ -3992,7 +4001,7 @@ mod tests {
 
     #[test]
     fn test_throttle_manager_exhaustion() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enable_burst = false;
         config.enforce_global_limit = true; // Use legacy mode for this test
         let mut keyspace_quotas = std::collections::HashMap::new();
@@ -4011,7 +4020,7 @@ mod tests {
 
     #[test]
     fn test_dynamic_refill_adjustment() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enable_dynamic_adjustment = true;
         config.high_watermark = 0.8;
         config.low_watermark = 0.5;
@@ -4034,7 +4043,7 @@ mod tests {
 
     #[test]
     fn test_low_priority_dag_bucket_initialization() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.low_priority_dag_global_enabled = true;
         config.low_priority_dag_global_ratio = 0.6;
 
@@ -4047,7 +4056,7 @@ mod tests {
 
     #[test]
     fn test_low_priority_dag_refill_rate_tracks_global_scale() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enable_dynamic_adjustment = true;
         config.high_watermark = 0.8;
         config.low_watermark = 0.5;
@@ -4075,7 +4084,7 @@ mod tests {
 
     #[test]
     fn test_low_priority_dag_allocation_rolls_back_on_keyspace_failure() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enable_burst = false;
         config.low_priority_dag_global_enabled = true;
         config.low_priority_dag_global_ratio = 0.6;
@@ -4102,7 +4111,7 @@ mod tests {
 
     #[test]
     fn test_low_priority_dag_without_keyspace_quota_charges_global_bucket() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.low_priority_dag_global_enabled = true;
         config.low_priority_dag_global_ratio = 0.5;
 
@@ -4123,7 +4132,7 @@ mod tests {
 
     #[test]
     fn test_low_priority_dag_without_keyspace_quota_fails_when_global_budget_is_exhausted() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.low_priority_dag_global_enabled = true;
         config.low_priority_dag_global_ratio = 1.0;
 
@@ -4144,7 +4153,7 @@ mod tests {
 
     #[test]
     fn test_low_priority_dag_can_burst_when_bucket_has_capacity() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enable_burst = true;
         config.burst_threshold = 0.9;
         config.low_priority_dag_global_enabled = true;
@@ -4177,7 +4186,7 @@ mod tests {
 
     #[test]
     fn test_low_priority_dag_rejected_when_bucket_exhausted_even_if_burst_allowed() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enable_burst = true;
         config.burst_threshold = 0.9;
         config.low_priority_dag_global_enabled = true;
@@ -4205,7 +4214,7 @@ mod tests {
 
     #[test]
     fn test_tenant_cap_auto_creates_bucket_and_can_be_disabled() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enforce_global_limit = true;
         config.tenant_max_cpu_ratio = 0.4;
         config.enable_pd_service_limit = false;
@@ -4235,7 +4244,7 @@ mod tests {
 
     #[test]
     fn test_tenant_cap_recreates_missing_bucket_before_global_fallback() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enforce_global_limit = true;
         config.tenant_max_cpu_ratio = 0.4;
         config.enable_pd_service_limit = false;
@@ -4274,7 +4283,7 @@ mod tests {
         // bucket after a concurrent disable has cleared the cap. After disable,
         // `ensure_tenant_cap_bucket` re-loads quota == 0 under the lifecycle
         // lock and refuses, so no stale bucket/quota is left behind.
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enforce_global_limit = true;
         config.tenant_max_cpu_ratio = 0.4;
         config.enable_pd_service_limit = false;
@@ -4321,7 +4330,7 @@ mod tests {
         use std::sync::Barrier;
 
         for _ in 0..50 {
-            let mut config = CpuThrottleConfig::default();
+            let mut config = test_cpu_throttle_config();
             config.enforce_global_limit = true;
             config.tenant_max_cpu_ratio = 0.4;
             config.enable_pd_service_limit = false;
@@ -4382,7 +4391,7 @@ mod tests {
 
     #[test]
     fn test_tenant_cap_hot_update_refreshes_cached_quota() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enforce_global_limit = true;
         config.tenant_max_cpu_ratio = 0.4;
         config.enable_pd_service_limit = false;
@@ -4412,7 +4421,7 @@ mod tests {
 
     #[test]
     fn test_tenant_cap_rewrites_existing_non_uniform_quota_on_hot_update() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enforce_global_limit = true;
         config.tenant_max_cpu_ratio = 0.0;
         config.enable_pd_service_limit = false;
@@ -4453,7 +4462,7 @@ mod tests {
 
     #[test]
     fn test_config_quota_update_does_not_remove_bucket_in_tenant_cap_mode() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enforce_global_limit = true;
         config.tenant_max_cpu_ratio = 0.0;
         config.enable_pd_service_limit = false;
@@ -4478,7 +4487,7 @@ mod tests {
 
     #[test]
     fn test_pd_service_limit_removal_ignored_in_tenant_cap_mode() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enforce_global_limit = true;
         config.tenant_max_cpu_ratio = 0.4;
         config.enable_pd_service_limit = false;
@@ -4500,7 +4509,7 @@ mod tests {
 
     #[test]
     fn test_tenant_cap_estimate_is_capped_before_bucket_creation() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enforce_global_limit = true;
         config.tenant_max_cpu_ratio = 0.01;
         config.enable_pd_service_limit = false;
@@ -4531,7 +4540,7 @@ mod tests {
 
     #[test]
     fn test_tenant_cap_evicts_idle_auto_created_bucket() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enforce_global_limit = true;
         config.tenant_max_cpu_ratio = 0.4;
         config.enable_pd_service_limit = false;
@@ -4573,7 +4582,7 @@ mod tests {
 
     #[test]
     fn test_tenant_cap_idle_ttl_hot_update_controls_eviction() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enforce_global_limit = true;
         config.tenant_max_cpu_ratio = 0.4;
         config.enable_pd_service_limit = false;
@@ -4617,7 +4626,7 @@ mod tests {
 
     #[test]
     fn test_low_priority_dag_estimate_is_capped_by_low_priority_bucket() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.low_priority_dag_global_enabled = true;
         config.low_priority_dag_global_ratio = 0.005;
         config.estimated_cpu_per_request_us = 1_000;
@@ -4647,7 +4656,7 @@ mod tests {
 
     #[test]
     fn test_low_priority_dag_hot_update_preserves_inflight_tokens() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.low_priority_dag_global_enabled = true;
         config.low_priority_dag_global_ratio = 1.0;
         config.enable_runtime_token_management = false;
@@ -4690,7 +4699,7 @@ mod tests {
 
     #[test]
     fn test_fair_allocation_below_threshold() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enable_fair_allocation = true;
         config.fair_allocation_threshold = 0.7;
         config.enforce_global_limit = true; // Use legacy mode for this test
@@ -4717,7 +4726,7 @@ mod tests {
 
     #[test]
     fn test_fair_allocation_above_threshold() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enable_fair_allocation = true;
         config.fair_allocation_threshold = 0.7;
         config.enable_burst = true;
@@ -4747,7 +4756,7 @@ mod tests {
 
     #[test]
     fn test_burst_mode_below_threshold() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enable_fair_allocation = false;
         config.enable_burst = true;
         config.burst_threshold = 0.9;
@@ -4774,7 +4783,7 @@ mod tests {
 
     #[test]
     fn test_burst_mode_above_threshold() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enable_fair_allocation = false;
         config.enable_burst = true;
         config.burst_threshold = 0.9;
@@ -4801,7 +4810,7 @@ mod tests {
 
     #[test]
     fn test_burst_global_budget_cap() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enable_fair_allocation = false;
         config.enable_burst = true;
         config.burst_threshold = 0.5;
@@ -4831,7 +4840,7 @@ mod tests {
 
     #[test]
     fn test_burst_allocate_more_respects_threshold() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enable_burst = true;
         config.burst_threshold = 0.9;
 
@@ -4883,7 +4892,7 @@ mod tests {
         let expected_total = (thread_count * allocations_per_thread) as u64;
 
         for _ in 0..4 {
-            let mut config = CpuThrottleConfig::default();
+            let mut config = test_cpu_throttle_config();
             config.enable_burst = true;
             config.burst_threshold = 0.9;
 
@@ -4965,7 +4974,7 @@ mod tests {
         let expected_total = (thread_count * allocations_per_thread) as u64;
 
         for _ in 0..4 {
-            let mut config = CpuThrottleConfig::default();
+            let mut config = test_cpu_throttle_config();
             config.enable_burst = false;
             config.enforce_global_limit = true;
 
@@ -5062,7 +5071,7 @@ mod tests {
 
     #[test]
     fn test_burst_disabled_for_keyspace() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enable_fair_allocation = false;
         config.enable_burst = true;
         config.burst_threshold = 0.9;
@@ -5090,7 +5099,7 @@ mod tests {
 
     #[test]
     fn test_burst_mode_with_no_global_tokens() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enable_fair_allocation = false;
         config.enable_burst = true;
         config.burst_threshold = 0.9;
@@ -5120,7 +5129,7 @@ mod tests {
 
     #[test]
     fn test_fair_allocation_with_burst() {
-        let mut config = CpuThrottleConfig::default();
+        let mut config = test_cpu_throttle_config();
         config.enable_fair_allocation = true;
         config.fair_allocation_threshold = 0.7;
         config.enable_burst = true;
@@ -5308,7 +5317,7 @@ mod tests {
 
     #[test]
     fn test_update_dynamic_adjustment() {
-        let config = CpuThrottleConfig::default();
+        let config = test_cpu_throttle_config();
         let manager = CpuThrottleManager::new(config, 100_000, std::collections::HashMap::new());
 
         manager.update_dynamic_adjustment(true, 0.77, 0.33);
@@ -5326,7 +5335,7 @@ mod tests {
 
     #[test]
     fn test_update_burst_settings() {
-        let config = CpuThrottleConfig::default();
+        let config = test_cpu_throttle_config();
         let manager = CpuThrottleManager::new(config, 1000, std::collections::HashMap::new());
 
         let mut keyspace_flags = std::collections::HashMap::new();
@@ -5381,7 +5390,7 @@ mod tests {
 
     #[test]
     fn test_update_config_keyspace_quotas() {
-        let config = CpuThrottleConfig::default();
+        let config = test_cpu_throttle_config();
         let mut initial_quotas = std::collections::HashMap::new();
         initial_quotas.insert(1, 10_000);
         initial_quotas.insert(2, 20_000);
