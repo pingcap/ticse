@@ -1,10 +1,16 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
+use std::future::Future;
+
 use fail::fail_point;
+use futures::{compat::Future01CompatExt, future::FutureExt};
 use kvproto::errorpb;
 
-use super::time::{Duration, Instant};
+use super::{
+    time::{Duration, Instant},
+    timer::GLOBAL_TIMER_HANDLE,
+};
 
 #[derive(Debug, Copy, Clone)]
 pub struct DeadlineError;
@@ -66,10 +72,89 @@ impl Deadline {
     }
 }
 
+/// Runs `future` until `deadline` without requiring a Tokio runtime.
+///
+/// If `future` and the deadline are both ready in the same poll, `future`
+/// wins, matching [`tokio::time::timeout_at`].
+pub async fn timeout_at<F>(
+    deadline: Deadline,
+    future: F,
+) -> std::result::Result<F::Output, DeadlineError>
+where
+    F: Future,
+{
+    let future = future.fuse();
+    let delay = GLOBAL_TIMER_HANDLE
+        .delay(deadline.to_std_instant())
+        .compat()
+        .fuse();
+    futures::pin_mut!(future, delay);
+
+    futures::select_biased! {
+        output = future => Ok(output),
+        timer_result = delay => {
+            timer_result.expect("global timer unexpectedly failed");
+            Err(DeadlineError)
+        },
+    }
+}
+
 const DEADLINE_EXCEEDED: &str = "deadline is exceeded";
 
 pub fn set_deadline_exceeded_busy_error(e: &mut errorpb::Error) {
     let mut server_is_busy_err = errorpb::ServerIsBusy::default();
     server_is_busy_err.set_reason(DEADLINE_EXCEEDED.to_owned());
     e.set_server_is_busy(server_is_busy_err);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use futures::{executor::block_on, future};
+
+    use super::*;
+
+    #[test]
+    fn test_timeout_at_works_without_tokio_runtime() {
+        let result = block_on(timeout_at(
+            Deadline::from_now(Duration::from_millis(10)),
+            future::pending::<()>(),
+        ));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_timeout_at_ready_future_wins_expired_deadline() {
+        let result = block_on(timeout_at(Deadline::from_now(Duration::ZERO), async { 42 }));
+        assert_eq!(result.unwrap(), 42);
+    }
+
+    #[test]
+    fn test_timeout_at_drops_future_after_timeout() {
+        struct DropFlag(Arc<AtomicBool>);
+
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = DropFlag(dropped.clone());
+        let future = async move {
+            let _flag = flag;
+            future::pending::<()>().await;
+        };
+
+        let result = block_on(timeout_at(
+            Deadline::from_now(Duration::from_millis(10)),
+            future,
+        ));
+        assert!(result.is_err());
+        assert!(dropped.load(Ordering::SeqCst));
+    }
 }

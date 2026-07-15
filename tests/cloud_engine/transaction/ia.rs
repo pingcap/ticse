@@ -1,12 +1,20 @@
 // Copyright 2025 PingCAP, Inc.
 
-use std::{convert::TryInto, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    convert::TryInto,
+    time::Duration,
+};
 
 use bytes::Bytes;
 use futures::{executor::block_on, future::try_join_all};
-use kvengine::ia::util::IaConfig;
-use kvproto::kvrpcpb;
+use kvengine::{
+    context::IaCtx,
+    ia::{types::FileSegmentIdent, util::IaConfig},
+};
+use kvproto::{coprocessor as coppb, kvrpcpb};
 use matches::assert_matches;
+use protobuf::Message;
 use rstest::rstest;
 use schema::schema::{StorageClass, StorageClassSpec};
 use test_cloud_server::{
@@ -19,6 +27,7 @@ use test_cloud_server::{
     try_wait_result_async,
     util::Mutation,
 };
+use tikv::coprocessor::REQ_TYPE_CHECKSUM;
 use tikv_client::{Transaction, TransactionOptions, transaction::HeartbeatOption};
 use tikv_util::{config::ReadableSize, info, time::Instant};
 
@@ -26,6 +35,123 @@ use crate::random_value;
 
 const DATA_COUNT: usize = 500;
 const TXN_FILE_MAX_CHUNK_SIZE: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PoolMode {
+    Default,
+    YatpSeparated,
+    YatpMerged,
+}
+
+#[rstest]
+#[case::separated(PoolMode::YatpSeparated)]
+#[case::merged(PoolMode::YatpMerged)]
+fn test_ia_reads_with_yatp_pools(#[case] pool_mode: PoolMode) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _enter = rt.enter();
+    let (mut cluster, keyspace_id, table_id, node_ids) =
+        prepare_cluster_inner(true, pool_mode, false, 1);
+    let gen_key = i_to_key(keyspace_id, table_id);
+    let mut client = cluster.new_client();
+
+    // A point read must cross a cold, full-sized IA segment so the finite
+    // limiter performs a real async wait on the configured read pool.
+    let (point_key, _, point_segments) =
+        find_uncached_ia_range(&cluster, &node_ids, &gen_key, &HashSet::new());
+    let point_value = client
+        .ref_store()
+        .lock()
+        .unwrap()
+        .get(point_key.as_slice())
+        .cloned()
+        .unwrap()
+        .unwrap();
+    let read_value = client
+        .get_key_version(&point_key, client.get_ts().into_inner())
+        .unwrap()
+        .unwrap();
+    assert_eq!(read_value, point_value);
+    assert_ia_segments_cached(&cluster, &node_ids, &point_segments);
+
+    // Batch reads use two distinct cold segments so a cache hit cannot hide
+    // executor compatibility.
+    let (batch_key_1, _, batch_segments_1) =
+        find_uncached_ia_range(&cluster, &node_ids, &gen_key, &HashSet::new());
+    let excluded = batch_segments_1.iter().copied().collect();
+    let (batch_key_2, _, batch_segments_2) =
+        find_uncached_ia_range(&cluster, &node_ids, &gen_key, &excluded);
+    let batch_keys = vec![batch_key_1, batch_key_2];
+    let batch_values = {
+        let ref_store = client.ref_store();
+        let ref_store = ref_store.lock().unwrap();
+        batch_keys
+            .iter()
+            .map(|key| ref_store.get(key.as_slice()).cloned().unwrap().unwrap())
+            .collect::<Vec<_>>()
+    };
+    rt.block_on(async {
+        let txn_client = cluster.new_txn_client().await;
+        let start_ts = txn_client.current_timestamp().await.unwrap();
+        let mut snapshot = txn_client.snapshot(start_ts, TransactionOptions::default().read_only());
+        let kvs = snapshot.batch_get(batch_keys.clone()).await.unwrap();
+        let actual = kvs
+            .map(|kv| (Vec::<u8>::from(kv.key().clone()), kv.value().to_vec()))
+            .collect::<HashMap<_, _>>();
+        assert_eq!(actual.len(), batch_keys.len());
+        for (key, value) in batch_keys.iter().zip(&batch_values) {
+            assert_eq!(actual.get(key).unwrap(), value);
+        }
+    });
+    assert_ia_segments_cached(&cluster, &node_ids, &batch_segments_1);
+    assert_ia_segments_cached(&cluster, &node_ids, &batch_segments_2);
+
+    // Prewrite an existing key whose MVCC history is still remote. This covers
+    // write-command snapshot access on the separated or merged Yatp scheduler.
+    let (write_key, _, write_segments) =
+        find_uncached_ia_range(&cluster, &node_ids, &gen_key, &HashSet::new());
+    let start_ts = client.get_ts();
+    let mut mutation = make_put(
+        Bytes::from(write_key.clone()),
+        Bytes::from_static(b"yatp-write"),
+    );
+    mutation.assertion = kvrpcpb::Assertion::Exist;
+    let txn_muts = block_on(TxnMutations::build(
+        vec![mutation],
+        vec![],
+        TxnWriteMethod::Normal,
+        client.txn_file_helper(),
+    ))
+    .unwrap();
+    client
+        .kv_prewrite(write_key.into(), None, txn_muts.clone(), start_ts)
+        .unwrap();
+    let commit_ts = client.get_ts();
+    client
+        .kv_commit(txn_muts, start_ts, commit_ts, false)
+        .unwrap();
+    assert_ia_segments_cached(&cluster, &node_ids, &write_segments);
+
+    // A local checksum request is executed on the unified read pool and lazily
+    // fetches another cold IA segment.
+    let (cop_start, cop_end, cop_segments) =
+        find_uncached_ia_range(&cluster, &node_ids, &gen_key, &HashSet::new());
+    let mut range = coppb::KeyRange::default();
+    range.set_start(cop_start);
+    range.set_end(cop_end);
+    let mut req = coppb::Request::default();
+    req.set_start_ts(client.get_ts().into_inner());
+    req.set_ranges(vec![range].into());
+    req.set_tp(REQ_TYPE_CHECKSUM);
+    req.set_data(tipb::ChecksumRequest::default().write_to_bytes().unwrap());
+    let resp = client.simple_cop_request(req);
+    assert!(!resp.has_region_error(), "{:?}", resp.get_region_error());
+    assert!(resp.get_other_error().is_empty(), "{:?}", resp);
+    assert!(!resp.get_data().is_empty());
+    assert_ia_segments_cached(&cluster, &node_ids, &cop_segments);
+
+    drop(client);
+    cluster.stop();
+}
 
 #[rstest]
 #[case(false, TxnWriteMethod::Normal)]
@@ -521,16 +647,49 @@ fn prepare_cluster(
     u32, // keyspace_id
     i64, // table_id
 ) {
-    let node_ids = alloc_node_id_vec(3);
-    let cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+    let (cluster, keyspace_id, table_id, _) =
+        prepare_cluster_inner(enable_ia, PoolMode::Default, true, 3);
+    (cluster, keyspace_id, table_id)
+}
+
+fn prepare_cluster_inner(
+    enable_ia: bool,
+    pool_mode: PoolMode,
+    verify_data: bool,
+    node_count: usize,
+) -> (
+    ServerClusterExt,
+    u32,      // keyspace_id
+    i64,      // table_id
+    Vec<u16>, // node_ids
+) {
+    let node_ids = alloc_node_id_vec(node_count);
+    let cluster = ServerClusterBuilder::new(node_ids.clone(), move |_, conf| {
         conf.rocksdb.writecf.write_buffer_size = ReadableSize(1024);
         conf.rocksdb.writecf.block_size = ReadableSize(256);
         conf.rocksdb.writecf.target_file_size_base = ReadableSize(2048);
+        match pool_mode {
+            PoolMode::Default => {}
+            PoolMode::YatpSeparated => {
+                conf.readpool.unified.use_tokio = false;
+                conf.storage.use_separated_scheduler_pool = true;
+                conf.storage.scheduler_use_tokio = false;
+            }
+            PoolMode::YatpMerged => {
+                conf.readpool.unified.use_tokio = false;
+                conf.storage.use_separated_scheduler_pool = false;
+            }
+        }
         if enable_ia {
             conf.kvengine.ia = IaConfig {
                 mem_cap: (64 * 1024).into(),
                 disk_cap: (1024 * 1024).into(),
                 segment_size: 1024,
+                remote_read_max_throughput: if pool_mode == PoolMode::Default {
+                    IaConfig::default().remote_read_max_throughput
+                } else {
+                    ReadableSize::kb(10)
+                },
                 ..Default::default()
             }
         }
@@ -559,7 +718,7 @@ fn prepare_cluster(
     let table_id = ks_meta.get_all_available_tables()[0];
     drop(ks_meta);
     let table_key = make_row_key(keyspace_id, table_id, &[]);
-    cluster.wait_region_replicated(&table_key, 3);
+    cluster.wait_region_replicated(&table_key, node_count);
 
     // Put base data to generate level 1+ tables.
     let mut client = cluster.new_client();
@@ -615,16 +774,75 @@ fn prepare_cluster(
         i_to_value(32),
     );
 
-    let (existed, deleted) = client.verify_data_with_ref_store();
-    assert_eq!(existed, DATA_COUNT);
-    assert_eq!(deleted, 0);
+    if verify_data {
+        let (existed, deleted) = client.verify_data_with_ref_store();
+        assert_eq!(existed, DATA_COUNT);
+        assert_eq!(deleted, 0);
+    }
     info!(
         "shard: {:?}",
         cluster
             .get_latest_shard_by_key(&table_key)
             .map(|x| x.get_stats())
     );
-    (cluster, keyspace_id, table_id)
+    (cluster, keyspace_id, table_id, node_ids)
+}
+
+fn find_uncached_ia_range(
+    cluster: &ServerClusterExt,
+    node_ids: &[u16],
+    gen_key: &impl Fn(usize) -> Vec<u8>,
+    excluded: &HashSet<FileSegmentIdent>,
+) -> (Vec<u8>, Vec<u8>, Vec<FileSegmentIdent>) {
+    for index in 0..(DATA_COUNT - 200) {
+        let start = gen_key(index);
+        let end = gen_key(index + 1);
+        let snap = cluster.get_latest_snap(&start).unwrap();
+        let (segments, _) = snap.get_ia_remote_segments((&start, &end)).unwrap();
+        let mut segments = segments
+            .into_iter()
+            .map(|(ident, _)| ident)
+            .collect::<Vec<_>>();
+        segments.sort_unstable();
+        segments.dedup();
+        if !segments.is_empty()
+            && segments.iter().all(|ident| {
+                ident.size() >= 1024
+                    && !excluded.contains(ident)
+                    && !is_ia_segment_cached(cluster, node_ids, *ident)
+            })
+        {
+            return (start, end, segments);
+        }
+    }
+    panic!("no uncached full-sized IA segment found");
+}
+
+fn is_ia_segment_cached(
+    cluster: &ServerClusterExt,
+    node_ids: &[u16],
+    ident: FileSegmentIdent,
+) -> bool {
+    node_ids.iter().any(|node_id| {
+        let engine = cluster.get_kvengine(*node_id);
+        let IaCtx::Enabled(ia_mgr, _) = engine.ia_ctx() else {
+            return false;
+        };
+        ia_mgr.is_segment_cached(ident)
+    })
+}
+
+fn assert_ia_segments_cached(
+    cluster: &ServerClusterExt,
+    node_ids: &[u16],
+    segments: &[FileSegmentIdent],
+) {
+    assert!(
+        segments
+            .iter()
+            .any(|ident| is_ia_segment_cached(cluster, node_ids, *ident)),
+        "expected at least one IA segment to be cached after the read"
+    );
 }
 
 fn i_to_key(keyspace_id: u32, table_id: i64) -> impl Fn(usize) -> Vec<u8> {

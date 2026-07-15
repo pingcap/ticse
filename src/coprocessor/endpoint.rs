@@ -70,7 +70,7 @@ use tikv_util::{
     codec::bytes::encode_bytes,
     config::VersionTrack,
     cpu_observe::CpuObserveFuture,
-    deadline::set_deadline_exceeded_busy_error,
+    deadline::{set_deadline_exceeded_busy_error, timeout_at},
     memory::{MemoryQuota, OwnedAllocated},
     store::find_peer,
     sys::SysQuota,
@@ -2610,7 +2610,7 @@ pub async fn prefetch_ia_remote_segments(
     }
     drop(_enter);
 
-    match tokio::time::timeout_at(deadline.to_tokio_instant(), try_join_all(tasks)).await {
+    match timeout_at(deadline, try_join_all(tasks)).await {
         Ok(res) => {
             let res = res.map_err(|err| -> Error {
                 box_err!("{} prefetch: join tasks failed: {:?}", tag, err)

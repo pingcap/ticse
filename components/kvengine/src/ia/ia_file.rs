@@ -492,6 +492,9 @@ impl IaFile {
     }
 
     /// Used for remote-cop scene.
+    ///
+    /// When `dfs` is provided, the caller must poll this future on a runtime
+    /// supported by that DFS implementation.
     pub async fn prepare_table_meta(
         file_id: u64,
         ftype: FileType,
