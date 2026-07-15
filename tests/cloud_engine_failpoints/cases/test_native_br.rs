@@ -18,7 +18,6 @@ use cloud_worker::native_br::{
     v1x::{Backup, BackupStatusResponse, PackedBackupView, S3Override, TaskState},
 };
 use collections::HashMap;
-use fail::cfg_callback;
 use futures::executor::block_on;
 use kvengine::dfs::new_dfs_from_config;
 use kvproto::{
@@ -49,13 +48,10 @@ use test_cloud_server::{
 use test_pd_client::PdWrapper;
 use tikv::{config::TikvConfig, storage::mvcc::TimeStamp};
 use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration, info};
-use tokio::{
-    runtime::Runtime,
-    sync::oneshot::{Receiver, Sender},
-};
+use tokio::runtime::Runtime;
 use txn_types::Key;
 
-use crate::cases::{i_to_keyspace_key, new_security_config, random_value};
+use crate::cases::{cfg_notify_once, i_to_keyspace_key, new_security_config, random_value};
 
 const TEST_CMEK_ID: &str = "random";
 const TEST_CMEK_VENDOR: &str = "test";
@@ -1024,8 +1020,8 @@ fn test_backup_pessimistic_lock() {
         let pd_client = pd_client.clone();
         let backup_ts = client.get_ts().into_inner();
 
-        let rx = cfg_notify_once("native_br::backup_store").unwrap();
-        let rx_finish = cfg_notify_once("native_br::backup_store::ret").unwrap();
+        let (rx, _backup_store_guard) = cfg_notify_once("native_br::backup_store");
+        let (rx_finish, _backup_store_ret_guard) = cfg_notify_once("native_br::backup_store::ret");
 
         let h = s.spawn(move || {
             backup::backup_cluster_with_ts(
@@ -1163,7 +1159,7 @@ fn test_check_backup_ts(#[case] write_method: TxnWriteMethod) {
     let backup_name_cp = backup_name.clone();
     let ref_store0 = thread::scope(|s| {
         // Txn1 pause at "commit_process_write_finish":
-        let rx1 = cfg_notify_once(process_commit_finish_fp).unwrap();
+        let (rx1, _process_commit_finish_guard) = cfg_notify_once(process_commit_finish_fp);
         let mut cli = cluster.new_client_opt(ClusterClientOptions {
             txn_file_max_chunk_size: Some(1024),
             ..Default::default()
@@ -1183,7 +1179,7 @@ fn test_check_backup_ts(#[case] write_method: TxnWriteMethod) {
         let tx1 = rx1.blocking_recv().unwrap();
 
         // Txn2, pause at "before_kv_commit":
-        let rx2 = cfg_notify_once(client_before_kv_commit_fp).unwrap();
+        let (rx2, _client_before_kv_commit_guard) = cfg_notify_once(client_before_kv_commit_fp);
         let mut cli = cluster.new_client_opt(ClusterClientOptions {
             txn_file_max_chunk_size: Some(1024),
             ..Default::default()
@@ -1343,7 +1339,7 @@ fn test_check_backup_ts_with_async_commit() {
         fail::cfg(cm_before_update_max_ts_fp, "return").unwrap();
 
         // Txn1 pause at "prewrite_process_write_finish":
-        let rx1 = cfg_notify_once(process_prewrite_finish_fp).unwrap();
+        let (rx1, _process_prewrite_finish_guard) = cfg_notify_once(process_prewrite_finish_fp);
         let mut cli = cluster.new_client();
         cli.set_async_commit();
         let h1 = s.spawn(move || {
@@ -1362,7 +1358,7 @@ fn test_check_backup_ts_with_async_commit() {
         let tx1 = rx1.blocking_recv().unwrap();
 
         // Txn2, pause at "before_kv_prewrite":
-        let rx2 = cfg_notify_once(client_before_kv_prewrite_fp).unwrap();
+        let (rx2, _client_before_kv_prewrite_guard) = cfg_notify_once(client_before_kv_prewrite_fp);
         let mut cli = cluster.new_client();
         cli.set_async_commit();
         let h2 = s.spawn(move || {
@@ -1549,27 +1545,4 @@ fn put(k: Vec<u8>, v: Vec<u8>) -> Mutation {
     m.set_key(k);
     m.set_value(v);
     m
-}
-
-fn cfg_notify_once(name: &str) -> std::result::Result<Receiver<Sender<()>>, String> {
-    let name_clone = name.to_string();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let pack = std::sync::Mutex::new(Some(tx));
-    cfg_callback(name, move || {
-        info!("injecting failpoint: {}", name_clone);
-        let mut v = pack.lock().unwrap();
-        if v.is_none() {
-            return;
-        }
-        let tx = v.take().unwrap();
-        drop(v);
-        let (tx2, rx) = tokio::sync::oneshot::channel();
-
-        let _ = tx.send(tx2);
-        tokio::task::block_in_place(|| {
-            let _ = rx.blocking_recv();
-        })
-    })?;
-
-    Ok(rx)
 }
