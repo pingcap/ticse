@@ -525,10 +525,11 @@ pub struct Config {
 
     pub peer_idle_duration: ReadableDuration,
 
-    /// Controls discounting of IA kv size in storage-size metrics.
-    /// `0.0` disables discounting and reports the full IA kv size; any non-zero
-    /// value scales the reported IA kv size.
-    // TODO: Deprecate this when metering no longer relies on it.
+    // Deprecated! This configuration no longer has any effect.
+    // It is retained so old configuration files continue to be accepted.
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
+    #[online_config(skip)]
     pub ia_kv_size_discount: f64,
 
     pub idle_worker_tick_slow: bool,

@@ -1068,8 +1068,6 @@ pub struct PdRunner {
     _health_controller: HealthController,
 
     split_validator: SplitValidator,
-
-    ia_kv_size_discount: f64,
 }
 
 const HOTSPOT_KEY_RATE_THRESHOLD: u64 = 128;
@@ -1384,8 +1382,6 @@ impl PdRunner {
             _health_controller: health_controller,
 
             split_validator: SplitValidator::new(),
-
-            ia_kv_size_discount: cfg.ia_kv_size_discount,
         }
     }
 
@@ -1686,13 +1682,8 @@ impl PdRunner {
         };
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key());
         if !skip_storage_size_metric {
-            let mut ia_kv_size = region_stat.approximate_ia_kv_size;
+            let ia_kv_size = region_stat.approximate_ia_kv_size;
             let standard_kv_size = region_stat.approximate_kv_size.saturating_sub(ia_kv_size);
-
-            // `ia_kv_size_discount == 0.0` means "do not discount IA".
-            if ia_kv_size > 0 && self.ia_kv_size_discount != 0.0 {
-                ia_kv_size = (ia_kv_size as f64 * self.ia_kv_size_discount) as u64;
-            }
 
             self.update_region_storage_size_metric(
                 region.id,

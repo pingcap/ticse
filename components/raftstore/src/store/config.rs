@@ -326,9 +326,11 @@ pub struct Config {
     // Interval to check peers availability info.
     pub check_peers_availability_interval: ReadableDuration,
 
-    /// Compatibility mirror of rfstore's IA kv size reporting discount.
-    /// `0.0` disables discounting and reports the full IA kv size; any non-zero
-    /// value scales the reported IA kv size.
+    // Deprecated! This configuration no longer has any effect.
+    // It is retained so old configuration files continue to be accepted.
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
+    #[online_config(skip)]
     pub ia_kv_size_discount: f64,
     /// When mem-table is empty and applied to last index,
     /// if no kv raft log entries exceeds this value, gc will be triggered.
