@@ -67,8 +67,6 @@ pub struct ColdRegionConfig {
     pub enabled: bool,
     /// The minimum age of shard max_ts before a region can enter Cold.
     pub max_ts_threshold: ReadableDuration,
-    /// Timeout budget for cold read-index probes.
-    pub read_index_timeout: ReadableDuration,
     /// Grace period before down-store cold recovery is allowed.
     pub store_down_grace_period: ReadableDuration,
     /// Target duration for a full local down-store cold-region scan.
@@ -82,7 +80,6 @@ impl Default for ColdRegionConfig {
         Self {
             enabled: false,
             max_ts_threshold: ReadableDuration::hours(24),
-            read_index_timeout: ReadableDuration::secs(10),
             store_down_grace_period: ReadableDuration::minutes(10),
             down_store_recovery_target_duration: ReadableDuration::minutes(10),
             region_heartbeat_interval: ReadableDuration::minutes(5),
@@ -879,11 +876,6 @@ impl Config {
                     "raftstore.cold-region.max-ts-threshold should be greater than 0"
                 ));
             }
-            if self.cold_region.read_index_timeout.as_millis() == 0 {
-                return Err(box_err!(
-                    "raftstore.cold-region.read-index-timeout should be greater than 0"
-                ));
-            }
             if self.cold_region.store_down_grace_period.as_millis() == 0 {
                 return Err(box_err!(
                     "raftstore.cold-region.store-down-grace-period should be greater than 0"
@@ -1259,7 +1251,6 @@ mod tests {
         [cold-region]
         enabled = true
         max-ts-threshold = "12h"
-        read-index-timeout = "2s"
         store-down-grace-period = "2m"
         down-store-recovery-target-duration = "8m"
         region-heartbeat-interval = "6m"
@@ -1286,10 +1277,6 @@ mod tests {
         assert_eq!(
             cfg.cold_region.max_ts_threshold,
             ReadableDuration::hours(12)
-        );
-        assert_eq!(
-            cfg.cold_region.read_index_timeout,
-            ReadableDuration::secs(2)
         );
         assert_eq!(
             cfg.cold_region.store_down_grace_period,

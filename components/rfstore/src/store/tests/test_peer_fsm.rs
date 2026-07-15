@@ -203,25 +203,117 @@ fn new_valid_read_request(fsm: &PeerFsm, cmd_type: CmdType) -> RaftCmdRequest {
     req
 }
 
+fn cold_probe_response(fsm: &PeerFsm, probe: &RaftMessage, leader_id: u64) -> RaftMessage {
+    let mut entry = Entry::default();
+    entry.set_data(
+        probe.get_message().get_entries()[0]
+            .get_data()
+            .to_vec()
+            .into(),
+    );
+    let mut message = raft::eraftpb::Message::default();
+    message.set_msg_type(MessageType::MsgReadIndexResp);
+    message.set_from(leader_id);
+    message.set_to(fsm.peer.peer_id());
+    message.set_term(fsm.peer.term());
+    message.set_index(fsm.peer.get_store().commit_index());
+    message.mut_entries().push(entry);
+
+    let mut response = RaftMessage::default();
+    response.set_region_id(fsm.region_id());
+    response.set_region_epoch(fsm.peer.region().get_region_epoch().clone());
+    response.set_from_peer(new_peer(leader_id, leader_id));
+    response.set_to_peer(fsm.peer.peer.clone());
+    response.set_message(message);
+    response
+}
+
+fn start_cold_leader_probe(
+    fsm: &mut PeerFsm,
+    raft_ctx: &mut RaftContext,
+) -> (Arc<Mutex<Vec<RaftMessage>>>, RaftMessage) {
+    raft_ctx.cfg.cold_region.enabled = true;
+    raft_ctx.cfg.raft_base_tick_interval = ReadableDuration::millis(1);
+    let transport = MockTransport::new();
+    let sent_messages = transport.messages.clone();
+    raft_ctx.global.trans = Box::new(transport);
+    fsm.peer.saturate_election_elapsed();
+    fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
+
+    handle_peer_msgs(fsm, raft_ctx, vec![PeerMsg::ColdRegionTick]);
+
+    let messages = sent_messages.lock().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert!(
+        messages
+            .iter()
+            .all(|message| { message.get_message().get_msg_type() == MessageType::MsgReadIndex })
+    );
+    (sent_messages.clone(), messages[0].clone())
+}
+
 #[test]
-fn test_cold_peer_state_tick_membership() {
+fn test_cold_leader_probe_response_cancels_campaign() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
-    let (mut fsm, _raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (_sent_messages, probe) = start_cold_leader_probe(&mut fsm, &mut raft_ctx);
 
-    assert_eq!(fsm.peer.cold_state(), ColdPeerState::Regular);
-    assert!(fsm.regular_tick_active());
-    assert!(!fsm.cold_region_tick_active());
+    let probe_id = match fsm
+        .cold_campaign_task(&raft_ctx.global.router)
+        .expect("leader probe should install a campaign task")
+        .reason
+    {
+        ColdCampaignReason::LeaderProbe { probe_id } => probe_id,
+        reason => panic!("unexpected campaign reason {:?}", reason),
+    };
+    let response_context =
+        ReadIndexContext::parse(probe.get_message().get_entries()[0].get_data()).unwrap();
+    assert_eq!(response_context.id, probe_id);
 
-    fsm.peer.set_cold_state(ColdPeerState::TempRegular, "test");
-    assert!(fsm.regular_tick_active());
-    assert!(!fsm.cold_region_tick_active());
+    let response = cold_probe_response(&fsm, &probe, 2);
+    handle_peer_msgs(
+        &mut fsm,
+        &mut raft_ctx,
+        vec![PeerMsg::RaftMessage(response)],
+    );
 
-    let election_timeout = fsm.peer.raft_group.raft.election_timeout();
-    fsm.peer.raft_group.raft.election_elapsed = election_timeout;
-    fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
-    assert!(!fsm.regular_tick_active());
-    assert!(fsm.cold_region_tick_active());
+    assert_eq!(fsm.peer.leader_id(), 2);
+    assert!(fsm.cold_campaign_task(&raft_ctx.global.router).is_none());
+    assert_eq!(fsm.peer.cold_state(), ColdPeerState::Cold);
+    assert!(fsm.peer.is_election_elapsed_saturated());
+    mark_shutdown();
+}
+
+#[test]
+fn test_cold_leader_probe_timeout_rejects_delayed_response() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (_sent_messages, probe) = start_cold_leader_probe(&mut fsm, &mut raft_ctx);
+
+    thread::sleep(Duration::from_millis(15));
+    handle_peer_msgs(&mut fsm, &mut raft_ctx, vec![PeerMsg::ColdCampaignDeadline]);
+
+    assert!(matches!(
+        fsm.cold_campaign_task(&raft_ctx.global.router)
+            .expect("campaign should install a retry task")
+            .reason,
+        ColdCampaignReason::LeaderUnknown
+    ));
+    let response = cold_probe_response(&fsm, &probe, 2);
+    handle_peer_msgs(
+        &mut fsm,
+        &mut raft_ctx,
+        vec![PeerMsg::RaftMessage(response)],
+    );
+    assert_eq!(fsm.peer.leader_id(), raft::INVALID_ID);
+    assert!(matches!(
+        fsm.cold_campaign_task(&raft_ctx.global.router)
+            .expect("delayed response must not cancel campaign retry")
+            .reason,
+        ColdCampaignReason::LeaderUnknown
+    ));
     mark_shutdown();
 }
 
@@ -399,24 +491,22 @@ fn test_cold_down_store_work_cancels_after_reachability_change() {
 
     raft_ctx.global.router.broadcast_unreachable(2);
     raft_ctx.global.router.broadcast_unreachable(3);
-    let reachability_epoch = raft_ctx.global.router.store_reachability_snapshot().0;
+    let reachability_epoch = raft_ctx.global.router.store_reachability_snapshot().epoch;
     let reason = ColdCampaignReason::LeaderStoreDown {
         store_id: 2,
-        suspected_store_ids: vec![2, 3],
         reachability_epoch,
     };
-    fsm.schedule_cold_campaign_retry(&raft_ctx.cfg, reason, Duration::from_secs(10));
-    assert!(fsm.cold_campaign_retry(&raft_ctx.global.router).is_some());
+    fsm.schedule_cold_campaign(&raft_ctx.cfg, reason, Duration::from_secs(10));
+    assert!(fsm.cold_campaign_task(&raft_ctx.global.router).is_some());
 
     raft_ctx.global.router.broadcast_reachable(2);
-    assert!(fsm.cold_campaign_retry(&raft_ctx.global.router).is_none());
+    assert!(fsm.cold_campaign_task(&raft_ctx.global.router).is_none());
     handle_peer_msgs(
         &mut fsm,
         &mut raft_ctx,
         vec![PeerMsg::SignificantMsg(
             SignificantMsg::ColdLeaderStoreDown {
                 store_id: 2,
-                suspected_store_ids: vec![2, 3],
                 reachability_epoch,
             },
         )],
@@ -479,7 +569,7 @@ fn test_cold_peer_state_split_check_moves_temp_regular_back_to_cold() {
 }
 
 #[test]
-fn test_cold_peer_entered_event_rechecks_mature_store_failure() {
+fn test_cold_peer_entered_uses_transport_observation_for_grace() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
@@ -496,6 +586,9 @@ fn test_cold_peer_entered_event_rechecks_mature_store_failure() {
     raft_ctx.global.router = RaftRouter::new(peer_sender, store_sender);
     raft_ctx.global.router.broadcast_unreachable(2);
     raft_ctx.global.router.broadcast_unreachable(3);
+    // Grace starts when the transport records the failure, not when StoreFsm
+    // later handles the queued StoreUnreachable message.
+    thread::sleep(Duration::from_millis(5));
 
     let applier = Applier::new_from_peer(&fsm);
     let store_meta = Arc::new(Mutex::new(StoreMeta::new(PENDING_MSG_CAP)));
@@ -508,7 +601,6 @@ fn test_cold_peer_entered_event_rechecks_mature_store_failure() {
     handler.handle_msg(StoreMsg::StoreUnreachable { store_id: 2 });
     handler.handle_msg(StoreMsg::StoreUnreachable { store_id: 3 });
     while peer_receiver.try_recv().is_ok() {}
-    thread::sleep(Duration::from_millis(5));
     handler.handle_msg(StoreMsg::ColdPeerEntered(1));
 
     let (region_id, msg) = peer_receiver

@@ -480,12 +480,6 @@ impl DiskFullPeers {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct ColdLeaderProbe {
-    pub(crate) id: Uuid,
-    pub(crate) deadline: StdInstant,
-}
-
 pub(crate) struct Peer {
     /// The ID of the Region which this Peer belongs to.
     pub(crate) region_id: u64,
@@ -591,8 +585,6 @@ pub(crate) struct Peer {
     leader_lease: Lease,
     /// Runtime-only state used by the cold-region scheduling policy.
     cold_state: ColdPeerState,
-    /// Outstanding leader-discovery probe for a cold follower.
-    cold_leader_probe: Option<ColdLeaderProbe>,
 
     pub(crate) peer_stat: PeerStat,
 
@@ -745,7 +737,6 @@ impl Peer {
             reported_leader_id: 0,
             leader_missing_time: Some(Instant::now()),
             cold_state: ColdPeerState::Regular,
-            cold_leader_probe: None,
             max_apply_unpersisted_log_limit: cfg.max_apply_unpersisted_log_limit,
             enable_apply_unpersisted_log_state: false,
             min_safe_index_for_unpersisted_apply: last_index,
@@ -1074,9 +1065,6 @@ impl Peer {
             return;
         }
         self.cold_state = state;
-        if state != ColdPeerState::Cold {
-            self.cold_leader_probe = None;
-        }
         info!(
             "update cold peer state";
             "tag" => self.tag(),
@@ -1138,9 +1126,6 @@ impl Peer {
         if !self.is_cold() || !self.cold_campaign_allowed() {
             return None;
         }
-        // A delayed discovery response must not restore a leader after the peer
-        // has moved into a campaign state.
-        self.cold_leader_probe = None;
         let result = self.raft_group.campaign();
         // A real campaign resets election_elapsed when pre-vote is disabled.
         // The peer was already Cold with an expired vote lease, so preserve
@@ -1149,43 +1134,7 @@ impl Peer {
         Some(result)
     }
 
-    pub(crate) fn cold_leader_probe_deadline(&mut self) -> Option<StdInstant> {
-        if !self.is_cold() || self.is_leader() || self.leader_id() != raft::INVALID_ID {
-            self.cold_leader_probe = None;
-        }
-        self.cold_leader_probe.as_ref().map(|probe| probe.deadline)
-    }
-
-    pub(crate) fn cold_leader_probe_timed_out(&mut self) -> bool {
-        if !self.is_cold() || self.is_leader() || self.leader_id() != raft::INVALID_ID {
-            self.cold_leader_probe = None;
-            return false;
-        }
-        let Some(probe) = self.cold_leader_probe.as_ref() else {
-            return false;
-        };
-        if probe.deadline > StdInstant::now() {
-            return false;
-        }
-        self.cold_leader_probe = None;
-        true
-    }
-
-    pub(crate) fn maybe_send_cold_leader_probe(
-        &mut self,
-        ctx: &mut RaftContext,
-        timeout: Duration,
-    ) -> bool {
-        if !self.is_cold() || self.is_leader() || self.leader_id() != raft::INVALID_ID {
-            self.cold_leader_probe = None;
-            return false;
-        }
-        // Keep even an expired probe until the timeout handler consumes it, so
-        // repeated foreground reads cannot keep pushing out the campaign.
-        if self.cold_leader_probe.is_some() {
-            return false;
-        }
-
+    pub(crate) fn send_cold_leader_probe(&mut self, ctx: &mut RaftContext) -> Option<Uuid> {
         let id = Uuid::new_v4();
         let payload = ReadIndexContext {
             id,
@@ -1222,36 +1171,23 @@ impl Peer {
             }
         }
         if messages.is_empty() {
-            return false;
+            return None;
         }
 
-        self.cold_leader_probe = Some(ColdLeaderProbe {
-            id,
-            deadline: StdInstant::now() + timeout,
-        });
         self.send_raft_messages(ctx, messages);
-        true
+        Some(id)
     }
 
-    pub(crate) fn observe_cold_leader_probe_response(
+    pub(crate) fn restore_cold_leader_from_probe(
         &mut self,
-        probe_id: Uuid,
         leader_id: u64,
         response_term: u64,
     ) -> bool {
-        let Some(probe) = self.cold_leader_probe.as_ref() else {
-            return false;
-        };
-        if probe.id != probe_id
-            || leader_id == raft::INVALID_ID
+        if leader_id == raft::INVALID_ID
             || !self.is_cold()
             || self.get_role() != raft::StateRole::Follower
             || response_term != self.term()
         {
-            return false;
-        }
-        self.cold_leader_probe = None;
-        if self.is_leader() {
             return false;
         }
         if self.raft_group.raft.leader_id != leader_id {

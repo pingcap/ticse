@@ -267,23 +267,28 @@ Idle and cold peer criteria.
   is reached. A cold follower
   with a known leader does no background work. A cold follower with
   `leader_id == INVALID_ID` sends a read-index leader-discovery probe to up to
-  two other voters; a probe response restores the cached leader id, and probe
-  timeout campaigns while the peer stays `Cold`.
+  two other voters. The probe id and first-campaign deadline live in the same
+  cold campaign task used by follow-up retries. A matching response restores
+  the cached leader id and cancels the task; deadline expiry consumes the probe
+  phase before campaigning, so delayed responses cannot restore an obsolete
+  leader hint.
 - Every cold campaign path is guarded by raft-rs `promotable()` and an explicit
   witness check. Learners and witnesses may remain cold and probe for a leader,
   but they never campaign.
-- Pending cold follower read-index work uses a request-local timeout. When the
-  timeout expires, the worker sends a one-shot timeout message so the follower
-  campaigns while remaining `Cold`. Deadlines are stored in a map plus min-heap
+- Pending cold follower read-index work uses the Raft election timeout as a
+  request-local timeout. When it expires, the worker sends a one-shot timeout
+  message so the follower campaigns while remaining `Cold`. Deadlines are
+  stored in a map plus min-heap
   so the raft loop checks only expired candidates instead of scanning every
   pending cold read. The worker caps the number of read timeout messages sent in
-  one receive loop, matching the leader-discovery probe timeout pacing.
+  one receive loop.
   If the first campaign is lost or rejected, the peer registers a cold campaign
-  retry deadline. The raft worker drains that retry heap at a bounded rate per
-  raft base tick, so recovery does not move a large number of cold peers into
-  ordinary Raft ticks at once. Request-driven retry is limited to a small window
-  after the timeout; down-store retry is limited to the configured recovery
-  target duration, with one election timeout as the minimum useful window.
+  retry deadline. Leader-probe deadlines and campaign retries share one heap;
+  the raft worker drains it at a bounded rate per raft base tick, so restart or
+  recovery does not create an election burst. Request-driven retry is limited
+  to a small window after the timeout; down-store retry is limited to the
+  configured recovery target duration, with one election timeout as the minimum
+  useful window.
   The timed-out request may be cleared by role change and return `StaleCommand`;
   this is intentional, and the client retry uses the recovered leader or a fresh
   read-index request.
@@ -1213,14 +1218,16 @@ Peer idling and cold regions.
   not run periodic Raft ticks inside the Raft state
   machine; if their leader is unknown, the cold sweep sends a bounded
   leader-discovery read-index probe.
-- Unresolved read-index work uses a request-local timeout and then campaigns
-  while staying in `Cold`. The worker keeps read timeout deadlines in a min-heap
+- Unresolved read-index work uses the Raft election timeout as a request-local
+  timeout and then campaigns while staying in `Cold`. The worker keeps read
+  timeout deadlines in a min-heap
   and validates each expired entry against the current deadline map before
   sending the timeout message; dispatch is capped per receive loop.
-  Leader-discovery probes use the same timeout budget and a separate deadline
-  heap, also capped per receive loop. Campaign retry uses a separate cold retry
-  heap that is drained at a bounded rate per raft base tick and bounded by a
-  source-specific retry window. The read timeout path restores leadership but
+  Leader-discovery probes use the same timeout budget and share the bounded cold
+  campaign deadline heap with follow-up retries. The probe id is retained only
+  as the task's pre-campaign phase; a matching response cancels the task, while
+  expiry converts it to a campaign and source-specific retry window. The read
+  timeout path restores leadership but
   does not preserve the original read across role change; it may return
   `StaleCommand` and rely on client retry. The leaderless foreground read path
   starts request-driven campaign immediately and returns retryable
@@ -1230,13 +1237,14 @@ Peer idling and cold regions.
   range order and send a recovery campaign only to the deterministic candidate
   for regions whose cached leader is on the suspected-down store. The peer stays
   in `Cold`; follow-up campaigns are driven by the bounded cold retry heap.
-  `RaftRouter` owns the local reachability generation: a successful outbound
-  transport connection clears the corresponding suspicion. Inbound Raft
-  messages do not change it because they prove only the opposite communication
-  direction and may have been in flight before the outbound failure.
-  Store scans, queued recovery messages, and retries carry or revalidate that
-  generation, so recovery observed before a reachability change cannot campaign
-  afterward. The recovery cursor is kept until it reaches the end of the local
+  `RaftRouter` owns the local reachability generation and first-observed time:
+  a successful outbound transport connection clears the corresponding
+  suspicion. Inbound Raft messages do not change it because they prove only the
+  opposite communication direction and may have been in flight before the
+  outbound failure. Store scans, queued recovery messages, and retries carry or
+  revalidate that generation and re-read the current suspected-store set, so
+  recovery observed before a reachability change cannot campaign afterward.
+  The recovery cursor is kept until it reaches the end of the local
   region map and then stops. If a `TempRegular` peer enters `Cold` after that
   pass skipped it, it sends one `ColdPeerEntered` store event when the shared
   tracker has an unreachable store; StoreFsm checks only that peer against the

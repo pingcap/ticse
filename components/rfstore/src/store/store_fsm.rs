@@ -16,7 +16,7 @@ use std::{
         },
     },
     thread::JoinHandle,
-    time::{Duration, Instant as StdInstant},
+    time::Duration,
 };
 
 use api_version::ApiV2;
@@ -1383,11 +1383,9 @@ pub(crate) struct RaftContext {
 
 pub(crate) struct PeerTickScheduleUpdate {
     pub(crate) region_id: u64,
-    pub(crate) regular_tick: bool,
-    pub(crate) cold_region_tick: bool,
+    pub(crate) cold: bool,
     pub(crate) cold_read_timeout_after: Option<Duration>,
-    pub(crate) cold_campaign_retry: Option<ColdCampaignRetry>,
-    pub(crate) cold_leader_probe_deadline: Option<StdInstant>,
+    pub(crate) cold_campaign_task: Option<ColdCampaignTask>,
 }
 
 #[derive(PartialEq)]
@@ -1609,16 +1607,9 @@ pub(crate) struct StoreFsm {
 #[derive(Default)]
 struct ColdDownStoreRecovery {
     reachability_epoch: u64,
-    suspected_down_stores: HashMap<u64, SuspectedDownStore>,
     scan_target_store_ids: Vec<u64>,
     cursor_end_key: Vec<u8>,
     scan_completed: bool,
-}
-
-#[derive(Clone, Copy)]
-struct SuspectedDownStore {
-    generation: u64,
-    first_seen: Instant,
 }
 
 fn next_cold_recovery_region_batch(
@@ -1917,22 +1908,22 @@ impl<'a> StoreMsgHandler<'a> {
         );
     }
 
-    fn cold_store_recovery_snapshot(&mut self, now: Instant) -> (u64, Vec<u64>, Vec<u64>) {
+    fn cold_store_recovery_snapshot(&self, now: Instant) -> (u64, Vec<u64>, Vec<u64>) {
         let grace_period = self.ctx.cfg.cold_region.store_down_grace_period.0;
-        let (reachability_epoch, suspected_store_ids) = self.sync_cold_store_reachability(now);
-        let mut recovery_target_store_ids = self
-            .store
-            .cold_down_store_recovery
-            .suspected_down_stores
-            .iter()
-            .filter_map(|(&store_id, observation)| {
-                (now.saturating_duration_since(observation.first_seen) >= grace_period)
-                    .then_some(store_id)
-            })
-            .collect::<Vec<_>>();
-        recovery_target_store_ids.sort_unstable();
+        let snapshot = self.ctx.global.router.store_reachability_snapshot();
+        let mut suspected_store_ids = Vec::with_capacity(snapshot.unreachable.len());
+        let mut recovery_target_store_ids = Vec::with_capacity(snapshot.unreachable.len());
+        for (store_id, observation) in snapshot.unreachable {
+            if store_id == self.ctx.store_id() {
+                continue;
+            }
+            suspected_store_ids.push(store_id);
+            if now.saturating_duration_since(observation.first_seen) >= grace_period {
+                recovery_target_store_ids.push(store_id);
+            }
+        }
         (
-            reachability_epoch,
+            snapshot.epoch,
             suspected_store_ids,
             recovery_target_store_ids,
         )
@@ -1966,46 +1957,9 @@ impl<'a> StoreMsgHandler<'a> {
             region_id,
             SignificantMsg::ColdLeaderStoreDown {
                 store_id: down_store_id,
-                suspected_store_ids: suspected_store_ids.to_vec(),
                 reachability_epoch,
             },
         );
-    }
-
-    fn sync_cold_store_reachability(&mut self, now: Instant) -> (u64, Vec<u64>) {
-        let (epoch, mut unreachable_stores) = self.ctx.global.router.store_reachability_snapshot();
-        unreachable_stores.retain(|&(store_id, _)| store_id != self.ctx.store_id());
-        let recovery = &mut self.store.cold_down_store_recovery;
-        recovery
-            .suspected_down_stores
-            .retain(|store_id, observation| {
-                unreachable_stores
-                    .binary_search_by_key(store_id, |&(store_id, _)| store_id)
-                    .is_ok_and(|index| unreachable_stores[index].1 == observation.generation)
-            });
-        for &(store_id, generation) in &unreachable_stores {
-            let observation =
-                recovery
-                    .suspected_down_stores
-                    .entry(store_id)
-                    .or_insert(SuspectedDownStore {
-                        generation,
-                        first_seen: now,
-                    });
-            if observation.generation != generation {
-                *observation = SuspectedDownStore {
-                    generation,
-                    first_seen: now,
-                };
-            }
-        }
-        (
-            epoch,
-            unreachable_stores
-                .into_iter()
-                .map(|(store_id, _)| store_id)
-                .collect(),
-        )
     }
 
     fn next_cold_recovery_region_batch(&mut self, limit: usize) -> (Vec<u64>, bool) {
@@ -2483,9 +2437,6 @@ impl<'a> StoreMsgHandler<'a> {
 
     fn on_store_unreachable(&mut self, store_id: u64) {
         let now = Instant::now();
-        if self.ctx.cfg.cold_region.enabled && store_id != self.ctx.store_id() {
-            self.sync_cold_store_reachability(now);
-        }
         if self
             .store
             .last_unreachable_report

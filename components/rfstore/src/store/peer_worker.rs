@@ -54,9 +54,8 @@ use crate::{
 // If an `ApplyFuture`'s running time exceeds this threshold, it should
 // call `reschedule` to release the thread for other tasks.
 const APPLY_FUTURE_RESCHEDURE_DURATION: Duration = Duration::from_millis(5);
-const COLD_CAMPAIGN_RETRY_MAX_PER_TICK: usize = 64;
+const COLD_CAMPAIGN_MAX_PER_TICK: usize = 64;
 const COLD_READ_INDEX_TIMEOUT_MAX_PER_TICK: usize = 64;
-const COLD_LEADER_PROBE_TIMEOUT_MAX_PER_TICK: usize = 64;
 const COLD_DEADLINE_HEAP_REBUILD_SLACK: usize = 1024;
 const COLD_REGION_SEGMENTS: usize = 1024;
 
@@ -189,14 +188,12 @@ impl PeerInbox {
             && ctx.worker_type != WorkerType::Idle
             && (was_cold || peer_fsm.peer.is_cold())
         {
-            let cold_campaign_retry = peer_fsm.cold_campaign_retry(&ctx.global.router);
+            let cold_campaign_task = peer_fsm.cold_campaign_task(&ctx.global.router);
             ctx.peer_tick_schedule_updates.push(PeerTickScheduleUpdate {
                 region_id,
-                regular_tick: peer_fsm.regular_tick_active(),
-                cold_region_tick: peer_fsm.cold_region_tick_active(),
+                cold: peer_fsm.peer.is_cold(),
                 cold_read_timeout_after: peer_fsm.cold_read_timeout_after(&ctx.cfg),
-                cold_campaign_retry,
-                cold_leader_probe_deadline: peer_fsm.cold_leader_probe_deadline(),
+                cold_campaign_task,
             });
         }
         peer_fsm.maybe_report_startup_connected(ctx);
@@ -320,11 +317,9 @@ pub(crate) struct RaftWorker {
     cold_region_ticker: Option<SegmentTicker>,
     cold_read_timeout_deadlines: HashMap<u64, StdInstant>,
     cold_read_timeout_heap: BinaryHeap<Reverse<(StdInstant, u64)>>,
-    cold_campaign_retry_deadlines: HashMap<u64, StdInstant>,
-    cold_campaign_retry_heap: BinaryHeap<Reverse<(StdInstant, u64)>>,
-    last_cold_campaign_retry_dispatch: StdInstant,
-    cold_leader_probe_deadlines: HashMap<u64, StdInstant>,
-    cold_leader_probe_heap: BinaryHeap<Reverse<(StdInstant, u64)>>,
+    cold_campaign_deadlines: HashMap<u64, StdInstant>,
+    cold_campaign_heap: BinaryHeap<Reverse<(StdInstant, u64)>>,
+    last_cold_campaign_dispatch: StdInstant,
 }
 
 const PEER_INBOX_STATISTIC_COUNT: usize = 5;
@@ -369,11 +364,9 @@ impl RaftWorker {
             cold_region_ticker,
             cold_read_timeout_deadlines: HashMap::default(),
             cold_read_timeout_heap: BinaryHeap::default(),
-            cold_campaign_retry_deadlines: HashMap::default(),
-            cold_campaign_retry_heap: BinaryHeap::default(),
-            last_cold_campaign_retry_dispatch: StdInstant::now(),
-            cold_leader_probe_deadlines: HashMap::default(),
-            cold_leader_probe_heap: BinaryHeap::default(),
+            cold_campaign_deadlines: HashMap::default(),
+            cold_campaign_heap: BinaryHeap::default(),
+            last_cold_campaign_dispatch: StdInstant::now(),
         }
     }
 
@@ -506,10 +499,10 @@ impl RaftWorker {
         let mut now = None;
         for update in mem::take(&mut self.ctx.peer_tick_schedule_updates) {
             self.ctx
-                .set_peer_regular_tick(update.region_id, update.regular_tick);
+                .set_peer_regular_tick(update.region_id, !update.cold);
 
             if let Some(ticker) = self.cold_region_ticker.as_mut() {
-                if update.cold_region_tick {
+                if update.cold {
                     ticker.insert(update.region_id);
                 } else {
                     ticker.remove(update.region_id);
@@ -534,26 +527,15 @@ impl RaftWorker {
                 self.cold_read_timeout_deadlines.remove(&update.region_id);
             }
 
-            if let Some(retry) = update.cold_campaign_retry {
+            if let Some(task) = update.cold_campaign_task {
                 update_cold_deadline(
-                    &mut self.cold_campaign_retry_deadlines,
-                    &mut self.cold_campaign_retry_heap,
+                    &mut self.cold_campaign_deadlines,
+                    &mut self.cold_campaign_heap,
                     update.region_id,
-                    retry.deadline,
+                    task.deadline,
                 );
             } else {
-                self.cold_campaign_retry_deadlines.remove(&update.region_id);
-            }
-
-            if let Some(deadline) = update.cold_leader_probe_deadline {
-                update_cold_deadline(
-                    &mut self.cold_leader_probe_deadlines,
-                    &mut self.cold_leader_probe_heap,
-                    update.region_id,
-                    deadline,
-                );
-            } else {
-                self.cold_leader_probe_deadlines.remove(&update.region_id);
+                self.cold_campaign_deadlines.remove(&update.region_id);
             }
         }
         rebuild_cold_deadline_heap_if_needed(
@@ -561,12 +543,8 @@ impl RaftWorker {
             &mut self.cold_read_timeout_heap,
         );
         rebuild_cold_deadline_heap_if_needed(
-            &self.cold_campaign_retry_deadlines,
-            &mut self.cold_campaign_retry_heap,
-        );
-        rebuild_cold_deadline_heap_if_needed(
-            &self.cold_leader_probe_deadlines,
-            &mut self.cold_leader_probe_heap,
+            &self.cold_campaign_deadlines,
+            &mut self.cold_campaign_heap,
         );
     }
 
@@ -718,8 +696,7 @@ impl RaftWorker {
 
         self.append_cold_region_ticks(inboxes);
         self.append_cold_read_index_timeouts(inboxes);
-        self.append_cold_leader_probe_timeouts(inboxes);
-        self.append_cold_campaign_retries(inboxes);
+        self.append_cold_campaign_deadlines(inboxes);
         STORE_RECV_MSGS_DURATION_HISTOGRAM
             .observe(duration_to_sec(receive_time.saturating_elapsed()));
         Ok(())
@@ -828,68 +805,37 @@ impl RaftWorker {
         }
     }
 
-    fn append_cold_leader_probe_timeouts(&mut self, inboxes: &mut Inboxes) {
-        if self.cold_leader_probe_heap.is_empty() {
-            return;
-        }
-        let now = StdInstant::now();
-        let mut work_count = 0;
-        while work_count < COLD_LEADER_PROBE_TIMEOUT_MAX_PER_TICK {
-            let Some(&Reverse((deadline, region_id))) = self.cold_leader_probe_heap.peek() else {
-                break;
-            };
-            if deadline > now {
-                break;
-            }
-            self.cold_leader_probe_heap.pop();
-            work_count += 1;
-            if self.cold_leader_probe_deadlines.get(&region_id).copied() != Some(deadline) {
-                continue;
-            }
-            self.cold_leader_probe_deadlines.remove(&region_id);
-            if self.ctx.try_get_peer(region_id).is_some() {
-                self.append_msg(
-                    inboxes,
-                    region_id,
-                    Box::new(PeerMsg::ColdLeaderProbeTimeout),
-                );
-            }
-        }
-    }
-
-    fn append_cold_campaign_retries(&mut self, inboxes: &mut Inboxes) {
-        // Campaign retry is intentionally paced outside the normal segment tick
-        // path so a store event cannot move many cold peers into Raft ticking.
-        if self.cold_campaign_retry_heap.is_empty()
-            || self.last_cold_campaign_retry_dispatch.elapsed()
-                < Duration::from_millis(self.tick_millis)
+    fn append_cold_campaign_deadlines(&mut self, inboxes: &mut Inboxes) {
+        // Cold campaigns are intentionally paced outside the normal segment
+        // tick path so restart or store events cannot create an election burst.
+        if self.cold_campaign_heap.is_empty()
+            || self.last_cold_campaign_dispatch.elapsed() < Duration::from_millis(self.tick_millis)
         {
             return;
         }
 
-        self.last_cold_campaign_retry_dispatch = StdInstant::now();
-        let now = self.last_cold_campaign_retry_dispatch;
+        self.last_cold_campaign_dispatch = StdInstant::now();
+        let now = self.last_cold_campaign_dispatch;
         let mut work_count = 0;
-        while work_count < COLD_CAMPAIGN_RETRY_MAX_PER_TICK {
-            let Some(&Reverse((deadline, region_id))) = self.cold_campaign_retry_heap.peek() else {
+        while work_count < COLD_CAMPAIGN_MAX_PER_TICK {
+            let Some(&Reverse((deadline, region_id))) = self.cold_campaign_heap.peek() else {
                 break;
             };
             if deadline > now {
                 break;
             }
-            self.cold_campaign_retry_heap.pop();
+            self.cold_campaign_heap.pop();
             work_count += 1;
-            let Some(current_deadline) =
-                self.cold_campaign_retry_deadlines.get(&region_id).copied()
+            let Some(current_deadline) = self.cold_campaign_deadlines.get(&region_id).copied()
             else {
                 continue;
             };
             if current_deadline != deadline {
                 continue;
             }
-            self.cold_campaign_retry_deadlines.remove(&region_id);
+            self.cold_campaign_deadlines.remove(&region_id);
             if self.ctx.try_get_peer(region_id).is_some() {
-                self.append_msg(inboxes, region_id, Box::new(PeerMsg::ColdCampaignRetry));
+                self.append_msg(inboxes, region_id, Box::new(PeerMsg::ColdCampaignDeadline));
             }
         }
     }
@@ -938,8 +884,7 @@ impl RaftWorker {
             PeerMsg::Tick => {}
             PeerMsg::ColdRegionTick => {}
             PeerMsg::ColdReadIndexTimeout => {}
-            PeerMsg::ColdCampaignRetry => {}
-            PeerMsg::ColdLeaderProbeTimeout => {}
+            PeerMsg::ColdCampaignDeadline => {}
             PeerMsg::Start => {}
             PeerMsg::ApplyResult(_) => {}
             PeerMsg::CasualMessage(_) => {}

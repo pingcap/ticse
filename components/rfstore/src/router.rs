@@ -21,7 +21,7 @@ use tikv_util::{
     deadline::Deadline,
     error,
     mpsc::{self, LooseBoundedSender, Receiver, Sender},
-    time::ThreadReadId,
+    time::{Instant, ThreadReadId},
     warn,
 };
 use trace_event::types::TraceContext;
@@ -184,7 +184,19 @@ struct StoreReachability {
 #[derive(Default)]
 struct StoreReachabilityState {
     epoch: u64,
-    unreachable: HashMap<u64, u64>,
+    unreachable: HashMap<u64, StoreReachabilityObservation>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StoreReachabilityObservation {
+    pub(crate) generation: u64,
+    pub(crate) first_seen: Instant,
+}
+
+#[derive(Debug)]
+pub(crate) struct StoreReachabilitySnapshot {
+    pub(crate) epoch: u64,
+    pub(crate) unreachable: Vec<(u64, StoreReachabilityObservation)>,
 }
 
 impl StoreReachability {
@@ -199,7 +211,13 @@ impl StoreReachability {
         }
         state.epoch = state.epoch.wrapping_add(1);
         let generation = state.epoch;
-        state.unreachable.insert(store_id, generation);
+        state.unreachable.insert(
+            store_id,
+            StoreReachabilityObservation {
+                generation,
+                first_seen: Instant::now(),
+            },
+        );
         self.has_unreachable.store(true, Ordering::Release);
     }
 
@@ -217,19 +235,18 @@ impl StoreReachability {
         }
     }
 
-    fn snapshot(&self) -> (u64, Vec<(u64, u64)>) {
+    fn snapshot(&self) -> StoreReachabilitySnapshot {
         let state = self.state.lock().unwrap();
         let mut unreachable = state
             .unreachable
             .iter()
-            .map(|(&store_id, &generation)| (store_id, generation))
+            .map(|(&store_id, &observation)| (store_id, observation))
             .collect::<Vec<_>>();
-        unreachable.sort_unstable();
-        (state.epoch, unreachable)
-    }
-
-    fn is_epoch_current(&self, epoch: u64) -> bool {
-        self.state.lock().unwrap().epoch == epoch
+        unreachable.sort_unstable_by_key(|(store_id, _)| *store_id);
+        StoreReachabilitySnapshot {
+            epoch: state.epoch,
+            unreachable,
+        }
     }
 }
 
@@ -242,7 +259,7 @@ impl RaftRouter {
         }
     }
 
-    pub(crate) fn store_reachability_snapshot(&self) -> (u64, Vec<(u64, u64)>) {
+    pub(crate) fn store_reachability_snapshot(&self) -> StoreReachabilitySnapshot {
         self.store_reachability.snapshot()
     }
 
@@ -250,10 +267,6 @@ impl RaftRouter {
         self.store_reachability
             .has_unreachable
             .load(Ordering::Acquire)
-    }
-
-    pub(crate) fn is_store_reachability_epoch_current(&self, epoch: u64) -> bool {
-        self.store_reachability.is_epoch_current(epoch)
     }
 
     pub(crate) fn try_send(&self, id: u64, msg: PeerMsg) -> bool {
@@ -538,27 +551,40 @@ mod tests {
         let router = RaftRouter::new(peer_sender, store_sender);
 
         router.broadcast_unreachable(2);
-        let (first_epoch, first_snapshot) = router.store_reachability_snapshot();
-        assert_eq!(first_snapshot, vec![(2, first_epoch)]);
+        let first_snapshot = router.store_reachability_snapshot();
+        let first_epoch = first_snapshot.epoch;
+        assert_eq!(first_snapshot.unreachable.len(), 1);
+        assert_eq!(first_snapshot.unreachable[0].0, 2);
+        assert_eq!(first_snapshot.unreachable[0].1.generation, first_epoch);
+        let first_seen = first_snapshot.unreachable[0].1.first_seen;
 
         router.broadcast_unreachable(2);
-        assert_eq!(router.store_reachability_snapshot().0, first_epoch);
+        let repeated_snapshot = router.store_reachability_snapshot();
+        assert_eq!(repeated_snapshot.epoch, first_epoch);
+        assert_eq!(repeated_snapshot.unreachable[0].1.first_seen, first_seen);
 
         let mut message = new_raft_message(1, 0);
         message.mut_from_peer().set_store_id(2);
         router.send_raft_msg(message);
-        assert_eq!(
-            router.store_reachability_snapshot(),
-            (first_epoch, vec![(2, first_epoch)])
-        );
+        let inbound_snapshot = router.store_reachability_snapshot();
+        assert_eq!(inbound_snapshot.epoch, first_epoch);
+        assert_eq!(inbound_snapshot.unreachable[0].1.generation, first_epoch);
+        assert_eq!(inbound_snapshot.unreachable[0].1.first_seen, first_seen);
 
         router.broadcast_reachable(2);
-        assert!(router.store_reachability_snapshot().1.is_empty());
-        assert!(!router.is_store_reachability_epoch_current(first_epoch));
+        let reachable_snapshot = router.store_reachability_snapshot();
+        assert!(reachable_snapshot.unreachable.is_empty());
+        assert!(reachable_snapshot.epoch > first_epoch);
 
         router.broadcast_unreachable(2);
-        let (second_epoch, second_snapshot) = router.store_reachability_snapshot();
-        assert!(second_epoch > first_epoch);
-        assert_eq!(second_snapshot, vec![(2, second_epoch)]);
+        let second_snapshot = router.store_reachability_snapshot();
+        assert!(second_snapshot.epoch > first_epoch);
+        assert_eq!(second_snapshot.unreachable.len(), 1);
+        assert_eq!(second_snapshot.unreachable[0].0, 2);
+        assert_eq!(
+            second_snapshot.unreachable[0].1.generation,
+            second_snapshot.epoch
+        );
+        assert!(second_snapshot.unreachable[0].1.first_seen >= first_seen);
     }
 }

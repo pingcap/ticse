@@ -54,6 +54,7 @@ use tikv_util::{
 use trace_event::types::TraceContext;
 use tracker::GLOBAL_TRACKERS;
 use txn_types::{Key, TimeStamp, WriteBatchFlags};
+use uuid::Uuid;
 
 use super::{
     CustomRaftLog, RequestInspector, ResolveScheduleCheck, ResolveScheduleOutcome,
@@ -63,7 +64,7 @@ use crate::{
     DiscardReason, Error, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG, RaftRouter, RaftStoreRouter,
     Result,
     store::{
-        ApplyMetrics, ApplyMsg, CasualMessage, ColdCampaignReason, ColdCampaignRetry, Config,
+        ApplyMetrics, ApplyMsg, CasualMessage, ColdCampaignReason, ColdCampaignTask, Config,
         CustomBuilder, CustomRaftLogType, Engines, MsgApplyResult, PEER_TICK_CHECK_LONG,
         PEER_TICK_FILE_GC_COMPACTION_CHECK, PEER_TICK_MAINTENANCE, PEER_TICK_PD_HEARTBEAT,
         PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_REACTIVATE_MEMORY_LOCK,
@@ -233,7 +234,7 @@ pub struct PeerFsm {
     /// Counter for reactivating in-memory pessimistic locks after leader
     /// transfer fails.
     pub(crate) reactivate_memory_lock_ticks: usize,
-    cold_campaign_retry: Option<ColdCampaignRetry>,
+    cold_campaign_task: Option<ColdCampaignTask>,
 }
 
 impl PeerFsm {
@@ -269,7 +270,7 @@ impl PeerFsm {
             reactivate_memory_lock_ticks: 0,
             ticker: Ticker::new(cfg),
             startup_state: Arc::new(StartupPeerState::default()),
-            cold_campaign_retry: None,
+            cold_campaign_task: None,
         })
     }
 
@@ -304,7 +305,7 @@ impl PeerFsm {
             reactivate_memory_lock_ticks: 0,
             ticker: Ticker::new(cfg),
             startup_state: Arc::new(StartupPeerState::default()),
-            cold_campaign_retry: None,
+            cold_campaign_task: None,
         })
     }
 
@@ -389,20 +390,12 @@ impl PeerFsm {
         let previous_state = self.peer.cold_state();
         self.peer.set_cold_state(state, reason);
         if state != ColdPeerState::Cold {
-            self.cold_campaign_retry = None;
+            self.cold_campaign_task = None;
         }
         if previous_state == ColdPeerState::Cold && state != ColdPeerState::Cold {
             self.ticker.reschedule_elapsed_peer_ticks();
         }
         previous_state == ColdPeerState::TempRegular && state == ColdPeerState::Cold
-    }
-
-    pub(crate) fn regular_tick_active(&self) -> bool {
-        !self.peer.is_cold()
-    }
-
-    pub(crate) fn cold_region_tick_active(&self) -> bool {
-        self.peer.is_cold()
     }
 
     pub(crate) fn cold_read_timeout_after(&self, cfg: &Config) -> Option<std::time::Duration> {
@@ -413,58 +406,91 @@ impl PeerFsm {
             return None;
         }
         self.peer
-            .pending_read_timeout_after(cfg.cold_region.read_index_timeout.0)
+            .pending_read_timeout_after(cfg.raft_election_timeout())
     }
 
-    pub(crate) fn cold_leader_probe_deadline(&mut self) -> Option<StdInstant> {
-        self.peer.cold_leader_probe_deadline()
-    }
-
-    pub(crate) fn schedule_cold_campaign_retry(
+    pub(crate) fn schedule_cold_campaign(
         &mut self,
         cfg: &Config,
         reason: ColdCampaignReason,
         retry_for: Duration,
     ) {
         if !self.peer.is_cold() || self.peer.is_leader() {
-            self.cold_campaign_retry = None;
+            self.cold_campaign_task = None;
             return;
         }
         let now = StdInstant::now();
-        let retry_until = self
-            .cold_campaign_retry
+        let expires_at = self
+            .cold_campaign_task
             .as_ref()
-            .filter(|retry| retry.reason == reason && retry.retry_until > now)
-            .map(|retry| retry.retry_until)
+            .filter(|task| task.reason == reason)
+            .and_then(|task| task.expires_at)
+            .filter(|expires_at| *expires_at > now)
             .unwrap_or(now + retry_for);
-        if retry_until <= now {
-            self.cold_campaign_retry = None;
-            return;
-        }
-        let deadline = cmp::min(now + cfg.raft_election_timeout(), retry_until);
-        self.cold_campaign_retry = Some(ColdCampaignRetry {
+        let deadline = cmp::min(now + cfg.raft_election_timeout(), expires_at);
+        self.cold_campaign_task = Some(ColdCampaignTask {
             deadline,
-            retry_until,
+            expires_at: Some(expires_at),
             reason,
         });
     }
 
-    pub(crate) fn cold_campaign_retry(&mut self, router: &RaftRouter) -> Option<ColdCampaignRetry> {
-        let retry = self.cold_campaign_retry.clone()?;
-        if retry.retry_until > StdInstant::now()
-            && self.is_cold_campaign_retry_active(&retry.reason, router)
+    fn start_cold_leader_probe(&mut self, ctx: &mut RaftContext) -> bool {
+        if self.cold_campaign_task.is_some()
+            || !self.peer.is_cold()
+            || self.peer.is_leader()
+            || self.peer.leader_id() != raft::INVALID_ID
         {
-            return Some(retry);
+            return false;
         }
-        self.cold_campaign_retry = None;
+        let Some(probe_id) = self.peer.send_cold_leader_probe(ctx) else {
+            return false;
+        };
+        self.cold_campaign_task = Some(ColdCampaignTask {
+            deadline: StdInstant::now() + ctx.cfg.raft_election_timeout(),
+            expires_at: None,
+            reason: ColdCampaignReason::LeaderProbe { probe_id },
+        });
+        true
+    }
+
+    fn observe_cold_leader_probe_response(
+        &mut self,
+        probe_id: Uuid,
+        leader_id: u64,
+        response_term: u64,
+    ) -> bool {
+        if !self.cold_campaign_task.as_ref().is_some_and(|task| {
+            matches!(
+                task.reason,
+                ColdCampaignReason::LeaderProbe {
+                    probe_id: expected
+                } if expected == probe_id
+            )
+        }) || !self
+            .peer
+            .restore_cold_leader_from_probe(leader_id, response_term)
+        {
+            return false;
+        }
+        self.cold_campaign_task = None;
+        true
+    }
+
+    pub(crate) fn cold_campaign_task(&mut self, router: &RaftRouter) -> Option<ColdCampaignTask> {
+        let task = self.cold_campaign_task.clone()?;
+        if task
+            .expires_at
+            .is_none_or(|expires_at| expires_at > StdInstant::now())
+            && self.is_cold_campaign_active(&task.reason, router)
+        {
+            return Some(task);
+        }
+        self.cold_campaign_task = None;
         None
     }
 
-    fn is_cold_campaign_retry_active(
-        &self,
-        reason: &ColdCampaignReason,
-        router: &RaftRouter,
-    ) -> bool {
+    fn is_cold_campaign_active(&self, reason: &ColdCampaignReason, router: &RaftRouter) -> bool {
         if !self.peer.is_cold() || self.peer.is_leader() {
             return false;
         }
@@ -473,24 +499,47 @@ impl PeerFsm {
                 let current_leader_id = self.peer.leader_id();
                 current_leader_id == raft::INVALID_ID || current_leader_id == *leader_id
             }
+            ColdCampaignReason::LeaderProbe { .. } => self.peer.leader_id() == raft::INVALID_ID,
             ColdCampaignReason::LeaderUnknown => self.peer.leader_id() == raft::INVALID_ID,
             ColdCampaignReason::LeaderStoreDown {
                 store_id,
-                suspected_store_ids,
                 reachability_epoch,
             } => {
-                router.is_store_reachability_epoch_current(*reachability_epoch)
-                    && (self.peer.leader_id() == raft::INVALID_ID
-                        || self.cold_cached_leader_store_id() == Some(*store_id))
-                    && self.is_cold_down_store_recovery_candidate(suspected_store_ids)
+                let Some(suspected_store_ids) =
+                    self.cold_recovery_store_ids(router, *reachability_epoch)
+                else {
+                    return false;
+                };
+                (self.peer.leader_id() == raft::INVALID_ID
+                    || self.cold_cached_leader_store_id() == Some(*store_id))
+                    && self.is_cold_down_store_recovery_candidate(&suspected_store_ids)
             }
         }
     }
 
+    fn cold_recovery_store_ids(
+        &self,
+        router: &RaftRouter,
+        reachability_epoch: u64,
+    ) -> Option<Vec<u64>> {
+        let snapshot = router.store_reachability_snapshot();
+        if snapshot.epoch != reachability_epoch {
+            return None;
+        }
+        Some(
+            snapshot
+                .unreachable
+                .into_iter()
+                .map(|(store_id, _)| store_id)
+                .filter(|store_id| *store_id != self.peer.peer.get_store_id())
+                .collect(),
+        )
+    }
+
     fn cold_read_index_campaign_retry_active(&self) -> bool {
-        self.cold_campaign_retry.as_ref().is_some_and(|retry| {
-            matches!(retry.reason, ColdCampaignReason::ReadIndexTimeout { .. })
-        })
+        self.cold_campaign_task
+            .as_ref()
+            .is_some_and(|task| matches!(task.reason, ColdCampaignReason::ReadIndexTimeout { .. }))
     }
 
     fn evaluate_cold_state(&self, ctx: &RaftContext) -> ColdPeerState {
@@ -645,8 +694,7 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::Tick => self.on_tick(),
                 PeerMsg::ColdRegionTick => self.on_cold_region_tick(),
                 PeerMsg::ColdReadIndexTimeout => self.on_cold_read_index_timeout(),
-                PeerMsg::ColdCampaignRetry => self.on_cold_campaign_retry(),
-                PeerMsg::ColdLeaderProbeTimeout => self.on_cold_leader_probe_timeout(),
+                PeerMsg::ColdCampaignDeadline => self.on_cold_campaign_deadline(),
                 PeerMsg::ApplyResult(res) => {
                     self.on_apply_result(res);
                 }
@@ -799,18 +847,30 @@ impl<'a> PeerMsgHandler<'a> {
             self.fsm.peer.heartbeat_pd(self.ctx, true);
             return;
         }
-        if self.fsm.peer.leader_id() == raft::INVALID_ID
-            && self.fsm.peer.maybe_send_cold_leader_probe(
-                self.ctx,
-                self.ctx.cfg.cold_region.read_index_timeout.0,
-            )
-        {
+        if self.fsm.start_cold_leader_probe(self.ctx) {
             info!(
                 "cold follower probes peers to discover leader";
                 "tag" => self.fsm.peer.tag(),
                 "peer_id" => self.fsm.peer_id(),
             );
         }
+    }
+
+    fn campaign_cold_peer(&mut self, reason: ColdCampaignReason, retry_for: Duration) {
+        let Some(campaign_result) = self.fsm.peer.cold_campaign() else {
+            return;
+        };
+        if let Err(err) = campaign_result {
+            warn!(
+                "cold campaign failed";
+                "tag" => self.fsm.peer.tag(),
+                "leader_id" => self.fsm.peer.leader_id(),
+                "reason" => ?reason,
+                "err" => ?err,
+            );
+        }
+        self.fsm
+            .schedule_cold_campaign(&self.ctx.cfg, reason, retry_for);
     }
 
     fn on_cold_read_index_timeout(&mut self) {
@@ -821,7 +881,7 @@ impl<'a> PeerMsgHandler<'a> {
             || self
                 .fsm
                 .peer
-                .pending_read_timeout_after(self.ctx.cfg.cold_region.read_index_timeout.0)
+                .pending_read_timeout_after(self.ctx.cfg.raft_election_timeout())
                 != Some(std::time::Duration::default())
         {
             return;
@@ -832,30 +892,40 @@ impl<'a> PeerMsgHandler<'a> {
             "leader_id" => self.fsm.peer.leader_id(),
         );
         let leader_id = self.fsm.peer.leader_id();
-        let Some(campaign_result) = self.fsm.peer.cold_campaign() else {
-            return;
-        };
-        if let Err(err) = campaign_result {
-            warn!(
-                "cold follower request-driven campaign failed";
-                "tag" => self.fsm.peer.tag(),
-                "leader_id" => self.fsm.peer.leader_id(),
-                "err" => ?err,
-            );
-        }
-        self.fsm.schedule_cold_campaign_retry(
-            &self.ctx.cfg,
+        self.campaign_cold_peer(
             ColdCampaignReason::ReadIndexTimeout { leader_id },
             self.ctx.cfg.raft_election_timeout() * 2,
         );
     }
 
-    fn on_cold_campaign_retry(&mut self) {
+    fn on_cold_campaign_deadline(&mut self) {
         self.fsm.refresh_cold_state(self.ctx);
-        let Some(retry) = self.fsm.cold_campaign_retry(&self.ctx.global.router) else {
+        let Some(task) = self.fsm.cold_campaign_task(&self.ctx.global.router) else {
             return;
         };
-        let reason = retry.reason;
+        // The message may refer to an older task that was replaced before the
+        // raft worker applied the updated deadline.
+        if task.deadline > StdInstant::now() {
+            return;
+        }
+        let reason = task.reason;
+
+        if matches!(&reason, ColdCampaignReason::LeaderProbe { .. }) {
+            info!(
+                "cold follower leader probe timed out, starts campaign";
+                "tag" => self.fsm.peer.tag(),
+                "leader_id" => self.fsm.peer.leader_id(),
+            );
+            // Probe responses are accepted only while the matching probe task
+            // is current. Consume it before campaigning so a delayed response
+            // cannot restore an obsolete leader hint.
+            self.fsm.cold_campaign_task = None;
+            self.campaign_cold_peer(
+                ColdCampaignReason::LeaderUnknown,
+                self.ctx.cfg.raft_election_timeout() * 2,
+            );
+            return;
+        }
 
         match &reason {
             ColdCampaignReason::ReadIndexTimeout { .. } => {
@@ -872,6 +942,7 @@ impl<'a> PeerMsgHandler<'a> {
                     "leader_id" => self.fsm.peer.leader_id(),
                 );
             }
+            ColdCampaignReason::LeaderProbe { .. } => unreachable!(),
             ColdCampaignReason::LeaderStoreDown { store_id, .. } => {
                 info!(
                     "cold region retries down-store recovery campaign";
@@ -882,20 +953,10 @@ impl<'a> PeerMsgHandler<'a> {
             }
         }
 
-        let Some(campaign_result) = self.fsm.peer.cold_campaign() else {
-            return;
-        };
-        if let Err(err) = campaign_result {
-            warn!(
-                "cold campaign retry failed";
-                "tag" => self.fsm.peer.tag(),
-                "leader_id" => self.fsm.peer.leader_id(),
-                "err" => ?err,
-            );
-        }
         let retry_for = match &reason {
             ColdCampaignReason::ReadIndexTimeout { .. } => self.ctx.cfg.raft_election_timeout() * 2,
             ColdCampaignReason::LeaderUnknown => self.ctx.cfg.raft_election_timeout() * 2,
+            ColdCampaignReason::LeaderProbe { .. } => unreachable!(),
             ColdCampaignReason::LeaderStoreDown { .. } => cmp::max(
                 self.ctx
                     .cfg
@@ -905,36 +966,7 @@ impl<'a> PeerMsgHandler<'a> {
                 self.ctx.cfg.raft_election_timeout(),
             ),
         };
-        self.fsm
-            .schedule_cold_campaign_retry(&self.ctx.cfg, reason, retry_for);
-    }
-
-    fn on_cold_leader_probe_timeout(&mut self) {
-        self.fsm.refresh_cold_state(self.ctx);
-        if !self.fsm.peer.cold_leader_probe_timed_out() {
-            return;
-        }
-        info!(
-            "cold follower leader probe timed out, starts campaign";
-            "tag" => self.fsm.peer.tag(),
-            "leader_id" => self.fsm.peer.leader_id(),
-        );
-        let Some(campaign_result) = self.fsm.peer.cold_campaign() else {
-            return;
-        };
-        if let Err(err) = campaign_result {
-            warn!(
-                "cold follower leader-discovery campaign failed";
-                "tag" => self.fsm.peer.tag(),
-                "leader_id" => self.fsm.peer.leader_id(),
-                "err" => ?err,
-            );
-        }
-        self.fsm.schedule_cold_campaign_retry(
-            &self.ctx.cfg,
-            ColdCampaignReason::LeaderUnknown,
-            self.ctx.cfg.raft_election_timeout() * 2,
-        );
+        self.campaign_cold_peer(reason, retry_for);
     }
 
     fn start(&mut self) {
@@ -1043,10 +1075,9 @@ impl<'a> PeerMsgHandler<'a> {
             }
             SignificantMsg::ColdLeaderStoreDown {
                 store_id,
-                suspected_store_ids,
                 reachability_epoch,
             } => {
-                self.on_cold_leader_store_down(store_id, &suspected_store_ids, reachability_epoch);
+                self.on_cold_leader_store_down(store_id, reachability_epoch);
             }
             SignificantMsg::CaptureChange {
                 cmd,
@@ -1060,22 +1091,18 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    fn on_cold_leader_store_down(
-        &mut self,
-        down_store_id: u64,
-        suspected_store_ids: &[u64],
-        reachability_epoch: u64,
-    ) {
+    fn on_cold_leader_store_down(&mut self, down_store_id: u64, reachability_epoch: u64) {
         self.fsm.refresh_cold_state(self.ctx);
-        if !self
-            .ctx
-            .global
-            .router
-            .is_store_reachability_epoch_current(reachability_epoch)
-            || self.fsm.cold_cached_leader_store_id() != Some(down_store_id)
+        let Some(suspected_store_ids) = self
+            .fsm
+            .cold_recovery_store_ids(&self.ctx.global.router, reachability_epoch)
+        else {
+            return;
+        };
+        if self.fsm.cold_cached_leader_store_id() != Some(down_store_id)
             || !self
                 .fsm
-                .is_cold_down_store_recovery_candidate(suspected_store_ids)
+                .is_cold_down_store_recovery_candidate(&suspected_store_ids)
         {
             return;
         }
@@ -1085,22 +1112,9 @@ impl<'a> PeerMsgHandler<'a> {
             "down_store_id" => down_store_id,
             "leader_id" => self.fsm.peer.leader_id(),
         );
-        let Some(campaign_result) = self.fsm.peer.cold_campaign() else {
-            return;
-        };
-        if let Err(err) = campaign_result {
-            warn!(
-                "cold region down-store recovery campaign failed";
-                "tag" => self.fsm.peer.tag(),
-                "down_store_id" => down_store_id,
-                "err" => ?err,
-            );
-        }
-        self.fsm.schedule_cold_campaign_retry(
-            &self.ctx.cfg,
+        self.campaign_cold_peer(
             ColdCampaignReason::LeaderStoreDown {
                 store_id: down_store_id,
-                suspected_store_ids: suspected_store_ids.to_vec(),
                 reachability_epoch,
             },
             cmp::max(
@@ -1565,11 +1579,8 @@ impl<'a> PeerMsgHandler<'a> {
 
         if result.is_ok()
             && cold_leader_probe_response.is_some_and(|(probe_id, response_term)| {
-                self.fsm.peer.observe_cold_leader_probe_response(
-                    probe_id,
-                    from_peer_id,
-                    response_term,
-                )
+                self.fsm
+                    .observe_cold_leader_probe_response(probe_id, from_peer_id, response_term)
             })
         {
             info!(
@@ -2014,13 +2025,7 @@ impl<'a> PeerMsgHandler<'a> {
         // ReadIndex can be processed on the replicas.
         let is_read_index_request =
             request.len() == 1 && request[0].get_cmd_type() == CmdType::ReadIndex;
-        let read_only = !msg.get_requests().is_empty()
-            && msg.get_requests().iter().all(|r| {
-                matches!(
-                    r.get_cmd_type(),
-                    CmdType::Get | CmdType::Snap | CmdType::ReadIndex
-                )
-            });
+        let read_only = is_read_only_raft_command(msg);
         let allow_replica_read = read_only && msg.get_header().get_replica_read();
         let flags = WriteBatchFlags::from_bits_check(msg.get_header().get_flags());
         let allow_stale_read = read_only && flags.contains(WriteBatchFlags::STALE_READ);

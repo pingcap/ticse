@@ -33,6 +33,7 @@ use smallvec::{SmallVec, smallvec};
 use tikv_util::time::Instant;
 use trace_event::types::TraceContext;
 use tracker::{TrackerToken, get_tls_tracker_token};
+use uuid::Uuid;
 
 use super::{Peer, PeerInbox, RaftApplyState};
 use crate::store::{
@@ -74,8 +75,7 @@ pub enum PeerMsg {
     RaftlogFetched(crate::store::worker::FetchedLogs),
     ColdRegionTick,
     ColdReadIndexTimeout,
-    ColdCampaignRetry,
-    ColdLeaderProbeTimeout,
+    ColdCampaignDeadline,
     Idle(PeerInbox),
     WakeUp(PeerInbox),
     StoreMsgForWakeUp(StoreMsg),
@@ -86,20 +86,23 @@ pub(crate) enum ColdCampaignReason {
     ReadIndexTimeout {
         leader_id: u64,
     },
+    LeaderProbe {
+        probe_id: Uuid,
+    },
     LeaderUnknown,
     LeaderStoreDown {
         store_id: u64,
-        suspected_store_ids: Vec<u64>,
         reachability_epoch: u64,
     },
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ColdCampaignRetry {
-    /// Next time the raft worker may ask the cold peer to retry campaign.
+pub(crate) struct ColdCampaignTask {
+    /// Next time the raft worker may ask the cold peer to campaign.
     pub(crate) deadline: StdInstant,
-    /// Upper bound for this retry series. Rescheduling preserves this instant.
-    pub(crate) retry_until: StdInstant,
+    /// Upper bound for a retry series. A one-shot pre-campaign task has no
+    /// expiration and remains valid until its deadline is handled or canceled.
+    pub(crate) expires_at: Option<StdInstant>,
     pub(crate) reason: ColdCampaignReason,
 }
 
@@ -152,8 +155,7 @@ impl PeerMsg {
             PeerMsg::RaftlogFetched(_) => "RaftlogFetched",
             PeerMsg::ColdRegionTick => "ColdRegionTick",
             PeerMsg::ColdReadIndexTimeout => "ColdReadIndexTimeout",
-            PeerMsg::ColdCampaignRetry => "ColdCampaignRetry",
-            PeerMsg::ColdLeaderProbeTimeout => "ColdLeaderProbeTimeout",
+            PeerMsg::ColdCampaignDeadline => "ColdCampaignDeadline",
             PeerMsg::Idle(_) => "Idle",
             PeerMsg::WakeUp(_) => "WakeUp",
             PeerMsg::StoreMsgForWakeUp(_) => "StoreMsgForWakeUp",
@@ -178,8 +180,7 @@ impl PeerMsg {
             PeerMsg::RaftlogFetched(_) => 17,
             PeerMsg::ColdRegionTick => 18,
             PeerMsg::ColdReadIndexTimeout => 19,
-            PeerMsg::ColdCampaignRetry => 20,
-            PeerMsg::ColdLeaderProbeTimeout => 21,
+            PeerMsg::ColdCampaignDeadline => 20,
             PeerMsg::Idle(_) => 14,
             PeerMsg::WakeUp(_) => 15,
             PeerMsg::StoreMsgForWakeUp(_) => 16,
@@ -668,7 +669,6 @@ pub enum SignificantMsg {
     /// candidacy before campaigning.
     ColdLeaderStoreDown {
         store_id: u64,
-        suspected_store_ids: Vec<u64>,
         reachability_epoch: u64,
     },
     /// Capture changes of a region.

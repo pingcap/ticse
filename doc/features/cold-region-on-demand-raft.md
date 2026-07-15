@@ -177,7 +177,8 @@ else:
     return retryable NotLeader(region, None)
 ```
 
-The timeout is request-local and does not depend on periodic Raft ticks.
+The timeout is request-local, uses the Raft election timeout, and does not
+depend on periodic Raft ticks.
 For the known-leader path, the timeout path is allowed to return `StaleCommand`
 for the original request. That retry is intentional: the campaign only restores
 leadership, and the client retry then uses the new leader or a fresh read-index
@@ -198,8 +199,8 @@ Tradeoffs:
 
 - If the old leader is alive but `Cold`, an unnecessary leader change can still
   happen.
-- The first follower read can pay probe timeout and election RTT, then retry
-  through the normal read path.
+- A follower read sent through a stale cached leader can pay one election
+  timeout plus election RTT before client retry succeeds.
 
 ## Heartbeat And Tick Strategy
 
@@ -240,7 +241,7 @@ If it is still cold:
 - A follower with `leader_id == INVALID_ID` sends a read-index probe to up to
   two other voter peers. If a probe response arrives, the peer restores the
   cached leader id. If the probe times out, it campaigns while staying `Cold`
-  and any follow-up campaign is driven by the bounded cold retry queue.
+  and any follow-up campaign is driven by the bounded cold campaign queue.
 
 ### Cold Follower
 
@@ -251,9 +252,9 @@ If it is still cold:
   immediately while staying in `Cold` and returns retryable
   `NotLeader(region, None)`.
 - When the cold sweep reaches a follower with no cached leader, it sends a
-  bounded leader-discovery probe. Probe timeout campaigns while staying `Cold`.
-  Follow-up campaign attempts are driven by the bounded cold campaign retry
-  queue, not by ordinary Raft ticks.
+  bounded leader-discovery probe. The probe deadline and follow-up attempts
+  share the bounded cold campaign queue. A matching response restores the
+  leader hint and cancels the task; timeout campaigns while staying `Cold`.
 
 ## Recovery After Leader Store Down
 
@@ -298,8 +299,10 @@ store status into the store FSM. The first implementation records
 connection to that store clears the observation. Inbound Raft messages do not
 clear it because they prove only the opposite communication direction and may
 have been in flight before the outbound failure. Recovery messages and retries
-carry the reachability epoch they were created from and are ignored after the
-observed store set changes. A future revision should replace this local
+carry the reachability epoch they were created from and re-read the current
+suspected-store set, so they are ignored after the observed store set changes.
+The shared tracker owns both the epoch and the first-observed time used by the
+grace period. A future revision should replace this local
 approximation with an explicit PD down-store signal.
 
 ### Local TiKV Activation Rules
@@ -311,7 +314,7 @@ For each cold region:
   - When store tick scans this peer, the local peer campaigns while staying
     `Cold` only if it is the deterministic candidate among voters not in the
     current suspected-down set.
-  - Follow-up campaign attempts stay on the bounded cold campaign retry queue
+  - Follow-up campaign attempts stay on the bounded cold campaign queue
     and stop after the recovery target window, after a new leader is observed,
     when reachability changes, when this peer becomes leader, or when the peer
     is no longer cold.
@@ -439,10 +442,12 @@ be applied through online configuration.
 
 - `cold-region.enabled`
 - `cold-region.max-ts-threshold`
-- `cold-region.read-index-timeout`
 - `cold-region.store-down-grace-period`
 - `cold-region.down-store-recovery-target-duration`
 - `cold-region.region-heartbeat-interval`; default five minutes
+
+Cold read-index and leader-discovery probe timeouts use the Raft election
+timeout, so there is no separate cold-region timeout setting.
 
 `split-region-check-tick-interval` is not a cold-region setting, but cold mode
 requires it to be nonzero because it drives runtime active-to-`Cold` checks. It
@@ -460,7 +465,7 @@ Default strategy:
   when possible. If the follower has no cached leader, the foreground request
   starts campaign immediately and returns retryable `NotLeader(region, None)`.
   A timed-out pending read may return a retryable `StaleCommand`; campaign retry
-  is bounded inside the cold retry queue and normal client retry issues a fresh
+  is bounded inside the cold campaign queue and normal client retry issues a fresh
   read.
 
 ## Risks And Mitigations
