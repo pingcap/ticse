@@ -955,8 +955,6 @@ def graph_panel(
         # set it manually.
         # TODO: remove it when grafanalib fix this.
         extraJson["fillGradient"] = 1
-    elif fill != 0:
-        extraJson["fillGradient"] = 1
     for target in targets:
         # Make sure target is in time_series format.
         target.format = TIME_SERIES_TARGET_FORMAT
