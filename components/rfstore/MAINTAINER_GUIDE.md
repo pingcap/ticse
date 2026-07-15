@@ -1070,6 +1070,9 @@ Raft timing and elections.
 Worker pools and batching.
 - `apply_batch_system.pool_size` controls apply pool parallelism.
 - `aux_worker_count` enables extra raft workers under CPU load.
+- Runtime config preparation caps CPU-limited apply, store, and auxiliary worker
+  counts before validation; direct `Config::validate` still rejects unsanitized
+  values above those limits.
 - `raft_worker_max_batch_size` caps batch size for inbox processing.
 - `io_worker_min_write_duration` reduces write amplification in IO worker.
 

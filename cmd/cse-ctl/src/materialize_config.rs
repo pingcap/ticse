@@ -61,6 +61,7 @@ fn materialize(config_path: &Path) -> Result<String, Box<dyn Error>> {
     ensure_no_unrecognized_config(&unrecognized_keys)?;
     cfg.logger_compatible_adjust();
     cfg.compatible_adjust();
+    cfg.adjust_cpu_limited_worker_counts();
     cfg.validate()?;
     let toml = toml::to_string_pretty(&cfg)?;
     Ok(toml)
@@ -105,6 +106,8 @@ mod tests {
 
     use clap::Parser;
     use tempfile::TempDir;
+    use tikv::config::UNIFIED_READPOOL_MIN_CONCURRENCY;
+    use tikv_util::sys::SysQuota;
 
     use super::*;
 
@@ -152,7 +155,13 @@ mod tests {
     #[test]
     fn test_materialize_config_to_temp_file() {
         let tmp = TempDir::new().unwrap();
-        let config_path = write_test_config(&tmp, &new_test_config(&tmp));
+        let mut cfg = new_test_config(&tmp);
+        let read_pool_limit = std::cmp::max(
+            UNIFIED_READPOOL_MIN_CONCURRENCY,
+            SysQuota::cpu_cores_quota() as usize,
+        );
+        cfg.readpool.unified.max_thread_count = read_pool_limit + 1;
+        let config_path = write_test_config(&tmp, &cfg);
         let output_path = tmp.path().join("out").join("materialized.toml");
 
         let content = materialize(&config_path).expect("materialize should succeed");
@@ -161,8 +170,9 @@ mod tests {
         assert!(output_path.exists(), "output file should be created");
         let written = fs::read_to_string(&output_path).unwrap();
         assert_eq!(written, content);
-        let _reparsed: TikvConfig =
+        let reparsed: TikvConfig =
             toml::from_str(&written).expect("materialized TOML must be valid");
+        assert_eq!(reparsed.readpool.unified.max_thread_count, read_pool_limit);
     }
 
     #[test]
