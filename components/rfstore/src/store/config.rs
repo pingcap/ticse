@@ -11,7 +11,7 @@ use raftstore::{
     coprocessor::config::{SPLIT_KEYS_PER_MB, SPLIT_SIZE_MB},
     store::config::SPLIT_REGION_MAX_KEYS_DEF,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_with::with_prefix;
 use tikv_util::{
     box_err,
@@ -35,8 +35,76 @@ const MAX_BATCH_SIZE_PER_TICK: usize = 256 * 4096;
 /// memory.
 const NOTIFY_CAPACITY_DEF: usize = 262144;
 
+fn default_aux_worker_count(cpu_quota: f64) -> usize {
+    (cpu_quota / 8.0).ceil() as usize
+}
+
+fn default_schema_worker_count(cpu_quota: f64) -> usize {
+    ((cpu_quota / 16.0).ceil() as usize).max(1)
+}
+
+fn default_apply_batch_system(cpu_quota: f64) -> BatchSystemConfig {
+    BatchSystemConfig {
+        pool_size: max_apply_pool_size(cpu_quota),
+        ..Default::default()
+    }
+}
+
+fn default_store_batch_system() -> BatchSystemConfig {
+    BatchSystemConfig {
+        max_batch_size: Some(1024),
+        ..Default::default()
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+// Flattened fields are deserialized even when no matching prefixed key exists.
+// Keep overrides optional so omitted keys preserve rfstore's outer defaults.
+struct BatchSystemConfigOverrides {
+    max_batch_size: Option<usize>,
+    pool_size: Option<usize>,
+    reschedule_duration: Option<ReadableDuration>,
+}
+
+impl BatchSystemConfigOverrides {
+    fn apply_to(self, mut config: BatchSystemConfig) -> BatchSystemConfig {
+        if let Some(max_batch_size) = self.max_batch_size {
+            config.max_batch_size = Some(max_batch_size);
+        }
+        if let Some(pool_size) = self.pool_size {
+            config.pool_size = pool_size;
+        }
+        if let Some(reschedule_duration) = self.reschedule_duration {
+            config.reschedule_duration = reschedule_duration;
+        }
+        config
+    }
+}
+
 with_prefix!(prefix_apply "apply-");
 with_prefix!(prefix_store "store-");
+
+fn deserialize_apply_batch_system<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BatchSystemConfig, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let overrides: BatchSystemConfigOverrides = prefix_apply::deserialize(deserializer)?;
+    Ok(overrides.apply_to(default_apply_batch_system(SysQuota::cpu_cores_quota())))
+}
+
+fn deserialize_store_batch_system<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BatchSystemConfig, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let overrides: BatchSystemConfigOverrides = prefix_store::deserialize(deserializer)?;
+    Ok(overrides.apply_to(default_store_batch_system()))
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
@@ -379,11 +447,19 @@ pub struct Config {
     pub allow_remove_leader: bool,
 
     #[online_config(submodule)]
-    #[serde(flatten, with = "prefix_apply")]
+    #[serde(
+        flatten,
+        serialize_with = "prefix_apply::serialize",
+        deserialize_with = "deserialize_apply_batch_system"
+    )]
     pub apply_batch_system: BatchSystemConfig,
 
     #[online_config(submodule)]
-    #[serde(flatten, with = "prefix_store")]
+    #[serde(
+        flatten,
+        serialize_with = "prefix_store::serialize",
+        deserialize_with = "deserialize_store_batch_system"
+    )]
     pub store_batch_system: BatchSystemConfig,
 
     #[online_config(skip)]
@@ -550,7 +626,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Config {
-        let num_cpus = tikv_util::sys::SysQuota::cpu_cores_quota() as usize;
+        let cpu_quota = SysQuota::cpu_cores_quota();
         Config {
             // Deprecated configs [for compatibility to Raftstore]
             raft_log_compact_sync_interval: ReadableDuration::secs(2),
@@ -654,14 +730,8 @@ impl Default for Config {
             renew_leader_lease_advance_duration: ReadableDuration::secs(0),
             allow_remove_leader: false,
             local_read_batch_size: 1024,
-            apply_batch_system: BatchSystemConfig {
-                pool_size: (num_cpus / 2).max(2),
-                ..Default::default()
-            },
-            store_batch_system: BatchSystemConfig {
-                max_batch_size: Some(1024),
-                ..Default::default()
-            },
+            apply_batch_system: default_apply_batch_system(cpu_quota),
+            store_batch_system: default_store_batch_system(),
             store_io_notify_capacity: 40960,
             cmd_batch: true,
             region_max_size: ReadableSize(0),
@@ -676,8 +746,8 @@ impl Default for Config {
             // Extra configs for Next-gen
             local_file_gc_tick_interval: ReadableDuration::minutes(10),
             local_file_gc_timeout: ReadableDuration::minutes(30),
-            aux_worker_count: num_cpus / 8,
-            schema_worker_count: (num_cpus / 16).max(1),
+            aux_worker_count: default_aux_worker_count(cpu_quota),
+            schema_worker_count: default_schema_worker_count(cpu_quota),
             // The CPU utilization determines how many aux worker we use.
             // When the main raft worker utilization exceeds this value, we use aux worker
             // to help.
@@ -1174,6 +1244,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_partial_config_preserves_batch_system_defaults() {
+        let default_cfg = Config::default();
+        let cfg: Config = toml::from_str("aux-worker-count = 1").unwrap();
+
+        assert_eq!(cfg.apply_batch_system, default_cfg.apply_batch_system);
+        assert_eq!(cfg.store_batch_system, default_cfg.store_batch_system);
+    }
+
+    #[test]
+    fn test_reserved_cpu_does_not_lower_worker_defaults() {
+        assert_eq!(max_apply_pool_size(7.0), 4);
+        assert_eq!(max_apply_pool_size(15.0), 8);
+        assert_eq!(max_apply_pool_size(31.0), 16);
+
+        assert_eq!(default_aux_worker_count(7.0), 1);
+        assert_eq!(default_aux_worker_count(15.0), 2);
+        assert_eq!(default_aux_worker_count(31.0), 4);
+
+        assert_eq!(default_schema_worker_count(7.0), 1);
+        assert_eq!(default_schema_worker_count(15.0), 1);
+        assert_eq!(default_schema_worker_count(31.0), 2);
+    }
+
+    #[test]
     fn test_serde_with_custom_config() {
         let content = r#"
         ### deprecated
@@ -1186,6 +1280,8 @@ mod tests {
         apply-pool-size = 3
         store-max-batch-size = 128
         apply-max-batch-size = 64
+        store-reschedule-duration = "9s"
+        apply-reschedule-duration = "7s"
 
         ### extra config
         raft-log-gc-no-kv-count = 55
@@ -1204,8 +1300,16 @@ mod tests {
         assert_eq!(cfg.raftdb_path, "tmp1_path");
         assert_eq!(cfg.store_batch_system.pool_size, 4);
         assert_eq!(cfg.store_batch_system.max_batch_size.unwrap(), 128);
+        assert_eq!(
+            cfg.store_batch_system.reschedule_duration,
+            ReadableDuration::secs(9)
+        );
         assert_eq!(cfg.apply_batch_system.pool_size, 3);
         assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 64);
+        assert_eq!(
+            cfg.apply_batch_system.reschedule_duration,
+            ReadableDuration::secs(7)
+        );
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
         assert_eq!(cfg.startup_peer_per_batch, 16);
         assert_eq!(cfg.startup_batch_region_threshold, 20_480);

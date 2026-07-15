@@ -1107,6 +1107,12 @@ Worker pools and batching.
 - Runtime config preparation caps CPU-limited apply, store, and auxiliary worker
   counts before validation; direct `Config::validate` still rejects unsanitized
   values above those limits.
+- CPU-derived apply, auxiliary, and schema worker defaults use ceiling division.
+  This preserves the intended 8/16/32-core sizing tiers when a deployment
+  reserves one core for sidecar components.
+- The flattened `apply-*` and `store-*` sections merge explicit values into
+  rfstore's outer defaults. Omitting one of these keys must not fall back to the
+  independent defaults of `batch_system::Config`.
 - `raft_worker_max_batch_size` caps batch size for inbox processing.
 - `io_worker_min_write_duration` reduces write amplification in IO worker.
 

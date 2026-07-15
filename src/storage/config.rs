@@ -54,6 +54,13 @@ const DEFAULT_MAX_TXN_FILE_LOCKS_PER_REGION: usize = 32;
 
 const DEFAULT_ACTION_ON_INVALID_MAX_TS_UPDATE: &str = "panic";
 
+fn default_scheduler_worker_pool_size(cpu_quota: f64) -> usize {
+    // Preserve the nominal machine-size tier when a deployment reserves part of a
+    // core for sidecars.
+    let cpu_count = cpu_quota.ceil() as usize;
+    cpu_count.div_ceil(2).clamp(1, 8)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -128,7 +135,7 @@ impl Default for Config {
             gc_ratio_threshold: DEFAULT_GC_RATIO_THRESHOLD,
             max_key_size: DEFAULT_MAX_KEY_SIZE,
             scheduler_concurrency: DEFAULT_SCHED_CONCURRENCY,
-            scheduler_worker_pool_size: (cpu_num / 2.).clamp(1., 8.) as usize,
+            scheduler_worker_pool_size: default_scheduler_worker_pool_size(cpu_num),
             scheduler_low_priority_worker_pool_size: None,
             scheduler_background_worker_pool_size: 1,
             scheduler_pending_write_threshold: ReadableSize::mb(DEFAULT_SCHED_PENDING_WRITE_MB),
@@ -634,6 +641,13 @@ mod tests {
         cfg.adjust_cpu_limited_worker_counts(cpu_cores_quota);
         cfg.validate().unwrap();
         assert_eq!(cfg.scheduler_background_worker_pool_size, max_pool_size);
+    }
+
+    #[test]
+    fn test_reserved_cpu_does_not_lower_scheduler_pool_size() {
+        assert_eq!(default_scheduler_worker_pool_size(7.0), 4);
+        assert_eq!(default_scheduler_worker_pool_size(15.0), 8);
+        assert_eq!(default_scheduler_worker_pool_size(31.0), 8);
     }
 
     #[test]

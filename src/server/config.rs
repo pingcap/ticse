@@ -28,13 +28,13 @@ pub const DEFAULT_LISTENING_ADDR: &str = "127.0.0.1:20160";
 const DEFAULT_ADVERTISE_LISTENING_ADDR: &str = "";
 const DEFAULT_STATUS_ADDR: &str = "127.0.0.1:20180";
 
-fn calculate_cpu_quota_base_num() -> usize {
+fn calculate_cpu_quota_base_num(cpu_quota: f64) -> usize {
     // Use 8c as the default quota unit for the limit calculations
     const DEFAULT_CPU_QUOTA_UNIT: f64 = 8.0;
 
-    SysQuota::cpu_cores_quota()
-        .div(DEFAULT_CPU_QUOTA_UNIT)
-        .floor() as usize
+    // Deployments commonly reserve part of a machine core for sidecars. Round up so
+    // that reservation does not move TiKV into the previous machine-size tier.
+    cpu_quota.div(DEFAULT_CPU_QUOTA_UNIT).ceil() as usize
 }
 
 fn calculate_grpc_concurrency() -> usize {
@@ -54,7 +54,7 @@ lazy_static! {
      static ref DEFAULT_GRPC_RAFT_CONN_NUM: usize = {
         // Max count for the default setting of raft connection num is limited
         // to 4.
-        calculate_cpu_quota_base_num().clamp(1, 4)
+        calculate_cpu_quota_base_num(SysQuota::cpu_cores_quota()).clamp(1, 4)
     };
 
     static ref DEFAULT_GRPC_CONCURRENCY: usize = calculate_grpc_concurrency();
@@ -608,7 +608,7 @@ mod tests {
         cfg.validate().unwrap();
         assert_eq!(cfg.addr, cfg.advertise_addr);
         assert_eq!(cfg.status_addr, cfg.advertise_status_addr);
-        let base_num = calculate_cpu_quota_base_num().clamp(1, 4);
+        let base_num = calculate_cpu_quota_base_num(SysQuota::cpu_cores_quota()).clamp(1, 4);
         assert_eq!(cfg.grpc_raft_conn_num, base_num);
         assert_eq!(cfg.grpc_concurrency, base_num * 3 + 2);
 
@@ -674,6 +674,13 @@ mod tests {
             cfg.grpc_compression_algorithm(true),
             CompressionAlgorithms::GRPC_COMPRESS_GZIP
         );
+    }
+
+    #[test]
+    fn test_reserved_cpu_does_not_lower_grpc_defaults() {
+        assert_eq!(calculate_cpu_quota_base_num(7.0), 1);
+        assert_eq!(calculate_cpu_quota_base_num(15.0), 2);
+        assert_eq!(calculate_cpu_quota_base_num(31.0), 4);
     }
 
     #[test]
