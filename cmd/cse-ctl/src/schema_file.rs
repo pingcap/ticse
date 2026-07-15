@@ -11,7 +11,7 @@ use kvengine::{
     dfs::{DFSConfig, FileType},
     table::{file::InMemFile, schema_file::SchemaFile},
 };
-use schema::{KvGetter, KvScanner};
+use schema::{DEFAULT_SCAN_BATCH_SIZE, KvGetter, KvScanner};
 use security::SecurityConfig;
 use tikv_client::{
     BoundRange, Key, KvPair, TimestampExt, TransactionClient as TxnClient, TransactionOptions,
@@ -147,10 +147,10 @@ fn execute_show_schema_file(args: ShowSchemaArgs) {
 }
 
 const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 128 * 1024 * 1024; // 128MB
-const DEFAULT_SCAN_BATCH_SIZE: u32 = 1024;
 
 struct SchemaMetaKvClient {
     txn_client: TxnClient,
+    scan_batch_size: u32,
 }
 
 #[async_trait]
@@ -166,31 +166,16 @@ impl KvScanner for SchemaMetaKvClient {
             .txn_client
             .snapshot(txn_start_ts, TransactionOptions::new_pessimistic());
 
-        let mut pairs = Vec::new();
-        let mut current_key = start.to_vec();
-        loop {
-            let scan_range: BoundRange = (current_key.clone()..end.to_vec()).into();
-            let batch: Vec<KvPair> = snapshot
-                .scan(scan_range, DEFAULT_SCAN_BATCH_SIZE)
-                .await
-                .map_err(|e| e.to_string())?
-                .collect();
-            let batch_len = batch.len();
-            if batch_len == 0 {
-                break;
-            }
-            current_key = batch.last().unwrap().key().clone().into();
-            current_key.push(0);
-
-            for KvPair(key, val) in batch {
-                pairs.push((key.into(), val));
-            }
-            if batch_len < DEFAULT_SCAN_BATCH_SIZE as usize {
-                break;
-            }
-        }
-
-        Ok(pairs)
+        let scan_range: BoundRange = (start.to_vec()..end.to_vec()).into();
+        let batch: Vec<KvPair> = snapshot
+            .scan(scan_range, self.scan_batch_size)
+            .await
+            .map_err(|e| e.to_string())?
+            .collect();
+        Ok(batch
+            .into_iter()
+            .map(|KvPair(key, val)| (key.into(), val))
+            .collect())
     }
 }
 
@@ -288,7 +273,10 @@ fn execute_show_schema_meta(args: ShowSchemaArgs) {
                 .map_err(|e| format!("get timestamp failed: {e:?}"))?;
             let start_ts = TimeStamp::new(now.version());
 
-            let kv = Arc::new(SchemaMetaKvClient { txn_client });
+            let kv = Arc::new(SchemaMetaKvClient {
+                txn_client,
+                scan_batch_size: DEFAULT_SCAN_BATCH_SIZE,
+            });
             let kv_getter: Arc<dyn KvGetter> = kv.clone();
             let kv_scanner: Arc<dyn KvScanner> = kv.clone();
 

@@ -64,17 +64,18 @@ impl IndexReader {
 
     pub fn from_tantivy_index(index: tantivy::Index) -> Result<Self> {
         let index_reader = index.reader()?;
-        let schema = index.schema();
-        {
-            let field_body = schema.get_field("body")?;
-            if field_body.field_id() != crate::FIELD_BODY.field_id() {
-                bail!("Unexpected field id for body");
-            }
-        }
         Ok(Self {
             index,
             index_reader,
         })
+    }
+
+    pub fn validate_index_layout(&self, layout: &crate::IndexLayout) -> Result<()> {
+        layout.validate_schema(&self.index.schema())
+    }
+
+    pub fn validate_single_field_layout(&self, layout: &crate::SingleFieldLayout) -> Result<()> {
+        layout.validate_schema(&self.index.schema())
     }
 
     /// Returns the underlying Tantivy index object.
@@ -116,8 +117,7 @@ impl IndexReader {
         }
         let searcher = self.index_reader.searcher();
         stats.total_docs += Bm25StatisticsProvider::total_num_docs(&searcher)?;
-        stats.total_tokens +=
-            Bm25StatisticsProvider::total_num_tokens(&searcher, crate::FIELD_BODY)?;
+        stats.total_tokens += Bm25StatisticsProvider::total_num_tokens(&searcher, query.field())?;
 
         let doc_freqs_by_token_idx = &mut stats.doc_freqs_by_token_idx;
         for (idx, term) in query.query_terms_by_token_idx().iter().enumerate() {
@@ -444,6 +444,67 @@ mod tests {
         )?;
         assert_doc_ids_eq(&results, &[0, 3]);
     });
+
+    #[test]
+    fn test_non_body_single_field_layout_reads_and_searches() -> Result<()> {
+        let layout = crate::SingleFieldLayout::new("42");
+        let mut writer = crate::TantivyIndexWriter::new_in_memory_with_layout(
+            "STANDARD_V1",
+            &crate::IndexLayout::new(vec![layout.clone()]),
+        )?;
+        writer.add_document("alpha beta")?;
+        writer.add_document("gamma")?;
+
+        let reader = IndexReader::from_tantivy_index(writer.finalize()?)?;
+        reader.validate_single_field_layout(&layout)?;
+        assert!(
+            reader
+                .validate_single_field_layout(&crate::SingleFieldLayout::legacy_body())
+                .is_err()
+        );
+
+        let mut query_info = PlainFtsQueryInfo {
+            query: "alpha".to_string(),
+            ..Default::default()
+        }
+        .as_query_info();
+        query_info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        let query = crate::Query::new_with_single_field_layout(query_info, &layout)?;
+
+        let mut results = Vec::new();
+        reader.search(&query, &mut results)?;
+        assert_doc_ids_eq(&results, &[0]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_multi_field_layout_reads_and_searches_selected_field() -> Result<()> {
+        let layout = crate::IndexLayout::from_field_names(["101", "202"]);
+        let field_101 = layout.field_by_name("101").unwrap();
+        let field_202 = layout.field_by_name("202").unwrap();
+        let mut writer =
+            crate::TantivyIndexWriter::new_in_memory_with_layout("STANDARD_V1", &layout)?;
+        writer.add_document_fields([(field_101.field(), "alpha"), (field_202.field(), "bravo")])?;
+        writer
+            .add_document_fields([(field_101.field(), "charlie"), (field_202.field(), "delta")])?;
+
+        let reader = IndexReader::from_tantivy_index(writer.finalize()?)?;
+        reader.validate_index_layout(&layout)?;
+        reader.validate_single_field_layout(&field_202)?;
+
+        let mut query_info = PlainFtsQueryInfo {
+            query: "delta".to_string(),
+            ..Default::default()
+        }
+        .as_query_info();
+        query_info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        let query = crate::Query::new_with_single_field_layout(query_info, &field_202)?;
+
+        let mut results = Vec::new();
+        reader.search(&query, &mut results)?;
+        assert_doc_ids_eq(&results, &[1]);
+        Ok(())
+    }
 
     write_read_test!(test_filter_partial_match_with_null, get_writer, finalize, {
         let mut w = get_writer()?;

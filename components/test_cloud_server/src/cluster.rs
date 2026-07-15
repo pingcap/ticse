@@ -992,12 +992,11 @@ impl ServerCluster {
             std::fs::create_dir_all(&data_dir)
                 .unwrap_or_else(|e| panic!("create dir {:?} failed: {:?}", data_dir, e));
 
-            let memory_upper_threshold = if worker_count > 1 && idx == last_worker_idx {
-                // Small threshold to cover the process of handling memory limit exceeded.
-                (opts.kv_target_file_size.0 * 32).into()
-            } else {
-                AbsoluteOrPercentSize::Percent(20.0)
-            };
+            let memory_upper_threshold = tikv_worker_memory_upper_threshold(
+                worker_count > 1 && idx == last_worker_idx,
+                opts.kv_target_file_size,
+                opts.cop_block_cache_size,
+            );
 
             // Timeouts of `tikv_config.dfs.conn_options` is small to cover DFS worker
             // unhealthy. Reset to normal values for tikv workers.
@@ -1628,6 +1627,13 @@ pub fn new_test_config(
     config.rfengine.wal_chunk_target_file_size = ReadableSize::kb(16);
     config.rfengine.wal_sync_dir = format!("{}/{}/wal", base_dir.to_str().unwrap(), node_id);
     config.rfengine.enable_compact_rate_limiter = rng.gen_bool(0.5);
+    if rng.gen_bool(0.5) {
+        // Random tests usually build small snapshots, so lower the threshold to
+        // exercise the multipart snapshot path, multiple parts, and concurrency.
+        config.rfengine.snapshot_rlog_multipart_upload_threshold = ReadableSize(1);
+        config.rfengine.snapshot_rlog_multipart_upload_part_size = ReadableSize::kb(64);
+        config.rfengine.snapshot_rlog_multipart_upload_concurrency = 2;
+    }
     config.rfengine.epoch_rotate_len = rng.gen_range(4..=8);
     config.rfengine.delay_compaction_epoches = config.rfengine.epoch_rotate_len - 4;
     // config.rfengine.wal_secondary_dir = format!("{}/{}/wal2",
@@ -1757,6 +1763,25 @@ impl TikvWorkerOptions {
     pub fn disable_ia(&mut self) {
         self.ia_mem_cap = 0;
         self.ia_disk_cap = 0;
+    }
+}
+
+fn tikv_worker_memory_upper_threshold(
+    memory_limited: bool,
+    kv_target_file_size: ReadableSize,
+    cop_block_cache_size: ReadableSize,
+) -> AbsoluteOrPercentSize {
+    if memory_limited {
+        // Keep a small dynamic-memory budget to cover memory-limit handling.
+        // `memory_upper_threshold` is the total worker budget, so it must also
+        // reserve the block cache that cloud_worker subtracts at startup.
+        let dynamic_memory_limit = kv_target_file_size.0.saturating_mul(32);
+        cop_block_cache_size
+            .0
+            .saturating_add(dynamic_memory_limit)
+            .into()
+    } else {
+        AbsoluteOrPercentSize::Percent(20.0)
     }
 }
 
@@ -2354,6 +2379,21 @@ mod tests {
 
         let ok = try_wait(|| true, 1);
         assert!(ok);
+    }
+
+    #[test]
+    fn test_tikv_worker_memory_limit_reserves_block_cache() {
+        let kv_target_file_size = ReadableSize::kb(32);
+        let cop_block_cache_size = ReadableSize::mb(16);
+
+        let total_memory_limit =
+            tikv_worker_memory_upper_threshold(true, kv_target_file_size, cop_block_cache_size)
+                .as_memory_size();
+
+        assert_eq!(
+            total_memory_limit - cop_block_cache_size.0,
+            kv_target_file_size.0 * 32
+        );
     }
 
     #[test]

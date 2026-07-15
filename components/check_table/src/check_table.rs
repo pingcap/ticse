@@ -33,7 +33,10 @@ use native_br::{
     restore_keyspace::BackupCluster,
 };
 use protobuf::Message;
-use schema::schema::{DbInfo, STATE_PUBLIC, TableInfo};
+use schema::{
+    DEFAULT_SCAN_BATCH_SIZE,
+    schema::{DbInfo, STATE_PUBLIC, TableInfo},
+};
 use security::SecurityConfig;
 use serde_derive::{Deserialize, Serialize};
 use tidb_query_datatype::codec::{
@@ -512,6 +515,7 @@ pub(crate) struct BackupReader {
     snap_ctx: SnapCtx,
     metas: Arc<Vec<ShardMeta>>,
     snap_cache: Arc<Mutex<Option<SnapAccess>>>,
+    scan_batch_size: usize,
 }
 
 impl BackupReader {
@@ -548,6 +552,7 @@ impl BackupReader {
             snap_ctx,
             metas: Arc::new(metas),
             snap_cache: Arc::new(Mutex::new(None)),
+            scan_batch_size: DEFAULT_SCAN_BATCH_SIZE as usize,
         }
     }
 
@@ -702,7 +707,7 @@ impl schema::KvScanner for BackupReader {
         let mut pairs = vec![];
         self.iterate(start, end, |key, _, val| {
             pairs.push((key.to_vec(), val.to_vec()));
-            true
+            self.scan_batch_size == 0 || pairs.len() < self.scan_batch_size
         })?;
         Ok(pairs)
     }

@@ -405,8 +405,11 @@ pub(crate) fn create_snapshot_tables(
                 None
             }
         }));
+        for meta in snap.get_fts_index_metas() {
+            fts_levels.track_index_meta(meta.get_table_id(), meta.get_index_id(), meta.clone());
+        }
         for tbl_idx_id in snap.get_fts_indexes() {
-            fts_levels.track_index(tbl_idx_id.table_id, tbl_idx_id.index_id);
+            fts_levels.track_legacy_index(tbl_idx_id.table_id, tbl_idx_id.index_id);
         }
         fts_levels.l0_snap_version = SnapVersion::from(snap.get_fts_l0_snap_version());
         fts_levels.mut_pending_columnar_l0_ids(|ids| {
@@ -1431,11 +1434,11 @@ impl EngineCore {
             &update_vector_index.removed,
         );
         if update_vector_index.snap_version == 0 {
-            vector_indexes.retain(|idx| {
-                idx.table_id != update_vector_index.table_id
-                    || idx.index_id != update_vector_index.index_id
-                    || idx.col_id != update_vector_index.col_id
-            });
+            vector_indexes.remove_index(
+                update_vector_index.table_id,
+                update_vector_index.index_id,
+                update_vector_index.col_id,
+            );
         } else {
             vector_indexes.update_snap_version(
                 update_vector_index.table_id,
@@ -1465,9 +1468,11 @@ impl EngineCore {
         for table_index_id in update.get_remove_tracked_indexes() {
             new_levels.untrack_index(table_index_id.table_id, table_index_id.index_id);
         }
-
+        for meta in update.get_add_tracked_index_metas() {
+            new_levels.track_index_meta(meta.get_table_id(), meta.get_index_id(), meta.clone());
+        }
         for table_index_id in update.get_add_tracked_indexes() {
-            new_levels.track_index(table_index_id.table_id, table_index_id.index_id);
+            new_levels.track_legacy_index(table_index_id.table_id, table_index_id.index_id);
         }
 
         // Apply remove files first to avoid overlapping with add files.

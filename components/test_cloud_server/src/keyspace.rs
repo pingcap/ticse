@@ -127,6 +127,11 @@ impl KeyspaceManagerCore {
         self.keyspaces.iter().map(|item| *item.key()).collect()
     }
 
+    /// Returns the keyspace with the smallest ID.
+    pub fn get_first_keyspace(&self) -> Option<u32> {
+        self.keyspaces.iter().map(|item| *item.key()).min()
+    }
+
     pub fn ref_stores(&self) -> &KeyspaceRefStores {
         &self.ref_stores
     }
@@ -909,5 +914,25 @@ impl KeyspaceRefStores {
     pub fn destroy_range(&self, keyspace_id: u32, start: &[u8], end: &[u8]) {
         let ref_store = self.get_keyspace_ref_store(keyspace_id);
         ref_store.lock().unwrap().destroy_range(start, end);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_get_first_keyspace_returns_smallest_id() {
+        let keyspace_manager = KeyspaceManager::default();
+        assert_eq!(keyspace_manager.get_first_keyspace(), None);
+
+        keyspace_manager.create_keyspaces(
+            &[3, 1, 2],
+            vec!["ks3".into(), "ks1".into(), "ks2".into()],
+            &CreateKeyspaceOptions::default(),
+            None,
+        );
+
+        assert_eq!(keyspace_manager.get_first_keyspace(), Some(1));
     }
 }

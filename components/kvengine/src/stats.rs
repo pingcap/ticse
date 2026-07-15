@@ -737,7 +737,7 @@ impl ShardStats {
     }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize, Debug)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct ShardStatsLite {
@@ -757,6 +757,24 @@ pub struct ShardStatsLite {
     )]
     pub storage_class_spec: StorageClassSpec,
     pub columnar_tables: usize,
+}
+
+impl std::fmt::Debug for ShardStatsLite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardStatsLite")
+            .field("id", &self.id)
+            .field("ver", &self.ver)
+            .field("start", &log_wrappers::Value::key(&self.start))
+            .field("end", &log_wrappers::Value::key(&self.end))
+            .field("inner_key_off", &self.inner_key_off)
+            .field("total_size", &self.total_size)
+            .field("schema_version", &self.schema_version)
+            .field("schema_restore_version", &self.schema_restore_version)
+            .field("write_sequence", &self.write_sequence)
+            .field("storage_class_spec", &self.storage_class_spec)
+            .field("columnar_tables", &self.columnar_tables)
+            .finish()
+    }
 }
 
 impl From<ShardStats> for ShardStatsLite {

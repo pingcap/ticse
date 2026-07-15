@@ -27,7 +27,6 @@ const STRING_DATA_TYPE: u8 = b's';
 const HASH_DATA_TYPE: u8 = b'h';
 
 const MAX_DIFF_VERSION: i64 = 256;
-
 /// The result of a schema synchronization for one keyspace at a specific
 /// snapshot.
 ///
@@ -398,6 +397,7 @@ mod tests {
     #[derive(Default)]
     struct MockKv {
         data: HashMap<Vec<u8>, Vec<u8>>,
+        scan_batch_size: usize,
     }
 
     #[async_trait]
@@ -423,6 +423,11 @@ mod tests {
             end: &[u8],
             _start_ts: TimeStamp,
         ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+            let batch_size = if self.scan_batch_size == 0 {
+                usize::MAX
+            } else {
+                self.scan_batch_size
+            };
             let mut pairs = self
                 .data
                 .iter()
@@ -430,6 +435,7 @@ mod tests {
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect::<Vec<_>>();
             pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            pairs.truncate(batch_size);
             Ok(pairs)
         }
     }
@@ -601,7 +607,10 @@ mod tests {
     fn test_sync_schema_full_sync_skips_tables_without_required_changes() {
         let keyspace_id = 44;
         let schema_id = 163;
-        let mut kv = MockKv::default();
+        let mut kv = MockKv {
+            scan_batch_size: 1,
+            ..Default::default()
+        };
         kv.data
             .insert(schema_version_key(keyspace_id), b"10".to_vec());
         kv.data.insert(
