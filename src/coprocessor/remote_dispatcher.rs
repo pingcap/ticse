@@ -661,6 +661,9 @@ fn build_remote_dag_request(
     cop_req.data = dag.write_to_bytes().unwrap();
     cop_req.ranges = req_ctx.ranges.clone().into();
     cop_req.paging_size = u32::MAX as u64;
+    // Preserve only cache admission for the remote execution. The local
+    // endpoint has already handled cache-hit validation, so forwarding the
+    // client's if-match version would let the worker return an empty response.
     cop_req.is_cache_enabled = req_ctx.cache_match_version.is_some();
     cop_req
 }

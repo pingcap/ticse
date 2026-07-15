@@ -1772,6 +1772,7 @@ where
                 self.req_ctx.txn_start_ts.into_inner(),
                 self.req_ctx.bypass_locks.clone(),
                 !self.req_ctx.context.get_not_fill_cache(),
+                false, // Db9 requests does not support caching, no need to check newer ts data.
             );
             self.scanner = Some(RangesScanner::new(RangesScannerOptions {
                 storage: TikvStorage::new(store, false),
@@ -1798,6 +1799,7 @@ where
                 self.req_ctx.txn_start_ts.into_inner(),
                 self.req_ctx.bypass_locks.clone(),
                 !self.req_ctx.context.get_not_fill_cache(),
+                false, // Db9 requests does not support caching, no need to check newer ts data.
             ));
         }
         Ok(self.row_fetch_store.as_mut().unwrap())

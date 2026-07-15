@@ -49,10 +49,11 @@ pub trait Store: Send {
     /// draining them.
     fn incremental_get_statistics(&self) -> Statistics;
 
-    /// Whether there was data > ts during previous incremental gets.
+    /// Whether incremental point gets saw MVCC state newer than the read ts.
     fn incremental_get_met_newer_ts_data(&self) -> NewerTsCheckState;
 
-    /// Whether checks the newer ts data
+    /// Whether this store instance can participate in coprocessor cacheability
+    /// checks for the source request region.
     fn is_check_has_newer_ts_data(&self) -> bool;
 
     /// Fetch the provided set of keys.

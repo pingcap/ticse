@@ -26,6 +26,9 @@ pub struct RegionSnapshotExt<'a> {
 impl SnapshotExt for RegionSnapshotExt<'_> {
     #[inline]
     fn get_data_version(&self) -> Option<u64> {
+        // TiDB coprocessor cache validates cached responses with this value.
+        // The applied index advances after Raft applies a write to the region,
+        // so equality means the snapshot still sees the same committed state.
         Some(self.snapshot.get_applied_index())
     }
 

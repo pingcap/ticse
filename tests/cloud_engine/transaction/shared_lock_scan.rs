@@ -267,7 +267,7 @@ fn test_cloud_store_shared_lock_wrapper_is_read_compatible() {
 
     let snapshot = engine.get_snap_access(shard_id).unwrap();
     let region_snapshot = RegionSnapshot::from_snapshot(snapshot, None, None);
-    let store = CloudStore::new(region_snapshot, u64::MAX, TsSet::Empty, false);
+    let store = CloudStore::new(region_snapshot, u64::MAX, TsSet::Empty, false, false);
 
     let mut statistics = Statistics::default();
     let value = store

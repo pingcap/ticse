@@ -1000,6 +1000,9 @@ impl<E: Engine> Endpoint<E> {
                             local_start_ts,
                             local_req_ctx.bypass_locks.clone(),
                             !local_req_ctx.context.get_not_fill_cache(),
+                            // Only cache-enabled DAG requests need CloudStore to
+                            // track hidden newer MVCC data for can_be_cached.
+                            local_is_cache_enabled,
                         );
                         dag::DagHandlerBuilder::new(
                             dag,
@@ -2116,6 +2119,7 @@ impl<E: Engine> Endpoint<E> {
                         req.start_ts,
                         req_ctx.bypass_locks.clone(),
                         !req_ctx.context.get_not_fill_cache(),
+                        false,
                     );
                     cloud_store.check_locks_in_range(&req_ctx.lower_bound, &req_ctx.upper_bound)?;
                     let mut resp = coppb::DelegateResponse::default();
@@ -2304,11 +2308,16 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 tracker.req_info.start_ts = start_ts;
             });
 
+            // Remote cop receives the rebuilt request after local cache-hit
+            // handling. Preserve cacheability checking for cache-enabled DAGs
+            // so refreshed responses are marked cacheable only when safe.
+            let check_has_newer_ts_data = is_cache_enabled;
             let store = CloudStore::new(
                 snap,
                 start_ts,
                 req_ctx.bypass_locks.clone(),
                 !req_ctx.context.get_not_fill_cache(),
+                check_has_newer_ts_data,
             );
             let paging_size = match req.get_paging_size() {
                 0 => None,
@@ -2858,6 +2867,12 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
             start_ts.into_inner(),
             self.req_ctx.bypass_locks.clone(),
             !self.req_ctx.context.get_not_fill_cache(),
+            // If `check_has_newer_ts_data` is enabled, the internal scanner will check if there is
+            // newer data in the region to tell the TiDB whether to cache the cop response or not.
+            // However, the current cop-cache implementation only supports the source region.
+            // So here we force to set it to `false` to avoid caching the cop response when
+            // any other region snapshot is accessed in a request.
+            false,
         ))
     }
 

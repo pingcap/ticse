@@ -34,14 +34,6 @@ impl RequestHandler for CachedRequestHandler {
         self.response_sent = true;
         Ok(self.cache_hit_response().into())
     }
-
-    async fn handle_streaming_request(&mut self) -> HandlerStreamStepResult {
-        if self.response_sent {
-            return Ok((None, true));
-        }
-        self.response_sent = true;
-        Ok((Some(self.cache_hit_response()), true))
-    }
 }
 
 impl CachedRequestHandler {
