@@ -212,6 +212,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
                 switches.enable_oss_chaos,
                 object_cache.clone(),
                 limiter.clone(),
+                switches.enable_cmek,
                 TIMEOUT,
                 rfengine_cache.clone(),
             ));
