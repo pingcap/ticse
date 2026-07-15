@@ -49,6 +49,7 @@ use lazy_static::lazy_static;
 use metrics::ReqTag;
 use rand::prelude::*;
 pub use remote_dispatcher::RemoteRequest;
+use resource_control::CpuTokenHandle;
 use tidb_query_common::execute_stats::ExecSummary;
 use tikv_alloc::{mem_trace, Id, MemoryTrace, MemoryTraceGuard};
 use tikv_util::{deadline::Deadline, memory::HeapSize, time::Duration};
@@ -89,6 +90,14 @@ pub trait RequestHandler: Send {
     /// Collects scan executor time in this request handler so far.
     fn collect_scan_summary(&mut self, _dest: &mut ExecSummary) {
         // Do nothing by default
+    }
+
+    /// Installs a one-shot hook for the CPU token allocated when a remote DAG
+    /// request falls back to local execution.
+    fn set_fallback_cpu_token_observer(
+        &mut self,
+        _observer: Box<dyn FnOnce(Arc<CpuTokenHandle>) + Send>,
+    ) {
     }
 
     fn into_boxed(self) -> Box<dyn RequestHandler>

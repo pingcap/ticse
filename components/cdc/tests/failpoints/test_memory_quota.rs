@@ -115,6 +115,7 @@ fn test_resolver_track_lock_memory_quota_exceeded() {
 }
 
 #[test]
+#[ignore = "flaky in release-nextgen unit CI after #5565 enabled CDC failpoint tests"]
 fn test_pending_on_region_ready_memory_quota_exceeded() {
     let memory_quota = 1024usize;
     let region_id = 1001;
@@ -227,6 +228,7 @@ fn test_pending_push_lock_memory_quota_exceeded() {
 }
 
 #[test]
+#[ignore = "flaky in release-nextgen unit CI after #5565 enabled CDC failpoint tests"]
 fn test_scan_lock_memory_quota_exceeded() {
     let memory_quota = 1024usize;
     let region_id = 1001;

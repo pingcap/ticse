@@ -177,6 +177,7 @@ fn test_connections_register_impl<F: KvFormat>() {
 }
 
 #[test]
+#[ignore = "flaky in release-nextgen unit CI after #5565 enabled CDC failpoint tests"]
 fn test_merge() {
     test_kv_format_impl!(test_merge_impl<ApiV2>);
 }

@@ -213,6 +213,12 @@ lazy_static! {
         &["result", "reason"],
     )
     .unwrap();
+    pub static ref COPR_REMOTE_FALLBACK_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_remote_fallback_total",
+        "Total number of remote coprocessor requests that fall back to local execution",
+        &["reason"],
+    )
+    .unwrap();
     pub static ref COPR_REMOTE_TOTAL_CPU_RATIO: Gauge = register_gauge!(
         "tikv_coprocessor_remote_total_cpu_ratio",
         "Latest observed total CPU ratio used by remote coprocessor load-aware decisions",
