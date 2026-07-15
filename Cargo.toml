@@ -122,7 +122,6 @@ num-traits = { workspace = true }
 num_cpus = { workspace = true }
 online_config = { workspace = true }
 openssl = { workspace = true }
-overload_protector = { workspace = true }
 papaya = { workspace = true }
 parking_lot = { workspace = true }
 paste = { workspace = true }
@@ -227,6 +226,8 @@ crossbeam-deque = { git = "https://github.com/crossbeam-rs/crossbeam", rev = "c4
 crossbeam-skiplist = { git = "https://github.com/crossbeam-rs/crossbeam", rev = "c4abd1b93149108dfa13c0cd42c878657c618bad" }
 sysinfo = { git = "https://github.com/tikv/sysinfo", branch = "0.26-fix-cpu" }
 
+# NOTE: LINDERA_CACHE is used in CI. If dictionary is updated, please update the cache in CI as well.
+# See https://github.com/pingyu/gha-runner-docker/blob/main/warm-lindera-cache.sh.
 lindera = { git = "https://github.com/breezewish/lindera", branch = "v0.43.1-tokio-1.24" }
 tantivy = { git = "https://github.com/breezewish/tikv-tantivy.git", branch = "patch-0.22.1" }
 
@@ -285,7 +286,6 @@ members = [
     "components/merged_engine",
     "components/native_br",
     "components/online_config",
-    "components/overload_protector",
     "components/panic_hook",
     "components/pd_client",
     "components/profiler",
@@ -380,7 +380,6 @@ memory_profile = { path = "components/memory_profile" }
 merged_engine = { path = "components/merged_engine" }
 native_br = { path = "components/native_br" }
 online_config = { path = "components/online_config" }
-overload_protector = { path = "components/overload_protector" }
 panic_hook = { path = "components/panic_hook" }
 pd_client = { path = "components/pd_client", default-features = false }
 profiler = { path = "components/profiler" }
