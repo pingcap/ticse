@@ -367,6 +367,7 @@ pub fn validate_and_persist_config(config: &mut TikvConfig, persist: bool) {
     // before validation materializes derived defaults.
     let configured_memory_usage_limit = config.memory_usage_limit;
     config.compatible_adjust();
+    config.adjust_cpu_limited_worker_counts();
     if let Err(e) = config.validate() {
         fatal!("invalid configuration: {}", e);
     }
@@ -448,5 +449,44 @@ mod tests {
             memory_usage_over_throttling_level().unwrap().1,
             expected_throttling_level
         );
+    }
+
+    #[test]
+    fn test_validate_and_persist_config_adjusts_cpu_limited_worker_counts() {
+        let _guard = MEMORY_USAGE_THROTTLING_LEVEL_GUARD.lock().unwrap();
+        let _reset_guard = MemoryUsageThrottlingLevelResetGuard {
+            throttling_level: memory_usage_throttling_level(),
+        };
+
+        let (mut cfg, _tmp_dir) = TikvConfig::with_tmp().unwrap();
+        let cpu_quota = SysQuota::cpu_cores_quota();
+        let general_pool_limit = std::cmp::max(4, cpu_quota as usize);
+        let rfstore_pool_limit = std::cmp::max((cpu_quota.ceil() as usize).div_ceil(2), 2);
+        let aux_worker_limit = cpu_quota.ceil() as usize;
+
+        cfg.readpool.unified.max_thread_count = general_pool_limit + 1;
+        cfg.storage.scheduler_worker_pool_size = general_pool_limit + 1;
+        cfg.storage.scheduler_background_worker_pool_size = general_pool_limit + 1;
+        cfg.raft_store.apply_batch_system.pool_size = rfstore_pool_limit + 1;
+        cfg.raft_store.store_batch_system.pool_size = rfstore_pool_limit + 1;
+        cfg.raft_store.aux_worker_count = aux_worker_limit + 1;
+
+        validate_and_persist_config(&mut cfg, false);
+
+        assert_eq!(cfg.readpool.unified.max_thread_count, general_pool_limit);
+        assert_eq!(cfg.storage.scheduler_worker_pool_size, general_pool_limit);
+        assert_eq!(
+            cfg.storage.scheduler_background_worker_pool_size,
+            general_pool_limit
+        );
+        assert_eq!(
+            cfg.raft_store.apply_batch_system.pool_size,
+            rfstore_pool_limit
+        );
+        assert_eq!(
+            cfg.raft_store.store_batch_system.pool_size,
+            rfstore_pool_limit
+        );
+        assert_eq!(cfg.raft_store.aux_worker_count, aux_worker_limit);
     }
 }
