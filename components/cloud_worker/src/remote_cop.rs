@@ -12,8 +12,10 @@ use futures::{FutureExt, TryFutureExt};
 use grpcio::{ChannelBuilder, EnvBuilder, Environment, RpcStatus, RpcStatusCode, ServerBuilder};
 use kvproto::{
     coprocessor::{DelegateRequest, Request, Response},
+    resource_usage_agent::create_resource_metering_pub_sub,
     tikvpb::{create_tikv, Tikv, TikvClient},
 };
+use resource_metering::FutureExt as _;
 use tikv::coprocessor::parse_request_and_handle_remote_cop;
 use tikv_util::{info, thd_name, time::Instant, warn};
 
@@ -53,7 +55,10 @@ impl RemoteCopServer {
         let security_mgr = cop_service.ctx.pd.get_security_mgr();
         let sb = ServerBuilder::new(env)
             .channel_args(channel_args)
-            .register_service(create_tikv(cop_service));
+            .register_service(create_tikv(cop_service.clone()))
+            .register_service(create_resource_metering_pub_sub(
+                cop_service.ctx.rsmeter_pubsub_service.clone(),
+            ));
         let sb = security_mgr.bind(sb, &addr.ip().to_string(), addr.port());
         let grpc_server = sb.build().unwrap();
         Self { grpc_server }
@@ -93,6 +98,7 @@ impl Tikv for CopService {
         sink: grpcio::UnarySink<Response>,
     ) {
         let handle_start = Instant::now_coarse();
+        let resource_tag = self.ctx.resource_tag_factory.new_tag(req.get_context());
         let store_id = req.get_context().get_peer().get_store_id();
         let client_res = self.get_client(store_id);
         if let Err(err) = client_res {
@@ -193,6 +199,7 @@ impl Tikv for CopService {
                 "err" => ?e
             );
         })
+        .in_resource_metering_tag(resource_tag)
         .map(|_| ());
         ctx.spawn(task);
     }
