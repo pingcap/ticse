@@ -268,11 +268,11 @@ pub(crate) fn open_test_engine_with_seed(
             shard_meta.seq = sequence;
             shard_meta.data_sequence = sequence;
         }
-        if let Some(sequence) = seed.and_then(|s| s.parent_shard_meta_sequence)
-            && let Some(parent) = shard_meta.parent.as_mut()
-        {
-            parent.seq = sequence;
-            parent.data_sequence = sequence;
+        if let Some(sequence) = seed.and_then(|s| s.parent_shard_meta_sequence) {
+            if let Some(parent) = shard_meta.parent.as_mut() {
+                parent.seq = sequence;
+                parent.data_sequence = sequence;
+            }
         }
         let raft_state = seed.and_then(|s| s.raft_state).unwrap_or_else(|| {
             new_raft_state_with_progress(

@@ -146,6 +146,7 @@ fn test_restore_keyspace_with_archive(#[case] encryption_mode: TestEncryptionMod
     test_util::init_log_for_test();
     test_restore_archived_keyspace_opt(TestRestoreKeyspaceOptions {
         encryption_mode,
+        with_missing_backup_meta_day: matches!(encryption_mode, TestEncryptionMode::Disabled),
         ..Default::default()
     });
 }
@@ -351,6 +352,7 @@ struct TestRestoreKeyspaceOptions {
     expire_store_backup: bool,
     with_failpoints: bool,
     nodes_count: usize,
+    with_missing_backup_meta_day: bool,
 }
 
 impl Default for TestRestoreKeyspaceOptions {
@@ -362,6 +364,7 @@ impl Default for TestRestoreKeyspaceOptions {
             expire_store_backup: false,
             with_failpoints: false,
             nodes_count: NODES_COUNT,
+            with_missing_backup_meta_day: false,
         }
     }
 }
@@ -821,6 +824,7 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
                 data_count,
                 options.expire_store_backup,
                 options.with_failpoints,
+                options.with_missing_backup_meta_day && case_idx == 0 && loop_idx == 0,
                 &runtime,
             );
         }
@@ -841,6 +845,7 @@ fn test_restore_archived_keyspace_impl(
     data_count: usize,
     expire_store_backup: bool,
     with_failpoints: bool,
+    with_missing_backup_meta_day: bool,
     runtime: &Runtime,
 ) {
     step!("case: {}:{}", case_idx, loop_idx);
@@ -865,11 +870,14 @@ fn test_restore_archived_keyspace_impl(
     let mut archive_config = archive::ArchiveConfig {
         dfs: dfs_config.clone(),
         max_archive_file_size: 1024 * 32,
+        // This legacy knob is ignored. Keep it explicit so the archive gap
+        // below verifies automatic lookahead behavior with the deprecated value.
+        skip_no_meta_days: 0,
         dry_run: false,
         security: security_config.clone(),
         ..Default::default()
     };
-    archive_config.check_data_dir();
+    let _archive_temp_dir = archive_config.check_data_dir();
 
     // Import, backup and archive every day.
     let begin_archive_date =
@@ -942,6 +950,21 @@ fn test_restore_archived_keyspace_impl(
         .unwrap();
         step!("archive done on {}", date_time.date());
 
+        // The second backup is two calendar days after the first one. The
+        // archive must skip the missing meta day and still archive the first
+        // backup against this next real backup.
+        if with_missing_backup_meta_day && idx == 1 {
+            let first_backup_date = chrono::NaiveDateTime::from_timestamp_millis(
+                TimeStamp::from(backup_ts_list[0]).physical() as i64,
+            )
+            .unwrap()
+            .date();
+            let archive_reader =
+                archive::ArchiveReader::new(s3fs.clone(), &first_backup_date).unwrap();
+            let archived_meta = archive_reader.read_meta_file().unwrap();
+            assert_eq!(archived_meta.backup_ts, backup_ts_list[0]);
+        }
+
         if idx > 0 && expire_store_backup {
             // Expire snapshots after archiving. Keep WAL chunks so replay can
             // still build continuous chunk ranges during restore.
@@ -967,6 +990,13 @@ fn test_restore_archived_keyspace_impl(
                 &format!("return({})", date_time.timestamp_millis()),
             )
             .unwrap();
+        }
+        if with_missing_backup_meta_day && idx == 0 {
+            // Leave one calendar day without backup meta.
+            let skipped_date = date_time.date();
+            date_time = date_time.checked_add_days(chrono::Days::new(1)).unwrap();
+            pd_client.set_tso(TimeStamp::compose(date_time.timestamp_millis() as u64, 0));
+            step!("skip backup meta on {}", skipped_date);
         }
     }
 
@@ -1434,6 +1464,192 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
             .verify_data_with_given_ref_store(&ref_store_a, None, &RequestOptions::default())
             .unwrap();
         assert_eq!(verified_cnt, (100, 100));
+    }
+
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
+fn test_restore_keyspace_discards_committed_shared_secondary_lock_metadata() {
+    let (_temp_dir, mut oss, dfs_config) =
+        prepare_dfs("test_restore_keyspace_committed_shared_lock_");
+    let s3fs = new_dfs_from_config(dfs_config.clone());
+    let reporter = Arc::new(DummyStepReporter::default());
+    let runtime = Runtime::new().unwrap();
+    let _enter = runtime.enter();
+
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster =
+        ServerClusterBuilder::new(alloc_node_id_vec(3), |_, conf: &mut TikvConfig| {
+            conf.dfs = dfs_config.clone();
+            conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(128);
+            conf.coprocessor.region_split_size = ReadableSize::kb(128);
+            conf.coprocessor.region_bucket_size = ReadableSize::kb(64);
+            conf.rfengine.target_file_size = ReadableSize::mb(1);
+            conf.rfengine.lightweight_backup = true;
+            conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(128);
+        })
+        .pd(pd_wrapper)
+        .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+    cluster.wait_region_replicated(&[], 3);
+
+    let keyspace_id = runtime.block_on(
+        cluster.create_keyspace(&CreateKeyspaceOptions::default(), Duration::from_secs(10)),
+    );
+    let mut client = cluster.new_client();
+    client.split_keyspace(keyspace_id);
+
+    let i_to_key = gen_keyspace_key(keyspace_id);
+    let primary_key = i_to_key(10);
+    let shared_secondary_key = i_to_key(20);
+    let primary_value = b"restore-shared-primary".to_vec();
+
+    // Build the exact leftover state this compatibility test cares about:
+    // the transaction has a normal primary key and a shared-lock-only
+    // secondary key. The shared secondary first goes through shared
+    // pessimistic locking so prewrite updates an existing SharedLocks wrapper
+    // instead of writing a plain lock value.
+    let start_ts = client.get_ts();
+    let for_update_ts = client.get_ts();
+    client
+        .kv_pessimistic_lock(
+            primary_key.clone().into(),
+            vec![primary_key.clone().into()],
+            start_ts,
+            20_000,
+            for_update_ts,
+            None,
+        )
+        .expect("pessimistic lock primary");
+    client
+        .kv_shared_pessimistic_lock(
+            primary_key.clone().into(),
+            vec![shared_secondary_key.clone().into()],
+            start_ts,
+            20_000,
+            for_update_ts,
+            None,
+        )
+        .expect("shared pessimistic lock secondary");
+
+    // Prewrite both keys, then commit only the primary. This simulates the
+    // online window where the primary is already committed but the shared
+    // secondary wrapper is still left in LOCK_CF when native BR takes backup.
+    let txn_muts = TxnMutations::from_normal(vec![
+        Mutation {
+            op: kvproto::kvrpcpb::Op::Put,
+            key: primary_key.clone().into(),
+            value: primary_value.clone().into(),
+            ..Default::default()
+        },
+        new_shared_lock_mutation(shared_secondary_key.clone()),
+    ]);
+    let mut txn = client.begin_transaction(Some(start_ts));
+    client
+        .kv_prewrite_ext(
+            primary_key.clone().into(),
+            None,
+            txn_muts.clone(),
+            &mut txn,
+            PrewriteExt::with_for_update_ts(for_update_ts),
+        )
+        .expect("prewrite put primary and shared secondary");
+    let commit_ts = client.get_ts();
+    client
+        .kv_commit_ext(
+            txn_muts,
+            start_ts,
+            commit_ts,
+            CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
+        )
+        .expect("commit primary only");
+
+    // Sanity-check the backup source state: user-visible primary data is
+    // committed, while the shared secondary still exists only as lock metadata.
+    must_unlocked(&mut client, &primary_key);
+    must_written_with_properties(
+        &mut client,
+        &primary_key,
+        start_ts,
+        commit_ts,
+        WriteType::Put,
+    );
+    // After shared prewrite, the SharedLocks wrapper still owns this key in
+    // LOCK_CF, but its holder has advanced from shared pessimistic lock to a
+    // lock-only prewrite. The MVCC lock info therefore exposes `Op::Lock`,
+    // so the helper should assert `LockType::Lock`, not `LockType::Shared`.
+    client.must_locked_with_properties(
+        &shared_secondary_key,
+        &primary_key,
+        start_ts,
+        LockType::Lock,
+    );
+
+    // Take a lightweight backup with the committed primary and leftover shared
+    // secondary wrapper both present. Restore should preserve the visible
+    // primary write and clean the shared-lock wrapper.
+    let backup_name = generate_backup_name();
+    let restore_config = RestoreConfig::default_for_test();
+    let object_cache = cluster.create_object_cache_randomly();
+    let limiter = cluster.create_restore_limiter_randomly(runtime.handle().clone());
+    let backup_config = backup::BackupConfig {
+        dfs: dfs_config,
+        backup_delay: ReadableDuration::secs(1),
+        skip_keyspace_meta: true,
+        ..Default::default()
+    };
+    backup::backup_cluster_with_ts(
+        backup_config,
+        BackupType::Lightweight,
+        backup_name.clone(),
+        cluster.get_pd_client().as_ref(),
+        client.get_ts().into_inner(),
+        None,
+    )
+    .expect("backup::backup_cluster");
+
+    restore_keyspace::restore_keyspace(
+        keyspace_id,
+        keyspace_id,
+        &backup_name,
+        None,
+        s3fs,
+        restore_config,
+        cluster.get_pd_client(),
+        None,
+        &runtime,
+        None,
+        None,
+        reporter,
+        object_cache,
+        limiter,
+        None,
+    )
+    .unwrap();
+
+    // Native BR intentionally uses visible-data-only semantics for shared-lock
+    // wrappers: the primary user value and Put write must be restored, but the
+    // shared-lock-only secondary should be unlocked without materializing a
+    // committed WriteType::Lock record.
+    let (restored_value, _) = client.must_get_key(&primary_key, time::Instant::now());
+    assert_eq!(restored_value, primary_value);
+    must_unlocked(&mut client, &primary_key);
+    must_written_with_properties(
+        &mut client,
+        &primary_key,
+        start_ts,
+        commit_ts,
+        WriteType::Put,
+    );
+    must_unlocked(&mut client, &shared_secondary_key);
+    if let Some(info) = get_mvcc_info(&mut client, &shared_secondary_key) {
+        assert!(
+            info.get_writes().is_empty(),
+            "restored committed shared secondary should not leave write CF records: {:?}",
+            info.get_writes()
+        );
     }
 
     cluster.stop();

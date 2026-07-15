@@ -32,6 +32,7 @@ use hyper::{
 };
 use kvengine::dfs::{CommonPrefix, DFSConfig, ListObjects, STORAGE_CLASS_DEFAULT, Tagging};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use tikv_util::{debug, error, info, time::Instant};
 use tokio::{runtime::Runtime, sync::oneshot, task::JoinHandle};
@@ -41,10 +42,46 @@ type Result<T> = std::result::Result<T, anyhow::Error>;
 type HttpResult = std::result::Result<Response<Body>, hyper::Error>;
 type DelayRules = Arc<DashMap<String /* path keyword */, u64 /* delay ms */>>;
 
+#[derive(Debug, Clone)]
+struct MultipartUpload {
+    parts: HashMap<u64, (String, Vec<u8>)>, // part_number -> (ETag, data)
+}
+
+#[derive(Debug, Clone)]
+struct MultipartUploadState {
+    uploads: Arc<Mutex<HashMap<String, MultipartUpload>>>, // upload_id -> upload
+}
+
 const OSS_SERVER_THREADS: usize = 64; // It's large as we are using sync io.
 
 const READ_IO_TYPE: IoType = IoType::ForegroundRead;
 const WRITE_IO_TYPE: IoType = IoType::ForegroundWrite;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct InitiateMultipartUploadResult {
+    bucket: String,
+    key: String,
+    upload_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct CompleteMultipartUpload {
+    #[serde(rename = "Part")]
+    parts: Vec<CompletedPart>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct CompletedPart {
+    #[serde(rename = "PartNumber")]
+    part_number: u64,
+    #[serde(rename = "ETag")]
+    e_tag: String,
+    #[serde(rename = "ChecksumCRC32")]
+    checksum_crc32: Option<String>,
+}
 
 struct ServiceContext {
     store_path: PathBuf,
@@ -59,6 +96,8 @@ struct ServiceContext {
     throttle_count: Arc<AtomicU32>,
     // CopyObject error injection: returns HTTP 200 with <Error> XML body.
     copy_error_count: Arc<AtomicU32>,
+    multipart_uploads: MultipartUploadState,
+    port: Arc<AtomicU16>,
 }
 
 impl ServiceContext {
@@ -85,6 +124,75 @@ impl ServiceContext {
 
     fn remove_tags(&self, file_path: String) {
         self.tagging.lock().unwrap().remove(&file_path);
+    }
+
+    fn create_multipart_upload(&self) -> String {
+        lazy_static::lazy_static! {
+            static ref UPLOAD_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+        }
+        let upload_id = format!(
+            "upload_{}",
+            UPLOAD_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let upload = MultipartUpload {
+            parts: HashMap::new(),
+        };
+        self.multipart_uploads
+            .uploads
+            .lock()
+            .unwrap()
+            .insert(upload_id.clone(), upload);
+        upload_id
+    }
+
+    fn get_multipart_upload(&self, upload_id: &str) -> Option<MultipartUpload> {
+        self.multipart_uploads
+            .uploads
+            .lock()
+            .unwrap()
+            .get(upload_id)
+            .cloned()
+    }
+
+    fn add_part_to_upload(
+        &self,
+        upload_id: &str,
+        part_number: u64,
+        e_tag: String,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        let mut uploads = self.multipart_uploads.uploads.lock().unwrap();
+        if let Some(upload) = uploads.get_mut(upload_id) {
+            upload.parts.insert(part_number, (e_tag, data));
+            Ok(())
+        } else {
+            Err(anyhow!("Multipart upload {} not found", upload_id))
+        }
+    }
+
+    fn complete_multipart_upload(&self, upload_id: &str) -> Result<Vec<(u64, String, Vec<u8>)>> {
+        let mut uploads = self.multipart_uploads.uploads.lock().unwrap();
+        if let Some(upload) = uploads.remove(upload_id) {
+            // Sort parts by part number
+            let mut parts: Vec<_> = upload
+                .parts
+                .into_iter()
+                .map(|(num, (etag, data))| (num, etag, data))
+                .collect();
+            parts.sort_by_key(|(part_number, ..)| *part_number);
+            Ok(parts)
+        } else {
+            Err(anyhow!("Multipart upload {} not found", upload_id))
+        }
+    }
+
+    fn abort_multipart_upload(&self, upload_id: &str) -> bool {
+        self.multipart_uploads
+            .uploads
+            .lock()
+            .unwrap()
+            .remove(upload_id)
+            .is_some()
     }
 
     async fn do_delay(&self) {
@@ -690,6 +798,28 @@ impl ObjectStorageService {
         }
     }
 
+    fn is_initiate_multipart_upload_request(req: &Request<Body>) -> bool {
+        req.uri()
+            .query()
+            .map(|q| q.contains("uploads"))
+            .unwrap_or(false)
+    }
+
+    fn is_upload_part_request(req: &Request<Body>) -> bool {
+        let query = req.uri().query().unwrap_or_default();
+        query.contains("partNumber") && query.contains("uploadId")
+    }
+
+    fn is_complete_multipart_upload_request(req: &Request<Body>) -> bool {
+        let query = req.uri().query().unwrap_or_default();
+        query.contains("uploadId")
+    }
+
+    fn is_abort_multipart_upload_request(req: &Request<Body>) -> bool {
+        let query = req.uri().query().unwrap_or_default();
+        query.contains("uploadId")
+    }
+
     /// Ref: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html
     ///
     /// list-type: must be 2.
@@ -799,6 +929,189 @@ impl ObjectStorageService {
         Ok(Response::new(Body::from(list_objects_xml)))
     }
 
+    async fn handle_initiate_multipart_upload(
+        ctx: Arc<ServiceContext>,
+        req: Request<Body>,
+    ) -> Result<Response<Body>> {
+        let (parts, _) = req.into_parts();
+        let uri_path = parts.uri.path();
+
+        // Remove the uploads parameter from the path to get the actual key
+        let full_key = uri_path.strip_prefix('/').unwrap_or_default();
+        let (bucket, key) = full_key.split_once('/').unwrap();
+
+        info!(
+            "handle_initiate_multipart_upload: uri_path={}, bucket={}, key={}",
+            uri_path, bucket, key
+        );
+
+        let upload_id = ctx.create_multipart_upload();
+
+        let result = InitiateMultipartUploadResult {
+            bucket: bucket.to_string(), // Mock bucket name
+            key: key.to_string(),
+            upload_id: upload_id.clone(),
+        };
+
+        let xml_response = quick_xml::se::to_string(&result).unwrap();
+
+        Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "application/xml")
+            .body(Body::from(xml_response))
+            .unwrap())
+    }
+
+    async fn handle_upload_part(
+        ctx: Arc<ServiceContext>,
+        req: Request<Body>,
+    ) -> Result<Response<Body>> {
+        let (parts, mut body) = req.into_parts();
+        let uri_path = parts.uri.path();
+        let params = form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes())
+            .into_owned()
+            .collect::<HashMap<String, String>>();
+        let upload_id = params
+            .get("uploadId")
+            .map(|x| x.to_owned())
+            .ok_or(anyhow!("Missing uploadId"))?;
+        let part_number = params
+            .get("partNumber")
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or(anyhow!("Missing or invalid partNumber"))?;
+        let full_key = uri_path.strip_prefix('/').unwrap_or_default();
+        let (bucket, key) = full_key.split_once('/').unwrap();
+
+        info!(
+            "handle_upload_part: uri_path={}, bucket={}, key={}, part_number={}, upload_id={}",
+            uri_path, bucket, key, part_number, upload_id
+        );
+
+        // Verify upload exists
+        if ctx.get_multipart_upload(&upload_id).is_none() {
+            return Ok(Self::not_found());
+        }
+
+        // Read the part data
+        let mut part_data = Vec::new();
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk?;
+            part_data.extend_from_slice(&chunk);
+        }
+
+        // Generate ETag (simple hash for now). S3 returns quoted ETags and the
+        // complete request must send back the exact value from UploadPart.
+        let e_tag = format!("\"{:x}\"", crc32fast::hash(&part_data));
+
+        // Store part info
+        ctx.add_part_to_upload(&upload_id, part_number, e_tag.clone(), part_data)?;
+
+        Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("ETag", e_tag)
+            .body(Body::empty())
+            .unwrap())
+    }
+
+    async fn handle_complete_multipart_upload(
+        ctx: Arc<ServiceContext>,
+        req: Request<Body>,
+    ) -> Result<Response<Body>> {
+        let (parts, body) = req.into_parts();
+        let uri_path = parts.uri.path();
+        let params = form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes())
+            .into_owned()
+            .collect::<HashMap<String, String>>();
+        let upload_id = params
+            .get("uploadId")
+            .map(|x| x.to_owned())
+            .ok_or(anyhow!("Missing uploadId"))?;
+        // Extract key from path (before the query parameters)
+        let full_key = uri_path.strip_prefix('/').unwrap_or("");
+        let (bucket, key) = full_key.split_once('/').unwrap();
+
+        info!(
+            "handle_complete_multipart_upload: uri_path={}, bucket={}, key={}, upload_id={}",
+            uri_path, bucket, key, upload_id
+        );
+
+        // Read the complete multipart upload XML body
+        let mut body_content = Vec::new();
+        body.try_for_each(|bytes| {
+            body_content.extend(bytes);
+            ok(())
+        })
+        .await?;
+
+        // Parse the XML body to get the parts list
+        let complete_request: CompleteMultipartUpload = quick_xml::de::from_slice(&body_content)
+            .map_err(|e| anyhow!("Failed to parse XML: {}", e))?;
+
+        // Get the completed parts from the upload
+        let parts = ctx.complete_multipart_upload(&upload_id)?;
+
+        // Verify that the parts match what was sent in the request
+        if parts.len() != complete_request.parts.len() {
+            return Ok(Self::bad_request("Part count mismatch".to_string()));
+        }
+
+        for (expected, actual) in complete_request.parts.iter().zip(parts.iter()) {
+            if expected.part_number != actual.0 || expected.e_tag != actual.1 {
+                return Ok(Self::bad_request("Part mismatch".to_string()));
+            }
+        }
+        let cap = parts.iter().map(|(_, _, data)| data.len()).sum();
+        let mut buf = Vec::with_capacity(cap);
+        for (_, _, data) in &parts {
+            buf.extend_from_slice(data);
+        }
+        let etag = format!("\"{:x}\"", crc32fast::hash(&buf));
+
+        // Combine all parts into the final file
+        let file_path = Self::make_file_path(&ctx.store_path, &format!("/{full_key}"));
+        let parent = file_path
+            .parent()
+            .ok_or(anyhow!("fail to get parent for {:?}", file_path))?;
+
+        fs::create_dir_all(parent).context("create_dir")?;
+        fs::write(file_path, buf).context("write")?;
+
+        info!(
+            "handle_complete_multipart_upload: completed upload for key {}",
+            key
+        );
+        let port = ctx.port.load(Ordering::Relaxed);
+        Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "application/xml")
+            .body(Body::from(format!("<CompleteMultipartUploadResult><Location>http://127.0.0.1:{port}/{bucket}/{key}</Location><Bucket>{bucket}</Bucket><Key>{key}</Key><ETag>\"{etag}\"</ETag></CompleteMultipartUploadResult>")))
+            .unwrap())
+    }
+
+    async fn handle_abort_multipart_upload(
+        ctx: Arc<ServiceContext>,
+        req: Request<Body>,
+    ) -> Result<Response<Body>> {
+        let (parts, _) = req.into_parts();
+        let uri_path = parts.uri.path();
+        let params = form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes())
+            .into_owned()
+            .collect::<HashMap<String, String>>();
+        let upload_id = params
+            .get("uploadId")
+            .map(|x| x.to_owned())
+            .ok_or(anyhow!("Missing uploadId"))?;
+        info!(
+            "handle_abort_multipart_upload: uri_path={}, upload_id={}",
+            uri_path, upload_id
+        );
+        if ctx.abort_multipart_upload(&upload_id) {
+            Ok(Response::default())
+        } else {
+            Ok(Self::not_found())
+        }
+    }
+
     async fn service(ctx: Arc<ServiceContext>, req: Request<Body>) -> HttpResult {
         // Check for throttle injection first.
         if let Some(throttle_resp) = ctx.maybe_throttle() {
@@ -807,7 +1120,26 @@ impl ObjectStorageService {
         if ctx.should_fail() {
             return Ok(Self::internal_error("fail_all enabled".to_string()));
         }
+        // Debug logging
+        info!(
+            "service: method={}, uri={}, query={:?}",
+            req.method(),
+            req.uri().path(),
+            req.uri().query()
+        );
         let res: Result<Response<Body>> = match *req.method() {
+            Method::POST if Self::is_initiate_multipart_upload_request(&req) => {
+                Self::handle_initiate_multipart_upload(ctx, req).await
+            }
+            Method::PUT if Self::is_upload_part_request(&req) => {
+                Self::handle_upload_part(ctx, req).await
+            }
+            Method::POST if Self::is_complete_multipart_upload_request(&req) => {
+                Self::handle_complete_multipart_upload(ctx, req).await
+            }
+            Method::DELETE if Self::is_abort_multipart_upload_request(&req) => {
+                Self::handle_abort_multipart_upload(ctx, req).await
+            }
             Method::PUT if Self::is_copy_object_request(&req) => {
                 Self::handle_copy_object(ctx, req).await
             }
@@ -880,6 +1212,10 @@ impl ObjectStorageService {
             fail_all: self.fail_all.clone(),
             throttle_count: self.throttle_count.clone(),
             copy_error_count: self.copy_error_count.clone(),
+            multipart_uploads: MultipartUploadState {
+                uploads: Arc::new(Mutex::new(HashMap::new())),
+            },
+            port: self.port.clone(),
         });
         let make_svc = make_service_fn(move |_conn| {
             let ctx = ctx.clone();
@@ -992,15 +1328,17 @@ pub fn prepare_builtin_dfs(prefix: &str) -> (TempDir, ObjectStorageService, DFSC
 
 #[cfg(test)]
 mod tests {
-    use std::{assert_matches::assert_matches, os::unix::fs::FileExt};
+    use std::os::unix::fs::FileExt;
 
     use bytes::Bytes;
     use chrono::TimeZone;
+    use engine_traits::GetObjectOptions;
     use futures::future::join_all;
     use kvengine::{
         dfs,
         dfs::{DFSConnOptions, Dfs, FileType, Options, S3Fs, new_dfs_from_config},
     };
+    use matches::assert_matches;
     use rand::prelude::*;
     use tikv_util::time::Instant;
 
@@ -1627,6 +1965,101 @@ mod tests {
             elapsed >= Duration::from_millis(900),
             "expected >= 900ms from retry backoff, got {:?}",
             elapsed
+        );
+
+        drop(s3fs);
+        oss.graceful_shutdown();
+    }
+
+    #[test]
+    fn test_oss_multipart_upload() {
+        test_util::init_log_for_test();
+
+        let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_bucket");
+        let s3fs = S3Fs::new_from_config(dfs_config);
+
+        let runtime = s3fs.get_runtime();
+
+        // Test multipart upload functionality.
+        let key = "multipart/file.txt";
+
+        // Begin multipart upload.
+        let upload_id = runtime.block_on(Dfs::begin_upload(&s3fs, key)).unwrap();
+        assert!(!upload_id.is_empty());
+
+        // Upload parts.
+        let part1_data = Bytes::from("Hello, ");
+        let part2_data = Bytes::from("World!");
+
+        let uploaded_part1 = runtime
+            .block_on(Dfs::upload_part(&s3fs, key, &upload_id, 1, part1_data))
+            .unwrap();
+        let uploaded_part2 = runtime
+            .block_on(Dfs::upload_part(&s3fs, key, &upload_id, 2, part2_data))
+            .unwrap();
+
+        assert!(!uploaded_part1.e_tag.is_empty());
+        assert!(!uploaded_part2.e_tag.is_empty());
+
+        // Complete multipart upload.
+        let parts = vec![uploaded_part1, uploaded_part2];
+        runtime
+            .block_on(Dfs::complete_multipart_upload(
+                &s3fs, key, &upload_id, parts,
+            ))
+            .unwrap();
+        let data = runtime
+            .block_on(s3fs.get_object(
+                format!("{}/{}", s3fs.get_prefix(), key),
+                "test_file".to_string(),
+                GetObjectOptions::default(),
+            ))
+            .unwrap();
+        assert_eq!(data, Bytes::from("Hello, World!"));
+
+        drop(s3fs);
+        oss.graceful_shutdown();
+    }
+
+    #[test]
+    fn test_oss_abort_multipart_upload() {
+        test_util::init_log_for_test();
+
+        let (_temp_dir, mut oss, mut dfs_config) = prepare_dfs("test_abort_bucket");
+        dfs_config.conn_options.max_retry_count = 0;
+        let s3fs = S3Fs::new_from_config(dfs_config);
+        let runtime = s3fs.get_runtime();
+
+        let key = "multipart/aborted.txt";
+        let upload_id = runtime.block_on(Dfs::begin_upload(&s3fs, key)).unwrap();
+        let uploaded_part = runtime
+            .block_on(Dfs::upload_part(
+                &s3fs,
+                key,
+                &upload_id,
+                1,
+                Bytes::from("partial"),
+            ))
+            .unwrap();
+        assert!(!uploaded_part.e_tag.is_empty());
+
+        runtime
+            .block_on(Dfs::abort_multipart_upload(&s3fs, key, &upload_id))
+            .unwrap();
+
+        let err = runtime
+            .block_on(Dfs::upload_part(
+                &s3fs,
+                key,
+                &upload_id,
+                2,
+                Bytes::from("after abort"),
+            ))
+            .unwrap_err();
+        assert!(
+            err.contains("404") || err.contains("Not Found"),
+            "unexpected multipart upload error: {}",
+            err
         );
 
         drop(s3fs);

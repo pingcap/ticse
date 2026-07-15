@@ -237,7 +237,7 @@ impl fmt::Debug for TableIterator {
 
 impl TableIterator {
     pub fn new(t: SsTable, reversed: bool, fill_cache: bool) -> Self {
-        let idx = t.load_index();
+        let idx = t.load_index(fill_cache);
         Self {
             t,
             idx,
@@ -269,7 +269,11 @@ impl TableIterator {
     #[maybe_async::both]
     async fn set_block(&mut self, b_pos: i32) -> bool {
         self.b_pos = b_pos;
-        let block = match self
+        // Panic on a block-load I/O error instead of swallowing it: the iterator
+        // stack above has no error channel, so returning would read as EOF and
+        // silently truncate the scan into a partial result set. A panic fails the
+        // request so it retries on another replica.
+        let block = self
             .t
             .load_block(
                 &self.idx,
@@ -279,16 +283,14 @@ impl TableIterator {
                 self.fill_cache,
             )
             .await
-        {
-            Ok(b) => b,
-            Err(e) => {
-                self.err = Some(e);
-                self.bi.b.clear();
-                self.bi.reset_current_entry();
-                self.key_buf.clear();
-                return false;
-            }
-        };
+            .unwrap_or_else(|err| {
+                panic!(
+                    "failed to load block: {:?}, file: {}, block: {:?}",
+                    err,
+                    self.t.id(),
+                    self.b_pos
+                );
+            });
         self.bi.set_block(block);
         true
     }
@@ -517,7 +519,7 @@ impl TableIterator {
 
     fn get_old_idx(&mut self) -> Arc<Index> {
         if self.old_idx.is_none() {
-            let old_idx = self.t.load_old_index();
+            let old_idx = self.t.load_old_index(self.fill_cache);
             self.old_idx = Some(old_idx);
         }
         self.old_idx.as_ref().unwrap().clone()
@@ -605,6 +607,11 @@ impl table::Iterator for TableIterator {
             return true;
         }
         self.err = self.seek_old_block().await;
+        // Same fail-stop rule as set_block, for the old-version block. A
+        // load_old_block error reaches here as self.err, and this assert
+        // panics on it instead of continuing. The old-version path has no
+        // error channel either, so continuing would silently drop the older
+        // version and return a wrong result.
         assert!(
             self.err.is_none(),
             "failed to seek old-version block: err={:?}, table_id={}, key={:?}, b_pos={}, old_b_pos={}, bi.old_ver={}, old_bi.ver={}, old_bi.err={:?}",

@@ -586,9 +586,12 @@ where
 
     fn log(&self, record: &Record<'_>, values: &OwnedKVList) -> Result<Self::Ok, Self::Err> {
         let tag = record.tag();
-        if self.slow.is_some() && tag.starts_with("slow_log") {
-            self.slow.as_ref().unwrap().log(record, values)
-        } else if tag.starts_with("rocksdb_log") {
+        if let Some(slow) = self.slow.as_ref() {
+            if tag.starts_with("slow_log") {
+                return slow.log(record, values);
+            }
+        }
+        if tag.starts_with("rocksdb_log") {
             self.rocksdb.log(record, values)
         } else if tag.starts_with("raftdb_log") {
             self.raftdb.log(record, values)

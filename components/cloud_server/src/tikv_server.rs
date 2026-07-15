@@ -52,16 +52,17 @@ use kvproto::{
     resource_usage_agent::create_resource_metering_pub_sub,
 };
 use memory_profile::{AUTO_DUMP_METRIC_COMPONENT_CLOUD_SERVER, spawn_auto_dump_observer};
-use overload_protector::{OverloadProtector, OverloadProtectorWorker};
 use pd_client::{
     INVALID_ID, PdClient, RpcClient,
     keyspace::init_keyspace_manager,
-    metrics::{init_store_size_metric, store_size_gauge_vec},
+    metrics::{init_keyspace_size_metric, init_store_size_metric, store_size_gauge_vec},
     pd_control::PdControl,
 };
 use prometheus::labels;
 use protobuf::Message;
-use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost, store::TxnExt};
+#[cfg(feature = "testexport")]
+use raftstore::store::TxnExt;
+use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost};
 use resource_control::{
     CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
     TotalCpuSubscriber, TransferLeaderLimiter, TransferLeaderSubscriber,
@@ -104,10 +105,9 @@ use tikv_util::{
     get_panic_region_count,
     memory::MemoryQuota,
     mpsc,
-    quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
     sys::{
         SysQuota, register_memory_usage_high_water,
-        thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
+        thread::{GRPC_SERVER_THREAD, ThreadBuildWrapper},
     },
     thread_group::GroupProperties,
     time::{Duration, Instant, Monitor},
@@ -120,7 +120,7 @@ use crate::{
     node::*,
     raftkv::*,
     resolve,
-    server::{GRPC_THREAD_PREFIX, Server},
+    server::Server,
     service::{DiagnosticsService, ImportSstService},
     setup::{initial_logger, initial_metric, validate_and_persist_config},
     status_server::StatusServer,
@@ -187,9 +187,7 @@ pub struct TikvServer {
     // is Some when config.cdc.enable.
     check_leader_worker: Option<Worker>,
     background_worker: Worker,
-    quota_limiter: Arc<QuotaLimiter>,
     io_rate_limiter: Arc<IoRateLimiter>,
-    overload_protector: OverloadProtector,
     flow_controller: Arc<FlowController>,
     resource_controller: ResourceController,
     dfs: Arc<dyn Dfs>,
@@ -266,7 +264,7 @@ impl TikvServer {
         let env = Arc::new(
             EnvBuilder::new()
                 .cq_count(config.server.grpc_concurrency)
-                .name_prefix(thd_name!(GRPC_THREAD_PREFIX))
+                .name_prefix(thd_name!(GRPC_SERVER_THREAD))
                 .after_start(move || {
                     tikv_util::thread_group::set_properties(props.clone());
                     // SAFETY: we will call `remove_thread_memory_accessor` at before_stop.
@@ -405,18 +403,6 @@ impl TikvServer {
             config.storage.check_backup_ts,
         );
 
-        // use different quota for front-end and back-end requests
-        let quota_limiter = Arc::new(QuotaLimiter::new(
-            config.quota.foreground_cpu_time,
-            config.quota.foreground_write_bandwidth,
-            config.quota.foreground_read_bandwidth,
-            config.quota.background_cpu_time,
-            config.quota.background_write_bandwidth,
-            config.quota.background_read_bandwidth,
-            config.quota.max_delay_duration,
-            config.quota.enable_auto_tune,
-        ));
-
         let mut causal_ts_provider = None;
         // Currently, casual ts is only used in cdc.
         if config.cdc.enable && config.storage.api_version() == ApiVersion::V2 {
@@ -435,19 +421,12 @@ impl TikvServer {
             info!("Causal timestamp provider startup.");
         }
         let mut resource_controller = Self::init_resource_controller(&config);
-        let mut overload_protector_worker = OverloadProtectorWorker::new(config.overload.clone());
-        let overload_protector = overload_protector_worker.get_protector();
-        std::thread::Builder::new()
-            .name("overload-protect-worker".into())
-            .spawn_wrapper(move || {
-                overload_protector_worker.run();
-            })
-            .unwrap();
 
-        // Lock in the store-size metric schema before anything can emit it;
+        // Lock in storage-size metric schemas before anything can emit them;
         // pre-warm the keyspace cache only when emitting names.
         let use_keyspace_name = config.pd.report_store_size_with_keyspace_name;
         init_store_size_metric(use_keyspace_name);
+        init_keyspace_size_metric(use_keyspace_name);
         let mut pd_config = config.pd.clone();
         if use_keyspace_name {
             pd_config.load_all_keyspaces_on_start = true;
@@ -513,9 +492,7 @@ impl TikvServer {
             env,
             check_leader_worker,
             background_worker,
-            quota_limiter,
             io_rate_limiter,
-            overload_protector,
             flow_controller: Arc::new(flow_controller),
             resource_controller,
             dfs,
@@ -760,12 +737,6 @@ impl TikvServer {
 
         let cfg_controller = self.cfg_controller.as_mut().unwrap();
 
-        cfg_controller.register(
-            tikv::config::Module::Quota,
-            Box::new(QuotaLimitConfigManager::new(Arc::clone(
-                &self.quota_limiter,
-            ))),
-        );
         cfg_controller.register(tikv::config::Module::Log, Box::new(LogConfigManager));
         cfg_controller.register(tikv::config::Module::Memory, Box::new(MemoryConfigManager));
 
@@ -846,6 +817,7 @@ impl TikvServer {
         self.to_stop.push(txn_file_lock_resolve_worker);
 
         let unified_pool_cfg = &self.config.readpool.unified;
+        let read_limiter = self.resource_controller.get_read_limiter();
         let unified_read_pool = if unified_pool_cfg.use_tokio {
             build_tokio_pool(
                 &self.config.readpool.unified,
@@ -857,6 +829,7 @@ impl TikvServer {
                 &self.config.readpool.unified,
                 flow_reporter.clone(),
                 raft_kv.clone(),
+                read_limiter,
             )
         };
         cfg_controller.register(
@@ -894,7 +867,7 @@ impl TikvServer {
         let (reporter_notifier, data_sink_reg_handle, reporter_worker) =
             resource_metering::init_reporter(
                 self.config.resource_metering.clone(),
-                collector_reg_handle,
+                collector_reg_handle.clone(),
             );
         self.to_stop.push(reporter_worker);
         let (address_change_notifier, single_target_worker) = resource_metering::init_single_target(
@@ -914,15 +887,6 @@ impl TikvServer {
         cfg_controller.register(
             tikv::config::Module::ResourceMetering,
             Box::new(cfg_manager),
-        );
-
-        let overload_cfg_manager = overload_protector::OverloadConfigManager::new(
-            self.overload_protector.clone(),
-            self.config.overload.clone(),
-        );
-        cfg_controller.register(
-            tikv::config::Module::Overload,
-            Box::new(overload_cfg_manager),
         );
 
         let resource_control_cfg_manager = resource_control::ConfigManager::new(
@@ -978,7 +942,6 @@ impl TikvServer {
             self.flow_controller.clone(),
             reporter,
             resource_tag_factory.clone(),
-            Arc::clone(&self.quota_limiter),
             self.pd_client.feature_gate().clone(),
             Some(self.region_info_accessor.clone()),
         )
@@ -1050,8 +1013,6 @@ impl TikvServer {
             self.concurrency_manager.clone(),
             region_info_accessor,
             resource_tag_factory,
-            Arc::new(QuotaLimiter::default()),
-            Some(self.overload_protector.clone()),
             self.security_mgr.clone(),
         );
         coprocessor::register_keyspace_cpu_metric();
@@ -1136,6 +1097,7 @@ impl TikvServer {
             self.concurrency_manager.clone(),
             self.resource_controller.clone(),
             health_controller,
+            collector_reg_handle,
         )
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
 
@@ -1410,7 +1372,6 @@ impl TikvServer {
         self.to_stop.into_iter().for_each(|s| s.stop());
         self.raw_engines.raft.stop_worker(force);
         self.raw_engines.raft.close_writer();
-        self.overload_protector.stop();
         self.resource_controller.stop();
         self.background_worker.stop();
         self.raw_engines.kv.close();
@@ -1552,8 +1513,16 @@ impl TikvServer {
         kv_opts.compaction_request_version = conf.kvengine.compaction_request_version;
         kv_opts.compaction_tombs_ratio = conf.kvengine.compaction_tombs_ratio;
         kv_opts.compaction_tombs_count = conf.kvengine.compaction_tombs_count;
+        kv_opts.set_file_gc_compaction_ratio(conf.kvengine.file_gc_compaction_ratio);
+        kv_opts.set_file_gc_compaction_max_overlap_ratio(
+            conf.kvengine.file_gc_compaction_max_overlap_ratio,
+        );
         kv_opts.set_compaction_old_data_ratio(conf.kvengine.compaction_old_data_ratio);
         kv_opts.set_compaction_old_data_size(conf.kvengine.compaction_old_data_size.0);
+        kv_opts.set_file_gc_compaction_min_interval_ns(
+            conf.kvengine.file_gc_compaction_min_interval.0.as_nanos() as u64,
+        );
+        kv_opts.set_file_gc_compaction_allow_l3(conf.kvengine.file_gc_compaction_allow_l3);
         kv_opts.for_restore = for_restore;
 
         kv_opts.dfs_load_concurrency_per_request = conf.kvengine.dfs_load_concurrency_per_request;
@@ -1586,6 +1555,9 @@ impl TikvServer {
         kv_opts.ignore_columnar_table_load = conf.kvengine.ignore_columnar_table_load;
         kv_opts.set_build_columnar(conf.kvengine.build_columnar);
         kv_opts.set_build_fts_index(conf.kvengine.build_fts_index);
+        kv_opts.set_fts_new_index_use_legacy_field_layout(
+            conf.kvengine.fts_new_index_use_legacy_field_layout,
+        );
         kv_opts.read_columnar = conf.kvengine.read_columnar;
         kv_opts.gc_lock_extra_cf = conf.kvengine.gc_lock_extra_cf;
         kv_opts.columnar_build_options = conf.kvengine.columnar_table_build_options;
@@ -1895,9 +1867,6 @@ impl TikvServer {
             },
             Box::new(read_subscriber.clone()),
         );
-        resource_controller
-            .register_subscriber(ResourceType::Read, Box::new(read_subscriber.clone()));
-
         // Total CPU subscriber
         let total_cpu_subscriber = TotalCpuSubscriber::new(
             resource_controller.total_cpu_monitor(),

@@ -1427,7 +1427,7 @@ impl std::future::Future for ApplyFuture {
                             {
                                 // TODO: shall we support both tokio and yatp automically?
                                 // let mut reschedule_fut = tokio::task::yield_now();
-                                let mut reschedule_fut = yatp::task::future::reschedule();
+                                let reschedule_fut = yatp::task::future::reschedule();
                                 if std::pin::pin!(reschedule_fut).poll(cx).is_pending() {
                                     pending_state.pending_msgs.push_front(t);
                                     drop(pending_state);

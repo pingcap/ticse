@@ -35,11 +35,7 @@ use tidb_query_datatype::{
 use tidb_query_executors::{BatchTableScanExecutor, interface::BatchExecutor};
 use tidb_query_expr::BATCH_MAX_SIZE;
 use tikv_alloc::trace::{MemoryTraceGuard, TraceEvent};
-use tikv_util::{
-    metrics::{NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC, ThrottleType},
-    quota_limiter::QuotaLimiter,
-    time::Instant,
-};
+use tikv_util::time::Instant;
 use tipb::{
     self, AnalyzeColumnsReq, AnalyzeIndexReq, AnalyzeReq, AnalyzeType, ColumnInfo, TableScan,
 };
@@ -66,12 +62,10 @@ pub struct AnalyzeContext<S: Snapshot, F: KvFormat> {
     storage: Option<TikvStorage<CloudStore<S>>>,
     ranges: Vec<KeyRange>,
     storage_stats: Statistics,
-    quota_limiter: Arc<QuotaLimiter>,
     _phantom: PhantomData<F>,
     remote_ctx: Option<RemoteContext>,
     remote_req: RemoteRequest,
     remote_exec_details: Option<ExecDetailsV2>,
-    is_auto_analyze: bool,
 }
 
 impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
@@ -81,7 +75,6 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         start_ts: u64,
         snap: S,
         req_ctx: &ReqContext,
-        quota_limiter: Arc<QuotaLimiter>,
         remote_ctx: Option<RemoteContext>,
         mut remote_req: RemoteRequest,
     ) -> Result<Self> {
@@ -114,18 +107,14 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             req_ctx.bypass_locks.clone(),
             !req_ctx.context.get_not_fill_cache(),
         );
-        let is_auto_analyze = req.get_flags() & REQ_FLAG_TIDB_SYSSESSION > 0;
-
         Ok(Self {
             req,
             storage: Some(TikvStorage::new(store, false)),
             ranges,
             storage_stats: Statistics::default(),
-            quota_limiter,
             _phantom: PhantomData,
             remote_ctx,
             remote_req,
-            is_auto_analyze,
             remote_exec_details: None,
         })
     }
@@ -309,13 +298,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
                 let col_req = self.req.take_col_req();
                 let storage = self.storage.take().unwrap();
                 let ranges = std::mem::take(&mut self.ranges);
-                let mut builder = RowSampleBuilder::<_, F>::new(
-                    col_req,
-                    storage,
-                    ranges,
-                    self.quota_limiter.clone(),
-                    self.is_auto_analyze,
-                )?;
+                let mut builder = RowSampleBuilder::<_, F>::new(col_req, storage, ranges)?;
 
                 let res = AnalyzeContext::handle_full_sampling(&mut builder).await;
                 builder.data.collect_storage_stats(&mut self.storage_stats);
@@ -406,8 +389,6 @@ struct RowSampleBuilder<S: Snapshot, F: KvFormat> {
     sample_rate: f64,
     columns_info: Vec<tipb::ColumnInfo>,
     column_groups: Vec<tipb::AnalyzeColumnGroup>,
-    quota_limiter: Arc<QuotaLimiter>,
-    is_auto_analyze: bool,
 }
 
 impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
@@ -415,8 +396,6 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
         mut req: AnalyzeColumnsReq,
         storage: TikvStorage<CloudStore<S>>,
         ranges: Vec<KeyRange>,
-        quota_limiter: Arc<QuotaLimiter>,
-        is_auto_analyze: bool,
     ) -> Result<Self> {
         let columns_info: Vec<_> = req.take_columns_info().into();
         if columns_info.is_empty() {
@@ -435,7 +414,7 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
             table_scan,
             ranges,
             snap,
-            None,
+            true,
         )?;
         Ok(Self {
             data: table_scanner,
@@ -444,8 +423,6 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
             sample_rate: req.get_sample_rate(),
             columns_info,
             column_groups: req.take_column_groups().into(),
-            quota_limiter,
-            is_auto_analyze,
         })
     }
 
@@ -471,17 +448,8 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
         let mut collector = self.new_collector();
         let mut ctx = EvalContext::default();
         while !is_drained {
-            let mut sample = self.quota_limiter.new_sample(!self.is_auto_analyze);
-            let mut read_size: usize = 0;
             {
-                let result = {
-                    let (duration, res) = sample
-                        .observe_cpu_async(self.data.next_batch(BATCH_MAX_SIZE))
-                        .await;
-                    sample.add_cpu_time(duration);
-                    res
-                };
-                let _guard = sample.observe_cpu();
+                let result = self.data.next_batch(BATCH_MAX_SIZE).await;
                 is_drained = result.is_drained?.stop();
 
                 let columns_slice = result.physical_columns.as_slice();
@@ -514,7 +482,6 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                                 }
                             };
                         }
-                        read_size += column_vals[i].len();
                     }
                     collector.mut_base().count += 1;
                     collector.collect_column_group(
@@ -525,23 +492,6 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                     );
                     collector.collect_column(&column_vals, &collation_key_vals, &self.columns_info);
                 }
-            }
-
-            sample.add_read_bytes(read_size);
-            // Don't let analyze bandwidth limit the quota limiter, this is already limited
-            // in rate limiter.
-            let quota_delay = {
-                if !self.is_auto_analyze {
-                    self.quota_limiter.consume_sample(sample, true).await
-                } else {
-                    self.quota_limiter.consume_sample(sample, false).await
-                }
-            };
-
-            if !quota_delay.is_zero() {
-                NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
-                    .get(ThrottleType::analyze_full_sampling)
-                    .inc_by(quota_delay.as_micros() as u64);
             }
         }
         for i in 0..self.column_groups.len() {
@@ -941,7 +891,7 @@ impl<S: Snapshot, F: KvFormat> SampleBuilder<S, F> {
             table_scan,
             ranges,
             snap,
-            None,
+            true,
         )?;
         Ok(Self {
             data: table_scanner,
@@ -1364,7 +1314,7 @@ mod tests {
         for loop_i in 0..loop_cnt {
             let mut collector = ReservoirRowSampleCollector::new(sample_num, 1000, 1);
             for row in &nums {
-                collector.sampling(&[row.clone()]);
+                collector.sampling(std::slice::from_ref(row));
             }
             assert_eq!(collector.samples.len(), sample_num);
             for sample in &collector.samples {
@@ -1412,7 +1362,7 @@ mod tests {
             let mut collector =
                 BernoulliRowSampleCollector::new(sample_num as f64 / row_num as f64, 1000, 1);
             for row in &nums {
-                collector.sampling(&[row.clone()]);
+                collector.sampling(std::slice::from_ref(row));
             }
             for sample in &collector.samples {
                 *item_cnt.entry(sample[0].clone()).or_insert(0) += 1;
@@ -1457,7 +1407,7 @@ mod tests {
             // Test for ReservoirRowSampleCollector
             let mut collector = ReservoirRowSampleCollector::new(sample_num, 1000, 1);
             for row in &nums {
-                collector.sampling(&[row.clone()]);
+                collector.sampling(std::slice::from_ref(row));
             }
             assert_eq!(collector.samples.len(), 0);
         }
@@ -1466,7 +1416,7 @@ mod tests {
             let mut collector =
                 BernoulliRowSampleCollector::new(sample_num as f64 / row_num as f64, 1000, 1);
             for row in &nums {
-                collector.sampling(&[row.clone()]);
+                collector.sampling(std::slice::from_ref(row));
             }
             assert_eq!(collector.samples.len(), 0);
         }

@@ -54,6 +54,8 @@ pub enum Error {
     CompactionNotRetryable(String),
     #[error("remote read error {0}")]
     RemoteRead(String),
+    #[error("encryption key unavailable {0}")]
+    EncryptionKeyUnavailable(String),
     #[error("memory limit exceeded for {0} bytes")]
     MemoryLimitExceeded(u64 /* exceeded size */),
     #[error("Other error {0}")]
@@ -82,6 +84,12 @@ impl From<dfs::Error> for Error {
 
 impl From<hyper::Error> for Error {
     fn from(e: hyper::Error) -> Self {
+        Error::RemoteCompaction(e.to_string())
+    }
+}
+
+impl From<security::HttpClientError> for Error {
+    fn from(e: security::HttpClientError) -> Self {
         Error::RemoteCompaction(e.to_string())
     }
 }

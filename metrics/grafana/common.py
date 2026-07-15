@@ -937,8 +937,8 @@ def graph_panel(
     tooltip=Tooltip(shared=True, valueType="individual"),
     lines=True,
     line_width=1,
-    fill=1,
-    fill_gradient=1,
+    fill=0,
+    fill_gradient=0,
     stack=False,
     thresholds: list[GraphThreshold] = [],
     series_overrides: list[SeriesOverride] = [],
@@ -1147,6 +1147,7 @@ def graph_panel_histogram_quantiles(
     hide_count=False,
     additional_groupby=True,
     skip_default_instance=False,
+    legend_label_prefix="",
 ) -> Panel:
     """
     Return a graph panel that shows histogram quantiles of a metric.
@@ -1162,7 +1163,9 @@ def graph_panel_histogram_quantiles(
         if not labels:
             return prefix
         else:
-            return "-".join([prefix] + ["{{%s}}" % lb for lb in labels])
+            return "-".join(
+                [prefix] + [f"{legend_label_prefix}{{{{{lb}}}}}" for lb in labels]
+            )
 
     return graph_panel(
         title=title,

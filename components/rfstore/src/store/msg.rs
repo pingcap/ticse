@@ -1,9 +1,9 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Debug, sync::Arc, time::Duration};
+use std::{collections::VecDeque, fmt, fmt::Debug, sync::Arc, time::Duration};
 
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::EncryptionState;
 use health_controller::{InspectFactor, LatencyInspector};
 use kvengine::{
     FilePrepareType,
@@ -168,7 +168,7 @@ pub(crate) enum ApplyMsg {
     ApplyChangeSet(kvengine::ChangeSet),
     PrepareChangeSet {
         cs: kvenginepb::ChangeSet,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
         prepare_type: FilePrepareType,
@@ -192,7 +192,7 @@ pub(crate) enum ApplyMsg {
     PrepareTxnFile {
         txn_file_ref: TxnFileRef,
         commit_index: u64,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     },
     ResumeTxnFile {
         commit_index: u64,
@@ -413,6 +413,7 @@ pub struct MsgApplyResult {
     pub(crate) apply_state: RaftApplyState,
     pub(crate) metrics: ApplyMetrics,
     pub(crate) bucket_stat: Option<Box<BucketStat>>,
+    pub(crate) encryption_paused_index: Option<u64>,
 }
 
 #[derive(Derivative)]
@@ -424,7 +425,7 @@ pub struct MsgRegistration {
     pub(crate) apply_state: RaftApplyState,
     pub(crate) region: metapb::Region,
     #[derivative(Debug = "ignore")]
-    pub(crate) encryption_key: Option<EncryptionKey>,
+    pub(crate) encryption_state: EncryptionState,
 }
 
 impl MsgRegistration {
@@ -435,7 +436,7 @@ impl MsgRegistration {
             apply_generation: peer.apply_generation,
             apply_state: peer.get_store().apply_state(),
             region: peer.get_store().region().clone(),
-            encryption_key: peer.encryption_key.clone(),
+            encryption_state: peer.encryption_state.clone(),
         }
     }
 }
@@ -629,6 +630,31 @@ pub enum SignificantMsg {
     LeaderCallback(Callback),
 }
 
+/// The initiator of a split request carried in [`CasualMessage::SplitRegion`] /
+/// [`CasualMessage::HalfSplitRegion`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SplitSource {
+    Load,
+    Schema,
+    /// PD-initiated split; carries a label identifying the specific code path
+    /// (e.g. `"heartbeat.use_key"`, `"heartbeat.half_split"`) for logging.
+    Pd(&'static str),
+    /// Direct split request from a gRPC client; carries the peer address for
+    /// logging.
+    Peer(String),
+}
+
+impl fmt::Display for SplitSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SplitSource::Load => f.write_str("load"),
+            SplitSource::Schema => f.write_str("schema"),
+            SplitSource::Pd(label) => write!(f, "pd.{}", label),
+            SplitSource::Peer(peer) => write!(f, "peer.{}", peer),
+        }
+    }
+}
+
 /// Message that will be sent to a peer.
 ///
 /// These messages are not significant and can be dropped occasionally.
@@ -640,14 +666,14 @@ pub enum CasualMessage {
         // TODO: support meta key.
         split_keys: Vec<Vec<u8>>,
         callback: Callback,
-        source: Cow<'static, str>,
+        source: SplitSource,
     },
 
     /// Half split the target region.
     HalfSplitRegion {
         region_epoch: metapb::RegionEpoch,
         policy: pdpb::CheckPolicy,
-        source: &'static str,
+        source: SplitSource,
     },
     DeletePrefix {
         region_version: u64,

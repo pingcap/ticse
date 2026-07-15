@@ -302,9 +302,11 @@ impl RfEngineCore {
                 None
             };
 
-            let lightweight_backup_args: Option<(LightweightBackupConfig, Arc<dyn Dfs>)> = if cfg
-                .lightweight_backup
-                && dfs.is_some()
+            let lightweight_backup_args: Option<(LightweightBackupConfig, Arc<dyn Dfs>)> = if let (
+                true,
+                Some(dfs),
+            ) =
+                (cfg.lightweight_backup, dfs)
             {
                 if data_dir.is_some() && panic_mark_dfs_worker_file_exists(data_dir.unwrap()) {
                     // If panic_mark_dfs_worker_file exists, skip init dfs worker thread.
@@ -317,6 +319,10 @@ impl RfEngineCore {
                     let cfg = LightweightBackupConfig::new(
                         dir.to_owned(),
                         cfg.wal_chunk_target_file_size.0 as usize,
+                        cfg.snapshot_rlog_multipart_upload_threshold.0 as usize,
+                        cfg.snapshot_rlog_multipart_upload_part_size.0 as usize,
+                        cfg.snapshot_rlog_multipart_upload_concurrency,
+                        cfg.snapshot_rlog_max_object_size.0 as usize,
                         CompressionType::Lz4Compression,
                         CompressionType::Lz4Compression,
                         cfg.rlog_cache_capacity.0 as usize,
@@ -324,7 +330,7 @@ impl RfEngineCore {
                         cfg.dfs_worker_memory_limit.as_memory_size() as usize,
                         cfg.max_wal_chunk_gap_duration,
                     );
-                    Some((cfg, dfs.unwrap()))
+                    Some((cfg, dfs))
                 }
             } else {
                 None
@@ -1328,13 +1334,11 @@ fn now_unix_millis() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        assert_matches::assert_matches, collections::HashMap, fs::OpenOptions,
-        os::unix::prelude::FileExt, time::Duration,
-    };
+    use std::{collections::HashMap, fs::OpenOptions, os::unix::prelude::FileExt, time::Duration};
 
     use ::test_util::eventually;
     use eraftpb::{Entry, EntryType};
+    use matches::assert_matches;
     use protobuf::Message;
     use tikv_util::config::ReadableSize;
 
@@ -1674,7 +1678,7 @@ mod tests {
         }
         assert_matches!(
             engine.fetch_raft_entries_to(1, 11, 12, None, &mut buf, None),
-            Err(Error::EntriesUnavailable),
+            Err(Error::EntriesUnavailable)
         );
         // Test `fetch_entries_to` limits size.
         let mut max_size = 0;

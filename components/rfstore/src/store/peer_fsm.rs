@@ -3,7 +3,7 @@
 
 use std::{
     cmp,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::VecDeque,
     mem,
     ops::{Deref, DerefMut},
     sync::{Arc, atomic::Ordering},
@@ -17,7 +17,11 @@ use kvengine::{
     MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE,
     MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR, Shard, TERM_KEY, WRITE_CF_BOTTOM_LEVEL,
     ia::ia_auto_file::report_transitions,
-    table::{DataBound, InnerKey, schema_file::SchemaFile},
+    table::{
+        DataBound, InnerKey,
+        fts::{TrackedFtsIndexMap, new_legacy_tracked_index_meta},
+        schema_file::SchemaFile,
+    },
     table_id::{has_consistent_tracked_fts_indexes, is_table_boundary_key},
 };
 use kvproto::{
@@ -35,7 +39,7 @@ use parking_lot::RwLockWriteGuard;
 use protobuf::Message;
 use raft::{self, GetEntriesContext, Storage, eraftpb::MessageType};
 use raft_proto::eraftpb;
-use raftstore::store::{LocksStatus, fsm::ChangeObserver, util};
+use raftstore::store::{LocksStatus, fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT, util};
 use tikv_util::{
     GLOBAL_SERVER_READINESS, box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
@@ -57,11 +61,12 @@ use crate::{
     DiscardReason, Error, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG, RaftStoreRouter, Result,
     store::{
         ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, CustomRaftLogType, Engines,
-        MsgApplyResult, PEER_TICK_CHECK_LONG, PEER_TICK_MAINTENANCE, PEER_TICK_PD_HEARTBEAT,
-        PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_REACTIVATE_MEMORY_LOCK,
-        PEER_TICK_SPLIT_CHECK, PdTask, PeerMsg, PersistReady, RAFT_INIT_LOG_INDEX, RaftApplyState,
-        RaftCommand, RaftContext, ReadIndexContext, SignificantMsg, SnapState, StoreMeta, StoreMsg,
-        Ticker, TrimOverBoundParameter,
+        MsgApplyResult, PEER_TICK_CHECK_LONG, PEER_TICK_FILE_GC_COMPACTION_CHECK,
+        PEER_TICK_MAINTENANCE, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC,
+        PEER_TICK_REACTIVATE_MEMORY_LOCK, PEER_TICK_SPLIT_CHECK, PdTask, PeerMsg, PersistReady,
+        RAFT_INIT_LOG_INDEX, RaftApplyState, RaftCommand, RaftContext, ReadIndexContext,
+        SignificantMsg, SnapState, SplitSource, StoreMeta, StoreMsg, Ticker,
+        TrimOverBoundParameter,
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
         ingest::convert_sst,
         load_last_peer_state,
@@ -85,6 +90,48 @@ use crate::{
 /// Another choice is using coprocessor batch limit, but 10 should be a good fit
 /// in most case.
 const _MAX_REGIONS_IN_ERROR: usize = 10;
+
+fn tracked_fts_indexes_from_snapshot(snapshot: &kvenginepb::Snapshot) -> TrackedFtsIndexMap {
+    let mut tracked_indexes = TrackedFtsIndexMap::default();
+    for idx in snapshot.get_fts_index_metas() {
+        let meta = idx.clone();
+        tracked_indexes
+            .entry(meta.get_table_id())
+            .or_default()
+            .insert(meta.get_index_id(), meta);
+    }
+    for idx in snapshot.get_fts_indexes() {
+        tracked_indexes
+            .entry(idx.get_table_id())
+            .or_default()
+            .entry(idx.get_index_id())
+            .or_insert_with(|| {
+                new_legacy_tracked_index_meta(idx.get_table_id(), idx.get_index_id())
+            });
+    }
+    tracked_indexes
+}
+
+fn tracked_fts_indexes_from_shard_meta(shard_meta: &kvengine::ShardMeta) -> TrackedFtsIndexMap {
+    let mut tracked_indexes = TrackedFtsIndexMap::default();
+    for indexes in shard_meta.fts_index_metas.values() {
+        for meta in indexes.values() {
+            let meta = meta.clone();
+            tracked_indexes
+                .entry(meta.get_table_id())
+                .or_default()
+                .insert(meta.get_index_id(), meta);
+        }
+    }
+    for &(table_id, index_id) in &shard_meta.fts_indexes {
+        tracked_indexes
+            .entry(table_id)
+            .or_default()
+            .entry(index_id)
+            .or_insert_with(|| new_legacy_tracked_index_meta(table_id, index_id));
+    }
+    tracked_indexes
+}
 
 fn new_read_index_request(
     region_id: u64,
@@ -239,6 +286,14 @@ impl DerefMut for PeerMsgHandler<'_> {
     }
 }
 
+/// A file-GC compaction candidate located by the leader tick.
+enum FileGcCandidate {
+    /// L1+ candidate at this level number.
+    L1Plus(usize),
+    /// L0 candidate with this file id.
+    L0(u64),
+}
+
 impl<'a> PeerMsgHandler<'a> {
     pub(crate) fn new(fsm: &'a mut PeerFsm, ctx: &'a mut RaftContext) -> PeerMsgHandler<'a> {
         PeerMsgHandler { fsm, ctx }
@@ -333,7 +388,7 @@ impl<'a> PeerMsgHandler<'a> {
                 callback,
                 source,
             } => {
-                self.on_prepare_split_region(region_epoch, split_keys, callback, &source);
+                self.on_prepare_split_region(region_epoch, split_keys, callback, source);
             }
             CasualMessage::HalfSplitRegion {
                 region_epoch,
@@ -407,6 +462,9 @@ impl<'a> PeerMsgHandler<'a> {
         if self.ticker.is_on_tick(PEER_TICK_REACTIVATE_MEMORY_LOCK) {
             self.on_reactivate_memory_lock_tick();
         }
+        if self.ticker.is_on_tick(PEER_TICK_FILE_GC_COMPACTION_CHECK) {
+            self.on_file_gc_compaction_check_tick();
+        }
     }
 
     fn start(&mut self) {
@@ -416,6 +474,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.ticker.schedule(PEER_TICK_MAINTENANCE);
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
         self.ticker.schedule(PEER_TICK_CHECK_LONG);
+        self.ticker.schedule(PEER_TICK_FILE_GC_COMPACTION_CHECK);
         if GLOBAL_SERVER_READINESS
             .startup_peer_activation_completed
             .load(Ordering::Relaxed)
@@ -614,6 +673,9 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
+        self.fsm
+            .peer
+            .record_encryption_pause_from_apply_result(res.encryption_paused_index);
         fail_point!("on_apply_res", |_| {});
         if !self.fsm.peer.pending_apply_results.is_empty() {
             // Apply results should be handled in order but there is a pending one, so
@@ -1323,31 +1385,14 @@ impl<'a> PeerMsgHandler<'a> {
             if source_meta_cs.merge_from_bytes(source_meta).is_err() {
                 return Err(box_err!("failed to get merge source change set from meta"));
             }
-            let source_fts_indexes = {
-                let mut source_fts_indexes: HashMap<i64, HashSet<i64>> = HashMap::new();
-                for idx in source_meta_cs.get_snapshot().get_fts_indexes() {
-                    source_fts_indexes
-                        .entry(idx.get_table_id())
-                        .or_default()
-                        .insert(idx.get_index_id());
-                }
-                source_fts_indexes
-            };
+            let source_fts_indexes =
+                tracked_fts_indexes_from_snapshot(source_meta_cs.get_snapshot());
 
             let Some(target_meta) = self.fsm.get_peer().get_store().shard_meta.as_ref() else {
                 return Ok(());
             };
 
-            let target_fts_indexes = {
-                let mut target_fts_indexes: HashMap<i64, HashSet<i64>> = HashMap::new();
-                for &(table_id, index_id) in &target_meta.fts_indexes {
-                    target_fts_indexes
-                        .entry(table_id)
-                        .or_default()
-                        .insert(index_id);
-                }
-                target_fts_indexes
-            };
+            let target_fts_indexes = tracked_fts_indexes_from_shard_meta(target_meta);
 
             let source_snap = source_meta_cs.get_snapshot();
             let source_data_bound = DataBound::new(
@@ -1619,14 +1664,14 @@ impl<'a> PeerMsgHandler<'a> {
         &mut self,
         region_epoch: RegionEpoch,
         policy: CheckPolicy,
-        source: &str,
+        source: SplitSource,
     ) {
         info!(
             "on half split";
             "tag" => self.peer.tag(),
             "peer_id" => self.fsm.peer_id(),
             "policy" => ?policy,
-            "source" => source,
+            "source" => %source,
         );
         if !self.fsm.peer.is_leader() {
             // region on this store is no longer leader, skipped.
@@ -1880,17 +1925,21 @@ impl<'a> PeerMsgHandler<'a> {
         region_epoch: metapb::RegionEpoch,
         split_keys: Vec<Vec<u8>>,
         cb: Callback,
-        source: &str,
+        source: SplitSource,
     ) {
+        let is_load_split = source == SplitSource::Load;
         if let Err(e) = self.validate_split_region(&region_epoch, &split_keys) {
             info!(
                 "prepare split error";
                 "tag" => self.peer.tag(),
                 "peer_id" => self.fsm.peer_id(),
                 "split_keys" => %KeysInfoFormatter(split_keys.iter()),
-                "source" => source,
+                "source" => %source,
                 "error" => ?e,
             );
+            if is_load_split {
+                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+            }
             let (resp, key_errs) = new_with_key_error(e);
             cb.invoke_with_response_ext(resp, key_errs);
             return;
@@ -1900,15 +1949,22 @@ impl<'a> PeerMsgHandler<'a> {
             "tag" => self.peer.tag(),
             "peer_id" => self.fsm.peer_id(),
             "split_keys" => %KeysInfoFormatter(split_keys.iter()),
-            "source" => source,
+            "source" => %source,
         );
+        // Only load-based split should be tagged as Load. Other explicit split
+        // requests are admin splits and must not be blocked by PD's auto-split
+        // disable signal, which applies to Size/Load automatic split only.
+        let reason = match &source {
+            SplitSource::Load => SplitReason::Load,
+            SplitSource::Schema | SplitSource::Pd(_) | SplitSource::Peer(_) => SplitReason::Admin,
+        };
         let task = PdTask::AskBatchSplit {
             region: self.region().clone(),
             split_keys,
             peer: self.peer.peer.clone(),
             right_derive: true,
             callback: cb,
-            reason: SplitReason::Size,
+            reason,
         };
         if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
             error!(
@@ -1919,6 +1975,9 @@ impl<'a> PeerMsgHandler<'a> {
             );
             let err = e.to_string();
             if let PdTask::AskBatchSplit { callback, .. } = e.into_inner() {
+                if is_load_split {
+                    LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                }
                 let schedule_err: Box<dyn std::error::Error + Send + Sync> =
                     box_err!("failed to schedule ask batch split: {}", err);
                 callback.invoke_with_response(message_error(schedule_err));
@@ -2566,6 +2625,7 @@ impl<'a> PeerMsgHandler<'a> {
                 apply_state,
                 metrics: ApplyMetrics::default(),
                 bucket_stat: None,
+                encryption_paused_index: None,
             };
             info!(
                 "{} apply snapshot finished, snapshot index {}",
@@ -2601,14 +2661,13 @@ impl<'a> PeerMsgHandler<'a> {
         res: kvengine::Result<kvengine::ChangeSet>,
         peer_id: u64,
     ) {
-        if res.is_err() {
-            // TODO(x): properly handle this error.
-            panic!(
-                "{} failed to prepare change set {:?}",
-                self.peer.tag(),
-                res.unwrap_err()
-            );
-        }
+        let change_set = match res {
+            Ok(change_set) => change_set,
+            Err(err) => {
+                // TODO(x): properly handle this error.
+                panic!("{} failed to prepare change set {:?}", self.peer.tag(), err);
+            }
+        };
         // If peer_msg is from a stale peer, ignore it. prepare_change_set in kvengine
         // will be return empty change set if old peer has be destroyed.
         if peer_id != self.peer_id() {
@@ -2623,7 +2682,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.ctx
             .apply_msgs
             .msgs
-            .push(ApplyMsg::ApplyChangeSet(res.unwrap()));
+            .push(ApplyMsg::ApplyChangeSet(change_set));
     }
 
     pub(crate) fn on_prepared_commit_merge(
@@ -2631,16 +2690,15 @@ impl<'a> PeerMsgHandler<'a> {
         res: kvengine::Result<kvengine::ChangeSet>,
         commit_index: u64,
     ) {
-        if res.is_err() {
-            // TODO(x): properly handle this error.
-            panic!(
-                "{} failed to prepare change set {:?}",
-                self.peer.tag(),
-                res.unwrap_err()
-            );
-        }
+        let change_set = match res {
+            Ok(change_set) => change_set,
+            Err(err) => {
+                // TODO(x): properly handle this error.
+                panic!("{} failed to prepare change set {:?}", self.peer.tag(), err);
+            }
+        };
         self.ctx.apply_msgs.msgs.push(ApplyMsg::ResumeCommitMerge {
-            source: res.unwrap(),
+            source: change_set,
             commit_index,
         });
     }
@@ -3368,6 +3426,153 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
+    fn on_file_gc_compaction_check_tick(&mut self) {
+        self.ticker.schedule(PEER_TICK_FILE_GC_COMPACTION_CHECK);
+        let kv = &self.ctx.global.engines.kv;
+        // An online file-GC knob change leaves the cached wakeup hint stale, so
+        // recompute it on the staggered slot. Do it before the leader gate: a
+        // follower must also refresh in the window so it carries a fresh hint into
+        // a later leadership -- the leader-only path below would never rebuild it.
+        let changed_at = kv.opts.file_gc_compaction_config_changed_at();
+        if changed_at != 0 {
+            if let Some(shard) = kv.get_shard(self.region_id()) {
+                let now = tikv_util::time::timespec_to_ns(tikv_util::time::monotonic_raw_now());
+                let tick_ns = self
+                    .ctx
+                    .cfg
+                    .file_gc_compaction_check_tick_interval
+                    .0
+                    .as_nanos() as u64;
+                if should_refresh_file_gc_hint(shard.id, now, changed_at, tick_ns) {
+                    shard.refresh_candidate_hint();
+                }
+            }
+        }
+        // Only the leader can propose ChangeSet to raft. Not counted as a
+        // skip: a follower tick is not a trigger check, and counting every one
+        // would swamp the counter with no diagnostic value.
+        if !self.peer.is_leader() {
+            return;
+        }
+        // Skip when disk space is critically low: a reclaim compaction writes
+        // new SSTs before deleting the inputs, so triggering one here would
+        // worsen the pressure. Mirrors `check_gc_compaction`. Counted because it
+        // means file-GC is held off node-wide while reclaimable data piles up.
+        if kv.is_critical_low_space() {
+            kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
+                .with_label_values(&["critical_low_space"])
+                .inc();
+            return;
+        }
+        let Some(shard) = kv.get_shard(self.region_id()) else {
+            return;
+        };
+        // `Engine::compact` bails on inactive / not-yet-flushed shards and
+        // clobbers any priority we set.
+        if !shard.ready_to_compact() {
+            return;
+        }
+        // Yield to in-flight compaction, existing priority, and pending
+        // higher-priority ops (mirrors `Shard::check_need_gc_compaction`). Not
+        // counted: these are expected, per-tick-persistent yields whose counts
+        // would swamp the skip counter with no diagnostic value.
+        if shard.is_compacting()
+            || shard.has_compaction_priority()
+            || shard.has_pending_manual_major_compaction()
+            || !shard.get_del_prefixes().is_empty()
+            || shard.get_truncate_ts().is_some()
+            || shard.get_trim_over_bound()
+        {
+            return;
+        }
+        let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
+        self.try_trigger_file_gc(&shard, gc_safe_point);
+    }
+
+    /// Try to trigger a file-GC compaction on `shard`. The fast path checks the
+    /// per-shard wakeup hint so an idle shard skips the WRITE_CF metadata walk
+    /// with an O(1) compare. On a real scan it locates a candidate (L1+
+    /// deepest-first, else L0), then claims the per-node rate limit and the
+    /// shard priority slot only when it will actually trigger. Only the
+    /// `rate_limited` outcome bumps the skip counter here; the other
+    /// "no work / yielded" outcomes (including a stale hint that parks) return
+    /// silently to keep the counter a clean blocked-work signal.
+    fn try_trigger_file_gc(&self, shard: &kvengine::Shard, gc_safe_point: u64) {
+        let bump_skip = |reason: &str| {
+            kvengine::metrics::ENGINE_FILE_GC_COMPACTION_TRIGGER_SKIP_COUNTER
+                .with_label_values(&[reason])
+                .inc();
+        };
+        let kv = &self.ctx.global.engines.kv;
+        // The wakeup hint is the min `max_ts` among files passing every static
+        // gate `find_file_gc_candidate_level` and `find_file_gc_candidate_l0`
+        // apply. `u64::MAX` means either no file qualifies, or the last
+        // scan parked the hint there after a stale-hint race; both mean nothing
+        // to trigger. O(1) compare, no metadata walk. A refresh recomputes it
+        // from the live layout.
+        let hint = shard.file_gc_candidate_min_max_ts();
+        if hint == u64::MAX {
+            return;
+        }
+        // A static-eligible file exists, but its data is still newer than the
+        // safe point, so nothing is reclaimable yet. O(1) compare, no walk.
+        if gc_safe_point < hint {
+            return;
+        }
+        // Skip the candidate scan entirely when within the per-node rate-limit
+        // window: a trigger could not run anyway. Peek only -- do NOT park the
+        // hint, so the scan still runs once the window opens.
+        if kv.is_file_gc_compaction_trigger_rate_limited() {
+            bump_skip("rate_limited");
+            return;
+        }
+        let candidate =
+            if let Some((level, ratio)) = shard.find_file_gc_candidate_level(gc_safe_point) {
+                Some((FileGcCandidate::L1Plus(level), ratio))
+            } else {
+                shard
+                    .find_file_gc_candidate_l0(gc_safe_point)
+                    .map(|(candidate_id, ratio)| (FileGcCandidate::L0(candidate_id), ratio))
+            };
+        let Some((candidate, ratio)) = candidate else {
+            // safe_point >= hint yet the scan found nothing: a stale hint. The
+            // hint shares every static gate with the scan, so this is only
+            // transient -- an online knob tightened a gate, or a compaction/flush
+            // changed the layout between the hint read and the scan. Both self-heal
+            // on the next refresh; park the hint to skip redundant walks until then
+            // (park_file_gc_candidate_hint CASes so a fresh value is left intact).
+            shard.park_file_gc_candidate_hint(hint);
+            return;
+        };
+        // Re-check the priority slot before claiming the rate-limit window, so a
+        // window is consumed only when we will actually trigger. A concurrent op
+        // may have taken the slot since the tick-start check.
+        if shard.has_compaction_priority() {
+            return;
+        }
+        // Per-node rate limit claim: at most one file-GC trigger per interval.
+        if !kv.try_trigger_file_gc_compaction() {
+            bump_skip("rate_limited");
+            return;
+        }
+        let set = match candidate {
+            FileGcCandidate::L1Plus(level) => {
+                shard.try_set_file_gc_triggered_l1_plus_priority(level, ratio)
+            }
+            FileGcCandidate::L0(candidate_id) => {
+                shard.try_set_file_gc_triggered_l0_priority(candidate_id, ratio)
+            }
+        };
+        if !set {
+            // Lost the priority slot in the narrow gap since the re-check.
+            return;
+        }
+        kvengine::metrics::ENGINE_FILE_GC_COMPACTION_RATIO_HISTOGRAM.observe(ratio);
+        // The trigger counter is bumped at Engine::compact dispatch; bumping
+        // here would double-count.
+        kv.trigger_compact(shard.id_ver());
+    }
+
     fn maybe_destroy(&mut self) {
         if self.fsm.peer.maybe_destroy(self.ctx) {
             // Destroy the apply fsm first, wait for the reply msg from apply fsm
@@ -3755,4 +3960,133 @@ fn lock_infos_to_key_errors(lock_infos: Vec<kvrpcpb::LockInfo>) -> Vec<kvrpcpb::
         key_errors.push(key_error);
     }
     key_errors
+}
+
+/// File-GC check ticks over which replicas stagger their candidate-hint refresh
+/// after an online config change, so the refreshes do not all land on one tick.
+const FILE_GC_HINT_REFRESH_TICK_WINDOW: u64 = 20;
+
+/// Whether a shard refreshes its file-GC candidate hint on this tick.
+/// After an online knob change at `changed_at_ns`, each shard refreshes once
+/// within the `FILE_GC_HINT_REFRESH_TICK_WINDOW`-tick window, on a tick chosen
+/// by `shard_id`. Staggering refreshes only a fraction of the shards per tick,
+/// which smooths the work and keeps a config change's performance impact small.
+fn should_refresh_file_gc_hint(
+    shard_id: u64,
+    now_ns: u64,
+    changed_at_ns: u64,
+    tick_ns: u64,
+) -> bool {
+    if changed_at_ns == 0 || tick_ns == 0 {
+        return false;
+    }
+    let elapsed_ticks = now_ns.saturating_sub(changed_at_ns) / tick_ns;
+    elapsed_ticks < FILE_GC_HINT_REFRESH_TICK_WINDOW
+        && shard_id % FILE_GC_HINT_REFRESH_TICK_WINDOW == elapsed_ticks
+}
+
+#[cfg(test)]
+mod tests {
+    use kvengine::table::fts::new_tracked_index_meta;
+    use kvenginepb::fts::FtsFieldLayout;
+
+    use super::*;
+
+    // Across the whole window each shard refreshes exactly once, on the tick
+    // selected by `shard_id % WINDOW`. That selection is the stagger: which
+    // tick a shard lands on is spread out by its id.
+    #[test]
+    fn test_file_gc_hint_refresh_fires_once_per_shard_staggered() {
+        let tick_ns = 1_000;
+        let changed_at = tick_ns; // non-zero so the decision is enabled
+        for shard_id in 0..(2 * FILE_GC_HINT_REFRESH_TICK_WINDOW) {
+            let mut fired_on = Vec::new();
+            for cycle in 0..FILE_GC_HINT_REFRESH_TICK_WINDOW {
+                // Sample mid-tick so integer division lands inside `cycle`.
+                let now = changed_at + cycle * tick_ns + tick_ns / 2;
+                if should_refresh_file_gc_hint(shard_id, now, changed_at, tick_ns) {
+                    fired_on.push(cycle);
+                }
+            }
+            assert_eq!(
+                fired_on,
+                vec![shard_id % FILE_GC_HINT_REFRESH_TICK_WINDOW],
+                "shard {} must refresh once, on its staggered tick",
+                shard_id
+            );
+        }
+    }
+
+    // On any single tick only the shards whose id selects that tick refresh, so
+    // the per-tick burst is ~1/WINDOW of the shards, not all at once.
+    #[test]
+    fn test_file_gc_hint_refresh_spreads_load_across_ticks() {
+        let tick_ns = 1_000;
+        let changed_at = tick_ns;
+        let shard_count = 100u64;
+        for cycle in 0..FILE_GC_HINT_REFRESH_TICK_WINDOW {
+            let now = changed_at + cycle * tick_ns + tick_ns / 2;
+            let refreshing = (0..shard_count)
+                .filter(|&id| should_refresh_file_gc_hint(id, now, changed_at, tick_ns))
+                .count() as u64;
+            assert_eq!(refreshing, shard_count / FILE_GC_HINT_REFRESH_TICK_WINDOW);
+        }
+    }
+
+    // The decision is off with no recorded change, with ticks disabled, and
+    // once the window has elapsed, so a stale stamp cannot refresh forever.
+    #[test]
+    fn test_file_gc_hint_refresh_off_on_guards_and_after_window() {
+        let tick_ns = 1_000;
+        let changed_at = tick_ns;
+        // No recorded change.
+        assert!(!should_refresh_file_gc_hint(0, changed_at, 0, tick_ns));
+        // Ticks disabled.
+        assert!(!should_refresh_file_gc_hint(0, changed_at, changed_at, 0));
+        // Past the window: no shard refreshes again (self-expiring).
+        let after = changed_at + FILE_GC_HINT_REFRESH_TICK_WINDOW * tick_ns + tick_ns / 2;
+        for shard_id in 0..(2 * FILE_GC_HINT_REFRESH_TICK_WINDOW) {
+            assert!(!should_refresh_file_gc_hint(
+                shard_id, after, changed_at, tick_ns
+            ));
+        }
+    }
+
+    #[test]
+    fn test_tracked_fts_indexes_from_shard_meta_preserves_explicit_meta() {
+        let mut shard_meta = kvengine::ShardMeta::default();
+        shard_meta.fts_indexes.insert((7, 9));
+        shard_meta.fts_index_metas.entry(7).or_default().insert(
+            9,
+            new_tracked_index_meta(7, 9, vec![101], FtsFieldLayout::FtsFieldLayoutColIdString),
+        );
+
+        let tracked_indexes = tracked_fts_indexes_from_shard_meta(&shard_meta);
+        let tracked_meta = tracked_indexes
+            .get(&7)
+            .and_then(|indexes| indexes.get(&9))
+            .unwrap();
+        assert_eq!(tracked_meta.get_col_ids(), &[101]);
+        assert_eq!(
+            tracked_meta.get_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutColIdString
+        );
+    }
+
+    #[test]
+    fn test_tracked_fts_indexes_from_shard_meta_backfills_legacy_meta() {
+        let mut shard_meta = kvengine::ShardMeta::default();
+        shard_meta.fts_indexes.insert((7, 9));
+
+        let tracked_indexes = tracked_fts_indexes_from_shard_meta(&shard_meta);
+        let tracked_meta = tracked_indexes
+            .get(&7)
+            .and_then(|indexes| indexes.get(&9))
+            .unwrap();
+        assert!(tracked_meta.get_col_ids().is_empty());
+        assert_eq!(
+            tracked_meta.get_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutLegacyBody
+        );
+    }
 }

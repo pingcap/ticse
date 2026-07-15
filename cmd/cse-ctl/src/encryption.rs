@@ -253,8 +253,8 @@ fn load_keyspace_by_name(ctx: &CtlContext, keyspace_name: &str) -> KeyspaceMeta 
 fn load_keyspace_by_id(ctx: &CtlContext, keyspace_id: u32) -> KeyspaceMeta {
     ensure_non_system_keyspace(keyspace_id);
 
-    let keyspaces = match ctx.pd_client.get_all_keyspaces(Some(keyspace_id), Some(1)) {
-        Ok(keyspaces) => keyspaces,
+    let meta = match ctx.pd_client.load_keyspace_by_id(keyspace_id) {
+        Ok(meta) => meta,
         Err(e) => {
             exit_with_error(&format!(
                 "Failed to load keyspace id {} from PD: {}",
@@ -262,13 +262,6 @@ fn load_keyspace_by_id(ctx: &CtlContext, keyspace_id: u32) -> KeyspaceMeta {
             ));
         }
     };
-
-    let Some(meta) = keyspaces.into_iter().next() else {
-        exit_with_error(&format!("Keyspace id {} not found in PD.", keyspace_id));
-    };
-    if meta.get_id() != keyspace_id {
-        exit_with_error(&format!("Keyspace id {} not found in PD.", keyspace_id));
-    }
     meta
 }
 
@@ -709,7 +702,7 @@ fn unix_secs_to_rfc3339(unix_secs: u64) -> Option<String> {
     }
     let unix_secs: i64 = unix_secs.try_into().ok()?;
     let dt = NaiveDateTime::from_timestamp_opt(unix_secs, 0)?;
-    Some(DateTime::<Utc>::from_utc(dt, Utc).to_rfc3339())
+    Some(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc).to_rfc3339())
 }
 
 fn build_status_output(status: PdKeyspaceEncryptionStatus) -> serde_json::Value {

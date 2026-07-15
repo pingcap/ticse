@@ -1,6 +1,6 @@
 // Copyright 2024 PingCAP, Inc.
 
-use std::{fmt, mem, str::FromStr, sync::Arc, time::Duration};
+use std::{fmt, mem, net::TcpListener, str::FromStr, sync::Arc, time::Duration};
 
 use api_version::ApiV2;
 use bytes::Bytes;
@@ -37,6 +37,14 @@ use tipb::ColumnInfo;
 use tokio::runtime::Runtime;
 
 pub(crate) const DEFAULT_INNER_KEY_OFFSET: usize = 4;
+
+pub(crate) fn unused_local_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
 
 /// A cheaply cloneable version of `kvrpcpb::Mutation`.
 #[derive(Default, Clone)]

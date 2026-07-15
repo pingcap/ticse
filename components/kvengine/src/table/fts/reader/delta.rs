@@ -23,6 +23,8 @@ pub fn build_fts_delta_readers(
     _tag: &crate::ShardTag,
     table_id: i64,
     query: &clara_fts::Query,
+    tracked_index_layout: crate::table::fts::TrackedIndexLayout,
+    delta_index_schema: Schema,
     read_row_schema: Schema,
     read_ts: u64,
     fts_levels: Arc<FtsLevels>,
@@ -141,9 +143,11 @@ pub fn build_fts_delta_readers(
         });
     }
 
-    let index_reader = FtsIndexColumnarReader::new(
+    let index_reader = FtsIndexColumnarReader::new_with_layout(
         read_row_schema,
         query.clone(),
+        tracked_index_layout,
+        delta_index_schema,
         table_id,
         read_ts,
         fts_levels,

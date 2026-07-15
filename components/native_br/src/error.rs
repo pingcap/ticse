@@ -96,6 +96,8 @@ pub enum Error {
     RestoreSnapshot,
     #[error("Backup for keyspace {0} is empty")]
     BackupEmptyForKeyspace(u32 /* keyspace id */),
+    #[error("No archives have been found since {0}")]
+    NoArchiveFoundSince(chrono::NaiveDate),
     #[error("Reach concurrency limit {0}")]
     ReachConcurrencyLimit(usize),
     #[error(transparent)]
@@ -135,7 +137,7 @@ pub enum HttpRequestError {
     #[error("{0} timeout({1:?})")]
     Timeout(String /* message */, std::time::Duration),
     #[error("HTTP request error {0}: {1}")]
-    Http(String /* uri */, hyper::Error),
+    Http(String /* uri */, security::HttpClientError),
 }
 
 impl From<dfs::Error> for Error {

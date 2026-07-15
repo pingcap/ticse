@@ -9,6 +9,7 @@ use anyhow::{Result, anyhow};
 use tantivy::{
     Term,
     query::{BooleanQuery, Occur, Query as TantivyQuery, TermQuery},
+    schema::Field,
     tokenizer::TextAnalyzer,
 };
 
@@ -21,6 +22,7 @@ pub struct Query(Arc<QueryCore>);
 
 struct QueryCore {
     info: tipb::FtsQueryInfo,
+    field: Field,
 
     /// For indexed searcher.
     tantivy_query: Box<dyn TantivyQuery + 'static>,
@@ -60,6 +62,17 @@ struct QueryCore {
 
 impl Query {
     pub fn new(info: tipb::FtsQueryInfo) -> Result<Self> {
+        Self::new_with_field(info, crate::SINGLE_TEXT_FIELD)
+    }
+
+    pub fn new_with_single_field_layout(
+        info: tipb::FtsQueryInfo,
+        layout: &crate::SingleFieldLayout,
+    ) -> Result<Self> {
+        Self::new_with_field(info, layout.field())
+    }
+
+    pub fn new_with_field(info: tipb::FtsQueryInfo, field: Field) -> Result<Self> {
         let mut tokenizer = crate::TOKENIZERS
             .get(info.get_query_tokenizer())
             .ok_or_else(|| anyhow!("unsupported tokenizer {}", info.get_query_tokenizer()))?;
@@ -75,7 +88,7 @@ impl Query {
                 let token = token_stream.token_mut();
                 let text = std::mem::take(&mut token.text);
 
-                let term = tantivy::Term::from_field_text(crate::FIELD_BODY, &text);
+                let term = tantivy::Term::from_field_text(field, &text);
                 let term_query =
                     TermQuery::new(term, tantivy::schema::IndexRecordOption::WithFreqs);
                 let boxed: Box<dyn TantivyQuery + 'static> = Box::new(term_query);
@@ -92,10 +105,8 @@ impl Query {
                             token_idx,
                             "token_index must be contiguous starting from 0"
                         );
-                        query_terms_by_token_idx.push(tantivy::Term::from_field_text(
-                            crate::FIELD_BODY,
-                            e.key().as_str(),
-                        ));
+                        query_terms_by_token_idx
+                            .push(tantivy::Term::from_field_text(field, e.key().as_str()));
                         e.insert(token_idx);
                         token_idx += 1;
                         token_occurs.push(1);
@@ -111,6 +122,7 @@ impl Query {
 
         Ok(Query(Arc::new(QueryCore {
             info,
+            field,
             tantivy_query: Box::new(BooleanQuery::new(subqueries)),
             query_tokenizer: tokenizer,
             query_tokens,
@@ -128,6 +140,11 @@ impl Query {
     #[inline]
     pub fn info(&self) -> &tipb::FtsQueryInfo {
         &self.0.info
+    }
+
+    #[inline]
+    pub fn field(&self) -> Field {
+        self.0.field
     }
 
     /// Returns the deduplicated query tokens with their indices.

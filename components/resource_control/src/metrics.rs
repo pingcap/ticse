@@ -9,20 +9,6 @@ use prometheus::*;
 lazy_static! {
     static ref KEYSPACE_LABEL_CACHE: DashMap<u32, Arc<str>> = DashMap::new();
 
-    pub static ref ACTIVE_KEYSPACE_READ_BYTES: IntGaugeVec = register_int_gauge_vec!(
-        "tikv_active_keyspace_read_bytes",
-        "Total bytes read by active keyspace",
-        &["keyspace_id"]
-    )
-    .unwrap();
-    pub static ref REQUEST_WAIT_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
-        "tikv_request_wait_duration_seconds",
-        "Bucketed histogram of request wait duration",
-        &["type"],
-        exponential_buckets(0.0001, 2.0, 15).unwrap()  // 100us ~ 3s
-    )
-    .unwrap();
-
     // CPU Throttle Metrics
     pub static ref CPU_THROTTLE_ALLOCATIONS: IntCounterVec = register_int_counter_vec!(
         "tikv_cpu_throttle_allocations_total",
@@ -41,6 +27,12 @@ lazy_static! {
     pub static ref CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE: IntGauge = register_int_gauge!(
         "tikv_cpu_throttle_global_bucket_available_us",
         "Available CPU tokens in global bucket (microseconds)"
+    )
+    .unwrap();
+
+    pub static ref CPU_THROTTLE_GLOBAL_BUCKET_DEBT_US: IntGauge = register_int_gauge!(
+        "tikv_cpu_throttle_global_bucket_debt_us",
+        "CPU token debt in the global bucket (microseconds)"
     )
     .unwrap();
 
@@ -177,13 +169,6 @@ lazy_static! {
         )
         .unwrap();
 
-    pub static ref CPU_THROTTLE_LOW_PRIORITY_DAG_KEYSPACE_WAIT_DURATION_HISTOGRAM: Histogram =
-        register_histogram!(
-            "tikv_cpu_throttle_low_priority_dag_keyspace_wait_duration_seconds",
-            "Histogram of low-priority DAG keyspace wait duration"
-        )
-        .unwrap();
-
     pub static ref CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM: HistogramVec =
         register_histogram_vec!(
             "tikv_cpu_token_runtime_wait_duration_seconds",
@@ -219,10 +204,36 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref RESOURCE_CONTROL_GLOBAL_USAGE_SAMPLES: IntGauge = register_int_gauge!(
+        "tikv_resource_control_global_usage_samples",
+        "Current number of global resource control usage samples kept in memory"
+    )
+    .unwrap();
+
+    pub static ref RESOURCE_CONTROL_KEYSPACE_USAGE_SAMPLES: IntGauge = register_int_gauge!(
+        "tikv_resource_control_keyspace_usage_samples",
+        "Current number of keyspace resource control usage samples kept in memory"
+    )
+    .unwrap();
+
+    pub static ref RESOURCE_CONTROL_TICKS_TOTAL: IntCounter = register_int_counter!(
+        "tikv_resource_control_ticks_total",
+        "Total number of resource control event hub ticks"
+    )
+    .unwrap();
+
     pub static ref CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM: HistogramVec =
         register_histogram_vec!(
             "tikv_cpu_throttle_request_cpu_time_seconds",
-            "Histogram of CPU time per throttled request",
+            "Histogram of best-available CPU time per throttled request",
+            &["keyspace_id"]
+        )
+        .unwrap();
+
+    pub static ref CPU_THROTTLE_REQUEST_DAG_MAIN_CPU_TIME_HISTOGRAM: HistogramVec =
+        register_histogram_vec!(
+            "tikv_cpu_throttle_request_dag_main_cpu_time_seconds",
+            "Histogram of DAG main execution CPU time per throttled request",
             &["keyspace_id"]
         )
         .unwrap();
@@ -230,7 +241,7 @@ lazy_static! {
     pub static ref CPU_THROTTLE_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM: HistogramVec =
         register_histogram_vec!(
             "tikv_cpu_throttle_request_actual_to_estimated_ratio",
-            "Histogram of actual CPU time to estimated ratio per request",
+            "Histogram of DAG main execution CPU time to estimated ratio per request",
             &["keyspace_id"]
         )
         .unwrap();
