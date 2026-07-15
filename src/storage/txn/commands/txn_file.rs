@@ -174,7 +174,8 @@ impl TxnFileCommand {
             TimeStamp::zero(),
             req.txn_size,
             req.min_commit_ts,
-        );
+        )
+        .set_txn_source(req.get_ctx().get_txn_source());
         lock.is_txn_file = true;
         let lock_prefix = lock.to_bytes();
         let mut txn_file_ref = TxnFileRef::new();
