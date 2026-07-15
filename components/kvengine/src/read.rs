@@ -2113,20 +2113,25 @@ impl SnapAccessCore {
             return Ok(None);
         };
 
-        let physical_col_ids = if tracked_index_layout.col_ids.is_empty() {
-            crate::table::fts::tracked_index_col_ids_for_layout(
+        let tracked_index_fields =
+            crate::table::fts::tracked_index_fields_from_layout_or_index_def(
+                tracked_index_layout,
                 index_def,
-                tracked_index_layout.field_layout,
             )
-        } else {
-            tracked_index_layout.col_ids.clone()
-        };
-        if physical_col_ids.len() != tracked_index_layout.index_layout.fields().len() {
+            .map_err(|e| Error::Other(e.into()))?;
+        if tracked_index_fields.is_empty()
+            || tracked_index_fields.len() != tracked_index_layout.index_layout.fields().len()
+        {
             return Ok(None);
         }
 
-        let mut columns = Vec::with_capacity(physical_col_ids.len());
-        for col_id in physical_col_ids {
+        let mut seen_col_ids = HashSet::with_capacity(tracked_index_fields.len());
+        let mut columns = Vec::with_capacity(tracked_index_fields.len());
+        for tracked_index_field in tracked_index_fields {
+            let col_id = tracked_index_field.get_col_id();
+            if !seen_col_ids.insert(col_id) {
+                continue;
+            }
             let Some(col) = table_schema.find_column_by_id(col_id) else {
                 return Ok(None);
             };

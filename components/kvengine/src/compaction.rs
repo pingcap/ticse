@@ -116,7 +116,7 @@ fn tracked_meta_from_schema_for_new_index(
     table_id: i64,
     index_id: i64,
     use_legacy_field_layout: bool,
-) -> pb::fts::FtsTrackedIndexMeta {
+) -> Option<pb::fts::FtsTrackedIndexMeta> {
     schema_file
         .get_table(table_id)
         .and_then(|schema| {
@@ -130,11 +130,10 @@ fn tracked_meta_from_schema_for_new_index(
             let field_layout = if use_legacy_field_layout || !has_index_cols {
                 FtsFieldLayout::FtsFieldLayoutLegacyBody
             } else {
-                FtsFieldLayout::FtsFieldLayoutColIdString
+                FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
             };
             tracked_index_meta_from_index_def(table_id, index_def, field_layout)
         })
-        .unwrap_or_else(|| new_legacy_tracked_index_meta(table_id, index_id))
 }
 
 fn legacy_tracked_meta_from_schema(
@@ -143,13 +142,15 @@ fn legacy_tracked_meta_from_schema(
     index_id: i64,
 ) -> pb::fts::FtsTrackedIndexMeta {
     tracked_meta_from_schema_for_new_index(schema_file, table_id, index_id, true)
+        .unwrap_or_else(|| new_legacy_tracked_index_meta(table_id, index_id))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct TrackedFtsIndexMetaUpdate {
     table_id: i64,
     index_id: i64,
-    col_ids: Vec<i64>,
+    #[serde(default, with = "tracked_index_fields_pb_serde")]
+    index_fields_pb: Vec<pb::fts::FullTextIndexFieldDef>,
     field_layout: i32,
 }
 
@@ -158,7 +159,7 @@ impl From<FtsTrackedIndexMeta> for TrackedFtsIndexMetaUpdate {
         Self {
             table_id: meta.get_table_id(),
             index_id: meta.get_index_id(),
-            col_ids: meta.get_col_ids().to_vec(),
+            index_fields_pb: meta.get_index_fields().to_vec(),
             field_layout: meta.get_field_layout().value(),
         }
     }
@@ -169,21 +170,74 @@ impl From<&FtsTrackedIndexMeta> for TrackedFtsIndexMetaUpdate {
         Self {
             table_id: meta.get_table_id(),
             index_id: meta.get_index_id(),
-            col_ids: meta.get_col_ids().to_vec(),
+            index_fields_pb: meta.get_index_fields().to_vec(),
             field_layout: meta.get_field_layout().value(),
         }
     }
 }
 
 impl TrackedFtsIndexMetaUpdate {
-    fn to_pb(&self) -> FtsTrackedIndexMeta {
-        crate::table::fts::new_tracked_index_meta(
+    fn to_pb(&self) -> Result<FtsTrackedIndexMeta> {
+        let field_layout = match self.field_layout {
+            2 => FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+            other => {
+                FtsFieldLayout::from_i32(other).unwrap_or(FtsFieldLayout::FtsFieldLayoutUnspecified)
+            }
+        };
+        let index_fields = self.index_fields_pb.clone();
+        if index_fields.is_empty()
+            && field_layout == FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
+        {
+            return Err(Error::Other(
+                format!(
+                    "missing tracked index fields for ({}, {})",
+                    self.table_id, self.index_id
+                )
+                .into(),
+            ));
+        }
+        Ok(crate::table::fts::new_tracked_index_meta(
             self.table_id,
             self.index_id,
-            self.col_ids.clone(),
-            FtsFieldLayout::from_i32(self.field_layout)
-                .unwrap_or(FtsFieldLayout::FtsFieldLayoutUnspecified),
-        )
+            index_fields,
+            field_layout,
+        ))
+    }
+}
+
+mod tracked_index_fields_pb_serde {
+    use kvenginepb as pb;
+    use protobuf::Message;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S>(
+        index_fields: &[pb::fts::FullTextIndexFieldDef],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let index_fields_pb = index_fields
+            .iter()
+            .map(|field| field.write_to_bytes().map_err(serde::ser::Error::custom))
+            .collect::<Result<Vec<_>, _>>()?;
+        index_fields_pb.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<Vec<pb::fts::FullTextIndexFieldDef>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let index_fields_pb = Vec::<Vec<u8>>::deserialize(deserializer)?;
+        index_fields_pb
+            .into_iter()
+            .map(|field_pb| {
+                protobuf::parse_from_bytes::<pb::fts::FullTextIndexFieldDef>(&field_pb)
+                    .map_err(serde::de::Error::custom)
+            })
+            .collect()
     }
 }
 
@@ -192,11 +246,12 @@ fn tracked_index_meta_update_from_request_or_legacy_schema(
     updates: &HashMap<(i64, i64), &TrackedFtsIndexMetaUpdate>,
     table_id: i64,
     index_id: i64,
-) -> FtsTrackedIndexMeta {
-    updates
+) -> Result<FtsTrackedIndexMeta> {
+    Ok(updates
         .get(&(table_id, index_id))
         .map(|meta| meta.to_pb())
-        .unwrap_or_else(|| legacy_tracked_meta_from_schema(schema_file, table_id, index_id))
+        .transpose()?
+        .unwrap_or_else(|| legacy_tracked_meta_from_schema(schema_file, table_id, index_id)))
 }
 
 fn tracked_index_layouts_from_request_or_legacy_schema(
@@ -216,7 +271,7 @@ fn tracked_index_layouts_from_request_or_legacy_schema(
                 &tracked_index_metas,
                 table_id,
                 index_id,
-            );
+            )?;
             tracked_index_layout_from_tracked_meta(&pb_meta)
                 .map(|layout| ((table_id, index_id), layout))
                 .map_err(|e| Error::Other(e.to_string().into()))
@@ -3044,6 +3099,30 @@ impl Engine {
             return None;
         }
 
+        let valid_new_indexes = new_indexes
+            .into_iter()
+            .filter_map(|(table_id, index_id)| {
+                tracked_meta_from_schema_for_new_index(
+                    &schema_file,
+                    table_id,
+                    index_id,
+                    self.opts.fts_new_index_use_legacy_field_layout(),
+                )
+                .map(|meta| ((table_id, index_id), meta))
+                .or_else(|| {
+                    info!(
+                        "{} skip stale FTS index add request for missing schema index ({}, {})",
+                        tag, table_id, index_id
+                    );
+                    None
+                })
+            })
+            .collect::<Vec<_>>();
+        if valid_new_indexes.is_empty() {
+            info!("{} no valid new FTS indexes to add", tag);
+            return None;
+        }
+
         // Collect historical columnar files: { L0 <= current_snap_version, L1, L2 }
         let mut col_file_ids = Vec::new();
         let mut total_size = 0;
@@ -3069,9 +3148,9 @@ impl Engine {
 
                 if should_process {
                     // Check if file contains any table that has new FTS indexes
-                    let has_relevant_table = new_indexes
+                    let has_relevant_table = valid_new_indexes
                         .iter()
-                        .any(|(table_id, _)| col_file.has_table(*table_id));
+                        .any(|((table_id, _), _)| col_file.has_table(*table_id));
 
                     if has_relevant_table {
                         col_file_ids.push((col_file.get_file().id(), col_level.level as u32));
@@ -3091,19 +3170,12 @@ impl Engine {
             let mut fts_update = pb::FtsUpdate::new();
 
             // Mark all new indexes as tracked without creating actual FTS files
-            for (table_id, index_id) in new_indexes {
+            for ((table_id, index_id), meta) in valid_new_indexes {
                 let mut index_id_msg = TableIndexId::new();
                 index_id_msg.set_table_id(table_id);
                 index_id_msg.set_index_id(index_id);
                 fts_update.mut_add_tracked_indexes().push(index_id_msg);
-                fts_update.mut_add_tracked_index_metas().push(
-                    tracked_meta_from_schema_for_new_index(
-                        &schema_file,
-                        table_id,
-                        index_id,
-                        self.opts.fts_new_index_use_legacy_field_layout(),
-                    ),
-                );
+                fts_update.mut_add_tracked_index_metas().push(meta);
             }
 
             let num_indexes = fts_update.get_add_tracked_index_metas().len();
@@ -3125,24 +3197,21 @@ impl Engine {
 
         // Store count before moving col_file_ids
         let n_col_files = col_file_ids.len();
-        let n_fts_indexes = new_indexes.len();
-        let tracked_index_metas_to_add = new_indexes
+        let n_fts_indexes = valid_new_indexes.len();
+        let fts_indexes_to_add = valid_new_indexes
             .iter()
-            .map(|&(table_id, index_id)| {
-                TrackedFtsIndexMetaUpdate::from(tracked_meta_from_schema_for_new_index(
-                    &schema_file,
-                    table_id,
-                    index_id,
-                    self.opts.fts_new_index_use_legacy_field_layout(),
-                ))
-            })
+            .map(|((table_id, index_id), _)| (*table_id, *index_id))
+            .collect();
+        let tracked_index_metas_to_add = valid_new_indexes
+            .iter()
+            .map(|(_, meta)| TrackedFtsIndexMetaUpdate::from(meta))
             .collect();
 
         // Create compaction request
         let mut req = self.new_compact_request_with_shard(shard);
         req.input_size = total_size;
         req.compaction_tp = CompactionType::FtsAddIndex(FtsAddIndexUpdate {
-            fts_indexes_to_add: new_indexes,
+            fts_indexes_to_add,
             tracked_index_metas_to_add,
             schema_file_id: schema_file.get_file_id(),
             col_file_ids,
@@ -8181,7 +8250,7 @@ async fn fts_add_index_update(
                 &tracked_index_meta_updates,
                 table_id,
                 index_id,
-            ),
+            )?,
         );
     }
 
@@ -8831,6 +8900,7 @@ mod tests {
 
     use async_trait::async_trait;
     use kvenginepb::fts::{FtsFieldLayout, FullTextIndexDef, FullTextIndexFieldDef};
+    use protobuf::Message;
     use tidb_query_datatype::FieldTypeTp;
 
     use super::*;
@@ -8843,6 +8913,12 @@ mod tests {
         let mut field = FullTextIndexFieldDef::new();
         field.set_col_id(col_id);
         index_def.mut_index_fields().push(field);
+    }
+
+    fn tracked_field(col_id: i64) -> FullTextIndexFieldDef {
+        let mut field = FullTextIndexFieldDef::new();
+        field.set_col_id(col_id);
+        field
     }
 
     // The leftward expansion must stop once folding in the next same-level
@@ -9346,6 +9422,43 @@ mod tests {
     }
 
     #[test]
+    fn test_tracked_fts_index_meta_update_index_fields_pb_serde_backward_compatibility() {
+        let update = TrackedFtsIndexMetaUpdate::from(new_tracked_index_meta(
+            11,
+            8,
+            vec![tracked_field(101), tracked_field(202)],
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+        ));
+        let old_index_fields_pb = update
+            .index_fields_pb
+            .iter()
+            .map(|field| field.write_to_bytes().unwrap())
+            .collect::<Vec<_>>();
+
+        let serialized = serde_json::to_value(&update).unwrap();
+        assert_eq!(
+            serialized.get("index_fields_pb").unwrap(),
+            &serde_json::to_value(&old_index_fields_pb).unwrap()
+        );
+
+        let decoded: TrackedFtsIndexMetaUpdate = serde_json::from_value(serde_json::json!({
+            "table_id": 11,
+            "index_id": 8,
+            "index_fields_pb": old_index_fields_pb,
+            "field_layout": FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString.value(),
+        }))
+        .unwrap();
+        assert_eq!(
+            decoded
+                .index_fields_pb
+                .iter()
+                .map(|field| field.get_col_id())
+                .collect::<Vec<_>>(),
+            vec![101, 202]
+        );
+    }
+
+    #[test]
     fn test_tracked_meta_from_schema_for_new_index_respects_configured_layout() {
         let mut single_col_index = FullTextIndexDef::new();
         single_col_index.set_index_id(7);
@@ -9358,26 +9471,29 @@ mod tests {
         let single_col_schema_file = new_schema_file(&[&single_col_schema]);
 
         let single_col_legacy_meta =
-            tracked_meta_from_schema_for_new_index(&single_col_schema_file, 11, 7, true);
-        assert_eq!(single_col_legacy_meta.get_col_ids(), &[101]);
+            tracked_meta_from_schema_for_new_index(&single_col_schema_file, 11, 7, true).unwrap();
+        assert_eq!(
+            single_col_legacy_meta.get_index_fields()[0].get_col_id(),
+            101
+        );
         assert_eq!(
             single_col_legacy_meta.get_field_layout(),
             FtsFieldLayout::FtsFieldLayoutLegacyBody
         );
 
         let single_col_meta =
-            tracked_meta_from_schema_for_new_index(&single_col_schema_file, 11, 7, false);
-        assert_eq!(single_col_meta.get_col_ids(), &[101]);
+            tracked_meta_from_schema_for_new_index(&single_col_schema_file, 11, 7, false).unwrap();
+        assert_eq!(single_col_meta.get_index_fields()[0].get_col_id(), 101);
         assert_eq!(
             single_col_meta.get_field_layout(),
-            FtsFieldLayout::FtsFieldLayoutColIdString
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
         );
 
         let mut multi_col_index = FullTextIndexDef::new();
         multi_col_index.set_index_id(8);
         multi_col_index.set_col_id(101);
-        add_fulltext_index_field(&mut multi_col_index, 202);
         add_fulltext_index_field(&mut multi_col_index, 101);
+        add_fulltext_index_field(&mut multi_col_index, 202);
 
         let multi_col_schema = SchemaBuilder::<IntPk>::new(11)
             .column(101, FieldTypeTp::String)
@@ -9387,20 +9503,41 @@ mod tests {
         let multi_col_schema_file = new_schema_file(&[&multi_col_schema]);
 
         let multi_col_legacy_meta =
-            tracked_meta_from_schema_for_new_index(&multi_col_schema_file, 11, 8, true);
-        assert_eq!(multi_col_legacy_meta.get_col_ids(), &[202]);
+            tracked_meta_from_schema_for_new_index(&multi_col_schema_file, 11, 8, true).unwrap();
+        assert_eq!(
+            multi_col_legacy_meta.get_index_fields()[0].get_col_id(),
+            101
+        );
         assert_eq!(
             multi_col_legacy_meta.get_field_layout(),
             FtsFieldLayout::FtsFieldLayoutLegacyBody
         );
 
         let multi_col_meta =
-            tracked_meta_from_schema_for_new_index(&multi_col_schema_file, 11, 8, false);
-        assert_eq!(multi_col_meta.get_col_ids(), &[202, 101]);
+            tracked_meta_from_schema_for_new_index(&multi_col_schema_file, 11, 8, false).unwrap();
+        assert_eq!(
+            multi_col_meta
+                .get_index_fields()
+                .iter()
+                .map(|field| field.get_col_id())
+                .collect::<Vec<_>>(),
+            vec![101, 202]
+        );
         assert_eq!(
             multi_col_meta.get_field_layout(),
-            FtsFieldLayout::FtsFieldLayoutColIdString
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
         );
+    }
+
+    #[test]
+    fn test_tracked_meta_from_schema_for_new_index_returns_none_when_index_missing() {
+        let schema = SchemaBuilder::<IntPk>::new(11)
+            .column(101, FieldTypeTp::String)
+            .schema();
+        let schema_file = new_schema_file(&[&schema]);
+
+        assert!(tracked_meta_from_schema_for_new_index(&schema_file, 11, 7, false).is_none());
+        assert!(tracked_meta_from_schema_for_new_index(&schema_file, 99, 7, false).is_none());
     }
 
     #[test]
@@ -9408,8 +9545,8 @@ mod tests {
         let mut index = FullTextIndexDef::new();
         index.set_index_id(8);
         index.set_col_id(101);
-        add_fulltext_index_field(&mut index, 202);
         add_fulltext_index_field(&mut index, 101);
+        add_fulltext_index_field(&mut index, 202);
 
         let schema = SchemaBuilder::<IntPk>::new(11)
             .column(101, FieldTypeTp::String)
@@ -9430,8 +9567,8 @@ mod tests {
         let request_meta = TrackedFtsIndexMetaUpdate::from(new_tracked_index_meta(
             11,
             8,
-            vec![101, 202],
-            FtsFieldLayout::FtsFieldLayoutColIdString,
+            vec![tracked_field(101), tracked_field(202)],
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
         ));
         let layouts = tracked_index_layouts_from_request_or_legacy_schema(
             &schema_file,
@@ -9442,7 +9579,7 @@ mod tests {
         let col_id_layout = layouts.get(&(11, 8)).unwrap();
         assert_eq!(
             col_id_layout.select_field_layout(202).unwrap().field_name(),
-            "202"
+            "1"
         );
     }
 }

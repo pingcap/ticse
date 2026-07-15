@@ -218,12 +218,13 @@ impl ShardMeta {
         match indexes.get_mut(&index_id) {
             Some(existing) => {
                 if existing.get_field_layout() == FtsFieldLayout::FtsFieldLayoutUnspecified
-                    || (existing.get_col_ids().is_empty() && !meta.get_col_ids().is_empty())
+                    || (existing.get_index_fields().is_empty()
+                        && !meta.get_index_fields().is_empty())
                 {
                     existing.set_field_layout(meta.get_field_layout());
                 }
-                if existing.get_col_ids().is_empty() && !meta.get_col_ids().is_empty() {
-                    existing.set_col_ids(meta.get_col_ids().to_vec());
+                if existing.get_index_fields().is_empty() && !meta.get_index_fields().is_empty() {
+                    existing.set_index_fields(meta.get_index_fields().to_vec().into());
                 } else if existing != &meta {
                     debug_assert!(
                         false,
@@ -2525,10 +2526,17 @@ impl SchemaFileMeta {
 mod tests {
     use std::iter::{FromIterator, Iterator};
 
+    use kvenginepb::fts::FullTextIndexFieldDef;
     use tidb_query_datatype::codec::table::encode_row_key;
 
     use super::*;
     use crate::table::fts::new_tracked_index_meta;
+
+    fn tracked_field(col_id: i64) -> FullTextIndexFieldDef {
+        let mut field = FullTextIndexFieldDef::new();
+        field.set_col_id(col_id);
+        field
+    }
 
     // Helper to create a ShardMeta with files for testing.
     // files: (id, cf, level, smallest, biggest)
@@ -2596,7 +2604,7 @@ mod tests {
             .push(new_tracked_index_meta(
                 10,
                 3,
-                vec![1001],
+                vec![tracked_field(1001)],
                 pb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody,
             ));
 
@@ -2608,7 +2616,7 @@ mod tests {
             .get(&10)
             .and_then(|indexes| indexes.get(&3))
             .unwrap();
-        assert_eq!(tracked_meta.get_col_ids(), &[1001]);
+        assert_eq!(tracked_meta.get_index_fields()[0].get_col_id(), 1001);
         assert_eq!(
             tracked_meta.get_field_layout(),
             pb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody
@@ -2633,8 +2641,8 @@ mod tests {
             .push(new_tracked_index_meta(
                 10,
                 3,
-                vec![1001, 1002],
-                pb::fts::FtsFieldLayout::FtsFieldLayoutColIdString,
+                vec![tracked_field(1001), tracked_field(1002)],
+                pb::fts::FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
             ));
 
         meta.apply_fts_update(&update);
@@ -2646,17 +2654,18 @@ mod tests {
             .get(&10)
             .and_then(|indexes| indexes.get(&3))
             .unwrap();
-        assert_eq!(tracked_meta.get_col_ids(), &[1001, 1002]);
+        assert_eq!(tracked_meta.get_index_fields()[0].get_col_id(), 1001);
+        assert_eq!(tracked_meta.get_index_fields()[1].get_col_id(), 1002);
         assert_eq!(
             tracked_meta.get_field_layout(),
-            pb::fts::FtsFieldLayout::FtsFieldLayoutColIdString
+            pb::fts::FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
         );
         let legacy_meta = meta
             .fts_index_metas
             .get(&10)
             .and_then(|indexes| indexes.get(&4))
             .unwrap();
-        assert!(legacy_meta.get_col_ids().is_empty());
+        assert!(legacy_meta.get_index_fields().is_empty());
         assert_eq!(
             legacy_meta.get_field_layout(),
             pb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody
@@ -2664,15 +2673,15 @@ mod tests {
     }
 
     #[test]
-    fn test_insert_fts_index_meta_upgrades_placeholder_to_col_id_string_layout() {
+    fn test_insert_fts_index_meta_upgrades_placeholder_to_ordinal_layout() {
         let mut meta = ShardMeta::default();
 
         meta.insert_fts_index_meta(new_legacy_tracked_index_meta(10, 3));
         meta.insert_fts_index_meta(new_tracked_index_meta(
             10,
             3,
-            vec![1001, 1002],
-            pb::fts::FtsFieldLayout::FtsFieldLayoutColIdString,
+            vec![tracked_field(1001), tracked_field(1002)],
+            pb::fts::FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
         ));
 
         let tracked_meta = meta
@@ -2680,10 +2689,11 @@ mod tests {
             .get(&10)
             .and_then(|indexes| indexes.get(&3))
             .unwrap();
-        assert_eq!(tracked_meta.get_col_ids(), &[1001, 1002]);
+        assert_eq!(tracked_meta.get_index_fields()[0].get_col_id(), 1001);
+        assert_eq!(tracked_meta.get_index_fields()[1].get_col_id(), 1002);
         assert_eq!(
             tracked_meta.get_field_layout(),
-            pb::fts::FtsFieldLayout::FtsFieldLayoutColIdString
+            pb::fts::FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
         );
     }
 
@@ -2703,7 +2713,7 @@ mod tests {
             .get(&10)
             .and_then(|indexes| indexes.get(&7))
             .unwrap();
-        assert!(tracked_meta.get_col_ids().is_empty());
+        assert!(tracked_meta.get_index_fields().is_empty());
         assert_eq!(
             tracked_meta.get_field_layout(),
             pb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody
@@ -2716,7 +2726,7 @@ mod tests {
         meta.insert_fts_index_meta(new_tracked_index_meta(
             70,
             9,
-            vec![42],
+            vec![tracked_field(42)],
             pb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody,
         ));
 
@@ -2727,7 +2737,7 @@ mod tests {
         let tracked_meta = &snap.get_fts_index_metas()[0];
         assert_eq!(tracked_meta.get_table_id(), 70);
         assert_eq!(tracked_meta.get_index_id(), 9);
-        assert_eq!(tracked_meta.get_col_ids(), &[42]);
+        assert_eq!(tracked_meta.get_index_fields()[0].get_col_id(), 42);
         assert_eq!(
             tracked_meta.get_field_layout(),
             pb::fts::FtsFieldLayout::FtsFieldLayoutLegacyBody

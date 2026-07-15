@@ -272,7 +272,6 @@ impl FtsDeltaCache {
         &self,
         spec: FtsDeltaBuildSpec,
         schema: Schema,
-        parser_type: &str,
         tracked_index_layout: &crate::table::fts::TrackedIndexLayout,
         blob_tables: Arc<HashMap<u64, BlobTable>>,
         encryption_key: Option<cloud_encryption::EncryptionKey>,
@@ -289,7 +288,6 @@ impl FtsDeltaCache {
                 &spec.input,
                 key,
                 schema,
-                parser_type,
                 tracked_index_layout,
                 blob_tables,
                 encryption_key,
@@ -314,7 +312,6 @@ async fn build_delta_index(
     input: &FtsDeltaInput,
     key: CacheKey,
     schema: Schema,
-    parser_type: &str,
     tracked_index_layout: &crate::table::fts::TrackedIndexLayout,
     blob_tables: Arc<HashMap<u64, BlobTable>>,
     encryption_key: Option<cloud_encryption::EncryptionKey>,
@@ -332,20 +329,55 @@ async fn build_delta_index(
     let is_int_handle = !schema.is_common_handle();
     builder.start_lp(key.table_id, key.index_id, is_int_handle, &lp_key)?;
 
-    if schema.columns.len() != tracked_index_layout.index_layout.fields().len() {
+    let index_def = schema
+        .fulltext_indexes
+        .iter()
+        .find(|index_def| index_def.get_index_id() == key.index_id)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing fulltext index definition for table_id {}, index_id {}",
+                key.table_id,
+                key.index_id
+            )
+        })?;
+    let tracked_index_fields = crate::table::fts::tracked_index_fields_from_layout_or_index_def(
+        tracked_index_layout,
+        index_def,
+    )?;
+    if tracked_index_fields.len() != tracked_index_layout.index_layout.fields().len() {
         bail!(
-            "delta index schema column count {} does not match tracked layout field count {}",
-            schema.columns.len(),
+            "delta tracked field count {} does not match layout field count {}",
+            tracked_index_fields.len(),
             tracked_index_layout.index_layout.fields().len()
         );
     }
+    let col_id_to_pos = schema
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(idx, col)| (col.get_column_id(), idx))
+        .collect::<HashMap<_, _>>();
+    let resolved_col_positions = tracked_index_fields
+        .iter()
+        .map(|field| {
+            let col_id = field.get_col_id();
+            col_id_to_pos.get(&col_id).copied().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "delta index schema is missing tracked column {} for table_id {}, index_id {}",
+                    col_id,
+                    key.table_id,
+                    key.index_id
+                )
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let stringifiers = schema
         .columns
         .iter()
         .map(|col| build_stringify_fn(col).unwrap_or_else(|_| empty_stringify_fn()))
         .collect::<Vec<_>>();
-    let mut index_writer = TantivyIndexWriter::new_in_memory_with_layout(
-        parser_type,
+    let mut index_writer = TantivyIndexWriter::new_in_memory_with_index_fields(
+        &tracked_index_fields,
         &tracked_index_layout.index_layout,
     )?;
 
@@ -397,20 +429,17 @@ async fn build_delta_index(
         }
         any_rows = true;
 
+        // Tantivy docs align with doc_id in the packed LP.
+        let mut doc_fields = Vec::with_capacity(tracked_index_layout.index_layout.fields().len());
         for row in 0..rows {
-            // Tantivy docs align with doc_id in the packed LP.
-            let mut doc_fields =
-                Vec::with_capacity(tracked_index_layout.index_layout.fields().len());
-            for (field_i, field_layout) in tracked_index_layout
-                .index_layout
-                .fields()
+            for (&col_pos, field_layout) in resolved_col_positions
                 .iter()
-                .enumerate()
+                .zip(tracked_index_layout.index_layout.fields().iter())
             {
-                let Some(raw) = block.columns[field_i].get_value(row) else {
+                let Some(raw) = block.columns[col_pos].get_value(row) else {
                     continue;
                 };
-                let text = match (stringifiers[field_i])(raw) {
+                let text = match (stringifiers[col_pos])(raw) {
                     Ok(text) if !text.is_empty() => text,
                     _ => continue,
                 };
@@ -425,6 +454,7 @@ async fn build_delta_index(
                         .map(|(field, text)| (*field, text.as_ref())),
                 )?;
             }
+            doc_fields.truncate(0);
         }
 
         if is_int_handle {
