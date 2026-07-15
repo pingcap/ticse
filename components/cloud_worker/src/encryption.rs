@@ -130,7 +130,8 @@ async fn load_encryption_key_from_shard_meta(
         encryption_key_manager,
         legacy_master_key,
         Some(keyspace_id),
-    );
+    )
+    .map_err(|err| -> Error { box_err!("failed to resolve encryption key: {}", err) })?;
 
     match encryption_key.as_ref() {
         None => {

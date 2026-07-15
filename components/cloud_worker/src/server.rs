@@ -28,6 +28,7 @@ use pd_client::PdClient;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
 use replication_worker::ReplicationScheduler;
+use resource_metering::{FutureExt, ResourceTagFactory};
 use rfstore::store::{PdIdAllocator, RegionSnapshot};
 use security::HttpClient;
 use tikv::coprocessor::{
@@ -86,6 +87,8 @@ pub(crate) struct Context {
     pub write_sst_manager: WriteSstManager,
     pub http_client: Arc<HttpClient>,
     pub remote_cache_ttl: Duration,
+    pub resource_tag_factory: ResourceTagFactory,
+    pub rsmeter_pubsub_service: resource_metering::PubSubService,
 }
 
 impl Context {
@@ -407,6 +410,7 @@ async fn handle_remote_coprocessor(
         tokio::time::timeout(timeout, ctx.coprocessor_limiter.acquire_permit(keyspace_id)).await;
     match res {
         Ok(Some(_permit)) => {
+            let resource_tag = ctx.resource_tag_factory.new_tag(cop_req.get_context());
             handle_remote_coprocessor_internal(
                 ctx,
                 cop_req,
@@ -420,6 +424,7 @@ async fn handle_remote_coprocessor(
                 tag,
                 accept_pb,
             )
+            .in_resource_metering_tag(resource_tag)
             .await
         }
         Ok(None) => {

@@ -12,7 +12,7 @@ use std::{
 use api_version::ApiV2;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionState};
 use kvenginepb::TableCreate;
 use moka::sync::SegmentedCache;
 use xorf::{BinaryFuse8, Filter};
@@ -93,10 +93,10 @@ impl SsTable {
     pub fn new(
         file: Arc<dyn File>,
         cache: BlockCache,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<Self> {
         let size = file.size();
-        let core = SsTableCore::new(file, 0, size, cache, encryption_key)?;
+        let core = SsTableCore::new(file, 0, size, cache, encryption_state)?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -108,9 +108,9 @@ impl SsTable {
         start: u64,
         end: u64,
         cache: BlockCache,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<Self> {
-        let core = SsTableCore::new(file, start, end, cache, encryption_key)?;
+        let core = SsTableCore::new(file, start, end, cache, encryption_state)?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -317,7 +317,7 @@ pub struct SsTableCore {
     pub in_use_total_blob_size: u64,
     idx: TtlCache<Index>,
     old_idx: TtlCache<Index>,
-    encryption_key: Option<EncryptionKey>,
+    encryption_state: EncryptionState,
     encryption_ver: u32,
     pub l0_version: u64,
     // Legacy table has key with keyspace_id prefix,
@@ -331,7 +331,7 @@ impl SsTableCore {
         start_off: u64,
         end_off: u64,
         cache: BlockCache,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Result<Self> {
         let size = end_off - start_off;
         let mut footer = Footer::default();
@@ -353,7 +353,7 @@ impl SsTableCore {
             footer.properties_len(size as usize),
         )?;
         let mut prop_slice = props_data.chunk();
-        validate_checksum_with_fix(prop_slice, &footer, file.as_ref(), encryption_key.as_ref())?;
+        validate_checksum_with_fix(prop_slice, &footer, file.as_ref(), &encryption_state)?;
         prop_slice = &prop_slice[4..];
         let mut smallest_buf = Bytes::new();
         let mut biggest_buf = Bytes::new();
@@ -391,8 +391,6 @@ impl SsTableCore {
             }
         }
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(smallest_buf.chunk());
-        let encryption_key =
-            encryption_key.map(|k| k.switch_if_header_mismatch(encryption_ver).unwrap());
         let core = Self {
             file,
             cache,
@@ -411,7 +409,7 @@ impl SsTableCore {
             idx: TtlCache::default(),
             old_idx: TtlCache::default(),
             encryption_ver,
-            encryption_key,
+            encryption_state,
             l0_version,
             keyspace_id,
         };
@@ -514,8 +512,7 @@ impl SsTableCore {
         let compression_type = self.footer.compression_type;
         if compression_type == NO_COMPRESSION {
             let mut raw_block = self.file.read(addr.curr_off as u64, length).await?;
-            if let Some(encryption_key) = &self.encryption_key {
-                assert_eq!(self.encryption_ver, encryption_key.encryption_header());
+            if let Some(encryption_key) = self.ready_encryption_key()? {
                 let timer = tikv_util::time::Instant::now_coarse();
                 let mut block = Vec::with_capacity(length + encryption_key.encryption_block_size());
                 encryption_key.decrypt(
@@ -535,8 +532,7 @@ impl SsTableCore {
             return Ok(raw_block.slice(4..));
         }
         buf.resize(length, 0);
-        if let Some(encryption_key) = &self.encryption_key {
-            assert_eq!(self.encryption_ver, encryption_key.encryption_header());
+        if let Some(encryption_key) = self.ready_encryption_key()? {
             decryption_buf.resize(length, 0);
             self.file
                 .read_at(decryption_buf, addr.curr_off as u64)
@@ -582,6 +578,20 @@ impl SsTableCore {
             }
             _ => panic!("unknown compression type {}", compression_type),
         }
+    }
+
+    fn ready_encryption_key(&self) -> Result<Option<EncryptionKey>> {
+        if matches!(&self.encryption_state, EncryptionState::Disabled) {
+            return Ok(None);
+        }
+        self.encryption_state
+            .switch_if_header_mismatch(self.encryption_ver)
+            .map(Some)
+            .map_err(|_| {
+                table::Error::EncryptionKeyUnavailable(
+                    "failed to resolve encryption key".to_owned(),
+                )
+            })
     }
 
     #[maybe_async::both]
@@ -720,7 +730,7 @@ impl SsTableCore {
             data,
             &self.footer,
             self.file.as_ref(),
-            self.encryption_key.as_ref(),
+            &self.encryption_state,
         )
     }
 
@@ -1069,17 +1079,17 @@ pub(crate) fn validate_checksum_with_fix(
     data: &[u8],
     footer: &Footer,
     file: &dyn File,
-    encryption_key: Option<&EncryptionKey>,
+    encryption_state: &EncryptionState,
 ) -> Result<()> {
     match validate_checksum(file, data, footer) {
         Ok(()) => Ok(()),
         Err(err) => {
             if let Some(file_path) = file.path() {
                 warn!(
-                    "file {} path {:?} failed to validate checksum, encryption_key {:?}, try to remove it from local disk",
+                    "file {} path {:?} failed to validate checksum, encryption_state {:?}, try to remove it from local disk",
                     file.id(),
                     file.path(),
-                    encryption_key
+                    encryption_state
                 );
                 // TODO: add `remove` to `File` to remove `IaFile`.
                 // Just remove the sst file in local and download from dfs during next restart.
@@ -1129,6 +1139,7 @@ pub fn new_filename(id: u64, dir: &Path) -> PathBuf {
 pub(crate) mod test_util {
     use std::sync::{atomic::Ordering, Arc};
 
+    use cloud_encryption::EncryptionState;
     use rand::Rng;
 
     use crate::table::{
@@ -1173,7 +1184,12 @@ pub(crate) mod test_util {
         sst_builder.finish(0, &mut buf).unwrap();
         let sst_file = file::InMemFile::new(sst_fid, buf.into()).await;
 
-        SsTable::new(Arc::new(sst_file), new_test_cache(), None).unwrap()
+        SsTable::new(
+            Arc::new(sst_file),
+            new_test_cache(),
+            EncryptionState::Disabled,
+        )
+        .unwrap()
     }
 
     pub(crate) fn new_table_builder_for_test(sst_fid: u64) -> Builder {
@@ -1250,7 +1266,7 @@ pub(crate) mod test_util {
         sst_builder.finish(0, &mut sst_buf).unwrap();
         let sst_file = Arc::new(file::InMemFile::new(sst_fid, sst_buf.into()).await);
         (
-            SsTable::new(sst_file, new_test_cache(), None).unwrap(),
+            SsTable::new(sst_file, new_test_cache(), EncryptionState::Disabled).unwrap(),
             all_cnt,
         )
     }
@@ -1267,6 +1283,21 @@ mod tests {
 
     use super::{test_util::*, *};
     use crate::{next, next_async, Iterator};
+
+    fn new_test_v2_encryption_state() -> EncryptionState {
+        let key = EncryptionKey::new(
+            vec![1; 32],
+            vec![2; 32],
+            cloud_encryption::KEY_TYPE_AES_256_CTR,
+        )
+        .with_key_id(1)
+        .unwrap();
+        assert_ne!(key.encryption_header(), 0);
+        EncryptionState::Ready(
+            key.with_keyspace_id(7)
+                .with_key_manager(Arc::new(cloud_encryption::EncryptionKeyManager::new())),
+        )
+    }
 
     #[maybe_async::test]
     async fn test_table_iterator() {
@@ -1318,6 +1349,48 @@ mod tests {
                 )
                 .await;
             assert!(v.is_empty())
+        }
+    }
+
+    #[maybe_async::test]
+    async fn test_v2_key_reads_legacy_unencrypted_sst_header_zero_as_noop() {
+        // Keep this compatibility test: enabling CMEK for API v2 must not make
+        // older unencrypted SSTs unreadable. A zero encryption header still
+        // means plaintext/noop even when the shard has a ready encryption key.
+        let kvs = generate_key_values("key", 8);
+        let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut sst_builder = new_table_builder_for_test(sst_fid);
+        for (key, value) in &kvs {
+            let value_buf = Value::encode_buf(0, &[0], 0, value.as_bytes());
+            let value = &mut Value::decode(value_buf.as_slice());
+            sst_builder
+                .add(InnerKey::from_inner_buf(key.as_bytes()), value, None)
+                .unwrap();
+        }
+
+        let mut buf = Vec::with_capacity(sst_builder.estimated_size());
+        sst_builder.finish(0, &mut buf).unwrap();
+        let table = SsTable::new(
+            Arc::new(file::InMemFile::new(sst_fid, buf.into()).await),
+            BlockCache::new(BlockCacheType::None, 1024, 16),
+            new_test_v2_encryption_state(),
+        )
+        .unwrap();
+        assert_eq!(table.encryption_ver(), 0);
+
+        for (key, value) in kvs {
+            let key_hash = farmhash::fingerprint64(key.as_bytes());
+            let mut owned_value = vec![];
+            let got = table
+                .get(
+                    InnerKey::from_inner_buf(key.as_bytes()),
+                    u64::MAX,
+                    key_hash,
+                    &mut owned_value,
+                    1,
+                )
+                .await;
+            assert_eq!(got.get_value(), value.as_bytes());
         }
     }
 
@@ -1779,7 +1852,12 @@ mod tests {
         sst_builder.finish(0, &mut buf).unwrap();
         let buf = Bytes::from(buf);
         let sst_file = file::InMemFile::new(100, buf.clone());
-        let sst = SsTable::new(Arc::new(sst_file), new_test_cache(), None).unwrap();
+        let sst = SsTable::new(
+            Arc::new(sst_file),
+            new_test_cache(),
+            EncryptionState::Disabled,
+        )
+        .unwrap();
 
         let meta_data = SsTable::get_meta_data(&buf).unwrap();
         assert_eq!(meta_data.as_ref(), &buf[sst.meta_offset() as usize..]);

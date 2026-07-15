@@ -536,6 +536,9 @@ impl RaftBatchSystem {
         let router = self.router.clone();
         bg_worker
             .spawn_interval_task(get_update_storage_stats_interval(), move || {
+                // Publish the file-GC obsolete-file distribution gauges from the
+                // per-shard buckets cached during Shard::refresh_states.
+                engines.kv.flush_file_gc_obsolete_metrics();
                 let kv_size = engines.kv.get_engine_used_size().expect("kvengine");
                 let raft_size = engines
                     .raft
@@ -1901,7 +1904,7 @@ impl<'a> StoreMsgHandler<'a> {
             "register region {}, peer {}, encryption_key {:?}",
             tag,
             peer.peer.peer_id(),
-            peer.peer.encryption_key,
+            peer.peer.encryption_state,
         );
         let applier = Applier::new_from_peer(&peer);
         let new_peer = PeerStates::new(applier, peer);
@@ -2703,8 +2706,8 @@ impl<'a> StoreMsgHandler<'a> {
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
 
-        // Reload encryption_key from peer's store
-        peer_fsm.peer.encryption_key = peer_fsm.peer.get_store().get_encryption_key();
+        // Reload encryption_key from peer's store.
+        peer_fsm.peer.encryption_state = peer_fsm.peer.get_store().get_encryption_state();
 
         info!(
             "{} store_fsm::on_sync_encryption_meta_result: encryption_key updated",

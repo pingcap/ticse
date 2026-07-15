@@ -13,6 +13,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
+use cloud_encryption::EncryptionState;
 use log_wrappers::Value as LogValue;
 
 use crate::{
@@ -115,7 +116,7 @@ impl IaFile {
                 &idx_data,
                 &footer,
                 table_meta_file.as_ref(),
-                None,
+                &EncryptionState::Disabled,
             )?;
             let idx = sstable::Index::new(idx_data)?;
             builder.push_from_sstable_idx(&idx);
@@ -129,7 +130,7 @@ impl IaFile {
                     &old_idx_data,
                     &footer,
                     table_meta_file.as_ref(),
-                    None,
+                    &EncryptionState::Disabled,
                 )?;
                 let old_idx = sstable::Index::new(old_idx_data)?;
                 builder.push_from_sstable_idx(&old_idx);
