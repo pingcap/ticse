@@ -66,6 +66,8 @@ pub enum Error {
     HttpError(http::StatusCode, String),
     #[error("HTTP error {0}:{1:?}")]
     HttpPbError(http::StatusCode, kvproto::errorpb::Error),
+    #[error("Security client error {0}")]
+    SecurityClientError(#[from] security::HttpClientError),
     #[error("Retry limit exceeded, last error {0}")]
     RetryLimitExceeded(Box<Error>),
     #[error("Restore other keyspace from/to default keyspace")]
@@ -109,7 +111,7 @@ pub enum HttpRequestError {
     #[error("{0} timeout({1:?})")]
     Timeout(String /* message */, std::time::Duration),
     #[error("HTTP request error {0}: {1}")]
-    Http(String /* uri */, hyper::Error),
+    Http(String /* uri */, security::HttpClientError),
 }
 
 impl From<dfs::Error> for Error {

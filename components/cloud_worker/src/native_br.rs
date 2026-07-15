@@ -2719,7 +2719,9 @@ pub mod v1x {
         });
 
         let sec = pdc.get_security_mgr();
-        let client = sec.http_client(hyper::Client::builder())?;
+        let client = sec
+            .http_client(hyper::Client::builder())
+            .map_err(|e| Error::Other(box_err!("failed to create http client: {}", e)))?;
         let mut store_requests = vec![];
         for store in stores {
             let sec = sec.clone();
