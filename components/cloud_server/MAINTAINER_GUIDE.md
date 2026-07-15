@@ -242,6 +242,8 @@ Key steps.
 - Initialize flow control and store limiter.
 - Build IO rate limiter and set the IO budget.
 - Create master key for encryption from security config.
+- Record the cold-region lease guard timestamp before engine recovery and wait
+  out any remainder before creating `RaftBatchSystem`.
 - Open rfengine and kvengine (see Engine initialization).
 - Create the rfstore `RaftBatchSystem` and router.
 - Create background workers (worker pool, resolver worker).

@@ -236,11 +236,14 @@ Idle and cold peer criteria.
 - A `TempRegular` follower or candidate skips raft-rs `RawNode::tick()` so it
   cannot start a timeout-driven campaign. A `TempRegular` leader calls
   `RawNode::tick()` only while outstanding progress still needs heartbeat,
-  replication, or check-quorum work. Once no such work remains, it also skips
-  the raft-rs tick. A skipped tick advances `election_elapsed` only up to the
-  base election timeout. The peer stays `TempRegular` after saturation; the
-  next split-check revalidates the shard before entering `Cold`. Surrounding
-  base-tick and maintenance tasks continue to run, and explicit request- or
+  replication, or check-quorum work. A lagging replica blocks `Cold` while its
+  Raft progress is recently active or sending a snapshot; an inactive lagging
+  replica does not, so a permanently unavailable store cannot keep all affected
+  regions ticking forever. Once no such work remains, the leader also skips the
+  raft-rs tick. A skipped tick advances `election_elapsed` only up to the base
+  election timeout. The peer stays `TempRegular` after saturation; the next
+  split-check revalidates the shard before entering `Cold`. Surrounding base-tick
+  and maintenance tasks continue to run, and explicit request- or
   recovery-driven campaigns remain separate from this timeout suppression.
 - Cold peers stay in `peers` for routing and local metadata lookup, but they are
   removed from the main worker's active segment-tick set. A separate cold
@@ -252,13 +255,20 @@ Idle and cold peer criteria.
   `PEER_TICK_SPLIT_CHECK`, which already loads the shard and its estimated size.
   The check first filters for an empty shard or a whole-keyspace shard with an
   old `max_ts`; only those candidates run the remaining in-memory and Raft
-  safety checks. Because election elapsed is not persisted, a startup cold
-  candidate force-saturates the timeout during initialization and enters
-  `Cold` immediately when no progress obligation remains. Ineligible peers do
-  not modify their election clock. Peers already in `Cold` still refresh on
-  cold-specific messages so they can leave `Cold` promptly for `TempRegular` or
-  `Regular`, but those messages do not move either regularly scheduled state
-  back to `Cold`.
+  safety checks. `cloud_server` records a monotonic timestamp before engine
+  recovery and waits out any remaining maximum leader lease before creating
+  `RaftBatchSystem`. No peer can vote or campaign while a lease established
+  before the restart may still be valid.
+  Because election elapsed
+  is not persisted, `PeerMsg::Start` then checks the current Raft vote lease. An
+  eligible restored peer with no leader contact inside the base election
+  timeout saturates its election clock and can enter `Cold` immediately. An
+  append or heartbeat received before `Start` creates an unexpired vote lease
+  and keeps the peer `TempRegular`; inactive startup peers do not tick, so this
+  check is deliberately conservative. Ineligible peers do not modify their
+  election clock. Peers already in `Cold` still refresh on cold-specific
+  messages so they can leave `Cold` promptly for `TempRegular` or `Regular`, but
+  those messages do not move either regularly scheduled state back to `Cold`.
 - Peers that stay regularly scheduled do not enqueue cold tick schedule updates
   after every ready. The raft worker updates cold scheduling only when the peer
   was cold or becomes cold.

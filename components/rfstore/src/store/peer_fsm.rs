@@ -17,7 +17,7 @@ use fail::fail_point;
 use kvengine::{
     CheckMergeResult, DEL_PREFIXES_KEY, IdVer, LARGE_NUM_COLUMNAR_TABLES_IN_SHARD,
     MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE,
-    MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR, Shard, TERM_KEY, WRITE_CF_BOTTOM_LEVEL,
+    MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR, Shard, ShardRange, TERM_KEY, WRITE_CF_BOTTOM_LEVEL,
     ia::ia_auto_file::report_transitions,
     table::{
         DataBound, InnerKey,
@@ -168,7 +168,7 @@ fn is_read_only_raft_command(msg: &RaftCmdRequest) -> bool {
 
 // Cheap data-only filter run before the remaining cold safety checks.
 fn is_cold_data_candidate(
-    region: &Region,
+    range: &ShardRange,
     max_ts: u64,
     estimated_size: u64,
     max_ts_threshold_ms: u64,
@@ -177,7 +177,8 @@ fn is_cold_data_candidate(
     if max_ts == 0 && estimated_size == 0 {
         return true;
     }
-    if !is_whole_keyspace_range(region.get_start_key(), region.get_end_key()) {
+    // Shard outer keys are raw, while Region boundaries are memcomparable encoded.
+    if !is_whole_keyspace_range(&range.outer_start, &range.outer_end) {
         return false;
     }
     TimeStamp::new(max_ts)
@@ -356,10 +357,12 @@ impl PeerFsm {
             ColdPeerState::Regular
         } else if let Some(shard) = ctx.global.engines.kv.get_shard(self.region_id()) {
             let estimated_size = shard.get_estimated_size();
-            if self.is_cold_candidate_with_shard(ctx, shard.as_ref(), estimated_size) {
-                // Avoid activating every restored cold peer for one election
-                // timeout. Startup intentionally expires this runtime-only
-                // vote lease before the normal progress checks below.
+            if self.is_cold_candidate_with_shard(ctx, shard.as_ref(), estimated_size)
+                && !self.peer.has_unexpired_vote_lease()
+            {
+                // election_elapsed is runtime-only. Expiring it does not
+                // change vote handling when no recent leader is known, and
+                // avoids activating every restored cold peer after restart.
                 self.peer.saturate_election_elapsed();
             }
             self.evaluate_cold_state_with_shard(ctx, shard.as_ref(), estimated_size)
@@ -571,7 +574,7 @@ impl PeerFsm {
     ) -> bool {
         ctx.cfg.cold_region.enabled
             && is_cold_data_candidate(
-                self.peer.region(),
+                &shard.range,
                 shard.get_max_ts(),
                 estimated_size,
                 ctx.cfg.cold_region.max_ts_threshold.as_millis(),
@@ -977,10 +980,8 @@ impl<'a> PeerMsgHandler<'a> {
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
         self.ticker.schedule(PEER_TICK_CHECK_LONG);
         self.ticker.schedule(PEER_TICK_FILE_GC_COMPACTION_CHECK);
-        // Cold candidates force-expire the runtime-only vote lease at startup
-        // so a restart does not activate every restored cold peer for one
-        // election timeout. Runtime transitions into Cold remain
-        // split-check-only.
+        // A restored cold candidate with no unexpired Raft vote lease can
+        // enter Cold directly. Recent leader contact keeps it TempRegular.
         self.fsm.initialize_cold_state(self.ctx);
         if GLOBAL_SERVER_READINESS
             .startup_peer_activation_completed
@@ -4657,11 +4658,10 @@ mod tests {
 
     #[test]
     fn test_cold_data_candidate_prefilters_active_regions() {
-        let mut whole_keyspace = Region::default();
-        whole_keyspace.set_start_key(vec![b'x', 0, 0, 10]);
-        whole_keyspace.set_end_key(vec![b'x', 0, 0, 11]);
-        let mut partial_keyspace = whole_keyspace.clone();
-        partial_keyspace.set_start_key(vec![b'x', 0, 0, 10, b'a']);
+        // ShardRange stores raw outer keys. Region boundaries use a different,
+        // memcomparable-encoded representation and must not be used here.
+        let whole_keyspace = ShardRange::new(&[b'x', 0, 0, 10], &[b'x', 0, 0, 11]);
+        let partial_keyspace = ShardRange::new(&[b'x', 0, 0, 10, b'a'], &[b'x', 0, 0, 11]);
 
         let now_physical_ms = 10_000;
         let threshold_ms = 1_000;

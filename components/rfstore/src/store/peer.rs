@@ -1080,6 +1080,15 @@ impl Peer {
         raft.election_elapsed >= raft.election_timeout()
     }
 
+    /// Whether raft-rs would reject a higher-term vote because this peer has
+    /// heard from a leader within the base election timeout.
+    pub(crate) fn has_unexpired_vote_lease(&self) -> bool {
+        let raft = &self.raft_group.raft;
+        raft.check_quorum
+            && raft.leader_id != INVALID_ID
+            && raft.election_elapsed < raft.election_timeout()
+    }
+
     /// Advances the Raft vote-lease clock without running `RawNode::tick()`.
     /// This suppresses heartbeats for a quiescing leader and timeout-driven
     /// campaigns for non-leaders.
@@ -1113,11 +1122,27 @@ impl Peer {
         self.raft_group.raft.promotable() && !self.peer.get_is_witness()
     }
 
+    fn has_active_lagging_replica(&self) -> bool {
+        let raft = &self.raft_group.raft;
+        let last_index = raft.raft_log.last_index();
+        // An inactive replica must not keep every region on a permanently
+        // unavailable store out of Cold. An in-flight snapshot remains an
+        // obligation until its existing timeout path resolves it.
+        raft.prs().iter().any(|(&peer_id, progress)| {
+            peer_id != self.peer_id()
+                && progress.matched < last_index
+                && (progress.recent_active || progress.state == ProgressState::Snapshot)
+        })
+    }
+
     pub(crate) fn has_cold_tick_obligation(&self) -> bool {
         self.pending_merge_state.is_some()
             || self.encryption_paused_index.is_some()
             || !self.pending_snapshot_acks.is_empty()
-            || (self.is_leader() && self.has_pending_reads())
+            || (self.is_leader()
+                && (self.has_pending_reads()
+                    || self.raft_group.raft.lead_transferee.is_some()
+                    || self.has_active_lagging_replica()))
     }
 
     /// Starts a campaign for a cold peer. `None` means the local peer is not a

@@ -68,6 +68,10 @@ Necessary conditions for entering `Cold`:
 - Pending merge state, encryption apply pause, and outstanding snapshot
   acknowled keep the peer in `TempRegular` until their tick-driven progress
   ends.
+- A leader stays in `TempRegular` while a recently active lagging replica is
+  catching up or a snapshot is in flight. An inactive lagging replica does not
+  block `Cold`, so a permanently unavailable store does not keep every affected
+  region on regular Raft ticks.
 - A cold leader with pending read-index work enters `TempRegular` until the read
   queue drains, so quorum heartbeats and check-quorum continue to advance.
 - Before entering `Cold`, every peer saturates `election_elapsed` at the base
@@ -85,11 +89,16 @@ Only those candidates run the remaining in-memory and Raft safety checks. This
 keeps continuously active or partial-keyspace shards on the cheap path, while a
 peer that temporarily needs regular ticks can return to `Cold` by the next
 split-check tick (three seconds by default) after its vote-lease clock is
-saturated. Since election elapsed is runtime-only, startup force-saturates it
-for peers that already pass the persisted cold-candidate checks. A peer without
-outstanding progress therefore enters `Cold` immediately instead of generating
-a large wave of temporary regular ticks. Ineligible peers keep their original
-election clock.
+saturated. Cold-enabled startup records a monotonic timestamp before engine
+recovery and waits out any remaining maximum leader lease before restored peers
+are created. No peer can vote or start a request-driven campaign while a leader
+lease established before the restart may still be valid. Since election elapsed
+is runtime-only, `PeerMsg::Start` then checks the current Raft vote lease. An
+eligible restored peer with no leader contact inside the base election timeout
+saturates its election clock and can enter `Cold` immediately instead of
+generating a large wave of temporary regular ticks. An append or heartbeat
+received before `Start` creates an unexpired vote lease and keeps the peer
+`TempRegular`. Ineligible peers keep their original election clock.
 
 `max_ts` represents hotness not because user reads update it, but because of an
 important business premise: active keyspaces periodically write `gc_safe_point`,
@@ -133,10 +142,13 @@ Entering `Cold` must be deterministic. At startup or on a split-check tick, if
 all cold conditions and required guards are satisfied and `election_elapsed`
 has reached the base timeout, the peer directly marks itself as `Cold`. Reaching
 the timeout alone only saturates the counter; the state remains `TempRegular`
-until the next split-check revalidates the shard. Startup is the exception: it
-force-saturates an already-qualified cold candidate and completes the same
-state evaluation immediately. If cold data still has outstanding progress, the
-state is `TempRegular`; if the data is no longer cold, the state is `Regular`.
+until the next split-check revalidates the shard. Startup is the exception:
+restored peers are not created until the process has conservatively outlived the
+maximum leader lease, then an already-qualified peer without an unexpired Raft
+vote lease saturates the clock and completes the state evaluation in
+`PeerMsg::Start`. If recent leader contact preserved the vote lease, or cold
+data still has outstanding progress, the state is `TempRegular`; if the data is
+no longer cold, the state is `Regular`.
 Cold-specific messages only refresh an existing cold peer; they do not move a
 regularly scheduled peer back to `Cold`.
 

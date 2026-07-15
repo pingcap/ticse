@@ -318,7 +318,7 @@ fn test_cold_leader_probe_timeout_rejects_delayed_response() {
 }
 
 #[test]
-fn test_initialize_cold_state_saturates_and_enters_cold() {
+fn test_cold_startup_without_raft_lease_enters_cold() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
@@ -328,8 +328,9 @@ fn test_initialize_cold_state_saturates_and_enters_cold() {
     let (store_sender, store_rx) = tikv_util::mpsc::unbounded();
     raft_ctx.global.router = RaftRouter::new(peer_sender, store_sender);
 
-    start_peer(&mut fsm, &mut raft_ctx);
+    assert!(!fsm.peer.has_unexpired_vote_lease());
 
+    start_peer(&mut fsm, &mut raft_ctx);
     assert_eq!(fsm.peer.cold_state(), ColdPeerState::Cold);
     assert!(fsm.peer.is_election_elapsed_saturated());
     while let Ok(msg) = store_rx.try_recv() {
@@ -365,6 +366,52 @@ fn test_initialize_cold_state_does_not_saturate_ineligible_peer() {
 
     assert_eq!(fsm.peer.cold_state(), ColdPeerState::Regular);
     assert_eq!(fsm.peer.raft_group.raft.election_elapsed, 0);
+    mark_shutdown();
+}
+
+#[test]
+fn test_cold_startup_with_unexpired_raft_lease_enters_temp_regular() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    raft_ctx.cfg.cold_region.enabled = true;
+    let mut heartbeat = raft::eraftpb::Message::default();
+    heartbeat.set_msg_type(MessageType::MsgHeartbeat);
+    heartbeat.set_from(2);
+    heartbeat.set_to(fsm.peer_id());
+    heartbeat.set_term(fsm.peer.term());
+    fsm.peer.step(&mut raft_ctx, heartbeat).unwrap();
+    assert_eq!(fsm.peer.leader_id(), 2);
+    assert_eq!(fsm.peer.raft_group.raft.election_elapsed, 0);
+    assert!(fsm.peer.has_unexpired_vote_lease());
+
+    start_peer(&mut fsm, &mut raft_ctx);
+
+    assert_eq!(fsm.peer.cold_state(), ColdPeerState::TempRegular);
+    assert_eq!(fsm.peer.raft_group.raft.election_elapsed, 0);
+    mark_shutdown();
+}
+
+#[test]
+fn test_cold_startup_with_expired_vote_lease_enters_cold() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    raft_ctx.cfg.cold_region.enabled = true;
+    let mut heartbeat = raft::eraftpb::Message::default();
+    heartbeat.set_msg_type(MessageType::MsgHeartbeat);
+    heartbeat.set_from(2);
+    heartbeat.set_to(fsm.peer_id());
+    heartbeat.set_term(fsm.peer.term());
+    fsm.peer.step(&mut raft_ctx, heartbeat).unwrap();
+    fsm.peer.raft_group.raft.election_elapsed = fsm.peer.raft_group.raft.election_timeout();
+    assert_eq!(fsm.peer.leader_id(), 2);
+    assert!(!fsm.peer.has_unexpired_vote_lease());
+
+    start_peer(&mut fsm, &mut raft_ctx);
+
+    assert_eq!(fsm.peer.cold_state(), ColdPeerState::Cold);
+    assert!(fsm.peer.is_election_elapsed_saturated());
     mark_shutdown();
 }
 
@@ -716,6 +763,75 @@ fn test_temp_regular_leader_with_progress_runs_normal_raft_tick() {
 
     assert_eq!(fsm.peer.raft_group.raft.state, Leader);
     assert_eq!(fsm.peer.raft_group.raft.heartbeat_elapsed(), 0);
+    mark_shutdown();
+}
+
+#[test]
+fn test_cold_leader_transfer_enters_temp_regular_and_runs_raft_tick() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    raft_ctx.cfg.cold_region.enabled = true;
+    fsm.peer.raft_group.raft.become_candidate();
+    fsm.peer.raft_group.raft.become_leader();
+    fsm.peer.raft_group.raft.tick();
+    assert_eq!(fsm.peer.raft_group.raft.heartbeat_elapsed(), 1);
+    fsm.peer.saturate_election_elapsed();
+    fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
+    fsm.peer.raft_group.raft.lead_transferee = Some(2);
+    fsm.peer
+        .raft_group
+        .raft
+        .mut_prs()
+        .get_mut(2)
+        .unwrap()
+        .recent_active = true;
+
+    fsm.refresh_cold_state(&raft_ctx);
+
+    assert_eq!(fsm.peer.cold_state(), ColdPeerState::TempRegular);
+
+    fsm.ticker.schedule(PEER_TICK_RAFT);
+    tick_peer(&mut fsm, &mut raft_ctx);
+
+    assert_eq!(fsm.peer.raft_group.raft.state, Leader);
+    assert_eq!(fsm.peer.raft_group.raft.heartbeat_elapsed(), 0);
+    mark_shutdown();
+}
+
+#[test]
+fn test_cold_tick_obligation_ignores_inactive_lagging_replica() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, _raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.become_candidate();
+    fsm.peer.raft_group.raft.become_leader();
+    let last_index = fsm.peer.raft_group.raft.raft_log.last_index();
+    {
+        let progress = fsm.peer.raft_group.raft.mut_prs().get_mut(2).unwrap();
+        progress.matched = last_index - 1;
+        progress.recent_active = true;
+    }
+
+    assert!(fsm.peer.has_cold_tick_obligation());
+
+    fsm.peer
+        .raft_group
+        .raft
+        .mut_prs()
+        .get_mut(2)
+        .unwrap()
+        .recent_active = false;
+    assert!(!fsm.peer.has_cold_tick_obligation());
+
+    fsm.peer
+        .raft_group
+        .raft
+        .mut_prs()
+        .get_mut(2)
+        .unwrap()
+        .become_snapshot(last_index);
+    assert!(fsm.peer.has_cold_tick_obligation());
     mark_shutdown();
 }
 
