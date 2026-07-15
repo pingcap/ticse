@@ -105,7 +105,10 @@ where
     match load_ready(keyspace_id) {
         // LoadKeyspaceByID hides persisted keyspaces until their initial region
         // split, but TiKV needs the encryption config to perform that split.
-        Err(e) if e.is_keyspace_not_found() => load_persisted(keyspace_id),
+        // Older PD versions do not support this RPC at all.
+        Err(e) if e.is_keyspace_not_found() || should_fallback_to_get_all_keyspaces(&e) => {
+            load_persisted(keyspace_id)
+        }
         result => result,
     }
 }
@@ -332,7 +335,7 @@ impl RpcClient {
         header
     }
 
-    fn load_keyspace_by_id_via_rpc(
+    fn load_ready_keyspace_by_id(
         &self,
         keyspace_id: u32,
     ) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
@@ -357,7 +360,7 @@ impl RpcClient {
         ensure_exact_keyspace(keyspace_id, resp.take_keyspace())
     }
 
-    fn load_keyspace_by_id_from_all_keyspaces(
+    fn load_persisted_keyspace_by_id(
         &self,
         keyspace_id: u32,
     ) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
@@ -1682,8 +1685,8 @@ impl PdClient for RpcClient {
             .start_coarse_timer();
         let keyspace_meta = match load_keyspace_for_encryption(
             keyspace_id,
-            |id| self.load_keyspace_by_id(id),
-            |id| self.load_keyspace_by_id_from_all_keyspaces(id),
+            |id| self.load_ready_keyspace_by_id(id),
+            |id| self.load_persisted_keyspace_by_id(id),
         ) {
             Ok(meta) => meta,
             Err(e) if should_use_default_keyspace_encryption(&e) => {
@@ -1733,7 +1736,7 @@ impl PdClient for RpcClient {
             .with_label_values(&["load_keyspace_by_id"])
             .start_coarse_timer();
 
-        match self.load_keyspace_by_id_via_rpc(keyspace_id) {
+        match self.load_ready_keyspace_by_id(keyspace_id) {
             Ok(meta) => Ok(meta),
             Err(e) if should_fallback_to_get_all_keyspaces(&e) => {
                 info!(
@@ -1741,7 +1744,7 @@ impl PdClient for RpcClient {
                     "keyspace_id" => keyspace_id,
                     "err" => ?e,
                 );
-                self.load_keyspace_by_id_from_all_keyspaces(keyspace_id)
+                self.load_persisted_keyspace_by_id(keyspace_id)
             }
             Err(e) => Err(e),
         }
@@ -1976,6 +1979,27 @@ mod tests {
 
         assert_eq!(meta.get_id(), keyspace_id);
         assert_eq!(meta.get_config().get("encryption").unwrap(), "configured");
+    }
+
+    #[test]
+    fn test_keyspace_encryption_loads_persisted_meta_when_id_rpc_is_unsupported() {
+        let keyspace_id = 7;
+        let persisted_loads = std::cell::Cell::new(0);
+        let mut persisted_meta = kvproto::keyspacepb::KeyspaceMeta::default();
+        persisted_meta.set_id(keyspace_id);
+
+        let meta = load_keyspace_for_encryption(
+            keyspace_id,
+            |_| Err(Error::Incompatible),
+            |_| {
+                persisted_loads.set(persisted_loads.get() + 1);
+                Ok(persisted_meta)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(meta.get_id(), keyspace_id);
+        assert_eq!(persisted_loads.get(), 1);
     }
 
     #[test]
