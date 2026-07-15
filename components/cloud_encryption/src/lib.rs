@@ -1864,7 +1864,9 @@ impl KeyspaceEncryptionEntry {
                 master_key_changed,
             );
             *g = Arc::new(incoming.clone());
-            self.data_key_cache.clear();
+            if prefer_due_to_restore || master_key_changed {
+                self.data_key_cache.clear();
+            }
             if master_key_changed {
                 self.clear_master_key_cache();
             }
@@ -1918,11 +1920,7 @@ impl KeyspaceEncryptionEntry {
         }
         let encryption_meta = cached_meta.clone();
         drop(cached_meta);
-        self.resolve_data_key_from_meta(
-            encryption_meta.as_ref(),
-            data_key_id,
-            Some(&encryption_meta),
-        )
+        self.resolve_data_key_from_meta(&encryption_meta, data_key_id)
     }
 
     /// Retrieves or decrypts the data key from the given metadata.
@@ -1941,30 +1939,25 @@ impl KeyspaceEncryptionEntry {
             }
         }
         drop(cached_meta);
-        self.resolve_data_key_from_meta(
-            encryption_meta.as_ref(),
-            data_key_id,
-            Some(encryption_meta),
-        )
+        self.resolve_data_key_from_meta(encryption_meta, data_key_id)
     }
 
     /// Resolves the requested data key from the provided metadata.
     fn resolve_data_key_from_meta(
         &self,
-        m: &EncryptionMeta,
+        encryption_meta: &Arc<EncryptionMeta>,
         data_key_id: u32,
-        cache_meta: Option<&Arc<EncryptionMeta>>,
     ) -> Result<EncryptionKey> {
         let start = Instant::now_coarse();
         defer!({
             ENCRYPTION_KEY_GET_DURATION.observe(start.saturating_elapsed().as_secs_f64());
         });
-        let data_key = m
+        let data_key = encryption_meta
             .data_keys
             .get(&data_key_id)
             .ok_or_else(|| EncryptionKeyError::DataKeyMissing(data_key_id, self.keyspace_id))?;
 
-        let master_key = self.decrypt_master_key(m)?;
+        let master_key = self.decrypt_master_key(encryption_meta.as_ref())?;
         let key = master_key
             .decrypt_encryption_key(&data_key.ciphertext)
             .and_then(|key| {
@@ -1978,9 +1971,7 @@ impl KeyspaceEncryptionEntry {
                 key.with_key_id(data_key_id)
             })?
             .with_keyspace_id(self.keyspace_id);
-        if let Some(cache_meta) = cache_meta {
-            self.cache_data_key_if_current(cache_meta, data_key_id, key.clone());
-        }
+        self.cache_data_key_if_current(encryption_meta, data_key_id, key.clone());
         Ok(key)
     }
 
@@ -2598,10 +2589,46 @@ mod tests {
                 dk.core.plain_text
             )
         }
+        let mut rotated_meta = m.clone();
+        rotated_meta.mut_current().set_file_id(1);
+        let data_key3 = master_key
+            .generate_encryption_key_v2()
+            .with_key_id(3)
+            .unwrap();
+        rotated_meta
+            .mut_current()
+            .set_data_key_id(data_key3.get_key_id().unwrap());
+        let mut dk = kvenginepb::DataKey::new();
+        dk.set_ciphertext(data_key3.export());
+        rotated_meta
+            .mut_data_keys()
+            .insert(data_key3.get_key_id().unwrap(), dk);
+        let rotated_current_key = current_data_key_from_encryption_meta_bytes(
+            mgr.clone(),
+            &rotated_meta.write_to_bytes().unwrap(),
+            None,
+        )
+        .expect("failed to register rotated meta");
+        assert_eq!(
+            rotated_current_key.core.plain_text,
+            data_key3.core.plain_text
+        );
+        let entry = mgr.keyspace_to_encryption_entry.get(&keyspace_id).unwrap();
+        assert!(
+            entry
+                .data_key_cache
+                .contains_key(&data_key1.get_key_id().unwrap())
+        );
+        assert!(
+            entry
+                .data_key_cache
+                .contains_key(&data_key3.get_key_id().unwrap())
+        );
+        drop(entry);
 
         let missing_header = master_key
             .generate_encryption_key_v2()
-            .with_key_id(3)
+            .with_key_id(4)
             .unwrap();
         let err = k
             .switch_if_header_mismatch(missing_header.encryption_header())
