@@ -1434,11 +1434,11 @@ impl EngineCore {
             &update_vector_index.removed,
         );
         if update_vector_index.snap_version == 0 {
-            vector_indexes.retain(|idx| {
-                idx.table_id != update_vector_index.table_id
-                    || idx.index_id != update_vector_index.index_id
-                    || idx.col_id != update_vector_index.col_id
-            });
+            vector_indexes.remove_index(
+                update_vector_index.table_id,
+                update_vector_index.index_id,
+                update_vector_index.col_id,
+            );
         } else {
             vector_indexes.update_snap_version(
                 update_vector_index.table_id,

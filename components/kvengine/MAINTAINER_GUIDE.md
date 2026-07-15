@@ -951,6 +951,22 @@ Why:
 - tracked_indexes: set of (table id, index id).
   - Used in read path - untracked indexes fall back to brute-force scan.
   - Used in compact path - know whether index need to build incrementally, and whether index need to build from full historical data, and what index need to clear.
+  - New tracked indexes choose their field layout when tracked metadata is first
+    built. `kvengine.fts-new-index-use-legacy-field-layout = true` (default)
+    keeps the legacy single-field `"body"` layout for rolling-upgrade
+    compatibility. `false` records `FtsFieldLayoutColIdString` with sorted
+    `col_ids`. This switch is online configurable because it only affects
+    future tracked-index metadata.
+  - After tracked metadata is written, that recorded layout becomes the source
+    of truth for both read and write paths. Changing the config later only
+    affects future tracked indexes.
+  - Remote compaction requests from older binaries may omit tracked-layout
+    metadata entirely. In that compatibility path, the worker must reconstruct
+    legacy single-field `"body"` layout from schema definitions so old
+    requests continue to build the same physical index format.
+  - For `FtsFieldLayoutColIdString`, tracked metadata stores indexed `col_ids`
+    in strictly increasing order. Tantivy field names are `col_id.to_string()`,
+    and Tantivy field ids are the positions in that sorted `col_ids` list.
 - `l0_snap_version`: a monotonic watermark for "indexed columnar L0", only effective for tracked indexes.
   - Used in read path - know what data is indexed
   - Used in compact path - know what columnar L0 need to index incrementally.
@@ -1176,6 +1192,8 @@ Why:
   uploads, and aborts unfinished uploads on drop. Multipart DFS primitives are
   async; the uploader keeps a synchronous buffering API for callers that only
   feed bytes and later hand off completion ownership.
+- S3 retry delays use one bounded exponential-backoff helper. It saturates
+  defensively so malformed settings cannot overflow the retry calculation.
 - S3 multipart upload uses the same AWS CRC32 checksum representation as
   single-object uploads. Uploaded part metadata carries the optional checksum
   through to the complete request.

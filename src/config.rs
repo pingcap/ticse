@@ -32,7 +32,6 @@ use kvproto::kvrpcpb::ApiVersion;
 use lazy_static::lazy_static;
 use memory_profile::MemoryProfileAutoDumpConfig;
 use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, Result as CfgResult};
-use overload_protector::OverloadConfig;
 use pd_client::Config as PdConfig;
 use raftstore::{
     coprocessor::{Config as CopConfig, RegionInfoAccessor},
@@ -1433,6 +1432,7 @@ pub struct FairnessConfig {
     /// back that global watermark.
     pub slice_precharge_us: u64,
     pub use_wall_time: bool,
+    pub max_tasks_per_keyspace: usize,
 }
 
 impl Default for FairnessConfig {
@@ -1441,11 +1441,13 @@ impl Default for FairnessConfig {
             enabled: false,
             slice_precharge_us: 0,
             use_wall_time: true,
+            max_tasks_per_keyspace: DEFAULT_KEYSPACE_FAIRNESS_MAX_TASKS_PER_KEYSPACE,
         }
     }
 }
 
 const MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US: u64 = 1_000_000;
+const DEFAULT_KEYSPACE_FAIRNESS_MAX_TASKS_PER_KEYSPACE: usize = 2048;
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
@@ -1468,6 +1470,19 @@ pub struct UnifiedReadPoolConfig {
 }
 
 impl UnifiedReadPoolConfig {
+    fn adjust_cpu_limited_worker_count(&mut self, cpu_cores_quota: f64) {
+        let limit = cmp::max(UNIFIED_READPOOL_MIN_CONCURRENCY, cpu_cores_quota as usize);
+        if self.max_thread_count > limit {
+            warn!(
+                "configured thread pool size exceeds its limit, adjusting to the limit";
+                "config" => "readpool.unified.max-thread-count",
+                "configured" => self.max_thread_count,
+                "limit" => limit,
+            );
+            self.max_thread_count = limit;
+        }
+    }
+
     fn validate(&self) -> Result<(), Box<dyn Error>> {
         if self.min_thread_count == 0 {
             return Err("readpool.unified.min-thread-count should be > 0".into());
@@ -1509,6 +1524,11 @@ impl UnifiedReadPoolConfig {
             )
             .into());
         }
+        if self.keyspace_fairness.max_tasks_per_keyspace <= 1 {
+            return Err(
+                "readpool.unified.keyspace-fairness.max-tasks-per-keyspace should be > 1".into(),
+            );
+        }
         Ok(())
     }
 }
@@ -1540,6 +1560,8 @@ mod unified_read_pool_tests {
 
     #[test]
     fn test_validate() {
+        let cpu_cores_quota = SysQuota::cpu_cores_quota();
+        let limit = cmp::max(UNIFIED_READPOOL_MIN_CONCURRENCY, cpu_cores_quota as usize);
         let cfg = UnifiedReadPoolConfig {
             min_thread_count: 1,
             max_thread_count: 2,
@@ -1553,10 +1575,7 @@ mod unified_read_pool_tests {
         cfg.validate().unwrap();
         let cfg = UnifiedReadPoolConfig {
             min_thread_count: 1,
-            max_thread_count: cmp::max(
-                UNIFIED_READPOOL_MIN_CONCURRENCY,
-                SysQuota::cpu_cores_quota() as usize,
-            ),
+            max_thread_count: limit,
             ..cfg
         };
         cfg.validate().unwrap();
@@ -1585,12 +1604,20 @@ mod unified_read_pool_tests {
             ..cfg
         };
         invalid_cfg.validate().unwrap_err();
-        let invalid_cfg = UnifiedReadPoolConfig {
+
+        let mut oversized_cfg = UnifiedReadPoolConfig {
             min_thread_count: 1,
-            max_thread_count: cmp::max(
-                UNIFIED_READPOOL_MIN_CONCURRENCY,
-                SysQuota::cpu_cores_quota() as usize,
-            ) + 1,
+            max_thread_count: limit + 1,
+            ..cfg
+        };
+        oversized_cfg.validate().unwrap_err();
+        oversized_cfg.adjust_cpu_limited_worker_count(cpu_cores_quota);
+        oversized_cfg.validate().unwrap();
+        assert_eq!(oversized_cfg.max_thread_count, limit);
+
+        let invalid_cfg = UnifiedReadPoolConfig {
+            min_thread_count: limit + 1,
+            max_thread_count: limit + 2,
             ..cfg
         };
         invalid_cfg.validate().unwrap_err();
@@ -1627,6 +1654,15 @@ mod unified_read_pool_tests {
         let invalid_cfg = UnifiedReadPoolConfig {
             keyspace_fairness: FairnessConfig {
                 slice_precharge_us: MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US + 1,
+                ..cfg.keyspace_fairness
+            },
+            ..cfg
+        };
+        invalid_cfg.validate().unwrap_err();
+
+        let invalid_cfg = UnifiedReadPoolConfig {
+            keyspace_fairness: FairnessConfig {
+                max_tasks_per_keyspace: 1,
                 ..cfg.keyspace_fairness
             },
             ..cfg
@@ -1906,6 +1942,11 @@ impl ReadPoolConfig {
     pub fn adjust_use_unified_pool(&mut self) {
         self.storage.adjust_use_unified_pool();
         self.coprocessor.adjust_use_unified_pool();
+    }
+
+    fn adjust_cpu_limited_worker_counts(&mut self, cpu_cores_quota: f64) {
+        self.unified
+            .adjust_cpu_limited_worker_count(cpu_cores_quota);
     }
 
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
@@ -2627,6 +2668,27 @@ impl DeprecatedQuotaConfig {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+#[doc(hidden)]
+pub struct DeprecatedOverloadConfig {
+    pub enable: Option<bool>,
+    pub max_keys: Option<u64>,
+    pub max_data_size: Option<ReadableSize>,
+    pub discard_keys: Option<u64>,
+    pub process_interval: Option<ReadableDuration>,
+    pub task_expire: Option<ReadableDuration>,
+}
+
+impl DeprecatedOverloadConfig {
+    fn has_effective_setting(&self) -> bool {
+        // The protector only ever acted when explicitly enabled; threshold
+        // values without `enable = true` never had any effect.
+        self.enable.unwrap_or(false)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -2775,8 +2837,13 @@ pub struct TikvConfig {
     #[online_config(skip)]
     pub dfs: DFSConfig,
 
-    #[online_config(submodule)]
-    pub overload: OverloadConfig,
+    // Deprecated. Kept only so old config files containing [overload] can
+    // still be accepted during upgrade. The overload protector runtime has
+    // been removed.
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
+    #[online_config(skip)]
+    pub overload: Option<DeprecatedOverloadConfig>,
 
     #[online_config(submodule)]
     pub resource_control: ResourceControlConfig,
@@ -2828,7 +2895,7 @@ impl Default for TikvConfig {
             resource_metering: ResourceMeteringConfig::default(),
             backup_stream: BackupStreamConfig::default(),
             dfs: DFSConfig::default(),
-            overload: OverloadConfig::default(),
+            overload: None,
             resource_control: ResourceControlConfig::default(),
             memory_profile_auto_dump: MemoryProfileAutoDumpConfig::default(),
         }
@@ -2848,6 +2915,20 @@ impl TikvConfig {
     pub fn infer_kv_engine_path(&self, data_dir: Option<&str>) -> Result<String, Box<dyn Error>> {
         let data_dir = data_dir.unwrap_or(&self.storage.data_dir);
         config::canonicalize_sub_path(data_dir, DEFAULT_ROCKSDB_SUB_DIR)
+    }
+
+    /// Adjusts worker counts that are bounded by the current CPU quota.
+    ///
+    /// Call this after applying all config sources and compatibility
+    /// migrations, and before [`TikvConfig::validate`].
+    pub fn adjust_cpu_limited_worker_counts(&mut self) {
+        let cpu_cores_quota = SysQuota::cpu_cores_quota();
+        self.readpool
+            .adjust_cpu_limited_worker_counts(cpu_cores_quota);
+        self.storage
+            .adjust_cpu_limited_worker_counts(cpu_cores_quota);
+        self.raft_store
+            .adjust_cpu_limited_worker_counts(cpu_cores_quota);
     }
 
     pub fn validate(&mut self) -> Result<(), Box<dyn Error>> {
@@ -3246,6 +3327,14 @@ impl TikvConfig {
                 );
             }
         }
+        if let Some(overload) = self.overload.take() {
+            if overload.has_effective_setting() {
+                warn!(
+                    "deprecated configuration, {} is no longer used and ignored.",
+                    "overload",
+                );
+            }
+        }
         if self.raft_store.clean_stale_peer_delay.as_secs() > 0 {
             warn!(
                 "deprecated configuration, {} is no longer used and ignored.",
@@ -3515,6 +3604,7 @@ pub fn check_critical_config(config: &TikvConfig) -> Result<(), String> {
     // changes, user must guarantee relevant works have been done.
     if let Some(mut cfg) = get_last_config(&config.storage.data_dir) {
         cfg.compatible_adjust();
+        cfg.adjust_cpu_limited_worker_counts();
         if let Err(e) = cfg.validate() {
             warn!("last_tikv.toml is invalid but ignored: {:?}", e);
         }
@@ -3827,7 +3917,6 @@ pub enum Module {
     Cdc,
     ResolvedTs,
     ResourceMetering,
-    Overload,
     ResourceControl,
     BackupStream,
     Kvengine,
@@ -3859,7 +3948,6 @@ impl From<&str> for Module {
             "cdc" => Module::Cdc,
             "resolved_ts" => Module::ResolvedTs,
             "resource_metering" => Module::ResourceMetering,
-            "overload" => Module::Overload,
             "resource_control" => Module::ResourceControl,
             "kvengine" => Module::Kvengine,
             "log" => Module::Log,
@@ -3918,7 +4006,8 @@ impl ConfigController {
             let incoming = self.get_current();
             let mut updated = incoming.clone();
             updated.update(diff)?;
-            // Config might be adjusted in `validate`.
+            updated.adjust_cpu_limited_worker_counts();
+            // Other config values might still be adjusted in `validate`.
             updated.validate()?;
             incoming.diff(&updated)
         };
@@ -4675,19 +4764,117 @@ mod tests {
     }
 
     #[test]
-    fn test_compatible_adjust_validate_equal() {
-        // After calling many time of `compatible_adjust` and `validate` should has
-        // the same effect as calling `compatible_adjust` and `validate` one time
+    fn test_config_adjustments_are_idempotent() {
+        // Repeated compatibility and CPU-limit adjustments should have the same
+        // effect as running them once.
         let mut c = TikvConfig::default();
         let mut cfg = c.clone();
         c.compatible_adjust();
+        c.adjust_cpu_limited_worker_counts();
         c.validate().unwrap();
 
         for _ in 0..10 {
             cfg.compatible_adjust();
+            cfg.adjust_cpu_limited_worker_counts();
             cfg.validate().unwrap();
             assert_eq!(c, cfg);
         }
+    }
+
+    #[test]
+    fn test_adjust_cpu_limited_worker_counts() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        let cpu_quota = SysQuota::cpu_cores_quota();
+        let read_pool_limit = cmp::max(UNIFIED_READPOOL_MIN_CONCURRENCY, cpu_quota as usize);
+        let scheduler_pool_limit = cmp::max(
+            crate::storage::config::SCHED_MIN_WORKER_POOL_SIZE,
+            cpu_quota as usize,
+        );
+        let rfstore_pool_limit = cmp::max((cpu_quota.ceil() as usize).div_ceil(2), 2);
+        let aux_worker_limit = cpu_quota.ceil() as usize;
+
+        cfg.readpool.unified.max_thread_count = read_pool_limit + 1;
+        cfg.storage.scheduler_worker_pool_size = scheduler_pool_limit + 1;
+        cfg.storage.scheduler_background_worker_pool_size = scheduler_pool_limit + 1;
+        cfg.raft_store.apply_batch_system.pool_size = rfstore_pool_limit + 1;
+        cfg.raft_store.store_batch_system.pool_size = rfstore_pool_limit + 1;
+        cfg.raft_store.aux_worker_count = aux_worker_limit + 1;
+
+        cfg.validate().unwrap_err();
+        cfg.adjust_cpu_limited_worker_counts();
+        cfg.validate().unwrap();
+
+        assert_eq!(cfg.readpool.unified.max_thread_count, read_pool_limit);
+        assert_eq!(cfg.storage.scheduler_worker_pool_size, scheduler_pool_limit);
+        assert_eq!(
+            cfg.storage.scheduler_background_worker_pool_size,
+            scheduler_pool_limit
+        );
+        assert_eq!(
+            cfg.raft_store.apply_batch_system.pool_size,
+            rfstore_pool_limit
+        );
+        assert_eq!(
+            cfg.raft_store.store_batch_system.pool_size,
+            rfstore_pool_limit
+        );
+        assert_eq!(cfg.raft_store.aux_worker_count, aux_worker_limit);
+    }
+
+    #[test]
+    fn test_online_config_adjusts_cpu_limited_worker_counts() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.adjust_cpu_limited_worker_counts();
+        cfg.validate().unwrap();
+
+        let cpu_quota = SysQuota::cpu_cores_quota();
+        let read_pool_limit = cmp::max(UNIFIED_READPOOL_MIN_CONCURRENCY, cpu_quota as usize);
+        let scheduler_pool_limit = cmp::max(
+            crate::storage::config::SCHED_MIN_WORKER_POOL_SIZE,
+            cpu_quota as usize,
+        );
+        let rfstore_pool_limit = cmp::max((cpu_quota.ceil() as usize).div_ceil(2), 2);
+        let aux_worker_limit = cpu_quota.ceil() as usize;
+
+        let mut change = HashMap::new();
+        change.insert(
+            "readpool.unified.max-thread-count".to_owned(),
+            (read_pool_limit + 1).to_string(),
+        );
+        change.insert(
+            "storage.scheduler-worker-pool-size".to_owned(),
+            (scheduler_pool_limit + 1).to_string(),
+        );
+        change.insert(
+            "raftstore.apply-pool-size".to_owned(),
+            (rfstore_pool_limit + 1).to_string(),
+        );
+        change.insert(
+            "raftstore.store-pool-size".to_owned(),
+            (rfstore_pool_limit + 1).to_string(),
+        );
+        change.insert(
+            "raftstore.aux-worker-count".to_owned(),
+            (aux_worker_limit + 1).to_string(),
+        );
+
+        let controller = ConfigController::new(cfg);
+        controller.update(change).unwrap();
+        let current = controller.get_current();
+        assert_eq!(current.readpool.unified.max_thread_count, read_pool_limit);
+        assert_eq!(
+            current.storage.scheduler_worker_pool_size,
+            scheduler_pool_limit
+        );
+        assert_eq!(
+            current.raft_store.apply_batch_system.pool_size,
+            rfstore_pool_limit
+        );
+        assert_eq!(
+            current.raft_store.store_batch_system.pool_size,
+            rfstore_pool_limit
+        );
+        assert_eq!(current.raft_store.aux_worker_count, aux_worker_limit);
     }
 
     #[test]
@@ -4828,6 +5015,61 @@ mod tests {
         quota.foreground_write_bandwidth = Some(ReadableSize(0));
         quota.enable_auto_tune = Some(true);
         assert!(quota.has_effective_setting());
+    }
+
+    #[test]
+    fn test_deprecated_overload_config_is_accepted_but_not_serialized() {
+        let mut temp_config_file = tempfile::NamedTempFile::new().unwrap();
+        let temp_config_writer = temp_config_file.as_file_mut();
+        temp_config_writer
+            .write_all(
+                br#"
+                    [overload]
+                    enable = true
+                    max-keys = 100000000
+                    max-data-size = "8GB"
+                    discard-keys = 5000
+                    process-interval = "15s"
+                    task-expire = "5m"
+                "#,
+            )
+            .unwrap();
+        temp_config_writer.sync_data().unwrap();
+
+        let mut unrecognized_keys = Vec::new();
+        let mut cfg =
+            TikvConfig::from_file(temp_config_file.path(), Some(&mut unrecognized_keys)).unwrap();
+        cfg.validate().unwrap();
+
+        assert_eq!(unrecognized_keys, Vec::<String>::new());
+        assert_eq!(cfg.overload.as_ref().unwrap().enable, Some(true));
+        assert_eq!(cfg.overload.as_ref().unwrap().max_keys, Some(100_000_000));
+
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        let serialized: toml::Value = toml::from_str(&serialized).unwrap();
+        assert!(serialized.get("overload").is_none());
+
+        cfg.compatible_adjust();
+        assert!(cfg.overload.is_none());
+    }
+
+    #[test]
+    fn test_deprecated_overload_effective_setting_requires_enable() {
+        let mut overload = DeprecatedOverloadConfig {
+            enable: Some(false),
+            max_keys: Some(100_000_000),
+            max_data_size: Some(ReadableSize::gb(8)),
+            discard_keys: Some(5000),
+            process_interval: Some(ReadableDuration::secs(15)),
+            task_expire: Some(ReadableDuration::minutes(5)),
+        };
+        assert!(!overload.has_effective_setting());
+
+        overload.enable = Some(true);
+        assert!(overload.has_effective_setting());
+
+        overload.enable = None;
+        assert!(!overload.has_effective_setting());
     }
 
     #[test]

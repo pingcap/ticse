@@ -1788,11 +1788,12 @@ fn parse_fulltext_indexes(
                 if idx_info.idx_cols.is_empty() {
                     continue;
                 }
-                let col_ids: Vec<i64> = idx_info
+                let mut col_ids: Vec<i64> = idx_info
                     .idx_cols
                     .iter()
                     .map(|idx_col| ti_cols[idx_col.offset as usize].id)
                     .collect();
+                col_ids.sort_unstable();
                 idxes.push(kvenginepb::fts::FullTextIndexDef {
                     index_id: idx_info.id,
                     col_id: col_ids[0],

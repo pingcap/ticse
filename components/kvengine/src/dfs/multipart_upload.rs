@@ -64,6 +64,9 @@ impl MultiPartUploader {
             return Err("multipart upload concurrency must be non-zero".to_owned());
         }
 
+        // Allocate before creating remote state, so an allocation failure cannot
+        // leave an unfinished multipart upload behind.
+        let current_part = BytesMut::with_capacity(part_size);
         let upload_id = dfs.get_runtime().block_on(dfs.begin_upload(&key))?;
         Ok(Self {
             dfs,
@@ -73,7 +76,7 @@ impl MultiPartUploader {
             max_uploading_parts,
             next_part_number: 1,
             len: 0,
-            current_part: BytesMut::with_capacity(part_size),
+            current_part,
             parts: Vec::new(),
             upload_handles: VecDeque::new(),
             part_uploads_finished: false,
