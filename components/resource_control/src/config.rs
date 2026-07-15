@@ -60,7 +60,7 @@ impl Default for CpuThrottleSettings {
             low_priority_dag_global_ratio: 0.6,
             keyspace_estimated_cpu_per_request_us: String::new(),
             enable_adaptive_estimated_cpu_per_request_us: true,
-            refill_interval: ReadableDuration::millis(100),
+            refill_interval: ReadableDuration::millis(10),
             burst_window: ReadableDuration::millis(100),
             enable_dynamic_adjustment: false,
             high_watermark: 0.8,

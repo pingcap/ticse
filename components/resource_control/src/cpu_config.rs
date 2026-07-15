@@ -595,7 +595,7 @@ mod tests {
         assert!(config.keyspace_estimated_cpu_per_request_us.is_empty());
         assert!(config.enable_adaptive_estimated_cpu_per_request_us);
         assert_eq!(config.stats_interval_ms, 1000);
-        assert_eq!(config.refill_interval_ms, 100);
+        assert_eq!(config.refill_interval_ms, 10);
         assert_eq!(config.burst_window_ms, 100);
         assert!(!config.enable_dynamic_adjustment);
         assert_eq!(config.high_watermark, 0.8);
