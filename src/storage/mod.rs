@@ -126,7 +126,7 @@ use self::{
     test_util::latest_feature_gate,
 };
 use crate::{
-    read_pool::{ReadPool, ReadPoolHandle},
+    read_pool::{ReadPool, ReadPoolHandle, sync_read_pool_metrics_to_current_tracker},
     storage::{
         config::Config,
         kv::{Modify, WriteData, with_tls_engine},
@@ -796,6 +796,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 let read_id = Some(ThreadReadId::new());
                 let mut statistics = Statistics::default();
                 let mut req_snaps = vec![];
+                let mut remaining_responses = requests.len();
 
                 for ((mut req, id), tracker) in requests.into_iter().zip(ids).zip(trackers) {
                     set_tls_tracker_token(tracker);
@@ -841,6 +842,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             snap_ctx
                         }
                         Err(e) => {
+                            remaining_responses -= 1;
+                            sync_read_pool_metrics_to_current_tracker(remaining_responses == 0);
                             consumer.consume(id, Err(e), begin_instant, source);
                             continue;
                         }
@@ -898,6 +901,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     .map_or(0, |v| v.as_ref().map_or(0, |v1| v1.len()) as u64);
                                 record_network_out_bytes(value_size);
                                 record_logical_read_bytes(stat.processed_size as u64);
+                                // `get_async` can yield, so restore this child's tracker before
+                                // publishing metrics at its response boundary. These metrics are
+                                // the cumulative latency of the shared pool task up to this child,
+                                // not this child's exclusive resource usage. Work for earlier
+                                // children delays this response and is intentionally included.
+                                set_tls_tracker_token(tracker);
+                                remaining_responses -= 1;
+                                sync_read_pool_metrics_to_current_tracker(remaining_responses == 0);
                                 consumer.consume(
                                     id,
                                     v.map_err(|e| Error::from(e)).map(|v| (v, stat)),
@@ -909,6 +920,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             }
                         }
                         Err(e) => {
+                            remaining_responses -= 1;
+                            sync_read_pool_metrics_to_current_tracker(remaining_responses == 0);
                             consumer.consume(id, Err(e), begin_instant, source);
                         }
                     }

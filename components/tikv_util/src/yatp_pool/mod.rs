@@ -1,6 +1,7 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
+mod context;
 mod future_pool;
 mod metrics;
 mod tokio_pool;
@@ -36,10 +37,12 @@ use yatp::{
     task::future::{Runner as FutureRunner, TaskCell},
 };
 
+pub use crate::yatp_pool::context::YatpDispatchContext;
 use crate::{
     fairness::{FairnessRecorder, GroupInnerQueue, MultiGroupFairQueue},
     thread_group::GroupProperties,
     time::{Duration, Instant},
+    yatp_pool::context::YatpDispatchPrepareContext,
 };
 
 pub(crate) const TICK_INTERVAL: Duration = Duration::from_secs(1);
@@ -382,6 +385,7 @@ impl<T: PoolTicker> Runner for YatpPoolRunner<T> {
     }
 
     fn handle(&mut self, local: &mut Local<Self::TaskCell>, mut task_cell: Self::TaskCell) -> bool {
+        let _ctx_guard = YatpDispatchContext::install(&mut task_cell);
         let extras = task_cell.mut_extras();
         if let Some(schedule_time) = extras.schedule_time() {
             self.schedule_wait_duration
@@ -611,6 +615,8 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
 struct KeyspaceFairTaskCell {
     task_cell: TaskCell,
     fair_queue_popped_task_count_at_push: u64,
+    // current_pop_waits only presents when task cell is pop
+    current_pop_waits: Option<u64>,
 }
 
 impl KeyspaceFairTaskCell {
@@ -618,11 +624,17 @@ impl KeyspaceFairTaskCell {
         Self {
             task_cell,
             fair_queue_popped_task_count_at_push,
+            current_pop_waits: None,
         }
     }
 
     fn into_task_cell(self) -> TaskCell {
         self.task_cell
+    }
+
+    #[inline]
+    fn set_current_pop_waits(&mut self, current_pop_waits: u64) {
+        self.current_pop_waits = Some(current_pop_waits);
     }
 }
 
@@ -712,14 +724,15 @@ impl GroupInnerQueue<KeyspaceFairTaskCell> for MultiLevelInnerQueue {
             if let Some(task_cell) = self.levels[level % multilevel::LEVEL_NUM].pop() {
                 self.len.fetch_sub(1, Ordering::AcqRel);
                 let mut task_cell = task_cell;
+                let popped_before_current = self
+                    .fair_queue_popped_task_count
+                    .fetch_add(1, Ordering::Relaxed);
+                task_cell.set_current_pop_waits(
+                    popped_before_current
+                        .saturating_sub(task_cell.fair_queue_popped_task_count_at_push),
+                );
                 if let Some(metrics) = self.metrics.as_ref() {
-                    let popped_before_current = self
-                        .fair_queue_popped_task_count
-                        .fetch_add(1, Ordering::Relaxed);
-                    metrics.observe_fair_queue_popped_task_slice(
-                        &mut task_cell,
-                        popped_before_current,
-                    );
+                    metrics.observe_fair_queue_popped_task_slice(&mut task_cell);
                 }
                 return Some(task_cell);
             }
@@ -965,15 +978,11 @@ impl KeyspaceInnerMetricsHandle {
     }
 
     #[inline]
-    fn observe_fair_queue_popped_task_slice(
-        &self,
-        task_cell: &mut KeyspaceFairTaskCell,
-        popped_before_current: u64,
-    ) {
-        self.observe_fair_queue_task_slice_waits(
-            popped_before_current.saturating_sub(task_cell.fair_queue_popped_task_count_at_push),
-        );
+    fn observe_fair_queue_popped_task_slice(&self, task_cell: &mut KeyspaceFairTaskCell) {
         self.observe_fair_queue_task_slice_wait_duration(task_cell);
+        task_cell
+            .current_pop_waits
+            .inspect(|&waits| self.observe_fair_queue_task_slice_waits(waits));
     }
 
     #[inline]
@@ -1198,6 +1207,9 @@ impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
         }
         match self.inner.pop() {
             Some(task) => {
+                YatpDispatchContext::prepare(YatpDispatchPrepareContext {
+                    fair_queue_waited_task_slices: task.current_pop_waits,
+                });
                 let mut task_cell = task.into_task_cell();
                 self.admit_popped_task(&mut task_cell);
                 let schedule_time = task_cell
@@ -1332,6 +1344,17 @@ mod tests {
                 let task_id = task.task_cell.mut_extras().task_id();
                 let keyspace_id = task_keyspace_id(&mut task.task_cell);
                 (task_id, keyspace_id)
+            }
+            PopResult::Pending { .. } => panic!("keyspace fair queue should not delay tasks"),
+            PopResult::Empty => panic!("keyspace fair queue should have a ready task"),
+        }
+    }
+
+    fn pop_fair_queue_waited_task_slices(queue: &YatpKeyspaceFairQueue) -> Option<u64> {
+        match queue.pop() {
+            PopResult::Ready(mut task) => {
+                let _ctx_guard = YatpDispatchContext::install(&mut task.task_cell);
+                YatpDispatchContext::with_tls(|ctx| ctx.unwrap().fair_queue_waited_task_slices())
             }
             PopResult::Pending { .. } => panic!("keyspace fair queue should not delay tasks"),
             PopResult::Empty => panic!("keyspace fair queue should have a ready task"),
@@ -1699,6 +1722,21 @@ mod tests {
 
         assert_eq!(pop_task_id(&queue), 2);
         assert_eq!(pop_task_id(&queue), 1);
+        assert!(queue.pop().is_empty());
+    }
+
+    #[test]
+    fn test_keyspace_fair_queue_propagates_waited_slices_without_metrics() {
+        const KEYSPACE_ID: u32 = 1;
+        let queue = YatpKeyspaceFairQueue::new(None, None);
+
+        queue.push(new_test_task(1, Some(KEYSPACE_ID)));
+        queue.push(new_test_task(2, Some(KEYSPACE_ID)));
+        queue.push(new_test_task(3, Some(KEYSPACE_ID)));
+
+        assert_eq!(pop_fair_queue_waited_task_slices(&queue), Some(0));
+        assert_eq!(pop_fair_queue_waited_task_slices(&queue), Some(1));
+        assert_eq!(pop_fair_queue_waited_task_slices(&queue), Some(2));
         assert!(queue.pop().is_empty());
     }
 

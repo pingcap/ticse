@@ -98,7 +98,9 @@ use crate::{
         tracker::Tracker,
         *,
     },
-    read_pool::{ReadPoolHandle, ReadPoolTaskPollCpuRecorder},
+    read_pool::{
+        ReadPoolHandle, ReadPoolTaskPollCpuRecorder, sync_read_pool_metrics_to_current_tracker,
+    },
     server::Config,
     storage::{
         self, Engine, Snapshot,
@@ -1679,6 +1681,7 @@ impl<E: Engine> Endpoint<E> {
         )
         .in_resource_metering_tag(resource_tag)
         .map(|res| {
+            sync_read_pool_metrics_to_current_tracker(true);
             let _ = tx.send(res);
         });
         let res = self.read_pool_spawn_with_memory_quota_check(
