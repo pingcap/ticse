@@ -479,6 +479,10 @@ Keyspace fairness and admission:
   YATP queue is in use, the fair queue reports a histogram of each keyspace
   queue length observed when tasks enter the queue, plus a periodically
   refreshed gauge for the current number of keyspace groups.
+- The `yatp-sim` developer tool and its configuration and report contracts are
+  documented in [`tools/yatp-sim/README.md`](tools/yatp-sim/README.md). It runs
+  controlled workloads against the keyspace-fair or regular multilevel YATP
+  queue and uses `KeyspaceMetrics` for internal scheduler measurements.
 
 ### 8.3 Remote coprocessor execution
 
