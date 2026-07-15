@@ -889,12 +889,6 @@ impl MasterKeyConfig {
         .await;
         if let Err(err) = &result {
             observe_master_key_failure("generate", &self.key_id, &self.vendor, err);
-            log::warn!(
-                "[CMEK] master key generation failed: cmek_id={}, vendor={}, err={}",
-                self.key_id,
-                self.vendor,
-                err,
-            );
         }
         result
     }
