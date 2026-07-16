@@ -208,6 +208,17 @@ impl CloudProvider {
     }
 }
 
+fn use_gcs_impersonation(
+    endpoint: &str,
+    key_id: &str,
+    project_id: &str,
+    service_account_email: &str,
+) -> bool {
+    key_id.is_empty()
+        && CloudProvider::from_endpoint(endpoint) == CloudProvider::Gcs
+        && (!project_id.is_empty() || !service_account_email.is_empty())
+}
+
 #[derive(Clone)]
 pub struct S3Fs {
     core: Arc<S3FsCore>,
@@ -228,6 +239,8 @@ impl S3Fs {
             endpoint,
             key_id,
             secret_key,
+            String::new(),
+            String::new(),
             region,
             bucket,
             prefix,
@@ -243,6 +256,8 @@ impl S3Fs {
             conf.s3_endpoint,
             conf.s3_key_id,
             conf.s3_secret_key,
+            conf.gcs_project_id,
+            conf.gcs_service_account_email,
             conf.s3_region,
             conf.s3_bucket,
             conf.prefix,
@@ -331,6 +346,8 @@ impl S3FsCore {
         endpoint: String,
         key_id: String,
         secret_key: String,
+        gcs_project_id: String,
+        gcs_service_account_email: String,
         region: String,
         bucket: String,
         prefix: String,
@@ -347,6 +364,15 @@ impl S3FsCore {
             endpoint
         };
         let use_tls = endpoint.starts_with("https");
+        let use_gcs_impersonation = use_gcs_impersonation(
+            &endpoint,
+            &key_id,
+            &gcs_project_id,
+            &gcs_service_account_email,
+        );
+        let gcs_provider = use_gcs_impersonation.then(|| {
+            gcp::GcsS3CredentialsProvider::shared(gcs_project_id, gcs_service_account_email)
+        });
         let default_provider = aws::new_credentials_provider_rusoto_wrapper();
         let static_provider =
             rusoto_credential::StaticProvider::new(key_id.clone(), secret_key, None, None);
@@ -367,6 +393,8 @@ impl S3FsCore {
                 } else if endpoint.contains(volcengine::DOMAIN_STRING) {
                     let volc_provider = volcengine::new_credential_provider().unwrap();
                     rusoto_core::Client::new_with(volc_provider, http_client)
+                } else if let Some(provider) = gcs_provider.clone() {
+                    rusoto_core::Client::new_with(provider, http_client)
                 } else {
                     rusoto_core::Client::new_with(default_provider, http_client)
                 }
@@ -385,6 +413,8 @@ impl S3FsCore {
                 } else if endpoint.contains(volcengine::DOMAIN_STRING) {
                     let volc_provider = volcengine::new_credential_provider().unwrap();
                     rusoto_core::Client::new_with(volc_provider, http_client)
+                } else if let Some(provider) = gcs_provider.clone() {
+                    rusoto_core::Client::new_with(provider, http_client)
                 } else {
                     rusoto_core::Client::new_with(default_provider, http_client)
                 }
@@ -395,6 +425,15 @@ impl S3FsCore {
         let mut core =
             Self::new_with_s3_client(s3c, endpoint, region, bucket, prefix, options, read_only);
         core.read_speed_limiter = super::build_read_speed_limiter(max_read_throughput);
+        if let Some(provider) = gcs_provider {
+            core.runtime.as_ref().unwrap().spawn(async move {
+                if let Err(err) =
+                    rusoto_credential::ProvideAwsCredentials::credentials(&provider).await
+                {
+                    warn!("failed to initialize GCS S3 credentials: {}", err);
+                }
+            });
+        }
         core
     }
 
@@ -3419,6 +3458,40 @@ mod tests {
             CloudProvider::from_endpoint("http://127.0.0.1:9000"),
             CloudProvider::Unknown
         );
+    }
+
+    #[test]
+    fn test_use_gcs_impersonation_only_for_explicit_gcs_config() {
+        assert!(use_gcs_impersonation(
+            "https://storage.googleapis.com",
+            "",
+            "project",
+            "cloud-engine@example.iam.gserviceaccount.com",
+        ));
+        assert!(!use_gcs_impersonation(
+            "https://storage.googleapis.com",
+            "static-key",
+            "project",
+            "cloud-engine@example.iam.gserviceaccount.com",
+        ));
+        assert!(!use_gcs_impersonation(
+            "https://storage.googleapis.com",
+            "",
+            "",
+            "",
+        ));
+        assert!(!use_gcs_impersonation(
+            "https://s3.us-west-2.amazonaws.com",
+            "",
+            "project",
+            "cloud-engine@example.iam.gserviceaccount.com",
+        ));
+        assert!(!use_gcs_impersonation(
+            "https://bucket.oss-cn-hangzhou.aliyuncs.com",
+            "",
+            "project",
+            "cloud-engine@example.iam.gserviceaccount.com",
+        ));
     }
 
     #[test]
