@@ -539,14 +539,15 @@ fn decode_remote_compaction_error(
     } else if status == StatusCode::SERVICE_UNAVAILABLE {
         RemoteCompactorIsBusy(err_msg)
     } else if status == SCHEMA_OUT_OF_DATE_ERROR_CODE {
-        let info = serde_json::from_str::<SchemaOutOfDateInfo>(&err_msg).unwrap_or({
-            SchemaOutOfDateInfo {
+        let info = match serde_json::from_str::<SchemaOutOfDateInfo>(&err_msg) {
+            Ok(info) => info,
+            Err(_) => SchemaOutOfDateInfo {
                 schema_ver: 0,
                 table_id: 0,
                 column_id: 0,
                 detail: err_msg,
-            }
-        });
+            },
+        };
         TableError(table::Error::SchemaOutOfDate(info))
     } else {
         RemoteCompaction(err_msg)
