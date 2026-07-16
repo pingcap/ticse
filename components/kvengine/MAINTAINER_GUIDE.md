@@ -1477,6 +1477,11 @@ Why:
 - Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
 - S3-backed DFS supports storage class operations.
+- S3-backed DFS also supports the GCS XML API through the
+  `storage.googleapis.com` endpoint and GCS HMAC credentials. It uses path-style
+  requests and defaults an empty signing region to `auto`.
+- GCS logical deletion uses custom object metadata instead of object tags.
+  Unconditional permanent deletion remains disabled for GCS.
 - `MultiPartUploader` owns DFS multipart upload state, bounds concurrent part
   uploads, and aborts unfinished uploads on drop. Multipart DFS primitives are
   async; the uploader keeps a synchronous buffering API for callers that only
