@@ -969,6 +969,13 @@ impl MasterKeyConfig {
                     ))
                 }
                 Some(KmsVendor::Test) => {
+                    if self.key_id == "unavailable-startup-shard-master-key" {
+                        fail::fail_point!("cmek_test_master_key_decrypt_unavailable", |_| {
+                            Err(EncryptionKeyError::MasterKeyUnavailable(
+                                "test KMS master key decrypt unavailable".to_owned(),
+                            ))
+                        });
+                    }
                     let mut master_key = self.key_id.as_bytes().to_vec();
                     master_key.resize(32, 11);
                     Ok(MasterKey::new_with_kms_vendor(&master_key, KmsVendor::Test))
