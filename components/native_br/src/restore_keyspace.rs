@@ -4382,7 +4382,9 @@ mod tests {
 
         BackupCluster {
             tag: "test".to_owned(),
-            path: TempDir::new("verify-shards-test")
+            path: TempDirBuilder::new()
+                .prefix("verify-shards-test")
+                .tempdir()
                 .unwrap()
                 .path()
                 .to_path_buf(),
@@ -4462,7 +4464,9 @@ mod tests {
         let pd_client: Arc<dyn PdClient> = Arc::new(MockPdClient);
         let cluster = BackupCluster {
             tag: "test".to_owned(),
-            path: TempDir::new("restore-keyspace-test")
+            path: TempDirBuilder::new()
+                .prefix("restore-keyspace-test")
+                .tempdir()
                 .unwrap()
                 .path()
                 .to_path_buf(),
