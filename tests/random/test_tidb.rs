@@ -667,6 +667,11 @@ pub(crate) async fn collect_tables(
     keyspace_manager: &KeyspaceManager,
     switches: &Switches,
 ) -> Vec<Arc<TableMeta>> {
+    if !switches.ia_table_enabled() {
+        // TiDB `release-nextgen-202603` does not have column `TIDB_STORAGE_CLASS` in
+        // `INFORMATION_SCHEMA.TABLES`.
+        return vec![];
+    }
     let first_keyspace_id = keyspace_manager
         .get_first_keyspace()
         .expect("no workload keyspace");
