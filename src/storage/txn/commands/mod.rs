@@ -130,6 +130,10 @@ fn txn_mutation_from_request(
             key_rewriter.encode_txn_key(ctx, mutation.get_key()),
             assertion,
         ),
+        Op::SharedLock => TxnMutation::SharedLock(
+            key_rewriter.encode_txn_key(ctx, mutation.get_key()),
+            assertion,
+        ),
         Op::Insert => TxnMutation::Insert(
             (
                 key_rewriter.encode_txn_key(ctx, mutation.get_key()),

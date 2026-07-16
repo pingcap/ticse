@@ -36,8 +36,6 @@ use tikv_util::{
 use tipb::ColumnInfo;
 use tokio::runtime::Runtime;
 
-pub(crate) const DEFAULT_INNER_KEY_OFFSET: usize = 4;
-
 pub(crate) fn unused_local_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()

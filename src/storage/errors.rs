@@ -334,16 +334,24 @@ pub fn extract_committed(err: &Error) -> Option<TimeStamp> {
 
 #[cfg(feature = "api-v3-only")]
 fn strip_v3_txn_prefix_with_expected_prefix(key: &mut Vec<u8>, expected_prefix: Option<&[u8]>) {
-    let should_strip = if let Some(prefix) = expected_prefix {
-        key.starts_with(prefix)
-    } else {
-        ActiveLayout::parse_keyspace_identity(key)
-            .map(|identity| {
-                identity.namespace_id().get() != 0 && !identity.keyspace_id().is_default()
-            })
-            .unwrap_or(false)
-    };
-    if should_strip {
+    const LEGACY_DEFAULT_TXN_PREFIX: [u8; api_version::api_v2::KEYSPACE_PREFIX_LEN] =
+        [api_version::api_v2::TXN_KEY_PREFIX, 0, 0, 0];
+
+    if let Some(prefix) = expected_prefix {
+        if key.starts_with(prefix) {
+            key.drain(..ActiveLayout::PREFIX_LEN);
+        }
+        // CloudStore may consume the APIV3 physical prefix before returning a
+        // scan key while retaining its internal legacy default TxnKV prefix.
+        // The request-scoped prefix proves this is an APIV3 response path, so
+        // remove that storage prefix whether it was nested or returned alone.
+        if key.starts_with(&LEGACY_DEFAULT_TXN_PREFIX) {
+            key.drain(..api_version::api_v2::KEYSPACE_PREFIX_LEN);
+        }
+    } else if ActiveLayout::parse_keyspace_identity(key)
+        .map(|identity| identity.namespace_id().get() != 0 && !identity.keyspace_id().is_default())
+        .unwrap_or(false)
+    {
         key.drain(..ActiveLayout::PREFIX_LEN);
     }
 }
@@ -821,6 +829,45 @@ mod test {
                 api_version::KeyspaceId::new(7).unwrap(),
             ));
         let mut key = expected_prefix.clone();
+        key.extend_from_slice(b"pair-key");
+
+        let pairs =
+            map_kv_pairs_with_prefix(vec![Ok((key, b"value".to_vec()))], Some(&expected_prefix));
+
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].get_key(), b"pair-key");
+        assert_eq!(pairs[0].get_value(), b"value");
+    }
+
+    #[cfg(feature = "api-v3-only")]
+    #[test]
+    fn test_map_kv_pairs_with_prefix_strips_nested_default_txn_prefix() {
+        let expected_prefix =
+            ActiveLayout::txn_keyspace_prefix(api_version::KeyspaceIdentity::new(
+                api_version::NamespaceId::new(1),
+                api_version::KeyspaceId::new(7).unwrap(),
+            ));
+        let mut key = expected_prefix.clone();
+        key.extend_from_slice(&[api_version::api_v2::TXN_KEY_PREFIX, 0, 0, 0]);
+        key.extend_from_slice(b"pair-key");
+
+        let pairs =
+            map_kv_pairs_with_prefix(vec![Ok((key, b"value".to_vec()))], Some(&expected_prefix));
+
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].get_key(), b"pair-key");
+        assert_eq!(pairs[0].get_value(), b"value");
+    }
+
+    #[cfg(feature = "api-v3-only")]
+    #[test]
+    fn test_map_kv_pairs_with_prefix_strips_returned_default_txn_prefix() {
+        let expected_prefix =
+            ActiveLayout::txn_keyspace_prefix(api_version::KeyspaceIdentity::new(
+                api_version::NamespaceId::new(1),
+                api_version::KeyspaceId::new(7).unwrap(),
+            ));
+        let mut key = vec![api_version::api_v2::TXN_KEY_PREFIX, 0, 0, 0];
         key.extend_from_slice(b"pair-key");
 
         let pairs =
