@@ -45,6 +45,7 @@ use crate::{
 pub(crate) const TICK_INTERVAL: Duration = Duration::from_secs(1);
 const TASK_METADATA_KEYSPACE_ID_LEN: usize = size_of::<u32>();
 const TASK_METADATA_FLAG_FAIR_CPU_GATED: u8 = 0b0000_0001;
+const TASK_METADATA_FLAG_FAIR_CPU_HAS_DEADLINE: u8 = 0b0000_0010;
 const TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN: usize =
     size_of::<u32>() + size_of::<u8>() + size_of::<u8>() + size_of::<u64>();
 const DEFAULT_TASK_KEYSPACE_ID: u32 = 0;
@@ -52,7 +53,7 @@ const DEFAULT_TASK_KEYSPACE_ID: u32 = 0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FairCpuAdmissionMetadata {
     pub task_type: u8,
-    pub deadline: StdInstant,
+    pub deadline: Option<StdInstant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,9 +81,14 @@ pub fn set_task_meta(extras: &mut Extras, meta: &TaskMetadata) {
         Some(fair_cpu_admission) => {
             let mut metadata = Vec::with_capacity(TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN);
             metadata.extend_from_slice(&meta.keyspace_id.to_be_bytes());
-            metadata.push(TASK_METADATA_FLAG_FAIR_CPU_GATED);
+            let mut flags = TASK_METADATA_FLAG_FAIR_CPU_GATED;
+            let deadline_ns = fair_cpu_admission.deadline.map_or(0, |deadline| {
+                flags |= TASK_METADATA_FLAG_FAIR_CPU_HAS_DEADLINE;
+                encode_deadline(deadline)
+            });
+            metadata.push(flags);
             metadata.push(fair_cpu_admission.task_type);
-            metadata.extend_from_slice(&encode_deadline(fair_cpu_admission.deadline).to_be_bytes());
+            metadata.extend_from_slice(&deadline_ns.to_be_bytes());
             extras.set_metadata(metadata);
         }
         None => extras.set_metadata(meta.keyspace_id.to_be_bytes().to_vec()),
@@ -103,20 +109,23 @@ fn task_metadata_from_metadata(metadata: &[u8]) -> TaskMetadata {
         0
     };
     let is_fair_cpu_gated = flags & TASK_METADATA_FLAG_FAIR_CPU_GATED != 0;
+    let has_deadline = flags & TASK_METADATA_FLAG_FAIR_CPU_HAS_DEADLINE != 0;
     let fair_cpu_admission =
         if metadata.len() == TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN && is_fair_cpu_gated {
             Some(FairCpuAdmissionMetadata {
                 task_type: metadata[5],
-                deadline: decode_deadline(u64::from_be_bytes([
-                    metadata[6],
-                    metadata[7],
-                    metadata[8],
-                    metadata[9],
-                    metadata[10],
-                    metadata[11],
-                    metadata[12],
-                    metadata[13],
-                ])),
+                deadline: has_deadline.then(|| {
+                    decode_deadline(u64::from_be_bytes([
+                        metadata[6],
+                        metadata[7],
+                        metadata[8],
+                        metadata[9],
+                        metadata[10],
+                        metadata[11],
+                        metadata[12],
+                        metadata[13],
+                    ]))
+                }),
             })
         } else {
             None
@@ -216,6 +225,16 @@ pub fn fair_cpu_checkpoint() -> FairCpuBudgetAction {
     })
 }
 
+/// Yields the current YATP task when its fair CPU dispatch budget is
+/// exhausted.
+///
+/// This function is a no-op when called outside a fair-gated YATP dispatch.
+pub async fn yield_if_fair_cpu_exhausted() {
+    if matches!(fair_cpu_checkpoint(), FairCpuBudgetAction::YieldToScheduler) {
+        yatp::task::future::yield_to_scheduler().await;
+    }
+}
+
 struct FairCpuGuard;
 
 impl FairCpuGuard {
@@ -247,7 +266,7 @@ fn clear_stale_fair_cpu_permit() {
     drop(take_fair_cpu_permit());
 }
 
-fn fair_cpu_metadata(task_cell: &mut TaskCell) -> Option<(u8, StdInstant)> {
+fn fair_cpu_metadata(task_cell: &mut TaskCell) -> Option<(u8, Option<StdInstant>)> {
     let metadata = task_metadata(task_cell);
     metadata
         .fair_cpu_admission
@@ -294,7 +313,12 @@ pub enum FairQueueAdmissionResult {
 pub trait FairQueueAdmissionController: Send + Sync + 'static {
     fn precheck(&self) -> FairQueueAdmissionResult;
 
-    fn admit(&self, keyspace_id: u32, task_type: u8, deadline: StdInstant) -> FairAdmitOutcome;
+    fn admit(
+        &self,
+        keyspace_id: u32,
+        task_type: u8,
+        deadline: Option<StdInstant>,
+    ) -> FairAdmitOutcome;
 }
 
 #[derive(Clone)]
@@ -1311,7 +1335,7 @@ mod tests {
                 keyspace_id,
                 fair_cpu_admission: Some(FairCpuAdmissionMetadata {
                     task_type,
-                    deadline: StdInstant::now() + Duration::from_secs(5),
+                    deadline: Some(StdInstant::now() + Duration::from_secs(5)),
                 }),
             },
         );
@@ -1464,7 +1488,7 @@ mod tests {
             &self,
             keyspace_id: u32,
             task_type: u8,
-            _deadline: StdInstant,
+            _deadline: Option<StdInstant>,
         ) -> FairAdmitOutcome {
             self.admits.lock().unwrap().push((keyspace_id, task_type));
             FairAdmitOutcome::Bypassed
@@ -1637,7 +1661,7 @@ mod tests {
                 keyspace_id: 44,
                 fair_cpu_admission: Some(FairCpuAdmissionMetadata {
                     task_type: 7,
-                    deadline,
+                    deadline: Some(deadline),
                 }),
             },
         );
@@ -1649,7 +1673,28 @@ mod tests {
             metadata.fair_cpu_admission,
             Some(FairCpuAdmissionMetadata {
                 task_type: 7,
-                deadline,
+                deadline: Some(deadline),
+            })
+        );
+
+        set_task_meta(
+            &mut extras,
+            &TaskMetadata {
+                keyspace_id: 45,
+                fair_cpu_admission: Some(FairCpuAdmissionMetadata {
+                    task_type: 8,
+                    deadline: None,
+                }),
+            },
+        );
+
+        let metadata = task_metadata_from_metadata(extras.metadata());
+        assert_eq!(metadata.keyspace_id, 45);
+        assert_eq!(
+            metadata.fair_cpu_admission,
+            Some(FairCpuAdmissionMetadata {
+                task_type: 8,
+                deadline: None,
             })
         );
     }

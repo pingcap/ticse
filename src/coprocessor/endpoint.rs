@@ -98,7 +98,7 @@ use crate::{
         tracker::Tracker,
         *,
     },
-    read_pool::{ReadPoolHandle, ReadPoolTaskPollCpuRecorder},
+    read_pool::{FairCpuTaskType, ReadPoolHandle, ReadPoolTaskPollCpuRecorder},
     server::Config,
     storage::{
         self, Engine, Snapshot,
@@ -113,8 +113,8 @@ use crate::{
 const ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS: u64 = 5;
 // Last warning log timestamp used to rate-limit warning log emission.
 static LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS: AtomicU64 = AtomicU64::new(0);
-const FAIR_GLOBAL_CPU_TASK_TYPE_DAG_SELECT: u8 = 1;
-const FAIR_GLOBAL_CPU_TASK_TYPE_DAG_INDEX: u8 = 2;
+const FAIR_GLOBAL_CPU_TASK_TYPE_DAG_SELECT: u8 = FairCpuTaskType::DagSelect as u8;
+const FAIR_GLOBAL_CPU_TASK_TYPE_DAG_INDEX: u8 = FairCpuTaskType::DagIndex as u8;
 
 #[derive(Clone)]
 pub struct CpuThrottleMetricsContext {

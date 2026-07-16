@@ -292,6 +292,58 @@ pub trait ReadPoolTaskPollCpuRecorder: fmt::Debug + Send + Sync {
     fn finish(&self) {}
 }
 
+/// Read request types that can participate in fair global CPU admission.
+///
+/// The numeric values are stored in YATP task metadata and must remain stable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FairCpuTaskType {
+    DagSelect = 1,
+    DagIndex = 2,
+    KvBatchGet = 3,
+}
+
+/// Optional scheduling behavior attached to one read-pool task.
+#[derive(Clone, Debug, Default)]
+pub struct ReadPoolTaskOptions {
+    poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
+    fair_cpu_admission: Option<yatp_pool::FairCpuAdmissionMetadata>,
+}
+
+impl ReadPoolTaskOptions {
+    /// Creates options that admit the task through the fair global CPU gate.
+    pub fn with_fair_cpu_admission(
+        task_type: FairCpuTaskType,
+        request_deadline: Option<StdInstant>,
+    ) -> Self {
+        Self {
+            fair_cpu_admission: Some(yatp_pool::FairCpuAdmissionMetadata {
+                task_type: task_type as u8,
+                deadline: request_deadline,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn from_poll_cpu_recorder(
+        poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
+    ) -> Self {
+        let fair_cpu_admission = poll_cpu_recorder
+            .as_ref()
+            .filter(|recorder| recorder.uses_fair_global_cpu_gate())
+            .and_then(|recorder| {
+                Some(yatp_pool::FairCpuAdmissionMetadata {
+                    task_type: recorder.fair_global_cpu_task_type()?,
+                    deadline: Some(recorder.request_deadline()?),
+                })
+            });
+        Self {
+            poll_cpu_recorder,
+            fair_cpu_admission,
+        }
+    }
+}
+
 struct FairGlobalCpuPermit {
     manager: Arc<CpuThrottleManager>,
     read_limiter: ReadLimiter,
@@ -349,8 +401,13 @@ impl FairQueueAdmissionController for FairGlobalCpuAdmissionController {
         }
     }
 
-    fn admit(&self, _keyspace_id: u32, _task_type: u8, deadline: StdInstant) -> FairAdmitOutcome {
-        if StdInstant::now() >= deadline {
+    fn admit(
+        &self,
+        _keyspace_id: u32,
+        _task_type: u8,
+        deadline: Option<StdInstant>,
+    ) -> FairAdmitOutcome {
+        if deadline.is_some_and(|deadline| StdInstant::now() >= deadline) {
             return FairAdmitOutcome::Bypassed;
         }
         FairAdmitOutcome::Admitted(Box::new(FairGlobalCpuPermit {
@@ -394,20 +451,6 @@ impl<F> ObserveReadPoolTaskFuture<F> {
         self.fairness_recorder = fairness_recorder;
         self.fairness_use_wall_time = use_wall_time;
         self.fairness_slice_precharge_us = slice_precharge_us;
-    }
-
-    fn fair_global_cpu_admission_metadata(
-        &mut self,
-        controller: Option<Arc<FairGlobalCpuAdmissionController>>,
-    ) -> Option<(u8, StdInstant)> {
-        let recorder = self
-            .poll_cpu_recorder
-            .as_ref()
-            .filter(|recorder| recorder.uses_fair_global_cpu_gate())?;
-        let request_deadline = recorder.request_deadline()?;
-        let task_type = recorder.fair_global_cpu_task_type()?;
-        controller?;
-        Some((task_type, request_deadline))
     }
 
     fn set_poll_cpu_recorder(
@@ -587,7 +630,13 @@ impl ReadPoolHandle {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.spawn_inner(f, priority, keyspace_id, task_id, None)
+        self.spawn_with_options(
+            f,
+            priority,
+            keyspace_id,
+            task_id,
+            ReadPoolTaskOptions::default(),
+        )
     }
 
     pub fn spawn_with_poll_cpu_recorder<F>(
@@ -601,20 +650,31 @@ impl ReadPoolHandle {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.spawn_inner(f, priority, keyspace_id, task_id, poll_cpu_recorder)
+        self.spawn_with_options(
+            f,
+            priority,
+            keyspace_id,
+            task_id,
+            ReadPoolTaskOptions::from_poll_cpu_recorder(poll_cpu_recorder),
+        )
     }
 
-    fn spawn_inner<F>(
+    /// Spawns a read-pool task with explicit scheduling options.
+    pub fn spawn_with_options<F>(
         &self,
         f: F,
         priority: CommandPri,
         keyspace_id: u32,
         task_id: u64,
-        poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
+        options: ReadPoolTaskOptions,
     ) -> Result<(), ReadPoolError>
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        let ReadPoolTaskOptions {
+            poll_cpu_recorder,
+            fair_cpu_admission,
+        } = options;
         let mut f = ObserveReadPoolTaskFuture::new(f, keyspace_id);
         if poll_cpu_recorder.is_some() {
             f.set_poll_cpu_recorder(poll_cpu_recorder)
@@ -706,15 +766,8 @@ impl ReadPoolHandle {
                         fairness_use_wall_time.load(Ordering::Relaxed),
                         fairness_slice_precharge_us.load(Ordering::Relaxed),
                     );
-                    if let Some((task_type, request_deadline)) = f
-                        .fair_global_cpu_admission_metadata(
-                            fair_global_cpu_admission_controller.clone(),
-                        )
-                    {
-                        task_meta.fair_cpu_admission = Some(yatp_pool::FairCpuAdmissionMetadata {
-                            task_type,
-                            deadline: request_deadline,
-                        });
+                    if fair_global_cpu_admission_controller.is_some() {
+                        task_meta.fair_cpu_admission = fair_cpu_admission;
                     }
                 }
                 yatp_pool::set_task_meta(&mut extras, &task_meta);
@@ -774,7 +827,13 @@ impl ReadPoolHandle {
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        self.spawn_handle_with_poll_cpu_recorder(f, priority, keyspace_id, task_id, None)
+        self.spawn_handle_with_options(
+            f,
+            priority,
+            keyspace_id,
+            task_id,
+            ReadPoolTaskOptions::default(),
+        )
     }
 
     pub fn spawn_handle_with_poll_cpu_recorder<F, T>(
@@ -789,8 +848,31 @@ impl ReadPoolHandle {
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
+        self.spawn_handle_with_options(
+            f,
+            priority,
+            keyspace_id,
+            task_id,
+            ReadPoolTaskOptions::from_poll_cpu_recorder(poll_cpu_recorder),
+        )
+    }
+
+    /// Spawns a read-pool task with explicit scheduling options and returns a
+    /// future for its result.
+    pub fn spawn_handle_with_options<F, T>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        keyspace_id: u32,
+        task_id: u64,
+        options: ReadPoolTaskOptions,
+    ) -> impl Future<Output = Result<T, ReadPoolError>>
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
         let (tx, rx) = oneshot::channel::<T>();
-        let res = self.spawn_with_poll_cpu_recorder(
+        let res = self.spawn_with_options(
             async move {
                 let res = f.await;
                 let _ = tx.send(res);
@@ -798,7 +880,7 @@ impl ReadPoolHandle {
             priority,
             keyspace_id,
             task_id,
-            poll_cpu_recorder,
+            options,
         );
         async move {
             res?;
@@ -2117,22 +2199,15 @@ mod tests {
         assert_eq!(manager.global_available(), 0);
 
         let (started_tx, started_rx) = mpsc::channel();
-        let recorder = Arc::new(TestPollCpuRecorder {
-            observed_nanos: AtomicU64::new(0),
-            finishes: AtomicUsize::new(0),
-            request_deadline: Some(StdInstant::now() + Duration::from_secs(5)),
-            uses_fair_global_cpu_gate: true,
-            fair_global_cpu_task_type: Some(1),
-        });
         handle
-            .spawn_with_poll_cpu_recorder(
+            .spawn_with_options(
                 async move {
                     started_tx.send(()).unwrap();
                 },
                 CommandPri::Normal,
                 KEYSPACE_ID,
                 1,
-                Some(recorder),
+                ReadPoolTaskOptions::with_fair_cpu_admission(FairCpuTaskType::KvBatchGet, None),
             )
             .unwrap();
 
@@ -2275,7 +2350,7 @@ mod tests {
         let mut permit = match controller.admit(
             KEYSPACE_ID,
             TASK_TYPE,
-            StdInstant::now() + Duration::from_secs(5),
+            Some(StdInstant::now() + Duration::from_secs(5)),
         ) {
             FairAdmitOutcome::Admitted(permit) => permit,
             FairAdmitOutcome::Bypassed => panic!("fair global cpu admission should admit"),
@@ -2307,7 +2382,7 @@ mod tests {
         let mut permit = match controller.admit(
             KEYSPACE_ID,
             TASK_TYPE,
-            StdInstant::now() + Duration::from_secs(5),
+            Some(StdInstant::now() + Duration::from_secs(5)),
         ) {
             FairAdmitOutcome::Admitted(permit) => permit,
             FairAdmitOutcome::Bypassed => panic!("fair global cpu admission should admit"),
@@ -2324,49 +2399,38 @@ mod tests {
     }
 
     #[test]
-    fn test_read_pool_task_builds_fair_global_cpu_admission_metadata() {
+    fn test_read_pool_task_options_build_fair_cpu_admission_metadata() {
         const KEYSPACE_ID: u32 = 12;
-        const TASK_TYPE: u8 = 1;
         let (read_limiter, manager) = fair_global_cpu_read_limiter(1_000_000);
-        let fairness_recorder = Arc::new(TestFairnessRecorder::default());
         let controller = Arc::new(FairGlobalCpuAdmissionController::new(
             manager.clone(),
-            read_limiter.clone(),
+            read_limiter,
         ));
-        let (_finish_tx, finish_rx) = futures::channel::oneshot::channel::<()>();
-        let mut f = ObserveReadPoolTaskFuture::new(
-            async move {
-                let _ = finish_rx.await;
-            },
-            KEYSPACE_ID,
-        );
-        f.set_fairness_recorder(
-            Some(fairness_recorder.clone() as Arc<dyn FairnessRecorder<u32>>),
-            true,
-            123,
-        );
-        let poll_cpu_recorder = Arc::new(TestPollCpuRecorder {
-            observed_nanos: AtomicU64::new(0),
-            finishes: AtomicUsize::new(0),
-            request_deadline: Some(StdInstant::now() + Duration::from_secs(5)),
-            uses_fair_global_cpu_gate: true,
-            fair_global_cpu_task_type: Some(TASK_TYPE),
-        });
-        f.set_poll_cpu_recorder(Some(
-            poll_cpu_recorder.clone() as Arc<dyn ReadPoolTaskPollCpuRecorder>
-        ));
-        let (task_type, request_deadline) = f
-            .fair_global_cpu_admission_metadata(Some(controller.clone()))
-            .unwrap();
-        assert_eq!(task_type, TASK_TYPE);
-        let mut permit = match controller.admit(KEYSPACE_ID, TASK_TYPE, request_deadline) {
-            FairAdmitOutcome::Admitted(permit) => permit,
-            FairAdmitOutcome::Bypassed => panic!("fair global cpu admission should admit"),
-        };
+        let options =
+            ReadPoolTaskOptions::with_fair_cpu_admission(FairCpuTaskType::KvBatchGet, None);
+        let admission = options.fair_cpu_admission.unwrap();
+        assert_eq!(admission.task_type, FairCpuTaskType::KvBatchGet as u8);
+        assert_eq!(admission.deadline, None);
+
+        let mut permit =
+            match controller.admit(KEYSPACE_ID, admission.task_type, admission.deadline) {
+                FairAdmitOutcome::Admitted(permit) => permit,
+                FairAdmitOutcome::Bypassed => panic!("fair global cpu admission should admit"),
+            };
         assert_eq!(manager.global_available(), 1_000_000);
         assert_eq!(permit.consume(100), FairCpuBudgetAction::Continue);
         assert_eq!(manager.global_available(), 999_900);
-        drop(f);
+    }
+
+    #[test]
+    fn test_fair_global_cpu_admission_bypasses_expired_deadline() {
+        let (read_limiter, manager) = fair_global_cpu_read_limiter(1_000);
+        let controller = FairGlobalCpuAdmissionController::new(manager, read_limiter);
+
+        assert!(matches!(
+            controller.admit(1, FairCpuTaskType::DagSelect as u8, Some(StdInstant::now())),
+            FairAdmitOutcome::Bypassed
+        ));
     }
 
     #[test]

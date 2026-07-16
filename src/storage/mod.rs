@@ -126,7 +126,7 @@ use self::{
     test_util::latest_feature_gate,
 };
 use crate::{
-    read_pool::{ReadPool, ReadPoolHandle},
+    read_pool::{FairCpuTaskType, ReadPool, ReadPoolHandle, ReadPoolTaskOptions},
     storage::{
         config::Config,
         kv::{Modify, WriteData, with_tls_engine},
@@ -142,6 +142,28 @@ use crate::{
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub type Callback<T> = Box<dyn FnOnce(Result<T>) + Send>;
+
+async fn batch_get_with_fair_cpu_checkpoints<S: Store + Sync>(
+    snap_store: &S,
+    keys: &[Key],
+    statistics: &mut Vec<Statistics>,
+) -> txn::Result<Vec<txn::Result<Option<Value>>>> {
+    let mut results = Vec::with_capacity(keys.len());
+    let is_sync = snap_store.is_sync();
+    for key in keys {
+        let mut key_statistics = Statistics::default();
+        let result = if is_sync {
+            snap_store.get(key, &mut key_statistics)
+        } else {
+            snap_store.get_async(key, &mut key_statistics).await
+        };
+        results.push(result);
+        statistics.push(key_statistics);
+
+        tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
+    }
+    Ok(results)
+}
 
 /// [`Storage`](Storage) implements transactional KV APIs and raw KV APIs on a
 /// given [`Engine`]. An [`Engine`] provides low level KV functionality.
@@ -964,7 +986,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .new_tag_with_key_ranges(&ctx, key_ranges);
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
-        let res = self.read_pool.spawn_handle(
+        let res = self.read_pool.spawn_handle_with_options(
             async move {
                 let stage_scheduled_ts = Instant::now();
                 let mut key_ranges = vec![];
@@ -1021,11 +1043,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             !ctx.get_not_fill_cache(),
                         );
                         let mut stats = Statistics::default();
-                        let res = if snap_store.is_sync() {
-                            snap_store.batch_get(&keys, &mut statistics)
-                        } else {
-                            snap_store.batch_get_async(&keys, &mut statistics).await
-                        };
+                        let res = batch_get_with_fair_cpu_checkpoints(
+                            &snap_store,
+                            &keys,
+                            &mut statistics,
+                        )
+                        .await;
                         let result = res.map_err(Error::from).map(|v| {
                             let kv_pairs: Vec<_> = v
                                 .into_iter()
@@ -1118,6 +1141,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             priority,
             keyspace_id,
             thread_rng().next_u64(),
+            ReadPoolTaskOptions::with_fair_cpu_admission(FairCpuTaskType::KvBatchGet, None),
         );
 
         async move {
@@ -2494,7 +2518,7 @@ mod tests {
             },
             mvcc::LockType,
             txn::{
-                Error as TxnError, ErrorInner as TxnErrorInner, commands,
+                Error as TxnError, ErrorInner as TxnErrorInner, FixtureStore, commands,
                 commands::{AcquirePessimisticLock, Prewrite},
                 tests::must_rollback,
                 txn_status_cache::TxnStatusCache,
@@ -3264,6 +3288,48 @@ mod tests {
                 true,
             ))
             .unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_batch_get_with_fair_cpu_checkpoints() {
+        let snap_store = FixtureStore::new(
+            vec![
+                (Key::from_raw(b"a"), Ok(b"aa".to_vec())),
+                (Key::from_raw(b"b"), Ok(b"bb".to_vec())),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let keys = vec![
+            Key::from_raw(b"b"),
+            Key::from_raw(b"missing"),
+            Key::from_raw(b"a"),
+            Key::from_raw(b"b"),
+        ];
+        let mut statistics = Vec::new();
+
+        let results = block_on(batch_get_with_fair_cpu_checkpoints(
+            &snap_store,
+            &keys,
+            &mut statistics,
+        ))
+        .unwrap();
+
+        assert_eq!(results.len(), keys.len());
+        assert_eq!(statistics.len(), keys.len());
+        assert_eq!(
+            results[0].as_ref().unwrap().as_deref(),
+            Some(b"bb".as_slice())
+        );
+        assert_eq!(results[1].as_ref().unwrap().as_deref(), None);
+        assert_eq!(
+            results[2].as_ref().unwrap().as_deref(),
+            Some(b"aa".as_slice())
+        );
+        assert_eq!(
+            results[3].as_ref().unwrap().as_deref(),
+            Some(b"bb".as_slice())
         );
     }
 
