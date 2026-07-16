@@ -490,8 +490,7 @@ fn should_skip_missing_nested_txn_lock_for_replay(
         return false;
     };
     let inner = &key[prefix.len()..];
-    if !ActiveLayout::get_keyspace_prefix(inner).is_some_and(|inner_prefix| inner_prefix != prefix)
-    {
+    if ActiveLayout::get_keyspace_prefix(inner).is_none_or(|inner_prefix| inner_prefix == prefix) {
         return false;
     }
     warn!(
