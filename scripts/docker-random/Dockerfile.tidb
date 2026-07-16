@@ -3,7 +3,7 @@ ARG PD_VERSION=v8.5.0
 ARG TIFLASH_VERSION=v8.5.0
 ARG TICDC_VERSION=v8.5
 ARG REP_COMPONENT_VERSION=v8.5.3
-ARG NEXTGEN_VERSION=master-nextgen
+ARG NEXTGEN_VERSION=release-nextgen-202603
 
 FROM hub.pingcap.net/keyspace/tidb:${TIDB_VERSION} as tidb
 FROM hub.pingcap.net/keyspace/pd:${PD_VERSION} as pd
