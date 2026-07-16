@@ -491,6 +491,20 @@ Burst allocations from the global bucket remain capped by the per-interval
 refill budget, so a larger burst capacity does not increase the long-term CPU
 rate.
 
+Upgrade compatibility notes:
+
+- `refill-interval` and `burst-window` are restart-only. A deployment that does
+  not explicitly configure `refill-interval` adopts the new `10ms` default at
+  its next restart, including when keyspace fairness is disabled. Legacy
+  deployments that need the previous retry cadence should explicitly set
+  `refill-interval = "100ms"`; `50ms` is an intermediate option.
+- Legacy admission and runtime allocation wait for the exhausted bucket's next
+  refill boundary. Token refunds do not proactively wake an already-armed
+  timer. With an explicit `100ms` refill interval, a waiter refunded just after
+  it starts sleeping can therefore wait until that boundary. The implementation
+  intentionally avoids a fixed 10ms poll, which would increase retries for all
+  throttled requests.
+
 # Metrics
 
 Key CPU throttle metrics:

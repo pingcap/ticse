@@ -864,6 +864,10 @@ impl CpuTokenBucket {
             .store(new_limit, Ordering::Release);
     }
 
+    fn interval_allocation_limit(&self) -> u64 {
+        self.interval_allocation_limit.load(Ordering::Acquire)
+    }
+
     /// Set refill rate dynamically
     ///
     /// # Arguments
@@ -1421,7 +1425,12 @@ impl CpuTokenHandle {
     /// token-bucket attempt.
     pub fn max_single_runtime_allocation_us(&self) -> u64 {
         let mut max_allocation_us = self.global_bucket.capacity();
-        if !self.is_burst.load(Ordering::Acquire) {
+        if self.is_burst.load(Ordering::Acquire) {
+            let interval_limit = self.global_bucket.interval_allocation_limit();
+            if interval_limit > 0 {
+                max_allocation_us = max_allocation_us.min(interval_limit);
+            }
+        } else {
             if let Some(ref bucket) = self.keyspace_bucket {
                 max_allocation_us = max_allocation_us.min(bucket.capacity());
             }
@@ -3212,6 +3221,11 @@ impl CpuThrottleManager {
         self.global_bucket.capacity()
     }
 
+    /// Get the global refill budget in microseconds per refill interval.
+    pub fn global_refill_rate(&self) -> u64 {
+        self.global_bucket.base_refill_rate()
+    }
+
     /// Get low-priority DAG bucket available tokens.
     pub fn low_priority_dag_available(&self) -> u64 {
         self.low_priority_dag_bucket.available()
@@ -3520,12 +3534,6 @@ mod tests {
         CpuThrottleManager::new(config, refill_rate_us, [(1, refill_rate_us)].into())
     }
 
-    fn assert_deadline_matches_interval(deadline: Instant, interval_ms: u64) {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(remaining <= Duration::from_millis(interval_ms));
-        assert!(remaining > Duration::ZERO);
-    }
-
     #[test]
     fn test_refill_deadline_matrix_fairness_enabled() {
         for refill_interval_ms in REFILL_INTERVAL_MATRIX_MS {
@@ -3538,7 +3546,7 @@ mod tests {
             let retry_at = manager
                 .fair_global_cpu_dispatch_retry_at()
                 .expect("empty fair global bucket must wait");
-            assert_deadline_matches_interval(retry_at, refill_interval_ms);
+            assert_eq!(retry_at, manager.global_bucket.next_refill_deadline());
         }
     }
 
@@ -3550,7 +3558,7 @@ mod tests {
             keyspace_bucket.refill();
             assert!(keyspace_bucket.try_allocate(keyspace_bucket.capacity()));
             let retry_at = manager.allocation_retry_at(1, &ThrottleError::KeyspaceCpuExhausted);
-            assert_deadline_matches_interval(retry_at, refill_interval_ms);
+            assert_eq!(retry_at, keyspace_bucket.next_refill_deadline());
         }
     }
 
@@ -4933,6 +4941,46 @@ mod tests {
         };
 
         assert!(!handle.allocate_more(1000));
+    }
+
+    #[test]
+    fn test_burst_runtime_allocation_is_capped_by_interval_budget() {
+        let mut config = test_cpu_throttle_config();
+        config.enable_burst = true;
+        config.burst_threshold = 0.5;
+
+        let global_bucket = Arc::new(CpuTokenBucket::new(
+            100_000,
+            10_000,
+            Duration::from_millis(10),
+            5_000,
+        ));
+        let handle = CpuTokenHandle {
+            keyspace_id: 1,
+            allocated_us: AtomicU64::new(0),
+            keyspace_allocated_us: AtomicU64::new(0),
+            global_allocated_us: AtomicU64::new(0),
+            actual_used_us: AtomicU64::new(0),
+            global_bucket,
+            keyspace_bucket: None,
+            low_priority_bucket: None,
+            keyspace_inflight_allocated_us: None,
+            low_priority_allocated_us: AtomicU64::new(0),
+            low_priority_inflight_allocated_us: None,
+            is_burst: AtomicBool::new(true),
+            request_deadline: Instant::now() + Duration::from_secs(5),
+            skip_throttle: false,
+            keyspace_burst_allowed: true,
+            cpu_usage_monitor: None,
+            config: Some(Arc::new(config)),
+            adaptive_estimator: None,
+            burst_usage_token: None,
+            burst_usage_tracker: None,
+            last_dynamic_burst_log: Some(Arc::new(RwLock::new(Instant::now()))),
+            last_periodic_allocation_log: Some(Arc::new(RwLock::new(Instant::now()))),
+        };
+
+        assert_eq!(handle.max_single_runtime_allocation_us(), 5_000);
     }
 
     #[test]
