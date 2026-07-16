@@ -9,7 +9,7 @@ use std::{
 };
 
 use bytes::{Bytes, BytesMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionState};
 use fail::fail_point;
 use file_system::IoType;
 use kvenginepb as pb;
@@ -42,7 +42,7 @@ pub(crate) struct FlushTask {
     pub(crate) range: ShardRange,
     pub(crate) normal: Option<memtable::CfTable>,
     pub(crate) initial: Option<InitialFlush>,
-    pub(crate) encryption_key: Option<EncryptionKey>,
+    pub(crate) encryption_state: EncryptionState,
 }
 
 impl FlushTask {
@@ -50,14 +50,14 @@ impl FlushTask {
         shard: &Shard,
         normal: Option<memtable::CfTable>,
         initial: Option<InitialFlush>,
-        encryption_key: Option<EncryptionKey>,
+        encryption_state: EncryptionState,
     ) -> Self {
         Self {
             id_ver: IdVer::new(shard.id, shard.ver),
             range: shard.range.clone(),
             normal,
             initial,
-            encryption_key,
+            encryption_state,
         }
     }
 
@@ -69,22 +69,12 @@ impl FlushTask {
         self.range.inner_end()
     }
 
-    pub(crate) fn new_normal(shard: &Shard, mem_tbl: memtable::CfTable) -> Result<Self> {
-        Ok(Self::new(
-            shard,
-            Some(mem_tbl),
-            None,
-            shard.try_get_encryption_key()?,
-        ))
+    pub(crate) fn new_normal(shard: &Shard, mem_tbl: memtable::CfTable) -> Self {
+        Self::new(shard, Some(mem_tbl), None, shard.get_encryption_state())
     }
 
-    pub(crate) fn new_initial(shard: &Shard, initial: InitialFlush) -> Result<Self> {
-        Ok(Self::new(
-            shard,
-            None,
-            Some(initial),
-            shard.try_get_encryption_key()?,
-        ))
+    pub(crate) fn new_initial(shard: &Shard, initial: InitialFlush) -> Self {
+        Self::new(shard, None, Some(initial), shard.get_encryption_state())
     }
 
     pub(crate) fn table_double_overbound(
@@ -100,6 +90,34 @@ impl FlushTask {
             (Some(normal), None) => normal.get_snap_version(),
             (None, Some(initial)) => initial.snap_version(),
             _ => unreachable!(),
+        }
+    }
+
+    async fn wait_encryption_key(&mut self) -> Result<()> {
+        self.encryption_state
+            .wait_ready_key_and_cache()
+            .await
+            .map(|_| ())
+            .map_err(|err| {
+                Error::EncryptionKeyUnavailable(format!(
+                    "[CMEK] KMS key is unavailable for keyspace {}, shard {}; defer flush before accessing encrypted data: {}",
+                    self.range.keyspace_id,
+                    self.id_ver,
+                    err
+                ))
+            })
+    }
+
+    fn encryption_key_for_builder(&self) -> Result<Option<EncryptionKey>> {
+        match &self.encryption_state {
+            EncryptionState::Ready(key) => Ok(Some(key.clone())),
+            EncryptionState::Disabled => Ok(None),
+            EncryptionState::Pending { .. } | EncryptionState::Invalid { .. } => {
+                Err(Error::EncryptionKeyUnavailable(format!(
+                    "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject flush before accessing encrypted data",
+                    self.range.keyspace_id, self.id_ver
+                )))
+            }
         }
     }
 }
@@ -440,6 +458,7 @@ impl Engine {
         m: &CfTable,
         task: &FlushTask,
     ) -> Result<Vec<(L0Create, Bytes)>> {
+        let encryption_key = task.encryption_key_for_builder()?;
         let start = task.inner_start();
         let end = task.inner_end();
         let opts = &self.opts.table_builder_options;
@@ -462,7 +481,7 @@ impl Engine {
                 NO_COMPRESSION,
                 0,
                 checksum_type,
-                task.encryption_key.clone(),
+                encryption_key.clone(),
             );
             write_cf_builder.set_snap_version(m.get_snap_version());
             let mut it = m.get_cf(WRITE_CF).new_iterator(false);
@@ -502,7 +521,7 @@ impl Engine {
             self.opts.table_builder_options.block_size,
             m.get_snap_version(),
             checksum_type,
-            task.encryption_key.clone(),
+            encryption_key,
         );
         for cf in l0_builder_start_cf..NUM_CFS {
             let skl = m.get_cf(cf);
@@ -669,16 +688,16 @@ impl FlushWorker {
             .or_insert_with(|| ShardTaskManager::new())
     }
 
-    fn spawn_flush_task(&mut self, task: FlushTask, term: u64) {
+    fn spawn_flush_task(&mut self, mut task: FlushTask, term: u64) {
         let engine = self.engine.clone();
         self.pool.spawn(tikv_util::init_task_local(async move {
             let snap_version = task.snap_version();
             let id_ver = task.id_ver;
             tikv_util::set_current_region(id_ver.id);
-            let res = if task.normal.is_some() {
-                engine.flush_normal(task).await
-            } else {
-                engine.flush_initial(task).await
+            let res = match task.wait_encryption_key().await {
+                Ok(()) if task.normal.is_some() => engine.flush_normal(task).await,
+                Ok(()) => engine.flush_initial(task).await,
+                Err(err) => Err(err),
             };
             engine.send_flush_msg(FlushMsg::Result(FlushResult {
                 id_ver,
@@ -832,4 +851,42 @@ pub(crate) struct FlushResult {
     snap_version: SnapVersion,
     term: u64,
     res: Result<kvenginepb::ChangeSet>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use cloud_encryption::EncryptionKeyManager;
+
+    use super::*;
+
+    fn pending_encryption_state() -> EncryptionState {
+        EncryptionState::Pending {
+            keyspace_id: 1,
+            data_key_id: 1,
+            key_manager: Arc::new(EncryptionKeyManager::new()),
+        }
+    }
+
+    #[test]
+    fn test_pending_encryption_flush_task_can_enqueue_but_not_build() {
+        let mem_table = CfTable::new();
+        mem_table.set_snap_version(SnapVersion::from(1));
+        let task = FlushTask {
+            id_ver: IdVer::new(10, 1),
+            range: ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+            normal: Some(mem_table),
+            initial: None,
+            encryption_state: pending_encryption_state(),
+        };
+
+        let mut task_manager = ShardTaskManager::new();
+        assert!(task_manager.enqueue_task(&task));
+        assert_eq!(task_manager.task_queue.len(), 1);
+        assert!(matches!(
+            task.encryption_key_for_builder(),
+            Err(Error::EncryptionKeyUnavailable(_))
+        ));
+    }
 }
