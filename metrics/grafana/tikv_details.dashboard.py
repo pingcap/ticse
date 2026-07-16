@@ -7741,7 +7741,7 @@ def TxnFile() -> RowPanel:
             graph_panel(
                 title="Scheduler reject prewrite",
                 description="total number of prewrite commands rejected by the lock limit",
-                yaxes=yaxes(left_format="ops"),
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 fill=1,
                 targets=[
                     target(
@@ -7764,7 +7764,7 @@ def TxnFile() -> RowPanel:
             graph_panel(
                 title="Denied split",
                 description="total number of denied splits due to locks or regions",
-                yaxes=yaxes(left_format="ops"),
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 fill=1,
                 targets=[
                     target(
@@ -7790,7 +7790,7 @@ def TxnFile() -> RowPanel:
             graph_panel(
                 title="Resolve locks",
                 description="total number of active resolve locks by result",
-                yaxes=yaxes(left_format="ops"),
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 fill=1,
                 targets=[
                     target(
@@ -7798,7 +7798,6 @@ def TxnFile() -> RowPanel:
                             "tikv_rfstore_txn_file_active_resolve_locks_total",
                             by_labels=["result"],
                         ),
-                        legend_format="__auto",
                     ),
                 ],
             ),
@@ -7835,7 +7834,7 @@ def TxnFile() -> RowPanel:
             graph_panel(
                 title="Resolve locks tasks",
                 description="active resolve lock running tasks, schedule results, and concurrency limit",
-                yaxes=yaxes(left_format="ops"),
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 fill=1,
                 targets=[
                     target(
@@ -10219,7 +10218,7 @@ def ResourceControlServerless() -> RowPanel:
             graph_panel(
                 title="Request wait count",
                 description="count of different kinds of request wait",
-                yaxes=yaxes(left_format="ops"),
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 fill=1,
                 targets=[
                     target(
@@ -10286,7 +10285,7 @@ def ResourceControlServerless() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="9999% request wait duration",
+                title="99.99% request wait duration",
                 description="wait time of request",
                 yaxes=yaxes(left_format=UNITS.SECONDS, log_base=10),
                 fill=1,

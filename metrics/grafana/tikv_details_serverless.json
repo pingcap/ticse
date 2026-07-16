@@ -59249,7 +59249,7 @@
               "instant": false,
               "interval": "",
               "intervalFactor": 1,
-              "legendFormat": "__auto",
+              "legendFormat": "{{result}}",
               "metric": "",
               "query": "sum(rate(\n    tikv_rfstore_txn_file_active_resolve_locks_total\n    {instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (result) ",
               "refId": "",
@@ -83366,7 +83366,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "9999% request wait duration",
+          "title": "99.99% request wait duration",
           "tooltip": {
             "msResolution": true,
             "shared": true,
