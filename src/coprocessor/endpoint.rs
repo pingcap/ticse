@@ -302,9 +302,38 @@ pub(crate) fn prepare_cpu_token_runtime_check(
     }
 }
 
-/// Coprocessor runs on the cop-worker is much cheaper than on the tikv-server.
-/// Modify the size to reduce RU consumption.
-const SIZE_DISCOUNT_PERCENT: usize = 50;
+fn set_remote_cop_ru_size_details(
+    exec_details_v2: &mut kvrpcpb::ExecDetailsV2,
+    processed_size: usize,
+    total_size: usize,
+    client_applies_ru_discount: bool,
+    size_discount_percent: u32,
+) {
+    debug_assert!((1..=100).contains(&size_discount_percent));
+
+    let (processed_size, total_size) = if client_applies_ru_discount {
+        (processed_size as u64, total_size as u64)
+    } else {
+        let discount = size_discount_percent as u128;
+        (
+            (processed_size as u128 * discount / 100) as u64,
+            (total_size as u128 * discount / 100) as u64,
+        )
+    };
+    exec_details_v2
+        .mut_scan_detail_v2()
+        .set_processed_versions_size(processed_size);
+    exec_details_v2
+        .mut_scan_detail_v2()
+        .set_total_versions_size(total_size);
+    exec_details_v2
+        .mut_ru_v2()
+        .set_size_discount_percent(if client_applies_ru_discount {
+            size_discount_percent
+        } else {
+            0
+        });
+}
 
 fn db9_req_tag_from_scan_kind(scan_kind: kvproto::db9_coprocessor::Db9ScanKind) -> ReqTag {
     if matches!(
@@ -2222,6 +2251,7 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
     peer: Option<String>,
     max_handle_duration: Duration,
     max_resp_size: u64,
+    ru_size_discount_percent: u32,
     snap: S,
 ) -> Result<MemoryTraceGuard<coppb::Response>> {
     debug_assert_ne!(get_tls_tracker_token(), INVALID_TRACKER_TOKEN);
@@ -2232,6 +2262,7 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
             peer,
             max_handle_duration,
             max_resp_size,
+            ru_size_discount_percent,
             snap,
         )
         .await
@@ -2243,6 +2274,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     peer: Option<String>,
     max_handle_duration: Duration,
     max_resp_size: u64,
+    ru_size_discount_percent: u32,
     snap: S,
 ) -> Result<MemoryTraceGuard<coppb::Response>> {
     let (context, data, ranges, mut start_ts) = (
@@ -2251,6 +2283,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
         req.take_ranges().to_vec(),
         req.get_start_ts(),
     );
+    let client_applies_ru_discount = context.get_client_applies_ru_discount();
     let cache_match_version = if req.get_is_cache_enabled() {
         Some(req.get_cache_if_match_version())
     } else {
@@ -2472,14 +2505,6 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     let mut detail_v2 = ScanDetailV2::default();
     storage_stats.write_scan_detail(&mut detail_v2);
     with_tls_tracker(|tracker| tracker.write_scan_detail(&mut detail_v2));
-    // To be compatible with TiDB, we need to discount both processed_size and
-    // total_size.
-    // See https://github.com/tidbcloud/client-go-cse/blob/a6c924350/internal/resourcecontrol/resource_control.go#L154
-    let discounted_processed_size = storage_stats.processed_size * SIZE_DISCOUNT_PERCENT / 100;
-    let discounted_total_size = storage_stats.total_size * SIZE_DISCOUNT_PERCENT / 100;
-    detail_v2.set_processed_versions_size(discounted_processed_size as u64);
-    detail_v2.set_total_versions_size(discounted_total_size as u64);
-
     let mut exec_details_v2 = kvrpcpb::ExecDetailsV2::default();
     exec_details_v2.set_scan_detail_v2(detail_v2);
     exec_details_v2.set_time_detail(time_detail);
@@ -2487,6 +2512,13 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     // Fill RUV2 for remote coprocessor.
     handler.set_ru_v2_metrics(exec_details_v2.mut_ru_v2(), resp.get_data().len() as u64);
     with_tls_tracker(|tracker| tracker.write_ru_v2(exec_details_v2.mut_ru_v2()));
+    set_remote_cop_ru_size_details(
+        &mut exec_details_v2,
+        storage_stats.processed_size,
+        storage_stats.total_size,
+        client_applies_ru_discount,
+        ru_size_discount_percent,
+    );
     resp.set_exec_details_v2(exec_details_v2);
     Ok(resp)
 }
@@ -2969,6 +3001,32 @@ mod tests {
             txn::tests::{must_commit, must_prewrite_put},
         },
     };
+
+    #[test]
+    fn test_remote_cop_ru_size_details_for_legacy_client() {
+        let mut details = kvrpcpb::ExecDetailsV2::default();
+        set_remote_cop_ru_size_details(&mut details, 101, 203, false, 50);
+
+        assert_eq!(
+            details.get_scan_detail_v2().get_processed_versions_size(),
+            50
+        );
+        assert_eq!(details.get_scan_detail_v2().get_total_versions_size(), 101);
+        assert_eq!(details.get_ru_v2().get_size_discount_percent(), 0);
+    }
+
+    #[test]
+    fn test_remote_cop_ru_size_details_for_new_client() {
+        let mut details = kvrpcpb::ExecDetailsV2::default();
+        set_remote_cop_ru_size_details(&mut details, 101, 203, true, 37);
+
+        assert_eq!(
+            details.get_scan_detail_v2().get_processed_versions_size(),
+            101
+        );
+        assert_eq!(details.get_scan_detail_v2().get_total_versions_size(), 203);
+        assert_eq!(details.get_ru_v2().get_size_discount_percent(), 37);
+    }
 
     fn build_endpoint_with_cpu_throttle(
         cpu_throttle_config: resource_control::CpuThrottleConfig,
@@ -3613,6 +3671,7 @@ mod tests {
             None,
             Duration::from_secs(60),
             1024,
+            50,
             snap,
         ));
         clear_tls_tracker_token();
