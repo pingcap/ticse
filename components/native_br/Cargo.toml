@@ -59,6 +59,7 @@ slog-term = { workspace = true }
 strum = { version = "0.20", features = ["derive"] }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
+tidb_query_datatype = { workspace = true }
 tikv = { workspace = true }
 tikv-client = { workspace = true }
 tikv_util = { workspace = true }

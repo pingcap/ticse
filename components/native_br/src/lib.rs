@@ -11,6 +11,7 @@ pub mod error;
 pub mod limiter;
 pub mod lock;
 pub mod metrics;
+pub mod packed_reader;
 pub mod packing;
 pub mod pd_meta;
 pub mod restore;

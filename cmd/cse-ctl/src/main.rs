@@ -10,6 +10,7 @@ mod check_table;
 mod columnar;
 mod common;
 mod dfsgc;
+mod dumper;
 mod encryption;
 mod fts;
 mod http;
@@ -46,6 +47,7 @@ use crate::{
     check_table::{CheckTableArgs, execute_check_table},
     columnar::{ShowColumnarArgs, execute_show_columnar},
     dfsgc::{DfsGcArgs, execute_dfsgc},
+    dumper::{DumperArgs, execute_dumper},
     fts::{ShowFtsArgs, execute_show_fts},
     http::HttpArgs,
     materialize_config::{MaterializeConfigArgs, execute_materialize_config},
@@ -76,6 +78,12 @@ fn main() {
     match cli.command {
         DfsGc(dfsgc_arg) => {
             execute_dfsgc(dfsgc_arg);
+        }
+        Dumper(args) => {
+            if let Err(err) = execute_dumper(args) {
+                eprintln!("cse-ctl dumper failed: {err}");
+                std::process::exit(1);
+            }
         }
         UnsafeRecover(unsafe_recover) => {
             execute_unsafe_recover(unsafe_recover);
@@ -178,6 +186,9 @@ fn init_logger() {
                 .unwrap();
             init_logger_impl(f, level);
         }
+        None if std::env::args().any(|arg| arg == "dumper") => {
+            init_logger_impl(io::stderr(), level)
+        }
         None => init_logger_impl(io::stdout(), level),
     };
 }
@@ -222,6 +233,8 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
+    /// Stream one packed backup to Dumpling.
+    Dumper(DumperArgs),
     /// Scan and mark the unused DFS files as deleted.
     DfsGc(DfsGcArgs),
     /// Unsafely recover the cluster by directly modifying the data on the raft

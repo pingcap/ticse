@@ -6528,6 +6528,7 @@ dependencies = [
  "test_pd_client",
  "test_util",
  "thiserror 1.0.69",
+ "tidb_query_datatype",
  "tikv",
  "tikv-client",
  "tikv_util",
