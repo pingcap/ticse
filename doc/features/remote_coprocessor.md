@@ -79,8 +79,9 @@ TiDB's coprocessor cache follows the same validation shape as HTTP cache:
 - TiDB stores the request, response, and `cache_last_version`.
 - On the next identical request, TiDB sends `cache_if_match_version`.
 - TiKV compares that version with `SnapshotExt::get_data_version()`.
-- If the version is unchanged, TiKV returns an empty response with `is_cache_hit`
-  set, and TiDB fills the result from its local cache.
+- If the version is unchanged for a unary request, TiKV returns an empty
+  response with `is_cache_hit` set, and TiDB fills the result from its local
+  cache.
 
 For rfstore, `SnapshotExt::get_data_version()` is backed by the kvengine
 snapshot's captured `write_sequence`, which represents the applied Raft index of
@@ -103,12 +104,13 @@ live store snapshot's actual apply index. That mismatch makes every repeated
 request miss the coprocessor cache.
 
 Remote workers do not perform the cache-hit fast path. In the TiKV offload
-route, the TiKV endpoint checks `CachedRequestHandler` eligibility after
+route, the TiKV endpoint checks unary `CachedRequestHandler` eligibility after
 snapshot acquisition and before constructing any remote handler, so a
-cache-valid request never reaches `copr-worker`. The rebuilt offload request
-only preserves `Request.is_cache_enabled`; this lets a normal remote DAG
-response run newer-timestamp checks and return `can_be_cached` with
-`cache_last_version`.
+cache-valid unary request never reaches `tikv-worker`. Streaming requests do
+not use `CachedRequestHandler`; they follow normal local or remote execution and
+can only return ordinary response chunks. The rebuilt offload request only
+preserves `Request.is_cache_enabled`; this lets a normal remote DAG response run
+newer-timestamp checks and return `can_be_cached` with `cache_last_version`.
 
 Normal responses are admitted to TiDB's cache only when TiKV sets
 `can_be_cached`. CloudStore therefore opts into newer-timestamp checking for DAG

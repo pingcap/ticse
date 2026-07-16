@@ -48,7 +48,7 @@ use crate::{
         Error, MEMTRACE_ROOT, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG, ReqContext, RequestHandler, Result,
         metrics::*,
     },
-    storage::txn::check_locks,
+    storage::{mvcc::NewerTsCheckState, txn::check_locks},
 };
 
 pub const REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60 * 5);
@@ -1021,12 +1021,15 @@ impl RemoteDagDispatcher {
         let mut lock_iter = self.snap.new_iterator(LOCK_CF, false, false, None, true);
         for (start, end) in &self.ranges {
             lock_iter.set_range(start.clone(), end.clone());
+            // Newer-ts validation is performed during remote coprocessor
+            // execution, so it can be skipped before dispatch.
+            let mut disable_newer_ts_check = NewerTsCheckState::Unknown;
             check_locks(
                 &mut lock_iter,
                 &self.bypass_locks,
                 self.req.start_ts,
                 &mut stats,
-                None,
+                &mut disable_newer_ts_check,
             )?;
         }
         Ok(())

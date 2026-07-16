@@ -274,7 +274,7 @@ fn test_cloud_store_shared_lock_wrapper_is_read_compatible() {
         .get(&Key::from_raw(&raw_key), &mut statistics)
         .unwrap();
     assert_eq!(value, None);
-    store.check_locks_in_range(&[], &[0xFF]).unwrap();
+    store.check_locks_in_range(&[], &[0xFF], false).unwrap();
 }
 
 #[test]

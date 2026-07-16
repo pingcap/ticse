@@ -4,7 +4,7 @@
 use std::{borrow::Cow, marker::PhantomData};
 
 use bytes::{Buf, Bytes};
-use kvengine::{Item, SnapAccess, UserMeta, ValueCacheValue, read, table::InnerKey};
+use kvengine::{Item, LOCK_CF, SnapAccess, UserMeta, ValueCacheValue, WRITE_CF, read};
 use kvproto::kvrpcpb::IsolationLevel;
 use tikv_kv::{Snapshot, Statistics};
 use tikv_util::{Either, txn_debug};
@@ -31,9 +31,6 @@ pub struct CloudStore<S: Snapshot> {
     check_has_newer_ts_data: bool,
 }
 
-const WRITE_CF: usize = 0;
-const LOCK_CF: usize = 1;
-
 #[maybe_async::async_trait]
 impl<S: Snapshot> super::Store for CloudStore<S> {
     type Scanner = CloudStoreScanner;
@@ -49,6 +46,8 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             "region_id" => self.snapshot.get_id()
         );
 
+        // No need check newer ts data for normal get.
+        let mut disable_newer_ts_check = NewerTsCheckState::Unknown;
         let item = Self::get_inner(
             user_key,
             &self.snapshot,
@@ -56,7 +55,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             &self.bypass_locks,
             statistics,
             self.value_cache.as_ref(),
-            None,
+            &mut disable_newer_ts_check,
         )
         .await?;
 
@@ -80,11 +79,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
     }
 
     #[maybe_async]
-    async fn incremental_get(
-        &mut self,
-        user_key: &Key,
-        check_has_newer_ts_data: bool,
-    ) -> Result<Option<Value>> {
+    async fn incremental_get(&mut self, user_key: &Key) -> Result<Option<Value>> {
         txn_debug!(
             trace_event::types::Category::ReadDetails,
             "CloudStore::incremental_get entry";
@@ -94,13 +89,6 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             "region_id" => self.snapshot.get_id()
         );
 
-        let mut met_newer_ts_data = self.incremental_get_met_newer_ts_data;
-        if check_has_newer_ts_data && met_newer_ts_data == NewerTsCheckState::Unknown {
-            // Match TiKV SnapshotStore behavior for callers that opt into the
-            // check through TikvStorage after constructing an unchecked store.
-            met_newer_ts_data = NewerTsCheckState::NotMetYet;
-        }
-
         let stat = &mut self.stats;
         let item = Self::get_inner(
             user_key,
@@ -109,12 +97,9 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             &self.bypass_locks,
             stat,
             self.value_cache.as_ref(),
-            check_has_newer_ts_data.then_some(&mut met_newer_ts_data),
+            &mut self.incremental_get_met_newer_ts_data,
         )
         .await?;
-        if check_has_newer_ts_data {
-            self.incremental_get_met_newer_ts_data = met_newer_ts_data;
-        }
 
         let result = if item.value_len() > 0 {
             Some(item.get_value().to_vec())
@@ -256,7 +241,11 @@ impl<S: Snapshot> CloudStore<S> {
             bypass_locks,
             fill_cache,
             stats: Statistics::default(),
-            incremental_get_met_newer_ts_data: NewerTsCheckState::Unknown,
+            incremental_get_met_newer_ts_data: if check_has_newer_ts_data {
+                NewerTsCheckState::NotMetYet
+            } else {
+                NewerTsCheckState::Unknown
+            },
             check_has_newer_ts_data,
         }
     }
@@ -269,7 +258,7 @@ impl<S: Snapshot> CloudStore<S> {
         bypass_locks: &TsSet,
         statistics: &mut Statistics,
         value_cache: Option<&'a kvengine::ValueCache>,
-        mut met_newer_ts_data: Option<&mut NewerTsCheckState>,
+        met_newer_ts_data: &mut NewerTsCheckState,
     ) -> mvcc::Result<Item<'a>> {
         tikv_util::set_current_region(snap.get_id());
 
@@ -293,7 +282,7 @@ impl<S: Snapshot> CloudStore<S> {
             // resolves. Marking it uncacheable preserves the data-version
             // contract: unchanged snapshot version is enough only when no
             // newer MVCC state was hidden by this read timestamp.
-            mark_met_newer_ts_data(&mut met_newer_ts_data);
+            mark_met_newer_ts_data(met_newer_ts_data);
             txn_types::check_ts_conflict(
                 Cow::Borrowed(&lock_or_shared_locks),
                 user_key,
@@ -313,10 +302,7 @@ impl<S: Snapshot> CloudStore<S> {
             );
             return Ok(Item::default());
         }
-        if met_newer_ts_data
-            .as_ref()
-            .is_some_and(|state| **state == NewerTsCheckState::NotMetYet)
-        {
+        if *met_newer_ts_data == NewerTsCheckState::NotMetYet {
             // Point get normally seeks at `start_ts`, which hides versions with
             // larger commit_ts. Before returning the value visible at
             // `start_ts`, peek for any newer write on the same raw key. Newer
@@ -325,7 +311,7 @@ impl<S: Snapshot> CloudStore<S> {
             // version still matches.
             let newer_item = snap.get_newer(WRITE_CF, &raw_key, start_ts).await;
             if newer_item.version > start_ts {
-                mark_met_newer_ts_data(&mut met_newer_ts_data);
+                mark_met_newer_ts_data(met_newer_ts_data);
             }
         }
         let item = if let Some(cache) = value_cache {
@@ -385,7 +371,12 @@ impl<S: Snapshot> CloudStore<S> {
         Ok(item)
     }
 
-    pub fn check_locks_in_range(&self, lower_bound: &[u8], upper_bound: &[u8]) -> Result<()> {
+    pub fn check_locks_in_range(
+        &self,
+        lower_bound: &[u8],
+        upper_bound: &[u8],
+        check_new_ts: bool,
+    ) -> Result<()> {
         let lower_bound = Some(Key::from_raw(lower_bound));
         let upper_bound = Some(Key::from_raw(upper_bound));
         let (lower_bound, upper_bound) = verify_range(&self.snapshot, lower_bound, upper_bound)?;
@@ -397,12 +388,21 @@ impl<S: Snapshot> CloudStore<S> {
             stats.lock.seek += 1;
         }
         stats.lock.seek_tombstone += iter.take_skipped_tombstones();
+
+        // `check_locks_in_range` is only used by `delegate_coprocessor` and the
+        // status server's dump-snapshot API. Neither uses the coprocessor cache,
+        // so checking newer-ts data is unnecessary here.
+        assert!(
+            !check_new_ts,
+            "check_locks_in_range should not check newer ts data"
+        );
+        let mut disable_newer_ts_check = NewerTsCheckState::Unknown;
         check_locks(
             &mut iter,
             &self.bypass_locks,
             self.start_ts,
             &mut stats,
-            None,
+            &mut disable_newer_ts_check,
         )?;
         Ok(())
     }
@@ -463,7 +463,7 @@ pub fn check_locks(
     bypass_locks: &TsSet,
     start_ts: u64,
     stats: &mut Statistics,
-    mut met_newer_ts_data: Option<&mut NewerTsCheckState>,
+    met_newer_ts_data: &mut NewerTsCheckState,
 ) -> mvcc::Result<()> {
     while lock_iter.valid() {
         let raw_key = lock_iter.key();
@@ -478,7 +478,7 @@ pub fn check_locks(
         // observed lock is newer MVCC state that the response may depend on, so
         // it disables coprocessor caching even if `check_ts_conflict` lets this
         // specific read timestamp continue.
-        mark_met_newer_ts_data(&mut met_newer_ts_data);
+        mark_met_newer_ts_data(met_newer_ts_data);
         txn_types::check_ts_conflict(
             Cow::Borrowed(&lock_or_shared_locks),
             &key,
@@ -492,11 +492,9 @@ pub fn check_locks(
     Ok(())
 }
 
-fn mark_met_newer_ts_data(met_newer_ts_data: &mut Option<&mut NewerTsCheckState>) {
-    if let Some(state) = met_newer_ts_data.as_mut() {
-        if **state == NewerTsCheckState::NotMetYet {
-            **state = NewerTsCheckState::Met;
-        }
+fn mark_met_newer_ts_data(met_newer_ts_data: &mut NewerTsCheckState) {
+    if *met_newer_ts_data == NewerTsCheckState::NotMetYet {
+        *met_newer_ts_data = NewerTsCheckState::Met;
     }
 }
 
@@ -938,42 +936,14 @@ impl CloudStoreScanner {
             &self.bypass_locks,
             self.start_ts,
             &mut self.stats,
-            Some(&mut self.met_newer_ts_data),
+            &mut self.met_newer_ts_data,
         )?;
-        self.check_newer_writes_in_range().await?;
         if self
             .iter
             .set_range(self.lower_bound.clone(), self.upper_bound.clone())
             .await
         {
             self.stats.write.seek += 1;
-        }
-        Ok(())
-    }
-
-    #[maybe_async::both]
-    async fn check_newer_writes_in_range(&mut self) -> Result<()> {
-        if self.met_newer_ts_data != NewerTsCheckState::NotMetYet {
-            return Ok(());
-        }
-
-        let lower_bound = InnerKey::from_outer_key(&self.lower_bound);
-        let upper_bound = InnerKey::from_outer_end_key(&self.upper_bound);
-        let mut iter = self.snap.new_delta_write_iterator(self.start_ts).await;
-        iter.seek(lower_bound).await;
-        while iter.valid() && iter.key() < upper_bound {
-            // Coprocessor cache uses the snapshot data version to validate a
-            // cached response, but TiDB intentionally omits the request
-            // timestamp from the cache key. A response read at `start_ts` is
-            // safe to reuse for a later timestamp only if the scanned range has
-            // no committed write newer than `start_ts`. This check uses the
-            // delta write iterator directly, instead of the normal read
-            // iterator, so newer delete markers are seen too.
-            if iter.value().version > self.start_ts {
-                self.met_newer_ts_data = NewerTsCheckState::Met;
-                return Ok(());
-            }
-            iter.next().await;
         }
         Ok(())
     }
@@ -987,6 +957,9 @@ impl CloudStoreScanner {
             self.is_started = true;
         }
         loop {
+            if self.met_newer_ts_data == NewerTsCheckState::NotMetYet && self.iter.met_newer_ts() {
+                self.met_newer_ts_data = NewerTsCheckState::Met;
+            }
             if !self.iter.valid() {
                 return Ok(None);
             }
@@ -1309,9 +1282,7 @@ mod tests {
         // request cache key ignores the timestamp.
         let mut old_store = cloud_store(&engine, 200);
         assert_eq!(
-            old_store
-                .incremental_get(&Key::from_raw(&key), true)
-                .unwrap(),
+            old_store.incremental_get(&Key::from_raw(&key)).unwrap(),
             Some(b"v1".to_vec())
         );
         assert_eq!(
@@ -1323,9 +1294,7 @@ mod tests {
         // state, so it remains cacheable if the snapshot data version matches.
         let mut latest_store = cloud_store(&engine, 400);
         assert_eq!(
-            latest_store
-                .incremental_get(&Key::from_raw(&key), true)
-                .unwrap(),
+            latest_store.incremental_get(&Key::from_raw(&key)).unwrap(),
             Some(b"v2".to_vec())
         );
         assert_eq!(
@@ -1338,7 +1307,7 @@ mod tests {
         let mut unchecked_store = cloud_store_with_cache_check(&engine, 200, false);
         assert_eq!(
             unchecked_store
-                .incremental_get(&Key::from_raw(&key), false)
+                .incremental_get(&Key::from_raw(&key))
                 .unwrap(),
             Some(b"v1".to_vec())
         );
@@ -1358,7 +1327,7 @@ mod tests {
 
         let mut delete_store = cloud_store(&engine, 200);
         let _ = delete_store
-            .incremental_get(&Key::from_raw(&deleted_key), true)
+            .incremental_get(&Key::from_raw(&deleted_key))
             .unwrap();
         assert_eq!(
             delete_store.incremental_get_met_newer_ts_data(),
@@ -1372,7 +1341,7 @@ mod tests {
         let mut lock_store = cloud_store(&engine, 200);
         assert_eq!(
             lock_store
-                .incremental_get(&Key::from_raw(&locked_key), true)
+                .incremental_get(&Key::from_raw(&locked_key))
                 .unwrap(),
             Some(b"v1".to_vec())
         );

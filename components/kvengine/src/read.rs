@@ -473,6 +473,7 @@ impl SnapAccessCore {
             all_versions,
             reversed,
             read_ts,
+            met_newer_ts: false,
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
@@ -517,6 +518,7 @@ impl SnapAccessCore {
             all_versions,
             reversed,
             read_ts: self.get_read_ts(cf, read_ts),
+            met_newer_ts: false,
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
@@ -548,6 +550,7 @@ impl SnapAccessCore {
             all_versions,
             reversed,
             read_ts: self.get_read_ts(cf, read_ts),
+            met_newer_ts: false,
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
@@ -576,6 +579,7 @@ impl SnapAccessCore {
             all_versions: true,
             reversed,
             read_ts: self.get_read_ts(WRITE_CF, None),
+            met_newer_ts: false,
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
@@ -1055,7 +1059,12 @@ impl SnapAccessCore {
         snap.set_outer_start(self.get_start_key().to_vec());
         snap.set_outer_end(self.get_end_key().to_vec());
         snap.set_inner_key_off(self.data.inner_key_off as u32);
+        // Not necessary but just keep fields consistency.
         snap.set_base_version(self.base_version);
+        // Marshaled remote snapshots must carry the captured `write_sequence`
+        // as `Snapshot.data_sequence`. Worker-reconstructed snapshots expose
+        // `data_sequence` as the snapshot data version used by
+        // coprocessor cache validation.
         snap.set_data_sequence(self.write_sequence);
         snap.set_properties(properties);
         let mut count = 0;
@@ -1292,6 +1301,7 @@ impl SnapAccessCore {
             all_versions,
             reversed: false,
             read_ts: start_ts,
+            met_newer_ts: false,
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
@@ -2510,6 +2520,8 @@ pub struct Iterator {
     all_versions: bool,
     reversed: bool,
     read_ts: u64,
+    // If true, the iterator has met a newer version than read_ts during iteration.
+    met_newer_ts: bool,
     pub(crate) key: BytesMut,
     val: table::Value,
     skipped_tombstones: usize,
@@ -2644,14 +2656,16 @@ impl Iterator {
                 break;
             }
             let val = self.inner.value();
-            if val.version > self.read_ts
-                && !self
+            if val.version > self.read_ts {
+                self.met_newer_ts = true;
+                if !self
                     .inner
                     .seek_to_version(self.read_ts, &mut self.iter_stats)
                     .await
-            {
-                next!(self.inner, &mut self.iter_stats).await;
-                continue;
+                {
+                    next!(self.inner, &mut self.iter_stats).await;
+                    continue;
+                }
             }
             if self.inner.value().is_deleted() {
                 self.skipped_tombstones += 1;
@@ -2750,10 +2764,6 @@ impl Iterator {
         ENGINE_SEEK_DURATION_STATIC
             .seek
             .observe(duration_to_sec(timer.saturating_elapsed()));
-    }
-
-    pub fn set_all_versions(&mut self, all_versions: bool) {
-        self.all_versions = all_versions;
     }
 
     pub fn is_reverse(&self) -> bool {
@@ -2858,6 +2868,10 @@ impl Iterator {
 
     pub fn iter_stats(&self) -> IterStats {
         self.iter_stats
+    }
+
+    pub fn met_newer_ts(&self) -> bool {
+        self.met_newer_ts
     }
 }
 

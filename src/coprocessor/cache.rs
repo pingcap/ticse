@@ -10,16 +10,19 @@ use crate::{
     storage::Snapshot,
 };
 
+/// Unary-only handler for a validated coprocessor cache hit.
+///
+/// It returns metadata telling TiDB to read the full response from its local
+/// cache. Streaming requests do not use this handler because they require
+/// ordinary response chunks.
 pub struct CachedRequestHandler {
     data_version: Option<u64>,
-    response_sent: bool,
 }
 
 impl CachedRequestHandler {
     pub fn new<S: Snapshot>(snap: S) -> Self {
         Self {
             data_version: snap.ext().get_data_version(),
-            response_sent: false,
         }
     }
 
@@ -31,18 +34,11 @@ impl CachedRequestHandler {
 #[async_trait]
 impl RequestHandler for CachedRequestHandler {
     async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
-        self.response_sent = true;
-        Ok(self.cache_hit_response().into())
-    }
-}
-
-impl CachedRequestHandler {
-    fn cache_hit_response(&self) -> Response {
         let mut resp = Response::default();
         resp.set_is_cache_hit(true);
         if let Some(v) = self.data_version {
             resp.set_cache_last_version(v);
         }
-        resp
+        Ok(resp.into())
     }
 }

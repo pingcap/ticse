@@ -113,14 +113,14 @@ fn cloud_store_async_get(b: &mut Bencher<'_>, options: &(usize, bool, SnapAccess
             block_on(async move {
                 for i in 0..data_count {
                     let key = Key::from_raw(&i_to_key(i));
-                    let val = store.incremental_get_async(&key, false).await.unwrap();
+                    let val = store.incremental_get_async(&key).await.unwrap();
                     black_box(val);
                 }
             })
         } else {
             for i in 0..data_count {
                 let key = Key::from_raw(&i_to_key(i));
-                let val = store.incremental_get(&key, false).unwrap();
+                let val = store.incremental_get(&key).unwrap();
                 black_box(val);
             }
         }

@@ -29,18 +29,8 @@ pub trait Store: Send {
 
     /// Re-use last cursor to incrementally fetch the provided key when the
     /// implementation can do so efficiently.
-    ///
-    /// When `check_has_newer_ts_data` is true, the store must also update
-    /// `incremental_get_met_newer_ts_data` to report whether this read skipped
-    /// newer MVCC state, such as a write or lock with a timestamp greater than
-    /// the request timestamp. Coprocessor cache validation relies on that state
-    /// because the cache key does not include the request timestamp.
     #[maybe_async]
-    fn incremental_get(
-        &mut self,
-        key: &Key,
-        check_has_newer_ts_data: bool,
-    ) -> Result<Option<Value>>;
+    fn incremental_get(&mut self, key: &Key) -> Result<Option<Value>>;
 
     /// Take the statistics. Currently only available for `incremental_get`.
     fn incremental_get_take_statistics(&mut self) -> Statistics;
@@ -416,11 +406,7 @@ impl Store for FixtureStore {
     }
 
     #[inline]
-    fn incremental_get(
-        &mut self,
-        key: &Key,
-        _check_has_newer_ts_data: bool,
-    ) -> Result<Option<Vec<u8>>> {
+    fn incremental_get(&mut self, key: &Key) -> Result<Option<Vec<u8>>> {
         let mut s = Statistics::default();
         self.get(key, &mut s)
     }

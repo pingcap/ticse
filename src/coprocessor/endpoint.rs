@@ -1922,12 +1922,7 @@ impl<E: Engine> Endpoint<E> {
             tracker.on_snapshot_finished();
             tracker.req_ctx.deadline.check()?;
 
-            let mut handler = if can_handle_by_cached_request(&snapshot, &tracker.req_ctx) {
-                // Build a cached request handler instead if cache version is matching.
-                CachedRequestHandler::builder()(snapshot, &tracker.req_ctx)?
-            } else {
-                handler_builder(snapshot, &tracker.req_ctx)?
-            };
+            let mut handler = handler_builder(snapshot, &tracker.req_ctx)?;
             Self::refund_remote_dispatch_precharge_if_local(
                 &request_memory_quota_guard,
                 remote_dispatch_precharge_bytes,
@@ -2121,7 +2116,11 @@ impl<E: Engine> Endpoint<E> {
                         !req_ctx.context.get_not_fill_cache(),
                         false,
                     );
-                    cloud_store.check_locks_in_range(&req_ctx.lower_bound, &req_ctx.upper_bound)?;
+                    cloud_store.check_locks_in_range(
+                        &req_ctx.lower_bound,
+                        &req_ctx.upper_bound,
+                        false,
+                    )?;
                     let mut resp = coppb::DelegateResponse::default();
                     let mem_data = snap_access.build_mem_data(&ranges, req.start_ts);
                     resp.set_mem_table_data(mem_data);
@@ -2296,6 +2295,9 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                     peer,
                     Some(is_desc_scan),
                     start_ts.into(),
+                    // Do not set `cache_matched_version` as the local endpoint
+                    // has already checked `CachedRequestHandler` eligibility
+                    // before it offloads to a remote handler.
                     None,
                     None,
                 );
@@ -3720,40 +3722,6 @@ mod tests {
             "mismatched cache version should still exercise the remote path, got: {}",
             remote_resp.get_other_error()
         );
-    }
-
-    #[test]
-    fn test_stream_cache_hit_skips_remote_coprocessor_dispatch() {
-        let mut engine = TestKvEngine::new().unwrap();
-        let snap = block_on(crate::storage::Engine::async_snapshot(
-            &mut engine,
-            Default::default(),
-        ))
-        .unwrap();
-        let data_version = snap.ext().get_data_version().unwrap();
-        let mut copr = build_db9_test_endpoint(engine.clone());
-        copr.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
-            remote_coprocessor_addr: "%%%invalid-dag-remote-uri%%%".to_owned(),
-            remote_coprocessor_min_blocks_size: 0,
-            remote_coprocessor_num_ranges: 1,
-            remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
-            ..KvEngineConfig::default()
-        })));
-
-        let responses = block_on_stream(copr.parse_and_handle_stream_request(
-            make_remote_cache_test_dag_request(&engine, data_version),
-            None,
-        ))
-        .collect::<Vec<_>>();
-        assert_eq!(responses.len(), 1);
-        assert!(
-            responses[0].get_other_error().is_empty(),
-            "stream cache hit should not reach invalid remote URL: {}",
-            responses[0].get_other_error()
-        );
-        assert!(responses[0].get_is_cache_hit());
-        assert_eq!(responses[0].get_cache_last_version(), data_version);
-        assert!(responses[0].get_data().is_empty());
     }
 
     fn put_db9_committed_row<E: crate::storage::Engine>(
