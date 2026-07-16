@@ -1190,6 +1190,8 @@ Why:
   uploads, and aborts unfinished uploads on drop. Multipart DFS primitives are
   async; the uploader keeps a synchronous buffering API for callers that only
   feed bytes and later hand off completion ownership.
+- S3 retry delays use one bounded exponential-backoff helper. It saturates
+  defensively so malformed settings cannot overflow the retry calculation.
 - S3 multipart upload uses the same AWS CRC32 checksum representation as
   single-object uploads. Uploaded part metadata carries the optional checksum
   through to the complete request.
