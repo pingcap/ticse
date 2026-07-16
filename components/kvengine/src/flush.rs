@@ -6,6 +6,7 @@ use std::{
     iter::Iterator as StdIterator,
     mem,
     ops::Deref,
+    time::Duration,
 };
 
 use bytes::{Bytes, BytesMut};
@@ -35,6 +36,8 @@ pub enum Persisted {
     L0 { table: pb::L0Create },
     Blob { table: Option<pb::BlobCreate> },
 }
+
+const ENCRYPTION_KEY_UNAVAILABLE_FLUSH_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub(crate) struct FlushTask {
@@ -93,17 +96,15 @@ impl FlushTask {
         }
     }
 
-    async fn wait_encryption_key(&mut self) -> Result<()> {
+    fn resolve_encryption_key(&mut self) -> Result<()> {
         self.encryption_state
-            .wait_ready_key_and_cache()
-            .await
+            .resolve_ready_key_and_cache()
             .map(|_| ())
-            .map_err(|err| {
+            .map_err(|_| {
                 Error::EncryptionKeyUnavailable(format!(
-                    "[CMEK] KMS key is unavailable for keyspace {}, shard {}; defer flush before accessing encrypted data: {}",
+                    "[CMEK] KMS key is unavailable for keyspace {}, shard {}; defer flush before accessing encrypted data",
                     self.range.keyspace_id,
                     self.id_ver,
-                    err
                 ))
             })
     }
@@ -115,7 +116,7 @@ impl FlushTask {
             EncryptionState::Pending { .. } | EncryptionState::Invalid { .. } => {
                 Err(Error::EncryptionKeyUnavailable(format!(
                     "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject flush before accessing encrypted data",
-                    self.range.keyspace_id, self.id_ver
+                    self.range.keyspace_id, self.id_ver,
                 )))
             }
         }
@@ -694,9 +695,15 @@ impl FlushWorker {
             let snap_version = task.snap_version();
             let id_ver = task.id_ver;
             tikv_util::set_current_region(id_ver.id);
-            let res = match task.wait_encryption_key().await {
+            let res = match task.resolve_encryption_key() {
                 Ok(()) if task.normal.is_some() => engine.flush_normal(task).await,
                 Ok(()) => engine.flush_initial(task).await,
+                Err(err @ Error::EncryptionKeyUnavailable(_)) => {
+                    // Sending an error result retries immediately. Encryption
+                    // key failures need minute-level backoff, so wait here.
+                    tokio::time::sleep(ENCRYPTION_KEY_UNAVAILABLE_FLUSH_RETRY_INTERVAL).await;
+                    Err(err)
+                }
                 Err(err) => Err(err),
             };
             engine.send_flush_msg(FlushMsg::Result(FlushResult {
