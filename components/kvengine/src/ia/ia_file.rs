@@ -23,7 +23,9 @@ use crate::{
     dfs::{Dfs, FileType},
     ia::{
         manager::{IaManager, ReadAt},
-        types::{FileSegmentIdent, FileSegmentPosition, TABLE_META_LOCAL_FILE_SUFFIX},
+        types::{
+            FileSegmentIdent, FileSegmentPosition, SegmentHandle, TABLE_META_LOCAL_FILE_SUFFIX,
+        },
     },
     metrics::{ENGINE_IA_SYNC_READ_COUNTER, PREPARE_COUNTER_VEC},
     new_blob_filename, new_columnar_filename, new_fts_dedicated_filename, new_fts_packed_filename,
@@ -49,6 +51,7 @@ pub struct IaFile {
     pub(crate) segment_offsets: Vec<u64>,
     pub(crate) table_meta_file: Arc<dyn File>,
     pub(crate) mgr: IaManager,
+    pub(crate) from_ia_region: bool,
 }
 
 impl fmt::Debug for IaFile {
@@ -59,6 +62,7 @@ impl fmt::Debug for IaFile {
             .field("ftype", &self.ftype)
             .field("table_meta_off", &self.table_meta_off)
             .field("segment_offsets", &self.segment_offsets)
+            .field("from_ia_region", &self.from_ia_region)
             .finish()
     }
 }
@@ -69,8 +73,16 @@ impl IaFile {
         fm: &FileMeta,
         table_meta_file: Arc<dyn File>,
         mgr: IaManager,
+        from_ia_region: bool,
     ) -> Result<Self> {
-        Self::open_with_tiny_meta(id, fm, table_meta_file, mgr, &TypedTinyMeta::default())
+        Self::open_with_tiny_meta(
+            id,
+            fm,
+            table_meta_file,
+            mgr,
+            &TypedTinyMeta::default(),
+            from_ia_region,
+        )
     }
 
     pub fn open_with_tiny_meta(
@@ -79,16 +91,23 @@ impl IaFile {
         table_meta_file: Arc<dyn File>,
         mgr: IaManager,
         tiny_meta: &TypedTinyMeta,
+        from_ia_region: bool,
     ) -> Result<Self> {
         match fm.file_type {
-            FileType::Sst => Self::open_for_sst(id, table_meta_file, mgr, tiny_meta.as_sst()),
-            FileType::Columnar => Self::open_for_columnar(id, table_meta_file, mgr),
-            FileType::VectorIndex => Self::open_for_vector(id, fm, table_meta_file, mgr),
-            FileType::FtsPackedFile => Self::open_for_fts_packed(id, fm, table_meta_file, mgr),
-            FileType::FtsDedicatedFile => {
-                Self::open_for_fts_dedicated(id, fm, table_meta_file, mgr)
+            FileType::Sst => {
+                Self::open_for_sst(id, table_meta_file, mgr, tiny_meta.as_sst(), from_ia_region)
             }
-            FileType::Blob => Self::open_for_blob(id, table_meta_file, mgr),
+            FileType::Columnar => Self::open_for_columnar(id, table_meta_file, mgr, from_ia_region),
+            FileType::VectorIndex => {
+                Self::open_for_vector(id, fm, table_meta_file, mgr, from_ia_region)
+            }
+            FileType::FtsPackedFile => {
+                Self::open_for_fts_packed(id, fm, table_meta_file, mgr, from_ia_region)
+            }
+            FileType::FtsDedicatedFile => {
+                Self::open_for_fts_dedicated(id, fm, table_meta_file, mgr, from_ia_region)
+            }
+            FileType::Blob => Self::open_for_blob(id, table_meta_file, mgr, from_ia_region),
             _ => Err(Error::IaMgr(format!(
                 "{id} open: file type not supported: {:?}",
                 fm.file_type
@@ -101,6 +120,7 @@ impl IaFile {
         table_meta_file: Arc<dyn File>,
         mgr: IaManager,
         tiny_meta_opt: Option<&SstTinyMeta>,
+        from_ia_region: bool,
     ) -> Result<Self> {
         let footer = match tiny_meta_opt {
             Some(tiny_meta) => tiny_meta.footer,
@@ -133,6 +153,7 @@ impl IaFile {
             segment_offsets: vec![],
             table_meta_file,
             mgr,
+            from_ia_region,
         };
 
         match tiny_meta_opt.and_then(|tiny_meta| tiny_meta.segment_offsets.as_ref()) {
@@ -196,7 +217,12 @@ impl IaFile {
         Ok(())
     }
 
-    fn open_for_columnar(id: u64, table_meta_file: Arc<dyn File>, mgr: IaManager) -> Result<Self> {
+    fn open_for_columnar(
+        id: u64,
+        table_meta_file: Arc<dyn File>,
+        mgr: IaManager,
+        from_ia_region: bool,
+    ) -> Result<Self> {
         let footer_data = table_meta_file.read_footer(ColumnarFileFooter::compute_size())?;
         let footer = ColumnarFileFooter::parse(&footer_data);
         let meta_size = table_meta_file.size();
@@ -216,6 +242,7 @@ impl IaFile {
             segment_offsets: vec![],
             table_meta_file: table_meta_file.clone(),
             mgr,
+            from_ia_region,
         };
 
         // Generate segment offsets.
@@ -245,6 +272,7 @@ impl IaFile {
         fm: &FileMeta,
         table_meta_file: Arc<dyn File>,
         mgr: IaManager,
+        from_ia_region: bool,
     ) -> Result<Self> {
         let file_len = table_meta_file.size();
         let footer_size = VectorIndexFileFooter::size();
@@ -283,6 +311,7 @@ impl IaFile {
             segment_offsets: vec![meta_offset],
             table_meta_file,
             mgr,
+            from_ia_region,
         };
 
         debug!("{} ia open for vector: {:?}", id, f);
@@ -294,6 +323,7 @@ impl IaFile {
         _fm: &FileMeta,
         table_meta_file: Arc<dyn File>,
         mgr: IaManager,
+        from_ia_region: bool,
     ) -> Result<Self> {
         use crate::table::fts::{PackedFile, PackedFileFooter};
         let footer_size = PackedFileFooter::footer_size();
@@ -313,6 +343,7 @@ impl IaFile {
             segment_offsets: vec![],
             table_meta_file: table_meta_file.clone(),
             mgr,
+            from_ia_region,
         };
 
         // A correct table_meta_off must be set before feed into PackedFile, otherwise
@@ -336,6 +367,7 @@ impl IaFile {
         _fm: &FileMeta,
         table_meta_file: Arc<dyn File>,
         mgr: IaManager,
+        from_ia_region: bool,
     ) -> Result<Self> {
         use crate::table::fts::{DedicatedFile, DedicatedFileFooter};
         let footer_size = DedicatedFileFooter::footer_size();
@@ -355,6 +387,7 @@ impl IaFile {
             segment_offsets: vec![],
             table_meta_file: table_meta_file.clone(),
             mgr,
+            from_ia_region,
         };
 
         // A correct table_meta_off must be set before feed into DedicatedFile,
@@ -375,7 +408,12 @@ impl IaFile {
         Ok(f)
     }
 
-    fn open_for_blob(id: u64, table_meta_file: Arc<dyn File>, mgr: IaManager) -> Result<Self> {
+    fn open_for_blob(
+        id: u64,
+        table_meta_file: Arc<dyn File>,
+        mgr: IaManager,
+        from_ia_region: bool,
+    ) -> Result<Self> {
         let footer_data = table_meta_file.read_footer(BlobTable::footer_size())?;
         let mut footer = blobtable::builder::BlobFooter::default();
         footer.unmarshal(&footer_data);
@@ -396,6 +434,7 @@ impl IaFile {
             segment_offsets: vec![],
             table_meta_file: table_meta_file.clone(),
             mgr,
+            from_ia_region,
         };
 
         let table_offsets_data = f.read_table_meta(table_meta_off, footer.index_len())?;
@@ -425,8 +464,26 @@ impl IaFile {
 
         let ident = self.align_to_segment(start_off, end_off)?;
         debug!("{} read range", self.id; "start" => start_off, "end" => end_off, "ident" => %ident);
+        self.read_segment(ident, &mut read_at).await
+    }
+
+    async fn read_segment(&self, ident: FileSegmentIdent, read_at: &mut ReadAt<'_>) -> Result<()> {
         self.mgr
-            .read_segment(ident, self.ftype, None, None, &mut read_at, None)
+            .read_segment(
+                ident,
+                self.ftype,
+                None,
+                None,
+                read_at,
+                None,
+                self.from_ia_region,
+            )
+            .await
+    }
+
+    async fn get_segment_handle(&self, ident: FileSegmentIdent) -> Result<SegmentHandle> {
+        self.mgr
+            .get_segment_handle(ident, self.ftype, None, self.from_ia_region)
             .await
     }
 
@@ -533,7 +590,7 @@ impl IaFile {
     /// the underlying resource.
     pub async fn mmap_range(&self, offset: u64, length: usize) -> Result<(Bytes, IaMmapSource)> {
         let ident = self.align_to_segment(offset, offset + length as u64)?;
-        let segment_handle = self.mgr.get_segment_handle(ident, self.ftype, None).await?;
+        let segment_handle = self.get_segment_handle(ident).await?;
 
         // The file here may be in-memory or on-disk. It will be never remote.
         let segment_file = segment_handle.into_inner();
@@ -657,7 +714,7 @@ impl File for IaFile {
             end_off: self.table_meta_off,
         };
 
-        let segment_handle = self.mgr.get_segment_handle(ident, self.ftype, None).await?;
+        let segment_handle = self.get_segment_handle(ident).await?;
 
         let file = segment_handle.into_inner();
         Ok(file.mmap()?.to_aligned())
@@ -886,7 +943,7 @@ impl IaFile {
             LocalFile::open(id, table_meta_file_local_path(id, fm.file_type, data_dir)).map_err(
                 |err| Error::IaMgr(format!("{} open: open meta file failed: {:?}", id, err)),
             )?;
-        Self::open(id, fm, Arc::new(table_meta_file), mgr)
+        Self::open(id, fm, Arc::new(table_meta_file), mgr, true)
     }
 
     pub async fn multi_read_async(&self, off: u64, length: usize) -> Result<Bytes> {
