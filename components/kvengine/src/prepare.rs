@@ -1074,9 +1074,14 @@ impl EngineCore {
             }
         }
         if let Ok(table_meta_file) = table_meta_file {
-            if let Ok(ia_file) =
-                IaFile::open_with_tiny_meta(id, fm, Arc::new(table_meta_file), ia_mgr, tiny_meta)
-            {
+            if let Ok(ia_file) = IaFile::open_with_tiny_meta(
+                id,
+                fm,
+                Arc::new(table_meta_file),
+                ia_mgr,
+                tiny_meta,
+                true,
+            ) {
                 return Ok(Some(ia_file));
             }
         }
@@ -1159,7 +1164,7 @@ impl EngineCore {
             Some(data_len),
         )?;
         let table_meta_file = Arc::new(meta_file);
-        Ok(IaFile::open(id, fm, table_meta_file, ia_mgr.clone())?)
+        Ok(IaFile::open(id, fm, table_meta_file, ia_mgr.clone(), true)?)
     }
 
     fn try_open_local_auto_ia_file(
@@ -1262,7 +1267,7 @@ impl EngineCore {
             let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx else {
                 unreachable!("ia_ctx should be enabled");
             };
-            IaFile::open(id, fm, table_meta_file, ia_mgr.clone())?
+            IaFile::open(id, fm, table_meta_file, ia_mgr.clone(), true)?
         };
 
         let local_file: Option<Arc<dyn File>> = if let Some(local_data) = local_data {
