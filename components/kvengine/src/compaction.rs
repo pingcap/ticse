@@ -8690,9 +8690,11 @@ impl CompactRunner {
                     .with_label_values(&["schema_out_of_date"])
                     .inc();
                 error!("shard {} decode row to columnar failed {}", tag, info);
-                if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
-                    shard.set_outdated_schema_ver(info.schema_ver);
-                    self.engine.refresh_shard_states(&shard);
+                if info.schema_ver > 0 {
+                    if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                        shard.set_outdated_schema_ver(info.schema_ver);
+                        self.engine.refresh_shard_states(&shard);
+                    }
                 }
                 self.schedule_pending_compaction();
                 true
