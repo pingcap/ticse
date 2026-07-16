@@ -1,0 +1,1138 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>YATP Simulator Report</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --background: #f5f7fb;
+      --surface: #ffffff;
+      --surface-muted: #f8fafc;
+      --text: #172033;
+      --muted: #667085;
+      --border: #dce2ea;
+      --accent: #3157d5;
+      --accent-soft: #eaf0ff;
+      --good: #087f5b;
+      --warning: #b54708;
+      --shadow: 0 8px 24px rgba(15, 23, 42, 0.06);
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--background);
+      color: var(--text);
+      font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+    }
+
+    header {
+      background: linear-gradient(135deg, #15234a, #3157d5);
+      color: #ffffff;
+      padding: 38px max(24px, calc((100vw - 1440px) / 2));
+    }
+
+    header h1 {
+      margin: 0 0 8px;
+      font-size: 30px;
+      letter-spacing: -0.02em;
+    }
+
+    header p { margin: 0; color: #dce6ff; }
+
+    .badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 18px;
+    }
+
+    .badge {
+      border: 1px solid rgba(255, 255, 255, 0.28);
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.12);
+      padding: 4px 10px;
+      font-size: 12px;
+    }
+
+    main {
+      width: min(1440px, calc(100% - 40px));
+      margin: 28px auto 56px;
+    }
+
+    section {
+      margin-bottom: 24px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--surface);
+      box-shadow: var(--shadow);
+      padding: 22px;
+    }
+
+    details > summary {
+      cursor: pointer;
+      list-style-position: outside;
+    }
+
+    .details-title {
+      display: inline;
+      font-size: 19px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+    }
+
+    .details-description {
+      display: block;
+      margin: 5px 0 0 18px;
+      color: var(--muted);
+      font-weight: 400;
+    }
+
+    .details-content { margin-top: 16px; }
+
+    h2 {
+      margin: 0 0 4px;
+      font-size: 19px;
+      letter-spacing: -0.01em;
+    }
+
+    h3 {
+      margin: 22px 0 8px;
+      font-size: 15px;
+    }
+
+    .section-description {
+      margin: 0 0 16px;
+      color: var(--muted);
+    }
+
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    th, td {
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      text-align: right;
+      white-space: nowrap;
+    }
+
+    th {
+      position: sticky;
+      top: 0;
+      z-index: 1;
+      background: #eef2f8;
+      color: #3c475d;
+      font-weight: 650;
+    }
+
+    th:first-child, td:first-child,
+    .text-cell { text-align: left; }
+
+    tbody tr:last-child td { border-bottom: 0; }
+    tbody tr:hover { background: #f8faff; }
+
+    .phase-summary-list {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 14px;
+    }
+
+    .phase-summary-card {
+      min-width: 0;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      background: var(--surface-muted);
+    }
+
+    .phase-summary-header {
+      border-bottom: 1px solid var(--border);
+      background: #eef2f8;
+      padding: 10px 14px;
+    }
+
+    .phase-summary-title {
+      font-size: 14px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .phase-summary-body { padding: 6px 14px 10px; }
+
+    .phase-workload {
+      padding: 7px 0;
+      border-bottom: 1px solid #e8ecf2;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .phase-workload-name { color: #3c475d; font-weight: 650; }
+    .phase-workload-latency {
+      margin: 3px 0 0 22px;
+      color: var(--muted);
+    }
+
+    .phase-total {
+      padding: 2px 0 8px;
+      border-bottom: 1px solid #e8ecf2;
+      color: #3c475d;
+      font-size: 12px;
+      font-weight: 650;
+      font-variant-numeric: tabular-nums;
+    }
+
+    pre {
+      max-height: 520px;
+      margin: 0;
+      overflow: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #111827;
+      color: #dbeafe;
+      padding: 16px;
+      font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    .chart-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 16px;
+      margin-bottom: 20px;
+    }
+
+    .chart-card {
+      min-width: 0;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      background: var(--surface-muted);
+      padding: 14px;
+    }
+
+    .chart-card h3 { margin: 0 0 8px; }
+    .chart-card svg {
+      display: block;
+      width: 100%;
+      min-height: 210px;
+      height: auto;
+      cursor: crosshair;
+    }
+
+    .chart-shell { position: relative; }
+
+    .chart-tooltip {
+      position: absolute;
+      z-index: 3;
+      min-width: 220px;
+      max-width: min(420px, calc(100% - 16px));
+      padding: 10px 12px;
+      border: 1px solid #b8c3d4;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.97);
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16);
+      color: var(--text);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      pointer-events: none;
+    }
+
+    .chart-tooltip.hidden { display: none; }
+
+    .tooltip-title {
+      margin-bottom: 6px;
+      color: #3c475d;
+      font-weight: 650;
+    }
+
+    .tooltip-row {
+      display: grid;
+      grid-template-columns: 9px minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 7px;
+      padding: 2px 0;
+    }
+
+    .tooltip-swatch {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+    }
+
+    .tooltip-label {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .tooltip-value { margin-left: 8px; font-weight: 650; }
+
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 14px;
+      margin-top: 8px;
+      color: var(--muted);
+      font-size: 11px;
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      margin: 0;
+      border: 0;
+      background: transparent;
+      color: inherit;
+      padding: 3px 5px;
+      border-radius: 4px;
+      font: inherit;
+      cursor: pointer;
+    }
+
+    .legend-item:hover, .legend-item:focus-visible { background: var(--accent-soft); }
+    .legend-item.is-disabled { opacity: 0.42; text-decoration: line-through; }
+    .legend-swatch { width: 10px; height: 3px; border-radius: 2px; }
+    .muted { color: var(--muted); }
+    .empty { margin: 10px 0 0; color: var(--muted); font-style: italic; }
+
+    footer {
+      width: min(1440px, calc(100% - 40px));
+      margin: -34px auto 32px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    @media (max-width: 700px) {
+      header { padding: 28px 20px; }
+      main { width: calc(100% - 20px); margin-top: 16px; }
+      section { padding: 16px; }
+      .chart-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>YATP Simulator Report</h1>
+    <p id="run-meta">Loading report data…</p>
+    <div id="run-badges" class="badges"></div>
+  </header>
+
+  <main>
+    <section id="configuration">
+      <details id="configuration-details">
+        <summary>
+          <span class="details-title">Configuration</span>
+          <span class="details-description">The exact configuration embedded in the machine-readable report.</span>
+        </summary>
+        <div class="details-content">
+          <pre id="configuration-json"></pre>
+        </div>
+      </details>
+    </section>
+
+    <section id="workload-summary">
+      <h2>SUMMARY</h2>
+      <p class="section-description">One phase per active workload combination, with QPS, CPU, and latency grouped under each workload.</p>
+      <div id="workload-phase-summary" class="phase-summary-list"></div>
+    </section>
+
+    <section id="windows">
+      <h2>Interval windows</h2>
+      <p class="section-description">Periodic snapshots across warmup and measurement phases.</p>
+      <div class="chart-grid">
+        <div class="chart-card">
+          <h3>Task latency avg by task runtime</h3>
+          <div id="task-latency-avg-chart"></div>
+        </div>
+        <div class="chart-card">
+          <h3>Task latency p99 by task runtime</h3>
+          <div id="task-latency-p99-chart"></div>
+        </div>
+        <div class="chart-card">
+          <h3>Task-slice wait p99 by keyspace</h3>
+          <div id="slice-wait-p99-chart"></div>
+        </div>
+        <div class="chart-card">
+          <h3>Task QPS by task runtime</h3>
+          <div id="qps-chart"></div>
+        </div>
+        <div class="chart-card">
+          <h3>Task CPU consume by keyspace</h3>
+          <div id="cpu-chart"></div>
+        </div>
+        <div class="chart-card">
+          <h3>Keyspace Fair Queue Length</h3>
+          <div id="fair-queue-length-chart"></div>
+        </div>
+        <div class="chart-card">
+          <h3>Keyspace Fair Queue Task Slice Waits</h3>
+          <div id="fair-queue-task-slice-waits-chart"></div>
+        </div>
+      </div>
+      <details id="window-details">
+        <summary>
+          <span class="details-title">Interval task details</span>
+          <span class="details-description">One row per task runtime in every sampled window.</span>
+        </summary>
+        <div id="windows-table" class="details-content"></div>
+      </details>
+    </section>
+  </main>
+
+  <footer id="report-footer"></footer>
+
+  <script id="report-data" type="application/json">__YATP_SIM_REPORT_DATA__</script>
+  <script>
+    "use strict";
+
+    (() => {
+      const report = JSON.parse(document.getElementById("report-data").textContent);
+      const displayedWindows = report.windows.filter((window) => window.phase !== "drain");
+      const colors = [
+        "#3157d5", "#d9485f", "#14866d", "#8e44ad", "#d97706",
+        "#0891b2", "#4f46e5", "#65a30d", "#be185d", "#475569"
+      ];
+
+      function isNumber(value) {
+        return typeof value === "number" && Number.isFinite(value);
+      }
+
+      function formatNumber(value, digits = 3) {
+        if (!isNumber(value)) return "N/A";
+        return value.toFixed(digits);
+      }
+
+      function formatCompactNumber(value, digits = 3) {
+        if (!isNumber(value)) return "N/A";
+        const fixed = value.toFixed(digits);
+        const compact = fixed.includes(".")
+          ? fixed.replace(/0+$/, "").replace(/\.$/, "")
+          : fixed;
+        return compact === "-0" ? "0" : compact;
+      }
+
+      function formatAxisNumber(value) {
+        if (!isNumber(value)) return "N/A";
+        if (value === 0) return "0";
+        const magnitude = Math.floor(Math.log10(Math.abs(value)));
+        const decimalPlaces = Math.min(12, Math.max(0, 3 - magnitude));
+        const fixed = value.toFixed(decimalPlaces);
+        return fixed.includes(".") ? fixed.replace(/0+$/, "").replace(/\.$/, "") : fixed;
+      }
+
+      function formatInteger(value) {
+        if (!isNumber(value)) return "N/A";
+        return Math.trunc(value).toLocaleString("en-US");
+      }
+
+      function formatLatency(seconds) {
+        if (!isNumber(seconds)) return "N/A";
+        if (seconds < 0.001) return `${formatCompactNumber(seconds * 1000000)}us`;
+        if (seconds < 1) return `${formatCompactNumber(seconds * 1000)}ms`;
+        return `${formatCompactNumber(seconds)}s`;
+      }
+
+      function distributionValue(distribution, field, scale = 1, digits = 3) {
+        if (!distribution || !isNumber(distribution[field])) return "N/A";
+        return formatNumber(distribution[field] * scale, digits);
+      }
+
+      function sum(rows, selector) {
+        return rows.reduce((total, row) => total + (selector(row) || 0), 0);
+      }
+
+      function appendText(parent, tag, value, className) {
+        const element = document.createElement(tag);
+        if (className) element.className = className;
+        element.textContent = value;
+        parent.appendChild(element);
+        return element;
+      }
+
+      function renderTable(container, columns, rows, emptyMessage) {
+        container.replaceChildren();
+        if (!rows.length) {
+          appendText(container, "p", emptyMessage, "empty");
+          return;
+        }
+
+        const wrap = document.createElement("div");
+        wrap.className = "table-wrap";
+        const table = document.createElement("table");
+        const thead = document.createElement("thead");
+        const headerRow = document.createElement("tr");
+        columns.forEach((column) => {
+          const th = document.createElement("th");
+          th.textContent = column.label;
+          if (column.text) th.className = "text-cell";
+          headerRow.appendChild(th);
+        });
+        thead.appendChild(headerRow);
+        table.appendChild(thead);
+
+        const tbody = document.createElement("tbody");
+        rows.forEach((row) => {
+          const tr = document.createElement("tr");
+          columns.forEach((column) => {
+            const td = document.createElement("td");
+            if (column.text) td.className = "text-cell";
+            td.textContent = String(column.value(row));
+            tr.appendChild(td);
+          });
+          tbody.appendChild(tr);
+        });
+        table.appendChild(tbody);
+        wrap.appendChild(table);
+        container.appendChild(wrap);
+      }
+
+      function addBadge(text) {
+        appendText(document.getElementById("run-badges"), "span", text, "badge");
+      }
+
+      function renderHeader() {
+        const fairness = report.config["read-pool"]["keyspace-fairness"];
+        const generated = new Date(report.generated_at_unix_seconds * 1000);
+        document.getElementById("run-meta").textContent =
+          `Generated ${generated.toISOString()} · schema ${report.schema_version}`;
+        addBadge(`fairness ${fairness.enabled ? "on" : "off"}`);
+        addBadge(`${report.config["read-pool"].workers} workers`);
+        addBadge(`warmup ${report.config["warmup-duration"]}`);
+        addBadge(`duration ${report.config.duration}`);
+      }
+
+      function taskLabel(task) {
+        return `${task.keyspace_name}/${task.task_name}`;
+      }
+
+      function renderSummary() {
+        document.getElementById("configuration-json").textContent =
+          JSON.stringify(report.config, null, 2);
+        const container = document.getElementById("workload-phase-summary");
+        container.replaceChildren();
+        const workerCapacity = report.config["read-pool"].workers;
+        report.summary.workload_phases.forEach((phase) => {
+          const window = phase.metrics;
+          const activeRuntimeIds = new Set(phase.active_runtime_ids);
+          const tasks = window.tasks.filter((task) => activeRuntimeIds.has(task.runtime_id));
+          const card = document.createElement("article");
+          card.className = "phase-summary-card";
+          const header = document.createElement("div");
+          header.className = "phase-summary-header";
+          appendText(
+            header,
+            "span",
+            `Phase${phase.number}: [${tasks.map(taskLabel).join(", ")}], interval=[${formatNumber(window.start_seconds)}s, ${formatNumber(window.end_seconds)}s) duration=${formatNumber(window.duration_seconds)}s`,
+            "phase-summary-title"
+          );
+          card.appendChild(header);
+
+          const body = document.createElement("div");
+          body.className = "phase-summary-body";
+          const totalCpuCores = sum(
+            window.keyspaces,
+            (keyspace) => keyspace.task_poll_cpu_cores
+          );
+          appendText(
+            body,
+            "div",
+            `Total CPU: ${formatCompactNumber(totalCpuCores)} cores, utilization: ${formatCompactNumber(totalCpuCores / workerCapacity * 100, 1)}%`,
+            "phase-total"
+          );
+          tasks.forEach((task) => {
+            const workload = document.createElement("div");
+            workload.className = "phase-workload";
+            appendText(
+              workload,
+              "div",
+              `[${taskLabel(task)}] QPS: ${formatCompactNumber(task.throughput_qps)}, CPU: ${formatCompactNumber(task.task_poll_cpu_cores)} cores, utilization: ${formatCompactNumber(task.task_poll_cpu_cores / workerCapacity * 100, 1)}%`,
+              "phase-workload-name"
+            );
+            appendText(
+              workload,
+              "div",
+              `Latency: avg=${formatLatency(task.task_latency_seconds.average)}, p50=${formatLatency(task.task_latency_seconds.p50)}, p80=${formatLatency(task.task_latency_seconds.p80)}, p95=${formatLatency(task.task_latency_seconds.p95)}, p99=${formatLatency(task.task_latency_seconds.p99)}`,
+              "phase-workload-latency"
+            );
+            body.appendChild(workload);
+          });
+          card.appendChild(body);
+          container.appendChild(card);
+        });
+        if (!report.summary.workload_phases.length) {
+          appendText(container, "p", "No workload phases were recorded.", "empty");
+        }
+      }
+
+      function svgElement(name, attributes) {
+        const element = document.createElementNS("http://www.w3.org/2000/svg", name);
+        Object.entries(attributes || {}).forEach(([key, value]) => element.setAttribute(key, value));
+        return element;
+      }
+
+      function pointSegments(points) {
+        const segments = [];
+        let current = [];
+        points.forEach((point) => {
+          if (isNumber(point.y)) {
+            current.push(point);
+          } else if (current.length) {
+            segments.push(current);
+            current = [];
+          }
+        });
+        if (current.length) segments.push(current);
+        return segments;
+      }
+
+      function buildTaskRuntimeLabels(descriptors) {
+        const counts = new Map();
+        descriptors.forEach((descriptor) => {
+          const base = `${descriptor.keyspace_name}-${descriptor.task_name}`;
+          counts.set(base, (counts.get(base) || 0) + 1);
+        });
+        const labels = new Map();
+        descriptors.forEach((descriptor) => {
+          const base = `${descriptor.keyspace_name}-${descriptor.task_name}`;
+          labels.set(
+            descriptor.runtime_id,
+            counts.get(base) > 1 ? `${base} (runtime ${descriptor.runtime_id})` : base
+          );
+        });
+        return labels;
+      }
+
+      function buildKeyspaceLabels(descriptors) {
+        const counts = new Map();
+        descriptors.forEach((descriptor) => {
+          counts.set(
+            descriptor.keyspace_name,
+            (counts.get(descriptor.keyspace_name) || 0) + 1
+          );
+        });
+        const labels = new Map();
+        descriptors.forEach((descriptor) => {
+          const name = descriptor.keyspace_name;
+          labels.set(
+            descriptor.keyspace_id,
+            counts.get(name) > 1 ? `${name} (keyspace ${descriptor.keyspace_id})` : name
+          );
+        });
+        return labels;
+      }
+
+      function seriesColor(index) {
+        if (index < colors.length) return colors[index];
+        return `hsl(${(index * 137.508) % 360} 62% 43%)`;
+      }
+
+      function timeDisplayUnit(maxSeconds) {
+        if (maxSeconds >= 1) return { scale: 1, unit: "s" };
+        if (maxSeconds >= 0.001) return { scale: 1000, unit: "ms" };
+        return { scale: 1000000, unit: "µs" };
+      }
+
+      function taskRuntimeSeries(labels, metricName, value) {
+        return report.task_runtimes.map((descriptor) => ({
+          id: `task:${descriptor.runtime_id}:${metricName}`,
+          label: labels.get(descriptor.runtime_id),
+          value: (window) => {
+            const row = window.tasks.find(
+              (candidate) => candidate.runtime_id === descriptor.runtime_id
+            );
+            return row ? value(row) : null;
+          }
+        }));
+      }
+
+      function keyspaceSeries(labels, metricName, value) {
+        return report.keyspaces.map((descriptor) => ({
+          id: `keyspace:${descriptor.keyspace_id}:${metricName}`,
+          label: labels.get(descriptor.keyspace_id),
+          value: (window) => {
+            const row = window.keyspaces.find(
+              (candidate) => candidate.keyspace_id === descriptor.keyspace_id
+            );
+            return row ? value(row) : null;
+          }
+        }));
+      }
+
+      function renderLineChart(container, options) {
+        container.replaceChildren();
+        const windows = displayedWindows;
+        if (!windows.length) {
+          appendText(container, "p", "No interval samples were recorded.", "empty");
+          return;
+        }
+        if (!options.series.length) {
+          appendText(container, "p", options.unavailableMessage, "empty");
+          return;
+        }
+
+        const width = 1000;
+        const height = 215;
+        const margin = { top: 24, right: 24, bottom: 52, left: 76 };
+        const plotWidth = width - margin.left - margin.right;
+        const plotHeight = height - margin.top - margin.bottom;
+        const minX = Math.min(...windows.map((window) => window.start_seconds));
+        const rawMaxX = Math.max(...windows.map((window) => window.end_seconds));
+        const totalDurationSeconds = Math.max(0, rawMaxX - minX);
+        const xDisplay = timeDisplayUnit(totalDurationSeconds);
+        const maxX = rawMaxX > minX ? rawMaxX : minX + 1 / xDisplay.scale;
+        const series = options.series
+          .map((definition, index) => ({
+            id: definition.id,
+            label: definition.label,
+            color: seriesColor(index),
+            points: windows.map((window) => {
+              const value = definition.value(window);
+              return {
+                x: window.end_seconds,
+                y: isNumber(value) ? value : null,
+                phase: window.phase,
+                start: window.start_seconds,
+                end: window.end_seconds
+              };
+            })
+          }))
+          .filter((entry) => entry.points.some((point) => isNumber(point.y)));
+        if (!series.length) {
+          appendText(container, "p", options.unavailableMessage, "empty");
+          return;
+        }
+        const hiddenSeries = new Set();
+
+        function draw() {
+          container.replaceChildren();
+          const activeSeries = series.filter((entry) => !hiddenSeries.has(entry.id));
+          const rawMaxY = Math.max(
+            0,
+            ...activeSeries.flatMap((entry) =>
+              entry.points.filter((point) => isNumber(point.y)).map((point) => point.y)
+            )
+          );
+          const paddedMaxY = rawMaxY > 0 ? rawMaxY * 1.08 : 0;
+          const yDisplay = options.timeValues
+            ? timeDisplayUnit(paddedMaxY)
+            : { scale: 1, unit: options.unit };
+          const maxY = paddedMaxY > 0
+            ? paddedMaxY
+            : (options.timeValues ? 1 / yDisplay.scale : 1);
+          const yAxisLabel = options.timeValues
+            ? `${options.yLabel} (${yDisplay.unit})`
+            : options.yLabel;
+          const xPosition = (value) =>
+            margin.left + ((value - minX) / (maxX - minX)) * plotWidth;
+          const yPosition = (value) =>
+            margin.top + plotHeight - (value / maxY) * plotHeight;
+
+          const shell = document.createElement("div");
+          shell.className = "chart-shell";
+          const svg = svgElement("svg", {
+            viewBox: `0 0 ${width} ${height}`,
+            role: "img",
+            "aria-label": `${yAxisLabel}. Hover to inspect a window.`
+          });
+
+          for (let index = 0; index <= 5; index += 1) {
+            const ratio = index / 5;
+            const y = margin.top + plotHeight * ratio;
+            svg.appendChild(svgElement("line", {
+              x1: margin.left,
+              y1: y,
+              x2: width - margin.right,
+              y2: y,
+              stroke: "#dce2ea",
+              "stroke-width": 1
+            }));
+            const label = svgElement("text", {
+              x: margin.left - 10,
+              y: y + 4,
+              "text-anchor": "end",
+              fill: "#667085",
+              "font-size": 11
+            });
+            label.textContent = formatAxisNumber(maxY * (1 - ratio) * yDisplay.scale);
+            svg.appendChild(label);
+          }
+
+          for (let index = 0; index <= 5; index += 1) {
+            const ratio = index / 5;
+            const x = margin.left + plotWidth * ratio;
+            const label = svgElement("text", {
+              x,
+              y: height - 20,
+              "text-anchor": "middle",
+              fill: "#667085",
+              "font-size": 11
+            });
+            const tickSeconds = minX + (maxX - minX) * ratio;
+            label.textContent = `${formatAxisNumber(tickSeconds * xDisplay.scale)}${xDisplay.unit}`;
+            svg.appendChild(label);
+          }
+
+          activeSeries.forEach((entry) => {
+            pointSegments(entry.points).forEach((segment) => {
+              const coordinates = segment
+                .map((point) => `${xPosition(point.x)},${yPosition(point.y)}`)
+                .join(" ");
+              svg.appendChild(svgElement("polyline", {
+                points: coordinates,
+                fill: "none",
+                stroke: entry.color,
+                "stroke-width": 2.5,
+                "stroke-linejoin": "round",
+                "stroke-linecap": "round"
+              }));
+            });
+            entry.points.filter((point) => isNumber(point.y)).forEach((point) => {
+              svg.appendChild(svgElement("circle", {
+                cx: xPosition(point.x),
+                cy: yPosition(point.y),
+                r: 2.5,
+                fill: entry.color
+              }));
+            });
+          });
+
+          const axisLabel = svgElement("text", {
+            x: 18,
+            y: margin.top + plotHeight / 2,
+            transform: `rotate(-90 18 ${margin.top + plotHeight / 2})`,
+            "text-anchor": "middle",
+            fill: "#475569",
+            "font-size": 12
+          });
+          axisLabel.textContent = yAxisLabel;
+          svg.appendChild(axisLabel);
+
+          const hoverLayer = svgElement("g", { visibility: "hidden" });
+          hoverLayer.style.pointerEvents = "none";
+          svg.appendChild(hoverLayer);
+          shell.appendChild(svg);
+
+          const tooltip = document.createElement("div");
+          tooltip.className = "chart-tooltip hidden";
+          tooltip.setAttribute("role", "status");
+          shell.appendChild(tooltip);
+          container.appendChild(shell);
+
+          function hideTooltip() {
+            tooltip.classList.add("hidden");
+            hoverLayer.setAttribute("visibility", "hidden");
+          }
+
+          svg.addEventListener("pointermove", (event) => {
+            if (!activeSeries.length) {
+              hideTooltip();
+              return;
+            }
+            const matrix = svg.getScreenCTM();
+            if (!matrix) return;
+            const cursor = svg.createSVGPoint();
+            cursor.x = event.clientX;
+            cursor.y = event.clientY;
+            const svgPoint = cursor.matrixTransform(matrix.inverse());
+            const hoveredX = Math.min(
+              maxX,
+              Math.max(minX, minX + ((svgPoint.x - margin.left) / plotWidth) * (maxX - minX))
+            );
+            let windowIndex = 0;
+            windows.forEach((window, index) => {
+              if (
+                Math.abs(window.end_seconds - hoveredX) <
+                Math.abs(windows[windowIndex].end_seconds - hoveredX)
+              ) {
+                windowIndex = index;
+              }
+            });
+            const window = windows[windowIndex];
+            const markerX = xPosition(window.end_seconds);
+            hoverLayer.replaceChildren();
+            hoverLayer.appendChild(svgElement("line", {
+              x1: markerX,
+              y1: margin.top,
+              x2: markerX,
+              y2: margin.top + plotHeight,
+              stroke: "#64748b",
+              "stroke-width": 1.25,
+              "stroke-dasharray": "4 4"
+            }));
+            activeSeries.forEach((entry) => {
+              const point = entry.points[windowIndex];
+              if (!isNumber(point.y)) return;
+              hoverLayer.appendChild(svgElement("circle", {
+                cx: markerX,
+                cy: yPosition(point.y),
+                r: 4.5,
+                fill: entry.color,
+                stroke: "#ffffff",
+                "stroke-width": 1.5
+              }));
+            });
+            hoverLayer.setAttribute("visibility", "visible");
+
+            tooltip.replaceChildren();
+            appendText(
+              tooltip,
+              "div",
+              `${window.phase} · [` +
+                `${formatNumber(window.start_seconds * xDisplay.scale)}${xDisplay.unit}, ` +
+                `${formatNumber(window.end_seconds * xDisplay.scale)}${xDisplay.unit})`,
+              "tooltip-title"
+            );
+            activeSeries.forEach((entry) => {
+              const point = entry.points[windowIndex];
+              const row = document.createElement("div");
+              row.className = "tooltip-row";
+              const swatch = document.createElement("span");
+              swatch.className = "tooltip-swatch";
+              swatch.style.backgroundColor = entry.color;
+              row.appendChild(swatch);
+              appendText(row, "span", entry.label, "tooltip-label");
+              appendText(
+                row,
+                "span",
+                isNumber(point.y)
+                  ? `${formatNumber(point.y * yDisplay.scale)} ${yDisplay.unit}`
+                  : "N/A",
+                "tooltip-value"
+              );
+              tooltip.appendChild(row);
+            });
+            tooltip.classList.remove("hidden");
+
+            const shellRect = shell.getBoundingClientRect();
+            const pointerX = event.clientX - shellRect.left;
+            const pointerY = event.clientY - shellRect.top;
+            const tooltipHeight = tooltip.offsetHeight;
+            const top = pointerY + tooltipHeight + 14 <= shellRect.height - 8
+              ? pointerY + 14
+              : pointerY - tooltipHeight - 14;
+            const maxTop = Math.max(8, shellRect.height - tooltipHeight - 8);
+            tooltip.style.top = `${Math.min(maxTop, Math.max(8, top))}px`;
+            if (pointerX > shellRect.width * 0.62) {
+              tooltip.style.left = `${Math.max(8, pointerX - 14)}px`;
+              tooltip.style.transform = "translateX(-100%)";
+            } else {
+              tooltip.style.left = `${pointerX + 14}px`;
+              tooltip.style.transform = "none";
+            }
+          });
+          svg.addEventListener("pointerleave", hideTooltip);
+
+          const legend = document.createElement("div");
+          legend.className = "legend";
+          series.forEach((entry) => {
+            const item = document.createElement("button");
+            item.type = "button";
+            item.className = "legend-item";
+            const hidden = hiddenSeries.has(entry.id);
+            item.classList.toggle("is-disabled", hidden);
+            item.setAttribute("aria-pressed", String(!hidden));
+            const swatch = document.createElement("span");
+            swatch.className = "legend-swatch";
+            swatch.style.backgroundColor = entry.color;
+            item.appendChild(swatch);
+            appendText(item, "span", entry.label);
+            item.addEventListener("click", () => {
+              const visibleSeries = series.filter(
+                (candidate) => !hiddenSeries.has(candidate.id)
+              );
+              const isOnlyVisibleSeries =
+                visibleSeries.length === 1 && visibleSeries[0].id === entry.id;
+              hiddenSeries.clear();
+              if (!isOnlyVisibleSeries) {
+                series.forEach((candidate) => {
+                  if (candidate.id !== entry.id) hiddenSeries.add(candidate.id);
+                });
+              }
+              draw();
+            });
+            legend.appendChild(item);
+          });
+          container.appendChild(legend);
+        }
+
+        draw();
+      }
+
+      function renderWindows() {
+        const taskLabels = buildTaskRuntimeLabels(report.task_runtimes);
+        const keyspaceLabels = buildKeyspaceLabels(report.keyspaces);
+        const fairnessEnabled = report.config["read-pool"]["keyspace-fairness"].enabled;
+        renderLineChart(
+          document.getElementById("task-latency-avg-chart"),
+          {
+            series: taskRuntimeSeries(taskLabels, "latency-avg", (row) =>
+              row.task_latency_seconds && isNumber(row.task_latency_seconds.average)
+                ? row.task_latency_seconds.average
+                : null
+            ),
+            yLabel: "task latency avg",
+            timeValues: true,
+            unavailableMessage: "N/A: no completed whole-task latency samples were recorded."
+          }
+        );
+        renderLineChart(
+          document.getElementById("task-latency-p99-chart"),
+          {
+            series: taskRuntimeSeries(taskLabels, "latency-p99", (row) =>
+              row.task_latency_seconds && isNumber(row.task_latency_seconds.p99)
+                ? row.task_latency_seconds.p99
+                : null
+            ),
+            yLabel: "task latency p99",
+            timeValues: true,
+            unavailableMessage: "N/A: no completed whole-task latency samples were recorded."
+          }
+        );
+        renderLineChart(
+          document.getElementById("slice-wait-p99-chart"),
+          {
+            series: keyspaceSeries(keyspaceLabels, "slice-wait-p99", (row) =>
+              row.fair_queue_task_slice_wait_seconds &&
+                isNumber(row.fair_queue_task_slice_wait_seconds.p99)
+                ? row.fair_queue_task_slice_wait_seconds.p99
+                : null
+            ),
+            yLabel: "task-slice wait p99",
+            timeValues: true,
+            unavailableMessage: fairnessEnabled
+              ? "N/A: no fair-queue task-slice wait samples were recorded."
+              : "N/A: keyspace fairness is disabled, so fair-queue slice-wait metrics are unavailable."
+          }
+        );
+        renderLineChart(
+          document.getElementById("qps-chart"),
+          {
+            series: taskRuntimeSeries(
+              taskLabels,
+              "qps",
+              (row) => row.throughput_qps
+            ),
+            yLabel: "task QPS",
+            unit: "QPS",
+            unavailableMessage: "N/A: no completed-throughput samples were recorded."
+          }
+        );
+        const cpuSeries = keyspaceSeries(
+          keyspaceLabels,
+          "cpu",
+          (row) => row.task_poll_cpu_cores
+        );
+        cpuSeries.push({
+          id: "total:cpu",
+          label: "total",
+          value: (window) => {
+            const validValues = window.keyspaces
+              .map((row) => row.task_poll_cpu_cores)
+              .filter(isNumber);
+            return validValues.length ? sum(validValues, (value) => value) : null;
+          }
+        });
+        renderLineChart(
+          document.getElementById("cpu-chart"),
+          {
+            series: cpuSeries,
+            yLabel: "CPU cores",
+            unit: "cores",
+            unavailableMessage: "N/A: no keyspace task-poll CPU samples were recorded."
+          }
+        );
+        renderLineChart(
+          document.getElementById("fair-queue-length-chart"),
+          {
+            series: keyspaceSeries(keyspaceLabels, "queue-length-p99", (row) =>
+              row.fair_queue_length && isNumber(row.fair_queue_length.p99)
+                ? row.fair_queue_length.p99
+                : null
+            ),
+            yLabel: "fair-queue length p99",
+            unit: "slices",
+            unavailableMessage: fairnessEnabled
+              ? "N/A: fair-queue length p99 has no samples or is above the largest histogram bucket."
+              : "N/A: keyspace fairness is disabled, so fair-queue length metrics are unavailable."
+          }
+        );
+        renderLineChart(
+          document.getElementById("fair-queue-task-slice-waits-chart"),
+          {
+            series: keyspaceSeries(keyspaceLabels, "task-slice-waits-p99", (row) =>
+              row.fair_queue_task_slice_waits &&
+                isNumber(row.fair_queue_task_slice_waits.p99)
+                ? row.fair_queue_task_slice_waits.p99
+                : null
+            ),
+            yLabel: "task-slice waits p99",
+            unit: "waits",
+            unavailableMessage: fairnessEnabled
+              ? "N/A: fair-queue task-slice waits p99 has no samples or is above the largest histogram bucket."
+              : "N/A: keyspace fairness is disabled, so fair-queue task-slice wait-count metrics are unavailable."
+          }
+        );
+
+        const rows = displayedWindows.flatMap((window) =>
+          window.tasks.map((task) => ({
+            ...task,
+            phase: window.phase,
+            start: window.start_seconds,
+            end: window.end_seconds,
+            duration: window.duration_seconds
+          }))
+        );
+        const columns = [
+          { label: "Phase", text: true, value: (row) => row.phase },
+          { label: "Start s", value: (row) => formatNumber(row.start) },
+          { label: "End s", value: (row) => formatNumber(row.end) },
+          { label: "Duration s", value: (row) => formatNumber(row.duration) },
+          { label: "Keyspace", text: true, value: (row) => row.keyspace_name },
+          { label: "Keyspace ID", value: (row) => formatInteger(row.keyspace_id) },
+          { label: "Task", text: true, value: (row) => row.task_name },
+          { label: "Runtime", value: (row) => formatInteger(row.runtime_id) },
+          { label: "Offered", value: (row) => formatInteger(row.offered) },
+          { label: "Submitted", value: (row) => formatInteger(row.submitted) },
+          { label: "Completed", value: (row) => formatInteger(row.completed) },
+          { label: "Suppressed", value: (row) => formatInteger(row.suppressed) },
+          { label: "Cancelled", value: (row) => formatInteger(row.cancelled) },
+          { label: "Outstanding", value: (row) => formatInteger(row.outstanding_at_end) },
+          { label: "QPS", value: (row) => formatNumber(row.throughput_qps) },
+          { label: "Poll CPU s", value: (row) => formatNumber(row.task_poll_cpu_seconds) },
+          { label: "CPU cores", value: (row) => formatNumber(row.task_poll_cpu_cores) },
+          { label: "Latency avg ms", value: (row) => distributionValue(row.task_latency_seconds, "average", 1000) },
+          { label: "Latency p95 ms", value: (row) => distributionValue(row.task_latency_seconds, "p95", 1000) },
+          { label: "Latency p99 ms", value: (row) => distributionValue(row.task_latency_seconds, "p99", 1000) }
+        ];
+        renderTable(
+          document.getElementById("windows-table"),
+          columns,
+          rows,
+          "No interval windows were recorded."
+        );
+      }
+
+      renderHeader();
+      renderSummary();
+      renderWindows();
+      document.getElementById("report-footer").textContent =
+        `YATP simulator report · schema ${report.schema_version} · all times use seconds unless labeled otherwise.`;
+    })();
+  </script>
+</body>
+</html>
