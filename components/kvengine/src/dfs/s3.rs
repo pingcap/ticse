@@ -75,6 +75,9 @@ pub const COS_STORAGE_CLASS_ARCHIVE: &str = "MAZ_ARCHIVE";
 pub const COS_STORAGE_CLASS_INTELLIGENT_TIERING: &str = "MAZ_INTELLIGENT_TIERING";
 
 const AWS_DOMAIN_STRING: &str = "amazonaws.com";
+const GCS_DOMAIN_STRING: &str = "storage.googleapis.com";
+const GCS_DELETED_METADATA_HEADER: &str = "x-goog-meta-deleted";
+const S3_DELETED_METADATA_HEADER: &str = "x-amz-meta-deleted";
 const S3_CHECKSUM_ALGORITHM_CRC32: &str = "CRC32";
 const S3_CHECKSUM_ALGORITHM_HEADER: &str = "x-amz-checksum-algorithm";
 const S3_CHECKSUM_CRC32_HEADER: &str = "x-amz-checksum-crc32";
@@ -113,6 +116,7 @@ pub enum CloudProvider {
     Aliyun,
     Tencentcloud,
     Volcengine,
+    Gcs,
     Unknown,
 }
 
@@ -128,6 +132,8 @@ impl CloudProvider {
             CloudProvider::Tencentcloud
         } else if lower.contains(volcengine::DOMAIN_STRING) {
             CloudProvider::Volcengine
+        } else if lower.contains(GCS_DOMAIN_STRING) {
+            CloudProvider::Gcs
         } else {
             CloudProvider::Unknown
         }
@@ -136,7 +142,7 @@ impl CloudProvider {
     /// Returns the provider-specific header prefix.
     pub fn header_prefix(&self) -> &'static str {
         match self {
-            CloudProvider::Aws | CloudProvider::Volcengine => "x-amz-",
+            CloudProvider::Aws | CloudProvider::Volcengine | CloudProvider::Gcs => "x-amz-",
             CloudProvider::Aliyun => "x-oss-",
             CloudProvider::Tencentcloud => "x-cos-",
             _ => "x-amz-",
@@ -417,9 +423,16 @@ impl S3FsCore {
             .map(|p| &endpoint[p + 3..])
             .unwrap_or(&endpoint);
         let provider = CloudProvider::from_endpoint(&endpoint);
+        let region = if provider == CloudProvider::Gcs && region.is_empty() {
+            "auto".to_string()
+        } else {
+            region
+        };
         // local deployed s3 service like minio does not support virtual host
         // addressing, it always has a port defined at the end.
-        let virtual_host = !no_schema_endpoint.contains(':');
+        // GCS also supports path-style addressing, which is required for
+        // domain-named buckets.
+        let virtual_host = provider != CloudProvider::Gcs && !no_schema_endpoint.contains(':');
         let hostname = if virtual_host {
             format!("{}.{}", &bucket, no_schema_endpoint)
         } else {
@@ -539,8 +552,22 @@ impl S3FsCore {
         self.provider == CloudProvider::Volcengine
     }
 
+    fn is_on_gcs(&self) -> bool {
+        self.provider == CloudProvider::Gcs
+    }
+
     pub fn storage_class_str(&self, storage_class: StorageClass) -> &'static str {
         self.provider.storage_class_str(storage_class)
+    }
+
+    fn add_tagging_headers(&self, req: &mut SignedRequest, tagging: &Tagging) {
+        if self.is_on_gcs() {
+            for tag in &tagging.tag_set.tag {
+                req.add_header(format!("x-amz-meta-{}", tag.key), &tag.value);
+            }
+        } else {
+            req.add_header("x-amz-tagging", &tagging.to_url_encoded());
+        }
     }
 
     /// Check if HTTP status code is retryable.
@@ -748,6 +775,17 @@ impl S3FsCore {
     }
 
     pub async fn is_removed(&self, file_key: &str) -> Result<bool, dfs::Error> {
+        if self.is_on_gcs() {
+            let headers = self
+                .head_object(file_key.to_string(), file_key.to_string())
+                .await?;
+            return Ok(headers
+                .get(GCS_DELETED_METADATA_HEADER)
+                .or_else(|| headers.get(S3_DELETED_METADATA_HEADER))
+                .map(String::as_str)
+                == Some("true"));
+        }
+
         let mut retry_cnt = 0;
         let file_type = get_file_type_from_key(file_key);
         let start_time_with_retry = Instant::now();
@@ -1152,7 +1190,7 @@ impl S3FsCore {
             let mut req = self.new_request("PUT", &key);
             req.add_header("Content-Length", &format!("{}", data.len()));
             if let Some(tagging) = tagging {
-                req.add_header("x-amz-tagging", &tagging.to_url_encoded());
+                self.add_tagging_headers(&mut req, tagging);
             }
             if let Some(storage_class) = storage_class.as_ref() {
                 if self.is_on_aws()
@@ -1374,8 +1412,10 @@ impl S3FsCore {
             req.add_header("x-amz-copy-source", source_key);
             req.add_header("x-amz-metadata-directive", "REPLACE");
             if let Some(target_tagging) = target_tagging {
-                req.add_header("x-amz-tagging", &target_tagging.to_url_encoded());
-                req.add_header("x-amz-tagging-directive", "REPLACE");
+                self.add_tagging_headers(&mut req, target_tagging);
+                if !self.is_on_gcs() {
+                    req.add_header("x-amz-tagging-directive", "REPLACE");
+                }
             }
             if let Some(target_storage_class) = target_storage_class.as_ref() {
                 if self.is_on_aws()
@@ -2103,9 +2143,10 @@ impl Dfs for S3Fs {
             || self.is_on_aliyun()
             || self.is_on_tencentcloud()
             || self.is_on_volcengine()
+            || self.is_on_gcs()
         {
             return Err(Error::Other(format!(
-                "{} permanently_remove is forbidden on AWS / alibaba cloud / tencent cloud / volcengine",
+                "{} permanently_remove is forbidden on AWS / alibaba cloud / tencent cloud / volcengine / GCS",
                 file_id
             )));
         }
@@ -2760,6 +2801,7 @@ mod tests {
     };
 
     use bytes::Buf;
+    use rusoto_mock::{MockCredentialsProvider, MockRequestDispatcher};
 
     use super::*;
     use crate::{
@@ -3363,9 +3405,138 @@ mod tests {
             CloudProvider::Volcengine
         );
         assert_eq!(
+            CloudProvider::from_endpoint("https://storage.googleapis.com"),
+            CloudProvider::Gcs
+        );
+        assert_eq!(
             CloudProvider::from_endpoint("http://127.0.0.1:9000"),
             CloudProvider::Unknown
         );
+    }
+
+    #[test]
+    fn test_gcs_s3_uses_path_style_and_auto_region() {
+        let s3c = rusoto_core::Client::new_with(
+            MockCredentialsProvider,
+            MockRequestDispatcher::with_status(200),
+        );
+        let core = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://storage.googleapis.com".to_string(),
+            String::new(),
+            "domain.example".to_string(),
+            "prefix".to_string(),
+            ConnOptions::default(),
+            false,
+        );
+
+        assert_eq!(core.provider, CloudProvider::Gcs);
+        assert!(!core.virtual_host);
+        assert_eq!(core.hostname, "storage.googleapis.com");
+        assert_eq!(
+            core.new_request("GET", "prefix/key").path,
+            "/domain.example/prefix/key"
+        );
+        assert!(matches!(
+            core.region,
+            Region::Custom { ref name, .. } if name == "auto"
+        ));
+    }
+
+    #[test]
+    fn test_gcs_s3_maps_object_tags_to_metadata_without_changing_aws() {
+        let tagging = Tagging::new_single_deleted();
+        let s3c = rusoto_core::Client::new_with(
+            MockCredentialsProvider,
+            MockRequestDispatcher::with_status(200),
+        );
+        let gcs = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://storage.googleapis.com".to_string(),
+            "auto".to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            ConnOptions::default(),
+            false,
+        );
+        let mut gcs_req = gcs.new_request("PUT", "key");
+        gcs.add_tagging_headers(&mut gcs_req, &tagging);
+        assert_eq!(
+            gcs_req.headers().get("x-amz-meta-deleted").unwrap()[0],
+            b"true"
+        );
+        assert!(!gcs_req.headers().contains_key("x-amz-tagging"));
+
+        let s3c = rusoto_core::Client::new_with(
+            MockCredentialsProvider,
+            MockRequestDispatcher::with_status(200),
+        );
+        let aws = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://s3.us-west-2.amazonaws.com".to_string(),
+            "us-west-2".to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            ConnOptions::default(),
+            false,
+        );
+        let mut aws_req = aws.new_request("PUT", "key");
+        aws.add_tagging_headers(&mut aws_req, &tagging);
+        assert_eq!(
+            aws_req.headers().get("x-amz-tagging").unwrap()[0],
+            b"deleted=true"
+        );
+        assert!(!aws_req.headers().contains_key("x-amz-meta-deleted"));
+    }
+
+    #[test]
+    fn test_gcs_s3_reads_deleted_marker_from_metadata() {
+        let s3c = rusoto_core::Client::new_with(
+            MockCredentialsProvider,
+            MockRequestDispatcher::with_status(200).with_header("x-goog-meta-deleted", "true"),
+        );
+        let core = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://storage.googleapis.com".to_string(),
+            "auto".to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            ConnOptions::default(),
+            false,
+        );
+
+        assert!(
+            core.runtime
+                .as_ref()
+                .unwrap()
+                .block_on(core.is_removed("prefix/key"))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn test_gcs_s3_forbids_unconditional_permanent_remove() {
+        let s3c = rusoto_core::Client::new_with(
+            MockCredentialsProvider,
+            MockRequestDispatcher::with_status(200),
+        );
+        let fs = S3Fs {
+            core: Arc::new(S3FsCore::new_with_s3_client(
+                s3c,
+                "https://storage.googleapis.com".to_string(),
+                "auto".to_string(),
+                "bucket".to_string(),
+                "prefix".to_string(),
+                ConnOptions::default(),
+                false,
+            )),
+        };
+
+        let err = fs
+            .get_runtime()
+            .block_on(fs.permanently_remove(42, Options::default()))
+            .unwrap_err();
+        assert!(err.to_string().contains("GCS"));
     }
 
     #[test]
