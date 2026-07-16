@@ -5688,6 +5688,33 @@ mod tests {
     }
 
     #[test]
+    fn test_missing_and_partial_raftstore_preserve_apply_pool_default() {
+        let default_pool_size = TikvConfig::default()
+            .raft_store
+            .apply_batch_system
+            .pool_size;
+
+        let without_raftstore: TikvConfig = toml::from_str("").unwrap();
+        assert_eq!(
+            without_raftstore.raft_store.apply_batch_system.pool_size,
+            default_pool_size
+        );
+
+        let partial_raftstore: TikvConfig = toml::from_str(
+            r#"
+            [raftstore]
+            raft-log-gc-threshold = 99
+            "#,
+        )
+        .unwrap();
+        assert_eq!(partial_raftstore.raft_store.raft_log_gc_threshold, 99);
+        assert_eq!(
+            partial_raftstore.raft_store.apply_batch_system.pool_size,
+            default_pool_size
+        );
+    }
+
+    #[test]
     fn test_config_template_is_valid() {
         let template_config = std::include_str!("../etc/config-template.toml")
             .lines()
@@ -5744,6 +5771,8 @@ mod tests {
         cfg.server.background_thread_count = default_cfg.server.background_thread_count;
         cfg.server.end_point_max_concurrency = default_cfg.server.end_point_max_concurrency;
         cfg.storage.scheduler_worker_pool_size = default_cfg.storage.scheduler_worker_pool_size;
+        cfg.raft_store.apply_batch_system.pool_size =
+            default_cfg.raft_store.apply_batch_system.pool_size;
         cfg.rocksdb.max_background_jobs = default_cfg.rocksdb.max_background_jobs;
         cfg.rocksdb.max_background_flushes = default_cfg.rocksdb.max_background_flushes;
         cfg.rocksdb.max_sub_compactions = default_cfg.rocksdb.max_sub_compactions;
