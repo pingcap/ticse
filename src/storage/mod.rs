@@ -752,16 +752,17 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     },
                 ))
             };
-            if is_sync {
+            if is_sync && !read_pool.uses_fair_global_cpu_gate() {
                 task(None).in_resource_metering_tag(resource_tag).await
             } else {
                 let stage_scheduled_ts = Instant::now();
                 read_pool
-                    .spawn_handle(
+                    .spawn_handle_with_options(
                         task(Some(stage_scheduled_ts)).in_resource_metering_tag(resource_tag),
                         priority,
                         keyspace_id,
                         task_id,
+                        ReadPoolTaskOptions::with_fair_cpu_admission(FairCpuTaskType::KvGet, None),
                     )
                     .map_err(|_| Error::from(ErrorInner::SchedTooBusy))
                     .await?
@@ -801,6 +802,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         // all requests in a batch have the same region, epoch, term, replica_read
         let priority = requests[0].get_context().get_priority();
         let keyspace_id = requests[0].get_context().get_keyspace_id();
+        debug_assert!(
+            requests
+                .iter()
+                .all(|req| req.get_context().get_keyspace_id() == keyspace_id),
+            "batch_get_command requests must belong to one keyspace"
+        );
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
 
@@ -816,7 +823,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         // Unset the TLS tracker because the future below does not belong to any
         // specific request
         clear_tls_tracker_token();
-        let res = self.read_pool.spawn_handle(
+        let res = self.read_pool.spawn_handle_with_options(
             async move {
                 KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
                 KV_COMMAND_KEYREAD_HISTOGRAM_STATIC
@@ -872,6 +879,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         }
                         Err(e) => {
                             consumer.consume(id, Err(e), begin_instant, source);
+                            tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
                             continue;
                         }
                     };
@@ -942,6 +950,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             consumer.consume(id, Err(e), begin_instant, source);
                         }
                     }
+                    tikv_util::yatp_pool::yield_if_fair_cpu_exhausted().await;
                 }
                 metrics::tls_collect_scan_details(CMD, &statistics);
                 SCHED_HISTOGRAM_VEC_STATIC
@@ -954,6 +963,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             priority,
             keyspace_id,
             thread_rng().next_u64(),
+            ReadPoolTaskOptions::with_fair_cpu_admission(FairCpuTaskType::KvBatchGetCommand, None),
         );
         async move {
             res.map_err(|_| Error::from(ErrorInner::SchedTooBusy))

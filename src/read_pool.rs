@@ -301,6 +301,8 @@ pub enum FairCpuTaskType {
     DagSelect = 1,
     DagIndex = 2,
     KvBatchGet = 3,
+    KvGet = 4,
+    KvBatchGetCommand = 5,
 }
 
 /// Optional scheduling behavior attached to one read-pool task.
@@ -2420,6 +2422,15 @@ mod tests {
         assert_eq!(manager.global_available(), 1_000_000);
         assert_eq!(permit.consume(100), FairCpuBudgetAction::Continue);
         assert_eq!(manager.global_available(), 999_900);
+    }
+
+    #[test]
+    fn test_fair_cpu_task_type_ids_are_stable() {
+        assert_eq!(FairCpuTaskType::DagSelect as u8, 1);
+        assert_eq!(FairCpuTaskType::DagIndex as u8, 2);
+        assert_eq!(FairCpuTaskType::KvBatchGet as u8, 3);
+        assert_eq!(FairCpuTaskType::KvGet as u8, 4);
+        assert_eq!(FairCpuTaskType::KvBatchGetCommand as u8, 5);
     }
 
     #[test]
