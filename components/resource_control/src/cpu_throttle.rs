@@ -3435,9 +3435,10 @@ impl CpuThrottleManager {
             1
         };
 
-        let tenant_cap = self
-            .tenant_cap_quota_us()
-            .map(|quota_us| quota_us / divisor);
+        let tenant_cap = self.tenant_cap_quota_us().map(|quota_us| {
+            refill_rate_to_capacity(quota_us, self.refill_interval_ms, self.burst_window_ms)
+                / divisor
+        });
         let keyspace_cap = tenant_cap
             .or_else(|| {
                 self.keyspace_buckets
@@ -4551,6 +4552,8 @@ mod tests {
     #[test]
     fn test_tenant_cap_estimate_is_capped_before_bucket_creation() {
         let mut config = test_cpu_throttle_config();
+        config.refill_interval_ms = 10;
+        config.burst_window_ms = 100;
         config.enforce_global_limit = true;
         config.tenant_max_cpu_ratio = 0.01;
         config.enable_pd_service_limit = false;
@@ -4563,10 +4566,14 @@ mod tests {
 
         let manager =
             CpuThrottleManager::new(config, 100_000_000, std::collections::HashMap::new());
-        let expected_quota = (SysQuota::cpu_cores_quota().max(1.0) * 0.01 * 100.0 * 1000.0) as u64;
+        let refill_rate = (SysQuota::cpu_cores_quota().max(1.0) * 0.01 * 10.0 * 1000.0) as u64;
+        let expected_capacity = refill_rate_to_capacity(refill_rate, 10, 100);
 
         assert_eq!(manager.keyspace_available(42), None);
-        assert_eq!(manager.get_estimated_cpu_per_request_us(42), expected_quota);
+        assert_eq!(
+            manager.get_estimated_cpu_per_request_us(42),
+            expected_capacity
+        );
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let handle = manager
@@ -4575,7 +4582,11 @@ mod tests {
         assert!(!handle.skip_throttle);
         assert_eq!(
             handle.keyspace_allocated_us.load(Ordering::Acquire),
-            expected_quota
+            expected_capacity
+        );
+        assert_eq!(
+            manager.keyspace_buckets.get(&42).unwrap().capacity(),
+            expected_capacity
         );
     }
 
