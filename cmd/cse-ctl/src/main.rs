@@ -16,6 +16,7 @@ mod fts;
 mod http;
 mod materialize_config;
 mod mvcc;
+mod oneshot_task;
 mod pack_backup;
 mod recovery;
 mod region;
@@ -51,6 +52,7 @@ use crate::{
     http::HttpArgs,
     materialize_config::{MaterializeConfigArgs, execute_materialize_config},
     mvcc::{MvccArgs, execute_mvcc},
+    oneshot_task::{OneshotTaskArgs, execute_oneshot_task},
     pack_backup::{PackBackupArgs, execute_pack_backup},
     recovery::{RecoveryArgs, execute_recovery},
     resolve_lock::{ResolveLockArgs, execute_resolve_lock},
@@ -129,6 +131,9 @@ fn main() {
         }
         Encryption(encryption_cmd) => {
             execute_encryption_command(encryption_cmd);
+        }
+        OneshotTask(args) => {
+            execute_oneshot_task(args);
         }
     }
 }
@@ -263,6 +268,8 @@ pub enum Commands {
     MaterializeConfig(MaterializeConfigArgs),
     /// Encryption key management commands.
     Encryption(EncryptionCommand),
+    /// Run an API v1x task and wait for it to finish.
+    OneshotTask(OneshotTaskArgs),
 }
 
 #[derive(Args)]

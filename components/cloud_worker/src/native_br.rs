@@ -1518,11 +1518,12 @@ pub mod v1x {
         fmt::{Debug, Display},
         marker::PhantomData,
         ops::Add,
-        path::Path,
+        path::{Path, PathBuf},
         sync::Arc,
     };
 
     use chrono::{DateTime, DurationRound, NaiveDate, NaiveDateTime, Utc};
+    use cloud_encryption::MasterKey;
     use futures::{TryStreamExt, stream::FuturesUnordered};
     use http::{Method, StatusCode};
     use hyper::{Body, Request, Response};
@@ -1554,10 +1555,14 @@ pub mod v1x {
     };
     use serde_json::json;
     use tikv::storage::mvcc::TimeStamp;
-    use tikv_util::{HandyRwLock, box_err, box_try, defer, info, warn};
+    use tikv_util::{
+        AsyncSafeRuntime, HandyRwLock, box_err, box_try, config::ReadableDuration, defer, info,
+        warn,
+    };
     use tokio::task::spawn_blocking;
 
     use crate::{
+        Config,
         common::make_json_response,
         error::Error,
         metrics::{self, NATIVE_BR_HISTOGRAM_VEC, NATIVE_BR_V1X_COUNTER_VEC},
@@ -1565,6 +1570,37 @@ pub mod v1x {
     };
 
     pub(crate) const API_V1X: &str = "/api/v1/x/";
+
+    /// Executes API v1x requests without starting the cloud-worker servers.
+    pub struct TaskRunner {
+        manager: Arc<NativeBrManager>,
+    }
+
+    impl TaskRunner {
+        /// Creates a runner containing only the Native BR subsystem.
+        pub fn new(
+            runtime: Arc<AsyncSafeRuntime>,
+            pd_client: Arc<dyn PdClient>,
+            dfs: Arc<dyn Dfs>,
+            data_dir: PathBuf,
+            master_key: MasterKey,
+            mut config: Config,
+        ) -> Self {
+            // A one-shot runner must not trigger periodic backups while waiting for its
+            // explicitly requested task.
+            config.native_br.backup_interval = ReadableDuration::ZERO;
+            Self {
+                manager: Arc::new(NativeBrManager::new(
+                    runtime, pd_client, dfs, data_dir, master_key, config,
+                )),
+            }
+        }
+
+        /// Handles one API v1x request directly in the current process.
+        pub async fn handle(&self, request: Request<Body>) -> hyper::Result<Response<Body>> {
+            serve(Arc::clone(&self.manager), request).await
+        }
+    }
 
     type HttpResult<T> = std::result::Result<T, HttpError>;
     type Result<T> = std::result::Result<T, Error>;

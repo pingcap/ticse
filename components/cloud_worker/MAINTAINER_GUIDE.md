@@ -720,6 +720,16 @@ It runs inside the worker process and handles:
 The actual parameters are in code and may evolve.
 The key correctness points are in the restore state machine.
 
+### In-process API v1x task execution
+
+`native_br::v1x::TaskRunner` executes API v1x requests without starting the
+cloud-worker HTTP or gRPC servers. It creates only the Native BR manager and
+routes in-memory HTTP requests through the same v1x handler used by the server.
+Periodic backup is disabled for this runner; explicitly requested task work and
+the backup worker needed by that work remain available. `cse-ctl oneshot-task`
+uses this mode, polls the task until `Done` or `Error`, and then drops the runner
+so its worker thread and runtime can exit.
+
 ### Restore types
 
 - **Normal**: restore from a specific backup file.
