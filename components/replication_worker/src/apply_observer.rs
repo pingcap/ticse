@@ -615,7 +615,10 @@ mod tests {
         let snap_access = engine.get_snap_access(1).unwrap();
         let mut event_builder = EventBuilder::new(snap_access, 1);
 
-        let mut outer_key = ApiV2::get_keyspace_prefix_by_id(1);
+        let mut outer_key = ActiveLayout::keyspace_start_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(1)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         outer_key.extend_from_slice(b"k_shared");
 
         let mut shared_locks = SharedLocks::new();
